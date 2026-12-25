@@ -1093,34 +1093,46 @@ default during rollout; all guarantees remain conditional on `W-A1..W-A5`):
     (with fail-closed `late_allowed: false`), and `flow_graph_relays` derived
     independently from `flow_contract::lower::lower` (supplemented by view-only
     store reads).
-  - `actor-wasm-runtime` preserves `ABI_VERSION = 1` and adds 4 additive C-ABI
+  - `actor-wasm-runtime` preserves `ABI_VERSION = 1` and adds additive C-ABI
     exports (`actor_set_isolated_actor`, `actor_load_program_for_actor`,
-    `actor_deliver_store_update`, `actor_deliver_invalidation`) plus outbound
-    relay intent tags (`EFFECT_RELAY_STORE = 0x04` carrying `capability`,
-    `EFFECT_RELAY_INVALIDATE = 0x05`). Inbound deliveries validate store read
-    grants, monotonic `relay_seq` (with hydration-to-live epoch reset), exact
-    per-field `TypeSpec` schemas via `parse_and_validate_json_with_profile`,
-    and isolated `actor_idx` ownership on `actor_doc_call`, transactionally
-    with zero echo loop.
+    `actor_deliver_store_update`, `actor_deliver_store_update_batch`,
+    `actor_deliver_invalidation`) plus outbound relay intent tags
+    (`EFFECT_RELAY_STORE = 0x04` carrying `capability`,
+    `EFFECT_RELAY_INVALIDATE = 0x05`). Inbound batch and single deliveries
+    validate store read grants, monotonic `relay_seq` (with hydration-to-live
+    epoch reset), exact per-field `TypeSpec` schemas via
+    `parse_and_validate_json_with_profile`, and isolated `actor_idx` ownership
+    on `actor_doc_call`, committing multi-field batches atomically in one
+    transaction and reconciling resources/rendering once per recipient with zero
+    echo loop.
 - **Stateful `CheckedRelayRouter` Broker ABI (`crates/fetch-broker-wasm/`):**
-  - Preserves `ABI_VERSION = 1` and adds 4 additive C-ABI exports backed by
+  - Preserves `ABI_VERSION = 1` and adds additive C-ABI exports backed by
     unmodified `actor_broker_checked::relay::CheckedRelayRouter`
     (`broker_init_relays` failing closed on uncovered `AI-06` tables and
-    clearing any prior relay session on entry, `broker_retire_actor`,
+    clearing any prior relay session on entry, `broker_begin_relay_drain`
+    resetting only the per-drain `relay_passes` counter while preserving
+    monotonic `relay_seq` and retired actors, `broker_retire_actor`,
     `broker_route_store_write`, `broker_route_invalidation`), clearing
     `relay_session` on `broker_reset`, `broker_init`, and `Observation::Disposed`.
 - **Multi-instance browser shell & Option B SSR (`src/backends/wasm/dom_shell/`, `crates/wodget-ssr/`):**
+  - Compile-time admission enforces `MAX_RELAY_TABLE_LEN = 4096` and
+    `MAX_RELAY_INIT_WIRE_BYTES = 1 MiB` (`WASM_RELAY_BUDGET`) plus `O(E log E)`
+    `AI-06` coverage (`WASM_RELAY_AI06`), and tree-shakes Option B shell
+    machinery out of legacy single-VM bundles (`has_per_actor_isolation: false`).
   - `dom-shell.mjs` compiles each distinct actor `.wasm` once (with strict
     64-hex SHA-256 digest checks on both `.wasm` and `.wir`), instantiates
     disjoint `aInst[0..N-1]` linear memories, partitions DOM state into
     per-actor `nodes`/`listeners`/`hostViews` Maps (`P7`), stamps physical
     `actorId = i + 1` on broker calls, suppresses replay-phase outbound relays
-    during `actor_hydrate_prepare()` (`P9`), isolates single-actor
-    `HydrationMismatchError` fallback (syncing live `B06` snapshots in causal
-    order with monotonic `storeRelaySeqOffset` before dispatching deferred
-    fallback effects), and runs a bounded FIFO live relay pump matching exact
-    `cap_ids` with per-recipient fault retirement (`broker_retire_actor`,
-    disposing host views and active drags).
+    during `actor_hydrate_prepare()` (`P9`), releases completed one-shot
+    hydration effect metadata and post-hydration `.wir` buffers, isolates
+    single-actor `HydrationMismatchError` fallback (syncing live `B06` snapshots
+    in causal order with monotonic `storeRelaySeqOffset` before dispatching
+    deferred fallback effects), and runs a bounded FIFO live relay pump calling
+    `broker_begin_relay_drain` per drain and delivering contiguous store writes
+    atomically via `actor_deliver_store_update_batch` with exact `cap_ids` and
+    per-recipient fault retirement (`broker_retire_actor`, disposing host views
+    and active drags).
   - `wodget-ssr` instantiates fresh per-request per-actor engines (`aInst[0..N-1]`)
     for Option B bundles in both `stream_page` and `stream_page_async` (while
     `prerender_route` fails closed with `Unsupported`), routes SSR `B06` writes
