@@ -19,6 +19,7 @@ minify-js = ["dep:oxc_codegen", "dep:oxc_minifier"]
 [dependencies]
 num-bigint = "=0.4.8"
 flow-kernel-checked = { path = "crates/flow-kernel-checked" }
+flow-lower-checked = { path = "crates/flow-lower-checked" }
 fetch-boundary-checked = { path = "crates/fetch-boundary-checked" }
 serde = { version = "=1.0.228", features = ["derive"] }
 serde_json = { version = "=1.0.149", features = ["arbitrary_precision"] }

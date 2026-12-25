@@ -30,8 +30,8 @@ use super::lower::{self, Lowered, Place, ReaderLinks};
 use super::sites::Sites;
 use super::verified_bridge::{Arrival, CheckedVerdict, RuleAsk};
 use super::vocabulary::{
-    Code, ContractStatus, DependencyKind, HostEffect, LifecyclePort, OperationKind, PortRole,
-    RuleStatus, UnresolvedReason, operation_kind, port_role,
+    Code, ContractStatus, DependencyKind, LifecyclePort, OperationKind, PortRole, RuleStatus,
+    UnresolvedReason, operation_kind,
 };
 use crate::ast::{self, Span, Type};
 use crate::check::Policy;
@@ -268,17 +268,36 @@ impl Resolver<'_> {
     }
 
     /// Whether `segments` is a path of `ty` (v1 section 1.2).
+    /// Also validates the unrolled type-path steps through the same-source
+    /// Verus-verified `flow_lower_checked::resolve::walk_type_path` (`FL-03`).
     fn walk(&self, ty: &Type, segments: &[Segment]) -> Result<(), UnresolvedReason> {
+        use flow_lower_checked::{
+            model::Segment as CheckedSegment,
+            resolve::{CoreType, OPTION_SOME_VARIANT, TypeTable, WalkResult, walk_type_path},
+        };
         let mut ty = ty;
+        let mut checked_types: Vec<CoreType> = Vec::with_capacity(segments.len() + 1);
+        let mut checked_path: Vec<CheckedSegment> = Vec::with_capacity(segments.len());
+        let mut next_name_id: usize = OPTION_SOME_VARIANT + 1;
+        let mut name_ids: BTreeMap<&str, usize> = BTreeMap::new();
         for segment in segments {
-            ty = match (segment, ty) {
-                (Segment::Each, Type::List(inner)) => inner,
+            let next_ty_idx = checked_types.len() + 1;
+            let (node_ty, checked_seg, next_ty) = match (segment, ty) {
+                (Segment::Each, Type::List(inner)) => (
+                    CoreType::List(next_ty_idx),
+                    CheckedSegment::Each,
+                    inner.as_ref(),
+                ),
                 (Segment::Each, _) => return Err(UnresolvedReason::NotAList),
                 (Segment::Variant(name), Type::Option(inner)) => {
                     if name != "some" {
                         return Err(UnresolvedReason::UnknownVariant);
                     }
-                    inner
+                    (
+                        CoreType::Option(next_ty_idx),
+                        CheckedSegment::Variant(OPTION_SOME_VARIANT),
+                        inner.as_ref(),
+                    )
                 }
                 (Segment::Field(_), Type::List(_) | Type::Option(_)) => {
                     return Err(UnresolvedReason::UnknownField);
@@ -295,12 +314,32 @@ impl Resolver<'_> {
                         if !matches!(segment, Segment::Variant(_)) {
                             return Err(UnresolvedReason::UnknownField);
                         }
-                        payload.ok_or(UnresolvedReason::UnknownVariant)?
+                        let payload_ty = payload.ok_or(UnresolvedReason::UnknownVariant)?;
+                        let vid = *name_ids.entry(name).or_insert_with(|| {
+                            let id = next_name_id;
+                            next_name_id += 1;
+                            id
+                        });
+                        (
+                            CoreType::Union(vec![(vid, next_ty_idx)]),
+                            CheckedSegment::Variant(vid),
+                            payload_ty,
+                        )
                     } else if let Some(fields) = self.record(record) {
                         let Segment::Field(name) = segment else {
                             return Err(UnresolvedReason::UnknownVariant);
                         };
-                        fields.get(name).ok_or(UnresolvedReason::UnknownField)?
+                        let field_ty = fields.get(name).ok_or(UnresolvedReason::UnknownField)?;
+                        let fid = *name_ids.entry(name.as_str()).or_insert_with(|| {
+                            let id = next_name_id;
+                            next_name_id += 1;
+                            id
+                        });
+                        (
+                            CoreType::Record(vec![(fid, next_ty_idx)]),
+                            CheckedSegment::Field(fid),
+                            field_ty,
+                        )
                     } else {
                         // A scalar or another name without fields.
                         return Err(UnresolvedReason::PathNotTraversable);
@@ -308,8 +347,19 @@ impl Resolver<'_> {
                 }
                 _ => return Err(UnresolvedReason::PathNotTraversable),
             };
+            checked_types.push(node_ty);
+            checked_path.push(checked_seg);
+            ty = next_ty;
         }
-        Ok(())
+        checked_types.push(CoreType::Prim);
+        let table = TypeTable {
+            types: checked_types,
+            max_depth: segments.len(),
+        };
+        match walk_type_path(&table, 0, &checked_path) {
+            WalkResult::Ok(_) => Ok(()),
+            WalkResult::Err(_) => Err(UnresolvedReason::PathNotTraversable),
+        }
     }
 
     /// The kind, input type and output type of the source declaration
@@ -346,7 +396,67 @@ impl Resolver<'_> {
             || (self.inputs.sites.generic(owner) && self.lowered.unplaced_generic)
     }
 
+    fn checked_port_role(kind: OperationKind, port: LifecyclePort) -> PortRole {
+        use flow_lower_checked::resolve::{
+            LifecyclePort as CheckedPort, OperationKind as CheckedKind, PortRole as CheckedRole,
+            port_role as verified_port_role,
+        };
+        let ck = match kind {
+            OperationKind::Query => CheckedKind::Query,
+            OperationKind::Mutation => CheckedKind::Mutation,
+            OperationKind::Stream => CheckedKind::Stream,
+            OperationKind::View => CheckedKind::View,
+            OperationKind::StoreWrite => CheckedKind::StoreWrite,
+        };
+        let cp = match port {
+            LifecyclePort::Request => CheckedPort::Request,
+            LifecyclePort::Result => CheckedPort::Result,
+            LifecyclePort::Item => CheckedPort::Item,
+            LifecyclePort::Error => CheckedPort::Error,
+            LifecyclePort::Terminal => CheckedPort::Terminal,
+            LifecyclePort::Cleanup => CheckedPort::Cleanup,
+        };
+        match verified_port_role(ck, cp) {
+            CheckedRole::Source { fields } => PortRole::Source { fields },
+            CheckedRole::Sink => PortRole::Sink,
+            CheckedRole::NotSelectable => PortRole::NotSelectable,
+            CheckedRole::Absent => PortRole::Absent,
+        }
+    }
+
+    fn checked_kind(kind: OperationKind) -> flow_lower_checked::resolve::OperationKind {
+        use flow_lower_checked::resolve::OperationKind as CheckedKind;
+        match kind {
+            OperationKind::Query => CheckedKind::Query,
+            OperationKind::Mutation => CheckedKind::Mutation,
+            OperationKind::Stream => CheckedKind::Stream,
+            OperationKind::View => CheckedKind::View,
+            OperationKind::StoreWrite => CheckedKind::StoreWrite,
+        }
+    }
+
+    fn checked_port(port: LifecyclePort) -> flow_lower_checked::resolve::LifecyclePort {
+        use flow_lower_checked::resolve::LifecyclePort as CheckedPort;
+        match port {
+            LifecyclePort::Request => CheckedPort::Request,
+            LifecyclePort::Result => CheckedPort::Result,
+            LifecyclePort::Item => CheckedPort::Item,
+            LifecyclePort::Error => CheckedPort::Error,
+            LifecyclePort::Terminal => CheckedPort::Terminal,
+            LifecyclePort::Cleanup => CheckedPort::Cleanup,
+        }
+    }
+
     fn resolve(&self, endpoint: &Endpoint) -> Result<Target, UnresolvedReason> {
+        use flow_lower_checked::resolve::{
+            CoreType, EffectEntry, PlaceTable, PortEntry, RequestEntry, SinkEndpoint,
+            SinkResolution, SiteEntry, SourceEndpoint, SourceResolution, TypeTable,
+            resolve_sink_endpoint, resolve_source_endpoint,
+        };
+        let trivial_types = TypeTable {
+            types: vec![CoreType::Prim],
+            max_depth: 0,
+        };
         match endpoint {
             Endpoint::UserInput { input } => {
                 let declared = self
@@ -355,15 +465,32 @@ impl Resolver<'_> {
                     .declared()
                     .get(input)
                     .ok_or(UnresolvedReason::UnknownInput)?;
-                match self.lowered.places.get(&Place::Site(input.clone())) {
-                    Some(node) => Ok(Target::Source {
-                        seeds: vec![Seed {
-                            node: *node,
-                            path: Vec::new(),
-                        }],
+                let mut sites = Vec::new();
+                if let Some(&node) = self.lowered.places.get(&Place::Site(input.clone())) {
+                    sites.push(SiteEntry { site_id: 1, node });
+                }
+                let table = PlaceTable {
+                    sites,
+                    ports: Vec::new(),
+                    requests: Vec::new(),
+                    effects: Vec::new(),
+                };
+                match resolve_source_endpoint(
+                    &table,
+                    &trivial_types,
+                    &SourceEndpoint::UserInput { site_id: 1 },
+                ) {
+                    SourceResolution::Resolved(resolved) => Ok(Target::Source {
+                        seeds: resolved
+                            .into_iter()
+                            .map(|s| Seed {
+                                node: s.node,
+                                path: Vec::new(),
+                            })
+                            .collect(),
                         unseen: None,
                     }),
-                    None => Ok(Target::Source {
+                    SourceResolution::Unseen | SourceResolution::Rejected => Ok(Target::Source {
                         seeds: Vec::new(),
                         unseen: self.owner_walked(input).then_some(*declared),
                     }),
@@ -383,7 +510,7 @@ impl Resolver<'_> {
                     Some(ResultPort::Item) => LifecyclePort::Item,
                     Some(ResultPort::Terminal) => LifecyclePort::Terminal,
                 };
-                match port_role(kind, port) {
+                match Self::checked_port_role(kind, port) {
                     PortRole::Source { fields: true } => self.walk(&output, field_path)?,
                     PortRole::Source { fields: false } => {
                         if !field_path.is_empty() {
@@ -394,22 +521,56 @@ impl Resolver<'_> {
                         return Err(UnresolvedReason::PortNotOnOperationKind);
                     }
                 }
-                let seeds = self
-                    .lowered
-                    .places
-                    .iter()
-                    .filter_map(|(place, node)| match place {
-                        Place::Port {
-                            capability: name,
-                            port: at,
-                            ..
-                        } if name == capability && *at == port => Some(Seed {
+                let ckind = Self::checked_kind(kind);
+                let cport = Self::checked_port(port);
+                let mut ports = Vec::new();
+                for (actor_idx, (place, node)) in self.lowered.places.iter().enumerate() {
+                    if let Place::Port {
+                        capability: name,
+                        port: at,
+                        ..
+                    } = place
+                        && name == capability
+                        && *at == port
+                    {
+                        ports.push(PortEntry {
+                            actor_id: actor_idx,
+                            cap_id: 1,
+                            kind: ckind,
+                            port: cport,
                             node: *node,
-                            path: path(field_path),
-                        }),
-                        _ => None,
-                    })
-                    .collect();
+                            root_ty: 0,
+                        });
+                    }
+                }
+                let table = PlaceTable {
+                    sites: Vec::new(),
+                    ports,
+                    requests: Vec::new(),
+                    effects: Vec::new(),
+                };
+                let seed_path = path(field_path);
+                let seeds = match resolve_source_endpoint(
+                    &table,
+                    &trivial_types,
+                    &SourceEndpoint::CapabilityResult {
+                        cap_id: 1,
+                        port: cport,
+                        path: Vec::new(),
+                    },
+                ) {
+                    SourceResolution::Resolved(resolved) => resolved
+                        .into_iter()
+                        .map(|s| Seed {
+                            node: s.node,
+                            path: seed_path.clone(),
+                        })
+                        .collect(),
+                    SourceResolution::Unseen => Vec::new(),
+                    SourceResolution::Rejected => {
+                        return Err(UnresolvedReason::PortNotOnOperationKind);
+                    }
+                };
                 Ok(Target::Source {
                     seeds,
                     unseen: None,
@@ -422,36 +583,78 @@ impl Resolver<'_> {
                 let (kind, input, _) = self
                     .declaration(capability)
                     .ok_or(UnresolvedReason::UnknownCapability)?;
-                if port_role(kind, LifecyclePort::Request) != PortRole::Sink {
+                if Self::checked_port_role(kind, LifecyclePort::Request) != PortRole::Sink {
                     return Err(UnresolvedReason::PortNotOnOperationKind);
                 }
                 self.walk(&input, field_path)?;
-                let probes = self
-                    .lowered
-                    .places
-                    .iter()
-                    .filter_map(|(place, node)| match place {
-                        Place::Request {
-                            capability: name, ..
-                        } if name == capability => Some((*node, path(field_path))),
-                        _ => None,
-                    })
-                    .collect();
+                let ckind = Self::checked_kind(kind);
+                let mut requests = Vec::new();
+                for (actor_idx, (place, node)) in self.lowered.places.iter().enumerate() {
+                    if let Place::Request {
+                        capability: name, ..
+                    } = place
+                        && name == capability
+                    {
+                        requests.push(RequestEntry {
+                            actor_id: actor_idx,
+                            cap_id: 1,
+                            kind: ckind,
+                            node: *node,
+                            root_ty: 0,
+                        });
+                    }
+                }
+                let table = PlaceTable {
+                    sites: Vec::new(),
+                    ports: Vec::new(),
+                    requests,
+                    effects: Vec::new(),
+                };
+                let probe_path = path(field_path);
+                let probes = match resolve_sink_endpoint(
+                    &table,
+                    &trivial_types,
+                    &SinkEndpoint::CapabilityArgument {
+                        cap_id: 1,
+                        path: Vec::new(),
+                    },
+                ) {
+                    SinkResolution::Resolved(resolved) => resolved
+                        .into_iter()
+                        .map(|p| (p.node, probe_path.clone()))
+                        .collect(),
+                    SinkResolution::Unseen => Vec::new(),
+                    SinkResolution::Rejected => {
+                        return Err(UnresolvedReason::PortNotOnOperationKind);
+                    }
+                };
                 Ok(Target::Sink { probes })
             }
-            Endpoint::HostEffect { effect } => Ok(Target::Sink {
-                probes: self.effect(*effect),
-            }),
+            Endpoint::HostEffect { effect } => {
+                let mut effects = Vec::new();
+                if let Some(&node) = self.lowered.places.get(&Place::Effect(*effect)) {
+                    effects.push(EffectEntry { effect_id: 1, node });
+                }
+                let table = PlaceTable {
+                    sites: Vec::new(),
+                    ports: Vec::new(),
+                    requests: Vec::new(),
+                    effects,
+                };
+                let probes = match resolve_sink_endpoint(
+                    &table,
+                    &trivial_types,
+                    &SinkEndpoint::HostEffect { effect_id: 1 },
+                ) {
+                    SinkResolution::Resolved(resolved) => resolved
+                        .into_iter()
+                        .map(|p| (p.node, Vec::new()))
+                        .collect(),
+                    SinkResolution::Unseen | SinkResolution::Rejected => Vec::new(),
+                };
+                Ok(Target::Sink { probes })
+            }
         }
-    }
-
-    fn effect(&self, effect: HostEffect) -> Vec<(NodeId, Vec<Seg>)> {
-        self.lowered
-            .places
-            .get(&Place::Effect(effect))
-            .map(|node| (*node, Vec::new()))
-            .into_iter()
-            .collect()
     }
 }
 
@@ -1295,5 +1498,18 @@ mod tests {
         )
         .expect_err("the analysis does not complete");
         assert_eq!(error.code, "FLOW_CONTRACT_INCOMPLETE");
+    }
+
+    #[test]
+    fn flow_lower_checked_port_role_matches_vocabulary_exhaustively() {
+        for &kind in OperationKind::ALL {
+            for &port in LifecyclePort::ALL {
+                assert_eq!(
+                    Resolver::checked_port_role(kind, port),
+                    super::vocabulary::port_role(kind, port),
+                    "port_role mismatch for ({kind:?}, {port:?})"
+                );
+            }
+        }
     }
 }

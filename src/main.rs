@@ -578,7 +578,17 @@ fn run_with_args(
                     if !PathBuf::from(path.as_str().ok_or("invalid path")?).is_file() { return Err(format!("missing source for {id}").into()); }
                 }
             }
-            println!("{} C1 obligations: contracts and source paths valid; no proofs executed.", rows.len());
+            let coverage_summary = wodget::boundary::catalog::validate_coverage_ledger_files(
+                std::path::Path::new("docs/coverage-ledger.json"),
+                std::path::Path::new("docs/flow-path-inventory.md"),
+                Some(std::path::Path::new(".")),
+            )?;
+            println!(
+                "{} C1 obligations: contracts and source paths valid; coverage ledger valid ({} boundaries, {} flow-path families); no proofs executed.",
+                rows.len(),
+                coverage_summary.boundaries,
+                coverage_summary.flow_paths
+            );
         }
         _ => return Err("Usage: wodget [--root DIRECTORY] [--limit=NAME=VALUE] [--target-profile=web-legacy|web-uix-1] [--target=web|wasm] [--embed] [--enable-ssr] [--minify-js|--no-minify-js] [--runtime-dir=DIR] [--value-profile=bounded|complete] [--provider-package=FILE --provider-approval=FILE] [--provider-plan=FILE] [--flow-contract=FILE] [--application-base=/apps/name/] fmt [--check|--write] FILE... | check SOURCE POLICY | migrate-labels [--check|--write] FILE... | ir SOURCE POLICY | ast SOURCE | schema-policy SOURCE | providers-compile --experimental SOURCE POLICY PACKAGE APPROVAL BUILD MATERIAL_ROOT OUT | providers-check SOURCE POLICY PACKAGE APPROVAL OUT | providers-report REQUIREMENTS APPROVAL | compile SOURCE POLICY OUT | compile-wasm SOURCE POLICY OUT | compile-wasm-embed SOURCE POLICY OUT | compile-web-static SOURCE POLICY ADAPTER_OR_DASH OUT | serve OUT PORT | limits | registry-check | format-data OUT [ZONE...]".into()),
     }

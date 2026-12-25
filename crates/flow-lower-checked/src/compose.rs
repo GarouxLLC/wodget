@@ -5,11 +5,11 @@
 //! certificate-based graph exclusion (`certificate_excludes_reachable`) into
 //! the executable exclusion checker `verify_lowered_exclusion` and the
 //! end-to-end theorem `end_to_end_flow_exclusion_sound`.
-#[cfg(verus_keep_ghost)]
+#[allow(unused_imports)]
 use crate::actor::*;
 use crate::expr::*;
 use crate::model::*;
-#[cfg(verus_keep_ghost)]
+#[allow(unused_imports)]
 use crate::resolve::*;
 use vstd::prelude::*;
 

@@ -44,7 +44,7 @@ jobs:
       - name: Format and lint public compiler/tooling
         run: |
           $ErrorActionPreference = 'Stop'
-          $manifests = @('Cargo.toml', 'crates/flow-kernel-checked/Cargo.toml', 'crates/fetch-boundary-checked/Cargo.toml', 'crates/actor-broker-checked/Cargo.toml', 'crates/actor-wasm-runtime/Cargo.toml', 'crates/fetch-broker-wasm/Cargo.toml', 'crates/gateway-capability-wasm/Cargo.toml', 'crates/layout-capabilities/Cargo.toml', 'crates/wodget-ssr/Cargo.toml', 'harnesses/release-hardening/Cargo.toml', 'harnesses/flow-evidence/Cargo.toml', 'crates/wodget-wasm/Cargo.toml', 'site/Cargo.toml')
+          $manifests = @('Cargo.toml', 'crates/flow-kernel-checked/Cargo.toml', 'crates/flow-lower-checked/Cargo.toml', 'crates/fetch-boundary-checked/Cargo.toml', 'crates/actor-broker-checked/Cargo.toml', 'crates/actor-wasm-runtime/Cargo.toml', 'crates/fetch-broker-wasm/Cargo.toml', 'crates/gateway-capability-wasm/Cargo.toml', 'crates/layout-capabilities/Cargo.toml', 'crates/wodget-ssr/Cargo.toml', 'harnesses/release-hardening/Cargo.toml', 'harnesses/flow-evidence/Cargo.toml', 'crates/wodget-wasm/Cargo.toml', 'site/Cargo.toml')
           foreach ($manifest in $manifests) {
             if ($manifest -eq 'crates/layout-capabilities/Cargo.toml') {
               cargo fmt --all --check --manifest-path $manifest
@@ -64,7 +64,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           cargo test --locked --lib --tests
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          foreach ($manifest in @('crates/flow-kernel-checked/Cargo.toml', 'crates/fetch-boundary-checked/Cargo.toml', 'crates/actor-broker-checked/Cargo.toml', 'crates/actor-wasm-runtime/Cargo.toml', 'crates/fetch-broker-wasm/Cargo.toml', 'crates/gateway-capability-wasm/Cargo.toml', 'crates/layout-capabilities/Cargo.toml', 'crates/wodget-ssr/Cargo.toml', 'harnesses/release-hardening/Cargo.toml', 'crates/wodget-wasm/Cargo.toml', 'site/Cargo.toml')) {
+          foreach ($manifest in @('crates/flow-kernel-checked/Cargo.toml', 'crates/flow-lower-checked/Cargo.toml', 'crates/fetch-boundary-checked/Cargo.toml', 'crates/actor-broker-checked/Cargo.toml', 'crates/actor-wasm-runtime/Cargo.toml', 'crates/fetch-broker-wasm/Cargo.toml', 'crates/gateway-capability-wasm/Cargo.toml', 'crates/layout-capabilities/Cargo.toml', 'crates/wodget-ssr/Cargo.toml', 'harnesses/release-hardening/Cargo.toml', 'crates/wodget-wasm/Cargo.toml', 'site/Cargo.toml')) {
             cargo test --locked --manifest-path $manifest
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }
@@ -188,7 +188,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04]
-        target: [flow-kernel, actor-fetch, actor-isolation]
+        target: [flow-kernel, actor-fetch, actor-isolation, flow-lower]
     steps:
       - run: git config --global core.autocrlf false
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4, resolved 2026-11-17
