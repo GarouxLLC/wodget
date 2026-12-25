@@ -1,0 +1,1111 @@
+use actor_wasm_runtime::{
+    actor_abi_version, actor_deliver_invalidation, actor_deliver_store_update, actor_dispose,
+    actor_input_ptr, actor_load_program, actor_load_program_for_actor, actor_mount,
+    actor_output_len, actor_output_ptr, actor_set_isolated_actor,
+    ir_bin::{
+        ABI_VERSION, Action, Actor, CONC_DROP, DataStore, EFFECT_RELAY_INVALIDATE,
+        EFFECT_RELAY_STORE, ERR_INVALID_TAG, ERR_JSON_PARSE, ERR_TRAILING_BYTES, ERR_TRUNCATED,
+        ERR_UNINITIALIZED, EffectIntent, EventBinding, EventInput, EventPayload, Expr, Function,
+        InvalidationInput, LIFE_ACTOR, Node, OP_MUTATION, OP_QUERY, OperationSpec, PatchOp,
+        Program, Resource, SsrChunk, SsrContext, Stmt, StoreUpdateInput, StyleParam,
+        TelemetryStats, TypeSpec, ZoneTable, ZoneTransition, decode_deliver_invalidation,
+        decode_deliver_store_update, decode_program, decode_response_frame,
+        decode_ssr_frame_with_profile,
+        encode::{
+            encode_deliver_invalidation, encode_deliver_response, encode_deliver_store_update,
+            encode_event_input, encode_program, encode_response_frame, encode_ssr_frame,
+        },
+        slice_program_for_actor,
+    },
+    runtime::Runtime,
+    value::{ScalarSpec, Value, ValueProfile},
+};
+
+fn lit_str(s: &str) -> Expr {
+    Expr::Literal(Value::Text(s.to_owned()))
+}
+
+fn lit_num(n: f64) -> Expr {
+    Expr::Literal(Value::Num(n))
+}
+
+fn empty_actor(name: &str) -> Actor {
+    Actor {
+        name: name.to_owned(),
+        reads: vec![],
+        uses: vec![],
+        state: vec![],
+        scope_fields: vec![],
+        derived: vec![],
+        resources: vec![],
+        resource_order: vec![],
+        interactions: vec![],
+        actions: vec![],
+        view: vec![],
+        headless: false,
+        surfaces: vec![],
+    }
+}
+
+fn simple_resource(name: &str, operation: &str, argument: Expr) -> Resource {
+    Resource {
+        name: name.to_owned(),
+        operation: operation.to_owned(),
+        op_kind: OP_QUERY,
+        query: None,
+        argument,
+        when: None,
+        watch: None,
+        ready: None,
+        family: None,
+        cursor: None,
+        cache: None,
+        data_parents: vec![],
+    }
+}
+
+fn button_node(label: &str, action: &str) -> Node {
+    Node::Element {
+        tag: "button".to_owned(),
+        attributes: vec![("id".to_owned(), "btn".to_owned())],
+        binding: None,
+        events: vec![(
+            "click".to_owned(),
+            EventBinding {
+                action: action.to_owned(),
+                arguments: vec![],
+                policy: None,
+                activation: None,
+            },
+        )],
+        dynamic: vec![],
+        children: vec![Node::Text {
+            value: lit_str(label),
+        }],
+    }
+}
+
+fn build_multi_actor_program() -> Program {
+    let mut writer = empty_actor("writer");
+    writer.reads = vec!["board".to_owned()];
+    writer.uses = vec![
+        "post_msg".to_owned(),
+        "bump_count".to_owned(),
+        "save_item".to_owned(),
+        "host_canvas".to_owned(),
+    ];
+    writer.actions = vec![
+        Action {
+            name: "post".to_owned(),
+            scope: None,
+            concurrency: CONC_DROP,
+            lifetime: LIFE_ACTOR,
+            params: vec![],
+            body: vec![Stmt::Invoke {
+                capability: "post_msg".to_owned(),
+                store: "board".to_owned(),
+                field: "message".to_owned(),
+                argument: lit_str("updated from writer"),
+            }],
+        },
+        Action {
+            name: "bump".to_owned(),
+            scope: None,
+            concurrency: CONC_DROP,
+            lifetime: LIFE_ACTOR,
+            params: vec![],
+            body: vec![Stmt::InvokeUpdate {
+                capability: "bump_count".to_owned(),
+                store: "writer_local".to_owned(),
+                field: "hits".to_owned(),
+                binding: "cur".to_owned(),
+                current: lit_num(1.0),
+                value: lit_num(2.0),
+            }],
+        },
+        Action {
+            name: "save".to_owned(),
+            scope: None,
+            concurrency: CONC_DROP,
+            lifetime: LIFE_ACTOR,
+            params: vec![],
+            body: vec![Stmt::Await {
+                settled: false,
+                effect: OP_MUTATION,
+                name: Some("res".to_owned()),
+                operation: "save_item".to_owned(),
+                argument: Expr::Record(vec![("id".to_owned(), lit_str("42"))]),
+            }],
+        },
+    ];
+    writer.view = vec![
+        Node::Element {
+            tag: "p".to_owned(),
+            attributes: vec![("id".to_owned(), "msg".to_owned())],
+            binding: None,
+            events: vec![],
+            dynamic: vec![],
+            children: vec![Node::Text {
+                value: Expr::SrcData {
+                    store: "board".to_owned(),
+                    field: "message".to_owned(),
+                },
+            }],
+        },
+        button_node("Post", "post"),
+        button_node("Bump", "bump"),
+        button_node("Save", "save"),
+        Node::Host {
+            operation: "host_canvas".to_owned(),
+            argument: Expr::Record(vec![]),
+            event: Box::new(EventBinding {
+                action: "post".to_owned(),
+                arguments: vec![],
+                policy: None,
+                activation: None,
+            }),
+            reference: None,
+            attributes: vec![],
+        },
+    ];
+
+    let mut reader = empty_actor("reader");
+    reader.reads = vec!["board".to_owned()];
+    reader.uses = vec!["list_items".to_owned(), "get_profile".to_owned()];
+    reader.resources = vec![
+        simple_resource(
+            "items",
+            "list_items",
+            Expr::Record(vec![(
+                "filter".to_owned(),
+                Expr::SrcData {
+                    store: "board".to_owned(),
+                    field: "message".to_owned(),
+                },
+            )]),
+        ),
+        simple_resource("profile", "get_profile", Expr::Record(vec![])),
+    ];
+    reader.resource_order = vec!["items".to_owned(), "profile".to_owned()];
+    reader.view = vec![Node::Element {
+        tag: "section".to_owned(),
+        attributes: vec![("id".to_owned(), "panel".to_owned())],
+        binding: None,
+        events: vec![],
+        dynamic: vec![],
+        children: vec![Node::Text {
+            value: Expr::SrcData {
+                store: "board".to_owned(),
+                field: "message".to_owned(),
+            },
+        }],
+    }];
+
+    let mut peer = empty_actor("peer_secret_actor");
+    peer.reads = vec!["secret_store".to_owned()];
+    peer.uses = vec!["peer_only_op".to_owned()];
+    peer.state = vec![(
+        "secret_key".to_owned(),
+        Value::Text("top-secret".to_owned()),
+    )];
+    peer.resources = vec![simple_resource("r", "peer_only_op", Expr::Record(vec![]))];
+    peer.resource_order = vec!["r".to_owned()];
+    peer.view = vec![Node::Element {
+        tag: "div".to_owned(),
+        attributes: vec![("id".to_owned(), "secret-box".to_owned())],
+        binding: None,
+        events: vec![],
+        dynamic: vec![],
+        children: vec![Node::Text {
+            value: lit_str("peer-only-content"),
+        }],
+    }];
+
+    Program {
+        value_profile: ValueProfile::Bounded,
+        scalars: vec![("Tag".to_owned(), ScalarSpec::Uuid)],
+        operations: vec![
+            OperationSpec {
+                name: "save_item".to_owned(),
+                kind: OP_MUTATION,
+                invalidates: vec![
+                    (vec!["list_items".to_owned()], None),
+                    (vec!["other_query".to_owned()], None),
+                    (vec!["detail_item".to_owned()], Some("Applied".to_owned())),
+                    (vec!["never_hit".to_owned()], Some("OtherTag".to_owned())),
+                ],
+                output_type: None,
+                item_type: None,
+            },
+            OperationSpec {
+                name: "list_items".to_owned(),
+                kind: OP_QUERY,
+                invalidates: vec![],
+                output_type: None,
+                item_type: None,
+            },
+            OperationSpec {
+                name: "get_profile".to_owned(),
+                kind: OP_QUERY,
+                invalidates: vec![],
+                output_type: None,
+                item_type: None,
+            },
+            OperationSpec {
+                name: "host_canvas".to_owned(),
+                kind: OP_QUERY,
+                invalidates: vec![],
+                output_type: None,
+                item_type: None,
+            },
+            OperationSpec {
+                name: "peer_only_op".to_owned(),
+                kind: OP_QUERY,
+                invalidates: vec![],
+                output_type: None,
+                item_type: None,
+            },
+        ],
+        data_stores: vec![
+            DataStore {
+                name: "board".to_owned(),
+                fields: vec![
+                    ("message".to_owned(), Value::Text("initial".to_owned())),
+                    ("count".to_owned(), Value::Num(0.0)),
+                    ("note".to_owned(), Value::Null),
+                ],
+            },
+            DataStore {
+                name: "writer_local".to_owned(),
+                fields: vec![("hits".to_owned(), Value::Num(0.0))],
+            },
+            DataStore {
+                name: "secret_store".to_owned(),
+                fields: vec![("token".to_owned(), Value::Text("hidden".to_owned()))],
+            },
+        ],
+        functions: vec![Function {
+            name: "id_fn".to_owned(),
+            params: vec!["x".to_owned()],
+            body: Expr::SrcLocal {
+                name: "x".to_owned(),
+            },
+        }],
+        actors: vec![writer, reader, peer],
+        style_params: vec![StyleParam {
+            name: "--gap".to_owned(),
+            unit: "px".to_owned(),
+            min: 0.0,
+            max: 64.0,
+        }],
+        type_table: vec![TypeSpec::Text],
+        zone_tables: vec![ZoneTable {
+            name: "UTC".to_owned(),
+            start_utc: 0,
+            end_utc: 1000,
+            initial_offset: 0,
+            transitions: vec![ZoneTransition { at: 500, offset: 0 }],
+        }],
+        capabilities: vec![
+            (
+                "post_msg".to_owned(),
+                "board".to_owned(),
+                "message".to_owned(),
+            ),
+            (
+                "bump_count".to_owned(),
+                "writer_local".to_owned(),
+                "hits".to_owned(),
+            ),
+        ],
+    }
+}
+
+#[test]
+fn slice_program_for_actor_strips_peer_actors_stores_and_operations() {
+    let program = build_multi_actor_program();
+    assert!(slice_program_for_actor(&program, 3).is_none());
+
+    let writer_slice = slice_program_for_actor(&program, 0).expect("writer slice");
+    assert_eq!(writer_slice.actors.len(), 1);
+    assert_eq!(writer_slice.actors[0].name, "writer");
+    let writer_stores: Vec<&str> = writer_slice
+        .data_stores
+        .iter()
+        .map(|s| s.name.as_str())
+        .collect();
+    assert_eq!(writer_stores, vec!["board", "writer_local"]);
+    let writer_ops: Vec<&str> = writer_slice
+        .operations
+        .iter()
+        .map(|o| o.name.as_str())
+        .collect();
+    assert_eq!(writer_ops, vec!["save_item", "host_canvas"]);
+    assert_eq!(writer_slice.value_profile, program.value_profile);
+    assert_eq!(writer_slice.scalars, program.scalars);
+    assert_eq!(writer_slice.functions, program.functions);
+    assert_eq!(writer_slice.style_params, program.style_params);
+    assert_eq!(writer_slice.type_table, program.type_table);
+    assert_eq!(writer_slice.zone_tables, program.zone_tables);
+    assert_eq!(writer_slice.capabilities, program.capabilities);
+
+    let reader_slice = slice_program_for_actor(&program, 1).expect("reader slice");
+    assert_eq!(reader_slice.actors.len(), 1);
+    assert_eq!(reader_slice.actors[0].name, "reader");
+    let reader_stores: Vec<&str> = reader_slice
+        .data_stores
+        .iter()
+        .map(|s| s.name.as_str())
+        .collect();
+    assert_eq!(reader_stores, vec!["board"]);
+    let reader_ops: Vec<&str> = reader_slice
+        .operations
+        .iter()
+        .map(|o| o.name.as_str())
+        .collect();
+    assert_eq!(reader_ops, vec!["list_items", "get_profile"]);
+
+    // Verify encoded slice binary never leaks peer actor names or secrets.
+    let encoded_reader = encode_program(&reader_slice);
+    assert!(
+        !encoded_reader
+            .windows(b"peer_secret_actor".len())
+            .any(|w| w == b"peer_secret_actor")
+    );
+    assert!(
+        !encoded_reader
+            .windows(b"top-secret".len())
+            .any(|w| w == b"top-secret")
+    );
+    assert!(
+        !encoded_reader
+            .windows(b"secret_store".len())
+            .any(|w| w == b"secret_store")
+    );
+    let roundtrip = decode_program(&encoded_reader).expect("decode sliced program");
+    assert_eq!(roundtrip, reader_slice);
+}
+
+#[test]
+fn relay_wire_codecs_roundtrip_and_reject_malformed_bytes() {
+    let effects = vec![
+        EffectIntent::RelayStoreWrite {
+            actor_idx: 2,
+            store: "board".to_owned(),
+            field: "message".to_owned(),
+            value_json: "\"hello\"".to_owned(),
+        },
+        EffectIntent::RelayInvalidate {
+            actor_idx: 0,
+            operation: "save_item".to_owned(),
+            when_tag: None,
+        },
+        EffectIntent::RelayInvalidate {
+            actor_idx: 0,
+            operation: "save_item".to_owned(),
+            when_tag: Some("Applied".to_owned()),
+        },
+    ];
+    let telemetry = TelemetryStats {
+        effects_emitted: 3,
+        ..TelemetryStats::default()
+    };
+
+    // WFRM roundtrip
+    let wfrm = encode_response_frame(&[], &effects, telemetry);
+    assert!(wfrm.contains(&EFFECT_RELAY_STORE));
+    assert!(wfrm.contains(&EFFECT_RELAY_INVALIDATE));
+    let decoded_wfrm = decode_response_frame(&wfrm).expect("decode WFRM");
+    assert_eq!(decoded_wfrm.effects, effects);
+
+    // WSRM roundtrip
+    let chunks = vec![SsrChunk {
+        actor_idx: 2,
+        slot_id: "a2".to_owned(),
+        actor_name: "peer".to_owned(),
+        html: "<p>ok</p>".to_owned(),
+    }];
+    let wsrm = encode_ssr_frame(&chunks, &effects, telemetry);
+    let decoded_wsrm =
+        decode_ssr_frame_with_profile(&wsrm, ValueProfile::Bounded).expect("decode WSRM");
+    assert_eq!(decoded_wsrm.chunks, chunks);
+    assert_eq!(decoded_wsrm.effects, effects);
+
+    // StoreUpdateInput codec
+    let store_in = StoreUpdateInput {
+        store: "board".to_owned(),
+        field: "message".to_owned(),
+        relay_seq: 9,
+        value_json: "\"ok\"".to_owned(),
+    };
+    let mut store_bytes = encode_deliver_store_update(&store_in);
+    assert_eq!(decode_deliver_store_update(&store_bytes), Ok(store_in));
+    store_bytes.push(0xAA);
+    assert_eq!(
+        decode_deliver_store_update(&store_bytes),
+        Err(ERR_TRAILING_BYTES)
+    );
+    store_bytes.truncate(3);
+    assert_eq!(
+        decode_deliver_store_update(&store_bytes),
+        Err(ERR_TRUNCATED)
+    );
+
+    // InvalidationInput codec
+    let inv_in = InvalidationInput {
+        operation: "list_items".to_owned(),
+        relay_seq: 11,
+        is_late: true,
+    };
+    let mut inv_bytes = encode_deliver_invalidation(&inv_in);
+    assert_eq!(decode_deliver_invalidation(&inv_bytes), Ok(inv_in));
+    // Corrupt bool tag (last byte) to invalid tag 2
+    *inv_bytes.last_mut().unwrap() = 2;
+    assert_eq!(
+        decode_deliver_invalidation(&inv_bytes),
+        Err(ERR_INVALID_TAG)
+    );
+    inv_bytes.pop();
+    assert_eq!(decode_deliver_invalidation(&inv_bytes), Err(ERR_TRUNCATED));
+}
+
+#[test]
+fn isolated_actor_stamps_global_idx_on_dom_ssr_hydrate_and_effects() {
+    let program = build_multi_actor_program();
+    let full_wir = encode_program(&program);
+
+    // Fail-closed checks for set_isolated_actor
+    let mut rt_err = Runtime::new();
+    assert_eq!(rt_err.set_isolated_actor(0), ERR_UNINITIALIZED);
+    let len = rt_err.set_input_bytes(&full_wir).unwrap();
+    assert_eq!(rt_err.load_program_from_input(len), 3);
+    assert_eq!(
+        rt_err.set_isolated_actor(1),
+        ERR_INVALID_TAG,
+        "must reject multi-actor program in set_isolated_actor"
+    );
+    assert_eq!(
+        rt_err.load_program_for_actor_from_input(len, 99),
+        ERR_INVALID_TAG
+    );
+
+    // Path A: load_program_for_actor_from_input(full_wir, 1)
+    let mut rt_dom = Runtime::new();
+    let len = rt_dom.set_input_bytes(&full_wir).unwrap();
+    assert_eq!(rt_dom.load_program_for_actor_from_input(len, 1), 1);
+    assert_eq!(rt_dom.mount(), 0);
+    let mount_frame = decode_response_frame(rt_dom.output()).unwrap();
+    // Cannot change isolated actor after mount
+    assert_eq!(rt_dom.set_isolated_actor(2), ERR_INVALID_TAG);
+    assert!(mount_frame.patches.iter().any(|p| matches!(
+        p,
+        PatchOp::MountRoot { actor_idx: 1, actor_name, .. } if actor_name == "reader"
+    )));
+    // Scoped DOM ID stamped with global actor_idx 1 (`w-1--panel`), matching legacy Actor 1
+    assert!(mount_frame.patches.iter().any(|p| matches!(
+        p,
+        PatchOp::SetAttr { name, value, .. } if name == "id" && value == "w-1--panel"
+    )));
+    assert!(mount_frame.effects.iter().any(|e| matches!(
+        e,
+        EffectIntent::Fetch { actor_idx: 1, operation, .. } if operation == "list_items"
+    )));
+
+    // Path B: pre-sliced WIR + set_isolated_actor(1) in SSR + hydrate
+    let sliced = slice_program_for_actor(&program, 1).unwrap();
+    let sliced_wir = encode_program(&sliced);
+    let mut rt_ssr = Runtime::new();
+    let slen = rt_ssr.set_input_bytes(&sliced_wir).unwrap();
+    assert_eq!(rt_ssr.load_program_from_input(slen), 1);
+    assert_eq!(rt_ssr.set_isolated_actor(1), 0);
+    assert_eq!(rt_ssr.mount_ssr(), 0);
+    let ssr_frame = decode_ssr_frame_with_profile(rt_ssr.output(), ValueProfile::Bounded).unwrap();
+    assert_eq!(ssr_frame.chunks.len(), 1);
+    assert_eq!(ssr_frame.chunks[0].actor_idx, 1);
+    assert_eq!(ssr_frame.chunks[0].slot_id, "a1");
+    assert_eq!(ssr_frame.chunks[0].actor_name, "reader");
+    assert!(ssr_frame.chunks[0].html.contains("id=\"w-1--panel\""));
+    assert!(ssr_frame.effects.iter().any(|e| matches!(
+        e,
+        EffectIntent::Fetch { actor_idx: 1, operation, .. } if operation == "list_items"
+    )));
+
+    // Hydrate stamps BindRoot with global actor_idx 1
+    let mut rt_hyd = Runtime::new();
+    let slen = rt_hyd.set_input_bytes(&sliced_wir).unwrap();
+    assert_eq!(rt_hyd.load_program_from_input(slen), 1);
+    assert_eq!(rt_hyd.set_isolated_actor(1), 0);
+    assert_eq!(rt_hyd.hydrate_prepare(), 0);
+    assert_eq!(rt_hyd.hydrate(), 0);
+    let hyd_frame = decode_response_frame(rt_hyd.output()).unwrap();
+    assert!(hyd_frame.patches.iter().any(|p| matches!(
+        p,
+        PatchOp::BindRoot { actor_idx: 1, actor_name, .. } if actor_name == "reader"
+    )));
+
+    // Named surfaces stamp MountSlotRoot / BindSlotRoot / SsrChunk with global actor_idx
+    let mut surf_actor = empty_actor("panel_actor");
+    surf_actor.surfaces = vec![(
+        "sidebar".to_owned(),
+        vec![Node::Text {
+            value: lit_str("hi"),
+        }],
+    )];
+    let surf_prog = Program {
+        actors: vec![empty_actor("first"), surf_actor],
+        ..Program::default()
+    };
+    let surf_wir = encode_program(&surf_prog);
+    let mut rt_surf = Runtime::new();
+    let slen = rt_surf.set_input_bytes(&surf_wir).unwrap();
+    assert_eq!(rt_surf.load_program_for_actor_from_input(slen, 1), 1);
+    assert_eq!(rt_surf.mount(), 0);
+    let sf = decode_response_frame(rt_surf.output()).unwrap();
+    assert!(sf.patches.iter().any(|p| matches!(
+        p,
+        PatchOp::MountSlotRoot { actor_idx: 1, slot_id, .. } if slot_id == "sidebar"
+    )));
+
+    let mut rt_surf_hyd = Runtime::new();
+    let slen = rt_surf_hyd.set_input_bytes(&surf_wir).unwrap();
+    assert_eq!(rt_surf_hyd.load_program_for_actor_from_input(slen, 1), 1);
+    assert_eq!(rt_surf_hyd.hydrate(), 0);
+    let shf = decode_response_frame(rt_surf_hyd.output()).unwrap();
+    assert!(shf.patches.iter().any(|p| matches!(
+        p,
+        PatchOp::BindSlotRoot { actor_idx: 1, slot_id, .. } if slot_id == "sidebar"
+    )));
+}
+
+#[test]
+fn isolated_write_data_store_and_trigger_op_invalidations_emit_relays() {
+    let program = build_multi_actor_program();
+    let full_wir = encode_program(&program);
+
+    let mut rt = Runtime::new();
+    let len = rt.set_input_bytes(&full_wir).unwrap();
+    assert_eq!(rt.load_program_for_actor_from_input(len, 0), 1);
+    assert_eq!(rt.mount(), 0);
+    let mount_frame = decode_response_frame(rt.output()).unwrap();
+
+    // Collect button click listener IDs (Post = 1st, Bump = 2nd, Save = 3rd).
+    let click_listeners: Vec<u32> = mount_frame
+        .patches
+        .iter()
+        .filter_map(|p| match p {
+            PatchOp::SetEventListener {
+                event_name,
+                listener_id,
+                ..
+            } if event_name == "click" => Some(*listener_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(click_listeners.len(), 3);
+
+    // 1. Click "Post" -> Stmt::Invoke writes board.message -> updates local view + emits RelayStoreWrite
+    let ev = encode_event_input(&EventInput::DomEvent {
+        listener_id: click_listeners[0],
+        payload: EventPayload::None { mods: 0 },
+    });
+    let elen = rt.set_input_bytes(&ev).unwrap();
+    assert_eq!(rt.dispatch_event_from_input(elen), 0);
+    let post_frame = decode_response_frame(rt.output()).unwrap();
+    assert!(post_frame.patches.iter().any(|p| matches!(
+        p,
+        PatchOp::SetText { text, .. } if text == "updated from writer"
+    )));
+    assert_eq!(
+        post_frame.effects,
+        vec![EffectIntent::RelayStoreWrite {
+            actor_idx: 0,
+            store: "board".to_owned(),
+            field: "message".to_owned(),
+            value_json: "\"updated from writer\"".to_owned(),
+        }]
+    );
+
+    // 2. Click "Bump" -> Stmt::InvokeUpdate writes writer_local.hits -> emits RelayStoreWrite
+    let ev_bump = encode_event_input(&EventInput::DomEvent {
+        listener_id: click_listeners[1],
+        payload: EventPayload::None { mods: 0 },
+    });
+    let elen = rt.set_input_bytes(&ev_bump).unwrap();
+    assert_eq!(rt.dispatch_event_from_input(elen), 0);
+    let bump_frame = decode_response_frame(rt.output()).unwrap();
+    assert_eq!(
+        bump_frame.effects,
+        vec![EffectIntent::RelayStoreWrite {
+            actor_idx: 0,
+            store: "writer_local".to_owned(),
+            field: "hits".to_owned(),
+            value_json: "2".to_owned(),
+        }]
+    );
+
+    // 3. Click "Save" -> Stmt::Await save_item -> deliver Applied response -> emits deduplicated RelayInvalidate
+    let ev_save = encode_event_input(&EventInput::DomEvent {
+        listener_id: click_listeners[2],
+        payload: EventPayload::None { mods: 0 },
+    });
+    let elen = rt.set_input_bytes(&ev_save).unwrap();
+    assert_eq!(rt.dispatch_event_from_input(elen), 0);
+    let save_frame = decode_response_frame(rt.output()).unwrap();
+    let fetch_id = save_frame
+        .effects
+        .iter()
+        .find_map(|e| match e {
+            EffectIntent::Fetch {
+                effect_id,
+                actor_idx: 0,
+                operation,
+                ..
+            } if operation == "save_item" => Some(*effect_id),
+            _ => None,
+        })
+        .expect("save_item fetch emitted");
+
+    let resp = encode_deliver_response(fetch_id, r#"{"tag":"Applied","value":{"id":"42"}}"#);
+    let rlen = rt.set_input_bytes(&resp).unwrap();
+    assert_eq!(rt.deliver_response_from_input(rlen), 0);
+    let done_frame = decode_response_frame(rt.output()).unwrap();
+    assert_eq!(
+        done_frame.effects,
+        vec![
+            EffectIntent::RelayInvalidate {
+                actor_idx: 0,
+                operation: "save_item".to_owned(),
+                when_tag: None,
+            },
+            EffectIntent::RelayInvalidate {
+                actor_idx: 0,
+                operation: "save_item".to_owned(),
+                when_tag: Some("Applied".to_owned()),
+            },
+        ]
+    );
+}
+
+#[test]
+fn deliver_store_update_validates_updates_without_echo_and_rolls_back() {
+    let program = build_multi_actor_program();
+    let full_wir = encode_program(&program);
+
+    let mut rt = Runtime::new();
+    let len = rt.set_input_bytes(&full_wir).unwrap();
+    assert_eq!(rt.load_program_for_actor_from_input(len, 1), 1);
+    assert_eq!(rt.mount(), 0);
+    let _mount = decode_response_frame(rt.output()).unwrap();
+
+    // Valid store update updates view + flushes dependent resource (`list_items`) with NO RelayStoreWrite echo.
+    let ok_bytes = encode_deliver_store_update(&StoreUpdateInput {
+        store: "board".to_owned(),
+        field: "message".to_owned(),
+        relay_seq: 1,
+        value_json: "\"broker-relayed\"".to_owned(),
+    });
+    let ulen = rt.set_input_bytes(&ok_bytes).unwrap();
+    assert_eq!(rt.deliver_store_update_from_input(ulen), 0);
+    let frame = decode_response_frame(rt.output()).unwrap();
+    assert!(frame.patches.iter().any(|p| matches!(
+        p,
+        PatchOp::SetText { text, .. } if text == "broker-relayed"
+    )));
+    assert!(frame.effects.iter().any(|e| matches!(
+        e,
+        EffectIntent::Fetch {
+            actor_idx: 1,
+            operation,
+            body_json,
+            ..
+        } if operation == "list_items" && body_json.contains("broker-relayed")
+    )));
+    assert!(
+        !frame
+            .effects
+            .iter()
+            .any(|e| matches!(e, EffectIntent::RelayStoreWrite { .. })),
+        "inbound store update must never echo RelayStoreWrite"
+    );
+
+    // Optional field initialized to Null accepts Text -> Null -> Text transitions.
+    for (seq, json) in [(2, "\"draft\""), (3, "null"), (4, "\"draft2\"")] {
+        let bytes = encode_deliver_store_update(&StoreUpdateInput {
+            store: "board".to_owned(),
+            field: "note".to_owned(),
+            relay_seq: seq,
+            value_json: json.to_owned(),
+        });
+        let blen = rt.set_input_bytes(&bytes).unwrap();
+        assert_eq!(rt.deliver_store_update_from_input(blen), 0);
+    }
+
+    // Reject unreadable store (not in actor.reads)
+    let unread = encode_deliver_store_update(&StoreUpdateInput {
+        store: "secret_store".to_owned(),
+        field: "token".to_owned(),
+        relay_seq: 5,
+        value_json: "\"pwn\"".to_owned(),
+    });
+    let blen = rt.set_input_bytes(&unread).unwrap();
+    assert_eq!(rt.deliver_store_update_from_input(blen), ERR_INVALID_TAG);
+
+    // Reject unknown field
+    let bad_field = encode_deliver_store_update(&StoreUpdateInput {
+        store: "board".to_owned(),
+        field: "nonexistent".to_owned(),
+        relay_seq: 6,
+        value_json: "\"x\"".to_owned(),
+    });
+    let blen = rt.set_input_bytes(&bad_field).unwrap();
+    assert_eq!(rt.deliver_store_update_from_input(blen), ERR_INVALID_TAG);
+
+    // Reject malformed JSON and verify rollback (still renders cleanly on next valid update)
+    let bad_json = encode_deliver_store_update(&StoreUpdateInput {
+        store: "board".to_owned(),
+        field: "message".to_owned(),
+        relay_seq: 7,
+        value_json: "{not-json".to_owned(),
+    });
+    let blen = rt.set_input_bytes(&bad_json).unwrap();
+    assert_eq!(rt.deliver_store_update_from_input(blen), ERR_JSON_PARSE);
+
+    // Reject type mismatches (number for Text field, null for non-null Text field, string for Num field)
+    for (field, wrong_json) in [
+        ("message", "123"),
+        ("message", "null"),
+        ("count", "\"not-a-number\""),
+    ] {
+        let mismatch = encode_deliver_store_update(&StoreUpdateInput {
+            store: "board".to_owned(),
+            field: field.to_owned(),
+            relay_seq: 8,
+            value_json: wrong_json.to_owned(),
+        });
+        let blen = rt.set_input_bytes(&mismatch).unwrap();
+        assert_eq!(
+            rt.deliver_store_update_from_input(blen),
+            ERR_JSON_PARSE,
+            "expected ERR_JSON_PARSE for field={field} json={wrong_json}"
+        );
+    }
+
+    // Verify previous value "broker-relayed" remained intact after failed updates:
+    // sending "broker-relayed" again produces no SetText diff!
+    let same_bytes = encode_deliver_store_update(&StoreUpdateInput {
+        store: "board".to_owned(),
+        field: "message".to_owned(),
+        relay_seq: 9,
+        value_json: "\"broker-relayed\"".to_owned(),
+    });
+    let blen = rt.set_input_bytes(&same_bytes).unwrap();
+    assert_eq!(rt.deliver_store_update_from_input(blen), 0);
+    let noop_frame = decode_response_frame(rt.output()).unwrap();
+    assert!(
+        !noop_frame
+            .patches
+            .iter()
+            .any(|p| matches!(p, PatchOp::SetText { .. })),
+        "failed deliveries must roll back state cleanly"
+    );
+}
+
+#[test]
+fn deliver_invalidation_refetches_only_matching_resources_without_echo() {
+    let program = build_multi_actor_program();
+    let full_wir = encode_program(&program);
+
+    let mut rt = Runtime::new();
+    let len = rt.set_input_bytes(&full_wir).unwrap();
+    assert_eq!(rt.load_program_for_actor_from_input(len, 1), 1);
+    assert_eq!(rt.mount(), 0);
+    let mount_frame = decode_response_frame(rt.output()).unwrap();
+    assert_eq!(mount_frame.effects.len(), 2);
+
+    // Deliver initial responses for both resources
+    for eff in &mount_frame.effects {
+        if let EffectIntent::Fetch { effect_id, .. } = eff {
+            let resp = encode_deliver_response(*effect_id, "[]");
+            let rlen = rt.set_input_bytes(&resp).unwrap();
+            assert_eq!(rt.deliver_response_from_input(rlen), 0);
+        }
+    }
+
+    // Deliver invalidation for `list_items` -> refetches `list_items` ONLY, no echo!
+    let inv = encode_deliver_invalidation(&InvalidationInput {
+        operation: "list_items".to_owned(),
+        relay_seq: 4,
+        is_late: false,
+    });
+    let ilen = rt.set_input_bytes(&inv).unwrap();
+    assert_eq!(rt.deliver_invalidation_from_input(ilen), 0);
+    let inv_frame = decode_response_frame(rt.output()).unwrap();
+    let fetch_ops: Vec<&str> = inv_frame
+        .effects
+        .iter()
+        .filter_map(|e| match e {
+            EffectIntent::Fetch {
+                actor_idx: 1,
+                operation,
+                ..
+            } => Some(operation.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(fetch_ops, vec!["list_items"]);
+    assert!(
+        !inv_frame
+            .effects
+            .iter()
+            .any(|e| matches!(e, EffectIntent::RelayInvalidate { .. })),
+        "inbound invalidation must never echo RelayInvalidate"
+    );
+
+    // Late invalidation also succeeds cleanly
+    let late_inv = encode_deliver_invalidation(&InvalidationInput {
+        operation: "list_items".to_owned(),
+        relay_seq: 5,
+        is_late: true,
+    });
+    let ilen = rt.set_input_bytes(&late_inv).unwrap();
+    assert_eq!(rt.deliver_invalidation_from_input(ilen), 0);
+    let late_frame = decode_response_frame(rt.output()).unwrap();
+    assert!(late_frame.effects.iter().any(|e| matches!(
+        e,
+        EffectIntent::Fetch { actor_idx: 1, operation, .. } if operation == "list_items"
+    )));
+
+    // Unmatched operation is a clean no-op
+    let other_inv = encode_deliver_invalidation(&InvalidationInput {
+        operation: "unrelated_query".to_owned(),
+        relay_seq: 6,
+        is_late: false,
+    });
+    let ilen = rt.set_input_bytes(&other_inv).unwrap();
+    assert_eq!(rt.deliver_invalidation_from_input(ilen), 0);
+    let other_frame = decode_response_frame(rt.output()).unwrap();
+    assert!(other_frame.effects.is_empty());
+    assert!(other_frame.patches.is_empty());
+}
+
+#[test]
+fn headless_isolated_actor_skips_dom_roots_cleanly() {
+    let mut headless = empty_actor("sync_worker");
+    headless.headless = true;
+    headless.reads = vec!["board".to_owned()];
+    headless.uses = vec!["sync_query".to_owned()];
+    headless.resources = vec![simple_resource(
+        "sync",
+        "sync_query",
+        Expr::Record(vec![(
+            "m".to_owned(),
+            Expr::SrcData {
+                store: "board".to_owned(),
+                field: "message".to_owned(),
+            },
+        )]),
+    )];
+    headless.resource_order = vec!["sync".to_owned()];
+
+    let program = Program {
+        operations: vec![OperationSpec {
+            name: "sync_query".to_owned(),
+            kind: OP_QUERY,
+            invalidates: vec![],
+            output_type: None,
+            item_type: None,
+        }],
+        data_stores: vec![DataStore {
+            name: "board".to_owned(),
+            fields: vec![("message".to_owned(), Value::Text("a".to_owned()))],
+        }],
+        actors: vec![empty_actor("ui"), headless],
+        ..Program::default()
+    };
+    let wir = encode_program(&program);
+
+    // DOM mount
+    let mut rt = Runtime::new();
+    let len = rt.set_input_bytes(&wir).unwrap();
+    assert_eq!(rt.load_program_for_actor_from_input(len, 1), 1);
+    assert_eq!(rt.mount(), 0);
+    let mf = decode_response_frame(rt.output()).unwrap();
+    assert!(mf.patches.is_empty());
+    assert_eq!(mf.effects.len(), 1);
+    assert!(matches!(
+        &mf.effects[0],
+        EffectIntent::Fetch { actor_idx: 1, operation, .. } if operation == "sync_query"
+    ));
+
+    // Store update triggers resource flush without emitting DOM patches
+    let upd = encode_deliver_store_update(&StoreUpdateInput {
+        store: "board".to_owned(),
+        field: "message".to_owned(),
+        relay_seq: 1,
+        value_json: "\"b\"".to_owned(),
+    });
+    let ulen = rt.set_input_bytes(&upd).unwrap();
+    assert_eq!(rt.deliver_store_update_from_input(ulen), 0);
+    let uf = decode_response_frame(rt.output()).unwrap();
+    assert!(uf.patches.is_empty());
+    assert!(uf.effects.iter().any(|e| matches!(
+        e,
+        EffectIntent::Fetch { actor_idx: 1, operation, body_json, .. }
+            if operation == "sync_query" && body_json.contains("\"b\"")
+    )));
+
+    // SSR mount emits 0 chunks cleanly
+    let mut rt_ssr = Runtime::new();
+    rt_ssr.set_ssr_context(SsrContext::new());
+    let len = rt_ssr.set_input_bytes(&wir).unwrap();
+    assert_eq!(rt_ssr.load_program_for_actor_from_input(len, 1), 1);
+    assert_eq!(rt_ssr.mount_ssr(), 0);
+    let sf = decode_ssr_frame_with_profile(rt_ssr.output(), ValueProfile::Bounded).unwrap();
+    assert!(sf.chunks.is_empty());
+    assert_eq!(sf.effects.len(), 1);
+
+    // Hydrate emits 0 patches cleanly
+    let mut rt_hyd = Runtime::new();
+    let len = rt_hyd.set_input_bytes(&wir).unwrap();
+    assert_eq!(rt_hyd.load_program_for_actor_from_input(len, 1), 1);
+    assert_eq!(rt_hyd.hydrate_prepare(), 0);
+    assert_eq!(rt_hyd.hydrate(), 0);
+    let hf = decode_response_frame(rt_hyd.output()).unwrap();
+    assert!(hf.patches.is_empty());
+}
+
+#[test]
+fn legacy_multi_actor_mode_is_unchanged_without_relay_effects() {
+    let program = build_multi_actor_program();
+    let full_wir = encode_program(&program);
+
+    let mut rt = Runtime::new();
+    let len = rt.set_input_bytes(&full_wir).unwrap();
+    assert_eq!(rt.load_program_from_input(len), 3);
+    assert_eq!(rt.mount(), 0);
+    let mount_frame = decode_response_frame(rt.output()).unwrap();
+
+    let post_listener = mount_frame
+        .patches
+        .iter()
+        .find_map(|p| match p {
+            PatchOp::SetEventListener {
+                event_name,
+                listener_id,
+                ..
+            } if event_name == "click" => Some(*listener_id),
+            _ => None,
+        })
+        .expect("post click listener");
+
+    // In legacy mode, writing board.message directly updates BOTH writer and reader in-process
+    // and emits ZERO RelayStoreWrite effects.
+    let ev = encode_event_input(&EventInput::DomEvent {
+        listener_id: post_listener,
+        payload: EventPayload::None { mods: 0 },
+    });
+    let elen = rt.set_input_bytes(&ev).unwrap();
+    assert_eq!(rt.dispatch_event_from_input(elen), 0);
+    let post_frame = decode_response_frame(rt.output()).unwrap();
+    let set_text_count = post_frame
+        .patches
+        .iter()
+        .filter(|p| matches!(p, PatchOp::SetText { text, .. } if text == "updated from writer"))
+        .count();
+    assert_eq!(
+        set_text_count, 2,
+        "legacy multi-actor mode must update both writer and reader in-process"
+    );
+    assert!(
+        !post_frame.effects.iter().any(|e| matches!(
+            e,
+            EffectIntent::RelayStoreWrite { .. } | EffectIntent::RelayInvalidate { .. }
+        )),
+        "legacy multi-actor mode must not emit relay intents"
+    );
+}
+
+#[test]
+fn c_abi_exports_work_end_to_end() {
+    assert_eq!(actor_abi_version(), ABI_VERSION);
+    let program = build_multi_actor_program();
+    let full_wir = encode_program(&program);
+    let sliced = slice_program_for_actor(&program, 1).unwrap();
+    let sliced_wir = encode_program(&sliced);
+
+    // Helper to copy bytes into GLOBAL_RUNTIME input buffer via C-ABI.
+    let write_input = |bytes: &[u8]| -> u32 {
+        let len = u32::try_from(bytes.len()).unwrap();
+        let ptr = actor_input_ptr(len);
+        assert_ne!(ptr, 0);
+        // SAFETY: `actor_input_ptr(len)` returned a valid writable buffer of at least `len` bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr as *mut u8, bytes.len());
+        }
+        len
+    };
+    let read_output = || -> Vec<u8> {
+        let len = actor_output_len() as usize;
+        let ptr = actor_output_ptr();
+        if len == 0 {
+            return Vec::new();
+        }
+        assert_ne!(ptr, 0);
+        // SAFETY: `actor_output_ptr()` + `actor_output_len()` reference valid output bytes.
+        unsafe { std::slice::from_raw_parts(ptr as *const u8, len).to_vec() }
+    };
+
+    assert_eq!(actor_dispose(), 0);
+
+    // Test actor_load_program + actor_set_isolated_actor + mount + deliver_store_update + deliver_invalidation
+    let slen = write_input(&sliced_wir);
+    assert_eq!(actor_load_program(slen), 1);
+    assert_eq!(actor_set_isolated_actor(1), 0);
+    assert_eq!(actor_mount(), 0);
+    let mf = decode_response_frame(&read_output()).unwrap();
+    assert!(
+        mf.patches
+            .iter()
+            .any(|p| matches!(p, PatchOp::MountRoot { actor_idx: 1, .. }))
+    );
+
+    let upd = encode_deliver_store_update(&StoreUpdateInput {
+        store: "board".to_owned(),
+        field: "message".to_owned(),
+        relay_seq: 1,
+        value_json: "\"via-c-abi\"".to_owned(),
+    });
+    let ulen = write_input(&upd);
+    assert_eq!(actor_deliver_store_update(ulen), 0);
+    let uf = decode_response_frame(&read_output()).unwrap();
+    assert!(
+        uf.patches
+            .iter()
+            .any(|p| matches!(p, PatchOp::SetText { text, .. } if text == "via-c-abi"))
+    );
+
+    let inv = encode_deliver_invalidation(&InvalidationInput {
+        operation: "list_items".to_owned(),
+        relay_seq: 2,
+        is_late: false,
+    });
+    let ilen = write_input(&inv);
+    assert_eq!(actor_deliver_invalidation(ilen), 0);
+    let inf = decode_response_frame(&read_output()).unwrap();
+    assert!(inf.effects.iter().any(|e| matches!(
+        e,
+        EffectIntent::Fetch { actor_idx: 1, operation, .. } if operation == "list_items"
+    )));
+
+    // Test actor_load_program_for_actor directly on multi-actor WIR
+    let flen = write_input(&full_wir);
+    assert_eq!(actor_load_program_for_actor(flen, 1), 1);
+    assert_eq!(actor_mount(), 0);
+    let mf2 = decode_response_frame(&read_output()).unwrap();
+    assert!(mf2.patches.iter().any(|p| matches!(
+        p,
+        PatchOp::MountRoot { actor_idx: 1, actor_name, .. } if actor_name == "reader"
+    )));
+
+    assert_eq!(actor_dispose(), 0);
+}

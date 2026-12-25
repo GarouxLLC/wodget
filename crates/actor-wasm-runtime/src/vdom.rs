@@ -209,6 +209,7 @@ pub struct VdomEngine {
     hydrate_prepared: bool,
     emit_control_ids_remaining: u8,
     dom_prefix: String,
+    isolated_actor_idx: Option<u32>,
     last_error: Option<String>,
 }
 
@@ -244,6 +245,7 @@ impl VdomEngine {
             hydrate_prepared: false,
             emit_control_ids_remaining: 0,
             dom_prefix: String::new(),
+            isolated_actor_idx: None,
             last_error: None,
         }
     }
@@ -301,8 +303,21 @@ impl VdomEngine {
             hydrate_prepared: false,
             emit_control_ids_remaining: 0,
             dom_prefix: String::new(),
+            isolated_actor_idx: None,
             last_error: None,
         }
+    }
+
+    pub fn set_isolated_actor(&mut self, actor_idx: Option<u32>) {
+        self.isolated_actor_idx = actor_idx;
+    }
+
+    pub fn isolated_actor(&self) -> Option<u32> {
+        self.isolated_actor_idx
+    }
+
+    fn emitted_actor_idx(&self, local_actor_idx: usize) -> u32 {
+        self.isolated_actor_idx.unwrap_or(local_actor_idx as u32)
     }
 
     pub fn set_dom_prefix(&mut self, prefix: String) {
@@ -418,20 +433,22 @@ impl VdomEngine {
         }
         let mut chunks = Vec::new();
         for actor_idx in 0..vm.actors.len() {
+            let emitted_idx = self.emitted_actor_idx(actor_idx);
             for surf in &self.actor_trees[actor_idx] {
-                let html = match crate::ssr::render_live_nodes(&surf.nodes, actor_idx, ctx) {
-                    Ok(h) => h,
-                    Err(err) => {
-                        self.last_error = Some(err.clone());
-                        return Err(err);
-                    }
-                };
+                let html =
+                    match crate::ssr::render_live_nodes(&surf.nodes, emitted_idx as usize, ctx) {
+                        Ok(h) => h,
+                        Err(err) => {
+                            self.last_error = Some(err.clone());
+                            return Err(err);
+                        }
+                    };
                 let slot_id = surf
                     .slot_id
                     .clone()
-                    .unwrap_or_else(|| format!("a{actor_idx}"));
+                    .unwrap_or_else(|| format!("a{emitted_idx}"));
                 chunks.push(SsrChunk {
-                    actor_idx: actor_idx as u32,
+                    actor_idx: emitted_idx,
                     slot_id,
                     actor_name: vm.program.actors[actor_idx].name.clone(),
                     html,
@@ -486,20 +503,22 @@ impl VdomEngine {
             if !was_updated {
                 continue;
             }
+            let emitted_idx = self.emitted_actor_idx(actor_idx);
             for surf in &self.actor_trees[actor_idx] {
-                let html = match crate::ssr::render_live_nodes(&surf.nodes, actor_idx, ctx) {
-                    Ok(h) => h,
-                    Err(err) => {
-                        self.last_error = Some(err.clone());
-                        return Err(err);
-                    }
-                };
+                let html =
+                    match crate::ssr::render_live_nodes(&surf.nodes, emitted_idx as usize, ctx) {
+                        Ok(h) => h,
+                        Err(err) => {
+                            self.last_error = Some(err.clone());
+                            return Err(err);
+                        }
+                    };
                 let slot_id = surf
                     .slot_id
                     .clone()
-                    .unwrap_or_else(|| format!("a{actor_idx}"));
+                    .unwrap_or_else(|| format!("a{emitted_idx}"));
                 chunks.push(SsrChunk {
-                    actor_idx: actor_idx as u32,
+                    actor_idx: emitted_idx,
                     slot_id,
                     actor_name: vm.program.actors[actor_idx].name.clone(),
                     html,
@@ -631,6 +650,7 @@ impl VdomEngine {
 
             self.renders_total = self.renders_total.saturating_add(1);
             let actor_name = vm.program.actors[actor_idx].name.clone();
+            let emitted_idx = self.emitted_actor_idx(actor_idx);
             for (surf_idx, desired_nodes) in item.surfaces.into_iter().enumerate() {
                 let root_id = self.actor_trees[actor_idx][surf_idx].root_id;
                 let slot_id = self.actor_trees[actor_idx][surf_idx].slot_id.clone();
@@ -639,7 +659,7 @@ impl VdomEngine {
                     None => {
                         patches.push(PatchOp::BindRoot {
                             root_id,
-                            actor_idx: actor_idx as u32,
+                            actor_idx: emitted_idx,
                             actor_name: actor_name.clone(),
                             expected_child_count: 0,
                         });
@@ -647,7 +667,7 @@ impl VdomEngine {
                     Some(slot_name) => {
                         patches.push(PatchOp::BindSlotRoot {
                             root_id,
-                            actor_idx: actor_idx as u32,
+                            actor_idx: emitted_idx,
                             slot_id: slot_name,
                             actor_name: actor_name.clone(),
                             expected_child_count: 0,
@@ -985,6 +1005,7 @@ impl VdomEngine {
         } else {
             String::new()
         };
+        let emitted_idx = self.emitted_actor_idx(actor_idx);
         for (surf_idx, desired) in staged.surfaces.into_iter().enumerate() {
             let root_id = self.actor_trees[actor_idx][surf_idx].root_id;
             if emit_mount_roots {
@@ -992,14 +1013,14 @@ impl VdomEngine {
                     None => {
                         patches.push(PatchOp::MountRoot {
                             root_id,
-                            actor_idx: actor_idx as u32,
+                            actor_idx: emitted_idx,
                             actor_name: actor_name.clone(),
                         });
                     }
                     Some(slot_id) => {
                         patches.push(PatchOp::MountSlotRoot {
                             root_id,
-                            actor_idx: actor_idx as u32,
+                            actor_idx: emitted_idx,
                             slot_id: slot_id.clone(),
                             actor_name: actor_name.clone(),
                         });
@@ -2147,6 +2168,7 @@ fn eval_node(
     live_scopes: &mut IndexedSet<String>,
     ref_aliases: &mut IndexedMap<String, String>,
 ) -> Result<DesiredNode, String> {
+    let emitted_actor_idx = vm.emitted_actor_idx(actor_idx) as usize;
     match node {
         Node::Text { value } => {
             let text = match vm.eval_expr(
@@ -2226,20 +2248,20 @@ fn eval_node(
                     "anchor" => {
                         attrs.insert(
                             "data-anchor".to_owned(),
-                            scope_local_id_list(dom_prefix, actor_idx, id_scope, v),
+                            scope_local_id_list(dom_prefix, emitted_actor_idx, id_scope, v),
                         );
                     }
                     "id" | "for" | "aria-labelledby" | "aria-describedby" => {
                         attrs.insert(
                             k.clone(),
-                            scope_local_id_list(dom_prefix, actor_idx, id_scope, v),
+                            scope_local_id_list(dom_prefix, emitted_actor_idx, id_scope, v),
                         );
                     }
                     "clip-path" | "marker-start" | "marker-mid" | "marker-end"
                         if validate_svg_attrs =>
                     {
                         if let Some(rewritten) =
-                            rewrite_static_svg_url_ref(dom_prefix, actor_idx, id_scope, v)
+                            rewrite_static_svg_url_ref(dom_prefix, emitted_actor_idx, id_scope, v)
                         {
                             attrs.insert(k.clone(), rewritten);
                         } else {
@@ -2249,7 +2271,7 @@ fn eval_node(
                     "fill" | "stroke" if validate_svg_attrs => {
                         let trimmed = v.trim_start();
                         if let Some(rewritten) =
-                            rewrite_static_svg_url_ref(dom_prefix, actor_idx, id_scope, v)
+                            rewrite_static_svg_url_ref(dom_prefix, emitted_actor_idx, id_scope, v)
                         {
                             attrs.insert(k.clone(), rewritten);
                         } else if trimmed
@@ -2668,7 +2690,7 @@ fn eval_node(
                     {
                         attrs.insert(
                             "name".to_owned(),
-                            scope_local_id(dom_prefix, actor_idx, radio_scope, &group_val),
+                            scope_local_id(dom_prefix, emitted_actor_idx, radio_scope, &group_val),
                         );
                     }
                     let opt_val = attrs
@@ -2757,7 +2779,8 @@ fn eval_node(
             };
 
             let elem_tree_path = push_tree_segment(tree_path, 'n', sibling_idx as u64);
-            let control_id = build_control_id(actor_idx, &elem_tree_path, tag, is_svg, &attrs);
+            let control_id =
+                build_control_id(emitted_actor_idx, &elem_tree_path, tag, is_svg, &attrs);
             let child_radio_scope = if !is_svg && tag.eq_ignore_ascii_case("form") {
                 elem_tree_path.as_str()
             } else {
@@ -3137,13 +3160,13 @@ fn eval_node(
                     "id" | "for" | "aria-labelledby" | "aria-describedby" => {
                         attrs.insert(
                             k.clone(),
-                            scope_local_id_list(dom_prefix, actor_idx, id_scope, v),
+                            scope_local_id_list(dom_prefix, emitted_actor_idx, id_scope, v),
                         );
                     }
                     "anchor" => {
                         attrs.insert(
                             "data-anchor".to_owned(),
-                            scope_local_id_list(dom_prefix, actor_idx, id_scope, v),
+                            scope_local_id_list(dom_prefix, emitted_actor_idx, id_scope, v),
                         );
                     }
                     _ if k.eq_ignore_ascii_case("style")

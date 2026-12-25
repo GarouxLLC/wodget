@@ -1,5 +1,7 @@
-//! Stateful session broker executing unmodified `fetch-boundary-checked` functions.
+//! Stateful session broker executing unmodified `fetch-boundary-checked` and
+//! `actor-broker-checked` functions.
 
+use actor_broker_checked::relay::CheckedRelayRouter;
 use fetch_boundary_checked::{
     authority, dispatch, effect_plan,
     mediation::{self, Machine, Observation},
@@ -20,10 +22,17 @@ struct Session {
     machine: Machine,
 }
 
+struct RelaySession {
+    actor_count: usize,
+    live_actors: Vec<bool>,
+    router: CheckedRelayRouter,
+}
+
 /// Safe Rust broker state with owned input/output linear-memory scratch buffers.
 #[derive(Default)]
 pub struct Broker {
     session: Option<Session>,
+    relay_session: Option<RelaySession>,
     input: Vec<u8>,
     output: Vec<u8>,
 }
@@ -32,6 +41,7 @@ impl Broker {
     pub const fn new() -> Self {
         Self {
             session: None,
+            relay_session: None,
             input: Vec::new(),
             output: Vec::new(),
         }
@@ -412,6 +422,185 @@ impl Broker {
             return ERR_BAD_INPUT_LEN;
         }
         unified::dispatch_admit_capability_pin(&self.input[..len], &mut self.output)
+    }
+
+    fn init_relays_decoded(&mut self, input: unified::InitRelaysInput) -> i32 {
+        match CheckedRelayRouter::new(
+            input.max_relay_passes,
+            input.declared_writes,
+            input.approved_writes,
+            input.approved_reads,
+            input.declared_invalidations,
+            input.approved_invalidations,
+            &input.flow_graph_relays,
+        ) {
+            Some(router) => {
+                self.relay_session = Some(RelaySession {
+                    actor_count: input.actor_count,
+                    live_actors: vec![true; input.actor_count],
+                    router,
+                });
+                self.output.push(1);
+                1
+            }
+            None => {
+                self.relay_session = None;
+                self.output.push(0);
+                0
+            }
+        }
+    }
+
+    pub fn init_relays_bytes(&mut self, bytes: &[u8]) -> i32 {
+        self.output.clear();
+        let input = match unified::decode_init_relays(bytes) {
+            Ok(v) => v,
+            Err(code) => return code,
+        };
+        self.init_relays_decoded(input)
+    }
+
+    pub fn init_relays_from_input(&mut self, len: usize) -> i32 {
+        self.output.clear();
+        let bytes = match self.input_slice(len) {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
+        let input = match unified::decode_init_relays(bytes) {
+            Ok(v) => v,
+            Err(code) => return code,
+        };
+        self.init_relays_decoded(input)
+    }
+
+    pub fn retire_actor(&mut self, actor_idx: usize) -> i32 {
+        self.output.clear();
+        let Some(session) = self.relay_session.as_mut() else {
+            return ERR_UNINITIALIZED;
+        };
+        let ok = if let Some(live) = session.live_actors.get_mut(actor_idx) {
+            *live = false;
+            true
+        } else {
+            false
+        };
+        self.output.push(u8::from(ok));
+        i32::from(ok)
+    }
+
+    fn route_store_write_decoded(&mut self, input: unified::RouteStoreWriteInput) -> i32 {
+        let Some(session) = self.relay_session.as_mut() else {
+            return ERR_UNINITIALIZED;
+        };
+        match session.router.route_store_write(
+            session.actor_count,
+            &session.live_actors,
+            &input.write,
+            input.declared_slot,
+            input.approved_slot,
+        ) {
+            Some((seq_num, recipients)) => {
+                if let Err(code) = unified::encode_route_store_write_output_into(
+                    &mut self.output,
+                    seq_num,
+                    &recipients,
+                ) {
+                    self.output.clear();
+                    return code;
+                }
+                1
+            }
+            None => {
+                self.output.push(0);
+                0
+            }
+        }
+    }
+
+    pub fn route_store_write_bytes(&mut self, bytes: &[u8]) -> i32 {
+        self.output.clear();
+        if self.relay_session.is_none() {
+            return ERR_UNINITIALIZED;
+        }
+        let input = match unified::decode_route_store_write(bytes) {
+            Ok(v) => v,
+            Err(code) => return code,
+        };
+        self.route_store_write_decoded(input)
+    }
+
+    pub fn route_store_write_from_input(&mut self, len: usize) -> i32 {
+        self.output.clear();
+        let bytes = match self.input_slice(len) {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
+        if self.relay_session.is_none() {
+            return ERR_UNINITIALIZED;
+        }
+        let input = match unified::decode_route_store_write(bytes) {
+            Ok(v) => v,
+            Err(code) => return code,
+        };
+        self.route_store_write_decoded(input)
+    }
+
+    fn route_invalidation_decoded(&mut self, input: unified::RouteInvalidationInput) -> i32 {
+        let Some(session) = self.relay_session.as_mut() else {
+            return ERR_UNINITIALIZED;
+        };
+        match session.router.route_invalidation(
+            session.actor_count,
+            &session.live_actors,
+            input.writer_actor,
+            input.op_id,
+            input.when_tag,
+            input.is_late,
+        ) {
+            Some((seq_num, targets)) => {
+                if let Err(code) = unified::encode_route_invalidation_output_into(
+                    &mut self.output,
+                    seq_num,
+                    &targets,
+                ) {
+                    self.output.clear();
+                    return code;
+                }
+                1
+            }
+            None => {
+                self.output.push(0);
+                0
+            }
+        }
+    }
+
+    pub fn route_invalidation_bytes(&mut self, bytes: &[u8]) -> i32 {
+        self.output.clear();
+        if self.relay_session.is_none() {
+            return ERR_UNINITIALIZED;
+        }
+        let input = match unified::decode_route_invalidation(bytes) {
+            Ok(v) => v,
+            Err(code) => return code,
+        };
+        self.route_invalidation_decoded(input)
+    }
+
+    pub fn route_invalidation_from_input(&mut self, len: usize) -> i32 {
+        self.output.clear();
+        let bytes = match self.input_slice(len) {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
+        if self.relay_session.is_none() {
+            return ERR_UNINITIALIZED;
+        }
+        let input = match unified::decode_route_invalidation(bytes) {
+            Ok(v) => v,
+            Err(code) => return code,
+        };
+        self.route_invalidation_decoded(input)
     }
 }
 

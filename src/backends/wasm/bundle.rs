@@ -11,8 +11,9 @@ use crate::{
             dom_shell::{self, DomShellFeatures},
             ir_encode,
             manifest::{
-                ArtifactDigest, RuntimeRefs, WasmManifest, build_manifest_checked,
-                derive_broker_with_neutral, wir_version_from_bytes,
+                ActorModuleRef, ArtifactDigest, RuntimeRefs, WasmManifest, actor_needs_doc_engine,
+                build_manifest_checked, derive_broker_with_neutral, derive_relay_manifest,
+                wir_version_from_bytes,
             },
         },
         web::{ApplicationBase, html, styles::animations},
@@ -59,6 +60,11 @@ pub struct WasmEmitOptions {
     /// `stream-swap.mjs`) with Oxc. Explicitly requesting `true` when the
     /// `minify-js` feature is disabled fails closed.
     pub minify_js: bool,
+    /// Opt-in Stage 4 per-actor isolation: emits per-actor sliced `actor-{i}.wir`
+    /// binaries, `manifest.runtime.actor_modules`, and `manifest.relays` for the
+    /// unified broker (`AI-05`/`AI-06`). Defaults to `false` so existing bundles
+    /// remain byte-identical during differential rollout.
+    pub per_actor_isolation: bool,
 }
 
 impl Default for WasmEmitOptions {
@@ -74,6 +80,7 @@ impl Default for WasmEmitOptions {
             source_pins: None,
             enable_ssr: false,
             minify_js: dom_shell::JS_MINIFICATION_AVAILABLE,
+            per_actor_isolation: false,
         }
     }
 }
@@ -129,6 +136,12 @@ impl WasmBundle {
     /// bundles when available, otherwise `actor_wasm_runtime.wasm`) and
     /// `fetch_broker_wasm.wasm` from `runtime_dir` (if present) and updates
     /// `manifest.json` digests.
+    ///
+    /// When `manifest.runtime.actor_modules` is populated (per-actor isolation),
+    /// attaches every distinct actor runtime `.wasm` referenced across all actor
+    /// modules (falling back from `actor_wasm_runtime_core.wasm` to
+    /// `actor_wasm_runtime.wasm` if the core binary is absent in `runtime_dir`)
+    /// and stamps the exact SHA-256 hex digest onto each [`ActorModuleRef`].
     pub fn attach_runtime_dir(&mut self, runtime_dir: &Path) -> io::Result<()> {
         let actor_filename = if !self.manifest.needs_doc_engine
             && runtime_dir.join("actor_wasm_runtime_core.wasm").is_file()
@@ -138,20 +151,56 @@ impl WasmBundle {
         } else {
             "actor_wasm_runtime.wasm"
         };
-        for filename in [actor_filename, "fetch_broker_wasm.wasm"] {
-            let src = runtime_dir.join(filename);
-            if src.is_file() {
-                let bytes = fs::read(&src)?;
-                self.manifest.artifacts.insert(
-                    filename.to_owned(),
-                    ArtifactDigest {
-                        bytes: bytes.len(),
-                        sha256: digest(&bytes),
-                    },
-                );
-                self.binary_files.insert(filename.to_owned(), bytes);
+
+        let mut filenames: BTreeSet<String> = BTreeSet::new();
+        filenames.insert(actor_filename.to_owned());
+        filenames.insert("fetch_broker_wasm.wasm".to_owned());
+
+        if let Some(modules) = self.manifest.runtime.actor_modules.as_mut() {
+            for mod_ref in modules.iter_mut() {
+                let mut fname = mod_ref.wasm.trim_start_matches("./").to_owned();
+                if fname == "actor_wasm_runtime_core.wasm"
+                    && !runtime_dir.join(&fname).is_file()
+                    && runtime_dir.join("actor_wasm_runtime.wasm").is_file()
+                {
+                    mod_ref.wasm = "./actor_wasm_runtime.wasm".to_owned();
+                    fname = "actor_wasm_runtime.wasm".to_owned();
+                }
+                if !fname.is_empty() && !fname.contains('/') && !fname.contains('\\') {
+                    filenames.insert(fname);
+                }
             }
         }
+
+        let mut digests: BTreeMap<String, String> = BTreeMap::new();
+        for filename in filenames {
+            let src = runtime_dir.join(&filename);
+            if src.is_file() {
+                let bytes = fs::read(&src)?;
+                let sha256 = digest(&bytes);
+                self.manifest.artifacts.insert(
+                    filename.clone(),
+                    ArtifactDigest {
+                        bytes: bytes.len(),
+                        sha256: sha256.clone(),
+                    },
+                );
+                self.binary_files.insert(filename.clone(), bytes);
+                digests.insert(filename, sha256);
+            }
+        }
+
+        if let Some(modules) = self.manifest.runtime.actor_modules.as_mut() {
+            for mod_ref in modules.iter_mut() {
+                let fname = mod_ref.wasm.trim_start_matches("./");
+                if let Some(sha) = digests.get(fname) {
+                    mod_ref.sha256 = sha.clone();
+                } else if let Some(art) = self.manifest.artifacts.get(fname) {
+                    mod_ref.sha256 = art.sha256.clone();
+                }
+            }
+        }
+
         self.manifest_json = serde_json::to_string_pretty(&self.manifest)
             .map_err(|e| io::Error::other(format!("manifest serialization failed: {e}")))?;
         Ok(())
@@ -558,6 +607,50 @@ fn emit_bundle_scoped(
         None
     };
 
+    let (actor_modules, relays) = if options.per_actor_isolation && !checked.ir.actors.is_empty() {
+        let mut modules = Vec::with_capacity(checked.ir.actors.len());
+        for (actor_idx, actor) in checked.ir.actors.iter().enumerate() {
+            let slice_wir = ir_encode::encode_actor_slice(checked, policy, profile, actor_idx)?;
+            let wir_filename = format!("actor-{actor_idx}.wir");
+            artifacts_map.insert(
+                wir_filename.clone(),
+                ArtifactDigest {
+                    bytes: slice_wir.len(),
+                    sha256: digest(&slice_wir),
+                },
+            );
+            binary_files.insert(wir_filename.clone(), slice_wir);
+
+            let needs_doc = actor_needs_doc_engine(checked, &derived, actor_idx);
+            let wasm = if !needs_doc && options.actor_wasm_url == "./actor_wasm_runtime.wasm" {
+                if let Some(dir) = &options.runtime_dir {
+                    if dir.join("actor_wasm_runtime_core.wasm").is_file() {
+                        "./actor_wasm_runtime_core.wasm".to_owned()
+                    } else {
+                        "./actor_wasm_runtime.wasm".to_owned()
+                    }
+                } else {
+                    "./actor_wasm_runtime_core.wasm".to_owned()
+                }
+            } else {
+                options.actor_wasm_url.clone()
+            };
+
+            modules.push(ActorModuleRef {
+                actor_idx,
+                actor_name: actor.name.clone(),
+                wasm,
+                sha256: String::new(),
+                needs_wir: true,
+                wir: Some(format!("./{wir_filename}")),
+                headless: actor.headless,
+            });
+        }
+        (Some(modules), Some(derive_relay_manifest(checked, policy)))
+    } else {
+        (None, None)
+    };
+
     let runtime = RuntimeRefs {
         actor_wasm: options.actor_wasm_url.clone(),
         broker_wasm: options.broker_wasm_url.clone(),
@@ -565,7 +658,7 @@ fn emit_bundle_scoped(
         css: "./app.css".to_owned(),
         dom_shell: "./dom-shell.mjs".to_owned(),
         stream_swap,
-        actor_modules: None,
+        actor_modules,
     };
 
     let wir_version = wir_version_from_bytes(&app_wir);
@@ -581,6 +674,7 @@ fn emit_bundle_scoped(
         profile,
         wir_version,
         options.source_pins.as_deref(),
+        relays,
     );
     let manifest_json = serde_json::to_string_pretty(&manifest)
         .map_err(|e| Diagnostic::new("WASM_MANIFEST", e.to_string(), 0, 0))?;
@@ -841,5 +935,289 @@ app "SsrBundleTest" {
             "</script><script>alert(1)</script><!--&-->"
         );
         assert_eq!(reparsed["sep"], "\u{2028}\u{2029}");
+    }
+
+    #[test]
+    fn per_actor_isolation_default_disabled_and_opt_in_emits_slices_modules_and_relays() {
+        let source = r#"
+app "PerActorIsolationBundle" {
+  layout workspace {
+    <div class="shell">
+      <actor-slot name="doc_pane" />
+      <actor-slot name="list_pane" />
+    </div>
+  }
+  type Format = enum { values: ["markdown", "plain"]; };
+  type ErrorCode = enum {
+    values: ["denied", "unsupported", "invalid_input", "stale_owner", "stale_handle", "limit_exceeded", "busy", "io_failure", "activation_required", "unknown_completion"];
+  };
+  type Retry = enum { values: ["never", "explicit", "reconcile"]; };
+  type Message = text { max_utf8_bytes: 512; };
+  record Problem { code: ErrorCode; retry: Retry; message: Message; }
+  record ExportInput { document: document; format: Format; }
+  record Exported { text: doc_text; }
+  union ExportReply { Ok(Exported); Error(Problem); }
+
+  data Shared {
+    filter: text = "all";
+  }
+  capability write_filter writes Shared.filter;
+  capability export_doc query(ExportInput) -> ExportReply host document_export;
+  capability mutate_items mutation(text) -> text invalidates query_items;
+  capability query_items query(text) -> text;
+
+  actor doc_writer {
+    uses write_filter;
+    uses export_doc;
+    uses mutate_items;
+    state doc_secret: text = "DOC_ACTOR_PRIVATE_STATE";
+    action publish() {
+      invoke write_filter("published");
+      let _r = await mutate_items("go");
+    }
+    view in doc_pane { <button on:click={publish()}>{doc_secret}</button> }
+  }
+
+  actor list_reader {
+    reads Shared;
+    uses query_items;
+    state list_secret: text = "LIST_ACTOR_PRIVATE_STATE";
+    resource items: text = query_items(Shared.filter);
+    view in list_pane { <p>{list_secret}</p> }
+  }
+
+  headless actor bg_worker {
+    reads Shared;
+    state worker_secret: text = "WORKER_ACTOR_PRIVATE_STATE";
+  }
+}
+"#;
+        let policy = Policy::from_json(
+            r#"{
+  "schema_version": 3,
+  "scalars": {
+    "Format": { "kind": "enum", "values": ["markdown", "plain"] },
+    "ErrorCode": { "kind": "enum", "values": ["denied", "unsupported", "invalid_input", "stale_owner", "stale_handle", "limit_exceeded", "busy", "io_failure", "activation_required", "unknown_completion"] },
+    "Retry": { "kind": "enum", "values": ["never", "explicit", "reconcile"] },
+    "Message": { "kind": "text", "max_utf8_bytes": 512 }
+  },
+  "records": {
+    "Problem": { "code": { "record": "ErrorCode" }, "retry": { "record": "Retry" }, "message": { "record": "Message" } },
+    "ExportInput": { "document": "document", "format": { "record": "Format" } },
+    "Exported": { "text": "doc_text" }
+  },
+  "unions": {
+    "ExportReply": { "Ok": { "record": "Exported" }, "Error": { "record": "Problem" } }
+  },
+  "data": {
+    "Shared": { "fields": { "filter": "text" } }
+  },
+  "capabilities": {
+    "write_filter": { "store": "Shared", "field": "filter" }
+  },
+  "operations": {
+    "export_doc": {
+      "kind": "query",
+      "input": { "record": "ExportInput" },
+      "output": { "record": "ExportReply" },
+      "binding": "export"
+    },
+    "mutate_items": {
+      "kind": "mutation",
+      "input": "text",
+      "output": "text",
+      "binding": "api",
+      "invalidates": [{ "queries": ["query_items"] }]
+    },
+    "query_items": {
+      "kind": "query",
+      "input": "text",
+      "output": "text",
+      "binding": "api"
+    }
+  },
+  "providers": {
+    "export": { "transport": "host", "adapter": "document_export" },
+    "api": { "transport": "json", "path": "/api/items" }
+  },
+  "actors": {
+    "doc_writer": { "reads": [], "uses": ["write_filter", "export_doc", "mutate_items"] },
+    "list_reader": { "reads": ["Shared"], "uses": ["query_items"] },
+    "bg_worker": { "reads": ["Shared"], "uses": [] }
+  }
+}"#,
+        )
+        .expect("parse policy");
+        let program = parser::parse(source).expect("parse program");
+        let checked = check_profile(&program, &policy, Profile::Uix1).expect("check program");
+
+        // 1. Default (`per_actor_isolation: false`) leaves actor_modules and relays None and omits JSON keys.
+        let default_opts = WasmEmitOptions::default();
+        assert!(!default_opts.per_actor_isolation);
+        let legacy = emit_bundle(&checked, Some(&policy), &default_opts).expect("emit legacy");
+        assert_eq!(legacy.manifest.runtime.actor_modules, None);
+        assert_eq!(legacy.manifest.relays, None);
+        assert!(!legacy.manifest_json.contains("\"actor_modules\""));
+        assert!(!legacy.manifest_json.contains("\"relays\""));
+        assert!(!legacy.binary_files.contains_key("actor-0.wir"));
+
+        // 2. Opt-in (`per_actor_isolation: true`) emits slices, actor_modules, and relays.
+        let mut isolated = emit_bundle(
+            &checked,
+            Some(&policy),
+            &WasmEmitOptions {
+                per_actor_isolation: true,
+                ..WasmEmitOptions::default()
+            },
+        )
+        .expect("emit isolated");
+
+        for i in 0..3 {
+            let key = format!("actor-{i}.wir");
+            let bytes = isolated
+                .binary_files
+                .get(&key)
+                .unwrap_or_else(|| panic!("missing {key}"));
+            assert_eq!(&bytes[0..4], WIR_MAGIC);
+            assert_eq!(
+                u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
+                ir_encode::WIR_LAYOUT_VERSION
+            );
+            let art = isolated
+                .manifest
+                .artifacts
+                .get(&key)
+                .unwrap_or_else(|| panic!("missing artifact digest for {key}"));
+            assert_eq!(art.bytes, bytes.len());
+            assert_eq!(art.sha256, digest(bytes));
+        }
+
+        // Neither slice leaks peer actor names or private state strings.
+        let s0 = String::from_utf8_lossy(&isolated.binary_files["actor-0.wir"]);
+        let s1 = String::from_utf8_lossy(&isolated.binary_files["actor-1.wir"]);
+        let s2 = String::from_utf8_lossy(&isolated.binary_files["actor-2.wir"]);
+        assert!(s0.contains("DOC_ACTOR_PRIVATE_STATE"));
+        assert!(!s0.contains("LIST_ACTOR_PRIVATE_STATE"));
+        assert!(!s0.contains("WORKER_ACTOR_PRIVATE_STATE"));
+        assert!(!s0.contains("list_reader"));
+        assert!(!s0.contains("bg_worker"));
+
+        assert!(s1.contains("LIST_ACTOR_PRIVATE_STATE"));
+        assert!(!s1.contains("DOC_ACTOR_PRIVATE_STATE"));
+        assert!(!s1.contains("WORKER_ACTOR_PRIVATE_STATE"));
+        assert!(!s1.contains("doc_writer"));
+        assert!(!s1.contains("bg_worker"));
+
+        assert!(s2.contains("WORKER_ACTOR_PRIVATE_STATE"));
+        assert!(!s2.contains("DOC_ACTOR_PRIVATE_STATE"));
+        assert!(!s2.contains("LIST_ACTOR_PRIVATE_STATE"));
+        assert!(!s2.contains("doc_writer"));
+        assert!(!s2.contains("list_reader"));
+
+        let mods = isolated
+            .manifest
+            .runtime
+            .actor_modules
+            .as_ref()
+            .expect("actor_modules present");
+        assert_eq!(mods.len(), 3);
+        assert_eq!(mods[0].actor_idx, 0);
+        assert_eq!(mods[0].actor_name, "doc_writer");
+        assert_eq!(mods[0].wasm, "./actor_wasm_runtime.wasm");
+        assert!(mods[0].needs_wir);
+        assert_eq!(mods[0].wir.as_deref(), Some("./actor-0.wir"));
+        assert!(!mods[0].headless);
+
+        assert_eq!(mods[1].actor_idx, 1);
+        assert_eq!(mods[1].actor_name, "list_reader");
+        assert_eq!(mods[1].wasm, "./actor_wasm_runtime_core.wasm");
+        assert!(mods[1].needs_wir);
+        assert_eq!(mods[1].wir.as_deref(), Some("./actor-1.wir"));
+        assert!(!mods[1].headless);
+
+        assert_eq!(mods[2].actor_idx, 2);
+        assert_eq!(mods[2].actor_name, "bg_worker");
+        assert_eq!(mods[2].wasm, "./actor_wasm_runtime_core.wasm");
+        assert!(mods[2].needs_wir);
+        assert_eq!(mods[2].wir.as_deref(), Some("./actor-2.wir"));
+        assert!(mods[2].headless);
+
+        let relays = isolated.manifest.relays.as_ref().expect("relays present");
+        assert_eq!(relays.declared_writes.len(), 1);
+        assert_eq!(relays.approved_writes, relays.declared_writes);
+        assert_eq!(relays.approved_reads.len(), 2); // actors 1 and 2 read Shared
+        assert_eq!(relays.declared_invalidations.len(), 1); // actor 0 -> actor 1
+        assert_eq!(relays.approved_invalidations, relays.declared_invalidations);
+        assert_eq!(relays.flow_graph_relays.len(), 3); // 2 store edges (0->1, 0->2) + 1 inv edge (0->1)
+
+        // 3. `attach_runtime_dir` attaches BOTH full and core runtimes + broker and stamps exact sha256.
+        let tmp_dir =
+            std::env::temp_dir().join(format!("wodget_s4_rt_both_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).expect("create tmp runtime dir");
+        let full_bytes = b"\0asm\x01\0\0\0FULL_RUNTIME_STUB";
+        let core_bytes = b"\0asm\x01\0\0\0CORE_RUNTIME_STUB";
+        let broker_bytes = b"\0asm\x01\0\0\0BROKER_RUNTIME_STUB";
+        fs::write(tmp_dir.join("actor_wasm_runtime.wasm"), full_bytes).unwrap();
+        fs::write(tmp_dir.join("actor_wasm_runtime_core.wasm"), core_bytes).unwrap();
+        fs::write(tmp_dir.join("fetch_broker_wasm.wasm"), broker_bytes).unwrap();
+
+        isolated
+            .attach_runtime_dir(&tmp_dir)
+            .expect("attach both runtimes");
+        let _ = fs::remove_dir_all(&tmp_dir);
+
+        assert!(
+            isolated
+                .binary_files
+                .contains_key("actor_wasm_runtime.wasm")
+        );
+        assert!(
+            isolated
+                .binary_files
+                .contains_key("actor_wasm_runtime_core.wasm")
+        );
+        assert!(isolated.binary_files.contains_key("fetch_broker_wasm.wasm"));
+        let mods_after = isolated
+            .manifest
+            .runtime
+            .actor_modules
+            .as_ref()
+            .expect("actor_modules after attach");
+        assert_eq!(mods_after[0].sha256, digest(full_bytes));
+        assert_eq!(mods_after[1].sha256, digest(core_bytes));
+        assert_eq!(mods_after[2].sha256, digest(core_bytes));
+        assert_eq!(mods_after[0].sha256.len(), 64);
+        assert_eq!(mods_after[1].sha256.len(), 64);
+
+        // 4. `attach_runtime_dir` falls back from core to full if core wasm is absent.
+        let tmp_full_only =
+            std::env::temp_dir().join(format!("wodget_s4_rt_full_only_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_full_only);
+        fs::create_dir_all(&tmp_full_only).expect("create tmp full-only dir");
+        fs::write(tmp_full_only.join("actor_wasm_runtime.wasm"), full_bytes).unwrap();
+        fs::write(tmp_full_only.join("fetch_broker_wasm.wasm"), broker_bytes).unwrap();
+
+        let fallback_bundle = emit_bundle(
+            &checked,
+            Some(&policy),
+            &WasmEmitOptions {
+                per_actor_isolation: true,
+                runtime_dir: Some(tmp_full_only.clone()),
+                ..WasmEmitOptions::default()
+            },
+        )
+        .expect("emit fallback bundle");
+        let _ = fs::remove_dir_all(&tmp_full_only);
+        let fallback_mods = fallback_bundle
+            .manifest
+            .runtime
+            .actor_modules
+            .as_ref()
+            .expect("fallback actor_modules");
+        for m in fallback_mods {
+            assert_eq!(m.wasm, "./actor_wasm_runtime.wasm");
+            assert_eq!(m.sha256, digest(full_bytes));
+        }
     }
 }
