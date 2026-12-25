@@ -24,7 +24,7 @@
     },
     "FM-05": {
       "status": "verified_reference_model",
-      "statement": "Panic-free bounded binary wire codec core shared with crates/fetch-broker-wasm/ (crates/fetch-boundary-checked/src/{wire_core,wire_frame}.rs): exact round-trip and zero-trailing-bytes theorems for core types and Frame, optional query '-'/'=' prefix injectivity, mathematical unsatisfiability of unissuable_local_plan(), and step_wire trace preservation."
+      "statement": "Panic-free bounded binary wire codec core shared with crates/fetch-broker-wasm/ (crates/fetch-boundary-checked/src/{wire_core,wire_frame}.rs): exact encoder/decoder bound parity (MAX_VEC_LEN = 4096, MAX_INPUT_BYTES = 1048576), biconditional valid-input encoder postconditions, exact round-trip and zero-trailing-bytes theorems for core types and Frame, optional query '-'/'=' prefix injectivity, mathematical unsatisfiability of unissuable_local_plan(), and step_wire trace preservation."
     },
     "FM-06": {
       "status": "pending",

@@ -554,7 +554,7 @@ mod tests {
         let fetch = GateConfig::load(&root, "actor-fetch").unwrap();
         assert_eq!(fetch.crate_name, "fetch_boundary_checked");
         assert_eq!(fetch.package_name, "fetch-boundary-checked");
-        assert_eq!(fetch.negative_mutations.len(), 21);
+        assert_eq!(fetch.negative_mutations.len(), 23);
         assert!(fetch
             .limitations
             .iter()

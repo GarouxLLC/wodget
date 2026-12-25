@@ -1072,8 +1072,8 @@ app "MultiSurfaceBudgets" {
 
     // 3. Document reader v2 with multi-surface layout shares readerBudget across surfaces.
     let v2_src = include_str!("../examples/document-interaction.wodget").replacen(
-        "  view {",
-        "  view in doc_slot {",
+        "    view {\n      <section class=\"documents\">",
+        "    view in doc_slot {\n      <section class=\"documents\">",
         1,
     );
     let files = [

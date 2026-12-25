@@ -857,13 +857,22 @@ noninterference, or production-security claim follows from Stage 1):
     every named surface view alongside legacy views, preserving source/sink
     enforcement, template formatting, and source migration across multi-surface
     actors.
-- **Classic Web parity (`src/backends/web/{bootstrap,dom,javascript,lowering,navigation,patch,references,native_runtime,focus_effects,focus_restoration,focus_runtime,interaction_services,recovery,runtime_schemas,control_invalid}.rs`):**
+- **Classic Web parity (`src/backends/web/{bootstrap,dom,document_editor_runtime,document_reader,drag/registry,javascript,lowering,navigation,patch,references,native_runtime,focus_effects,focus_restoration,focus_runtime,interaction_services,recovery,runtime_schemas,control_invalid}.rs`):**
   - Emits `LAYOUT_SCHEMA_VERSION = 60` (and `PN_LAYOUT_SCHEMA_VERSION = 61`
     with provider-neutral bindings) only when Stage 1 layout/surfaces/headless
     features are used, keeping legacy apps byte-identical on prior schema
     versions.
-  - Builds static layout trees without `innerHTML`, mounts multi-surface actor
-    roots into named slots, skips DOM mounting for `headless` actors, scopes
+  - Builds static layout trees without `innerHTML`, creates implicit
+    `<div data-wodget-slot="...">` containers in standalone mode (and embed mode
+    when neither `layout_nodes` nor `environment.surfaces` is provided) for
+    accepted named-view programs without a static skeleton while still failing
+    closed with `SURFACE_MISSING` whenever a static layout or
+    `environment.surfaces` map omits a declared slot, shares aggregate actor
+    budgets (render, drag surfaces, document reader/reader-v2 instances and
+    nodes, and document editor instances) across all surfaces in
+    `refreshSurfaces`, retains document values once across the full `vs`
+    surface collection via `contentRetain`, mounts multi-surface actor roots
+    into named slots, skips DOM mounting for `headless` actors, scopes
     references, native controls/radios, focus/scroll, image activation,
     anchors, embed `environment.surfaces` validation (including non-nesting
     with `root` and same-actor pairs plus `pnMountedRoots` teardown), and
@@ -905,8 +914,10 @@ noninterference, or production-security claim follows from Stage 1):
     Stage 3 per-actor WASM instantiation), and supports named-slot swaps in
     `stream-swap.mjs`.
 - **Tamper-checked SSR Chunk 1 layout flush, headless streaming, & `P8` validation (`crates/wodget-ssr/src/{stream,async_stream,http}.rs`, `crates/wodget-ssr/tests/layout_slots_ssr.rs`):**
-  - Validates `WIR1` v1..v11 headers and profile bytes, `manifest.surfaces`,
-    `manifest.layout_tree` (exact 21-tag/attr allowlist, depth/node/slot bounds,
+  - Validates `WIR1` v1..v11 headers and profile bytes, `manifest.surfaces`
+    (up to 1,023 total surfaces across actors and <= 64 surfaces per actor,
+    matching the compiler and WASM shell), `manifest.layout_tree` (exact
+    21-tag/case-sensitive 64-byte-max attr allowlist, depth/node/slot bounds,
     and exact bijection with `manifest.surfaces`), and `manifest.layout_html`
     fail-closed: Chunk 1 renders directly from `manifest.layout_tree` and fails
     closed if `manifest.layout_html` is set without a matching `layout_tree` or
@@ -938,9 +949,12 @@ conditional on `F-A1..F-A6` and `W-A1..W-A5`):
 - **Flow-kernel checked core & bridge (`crates/flow-kernel-checked/src/{lib,budget,certificate,decide,interning,soundness,transfer}.rs`, `src/flow_contract/{analysis,verified_bridge,evidence/replay}.rs`, `verification/flow-kernel/{gate.json,function-inventory.json,theorems.json}`):**
   - `FG-05`: Executable composed `decide()` / `decide_rules()` combining
     `FG-01..04` over real sink roots supplied by `analysis.rs` (removing
-    fabricated slice roots in `verified_bridge.rs`), executable negative-probe
-    exclusion, witness-to-probe `compatible_spec` checking, `Lost`/`Unknown`/`Unseen`
-    gating, and fail-closed `Incomplete`.
+    fabricated slice roots in `verified_bridge.rs`) and replayed in
+    `evidence/replay.rs` (requiring every queried probe node to belong to the
+    recorded `run.roots`, verifying extended symbol-table injectivity via
+    `FG-07`, and invoking `decide::decide` / `decide::decide_rules`),
+    executable negative-probe exclusion, witness-to-probe `compatible_spec`
+    checking, `Lost`/`Unknown`/`Unseen` gating, and fail-closed `Incomplete`.
   - `FG-06`: Proved transfer algebraic laws (`control_is_sticky`,
     `transfer_compose`, `wrap_widening_subsumes`, `override_push`, `absorb_push`)
     and verified executable `push_step`/`compact` invoked by `verified_bridge.rs`
@@ -963,10 +977,13 @@ conditional on `F-A1..F-A6` and `W-A1..W-A5`):
     `wodget-ssr/src/engine.rs`), and `check_trust_mode` rejects
     `TRUST_CONFINED_ADAPTER` under `wasm_mode`.
   - `FM-05`: Panic-free bounded binary wire codec (`wire_core.rs`,
-    `wire_frame.rs`) compiled unmodified into `fetch-broker-wasm` with Verus
-    round-trip and zero-trailing-bytes theorems for core types and `Frame`,
-    optional query `'-'`/`'='` prefix injectivity (`opt_query_injective`),
-    mathematical unsatisfiability of `unissuable_local_plan()`, and `step_wire`
-    trace preservation (`ABI_VERSION = 1` unchanged).
+    `wire_frame.rs`) compiled unmodified into `fetch-broker-wasm` enforcing
+    exact encoder/decoder bound parity (`MAX_VEC_LEN = 4096`,
+    `MAX_INPUT_BYTES = 1048576`) with Verus biconditional valid-input encoder
+    postconditions, round-trip and zero-trailing-bytes theorems for core types
+    and `Frame`, optional query `'-'`/`'='` prefix injectivity
+    (`opt_query_injective`), mathematical unsatisfiability of
+    `unissuable_local_plan()`, and `step_wire` trace preservation
+    (`ABI_VERSION = 1` unchanged).
 
 
