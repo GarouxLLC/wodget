@@ -26,6 +26,7 @@
         "src/backends/wasm/mod.rs",
         "src/main.rs",
         "tests/boundary_model.rs",
+        "tests/flow_contract_analysis.rs",
         "tests/wasm_neutral_flow_contract.rs",
         "crates/wodget-ssr/tests/flow_noninterference_fuzz.rs",
         "verification/flow-lower/gate.json",
@@ -67,10 +68,13 @@
         "src/backends/wasm/dom_shell/services.rs",
         "src/backends/wasm/dom_shell/stream_swap.rs",
         "crates/wodget-ssr/src/engine.rs",
+        "crates/wodget-ssr/src/host.rs",
+        "crates/wodget-ssr/src/lib.rs",
         "crates/wodget-ssr/src/stream.rs",
         "crates/wodget-ssr/src/async_stream.rs",
         "crates/wodget-ssr/tests/ssr_streaming_tests.rs",
         "crates/wodget-ssr/tests/option_b_differential.rs",
+        "tests/wasm_actor_isolation.rs",
         "verification/actor-fetch/runtime-sources.json",
         "src/providers/neutral/fetch_profile/sources.rs"
       ]
