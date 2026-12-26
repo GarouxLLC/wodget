@@ -6118,6 +6118,12 @@ fn real_chromium_phase45_default_cli_per_actor_confinement_e2e() {
                                 boundActorIdx = Number(idx);
                                 return ex.actor_set_isolated_actor(idx);
                             };
+                            if (typeof ex.actor_bind_isolated_actor === 'function') {
+                                wrappedExports.actor_bind_isolated_actor = (idx, nameLen) => {
+                                    boundActorIdx = Number(idx);
+                                    return ex.actor_bind_isolated_actor(idx, nameLen);
+                                };
+                            }
                             wrappedExports.actor_deliver_store_update_batch = (...args) => {
                                 if (boundActorIdx === 1 && window.__P45_FAULT_READER__) {
                                     throw new WebAssembly.RuntimeError('simulated actor-1 trap');
@@ -7889,7 +7895,15 @@ fn real_chromium_remediation_f1_f4_slice_binding_relocation_broker_pins_and_runt
     let mut ssr_bundle = SsrBundle::from_wasm_bundle(&opt_b_bundle).expect("Option B SsrBundle");
 
     let broker_bytes = ssr_bundle.wasm_files["fetch_broker_wasm.wasm"].clone();
-    let actor_bytes = ssr_bundle.wasm_files["actor_wasm_runtime.wasm"].clone();
+    let actor_bytes = ssr_bundle
+        .wasm_files
+        .get("actor_wasm_runtime.wasm")
+        .cloned()
+        .unwrap_or_else(|| fs::read(runtime_dir.join("actor_wasm_runtime.wasm")).unwrap());
+    ssr_bundle
+        .wasm_files
+        .entry("actor_wasm_runtime.wasm".to_owned())
+        .or_insert_with(|| actor_bytes.clone());
     let mut wrong_same_abi_broker = broker_bytes.clone();
     // Append a valid WASM custom section (id=0, payload_len=5, name_len=3, "tag", '!')
     // so the binary is a valid same-ABI WASM module with identical exports whose SHA-256 differs!
@@ -7964,7 +7978,7 @@ fn real_chromium_remediation_f1_f4_slice_binding_relocation_broker_pins_and_runt
     ssr_bundle.assets.insert(
         "relocated/rt/actor.wasm".to_owned(),
         ServedAsset {
-            bytes: actor_bytes.clone(),
+            bytes: core_wasm_bytes.clone(),
             mime: "application/wasm".to_owned(),
         },
     );
@@ -8063,6 +8077,7 @@ fn real_chromium_remediation_f1_f4_slice_binding_relocation_broker_pins_and_runt
     let mut core_for_doc_manifest = ssr_bundle.manifest.clone();
     let core_sha = sha256_hex_bytes(&core_wasm_bytes);
     core_for_doc_manifest.runtime_profile = "full".to_owned();
+    core_for_doc_manifest.needs_doc_engine = true;
     for m in core_for_doc_manifest
         .runtime
         .actor_modules
@@ -8071,6 +8086,9 @@ fn real_chromium_remediation_f1_f4_slice_binding_relocation_broker_pins_and_runt
     {
         m.wasm = "./bad/core_no_doc.wasm".to_owned();
         m.sha256 = core_sha.clone();
+        if let Some(rc) = m.required_capabilities.as_mut() {
+            *rc |= 8u32;
+        }
     }
     core_for_doc_manifest.artifacts.insert(
         "bad/core_no_doc.wasm".to_owned(),
@@ -9688,7 +9706,11 @@ impl F6BrowserSession {
                 thread::sleep(Duration::from_millis(50));
             }
         };
-        let cdp = CdpClient::connect(&ws_url).expect("connect CDP");
+        let mut cdp = CdpClient::connect(&ws_url).expect("connect CDP");
+        let _ = cdp.call(
+            "Emulation.setFocusEmulationEnabled",
+            json!({ "enabled": true }),
+        );
         Self {
             child,
             profile_dir,
@@ -10253,14 +10275,14 @@ fn real_chromium_f6_f1_non_ssr_and_prerequisites_matrix() {
                 ("application/wasm".to_owned(), no_hydrate_wasm),
             );
             ssr_routes.insert(
-                "/manifests/no-hydrate-req.json".to_owned(),
+                "/manifest-no-hydrate-req.json".to_owned(),
                 (
                     "application/json; charset=utf-8".to_owned(),
                     serde_json::to_vec(&mf_missing_cap_strict).unwrap(),
                 ),
             );
             ssr_routes.insert(
-                "/manifests/no-hydrate-gate.json".to_owned(),
+                "/manifest-no-hydrate-gate.json".to_owned(),
                 (
                     "application/json; charset=utf-8".to_owned(),
                     serde_json::to_vec(&mf_missing_cap_fallback_gate).unwrap(),
@@ -10330,7 +10352,7 @@ fn real_chromium_f6_f1_non_ssr_and_prerequisites_matrix() {
                         let code3a = null;
                         try {
                             await mod.mount(withSsr, {
-                                config: './manifests/no-hydrate-req.json',
+                                config: './manifest-no-hydrate-req.json',
                                 confirmReplay: () => { cb3a += 1; return true; },
                             });
                         } catch (e) {
@@ -10343,7 +10365,7 @@ fn real_chromium_f6_f1_non_ssr_and_prerequisites_matrix() {
                         let err3b = null;
                         try {
                             await mod.mount(withSsr, {
-                                config: './manifests/no-hydrate-gate.json',
+                                config: './manifest-no-hydrate-gate.json',
                                 confirmReplay: () => { cb3b += 1; return true; },
                             });
                         } catch (e) {

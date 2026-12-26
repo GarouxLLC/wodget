@@ -303,10 +303,15 @@ fn build_wasm_artifact(crate_rel: &str, artifact_name: &str, extra_args: &[&str]
     } else {
         artifact_name
     };
+    let wasm_target = if crate_rel.contains("gateway-capability-wasm") {
+        "wasm32-unknown-unknown"
+    } else {
+        "wasm32-wasip1"
+    };
     let prebuilt_path = root
         .join(crate_rel)
         .join("target")
-        .join("wasm32-wasip1")
+        .join(wasm_target)
         .join("release")
         .join(prebuilt_name);
     if prebuilt_path.is_file() {
@@ -324,12 +329,12 @@ fn build_wasm_artifact(crate_rel: &str, artifact_name: &str, extra_args: &[&str]
             "--offline",
             "--release",
             "--target",
-            "wasm32-wasip1",
+            wasm_target,
             "--manifest-path",
         ])
         .arg(&manifest_path)
         .args(extra_args);
-    let output = cmd.output().expect("invoke cargo build for wasm32-wasip1");
+    let output = cmd.output().expect("invoke cargo build for wasm target");
     assert!(
         output.status.success(),
         "failed to build {crate_rel} ({artifact_name}):\nstdout: {}\nstderr: {}",
@@ -339,7 +344,7 @@ fn build_wasm_artifact(crate_rel: &str, artifact_name: &str, extra_args: &[&str]
     let wasm_path = env::var_os("CARGO_TARGET_DIR")
         .map(|path| root.join(path))
         .unwrap_or_else(|| root.join(crate_rel).join("target"))
-        .join("wasm32-wasip1")
+        .join(wasm_target)
         .join("release")
         .join(artifact_name);
     let bytes =
