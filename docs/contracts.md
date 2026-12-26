@@ -1147,12 +1147,23 @@ emission; all guarantees remain conditional on `W-A1..W-A5`):
     `write_to_with_outcome` stages outputs in a same-filesystem temporary
     directory, validates packaged `.wasm` binaries via standards-compliant
     `wasmparser` (strict `wasi_snapshot_preview1` allowlist, ABI/capability
-    constants, exports, and signatures), coordinates concurrent readers via
-    cross-platform `acquire_bundle_read_lock` / `acquire_bundle_write_lock`
-    (`src/server.rs` acquires shared locks during startup and request reads),
-    preserves intact `backup_dir` recovery material whenever rollback encounters
-    errors, and separates post-commit cleanup warnings (`PublishOutcome`) from
-    pre-commit publication failures.
+    constants, exports, and signatures), publishes immutable generation
+    snapshots in `.wodget-generations/<gen_id>/` (bounded to
+    `MAX_RETAINED_GENERATIONS = 4` in `.wodget-generations/state.json`),
+    coordinates concurrent readers via cross-platform `acquire_bundle_read_lock`
+    / `acquire_bundle_write_lock` (`src/server.rs` dynamically reloads active
+    generation metadata per navigation under brief read locks never held across
+    TCP I/O and pins served documents to `<base>_wodget_gen/<gen_id>/...`;
+    `SsrBundle::load_from_dir` and `PreparedBundle::from_dir` hold the shared
+    read lock across the entire disk load), preserves intact `backup_dir`
+    recovery material whenever rollback encounters errors, separates post-commit
+    cleanup warnings (`PublishOutcome`) from pre-commit publication failures
+    (surfaced on `stderr` by CLI publish paths while exiting `0`), and persists
+    failed stale-file deletions durably in `state.json` (`pending_cleanup` with
+    prior SHA-256 and byte size) so subsequent rebuilds—including identical
+    restarts—safely retry deletion only when the file remains unreferenced and
+    matches its recorded compiler-owned digest. `DocEngineIndex::new` is
+    constructed once per bundle emission and shared with manifest derivation.
   - `actor-wasm-runtime` preserves `ABI_VERSION = 1`, exports capability bits
     `CAP_DOC_ENGINE = 1 << 3` (doc-engine builds only) and
     `CAP_ISOLATED_BIND = 1 << 4` in `actor_capabilities_flags()`, and adds
@@ -1204,7 +1215,26 @@ emission; all guarantees remain conditional on `W-A1..W-A5`):
     exposes compatible lowered-graph reuse hooks, and tree-shakes Option B
     shell machinery out of legacy single-VM bundles
     (`has_per_actor_isolation: false`).
-  - `dom-shell.mjs` resolves actor `.wir`/`.wasm` and broker `.wasm` pins from
+  - `dom-shell.mjs` captures `hostEnv.confirmReplay` once at `mount()` entry
+    across all emitted shells (including non-SSR builds), rejecting non-function
+    callbacks with `TypeError` and rejecting unavailable hydration, missing SSR
+    markup, stale context, or incompatible runtime support before CSR, provider
+    activation, or application dispatch (never invoking `confirmReplay` on a
+    failed prerequisite; only synchronous literal `true` approves a frozen v1
+    receipt). During strict hydration, `strictHydrationHold` gates all
+    application event ingress, host views, timers, history, relay delivery, and
+    provider callbacks, defers `FocusNode`/`SyncDialog`/`SyncPopover`/`SyncHost`
+    until after confirmation, buffers legitimate external user events as plain
+    bounded payloads (`MAX_PENDING_STRICT_EVENTS = 64`), validates complete
+    prefix-scoped replay inputs strictly (`collectReplayEntries` and
+    `collectActorReplayBlock`, supporting multi-batch Option A, sparse prerender
+    Option B, and multi-root pages while rejecting malformed JSON, invalid rows,
+    mismatched actor identity, unsupported schemas, and duplicate per-actor
+    envelopes), binds all required actors before requesting one frozen v1
+    receipt (`pending = deferredEffects + hydrateEffects`), and releases all
+    listeners, hostViews, timers, actor/broker state, retained buffers, and
+    `mountedRoots` on rejection so clean remounts succeed. `dom-shell.mjs` also
+    resolves actor `.wir`/`.wasm` and broker `.wasm` pins from
     `manifest.artifacts` independently of host URL relocation, rejects
     conflicting expected digests/sizes for any canonical URL before loading,
     rejects opaque precompiled `WebAssembly.Module` overrides on pinned broker
@@ -1248,7 +1278,10 @@ emission; all guarantees remain conditional on `W-A1..W-A5`):
     with zero partial delivery or broker consumption) + Verus-verified
     `O(log G)` `FM-08` `admit_ssr_replay_store_entry_sorted_counted` over
     pre-sorted approved read grants (`RelayWorkCounters` tracks queue, bucket,
-    grant, and read-grant comparison work), assigns a unique checked positive
+    grant, and read-grant comparison work; Verus verifies membership equivalence
+    and comparison bounds given sorted inputs, while initial grant-table
+    construction, sorting, and deduplication in `wodget-ssr` remain unproved
+    C1 host code under `W-A2`/`S-A2`), assigns a unique checked positive
     `relay_batch` ID to every emitted store-update delivery with exact
     pre-admission byte accounting, shares `Arc<str>` payloads and encodes
     borrowed `StoreUpdateRef` slices into a bounded reusable `wire_scratch`
