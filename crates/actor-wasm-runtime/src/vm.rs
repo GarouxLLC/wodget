@@ -561,6 +561,23 @@ impl Vm {
         self.isolated_actor_idx = actor_idx;
     }
 
+    /// Verifies that this VM holds a single-actor slice whose actor name
+    /// exactly equals `expected_name` (without re-decoding the program) and
+    /// binds it to global `actor_idx`. Fails closed by clearing
+    /// `isolated_actor_idx` on empty name, non-single-actor program, or name
+    /// mismatch.
+    pub fn bind_isolated_actor(&mut self, actor_idx: u32, expected_name: &str) -> i32 {
+        if expected_name.is_empty()
+            || self.program.actors.len() != 1
+            || self.program.actors[0].name != expected_name
+        {
+            self.isolated_actor_idx = None;
+            return ERR_INVALID_TAG;
+        }
+        self.isolated_actor_idx = Some(actor_idx);
+        0
+    }
+
     pub fn isolated_actor(&self) -> Option<u32> {
         self.isolated_actor_idx
     }

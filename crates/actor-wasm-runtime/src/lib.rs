@@ -46,7 +46,18 @@ pub extern "C" fn actor_abi_version() -> u32 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn actor_capabilities_flags() -> u32 {
-    ir_bin::CAP_NEEDS_WIR | ir_bin::CAP_SSR_HTML | ir_bin::CAP_HYDRATE
+    let base = ir_bin::CAP_NEEDS_WIR
+        | ir_bin::CAP_SSR_HTML
+        | ir_bin::CAP_HYDRATE
+        | ir_bin::CAP_ISOLATED_BIND;
+    #[cfg(feature = "doc-engine")]
+    {
+        base | ir_bin::CAP_DOC_ENGINE
+    }
+    #[cfg(not(feature = "doc-engine"))]
+    {
+        base
+    }
 }
 
 /// Ensures the runtime's linear-memory input buffer holds at least `len` bytes
@@ -86,6 +97,16 @@ pub extern "C" fn actor_load_program(len: u32) -> i32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn actor_set_isolated_actor(actor_idx: u32) -> i32 {
     with_runtime(ir_bin::ERR_REENTRANT, |rt| rt.set_isolated_actor(actor_idx))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn actor_bind_isolated_actor(actor_idx: u32, name_len: u32) -> i32 {
+    let Ok(len) = usize::try_from(name_len) else {
+        return ir_bin::ERR_BAD_INPUT_LEN;
+    };
+    with_runtime(ir_bin::ERR_REENTRANT, |rt| {
+        rt.bind_isolated_actor_from_input(actor_idx, len)
+    })
 }
 
 #[unsafe(no_mangle)]

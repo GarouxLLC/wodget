@@ -1,16 +1,17 @@
 use actor_wasm_runtime::{
-    actor_abi_version, actor_deliver_invalidation, actor_deliver_store_update,
-    actor_deliver_store_update_batch, actor_dispose, actor_input_ptr, actor_load_program,
-    actor_load_program_for_actor, actor_mount, actor_output_len, actor_output_ptr,
-    actor_set_isolated_actor,
+    actor_abi_version, actor_bind_isolated_actor, actor_capabilities_flags,
+    actor_deliver_invalidation, actor_deliver_store_update, actor_deliver_store_update_batch,
+    actor_dispose, actor_input_ptr, actor_load_program, actor_load_program_for_actor, actor_mount,
+    actor_mount_ssr, actor_output_len, actor_output_ptr, actor_set_isolated_actor,
     ir_bin::{
-        ABI_VERSION, Action, Actor, BinaryOp, CONC_DROP, DataStore, EFFECT_RELAY_INVALIDATE,
-        EFFECT_RELAY_STORE, EFFECT_RELAY_STORE_TX, ERR_INVALID_TAG, ERR_JSON_PARSE,
-        ERR_LIMIT_EXCEEDED, ERR_RUNTIME, ERR_TRAILING_BYTES, ERR_TRUNCATED, ERR_UNINITIALIZED,
-        EffectIntent, EventBinding, EventInput, EventPayload, Expr, Function, InvalidationInput,
-        LIFE_ACTOR, MAX_STR_BYTES, MAX_VEC_LEN, Node, OP_MUTATION, OP_QUERY, OperationSpec,
-        PatchOp, Program, Resource, SsrChunk, SsrContext, Stmt, StoreUpdateInput, StoreUpdateRef,
-        StyleParam, TelemetryStats, TypeSpec, ZoneTable, ZoneTransition,
+        ABI_VERSION, Action, Actor, BinaryOp, CAP_DOC_ENGINE, CAP_HYDRATE, CAP_ISOLATED_BIND,
+        CAP_NEEDS_WIR, CAP_SSR_HTML, CONC_DROP, DataStore, EFFECT_RELAY_INVALIDATE,
+        EFFECT_RELAY_STORE, EFFECT_RELAY_STORE_TX, ERR_BAD_INPUT_LEN, ERR_INVALID_TAG,
+        ERR_JSON_PARSE, ERR_LIMIT_EXCEEDED, ERR_RUNTIME, ERR_TRAILING_BYTES, ERR_TRUNCATED,
+        ERR_UNINITIALIZED, EffectIntent, EventBinding, EventInput, EventPayload, Expr, Function,
+        InvalidationInput, LIFE_ACTOR, MAX_STR_BYTES, MAX_VEC_LEN, Node, OP_MUTATION, OP_QUERY,
+        OperationSpec, PatchOp, Program, Resource, SsrChunk, SsrContext, Stmt, StoreUpdateInput,
+        StoreUpdateRef, StyleParam, TelemetryStats, TypeSpec, ZoneTable, ZoneTransition,
         decode_deliver_invalidation, decode_deliver_store_update,
         decode_deliver_store_update_batch, decode_deliver_store_update_batch_with_profile,
         decode_program, decode_response_frame, decode_response_frame_with_profile,
@@ -3002,4 +3003,246 @@ fn b2_observe_trap_during_store_update_uses_fallback_and_rolls_back_atomically()
         p,
         PatchOp::SetText { text, .. } if text == "done"
     )));
+}
+
+#[test]
+fn bind_isolated_actor_enforces_exact_slice_identity_and_fails_closed() {
+    let program = build_multi_actor_program();
+    let full_wir = encode_program(&program);
+    let zero_wir = encode_program(&Program::default());
+    let reader_slice = slice_program_for_actor(&program, 1).expect("reader slice");
+    let reader_wir = encode_program(&reader_slice);
+    let writer_slice = slice_program_for_actor(&program, 0).expect("writer slice");
+    let writer_wir = encode_program(&writer_slice);
+
+    // 1. Exact actor name + index match succeeds for DOM mount, SSR, and hydrate.
+    let mut rt_dom = Runtime::new();
+    let len = rt_dom.set_input_bytes(&reader_wir).unwrap();
+    assert_eq!(rt_dom.load_program_from_input(len), 1);
+    let nlen = rt_dom.set_input_bytes(b"reader").unwrap();
+    assert_eq!(rt_dom.bind_isolated_actor_from_input(1, nlen), 0);
+    assert_eq!(rt_dom.mount(), 0);
+    let mf = decode_response_frame(rt_dom.output()).unwrap();
+    assert!(mf.patches.iter().any(|p| matches!(
+        p,
+        PatchOp::MountRoot { actor_idx: 1, actor_name, .. } if actor_name == "reader"
+    )));
+    assert!(mf.patches.iter().any(|p| matches!(
+        p,
+        PatchOp::SetAttr { name, value, .. } if name == "id" && value == "w-1--panel"
+    )));
+    assert!(mf.effects.iter().any(|e| matches!(
+        e,
+        EffectIntent::Fetch { actor_idx: 1, operation, .. } if operation == "list_items"
+    )));
+
+    // Calling bind_isolated_actor after mount fails closed with ERR_RUNTIME.
+    assert_eq!(rt_dom.bind_isolated_actor(1, "reader"), ERR_RUNTIME);
+    let nlen = rt_dom.set_input_bytes(b"reader").unwrap();
+    assert_eq!(rt_dom.bind_isolated_actor_from_input(1, nlen), ERR_RUNTIME);
+
+    // SSR path with exact match succeeds; calling bind after mount_ssr returns ERR_RUNTIME.
+    let mut rt_ssr = Runtime::new();
+    let len = rt_ssr.set_input_bytes(&reader_wir).unwrap();
+    assert_eq!(rt_ssr.load_program_from_input(len), 1);
+    assert_eq!(rt_ssr.bind_isolated_actor(1, "reader"), 0);
+    assert_eq!(rt_ssr.mount_ssr(), 0);
+    let sf = decode_ssr_frame_with_profile(rt_ssr.output(), ValueProfile::Bounded).unwrap();
+    assert_eq!(sf.chunks.len(), 1);
+    assert_eq!(sf.chunks[0].actor_idx, 1);
+    assert_eq!(sf.chunks[0].slot_id, "a1");
+    assert_eq!(sf.chunks[0].actor_name, "reader");
+    assert_eq!(rt_ssr.bind_isolated_actor(1, "reader"), ERR_RUNTIME);
+
+    // Hydrating path rejects bind during hydrate_prepare with ERR_RUNTIME.
+    let mut rt_hyd = Runtime::new();
+    let len = rt_hyd.set_input_bytes(&reader_wir).unwrap();
+    assert_eq!(rt_hyd.load_program_from_input(len), 1);
+    assert_eq!(rt_hyd.bind_isolated_actor(1, "reader"), 0);
+    assert_eq!(rt_hyd.hydrate_prepare(), 0);
+    assert_eq!(rt_hyd.bind_isolated_actor(1, "reader"), ERR_RUNTIME);
+    let nlen = rt_hyd.set_input_bytes(b"reader").unwrap();
+    assert_eq!(rt_hyd.bind_isolated_actor_from_input(1, nlen), ERR_RUNTIME);
+    assert_eq!(rt_hyd.hydrate(), 0);
+
+    // 2. Swapped slice (writer slice loaded for expected "reader" or case/whitespace mismatch)
+    // fails closed with ERR_INVALID_TAG and blocks subsequent mount/mount_ssr/dispatch.
+    for wrong_name in [
+        "reader",
+        "Writer",
+        "writer ",
+        " writer",
+        "peer_secret_actor",
+    ] {
+        let mut rt_swap = Runtime::new();
+        let len = rt_swap.set_input_bytes(&writer_wir).unwrap();
+        assert_eq!(rt_swap.load_program_from_input(len), 1);
+        assert_eq!(
+            rt_swap.bind_isolated_actor(1, wrong_name),
+            ERR_INVALID_TAG,
+            "swapped/mismatched actor name `{wrong_name}` must fail closed"
+        );
+        assert_eq!(rt_swap.mount(), ERR_UNINITIALIZED);
+        assert_eq!(rt_swap.mount_ssr(), ERR_UNINITIALIZED);
+        assert_eq!(rt_swap.hydrate_prepare(), ERR_UNINITIALIZED);
+        assert_eq!(rt_swap.hydrate(), ERR_UNINITIALIZED);
+        assert_eq!(rt_swap.set_isolated_actor(0), ERR_UNINITIALIZED);
+        let ev = encode_event_input(&EventInput::DomEvent {
+            listener_id: 1,
+            payload: EventPayload::None { mods: 0 },
+        });
+        let elen = rt_swap.set_input_bytes(&ev).unwrap();
+        assert_eq!(rt_swap.dispatch_event_from_input(elen), ERR_UNINITIALIZED);
+    }
+
+    // 3. Multi-actor program fails closed and blocks mount/mount_ssr.
+    let mut rt_multi = Runtime::new();
+    let len = rt_multi.set_input_bytes(&full_wir).unwrap();
+    assert_eq!(rt_multi.load_program_from_input(len), 3);
+    assert_eq!(rt_multi.bind_isolated_actor(0, "writer"), ERR_INVALID_TAG);
+    assert_eq!(rt_multi.mount(), ERR_UNINITIALIZED);
+    assert_eq!(rt_multi.mount_ssr(), ERR_UNINITIALIZED);
+
+    // 4. Zero-actor program fails closed and blocks mount/mount_ssr.
+    let mut rt_zero = Runtime::new();
+    let len = rt_zero.set_input_bytes(&zero_wir).unwrap();
+    assert_eq!(rt_zero.load_program_from_input(len), 0);
+    assert_eq!(rt_zero.bind_isolated_actor(0, "reader"), ERR_INVALID_TAG);
+    assert_eq!(rt_zero.mount(), ERR_UNINITIALIZED);
+    assert_eq!(rt_zero.mount_ssr(), ERR_UNINITIALIZED);
+
+    // 5. Empty name fails closed (both direct and from_input) and blocks mount/mount_ssr.
+    let mut rt_empty = Runtime::new();
+    let len = rt_empty.set_input_bytes(&reader_wir).unwrap();
+    assert_eq!(rt_empty.load_program_from_input(len), 1);
+    assert_eq!(rt_empty.bind_isolated_actor(1, ""), ERR_INVALID_TAG);
+    assert_eq!(rt_empty.mount(), ERR_UNINITIALIZED);
+    assert_eq!(rt_empty.mount_ssr(), ERR_UNINITIALIZED);
+
+    let mut rt_empty_in = Runtime::new();
+    let len = rt_empty_in.set_input_bytes(&reader_wir).unwrap();
+    assert_eq!(rt_empty_in.load_program_from_input(len), 1);
+    assert_eq!(
+        rt_empty_in.bind_isolated_actor_from_input(1, 0),
+        ERR_INVALID_TAG
+    );
+    assert_eq!(rt_empty_in.mount(), ERR_UNINITIALIZED);
+    assert_eq!(rt_empty_in.mount_ssr(), ERR_UNINITIALIZED);
+
+    // 6. Invalid UTF-8 bytes in input buffer fail closed and block mount/mount_ssr.
+    let mut rt_utf8 = Runtime::new();
+    let len = rt_utf8.set_input_bytes(&reader_wir).unwrap();
+    assert_eq!(rt_utf8.load_program_from_input(len), 1);
+    let bad_len = rt_utf8.set_input_bytes(&[0xFF, 0xFE, 0x80]).unwrap();
+    assert_eq!(
+        rt_utf8.bind_isolated_actor_from_input(1, bad_len),
+        ERR_INVALID_TAG
+    );
+    assert_eq!(rt_utf8.mount(), ERR_UNINITIALIZED);
+    assert_eq!(rt_utf8.mount_ssr(), ERR_UNINITIALIZED);
+
+    // 7. Out-of-bounds input length fails closed with ERR_BAD_INPUT_LEN and blocks mount.
+    let mut rt_oob = Runtime::new();
+    let len = rt_oob.set_input_bytes(&reader_wir).unwrap();
+    assert_eq!(rt_oob.load_program_from_input(len), 1);
+    let nlen = rt_oob.set_input_bytes(b"reader").unwrap();
+    assert_eq!(
+        rt_oob.bind_isolated_actor_from_input(1, nlen + 1),
+        ERR_BAD_INPUT_LEN
+    );
+    assert_eq!(rt_oob.mount(), ERR_UNINITIALIZED);
+    assert_eq!(rt_oob.mount_ssr(), ERR_UNINITIALIZED);
+}
+
+#[test]
+fn c_abi_actor_bind_isolated_actor_works_and_fails_closed() {
+    let _c_abi_guard = C_ABI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let program = build_multi_actor_program();
+    let full_wir = encode_program(&program);
+    let reader_slice = slice_program_for_actor(&program, 1).expect("reader slice");
+    let reader_wir = encode_program(&reader_slice);
+    let writer_slice = slice_program_for_actor(&program, 0).expect("writer slice");
+    let writer_wir = encode_program(&writer_slice);
+
+    let write_input = |bytes: &[u8]| -> u32 {
+        let len = u32::try_from(bytes.len()).unwrap();
+        let ptr = actor_input_ptr(len);
+        assert_ne!(ptr, 0);
+        // SAFETY: `actor_input_ptr(len)` returned a valid writable buffer of at least `len` bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr as *mut u8, bytes.len());
+        }
+        len
+    };
+    let read_output = || -> Vec<u8> {
+        let len = actor_output_len() as usize;
+        let ptr = actor_output_ptr();
+        if len == 0 {
+            return Vec::new();
+        }
+        assert_ne!(ptr, 0);
+        // SAFETY: `actor_output_ptr()` + `actor_output_len()` reference valid output bytes.
+        unsafe { std::slice::from_raw_parts(ptr as *const u8, len).to_vec() }
+    };
+
+    // Uninitialized -> ERR_UNINITIALIZED
+    assert_eq!(actor_abi_version(), ABI_VERSION);
+    let expected_caps = CAP_NEEDS_WIR
+        | CAP_SSR_HTML
+        | CAP_HYDRATE
+        | CAP_ISOLATED_BIND
+        | if cfg!(feature = "doc-engine") {
+            CAP_DOC_ENGINE
+        } else {
+            0
+        };
+    assert_eq!(actor_capabilities_flags(), expected_caps);
+    assert_eq!(actor_dispose(), 0);
+    let nlen = write_input(b"reader");
+    assert_eq!(actor_bind_isolated_actor(1, nlen), ERR_UNINITIALIZED);
+
+    // Exact match -> 0, stamps actor_idx 1 on mount, rejects post-mount rebind with ERR_RUNTIME
+    let slen = write_input(&reader_wir);
+    assert_eq!(actor_load_program(slen), 1);
+    let nlen = write_input(b"reader");
+    assert_eq!(actor_bind_isolated_actor(1, nlen), 0);
+    assert_eq!(actor_mount(), 0);
+    let mf = decode_response_frame(&read_output()).unwrap();
+    assert!(mf.patches.iter().any(|p| matches!(
+        p,
+        PatchOp::MountRoot { actor_idx: 1, actor_name, .. } if actor_name == "reader"
+    )));
+    let nlen = write_input(b"reader");
+    assert_eq!(actor_bind_isolated_actor(1, nlen), ERR_RUNTIME);
+
+    // Swapped slice -> ERR_INVALID_TAG and subsequent mount / mount_ssr fail closed
+    assert_eq!(actor_dispose(), 0);
+    let wlen = write_input(&writer_wir);
+    assert_eq!(actor_load_program(wlen), 1);
+    let nlen = write_input(b"reader");
+    assert_eq!(actor_bind_isolated_actor(1, nlen), ERR_INVALID_TAG);
+    assert_eq!(actor_mount(), ERR_UNINITIALIZED);
+    assert_eq!(actor_mount_ssr(), ERR_UNINITIALIZED);
+
+    // Invalid UTF-8 -> ERR_INVALID_TAG and subsequent mount fails closed
+    let wlen = write_input(&writer_wir);
+    assert_eq!(actor_load_program(wlen), 1);
+    let bad_len = write_input(&[0xC3, 0x28]);
+    assert_eq!(actor_bind_isolated_actor(0, bad_len), ERR_INVALID_TAG);
+    assert_eq!(actor_mount(), ERR_UNINITIALIZED);
+
+    // Empty name -> ERR_INVALID_TAG and subsequent mount fails closed
+    let wlen = write_input(&writer_wir);
+    assert_eq!(actor_load_program(wlen), 1);
+    assert_eq!(actor_bind_isolated_actor(0, 0), ERR_INVALID_TAG);
+    assert_eq!(actor_mount(), ERR_UNINITIALIZED);
+
+    // Multi-actor program -> ERR_INVALID_TAG and subsequent mount fails closed
+    let flen = write_input(&full_wir);
+    assert_eq!(actor_load_program(flen), 3);
+    let nlen = write_input(b"writer");
+    assert_eq!(actor_bind_isolated_actor(0, nlen), ERR_INVALID_TAG);
+    assert_eq!(actor_mount(), ERR_UNINITIALIZED);
+
+    assert_eq!(actor_dispose(), 0);
 }

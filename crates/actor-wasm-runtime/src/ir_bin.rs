@@ -27,6 +27,8 @@ pub const SSR_FRAME_MAGIC: u32 = 0x5753_524D; // "WSRM"
 pub const CAP_NEEDS_WIR: u32 = 1 << 0;
 pub const CAP_SSR_HTML: u32 = 1 << 1;
 pub const CAP_HYDRATE: u32 = 1 << 2;
+pub const CAP_DOC_ENGINE: u32 = 1 << 3;
+pub const CAP_ISOLATED_BIND: u32 = 1 << 4;
 
 // Bind node kind tags for `OP_BIND_NODE`.
 pub const BIND_ELEMENT: u8 = 0;

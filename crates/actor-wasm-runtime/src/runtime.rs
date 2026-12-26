@@ -229,6 +229,81 @@ impl Runtime {
         0
     }
 
+    /// Verifies that the loaded, unmounted session holds a single-actor WIR
+    /// slice whose actor name exactly equals `expected_name` (zero re-decoding)
+    /// and binds it to global `actor_idx`.
+    ///
+    /// Fails closed:
+    /// - `ERR_UNINITIALIZED` if no program is loaded.
+    /// - `ERR_RUNTIME` if the session is already mounted or hydrating.
+    /// - `ERR_INVALID_TAG` if `expected_name` is empty, the program does not
+    ///   contain exactly one actor, or `actors[0].name != expected_name`; in
+    ///   all such unmounted validation failures the session is cleared so the
+    ///   unverified actor cannot mount, hydrate, or dispatch work.
+    pub fn bind_isolated_actor(&mut self, actor_idx: u32, expected_name: &str) -> i32 {
+        self.output.clear();
+        let Some(session) = self.session.as_mut() else {
+            return ERR_UNINITIALIZED;
+        };
+        if session.mounted || session.hydrating {
+            return ERR_RUNTIME;
+        }
+        let rc = session.vm.bind_isolated_actor(actor_idx, expected_name);
+        if rc < 0 {
+            session.vdom.set_isolated_actor(None);
+            self.session = None;
+            self.load_error = Some(if expected_name.is_empty() {
+                "ISOLATED_ACTOR_EMPTY_NAME".to_owned()
+            } else {
+                "ISOLATED_ACTOR_BIND_MISMATCH".to_owned()
+            });
+            return rc;
+        }
+        session.vdom.set_isolated_actor(Some(actor_idx));
+        self.load_error = None;
+        0
+    }
+
+    /// Reads an expected UTF-8 actor name from `input[..len]` and binds the
+    /// loaded, unmounted single-actor slice to global `actor_idx`.
+    ///
+    /// Fails closed on bad input length (`ERR_BAD_INPUT_LEN`), uninitialized
+    /// session (`ERR_UNINITIALIZED`), already mounted/hydrating session
+    /// (`ERR_RUNTIME`), or invalid UTF-8 / empty / mismatched actor identity
+    /// (`ERR_INVALID_TAG`), clearing any unmounted session on validation
+    /// failure so it cannot mount or dispatch work.
+    pub fn bind_isolated_actor_from_input(&mut self, actor_idx: u32, len: usize) -> i32 {
+        self.output.clear();
+        if len > self.input.len() {
+            if self
+                .session
+                .as_ref()
+                .is_some_and(|s| !s.mounted && !s.hydrating)
+            {
+                self.session = None;
+                self.load_error = Some("ISOLATED_ACTOR_BAD_INPUT_LEN".to_owned());
+            }
+            return ERR_BAD_INPUT_LEN;
+        }
+        let Some(session) = self.session.as_ref() else {
+            self.release_oversized_input();
+            return ERR_UNINITIALIZED;
+        };
+        if session.mounted || session.hydrating {
+            self.release_oversized_input();
+            return ERR_RUNTIME;
+        }
+        let Ok(expected_name) = std::str::from_utf8(&self.input[..len]) else {
+            self.release_oversized_input();
+            self.session = None;
+            self.load_error = Some("ISOLATED_ACTOR_INVALID_UTF8".to_owned());
+            return ERR_INVALID_TAG;
+        };
+        let owned = expected_name.to_owned();
+        self.release_oversized_input();
+        self.bind_isolated_actor(actor_idx, &owned)
+    }
+
     /// Loads a compiled `WIR1` program from the input buffer, slices it down to
     /// `actor_idx`, and configures isolated execution stamped with `actor_idx`.
     /// Returns `1` on success or a negative error code on failure.
@@ -1307,5 +1382,79 @@ mod tx_and_b2_tests {
             ok_elapsed,
             rt.store_update_fallback_clones()
         );
+    }
+
+    fn simple_actor(name: &str) -> Actor {
+        Actor {
+            name: name.into(),
+            reads: vec![],
+            uses: vec![],
+            state: vec![],
+            scope_fields: vec![],
+            derived: vec![],
+            resources: vec![],
+            resource_order: vec![],
+            interactions: vec![],
+            actions: vec![],
+            view: vec![Node::Text {
+                value: Expr::Literal(Value::Text(name.into())),
+            }],
+            headless: false,
+            surfaces: vec![],
+        }
+    }
+
+    #[test]
+    fn bind_isolated_actor_unit_exact_match_and_fail_closed_session_invalidation() {
+        let single_prog = Program {
+            actors: vec![simple_actor("reader")],
+            ..Program::default()
+        };
+        let single_wir = encode_program(&single_prog);
+
+        // 1. Uninitialized runtime rejects with ERR_UNINITIALIZED.
+        let mut rt = Runtime::new();
+        assert_eq!(rt.bind_isolated_actor(1, "reader"), ERR_UNINITIALIZED);
+        let nlen = rt.set_input_bytes(b"reader").unwrap();
+        assert_eq!(
+            rt.bind_isolated_actor_from_input(1, nlen),
+            ERR_UNINITIALIZED
+        );
+
+        // 2. Exact match binds both Vm and VdomEngine without re-decoding.
+        let len = rt.set_input_bytes(&single_wir).unwrap();
+        assert_eq!(rt.load_program_from_input(len), 1);
+        assert_eq!(rt.bind_isolated_actor(3, "reader"), 0);
+        {
+            let sess = rt.session.as_ref().unwrap();
+            assert_eq!(sess.vm.isolated_actor(), Some(3));
+            assert_eq!(sess.vdom.isolated_actor(), Some(3));
+        }
+        // Calling after mount returns ERR_RUNTIME and preserves the mounted session.
+        assert_eq!(rt.mount(), 0);
+        assert_eq!(rt.bind_isolated_actor(3, "reader"), ERR_RUNTIME);
+        assert_eq!(rt.bind_isolated_actor(3, "writer"), ERR_RUNTIME);
+        assert!(rt.session.is_some());
+
+        // 3. Swapped slice / wrong actor name fails closed and clears session so mount/mount_ssr fail.
+        let mut rt_swap = Runtime::new();
+        let len = rt_swap.set_input_bytes(&single_wir).unwrap();
+        assert_eq!(rt_swap.load_program_from_input(len), 1);
+        assert_eq!(rt_swap.bind_isolated_actor(0, "writer"), ERR_INVALID_TAG);
+        assert!(rt_swap.session.is_none());
+        assert_eq!(rt_swap.last_error(), Some("ISOLATED_ACTOR_BIND_MISMATCH"));
+        assert_eq!(rt_swap.mount(), ERR_UNINITIALIZED);
+        assert_eq!(rt_swap.mount_ssr(), ERR_UNINITIALIZED);
+        assert_eq!(rt_swap.hydrate_prepare(), ERR_UNINITIALIZED);
+        assert_eq!(rt_swap.hydrate(), ERR_UNINITIALIZED);
+
+        // 4. Direct Vm::bind_isolated_actor clears isolated_actor_idx on failure.
+        let mut vm = Vm::new(single_prog);
+        assert_eq!(vm.bind_isolated_actor(5, "reader"), 0);
+        assert_eq!(vm.isolated_actor(), Some(5));
+        assert_eq!(vm.bind_isolated_actor(5, "other"), ERR_INVALID_TAG);
+        assert_eq!(vm.isolated_actor(), None);
+        assert_eq!(vm.bind_isolated_actor(5, ""), ERR_INVALID_TAG);
+        assert_eq!(vm.isolated_actor(), None);
     }
 }
