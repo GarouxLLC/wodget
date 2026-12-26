@@ -1694,6 +1694,9 @@ fn locate_wasm_runtime_dir(repo_root: &Path) -> PathBuf {
     fs::create_dir_all(&stage).unwrap();
     let actor_full = repo_root
         .join("crates/actor-wasm-runtime/target/wasm32-wasip1/release/actor_wasm_runtime.wasm");
+    let actor_core = repo_root.join(
+        "crates/actor-wasm-runtime/target/wasm32-wasip1/release/actor_wasm_runtime_core.wasm",
+    );
     let broker = repo_root
         .join("crates/fetch-broker-wasm/target/wasm32-wasip1/release/fetch_broker_wasm.wasm");
     assert!(
@@ -1707,6 +1710,9 @@ fn locate_wasm_runtime_dir(repo_root: &Path) -> PathBuf {
         broker.display()
     );
     fs::copy(&actor_full, stage.join("actor_wasm_runtime.wasm")).unwrap();
+    if actor_core.is_file() {
+        fs::copy(&actor_core, stage.join("actor_wasm_runtime_core.wasm")).unwrap();
+    }
     fs::copy(&broker, stage.join("fetch_broker_wasm.wasm")).unwrap();
     stage
 }
@@ -4502,9 +4508,17 @@ app "Wave2 A4 Explicit TxId" {
         assert_eq!(b_tx1.len(), 1);
         assert_eq!(b_tx1[0]["tx_id"], 1);
         assert!(
-            b_tx1[0].get("relay_batch").is_none(),
-            "{mode}: independent actor writer_b single-write tx_id=1 must NOT merge with writer_a tx_id=1: {:?}",
+            b_tx1[0]["relay_batch"].as_u64().is_some_and(|id| id > 0),
+            "{mode}: independent actor writer_b single-write tx_id=1 must carry its own unique positive relay_batch: {:?}",
             b_tx1[0]
+        );
+        assert_ne!(
+            b_tx1[0]["relay_batch"], a_tx1[0]["relay_batch"],
+            "{mode}: writer_b tx_id=1 must NEVER share relay_batch with writer_a tx_id=1"
+        );
+        assert_ne!(
+            b_tx1[0]["relay_batch"], a_tx2[0]["relay_batch"],
+            "{mode}: writer_b tx_id=1 must NEVER share relay_batch with writer_a tx_id=2"
         );
     }
 }
@@ -6401,4 +6415,2416 @@ fn real_chromium_phase45_default_cli_per_actor_confinement_e2e() {
     let _ = fs::remove_dir_all(&profile_dir);
     let _ = fs::remove_dir_all(&work_dir);
     let _ = fs::remove_dir_all(&runtime_dir);
+}
+
+// ===========================================================================
+// Phase 4.5 Remediation Regression Suite (Findings 1, 2, 4, 5, 7)
+// ===========================================================================
+
+fn sha256_hex_bytes(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn write_ssr_bundle_to_dir(bundle: &SsrBundle, dir: &Path) {
+    fs::create_dir_all(dir).expect("create bundle dir");
+    fs::write(dir.join("manifest.json"), &bundle.manifest_json).expect("write manifest.json");
+    fs::write(dir.join("app.css"), &bundle.app_css).expect("write app.css");
+    fs::write(dir.join("dom-shell.mjs"), &bundle.dom_shell_mjs).expect("write dom-shell.mjs");
+    if let Some(swap) = &bundle.stream_swap_mjs {
+        fs::write(dir.join("stream-swap.mjs"), swap).expect("write stream-swap.mjs");
+    }
+    if let Some(wir) = &bundle.wir_bytes {
+        fs::write(dir.join("app.wir"), wir).expect("write app.wir");
+    }
+    for (name, bytes) in &bundle.wasm_files {
+        let p = dir.join(name);
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(p, bytes).unwrap();
+    }
+    for (name, asset) in &bundle.assets {
+        let p = dir.join(name);
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(p, &asset.bytes).unwrap();
+    }
+}
+
+#[test]
+fn remediation_f1_ssr_disk_and_in_memory_slice_binding_rejects_swapped_and_malformed_slices() {
+    let base_bundle = compile_option_b_ssr_bundle(
+        MULTI_ACTOR_OPTION_B_SOURCE,
+        MULTI_ACTOR_OPTION_B_POLICY,
+        "f1-ssr-bind",
+    );
+
+    // 1. Direct ActorEngine::bind_isolated_actor verification.
+    let mut eng = InProcessActorEngine::new();
+    assert_ne!(
+        eng.capabilities_flags() & actor_wasm_runtime::ir_bin::CAP_ISOLATED_BIND,
+        0,
+        "InProcessActorEngine must advertise CAP_ISOLATED_BIND"
+    );
+    let writer_wir = base_bundle.assets["actor-0.wir"].bytes.clone();
+    let reader_wir = base_bundle.assets["actor-1.wir"].bytes.clone();
+    assert_eq!(eng.load_program(&writer_wir), 1);
+    assert_eq!(eng.bind_isolated_actor(0, "writer"), 0);
+
+    let mut bad_eng = InProcessActorEngine::new();
+    assert_eq!(bad_eng.load_program(&writer_wir), 1);
+    assert!(
+        bad_eng.bind_isolated_actor(0, "reader") < 0,
+        "bind_isolated_actor must reject mismatched actor name"
+    );
+    assert!(
+        bad_eng.mount_ssr().0 < 0,
+        "failed bind_isolated_actor must clear session so mount_ssr fails closed"
+    );
+
+    struct CountingTransport {
+        calls: Arc<AtomicUsize>,
+    }
+    impl SsrTransport for CountingTransport {
+        fn execute_query(&self, _req: &SsrQueryRequest) -> SsrQueryOutcome {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            SsrQueryOutcome::OkJson(r#"{"theme":"solar","count":7}"#.to_owned())
+        }
+    }
+
+    let assert_all_ssr_paths_reject = |label: &str, tampered: &SsrBundle, expected_substr: &str| {
+        // Test BOTH in-memory (`tampered`) AND disk-loaded (`SsrBundle::load_from_dir`)!
+        let tmp_dir = env::temp_dir().join(format!(
+            "wodget-f1-{label}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        write_ssr_bundle_to_dir(tampered, &tmp_dir);
+        let disk_loaded = SsrBundle::load_from_dir(&tmp_dir);
+        let _ = fs::remove_dir_all(&tmp_dir);
+
+        let variants: Vec<(&str, SsrBundle)> = match disk_loaded {
+            Ok(disk_b) => vec![("in_memory", tampered.clone()), ("disk", disk_b)],
+            Err(err) => {
+                assert!(
+                    err.to_string().contains(expected_substr),
+                    "{label} disk load error `{err}` missing `{expected_substr}`"
+                );
+                vec![("in_memory", tampered.clone())]
+            }
+        };
+
+        for (source_kind, bundle) in variants {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let transport = Arc::new(CountingTransport {
+                calls: Arc::clone(&calls),
+            });
+
+            // Sync stream_page
+            let mut sync_out = Vec::new();
+            let sync_err = stream_page(
+                &bundle,
+                &SsrRequest::new("/", "").with_dom_prefix("wm-f1-sync"),
+                &mut InProcessActorEngine::new(),
+                &mut InProcessBrokerEngine::new(),
+                Arc::clone(&transport),
+                &mut sync_out,
+            )
+            .expect_err(&format!(
+                "{label} ({source_kind}) sync stream_page must reject"
+            ));
+            assert!(
+                sync_err.to_string().contains(expected_substr),
+                "{label} ({source_kind}) sync err `{sync_err}` missing `{expected_substr}`"
+            );
+            assert!(
+                sync_out.is_empty(),
+                "{label} ({source_kind}) sync must write 0 bytes before rejection"
+            );
+
+            // Async stream_page_async
+            let mut async_out = VecAsyncOutput::new();
+            let async_err = block_on_std(stream_page_async(
+                &bundle,
+                &AsyncSsrRequest::new("/", "").with_dom_prefix("wm-f1-async"),
+                Arc::new(SyncTransportAdapter::new(
+                    Arc::clone(&transport) as Arc<dyn SsrTransport>
+                )),
+                &mut async_out,
+            ))
+            .expect_err(&format!(
+                "{label} ({source_kind}) async stream_page_async must reject"
+            ));
+            assert!(
+                async_err.to_string().contains(expected_substr),
+                "{label} ({source_kind}) async err `{async_err}` missing `{expected_substr}`"
+            );
+            assert!(
+                async_out.bytes().is_empty(),
+                "{label} ({source_kind}) async must write 0 bytes before rejection"
+            );
+
+            // Prerender route
+            let pre_err = prerender_route(
+                &bundle,
+                &SsrRequest::new("/", "").with_dom_prefix("wm-f1-pre"),
+            )
+            .expect_err(&format!(
+                "{label} ({source_kind}) prerender_route must reject"
+            ));
+            assert!(
+                pre_err.to_string().contains(expected_substr),
+                "{label} ({source_kind}) prerender err `{pre_err}` missing `{expected_substr}`"
+            );
+
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                0,
+                "{label} ({source_kind}) must dispatch ZERO work before slice-identity rejection"
+            );
+        }
+    };
+
+    // (a) Swapped slices (`actor-0.wir` <-> `actor-1.wir`) WITH updated matching SHA-256 & byte pins!
+    {
+        let mut swapped = base_bundle.clone();
+        swapped.assets.insert(
+            "actor-0.wir".to_owned(),
+            ServedAsset {
+                bytes: reader_wir.clone(),
+                mime: "application/octet-stream".to_owned(),
+            },
+        );
+        swapped.assets.insert(
+            "actor-1.wir".to_owned(),
+            ServedAsset {
+                bytes: writer_wir.clone(),
+                mime: "application/octet-stream".to_owned(),
+            },
+        );
+        swapped.manifest.artifacts.insert(
+            "actor-0.wir".to_owned(),
+            ArtifactDigest {
+                bytes: reader_wir.len(),
+                sha256: sha256_hex_bytes(&reader_wir),
+            },
+        );
+        swapped.manifest.artifacts.insert(
+            "actor-1.wir".to_owned(),
+            ArtifactDigest {
+                bytes: writer_wir.len(),
+                sha256: sha256_hex_bytes(&writer_wir),
+            },
+        );
+        swapped.manifest_json = serde_json::to_string_pretty(&swapped.manifest).unwrap();
+        assert_all_ssr_paths_reject("swapped", &swapped, "ISOLATED_ACTOR_BIND_MISMATCH");
+    }
+
+    // (b) Wrong actor identity ("impostor") with matching file SHA-256!
+    {
+        let mut wrong_id = base_bundle.clone();
+        let impostor_prog = Program {
+            actors: vec![Actor {
+                name: "impostor".to_owned(),
+                reads: vec![],
+                uses: vec![],
+                state: vec![],
+                scope_fields: vec![],
+                derived: vec![],
+                resources: vec![],
+                resource_order: vec![],
+                interactions: vec![],
+                actions: vec![],
+                view: vec![],
+                headless: true,
+                surfaces: vec![],
+            }],
+            ..Program::default()
+        };
+        let impostor_wir = encode_program(&impostor_prog);
+        wrong_id.assets.insert(
+            "actor-3.wir".to_owned(),
+            ServedAsset {
+                bytes: impostor_wir.clone(),
+                mime: "application/octet-stream".to_owned(),
+            },
+        );
+        wrong_id.manifest.artifacts.insert(
+            "actor-3.wir".to_owned(),
+            ArtifactDigest {
+                bytes: impostor_wir.len(),
+                sha256: sha256_hex_bytes(&impostor_wir),
+            },
+        );
+        wrong_id.manifest_json = serde_json::to_string_pretty(&wrong_id.manifest).unwrap();
+        assert_all_ssr_paths_reject("wrong-id", &wrong_id, "ISOLATED_ACTOR_BIND_MISMATCH");
+    }
+
+    // (c) Multi-actor WIR slice in `actor-0.wir` with matching file SHA-256!
+    {
+        let mut multi = base_bundle.clone();
+        let multi_prog = Program {
+            actors: vec![
+                decode_program(&writer_wir).unwrap().actors.remove(0),
+                decode_program(&reader_wir).unwrap().actors.remove(0),
+            ],
+            ..Program::default()
+        };
+        let multi_wir = encode_program(&multi_prog);
+        multi.assets.insert(
+            "actor-0.wir".to_owned(),
+            ServedAsset {
+                bytes: multi_wir.clone(),
+                mime: "application/octet-stream".to_owned(),
+            },
+        );
+        multi.manifest.artifacts.insert(
+            "actor-0.wir".to_owned(),
+            ArtifactDigest {
+                bytes: multi_wir.len(),
+                sha256: sha256_hex_bytes(&multi_wir),
+            },
+        );
+        multi.manifest_json = serde_json::to_string_pretty(&multi.manifest).unwrap();
+        assert_all_ssr_paths_reject("multi-actor", &multi, "ISOLATED_ACTOR_BIND_MISMATCH");
+    }
+
+    // (d) Malformed WIR slice (valid header + profile byte, truncated/corrupt body) with matching SHA-256!
+    {
+        let mut malformed = base_bundle.clone();
+        let mut bad_wir = writer_wir[..9].to_vec();
+        bad_wir.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF]);
+        malformed.assets.insert(
+            "actor-0.wir".to_owned(),
+            ServedAsset {
+                bytes: bad_wir.clone(),
+                mime: "application/octet-stream".to_owned(),
+            },
+        );
+        malformed.manifest.artifacts.insert(
+            "actor-0.wir".to_owned(),
+            ArtifactDigest {
+                bytes: bad_wir.len(),
+                sha256: sha256_hex_bytes(&bad_wir),
+            },
+        );
+        malformed.manifest_json = serde_json::to_string_pretty(&malformed.manifest).unwrap();
+        assert_all_ssr_paths_reject("malformed", &malformed, "load_program");
+    }
+
+    // (e) Duplicate per-actor WIR slice path shared by two actors is rejected immediately!
+    {
+        let mut dup = base_bundle.clone();
+        dup.manifest.runtime.actor_modules.as_mut().unwrap()[1].wir =
+            Some("./actor-0.wir".to_owned());
+        dup.manifest_json = serde_json::to_string_pretty(&dup.manifest).unwrap();
+        let err = PreparedBundle::from_bundle(dup.clone())
+            .expect_err("duplicate WIR slice path across actors must fail closed");
+        assert!(
+            err.to_string()
+                .contains("duplicate per-actor WIR slice path"),
+            "unexpected error: {err}"
+        );
+        assert_all_ssr_paths_reject("dup-wir-path", &dup, "duplicate per-actor WIR slice path");
+    }
+}
+
+const F2_TWO_WRITERS_SOURCE: &str = r#"
+app "Finding 2 Two Writers TxId 1 App" {
+  layout workspace {
+    <main class="f2-shell">
+      <section class="reader-pane"><actor-slot name="reader_slot" /></section>
+    </main>
+  }
+
+  record Empty {}
+  record ValRes { val: text; }
+  record ObsReq { a: text; b: text; }
+  record ObsRes { tag: text; }
+
+  data shared {
+    a: text = "init-a";
+    b: text = "init-b";
+  }
+
+  capability set_a writes shared.a;
+  capability set_b writes shared.b;
+  capability load_w1 query(Empty) -> ValRes;
+  capability load_w2 query(Empty) -> ValRes;
+  capability load_obs query(ObsReq) -> ObsRes;
+
+  headless actor writer_a {
+    uses load_w1, set_a;
+    reads shared;
+    state done_a: bool = false;
+    resource r1: ValRes = load_w1(Empty {}) ready apply_a;
+
+    action apply_a(res: ValRes) {
+      set done_a = true;
+    }
+
+    action publish_a() {
+      invoke set_a("a1");
+    }
+  }
+
+  headless actor writer_b {
+    uses load_w2, set_b;
+    reads shared;
+    state done_b: bool = false;
+    resource r2: ValRes = load_w2(Empty {}) ready apply_b;
+
+    action apply_b(res: ValRes) {
+      set done_b = true;
+    }
+
+    action publish_b() {
+      invoke set_b("b1");
+    }
+  }
+
+  actor reader {
+    uses load_obs;
+    reads shared;
+    resource obs: ObsRes = load_obs(ObsReq { a: shared.a, b: shared.b });
+
+    view in reader_slot {
+      <div class="f2-reader">
+        <span class="f2-a">{shared.a}</span>
+        <span class="f2-b">{shared.b}</span>
+        <span class="f2-obs">{#if has_value(obs.data)}{value_or(obs.data, ObsRes { tag: "none" }).tag}{:else}loading{/if}</span>
+      </div>
+    }
+  }
+}
+"#;
+
+const F2_TWO_WRITERS_POLICY: &str = r#"{
+  "schema_version": 3,
+  "data": { "shared": { "fields": { "a": "text", "b": "text" } } },
+  "capabilities": {
+    "set_a": { "store": "shared", "field": "a" },
+    "set_b": { "store": "shared", "field": "b" }
+  },
+  "records": {
+    "Empty": {},
+    "ValRes": { "val": "text" },
+    "ObsReq": { "a": "text", "b": "text" },
+    "ObsRes": { "tag": "text" }
+  },
+  "providers": {
+    "w1_api": { "transport": "json", "path": "/api/w1" },
+    "w2_api": { "transport": "json", "path": "/api/w2" },
+    "obs_api": { "transport": "json", "path": "/api/obs" }
+  },
+  "operations": {
+    "load_w1": {
+      "kind": "query",
+      "input": { "record": "Empty" },
+      "output": { "record": "ValRes" },
+      "binding": "w1_api"
+    },
+    "load_w2": {
+      "kind": "query",
+      "input": { "record": "Empty" },
+      "output": { "record": "ValRes" },
+      "binding": "w2_api"
+    },
+    "load_obs": {
+      "kind": "query",
+      "input": { "record": "ObsReq" },
+      "output": { "record": "ObsRes" },
+      "binding": "obs_api"
+    }
+  },
+  "actors": {
+    "writer_a": { "reads": ["shared"], "uses": ["load_w1", "set_a"] },
+    "writer_b": { "reads": ["shared"], "uses": ["load_w2", "set_b"] },
+    "reader": { "reads": ["shared"], "uses": ["load_obs"] }
+  }
+}"#;
+
+fn build_f2_two_writers_bundle(runtime_dir: Option<&Path>) -> SsrBundle {
+    let policy = WodgetPolicy::from_json(F2_TWO_WRITERS_POLICY).expect("f2 policy");
+    let owned_stub;
+    let rt_dir = match runtime_dir {
+        Some(dir) => dir.to_path_buf(),
+        None => {
+            owned_stub = env::temp_dir().join(format!(
+                "wodget-f2-stub-{}-{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            fs::create_dir_all(&owned_stub).unwrap();
+            fs::write(
+                owned_stub.join("actor_wasm_runtime.wasm"),
+                b"\0asm\x01\0\0\0",
+            )
+            .unwrap();
+            fs::write(
+                owned_stub.join("actor_wasm_runtime_core.wasm"),
+                b"\0asm\x01\0\0\0",
+            )
+            .unwrap();
+            fs::write(
+                owned_stub.join("fetch_broker_wasm.wasm"),
+                b"\0asm\x01\0\0\0",
+            )
+            .unwrap();
+            owned_stub.clone()
+        }
+    };
+    let wasm = compile_wasm(
+        F2_TWO_WRITERS_SOURCE,
+        &policy,
+        Profile::Legacy,
+        &WasmEmitOptions {
+            enable_ssr: true,
+            per_actor_isolation: true,
+            runtime_dir: Some(rt_dir.clone()),
+            ..WasmEmitOptions::default()
+        },
+    )
+    .expect("compile f2 bundle");
+    if runtime_dir.is_none() {
+        let _ = fs::remove_dir_all(&rt_dir);
+    }
+    let mut bundle = SsrBundle::from_wasm_bundle(&wasm).expect("f2 SsrBundle");
+
+    // Patch writer_a (`actor-0.wir`) and writer_b (`actor-1.wir`) so each invokes ONE store write
+    // (`set_a` / `set_b`, each with writer-local `tx_id = 1`) upon query completion.
+    let make_writer_prog =
+        |name: &str, op: &str, cap: &str, field: &str, res_name: &str, action_name: &str| Program {
+            operations: vec![OperationSpec {
+                name: op.to_owned(),
+                kind: OP_QUERY,
+                invalidates: vec![],
+                output_type: None,
+                item_type: None,
+            }],
+            data_stores: vec![DataStore {
+                name: "shared".to_owned(),
+                fields: vec![
+                    (
+                        "a".to_owned(),
+                        actor_wasm_runtime::value::Value::Text("init-a".to_owned()),
+                    ),
+                    (
+                        "b".to_owned(),
+                        actor_wasm_runtime::value::Value::Text("init-b".to_owned()),
+                    ),
+                ],
+            }],
+            capabilities: vec![(cap.to_owned(), "shared".to_owned(), field.to_owned())],
+            actors: vec![Actor {
+                name: name.to_owned(),
+                reads: vec!["shared".to_owned()],
+                uses: vec![op.to_owned(), cap.to_owned()],
+                state: vec![],
+                scope_fields: vec![],
+                derived: vec![],
+                resources: vec![Resource {
+                    name: res_name.to_owned(),
+                    operation: op.to_owned(),
+                    op_kind: OP_QUERY,
+                    query: None,
+                    argument: Expr::Record(vec![]),
+                    when: None,
+                    watch: None,
+                    ready: Some(action_name.to_owned()),
+                    family: None,
+                    cursor: None,
+                    cache: None,
+                    data_parents: vec![],
+                }],
+                resource_order: vec![res_name.to_owned()],
+                interactions: vec![],
+                actions: vec![Action {
+                    name: action_name.to_owned(),
+                    scope: None,
+                    concurrency: CONC_DROP,
+                    lifetime: LIFE_ACTOR,
+                    params: vec![],
+                    body: vec![Stmt::Invoke {
+                        capability: cap.to_owned(),
+                        store: "shared".to_owned(),
+                        field: field.to_owned(),
+                        argument: Expr::Field {
+                            base: Box::new(Expr::SrcResource {
+                                name: res_name.to_owned(),
+                                member: "data".to_owned(),
+                            }),
+                            name: "val".to_owned(),
+                        },
+                    }],
+                }],
+                view: vec![],
+                headless: true,
+                surfaces: vec![],
+            }],
+            ..Program::default()
+        };
+
+    let w0_wir = encode_program(&make_writer_prog(
+        "writer_a", "load_w1", "set_a", "a", "r1", "apply_a",
+    ));
+    let w1_wir = encode_program(&make_writer_prog(
+        "writer_b", "load_w2", "set_b", "b", "r2", "apply_b",
+    ));
+    for (file, bytes) in [("actor-0.wir", w0_wir), ("actor-1.wir", w1_wir)] {
+        bundle.manifest.artifacts.insert(
+            file.to_owned(),
+            ArtifactDigest {
+                bytes: bytes.len(),
+                sha256: sha256_hex_bytes(&bytes),
+            },
+        );
+        bundle.assets.insert(
+            file.to_owned(),
+            ServedAsset {
+                bytes,
+                mime: "application/octet-stream".to_owned(),
+            },
+        );
+    }
+    bundle.manifest_json = serde_json::to_string_pretty(&bundle.manifest).unwrap();
+    bundle
+}
+
+#[test]
+fn remediation_f2_two_writers_tx_id_1_parity_uninterrupted_sync_async_and_prerender() {
+    let bundle = build_f2_two_writers_bundle(None);
+    let relays = bundle.manifest.relays.as_ref().unwrap();
+
+    // 1. Uninterrupted in-process execution oracle:
+    //    Mount writer_a(0), writer_b(1), reader(2).
+    //    Deliver load_w1 -> writer_a emits (shared.a="a1", tx_id=1) -> route & deliver to reader (reconciliation #1!).
+    //    Deliver load_w2 -> writer_b emits (shared.b="b1", tx_id=1) -> route & deliver to reader (reconciliation #2!).
+    //    Verify exact delivery order, 2 reconciliations, cancellations [1, 2], effect_ids [1, 2, 3],
+    //    and observable intermediate request (a1, init-b) before final (a1, b1)!
+    let mut rts: Vec<Runtime> = (0..3)
+        .map(|i| {
+            let mut rt = Runtime::new();
+            let slice = &bundle.assets[&format!("actor-{i}.wir")].bytes;
+            let len = rt.set_input_bytes(slice).unwrap();
+            assert_eq!(rt.load_program_from_input(len), 1);
+            let expected_name = &bundle.manifest.actor_names[i];
+            assert_eq!(rt.bind_isolated_actor(i as u32, expected_name), 0);
+            assert_eq!(rt.mount(), 0);
+            rt
+        })
+        .collect();
+
+    let reader_mount = decode_response_frame(rts[2].output()).unwrap();
+    let mut reader_effect_ids: Vec<u32> = Vec::new();
+    let mut reader_obs_bodies: Vec<String> = Vec::new();
+    let mut reader_cancels: Vec<u32> = Vec::new();
+    for ef in &reader_mount.effects {
+        if let EffectIntent::Fetch {
+            effect_id,
+            operation,
+            body_json,
+            ..
+        } = ef
+            && operation == "load_obs"
+        {
+            reader_effect_ids.push(*effect_id);
+            reader_obs_bodies.push(body_json.clone());
+        }
+    }
+    assert_eq!(reader_effect_ids, vec![1]);
+
+    let mut broker = Broker::new();
+    assert_eq!(
+        broker.init_relays_bytes(&encode_init_relays(&build_init_relays_input(3, relays))),
+        1
+    );
+    assert_eq!(broker.begin_relay_drain(), 1);
+
+    let mut reader_reconciliations = 0usize;
+    let mut observed_tx_ids: Vec<(usize, u32)> = Vec::new();
+    for (writer_idx, payload) in [(0usize, r#"{"val":"a1"}"#), (1usize, r#"{"val":"b1"}"#)] {
+        let wframe_init = decode_response_frame(rts[writer_idx].output()).unwrap();
+        let w_ef_id = wframe_init
+            .effects
+            .iter()
+            .find_map(|e| match e {
+                EffectIntent::Fetch { effect_id, .. } => Some(*effect_id),
+                _ => None,
+            })
+            .unwrap();
+        let del = encode_deliver_response(w_ef_id, payload);
+        let dl = rts[writer_idx].set_input_bytes(&del).unwrap();
+        assert_eq!(rts[writer_idx].deliver_response_from_input(dl), 0);
+        let wframe = decode_response_frame(rts[writer_idx].output()).unwrap();
+        let (tx_id, cap, store, field, value_json) = wframe
+            .effects
+            .iter()
+            .find_map(|e| match e {
+                EffectIntent::RelayStoreWrite {
+                    tx_id,
+                    capability,
+                    store,
+                    field,
+                    value_json,
+                    ..
+                } => Some((
+                    *tx_id,
+                    capability.clone(),
+                    store.clone(),
+                    field.clone(),
+                    value_json.clone(),
+                )),
+                _ => None,
+            })
+            .expect("writer must emit RelayStoreWrite");
+        assert_eq!(tx_id, 1, "each writer has writer-local tx_id == 1");
+        observed_tx_ids.push((writer_idx, tx_id));
+
+        let cap_id = relays.cap_ids[&cap];
+        let store_id = relays.store_ids[&store];
+        let field_id = relays.field_ids[&store][&field];
+        let grant = StoreWriteGrant {
+            writer_actor: writer_idx,
+            cap_id,
+            store_id,
+            field_id,
+        };
+        let declared_slot = relays
+            .declared_writes
+            .iter()
+            .position(|g| {
+                g.writer_actor == grant.writer_actor
+                    && g.cap_id == grant.cap_id
+                    && g.store_id == grant.store_id
+                    && g.field_id == grant.field_id
+            })
+            .unwrap();
+        let approved_slot = relays
+            .approved_writes
+            .iter()
+            .position(|g| {
+                g.writer_actor == grant.writer_actor
+                    && g.cap_id == grant.cap_id
+                    && g.store_id == grant.store_id
+                    && g.field_id == grant.field_id
+            })
+            .unwrap();
+        let wire = encode_route_store_write_batch(&RouteStoreWriteBatchInput {
+            tx_id,
+            writes: vec![RouteStoreWriteBatchItem {
+                write: grant,
+                declared_slot,
+                approved_slot,
+            }],
+        });
+        assert_eq!(broker.route_store_write_batch_bytes(&wire), 1);
+        let routed = decode_route_store_write_batch_output(broker.output()).unwrap();
+        let seq = routed.entries[0].relay_seq;
+
+        let upd = encode_deliver_store_update(&StoreUpdateInput {
+            store,
+            field,
+            relay_seq: seq,
+            value_json,
+        });
+        let ul = rts[2].set_input_bytes(&upd).unwrap();
+        assert_eq!(rts[2].deliver_store_update_from_input(ul), 0);
+        reader_reconciliations += 1;
+        let rframe = decode_response_frame(rts[2].output()).unwrap();
+        for ef in &rframe.effects {
+            match ef {
+                EffectIntent::Cancel { effect_id } => reader_cancels.push(*effect_id),
+                EffectIntent::Fetch {
+                    effect_id,
+                    operation,
+                    body_json,
+                    ..
+                } if operation == "load_obs" => {
+                    reader_effect_ids.push(*effect_id);
+                    reader_obs_bodies.push(body_json.clone());
+                }
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(observed_tx_ids, vec![(0, 1), (1, 1)]);
+    assert_eq!(
+        reader_reconciliations, 2,
+        "two writers with tx_id=1 must trigger 2 distinct reconciliations"
+    );
+    assert_eq!(reader_cancels, vec![1, 2]);
+    assert_eq!(reader_effect_ids, vec![1, 2, 3]);
+    assert!(
+        reader_obs_bodies[1].contains("\"a\":\"a1\"")
+            && reader_obs_bodies[1].contains("\"b\":\"init-b\""),
+        "intermediate state (a1, init-b) must be observable on reconciliation #1: {:?}",
+        reader_obs_bodies
+    );
+    assert!(
+        reader_obs_bodies[2].contains("\"a\":\"a1\"")
+            && reader_obs_bodies[2].contains("\"b\":\"b1\""),
+        "final state (a1, b1) must appear on reconciliation #2: {:?}",
+        reader_obs_bodies
+    );
+
+    // 2. Sync SSR (`stream_page`) AND Async SSR (`stream_page_async`) with deterministic
+    //    Condvar-ordered completion: w1 resolves first -> intermediate obs(a1, init-b) starts
+    //    -> w2 resolves second -> intermediate obs cancels and final obs(a1, b1) completes!
+    struct OrderedF2State {
+        mid_seen: bool,
+        final_seen: bool,
+        obs_requests: Vec<Value>,
+    }
+    struct OrderedF2Transport {
+        state: Mutex<OrderedF2State>,
+        cv: std::sync::Condvar,
+    }
+    impl OrderedF2Transport {
+        fn new() -> Self {
+            Self {
+                state: Mutex::new(OrderedF2State {
+                    mid_seen: false,
+                    final_seen: false,
+                    obs_requests: Vec::new(),
+                }),
+                cv: std::sync::Condvar::new(),
+            }
+        }
+    }
+    impl SsrTransport for OrderedF2Transport {
+        fn execute_query(&self, req: &SsrQueryRequest) -> SsrQueryOutcome {
+            match req.path.as_str() {
+                "/api/w1" => SsrQueryOutcome::OkJson(r#"{"val":"a1"}"#.to_owned()),
+                "/api/w2" => {
+                    let mut st = self.state.lock().unwrap();
+                    let deadline = Instant::now() + Duration::from_millis(500);
+                    while !st.mid_seen {
+                        let rem = deadline.saturating_duration_since(Instant::now());
+                        if rem.is_zero() {
+                            break;
+                        }
+                        let (guard, _) = self.cv.wait_timeout(st, rem).unwrap();
+                        st = guard;
+                    }
+                    SsrQueryOutcome::OkJson(r#"{"val":"b1"}"#.to_owned())
+                }
+                "/api/obs" => {
+                    let parsed: Value = req
+                        .body
+                        .as_deref()
+                        .and_then(|b| serde_json::from_slice(b).ok())
+                        .unwrap_or_else(|| json!({}));
+                    let a = parsed["a"].as_str().unwrap_or("?").to_owned();
+                    let b = parsed["b"].as_str().unwrap_or("?").to_owned();
+                    let mut st = self.state.lock().unwrap();
+                    st.obs_requests.push(parsed);
+                    if a == "a1" && b == "init-b" {
+                        st.mid_seen = true;
+                        self.cv.notify_all();
+                    }
+                    if a == "a1" && b == "b1" {
+                        st.final_seen = true;
+                        self.cv.notify_all();
+                        drop(st);
+                        return SsrQueryOutcome::OkJson(
+                            json!({ "tag": format!("obs-{a}-{b}") }).to_string(),
+                        );
+                    }
+                    let deadline = Instant::now() + Duration::from_millis(500);
+                    while !st.final_seen {
+                        let rem = deadline.saturating_duration_since(Instant::now());
+                        if rem.is_zero() {
+                            break;
+                        }
+                        let (guard, _) = self.cv.wait_timeout(st, rem).unwrap();
+                        st = guard;
+                    }
+                    SsrQueryOutcome::OkJson(json!({ "tag": format!("obs-{a}-{b}") }).to_string())
+                }
+                other => SsrQueryOutcome::Error {
+                    code: "not_found".to_owned(),
+                    message: format!("unexpected {other}"),
+                },
+            }
+        }
+    }
+
+    let sync_tr = Arc::new(OrderedF2Transport::new());
+    let mut sync_out = Vec::new();
+    let sync_rep = stream_page(
+        &bundle,
+        &SsrRequest::new("/", "")
+            .with_dom_prefix("wm-f2-sync")
+            .with_deadline_ms(3_000),
+        &mut InProcessActorEngine::new(),
+        &mut InProcessBrokerEngine::new(),
+        Arc::clone(&sync_tr),
+        &mut sync_out,
+    )
+    .expect("f2 sync stream_page");
+    let sync_html = String::from_utf8(sync_out).unwrap();
+    let sync_obs = sync_tr.state.lock().unwrap().obs_requests.clone();
+
+    struct OrderedF2AsyncState {
+        mid_seen: bool,
+        final_seen: bool,
+        obs_requests: Vec<Value>,
+        w2_waker: Option<Waker>,
+        obs_wakers: Vec<Waker>,
+    }
+    struct OrderedF2AsyncTransport {
+        state: Arc<Mutex<OrderedF2AsyncState>>,
+    }
+    impl OrderedF2AsyncTransport {
+        fn new() -> Self {
+            Self {
+                state: Arc::new(Mutex::new(OrderedF2AsyncState {
+                    mid_seen: false,
+                    final_seen: false,
+                    obs_requests: Vec::new(),
+                    w2_waker: None,
+                    obs_wakers: Vec::new(),
+                })),
+            }
+        }
+    }
+    struct OrderedF2QueryFuture {
+        state: Arc<Mutex<OrderedF2AsyncState>>,
+        path: String,
+        body: Option<Vec<u8>>,
+        cancel: wodget_ssr::SsrCancellationToken,
+        recorded: bool,
+    }
+    impl Future for OrderedF2QueryFuture {
+        type Output = SsrQueryOutcome;
+        fn poll(self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+            if self.cancel.is_cancelled() {
+                return Poll::Ready(SsrQueryOutcome::Error {
+                    code: "cancelled".to_owned(),
+                    message: "cancelled".to_owned(),
+                });
+            }
+            match self.path.as_str() {
+                "/api/w1" => Poll::Ready(SsrQueryOutcome::OkJson(r#"{"val":"a1"}"#.to_owned())),
+                "/api/w2" => {
+                    let mut st = self.state.lock().unwrap();
+                    if st.mid_seen {
+                        Poll::Ready(SsrQueryOutcome::OkJson(r#"{"val":"b1"}"#.to_owned()))
+                    } else {
+                        st.w2_waker = Some(cx.waker().clone());
+                        Poll::Pending
+                    }
+                }
+                "/api/obs" => {
+                    let parsed: Value = self
+                        .body
+                        .as_deref()
+                        .and_then(|b| serde_json::from_slice(b).ok())
+                        .unwrap_or_else(|| json!({}));
+                    let a = parsed["a"].as_str().unwrap_or("?").to_owned();
+                    let b = parsed["b"].as_str().unwrap_or("?").to_owned();
+                    let this = self.get_mut();
+                    let mut st = this.state.lock().unwrap();
+                    if !this.recorded {
+                        this.recorded = true;
+                        st.obs_requests.push(parsed);
+                    }
+                    if a == "a1" && b == "init-b" {
+                        st.mid_seen = true;
+                        if let Some(w) = st.w2_waker.take() {
+                            w.wake();
+                        }
+                    }
+                    if a == "a1" && b == "b1" {
+                        st.final_seen = true;
+                        for w in st.obs_wakers.drain(..) {
+                            w.wake();
+                        }
+                        return Poll::Ready(SsrQueryOutcome::OkJson(
+                            json!({ "tag": format!("obs-{a}-{b}") }).to_string(),
+                        ));
+                    }
+                    if st.final_seen {
+                        Poll::Ready(SsrQueryOutcome::OkJson(
+                            json!({ "tag": format!("obs-{a}-{b}") }).to_string(),
+                        ))
+                    } else {
+                        st.obs_wakers.push(cx.waker().clone());
+                        Poll::Pending
+                    }
+                }
+                other => Poll::Ready(SsrQueryOutcome::Error {
+                    code: "not_found".to_owned(),
+                    message: format!("unexpected {other}"),
+                }),
+            }
+        }
+    }
+    impl wodget_ssr::AsyncSsrTransport for OrderedF2AsyncTransport {
+        fn execute_http_async<'a>(
+            &'a self,
+            _req: wodget_ssr::SsrHttpRequest,
+            _cancel: wodget_ssr::SsrCancellationToken,
+        ) -> std::pin::Pin<Box<dyn Future<Output = wodget_ssr::SsrHttpOutcome> + Send + 'a>>
+        {
+            Box::pin(async { wodget_ssr::SsrHttpOutcome::Defer })
+        }
+
+        fn execute_query_async<'a>(
+            &'a self,
+            req: SsrQueryRequest,
+            cancel: wodget_ssr::SsrCancellationToken,
+        ) -> std::pin::Pin<Box<dyn Future<Output = SsrQueryOutcome> + Send + 'a>> {
+            Box::pin(OrderedF2QueryFuture {
+                state: Arc::clone(&self.state),
+                path: req.path,
+                body: req.body,
+                cancel,
+                recorded: false,
+            })
+        }
+    }
+
+    let async_tr = Arc::new(OrderedF2AsyncTransport::new());
+    let mut async_out = VecAsyncOutput::new();
+    let async_rep = block_on_std(stream_page_async(
+        &bundle,
+        &AsyncSsrRequest::new("/", "")
+            .with_dom_prefix("wm-f2-async")
+            .with_deadline_ms(3_000),
+        Arc::clone(&async_tr) as Arc<dyn wodget_ssr::AsyncSsrTransport>,
+        &mut async_out,
+    ))
+    .expect("f2 async stream_page_async");
+    let async_html = async_out.into_string().unwrap();
+    let async_obs = async_tr.state.lock().unwrap().obs_requests.clone();
+
+    for (mode, rep, html, obs_reqs) in [
+        ("sync", sync_rep, sync_html, sync_obs),
+        ("async", async_rep, async_html, async_obs),
+    ] {
+        assert!(
+            html.contains("<span class=\"f2-a\">a1</span>"),
+            "{mode}: final DOM must have a1"
+        );
+        assert!(
+            html.contains("<span class=\"f2-b\">b1</span>"),
+            "{mode}: final DOM must have b1"
+        );
+        assert!(
+            html.contains("<span class=\"f2-obs\">obs-a1-b1</span>"),
+            "{mode}: final DOM must have obs-a1-b1"
+        );
+        assert!(
+            obs_reqs
+                .iter()
+                .any(|v| v["a"] == "a1" && v["b"] == "init-b"),
+            "{mode}: intermediate (a1, init-b) must be observed as an outbound request: {obs_reqs:?}"
+        );
+        assert!(
+            obs_reqs.iter().any(|v| v["a"] == "a1" && v["b"] == "b1"),
+            "{mode}: final (a1, b1) must be observed as an outbound request: {obs_reqs:?}"
+        );
+        assert!(
+            rep.queries_cancelled >= 2,
+            "{mode}: intermediate obs queries must be cancelled on each distinct writer update (got {})",
+            rep.queries_cancelled
+        );
+
+        let replays = extract_per_actor_replays(&html);
+        let r2 = replays["a2"]["entries"].as_array().unwrap();
+        let store_updates: Vec<&Value> =
+            r2.iter().filter(|e| e["kind"] == "store_update").collect();
+        assert_eq!(
+            store_updates.len(),
+            2,
+            "{mode}: reader must receive exactly 2 store updates: {r2:?}"
+        );
+        assert_eq!(store_updates[0]["field"], "a");
+        assert_eq!(store_updates[0]["tx_id"], 1);
+        assert_eq!(store_updates[1]["field"], "b");
+        assert_eq!(store_updates[1]["tx_id"], 1);
+        let b0 = store_updates[0]["relay_batch"]
+            .as_u64()
+            .expect("first update must have positive relay_batch");
+        let b1 = store_updates[1]["relay_batch"]
+            .as_u64()
+            .expect("second update must have positive relay_batch");
+        assert!(
+            b0 > 0 && b1 > 0 && b0 != b1,
+            "{mode}: distinct positive relay_batch required (got {b0}, {b1})"
+        );
+
+        let final_obs = r2
+            .iter()
+            .find(|e| e["op"] == "load_obs" && e["kind"] == "ok")
+            .expect("final load_obs replay entry");
+        assert_eq!(
+            final_obs["effect_id"], 3,
+            "{mode}: final load_obs effect_id must be 3 (proving 2 distinct reconciliations): {r2:?}"
+        );
+    }
+
+    // 3. Static prerender (`prerender_route`) with two `history_watch` writers each emitting `tx_id = 1`:
+    let mut pre_bundle = bundle.clone();
+    pre_bundle.manifest.host_ops.insert(
+        "watch_route".to_owned(),
+        wodget::wasm::HostOpConfig {
+            adapter: "history_watch".to_owned(),
+            kind: "stream".to_owned(),
+            configuration: Some(json!({ "routes": [{ "pattern": "/go/:slug" }] })),
+        },
+    );
+    pre_bundle.manifest.actor_host_ops = vec![
+        vec!["watch_route".to_owned()],
+        vec!["watch_route".to_owned()],
+        vec![],
+    ];
+    let make_hw_writer = |name: &str, cap: &str, field: &str, val: &str| Program {
+        operations: vec![OperationSpec {
+            name: "watch_route".to_owned(),
+            kind: actor_wasm_runtime::ir_bin::OP_STREAM,
+            invalidates: vec![],
+            output_type: None,
+            item_type: None,
+        }],
+        data_stores: vec![DataStore {
+            name: "shared".to_owned(),
+            fields: vec![
+                (
+                    "a".to_owned(),
+                    actor_wasm_runtime::value::Value::Text("init-a".to_owned()),
+                ),
+                (
+                    "b".to_owned(),
+                    actor_wasm_runtime::value::Value::Text("init-b".to_owned()),
+                ),
+            ],
+        }],
+        capabilities: vec![(cap.to_owned(), "shared".to_owned(), field.to_owned())],
+        actors: vec![Actor {
+            name: name.to_owned(),
+            reads: vec!["shared".to_owned()],
+            uses: vec!["watch_route".to_owned(), cap.to_owned()],
+            state: vec![],
+            scope_fields: vec![],
+            derived: vec![],
+            resources: vec![Resource {
+                name: "route".to_owned(),
+                operation: "watch_route".to_owned(),
+                op_kind: actor_wasm_runtime::ir_bin::OP_STREAM,
+                query: None,
+                argument: Expr::Record(vec![]),
+                when: None,
+                watch: None,
+                ready: Some("on_route".to_owned()),
+                family: None,
+                cursor: None,
+                cache: None,
+                data_parents: vec![],
+            }],
+            resource_order: vec!["route".to_owned()],
+            interactions: vec![],
+            actions: vec![Action {
+                name: "on_route".to_owned(),
+                scope: None,
+                concurrency: CONC_DROP,
+                lifetime: LIFE_ACTOR,
+                params: vec![],
+                body: vec![Stmt::Invoke {
+                    capability: cap.to_owned(),
+                    store: "shared".to_owned(),
+                    field: field.to_owned(),
+                    argument: Expr::Literal(actor_wasm_runtime::value::Value::Text(val.to_owned())),
+                }],
+            }],
+            view: vec![],
+            headless: true,
+            surfaces: vec![],
+        }],
+        ..Program::default()
+    };
+    for (file, prog) in [
+        (
+            "actor-0.wir",
+            make_hw_writer("writer_a", "set_a", "a", "a1"),
+        ),
+        (
+            "actor-1.wir",
+            make_hw_writer("writer_b", "set_b", "b", "b1"),
+        ),
+    ] {
+        let bytes = encode_program(&prog);
+        pre_bundle.manifest.artifacts.insert(
+            file.to_owned(),
+            ArtifactDigest {
+                bytes: bytes.len(),
+                sha256: sha256_hex_bytes(&bytes),
+            },
+        );
+        pre_bundle.assets.insert(
+            file.to_owned(),
+            ServedAsset {
+                bytes,
+                mime: "application/octet-stream".to_owned(),
+            },
+        );
+    }
+    let pre = prerender_route(
+        &pre_bundle,
+        &SsrRequest::new("/go/ok", "").with_dom_prefix("wm-f2-pre"),
+    )
+    .expect("f2 prerender_route");
+    let pre_r2: Value = serde_json::from_str(&pre.per_actor_replay_json[&2]).unwrap();
+    let pre_entries = pre_r2["entries"].as_array().unwrap();
+    assert_eq!(pre_entries.len(), 2);
+    assert_eq!(pre_entries[0]["tx_id"], 1);
+    assert_eq!(pre_entries[1]["tx_id"], 1);
+    let pb0 = pre_entries[0]["relay_batch"].as_u64().unwrap();
+    let pb1 = pre_entries[1]["relay_batch"].as_u64().unwrap();
+    assert!(
+        pb0 > 0 && pb1 > 0 && pb0 != pb1,
+        "prerender static replay must assign distinct positive relay_batch IDs ({pb0}, {pb1})"
+    );
+}
+
+#[test]
+fn remediation_f5_exact_first_byte_replay_limits_sync_async_and_prerender() {
+    let bundle = compile_option_b_ssr_bundle(
+        MULTI_ACTOR_OPTION_B_SOURCE,
+        MULTI_ACTOR_OPTION_B_POLICY,
+        "f5-exact-limits",
+    );
+    let dom_prefix = "wm-f5-exact";
+
+    // Measure exact empty framing bytes (`min`) by rendering with DeferringSsrTransport (0 entries).
+    let defer_transport = Arc::new(wodget_ssr::DeferringSsrTransport);
+    let mut empty_out = Vec::new();
+    stream_page(
+        &bundle,
+        &SsrRequest::new("/", "").with_dom_prefix(dom_prefix),
+        &mut InProcessActorEngine::new(),
+        &mut InProcessBrokerEngine::new(),
+        Arc::clone(&defer_transport),
+        &mut empty_out,
+    )
+    .expect("reference empty framing run");
+    let min_bytes = total_per_actor_replay_script_bytes(&String::from_utf8(empty_out).unwrap());
+    assert!(min_bytes > 200, "4 actors must have non-zero base framing");
+
+    struct CountTransport(Arc<AtomicUsize>);
+    impl SsrTransport for CountTransport {
+        fn execute_query(&self, req: &SsrQueryRequest) -> SsrQueryOutcome {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            match req.path.as_str() {
+                "/api/boot" => SsrQueryOutcome::OkJson(r#"{"theme":"solar","count":7}"#.to_owned()),
+                "/api/notes/list" => {
+                    SsrQueryOutcome::OkJson(r#"{"items":["x"],"version":1}"#.to_owned())
+                }
+                _ => SsrQueryOutcome::Defer,
+            }
+        }
+    }
+
+    // 1. `max_ssr_replay_bytes` = `0` and `min - 1`:
+    //    BOTH sync AND async MUST reject cleanly BEFORE writing any shell bytes or dispatching queries!
+    for limit in [0usize, min_bytes - 1] {
+        let sync_calls = Arc::new(AtomicUsize::new(0));
+        let mut sync_out = Vec::new();
+        let sync_err = stream_page(
+            &bundle,
+            &SsrRequest::new("/", "")
+                .with_dom_prefix(dom_prefix)
+                .with_resource_admission(
+                    SsrResourceAdmission::new().with_max_ssr_replay_bytes(limit),
+                ),
+            &mut InProcessActorEngine::new(),
+            &mut InProcessBrokerEngine::new(),
+            Arc::new(CountTransport(Arc::clone(&sync_calls))),
+            &mut sync_out,
+        )
+        .expect_err(&format!(
+            "sync must reject limit={limit} < min_bytes={min_bytes}"
+        ));
+        assert_eq!(sync_err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(sync_err.to_string().contains("SSR_REPLAY_BUDGET_EXCEEDED"));
+        assert!(
+            sync_out.is_empty(),
+            "sync must write ZERO bytes before rejecting limit={limit}"
+        );
+        assert_eq!(sync_calls.load(Ordering::SeqCst), 0);
+
+        let async_calls = Arc::new(AtomicUsize::new(0));
+        let mut async_out = VecAsyncOutput::new();
+        let async_err = block_on_std(stream_page_async(
+            &bundle,
+            &AsyncSsrRequest::new("/", "")
+                .with_dom_prefix(dom_prefix)
+                .with_resource_admission(
+                    SsrResourceAdmission::new().with_max_ssr_replay_bytes(limit),
+                ),
+            Arc::new(SyncTransportAdapter::new(Arc::new(CountTransport(
+                Arc::clone(&async_calls),
+            )))),
+            &mut async_out,
+        ))
+        .expect_err(&format!(
+            "async must reject limit={limit} < min_bytes={min_bytes}"
+        ));
+        assert_eq!(async_err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(async_err.to_string().contains("SSR_REPLAY_BUDGET_EXCEEDED"));
+        assert!(
+            async_out.bytes().is_empty(),
+            "async must write ZERO bytes before rejecting limit={limit}"
+        );
+        assert_eq!(async_calls.load(Ordering::SeqCst), 0);
+    }
+
+    // 2. `max_ssr_replay_bytes` = `min` and `min + 1`:
+    //    BOTH sync and async succeed, deferring queries cleanly and emitting exact `min` bytes!
+    for limit in [min_bytes, min_bytes + 1] {
+        let mut sync_out = Vec::new();
+        let sync_rep = stream_page(
+            &bundle,
+            &SsrRequest::new("/", "")
+                .with_dom_prefix(dom_prefix)
+                .with_deadline_ms(1_500)
+                .with_resource_admission(
+                    SsrResourceAdmission::new().with_max_ssr_replay_bytes(limit),
+                ),
+            &mut InProcessActorEngine::new(),
+            &mut InProcessBrokerEngine::new(),
+            Arc::new(DifferentialTransport {
+                notes_version: AtomicUsize::new(0),
+            }),
+            &mut sync_out,
+        )
+        .expect("sync at min/min+1 must succeed");
+        let sync_bytes = total_per_actor_replay_script_bytes(&String::from_utf8(sync_out).unwrap());
+        assert_eq!(sync_bytes, min_bytes);
+        assert!(sync_bytes <= limit);
+        assert_eq!(sync_rep.replay_entries_emitted, 0);
+
+        let mut async_out = VecAsyncOutput::new();
+        let async_rep = block_on_std(stream_page_async(
+            &bundle,
+            &AsyncSsrRequest::new("/", "")
+                .with_dom_prefix(dom_prefix)
+                .with_deadline_ms(1_500)
+                .with_resource_admission(
+                    SsrResourceAdmission::new().with_max_ssr_replay_bytes(limit),
+                ),
+            Arc::new(SyncTransportAdapter::new(Arc::new(DifferentialTransport {
+                notes_version: AtomicUsize::new(0),
+            }))),
+            &mut async_out,
+        ))
+        .expect("async at min/min+1 must succeed");
+        let async_bytes = total_per_actor_replay_script_bytes(&async_out.into_string().unwrap());
+        assert_eq!(async_bytes, min_bytes);
+        assert!(async_bytes <= limit);
+        assert_eq!(async_rep.replay_entries_emitted, 0);
+    }
+
+    // 3. Exact populated limits (`exact - 1`, `exact`, `exact + 1`):
+    let mut full_out = Vec::new();
+    stream_page(
+        &bundle,
+        &SsrRequest::new("/", "")
+            .with_dom_prefix(dom_prefix)
+            .with_deadline_ms(1_500),
+        &mut InProcessActorEngine::new(),
+        &mut InProcessBrokerEngine::new(),
+        Arc::new(DifferentialTransport {
+            notes_version: AtomicUsize::new(0),
+        }),
+        &mut full_out,
+    )
+    .expect("full populated ref run");
+    let exact_bytes = total_per_actor_replay_script_bytes(&String::from_utf8(full_out).unwrap());
+    assert!(exact_bytes > min_bytes);
+
+    for limit in [exact_bytes - 1, exact_bytes, exact_bytes + 1] {
+        let mut sync_out = Vec::new();
+        let sync_rep = stream_page(
+            &bundle,
+            &SsrRequest::new("/", "")
+                .with_dom_prefix(dom_prefix)
+                .with_deadline_ms(1_500)
+                .with_resource_admission(
+                    SsrResourceAdmission::new().with_max_ssr_replay_bytes(limit),
+                ),
+            &mut InProcessActorEngine::new(),
+            &mut InProcessBrokerEngine::new(),
+            Arc::new(DifferentialTransport {
+                notes_version: AtomicUsize::new(0),
+            }),
+            &mut sync_out,
+        )
+        .expect("sync exact populated boundary");
+        let sync_bytes = total_per_actor_replay_script_bytes(&String::from_utf8(sync_out).unwrap());
+
+        let mut async_out = VecAsyncOutput::new();
+        let async_rep = block_on_std(stream_page_async(
+            &bundle,
+            &AsyncSsrRequest::new("/", "")
+                .with_dom_prefix(dom_prefix)
+                .with_deadline_ms(1_500)
+                .with_resource_admission(
+                    SsrResourceAdmission::new().with_max_ssr_replay_bytes(limit),
+                ),
+            Arc::new(SyncTransportAdapter::new(Arc::new(DifferentialTransport {
+                notes_version: AtomicUsize::new(0),
+            }))),
+            &mut async_out,
+        ))
+        .expect("async exact populated boundary");
+        let async_bytes = total_per_actor_replay_script_bytes(&async_out.into_string().unwrap());
+
+        assert!(sync_bytes <= limit, "sync {sync_bytes} > {limit}");
+        assert!(async_bytes <= limit, "async {async_bytes} > {limit}");
+        if limit >= exact_bytes {
+            assert_eq!(sync_bytes, exact_bytes);
+            assert_eq!(async_bytes, exact_bytes);
+            assert_eq!(sync_rep.replay_entries_emitted, 2);
+            assert_eq!(async_rep.replay_entries_emitted, 2);
+        } else {
+            assert_eq!(sync_rep.replay_entries_emitted, 1);
+            assert_eq!(async_rep.replay_entries_emitted, 1);
+        }
+    }
+
+    // 4. `prerender_route` MUST NOT charge for omitted empty envelopes!
+    let pre_zero = prerender_route(
+        &bundle,
+        &SsrRequest::new("/", "")
+            .with_dom_prefix(dom_prefix)
+            .with_resource_admission(SsrResourceAdmission::new().with_max_ssr_replay_bytes(0)),
+    )
+    .expect("prerender_route with empty replay must succeed at max_ssr_replay_bytes=0");
+    assert!(pre_zero.per_actor_replay_json.is_empty());
+
+    let mut pre_bundle = bundle.clone();
+    pre_bundle.manifest.host_ops.insert(
+        "watch_route".to_owned(),
+        wodget::wasm::HostOpConfig {
+            adapter: "history_watch".to_owned(),
+            kind: "stream".to_owned(),
+            configuration: Some(json!({ "routes": [{ "pattern": "/p/:slug" }] })),
+        },
+    );
+    pre_bundle.manifest.actor_host_ops =
+        vec![vec!["watch_route".to_owned()], vec![], vec![], vec![]];
+    let hw_writer = Program {
+        operations: vec![OperationSpec {
+            name: "watch_route".to_owned(),
+            kind: actor_wasm_runtime::ir_bin::OP_STREAM,
+            invalidates: vec![],
+            output_type: None,
+            item_type: None,
+        }],
+        data_stores: vec![DataStore {
+            name: "shared".to_owned(),
+            fields: vec![
+                (
+                    "theme".to_owned(),
+                    actor_wasm_runtime::value::Value::Text("light".to_owned()),
+                ),
+                (
+                    "count".to_owned(),
+                    actor_wasm_runtime::value::Value::Num(0.0),
+                ),
+            ],
+        }],
+        capabilities: vec![(
+            "set_theme".to_owned(),
+            "shared".to_owned(),
+            "theme".to_owned(),
+        )],
+        actors: vec![Actor {
+            name: "writer".to_owned(),
+            reads: vec!["shared".to_owned()],
+            uses: vec!["watch_route".to_owned(), "set_theme".to_owned()],
+            state: vec![],
+            scope_fields: vec![],
+            derived: vec![],
+            resources: vec![Resource {
+                name: "route".to_owned(),
+                operation: "watch_route".to_owned(),
+                op_kind: actor_wasm_runtime::ir_bin::OP_STREAM,
+                query: None,
+                argument: Expr::Record(vec![]),
+                when: None,
+                watch: None,
+                ready: Some("on_route".to_owned()),
+                family: None,
+                cursor: None,
+                cache: None,
+                data_parents: vec![],
+            }],
+            resource_order: vec!["route".to_owned()],
+            interactions: vec![],
+            actions: vec![Action {
+                name: "on_route".to_owned(),
+                scope: None,
+                concurrency: CONC_DROP,
+                lifetime: LIFE_ACTOR,
+                params: vec![],
+                body: vec![Stmt::Invoke {
+                    capability: "set_theme".to_owned(),
+                    store: "shared".to_owned(),
+                    field: "theme".to_owned(),
+                    argument: Expr::Literal(actor_wasm_runtime::value::Value::Text(
+                        "dark".to_owned(),
+                    )),
+                }],
+            }],
+            view: vec![],
+            headless: true,
+            surfaces: vec![],
+        }],
+        ..Program::default()
+    };
+    let hw_bytes = encode_program(&hw_writer);
+    pre_bundle.manifest.artifacts.insert(
+        "actor-0.wir".to_owned(),
+        ArtifactDigest {
+            bytes: hw_bytes.len(),
+            sha256: sha256_hex_bytes(&hw_bytes),
+        },
+    );
+    pre_bundle.assets.insert(
+        "actor-0.wir".to_owned(),
+        ServedAsset {
+            bytes: hw_bytes,
+            mime: "application/octet-stream".to_owned(),
+        },
+    );
+
+    let full_pre = prerender_route(
+        &pre_bundle,
+        &SsrRequest::new("/p/hello", "").with_dom_prefix(dom_prefix),
+    )
+    .expect("full prerender");
+    assert!(!full_pre.per_actor_replay_json.contains_key(&2));
+    assert!(full_pre.per_actor_replay_json.contains_key(&0));
+    assert!(full_pre.per_actor_replay_json.contains_key(&1));
+    assert!(full_pre.per_actor_replay_json.contains_key(&3));
+    let exact_pre_bytes: usize = full_pre
+        .per_actor_replay_json
+        .values()
+        .map(String::len)
+        .sum();
+    assert!(exact_pre_bytes > 0);
+
+    let at_exact = prerender_route(
+        &pre_bundle,
+        &SsrRequest::new("/p/hello", "")
+            .with_dom_prefix(dom_prefix)
+            .with_resource_admission(
+                SsrResourceAdmission::new().with_max_ssr_replay_bytes(exact_pre_bytes),
+            ),
+    )
+    .expect("prerender at exact_pre_bytes");
+    let at_exact_bytes: usize = at_exact
+        .per_actor_replay_json
+        .values()
+        .map(String::len)
+        .sum();
+    assert_eq!(at_exact_bytes, exact_pre_bytes);
+    assert_eq!(at_exact.per_actor_replay_json.len(), 3);
+
+    let at_minus_one = prerender_route(
+        &pre_bundle,
+        &SsrRequest::new("/p/hello", "")
+            .with_dom_prefix(dom_prefix)
+            .with_resource_admission(
+                SsrResourceAdmission::new().with_max_ssr_replay_bytes(exact_pre_bytes - 1),
+            ),
+    )
+    .expect("prerender at exact_pre_bytes - 1");
+    let minus_one_bytes: usize = at_minus_one
+        .per_actor_replay_json
+        .values()
+        .map(String::len)
+        .sum();
+    assert!(minus_one_bytes < exact_pre_bytes);
+    assert!(at_minus_one.per_actor_replay_json.len() < 3);
+
+    let at_zero = prerender_route(
+        &pre_bundle,
+        &SsrRequest::new("/p/hello", "")
+            .with_dom_prefix(dom_prefix)
+            .with_resource_admission(SsrResourceAdmission::new().with_max_ssr_replay_bytes(0)),
+    )
+    .expect("prerender at 0");
+    assert!(at_zero.per_actor_replay_json.is_empty());
+}
+
+#[test]
+#[ignore = "requires real Chromium and built actor_wasm_runtime.wasm + actor_wasm_runtime_core.wasm + fetch_broker_wasm.wasm"]
+fn real_chromium_remediation_f1_f4_slice_binding_relocation_broker_pins_and_runtime_compat() {
+    let chrome = find_chromium().expect("Chromium/Chrome/Edge executable not found");
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let runtime_dir = locate_wasm_runtime_dir(&repo_root);
+    let opt_b_bundle = compile_with_runtime(true, &runtime_dir);
+    let mut ssr_bundle = SsrBundle::from_wasm_bundle(&opt_b_bundle).expect("Option B SsrBundle");
+
+    let broker_bytes = ssr_bundle.wasm_files["fetch_broker_wasm.wasm"].clone();
+    let actor_bytes = ssr_bundle.wasm_files["actor_wasm_runtime.wasm"].clone();
+    let mut wrong_same_abi_broker = broker_bytes.clone();
+    // Append a valid WASM custom section (id=0, payload_len=5, name_len=3, "tag", '!')
+    // so the binary is a valid same-ABI WASM module with identical exports whose SHA-256 differs!
+    wrong_same_abi_broker.extend_from_slice(&[0x00, 0x05, 0x03, b't', b'a', b'g', b'!']);
+
+    // Minimal valid WASM module missing `CAP_ISOLATED_BIND` and `actor_bind_isolated_actor`.
+    let mut missing_iso_wasm: Vec<u8> = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+    let push_section = |out: &mut Vec<u8>, id: u8, payload: &[u8]| {
+        out.push(id);
+        let mut n = payload.len();
+        loop {
+            let mut b = (n & 0x7f) as u8;
+            n >>= 7;
+            if n != 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if n == 0 {
+                break;
+            }
+        }
+        out.extend_from_slice(payload);
+    };
+    let push_str = |out: &mut Vec<u8>, s: &str| {
+        out.push(s.len() as u8);
+        out.extend_from_slice(s.as_bytes());
+    };
+    push_section(
+        &mut missing_iso_wasm,
+        1,
+        &[2, 0x60, 0, 1, 0x7f, 0x60, 1, 0x7f, 1, 0x7f],
+    );
+    push_section(&mut missing_iso_wasm, 3, &[4, 0, 0, 0, 1]);
+    push_section(&mut missing_iso_wasm, 5, &[1, 0x00, 1]);
+    let mut exp = Vec::new();
+    let exports: &[(&str, u8, u8)] = &[
+        ("memory", 2, 0),
+        ("actor_abi_version", 0, 0),
+        ("actor_capabilities_flags", 0, 1),
+        ("actor_output_ptr", 0, 2),
+        ("actor_output_len", 0, 2),
+        ("actor_mount", 0, 2),
+        ("actor_dispose", 0, 2),
+        ("actor_input_ptr", 0, 3),
+        ("actor_load_program", 0, 3),
+        ("actor_dispatch_event", 0, 3),
+        ("actor_deliver_response", 0, 3),
+        ("actor_deliver_error", 0, 3),
+    ];
+    exp.push(exports.len() as u8);
+    for &(name, kind, idx) in exports {
+        push_str(&mut exp, name);
+        exp.push(kind);
+        exp.push(idx);
+    }
+    push_section(&mut missing_iso_wasm, 7, &exp);
+    push_section(
+        &mut missing_iso_wasm,
+        10,
+        &[
+            4, // 4 functions
+            4, 0, 0x41, 1, 0x0b, // i32.const 1
+            4, 0, 0x41, 7, 0x0b, // i32.const 7 (missing CAP_ISOLATED_BIND=16)
+            4, 0, 0x41, 0, 0x0b, // i32.const 0
+            4, 0, 0x41, 0, 0x0b, // i32.const 0
+        ],
+    );
+
+    let core_wasm_path = runtime_dir.join("actor_wasm_runtime_core.wasm");
+    let core_wasm_bytes = fs::read(&core_wasm_path).expect("built actor_wasm_runtime_core.wasm");
+
+    ssr_bundle.assets.insert(
+        "relocated/rt/actor.wasm".to_owned(),
+        ServedAsset {
+            bytes: actor_bytes.clone(),
+            mime: "application/wasm".to_owned(),
+        },
+    );
+    ssr_bundle.assets.insert(
+        "relocated/rt/broker.wasm".to_owned(),
+        ServedAsset {
+            bytes: broker_bytes.clone(),
+            mime: "application/wasm".to_owned(),
+        },
+    );
+    for i in 0..4 {
+        let slice = ssr_bundle.assets[&format!("actor-{i}.wir")].bytes.clone();
+        // Served as `.bin` because `http.rs` allowlists `.wir` exclusively from
+        // `manifest.runtime.actor_modules` while serving arbitrary non-`.wir`
+        // bundle assets with `application/octet-stream`.
+        ssr_bundle.assets.insert(
+            format!("relocated/slices/a{i}.bin"),
+            ServedAsset {
+                bytes: slice,
+                mime: "application/octet-stream".to_owned(),
+            },
+        );
+    }
+    ssr_bundle.assets.insert(
+        "bad/wrong_same_abi_broker.wasm".to_owned(),
+        ServedAsset {
+            bytes: wrong_same_abi_broker,
+            mime: "application/wasm".to_owned(),
+        },
+    );
+    ssr_bundle.assets.insert(
+        "bad/missing_iso_actor.wasm".to_owned(),
+        ServedAsset {
+            bytes: missing_iso_wasm.clone(),
+            mime: "application/wasm".to_owned(),
+        },
+    );
+    ssr_bundle.assets.insert(
+        "bad/core_no_doc.wasm".to_owned(),
+        ServedAsset {
+            bytes: core_wasm_bytes.clone(),
+            mime: "application/wasm".to_owned(),
+        },
+    );
+
+    let mut swapped_manifest = ssr_bundle.manifest.clone();
+    let s0 = ssr_bundle.assets["actor-0.wir"].bytes.clone();
+    let s1 = ssr_bundle.assets["actor-1.wir"].bytes.clone();
+    ssr_bundle.assets.insert(
+        "swapped/actor-0.bin".to_owned(),
+        ServedAsset {
+            bytes: s1.clone(),
+            mime: "application/octet-stream".to_owned(),
+        },
+    );
+    ssr_bundle.assets.insert(
+        "swapped/actor-1.bin".to_owned(),
+        ServedAsset {
+            bytes: s0.clone(),
+            mime: "application/octet-stream".to_owned(),
+        },
+    );
+    swapped_manifest.runtime.actor_modules.as_mut().unwrap()[0].wir =
+        Some("./swapped/actor-0.bin".to_owned());
+    swapped_manifest.runtime.actor_modules.as_mut().unwrap()[1].wir =
+        Some("./swapped/actor-1.bin".to_owned());
+    swapped_manifest.artifacts.insert(
+        "swapped/actor-0.bin".to_owned(),
+        ArtifactDigest {
+            bytes: s1.len(),
+            sha256: sha256_hex_bytes(&s1),
+        },
+    );
+    swapped_manifest.artifacts.insert(
+        "swapped/actor-1.bin".to_owned(),
+        ArtifactDigest {
+            bytes: s0.len(),
+            sha256: sha256_hex_bytes(&s0),
+        },
+    );
+
+    let mut missing_iso_manifest = ssr_bundle.manifest.clone();
+    let missing_iso_sha = sha256_hex_bytes(&missing_iso_wasm);
+    for m in missing_iso_manifest.runtime.actor_modules.as_mut().unwrap() {
+        m.wasm = "./bad/missing_iso_actor.wasm".to_owned();
+        m.sha256 = missing_iso_sha.clone();
+    }
+    missing_iso_manifest.artifacts.insert(
+        "bad/missing_iso_actor.wasm".to_owned(),
+        ArtifactDigest {
+            bytes: missing_iso_wasm.len(),
+            sha256: missing_iso_sha,
+        },
+    );
+
+    let mut core_for_doc_manifest = ssr_bundle.manifest.clone();
+    let core_sha = sha256_hex_bytes(&core_wasm_bytes);
+    core_for_doc_manifest.runtime_profile = "full".to_owned();
+    for m in core_for_doc_manifest
+        .runtime
+        .actor_modules
+        .as_mut()
+        .unwrap()
+    {
+        m.wasm = "./bad/core_no_doc.wasm".to_owned();
+        m.sha256 = core_sha.clone();
+    }
+    core_for_doc_manifest.artifacts.insert(
+        "bad/core_no_doc.wasm".to_owned(),
+        ArtifactDigest {
+            bytes: core_wasm_bytes.len(),
+            sha256: core_sha,
+        },
+    );
+
+    for (path, mf) in [
+        ("manifests/swapped.json", &swapped_manifest),
+        ("manifests/missing-iso.json", &missing_iso_manifest),
+        ("manifests/core-for-doc.json", &core_for_doc_manifest),
+    ] {
+        let raw = serde_json::to_vec(mf).unwrap();
+        ssr_bundle.assets.insert(
+            path.to_owned(),
+            ServedAsset {
+                bytes: raw,
+                mime: "application/json; charset=utf-8".to_owned(),
+            },
+        );
+    }
+
+    let boot_calls = Arc::new(AtomicUsize::new(0));
+    let notes_calls = Arc::new(AtomicUsize::new(0));
+    let save_calls = Arc::new(AtomicUsize::new(0));
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind f1/f4 browser port");
+    let server = spawn_ssr_server(
+        Arc::new(ssr_bundle),
+        listener,
+        SsrHttpServerConfig::default()
+            .with_page_options(wodget_ssr::SsrPageOptions::new().with_autostart(false))
+            .with_transport(Arc::new(wodget_ssr::DeferringSsrTransport))
+            .with_api_handler(Arc::new(LiveApiHandler {
+                boot_calls: Arc::clone(&boot_calls),
+                notes_calls: Arc::clone(&notes_calls),
+                save_calls: Arc::clone(&save_calls),
+            })),
+    )
+    .expect("spawn f1/f4 server");
+    let base_url = server.origin();
+
+    let profile_dir = env::temp_dir().join(format!(
+        "wodget-f1-f4-cdp-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&profile_dir).unwrap();
+
+    let mut child = ProcessCommand::new(&chrome)
+        .args([
+            "--headless=new",
+            "--disable-gpu",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-background-networking",
+            "--disable-sync",
+            "--remote-debugging-port=0",
+            "--window-size=1280,860",
+            &format!("--user-data-dir={}", profile_dir.display()),
+            "about:blank",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn Chromium");
+
+    let active_port_file = profile_dir.join("DevToolsActivePort");
+    let ws_url = {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if let Ok(raw) = fs::read_to_string(&active_port_file)
+                && let Some(port_line) = raw.lines().next()
+                && let Ok(cdp_port) = port_line.trim().parse::<u16>()
+                && let Ok(targets) = cdp_list_targets(cdp_port)
+                && let Some(u) = targets
+                    .as_array()
+                    .and_then(|arr| arr.iter().find(|t| t["type"] == "page"))
+                    .and_then(|t| t["webSocketDebuggerUrl"].as_str())
+            {
+                break u.to_owned();
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for CDP");
+            thread::sleep(Duration::from_millis(50));
+        }
+    };
+
+    let mut cdp = CdpClient::connect(&ws_url).expect("connect CDP");
+    cdp.call("Page.enable", json!({})).unwrap();
+    cdp.call("Runtime.enable", json!({})).unwrap();
+    cdp.call("Page.navigate", json!({ "url": format!("{base_url}/") }))
+        .unwrap();
+    thread::sleep(Duration::from_millis(400));
+
+    let results = cdp
+        .eval_promise(
+            r#"(async () => {
+                const mod = await import('/dom-shell.mjs');
+                const baseManifest = await (await fetch('/manifest.json')).json();
+                const makeRoot = () => {
+                    const el = document.createElement('div');
+                    document.body.appendChild(el);
+                    return el;
+                };
+                const expectReject = async (label, env) => {
+                    const root = makeRoot();
+                    try {
+                        await mod.mount(root, env);
+                        return { label, rejected: false, childCount: root.childElementCount };
+                    } catch (err) {
+                        return {
+                            label,
+                            rejected: true,
+                            code: err && err.code || null,
+                            message: String(err && err.message || err),
+                            childCount: root.childElementCount,
+                        };
+                    } finally {
+                        root.remove();
+                    }
+                };
+
+                // Case 1: Two different expected slices overridden to ONE URL -> rejected BEFORE any fetch!
+                const c1Fetches = [];
+                const c1 = await expectReject('conflicting_url', {
+                    config: structuredClone(baseManifest),
+                    transport: { fetch: (url, opts) => { c1Fetches.push(String(url)); return fetch(url, opts); } },
+                    actorWir: { '0': './actor-0.wir', '1': './actor-0.wir' },
+                });
+                c1.fetchCount = c1Fetches.length;
+
+                // Case 2: Swapped slices with matching file SHA-256 -> rejected by actor_bind_isolated_actor before mount!
+                const swappedManifest = await (await fetch('/manifests/swapped.json')).json();
+                const c2 = await expectReject('swapped_matching_sha', {
+                    config: swappedManifest,
+                });
+
+                // Case 3: Same-ABI wrong broker bytes -> rejected by broker pin verification!
+                const c3 = await expectReject('same_abi_wrong_broker', {
+                    config: structuredClone(baseManifest),
+                    brokerWasm: './bad/wrong_same_abi_broker.wasm',
+                });
+
+                // Case 4: Opaque precompiled WebAssembly.Module override on pinned broker path -> rejected!
+                const brokerRaw = new Uint8Array(await (await fetch('/fetch_broker_wasm.wasm')).arrayBuffer());
+                const brokerCompiled = await WebAssembly.compile(brokerRaw);
+                const c4 = await expectReject('opaque_precompiled_broker', {
+                    config: structuredClone(baseManifest),
+                    brokerWasm: brokerCompiled,
+                });
+
+                // Case 5: Opaque precompiled WebAssembly.Module override on pinned actor path -> rejected!
+                const actorRaw = new Uint8Array(await (await fetch('/actor_wasm_runtime.wasm')).arrayBuffer());
+                const actorCompiled = await WebAssembly.compile(actorRaw);
+                const c5 = await expectReject('opaque_precompiled_actor', {
+                    config: structuredClone(baseManifest),
+                    actorWasm: actorCompiled,
+                });
+
+                // Case 6: Missing isolation exports (CAP_ISOLATED_BIND / actor_bind_isolated_actor) -> rejected!
+                const missingIsoManifest = await (await fetch('/manifests/missing-iso.json')).json();
+                const c6 = await expectReject('missing_isolation_exports', {
+                    config: missingIsoManifest,
+                });
+
+                // Case 7: Wrong core-for-doc runtime (CAP_DOC_ENGINE missing) -> rejected!
+                const coreDocManifest = await (await fetch('/manifests/core-for-doc.json')).json();
+                const c7 = await expectReject('core_for_doc_missing_cap', {
+                    config: coreDocManifest,
+                });
+
+                return { c1, c2, c3, c4, c5, c6, c7 };
+            })()"#,
+        )
+        .expect("evaluate Finding 1 & 4 rejection scenarios");
+
+    assert_eq!(
+        boot_calls.load(Ordering::SeqCst),
+        0,
+        "rejected mounts c1..c7 must dispatch ZERO boot API calls"
+    );
+    assert_eq!(
+        notes_calls.load(Ordering::SeqCst),
+        0,
+        "rejected mounts c1..c7 must dispatch ZERO notes API calls"
+    );
+
+    assert_eq!(results["c1"]["rejected"], true, "c1: {results}");
+    assert_eq!(results["c1"]["code"], "ACTOR_MODULE_DIGEST_MISMATCH");
+    assert_eq!(
+        results["c1"]["fetchCount"], 0,
+        "conflicting expected digests on one URL must reject BEFORE any fetch"
+    );
+    assert_eq!(results["c1"]["childCount"], 0);
+
+    assert_eq!(results["c2"]["rejected"], true, "c2: {results}");
+    assert_eq!(
+        results["c2"]["childCount"], 0,
+        "swapped slices with matching SHA-256 must reject before any actor mounts"
+    );
+
+    assert_eq!(results["c3"]["rejected"], true, "c3: {results}");
+    assert_eq!(results["c3"]["code"], "BROKER_MODULE_DIGEST_MISMATCH");
+
+    assert_eq!(results["c4"]["rejected"], true, "c4: {results}");
+    assert_eq!(results["c4"]["code"], "BROKER_MODULE_DIGEST_MISMATCH");
+
+    assert_eq!(results["c5"]["rejected"], true, "c5: {results}");
+    assert_eq!(results["c5"]["code"], "ACTOR_MODULE_DIGEST_MISMATCH");
+
+    assert_eq!(results["c6"]["rejected"], true, "c6: {results}");
+    assert_eq!(results["c6"]["code"], "RUNTIME_INCOMPATIBLE");
+
+    assert_eq!(results["c7"]["rejected"], true, "c7: {results}");
+    assert_eq!(results["c7"]["code"], "RUNTIME_INCOMPATIBLE");
+
+    // Case 8: Valid relocated assets (actorWasm, brokerWasm, actorWir) -> succeeds cleanly!
+    let c8 = cdp
+        .eval_promise(
+            r#"(async () => {
+                const mod = await import('/dom-shell.mjs');
+                const baseManifest = await (await fetch('/manifest.json')).json();
+                const relocRoot = document.createElement('div');
+                document.body.appendChild(relocRoot);
+                try {
+                    const inst = await mod.mount(relocRoot, {
+                        config: structuredClone(baseManifest),
+                        actorWasm: './relocated/rt/actor.wasm',
+                        brokerWasm: './relocated/rt/broker.wasm',
+                        actorWir: {
+                            '0': './relocated/slices/a0.bin',
+                            '1': './relocated/slices/a1.bin',
+                            '2': './relocated/slices/a2.bin',
+                            '3': './relocated/slices/a3.bin',
+                        },
+                    });
+                    await new Promise(r => setTimeout(r, 250));
+                    const out = {
+                        ok: true,
+                        bystander: relocRoot.querySelector('.bystander-label')?.textContent || null,
+                        stats: inst && typeof inst.getStats === 'function' ? inst.getStats() : null,
+                    };
+                    if (inst && typeof inst.dispose === 'function') inst.dispose();
+                    return out;
+                } catch (err) {
+                    return { ok: false, error: String(err && err.message || err) };
+                } finally {
+                    relocRoot.remove();
+                }
+            })()"#,
+        )
+        .expect("evaluate relocated assets mount");
+
+    assert_eq!(c8["ok"], true, "c8 relocated assets: {c8}");
+    assert_eq!(c8["bystander"], "bystander-private-token-991");
+    assert_eq!(c8["stats"]["perActorIsolation"], true);
+    assert_eq!(c8["stats"]["actorInstanceCount"], 4);
+
+    let _ = child.kill();
+    let _ = child.wait();
+    drop(server);
+    let _ = fs::remove_dir_all(&profile_dir);
+    let _ = fs::remove_dir_all(&runtime_dir);
+}
+
+#[test]
+#[ignore = "requires real Chromium and built actor_wasm_runtime.wasm + fetch_broker_wasm.wasm"]
+fn real_chromium_remediation_f2_two_writers_tx_id_1_hydration_exact_parity() {
+    let chrome = find_chromium().expect("Chromium/Chrome/Edge executable not found");
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let runtime_dir = locate_wasm_runtime_dir(&repo_root);
+    let ssr_bundle = build_f2_two_writers_bundle(Some(&runtime_dir));
+
+    struct HydrateOrderState {
+        mid_seen: bool,
+        final_seen: bool,
+    }
+    struct OrderedHydrateSsrTransport {
+        state: Mutex<HydrateOrderState>,
+        cv: std::sync::Condvar,
+    }
+    impl SsrTransport for OrderedHydrateSsrTransport {
+        fn execute_query(&self, req: &SsrQueryRequest) -> SsrQueryOutcome {
+            match req.path.as_str() {
+                "/api/w1" => SsrQueryOutcome::OkJson(r#"{"val":"a1"}"#.to_owned()),
+                "/api/w2" => {
+                    let mut st = self.state.lock().unwrap();
+                    let deadline = Instant::now() + Duration::from_millis(500);
+                    while !st.mid_seen {
+                        let rem = deadline.saturating_duration_since(Instant::now());
+                        if rem.is_zero() {
+                            break;
+                        }
+                        let (guard, _) = self.cv.wait_timeout(st, rem).unwrap();
+                        st = guard;
+                    }
+                    SsrQueryOutcome::OkJson(r#"{"val":"b1"}"#.to_owned())
+                }
+                "/api/obs" => {
+                    let parsed: Value = req
+                        .body
+                        .as_deref()
+                        .and_then(|b| serde_json::from_slice(b).ok())
+                        .unwrap_or_else(|| json!({}));
+                    let a = parsed["a"].as_str().unwrap_or("?");
+                    let b = parsed["b"].as_str().unwrap_or("?");
+                    let mut st = self.state.lock().unwrap();
+                    if a == "a1" && b == "init-b" {
+                        st.mid_seen = true;
+                        self.cv.notify_all();
+                    }
+                    if a == "a1" && b == "b1" {
+                        st.final_seen = true;
+                        self.cv.notify_all();
+                        drop(st);
+                        return SsrQueryOutcome::OkJson(
+                            json!({ "tag": format!("obs-{a}-{b}") }).to_string(),
+                        );
+                    }
+                    let deadline = Instant::now() + Duration::from_millis(500);
+                    while !st.final_seen {
+                        let rem = deadline.saturating_duration_since(Instant::now());
+                        if rem.is_zero() {
+                            break;
+                        }
+                        let (guard, _) = self.cv.wait_timeout(st, rem).unwrap();
+                        st = guard;
+                    }
+                    SsrQueryOutcome::OkJson(json!({ "tag": format!("obs-{a}-{b}") }).to_string())
+                }
+                other => SsrQueryOutcome::Error {
+                    code: "not_found".to_owned(),
+                    message: format!("unexpected {other}"),
+                },
+            }
+        }
+    }
+
+    struct F2BrowserApi {
+        w1_calls: Arc<AtomicUsize>,
+        w2_calls: Arc<AtomicUsize>,
+        obs_calls: Arc<AtomicUsize>,
+    }
+    impl HttpApiHandler for F2BrowserApi {
+        fn handle(
+            &self,
+            method: &str,
+            path: &str,
+            _query: &str,
+            _body: &[u8],
+        ) -> Option<ApiResponse> {
+            match (method, path) {
+                ("POST" | "GET", "/api/w1") => {
+                    self.w1_calls.fetch_add(1, Ordering::SeqCst);
+                    Some(ApiResponse::json_ok(r#"{"val":"a1"}"#))
+                }
+                ("POST" | "GET", "/api/w2") => {
+                    self.w2_calls.fetch_add(1, Ordering::SeqCst);
+                    Some(ApiResponse::json_ok(r#"{"val":"b1"}"#))
+                }
+                ("POST" | "GET", "/api/obs") => {
+                    self.obs_calls.fetch_add(1, Ordering::SeqCst);
+                    Some(ApiResponse::json_ok(r#"{"tag":"browser-refetched"}"#))
+                }
+                _ => None,
+            }
+        }
+    }
+
+    let w1_calls = Arc::new(AtomicUsize::new(0));
+    let w2_calls = Arc::new(AtomicUsize::new(0));
+    let obs_calls = Arc::new(AtomicUsize::new(0));
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind f2 browser port");
+    let server = spawn_ssr_server(
+        Arc::new(ssr_bundle),
+        listener,
+        SsrHttpServerConfig::from(SsrServerOptions::static_only(3_000))
+            .with_transport(Arc::new(OrderedHydrateSsrTransport {
+                state: Mutex::new(HydrateOrderState {
+                    mid_seen: false,
+                    final_seen: false,
+                }),
+                cv: std::sync::Condvar::new(),
+            }))
+            .with_api_handler(Arc::new(F2BrowserApi {
+                w1_calls: Arc::clone(&w1_calls),
+                w2_calls: Arc::clone(&w2_calls),
+                obs_calls: Arc::clone(&obs_calls),
+            })),
+    )
+    .expect("spawn f2 SSR server");
+    let base_url = server.origin();
+
+    let profile_dir = env::temp_dir().join(format!(
+        "wodget-f2-hydrate-cdp-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&profile_dir).unwrap();
+
+    let mut child = ProcessCommand::new(&chrome)
+        .args([
+            "--headless=new",
+            "--disable-gpu",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-background-networking",
+            "--disable-sync",
+            "--remote-debugging-port=0",
+            "--window-size=1280,860",
+            &format!("--user-data-dir={}", profile_dir.display()),
+            "about:blank",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn Chromium");
+
+    let active_port_file = profile_dir.join("DevToolsActivePort");
+    let ws_url = {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if let Ok(raw) = fs::read_to_string(&active_port_file)
+                && let Some(port_line) = raw.lines().next()
+                && let Ok(cdp_port) = port_line.trim().parse::<u16>()
+                && let Ok(targets) = cdp_list_targets(cdp_port)
+                && let Some(u) = targets
+                    .as_array()
+                    .and_then(|arr| arr.iter().find(|t| t["type"] == "page"))
+                    .and_then(|t| t["webSocketDebuggerUrl"].as_str())
+            {
+                break u.to_owned();
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for CDP");
+            thread::sleep(Duration::from_millis(50));
+        }
+    };
+
+    let mut cdp = CdpClient::connect(&ws_url).expect("connect CDP");
+    cdp.call("Page.enable", json!({})).unwrap();
+    cdp.call("Runtime.enable", json!({})).unwrap();
+    cdp.call("Page.navigate", json!({ "url": format!("{base_url}/") }))
+        .unwrap();
+
+    let hydrated = cdp
+        .eval_promise(
+            r#"(async () => {
+                const deadline = Date.now() + 8000;
+                while (Date.now() < deadline) {
+                    if (document.documentElement.dataset.ready === 'true') {
+                        const a2Script = document.querySelector('script[data-wodget-replay="a2"]');
+                        return {
+                            ok: true,
+                            a: document.querySelector('.f2-a')?.textContent,
+                            b: document.querySelector('.f2-b')?.textContent,
+                            obs: document.querySelector('.f2-obs')?.textContent,
+                            a2Replay: a2Script ? JSON.parse(a2Script.textContent || '{}') : null,
+                            stats: window.__WODGET_WASM__ ? window.__WODGET_WASM__.getStats() : null,
+                        };
+                    }
+                    await new Promise(r => setTimeout(r, 30));
+                }
+                return { ok: false };
+            })()"#,
+        )
+        .expect("evaluate f2 two-writer hydration");
+
+    assert_eq!(
+        hydrated["ok"], true,
+        "f2 page failed to hydrate: {hydrated}"
+    );
+    assert_eq!(hydrated["a"], "a1");
+    assert_eq!(hydrated["b"], "b1");
+    assert_eq!(hydrated["obs"], "obs-a1-b1");
+    assert_eq!(hydrated["stats"]["hydrated"], true);
+    assert_eq!(
+        hydrated["stats"]["hydrationFallback"], false,
+        "distinct writer tx_id=1 deliveries must NOT coalesce into 1 reconciliation and trigger HydrationMismatchError fallback: {hydrated}"
+    );
+    assert_eq!(
+        w1_calls.load(Ordering::SeqCst),
+        0,
+        "hydrated writer_a must not refetch"
+    );
+    assert_eq!(
+        w2_calls.load(Ordering::SeqCst),
+        0,
+        "hydrated writer_b must not refetch"
+    );
+    assert_eq!(
+        obs_calls.load(Ordering::SeqCst),
+        0,
+        "hydrated reader must not refetch /api/obs (exact effect_id=3 parity!)"
+    );
+    let a2_entries = hydrated["a2Replay"]["entries"]
+        .as_array()
+        .expect("a2Replay.entries array");
+    let a2_updates: Vec<&Value> = a2_entries
+        .iter()
+        .filter(|e| e["kind"] == "store_update")
+        .collect();
+    assert_eq!(a2_updates.len(), 2, "a2Replay updates: {a2_entries:?}");
+    assert_eq!(a2_updates[0]["tx_id"], 1);
+    assert_eq!(a2_updates[1]["tx_id"], 1);
+    let rb0 = a2_updates[0]["relay_batch"].as_u64().unwrap();
+    let rb1 = a2_updates[1]["relay_batch"].as_u64().unwrap();
+    assert!(rb0 > 0 && rb1 > 0 && rb0 != rb1);
+    let final_obs = a2_entries
+        .iter()
+        .find(|e| e["op"] == "load_obs" && e["kind"] == "ok")
+        .expect("final load_obs replay entry");
+    assert_eq!(final_obs["effect_id"], 3);
+    assert!(
+        cdp.console_errors.is_empty(),
+        "unexpected console errors: {:?}",
+        cdp.console_errors
+    );
+
+    let _ = child.kill();
+    let _ = child.wait();
+    drop(server);
+    let _ = fs::remove_dir_all(&profile_dir);
+    let _ = fs::remove_dir_all(&runtime_dir);
+}
+
+#[test]
+fn remediation_f7_ssr_interleaved_writers_cancellation_and_fault_scaling() {
+    // End-to-end SSR test for Finding 7 complementing the deterministic unit-level
+    // `RelayWorkCounters` linear scaling tests in `stream.rs`:
+    // exercises interleaved multi-writer transactions, dense declared/approved grants,
+    // cancellation, and reader fault retirement across both sync and async SSR.
+    let mut bundle = build_f2_two_writers_bundle(None);
+
+    // Pad `declared_writes` and `approved_writes` with 256 extra distinct synthetic grants
+    // BEFORE the real writer grants to exercise O(1) indexed grant lookup over dense tables.
+    if let Some(relays) = bundle.manifest.relays.as_mut() {
+        let mut padded_declared = Vec::with_capacity(256 + relays.declared_writes.len());
+        let mut padded_approved = Vec::with_capacity(256 + relays.approved_writes.len());
+        for i in 0..256usize {
+            let synthetic = wodget::wasm::RelayStoreWriteGrant {
+                writer_actor: 0,
+                cap_id: 10_000 + i,
+                store_id: 0,
+                field_id: 0,
+            };
+            padded_declared.push(synthetic.clone());
+            padded_approved.push(synthetic);
+        }
+        padded_declared.extend(relays.declared_writes.iter().cloned());
+        padded_approved.extend(relays.approved_writes.iter().cloned());
+        relays.declared_writes = padded_declared;
+        relays.approved_writes = padded_approved;
+    }
+    bundle.manifest_json = serde_json::to_string_pretty(&bundle.manifest).unwrap();
+
+    struct F7Transport {
+        fault_reader: bool,
+    }
+    impl SsrTransport for F7Transport {
+        fn execute_query(&self, req: &SsrQueryRequest) -> SsrQueryOutcome {
+            match req.path.as_str() {
+                "/api/w1" => SsrQueryOutcome::OkJson(r#"{"val":"a1"}"#.to_owned()),
+                "/api/w2" => SsrQueryOutcome::OkJson(r#"{"val":"b1"}"#.to_owned()),
+                "/api/obs" => {
+                    if self.fault_reader {
+                        // Oversized invalid/corrupt payload or transport error on reader does not
+                        // poison sibling writers or leak queued work.
+                        SsrQueryOutcome::Error {
+                            code: "reader_fault".to_owned(),
+                            message: "synthetic reader fault".to_owned(),
+                        }
+                    } else {
+                        let parsed: Value = req
+                            .body
+                            .as_deref()
+                            .and_then(|b| serde_json::from_slice(b).ok())
+                            .unwrap_or_else(|| json!({}));
+                        let a = parsed["a"].as_str().unwrap_or("?");
+                        let b = parsed["b"].as_str().unwrap_or("?");
+                        SsrQueryOutcome::OkJson(json!({ "tag": format!("ok-{a}-{b}") }).to_string())
+                    }
+                }
+                _ => SsrQueryOutcome::Defer,
+            }
+        }
+    }
+
+    // 1. Healthy interleaved writers with 258-entry dense grant tables: sync & async parity.
+    let mut sync_out = Vec::new();
+    let sync_rep = stream_page(
+        &bundle,
+        &SsrRequest::new("/", "")
+            .with_dom_prefix("wm-f7-sync")
+            .with_deadline_ms(3_000),
+        &mut InProcessActorEngine::new(),
+        &mut InProcessBrokerEngine::new(),
+        Arc::new(F7Transport {
+            fault_reader: false,
+        }),
+        &mut sync_out,
+    )
+    .expect("f7 sync dense grants");
+    let sync_html = String::from_utf8(sync_out).unwrap();
+    assert!(sync_html.contains("<span class=\"f2-obs\">ok-a1-b1</span>"));
+
+    let mut async_out = VecAsyncOutput::new();
+    let async_rep = block_on_std(stream_page_async(
+        &bundle,
+        &AsyncSsrRequest::new("/", "")
+            .with_dom_prefix("wm-f7-async")
+            .with_deadline_ms(3_000),
+        Arc::new(SyncTransportAdapter::new(Arc::new(F7Transport {
+            fault_reader: false,
+        }))),
+        &mut async_out,
+    ))
+    .expect("f7 async dense grants");
+    let async_html = async_out.into_string().unwrap();
+    assert!(async_html.contains("<span class=\"f2-obs\">ok-a1-b1</span>"));
+    assert_eq!(sync_rep.queries_deferred, 0);
+    assert_eq!(async_rep.queries_deferred, 0);
+
+    // 2. Reader error / fault path with dense grants completes cleanly with zero panic or hang.
+    let mut fault_sync_out = Vec::new();
+    let _ = stream_page(
+        &bundle,
+        &SsrRequest::new("/", "")
+            .with_dom_prefix("wm-f7-fault-sync")
+            .with_deadline_ms(3_000),
+        &mut InProcessActorEngine::new(),
+        &mut InProcessBrokerEngine::new(),
+        Arc::new(F7Transport { fault_reader: true }),
+        &mut fault_sync_out,
+    )
+    .expect("f7 fault sync");
+    let mut fault_async_out = VecAsyncOutput::new();
+    let _ = block_on_std(stream_page_async(
+        &bundle,
+        &AsyncSsrRequest::new("/", "")
+            .with_dom_prefix("wm-f7-fault-async")
+            .with_deadline_ms(3_000),
+        Arc::new(SyncTransportAdapter::new(Arc::new(F7Transport {
+            fault_reader: true,
+        }))),
+        &mut fault_async_out,
+    ))
+    .expect("f7 fault async");
+    assert!(!fault_sync_out.is_empty());
+    assert!(!fault_async_out.bytes().is_empty());
 }

@@ -14155,7 +14155,8 @@ app "OptionB B06 Relay Isolation" {
                 "field": "status",
                 "relay_seq": 1,
                 "value_json": "\"online-secret-42\"",
-                "tx_id": 1
+                "tx_id": 1,
+                "relay_batch": 1
             }]),
             "Actor 0's raw query response must never appear in Actor 1's replay entries; B06 store updates are interleaved chronologically in entries"
         );
@@ -14206,7 +14207,8 @@ app "OptionB B06 Relay Isolation" {
                 "field": "status",
                 "relay_seq": 1,
                 "value_json": "\"online-secret-42\"",
-                "tx_id": 1
+                "tx_id": 1,
+                "relay_batch": 1
             }])
         );
         assert!(ar1["store_updates"].as_array().unwrap().is_empty());
@@ -14780,13 +14782,16 @@ app "OptionB B06 Relay Isolation" {
         );
 
         // 5. `max_ssr_replay_bytes` caps B06 fan-out in `prerender_route` as well as `stream_page`.
+        //    (Finding 5: `prerender_route` uses exact sparse JSON byte accounting without
+        //    charging phantom `<script>` framing or omitted envelopes, so 750 bytes admits
+        //    Actor 0's history_watch replay while retiring Actor 1's oversized B06 update.)
         let big_slug = "z".repeat(300);
         let capped_pre = wodget_ssr::prerender_route(
             &hw_bundle,
             &SsrRequest::new(format!("/cluster/{big_slug}"), "")
                 .with_dom_prefix("wm-b06-pre-cap")
                 .with_resource_admission(SsrResourceAdmission {
-                    max_ssr_replay_bytes: Some(1_050),
+                    max_ssr_replay_bytes: Some(750),
                     ..SsrResourceAdmission::default()
                 }),
         )

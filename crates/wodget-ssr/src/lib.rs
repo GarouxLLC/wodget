@@ -58,10 +58,11 @@ pub use http::{
     spawn_ssr_server,
 };
 pub use stream::{
-    MAX_ACTOR_REPLAY_STEPS, MAX_SSR_REPLAY_STEPS, PreparedBundle, PrerenderedPage, ServedAsset,
-    SsrBundle, SsrContextValidator, SsrRequest, SsrStreamReport, build_ssr_context, build_wasm_csp,
-    build_wasm_csp_with_asset_origins, is_valid_csp_origin, next_dom_prefix, parse_route_url,
-    prerender_route, safe_root_wasm_filename, stream_page, stream_page_prepared,
+    MAX_ACTOR_REPLAY_STEPS, MAX_SSR_REPLAY_STEPS, PreparedBundle, PrerenderedPage,
+    RelayWorkCounters, ServedAsset, SsrBundle, SsrContextValidator, SsrRequest, SsrStreamReport,
+    build_ssr_context, build_wasm_csp, build_wasm_csp_with_asset_origins, is_valid_csp_origin,
+    next_dom_prefix, parse_route_url, prerender_route, safe_root_wasm_filename, stream_page,
+    stream_page_prepared,
 };
 pub use transport::{
     ClosureHttpSsrTransport, ClosureSsrTransport, DeferringSsrTransport, FixtureSsrTransport,
