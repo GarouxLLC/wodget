@@ -7,7 +7,10 @@ use actor_broker_checked::{
         self, CompletionSpec, CompletionTag, HeaderMatch, NeutralRule, ObservedCompletion,
         ObservedResponse, OpKind, TransportError, Verdict as NeutralVerdict,
     },
-    relay::{InvalidationEdge, RelayEdge, StoreReadGrant, StoreWriteGrant},
+    relay::{
+        CheckedRelayRouter, InvalidationEdge, RelayEdge, RelayRouter, StoreReadGrant,
+        StoreWriteGrant,
+    },
     surfaces::{DomOpKind, NodeOwnership, SlotEntry},
 };
 use fetch_boundary_checked::{
@@ -23,8 +26,9 @@ use fetch_broker_wasm::{
     broker_evaluate_neutral_response, broker_execute_trace, broker_frame_count, broker_init,
     broker_init_relays, broker_input_ptr, broker_neutral_input_ptr, broker_output_len,
     broker_output_ptr, broker_reset, broker_retire_actor, broker_route_invalidation,
-    broker_route_store_write, broker_step, broker_validate_credentials, broker_validate_slot_table,
-    unified, wire,
+    broker_route_store_write, broker_route_store_write_batch,
+    broker_route_store_write_batch_in_process, broker_step, broker_validate_credentials,
+    broker_validate_slot_table, unified, wire,
 };
 
 static FFI_LOCK: Mutex<()> = Mutex::new(());
@@ -4432,4 +4436,629 @@ fn stage4_begin_relay_drain_resets_per_drain_passes_and_preserves_seq_and_retire
         unsafe { std::slice::from_raw_parts(broker_output_ptr() as *const u8, 1) },
         &[0]
     );
+}
+
+fn sample_batch_relay_init(max_relay_passes: usize) -> unified::InitRelaysInput {
+    // Actor 0 has two distinct dual-approved writes (store 10 field 2 and store 20 field 7);
+    // Actor 1 has one dual-approved write (store 20 field 4) for mixed-writer rejection tests.
+    let w0_a = StoreWriteGrant {
+        writer_actor: 0,
+        cap_id: 1,
+        store_id: 10,
+        field_id: 2,
+    };
+    let w0_b = StoreWriteGrant {
+        writer_actor: 0,
+        cap_id: 2,
+        store_id: 20,
+        field_id: 7,
+    };
+    let w1 = StoreWriteGrant {
+        writer_actor: 1,
+        cap_id: 3,
+        store_id: 20,
+        field_id: 4,
+    };
+    let approved_reads = vec![
+        StoreReadGrant {
+            reader_actor: 3,
+            store_id: 10,
+        },
+        StoreReadGrant {
+            reader_actor: 1,
+            store_id: 10,
+        },
+        StoreReadGrant {
+            reader_actor: 3,
+            store_id: 10,
+        },
+        StoreReadGrant {
+            reader_actor: 2,
+            store_id: 20,
+        },
+        StoreReadGrant {
+            reader_actor: 1,
+            store_id: 20,
+        },
+    ];
+    unified::InitRelaysInput {
+        actor_count: 4,
+        max_relay_passes,
+        declared_writes: vec![w0_a, w0_b, w1],
+        approved_writes: vec![w0_a, w0_b, w1],
+        approved_reads,
+        declared_invalidations: Vec::new(),
+        approved_invalidations: Vec::new(),
+        flow_graph_relays: vec![
+            RelayEdge {
+                kind: unified::RELAY_KIND_STORE,
+                writer_actor: 0,
+                reader_actor: 1,
+                channel_id: 10,
+                sub_id: 2,
+            },
+            RelayEdge {
+                kind: unified::RELAY_KIND_STORE,
+                writer_actor: 0,
+                reader_actor: 3,
+                channel_id: 10,
+                sub_id: 2,
+            },
+            RelayEdge {
+                kind: unified::RELAY_KIND_STORE,
+                writer_actor: 0,
+                reader_actor: 1,
+                channel_id: 20,
+                sub_id: 7,
+            },
+            RelayEdge {
+                kind: unified::RELAY_KIND_STORE,
+                writer_actor: 0,
+                reader_actor: 2,
+                channel_id: 20,
+                sub_id: 7,
+            },
+            RelayEdge {
+                kind: unified::RELAY_KIND_STORE,
+                writer_actor: 1,
+                reader_actor: 1,
+                channel_id: 20,
+                sub_id: 4,
+            },
+            RelayEdge {
+                kind: unified::RELAY_KIND_STORE,
+                writer_actor: 1,
+                reader_actor: 2,
+                channel_id: 20,
+                sub_id: 4,
+            },
+        ],
+    }
+}
+
+#[test]
+fn route_store_write_batch_budget_boundaries_rem_minus_1_rem_and_rem_plus_1() {
+    let _guard = FFI_LOCK.lock().unwrap();
+    let init = sample_batch_relay_init(5);
+    let init_bytes = unified::encode_init_relays(&init);
+    assert_eq!(
+        ffi_call_with_bytes(&init_bytes, broker_init_relays),
+        (1, vec![1])
+    );
+
+    let item_a = unified::RouteStoreWriteBatchItem {
+        write: init.declared_writes[0],
+        declared_slot: 0,
+        approved_slot: 0,
+    };
+    let item_b = unified::RouteStoreWriteBatchItem {
+        write: init.declared_writes[1],
+        declared_slot: 1,
+        approved_slot: 1,
+    };
+
+    // Remaining allowance = 5. First test `rem + 1` (= 6): MUST be denied with zero state consumed.
+    let over_req = unified::RouteStoreWriteBatchInput {
+        tx_id: 41,
+        writes: vec![item_a, item_b, item_a, item_b, item_a, item_b],
+    };
+    let over_bytes = unified::try_encode_route_store_write_batch(&over_req).unwrap();
+    assert_eq!(
+        unified::decode_route_store_write_batch(&over_bytes),
+        Ok(over_req.clone())
+    );
+    let (rc, out) = ffi_call_with_bytes(&over_bytes, broker_route_store_write_batch);
+    assert_eq!(rc, 0);
+    assert_eq!(
+        out,
+        [
+            vec![0u8],
+            41u32.to_le_bytes().to_vec(),
+            0u32.to_le_bytes().to_vec()
+        ]
+        .concat()
+    );
+    assert_eq!(
+        unified::decode_route_store_write_batch_output(&out),
+        Ok(unified::RouteStoreWriteBatchOutput {
+            admitted: false,
+            tx_id: 41,
+            entries: Vec::new(),
+        })
+    );
+
+    // Remaining is STILL 5! Submit `rem - 1` (= 4) writes targeting two different multi-recipient stores.
+    let rem_minus_1 = unified::RouteStoreWriteBatchInput {
+        tx_id: 42,
+        writes: vec![item_a, item_b, item_a, item_b],
+    };
+    let (rc, out) = ffi_call_with_bytes(
+        &unified::encode_route_store_write_batch(&rem_minus_1),
+        broker_route_store_write_batch,
+    );
+    assert_eq!(rc, 1);
+    assert_eq!(
+        unified::decode_route_store_write_batch_output(&out),
+        Ok(unified::RouteStoreWriteBatchOutput {
+            admitted: true,
+            tx_id: 42,
+            entries: vec![
+                unified::RoutedStoreWriteEntry {
+                    relay_seq: 1,
+                    recipients: vec![1, 3],
+                },
+                unified::RoutedStoreWriteEntry {
+                    relay_seq: 2,
+                    recipients: vec![1, 2],
+                },
+                unified::RoutedStoreWriteEntry {
+                    relay_seq: 3,
+                    recipients: vec![1, 3],
+                },
+                unified::RoutedStoreWriteEntry {
+                    relay_seq: 4,
+                    recipients: vec![1, 2],
+                },
+            ],
+        })
+    );
+
+    // Remaining allowance is now `rem = 1`.
+    // Test `rem + 1` (= 2): denied, zero state consumed.
+    let over_after = unified::RouteStoreWriteBatchInput {
+        tx_id: 43,
+        writes: vec![item_a, item_b],
+    };
+    let (rc, out) = ffi_call_with_bytes(
+        &unified::encode_route_store_write_batch(&over_after),
+        broker_route_store_write_batch,
+    );
+    assert_eq!(rc, 0);
+    assert_eq!(
+        unified::decode_route_store_write_batch_output(&out),
+        Ok(unified::RouteStoreWriteBatchOutput {
+            admitted: false,
+            tx_id: 43,
+            entries: Vec::new(),
+        })
+    );
+
+    // Test exact `rem` (= 1): MUST succeed and get relay_seq == 5!
+    let exact_rem = unified::RouteStoreWriteBatchInput {
+        tx_id: 44,
+        writes: vec![item_b],
+    };
+    let (rc, out) = ffi_call_with_bytes(
+        &unified::encode_route_store_write_batch(&exact_rem),
+        broker_route_store_write_batch,
+    );
+    assert_eq!(rc, 1);
+    assert_eq!(
+        unified::decode_route_store_write_batch_output(&out),
+        Ok(unified::RouteStoreWriteBatchOutput {
+            admitted: true,
+            tx_id: 44,
+            entries: vec![unified::RoutedStoreWriteEntry {
+                relay_seq: 5,
+                recipients: vec![1, 2],
+            }],
+        })
+    );
+
+    // Remaining allowance is now 0 -> even 1-item batch is `rem + 1` and fails closed.
+    let at_zero = unified::RouteStoreWriteBatchInput {
+        tx_id: 45,
+        writes: vec![item_a],
+    };
+    let (rc, out) = ffi_call_with_bytes(
+        &unified::encode_route_store_write_batch(&at_zero),
+        broker_route_store_write_batch,
+    );
+    assert_eq!(rc, 0);
+    assert_eq!(
+        unified::decode_route_store_write_batch_output(&out),
+        Ok(unified::RouteStoreWriteBatchOutput {
+            admitted: false,
+            tx_id: 45,
+            entries: Vec::new(),
+        })
+    );
+
+    // Reset drain passes via `broker_begin_relay_drain`: exact `rem = 5` batch succeeds
+    // with strictly monotonic `relay_seq = 6..=10`!
+    assert_eq!(broker_begin_relay_drain(), 1);
+    let exact_full_drain = unified::RouteStoreWriteBatchInput {
+        tx_id: 46,
+        writes: vec![item_a, item_b, item_a, item_b, item_a],
+    };
+    let (rc, out) = ffi_call_with_bytes(
+        &unified::encode_route_store_write_batch(&exact_full_drain),
+        broker_route_store_write_batch,
+    );
+    assert_eq!(rc, 1);
+    let decoded = unified::decode_route_store_write_batch_output(&out).unwrap();
+    assert!(decoded.admitted);
+    assert_eq!(decoded.tx_id, 46);
+    assert_eq!(decoded.entries.len(), 5);
+    assert_eq!(
+        decoded
+            .entries
+            .iter()
+            .map(|e| e.relay_seq)
+            .collect::<Vec<_>>(),
+        vec![6, 7, 8, 9, 10]
+    );
+}
+
+#[test]
+fn route_store_write_batch_rejects_mixed_writers_empty_and_bad_slots_with_zero_consumption() {
+    let mut broker = Broker::new();
+    let init = sample_batch_relay_init(3);
+    assert_eq!(
+        broker.init_relays_bytes(&unified::encode_init_relays(&init)),
+        1
+    );
+
+    let w0_a = unified::RouteStoreWriteBatchItem {
+        write: init.declared_writes[0],
+        declared_slot: 0,
+        approved_slot: 0,
+    };
+    let w0_b = unified::RouteStoreWriteBatchItem {
+        write: init.declared_writes[1],
+        declared_slot: 1,
+        approved_slot: 1,
+    };
+    let w1 = unified::RouteStoreWriteBatchItem {
+        write: init.declared_writes[2],
+        declared_slot: 2,
+        approved_slot: 2,
+    };
+
+    // 1. Empty batch rejected with zero broker state consumed.
+    let empty_out = broker_route_store_write_batch_in_process(
+        &mut broker,
+        &unified::RouteStoreWriteBatchInput {
+            tx_id: 100,
+            writes: Vec::new(),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        empty_out,
+        unified::RouteStoreWriteBatchOutput {
+            admitted: false,
+            tx_id: 100,
+            entries: Vec::new(),
+        }
+    );
+
+    // 2. Mixed writers (actor 0 + actor 1) in one batch rejected with zero broker state consumed.
+    let mixed_out = broker_route_store_write_batch_in_process(
+        &mut broker,
+        &unified::RouteStoreWriteBatchInput {
+            tx_id: 101,
+            writes: vec![w0_a, w1],
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        mixed_out,
+        unified::RouteStoreWriteBatchOutput {
+            admitted: false,
+            tx_id: 101,
+            entries: Vec::new(),
+        }
+    );
+
+    // 3. Valid first write + bad approved_slot on second write -> entire batch rejected, zero consumed.
+    let bad_second = unified::RouteStoreWriteBatchItem {
+        approved_slot: 0,
+        ..w0_b
+    };
+    let bad_slot_out = broker_route_store_write_batch_in_process(
+        &mut broker,
+        &unified::RouteStoreWriteBatchInput {
+            tx_id: 102,
+            writes: vec![w0_a, bad_second],
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        bad_slot_out,
+        unified::RouteStoreWriteBatchOutput {
+            admitted: false,
+            tx_id: 102,
+            entries: Vec::new(),
+        }
+    );
+
+    // 4. Valid first write + out-of-range declared_slot on second write -> rejected, zero consumed.
+    let oob_second = unified::RouteStoreWriteBatchItem {
+        declared_slot: 99,
+        ..w0_b
+    };
+    let oob_out = broker
+        .route_store_write_batch(&unified::RouteStoreWriteBatchInput {
+            tx_id: 103,
+            writes: vec![w0_a, oob_second],
+        })
+        .unwrap();
+    assert_eq!(
+        oob_out,
+        unified::RouteStoreWriteBatchOutput {
+            admitted: false,
+            tx_id: 103,
+            entries: Vec::new(),
+        }
+    );
+
+    // 5. Retire actor 1 -> actor 1 batch rejected, zero consumed; actor 0 batch of full 3 passes
+    //    STILL succeeds with relay_seq = 1, 2, 3 and excludes retired reader 1!
+    assert_eq!(broker.retire_actor(1), 1);
+    let retired_writer_out = broker_route_store_write_batch_in_process(
+        &mut broker,
+        &unified::RouteStoreWriteBatchInput {
+            tx_id: 104,
+            writes: vec![w1],
+        },
+    )
+    .unwrap();
+    assert!(!retired_writer_out.admitted);
+    assert_eq!(retired_writer_out.tx_id, 104);
+
+    let full_ok = broker_route_store_write_batch_in_process(
+        &mut broker,
+        &unified::RouteStoreWriteBatchInput {
+            tx_id: 105,
+            writes: vec![w0_a, w0_b, w0_a],
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        full_ok,
+        unified::RouteStoreWriteBatchOutput {
+            admitted: true,
+            tx_id: 105,
+            entries: vec![
+                unified::RoutedStoreWriteEntry {
+                    relay_seq: 1,
+                    recipients: vec![3],
+                },
+                unified::RoutedStoreWriteEntry {
+                    relay_seq: 2,
+                    recipients: vec![2],
+                },
+                unified::RoutedStoreWriteEntry {
+                    relay_seq: 3,
+                    recipients: vec![3],
+                },
+            ],
+        }
+    );
+
+    // Across drain reset, retired actor 1 stays excluded and relay_seq continues at 4, 5.
+    assert_eq!(broker.begin_relay_drain(), 1);
+    let next_drain = broker_route_store_write_batch_in_process(
+        &mut broker,
+        &unified::RouteStoreWriteBatchInput {
+            tx_id: 106,
+            writes: vec![w0_b, w0_a],
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        next_drain,
+        unified::RouteStoreWriteBatchOutput {
+            admitted: true,
+            tx_id: 106,
+            entries: vec![
+                unified::RoutedStoreWriteEntry {
+                    relay_seq: 4,
+                    recipients: vec![2],
+                },
+                unified::RoutedStoreWriteEntry {
+                    relay_seq: 5,
+                    recipients: vec![3],
+                },
+            ],
+        }
+    );
+}
+
+#[test]
+fn route_store_write_batch_wire_hygiene_and_direct_checked_router_parity() {
+    let _guard = FFI_LOCK.lock().unwrap();
+    assert_eq!(
+        broker_route_store_write_batch(u32::MAX),
+        wire::ERR_BAD_INPUT_LEN
+    );
+
+    let mut broker = Broker::new();
+    let init = sample_batch_relay_init(4);
+    let valid_req = unified::RouteStoreWriteBatchInput {
+        tx_id: 77,
+        writes: vec![
+            unified::RouteStoreWriteBatchItem {
+                write: init.declared_writes[0],
+                declared_slot: 0,
+                approved_slot: 0,
+            },
+            unified::RouteStoreWriteBatchItem {
+                write: init.declared_writes[1],
+                declared_slot: 1,
+                approved_slot: 1,
+            },
+        ],
+    };
+    let valid_bytes = unified::try_encode_route_store_write_batch(&valid_req).unwrap();
+
+    // Uninitialized -> ERR_UNINITIALIZED and empty output.
+    assert_eq!(
+        broker.route_store_write_batch_bytes(&valid_bytes),
+        wire::ERR_UNINITIALIZED
+    );
+    assert!(broker.output().is_empty());
+    assert_eq!(
+        broker_route_store_write_batch_in_process(&mut broker, &valid_req),
+        Err(wire::ERR_UNINITIALIZED)
+    );
+
+    // Initialize relay session.
+    assert_eq!(
+        broker.init_relays_bytes(&unified::encode_init_relays(&init)),
+        1
+    );
+
+    // Truncated input -> ERR_TRUNCATED, zero state consumed.
+    assert_eq!(
+        broker.route_store_write_batch_bytes(&valid_bytes[..valid_bytes.len() - 1]),
+        wire::ERR_TRUNCATED
+    );
+    assert!(broker.output().is_empty());
+
+    // Trailing bytes -> ERR_TRAILING_BYTES, zero state consumed.
+    let mut with_extra = valid_bytes.clone();
+    with_extra.push(0xAA);
+    assert_eq!(
+        broker.route_store_write_batch_bytes(&with_extra),
+        wire::ERR_TRAILING_BYTES
+    );
+    assert!(broker.output().is_empty());
+
+    // Count > MAX_VEC_LEN -> ERR_LIMIT_EXCEEDED, zero state consumed.
+    let mut bad_count = valid_bytes.clone();
+    bad_count[4..8].copy_from_slice(&((unified::MAX_VEC_LEN + 1) as u32).to_le_bytes());
+    assert_eq!(
+        broker.route_store_write_batch_bytes(&bad_count),
+        wire::ERR_LIMIT_EXCEEDED
+    );
+    assert!(broker.output().is_empty());
+
+    // Input exceeding MAX_INPUT_BYTES -> ERR_LIMIT_EXCEEDED, zero state consumed.
+    let huge = vec![0u8; unified::MAX_INPUT_BYTES + 1];
+    assert_eq!(
+        broker.route_store_write_batch_bytes(&huge),
+        wire::ERR_LIMIT_EXCEEDED
+    );
+    assert!(broker.output().is_empty());
+
+    // None of the malformed wire calls consumed broker state: valid batch still starts at seq 1.
+    assert_eq!(broker.route_store_write_batch_bytes(&valid_bytes), 1);
+    assert_eq!(
+        unified::decode_route_store_write_batch_output(broker.output()),
+        Ok(unified::RouteStoreWriteBatchOutput {
+            admitted: true,
+            tx_id: 77,
+            entries: vec![
+                unified::RoutedStoreWriteEntry {
+                    relay_seq: 1,
+                    recipients: vec![1, 3],
+                },
+                unified::RoutedStoreWriteEntry {
+                    relay_seq: 2,
+                    recipients: vec![1, 2],
+                },
+            ],
+        })
+    );
+
+    // Output decoder hygiene.
+    assert_eq!(
+        unified::decode_route_store_write_batch_output(&[]),
+        Err(wire::ERR_TRUNCATED)
+    );
+    assert_eq!(
+        unified::decode_route_store_write_batch_output(&[2, 0, 0, 0, 0, 0, 0, 0, 0]),
+        Err(wire::ERR_INVALID_TAG)
+    );
+    // Denied output with non-zero count is malformed.
+    assert_eq!(
+        unified::decode_route_store_write_batch_output(&[0, 1, 0, 0, 0, 1, 0, 0, 0]),
+        Err(wire::ERR_INVALID_TAG)
+    );
+    // Admitted output with zero count is malformed.
+    assert_eq!(
+        unified::decode_route_store_write_batch_output(&[1, 1, 0, 0, 0, 0, 0, 0, 0]),
+        Err(wire::ERR_INVALID_TAG)
+    );
+    // Denied output with trailing byte is rejected.
+    assert_eq!(
+        unified::decode_route_store_write_batch_output(&[0, 1, 0, 0, 0, 0, 0, 0, 0, 0]),
+        Err(wire::ERR_TRAILING_BYTES)
+    );
+
+    // Direct RelayRouter and CheckedRelayRouter parity tests.
+    let live = vec![true, true, true, true];
+    let mut raw = RelayRouter::new(2);
+    let batch = vec![
+        (init.declared_writes[0], 0, 0),
+        (init.declared_writes[1], 1, 1),
+    ];
+    let routed = raw
+        .route_store_write_batch(
+            init.actor_count,
+            &live,
+            &init.declared_writes,
+            &init.approved_writes,
+            &init.approved_reads,
+            &batch,
+        )
+        .unwrap();
+    assert_eq!(routed, vec![(1, vec![1, 3]), (2, vec![1, 2])]);
+    assert_eq!(raw.relay_seq(), 2);
+    assert_eq!(raw.relay_passes(), 2);
+
+    // Exhausted pass budget rejects without modifying counters.
+    assert!(
+        raw.route_store_write_batch(
+            init.actor_count,
+            &live,
+            &init.declared_writes,
+            &init.approved_writes,
+            &init.approved_reads,
+            &batch,
+        )
+        .is_none()
+    );
+    assert_eq!(raw.relay_seq(), 2);
+    assert_eq!(raw.relay_passes(), 2);
+
+    // CheckedRelayRouter parity.
+    let mut checked = CheckedRelayRouter::new(
+        2,
+        init.declared_writes.clone(),
+        init.approved_writes.clone(),
+        init.approved_reads.clone(),
+        init.declared_invalidations.clone(),
+        init.approved_invalidations.clone(),
+        &init.flow_graph_relays,
+    )
+    .unwrap();
+    assert_eq!(
+        checked.route_store_write_batch(init.actor_count, &live, &batch),
+        Some(vec![(1, vec![1, 3]), (2, vec![1, 2])])
+    );
+    assert_eq!(checked.relay_seq(), 2);
+    assert_eq!(checked.relay_passes(), 2);
 }

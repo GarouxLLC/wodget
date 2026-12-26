@@ -1,7 +1,7 @@
 //! Stateful session broker executing unmodified `fetch-boundary-checked` and
 //! `actor-broker-checked` functions.
 
-use actor_broker_checked::relay::CheckedRelayRouter;
+use actor_broker_checked::relay::{CheckedRelayRouter, StoreReadGrant, StoreWriteGrant};
 use fetch_boundary_checked::{
     authority, dispatch, effect_plan,
     mediation::{self, Machine, Observation},
@@ -25,6 +25,7 @@ struct Session {
 struct RelaySession {
     actor_count: usize,
     live_actors: Vec<bool>,
+    approved_reads: Vec<StoreReadGrant>,
     router: CheckedRelayRouter,
 }
 
@@ -432,6 +433,7 @@ impl Broker {
     }
 
     fn init_relays_decoded(&mut self, input: unified::InitRelaysInput) -> i32 {
+        let approved_reads_for_budget = input.approved_reads.clone();
         match CheckedRelayRouter::new(
             input.max_relay_passes,
             input.declared_writes,
@@ -445,6 +447,7 @@ impl Broker {
                 self.relay_session = Some(RelaySession {
                     actor_count: input.actor_count,
                     live_actors: vec![true; input.actor_count],
+                    approved_reads: approved_reads_for_budget,
                     router,
                 });
                 self.output.push(1);
@@ -568,6 +571,132 @@ impl Broker {
             Err(code) => return code,
         };
         self.route_store_write_decoded(input)
+    }
+
+    fn route_store_write_batch_decoded(
+        &mut self,
+        input: &unified::RouteStoreWriteBatchInput,
+    ) -> i32 {
+        let Some(session) = self.relay_session.as_mut() else {
+            return ERR_UNINITIALIZED;
+        };
+        if input.writes.len() > unified::MAX_VEC_LEN {
+            return ERR_LIMIT_EXCEEDED;
+        }
+        // Pre-check u32 wire representability for relay_seq on 64-bit hosts so
+        // we never mutate router state if the encoded output would overflow u32.
+        let cur_seq = session.router.relay_seq();
+        if cur_seq > (u32::MAX as usize) || input.writes.len() > (u32::MAX as usize) - cur_seq {
+            return ERR_LIMIT_EXCEEDED;
+        }
+        // Pre-check output byte budget before mutating router state.
+        let max_possible_out = 9usize.saturating_add(
+            input
+                .writes
+                .len()
+                .saturating_mul(8usize.saturating_add(4usize.saturating_mul(session.actor_count))),
+        );
+        if max_possible_out > MAX_INPUT_BYTES {
+            let mut exact_out = 9usize;
+            for item in &input.writes {
+                let mut recipient_count = 0usize;
+                for r in 0..session.actor_count {
+                    if session.live_actors[r]
+                        && session
+                            .approved_reads
+                            .iter()
+                            .any(|g| g.reader_actor == r && g.store_id == item.write.store_id)
+                    {
+                        recipient_count += 1;
+                    }
+                }
+                exact_out = exact_out
+                    .saturating_add(8usize.saturating_add(4usize.saturating_mul(recipient_count)));
+                if exact_out > MAX_INPUT_BYTES {
+                    return ERR_LIMIT_EXCEEDED;
+                }
+            }
+        }
+
+        let writes: Vec<(StoreWriteGrant, usize, usize)> = input
+            .writes
+            .iter()
+            .map(|item| (item.write, item.declared_slot, item.approved_slot))
+            .collect();
+
+        match session.router.route_store_write_batch(
+            session.actor_count,
+            &session.live_actors,
+            &writes,
+        ) {
+            Some(routed) => {
+                if let Err(code) = unified::encode_route_store_write_batch_output_into(
+                    &mut self.output,
+                    input.tx_id,
+                    &routed,
+                ) {
+                    self.output.clear();
+                    return code;
+                }
+                1
+            }
+            None => {
+                if let Err(code) = unified::encode_route_store_write_batch_denied_into(
+                    &mut self.output,
+                    input.tx_id,
+                ) {
+                    self.output.clear();
+                    return code;
+                }
+                0
+            }
+        }
+    }
+
+    pub fn route_store_write_batch_bytes(&mut self, bytes: &[u8]) -> i32 {
+        self.output.clear();
+        if self.relay_session.is_none() {
+            return ERR_UNINITIALIZED;
+        }
+        let input = match unified::decode_route_store_write_batch(bytes) {
+            Ok(v) => v,
+            Err(code) => return code,
+        };
+        self.route_store_write_batch_decoded(&input)
+    }
+
+    pub fn route_store_write_batch_from_input(&mut self, len: usize) -> i32 {
+        self.output.clear();
+        let bytes = match self.input_slice(len) {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
+        if self.relay_session.is_none() {
+            return ERR_UNINITIALIZED;
+        }
+        let input = match unified::decode_route_store_write_batch(bytes) {
+            Ok(v) => v,
+            Err(code) => return code,
+        };
+        self.route_store_write_batch_decoded(&input)
+    }
+
+    /// Typed in-process entrypoint for atomic B06 store-write batch routing.
+    /// Executes the exact same `CheckedRelayRouter::route_store_write_batch`
+    /// admission and wire output encoder/decoder as `broker_route_store_write_batch`.
+    pub fn route_store_write_batch(
+        &mut self,
+        input: &unified::RouteStoreWriteBatchInput,
+    ) -> Result<unified::RouteStoreWriteBatchOutput, i32> {
+        self.output.clear();
+        if self.relay_session.is_none() {
+            return Err(ERR_UNINITIALIZED);
+        }
+        let rc = self.route_store_write_batch_decoded(input);
+        if rc < 0 {
+            return Err(rc);
+        }
+        unified::decode_route_store_write_batch_output(&self.output)
     }
 
     fn route_invalidation_decoded(&mut self, input: unified::RouteInvalidationInput) -> i32 {
