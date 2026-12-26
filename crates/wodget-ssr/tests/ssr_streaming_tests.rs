@@ -149,22 +149,6 @@ const CATALOG_APP_POLICY: &str = r#"{
   }
 }"#;
 
-fn make_stub_ssr_runtime_dir(tag: &str) -> std::path::PathBuf {
-    static SEQ: AtomicUsize = AtomicUsize::new(0);
-    let n = SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "wodget-ssr-stream-rt-{tag}-{}-{n}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("mkdir stub runtime dir");
-    let stub = b"\0asm\x01\0\0\0";
-    std::fs::write(dir.join("actor_wasm_runtime.wasm"), stub).expect("write actor_wasm");
-    std::fs::write(dir.join("actor_wasm_runtime_core.wasm"), stub).expect("write actor_core");
-    std::fs::write(dir.join("fetch_broker_wasm.wasm"), stub).expect("write broker_wasm");
-    dir
-}
-
 fn compile_catalog_bundle() -> SsrBundle {
     let policy = WodgetPolicy::from_json(CATALOG_APP_POLICY).expect("parse policy");
     let wasm_bundle = compile_wasm(
@@ -910,19 +894,16 @@ app "Host SSR Demo" {
   }
 }"#;
     let policy = WodgetPolicy::from_json(policy_json).unwrap();
-    let rt_dir = make_stub_ssr_runtime_dir("host-ctx");
     let wb = compile_wasm(
         source,
         &policy,
         Profile::Legacy,
         &WasmEmitOptions {
             enable_ssr: true,
-            runtime_dir: Some(rt_dir.clone()),
             ..WasmEmitOptions::default()
         },
     )
     .expect("compile host SSR app");
-    let _ = std::fs::remove_dir_all(&rt_dir);
     let bundle = SsrBundle::from_wasm_bundle(&wb).unwrap();
 
     let seen_tenant = Arc::new(Mutex::new(None::<String>));
@@ -1985,19 +1966,16 @@ app "Out-Of-Order Identical Replay" {
   }
 }"#;
     let policy = WodgetPolicy::from_json(policy_json).unwrap();
-    let rt_dir = make_stub_ssr_runtime_dir("out-of-order");
     let wasm_bundle = compile_wasm(
         source,
         &policy,
         Profile::Uix1,
         &WasmEmitOptions {
             enable_ssr: true,
-            runtime_dir: Some(rt_dir.clone()),
             ..WasmEmitOptions::default()
         },
     )
     .unwrap();
-    let _ = std::fs::remove_dir_all(&rt_dir);
     let bundle = SsrBundle::from_wasm_bundle(&wasm_bundle).unwrap();
 
     // Deterministically force effect_id 1 (first resource) to wait until
@@ -2143,7 +2121,6 @@ app "Budget Enforcement" {
   }
 }"#;
     let policy = WodgetPolicy::from_json(policy_json).unwrap();
-    let rt_dir = make_stub_ssr_runtime_dir("route-resp-bytes");
     let wasm_bundle = compile_wasm(
         source,
         &policy,
@@ -2151,12 +2128,10 @@ app "Budget Enforcement" {
         &WasmEmitOptions {
             enable_ssr: true,
             value_profile: Some(ValueProfile::Complete),
-            runtime_dir: Some(rt_dir.clone()),
             ..WasmEmitOptions::default()
         },
     )
     .unwrap();
-    let _ = std::fs::remove_dir_all(&rt_dir);
     let bundle = SsrBundle::from_wasm_bundle(&wasm_bundle).unwrap();
     assert_eq!(bundle.manifest.routes[0].response_bytes, 1_048_576);
 
@@ -2233,19 +2208,16 @@ app "Budget Enforcement" {
 #[test]
 fn ssr_server_and_stream_page_reject_csr_only_bundles() {
     let policy = WodgetPolicy::from_json(CATALOG_APP_POLICY).unwrap();
-    let rt_dir = make_stub_ssr_runtime_dir("csr-only");
     let csr_wasm = compile_wasm(
         CATALOG_APP_SOURCE,
         &policy,
         Profile::Uix1,
         &WasmEmitOptions {
             enable_ssr: false,
-            runtime_dir: Some(rt_dir.clone()),
             ..WasmEmitOptions::default()
         },
     )
     .unwrap();
-    let _ = std::fs::remove_dir_all(&rt_dir);
     let csr_bundle = Arc::new(SsrBundle::from_wasm_bundle(&csr_wasm).unwrap());
     assert!(!csr_bundle.supports_ssr_streaming());
 
@@ -2568,19 +2540,16 @@ app "Keyed Radio Group Scoping" {
 }"#,
     )
     .unwrap();
-    let rt_dir = make_stub_ssr_runtime_dir("radio-group");
     let wasm_bundle = compile_wasm(
         radio_source,
         &empty_policy,
         Profile::Uix1,
         &WasmEmitOptions {
             enable_ssr: true,
-            runtime_dir: Some(rt_dir.clone()),
             ..WasmEmitOptions::default()
         },
     )
     .unwrap();
-    let _ = std::fs::remove_dir_all(&rt_dir);
     let radio_bundle = SsrBundle::from_wasm_bundle(&wasm_bundle).unwrap();
     let mut actor3 = InProcessActorEngine::new();
     let mut broker3 = InProcessBrokerEngine::new();
@@ -2693,19 +2662,16 @@ app "DeleteQueryProbe" {
 }"#,
     )
     .unwrap();
-    let rt_dir = make_stub_ssr_runtime_dir("fixture-readonly");
     let wasm_bundle = compile_wasm(
         source,
         &policy,
         Profile::Uix1,
         &WasmEmitOptions {
             enable_ssr: true,
-            runtime_dir: Some(rt_dir.clone()),
             ..WasmEmitOptions::default()
         },
     )
     .unwrap();
-    let _ = std::fs::remove_dir_all(&rt_dir);
     let bundle = SsrBundle::from_wasm_bundle(&wasm_bundle).unwrap();
     let transport = Arc::new(wodget_ssr::FixtureSsrTransport::new());
     let fixture = transport.fixture();
@@ -2893,7 +2859,6 @@ app "LargeCompleteSsr" {{
 }"#,
     )
     .unwrap();
-    let rt_dir = make_stub_ssr_runtime_dir("complete-16m");
     let wasm_bundle = compile_wasm(
         &source,
         &empty_policy,
@@ -2901,12 +2866,10 @@ app "LargeCompleteSsr" {{
         &WasmEmitOptions {
             enable_ssr: true,
             value_profile: Some(ValueProfile::Complete),
-            runtime_dir: Some(rt_dir.clone()),
             ..WasmEmitOptions::default()
         },
     )
     .unwrap();
-    let _ = std::fs::remove_dir_all(&rt_dir);
     let bundle = SsrBundle::from_wasm_bundle(&wasm_bundle).unwrap();
     assert_eq!(bundle.manifest.value_profile, ValueProfile::Complete);
 
@@ -3094,7 +3057,6 @@ app "LargeDeliveryUpdate" {{
     };
 
     // 1. Complete profile -> streams the 17+ MiB delivery update cleanly
-    let rt_dir_c = make_stub_ssr_runtime_dir("delivery-complete");
     let complete_wasm = compile_wasm(
         &source,
         &policy,
@@ -3102,12 +3064,10 @@ app "LargeDeliveryUpdate" {{
         &WasmEmitOptions {
             enable_ssr: true,
             value_profile: Some(ValueProfile::Complete),
-            runtime_dir: Some(rt_dir_c.clone()),
             ..WasmEmitOptions::default()
         },
     )
     .unwrap();
-    let _ = std::fs::remove_dir_all(&rt_dir_c);
     let complete_bundle = SsrBundle::from_wasm_bundle(&complete_wasm).unwrap();
     let mut actor_c = InProcessActorEngine::new();
     let mut broker_c = InProcessBrokerEngine::new();
@@ -3127,7 +3087,6 @@ app "LargeDeliveryUpdate" {{
     // 2. Bounded profile -> delivery succeeds (rc=0) in actor, but frame decode
     //    rejects the >16 MiB output frame and terminates the stream with Err,
     //    WITHOUT fabricating a "protocol" replay or "rc=0" error!
-    let rt_dir_b = make_stub_ssr_runtime_dir("delivery-bounded");
     let bounded_wasm = compile_wasm(
         &source,
         &policy,
@@ -3135,12 +3094,10 @@ app "LargeDeliveryUpdate" {{
         &WasmEmitOptions {
             enable_ssr: true,
             value_profile: Some(ValueProfile::Bounded),
-            runtime_dir: Some(rt_dir_b.clone()),
             ..WasmEmitOptions::default()
         },
     )
     .unwrap();
-    let _ = std::fs::remove_dir_all(&rt_dir_b);
     let bounded_bundle = SsrBundle::from_wasm_bundle(&bounded_wasm).unwrap();
     let mut actor_b = InProcessActorEngine::new();
     let mut broker_b = InProcessBrokerEngine::new();
@@ -7864,19 +7821,16 @@ app "Async Dual Query" {
 }"#,
     )
     .unwrap();
-    let rt_dir = make_stub_ssr_runtime_dir("sec9-dual");
     let dual_wasm = compile_wasm(
         dual_source,
         &dual_policy,
         Profile::Uix1,
         &WasmEmitOptions {
             enable_ssr: true,
-            runtime_dir: Some(rt_dir.clone()),
             ..WasmEmitOptions::default()
         },
     )
     .unwrap();
-    let _ = std::fs::remove_dir_all(&rt_dir);
     let dual_prepared = PreparedBundle::from_wasm_bundle(&dual_wasm).unwrap();
 
     // Subtest A: True concurrent in-flight execution + Chunk 1 flushes BEFORE queries resolve +
@@ -8289,19 +8243,16 @@ app "Async Dependent Queries" {
 }"#,
         )
         .unwrap();
-        let rt_dir = make_stub_ssr_runtime_dir("sec9-dep");
         let dep_wasm = compile_wasm(
             dep_source,
             &dep_policy,
             Profile::Uix1,
             &WasmEmitOptions {
                 enable_ssr: true,
-                runtime_dir: Some(rt_dir.clone()),
                 ..WasmEmitOptions::default()
             },
         )
         .unwrap();
-        let _ = std::fs::remove_dir_all(&rt_dir);
         let dep_bundle = SsrBundle::from_wasm_bundle(&dep_wasm).unwrap();
         let transport = Arc::new(SyncTransportAdapter::new(Arc::new(
             ClosureSsrTransport::new(|req| {
@@ -8444,19 +8395,16 @@ app "Async Trusted" {
 fn sec10_sec12_prepared_bundle_isolation_and_complete_profile_resource_admission() {
     // 1. PreparedBundle deterministic deployment_digest & 4-thread concurrent isolated renders.
     let policy = WodgetPolicy::from_json(CATALOG_APP_POLICY).unwrap();
-    let rt_dir = make_stub_ssr_runtime_dir("sec10-prep");
     let wasm_bundle = compile_wasm(
         CATALOG_APP_SOURCE,
         &policy,
         Profile::Uix1,
         &WasmEmitOptions {
             enable_ssr: true,
-            runtime_dir: Some(rt_dir.clone()),
             ..WasmEmitOptions::default()
         },
     )
     .unwrap();
-    let _ = std::fs::remove_dir_all(&rt_dir);
     let prepared1 = PreparedBundle::from_wasm_bundle(&wasm_bundle).unwrap();
     let prepared2 = PreparedBundle::from_wasm_bundle(&wasm_bundle).unwrap();
     assert_eq!(prepared1.deployment_digest(), prepared2.deployment_digest());
@@ -9597,7 +9545,6 @@ app "Disjoint Asset Img" {
         .unwrap()
         .with_asset_snapshots(&BTreeMap::from([("logo.png".to_owned(), PNG_1X1.to_vec())]))
         .unwrap();
-        let rt_dir = make_stub_ssr_runtime_dir("img-asset-base");
         let img_wasm = wodget::wasm::compile_wasm_linked(
             &linked,
             &img_policy,
@@ -9605,12 +9552,10 @@ app "Disjoint Asset Img" {
             None,
             &WasmEmitOptions {
                 enable_ssr: true,
-                runtime_dir: Some(rt_dir.clone()),
                 ..WasmEmitOptions::default()
             },
         )
         .unwrap();
-        let _ = std::fs::remove_dir_all(&rt_dir);
         let img_bundle = SsrBundle::from_wasm_bundle(&img_wasm).unwrap();
         let asset_rel = img_bundle
             .manifest
@@ -11289,19 +11234,16 @@ app "Round2 Neutral" {
         ];
 
         let catalog_policy = WodgetPolicy::from_json(CATALOG_APP_POLICY).unwrap();
-        let rt_dir = make_stub_ssr_runtime_dir("bad-paths");
         let mut wasm_bundle = compile_wasm(
             CATALOG_APP_SOURCE,
             &catalog_policy,
             Profile::Uix1,
             &WasmEmitOptions {
                 enable_ssr: true,
-                runtime_dir: Some(rt_dir.clone()),
                 ..WasmEmitOptions::default()
             },
         )
         .unwrap();
-        let _ = std::fs::remove_dir_all(&rt_dir);
         let orig_css = wasm_bundle.manifest.runtime.css.clone();
 
         for bad in bad_paths {
@@ -13561,34 +13503,6 @@ mod option_b_per_actor_ssr_tests {
         }
     }
 
-    fn make_stub_runtime_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "wodget_ssr_optb_{tag}_{}",
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create stub runtime dir");
-        fs::write(
-            dir.join("actor_wasm_runtime.wasm"),
-            b"\0asm\x01\0\0\0FULL_RT_STUB",
-        )
-        .unwrap();
-        fs::write(
-            dir.join("actor_wasm_runtime_core.wasm"),
-            b"\0asm\x01\0\0\0CORE_RT_STUB",
-        )
-        .unwrap();
-        fs::write(
-            dir.join("fetch_broker_wasm.wasm"),
-            b"\0asm\x01\0\0\0BROKER_RT_STUB",
-        )
-        .unwrap();
-        dir
-    }
-
     fn extract_per_actor_replay(html: &str, actor_idx: usize) -> Value {
         let needle =
             format!("<script type=\"application/json\" data-wodget-replay=\"a{actor_idx}\"");
@@ -13720,7 +13634,6 @@ app "OptionB MultiActor Parity" {
     #[test]
     fn option_b_per_actor_ssr_matches_legacy_html_and_defers_streams_mutations() {
         let policy = WodgetPolicy::from_json(MULTI_ACTOR_LAYOUT_POLICY).expect("parse policy");
-        let rt_dir = make_stub_runtime_dir("parity");
 
         let legacy_wasm = compile_wasm(
             MULTI_ACTOR_LAYOUT_SRC,
@@ -13729,7 +13642,6 @@ app "OptionB MultiActor Parity" {
             &WasmEmitOptions {
                 enable_ssr: true,
                 per_actor_isolation: false,
-                runtime_dir: Some(rt_dir.clone()),
                 ..WasmEmitOptions::default()
             },
         )
@@ -13741,12 +13653,10 @@ app "OptionB MultiActor Parity" {
             &WasmEmitOptions {
                 enable_ssr: true,
                 per_actor_isolation: true,
-                runtime_dir: Some(rt_dir.clone()),
                 ..WasmEmitOptions::default()
             },
         )
         .expect("compile Option B bundle");
-        let _ = fs::remove_dir_all(&rt_dir);
 
         assert!(legacy_wasm.manifest.runtime.actor_modules.is_none());
         assert_eq!(
@@ -13979,7 +13889,6 @@ app "OptionB B06 Relay Isolation" {
 
     fn build_b06_relay_option_b_bundle() -> SsrBundle {
         let policy = WodgetPolicy::from_json(B06_RELAY_POLICY).expect("parse relay policy");
-        let rt_dir = make_stub_runtime_dir("b06");
         let wasm = compile_wasm(
             B06_RELAY_SRC,
             &policy,
@@ -13987,12 +13896,10 @@ app "OptionB B06 Relay Isolation" {
             &WasmEmitOptions {
                 enable_ssr: true,
                 per_actor_isolation: true,
-                runtime_dir: Some(rt_dir.clone()),
                 ..WasmEmitOptions::default()
             },
         )
         .expect("compile B06 Option B bundle");
-        let _ = fs::remove_dir_all(&rt_dir);
 
         // Build actor-0 slice where `apply_status` invokes `set_status(status_q.data.state)`
         // upon query completion so the headless coordinator emits `EffectIntent::RelayStoreWrite`.

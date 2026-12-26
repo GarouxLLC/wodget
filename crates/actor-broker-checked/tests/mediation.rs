@@ -12,9 +12,10 @@ use actor_broker_checked::{
     },
     ssr_mediation::{
         admit_capability_pin, admit_forward_header, admit_ssr_replay_store_entry,
+        admit_ssr_replay_store_entry_sorted, admit_ssr_replay_store_entry_sorted_counted,
         can_transition_disposition, classify_replay_error, classify_ssr_effect,
-        is_terminal_disposition, EffectDisposition, ReplayErrorAction, ReplayErrorClass,
-        SsrEffectDecision, SsrOpKind,
+        is_sorted_read_grants_exec, is_terminal_disposition, pair_lt, EffectDisposition,
+        ReplayErrorAction, ReplayErrorClass, SsrEffectDecision, SsrOpKind,
     },
 };
 
@@ -910,4 +911,102 @@ fn fm08_replay_error_store_entry_pin_and_forward_header() {
     assert!(!admit_forward_header(false, &b("x-request-id")));
     assert!(!admit_forward_header(true, &b("")));
     assert!(!admit_forward_header(true, &b("bad header")));
+}
+
+#[test]
+fn fm08_sorted_read_grant_binary_search_matches_linear_and_is_logarithmic() {
+    // 1. Lexicographic pair_lt and strict sortedness checker.
+    assert!(pair_lt((0, 1), (0, 2)));
+    assert!(pair_lt((0, 99), (1, 0)));
+    assert!(!pair_lt((1, 2), (1, 2)));
+    assert!(!pair_lt((1, 2), (1, 1)));
+    assert!(!pair_lt((2, 0), (1, 99)));
+
+    assert!(is_sorted_read_grants_exec(&vec![]));
+    assert!(is_sorted_read_grants_exec(&vec![(3, 7)]));
+    assert!(is_sorted_read_grants_exec(&vec![(0, 1), (0, 2), (1, 0)]));
+    assert!(!is_sorted_read_grants_exec(&vec![(0, 1), (0, 1)]));
+    assert!(!is_sorted_read_grants_exec(&vec![(0, 2), (0, 1)]));
+    assert!(!is_sorted_read_grants_exec(&vec![(1, 0), (0, 9)]));
+
+    // 2. Equivalence with linear `admit_ssr_replay_store_entry` and O(log G) step bound
+    // across empty, 1, 2, 64, 512, and 4096 grants (hits + boundary misses).
+    let ceil_log2_plus_1 = |g: usize| -> usize {
+        if g == 0 {
+            0
+        } else {
+            (usize::BITS - g.leading_zeros()) as usize
+        }
+    };
+
+    for size in [0usize, 1, 2, 64, 512, 4096] {
+        // Construct strictly ascending, spaced pairs `(actor, store)` with gaps for misses.
+        let mut grants: Vec<(usize, usize)> = Vec::with_capacity(size);
+        for idx in 0..size {
+            let actor = idx / 16;
+            let store = (idx % 16) * 2 + 2; // even store IDs >= 2 leave odd gaps + 0/1 below
+            grants.push((actor, store));
+        }
+        assert!(is_sorted_read_grants_exec(&grants));
+        let max_steps = ceil_log2_plus_1(size);
+
+        // Broker-denied fast path: always false with 0 comparisons.
+        let (denied, denied_cmp) =
+            admit_ssr_replay_store_entry_sorted_counted(false, 0, 2, &grants);
+        assert!(!denied);
+        assert_eq!(denied_cmp, 0);
+        assert!(!admit_ssr_replay_store_entry_sorted(false, 0, 2, &grants));
+
+        // Probe every present entry (for large sizes, test boundaries + strided interior + all for <= 512).
+        let stride = if size <= 512 { 1 } else { 7 };
+        for idx in (0..size).step_by(stride) {
+            let (actor, store) = grants[idx];
+            let linear = admit_ssr_replay_store_entry(true, actor, store, &grants);
+            let sorted = admit_ssr_replay_store_entry_sorted(true, actor, store, &grants);
+            let (counted, cmp) =
+                admit_ssr_replay_store_entry_sorted_counted(true, actor, store, &grants);
+            assert!(linear);
+            assert_eq!(sorted, linear);
+            assert_eq!(counted, linear);
+            assert!(
+                cmp >= 1 && cmp <= max_steps,
+                "size={size} idx={idx}: expected 1 <= cmp ({cmp}) <= {max_steps}"
+            );
+        }
+        if size > 0 {
+            for idx in [0usize, size / 2, size - 1] {
+                let (actor, store) = grants[idx];
+                let (counted, cmp) =
+                    admit_ssr_replay_store_entry_sorted_counted(true, actor, store, &grants);
+                assert!(counted);
+                assert!(cmp >= 1 && cmp <= max_steps);
+            }
+        }
+
+        // Probe misses: below minimum, between elements (odd store IDs), and above maximum.
+        let last_actor = size / 16;
+        let miss_probes = [
+            (0, 0),
+            (0, 1),
+            (0, 3),
+            (last_actor / 2, 1),
+            (last_actor / 2, 3),
+            (last_actor, 33),
+            (last_actor + 1, 0),
+            (usize::MAX, usize::MAX),
+        ];
+        for (actor, store) in miss_probes {
+            let linear = admit_ssr_replay_store_entry(true, actor, store, &grants);
+            let sorted = admit_ssr_replay_store_entry_sorted(true, actor, store, &grants);
+            let (counted, cmp) =
+                admit_ssr_replay_store_entry_sorted_counted(true, actor, store, &grants);
+            assert!(!linear);
+            assert_eq!(sorted, linear);
+            assert_eq!(counted, linear);
+            assert!(
+                cmp <= max_steps,
+                "size={size} miss=({actor},{store}): expected cmp ({cmp}) <= {max_steps}"
+            );
+        }
+    }
 }

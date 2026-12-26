@@ -227,22 +227,6 @@ fn parse_html_children(html: &str, pos: &mut usize, stop_tag: Option<&str>) -> V
     out
 }
 
-fn make_stub_runtime_dir(tag: &str) -> std::path::PathBuf {
-    static SEQ: AtomicUsize = AtomicUsize::new(0);
-    let n = SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "wodget-ssr-layout-slots-rt-{tag}-{}-{n}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("mkdir stub runtime dir");
-    let stub = b"\0asm\x01\0\0\0";
-    std::fs::write(dir.join("actor_wasm_runtime.wasm"), stub).expect("write actor_wasm");
-    std::fs::write(dir.join("actor_wasm_runtime_core.wasm"), stub).expect("write actor_core");
-    std::fs::write(dir.join("fetch_broker_wasm.wasm"), stub).expect("write broker_wasm");
-    dir
-}
-
 /// Extracts all `<script type="application/json" data-wodget-replay="...">` entries
 /// from streamed HTML in document order (supporting both legacy Option A arrays and
 /// Option B per-actor replay envelopes).
@@ -722,7 +706,6 @@ app "SurfacesOnlySSR" {
         r#"{"schema_version":3,"data":{},"capabilities":{},"actors":{"panel":{"reads":[],"uses":[]}}}"#,
     )
     .expect("parse policy");
-    let rt_dir = make_stub_runtime_dir("surfaces-only");
     let wasm = compile_wasm(
         source,
         &policy,
@@ -730,12 +713,10 @@ app "SurfacesOnlySSR" {
         &WasmEmitOptions {
             embed: true,
             enable_ssr: true,
-            runtime_dir: Some(rt_dir.clone()),
             ..WasmEmitOptions::default()
         },
     )
     .expect("compile surfaces-only app");
-    let _ = std::fs::remove_dir_all(&rt_dir);
     assert!(wasm.manifest.layout_tree.is_empty());
     assert!(wasm.manifest.layout_html.is_none());
     assert_eq!(wasm.manifest.surfaces.len(), 2);
@@ -2270,19 +2251,16 @@ app "AttrLen64SSR" {{
         r#"{"schema_version":3,"data":{},"capabilities":{},"actors":{"panel":{"reads":[],"uses":[]}}}"#,
     )
     .expect("parse policy");
-    let rt_dir = make_stub_runtime_dir("attr64");
     let wasm = compile_wasm(
         &ok_src,
         &policy,
         Profile::Legacy,
         &WasmEmitOptions {
             enable_ssr: true,
-            runtime_dir: Some(rt_dir.clone()),
             ..WasmEmitOptions::default()
         },
     )
     .expect("64-byte layout attr names must compile");
-    let _ = std::fs::remove_dir_all(&rt_dir);
     let bundle = SsrBundle::from_wasm_bundle(&wasm).expect("SsrBundle must accept 64-byte attrs");
     let prepared = PreparedBundle::from_bundle(bundle.clone())
         .expect("PreparedBundle must accept 64-byte attrs");
@@ -2330,7 +2308,6 @@ app "AttrLen64SSR" {{
 #[test]
 fn option_b_multi_surface_static_layout_streams_and_prerenders_natively() {
     let policy = WodgetPolicy::from_json(MULTI_SURFACE_APP_POLICY).expect("parse policy");
-    let rt_dir = make_stub_runtime_dir("optb-multi-surface");
     let wasm = compile_wasm(
         MULTI_SURFACE_APP_SOURCE,
         &policy,
@@ -2338,12 +2315,10 @@ fn option_b_multi_surface_static_layout_streams_and_prerenders_natively() {
         &WasmEmitOptions {
             enable_ssr: true,
             per_actor_isolation: true,
-            runtime_dir: Some(rt_dir.clone()),
             ..WasmEmitOptions::default()
         },
     )
     .expect("compile Option B multi-surface Stage 1 app");
-    let _ = std::fs::remove_dir_all(&rt_dir);
     let bundle = SsrBundle::from_wasm_bundle(&wasm).expect("SsrBundle");
     assert!(bundle.manifest.runtime.actor_modules.is_some());
 

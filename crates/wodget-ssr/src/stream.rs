@@ -39,10 +39,11 @@ use actor_broker_checked::relay::{InvalidationEdge, RelayEdge, StoreReadGrant, S
 use actor_broker_checked::ssr_mediation::{
     EffectDisposition as VerifiedEffectDisposition, ReplayErrorAction, ReplayErrorClass,
     SsrEffectDecision, SsrOpKind, admit_forward_header as verified_admit_forward_header,
-    admit_ssr_replay_store_entry as verified_admit_ssr_replay_store_entry,
+    admit_ssr_replay_store_entry_sorted_counted as verified_admit_ssr_replay_store_entry_sorted_counted,
     can_transition_disposition as verified_can_transition_disposition,
     classify_replay_error as verified_classify_replay_error,
     classify_ssr_effect as verified_classify_ssr_effect,
+    is_sorted_read_grants_exec as verified_is_sorted_read_grants_exec,
     is_terminal_disposition as verified_is_terminal_disposition,
 };
 use actor_wasm_runtime::{
@@ -405,7 +406,7 @@ impl PreparedBundle {
         let deployment_digest = compute_deployment_digest(&bundle);
         let (broker_init_bytes, broker_check_plan_bytes) = pre_encode_broker_startup(&bundle);
         let broker_init_relays_bytes = pre_encode_broker_relays(&bundle)?;
-        let relay_meta = build_relay_runtime_meta(&bundle).map(Arc::new);
+        let relay_meta = build_relay_runtime_meta(&bundle)?.map(Arc::new);
         let runtime_profile = match bundle.manifest.value_profile {
             ValueProfile::Complete => RuntimeValueProfile::Complete,
             ValueProfile::Bounded => RuntimeValueProfile::Bounded,
@@ -8080,6 +8081,9 @@ pub struct RelayWorkCounters {
     pub bucket_lookups: usize,
     /// Total indexed store-write grant lookups (declared + approved).
     pub grant_lookups: usize,
+    /// Total Verus-verified binary-search comparisons performed against sorted
+    /// `approved_read_pairs` during SSR store-update recipient admission.
+    pub read_grant_comparisons: usize,
     /// Peak simultaneously open `(writer_idx, tx_id)` transaction buckets.
     pub max_pending_buckets: usize,
 }
@@ -8089,6 +8093,9 @@ type StoreWriteGrantKey = (usize, usize, usize, usize);
 #[derive(Debug)]
 pub(crate) struct RelayRuntimeMeta {
     pub(crate) max_relay_passes: usize,
+    /// Strictly ascending, deduplicated `(reader_actor, store_id)` pairs
+    /// validated once via `is_sorted_read_grants_exec` for O(log G) verified
+    /// binary search.
     pub(crate) approved_read_pairs: Vec<(usize, usize)>,
     /// Pre-indexed first-matching slot in `relays.declared_writes` keyed by
     /// `(writer_actor, cap_id, store_id, field_id)`.
@@ -8100,7 +8107,7 @@ pub(crate) struct RelayRuntimeMeta {
 }
 
 impl RelayRuntimeMeta {
-    pub(crate) fn from_relays(relays: &RelayManifest) -> Self {
+    pub(crate) fn from_relays(relays: &RelayManifest) -> io::Result<Self> {
         let mut declared_write_slots = HashMap::with_capacity(relays.declared_writes.len());
         for (slot, g) in relays.declared_writes.iter().enumerate() {
             declared_write_slots
@@ -8113,16 +8120,46 @@ impl RelayRuntimeMeta {
                 .entry((g.writer_actor, g.cap_id, g.store_id, g.field_id))
                 .or_insert(slot);
         }
-        Self {
+        let mut approved_read_pairs: Vec<(usize, usize)> = relays
+            .approved_reads
+            .iter()
+            .map(|g| (g.reader_actor, g.store_id))
+            .collect();
+        approved_read_pairs.sort_unstable();
+        approved_read_pairs.dedup();
+        if !verified_is_sorted_read_grants_exec(&approved_read_pairs) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "approved_read_pairs failed verified strict-order invariant",
+            ));
+        }
+        Ok(Self {
             max_relay_passes: relays.max_relay_passes,
-            approved_read_pairs: relays
-                .approved_reads
-                .iter()
-                .map(|g| (g.reader_actor, g.store_id))
-                .collect(),
+            approved_read_pairs,
             declared_write_slots,
             approved_write_slots,
-        }
+        })
+    }
+
+    /// O(log G) Verus-verified binary-search admission check against sorted
+    /// `approved_read_pairs`, accumulating exact comparisons in
+    /// `counters.read_grant_comparisons`.
+    pub(crate) fn admit_replay_store_read(
+        &self,
+        broker_admitted: bool,
+        reader_actor: usize,
+        store_id: usize,
+        counters: &mut RelayWorkCounters,
+    ) -> bool {
+        let (admitted, comparisons) = verified_admit_ssr_replay_store_entry_sorted_counted(
+            broker_admitted,
+            reader_actor,
+            store_id,
+            &self.approved_read_pairs,
+        );
+        counters.read_grant_comparisons =
+            counters.read_grant_comparisons.saturating_add(comparisons);
+        admitted
     }
 
     /// O(1) indexed lookup of independent `declared_writes` and `approved_writes`
@@ -8160,9 +8197,11 @@ impl RelayRuntimeMeta {
     }
 }
 
-pub(crate) fn build_relay_runtime_meta(bundle: &SsrBundle) -> Option<RelayRuntimeMeta> {
-    let relays = bundle.manifest.relays.as_ref()?;
-    Some(RelayRuntimeMeta::from_relays(relays))
+pub(crate) fn build_relay_runtime_meta(bundle: &SsrBundle) -> io::Result<Option<RelayRuntimeMeta>> {
+    match bundle.manifest.relays.as_ref() {
+        Some(relays) => Ok(Some(RelayRuntimeMeta::from_relays(relays)?)),
+        None => Ok(None),
+    }
 }
 
 /// Builds an [`SsrContext`] strictly scoped to Actor `actor_idx` so no peer
@@ -8554,8 +8593,10 @@ impl OptionBActorPool {
             ));
         }
 
-        let relay_meta =
-            prepared_relay_meta.or_else(|| build_relay_runtime_meta(bundle).map(Arc::new));
+        let relay_meta = match prepared_relay_meta {
+            Some(meta) => Some(meta),
+            None => build_relay_runtime_meta(bundle)?.map(Arc::new),
+        };
         let mut pool = Self {
             actors: Vec::with_capacity(n),
             faulted: vec![false; n],
@@ -9146,12 +9187,8 @@ impl OptionBActorPool {
                 if r >= self.actors.len() || self.faulted[r] {
                     continue;
                 }
-                let admitted = verified_admit_ssr_replay_store_entry(
-                    true,
-                    r,
-                    store_id,
-                    &relay_meta.approved_read_pairs,
-                );
+                let admitted =
+                    relay_meta.admit_replay_store_read(true, r, store_id, &mut self.work_counters);
                 if !admitted {
                     continue;
                 }
@@ -12803,7 +12840,7 @@ mod fm08_unit_tests {
 
         for dense_n in [64usize, 512usize] {
             let relays = make_relays(dense_n);
-            let meta = RelayRuntimeMeta::from_relays(&relays);
+            let meta = RelayRuntimeMeta::from_relays(&relays).expect("valid relay runtime meta");
             // Memory overhead strictly bounded by actual grant table entries (no Cartesian product).
             assert_eq!(
                 meta.declared_write_slots.len(),
@@ -12862,5 +12899,112 @@ mod fm08_unit_tests {
                 .is_none()
             );
         }
+    }
+
+    #[test]
+    fn relay_runtime_meta_read_grant_admission_is_o_log_g_and_fail_closed() {
+        use wodget::wasm::RelayStoreReadGrant;
+
+        let ceil_log2_plus_1 = |g: usize| -> usize {
+            if g == 0 {
+                0
+            } else {
+                (usize::BITS - g.leading_zeros()) as usize
+            }
+        };
+
+        let make_read_relays = |g: usize| -> RelayManifest {
+            // Insert in reverse order with duplicates to verify sorting + deduplication.
+            let mut approved_reads = Vec::with_capacity(g + 8);
+            for i in (0..g).rev() {
+                let reader_actor = i / 8;
+                let store_id = (i % 8) * 2 + 2; // even store IDs >= 2 leave odd gaps
+                approved_reads.push(RelayStoreReadGrant {
+                    reader_actor,
+                    store_id,
+                });
+                if i % 17 == 0 {
+                    approved_reads.push(RelayStoreReadGrant {
+                        reader_actor,
+                        store_id,
+                    });
+                }
+            }
+            RelayManifest {
+                max_relay_passes: 1024,
+                store_ids: BTreeMap::new(),
+                field_ids: BTreeMap::new(),
+                cap_ids: BTreeMap::new(),
+                op_ids: BTreeMap::new(),
+                query_ids: BTreeMap::new(),
+                when_tag_ids: BTreeMap::new(),
+                declared_writes: Vec::new(),
+                approved_writes: Vec::new(),
+                approved_reads,
+                declared_invalidations: Vec::new(),
+                approved_invalidations: Vec::new(),
+                flow_graph_relays: Vec::new(),
+            }
+        };
+
+        let mut max_cmp_by_g: BTreeMap<usize, usize> = BTreeMap::new();
+        for g in [64usize, 512usize, 1024usize] {
+            let relays = make_read_relays(g);
+            let meta = RelayRuntimeMeta::from_relays(&relays).expect("sorted deduplicated meta");
+            assert_eq!(
+                meta.approved_read_pairs.len(),
+                g,
+                "duplicates must be removed while keeping all {g} distinct grants"
+            );
+            assert!(verified_is_sorted_read_grants_exec(
+                &meta.approved_read_pairs
+            ));
+
+            let bound = ceil_log2_plus_1(g);
+            let mut counters = RelayWorkCounters::default();
+            let mut worst_case = 0usize;
+
+            // Denied by broker must fail closed in 0 comparisons even for an approved grant.
+            assert!(!meta.admit_replay_store_read(false, 0, 2, &mut counters));
+            assert_eq!(counters.read_grant_comparisons, 0);
+
+            // Check every approved grant (hits) and odd/out-of-range gaps (misses).
+            for i in 0..g {
+                let reader_actor = i / 8;
+                let store_id = (i % 8) * 2 + 2;
+                let before = counters.read_grant_comparisons;
+                assert!(meta.admit_replay_store_read(true, reader_actor, store_id, &mut counters));
+                let delta = counters.read_grant_comparisons - before;
+                assert!(
+                    delta >= 1 && delta <= bound,
+                    "G={g} hit ({reader_actor}, {store_id}): expected 1 <= delta ({delta}) <= {bound}"
+                );
+                worst_case = worst_case.max(delta);
+
+                // Adjacent unauthorized store_id must be rejected in <= bound comparisons.
+                let before_miss = counters.read_grant_comparisons;
+                assert!(!meta.admit_replay_store_read(
+                    true,
+                    reader_actor,
+                    store_id + 1,
+                    &mut counters
+                ));
+                let miss_delta = counters.read_grant_comparisons - before_miss;
+                assert!(
+                    miss_delta >= 1 && miss_delta <= bound,
+                    "G={g} miss ({reader_actor}, {}): expected 1 <= delta ({miss_delta}) <= {bound}",
+                    store_id + 1
+                );
+                worst_case = worst_case.max(miss_delta);
+            }
+            max_cmp_by_g.insert(g, worst_case);
+        }
+
+        // Verify logarithmic growth across 16x table expansion (64 -> 1024):
+        // O(log G) grows by +4 comparisons (7 -> 11), NEVER 16x linear (64 -> 1024)!
+        assert!(max_cmp_by_g[&64] <= 7);
+        assert!(max_cmp_by_g[&512] <= 10);
+        assert!(max_cmp_by_g[&1024] <= 11);
+        assert!(max_cmp_by_g[&1024] < max_cmp_by_g[&64] * 2);
     }
 }

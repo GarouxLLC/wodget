@@ -19,7 +19,13 @@
 
 #![forbid(unsafe_code)]
 
+mod common;
+
 use actor_broker_checked::relay::{InvalidationEdge, RelayEdge, StoreReadGrant, StoreWriteGrant};
+use actor_broker_checked::ssr_mediation::{
+    admit_ssr_replay_store_entry, admit_ssr_replay_store_entry_sorted_counted,
+    is_sorted_read_grants_exec,
+};
 use actor_wasm_runtime::{
     Runtime,
     ir_bin::{
@@ -448,23 +454,6 @@ fn collect_text_updates(frame_bytes: &[u8]) -> Vec<String> {
 
 #[test]
 fn option_b_differential_multi_actor_b06_b07_ssr_and_runtime_parity() {
-    let stub_rt = env::temp_dir().join(format!(
-        "wodget-stage4-diff-stub-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    fs::create_dir_all(&stub_rt).unwrap();
-    fs::write(stub_rt.join("actor_wasm_runtime.wasm"), b"\0asm\x01\0\0\0").unwrap();
-    fs::write(
-        stub_rt.join("actor_wasm_runtime_core.wasm"),
-        b"\0asm\x01\0\0\0",
-    )
-    .unwrap();
-    fs::write(stub_rt.join("fetch_broker_wasm.wasm"), b"\0asm\x01\0\0\0").unwrap();
-
     let policy = WodgetPolicy::from_json(MULTI_ACTOR_OPTION_B_POLICY).expect("valid policy");
     let legacy_bundle = compile_wasm(
         MULTI_ACTOR_OPTION_B_SOURCE,
@@ -473,7 +462,6 @@ fn option_b_differential_multi_actor_b06_b07_ssr_and_runtime_parity() {
         &WasmEmitOptions {
             enable_ssr: true,
             per_actor_isolation: false,
-            runtime_dir: Some(stub_rt.clone()),
             ..WasmEmitOptions::default()
         },
     )
@@ -485,12 +473,10 @@ fn option_b_differential_multi_actor_b06_b07_ssr_and_runtime_parity() {
         &WasmEmitOptions {
             enable_ssr: true,
             per_actor_isolation: true,
-            runtime_dir: Some(stub_rt.clone()),
             ..WasmEmitOptions::default()
         },
     )
     .expect("compile Option B bundle");
-    let _ = fs::remove_dir_all(&stub_rt);
 
     // 1. Verify Option B manifest & per-actor WIR slice isolation.
     assert!(legacy_bundle.manifest.runtime.actor_modules.is_none());
@@ -1409,23 +1395,6 @@ app "SSR Atomic Batch B06 Test" {
         }
     }
 
-    let stub_rt = env::temp_dir().join(format!(
-        "wodget-stage4-atomic-stub-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    fs::create_dir_all(&stub_rt).unwrap();
-    fs::write(stub_rt.join("actor_wasm_runtime.wasm"), b"\0asm\x01\0\0\0").unwrap();
-    fs::write(
-        stub_rt.join("actor_wasm_runtime_core.wasm"),
-        b"\0asm\x01\0\0\0",
-    )
-    .unwrap();
-    fs::write(stub_rt.join("fetch_broker_wasm.wasm"), b"\0asm\x01\0\0\0").unwrap();
-
     let atomic_policy =
         WodgetPolicy::from_json(SSR_ATOMIC_BATCH_POLICY).expect("valid atomic SSR policy");
     let atomic_wasm = compile_wasm(
@@ -1435,12 +1404,10 @@ app "SSR Atomic Batch B06 Test" {
         &WasmEmitOptions {
             enable_ssr: true,
             per_actor_isolation: true,
-            runtime_dir: Some(stub_rt.clone()),
             ..WasmEmitOptions::default()
         },
     )
     .expect("compile atomic SSR Option B bundle");
-    let _ = fs::remove_dir_all(&stub_rt);
     let mut atomic_ssr = SsrBundle::from_wasm_bundle(&atomic_wasm).expect("atomic SsrBundle");
     // Override `actor-0.wir` so `apply_boot` invokes BOTH `set_theme(boot.data.theme)` AND
     // `set_count(boot.data.count)` atomically upon SSR `load_boot` completion.
@@ -2892,23 +2859,6 @@ app "SSR Atomic Batch Hydration Test" {
 // ===========================================================================
 
 fn compile_option_b_ssr_bundle(source: &str, policy_json: &str, tag: &str) -> SsrBundle {
-    let stub_rt = env::temp_dir().join(format!(
-        "wodget-wave2-{tag}-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    fs::create_dir_all(&stub_rt).unwrap();
-    fs::write(stub_rt.join("actor_wasm_runtime.wasm"), b"\0asm\x01\0\0\0").unwrap();
-    fs::write(
-        stub_rt.join("actor_wasm_runtime_core.wasm"),
-        b"\0asm\x01\0\0\0",
-    )
-    .unwrap();
-    fs::write(stub_rt.join("fetch_broker_wasm.wasm"), b"\0asm\x01\0\0\0").unwrap();
-
     let policy = WodgetPolicy::from_json(policy_json)
         .unwrap_or_else(|e| panic!("{tag} policy invalid: {e}"));
     let wasm_bundle = compile_wasm(
@@ -2918,12 +2868,10 @@ fn compile_option_b_ssr_bundle(source: &str, policy_json: &str, tag: &str) -> Ss
         &WasmEmitOptions {
             enable_ssr: true,
             per_actor_isolation: true,
-            runtime_dir: Some(stub_rt.clone()),
             ..WasmEmitOptions::default()
         },
     )
     .unwrap_or_else(|e| panic!("compile {tag} bundle: {e:?}"));
-    let _ = fs::remove_dir_all(&stub_rt);
     SsrBundle::from_wasm_bundle(&wasm_bundle).unwrap_or_else(|e| panic!("{tag} SsrBundle: {e:?}"))
 }
 
@@ -5795,14 +5743,7 @@ fn phase45_actor_isolation_mode_shape_validation_and_legacy_compat() {
 #[test]
 fn phase45_per_actor_zero_app_wir_dependency_across_all_ssr_apis_and_http() {
     let policy = WodgetPolicy::from_json(MULTI_ACTOR_OPTION_B_POLICY).expect("parse policy");
-    let stub_rt = env::temp_dir().join(format!(
-        "wodget-p45-stub-rt-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let synth_rt = common::SyntheticRuntimeDir::new("p45-http");
     let out_dir = env::temp_dir().join(format!(
         "wodget-p45-out-dir-{}-{}",
         std::process::id(),
@@ -5811,20 +5752,16 @@ fn phase45_per_actor_zero_app_wir_dependency_across_all_ssr_apis_and_http() {
             .unwrap()
             .as_nanos()
     ));
-    fs::create_dir_all(&stub_rt).unwrap();
-    let stub_wasm = b"\0asm\x01\0\0\0";
-    fs::write(stub_rt.join("actor_wasm_runtime.wasm"), stub_wasm).unwrap();
-    fs::write(stub_rt.join("actor_wasm_runtime_core.wasm"), stub_wasm).unwrap();
-    fs::write(stub_rt.join("fetch_broker_wasm.wasm"), stub_wasm).unwrap();
 
-    // Compile with default `WasmEmitOptions` (`per_actor_isolation` omitted -> true!).
+    // Compile with default `WasmEmitOptions` (`per_actor_isolation` omitted -> true!)
+    // and spec-compliant synthetic WASM runtimes validated by Finding 4 static validator.
     let wasm = compile_wasm(
         MULTI_ACTOR_OPTION_B_SOURCE,
         &policy,
         Profile::Legacy,
         &WasmEmitOptions {
             enable_ssr: true,
-            runtime_dir: Some(stub_rt.clone()),
+            runtime_dir: Some(synth_rt.path().to_path_buf()),
             ..WasmEmitOptions::default()
         },
     )
@@ -5981,7 +5918,7 @@ fn phase45_per_actor_zero_app_wir_dependency_across_all_ssr_apis_and_http() {
     }
 
     let _ = fs::remove_dir_all(&out_dir);
-    let _ = fs::remove_dir_all(&stub_rt);
+    drop(synth_rt);
 }
 
 #[test]
@@ -6850,37 +6787,6 @@ const F2_TWO_WRITERS_POLICY: &str = r#"{
 
 fn build_f2_two_writers_bundle(runtime_dir: Option<&Path>) -> SsrBundle {
     let policy = WodgetPolicy::from_json(F2_TWO_WRITERS_POLICY).expect("f2 policy");
-    let owned_stub;
-    let rt_dir = match runtime_dir {
-        Some(dir) => dir.to_path_buf(),
-        None => {
-            owned_stub = env::temp_dir().join(format!(
-                "wodget-f2-stub-{}-{}",
-                std::process::id(),
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            ));
-            fs::create_dir_all(&owned_stub).unwrap();
-            fs::write(
-                owned_stub.join("actor_wasm_runtime.wasm"),
-                b"\0asm\x01\0\0\0",
-            )
-            .unwrap();
-            fs::write(
-                owned_stub.join("actor_wasm_runtime_core.wasm"),
-                b"\0asm\x01\0\0\0",
-            )
-            .unwrap();
-            fs::write(
-                owned_stub.join("fetch_broker_wasm.wasm"),
-                b"\0asm\x01\0\0\0",
-            )
-            .unwrap();
-            owned_stub.clone()
-        }
-    };
     let wasm = compile_wasm(
         F2_TWO_WRITERS_SOURCE,
         &policy,
@@ -6888,14 +6794,11 @@ fn build_f2_two_writers_bundle(runtime_dir: Option<&Path>) -> SsrBundle {
         &WasmEmitOptions {
             enable_ssr: true,
             per_actor_isolation: true,
-            runtime_dir: Some(rt_dir.clone()),
+            runtime_dir: runtime_dir.map(Path::to_path_buf),
             ..WasmEmitOptions::default()
         },
     )
     .expect("compile f2 bundle");
-    if runtime_dir.is_none() {
-        let _ = fs::remove_dir_all(&rt_dir);
-    }
     let mut bundle = SsrBundle::from_wasm_bundle(&wasm).expect("f2 SsrBundle");
 
     // Patch writer_a (`actor-0.wir`) and writer_b (`actor-1.wir`) so each invokes ONE store write
@@ -8827,4 +8730,146 @@ fn remediation_f7_ssr_interleaved_writers_cancellation_and_fault_scaling() {
     .expect("f7 fault async");
     assert!(!fault_sync_out.is_empty());
     assert!(!fault_async_out.bytes().is_empty());
+}
+
+#[test]
+fn p2_ssr_read_grant_admission_scales_logarithmically_with_dense_approved_reads() {
+    use wodget::wasm::RelayStoreReadGrant;
+
+    let ceil_log2_plus_1 = |g: usize| -> usize {
+        if g == 0 {
+            0
+        } else {
+            (usize::BITS - g.leading_zeros()) as usize
+        }
+    };
+
+    struct DenseReadsTransport;
+    impl SsrTransport for DenseReadsTransport {
+        fn execute_query(&self, req: &SsrQueryRequest) -> SsrQueryOutcome {
+            match req.path.as_str() {
+                "/api/w1" => SsrQueryOutcome::OkJson(r#"{"val":"a1"}"#.to_owned()),
+                "/api/w2" => SsrQueryOutcome::OkJson(r#"{"val":"b1"}"#.to_owned()),
+                "/api/obs" => {
+                    let parsed: Value = req
+                        .body
+                        .as_deref()
+                        .and_then(|b| serde_json::from_slice(b).ok())
+                        .unwrap_or_else(|| json!({}));
+                    let a = parsed["a"].as_str().unwrap_or("?");
+                    let b = parsed["b"].as_str().unwrap_or("?");
+                    SsrQueryOutcome::OkJson(json!({ "tag": format!("dense-{a}-{b}") }).to_string())
+                }
+                _ => SsrQueryOutcome::Defer,
+            }
+        }
+    }
+
+    let mut max_cmp_by_g = BTreeMap::new();
+    for g in [64usize, 512usize, 1024usize] {
+        let mut bundle = build_f2_two_writers_bundle(None);
+        let relays = bundle
+            .manifest
+            .relays
+            .as_mut()
+            .expect("f2 bundle must carry relays");
+        let existing_count = relays.approved_reads.len();
+        assert!(existing_count > 0 && existing_count < g);
+
+        // Pad `approved_reads` in unsorted order with synthetic high-numbered
+        // `(reader_actor, store_id)` grants (plus duplicates) so total unique
+        // grants == `g`, while keeping actor 2's real read grant intact and
+        // NEVER granting unauthorized synthetic reader 99_999.
+        let extra = g - existing_count;
+        let mut padded = Vec::with_capacity(g + 8);
+        for i in (0..extra).rev() {
+            let grant = RelayStoreReadGrant {
+                reader_actor: 100 + (i / 16),
+                store_id: (i % 16) * 2 + 2,
+            };
+            padded.push(grant.clone());
+            if i % 13 == 0 {
+                padded.push(grant);
+            }
+        }
+        padded.extend(relays.approved_reads.iter().cloned());
+        relays.approved_reads = padded;
+        bundle.manifest_json = serde_json::to_string_pretty(&bundle.manifest).unwrap();
+
+        // Verify sorted binary search exact equivalence + O(log G) comparisons on this manifest.
+        let mut sorted_pairs: Vec<(usize, usize)> = bundle
+            .manifest
+            .relays
+            .as_ref()
+            .unwrap()
+            .approved_reads
+            .iter()
+            .map(|r| (r.reader_actor, r.store_id))
+            .collect();
+        sorted_pairs.sort_unstable();
+        sorted_pairs.dedup();
+        assert_eq!(sorted_pairs.len(), g);
+        assert!(is_sorted_read_grants_exec(&sorted_pairs));
+
+        let bound = ceil_log2_plus_1(g);
+        let mut worst = 0usize;
+        for &(reader, store) in &sorted_pairs {
+            let linear = admit_ssr_replay_store_entry(true, reader, store, &sorted_pairs);
+            let (admitted, cmp) =
+                admit_ssr_replay_store_entry_sorted_counted(true, reader, store, &sorted_pairs);
+            assert!(linear && admitted);
+            assert!(cmp >= 1 && cmp <= bound);
+            worst = worst.max(cmp);
+        }
+        for unauthorized in [(99_999usize, 0usize), (100, 1), (100, 3)] {
+            let linear =
+                admit_ssr_replay_store_entry(true, unauthorized.0, unauthorized.1, &sorted_pairs);
+            let (admitted, cmp) = admit_ssr_replay_store_entry_sorted_counted(
+                true,
+                unauthorized.0,
+                unauthorized.1,
+                &sorted_pairs,
+            );
+            assert!(!linear && !admitted);
+            assert!(cmp >= 1 && cmp <= bound);
+            worst = worst.max(cmp);
+        }
+        max_cmp_by_g.insert(g, worst);
+
+        // End-to-end sync + async SSR parity with dense `approved_reads` table.
+        let mut sync_out = Vec::new();
+        let sync_rep = stream_page(
+            &bundle,
+            &SsrRequest::new("/", "")
+                .with_dom_prefix(format!("wm-p2-sync-{g}"))
+                .with_deadline_ms(3_000),
+            &mut InProcessActorEngine::new(),
+            &mut InProcessBrokerEngine::new(),
+            Arc::new(DenseReadsTransport),
+            &mut sync_out,
+        )
+        .expect("p2 dense approved_reads sync SSR");
+        let sync_html = String::from_utf8(sync_out).unwrap();
+        assert!(sync_html.contains("<span class=\"f2-obs\">dense-a1-b1</span>"));
+        assert_eq!(sync_rep.queries_deferred, 0);
+
+        let mut async_out = VecAsyncOutput::new();
+        let async_rep = block_on_std(stream_page_async(
+            &bundle,
+            &AsyncSsrRequest::new("/", "")
+                .with_dom_prefix(format!("wm-p2-async-{g}"))
+                .with_deadline_ms(3_000),
+            Arc::new(SyncTransportAdapter::new(Arc::new(DenseReadsTransport))),
+            &mut async_out,
+        ))
+        .expect("p2 dense approved_reads async SSR");
+        let async_html = async_out.into_string().unwrap();
+        assert!(async_html.contains("<span class=\"f2-obs\">dense-a1-b1</span>"));
+        assert_eq!(async_rep.queries_deferred, 0);
+    }
+
+    assert!(max_cmp_by_g[&64] <= 7);
+    assert!(max_cmp_by_g[&512] <= 10);
+    assert!(max_cmp_by_g[&1024] <= 11);
+    assert!(max_cmp_by_g[&1024] < max_cmp_by_g[&64] * 2);
 }
