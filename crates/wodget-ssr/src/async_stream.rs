@@ -46,7 +46,7 @@ use crate::{
         build_canonical_query_request, build_ssr_context_for_bases, clamp_remaining_budget,
         classify_wire_op_kind, deliver_denied_effect, deliver_error_effect,
         finalize_trusted_host_outcome, find_actor_grant, find_approved_cap, find_approved_trust,
-        format_final_chunk, format_per_actor_replay_scripts, format_shell_chunk,
+        format_final_chunk, format_per_actor_replay_scripts_with_observer, format_shell_chunk,
         format_swap_only_chunk_string, format_update_chunk_string, is_actor_host_op_authorized,
         is_non_deferrable_error_code, is_option_b_per_actor, is_safe_dom_prefix,
         is_ssr_deferred_host_adapter, parse_route_url, resolve_actor_name, resolve_binding_name,
@@ -737,6 +737,13 @@ impl Drop for AcquirePermitFuture {
 
 /// Executor-agnostic asynchronous output sink for chunked SSR streaming.
 pub trait AsyncSsrOutput: Send {
+    /// Observe the exact escaped JSON text before writing a replay batch.
+    /// Discard observations on failure. Only a successful terminal report
+    /// establishes completion. Never share replay contents across documents.
+    fn replay_batch(&mut self, _dom_prefix: &str, _json: &str) -> io::Result<()> {
+        Ok(())
+    }
+
     /// Writes one framed HTML/template/replay chunk with async backpressure.
     fn write_chunk<'a>(
         &'a mut self,
@@ -2861,7 +2868,9 @@ async fn flush_async_update_chunk<O: AsyncSsrOutput + ?Sized>(
         return Ok(0);
     }
     let (out, replay_bytes) =
-        format_update_chunk_string(manifest, dom_prefix, chunks, replay_entries)?;
+        format_update_chunk_string(manifest, dom_prefix, chunks, replay_entries, |json| {
+            output.replay_batch(dom_prefix, json)
+        })?;
     let out_len = out.len();
     output.write_chunk(out.into_bytes()).await?;
     output.flush().await?;
@@ -7144,8 +7153,11 @@ where
         return Err(err);
     }
 
-    let replay_scripts =
-        format_per_actor_replay_scripts(&base_req.dom_prefix, &pool.per_actor_replay)?;
+    let replay_scripts = format_per_actor_replay_scripts_with_observer(
+        &base_req.dom_prefix,
+        &pool.per_actor_replay,
+        |json| output.replay_batch(&base_req.dom_prefix, json),
+    )?;
     debug_assert_eq!(
         replay_scripts.len(),
         emitted_replay_bytes,

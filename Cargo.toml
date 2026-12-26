@@ -23,8 +23,8 @@ num-bigint = "=0.4.8"
 flow-kernel-checked = { path = "crates/flow-kernel-checked" }
 flow-lower-checked = { path = "crates/flow-lower-checked" }
 fetch-boundary-checked = { path = "crates/fetch-boundary-checked" }
-serde = { version = "=1.0.228", features = ["derive"] }
-serde_json = { version = "=1.0.149", features = ["arbitrary_precision"] }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = { version = "=1.0.151", features = ["arbitrary_precision"] }
 sha2 = "=0.10.9"
 toml = "=0.8.23"
 jiff = { version = "=0.2.38", default-features = false, features = ["std"] }

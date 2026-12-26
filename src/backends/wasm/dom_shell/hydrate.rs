@@ -681,6 +681,8 @@ pub(super) const MOUNT_HYDRATE_PER_ACTOR: &str = r#"
   }
 
   async function hydrateSsrPerActor() {
+    const confirmReplay = hostEnv.confirmReplay;
+    const consumed = confirmReplay ? [] : null;
     flushSwaps();
     const savedFocus = preHydrateJournal.captureFocus(rootEl);
     const domPrefix = (rootEl.dataset && rootEl.dataset.wodgetDomPrefix) || '';
@@ -781,6 +783,13 @@ pub(super) const MOUNT_HYDRATE_PER_ACTOR: &str = r#"
             }
             ingestActorEffects(decodeHydrateEffects(suRes.out, r));
           }
+          if (consumed) {
+            for (const su of batch) {
+              consumed.push(Object.freeze({
+                ...su, kind: 'store_update', actor: r
+              }));
+            }
+          }
         };
         for (let si = 0; si < block.storeUpdates.length; ) {
           chargeReplayStep();
@@ -861,6 +870,12 @@ pub(super) const MOUNT_HYDRATE_PER_ACTOR: &str = r#"
             releaseShellEffect(ef.id);
           }
           ingestActorEffects(decodeHydrateEffects(res.out, r));
+          if (consumed) {
+            // Use the effect selected by the actor, after successful delivery.
+            consumed.push(Object.freeze({
+              ...entry, effect_id: ef.localId, actor: r, op: ef.op, body: ef.body
+            }));
+          }
         }
         const hydrateRes = callWasm(slot.ex, 'actor', 'actor_hydrate', null);
         if (hydrateRes.rc !== 0) {
@@ -875,7 +890,7 @@ pub(super) const MOUNT_HYDRATE_PER_ACTOR: &str = r#"
       } catch (err) {
         slot.hydrating = false;
         releasePendingEffects(activeEffects, otherDeferred);
-        if (!(err instanceof HydrationMismatchError)) {
+        if (confirmReplay || !(err instanceof HydrationMismatchError)) {
           clearActorEffects(r);
           throw err;
         }
@@ -962,6 +977,15 @@ pub(super) const MOUNT_HYDRATE_PER_ACTOR: &str = r#"
       }
       wirBytes = null;
     }
+    if (confirmReplay) {
+      if (!anyHydrated) throw new Error('SSR hydration unavailable');
+      let pending = 0;
+      for (const batch of hydratedDeferredBatches) pending += batch.length;
+      const receipt = Object.freeze({
+        version: 1, prefix: domPrefix, consumed: Object.freeze(consumed), pending
+      });
+      if (confirmReplay(receipt) !== true) throw new Error('SSR replay not confirmed');
+    }
     if (anyHydrated) {
       stats.hydrated = true;
     }
@@ -979,7 +1003,9 @@ pub(super) const MOUNT_HYDRATE_PER_ACTOR: &str = r#"
     flushSwaps();
 "#;
 
-pub(super) const MOUNT_HYDRATE_SSR_BODY: &str = r#"    const savedFocus = preHydrateJournal.captureFocus(rootEl);
+pub(super) const MOUNT_HYDRATE_SSR_BODY: &str = r#"    const confirmReplay = hostEnv.confirmReplay;
+    const consumed = confirmReplay ? [] : null;
+    const savedFocus = preHydrateJournal.captureFocus(rootEl);
     const domPrefix = (rootEl.dataset && rootEl.dataset.wodgetDomPrefix) || '';
     const replayEntries = collectReplayEntries(domPrefix);
     const prevPatchTotal = stats.patchTotal;
@@ -1052,11 +1078,21 @@ pub(super) const MOUNT_HYDRATE_REPLAY_HISTORY_HOOK: &str = r#"        const repl
         }
 "#;
 
+#[cfg(test)]
+#[path = "receipt_tests.rs"]
+mod receipt_tests;
+
 pub(super) const MOUNT_HYDRATE_MID: &str = r#"        const res = deliverReplayEntry(ef.id, entry);
         if (!res || res.rc !== 0) {
           throw new HydrationMismatchError(`hydration replay delivery failed for ${ef.op} (rc=${res ? res.rc : 'invalid'})`);
         }
         ingestEffects(decodeHydrateEffects(res.out));
+        if (consumed) {
+          // Use the effect selected by the actor, after successful delivery.
+          consumed.push(Object.freeze({
+            ...entry, effect_id: ef.id, actor: ef.actor, op: ef.op, body: ef.body
+          }));
+        }
       }
       const deferredEffects = [...activeEffects.values(), ...otherDeferred];
       const hydrateRes = callWasm(actorEx, 'actor', 'actor_hydrate', null);
@@ -1065,12 +1101,19 @@ pub(super) const MOUNT_HYDRATE_MID: &str = r#"        const res = deliverReplayE
       }
       const hydrateEffects = applyFrame(hydrateRes.out, null, true);
       wirBytes = null;
+      if (confirmReplay) {
+        const pending = deferredEffects.length + hydrateEffects.length;
+        const receipt = Object.freeze({
+          version: 1, prefix: domPrefix, consumed: Object.freeze(consumed), pending
+        });
+        if (confirmReplay(receipt) !== true) throw new Error('SSR replay not confirmed');
+      }
       stats.hydrated = true;
       dispatchEffects(deferredEffects, null);
       dispatchEffects(hydrateEffects, null);
       preHydrateJournal.replayEdits(rootEl, listeners, savedFocus);
     } catch (err) {
-      if (!(err instanceof HydrationMismatchError)) {
+      if (confirmReplay || !(err instanceof HydrationMismatchError)) {
         wirBytes = null;
         throw err;
       }
@@ -1212,6 +1255,7 @@ pub(super) const MOUNT_HYDRATE_TAIL: &str = r#"    if (!hasPendingEdits) {
     if (valid) return true;
     stats.staleContext = true;
     recordError('stale_context', reason);
+    if (hostEnv.confirmReplay) throw new Error('SSR context rejected');
     clearReplayScripts(domPrefix);
     clearSwapTemplates(domPrefix);
     if (rootEl.dataset) rootEl.dataset.wodgetHydrated = 'true';
@@ -1242,6 +1286,7 @@ pub(super) const MOUNT_HYDRATE_TAIL: &str = r#"    if (!hasPendingEdits) {
       if ((capFlags & 4) !== 0 && typeof actorEx.actor_hydrate === 'function') {
         await hydrateSsr();
       } else {
+        if (hostEnv.confirmReplay) throw new Error('SSR hydration unavailable');
         flushSwaps();
         const savedFocus = preHydrateJournal.captureFocus(rootEl);
         const domPrefix = (rootEl.dataset && rootEl.dataset.wodgetDomPrefix) || '';
@@ -1253,6 +1298,7 @@ pub(super) const MOUNT_HYDRATE_TAIL: &str = r#"    if (!hasPendingEdits) {
       }
     }
   } else {
+    if (hostEnv.confirmReplay) throw new Error('SSR document required');
     mountCsrFresh();
   }
 "#;
