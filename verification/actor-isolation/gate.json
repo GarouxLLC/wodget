@@ -61,6 +61,9 @@
     "can_transition_disposition",
     "classify_replay_error",
     "admit_ssr_replay_store_entry",
+    "is_sorted_read_grants_exec",
+    "admit_ssr_replay_store_entry_sorted_counted",
+    "admit_ssr_replay_store_entry_sorted",
     "admit_capability_pin",
     "admit_forward_header",
     "ssr_effect_query_only",
@@ -250,6 +253,12 @@
       "file": "ssr_mediation.rs",
       "needle": "if !broker_admitted {",
       "replacement": "if false {"
+    },
+    {
+      "name": "ssr-replay-sorted-broker-admitted",
+      "file": "ssr_mediation.rs",
+      "needle": "if !broker_admitted || sorted_approved_reads.is_empty() {",
+      "replacement": "if sorted_approved_reads.is_empty() {"
     },
     {
       "name": "ssr-forward-same-origin",

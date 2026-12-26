@@ -5979,12 +5979,17 @@ app "RealFaultGen2" {
 
         #[cfg(windows)]
         {
-            // On Windows, making a stale file read-only causes real `fs::remove_file`
-            // to fail with ERROR_ACCESS_DENIED (5) after manifest.json commits.
+            // On Windows, holding an open handle without FILE_SHARE_DELETE (share_mode(1)
+            // = FILE_SHARE_READ only) allows Phase 2 backup/inspection while causing real
+            // post-commit `fs::remove_file` to fail with ERROR_SHARING_VIOLATION (32)
+            // across all Windows editions and privilege levels.
+            use std::os::windows::fs::OpenOptionsExt;
             let stale_path = cleanup_dir.join("stream-swap.mjs");
-            let mut perms = fs::metadata(&stale_path).unwrap().permissions();
-            perms.set_readonly(true);
-            fs::set_permissions(&stale_path, perms).unwrap();
+            let _stale_hold = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .open(&stale_path)
+                .unwrap();
 
             let outcome = gen2_no_ssr
                 .write_to_with_outcome(&cleanup_dir)
@@ -6003,14 +6008,7 @@ app "RealFaultGen2" {
                 cleanup_dir.join("stream-swap.mjs").is_file(),
                 "unremovable stale file remains on disk as warned"
             );
-
-            // Clear read-only attribute so temp directory cleanup succeeds.
-            #[allow(clippy::permissions_set_readonly_false)]
-            {
-                let mut perms = fs::metadata(&stale_path).unwrap().permissions();
-                perms.set_readonly(false);
-                fs::set_permissions(&stale_path, perms).unwrap();
-            }
+            drop(_stale_hold);
         }
 
         // Part B: REAL (non-injected) rollback restore failure preserves recovery backup!

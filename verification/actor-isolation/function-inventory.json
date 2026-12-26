@@ -245,6 +245,8 @@
                               "actor_broker_checked::ssr_mediation::admit_forward_header",
                               "actor_broker_checked::ssr_mediation::admit_forward_header_spec",
                               "actor_broker_checked::ssr_mediation::admit_ssr_replay_store_entry",
+                              "actor_broker_checked::ssr_mediation::admit_ssr_replay_store_entry_sorted",
+                              "actor_broker_checked::ssr_mediation::admit_ssr_replay_store_entry_sorted_counted",
                               "actor_broker_checked::ssr_mediation::admit_ssr_replay_store_entry_spec",
                               "actor_broker_checked::ssr_mediation::can_transition_disposition",
                               "actor_broker_checked::ssr_mediation::can_transition_disposition_spec",
@@ -260,8 +262,14 @@
                               "actor_broker_checked::ssr_mediation::import_allowed_spec",
                               "actor_broker_checked::ssr_mediation::import_is_allowed",
                               "actor_broker_checked::ssr_mediation::is_rfc7230_tchar",
+                              "actor_broker_checked::ssr_mediation::is_sorted_read_grants",
+                              "actor_broker_checked::ssr_mediation::is_sorted_read_grants_exec",
                               "actor_broker_checked::ssr_mediation::is_terminal_disposition",
                               "actor_broker_checked::ssr_mediation::is_terminal_disposition_spec",
+                              "actor_broker_checked::ssr_mediation::max_binary_search_steps",
+                              "actor_broker_checked::ssr_mediation::max_binary_search_steps_mono",
+                              "actor_broker_checked::ssr_mediation::pair_lt",
+                              "actor_broker_checked::ssr_mediation::pair_lt_spec",
                               "actor_broker_checked::ssr_mediation::ReplayErrorAction::clone",
                               "actor_broker_checked::ssr_mediation::ReplayErrorClass::clone",
                               "actor_broker_checked::ssr_mediation::rfc7230_tchar_spec",
@@ -417,5 +425,5 @@
                                "vstd::view::impl\u0026%9::deep_view",
                                "vstd::view::View::view"
                            ],
-    "minimum_verified_obligations":  224
+    "minimum_verified_obligations":  232
 }

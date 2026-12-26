@@ -278,6 +278,13 @@ pub fn emit_for_unminified(features: DomShellFeatures) -> String {
 
     // 1. Top-level helpers
     out.push_str(core::TOP_LEVEL_CORE);
+    if features.has_documents {
+        out.push_str(
+            "const DOC_ENGINE_ADAPTERS = new Set(['document_editor','editor_command','editor_state','document_reader','document_reader_v2','document_parse','document_export']);\n",
+        );
+    } else {
+        out.push_str("const DOC_ENGINE_ADAPTERS = null;\n");
+    }
     if features.has_per_actor_isolation {
         out.push_str(core::TOP_LEVEL_PER_ACTOR_HELPERS);
     }

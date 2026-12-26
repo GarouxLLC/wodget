@@ -74,9 +74,10 @@ fn expected_profiles(entry: &str) -> [&'static str; 2] {
         return ["ok", "UIX_STYLE_HOST_SELECTOR"];
     }
     match entry {
-        "examples/map.wodget" | "examples/modules/app.wodget" | "examples/hello-world/app.wodget" => {
-            ["ok", "ok"]
-        }
+        "examples/map.wodget"
+        | "examples/modules/app.wodget"
+        | "examples/hello-world/app.wodget"
+        | "examples/layout-slots/app.wodget" => ["ok", "ok"],
         // The website's SSN example: like Hello World, it compiles with no flow
         // contract under both profiles; its contract is checked in site/src.
         "examples/pii-flow/app.wodget" => ["ok", "ok"],
