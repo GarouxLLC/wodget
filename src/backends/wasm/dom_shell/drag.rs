@@ -135,6 +135,7 @@ pub(super) const MOUNT_DRAG: &str = r#"
 
   function dispatchDragDrop(srcId, tgtId, actorIdx = null) {
     cancelDragSession();
+    if (stats.disposed || strictHydrationHold) return;
     const ex = getActorExports(actorIdx);
     if (!ex) return;
     const w = new BW(16);
@@ -191,11 +192,13 @@ pub(super) const MOUNT_DRAG: &str = r#"
     el._dragBound = true;
 
     el.addEventListener('dragstart', (e) => {
+      if (stats.disposed || strictHydrationHold) return;
       if (!el.hasAttribute('data-drag-source') || el.disabled) return;
       e.preventDefault();
-    });
+    }, { signal: shellDomAbort.signal });
 
     el.addEventListener('pointerdown', (e) => {
+      if (stats.disposed || strictHydrationHold) return;
       if (e.button !== 0 || !e.isPrimary) return;
       if (!el.hasAttribute('data-drag-source') || el.disabled) return;
       const resolved = resolveDragSurface(el);
@@ -259,9 +262,10 @@ pub(super) const MOUNT_DRAG: &str = r#"
       el.addEventListener('lostpointercapture', (le) => {
         if (dragSession === session && le.pointerId === session.pointerId) cancelDragSession();
       }, sig);
-    });
+    }, { signal: shellDomAbort.signal });
 
     el.addEventListener('keydown', (e) => {
+      if (stats.disposed || strictHydrationHold) return;
       if (!el.hasAttribute('data-drag-source') || el.disabled) return;
       if ((e.key === ' ' || e.code === 'Space') && !dragSession) {
         const resolved = resolveDragSurface(el);
@@ -324,6 +328,6 @@ pub(super) const MOUNT_DRAG: &str = r#"
           setDragTargetOver(dragSession, dragSession.targets[dragSession.targetIdx]);
         }
       }
-    });
+    }, { signal: shellDomAbort.signal });
   }
 "#;

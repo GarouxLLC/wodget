@@ -307,7 +307,15 @@ pub fn emit_for_unminified(features: DomShellFeatures) -> String {
     }
 
     // 2. mount() preamble & broker initialization
-    out.push_str(core::MOUNT_OPEN_PREAMBLE);
+    out.push_str(core::MOUNT_OPEN_PREAMBLE_HEAD);
+    if features.has_hydration {
+        out.push_str(
+            "  if (confirmReplay && !(rootEl.dataset && rootEl.dataset.wodgetSsr === 'true')) {\n    throw new Error('SSR document required');\n  }\n",
+        );
+    } else {
+        out.push_str("  if (confirmReplay) throw new Error('SSR hydration unavailable');\n");
+    }
+    out.push_str(core::MOUNT_OPEN_PREAMBLE_TAIL);
     if features.has_per_actor_isolation {
         out.push_str(core::MOUNT_OPEN_ACTORS_PER_ACTOR);
     } else {
@@ -591,7 +599,11 @@ pub fn emit_for_unminified(features: DomShellFeatures) -> String {
     // 9. Broker security probes, initial mount, and unmount
     out.push_str(core::MOUNT_PROBES);
     if features.has_wasm_caps {
-        out.push_str("\n  await preloadWasmCapabilities();\n");
+        if features.has_hydration {
+            out.push_str("\n  if (!confirmReplay) await preloadWasmCapabilities();\n");
+        } else {
+            out.push_str("\n  await preloadWasmCapabilities();\n");
+        }
     }
     if features.has_per_actor_isolation {
         out.push_str(core::MOUNT_BOOT_HELPERS_PER_ACTOR);
@@ -629,7 +641,9 @@ pub fn emit_for_unminified(features: DomShellFeatures) -> String {
         out.push_str(core::MOUNT_READY_AND_UNMOUNT_OPEN_LEGACY);
     }
     if features.has_hydration {
-        out.push_str("    try { endFallbackRecovery(); } catch {}\n");
+        out.push_str(
+            "    try { endFallbackRecovery(); } catch {}\n    try { preHydrateJournal.clearRoot(rootEl); } catch {}\n",
+        );
     }
     if features.has_drag {
         out.push_str("    try { cancelDragSession(); } catch {}\n");
@@ -1338,7 +1352,6 @@ mod tests {
                 "const CAP_HYDRATE = 4;",
                 "const CAP_DOC_ENGINE = 8;",
                 "const CAP_ISOLATED_BIND = 16;",
-                "const DOC_ENGINE_ADAPTERS = new Set([",
                 "function validateBrokerInstanceExports(",
                 "function validateActorInstanceExports(",
                 "RUNTIME_INCOMPATIBLE",
@@ -1356,6 +1369,17 @@ mod tests {
                 assert!(
                     src.contains(required),
                     "dom-shell.mjs missing Finding 4/7 guard `{required}` for {features:?}"
+                );
+            }
+            if features.has_documents {
+                assert!(
+                    src.contains("const DOC_ENGINE_ADAPTERS = new Set(["),
+                    "dom-shell.mjs with has_documents must emit DOC_ENGINE_ADAPTERS set for {features:?}"
+                );
+            } else {
+                assert!(
+                    src.contains("const DOC_ENGINE_ADAPTERS = null;"),
+                    "dom-shell.mjs without has_documents must tree-shake DOC_ENGINE_ADAPTERS for {features:?}"
                 );
             }
 
@@ -1644,6 +1668,81 @@ mod tests {
                         "minified legacy shared dom-shell.mjs must tree-shake `{tree_shaken}` for {features:?}"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn phase45_f1_f2_f5_and_o1_cancel_parse_and_minify_across_all_feature_combos() {
+        let matrix = [
+            DomShellFeatures::default(),
+            DomShellFeatures {
+                has_per_actor_isolation: true,
+                ..DomShellFeatures::default()
+            },
+            DomShellFeatures {
+                has_hydration: true,
+                ..DomShellFeatures::default()
+            },
+            DomShellFeatures {
+                has_hydration: true,
+                has_per_actor_isolation: true,
+                ..DomShellFeatures::default()
+            },
+            DomShellFeatures {
+                has_hydration: true,
+                has_history: true,
+                has_drag: true,
+                has_documents: true,
+                has_clipboard_print: true,
+                has_wasm_caps: true,
+                has_js_caps: true,
+                has_per_actor_isolation: false,
+                ..DomShellFeatures::default()
+            },
+            DomShellFeatures::all(),
+        ];
+
+        for features in matrix {
+            let src = emit_for_unminified(features);
+            let min_src = emit_for(features);
+            for (label, code) in [("unminified", src.as_str()), ("minified", min_src.as_str())] {
+                let allocator = oxc_allocator::Allocator::default();
+                let parsed =
+                    oxc_parser::Parser::new(&allocator, code, oxc_span::SourceType::mjs()).parse();
+                assert!(
+                    parsed.errors.is_empty(),
+                    "{label} dom-shell.mjs failed ES module parse for {features:?}: {:?}",
+                    parsed.errors
+                );
+            }
+            assert!(
+                src.contains("SSR confirmReplay must be a function")
+                    && min_src.contains("SSR confirmReplay must be a function"),
+                "all shells must validate confirmReplay type at mount entry for {features:?}"
+            );
+            if !features.has_hydration {
+                assert!(
+                    src.contains(
+                        "if (confirmReplay) throw new Error('SSR hydration unavailable');"
+                    ) && min_src.contains("SSR hydration unavailable"),
+                    "non-SSR shell must fail closed on confirmReplay for {features:?}"
+                );
+            } else {
+                assert!(
+                    src.contains("function validateStrictReplayEffectEntry(")
+                        && src.contains("let strictHydrationHold = false;"),
+                    "SSR shell must include F2/F5 strict guards for {features:?}"
+                );
+            }
+            if features.has_per_actor_isolation {
+                assert!(
+                    src.contains("const pendingNonRelayById = new Map();")
+                        && !src.contains(
+                            "for (let i = pendingNonRelayEffects.length - 1; i >= pendingNonRelayHead; i--)"
+                        ),
+                    "per-actor shell must use O(1) pendingNonRelayById cancel lookup for {features:?}"
+                );
             }
         }
     }

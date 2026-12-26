@@ -101,7 +101,7 @@ pub(super) const MOUNT_HISTORY_HELPERS: &str = r#"
   };
 
   function notifyHistoryWatchers() {
-    if (stats.disposed) return;
+    if (stats.disposed || strictHydrationHold) return;
     const loc = historyApi.location();
     for (const [id, watcher] of Array.from(historyWatchers.entries())) {
       deliverJson(id, parseRouteUrl(watcher.cfg, loc.pathname, loc.search));
@@ -109,11 +109,16 @@ pub(super) const MOUNT_HISTORY_HELPERS: &str = r#"
   }
   const onPopState = () => {
     if (stats.disposed) return;
+    if (strictHydrationHold) {
+      pendingStrictHistoryNotify = true;
+      return;
+    }
     notifyHistoryWatchers();
   };
   window.addEventListener('popstate', onPopState);
 
   async function allowNavigation() {
+    if (stats.disposed || strictHydrationHold) return false;
     for (const g of Array.from(navGuards)) {
       if (!(await g.ask())) return false;
     }
@@ -126,6 +131,7 @@ pub(super) const MOUNT_HISTORY_HELPERS: &str = r#"
     if (!el._routeClickBound && op) {
       el._routeClickBound = true;
       el.addEventListener('click', (e) => {
+        if (stats.disposed || strictHydrationHold) return;
         if (actorListenersMap(nodeActorIdx(el)).has(`${el._wid}:click`)) return;
         const clickOp = el.dataset.routeOp;
         if (!clickOp) return;
@@ -145,7 +151,7 @@ pub(super) const MOUNT_HISTORY_HELPERS: &str = r#"
           else historyApi.pushState(url);
           notifyHistoryWatchers();
         })();
-      });
+      }, { signal: shellDomAbort.signal });
     }
     if (!op) return;
     const actorIdx = nodeActorIdx(el);
@@ -199,6 +205,7 @@ pub(super) const HOST_VIEW_NAVIGATION_GUARD: &str = r#"
       let cur = { dirty: false, answer: 0, allow: false }, pending = null;
       const g = {
         ask() {
+          if (stats.disposed || strictHydrationHold) return Promise.resolve(false);
           if (!cur.dirty) return Promise.resolve(true);
           if (pending) return Promise.resolve(false);
           return new Promise((resolve) => {

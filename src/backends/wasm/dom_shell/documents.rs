@@ -4,6 +4,9 @@
 
 pub(super) const MOUNT_DOC_HELPERS: &str = r#"
   function callDocEngine(req) {
+    if (stats.disposed || strictHydrationHold) {
+      throw new Error('actor_doc_call blocked during disposal or strict hydration hold');
+    }
     const ex = getActorExports(req && typeof req.actor_idx === 'number' ? req.actor_idx : null);
     if (!ex || typeof ex.actor_doc_call !== 'function') {
       throw new Error('actor_doc_call export unavailable');

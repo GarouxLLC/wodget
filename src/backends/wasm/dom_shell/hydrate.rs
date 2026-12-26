@@ -108,6 +108,7 @@ pub(super) const APPLY_BIND_OPS: &str = r#"      } else if (op === 14) {
           const tn = document.createTextNode('');
           tn._actorIdx = parentActor;
           parent.replaceChild(tn, child);
+          if (strictHydrationHold) strictHydrateCommentSwaps.push({ parent, tn, comment: child });
           nodes.set(id, tn);
         } else if (kind === 2) {
           if (child.nodeType !== 3 || child.nodeValue !== tagOrText) {
@@ -141,8 +142,8 @@ pub(super) const APPLY_BIND_OPS: &str = r#"      } else if (op === 14) {
           child._actorIdx = parentActor;
           if (kind === 0) {
             if (ltag === 'input' || ltag === 'textarea') {
-              child.addEventListener('compositionstart', () => { child._comp = true; });
-              child.addEventListener('compositionend', () => { child._comp = false; });
+              child.addEventListener('compositionstart', () => { child._comp = true; }, { signal: shellDomAbort.signal });
+              child.addEventListener('compositionend', () => { child._comp = false; }, { signal: shellDomAbort.signal });
             }
             if (ltag === 'form' && config.profile === 'web-uix-1') child.noValidate = true;
             if (ltag === 'button' && !child.hasAttribute('type')) child.type = 'button';
@@ -270,7 +271,15 @@ pub(super) const MOUNT_HYDRATE_OPEN: &str = r#"
     aMem = actorEx.memory;
   }
 
-  function flushSwaps() {
+  function finalizeHydratedRoot() {
+    if (rootEl.dataset) rootEl.dataset.wodgetHydrated = 'true';
+    if (typeof globalThis !== 'undefined' && typeof globalThis.__WODGET_STOP_STREAM_SWAP__ === 'function') {
+      globalThis.__WODGET_STOP_STREAM_SWAP__(rootEl);
+    }
+    preHydrateJournal.cleanupIfDone();
+  }
+
+  function flushSwaps(markHydrated = true) {
     const domPrefix = (rootEl.dataset && rootEl.dataset.wodgetDomPrefix) || '';
     if (typeof globalThis !== 'undefined' && typeof globalThis.__WODGET_FLUSH_SWAPS__ === 'function') {
       globalThis.__WODGET_FLUSH_SWAPS__(rootEl);
@@ -317,17 +326,133 @@ pub(super) const MOUNT_HYDRATE_OPEN: &str = r#"
         if (matchesPrefix(meta)) meta.remove();
       }
     }
-    if (rootEl.dataset) rootEl.dataset.wodgetHydrated = 'true';
-    if (typeof globalThis !== 'undefined' && typeof globalThis.__WODGET_STOP_STREAM_SWAP__ === 'function') {
-      globalThis.__WODGET_STOP_STREAM_SWAP__(rootEl);
+    if (markHydrated) {
+      finalizeHydratedRoot();
     }
-    preHydrateJournal.cleanupIfDone();
   }
 
   function replayPrefixMatches(el, domPrefix) {
     const p = el.getAttribute('data-wodget-prefix') || '';
+    if (confirmReplay) {
+      return domPrefix ? (p === domPrefix) : !p;
+    }
     if (p) return Boolean(domPrefix) && p === domPrefix;
     return !domPrefix || (typeof document !== 'undefined' && rootEl === document.getElementById('app'));
+  }
+
+  const STRICT_EFFECT_KEYS = new Set(['effect_id', 'actor', 'op', 'body', 'kind', 'variant', 'payload', 'code', 'message']);
+  const STRICT_STORE_UPDATE_KEYS = new Set(['kind', 'store', 'field', 'relay_seq', 'value_json', 'tx_id', 'relay_batch']);
+  const STRICT_ENVELOPE_KEYS = new Set(['schema_version', 'actor_idx', 'actor_name', 'entries', 'store_updates', 'store_revisions']);
+
+  function isPlainReplayObject(v) {
+    if (!v || typeof v !== 'object' || Array.isArray(v)) return false;
+    const proto = Object.getPrototypeOf(v);
+    return proto === Object.prototype || proto === null;
+  }
+
+  function isValidU32(v) {
+    return typeof v === 'number' && Number.isInteger(v) && v >= 0 && v <= 0xffffffff;
+  }
+
+  function isValidPosU32(v) {
+    return typeof v === 'number' && Number.isInteger(v) && v > 0 && v <= 0xffffffff;
+  }
+
+  function validateStrictReplayEffectEntry(entry, expectedActorIdx = null) {
+    if (!isPlainReplayObject(entry)) {
+      throw new HydrationMismatchError('strict replay entry must be a plain JSON object');
+    }
+    for (const k of Object.keys(entry)) {
+      if (!STRICT_EFFECT_KEYS.has(k)) {
+        throw new HydrationMismatchError(`strict replay entry contains unsupported field "${k}"`);
+      }
+    }
+    if (!isValidU32(entry.effect_id)) {
+      throw new HydrationMismatchError(`strict replay entry has invalid effect_id: ${String(entry.effect_id)}`);
+    }
+    if (!isValidU32(entry.actor)) {
+      throw new HydrationMismatchError(`strict replay entry has invalid actor: ${String(entry.actor)}`);
+    }
+    if (expectedActorIdx !== null && entry.actor !== expectedActorIdx) {
+      throw new HydrationMismatchError(`strict replay entry actor mismatch: expected ${expectedActorIdx}, got ${entry.actor}`);
+    }
+    const declaredActorCount = Number(config.actor_count);
+    if (Number.isInteger(declaredActorCount) && declaredActorCount > 0 && entry.actor >= declaredActorCount) {
+      throw new HydrationMismatchError(`strict replay entry actor ${entry.actor} out of range (actor_count=${declaredActorCount})`);
+    }
+    if (typeof entry.op !== 'string' || !entry.op) {
+      throw new HydrationMismatchError('strict replay entry missing non-empty string op');
+    }
+    if (typeof entry.body !== 'string') {
+      throw new HydrationMismatchError(`strict replay entry for ${entry.op} missing string body`);
+    }
+    if (entry.kind === 'ok') {
+      if (!Object.prototype.hasOwnProperty.call(entry, 'payload') || typeof entry.payload !== 'string') {
+        throw new HydrationMismatchError(`strict replay ok entry for ${entry.op} missing string payload`);
+      }
+      if (entry.variant !== undefined || entry.code !== undefined || entry.message !== undefined) {
+        throw new HydrationMismatchError(`strict replay ok entry for ${entry.op} contains unexpected error/tagged fields`);
+      }
+    } else if (entry.kind === 'tagged') {
+      if (typeof entry.variant !== 'string' || !entry.variant) {
+        throw new HydrationMismatchError(`strict replay tagged entry for ${entry.op} missing non-empty variant`);
+      }
+      if (!Object.prototype.hasOwnProperty.call(entry, 'payload') || typeof entry.payload !== 'string') {
+        throw new HydrationMismatchError(`strict replay tagged entry for ${entry.op} missing string payload`);
+      }
+      if (entry.code !== undefined || entry.message !== undefined) {
+        throw new HydrationMismatchError(`strict replay tagged entry for ${entry.op} contains unexpected error fields`);
+      }
+    } else if (entry.kind === 'error') {
+      if (typeof entry.code !== 'string' || !entry.code) {
+        throw new HydrationMismatchError(`strict replay error entry for ${entry.op} missing non-empty code`);
+      }
+      if (typeof entry.message !== 'string') {
+        throw new HydrationMismatchError(`strict replay error entry for ${entry.op} missing string message`);
+      }
+      if (entry.variant !== undefined || entry.payload !== undefined) {
+        throw new HydrationMismatchError(`strict replay error entry for ${entry.op} contains unexpected ok/tagged fields`);
+      }
+    } else {
+      throw new HydrationMismatchError(`strict replay entry has unsupported kind "${String(entry.kind)}"`);
+    }
+  }
+
+  function validateStrictReplayStoreUpdate(su, actorIdx) {
+    if (!isPlainReplayObject(su)) {
+      throw new HydrationMismatchError(`strict replay store_update on a${actorIdx} must be a plain JSON object`);
+    }
+    for (const k of Object.keys(su)) {
+      if (!STRICT_STORE_UPDATE_KEYS.has(k)) {
+        throw new HydrationMismatchError(`strict replay store_update on a${actorIdx} contains unsupported field "${k}"`);
+      }
+    }
+    if (su.kind !== 'store_update') {
+      throw new HydrationMismatchError(`strict replay store_update on a${actorIdx} has invalid kind "${String(su.kind)}"`);
+    }
+    if (typeof su.store !== 'string' || !su.store) {
+      throw new HydrationMismatchError(`strict replay store_update on a${actorIdx} missing non-empty store`);
+    }
+    if (typeof su.field !== 'string' || !su.field) {
+      throw new HydrationMismatchError(`strict replay store_update on a${actorIdx} missing non-empty field`);
+    }
+    if (!isValidPosU32(su.relay_seq)) {
+      throw new HydrationMismatchError(`strict replay store_update on a${actorIdx} has invalid relay_seq: ${String(su.relay_seq)}`);
+    }
+    if (typeof su.value_json !== 'string') {
+      throw new HydrationMismatchError(`strict replay store_update on a${actorIdx} missing string value_json`);
+    }
+    try {
+      JSON.parse(su.value_json);
+    } catch {
+      throw new HydrationMismatchError(`strict replay store_update on a${actorIdx} has malformed value_json`);
+    }
+    if (su.tx_id !== undefined && !isValidPosU32(su.tx_id)) {
+      throw new HydrationMismatchError(`strict replay store_update on a${actorIdx} has invalid tx_id: ${String(su.tx_id)}`);
+    }
+    if (su.relay_batch !== undefined && !isValidPosU32(su.relay_batch)) {
+      throw new HydrationMismatchError(`strict replay store_update on a${actorIdx} has invalid relay_batch: ${String(su.relay_batch)}`);
+    }
   }
 
   function clearReplayScripts(domPrefix) {
@@ -355,6 +480,7 @@ pub(super) const MOUNT_HYDRATE_OPEN: &str = r#"
   }
 
   function collectReplayEntries(domPrefix) {
+    const strict = Boolean(confirmReplay);
     const entries = [];
     if (typeof document === 'undefined') return entries;
     const pushEntry = (entry) => {
@@ -363,21 +489,42 @@ pub(super) const MOUNT_HYDRATE_OPEN: &str = r#"
     };
     for (const scriptEl of document.querySelectorAll('script[type="application/json"][data-wodget-replay], script[type="application/wodget-replay+json"]')) {
       const tag = scriptEl.getAttribute('data-wodget-replay') || '';
+      const attrPrefix = scriptEl.getAttribute('data-wodget-prefix') || '';
+      if (attrPrefix && attrPrefix !== domPrefix) continue;
+      if (strict && /^a\d+$/.test(tag) && replayPrefixMatches(scriptEl, domPrefix)) {
+        throw new HydrationMismatchError(`unexpected per-actor replay envelope "${tag}" in shared hydration mode`);
+      }
       const matches = domPrefix
         ? (tag === domPrefix)
         : (!tag || tag === 'true');
       if (!matches) continue;
       const raw = scriptEl.textContent || '';
-      if (!raw.trim()) continue;
+      if (!raw.trim()) {
+        if (strict) throw new HydrationMismatchError(`empty replay script block for prefix "${domPrefix}"`);
+        continue;
+      }
+      let parsed;
       try {
-        const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed)) {
-          for (const item of parsed) pushEntry(item);
-        } else {
-          pushEntry(parsed);
-        }
+        parsed = JSON.parse(raw);
       } catch (err) {
         recordError('hydrate_replay_parse', String(err && err.message || err));
+        if (strict) {
+          throw new HydrationMismatchError(`malformed replay JSON: ${String(err && err.message || err)}`);
+        }
+        continue;
+      }
+      if (strict) {
+        if (!Array.isArray(parsed)) {
+          throw new HydrationMismatchError('strict replay batch must be a JSON array');
+        }
+        for (const item of parsed) {
+          validateStrictReplayEffectEntry(item, null);
+          entries.push(item);
+        }
+      } else if (Array.isArray(parsed)) {
+        for (const item of parsed) pushEntry(item);
+      } else {
+        pushEntry(parsed);
       }
     }
     return entries;
@@ -445,7 +592,8 @@ pub(super) const MOUNT_HYDRATE_LEGACY_DECODE_AND_OPEN: &str = r#"
   }
 
   async function hydrateSsr() {
-    flushSwaps();
+    if (confirmReplay) strictHydrationHold = true;
+    flushSwaps(!confirmReplay);
 "#;
 
 pub(super) const MOUNT_HYDRATE_PER_ACTOR: &str = r#"
@@ -477,19 +625,115 @@ pub(super) const MOUNT_HYDRATE_PER_ACTOR: &str = r#"
   }
 
   function collectActorReplayBlock(actorIdx, domPrefix) {
+    const strict = Boolean(confirmReplay);
     const block = { entries: [], storeUpdates: [], storeRevisions: {} };
     if (typeof document === 'undefined') return block;
     const expectedTag = `a${actorIdx}`;
+    let matchedBlocks = 0;
     for (const scriptEl of document.querySelectorAll(`script[type="application/json"][data-wodget-replay="${expectedTag}"], script[type="application/wodget-replay+json"][data-wodget-replay="${expectedTag}"]`)) {
       if (!replayPrefixMatches(scriptEl, domPrefix)) continue;
+      matchedBlocks += 1;
+      if (strict && matchedBlocks > 1) {
+        throw new HydrationMismatchError(`duplicate per-actor replay envelope for a${actorIdx}`);
+      }
       const raw = scriptEl.textContent || '';
-      if (!raw.trim()) continue;
+      if (!raw.trim()) {
+        if (strict) {
+          throw new HydrationMismatchError(`empty per-actor replay script for a${actorIdx}`);
+        }
+        continue;
+      }
       let parsed;
       try {
         parsed = JSON.parse(raw);
       } catch (err) {
         recordError('hydrate_replay_parse', String(err && err.message || err));
         throw new HydrationMismatchError(`invalid per-actor replay JSON for a${actorIdx}`);
+      }
+      if (strict) {
+        if (!isPlainReplayObject(parsed)) {
+          throw new HydrationMismatchError(`strict per-actor replay envelope for a${actorIdx} must be a plain JSON object`);
+        }
+        for (const k of Object.keys(parsed)) {
+          if (!STRICT_ENVELOPE_KEYS.has(k)) {
+            throw new HydrationMismatchError(`strict per-actor replay envelope for a${actorIdx} contains unsupported field "${k}"`);
+          }
+        }
+        if (parsed.schema_version !== 1) {
+          throw new HydrationMismatchError(`unsupported per-actor replay schema_version for a${actorIdx}: ${String(parsed.schema_version)}`);
+        }
+        if (parsed.actor_idx !== actorIdx) {
+          throw new HydrationMismatchError(`per-actor replay actor_idx mismatch: expected ${actorIdx}, got ${String(parsed.actor_idx)}`);
+        }
+        if (parsed.actor_name !== undefined) {
+          const slot = actorSlots[actorIdx];
+          if (
+            typeof parsed.actor_name !== 'string'
+            || !actorNameMatchesManifest(actorIdx, parsed.actor_name)
+            || (slot && parsed.actor_name !== slot.name)
+          ) {
+            throw new HydrationMismatchError(`per-actor replay actor_name mismatch for a${actorIdx}: ${String(parsed.actor_name)}`);
+          }
+        }
+        if (!Array.isArray(parsed.store_updates)) {
+          throw new HydrationMismatchError(`strict per-actor replay envelope for a${actorIdx} missing store_updates array`);
+        }
+        if (!isPlainReplayObject(parsed.store_revisions)) {
+          throw new HydrationMismatchError(`strict per-actor replay envelope for a${actorIdx} missing store_revisions object`);
+        }
+        if (!Array.isArray(parsed.entries)) {
+          throw new HydrationMismatchError(`strict per-actor replay envelope for a${actorIdx} missing entries array`);
+        }
+        const seenBatches = new Set();
+        let activeBatch = null;
+        const checkContiguousBatch = (su) => {
+          const batchId = su.relay_batch !== undefined ? su.relay_batch : null;
+          if (batchId !== activeBatch) {
+            if (activeBatch !== null) seenBatches.add(activeBatch);
+            if (batchId !== null && seenBatches.has(batchId)) {
+              throw new HydrationMismatchError(`non-contiguous relay_batch ${batchId} in per-actor replay for a${actorIdx}`);
+            }
+            activeBatch = batchId;
+          }
+        };
+        for (const su of parsed.store_updates) {
+          validateStrictReplayStoreUpdate(su, actorIdx);
+          checkContiguousBatch(su);
+          block.storeUpdates.push(su);
+          if (isStoreApprovedForActor(actorIdx, su.store)) {
+            seedLiveStoreSnapshot(su.store, su.field, su.relay_seq, su.value_json);
+          }
+        }
+        if (activeBatch !== null) {
+          seenBatches.add(activeBatch);
+          activeBatch = null;
+        }
+        for (const [k, rev] of Object.entries(parsed.store_revisions)) {
+          if (typeof k !== 'string' || !k.includes('.') || k.length < 3 || !isValidPosU32(rev)) {
+            throw new HydrationMismatchError(`invalid store_revisions entry "${k}" on a${actorIdx}`);
+          }
+          block.storeRevisions[k] = rev;
+          const existing = liveStoreSnapshots.get(k);
+          if (existing && rev > existing.relaySeq) existing.relaySeq = rev;
+        }
+        for (const item of parsed.entries) {
+          if (isPlainReplayObject(item) && item.kind === 'store_update') {
+            validateStrictReplayStoreUpdate(item, actorIdx);
+            checkContiguousBatch(item);
+            block.entries.push(item);
+            if (isStoreApprovedForActor(actorIdx, item.store)) {
+              seedLiveStoreSnapshot(item.store, item.field, item.relay_seq, item.value_json);
+            }
+          } else {
+            if (activeBatch !== null) {
+              seenBatches.add(activeBatch);
+              activeBatch = null;
+            }
+            validateStrictReplayEffectEntry(item, actorIdx);
+            block.entries.push(item);
+          }
+        }
+        continue;
       }
       if (Array.isArray(parsed)) {
         for (const item of parsed) {
@@ -681,13 +925,61 @@ pub(super) const MOUNT_HYDRATE_PER_ACTOR: &str = r#"
   }
 
   async function hydrateSsrPerActor() {
-    const confirmReplay = hostEnv.confirmReplay;
+    if (confirmReplay) strictHydrationHold = true;
     const consumed = confirmReplay ? [] : null;
-    flushSwaps();
+    flushSwaps(!confirmReplay);
     const savedFocus = preHydrateJournal.captureFocus(rootEl);
     const domPrefix = (rootEl.dataset && rootEl.dataset.wodgetDomPrefix) || '';
     const replayBlocks = new Array(actorSlots.length);
     const parseErrors = new Array(actorSlots.length);
+    const hydratedDeferredBatches = [];
+    let anyHydrated = false;
+    let hydratedCount = 0;
+    const releasePendingEffects = (activeMap, otherList, timerMap = null) => {
+      for (const ef of activeMap.values()) {
+        if (ef && ef.id != null && ef.id >= 0) releaseShellEffect(ef.id);
+      }
+      activeMap.clear();
+      if (timerMap) {
+        for (const ef of timerMap.values()) {
+          if (ef && ef.id != null && ef.id >= 0) releaseShellEffect(ef.id);
+        }
+        timerMap.clear();
+      }
+      for (const ef of otherList) {
+        if (ef && ef.id != null && ef.id >= 0) releaseShellEffect(ef.id);
+      }
+      otherList.length = 0;
+    };
+    const releaseAllHydratedBatches = () => {
+      for (const batch of hydratedDeferredBatches) {
+        for (const ef of batch) {
+          if (ef && ef.id != null && ef.id >= 0) releaseShellEffect(ef.id);
+        }
+      }
+      hydratedDeferredBatches.length = 0;
+    };
+    try {
+    if (confirmReplay && typeof document !== 'undefined') {
+      for (const scriptEl of document.querySelectorAll('script[type="application/json"][data-wodget-replay], script[type="application/wodget-replay+json"]')) {
+        const tag = scriptEl.getAttribute('data-wodget-replay') || '';
+        const m = /^a(\d+)$/.exec(tag);
+        if (m) {
+          if (!replayPrefixMatches(scriptEl, domPrefix)) continue;
+          const idx = Number(m[1]);
+          if (!Number.isInteger(idx) || idx < 0 || idx >= actorSlots.length) {
+            throw new HydrationMismatchError(`out-of-range per-actor replay script ${tag} for domPrefix "${domPrefix}"`);
+          }
+        } else {
+          const attrPrefix = scriptEl.getAttribute('data-wodget-prefix') || '';
+          if (attrPrefix && attrPrefix !== domPrefix) continue;
+          const matchesRoot = domPrefix ? (tag === domPrefix) : (!tag || tag === 'true');
+          if (matchesRoot) {
+            throw new HydrationMismatchError(`unexpected non-per-actor replay script "${tag}" in per-actor hydration mode`);
+          }
+        }
+      }
+    }
     for (let r = 0; r < actorSlots.length; r++) {
       try {
         replayBlocks[r] = collectActorReplayBlock(r, domPrefix);
@@ -698,30 +990,29 @@ pub(super) const MOUNT_HYDRATE_PER_ACTOR: &str = r#"
         parseErrors[r] = err;
       }
     }
-    const hydratedDeferredBatches = [];
-    let anyHydrated = false;
-    const releasePendingEffects = (activeMap, otherList) => {
-      for (const ef of activeMap.values()) {
-        if (ef && ef.id != null && ef.id >= 0) releaseShellEffect(ef.id);
+    if (confirmReplay) {
+      for (let r = 0; r < actorSlots.length; r++) {
+        if (parseErrors[r]) throw parseErrors[r];
       }
-      activeMap.clear();
-      for (const ef of otherList) {
-        if (ef && ef.id != null && ef.id >= 0) releaseShellEffect(ef.id);
-      }
-      otherList.length = 0;
-    };
-    try {
+    }
     // Load and bind every actor WIR slice BEFORE any actor hydrates, mounts, or dispatches work.
     for (let r = 0; r < actorSlots.length; r++) {
       const slot = actorSlots[r];
+      if (confirmReplay && (!slot || slot.faulted)) {
+        throw new Error(`SSR hydration unavailable: actor ${r} unavailable`);
+      }
       if (!slot || slot.faulted) continue;
       loadActorSlotProgram(slot);
     }
     for (let r = 0; r < actorSlots.length; r++) {
       const slot = actorSlots[r];
+      if (confirmReplay && (!slot || slot.faulted)) {
+        throw new Error(`SSR hydration unavailable: actor ${r} unavailable`);
+      }
       if (!slot || slot.faulted) continue;
       slot.hydrating = true;
       const activeEffects = new Map();
+      const deferredTimers = new Map();
       const otherDeferred = [];
       try {
         if (parseErrors[r]) throw parseErrors[r];
@@ -732,7 +1023,7 @@ pub(super) const MOUNT_HYDRATE_PER_ACTOR: &str = r#"
             if (ef.k === 1) {
               activeEffects.set(ef.localId, ef);
             } else if (ef.k === 2) {
-              if (activeEffects.delete(ef.localId)) {
+              if (activeEffects.delete(ef.localId) || deferredTimers.delete(ef.localId)) {
                 if (ef.id != null && ef.id >= 0 && !(typeof historyWatchers !== 'undefined' && historyWatchers.has(ef.id))) {
                   releaseShellEffect(ef.id);
                 }
@@ -740,7 +1031,7 @@ pub(super) const MOUNT_HYDRATE_PER_ACTOR: &str = r#"
                 otherDeferred.push(ef);
               }
             } else if (ef.k === 3) {
-              otherDeferred.push(ef);
+              deferredTimers.set(ef.localId, ef);
             }
           }
         };
@@ -885,12 +1176,15 @@ pub(super) const MOUNT_HYDRATE_PER_ACTOR: &str = r#"
         slot.hydrating = false;
         slot.wirBytes = null;
         anyHydrated = true;
-        hydratedDeferredBatches.push([...activeEffects.values(), ...otherDeferred]);
+        hydratedCount += 1;
+        hydratedDeferredBatches.push([...activeEffects.values(), ...deferredTimers.values(), ...otherDeferred]);
         hydratedDeferredBatches.push(hydrateEffects);
       } catch (err) {
         slot.hydrating = false;
         releasePendingEffects(activeEffects, otherDeferred);
+        releasePendingEffects(deferredTimers, []);
         if (confirmReplay || !(err instanceof HydrationMismatchError)) {
+          releaseAllHydratedBatches();
           clearActorEffects(r);
           throw err;
         }
@@ -971,6 +1265,13 @@ pub(super) const MOUNT_HYDRATE_PER_ACTOR: &str = r#"
         }
       }
     }
+    } catch (outerErr) {
+      if (confirmReplay) {
+        discardStrictHydrationHold();
+        releaseAllHydratedBatches();
+        preHydrateJournal.clearRoot(rootEl);
+      }
+      throw outerErr;
     } finally {
       for (const slot of actorSlots) {
         slot.wirBytes = null;
@@ -978,21 +1279,56 @@ pub(super) const MOUNT_HYDRATE_PER_ACTOR: &str = r#"
       wirBytes = null;
     }
     if (confirmReplay) {
-      if (!anyHydrated) throw new Error('SSR hydration unavailable');
+      if (!anyHydrated || actorSlots.length === 0 || hydratedCount !== actorSlots.length) {
+        discardStrictHydrationHold();
+        releaseAllHydratedBatches();
+        preHydrateJournal.clearRoot(rootEl);
+        throw new Error('SSR hydration unavailable');
+      }
+      // `receipt.pending` counts all actor effects across every hydrated actor
+      // awaiting dispatch upon confirmation (`deferredEffects + hydrateEffects`).
+      // Queued pre-confirmation DOM edits (`preHydrateJournal`), deferred host
+      // views, deferred DOM activations (`FocusNode`/`SyncDialog`/`SyncPopover`),
+      // and buffered user events (`pendingStrictEvents`) are flushed in causal
+      // order only after synchronous literal `confirmReplay(receipt) === true`.
       let pending = 0;
       for (const batch of hydratedDeferredBatches) pending += batch.length;
       const receipt = Object.freeze({
         version: 1, prefix: domPrefix, consumed: Object.freeze(consumed), pending
       });
-      if (confirmReplay(receipt) !== true) throw new Error('SSR replay not confirmed');
+      let approved = false;
+      try {
+        approved = confirmReplay(receipt) === true;
+      } catch (confirmErr) {
+        discardStrictHydrationHold();
+        releaseAllHydratedBatches();
+        preHydrateJournal.clearRoot(rootEl);
+        throw confirmErr;
+      }
+      if (!approved) {
+        discardStrictHydrationHold();
+        releaseAllHydratedBatches();
+        preHydrateJournal.clearRoot(rootEl);
+        throw new Error('SSR replay not confirmed');
+      }
+      if (typeof preloadWasmCapabilities === 'function') {
+        await preloadWasmCapabilities();
+      }
+      if (stats.disposed) return;
+      strictHydrateCommentSwaps.length = 0;
+      finalizeHydratedRoot();
+      strictHydrationHold = false;
     }
     if (anyHydrated) {
       stats.hydrated = true;
     }
+    flushDeferredHostViews();
     for (const batch of hydratedDeferredBatches) {
       dispatchEffects(batch, null);
     }
+    flushDeferredDomActivations();
     preHydrateJournal.replayEdits(rootEl, getAllListeners(), savedFocus);
+    flushPendingStrictEvents();
   }
 
   async function hydrateSsr() {
@@ -1000,28 +1336,31 @@ pub(super) const MOUNT_HYDRATE_PER_ACTOR: &str = r#"
       await hydrateSsrPerActor();
       return;
     }
-    flushSwaps();
+    if (confirmReplay) strictHydrationHold = true;
+    flushSwaps(!confirmReplay);
 "#;
 
-pub(super) const MOUNT_HYDRATE_SSR_BODY: &str = r#"    const confirmReplay = hostEnv.confirmReplay;
-    const consumed = confirmReplay ? [] : null;
+pub(super) const MOUNT_HYDRATE_SSR_BODY: &str = r#"    const consumed = confirmReplay ? [] : null;
     const savedFocus = preHydrateJournal.captureFocus(rootEl);
     const domPrefix = (rootEl.dataset && rootEl.dataset.wodgetDomPrefix) || '';
-    const replayEntries = collectReplayEntries(domPrefix);
     const prevPatchTotal = stats.patchTotal;
     try {
+      const replayEntries = collectReplayEntries(domPrefix);
       loadActorProgramIfNeeded();
       setActorDomPrefix(domPrefix || null);
       const activeEffects = new Map();
+      const deferredTimers = new Map();
       const otherDeferred = [];
       const ingestEffects = (effects) => {
         for (const ef of effects) {
           if (ef.k === 1) {
             activeEffects.set(ef.id, ef);
           } else if (ef.k === 2) {
-            if (!activeEffects.delete(ef.id)) {
+            if (!activeEffects.delete(ef.id) && !deferredTimers.delete(ef.id)) {
               otherDeferred.push(ef);
             }
+          } else if (ef.k === 3) {
+            deferredTimers.set(ef.id, ef);
           } else {
             otherDeferred.push(ef);
           }
@@ -1094,7 +1433,7 @@ pub(super) const MOUNT_HYDRATE_MID: &str = r#"        const res = deliverReplayE
           }));
         }
       }
-      const deferredEffects = [...activeEffects.values(), ...otherDeferred];
+      const deferredEffects = [...activeEffects.values(), ...deferredTimers.values(), ...otherDeferred];
       const hydrateRes = callWasm(actorEx, 'actor', 'actor_hydrate', null);
       if (hydrateRes.rc !== 0) {
         throw new HydrationMismatchError(`actor_hydrate rc=${hydrateRes.rc}`);
@@ -1102,18 +1441,37 @@ pub(super) const MOUNT_HYDRATE_MID: &str = r#"        const res = deliverReplayE
       const hydrateEffects = applyFrame(hydrateRes.out, null, true);
       wirBytes = null;
       if (confirmReplay) {
+        // `receipt.pending` counts actor effects deferred from prepare/replay
+        // plus effects emitted by `actor_hydrate` awaiting dispatch upon
+        // confirmation (`deferredEffects.length + hydrateEffects.length`).
+        // Queued pre-confirmation DOM edits (`preHydrateJournal`), deferred
+        // host views, deferred DOM activations (`FocusNode`/`SyncDialog`/`SyncPopover`),
+        // and buffered user events (`pendingStrictEvents`) are flushed in
+        // causal order only after synchronous literal `confirmReplay(receipt) === true`.
         const pending = deferredEffects.length + hydrateEffects.length;
         const receipt = Object.freeze({
           version: 1, prefix: domPrefix, consumed: Object.freeze(consumed), pending
         });
         if (confirmReplay(receipt) !== true) throw new Error('SSR replay not confirmed');
+        if (typeof preloadWasmCapabilities === 'function') {
+          await preloadWasmCapabilities();
+        }
+        if (stats.disposed) return;
+        strictHydrateCommentSwaps.length = 0;
+        finalizeHydratedRoot();
+        strictHydrationHold = false;
       }
       stats.hydrated = true;
+      flushDeferredHostViews();
       dispatchEffects(deferredEffects, null);
       dispatchEffects(hydrateEffects, null);
+      flushDeferredDomActivations();
       preHydrateJournal.replayEdits(rootEl, listeners, savedFocus);
+      flushPendingStrictEvents();
     } catch (err) {
       if (confirmReplay || !(err instanceof HydrationMismatchError)) {
+        discardStrictHydrationHold();
+        if (confirmReplay) preHydrateJournal.clearRoot(rootEl);
         wirBytes = null;
         throw err;
       }
@@ -1255,7 +1613,7 @@ pub(super) const MOUNT_HYDRATE_TAIL: &str = r#"    if (!hasPendingEdits) {
     if (valid) return true;
     stats.staleContext = true;
     recordError('stale_context', reason);
-    if (hostEnv.confirmReplay) throw new Error('SSR context rejected');
+    if (confirmReplay) throw new Error('SSR context rejected');
     clearReplayScripts(domPrefix);
     clearSwapTemplates(domPrefix);
     if (rootEl.dataset) rootEl.dataset.wodgetHydrated = 'true';
@@ -1279,14 +1637,20 @@ pub(super) const MOUNT_HYDRATE_TAIL: &str = r#"    if (!hasPendingEdits) {
     throw staleErr;
   }
 
+  if (confirmReplay && !(rootEl.dataset && rootEl.dataset.wodgetSsr === 'true')) {
+    throw new Error('SSR document required');
+  }
   if (rootEl.dataset.wodgetSsr === 'true') {
     const ssrDomPrefix = (rootEl.dataset && rootEl.dataset.wodgetDomPrefix) || '';
     const contextOk = await runPreHydrationContextCheck(ssrDomPrefix);
     if (contextOk) {
-      if ((capFlags & 4) !== 0 && typeof actorEx.actor_hydrate === 'function') {
+      if (declaredIsolation === 'not_applicable') {
+        if (confirmReplay) throw new Error('SSR hydration unavailable');
+        mountCsrFresh();
+      } else if ((capFlags & 4) !== 0 && typeof actorEx.actor_hydrate === 'function') {
         await hydrateSsr();
       } else {
-        if (hostEnv.confirmReplay) throw new Error('SSR hydration unavailable');
+        if (confirmReplay) throw new Error('SSR hydration unavailable');
         flushSwaps();
         const savedFocus = preHydrateJournal.captureFocus(rootEl);
         const domPrefix = (rootEl.dataset && rootEl.dataset.wodgetDomPrefix) || '';
@@ -1298,7 +1662,6 @@ pub(super) const MOUNT_HYDRATE_TAIL: &str = r#"    if (!hasPendingEdits) {
       }
     }
   } else {
-    if (hostEnv.confirmReplay) throw new Error('SSR document required');
     mountCsrFresh();
   }
 "#;
