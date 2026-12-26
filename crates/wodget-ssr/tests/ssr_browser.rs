@@ -797,6 +797,7 @@ fn real_chromium_ssr_streaming_hydration_zero_double_fetch_and_fallback() {
             enable_ssr: true,
             actor_wasm_url: "./actor_wasm_runtime_core.wasm".to_owned(),
             broker_wasm_url: "./fetch_broker_wasm.wasm".to_owned(),
+            per_actor_isolation: false,
             ..WasmEmitOptions::default()
         },
     )
@@ -1237,6 +1238,7 @@ fn benchmark_ssr_streaming_vs_csr_and_classic() {
             actor_wasm_url: "./actor_wasm_runtime_core.wasm".to_owned(),
             broker_wasm_url: "./fetch_broker_wasm.wasm".to_owned(),
             enable_ssr: false,
+            per_actor_isolation: false,
             ..WasmEmitOptions::default()
         };
         let csr = wodget::wasm::emit_with_options(&checked, Some(&policy), &csr_opts).unwrap();
@@ -1250,6 +1252,7 @@ fn benchmark_ssr_streaming_vs_csr_and_classic() {
             actor_wasm_url: "./actor_wasm_runtime_core.wasm".to_owned(),
             broker_wasm_url: "./fetch_broker_wasm.wasm".to_owned(),
             enable_ssr: true,
+            per_actor_isolation: false,
             ..WasmEmitOptions::default()
         };
         let mut ssr = wodget::wasm::emit_with_options(&checked, Some(&policy), &ssr_opts).unwrap();
@@ -1359,6 +1362,7 @@ fn benchmark_ssr_streaming_vs_csr_and_classic() {
             actor_wasm_url: "./actor_wasm_runtime_core.wasm".to_owned(),
             broker_wasm_url: "./fetch_broker_wasm.wasm".to_owned(),
             enable_ssr: false,
+            per_actor_isolation: false,
             ..WasmEmitOptions::default()
         },
     )
@@ -1371,6 +1375,7 @@ fn benchmark_ssr_streaming_vs_csr_and_classic() {
             actor_wasm_url: "./actor_wasm_runtime_core.wasm".to_owned(),
             broker_wasm_url: "./fetch_broker_wasm.wasm".to_owned(),
             enable_ssr: true,
+            per_actor_isolation: false,
             ..WasmEmitOptions::default()
         },
     )
@@ -1750,6 +1755,7 @@ fn real_chromium_ssr_preserves_input_across_swap_skips_untouched_select_and_repl
             enable_ssr: true,
             actor_wasm_url: "./actor_wasm_runtime_core.wasm".to_owned(),
             broker_wasm_url: "./fetch_broker_wasm.wasm".to_owned(),
+            per_actor_isolation: false,
             ..WasmEmitOptions::default()
         },
     )
@@ -1816,6 +1822,7 @@ app "Untouched Select Hydration" {
             enable_ssr: true,
             actor_wasm_url: "./actor_wasm_runtime_core.wasm".to_owned(),
             broker_wasm_url: "./fetch_broker_wasm.wasm".to_owned(),
+            per_actor_isolation: false,
             ..WasmEmitOptions::default()
         },
     )
@@ -1899,6 +1906,7 @@ app "Concurrent Out-Of-Order Replay" {
             enable_ssr: true,
             actor_wasm_url: "./actor_wasm_runtime_core.wasm".to_owned(),
             broker_wasm_url: "./fetch_broker_wasm.wasm".to_owned(),
+            per_actor_isolation: false,
             ..WasmEmitOptions::default()
         },
     )
@@ -2243,6 +2251,7 @@ app "Hardening Swap Controls" {
             enable_ssr: true,
             actor_wasm_url: "./actor_wasm_runtime_core.wasm".to_owned(),
             broker_wasm_url: "./fetch_broker_wasm.wasm".to_owned(),
+            per_actor_isolation: false,
             ..WasmEmitOptions::default()
         },
     )
@@ -2315,6 +2324,7 @@ app "Hardening Range and Table" {
             enable_ssr: true,
             actor_wasm_url: "./actor_wasm_runtime_core.wasm".to_owned(),
             broker_wasm_url: "./fetch_broker_wasm.wasm".to_owned(),
+            per_actor_isolation: false,
             ..WasmEmitOptions::default()
         },
     )
@@ -2629,6 +2639,7 @@ fn real_chromium_ssr_delayed_swap_script_and_keyed_each_radio_group() {
             enable_ssr: true,
             actor_wasm_url: "./actor_wasm_runtime_core.wasm".to_owned(),
             broker_wasm_url: "./fetch_broker_wasm.wasm".to_owned(),
+            per_actor_isolation: false,
             ..WasmEmitOptions::default()
         },
     )
@@ -2722,6 +2733,7 @@ app "Keyed Each Radio Exclusion" {
             enable_ssr: true,
             actor_wasm_url: "./actor_wasm_runtime_core.wasm".to_owned(),
             broker_wasm_url: "./fetch_broker_wasm.wasm".to_owned(),
+            per_actor_isolation: false,
             ..WasmEmitOptions::default()
         },
     )
@@ -2981,6 +2993,7 @@ app "QueryGatedFallback" {
             enable_ssr: true,
             actor_wasm_url: "./actor_wasm_runtime_core.wasm".to_owned(),
             broker_wasm_url: "./fetch_broker_wasm.wasm".to_owned(),
+            per_actor_isolation: false,
             ..WasmEmitOptions::default()
         },
     )
@@ -3202,6 +3215,7 @@ app "Fallback Per-Control Recovery" {
             enable_ssr: true,
             actor_wasm_url: "./actor_wasm_runtime_core.wasm".to_owned(),
             broker_wasm_url: "./fetch_broker_wasm.wasm".to_owned(),
+            per_actor_isolation: false,
             ..WasmEmitOptions::default()
         },
     )
@@ -4075,6 +4089,7 @@ app "Neutral SSR E2E" {
             neutral_plans: checked_plans,
             actor_wasm_url: "./actor_wasm_runtime_core.wasm".to_owned(),
             broker_wasm_url: "./fetch_broker_wasm.wasm".to_owned(),
+            per_actor_isolation: false,
             ..WasmEmitOptions::default()
         },
     )
@@ -5307,6 +5322,7 @@ app "Orders & Inventory {revision_tag}" {{
             neutral_plans: checked_plans,
             actor_wasm_url: "./actor_wasm_runtime_core.wasm".to_owned(),
             broker_wasm_url: "./fetch_broker_wasm.wasm".to_owned(),
+            per_actor_isolation: false,
             ..WasmEmitOptions::default()
         },
     )
@@ -7199,6 +7215,7 @@ app "Orders 4-Query Benchmark" {
             enable_ssr: false,
             actor_wasm_url: "./actor_wasm_runtime_core.wasm".to_owned(),
             broker_wasm_url: "./fetch_broker_wasm.wasm".to_owned(),
+            per_actor_isolation: false,
             ..WasmEmitOptions::default()
         },
     )
@@ -7219,6 +7236,7 @@ app "Orders 4-Query Benchmark" {
             enable_ssr: true,
             actor_wasm_url: "./actor_wasm_runtime_core.wasm".to_owned(),
             broker_wasm_url: "./fetch_broker_wasm.wasm".to_owned(),
+            per_actor_isolation: false,
             ..WasmEmitOptions::default()
         },
     )

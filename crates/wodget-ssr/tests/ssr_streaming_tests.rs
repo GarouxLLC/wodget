@@ -149,6 +149,22 @@ const CATALOG_APP_POLICY: &str = r#"{
   }
 }"#;
 
+fn make_stub_ssr_runtime_dir(tag: &str) -> std::path::PathBuf {
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "wodget-ssr-stream-rt-{tag}-{}-{n}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mkdir stub runtime dir");
+    let stub = b"\0asm\x01\0\0\0";
+    std::fs::write(dir.join("actor_wasm_runtime.wasm"), stub).expect("write actor_wasm");
+    std::fs::write(dir.join("actor_wasm_runtime_core.wasm"), stub).expect("write actor_core");
+    std::fs::write(dir.join("fetch_broker_wasm.wasm"), stub).expect("write broker_wasm");
+    dir
+}
+
 fn compile_catalog_bundle() -> SsrBundle {
     let policy = WodgetPolicy::from_json(CATALOG_APP_POLICY).expect("parse policy");
     let wasm_bundle = compile_wasm(
@@ -157,6 +173,7 @@ fn compile_catalog_bundle() -> SsrBundle {
         Profile::Uix1,
         &WasmEmitOptions {
             enable_ssr: true,
+            per_actor_isolation: false,
             ..WasmEmitOptions::default()
         },
     )
@@ -892,16 +909,19 @@ app "Host SSR Demo" {
   }
 }"#;
     let policy = WodgetPolicy::from_json(policy_json).unwrap();
+    let rt_dir = make_stub_ssr_runtime_dir("host-ctx");
     let wb = compile_wasm(
         source,
         &policy,
         Profile::Legacy,
         &WasmEmitOptions {
             enable_ssr: true,
+            runtime_dir: Some(rt_dir.clone()),
             ..WasmEmitOptions::default()
         },
     )
     .expect("compile host SSR app");
+    let _ = std::fs::remove_dir_all(&rt_dir);
     let bundle = SsrBundle::from_wasm_bundle(&wb).unwrap();
 
     let seen_tenant = Arc::new(Mutex::new(None::<String>));
@@ -1964,16 +1984,19 @@ app "Out-Of-Order Identical Replay" {
   }
 }"#;
     let policy = WodgetPolicy::from_json(policy_json).unwrap();
+    let rt_dir = make_stub_ssr_runtime_dir("out-of-order");
     let wasm_bundle = compile_wasm(
         source,
         &policy,
         Profile::Uix1,
         &WasmEmitOptions {
             enable_ssr: true,
+            runtime_dir: Some(rt_dir.clone()),
             ..WasmEmitOptions::default()
         },
     )
     .unwrap();
+    let _ = std::fs::remove_dir_all(&rt_dir);
     let bundle = SsrBundle::from_wasm_bundle(&wasm_bundle).unwrap();
 
     // Deterministically force effect_id 1 (first resource) to wait until
@@ -2019,6 +2042,8 @@ app "Out-Of-Order Identical Replay" {
         let raw_json = &rest[gt + 1..gt + 1 + end];
         let parsed: Value = serde_json::from_str(raw_json).unwrap();
         if let Some(arr) = parsed.as_array() {
+            replay_entries.extend(arr.iter().cloned());
+        } else if let Some(arr) = parsed.get("entries").and_then(Value::as_array) {
             replay_entries.extend(arr.iter().cloned());
         } else {
             replay_entries.push(parsed);
@@ -2117,6 +2142,7 @@ app "Budget Enforcement" {
   }
 }"#;
     let policy = WodgetPolicy::from_json(policy_json).unwrap();
+    let rt_dir = make_stub_ssr_runtime_dir("route-resp-bytes");
     let wasm_bundle = compile_wasm(
         source,
         &policy,
@@ -2124,10 +2150,12 @@ app "Budget Enforcement" {
         &WasmEmitOptions {
             enable_ssr: true,
             value_profile: Some(ValueProfile::Complete),
+            runtime_dir: Some(rt_dir.clone()),
             ..WasmEmitOptions::default()
         },
     )
     .unwrap();
+    let _ = std::fs::remove_dir_all(&rt_dir);
     let bundle = SsrBundle::from_wasm_bundle(&wasm_bundle).unwrap();
     assert_eq!(bundle.manifest.routes[0].response_bytes, 1_048_576);
 
@@ -2204,16 +2232,19 @@ app "Budget Enforcement" {
 #[test]
 fn ssr_server_and_stream_page_reject_csr_only_bundles() {
     let policy = WodgetPolicy::from_json(CATALOG_APP_POLICY).unwrap();
+    let rt_dir = make_stub_ssr_runtime_dir("csr-only");
     let csr_wasm = compile_wasm(
         CATALOG_APP_SOURCE,
         &policy,
         Profile::Uix1,
         &WasmEmitOptions {
             enable_ssr: false,
+            runtime_dir: Some(rt_dir.clone()),
             ..WasmEmitOptions::default()
         },
     )
     .unwrap();
+    let _ = std::fs::remove_dir_all(&rt_dir);
     let csr_bundle = Arc::new(SsrBundle::from_wasm_bundle(&csr_wasm).unwrap());
     assert!(!csr_bundle.supports_ssr_streaming());
 
@@ -2331,6 +2362,7 @@ app "Queued 17 Queries" {{
         Profile::Uix1,
         &WasmEmitOptions {
             enable_ssr: true,
+            per_actor_isolation: false,
             ..WasmEmitOptions::default()
         },
     )
@@ -2535,16 +2567,19 @@ app "Keyed Radio Group Scoping" {
 }"#,
     )
     .unwrap();
+    let rt_dir = make_stub_ssr_runtime_dir("radio-group");
     let wasm_bundle = compile_wasm(
         radio_source,
         &empty_policy,
         Profile::Uix1,
         &WasmEmitOptions {
             enable_ssr: true,
+            runtime_dir: Some(rt_dir.clone()),
             ..WasmEmitOptions::default()
         },
     )
     .unwrap();
+    let _ = std::fs::remove_dir_all(&rt_dir);
     let radio_bundle = SsrBundle::from_wasm_bundle(&wasm_bundle).unwrap();
     let mut actor3 = InProcessActorEngine::new();
     let mut broker3 = InProcessBrokerEngine::new();
@@ -2657,16 +2692,19 @@ app "DeleteQueryProbe" {
 }"#,
     )
     .unwrap();
+    let rt_dir = make_stub_ssr_runtime_dir("fixture-readonly");
     let wasm_bundle = compile_wasm(
         source,
         &policy,
         Profile::Uix1,
         &WasmEmitOptions {
             enable_ssr: true,
+            runtime_dir: Some(rt_dir.clone()),
             ..WasmEmitOptions::default()
         },
     )
     .unwrap();
+    let _ = std::fs::remove_dir_all(&rt_dir);
     let bundle = SsrBundle::from_wasm_bundle(&wasm_bundle).unwrap();
     let transport = Arc::new(wodget_ssr::FixtureSsrTransport::new());
     let fixture = transport.fixture();
@@ -2854,6 +2892,7 @@ app "LargeCompleteSsr" {{
 }"#,
     )
     .unwrap();
+    let rt_dir = make_stub_ssr_runtime_dir("complete-16m");
     let wasm_bundle = compile_wasm(
         &source,
         &empty_policy,
@@ -2861,10 +2900,12 @@ app "LargeCompleteSsr" {{
         &WasmEmitOptions {
             enable_ssr: true,
             value_profile: Some(ValueProfile::Complete),
+            runtime_dir: Some(rt_dir.clone()),
             ..WasmEmitOptions::default()
         },
     )
     .unwrap();
+    let _ = std::fs::remove_dir_all(&rt_dir);
     let bundle = SsrBundle::from_wasm_bundle(&wasm_bundle).unwrap();
     assert_eq!(bundle.manifest.value_profile, ValueProfile::Complete);
 
@@ -3052,6 +3093,7 @@ app "LargeDeliveryUpdate" {{
     };
 
     // 1. Complete profile -> streams the 17+ MiB delivery update cleanly
+    let rt_dir_c = make_stub_ssr_runtime_dir("delivery-complete");
     let complete_wasm = compile_wasm(
         &source,
         &policy,
@@ -3059,10 +3101,12 @@ app "LargeDeliveryUpdate" {{
         &WasmEmitOptions {
             enable_ssr: true,
             value_profile: Some(ValueProfile::Complete),
+            runtime_dir: Some(rt_dir_c.clone()),
             ..WasmEmitOptions::default()
         },
     )
     .unwrap();
+    let _ = std::fs::remove_dir_all(&rt_dir_c);
     let complete_bundle = SsrBundle::from_wasm_bundle(&complete_wasm).unwrap();
     let mut actor_c = InProcessActorEngine::new();
     let mut broker_c = InProcessBrokerEngine::new();
@@ -3082,6 +3126,7 @@ app "LargeDeliveryUpdate" {{
     // 2. Bounded profile -> delivery succeeds (rc=0) in actor, but frame decode
     //    rejects the >16 MiB output frame and terminates the stream with Err,
     //    WITHOUT fabricating a "protocol" replay or "rc=0" error!
+    let rt_dir_b = make_stub_ssr_runtime_dir("delivery-bounded");
     let bounded_wasm = compile_wasm(
         &source,
         &policy,
@@ -3089,10 +3134,12 @@ app "LargeDeliveryUpdate" {{
         &WasmEmitOptions {
             enable_ssr: true,
             value_profile: Some(ValueProfile::Bounded),
+            runtime_dir: Some(rt_dir_b.clone()),
             ..WasmEmitOptions::default()
         },
     )
     .unwrap();
+    let _ = std::fs::remove_dir_all(&rt_dir_b);
     let bounded_bundle = SsrBundle::from_wasm_bundle(&bounded_wasm).unwrap();
     let mut actor_b = InProcessActorEngine::new();
     let mut broker_b = InProcessBrokerEngine::new();
@@ -3330,6 +3377,7 @@ fn compile_neutral_ssr_bundle(
             enable_ssr: true,
             neutral_plans: checked_plans,
             value_profile,
+            per_actor_isolation: false,
             ..WasmEmitOptions::default()
         },
     )
@@ -3344,6 +3392,8 @@ fn extract_replay_entries(html: &str) -> Vec<Value> {
         if attrs.contains("type=\"application/json\"") && attrs.contains("data-wodget-replay") {
             let parsed: Value = serde_json::from_str(&body).expect("parse replay JSON");
             if let Some(arr) = parsed.as_array() {
+                entries.extend(arr.iter().cloned());
+            } else if let Some(arr) = parsed.get("entries").and_then(Value::as_array) {
                 entries.extend(arr.iter().cloned());
             } else {
                 entries.push(parsed);
@@ -7813,16 +7863,19 @@ app "Async Dual Query" {
 }"#,
     )
     .unwrap();
+    let rt_dir = make_stub_ssr_runtime_dir("sec9-dual");
     let dual_wasm = compile_wasm(
         dual_source,
         &dual_policy,
         Profile::Uix1,
         &WasmEmitOptions {
             enable_ssr: true,
+            runtime_dir: Some(rt_dir.clone()),
             ..WasmEmitOptions::default()
         },
     )
     .unwrap();
+    let _ = std::fs::remove_dir_all(&rt_dir);
     let dual_prepared = PreparedBundle::from_wasm_bundle(&dual_wasm).unwrap();
 
     // Subtest A: True concurrent in-flight execution + Chunk 1 flushes BEFORE queries resolve +
@@ -8235,16 +8288,19 @@ app "Async Dependent Queries" {
 }"#,
         )
         .unwrap();
+        let rt_dir = make_stub_ssr_runtime_dir("sec9-dep");
         let dep_wasm = compile_wasm(
             dep_source,
             &dep_policy,
             Profile::Uix1,
             &WasmEmitOptions {
                 enable_ssr: true,
+                runtime_dir: Some(rt_dir.clone()),
                 ..WasmEmitOptions::default()
             },
         )
         .unwrap();
+        let _ = std::fs::remove_dir_all(&rt_dir);
         let dep_bundle = SsrBundle::from_wasm_bundle(&dep_wasm).unwrap();
         let transport = Arc::new(SyncTransportAdapter::new(Arc::new(
             ClosureSsrTransport::new(|req| {
@@ -8387,16 +8443,19 @@ app "Async Trusted" {
 fn sec10_sec12_prepared_bundle_isolation_and_complete_profile_resource_admission() {
     // 1. PreparedBundle deterministic deployment_digest & 4-thread concurrent isolated renders.
     let policy = WodgetPolicy::from_json(CATALOG_APP_POLICY).unwrap();
+    let rt_dir = make_stub_ssr_runtime_dir("sec10-prep");
     let wasm_bundle = compile_wasm(
         CATALOG_APP_SOURCE,
         &policy,
         Profile::Uix1,
         &WasmEmitOptions {
             enable_ssr: true,
+            runtime_dir: Some(rt_dir.clone()),
             ..WasmEmitOptions::default()
         },
     )
     .unwrap();
+    let _ = std::fs::remove_dir_all(&rt_dir);
     let prepared1 = PreparedBundle::from_wasm_bundle(&wasm_bundle).unwrap();
     let prepared2 = PreparedBundle::from_wasm_bundle(&wasm_bundle).unwrap();
     assert_eq!(prepared1.deployment_digest(), prepared2.deployment_digest());
@@ -9537,6 +9596,7 @@ app "Disjoint Asset Img" {
         .unwrap()
         .with_asset_snapshots(&BTreeMap::from([("logo.png".to_owned(), PNG_1X1.to_vec())]))
         .unwrap();
+        let rt_dir = make_stub_ssr_runtime_dir("img-asset-base");
         let img_wasm = wodget::wasm::compile_wasm_linked(
             &linked,
             &img_policy,
@@ -9544,10 +9604,12 @@ app "Disjoint Asset Img" {
             None,
             &WasmEmitOptions {
                 enable_ssr: true,
+                runtime_dir: Some(rt_dir.clone()),
                 ..WasmEmitOptions::default()
             },
         )
         .unwrap();
+        let _ = std::fs::remove_dir_all(&rt_dir);
         let img_bundle = SsrBundle::from_wasm_bundle(&img_wasm).unwrap();
         let asset_rel = img_bundle
             .manifest
@@ -11226,16 +11288,19 @@ app "Round2 Neutral" {
         ];
 
         let catalog_policy = WodgetPolicy::from_json(CATALOG_APP_POLICY).unwrap();
+        let rt_dir = make_stub_ssr_runtime_dir("bad-paths");
         let mut wasm_bundle = compile_wasm(
             CATALOG_APP_SOURCE,
             &catalog_policy,
             Profile::Uix1,
             &WasmEmitOptions {
                 enable_ssr: true,
+                runtime_dir: Some(rt_dir.clone()),
                 ..WasmEmitOptions::default()
             },
         )
         .unwrap();
+        let _ = std::fs::remove_dir_all(&rt_dir);
         let orig_css = wasm_bundle.manifest.runtime.css.clone();
 
         for bad in bad_paths {
@@ -11694,6 +11759,7 @@ app "Round3 Route Scoping" {
             Profile::Uix1,
             &WasmEmitOptions {
                 enable_ssr: true,
+                per_actor_isolation: false,
                 ..Default::default()
             },
         )
@@ -14449,24 +14515,296 @@ app "OptionB B06 Relay Isolation" {
     }
 
     #[test]
-    fn option_b_prerender_route_fails_closed_and_replay_budget_caps_b06_fanout() {
+    fn option_b_prerender_route_succeeds_with_history_watch_b06_relays_and_fail_closed_checks() {
         let bundle = build_b06_relay_option_b_bundle();
 
-        // 1. Static `prerender_route` must fail closed for Option B bundles rather than
-        //    attempting monolithic `app.wir` execution.
-        let err = wodget_ssr::prerender_route(
+        // 1. Static `prerender_route` natively supports Option B per-actor bundles,
+        //    folding initial layout/slot HTML while deferring network queries cleanly
+        //    and keeping `replay_json == None`.
+        let initial_pre = wodget_ssr::prerender_route(
             &bundle,
-            &SsrRequest::new("/", "").with_dom_prefix("wm-b06-pre"),
+            &SsrRequest::new("/", "").with_dom_prefix("wm-b06-pre-init"),
         )
-        .expect_err("prerender_route must fail closed on Option B bundles");
-        assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
+        .expect("prerender_route must succeed natively on Option B bundles");
+        assert_eq!(initial_pre.dom_prefix, "wm-b06-pre-init");
+        assert!(initial_pre.replay_json.is_none());
+        assert!(initial_pre.per_actor_replay_json.is_empty());
+        assert!(
+            initial_pre
+                .root_html
+                .contains("<span class=\"badge\">booting</span>"),
+            "missing initial dashboard slot HTML: {}",
+            initial_pre.root_html
+        );
+        assert!(
+            initial_pre
+                .root_html
+                .contains("<p class=\"bystander\">bystander-isolated</p>"),
+            "missing initial bystander slot HTML: {}",
+            initial_pre.root_html
+        );
+        assert!(
+            !initial_pre.root_html.contains("data-wodget-slot=\"a0\""),
+            "headless coordinator must never emit a DOM slot"
+        );
+        assert!(
+            !initial_pre.root_html.contains("<template data-wodget-swap"),
+            "prerender_route must fold slots without streaming swap templates"
+        );
 
-        // 2. B06 fan-out must respect `max_ssr_replay_bytes` (including exact per-actor
-        //    `<script>` envelope framing) and retire the reader fail-closed instead of
-        //    recording an oversized per-actor replay payload.
-        //    With 3 actors (~549B base framing) + Actor 0's `fetch_status` entry (~380B) = ~930B,
-        //    a limit of `Some(1_050)` fits Actor 0's replay while rejecting Actor 1's B06 fan-out
-        //    (~415B) before delivery so HTML and replay never diverge.
+        // 2. Option B `prerender_route` resolves authorized `history_watch` host-ops,
+        //    pumps broker-admitted atomic `B06` store-write transactions to approved
+        //    readers (`dashboard`), folds final slot HTML, and isolates
+        //    `per_actor_replay_json` per actor (`replay_json.is_none()`).
+        let mut hw_bundle = bundle.clone();
+        let hw_coord_program = Program {
+            operations: vec![OperationSpec {
+                name: "watch_route".to_owned(),
+                kind: actor_wasm_runtime::ir_bin::OP_STREAM,
+                invalidates: vec![],
+                output_type: None,
+                item_type: None,
+            }],
+            data_stores: vec![DataStore {
+                name: "Shared".to_owned(),
+                fields: vec![(
+                    "status".to_owned(),
+                    actor_wasm_runtime::value::Value::Text("booting".to_owned()),
+                )],
+            }],
+            capabilities: vec![(
+                "set_status".to_owned(),
+                "Shared".to_owned(),
+                "status".to_owned(),
+            )],
+            actors: vec![Actor {
+                name: "coordinator".to_owned(),
+                reads: vec![],
+                uses: vec!["watch_route".to_owned(), "set_status".to_owned()],
+                state: vec![],
+                scope_fields: vec![],
+                derived: vec![],
+                resources: vec![Resource {
+                    name: "route_q".to_owned(),
+                    operation: "watch_route".to_owned(),
+                    op_kind: actor_wasm_runtime::ir_bin::OP_STREAM,
+                    query: None,
+                    argument: Expr::Record(vec![]),
+                    when: None,
+                    watch: None,
+                    ready: Some("apply_route".to_owned()),
+                    family: None,
+                    cursor: None,
+                    cache: None,
+                    data_parents: vec![],
+                }],
+                resource_order: vec!["route_q".to_owned()],
+                interactions: vec![],
+                actions: vec![Action {
+                    name: "apply_route".to_owned(),
+                    scope: None,
+                    concurrency: CONC_DROP,
+                    lifetime: LIFE_ACTOR,
+                    params: vec![],
+                    body: vec![Stmt::Invoke {
+                        capability: "set_status".to_owned(),
+                        store: "Shared".to_owned(),
+                        field: "status".to_owned(),
+                        argument: Expr::Field {
+                            base: Box::new(Expr::Field {
+                                base: Box::new(Expr::Field {
+                                    base: Box::new(Expr::SrcResource {
+                                        name: "route_q".to_owned(),
+                                        member: "data".to_owned(),
+                                    }),
+                                    name: "route".to_owned(),
+                                }),
+                                name: "value".to_owned(),
+                            }),
+                            name: "id".to_owned(),
+                        },
+                    }],
+                }],
+                view: vec![],
+                headless: true,
+                surfaces: vec![],
+            }],
+            ..Program::default()
+        };
+        let hw_actor0_wir = encode_program(&hw_coord_program);
+        let hw_actor0_sha = sha256_hex(&hw_actor0_wir);
+        hw_bundle.manifest.artifacts.insert(
+            "actor-0.wir".to_owned(),
+            ArtifactDigest {
+                bytes: hw_actor0_wir.len(),
+                sha256: hw_actor0_sha,
+            },
+        );
+        hw_bundle.assets.insert(
+            "actor-0.wir".to_owned(),
+            ServedAsset {
+                bytes: hw_actor0_wir,
+                mime: "application/octet-stream".to_owned(),
+            },
+        );
+        hw_bundle.manifest.host_ops.insert(
+            "watch_route".to_owned(),
+            wodget::wasm::HostOpConfig {
+                kind: "stream".to_owned(),
+                adapter: "history_watch".to_owned(),
+                configuration: Some(json!({
+                    "routes": [
+                        {
+                            "tag": "Cluster",
+                            "payload": true,
+                            "segments": [
+                                { "literal": "cluster" },
+                                { "field": "id" }
+                            ],
+                            "query": {}
+                        }
+                    ],
+                    "fallback": "Home"
+                })),
+            },
+        );
+        hw_bundle.manifest.actor_host_ops =
+            vec![vec!["watch_route".to_owned()], Vec::new(), Vec::new()];
+
+        let pre = wodget_ssr::prerender_route(
+            &hw_bundle,
+            &SsrRequest::new("/cluster/online-42", "").with_dom_prefix("wm-b06-pre"),
+        )
+        .expect("Option B prerender_route with history_watch + B06 relay must succeed");
+        assert_eq!(pre.dom_prefix, "wm-b06-pre");
+        assert!(
+            pre.replay_json.is_none(),
+            "Option B prerender_route must NEVER populate flat replay_json"
+        );
+        assert!(
+            pre.root_html
+                .contains("<span class=\"badge\">online-42</span>"),
+            "dashboard slot must fold B06 relayed route value into root_html: {}",
+            pre.root_html
+        );
+        assert!(
+            pre.root_html
+                .contains("<p class=\"bystander\">bystander-isolated</p>"),
+            "bystander slot must remain isolated: {}",
+            pre.root_html
+        );
+        assert!(
+            !pre.root_html.contains("<template data-wodget-swap"),
+            "prerender_route must fold B06 updates directly into root_html"
+        );
+
+        let a0_json = pre
+            .per_actor_replay_json
+            .get(&0)
+            .expect("actor 0 must have per-actor replay envelope for history_watch");
+        let a0_val: Value = serde_json::from_str(a0_json).expect("valid actor 0 replay JSON");
+        assert_eq!(a0_val["schema_version"], 1);
+        assert_eq!(a0_val["actor_idx"], 0);
+        assert_eq!(a0_val["entries"].as_array().unwrap().len(), 1);
+        assert_eq!(a0_val["entries"][0]["op"], "watch_route");
+        assert_eq!(a0_val["entries"][0]["kind"], "ok");
+
+        let a1_json = pre
+            .per_actor_replay_json
+            .get(&1)
+            .expect("actor 1 (approved reader) must have per-actor replay envelope for B06 relay");
+        let a1_val: Value = serde_json::from_str(a1_json).expect("valid actor 1 replay JSON");
+        assert_eq!(a1_val["schema_version"], 1);
+        assert_eq!(a1_val["actor_idx"], 1);
+        let a1_entries = a1_val["entries"].as_array().unwrap();
+        assert_eq!(a1_entries.len(), 1);
+        assert_eq!(a1_entries[0]["kind"], "store_update");
+        assert_eq!(a1_entries[0]["store"], "Shared");
+        assert_eq!(a1_entries[0]["field"], "status");
+        assert_eq!(a1_entries[0]["relay_seq"], 1);
+        assert_eq!(a1_entries[0]["value_json"], "\"online-42\"");
+        assert_eq!(a1_val["store_revisions"]["Shared.status"], 1);
+        assert!(
+            !a1_json.contains("watch_route"),
+            "actor 1 replay must NEVER contain actor 0's history_watch entry: {a1_json}"
+        );
+        assert!(
+            !pre.per_actor_replay_json.contains_key(&2),
+            "bystander (actor 2) must be absent from per_actor_replay_json: {:?}",
+            pre.per_actor_replay_json.keys().collect::<Vec<_>>()
+        );
+
+        // 3. Fail-closed on tampered AI-06 relay table in `prerender_route`.
+        let mut tampered_relays = hw_bundle.clone();
+        tampered_relays
+            .manifest
+            .relays
+            .as_mut()
+            .unwrap()
+            .flow_graph_relays
+            .clear();
+        let relay_err = wodget_ssr::prerender_route(
+            &tampered_relays,
+            &SsrRequest::new("/cluster/online-42", "").with_dom_prefix("wm-b06-tamper-ai06"),
+        )
+        .expect_err("prerender_route must fail closed on uncovered AI-06 relay tables");
+        assert_eq!(relay_err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(
+            relay_err.to_string().contains("AI-06"),
+            "expected AI-06 error, got: {relay_err}"
+        );
+
+        // 4. Fail-closed on tampered `actor-0.wir` SHA-256 mismatch in `prerender_route`.
+        let mut tampered_wir = hw_bundle.clone();
+        tampered_wir
+            .assets
+            .get_mut("actor-0.wir")
+            .unwrap()
+            .bytes
+            .push(0xFF);
+        let sha_err = wodget_ssr::prerender_route(
+            &tampered_wir,
+            &SsrRequest::new("/cluster/online-42", "").with_dom_prefix("wm-b06-tamper-sha"),
+        )
+        .expect_err("prerender_route must fail closed on actor-0.wir SHA-256 mismatch");
+        assert_eq!(sha_err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(
+            sha_err.to_string().contains("SHA-256 mismatch"),
+            "expected SHA-256 mismatch error, got: {sha_err}"
+        );
+
+        // 5. `max_ssr_replay_bytes` caps B06 fan-out in `prerender_route` as well as `stream_page`.
+        let big_slug = "z".repeat(300);
+        let capped_pre = wodget_ssr::prerender_route(
+            &hw_bundle,
+            &SsrRequest::new(format!("/cluster/{big_slug}"), "")
+                .with_dom_prefix("wm-b06-pre-cap")
+                .with_resource_admission(SsrResourceAdmission {
+                    max_ssr_replay_bytes: Some(1_050),
+                    ..SsrResourceAdmission::default()
+                }),
+        )
+        .expect("prerender_route should retire oversized reader replay fail-closed");
+        assert!(capped_pre.replay_json.is_none());
+        assert!(
+            capped_pre.per_actor_replay_json.contains_key(&0),
+            "Actor 0 history_watch should complete within budget"
+        );
+        assert!(
+            !capped_pre.per_actor_replay_json.contains_key(&1),
+            "Reader replay exceeding max_ssr_replay_bytes must be retired without recording oversized B06 update"
+        );
+        assert!(
+            capped_pre
+                .root_html
+                .contains("<span class=\"badge\">booting</span>"),
+            "Retired reader must keep initial slot HTML so HTML and replay never diverge: {}",
+            capped_pre.root_html
+        );
+
+        // 6. B06 fan-out in `stream_page` must also respect `max_ssr_replay_bytes`
+        //    (including exact per-actor `<script>` envelope framing) and retire the
+        //    reader fail-closed instead of recording an oversized per-actor replay payload.
         let mut actor = InProcessActorEngine::new();
         let mut broker = InProcessBrokerEngine::new();
         let big_payload = "x".repeat(300);

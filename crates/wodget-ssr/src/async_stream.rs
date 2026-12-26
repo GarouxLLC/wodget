@@ -7337,16 +7337,26 @@ app "Backpressure Permit Handoff" {
   }
 }"#;
         let policy: wodget::check::Policy = serde_json::from_str(TWO_QUERY_POLICY).unwrap();
+        let rt_dir =
+            std::env::temp_dir().join(format!("wodget-ssr-async-unit-rt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&rt_dir);
+        std::fs::create_dir_all(&rt_dir).expect("mkdir stub runtime dir");
+        let stub_wasm = b"\0asm\x01\0\0\0";
+        std::fs::write(rt_dir.join("actor_wasm_runtime.wasm"), stub_wasm).unwrap();
+        std::fs::write(rt_dir.join("actor_wasm_runtime_core.wasm"), stub_wasm).unwrap();
+        std::fs::write(rt_dir.join("fetch_broker_wasm.wasm"), stub_wasm).unwrap();
         let wasm_bundle = wodget::wasm::compile_wasm(
             TWO_QUERY_SRC,
             &policy,
             wodget::web::profile::Profile::Uix1,
             &wodget::wasm::WasmEmitOptions {
                 enable_ssr: true,
+                runtime_dir: Some(rt_dir.clone()),
                 ..Default::default()
             },
         )
         .expect("compile 2-query SSR app");
+        let _ = std::fs::remove_dir_all(&rt_dir);
         let ssr_bundle = SsrBundle::from_wasm_bundle(&wasm_bundle).expect("SsrBundle");
         let prepared = PreparedBundle::from_bundle(ssr_bundle).expect("PreparedBundle");
 

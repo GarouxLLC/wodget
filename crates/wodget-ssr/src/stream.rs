@@ -10876,17 +10876,318 @@ where
 /// [`prerender_route`]. Contains final route-resolved actor HTML ready to place
 /// directly inside `<main id="app" data-wodget-ssr="true" data-wodget-dom-prefix="...">`
 /// and optional replay JSON for in-place WASM hydration.
+///
+/// For legacy Option A single-VM bundles, replay entries are placed in
+/// [`Self::replay_json`] and [`Self::per_actor_replay_json`] is empty.
+/// For Option B per-actor isolated bundles, [`Self::replay_json`] is always
+/// `None` so private per-actor replays never mix into a single flat script;
+/// instead, [`Self::per_actor_replay_json`] maps each `actor_idx` with
+/// non-empty replay entries or `store_revisions` to its HTML-script-escaped
+/// `PerActorReplayEnvelope` JSON (identical to [`stream_page`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrerenderedPage {
     pub dom_prefix: String,
     pub root_html: String,
     pub replay_json: Option<String>,
+    pub per_actor_replay_json: BTreeMap<usize, String>,
+}
+
+fn fold_prerendered_root_html(
+    manifest: &WasmManifest,
+    slot_order: &[String],
+    slots: &BTreeMap<String, SsrChunk>,
+) -> String {
+    let mut root_html = String::new();
+    let slot_compartments = surface_compartment_map(manifest);
+    if !manifest.layout_tree.is_empty() {
+        let chunks_by_slot: BTreeMap<&str, &SsrChunk> =
+            slots.iter().map(|(k, v)| (k.as_str(), v)).collect();
+        write_layout_tree_with_chunks(
+            &manifest.layout_tree,
+            &chunks_by_slot,
+            &slot_compartments,
+            &mut root_html,
+        );
+    } else if !manifest.surfaces.is_empty() {
+        let mut emitted: BTreeSet<&str> = BTreeSet::new();
+        for surf in &manifest.surfaces {
+            emitted.insert(surf.slot_id.as_str());
+            root_html.push_str("<div data-wodget-slot=\"");
+            root_html.push_str(&escape_attr(&surf.slot_id));
+            root_html.push('"');
+            if let Some(&actor_name) = slot_compartments.get(surf.slot_id.as_str()) {
+                root_html.push_str(" data-compartment=\"");
+                root_html.push_str(&escape_attr(actor_name));
+                root_html.push('"');
+            }
+            root_html.push('>');
+            if let Some(chunk) = slots.get(&surf.slot_id) {
+                root_html.push_str(&chunk.html);
+            }
+            root_html.push_str("</div>");
+        }
+        for slot_id in slot_order {
+            if emitted.contains(slot_id.as_str()) {
+                continue;
+            }
+            if let Some(chunk) = slots.get(slot_id) {
+                root_html.push_str("<div data-actor-root=\"");
+                root_html.push_str(&escape_attr(&chunk.actor_name));
+                root_html.push_str("\" data-wodget-slot=\"");
+                root_html.push_str(&escape_attr(&chunk.slot_id));
+                root_html.push_str("\">");
+                root_html.push_str(&chunk.html);
+                root_html.push_str("</div>");
+            }
+        }
+    } else {
+        for slot_id in slot_order {
+            if let Some(chunk) = slots.get(slot_id) {
+                root_html.push_str("<div data-actor-root=\"");
+                root_html.push_str(&escape_attr(&chunk.actor_name));
+                root_html.push_str("\" data-wodget-slot=\"");
+                root_html.push_str(&escape_attr(&chunk.slot_id));
+                root_html.push_str("\">");
+                root_html.push_str(&chunk.html);
+                root_html.push_str("</div>");
+            }
+        }
+    }
+    root_html
+}
+
+fn prerender_route_option_b(bundle: &SsrBundle, req: &SsrRequest) -> io::Result<PrerenderedPage> {
+    let resolved_page = req
+        .page_options
+        .resolve(&bundle.manifest.base_path, &bundle.manifest.origins)?;
+    let _resolved_csp = resolve_page_csp(bundle, &resolved_page)?;
+
+    // 1. Initialize unified BrokerEngine (`broker_init` + `broker_check_plan` + `Enter` + `init_relays`),
+    //    failing closed on uncovered `AI-06` relay tables before mounting any actor.
+    let mut broker = crate::engine::InProcessBrokerEngine::new();
+    let mut broker_sess = BrokerSession::initialize(&mut broker, bundle)?;
+    if let Some(relay_bytes) = pre_encode_broker_relays(bundle)? {
+        broker_sess.init_relays(&relay_bytes)?;
+    }
+
+    // 2. Instantiate isolated per-actor engines (`aInst[0..N-1]`) verifying per-actor WIR digests.
+    let mut pool = OptionBActorPool::instantiate(bundle, &resolved_page, &req.dom_prefix)?;
+
+    // 3. Mount all actors in order `0..N-1` with physical chunk attribution checks.
+    let runtime_profile = match bundle.manifest.value_profile {
+        ValueProfile::Complete => RuntimeValueProfile::Complete,
+        ValueProfile::Bounded => RuntimeValueProfile::Bounded,
+    };
+    let (initial_chunks, mut pending_effects) =
+        pool.mount_all_ssr(&bundle.manifest, runtime_profile)?;
+
+    let mut slot_order: Vec<String> = Vec::new();
+    let mut slots: BTreeMap<String, SsrChunk> = BTreeMap::new();
+    for chunk in initial_chunks {
+        if !slots.contains_key(&chunk.slot_id) {
+            slot_order.push(chunk.slot_id.clone());
+        }
+        slots.insert(chunk.slot_id.clone(), chunk);
+    }
+
+    // 4. Synchronously resolve authorized `history_watch` host-ops and broker-admitted
+    //    atomic `B06` store-write transactions under `MAX_ACTOR_REPLAY_STEPS`,
+    //    `MAX_SSR_REPLAY_STEPS`, and `max_ssr_replay_bytes`.
+    let mut replay_steps: usize = 0;
+    let mut emitted_replay_bytes: usize =
+        base_per_actor_replay_framing_bytes(&req.dom_prefix, pool.actors.len())?;
+    let mut report = SsrStreamReport::default();
+    let mut sync_chunks: Vec<SsrChunk> = Vec::new();
+
+    if !pending_effects.is_empty() {
+        pool.begin_relay_drain(&mut broker_sess);
+    }
+
+    while let Some((owner_idx, effect)) = pending_effects.pop_front() {
+        if pool.faulted.get(owner_idx).copied().unwrap_or(true) {
+            continue;
+        }
+        let actor_idx = owner_idx as u32;
+        match effect {
+            EffectIntent::RelayStoreWrite {
+                actor_idx: _,
+                tx_id,
+                capability,
+                store,
+                field,
+                value_json,
+            } => {
+                let first_write = PendingB06StoreWrite {
+                    writer_idx: owner_idx,
+                    tx_id,
+                    capability,
+                    store: Arc::from(store),
+                    field: Arc::from(field),
+                    value_json: Arc::from(value_json),
+                };
+                let writes = collect_pending_b06_transaction(
+                    owner_idx,
+                    tx_id,
+                    first_write,
+                    &mut pending_effects,
+                );
+                pool.pump_b06_store_write_batch(
+                    &bundle.manifest,
+                    runtime_profile,
+                    &req.resource_admission,
+                    owner_idx,
+                    tx_id,
+                    writes,
+                    &mut broker_sess,
+                    |_| {},
+                    &mut replay_steps,
+                    &mut emitted_replay_bytes,
+                    &mut report,
+                    &mut sync_chunks,
+                    &mut pending_effects,
+                )?;
+                for chunk in sync_chunks.drain(..) {
+                    if !slots.contains_key(&chunk.slot_id) {
+                        slot_order.push(chunk.slot_id.clone());
+                    }
+                    slots.insert(chunk.slot_id.clone(), chunk);
+                }
+            }
+            EffectIntent::Fetch {
+                effect_id,
+                actor_idx: _,
+                op_kind,
+                operation,
+                body_json,
+            } => {
+                if replay_steps >= MAX_SSR_REPLAY_STEPS {
+                    break;
+                }
+                let Some(host_op) = bundle.manifest.host_ops.get(&operation) else {
+                    continue;
+                };
+                if host_op.adapter == "history_watch"
+                    && matches!(op_kind, OP_STREAM | OP_QUERY)
+                    && is_actor_host_op_authorized(bundle, actor_idx, &operation)
+                {
+                    let cfg = host_op
+                        .configuration
+                        .clone()
+                        .unwrap_or_else(|| JsonValue::Object(JsonMap::new()));
+                    let route_val = parse_route_url(
+                        &resolved_page.application_base,
+                        &cfg,
+                        &req.path,
+                        &req.query,
+                    );
+                    let payload_str = route_val.to_string();
+                    let replay = ReplayEntry {
+                        effect_id,
+                        actor: actor_idx,
+                        op: operation,
+                        body: body_json,
+                        kind: "ok",
+                        variant: None,
+                        payload: Some(payload_str),
+                        code: None,
+                        message: None,
+                    };
+                    let exact_delta = pool.per_actor_entry_delta_bytes(owner_idx, &replay)?;
+                    if !pool.can_admit_actor_steps(owner_idx, 1, replay_steps)
+                        || req
+                            .resource_admission
+                            .replay_would_exceed_limit(emitted_replay_bytes, exact_delta)
+                    {
+                        continue;
+                    }
+                    let encoded =
+                        encode_deliver_response(effect_id, replay.payload.as_deref().unwrap_or(""));
+                    let (rc, out) = pool.actors[owner_idx].deliver_response(&encoded);
+                    if rc == 0 {
+                        let frame = decode_ssr_frame_with_profile(&out, runtime_profile).map_err(
+                            |decode_rc| {
+                                io::Error::other(format!(
+                                    "decode prerender host-op WSRM frame failed with rc={decode_rc}"
+                                ))
+                            },
+                        )?;
+                        validate_actor_chunks_attribution(
+                            &bundle.manifest,
+                            owner_idx,
+                            &frame.chunks,
+                        )?;
+                        replay_steps += 1;
+                        for chunk in frame.chunks {
+                            if !slots.contains_key(&chunk.slot_id) {
+                                slot_order.push(chunk.slot_id.clone());
+                            }
+                            slots.insert(chunk.slot_id.clone(), chunk);
+                        }
+                        pool.record_replay_entry(
+                            owner_idx,
+                            replay,
+                            &mut emitted_replay_bytes,
+                            &mut report,
+                        )?;
+                        for eff in frame.effects {
+                            pending_effects.push_back((owner_idx, eff));
+                        }
+                    }
+                }
+            }
+            EffectIntent::Cancel { .. }
+            | EffectIntent::Timer { .. }
+            | EffectIntent::RelayInvalidate { .. } => {}
+        }
+    }
+
+    // 5. Serialize strictly isolated per-actor replay envelopes for every actor
+    //    with non-empty replay entries, store_updates, or store_revisions.
+    let mut per_actor_replay_json: BTreeMap<usize, String> = BTreeMap::new();
+    for (actor_idx, st) in pool.per_actor_replay.iter().enumerate() {
+        if st.entries.is_empty() && st.store_updates.is_empty() && st.store_revisions.is_empty() {
+            continue;
+        }
+        let envelope = PerActorReplayEnvelope {
+            schema_version: 1,
+            actor_idx,
+            entries: &st.entries,
+            store_updates: &st.store_updates,
+            store_revisions: &st.store_revisions,
+        };
+        let mut escaped = String::new();
+        {
+            let mut jw = HtmlScriptJsonStringWriter::new(&mut escaped);
+            serde_json::to_writer(&mut jw, &envelope).map_err(|e| {
+                io::Error::other(format!("per-actor replay JSON serialization failed: {e}"))
+            })?;
+            jw.flush()?;
+        }
+        per_actor_replay_json.insert(actor_idx, escaped);
+    }
+
+    let _ = broker_sess.dispose();
+    pool.dispose_all();
+
+    let root_html = fold_prerendered_root_html(&bundle.manifest, &slot_order, &slots);
+    Ok(PrerenderedPage {
+        dom_prefix: req.dom_prefix.clone(),
+        root_html,
+        replay_json: None,
+        per_actor_replay_json,
+    })
 }
 
 /// Renders a single route to final static HTML + replay JSON using the same
 /// deterministic Rust actor runtime and `history_watch` host-op resolution as
 /// [`stream_page`], folding synchronous route updates directly into the initial
 /// actor slot HTML (zero `<template data-wodget-swap>` chunks needed).
+///
+/// Supports both Option B per-actor isolated bundles (instantiating
+/// `OptionBActorPool` + `InProcessBrokerEngine` with `AI-06` relay validation
+/// and atomic `B06` store-write pumping, returning isolated per-actor envelopes
+/// in [`PrerenderedPage::per_actor_replay_json`] with `replay_json: None`) and
+/// legacy Option A single-VM bundles.
 ///
 /// Network queries, mutations, streams, and timers are deferred to the browser.
 pub fn prerender_route(bundle: &SsrBundle, req: &SsrRequest) -> io::Result<PrerenderedPage> {
@@ -10895,17 +11196,14 @@ pub fn prerender_route(bundle: &SsrBundle, req: &SsrRequest) -> io::Result<Prere
     validate_manifest_layout_and_surfaces(&bundle.manifest)?;
     validate_manifest_actor_modules(&bundle.manifest)?;
     validate_bundle_actor_module_binaries(bundle)?;
-    if is_option_b_per_actor(bundle) {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "prerender_route does not yet support Option B per-actor bundles; use stream_page or stream_page_async",
-        ));
-    }
     if !is_safe_dom_prefix(&req.dom_prefix) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("invalid SSR dom_prefix {:?}", req.dom_prefix),
         ));
+    }
+    if is_option_b_per_actor(bundle) {
+        return prerender_route_option_b(bundle, req);
     }
     let Some(wir) = bundle.wir_bytes.as_deref() else {
         return Err(io::Error::new(
@@ -11062,63 +11360,7 @@ pub fn prerender_route(bundle: &SsrBundle, req: &SsrRequest) -> io::Result<Prere
 
     let _ = actor.dispose();
 
-    let mut root_html = String::new();
-    let manifest = &bundle.manifest;
-    let slot_compartments = surface_compartment_map(manifest);
-    if !manifest.layout_tree.is_empty() {
-        let chunks_by_slot: BTreeMap<&str, &SsrChunk> =
-            slots.iter().map(|(k, v)| (k.as_str(), v)).collect();
-        write_layout_tree_with_chunks(
-            &manifest.layout_tree,
-            &chunks_by_slot,
-            &slot_compartments,
-            &mut root_html,
-        );
-    } else if !manifest.surfaces.is_empty() {
-        let mut emitted: BTreeSet<&str> = BTreeSet::new();
-        for surf in &manifest.surfaces {
-            emitted.insert(surf.slot_id.as_str());
-            root_html.push_str("<div data-wodget-slot=\"");
-            root_html.push_str(&escape_attr(&surf.slot_id));
-            root_html.push('"');
-            if let Some(&actor_name) = slot_compartments.get(surf.slot_id.as_str()) {
-                root_html.push_str(" data-compartment=\"");
-                root_html.push_str(&escape_attr(actor_name));
-                root_html.push('"');
-            }
-            root_html.push('>');
-            if let Some(chunk) = slots.get(&surf.slot_id) {
-                root_html.push_str(&chunk.html);
-            }
-            root_html.push_str("</div>");
-        }
-        for slot_id in &slot_order {
-            if emitted.contains(slot_id.as_str()) {
-                continue;
-            }
-            if let Some(chunk) = slots.get(slot_id) {
-                root_html.push_str("<div data-actor-root=\"");
-                root_html.push_str(&escape_attr(&chunk.actor_name));
-                root_html.push_str("\" data-wodget-slot=\"");
-                root_html.push_str(&escape_attr(&chunk.slot_id));
-                root_html.push_str("\">");
-                root_html.push_str(&chunk.html);
-                root_html.push_str("</div>");
-            }
-        }
-    } else {
-        for slot_id in &slot_order {
-            if let Some(chunk) = slots.get(slot_id) {
-                root_html.push_str("<div data-actor-root=\"");
-                root_html.push_str(&escape_attr(&chunk.actor_name));
-                root_html.push_str("\" data-wodget-slot=\"");
-                root_html.push_str(&escape_attr(&chunk.slot_id));
-                root_html.push_str("\">");
-                root_html.push_str(&chunk.html);
-                root_html.push_str("</div>");
-            }
-        }
-    }
+    let root_html = fold_prerendered_root_html(&bundle.manifest, &slot_order, &slots);
 
     let replay_json = if replays.is_empty() {
         None
@@ -11131,6 +11373,7 @@ pub fn prerender_route(bundle: &SsrBundle, req: &SsrRequest) -> io::Result<Prere
         dom_prefix: req.dom_prefix.clone(),
         root_html,
         replay_json,
+        per_actor_replay_json: BTreeMap::new(),
     })
 }
 
