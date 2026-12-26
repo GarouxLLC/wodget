@@ -88,13 +88,12 @@ app "LegacyPlain" {
 }
 "#;
     let plain_policy = minimal_policy(&["main"]);
-    let plain_bundle = compile_wasm(
-        plain_src,
-        &plain_policy,
-        Profile::Legacy,
-        &WasmEmitOptions::default(),
-    )
-    .expect("compile plain legacy app");
+    let legacy_opts = WasmEmitOptions {
+        per_actor_isolation: false,
+        ..WasmEmitOptions::default()
+    };
+    let plain_bundle = compile_wasm(plain_src, &plain_policy, Profile::Legacy, &legacy_opts)
+        .expect("compile plain legacy app");
 
     assert_eq!(&plain_bundle.app_wir[0..4], WIR_MAGIC);
     let plain_ver = u32::from_le_bytes(plain_bundle.app_wir[4..8].try_into().unwrap());
@@ -139,19 +138,16 @@ app "LegacyCap" {
 }"#,
     )
     .expect("parse cap policy");
-    let cap_bundle = compile_wasm(
-        cap_src,
-        &cap_policy,
-        Profile::Legacy,
-        &WasmEmitOptions::default(),
-    )
-    .expect("compile legacy cap app");
+    let cap_bundle = compile_wasm(cap_src, &cap_policy, Profile::Legacy, &legacy_opts)
+        .expect("compile legacy cap app");
     let cap_ver = u32::from_le_bytes(cap_bundle.app_wir[4..8].try_into().unwrap());
     assert_eq!(cap_ver, WIR_CAP_TABLE_VERSION);
     assert_eq!(cap_bundle.manifest.wir_version, WIR_CAP_TABLE_VERSION);
     assert!(cap_bundle.manifest.surfaces.is_empty());
     assert!(cap_bundle.manifest.layout_tree.is_empty());
     assert!(cap_bundle.manifest.layout_html.is_none());
+    assert!(cap_bundle.manifest.runtime.actor_modules.is_none());
+    assert!(cap_bundle.manifest.relays.is_none());
 }
 
 #[test]
@@ -270,13 +266,25 @@ app "WasmLayoutShell" {
         assert!(!layout_html.contains("style="));
         assert!(!layout_html.contains("onclick="));
 
-        // Round-trip manifest JSON cleanly.
+        // Round-trip manifest JSON cleanly (default per-actor isolation populates actor_modules).
         let reparsed: wodget::wasm::WasmManifest =
             serde_json::from_str(&bundle.manifest_json).expect("reparse manifest.json");
         assert_eq!(reparsed.surfaces, bundle.manifest.surfaces);
         assert_eq!(reparsed.layout_tree, bundle.manifest.layout_tree);
         assert_eq!(reparsed.layout_html, bundle.manifest.layout_html);
-        assert_eq!(reparsed.runtime.actor_modules, None);
+        assert_eq!(
+            reparsed.runtime.actor_modules,
+            bundle.manifest.runtime.actor_modules
+        );
+        let mods = reparsed
+            .runtime
+            .actor_modules
+            .as_ref()
+            .expect("default per-actor isolation emits actor_modules");
+        assert_eq!(mods.len(), 3);
+        assert!(mods[0].headless);
+        assert!(!mods[1].headless);
+        assert!(!mods[2].headless);
 
         // 4. Unminified and minified dom-shell.mjs are CSP-clean and include all Stage 1 Wave 2A hooks.
         assert_valid_es_module("unminified layout dom-shell.mjs", &bundle.dom_shell_mjs);

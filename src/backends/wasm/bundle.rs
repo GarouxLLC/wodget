@@ -61,10 +61,11 @@ pub struct WasmEmitOptions {
     /// `stream-swap.mjs`) with Oxc. Explicitly requesting `true` when the
     /// `minify-js` feature is disabled fails closed.
     pub minify_js: bool,
-    /// Opt-in Stage 4 per-actor isolation: emits per-actor sliced `actor-{i}.wir`
-    /// binaries, `manifest.runtime.actor_modules`, and `manifest.relays` for the
-    /// unified broker (`AI-05`/`AI-06`). Defaults to `false` so existing bundles
-    /// remain byte-identical during differential rollout.
+    /// Stage 4.5 per-actor isolation (enabled by default): emits per-actor sliced
+    /// `actor-{i}.wir` binaries, `manifest.runtime.actor_modules`, and
+    /// `manifest.relays` for the unified broker (`AI-05`/`AI-06`). Set to `false`
+    /// (or pass `--no-per-actor-isolation`) for backwards-compatible legacy
+    /// shared-VM bundles.
     pub per_actor_isolation: bool,
 }
 
@@ -81,7 +82,7 @@ impl Default for WasmEmitOptions {
             source_pins: None,
             enable_ssr: false,
             minify_js: dom_shell::JS_MINIFICATION_AVAILABLE,
-            per_actor_isolation: false,
+            per_actor_isolation: true,
         }
     }
 }
@@ -901,18 +902,21 @@ app "WirLegacyVersions" {
         let policy = minimal_policy(&program);
         let checked = check_profile(&program, &policy, Profile::Legacy).expect("check program");
 
-        for (profile, expected_version) in [
-            (ValueProfile::Bounded, WIR_VERSION),
-            (ValueProfile::Complete, WIR_PROFILE_VERSION),
-        ] {
-            let opts = WasmEmitOptions {
-                value_profile: Some(profile),
-                ..WasmEmitOptions::default()
-            };
-            let bundle = emit_bundle(&checked, Some(&policy), &opts).expect("emit WASM bundle");
-            let header_version = u32::from_le_bytes(bundle.app_wir[4..8].try_into().unwrap());
-            assert_eq!(header_version, expected_version);
-            assert_eq!(bundle.manifest.wir_version, expected_version);
+        for per_actor_isolation in [false, true] {
+            for (profile, expected_version) in [
+                (ValueProfile::Bounded, WIR_VERSION),
+                (ValueProfile::Complete, WIR_PROFILE_VERSION),
+            ] {
+                let opts = WasmEmitOptions {
+                    value_profile: Some(profile),
+                    per_actor_isolation,
+                    ..WasmEmitOptions::default()
+                };
+                let bundle = emit_bundle(&checked, Some(&policy), &opts).expect("emit WASM bundle");
+                let header_version = u32::from_le_bytes(bundle.app_wir[4..8].try_into().unwrap());
+                assert_eq!(header_version, expected_version);
+                assert_eq!(bundle.manifest.wir_version, expected_version);
+            }
         }
     }
 
@@ -931,10 +935,13 @@ app "SsrBundleTest" {
         let policy = minimal_policy(&program);
         let checked = check_profile(&program, &policy, Profile::Legacy).expect("check program");
 
-        // CSR default omits stream-swap.mjs and keeps has_hydration false.
+        // CSR default omits stream-swap.mjs, keeps has_hydration false, and enables
+        // per-actor isolation (omitting the unused monolithic /app.wir preload).
         let csr = emit_bundle(&checked, Some(&policy), &WasmEmitOptions::default())
             .expect("emit CSR bundle");
         assert!(!csr.manifest.dom_shell_features.has_hydration);
+        assert!(csr.manifest.dom_shell_features.has_per_actor_isolation);
+        assert!(csr.manifest.runtime.actor_modules.is_some());
         assert_eq!(csr.manifest.runtime.wir.as_deref(), Some("./app.wir"));
         assert_eq!(csr.manifest.runtime.stream_swap, None);
         assert!(!csr.extra_text_files.contains_key("stream-swap.mjs"));
@@ -942,7 +949,24 @@ app "SsrBundleTest" {
         let csr_html = csr.index_html.as_deref().expect("index.html");
         assert!(csr_html.contains("<link rel=\"modulepreload\" href=\"/dom-shell.mjs\">"));
         assert!(
-            csr_html.contains("<link rel=\"preload\" as=\"fetch\" crossorigin href=\"/app.wir\">")
+            !csr_html.contains("href=\"/app.wir\""),
+            "per-actor default index.html must omit unused /app.wir preload"
+        );
+
+        // Legacy shared-VM CSR (`per_actor_isolation: false`) preloads /app.wir.
+        let legacy_csr = emit_bundle(
+            &checked,
+            Some(&policy),
+            &WasmEmitOptions {
+                per_actor_isolation: false,
+                ..WasmEmitOptions::default()
+            },
+        )
+        .expect("emit legacy CSR bundle");
+        let legacy_csr_html = legacy_csr.index_html.as_deref().expect("legacy index.html");
+        assert!(
+            legacy_csr_html
+                .contains("<link rel=\"preload\" as=\"fetch\" crossorigin href=\"/app.wir\">")
         );
 
         // SSR-enabled bundle emits stream-swap.mjs, digest, runtime ref, and hydration shell.
@@ -1008,7 +1032,7 @@ app "SsrBundleTest" {
     }
 
     #[test]
-    fn per_actor_isolation_default_disabled_and_opt_in_emits_slices_modules_and_relays() {
+    fn per_actor_isolation_default_enabled_and_opt_out_omits_slices_modules_and_relays() {
         let source = r#"
 app "PerActorIsolationBundle" {
   layout workspace {
@@ -1122,39 +1146,53 @@ app "PerActorIsolationBundle" {
         let program = parser::parse(source).expect("parse program");
         let checked = check_profile(&program, &policy, Profile::Uix1).expect("check program");
 
-        // 1. Default (`per_actor_isolation: false`) leaves actor_modules and relays None and omits JSON keys.
-        let default_opts = WasmEmitOptions {
+        // 1. Explicit opt-out (`per_actor_isolation: false`) leaves actor_modules and relays None,
+        // omits JSON keys, tree-shakes Option B shell code, and keeps /app.wir preload.
+        let legacy_opts = WasmEmitOptions {
+            per_actor_isolation: false,
             minify_js: false,
             ..WasmEmitOptions::default()
         };
-        assert!(!default_opts.per_actor_isolation);
-        let legacy = emit_bundle(&checked, Some(&policy), &default_opts).expect("emit legacy");
+        let legacy = emit_bundle(&checked, Some(&policy), &legacy_opts).expect("emit legacy");
         assert!(!legacy.manifest.dom_shell_features.has_per_actor_isolation);
         assert!(!legacy.dom_shell_mjs.contains("drainRelayQueue"));
         assert!(!legacy.dom_shell_mjs.contains("hydrateSsrPerActor"));
+        assert!(!legacy.dom_shell_mjs.contains("broker_begin_relay_drain"));
         assert_eq!(legacy.manifest.runtime.actor_modules, None);
         assert_eq!(legacy.manifest.relays, None);
         assert!(!legacy.manifest_json.contains("\"actor_modules\""));
         assert!(!legacy.manifest_json.contains("\"relays\""));
         assert!(!legacy.binary_files.contains_key("actor-0.wir"));
+        assert!(
+            legacy
+                .index_html
+                .as_deref()
+                .expect("legacy index.html")
+                .contains("<link rel=\"preload\" as=\"fetch\" crossorigin href=\"/app.wir\">")
+        );
 
-        // 2. Opt-in (`per_actor_isolation: true`) emits slices, actor_modules, and relays.
-        let mut isolated = emit_bundle(
-            &checked,
-            Some(&policy),
-            &WasmEmitOptions {
-                per_actor_isolation: true,
-                minify_js: false,
-                ..WasmEmitOptions::default()
-            },
-        )
-        .expect("emit isolated");
+        // 2. Default (`WasmEmitOptions::default().per_actor_isolation == true`) emits slices,
+        // actor_modules, relays, and Option B shell hooks.
+        let default_opts = WasmEmitOptions {
+            minify_js: false,
+            ..WasmEmitOptions::default()
+        };
+        assert!(default_opts.per_actor_isolation);
+        let mut isolated =
+            emit_bundle(&checked, Some(&policy), &default_opts).expect("emit isolated");
         assert!(isolated.manifest.dom_shell_features.has_per_actor_isolation);
         assert!(isolated.dom_shell_mjs.contains("broker_begin_relay_drain"));
         assert!(
             isolated
                 .dom_shell_mjs
                 .contains("actor_deliver_store_update_batch")
+        );
+        assert!(
+            !isolated
+                .index_html
+                .as_deref()
+                .expect("isolated index.html")
+                .contains("href=\"/app.wir\"")
         );
 
         for i in 0..3 {

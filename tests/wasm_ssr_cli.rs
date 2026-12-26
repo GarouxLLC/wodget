@@ -116,8 +116,20 @@ fn enable_ssr_cli_compile_wasm_emits_stream_swap_manifest_preloads_and_strict_cs
         "index.html missing dom-shell.mjs modulepreload"
     );
     assert!(
-        index_html.contains("<link rel=\"preload\" as=\"fetch\" crossorigin href=\"/app.wir\">"),
-        "index.html missing app.wir fetch preload"
+        !index_html.contains("href=\"/app.wir\""),
+        "default per-actor isolated index.html must omit unused /app.wir preload"
+    );
+    assert!(
+        manifest.dom_shell_features.has_per_actor_isolation,
+        "default compile-wasm must enable per-actor isolation"
+    );
+    assert!(
+        manifest.runtime.actor_modules.is_some(),
+        "default compile-wasm must emit manifest.runtime.actor_modules"
+    );
+    assert!(
+        manifest.relays.is_some(),
+        "default compile-wasm must emit manifest.relays"
     );
     assert!(
         index_html.contains("script-src 'self' 'wasm-unsafe-eval'; style-src 'self'"),
@@ -598,5 +610,239 @@ fn minify_js_cli_defaults_on_and_supports_explicit_flags_and_rejection() {
     fs::remove_dir_all(default_out).unwrap();
     let _ = fs::remove_dir_all(explicit_out);
     fs::remove_dir_all(unmin_out).unwrap();
+    let _ = fs::remove_dir_all(bad_out);
+}
+
+#[test]
+fn per_actor_isolation_cli_defaults_on_and_supports_explicit_flags_and_rejection() {
+    let default_out = unique_temp_dir("isolation-default");
+    let explicit_out = unique_temp_dir("isolation-explicit");
+    let legacy_out = unique_temp_dir("isolation-legacy");
+    let embed_legacy_out = unique_temp_dir("isolation-embed-legacy");
+    let target_wasm_legacy_out = unique_temp_dir("isolation-target-wasm-legacy");
+
+    for (args, out_dir) in [
+        (
+            vec![
+                "--no-minify-js",
+                "compile-wasm",
+                "examples/layout-slots/app.wodget",
+                "examples/layout-slots/policy.json",
+            ],
+            &default_out,
+        ),
+        (
+            vec![
+                "--no-minify-js",
+                "--per-actor-isolation",
+                "compile-wasm",
+                "examples/layout-slots/app.wodget",
+                "examples/layout-slots/policy.json",
+            ],
+            &explicit_out,
+        ),
+        (
+            vec![
+                "--no-minify-js",
+                "--no-per-actor-isolation",
+                "compile-wasm",
+                "examples/layout-slots/app.wodget",
+                "examples/layout-slots/policy.json",
+            ],
+            &legacy_out,
+        ),
+        (
+            vec![
+                "--no-per-actor-isolation",
+                "compile-wasm-embed",
+                "examples/hello-world/app.wodget",
+                "examples/hello-world/policy.json",
+            ],
+            &embed_legacy_out,
+        ),
+        (
+            vec![
+                "--target=wasm",
+                "--no-per-actor-isolation",
+                "compile",
+                "examples/hello-world/app.wodget",
+                "examples/hello-world/policy.json",
+            ],
+            &target_wasm_legacy_out,
+        ),
+    ] {
+        let res = Command::new(env!("CARGO_BIN_EXE_wodget"))
+            .args(&args)
+            .arg(out_dir)
+            .output()
+            .unwrap();
+        assert!(
+            res.status.success(),
+            "wodget {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&res.stderr)
+        );
+    }
+
+    // 1. Default compile-wasm emits per-actor slices, actor_modules, relays, and Option B shell.
+    let default_manifest_raw = fs::read_to_string(default_out.join("manifest.json")).unwrap();
+    let explicit_manifest_raw = fs::read_to_string(explicit_out.join("manifest.json")).unwrap();
+    assert_eq!(
+        default_manifest_raw, explicit_manifest_raw,
+        "--per-actor-isolation must produce identical manifest.json to default compile-wasm"
+    );
+    let default_manifest: WasmManifest = serde_json::from_str(&default_manifest_raw).unwrap();
+    assert!(default_manifest.dom_shell_features.has_per_actor_isolation);
+    let actor_modules = default_manifest
+        .runtime
+        .actor_modules
+        .as_ref()
+        .expect("default compile-wasm must emit runtime.actor_modules");
+    assert_eq!(actor_modules.len(), default_manifest.actor_count);
+    assert!(
+        actor_modules.len() >= 2,
+        "layout-slots example should exercise multiple isolated actors"
+    );
+    for (idx, m) in actor_modules.iter().enumerate() {
+        let wir_name = format!("actor-{idx}.wir");
+        let wir_path = default_out.join(&wir_name);
+        assert!(
+            wir_path.is_file(),
+            "missing emitted per-actor slice {wir_name}"
+        );
+        assert_eq!(m.wir.as_deref(), Some(format!("./{wir_name}").as_str()));
+        let bytes = fs::read(&wir_path).unwrap();
+        let digest_entry = default_manifest
+            .artifacts
+            .get(&wir_name)
+            .expect("per-actor slice digest in manifest.artifacts");
+        assert_eq!(digest_entry.bytes, bytes.len());
+        assert_eq!(digest_entry.sha256, sha256_hex(&bytes));
+    }
+    assert!(
+        default_manifest.relays.is_some(),
+        "default compile-wasm must emit manifest.relays"
+    );
+    let default_shell = fs::read_to_string(default_out.join("dom-shell.mjs")).unwrap();
+    let explicit_shell = fs::read_to_string(explicit_out.join("dom-shell.mjs")).unwrap();
+    assert_eq!(default_shell, explicit_shell);
+    assert!(default_shell.contains("broker_begin_relay_drain"));
+    let default_html = fs::read_to_string(default_out.join("index.html")).unwrap();
+    assert!(!default_html.contains("href=\"/app.wir\""));
+
+    // 2. `--no-per-actor-isolation` emits legacy shared-VM bundle without actor_modules/relays/slices.
+    let legacy_manifest_raw = fs::read_to_string(legacy_out.join("manifest.json")).unwrap();
+    let legacy_manifest: WasmManifest = serde_json::from_str(&legacy_manifest_raw).unwrap();
+    assert!(!legacy_manifest.dom_shell_features.has_per_actor_isolation);
+    assert_eq!(legacy_manifest.runtime.actor_modules, None);
+    assert_eq!(legacy_manifest.relays, None);
+    assert!(!legacy_manifest_raw.contains("\"actor_modules\""));
+    assert!(!legacy_manifest_raw.contains("\"relays\""));
+    assert!(!legacy_out.join("actor-0.wir").exists());
+    let legacy_shell = fs::read_to_string(legacy_out.join("dom-shell.mjs")).unwrap();
+    assert!(!legacy_shell.contains("drainRelayQueue"));
+    assert!(!legacy_shell.contains("broker_begin_relay_drain"));
+    let legacy_html = fs::read_to_string(legacy_out.join("index.html")).unwrap();
+    assert!(
+        legacy_html.contains("<link rel=\"preload\" as=\"fetch\" crossorigin href=\"/app.wir\">")
+    );
+
+    for dir in [&embed_legacy_out, &target_wasm_legacy_out] {
+        let m: WasmManifest =
+            serde_json::from_str(&fs::read_to_string(dir.join("manifest.json")).unwrap()).unwrap();
+        assert!(!m.dom_shell_features.has_per_actor_isolation);
+        assert_eq!(m.runtime.actor_modules, None);
+        assert_eq!(m.relays, None);
+        assert!(!dir.join("actor-0.wir").exists());
+    }
+
+    // 3. Fail-closed CLI rejections: conflicts, duplicates, and non-WASM targets.
+    let bad_out = unique_temp_dir("isolation-bad");
+    for (args, expected) in [
+        (
+            vec![
+                "--per-actor-isolation",
+                "--no-per-actor-isolation",
+                "compile-wasm",
+                "examples/hello-world/app.wodget",
+                "examples/hello-world/policy.json",
+                bad_out.to_str().unwrap(),
+            ],
+            "--per-actor-isolation and --no-per-actor-isolation cannot be combined",
+        ),
+        (
+            vec![
+                "--per-actor-isolation",
+                "--per-actor-isolation",
+                "compile-wasm",
+                "examples/hello-world/app.wodget",
+                "examples/hello-world/policy.json",
+                bad_out.to_str().unwrap(),
+            ],
+            "--per-actor-isolation must be supplied at most once",
+        ),
+        (
+            vec![
+                "--no-per-actor-isolation",
+                "--no-per-actor-isolation",
+                "compile-wasm",
+                "examples/hello-world/app.wodget",
+                "examples/hello-world/policy.json",
+                bad_out.to_str().unwrap(),
+            ],
+            "--no-per-actor-isolation must be supplied at most once",
+        ),
+        (
+            vec![
+                "--per-actor-isolation",
+                "compile",
+                "examples/hello-world/app.wodget",
+                "examples/hello-world/policy.json",
+                bad_out.to_str().unwrap(),
+            ],
+            "--per-actor-isolation and --no-per-actor-isolation require a WASM compile target",
+        ),
+        (
+            vec![
+                "--no-per-actor-isolation",
+                "check",
+                "examples/hello-world/app.wodget",
+                "examples/hello-world/policy.json",
+            ],
+            "--per-actor-isolation and --no-per-actor-isolation require a WASM compile target",
+        ),
+        (
+            vec![
+                "--per-actor-isolation",
+                "providers-compile",
+                "--experimental",
+                "examples/hello-world/app.wodget",
+                "examples/hello-world/policy.json",
+                "missing-pkg.json",
+                "missing-approval.json",
+                "missing-build.json",
+                ".",
+                bad_out.to_str().unwrap(),
+            ],
+            "--per-actor-isolation and --no-per-actor-isolation require a WASM compile target",
+        ),
+    ] {
+        let res = Command::new(env!("CARGO_BIN_EXE_wodget"))
+            .args(&args)
+            .output()
+            .unwrap();
+        assert!(!res.status.success(), "expected failure for {args:?}");
+        let stderr = String::from_utf8_lossy(&res.stderr);
+        assert!(
+            stderr.contains(expected),
+            "unexpected stderr for {args:?}: {stderr}"
+        );
+    }
+
+    fs::remove_dir_all(default_out).unwrap();
+    fs::remove_dir_all(explicit_out).unwrap();
+    fs::remove_dir_all(legacy_out).unwrap();
+    fs::remove_dir_all(embed_legacy_out).unwrap();
+    fs::remove_dir_all(target_wasm_legacy_out).unwrap();
     let _ = fs::remove_dir_all(bad_out);
 }
