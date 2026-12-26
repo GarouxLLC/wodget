@@ -13,8 +13,8 @@ use crate::{
             manifest::{
                 ActorModuleRef, ArtifactDigest, MAX_RELAY_TABLE_LEN, RuntimeRefs, WasmManifest,
                 actor_needs_doc_engine, build_manifest_checked, derive_broker_with_neutral,
-                derive_relay_manifest, validate_relay_manifest_budget, verify_relay_ai06_coverage,
-                wir_version_from_bytes,
+                derive_relay_manifest_with_lowered, validate_relay_manifest_budget,
+                verify_relay_ai06_coverage, wir_version_from_bytes,
             },
         },
         web::{ApplicationBase, html, styles::animations},
@@ -455,6 +455,12 @@ pub fn emit_bundle_with_approval(
     emit_bundle_with_provider_checked(None, checked, policy, approval, options)
 }
 
+#[cfg(test)]
+thread_local! {
+    static LAST_ACTOR_SLICE_ENCODE_COUNT: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
 pub(crate) fn emit_bundle_with_provider_checked(
     provider_checked: Option<&ProviderChecked<'_>>,
     checked: &Checked<'_>,
@@ -462,9 +468,34 @@ pub(crate) fn emit_bundle_with_provider_checked(
     approval: Option<&boundary::Policy>,
     options: &WasmEmitOptions,
 ) -> Result<WasmBundle, Diagnostic> {
-    checked
-        .limits
-        .run(|| emit_bundle_scoped(provider_checked, checked, policy, approval, options))
+    emit_bundle_with_provider_checked_and_lowered(
+        provider_checked,
+        checked,
+        policy,
+        approval,
+        None,
+        options,
+    )
+}
+
+pub(crate) fn emit_bundle_with_provider_checked_and_lowered(
+    provider_checked: Option<&ProviderChecked<'_>>,
+    checked: &Checked<'_>,
+    policy: Option<&Policy>,
+    approval: Option<&boundary::Policy>,
+    prelowered: Option<&crate::flow_contract::lower::Lowered>,
+    options: &WasmEmitOptions,
+) -> Result<WasmBundle, Diagnostic> {
+    checked.limits.run(|| {
+        emit_bundle_scoped(
+            provider_checked,
+            checked,
+            policy,
+            approval,
+            prelowered,
+            options,
+        )
+    })
 }
 
 fn emit_bundle_scoped(
@@ -472,8 +503,12 @@ fn emit_bundle_scoped(
     checked: &Checked<'_>,
     policy: Option<&Policy>,
     approval: Option<&boundary::Policy>,
+    prelowered: Option<&crate::flow_contract::lower::Lowered>,
     options: &WasmEmitOptions,
 ) -> Result<WasmBundle, Diagnostic> {
+    #[cfg(test)]
+    LAST_ACTOR_SLICE_ENCODE_COUNT.with(|c| c.set(0));
+
     if options.embed {
         crate::backends::web::embed::admit_shared_document(checked)?;
     }
@@ -486,6 +521,29 @@ fn emit_bundle_scoped(
         ));
     }
     let derived = derive_broker_with_neutral(checked, policy, approval, &options.neutral_plans)?;
+
+    // Admit per-actor relay tables (incremental table-length & wire-byte budget
+    // plus independent `AI-06` flow-graph coverage) BEFORE emitting `app.wir`
+    // or slicing/encoding any per-actor WIR binaries so rejected apps fail fast.
+    let relays = if options.per_actor_isolation && !checked.ir.actors.is_empty() {
+        if checked.ir.actors.len() > MAX_RELAY_TABLE_LEN {
+            return Err(Diagnostic::new(
+                "WASM_RELAY_BUDGET",
+                format!(
+                    "program has {} actors, exceeding MAX_RELAY_TABLE_LEN ({MAX_RELAY_TABLE_LEN})",
+                    checked.ir.actors.len()
+                ),
+                0,
+                0,
+            ));
+        }
+        let relays = derive_relay_manifest_with_lowered(checked, policy, prelowered)?;
+        validate_relay_manifest_budget(&relays)?;
+        verify_relay_ai06_coverage(&relays)?;
+        Some(relays)
+    } else {
+        None
+    };
     let mut dom_shell_features = DomShellFeatures::from_checked(checked, &derived);
     if options.enable_ssr {
         dom_shell_features.has_hydration = true;
@@ -609,21 +667,13 @@ fn emit_bundle_scoped(
         None
     };
 
-    let (actor_modules, relays) = if options.per_actor_isolation && !checked.ir.actors.is_empty() {
-        if checked.ir.actors.len() > MAX_RELAY_TABLE_LEN {
-            return Err(Diagnostic::new(
-                "WASM_RELAY_BUDGET",
-                format!(
-                    "program has {} actors, exceeding MAX_RELAY_TABLE_LEN ({MAX_RELAY_TABLE_LEN})",
-                    checked.ir.actors.len()
-                ),
-                0,
-                0,
-            ));
-        }
+    let actor_modules = if relays.is_some() {
         let slice_index = ir_encode::ProgramIndex::new(&checked.program, &checked.ir);
         let mut modules = Vec::with_capacity(checked.ir.actors.len());
         for (actor_idx, actor) in checked.ir.actors.iter().enumerate() {
+            #[cfg(test)]
+            LAST_ACTOR_SLICE_ENCODE_COUNT.with(|c| c.set(c.get() + 1));
+
             let slice_wir = ir_encode::encode_actor_slice_with_index(
                 checked,
                 policy,
@@ -666,12 +716,9 @@ fn emit_bundle_scoped(
                 headless: actor.headless,
             });
         }
-        let relays = derive_relay_manifest(checked, policy);
-        validate_relay_manifest_budget(&relays)?;
-        verify_relay_ai06_coverage(&relays)?;
-        (Some(modules), Some(relays))
+        Some(modules)
     } else {
-        (None, None)
+        None
     };
 
     let runtime = RuntimeRefs {
@@ -1332,5 +1379,126 @@ app "PerActorIsolationBundle" {
             .expect_err("missing invalidation flow edge must fail closed");
         assert_eq!(err.code, "WASM_RELAY_AI06");
         assert!(err.message.contains("AI-06"));
+    }
+
+    #[test]
+    fn per_actor_isolation_rejects_over_budget_relays_before_actor_slice_encoding() {
+        let writers = 65usize;
+        let readers = 64usize;
+        let mut src = String::from("app \"OverBudgetBeforeSlicing\" {\n  layout workspace;\n");
+        src.push_str("  data Shared { v: text = \"init\"; }\n");
+        src.push_str("  capability write_shared writes Shared.v;\n");
+        let mut actors_json = serde_json::Map::new();
+        for i in 0..writers {
+            let is_reader = i < readers;
+            src.push_str(&format!("  actor a{i} {{\n"));
+            let mut reads = Vec::new();
+            if is_reader {
+                src.push_str("    reads Shared;\n");
+                reads.push(serde_json::Value::String("Shared".to_owned()));
+            }
+            src.push_str("    uses write_shared;\n");
+            src.push_str("    action run() { invoke write_shared(\"v\"); }\n");
+            if is_reader {
+                src.push_str("    view { <button on:click={run()}>{Shared.v}</button> }\n");
+            } else {
+                src.push_str("    view { <button on:click={run()}>{\"w\"}</button> }\n");
+            }
+            src.push_str("  }\n");
+            actors_json.insert(
+                format!("a{i}"),
+                serde_json::json!({ "reads": reads, "uses": ["write_shared"] }),
+            );
+        }
+        src.push_str("}\n");
+
+        let policy = Policy::from_json(
+            &serde_json::json!({
+                "schema_version": 3,
+                "data": { "Shared": { "fields": { "v": "text" } } },
+                "capabilities": { "write_shared": { "store": "Shared", "field": "v" } },
+                "operations": {},
+                "providers": {},
+                "actors": actors_json,
+            })
+            .to_string(),
+        )
+        .expect("parse over-budget policy");
+        let program = parser::parse(&src).expect("parse 65-actor app");
+        let checked = check_profile(&program, &policy, Profile::Legacy).expect("check 65-actor");
+
+        let opts = WasmEmitOptions {
+            per_actor_isolation: true,
+            minify_js: false,
+            ..WasmEmitOptions::default()
+        };
+        let err = match emit_bundle(&checked, Some(&policy), &opts) {
+            Ok(_) => panic!("65x64 = 4,160 fan-out must fail closed with WASM_RELAY_BUDGET"),
+            Err(err) => err,
+        };
+        assert_eq!(err.code, "WASM_RELAY_BUDGET");
+        assert!(err.message.contains("flow_graph_relays"));
+        assert!(err.message.contains("MAX_RELAY_TABLE_LEN"));
+        assert_eq!(
+            LAST_ACTOR_SLICE_ENCODE_COUNT.with(|c| c.get()),
+            0,
+            "over-budget relay admission must reject BEFORE encoding any actor WIR slice"
+        );
+
+        // Verify a valid pre-lowered bundle path still encodes every actor slice.
+        let ok_src = r#"
+app "PreloweredOk" {
+  layout workspace;
+  data Shared { v: text = "init"; }
+  capability write_shared writes Shared.v;
+  actor writer {
+    uses write_shared;
+    action run() { invoke write_shared("ok"); }
+    view { <button on:click={run()}>{"go"}</button> }
+  }
+  actor reader {
+    reads Shared;
+    view { <p>{Shared.v}</p> }
+  }
+}
+"#;
+        let ok_policy = Policy::from_json(
+            r#"{
+  "schema_version": 3,
+  "data": { "Shared": { "fields": { "v": "text" } } },
+  "capabilities": { "write_shared": { "store": "Shared", "field": "v" } },
+  "operations": {},
+  "providers": {},
+  "actors": {
+    "writer": { "reads": [], "uses": ["write_shared"] },
+    "reader": { "reads": ["Shared"], "uses": [] }
+  }
+}"#,
+        )
+        .expect("parse ok policy");
+        let ok_program = parser::parse(ok_src).expect("parse ok program");
+        let ok_checked = check_profile(&ok_program, &ok_policy, Profile::Legacy).expect("check ok");
+        let prelowered =
+            crate::backends::wasm::manifest::lower_flow_graph_for_relays(&ok_checked, &ok_policy);
+        let bundle = emit_bundle_with_provider_checked_and_lowered(
+            None,
+            &ok_checked,
+            Some(&ok_policy),
+            None,
+            Some(&prelowered),
+            &opts,
+        )
+        .expect("emit bundle with prelowered flow graph");
+        assert_eq!(LAST_ACTOR_SLICE_ENCODE_COUNT.with(|c| c.get()), 2);
+        assert_eq!(
+            bundle
+                .manifest
+                .relays
+                .as_ref()
+                .expect("relays")
+                .flow_graph_relays
+                .len(),
+            1
+        );
     }
 }

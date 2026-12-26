@@ -872,3 +872,268 @@ fn slot_root_ops_and_set_attr_enforce_stage1_actor_isolation_guards() {
     );
     assert!(cap_hydrate_fallback.contains("clearHostSurfaceElements(false);"));
 }
+
+fn build_store_fanout_app(
+    writers: usize,
+    readers: usize,
+    extra_edge: bool,
+) -> (String, WodgetPolicy) {
+    let total_actors = writers.max(readers);
+    let mut src = String::from("app \"RelayFanoutIntegration\" {\n  layout workspace;\n");
+    src.push_str("  data Shared { v: text = \"init\"; }\n");
+    src.push_str("  capability write_shared writes Shared.v;\n");
+    if extra_edge {
+        src.push_str("  data Extra { v: text = \"e\"; }\n");
+        src.push_str("  capability write_extra writes Extra.v;\n");
+    }
+
+    let mut actors_json = serde_json::Map::new();
+    for i in 0..total_actors {
+        let is_writer = i < writers;
+        let is_reader = i < readers;
+        let writes_extra = extra_edge && i == 0;
+        let reads_extra = extra_edge && i == 1.min(total_actors.saturating_sub(1));
+
+        src.push_str(&format!("  actor a{i} {{\n"));
+        let mut reads = Vec::new();
+        let mut uses = Vec::new();
+        if is_reader {
+            src.push_str("    reads Shared;\n");
+            reads.push(serde_json::Value::String("Shared".to_owned()));
+        }
+        if reads_extra {
+            src.push_str("    reads Extra;\n");
+            reads.push(serde_json::Value::String("Extra".to_owned()));
+        }
+        if is_writer {
+            src.push_str("    uses write_shared;\n");
+            uses.push(serde_json::Value::String("write_shared".to_owned()));
+        }
+        if writes_extra {
+            src.push_str("    uses write_extra;\n");
+            uses.push(serde_json::Value::String("write_extra".to_owned()));
+        }
+        if is_writer || writes_extra {
+            src.push_str("    action run() {\n");
+            if is_writer {
+                src.push_str("      invoke write_shared(\"v\");\n");
+            }
+            if writes_extra {
+                src.push_str("      invoke write_extra(\"e\");\n");
+            }
+            src.push_str("    }\n");
+        }
+        match (is_writer || writes_extra, is_reader, reads_extra) {
+            (true, true, true) => {
+                src.push_str(
+                    "    view { <button on:click={run()}>{Shared.v}{Extra.v}</button> }\n",
+                );
+            }
+            (true, true, false) => {
+                src.push_str("    view { <button on:click={run()}>{Shared.v}</button> }\n");
+            }
+            (true, false, true) => {
+                src.push_str("    view { <button on:click={run()}>{Extra.v}</button> }\n");
+            }
+            (true, false, false) => {
+                src.push_str("    view { <button on:click={run()}>{\"w\"}</button> }\n");
+            }
+            (false, true, true) => {
+                src.push_str("    view { <p>{Shared.v}{Extra.v}</p> }\n");
+            }
+            (false, true, false) => {
+                src.push_str("    view { <p>{Shared.v}</p> }\n");
+            }
+            (false, false, true) => {
+                src.push_str("    view { <p>{Extra.v}</p> }\n");
+            }
+            (false, false, false) => {
+                src.push_str("    view { <p>{\"idle\"}</p> }\n");
+            }
+        }
+        src.push_str("  }\n");
+        actors_json.insert(
+            format!("a{i}"),
+            serde_json::json!({ "reads": reads, "uses": uses }),
+        );
+    }
+    src.push_str("}\n");
+
+    let mut data_json = serde_json::Map::new();
+    data_json.insert(
+        "Shared".to_owned(),
+        serde_json::json!({ "fields": { "v": "text" } }),
+    );
+    let mut caps_json = serde_json::Map::new();
+    caps_json.insert(
+        "write_shared".to_owned(),
+        serde_json::json!({ "store": "Shared", "field": "v" }),
+    );
+    if extra_edge {
+        data_json.insert(
+            "Extra".to_owned(),
+            serde_json::json!({ "fields": { "v": "text" } }),
+        );
+        caps_json.insert(
+            "write_extra".to_owned(),
+            serde_json::json!({ "store": "Extra", "field": "v" }),
+        );
+    }
+    let policy = WodgetPolicy::from_json(
+        &serde_json::json!({
+            "schema_version": 3,
+            "data": data_json,
+            "capabilities": caps_json,
+            "operations": {},
+            "providers": {},
+            "actors": actors_json,
+        })
+        .to_string(),
+    )
+    .expect("parse store fanout policy");
+    (src, policy)
+}
+
+#[test]
+fn relay_budget_boundary_4095_4096_4097_and_dense_65x64_and_sparse_64_actors() {
+    use wodget::{
+        check::check_profile,
+        parser,
+        wasm::manifest::{
+            MAX_RELAY_TABLE_LEN, checked_relay_init_wire_bytes, derive_relay_manifest,
+            derive_relay_manifest_with_lowered, lower_flow_graph_for_relays,
+            validate_relay_manifest_budget, verify_relay_ai06_coverage,
+        },
+    };
+
+    // 1. Exact 4,095 (65 writers x 63 readers) passes.
+    let (src_4095, pol_4095) = build_store_fanout_app(65, 63, false);
+    let prog_4095 = parser::parse(&src_4095).expect("parse 4095");
+    let checked_4095 = check_profile(&prog_4095, &pol_4095, Profile::Legacy).expect("check 4095");
+    let relays_4095 =
+        derive_relay_manifest(&checked_4095, Some(&pol_4095)).expect("4,095 relays pass");
+    assert_eq!(relays_4095.flow_graph_relays.len(), 4095);
+    assert_eq!(
+        checked_relay_init_wire_bytes(&relays_4095),
+        Some(32 + 65 * 16 + 65 * 16 + 63 * 8 + 4095 * 17)
+    );
+    validate_relay_manifest_budget(&relays_4095).expect("4,095 budget passes");
+    verify_relay_ai06_coverage(&relays_4095).expect("4,095 AI-06 passes");
+
+    // 2. Exact 4,096 (64 writers x 64 readers) passes and reuses pre-lowered graph identically.
+    let (src_4096, pol_4096) = build_store_fanout_app(64, 64, false);
+    let prog_4096 = parser::parse(&src_4096).expect("parse 4096");
+    let checked_4096 = check_profile(&prog_4096, &pol_4096, Profile::Legacy).expect("check 4096");
+    let prelowered = lower_flow_graph_for_relays(&checked_4096, &pol_4096);
+    let relays_4096 =
+        derive_relay_manifest_with_lowered(&checked_4096, Some(&pol_4096), Some(&prelowered))
+            .expect("4,096 relays pass");
+    assert_eq!(relays_4096.flow_graph_relays.len(), MAX_RELAY_TABLE_LEN);
+    validate_relay_manifest_budget(&relays_4096).expect("4,096 budget passes");
+    verify_relay_ai06_coverage(&relays_4096).expect("4,096 AI-06 passes");
+
+    // 3. Exact 4,097 (64x64 + 1 extra store edge) fails with WASM_RELAY_BUDGET.
+    let (src_4097, pol_4097) = build_store_fanout_app(64, 64, true);
+    let prog_4097 = parser::parse(&src_4097).expect("parse 4097");
+    let checked_4097 = check_profile(&prog_4097, &pol_4097, Profile::Legacy).expect("check 4097");
+    let err_4097 = derive_relay_manifest(&checked_4097, Some(&pol_4097))
+        .expect_err("4,097 relays must fail with WASM_RELAY_BUDGET");
+    assert_eq!(err_4097.code, "WASM_RELAY_BUDGET");
+    assert!(err_4097.message.contains("flow_graph_relays"));
+
+    // 4. Dense 65 x 64 = 4,160 fan-out rejected cleanly by full `compile_wasm` with per-actor isolation.
+    let (src_dense, pol_dense) = build_store_fanout_app(65, 64, false);
+    let dense_err = match compile_wasm(
+        &src_dense,
+        &pol_dense,
+        Profile::Legacy,
+        &WasmEmitOptions {
+            per_actor_isolation: true,
+            minify_js: false,
+            ..WasmEmitOptions::default()
+        },
+    ) {
+        Ok(_) => panic!("65x64 dense fan-out must be rejected by compile_wasm"),
+        Err(err) => err,
+    };
+    assert_eq!(dense_err.code, "WASM_RELAY_BUDGET");
+    assert!(dense_err.message.contains("flow_graph_relays"));
+    assert!(dense_err.message.contains("MAX_RELAY_TABLE_LEN"));
+
+    // 5. Sparse 64-actor app (32 disjoint store pairs) compiles cleanly with per-actor isolation.
+    let pairs = 32usize;
+    let mut sparse_src = String::from("app \"Sparse64Integration\" {\n  layout workspace;\n");
+    let mut data_json = serde_json::Map::new();
+    let mut caps_json = serde_json::Map::new();
+    let mut actors_json = serde_json::Map::new();
+    for p in 0..pairs {
+        sparse_src.push_str(&format!("  data S{p} {{ v: text = \"init\"; }}\n"));
+        sparse_src.push_str(&format!("  capability w{p} writes S{p}.v;\n"));
+        sparse_src.push_str(&format!(
+            "  actor writer{p} {{\n    uses w{p};\n    action run() {{ invoke w{p}(\"x\"); }}\n    view {{ <button on:click={{run()}}>{{\"w\"}}</button> }}\n  }}\n"
+        ));
+        sparse_src.push_str(&format!(
+            "  actor reader{p} {{\n    reads S{p};\n    view {{ <p>{{S{p}.v}}</p> }}\n  }}\n"
+        ));
+        data_json.insert(
+            format!("S{p}"),
+            serde_json::json!({ "fields": { "v": "text" } }),
+        );
+        caps_json.insert(
+            format!("w{p}"),
+            serde_json::json!({ "store": format!("S{p}"), "field": "v" }),
+        );
+        actors_json.insert(
+            format!("writer{p}"),
+            serde_json::json!({ "reads": [], "uses": [format!("w{p}")] }),
+        );
+        actors_json.insert(
+            format!("reader{p}"),
+            serde_json::json!({ "reads": [format!("S{p}")], "uses": [] }),
+        );
+    }
+    sparse_src.push_str("}\n");
+    let sparse_policy = WodgetPolicy::from_json(
+        &serde_json::json!({
+            "schema_version": 3,
+            "data": data_json,
+            "capabilities": caps_json,
+            "operations": {},
+            "providers": {},
+            "actors": actors_json,
+        })
+        .to_string(),
+    )
+    .expect("parse sparse64 policy");
+
+    let sparse_bundle = compile_wasm(
+        &sparse_src,
+        &sparse_policy,
+        Profile::Legacy,
+        &WasmEmitOptions {
+            per_actor_isolation: true,
+            minify_js: false,
+            ..WasmEmitOptions::default()
+        },
+    )
+    .expect("sparse 64-actor isolated bundle must compile cleanly");
+    assert_eq!(sparse_bundle.manifest.actor_count, 64);
+    assert_eq!(
+        sparse_bundle
+            .manifest
+            .runtime
+            .actor_modules
+            .as_ref()
+            .expect("actor_modules")
+            .len(),
+        64
+    );
+    let sparse_relays = sparse_bundle
+        .manifest
+        .relays
+        .as_ref()
+        .expect("relays present");
+    assert_eq!(sparse_relays.declared_writes.len(), pairs);
+    assert_eq!(sparse_relays.approved_reads.len(), pairs);
+    assert_eq!(sparse_relays.flow_graph_relays.len(), pairs);
+}
