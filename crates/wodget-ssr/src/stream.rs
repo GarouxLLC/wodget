@@ -4425,6 +4425,7 @@ pub(crate) fn format_update_chunk_string(
     dom_prefix: &str,
     chunks: &[SsrChunk],
     replay_entries: &[ReplayEntry],
+    observe: impl FnOnce(&str) -> io::Result<()>,
 ) -> io::Result<(String, usize)> {
     validate_ssr_chunks(manifest, chunks)?;
     let escaped_prefix = escape_attr(dom_prefix);
@@ -4449,12 +4450,15 @@ pub(crate) fn format_update_chunk_string(
         out.push_str("<script type=\"application/json\" data-wodget-replay=\"");
         out.push_str(&escaped_prefix);
         out.push_str("\">");
+        let json_start = out.len();
         {
             let mut jw = HtmlScriptJsonStringWriter::new(&mut out);
             serde_json::to_writer(&mut jw, replay_entries)
                 .map_err(|e| io::Error::other(format!("replay JSON serialization failed: {e}")))?;
             jw.flush()?;
         }
+        let json_end = out.len();
+        observe(&out[json_start..json_end])?;
         out.push_str("</script>");
         replay_bytes = out.len() - before;
     }
@@ -4473,7 +4477,7 @@ fn flush_update_chunk<W: Write>(
         return Ok(0);
     }
     let (out, replay_bytes) =
-        format_update_chunk_string(manifest, dom_prefix, chunks, replay_entries)?;
+        format_update_chunk_string(manifest, dom_prefix, chunks, replay_entries, |_| Ok(()))?;
     writer.write_all(out.as_bytes())?;
     writer.flush()?;
     report.replay_entries_emitted += replay_entries.len();
@@ -8270,6 +8274,14 @@ pub(crate) fn format_per_actor_replay_scripts(
     dom_prefix: &str,
     per_actor: &[PerActorReplayState],
 ) -> io::Result<String> {
+    format_per_actor_replay_scripts_with_observer(dom_prefix, per_actor, |_| Ok(()))
+}
+
+pub(crate) fn format_per_actor_replay_scripts_with_observer(
+    dom_prefix: &str,
+    per_actor: &[PerActorReplayState],
+    mut observe: impl FnMut(&str) -> io::Result<()>,
+) -> io::Result<String> {
     let escaped_prefix = escape_attr(dom_prefix);
     let mut out = String::new();
     for (actor_idx, st) in per_actor.iter().enumerate() {
@@ -8285,6 +8297,7 @@ pub(crate) fn format_per_actor_replay_scripts(
         out.push_str("\" data-wodget-prefix=\"");
         out.push_str(&escaped_prefix);
         out.push_str("\">");
+        let json_start = out.len();
         {
             let mut jw = HtmlScriptJsonStringWriter::new(&mut out);
             serde_json::to_writer(&mut jw, &envelope).map_err(|e| {
@@ -8292,6 +8305,8 @@ pub(crate) fn format_per_actor_replay_scripts(
             })?;
             jw.flush()?;
         }
+        let json_end = out.len();
+        observe(&out[json_start..json_end])?;
         out.push_str("</script>");
     }
     Ok(out)
@@ -12862,5 +12877,101 @@ mod fm08_unit_tests {
                 .is_none()
             );
         }
+    }
+
+    #[test]
+    fn replay_batch_observer_captures_exact_escaped_json_for_option_a_and_option_b() {
+        let policy = wodget::check::Policy::from_json(
+            r#"{
+                "schema_version": 3,
+                "data": {},
+                "capabilities": {},
+                "records": {},
+                "providers": {},
+                "operations": {},
+                "actors": { "demo": { "reads": [], "uses": [] } }
+            }"#,
+        )
+        .expect("minimal policy");
+        let manifest = wodget::wasm::compile_wasm(
+            "app \"Demo\" { layout shell; actor demo { view { <p class=\"ok\">ok</p> } } }",
+            &policy,
+            wodget::web::profile::Profile::Uix1,
+            &wodget::wasm::WasmEmitOptions::default(),
+        )
+        .expect("compile minimal manifest")
+        .manifest;
+        let make_entry = || ReplayEntry {
+            effect_id: 7,
+            actor: 0,
+            op: "notes.load".to_owned(),
+            body: "{}".to_owned(),
+            kind: "ok",
+            variant: None,
+            payload: Some(serde_json::json!({"html": "</script><tag>&\u{2028}"}).to_string()),
+            code: None,
+            message: None,
+        };
+
+        let mut observed_a = Vec::new();
+        let entry_a = make_entry();
+        let (chunk_html, replay_bytes) =
+            format_update_chunk_string(&manifest, "p-a", &[], &[entry_a], |j| {
+                observed_a.push(j.to_owned());
+                Ok(())
+            })
+            .expect("format Option A update chunk");
+        assert_eq!(observed_a.len(), 1);
+        assert!(replay_bytes > 0);
+        let expected_a = format!(
+            "<script type=\"application/json\" data-wodget-replay=\"p-a\">{}</script>",
+            observed_a[0]
+        );
+        assert_eq!(chunk_html, expected_a);
+        assert!(!observed_a[0].contains("</script>"));
+
+        let err_a = format_update_chunk_string(&manifest, "p-a", &[], &[make_entry()], |_| {
+            Err(io::Error::other("observer rejected Option A"))
+        })
+        .expect_err("Option A observer error must propagate");
+        assert!(err_a.to_string().contains("observer rejected Option A"));
+
+        let mut states = vec![
+            PerActorReplayState::default(),
+            PerActorReplayState::default(),
+        ];
+        states[0]
+            .entries
+            .push(PerActorReplayStep::Effect(make_entry()));
+        states[1].store_updates.push(ReplayStoreUpdate {
+            kind: "store_update",
+            store: Arc::from("shared"),
+            field: Arc::from("banner"),
+            relay_seq: 1,
+            value_json: Arc::from("\"<ok>&\""),
+            tx_id: None,
+            relay_batch: None,
+        });
+
+        let mut observed_b = Vec::new();
+        let html_b = format_per_actor_replay_scripts_with_observer("p-b", &states, |j| {
+            observed_b.push(j.to_owned());
+            Ok(())
+        })
+        .expect("format Option B per-actor replay scripts");
+        assert_eq!(observed_b.len(), 2);
+        let expected_b = format!(
+            "<script type=\"application/json\" data-wodget-replay=\"a0\" data-wodget-prefix=\"p-b\">{}</script><script type=\"application/json\" data-wodget-replay=\"a1\" data-wodget-prefix=\"p-b\">{}</script>",
+            observed_b[0], observed_b[1]
+        );
+        assert_eq!(html_b, expected_b);
+        assert!(!observed_b[0].contains("</script>"));
+        assert!(!observed_b[1].contains("<ok>"));
+
+        let err_b = format_per_actor_replay_scripts_with_observer("p-b", &states, |_| {
+            Err(io::Error::other("observer rejected Option B"))
+        })
+        .expect_err("Option B observer error must propagate");
+        assert!(err_b.to_string().contains("observer rejected Option B"));
     }
 }

@@ -547,7 +547,23 @@ admission, including denying `print_page`):
     `actor_hydrate_prepare()` → `actor_deliver_response` /
     `actor_deliver_tagged_response` / `actor_deliver_error` → `actor_hydrate()`,
     and falls back cleanly to fresh CSR `actor_mount()` on any
-    `HydrationMismatchError` (`stats.hydrated` / `stats.hydrationFallback`).
+    `HydrationMismatchError` (`stats.hydrated` / `stats.hydrationFallback`)
+    in the default profile.
+    A host opting into `mount(root, {confirmReplay})` requires hydration
+    (across both single-actor Option A and per-actor Option B bundles).
+    On successful actor delivery and DOM binding the runtime synchronously
+    calls this function once with a frozen v1 receipt containing `prefix`,
+    ordered `consumed` rows (including actor-delivered `store_update` rows
+    in Option B) and the number of `pending` effects. Only an explicit
+    return value of `true` permits dispatch. Any mismatch, stale context,
+    missing SSR document, or unavailable hydration fails the mount without
+    CSR fallback. The trusted host checks every row and must keep providers
+    inactive until the mount succeeds. Receipts contain request data and
+    must stay local to the document. An async SSR host can observe exact
+    escaped replay script text via `AsyncSsrOutput::replay_batch` (invoked
+    before chunk writes for both Option A replay chunks and Option B
+    per-actor replay scripts). Discard observations on cancellation or
+    error.
   - *Embedded streaming host (`crates/wodget-ssr/`), server-side credential
     injection, contract-keyed trusted capabilities, async streaming,
     `PreparedBundle`, resource admission, and portable WASM providers:*

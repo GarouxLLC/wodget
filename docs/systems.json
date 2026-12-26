@@ -316,6 +316,7 @@
                                           "src/backends/wasm/dom_shell/core.rs",
                                           "src/backends/wasm/dom_shell/history.rs",
                                           "src/backends/wasm/dom_shell/hydrate.rs",
+                                          "src/backends/wasm/dom_shell/receipt_tests.rs",
                                           "src/backends/wasm/dom_shell/stream_swap.rs",
                                           "src/backends/wasm/manifest.rs",
                                           "crates/actor-wasm-runtime/src/ir_bin.rs",
