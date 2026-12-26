@@ -540,6 +540,16 @@ function validateBrokerInstanceExports(ex, requirePhase45Surface) {
   }
 }
 
+function parseRequiredCapabilities(raw, label) {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== 'number' || !Number.isSafeInteger(raw) || raw < 0 || raw > 0xffffffff) {
+    const err = new Error(`RUNTIME_INCOMPATIBLE: invalid required_capabilities (${String(raw)}) for ${label}`);
+    err.code = 'RUNTIME_INCOMPATIBLE';
+    throw err;
+  }
+  return raw >>> 0;
+}
+
 function validateActorInstanceExports(ex, opts) {
   const label = (opts && opts.label) || 'actor';
   if (!ex || !(ex.memory instanceof WebAssembly.Memory)) {
@@ -563,7 +573,10 @@ function validateActorInstanceExports(ex, opts) {
     err.code = 'RUNTIME_INCOMPATIBLE';
     throw err;
   }
-  if (opts && opts.requireCapsExport && typeof ex.actor_capabilities_flags !== 'function') {
+  const requiredCaps = opts && opts.requiredCapabilities !== undefined && opts.requiredCapabilities !== null
+    ? parseRequiredCapabilities(opts.requiredCapabilities, label)
+    : null;
+  if (opts && (opts.requireCapsExport || requiredCaps !== null) && typeof ex.actor_capabilities_flags !== 'function') {
     const err = new Error(`RUNTIME_INCOMPATIBLE: actor module (${label}) missing required export actor_capabilities_flags`);
     err.code = 'RUNTIME_INCOMPATIBLE';
     throw err;
@@ -571,21 +584,30 @@ function validateActorInstanceExports(ex, opts) {
   const flags = typeof ex.actor_capabilities_flags === 'function'
     ? (ex.actor_capabilities_flags() >>> 0)
     : CAP_NEEDS_WIR;
-  if (opts && opts.needsWir) {
+  const needsWir = requiredCaps !== null
+    ? ((requiredCaps & CAP_NEEDS_WIR) !== 0 || Boolean(opts && opts.needsWir))
+    : Boolean(opts && opts.needsWir);
+  if (needsWir) {
     if ((flags & CAP_NEEDS_WIR) === 0 || typeof ex.actor_load_program !== 'function') {
       const err = new Error(`RUNTIME_INCOMPATIBLE: actor module (${label}) lacks CAP_NEEDS_WIR or actor_load_program`);
       err.code = 'RUNTIME_INCOMPATIBLE';
       throw err;
     }
   }
-  if (opts && opts.needsDocEngine) {
+  const needsDocEngine = requiredCaps !== null
+    ? ((requiredCaps & CAP_DOC_ENGINE) !== 0)
+    : Boolean(opts && opts.needsDocEngine);
+  if (needsDocEngine) {
     if ((flags & CAP_DOC_ENGINE) === 0 || typeof ex.actor_doc_call !== 'function') {
       const err = new Error(`RUNTIME_INCOMPATIBLE: actor module (${label}) lacks required doc-engine capability (CAP_DOC_ENGINE) or actor_doc_call`);
       err.code = 'RUNTIME_INCOMPATIBLE';
       throw err;
     }
   }
-  if (opts && opts.requireHydration) {
+  const requireHydration = requiredCaps !== null
+    ? ((requiredCaps & CAP_HYDRATE) !== 0 || Boolean(opts && opts.requireHydration))
+    : Boolean(opts && opts.requireHydration);
+  if (requireHydration) {
     if (
       (flags & CAP_HYDRATE) === 0
       || typeof ex.actor_hydrate !== 'function'
@@ -595,6 +617,23 @@ function validateActorInstanceExports(ex, opts) {
       err.code = 'RUNTIME_INCOMPATIBLE';
       throw err;
     }
+  }
+  const requireIsolated = requiredCaps !== null
+    ? ((requiredCaps & CAP_ISOLATED_BIND) !== 0 || Boolean(opts && opts.requireIsolated))
+    : Boolean(opts && opts.requireIsolated);
+  if (requireIsolated) {
+    if (opts && typeof opts.validateIsolated === 'function') {
+      opts.validateIsolated(ex, label, flags);
+    } else {
+      const err = new Error(`RUNTIME_INCOMPATIBLE: actor module (${label}) requires per-actor isolation capability (CAP_ISOLATED_BIND) but dom-shell lacks isolated runtime support`);
+      err.code = 'RUNTIME_INCOMPATIBLE';
+      throw err;
+    }
+  }
+  if (requiredCaps !== null && ((flags & requiredCaps) >>> 0) !== requiredCaps) {
+    const err = new Error(`RUNTIME_INCOMPATIBLE: actor module (${label}) capabilities 0x${flags.toString(16)} do not satisfy required_capabilities 0x${requiredCaps.toString(16)}`);
+    err.code = 'RUNTIME_INCOMPATIBLE';
+    throw err;
   }
   return flags;
 }
@@ -710,6 +749,7 @@ function validateIsolatedActorExports(ex, label, flags) {
   if (
     (flags & CAP_ISOLATED_BIND) === 0
     || typeof ex.actor_bind_isolated_actor !== 'function'
+    || typeof ex.actor_deliver_store_update !== 'function'
     || typeof ex.actor_deliver_store_update_batch !== 'function'
     || typeof ex.actor_deliver_invalidation !== 'function'
   ) {
@@ -839,6 +879,7 @@ export async function mount(rootEl, hostEnv = {}) {
     config.needs_doc_engine
     || config.runtime_profile === 'full'
     || config.runtime_profile === 'doc_engine'
+    || (config.dom_shell_features && config.dom_shell_features.has_documents === true)
     || anyActorDeclaredDocHostOp
   );
   const actorNeedsDocEngine = (actorIdx) => {
@@ -942,6 +983,7 @@ pub(super) const MOUNT_OPEN_ACTORS_LEGACY: &str = r#"  const declaredIsolation =
       throw err;
     }
   }
+  const sharedRequiredCaps = parseRequiredCapabilities(config.required_capabilities, 'actor');
   let actorModuleRefs = null;
   let primaryActorModRef = null;
   let primaryActorArtifactSha256 = null;
@@ -1013,6 +1055,10 @@ pub(super) const MOUNT_OPEN_ACTORS_LEGACY: &str = r#"  const declaredIsolation =
     }
   }
   const isPerActor = false;
+  const primaryRequiredCaps = primaryActorModRef
+    ? parseRequiredCapabilities(primaryActorModRef.required_capabilities, primaryActorModRef.actor_name)
+    : null;
+  const explicitRequiredCaps = primaryRequiredCaps !== null ? primaryRequiredCaps : sharedRequiredCaps;
   const brokerManifestRef = runtimeRefs.broker_wasm || './fetch_broker_wasm.wasm';
   const brokerPin = resolveRuntimePin(brokerManifestRef, 'broker', declaredIsolation != null);
   const brokerSrc = resolveResourceUrl(hostEnv.brokerWasm || runtimeRefs.broker_wasm || './fetch_broker_wasm.wasm', assetBase, allowedAssetOrigins);
@@ -1096,8 +1142,9 @@ pub(super) const MOUNT_OPEN_ACTORS_LEGACY: &str = r#"  const declaredIsolation =
   validateBrokerInstanceExports(brokerEx, declaredIsolation != null);
   const capFlags = validateActorInstanceExports(actorEx, {
     label: (primaryActorModRef && primaryActorModRef.actor_name) || 'actor',
+    requiredCapabilities: explicitRequiredCaps,
     needsWir: declaredIsolation !== 'not_applicable' && hasWirRef,
-    needsDocEngine: declaredIsolation !== 'not_applicable' && sharedNeedsDocEngine,
+    needsDocEngine: declaredIsolation !== 'not_applicable' && explicitRequiredCaps === null && sharedNeedsDocEngine,
     requireHydration: declaredIsolation != null && declaredIsolation !== 'not_applicable' && requireHydrationSurface,
     requireCapsExport: declaredIsolation != null,
   });
@@ -1212,6 +1259,7 @@ pub(super) const MOUNT_OPEN_ACTORS_PER_ACTOR: &str = r#"  const declaredIsolatio
     throw err;
   }
 
+  const sharedRequiredCaps = parseRequiredCapabilities(config.required_capabilities, 'actor');
   let actorModuleRefs = null;
   let primaryActorModRef = null;
   let primaryActorArtifactSha256 = null;
@@ -1275,6 +1323,7 @@ pub(super) const MOUNT_OPEN_ACTORS_PER_ACTOR: &str = r#"  const declaredIsolatio
           err.code = 'INVALID_ACTOR_MODULES';
           throw err;
         }
+        const modRequiredCaps = parseRequiredCapabilities(modRef.required_capabilities, modRef.actor_name);
         const artEntry = lookupRuntimeArtifactEntry(modRef.wasm);
         let artSha = null;
         let artBytes = null;
@@ -1409,6 +1458,7 @@ pub(super) const MOUNT_OPEN_ACTORS_PER_ACTOR: &str = r#"  const declaredIsolatio
         }
         validatedActorSpecs.push({
           modRef,
+          requiredCapabilities: modRequiredCaps,
           artSha,
           artBytes,
           modWasmUrl,
@@ -1568,6 +1618,7 @@ pub(super) const MOUNT_OPEN_ACTORS_PER_ACTOR: &str = r#"  const declaredIsolatio
         wirBytes: slotWir,
         usesSharedWir: spec.usesSharedWir,
         needsWir: Boolean(spec.modRef.needs_wir),
+        requiredCapabilities: spec.requiredCapabilities,
         headless: Boolean(spec.modRef.headless),
         ex: null,
         mem: null,
@@ -1662,14 +1713,14 @@ pub(super) const MOUNT_OPEN_ACTORS_PER_ACTOR: &str = r#"  const declaredIsolatio
       slot.mem = slot.ex.memory;
       slot.capFlags = validateActorInstanceExports(slot.ex, {
         label: slot.name,
+        requiredCapabilities: slot.requiredCapabilities,
         needsWir: slot.needsWir,
-        needsDocEngine: actorNeedsDocEngine(slot.idx),
+        needsDocEngine: slot.requiredCapabilities === null && actorNeedsDocEngine(slot.idx),
         requireHydration: declaredIsolation != null && requireHydrationSurface,
+        requireIsolated: explicitPerActor,
+        validateIsolated: validateIsolatedActorExports,
         requireCapsExport: declaredIsolation != null,
       });
-      if (explicitPerActor) {
-        validateIsolatedActorExports(slot.ex, slot.name, slot.capFlags);
-      }
       if (!explicitPerActor && actorSlots.length > 1 && (slot.capFlags & CAP_NEEDS_WIR) !== 0) {
         const hasIsolatedExport = slot.usesSharedWir
           ? typeof slot.ex.actor_load_program_for_actor === 'function'
@@ -1699,9 +1750,12 @@ pub(super) const MOUNT_OPEN_ACTORS_PER_ACTOR: &str = r#"  const declaredIsolatio
     validateBrokerInstanceExports(brokerEx, declaredIsolation != null);
     capFlags = validateActorInstanceExports(actorEx, {
       label: 'actor',
+      requiredCapabilities: sharedRequiredCaps,
       needsWir: declaredIsolation !== 'not_applicable' && sharedHasWirRef,
-      needsDocEngine: declaredIsolation !== 'not_applicable' && sharedNeedsDocEngine,
+      needsDocEngine: declaredIsolation !== 'not_applicable' && sharedRequiredCaps === null && sharedNeedsDocEngine,
       requireHydration: declaredIsolation != null && declaredIsolation !== 'not_applicable' && requireHydrationSurface,
+      requireIsolated: false,
+      validateIsolated: validateIsolatedActorExports,
       requireCapsExport: declaredIsolation != null,
     });
   }

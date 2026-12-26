@@ -1479,4 +1479,165 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn phase45_r2_p2_required_capabilities_and_isolated_store_update_admission() {
+        let matrix = [
+            DomShellFeatures::default(),
+            DomShellFeatures {
+                has_hydration: true,
+                ..DomShellFeatures::default()
+            },
+            DomShellFeatures {
+                has_per_actor_isolation: true,
+                ..DomShellFeatures::default()
+            },
+            DomShellFeatures {
+                has_hydration: true,
+                has_per_actor_isolation: true,
+                ..DomShellFeatures::default()
+            },
+            DomShellFeatures {
+                has_documents: true,
+                has_per_actor_isolation: true,
+                ..DomShellFeatures::default()
+            },
+            DomShellFeatures::all(),
+        ];
+
+        for features in matrix {
+            let src = emit_for_unminified(features);
+            let min_src = emit_for(features);
+
+            for (label, code) in [("unminified", src.as_str()), ("minified", min_src.as_str())] {
+                let allocator = oxc_allocator::Allocator::default();
+                let parsed =
+                    oxc_parser::Parser::new(&allocator, code, oxc_span::SourceType::mjs()).parse();
+                assert!(
+                    parsed.errors.is_empty(),
+                    "{label} Phase 4.5 R2 P2 dom-shell.mjs failed ES module parse for {features:?}: {:?}",
+                    parsed.errors
+                );
+            }
+
+            // Explicit required_capabilities validation & bitmask/export enforcement across all shells.
+            for required in [
+                "function parseRequiredCapabilities(raw, label)",
+                "!Number.isSafeInteger(raw) || raw < 0 || raw > 0xffffffff",
+                "const sharedRequiredCaps = parseRequiredCapabilities(config.required_capabilities, 'actor');",
+                "((flags & requiredCaps) >>> 0) !== requiredCaps",
+                "(requiredCaps & CAP_NEEDS_WIR) !== 0",
+                "(requiredCaps & CAP_DOC_ENGINE) !== 0",
+                "(requiredCaps & CAP_HYDRATE) !== 0",
+                "(requiredCaps & CAP_ISOLATED_BIND) !== 0",
+                "typeof ex.actor_doc_call !== 'function'",
+                "typeof ex.actor_hydrate !== 'function'",
+                "typeof ex.actor_hydrate_prepare !== 'function'",
+                "requiredCapabilities:",
+            ] {
+                assert!(
+                    src.contains(required),
+                    "dom-shell.mjs missing P2 capability check `{required}` for {features:?}"
+                );
+            }
+
+            for min_symbol in [
+                "required_capabilities",
+                "RUNTIME_INCOMPATIBLE",
+                "actor_capabilities_flags",
+                "actor_load_program",
+                "actor_doc_call",
+                "actor_hydrate",
+                "actor_hydrate_prepare",
+            ] {
+                assert!(
+                    min_src.contains(min_symbol),
+                    "minified dom-shell.mjs missing `{min_symbol}` for {features:?}"
+                );
+            }
+
+            if features.has_per_actor_isolation {
+                // Verify validateIsolatedActorExports enforces actor_deliver_store_update alongside
+                // actor_bind_isolated_actor, actor_deliver_store_update_batch, and actor_deliver_invalidation.
+                let iso_start = src
+                    .find("function validateIsolatedActorExports(ex, label, flags)")
+                    .expect("validateIsolatedActorExports present");
+                let iso_end = src[iso_start..]
+                    .find("\n}\n")
+                    .expect("validateIsolatedActorExports closing brace");
+                let iso_fn = &src[iso_start..iso_start + iso_end];
+                for iso_check in [
+                    "(flags & CAP_ISOLATED_BIND) === 0",
+                    "typeof ex.actor_bind_isolated_actor !== 'function'",
+                    "typeof ex.actor_deliver_store_update !== 'function'",
+                    "typeof ex.actor_deliver_store_update_batch !== 'function'",
+                    "typeof ex.actor_deliver_invalidation !== 'function'",
+                ] {
+                    assert!(
+                        iso_fn.contains(iso_check),
+                        "validateIsolatedActorExports missing `{iso_check}` for {features:?}"
+                    );
+                }
+
+                // Verify per-actor and shared paths both consume explicit required_capabilities
+                // and gate legacy doc-engine inference strictly on requiredCapabilities === null.
+                for per_actor_req in [
+                    "const modRequiredCaps = parseRequiredCapabilities(modRef.required_capabilities, modRef.actor_name);",
+                    "requiredCapabilities: slot.requiredCapabilities,",
+                    "needsDocEngine: slot.requiredCapabilities === null && actorNeedsDocEngine(slot.idx),",
+                    "requireIsolated: explicitPerActor,",
+                    "validateIsolated: validateIsolatedActorExports,",
+                    "requiredCapabilities: sharedRequiredCaps,",
+                    "needsDocEngine: declaredIsolation !== 'not_applicable' && sharedRequiredCaps === null && sharedNeedsDocEngine,",
+                ] {
+                    assert!(
+                        src.contains(per_actor_req),
+                        "per-actor dom-shell.mjs missing `{per_actor_req}` for {features:?}"
+                    );
+                }
+
+                for min_iso_symbol in [
+                    "actor_bind_isolated_actor",
+                    "actor_deliver_store_update",
+                    "actor_deliver_store_update_batch",
+                    "actor_deliver_invalidation",
+                ] {
+                    assert!(
+                        min_src.contains(min_iso_symbol),
+                        "minified per-actor dom-shell.mjs missing `{min_iso_symbol}` for {features:?}"
+                    );
+                }
+            } else {
+                // Legacy shared shells must consume config.required_capabilities / primaryActorModRef.required_capabilities,
+                // fail closed on CAP_ISOLATED_BIND, and keep Option B isolated helpers tree-shaken.
+                for legacy_req in [
+                    "primaryActorModRef.required_capabilities",
+                    "requiredCapabilities: explicitRequiredCaps,",
+                    "needsDocEngine: declaredIsolation !== 'not_applicable' && explicitRequiredCaps === null && sharedNeedsDocEngine,",
+                    "dom-shell lacks isolated runtime support",
+                ] {
+                    assert!(
+                        src.contains(legacy_req),
+                        "legacy shared dom-shell.mjs missing `{legacy_req}` for {features:?}"
+                    );
+                }
+                for tree_shaken in [
+                    "validateIsolatedActorExports",
+                    "actor_bind_isolated_actor",
+                    "actor_deliver_store_update",
+                    "actor_deliver_store_update_batch",
+                    "actor_deliver_invalidation",
+                ] {
+                    assert!(
+                        !src.contains(tree_shaken),
+                        "legacy shared dom-shell.mjs must tree-shake `{tree_shaken}` for {features:?}"
+                    );
+                    assert!(
+                        !min_src.contains(tree_shaken),
+                        "minified legacy shared dom-shell.mjs must tree-shake `{tree_shaken}` for {features:?}"
+                    );
+                }
+            }
+        }
+    }
 }
