@@ -949,7 +949,7 @@ mod tests {
                 "actor_set_isolated_actor",
                 "actor_load_program_for_actor",
                 "perActorIsolation: isPerActor",
-                "actorInstanceCount: isPerActor ? actorSlots.length : 1",
+                "actorInstanceCount: declaredIsolation === 'not_applicable' ? 0 : (isPerActor ? actorSlots.length : 1)",
                 "relayStoreWrites: 0",
                 "relayInvalidations: 0",
                 "isolatedActorFaults: 0",
@@ -974,6 +974,11 @@ mod tests {
                 "slot.wirBytes = null;",
                 "} else if (ek === 4) {",
                 "} else if (ek === 5) {",
+                // 4. Phase 4.5 actor_isolation contract validation and hostEnv.actorWir support.
+                "ACTOR_ISOLATION_MISMATCH",
+                "config.actor_isolation",
+                "hostEnv.actorWir",
+                "hostEnv.wir cannot replace per-actor WIR slices",
             ] {
                 assert!(
                     src.contains(required),
@@ -1064,7 +1069,10 @@ mod tests {
                 "deliverStoreUpdateToSlot",
                 "broker_init_relays",
                 "broker_begin_relay_drain",
+                "broker_route_store_write_batch",
                 "actor_deliver_store_update_batch",
+                "hydration_snapshot_sync",
+                "relay_tx_denied",
             ] {
                 assert!(
                     !src.contains(omitted),
@@ -1096,5 +1104,540 @@ mod tests {
             hyd_body.contains("slot.wirBytes = null;"),
             "hydrateSsrPerActor must release actor .wir byte buffers after hydration"
         );
+    }
+
+    #[test]
+    fn wave2_atomic_relay_tx_unified_replay_and_fail_closed_snapshot_sync() {
+        let matrix = [
+            DomShellFeatures {
+                has_per_actor_isolation: true,
+                ..DomShellFeatures::default()
+            },
+            DomShellFeatures {
+                has_hydration: true,
+                has_per_actor_isolation: true,
+                ..DomShellFeatures::default()
+            },
+            DomShellFeatures {
+                has_hydration: true,
+                has_history: true,
+                has_drag: true,
+                has_wasm_caps: true,
+                has_js_caps: true,
+                has_per_actor_isolation: true,
+                ..DomShellFeatures::default()
+            },
+            DomShellFeatures::all(),
+        ];
+
+        for features in matrix {
+            let src = emit_for_unminified(features);
+            let min_src = emit_for(features);
+
+            for (label, code) in [("unminified", src.as_str()), ("minified", min_src.as_str())] {
+                let allocator = oxc_allocator::Allocator::default();
+                let parsed =
+                    oxc_parser::Parser::new(&allocator, code, oxc_span::SourceType::mjs()).parse();
+                assert!(
+                    parsed.errors.is_empty(),
+                    "{label} Wave 2 dom-shell.mjs failed ES module parse for {features:?}: {:?}",
+                    parsed.errors
+                );
+            }
+
+            // A1 + A4: explicit txId decoding (ek === 6 & ek === 4), (actor, txId) grouping,
+            // atomic broker_route_store_write_batch admission, and writer isolation on denial.
+            for required in [
+                "} else if (ek === 6) {",
+                "const rawActor = r.u32(), txId = r.u32(), capability = r.str(), store = r.str(), field = r.str(), valueJson = r.str();",
+                "effects.push({ k: 4, actor: ownerActor, txId: 0, capability, store, field, valueJson });",
+                "effects.push({ k: 4, actor: ownerActor, txId, capability, store, field, valueJson });",
+                "const txKey = `${ef.actor}:${txId}`;",
+                "const existing = relayTxBuckets.get(txKey);",
+                "tail.kind === 'store_tx' && tail.txId === 0 && tail.actor === ef.actor",
+                "typeof brokerEx.broker_route_store_write_batch === 'function'",
+                "callWasm(brokerEx, 'broker', 'broker_route_store_write_batch', bw.out())",
+                "isolateActorFault(writerIdx, 'relay_tx_denied'",
+                "pendingNonRelayEffects",
+                "function flushDeferredNonRelays()",
+            ] {
+                assert!(
+                    src.contains(required),
+                    "Wave 2 dom-shell.mjs missing `{required}` for {features:?}"
+                );
+            }
+
+            for min_symbol in ["broker_route_store_write_batch", "relay_tx_denied"] {
+                assert!(
+                    min_src.contains(min_symbol),
+                    "minified Wave 2 dom-shell.mjs missing `{min_symbol}` for {features:?}"
+                );
+            }
+
+            // Verify inside drainRelayQueue that denial/writer isolation happens BEFORE
+            // liveStoreSnapshots mutation and recipient delivery (zero partial prefix).
+            let drain_start = src
+                .find("function drainRelayQueue()")
+                .expect("drainRelayQueue present");
+            let drain_end = src[drain_start..]
+                .find("function applyFrameForActor(")
+                .expect("applyFrameForActor follows drainRelayQueue");
+            let drain_body = &src[drain_start..drain_start + drain_end];
+            let batch_call_idx = drain_body
+                .find("callWasm(brokerEx, 'broker', 'broker_route_store_write_batch', bw.out())")
+                .expect("broker_route_store_write_batch call in drainRelayQueue");
+            let deny_iso_idx = drain_body
+                .rfind("isolateActorFault(writerIdx, 'relay_tx_denied'")
+                .expect("writer isolation on tx denial in drainRelayQueue");
+            let snap_set_idx = drain_body
+                .find("liveStoreSnapshots.set(")
+                .expect("liveStoreSnapshots.set in drainRelayQueue");
+            let deliver_batch_idx = drain_body
+                .find("actor_deliver_store_update_batch")
+                .expect("actor_deliver_store_update_batch in drainRelayQueue");
+            assert!(
+                batch_call_idx < deny_iso_idx
+                    && deny_iso_idx < snap_set_idx
+                    && snap_set_idx < deliver_batch_idx,
+                "drainRelayQueue must admit/reject atomically before mutating liveStoreSnapshots or delivering to recipients"
+            );
+
+            if features.has_hydration {
+                // A2: decodeHydrateEffects skips ek === 6, unified MAX_ACTOR_REPLAY_STEPS across
+                // storeUpdates + entries, and relay_batch / tx_id atomic grouping.
+                // A3: fail-closed hydration_snapshot_sync before advancing offset or dispatching.
+                let hyd_start = src
+                    .find("function decodeHydrateEffects(bytes, ownerIdx = null)")
+                    .expect("per-actor decodeHydrateEffects present");
+                let hyd_end = src[hyd_start..]
+                    .find("async function hydrateSsr()")
+                    .expect("hydrateSsr follows hydrateSsrPerActor");
+                let hyd_section = &src[hyd_start..hyd_start + hyd_end];
+
+                for required_hyd in [
+                    "} else if (ek === 6) {",
+                    "r.u32(); r.u32(); r.str(); r.str(); r.str(); r.str();",
+                    "const MAX_ACTOR_REPLAY_STEPS = 1024;",
+                    "function storeUpdateBatchKey(item)",
+                    "typeof item.relay_batch === 'number' && Number.isInteger(item.relay_batch) && item.relay_batch > 0",
+                    "if (!slot || slot.faulted) continue;",
+                    "if (++replaySteps > MAX_ACTOR_REPLAY_STEPS)",
+                    "releasePendingEffects(activeEffects, otherDeferred);",
+                    "releasePendingEffects(fbActive, fbOther);",
+                    "isolateActorFault(r, 'hydration_snapshot_sync', snapSyncErr);",
+                ] {
+                    assert!(
+                        hyd_section.contains(required_hyd),
+                        "Wave 2 hydration section missing `{required_hyd}` for {features:?}"
+                    );
+                }
+
+                assert!(
+                    min_src.contains("hydration_snapshot_sync"),
+                    "minified Wave 2 hydration dom-shell.mjs must preserve hydration_snapshot_sync for {features:?}"
+                );
+
+                // Unified replaySteps must be initialized BEFORE block.storeUpdates loop
+                // and charged in both block.storeUpdates and block.entries loops.
+                let replay_init_idx = hyd_section
+                    .find("let replaySteps = 0;")
+                    .expect("let replaySteps = 0 present");
+                let store_updates_loop_idx = hyd_section
+                    .find("for (let si = 0; si < block.storeUpdates.length; )")
+                    .expect("storeUpdates loop present");
+                let entries_loop_idx = hyd_section
+                    .find("for (let ei = 0; ei < block.entries.length; )")
+                    .expect("entries loop present");
+                assert!(
+                    replay_init_idx < store_updates_loop_idx
+                        && store_updates_loop_idx < entries_loop_idx,
+                    "unified replaySteps counter must precede both block.storeUpdates and block.entries loops"
+                );
+                let store_updates_slice = &hyd_section[store_updates_loop_idx..entries_loop_idx];
+                assert!(
+                    store_updates_slice.contains("chargeReplayStep();"),
+                    "block.storeUpdates loop must charge unified replaySteps"
+                );
+                assert!(
+                    hyd_section[entries_loop_idx..].contains("chargeReplayStep();"),
+                    "block.entries loop must charge unified replaySteps"
+                );
+
+                // Fail-closed snapshot sync isolation MUST precede offset advancement and dispatchEffects.
+                let sync_iso_idx = hyd_section
+                    .find("isolateActorFault(r, 'hydration_snapshot_sync', snapSyncErr);")
+                    .expect("hydration_snapshot_sync isolation present");
+                let offset_idx = hyd_section
+                    .find("slot.storeRelaySeqOffset = seedSeq;")
+                    .expect("slot.storeRelaySeqOffset assignment present");
+                let fb_dispatch_idx = hyd_section
+                    .find("dispatchEffects([...fbActive.values(), ...fbOther], null);")
+                    .expect("fallback dispatchEffects present");
+                assert!(
+                    sync_iso_idx < offset_idx && offset_idx < fb_dispatch_idx,
+                    "hydration_snapshot_sync fail-closed isolation must precede storeRelaySeqOffset advance and fallback dispatchEffects"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn phase45_remediation_findings_1_2_4_7_guards_and_minification_parity() {
+        let matrix = [
+            DomShellFeatures::default(),
+            DomShellFeatures {
+                has_per_actor_isolation: true,
+                ..DomShellFeatures::default()
+            },
+            DomShellFeatures {
+                has_hydration: true,
+                ..DomShellFeatures::default()
+            },
+            DomShellFeatures {
+                has_hydration: true,
+                has_per_actor_isolation: true,
+                ..DomShellFeatures::default()
+            },
+            DomShellFeatures {
+                has_documents: true,
+                has_per_actor_isolation: true,
+                ..DomShellFeatures::default()
+            },
+            DomShellFeatures::all(),
+        ];
+
+        for features in matrix {
+            let src = emit_for_unminified(features);
+            let min_src = emit_for(features);
+
+            for (label, code) in [("unminified", src.as_str()), ("minified", min_src.as_str())] {
+                let allocator = oxc_allocator::Allocator::default();
+                let parsed =
+                    oxc_parser::Parser::new(&allocator, code, oxc_span::SourceType::mjs()).parse();
+                assert!(
+                    parsed.errors.is_empty(),
+                    "{label} Phase 4.5 remediation dom-shell.mjs failed ES module parse for {features:?}: {:?}",
+                    parsed.errors
+                );
+            }
+
+            // Finding 4 (universal across legacy + per-actor shells):
+            // - Broker pin resolved from manifest independently of hostEnv.brokerWasm relocation
+            // - Broker & actor byte-size + SHA-256 verification before compile
+            // - Opaque WebAssembly.Module rejected on pinned broker & actor paths
+            // - Runtime export, ABI version === 1, and capability flag validation before activation
+            for required in [
+                "const CAP_NEEDS_WIR = 1;",
+                "const CAP_HYDRATE = 4;",
+                "const CAP_DOC_ENGINE = 8;",
+                "const CAP_ISOLATED_BIND = 16;",
+                "const DOC_ENGINE_ADAPTERS = new Set([",
+                "function validateBrokerInstanceExports(",
+                "function validateActorInstanceExports(",
+                "RUNTIME_INCOMPATIBLE",
+                "BROKER_MODULE_DIGEST_MISMATCH",
+                "precompiled WebAssembly.Module override for brokerWasm cannot be sha256-verified",
+                "precompiled WebAssembly.Module override for actorWasm cannot be sha256-verified",
+                "const brokerManifestRef = runtimeRefs.broker_wasm || './fetch_broker_wasm.wasm';",
+                "const brokerPin = resolveRuntimePin(brokerManifestRef, 'broker', declaredIsolation != null);",
+                "loadVerifiedWasmModule(brokerSrc, baseFetch, brokerPin.sha256, brokerPin.sha256, brokerPin.bytes, 'broker')",
+                "actor_capabilities_flags",
+                "actor_doc_call",
+                "relaySlotLookups: 0",
+                "relayQueueOps: 0",
+            ] {
+                assert!(
+                    src.contains(required),
+                    "dom-shell.mjs missing Finding 4/7 guard `{required}` for {features:?}"
+                );
+            }
+
+            for min_symbol in [
+                "BROKER_MODULE_DIGEST_MISMATCH",
+                "ACTOR_MODULE_DIGEST_MISMATCH",
+                "RUNTIME_INCOMPATIBLE",
+                "actor_abi_version",
+                "actor_capabilities_flags",
+                "broker_abi_version",
+            ] {
+                assert!(
+                    min_src.contains(min_symbol),
+                    "minified dom-shell.mjs missing `{min_symbol}` for {features:?}"
+                );
+            }
+
+            if features.has_per_actor_isolation {
+                // Finding 1: Post-override conflicting WIR/WASM URL pin rejection, digest-keyed
+                // cache identity, size + sha256 verification on URLs and inline bytes, and
+                // actor_bind_isolated_actor verification before mount.
+                for required_f1 in [
+                    "const wirUrlExpectedPin = new Map();",
+                    "conflicting expected sha256/size for WIR slice URL",
+                    "const resolvedWasmUrlPins = new Map();",
+                    "conflicting expected sha256/size for WASM module URL",
+                    "modWirKey = `url:${modWirSrc}#sha256:${modWirSha}`;",
+                    "modWirKey = `url:${defaultWirUrl}#sha256:${modWirSha}`;",
+                    "modWirKey = `inline:${inlineObjId(overrideWir)}#sha256:${modWirSha}`;",
+                    "wasmKey = `url:${wasmSrc}#sha256:${spec.modRef.sha256}`;",
+                    "wasmKey = `bytes:${inlineObjId(overrideWasm)}#sha256:${spec.modRef.sha256}`;",
+                    "actor_bind_isolated_actor",
+                    "ACTOR_SLICE_BINDING_MISMATCH",
+                    "slot.ex.actor_bind_isolated_actor(slot.idx >>> 0, nameBytes.length >>> 0)",
+                    "function validateIsolatedBrokerExports(ex)",
+                    "function validateIsolatedActorExports(ex, label, flags)",
+                    "broker_init_relays",
+                    "broker_begin_relay_drain",
+                    "broker_route_store_write_batch",
+                    "broker_retire_actor",
+                ] {
+                    assert!(
+                        src.contains(required_f1),
+                        "per-actor dom-shell.mjs missing Finding 1 guard `{required_f1}` for {features:?}"
+                    );
+                }
+
+                for min_f1 in ["actor_bind_isolated_actor", "ACTOR_SLICE_BINDING_MISMATCH"] {
+                    assert!(
+                        min_src.contains(min_f1),
+                        "minified per-actor dom-shell.mjs missing `{min_f1}` for {features:?}"
+                    );
+                }
+
+                // Finding 7: O(1) indexed grant maps, head-indexed relay queue + tx buckets,
+                // zero relayQueue.shift(), zero linear full-queue scans, and deterministic counters.
+                for required_f7 in [
+                    "const declaredWriteSlotMap = new Map();",
+                    "const approvedWriteSlotMap = new Map();",
+                    "const relayTxBuckets = new Map();",
+                    "let relayQueueHead = 0;",
+                    "let pendingNonRelayHead = 0;",
+                    "function resetRelayQueue()",
+                    "stats.relaySlotLookups += 1;",
+                    "stats.relayQueueOps += 1;",
+                    "const decl = declaredWriteSlotMap.get(key);",
+                    "const approvedSlot = approvedWriteSlotMap.get(key);",
+                    "relayTxBuckets.delete(entry.txKey);",
+                ] {
+                    assert!(
+                        src.contains(required_f7),
+                        "per-actor dom-shell.mjs missing Finding 7 guard `{required_f7}` for {features:?}"
+                    );
+                }
+                assert!(
+                    !src.contains("relayQueue.shift()"),
+                    "Finding 7: dom-shell.mjs must never call relayQueue.shift() for {features:?}"
+                );
+                assert!(
+                    !src.contains("pendingNonRelayEffects.shift()"),
+                    "Finding 7: dom-shell.mjs must never call pendingNonRelayEffects.shift() for {features:?}"
+                );
+                assert!(
+                    !src.contains("for (let i = 0; i < relayQueue.length; i++)"),
+                    "Finding 7: enqueueRelayIntent must not linearly scan relayQueue for {features:?}"
+                );
+
+                // Finding 2: Hydration storeUpdateBatchKey must NEVER coalesce on bare tx_id.
+                if features.has_hydration {
+                    let batch_key_start = src
+                        .find("function storeUpdateBatchKey(item)")
+                        .expect("storeUpdateBatchKey present");
+                    let batch_key_end = src[batch_key_start..]
+                        .find("async function hydrateSsrPerActor()")
+                        .expect("hydrateSsrPerActor follows storeUpdateBatchKey");
+                    let batch_key_fn = &src[batch_key_start..batch_key_start + batch_key_end];
+                    assert!(
+                        batch_key_fn
+                            .contains("Number.isInteger(item.relay_batch) && item.relay_batch > 0"),
+                        "Finding 2: storeUpdateBatchKey must group only positive integer relay_batch"
+                    );
+                    assert!(
+                        batch_key_fn.contains("return `b:${item.relay_batch}`;"),
+                        "Finding 2: storeUpdateBatchKey must return b:<relay_batch>"
+                    );
+                    assert!(
+                        !batch_key_fn.contains("tx_id"),
+                        "Finding 2: storeUpdateBatchKey must NEVER coalesce on writer-local tx_id"
+                    );
+
+                    // Finding 1 (hydration): all actor slices must load/bind before the hydration loop.
+                    let hyd_start = batch_key_start + batch_key_end;
+                    let hyd_end = src[hyd_start..]
+                        .find("async function hydrateSsr()")
+                        .expect("hydrateSsr follows hydrateSsrPerActor");
+                    let hyd_body = &src[hyd_start..hyd_start + hyd_end];
+                    let prebind_idx = hyd_body
+                        .find("loadActorSlotProgram(slot);")
+                        .expect("pre-hydration loadActorSlotProgram present");
+                    let hydrating_idx = hyd_body
+                        .find("slot.hydrating = true;")
+                        .expect("slot.hydrating = true present");
+                    assert!(
+                        prebind_idx < hydrating_idx,
+                        "Finding 1: hydrateSsrPerActor must load and bind all actor slices BEFORE any actor hydrates or mounts"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn phase45_r2_p2_required_capabilities_and_isolated_store_update_admission() {
+        let matrix = [
+            DomShellFeatures::default(),
+            DomShellFeatures {
+                has_hydration: true,
+                ..DomShellFeatures::default()
+            },
+            DomShellFeatures {
+                has_per_actor_isolation: true,
+                ..DomShellFeatures::default()
+            },
+            DomShellFeatures {
+                has_hydration: true,
+                has_per_actor_isolation: true,
+                ..DomShellFeatures::default()
+            },
+            DomShellFeatures {
+                has_documents: true,
+                has_per_actor_isolation: true,
+                ..DomShellFeatures::default()
+            },
+            DomShellFeatures::all(),
+        ];
+
+        for features in matrix {
+            let src = emit_for_unminified(features);
+            let min_src = emit_for(features);
+
+            for (label, code) in [("unminified", src.as_str()), ("minified", min_src.as_str())] {
+                let allocator = oxc_allocator::Allocator::default();
+                let parsed =
+                    oxc_parser::Parser::new(&allocator, code, oxc_span::SourceType::mjs()).parse();
+                assert!(
+                    parsed.errors.is_empty(),
+                    "{label} Phase 4.5 R2 P2 dom-shell.mjs failed ES module parse for {features:?}: {:?}",
+                    parsed.errors
+                );
+            }
+
+            // Explicit required_capabilities validation & bitmask/export enforcement across all shells.
+            for required in [
+                "function parseRequiredCapabilities(raw, label)",
+                "!Number.isSafeInteger(raw) || raw < 0 || raw > 0xffffffff",
+                "const sharedRequiredCaps = parseRequiredCapabilities(config.required_capabilities, 'actor');",
+                "((flags & requiredCaps) >>> 0) !== requiredCaps",
+                "(requiredCaps & CAP_NEEDS_WIR) !== 0",
+                "(requiredCaps & CAP_DOC_ENGINE) !== 0",
+                "(requiredCaps & CAP_HYDRATE) !== 0",
+                "(requiredCaps & CAP_ISOLATED_BIND) !== 0",
+                "typeof ex.actor_doc_call !== 'function'",
+                "typeof ex.actor_hydrate !== 'function'",
+                "typeof ex.actor_hydrate_prepare !== 'function'",
+                "requiredCapabilities:",
+            ] {
+                assert!(
+                    src.contains(required),
+                    "dom-shell.mjs missing P2 capability check `{required}` for {features:?}"
+                );
+            }
+
+            for min_symbol in [
+                "required_capabilities",
+                "RUNTIME_INCOMPATIBLE",
+                "actor_capabilities_flags",
+                "actor_load_program",
+                "actor_doc_call",
+                "actor_hydrate",
+                "actor_hydrate_prepare",
+            ] {
+                assert!(
+                    min_src.contains(min_symbol),
+                    "minified dom-shell.mjs missing `{min_symbol}` for {features:?}"
+                );
+            }
+
+            if features.has_per_actor_isolation {
+                // Verify validateIsolatedActorExports enforces actor_deliver_store_update alongside
+                // actor_bind_isolated_actor, actor_deliver_store_update_batch, and actor_deliver_invalidation.
+                let iso_start = src
+                    .find("function validateIsolatedActorExports(ex, label, flags)")
+                    .expect("validateIsolatedActorExports present");
+                let iso_end = src[iso_start..]
+                    .find("\n}\n")
+                    .expect("validateIsolatedActorExports closing brace");
+                let iso_fn = &src[iso_start..iso_start + iso_end];
+                for iso_check in [
+                    "(flags & CAP_ISOLATED_BIND) === 0",
+                    "typeof ex.actor_bind_isolated_actor !== 'function'",
+                    "typeof ex.actor_deliver_store_update !== 'function'",
+                    "typeof ex.actor_deliver_store_update_batch !== 'function'",
+                    "typeof ex.actor_deliver_invalidation !== 'function'",
+                ] {
+                    assert!(
+                        iso_fn.contains(iso_check),
+                        "validateIsolatedActorExports missing `{iso_check}` for {features:?}"
+                    );
+                }
+
+                // Verify per-actor and shared paths both consume explicit required_capabilities
+                // and gate legacy doc-engine inference strictly on requiredCapabilities === null.
+                for per_actor_req in [
+                    "const modRequiredCaps = parseRequiredCapabilities(modRef.required_capabilities, modRef.actor_name);",
+                    "requiredCapabilities: slot.requiredCapabilities,",
+                    "needsDocEngine: slot.requiredCapabilities === null && actorNeedsDocEngine(slot.idx),",
+                    "requireIsolated: explicitPerActor,",
+                    "validateIsolated: validateIsolatedActorExports,",
+                    "requiredCapabilities: sharedRequiredCaps,",
+                    "needsDocEngine: declaredIsolation !== 'not_applicable' && sharedRequiredCaps === null && sharedNeedsDocEngine,",
+                ] {
+                    assert!(
+                        src.contains(per_actor_req),
+                        "per-actor dom-shell.mjs missing `{per_actor_req}` for {features:?}"
+                    );
+                }
+
+                for min_iso_symbol in [
+                    "actor_bind_isolated_actor",
+                    "actor_deliver_store_update",
+                    "actor_deliver_store_update_batch",
+                    "actor_deliver_invalidation",
+                ] {
+                    assert!(
+                        min_src.contains(min_iso_symbol),
+                        "minified per-actor dom-shell.mjs missing `{min_iso_symbol}` for {features:?}"
+                    );
+                }
+            } else {
+                // Legacy shared shells must consume config.required_capabilities / primaryActorModRef.required_capabilities,
+                // fail closed on CAP_ISOLATED_BIND, and keep Option B isolated helpers tree-shaken.
+                for legacy_req in [
+                    "primaryActorModRef.required_capabilities",
+                    "requiredCapabilities: explicitRequiredCaps,",
+                    "needsDocEngine: declaredIsolation !== 'not_applicable' && explicitRequiredCaps === null && sharedNeedsDocEngine,",
+                    "dom-shell lacks isolated runtime support",
+                ] {
+                    assert!(
+                        src.contains(legacy_req),
+                        "legacy shared dom-shell.mjs missing `{legacy_req}` for {features:?}"
+                    );
+                }
+                for tree_shaken in [
+                    "validateIsolatedActorExports",
+                    "actor_bind_isolated_actor",
+                    "actor_deliver_store_update",
+                    "actor_deliver_store_update_batch",
+                    "actor_deliver_invalidation",
+                ] {
+                    assert!(
+                        !src.contains(tree_shaken),
+                        "legacy shared dom-shell.mjs must tree-shake `{tree_shaken}` for {features:?}"
+                    );
+                    assert!(
+                        !min_src.contains(tree_shaken),
+                        "minified legacy shared dom-shell.mjs must tree-shake `{tree_shaken}` for {features:?}"
+                    );
+                }
+            }
+        }
     }
 }

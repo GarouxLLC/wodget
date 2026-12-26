@@ -10,6 +10,7 @@ use crate::markdown::{self, Document, Heading, Href, Resolver, escape_attr, esca
 use crate::repo::{self, Repo};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
+use wodget::wasm::{ActorIsolationMode, WasmManifest};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -111,19 +112,426 @@ pub struct PrerenderedRoute {
     pub dom_prefix: String,
     /// Final route-resolved actor slot HTML rendered inside `<main id="app">`.
     pub root_html: String,
-    /// HTML-escaped JSON array for `<script type="application/json" data-wodget-replay="...">`.
+    /// HTML-escaped JSON array for shared-mode `<script type="application/json" data-wodget-replay="{prefix}">`.
     pub replay_json: Option<String>,
+    /// Per-actor HTML-escaped `PerActorReplayEnvelope` JSON keyed by `actor_idx`,
+    /// emitted as `<script type="application/json" data-wodget-replay="a{r}" data-wodget-prefix="{prefix}">`.
+    pub per_actor_replay_json: BTreeMap<usize, String>,
 }
 
-/// A compiled provider-neutral WebAssembly bundle (`manifest.json`, `app.wir`,
-/// `app.css`, `dom-shell.mjs`, `stream-swap.mjs`, and declared assets/licenses).
+/// A compiled provider-neutral WebAssembly bundle (`manifest.json`, declared
+/// portable `.wir` files such as `actor-0.wir` or shared `app.wir`, `app.css`,
+/// `dom-shell.mjs`, optional `stream-swap.mjs`, and declared assets/licenses).
 pub struct AppBundle {
-    /// Digest-checked bundle entries by relative path (`manifest.json`, `app.wir`, `app.css`, `dom-shell.mjs`, ...).
+    /// Digest-checked bundle entries by relative path (`manifest.json`,
+    /// manifest-declared `.wir` slice(s), `app.css`, `dom-shell.mjs`, ...).
     pub files: BTreeMap<String, Vec<u8>>,
     /// Runtime profile required by the compiled app (`"core"` or `"full"`).
     pub runtime_profile: String,
     /// Optional build-time prerendered HTML keyed by site output path (`"index.html"`, `"playground.html"`, etc.).
     pub prerendered: BTreeMap<String, PrerenderedRoute>,
+}
+
+/// Validate a manifest-declared relative WIR path (`app.wir` or `actor-<idx>.wir`,
+/// optionally prefixed with `./`) and return its canonical relative filename.
+pub fn portable_wir_path(raw: &str) -> Result<String, String> {
+    let rel = raw.strip_prefix("./").unwrap_or(raw);
+    let valid = if rel == "app.wir" {
+        true
+    } else if let Some(digits) = rel
+        .strip_prefix("actor-")
+        .and_then(|rest| rest.strip_suffix(".wir"))
+    {
+        !digits.is_empty()
+            && digits.bytes().all(|b| b.is_ascii_digit())
+            && !(digits.len() > 1 && digits.starts_with('0'))
+            && digits.parse::<u32>().is_ok()
+    } else {
+        false
+    };
+    if valid {
+        Ok(rel.to_owned())
+    } else {
+        Err(format!("manifest declares non-portable WIR path `{raw}`"))
+    }
+}
+
+/// Validate a lowercase 64-character hex SHA-256 digest string.
+pub fn is_valid_sha256_hex(digest: &str) -> bool {
+    digest.len() == 64
+        && digest
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Map a manifest runtime URL (`./actor_wasm_runtime_core.wasm`,
+/// `/runtime/actor_wasm_runtime.wasm`, etc.) to its canonical runtime filename.
+pub fn runtime_wasm_filename(url: &str, fallback_full: bool) -> &'static str {
+    let trimmed = url.trim_start_matches("./");
+    let file = trimmed.rsplit('/').next().unwrap_or(trimmed);
+    match file {
+        "actor_wasm_runtime_core.wasm" => "actor_wasm_runtime_core.wasm",
+        "actor_wasm_runtime.wasm" => "actor_wasm_runtime.wasm",
+        _ if fallback_full => "actor_wasm_runtime.wasm",
+        _ => "actor_wasm_runtime_core.wasm",
+    }
+}
+
+/// Enumerate the canonical portable `.wir` filenames declared by a compiled
+/// [`WasmManifest`], enforcing mode consistency across `per_actor`, `shared`,
+/// `not_applicable`, and legacy manifests.
+pub fn declared_wir_paths(manifest: &WasmManifest) -> Result<Vec<String>, String> {
+    match manifest.actor_isolation {
+        Some(ActorIsolationMode::PerActor) => {
+            if manifest.runtime.wir.is_some() {
+                return Err(
+                    "per_actor manifest unexpectedly declares aggregate runtime.wir".into(),
+                );
+            }
+            if manifest.artifacts.contains_key("app.wir") {
+                return Err("per_actor manifest unexpectedly lists app.wir in artifacts".into());
+            }
+            if manifest.actor_count == 0 {
+                return Err("per_actor manifest must declare at least one actor".into());
+            }
+            let modules = manifest
+                .runtime
+                .actor_modules
+                .as_deref()
+                .ok_or("per_actor manifest has no runtime.actor_modules")?;
+            if modules.len() != manifest.actor_count {
+                return Err(format!(
+                    "per_actor manifest has {} actor_modules for actor_count={}",
+                    modules.len(),
+                    manifest.actor_count
+                ));
+            }
+            let mut wir_files = Vec::new();
+            let mut seen = BTreeSet::new();
+            for (expected_idx, module) in modules.iter().enumerate() {
+                if module.actor_idx != expected_idx {
+                    return Err(format!(
+                        "per_actor actor_modules must be in contiguous actor_idx order (expected {expected_idx}, got {})",
+                        module.actor_idx
+                    ));
+                }
+                if !module.needs_wir {
+                    continue;
+                }
+                let raw = module.wir.as_deref().ok_or_else(|| {
+                    format!(
+                        "per_actor module actor[{}] (`{}`) is missing a WIR slice path",
+                        module.actor_idx, module.actor_name
+                    )
+                })?;
+                let rel = portable_wir_path(raw)?;
+                if rel == "app.wir" {
+                    return Err(format!(
+                        "per_actor module actor[{}] (`{}`) cannot reference aggregate app.wir",
+                        module.actor_idx, module.actor_name
+                    ));
+                }
+                if seen.insert(rel.clone()) {
+                    wir_files.push(rel);
+                }
+            }
+            Ok(wir_files)
+        }
+        Some(ActorIsolationMode::Shared) => {
+            if manifest.runtime.actor_modules.is_some() {
+                return Err("shared manifest unexpectedly declares runtime.actor_modules".into());
+            }
+            let raw = manifest
+                .runtime
+                .wir
+                .as_deref()
+                .ok_or("shared manifest has no runtime.wir")?;
+            Ok(vec![portable_wir_path(raw)?])
+        }
+        Some(ActorIsolationMode::NotApplicable) => {
+            if manifest.actor_count != 0
+                || manifest.runtime.wir.is_some()
+                || manifest.runtime.actor_modules.is_some()
+            {
+                return Err(
+                    "not_applicable manifest must have actor_count=0 and no WIR or actor_modules"
+                        .into(),
+                );
+            }
+            Ok(Vec::new())
+        }
+        None => {
+            if let Some(modules) = manifest.runtime.actor_modules.as_deref()
+                && !modules.is_empty()
+            {
+                let mut wir_files = Vec::new();
+                let mut seen = BTreeSet::new();
+                for module in modules {
+                    if !module.needs_wir {
+                        continue;
+                    }
+                    let raw = module
+                        .wir
+                        .as_deref()
+                        .or(manifest.runtime.wir.as_deref())
+                        .ok_or_else(|| {
+                            format!(
+                                "legacy actor_module `{}` requires WIR but declares no wir path",
+                                module.actor_name
+                            )
+                        })?;
+                    let rel = portable_wir_path(raw)?;
+                    if seen.insert(rel.clone()) {
+                        wir_files.push(rel);
+                    }
+                }
+                Ok(wir_files)
+            } else if let Some(raw) = manifest.runtime.wir.as_deref() {
+                Ok(vec![portable_wir_path(raw)?])
+            } else if manifest.actor_count == 0 {
+                Ok(Vec::new())
+            } else {
+                Err("manifest declares neither runtime.actor_modules nor runtime.wir".into())
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AppRuntimeLayout {
+    is_per_actor: bool,
+    wir_files: Vec<String>,
+    actor_wasm_files: Vec<String>,
+}
+
+fn actor_wasm_for_profile(runtime_profile: &str) -> Result<&'static str, String> {
+    match runtime_profile {
+        "core" | "" => Ok("actor_wasm_runtime_core.wasm"),
+        "full" => Ok("actor_wasm_runtime.wasm"),
+        other => Err(format!(
+            "unsupported app runtime_profile `{other}`; expected `core` or `full`"
+        )),
+    }
+}
+
+fn push_unique(list: &mut Vec<String>, item: String) {
+    if !list.contains(&item) {
+        list.push(item);
+    }
+}
+
+impl AppRuntimeLayout {
+    fn from_bundle(app: &AppBundle) -> Result<Self, String> {
+        let fallback_actor_wasm = actor_wasm_for_profile(&app.runtime_profile)?;
+        let fallback_full = fallback_actor_wasm == "actor_wasm_runtime.wasm";
+        if let Some(manifest_bytes) = app.files.get("manifest.json")
+            && !manifest_bytes.is_empty()
+        {
+            if let Ok(manifest) = serde_json::from_slice::<WasmManifest>(manifest_bytes) {
+                let wir_files = declared_wir_paths(&manifest)?;
+                let is_per_actor = manifest.actor_isolation == Some(ActorIsolationMode::PerActor)
+                    || (manifest.actor_isolation.is_none()
+                        && manifest
+                            .runtime
+                            .actor_modules
+                            .as_ref()
+                            .is_some_and(|m| !m.is_empty()));
+                let mut actor_wasm_files = Vec::new();
+                if let Some(modules) = manifest.runtime.actor_modules.as_deref()
+                    && !modules.is_empty()
+                {
+                    for module in modules {
+                        push_unique(
+                            &mut actor_wasm_files,
+                            runtime_wasm_filename(&module.wasm, fallback_full).to_owned(),
+                        );
+                    }
+                } else {
+                    push_unique(
+                        &mut actor_wasm_files,
+                        runtime_wasm_filename(&manifest.runtime.actor_wasm, fallback_full)
+                            .to_owned(),
+                    );
+                }
+                return Ok(Self {
+                    is_per_actor,
+                    wir_files,
+                    actor_wasm_files,
+                });
+            }
+
+            // Lightweight manifest JSON (used by synthetic tests without full compiler fields).
+            let raw: serde_json::Value = serde_json::from_slice(manifest_bytes)
+                .map_err(|e| format!("invalid app manifest.json: {e}"))?;
+            let isolation = raw.get("actor_isolation").and_then(|v| v.as_str());
+            let runtime = raw.get("runtime").and_then(|v| v.as_object());
+            let actor_modules = runtime
+                .and_then(|r| r.get("actor_modules"))
+                .and_then(|v| v.as_array());
+            let runtime_wir = runtime.and_then(|r| r.get("wir")).and_then(|v| v.as_str());
+            let runtime_actor_wasm = runtime
+                .and_then(|r| r.get("actor_wasm"))
+                .and_then(|v| v.as_str());
+
+            match isolation {
+                Some("per_actor") => {
+                    if runtime_wir.is_some() {
+                        return Err(
+                            "per_actor manifest unexpectedly declares aggregate runtime.wir".into(),
+                        );
+                    }
+                    let modules = actor_modules
+                        .filter(|m| !m.is_empty())
+                        .ok_or("per_actor manifest has no runtime.actor_modules")?;
+                    let mut wir_files = Vec::new();
+                    let mut actor_wasm_files = Vec::new();
+                    for (expected_idx, module) in modules.iter().enumerate() {
+                        let idx = module
+                            .get("actor_idx")
+                            .and_then(|v| v.as_u64())
+                            .map(|v| v as usize);
+                        if idx != Some(expected_idx) {
+                            return Err(format!(
+                                "per_actor actor_modules must be in contiguous actor_idx order (expected {expected_idx})"
+                            ));
+                        }
+                        let wasm = module.get("wasm").and_then(|v| v.as_str()).unwrap_or("");
+                        push_unique(
+                            &mut actor_wasm_files,
+                            runtime_wasm_filename(wasm, fallback_full).to_owned(),
+                        );
+                        let needs_wir = module
+                            .get("needs_wir")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(true);
+                        if needs_wir {
+                            let raw_wir = module
+                                .get("wir")
+                                .and_then(|v| v.as_str())
+                                .ok_or("per_actor module is missing a WIR slice path")?;
+                            let rel = portable_wir_path(raw_wir)?;
+                            if rel == "app.wir" {
+                                return Err(
+                                    "per_actor module cannot reference aggregate app.wir".into()
+                                );
+                            }
+                            push_unique(&mut wir_files, rel);
+                        }
+                    }
+                    return Ok(Self {
+                        is_per_actor: true,
+                        wir_files,
+                        actor_wasm_files,
+                    });
+                }
+                Some("shared") => {
+                    if actor_modules.is_some() {
+                        return Err(
+                            "shared manifest unexpectedly declares runtime.actor_modules".into(),
+                        );
+                    }
+                    let raw_wir = runtime_wir.ok_or("shared manifest has no runtime.wir")?;
+                    let wir_files = vec![portable_wir_path(raw_wir)?];
+                    let actor_wasm_files = vec![
+                        runtime_actor_wasm
+                            .map_or(fallback_actor_wasm, |u| {
+                                runtime_wasm_filename(u, fallback_full)
+                            })
+                            .to_owned(),
+                    ];
+                    return Ok(Self {
+                        is_per_actor: false,
+                        wir_files,
+                        actor_wasm_files,
+                    });
+                }
+                Some("not_applicable") => {
+                    return Ok(Self {
+                        is_per_actor: false,
+                        wir_files: Vec::new(),
+                        actor_wasm_files: vec![fallback_actor_wasm.to_owned()],
+                    });
+                }
+                Some(other) => {
+                    return Err(format!("unsupported manifest actor_isolation `{other}`"));
+                }
+                None => {
+                    if let Some(modules) = actor_modules.filter(|m| !m.is_empty()) {
+                        let mut wir_files = Vec::new();
+                        let mut actor_wasm_files = Vec::new();
+                        for module in modules {
+                            let wasm = module.get("wasm").and_then(|v| v.as_str()).unwrap_or("");
+                            push_unique(
+                                &mut actor_wasm_files,
+                                runtime_wasm_filename(wasm, fallback_full).to_owned(),
+                            );
+                            if module
+                                .get("needs_wir")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(true)
+                                && let Some(raw_wir) =
+                                    module.get("wir").and_then(|v| v.as_str()).or(runtime_wir)
+                            {
+                                push_unique(&mut wir_files, portable_wir_path(raw_wir)?);
+                            }
+                        }
+                        return Ok(Self {
+                            is_per_actor: true,
+                            wir_files,
+                            actor_wasm_files,
+                        });
+                    }
+                    if let Some(raw_wir) = runtime_wir {
+                        return Ok(Self {
+                            is_per_actor: false,
+                            wir_files: vec![portable_wir_path(raw_wir)?],
+                            actor_wasm_files: vec![
+                                runtime_actor_wasm
+                                    .map_or(fallback_actor_wasm, |u| {
+                                        runtime_wasm_filename(u, fallback_full)
+                                    })
+                                    .to_owned(),
+                            ],
+                        });
+                    }
+                }
+            }
+        }
+
+        // Fallback when manifest.json is empty in synthetic unit tests: infer from published WIR keys.
+        let mut actor_slices: Vec<(u32, String)> = app
+            .files
+            .keys()
+            .filter_map(|key| {
+                let digits = key.strip_prefix("actor-")?.strip_suffix(".wir")?;
+                let idx = digits.parse::<u32>().ok()?;
+                if digits.len() > 1 && digits.starts_with('0') {
+                    return None;
+                }
+                Some((idx, key.clone()))
+            })
+            .collect();
+        actor_slices.sort_by_key(|(idx, _)| *idx);
+        if !actor_slices.is_empty() {
+            Ok(Self {
+                is_per_actor: true,
+                wir_files: actor_slices.into_iter().map(|(_, path)| path).collect(),
+                actor_wasm_files: vec![fallback_actor_wasm.to_owned()],
+            })
+        } else if app.files.contains_key("app.wir") {
+            Ok(Self {
+                is_per_actor: false,
+                wir_files: vec!["app.wir".to_owned()],
+                actor_wasm_files: vec![fallback_actor_wasm.to_owned()],
+            })
+        } else {
+            Ok(Self {
+                is_per_actor: false,
+                wir_files: Vec::new(),
+                actor_wasm_files: vec![fallback_actor_wasm.to_owned()],
+            })
+        }
+    }
 }
 
 /// Paths of the site app. Both serve the same host page; the app reads the
@@ -408,12 +816,7 @@ pub fn build(repo: &Repo, options: &Options, demo: &Demo) -> Result<Site, String
             builder.app_host_page(Section::Components, &page, &demo.app)?,
         )?;
     }
-    files.add(
-        "host.js",
-        builder
-            .app_host_script(&demo.app.runtime_profile)?
-            .into_bytes(),
-    )?;
+    files.add("host.js", builder.app_host_script(&demo.app)?.into_bytes())?;
     for (path, bytes) in &demo.app.files {
         files.add(&format!("app/{path}"), bytes.clone())?;
     }
@@ -1746,11 +2149,12 @@ impl Builder<'_> {
     }
 
     /// The host page of the site app. It is trusted HTML: it mounts the
-    /// WebAssembly-compiled site app (`dom-shell.mjs` + `app.wir`) against the
-    /// shared WASM runtime modules and the compiler capability provider, and
-    /// owns the sandboxed preview panel beside the app. Its header and footer
-    /// are the static pages' own; `current` marks the route the page is first
-    /// served for, and the host script follows later routes.
+    /// WebAssembly-compiled site app (`dom-shell.mjs` + manifest-declared WIR
+    /// slices) against the shared WASM runtime modules and the compiler
+    /// capability provider, and owns the sandboxed preview panel beside the
+    /// app. Its header and footer are the static pages' own; `current` marks
+    /// the route the page is first served for, and the host script follows
+    /// later routes.
     fn app_host_page(
         &self,
         current: Section,
@@ -1758,15 +2162,18 @@ impl Builder<'_> {
         app: &AppBundle,
     ) -> Result<String, String> {
         let base = &self.options.base;
-        let actor_wasm_file = match app.runtime_profile.as_str() {
-            "core" | "" => "actor_wasm_runtime_core.wasm",
-            "full" => "actor_wasm_runtime.wasm",
-            other => {
-                return Err(format!(
-                    "unsupported app runtime_profile `{other}`; expected `core` or `full`"
-                ));
-            }
-        };
+        let layout = AppRuntimeLayout::from_bundle(app)?;
+        let mut preloads = String::new();
+        for wir in &layout.wir_files {
+            preloads.push_str(&format!(
+                "\n<link rel=\"preload\" href=\"{base}app/{wir}\" as=\"fetch\" crossorigin=\"anonymous\">"
+            ));
+        }
+        for actor_wasm_file in &layout.actor_wasm_files {
+            preloads.push_str(&format!(
+                "\n<link rel=\"preload\" href=\"{base}runtime/{actor_wasm_file}\" as=\"fetch\" crossorigin=\"anonymous\">"
+            ));
+        }
         let prerendered = app.prerendered.get(page_output);
         let needs_prehydrate_capture =
             page_output == "playground.html" || page_output.starts_with("component/");
@@ -1785,12 +2192,17 @@ impl Builder<'_> {
                     "<main id=\"app\" class=\"workspace\" data-wodget-ssr=\"true\" data-wodget-dom-prefix=\"{prefix}\">{}</main>",
                     pre.root_html
                 );
-                let replay = match &pre.replay_json {
-                    Some(json) => format!(
+                let mut replay = String::new();
+                if let Some(json) = &pre.replay_json {
+                    replay.push_str(&format!(
                         "\n<script type=\"application/json\" data-wodget-replay=\"{prefix}\">{json}</script>"
-                    ),
-                    None => String::new(),
-                };
+                    ));
+                }
+                for (actor_idx, json) in &pre.per_actor_replay_json {
+                    replay.push_str(&format!(
+                        "\n<script type=\"application/json\" data-wodget-replay=\"a{actor_idx}\" data-wodget-prefix=\"{prefix}\">{json}</script>"
+                    ));
+                }
                 (main, replay)
             }
             None => (
@@ -1799,7 +2211,7 @@ impl Builder<'_> {
             ),
         };
         Ok(format!(
-            "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<meta http-equiv=\"Content-Security-Policy\" content=\"{APP_CSP}\">\n<title>Wodget</title>\n<meta name=\"description\" content=\"Wodget lets your agents build user interfaces with verifiable security properties: capabilities separate APIs and third-party assets from presentation, and compiler-verified flow contracts control sensitive data.\">\n<link rel=\"icon\" href=\"{base}assets/mark.svg\" type=\"image/svg+xml\">\n<link rel=\"modulepreload\" href=\"{base}app/dom-shell.mjs\">\n<link rel=\"modulepreload\" href=\"{base}host/provider.mjs\">\n<link rel=\"preload\" href=\"{base}app/manifest.json\" as=\"fetch\" crossorigin=\"anonymous\">\n<link rel=\"preload\" href=\"{base}app/app.wir\" as=\"fetch\" crossorigin=\"anonymous\">\n<link rel=\"preload\" href=\"{base}runtime/{actor_wasm_file}\" as=\"fetch\" crossorigin=\"anonymous\">\n<link rel=\"preload\" href=\"{base}runtime/fetch_broker_wasm.wasm\" as=\"fetch\" crossorigin=\"anonymous\">\n<link rel=\"stylesheet\" href=\"{base}app/app.css\">\n<link rel=\"stylesheet\" href=\"{base}assets/host.css\">\n<link rel=\"stylesheet\" href=\"{base}assets/chrome.css\">{swap_script}\n<script src=\"{base}assets/chrome.js\" defer></script>\n<script src=\"{base}assets/search.js\" defer></script>\n</head>\n<body>\n{}\n<noscript><p class=\"host-noscript\">This page is a Wodget program and needs JavaScript. The <a href=\"{base}{OVERVIEW_OUTPUT}\">static overview</a> and the <a href=\"{base}docs/index.html\">developer guide</a> work without it.</p></noscript>\n{main_html}\n{}\n<aside id=\"preview-panel\" class=\"preview-panel\" aria-label=\"Program preview\" hidden><div class=\"preview-bar\"><span>Preview, sandboxed with no network access</span><button id=\"preview-close\" type=\"button\">Close</button></div><div id=\"preview-slot\" class=\"preview-slot\"></div></aside>{replay_script}\n<script src=\"{base}host.js\"></script>\n</body>\n</html>\n",
+            "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<meta http-equiv=\"Content-Security-Policy\" content=\"{APP_CSP}\">\n<title>Wodget</title>\n<meta name=\"description\" content=\"Wodget lets your agents build user interfaces with verifiable security properties: capabilities separate APIs and third-party assets from presentation, and compiler-verified flow contracts control sensitive data.\">\n<link rel=\"icon\" href=\"{base}assets/mark.svg\" type=\"image/svg+xml\">\n<link rel=\"modulepreload\" href=\"{base}app/dom-shell.mjs\">\n<link rel=\"modulepreload\" href=\"{base}host/provider.mjs\">\n<link rel=\"preload\" href=\"{base}app/manifest.json\" as=\"fetch\" crossorigin=\"anonymous\">{preloads}\n<link rel=\"preload\" href=\"{base}runtime/fetch_broker_wasm.wasm\" as=\"fetch\" crossorigin=\"anonymous\">\n<link rel=\"stylesheet\" href=\"{base}app/app.css\">\n<link rel=\"stylesheet\" href=\"{base}assets/host.css\">\n<link rel=\"stylesheet\" href=\"{base}assets/chrome.css\">{swap_script}\n<script src=\"{base}assets/chrome.js\" defer></script>\n<script src=\"{base}assets/search.js\" defer></script>\n</head>\n<body>\n{}\n<noscript><p class=\"host-noscript\">This page is a Wodget program and needs JavaScript. The <a href=\"{base}{OVERVIEW_OUTPUT}\">static overview</a> and the <a href=\"{base}docs/index.html\">developer guide</a> work without it.</p></noscript>\n{main_html}\n{}\n<aside id=\"preview-panel\" class=\"preview-panel\" aria-label=\"Program preview\" hidden><div class=\"preview-bar\"><span>Preview, sandboxed with no network access</span><button id=\"preview-close\" type=\"button\">Close</button></div><div id=\"preview-slot\" class=\"preview-slot\"></div></aside>{replay_script}\n<script src=\"{base}host.js\"></script>\n</body>\n</html>\n",
             self.header(base, current, "app"),
             self.footer(base),
         ))
@@ -1807,16 +2219,109 @@ impl Builder<'_> {
 
     /// Mount the WebAssembly-compiled site app with the shared WASM runtimes
     /// and the trusted-host compiler capability provider.
-    fn app_host_script(&self, runtime_profile: &str) -> Result<String, String> {
+    fn app_host_script(&self, app: &AppBundle) -> Result<String, String> {
         let base = &self.options.base;
-        let actor_wasm_file = match runtime_profile {
-            "core" | "" => "actor_wasm_runtime_core.wasm",
-            "full" => "actor_wasm_runtime.wasm",
-            other => {
-                return Err(format!(
-                    "unsupported app runtime_profile `{other}`; expected `core` or `full`"
-                ));
-            }
+        let layout = AppRuntimeLayout::from_bundle(app)?;
+        let binding = serde_json::to_string(crate::playground::BINDING).expect("json");
+        let boot_block = if layout.is_per_actor {
+            let wir_files_json = serde_json::to_string(&layout.wir_files).expect("json");
+            let actor_wasm_files_json =
+                serde_json::to_string(&layout.actor_wasm_files).expect("json");
+            format!(
+                r#"  const wirFiles = {wir_files_json};
+  const actorWasmFiles = {actor_wasm_files_json};
+  // Fetch modules, manifest, per-actor WIR slices, actor WASM runtime bytes,
+  // and broker WASM runtime bytes in parallel so every pinned binary is
+  // SHA-256-verified before compilation without sequential boot waterfalls.
+  Promise.all([
+    import('{base}app/dom-shell.mjs'),
+    import('{base}host/provider.mjs'),
+    fetchJson('{base}app/manifest.json'),
+    Promise.all(wirFiles.map(function (file) {{
+      return fetchBytes('{base}app/' + file).then(function (bytes) {{ return [file, bytes]; }});
+    }})),
+    Promise.all(actorWasmFiles.map(function (file) {{
+      return fetchBytes('{base}runtime/' + file).then(function (bytes) {{ return [file, bytes]; }});
+    }})),
+    fetchBytes('{base}runtime/fetch_broker_wasm.wasm'),
+  ])
+    .then(function (loaded) {{
+      const actorWir = {{}};
+      loaded[3].forEach(function (entry) {{ actorWir[entry[0]] = entry[1]; }});
+      const actorWasm = {{}};
+      loaded[4].forEach(function (entry) {{ actorWasm[entry[0]] = entry[1]; }});
+      return loaded[0].mount(root, {{
+        manifest: loaded[2],
+        assetBase: new URL('{base}app/', location.href).href,
+        actorWir: actorWir,
+        actorWasm: actorWasm,
+        brokerWasm: loaded[5],
+        navigation: true,
+        capabilities: {{
+          {binding}: {{ kind: 'js', create: loaded[1].compilerCapability }},
+        }},
+      }});
+    }})"#
+            )
+        } else if let Some(shared_wir) = layout.wir_files.first() {
+            let actor_wasm_file = layout
+                .actor_wasm_files
+                .first()
+                .map(String::as_str)
+                .unwrap_or("actor_wasm_runtime_core.wasm");
+            format!(
+                r#"  // Fetch modules, manifest, shared WIR bytecode, and verifiable WASM runtime bytes
+  // in parallel so every pinned binary is SHA-256-verified before compilation.
+  Promise.all([
+    import('{base}app/dom-shell.mjs'),
+    import('{base}host/provider.mjs'),
+    fetchJson('{base}app/manifest.json'),
+    fetchBytes('{base}app/{shared_wir}'),
+    fetchBytes('{base}runtime/{actor_wasm_file}'),
+    fetchBytes('{base}runtime/fetch_broker_wasm.wasm'),
+  ])
+    .then(function (loaded) {{
+      return loaded[0].mount(root, {{
+        manifest: loaded[2],
+        assetBase: new URL('{base}app/', location.href).href,
+        wir: loaded[3],
+        actorWasm: loaded[4],
+        brokerWasm: loaded[5],
+        navigation: true,
+        capabilities: {{
+          {binding}: {{ kind: 'js', create: loaded[1].compilerCapability }},
+        }},
+      }});
+    }})"#
+            )
+        } else {
+            let actor_wasm_file = layout
+                .actor_wasm_files
+                .first()
+                .map(String::as_str)
+                .unwrap_or("actor_wasm_runtime_core.wasm");
+            format!(
+                r#"  // Fetch modules, manifest, and verifiable WASM runtime bytes in parallel.
+  Promise.all([
+    import('{base}app/dom-shell.mjs'),
+    import('{base}host/provider.mjs'),
+    fetchJson('{base}app/manifest.json'),
+    fetchBytes('{base}runtime/{actor_wasm_file}'),
+    fetchBytes('{base}runtime/fetch_broker_wasm.wasm'),
+  ])
+    .then(function (loaded) {{
+      return loaded[0].mount(root, {{
+        manifest: loaded[2],
+        assetBase: new URL('{base}app/', location.href).href,
+        actorWasm: loaded[3],
+        brokerWasm: loaded[4],
+        navigation: true,
+        capabilities: {{
+          {binding}: {{ kind: 'js', create: loaded[1].compilerCapability }},
+        }},
+      }});
+    }})"#
+            )
         };
         Ok(format!(
             r#"'use strict';
@@ -1895,21 +2400,6 @@ impl Builder<'_> {
   }});
   // Use `credentials: 'same-origin'` so fetches match `<link rel="preload" as="fetch" crossorigin="anonymous">`
   // cache keys and reuse preloaded WASM/WIR bytes without duplicate downloads.
-  function compileWasmUrl(url) {{
-    const req = fetch(url, {{ credentials: 'same-origin' }});
-    if (typeof WebAssembly.compileStreaming === 'function') {{
-      return WebAssembly.compileStreaming(req).catch(function () {{
-        return fetch(url, {{ credentials: 'same-origin' }}).then(function (r) {{
-          if (!r.ok) throw new Error('failed to fetch ' + url + ': HTTP ' + r.status);
-          return r.arrayBuffer();
-        }}).then(WebAssembly.compile);
-      }});
-    }}
-    return req.then(function (r) {{
-      if (!r.ok) throw new Error('failed to fetch ' + url + ': HTTP ' + r.status);
-      return r.arrayBuffer();
-    }}).then(WebAssembly.compile);
-  }}
   function fetchJson(url) {{
     return fetch(url, {{ credentials: 'same-origin' }}).then(function (r) {{
       if (!r.ok) throw new Error('failed to fetch ' + url + ': HTTP ' + r.status);
@@ -1922,29 +2412,7 @@ impl Builder<'_> {
       return r.arrayBuffer();
     }}).then(function (buf) {{ return new Uint8Array(buf); }});
   }}
-  // Fetch modules, manifest, WIR bytecode, and streaming-compiled WASM runtimes
-  // in parallel to eliminate sequential boot waterfalls.
-  Promise.all([
-    import('{base}app/dom-shell.mjs'),
-    import('{base}host/provider.mjs'),
-    fetchJson('{base}app/manifest.json'),
-    fetchBytes('{base}app/app.wir'),
-    compileWasmUrl('{base}runtime/{actor_wasm_file}'),
-    compileWasmUrl('{base}runtime/fetch_broker_wasm.wasm'),
-  ])
-    .then(function (loaded) {{
-      return loaded[0].mount(root, {{
-        manifest: loaded[2],
-        assetBase: new URL('{base}app/', location.href).href,
-        wir: loaded[3],
-        actorWasm: loaded[4],
-        brokerWasm: loaded[5],
-        navigation: true,
-        capabilities: {{
-          {binding}: {{ kind: 'js', create: loaded[1].compilerCapability }},
-        }},
-      }});
-    }})
+{boot_block}
     .then(function (handle) {{
       mounted = handle;
       globalThis.__WODGET_SITE__ = handle;
@@ -1960,7 +2428,6 @@ impl Builder<'_> {
     }});
 }})();
 "#,
-            binding = serde_json::to_string(crate::playground::BINDING).expect("json"),
             base_json = serde_json::to_string(base).expect("json"),
             app_paths = serde_json::to_string(&APP_PATHS).expect("json"),
         ))
@@ -2411,5 +2878,206 @@ mod tests {
         let text = manifest(&options, &files);
         assert!(text.contains("\"repository\": null"));
         assert!(text.contains("\"a \\\"b\\\".html\""));
+    }
+
+    #[test]
+    fn portable_wir_paths_accept_only_canonical_root_wir_files() {
+        for (raw, expected) in [
+            ("./app.wir", "app.wir"),
+            ("app.wir", "app.wir"),
+            ("./actor-0.wir", "actor-0.wir"),
+            ("actor-12.wir", "actor-12.wir"),
+        ] {
+            assert_eq!(portable_wir_path(raw).unwrap(), expected);
+        }
+        for bad in [
+            "",
+            "../app.wir",
+            "/actor-0.wir",
+            "sub/actor-0.wir",
+            "actor-00.wir",
+            "actor-01.wir",
+            "actor--1.wir",
+            "evil.wir",
+            "actor-0.wasm",
+        ] {
+            assert!(portable_wir_path(bad).is_err(), "should reject `{bad}`");
+        }
+    }
+
+    #[test]
+    fn app_runtime_layout_resolves_mixed_per_actor_and_rejects_app_wir() {
+        let mixed_manifest = serde_json::json!({
+            "actor_isolation": "per_actor",
+            "actor_count": 2,
+            "runtime_profile": "full",
+            "runtime": {
+                "actor_wasm": "./actor_wasm_runtime.wasm",
+                "broker_wasm": "./fetch_broker_wasm.wasm",
+                "actor_modules": [
+                    {
+                        "actor_idx": 0,
+                        "actor_name": "a",
+                        "wasm": "./actor_wasm_runtime_core.wasm",
+                        "sha256": "a6309517d47167bf62b89677048f057cab5cd12e2c822fa9f2df8688261cce4c",
+                        "needs_wir": true,
+                        "wir": "./actor-0.wir"
+                    },
+                    {
+                        "actor_idx": 1,
+                        "actor_name": "b",
+                        "wasm": "./actor_wasm_runtime.wasm",
+                        "sha256": "0610857cc6ab2eea4cc0bcca077980fe27a995f8304771ba885f5a41b395e4e0",
+                        "needs_wir": true,
+                        "wir": "./actor-1.wir"
+                    }
+                ]
+            }
+        });
+        let bundle = AppBundle {
+            files: BTreeMap::from([(
+                "manifest.json".to_owned(),
+                mixed_manifest.to_string().into_bytes(),
+            )]),
+            runtime_profile: "full".into(),
+            prerendered: BTreeMap::new(),
+        };
+        let layout = AppRuntimeLayout::from_bundle(&bundle).unwrap();
+        assert!(layout.is_per_actor);
+        assert_eq!(layout.wir_files, vec!["actor-0.wir", "actor-1.wir"]);
+        assert_eq!(
+            layout.actor_wasm_files,
+            vec!["actor_wasm_runtime_core.wasm", "actor_wasm_runtime.wasm"]
+        );
+
+        let invalid = serde_json::json!({
+            "actor_isolation": "per_actor",
+            "actor_count": 1,
+            "runtime": {
+                "wir": "./app.wir",
+                "actor_modules": [
+                    {
+                        "actor_idx": 0,
+                        "actor_name": "a",
+                        "wasm": "./actor_wasm_runtime_core.wasm",
+                        "sha256": "a6309517d47167bf62b89677048f057cab5cd12e2c822fa9f2df8688261cce4c",
+                        "needs_wir": true,
+                        "wir": "./actor-0.wir"
+                    }
+                ]
+            }
+        });
+        let bad_bundle = AppBundle {
+            files: BTreeMap::from([("manifest.json".to_owned(), invalid.to_string().into_bytes())]),
+            runtime_profile: "core".into(),
+            prerendered: BTreeMap::new(),
+        };
+        assert!(AppRuntimeLayout::from_bundle(&bad_bundle).is_err());
+    }
+
+    #[test]
+    fn host_script_passes_verifiable_runtime_bytes_across_modes_and_subpath_bases() {
+        let repo = Repo::new(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .expect("site/ has a parent"),
+        );
+        let catalog = Catalog::read(&repo).unwrap();
+        let make_builder = |base: &str| Options {
+            repository: None,
+            revision: "main".into(),
+            base: base.into(),
+        };
+
+        let cases = [
+            (
+                "per_actor",
+                serde_json::json!({
+                    "actor_isolation": "per_actor",
+                    "actor_count": 1,
+                    "runtime_profile": "core",
+                    "runtime": {
+                        "actor_wasm": "./actor_wasm_runtime_core.wasm",
+                        "broker_wasm": "./fetch_broker_wasm.wasm",
+                        "actor_modules": [{
+                            "actor_idx": 0,
+                            "actor_name": "site",
+                            "wasm": "./actor_wasm_runtime_core.wasm",
+                            "sha256": "a6309517d47167bf62b89677048f057cab5cd12e2c822fa9f2df8688261cce4c",
+                            "needs_wir": true,
+                            "wir": "./actor-0.wir"
+                        }]
+                    }
+                }),
+            ),
+            (
+                "shared",
+                serde_json::json!({
+                    "actor_isolation": "shared",
+                    "actor_count": 1,
+                    "runtime_profile": "core",
+                    "runtime": {
+                        "actor_wasm": "./actor_wasm_runtime_core.wasm",
+                        "broker_wasm": "./fetch_broker_wasm.wasm",
+                        "wir": "./app.wir"
+                    }
+                }),
+            ),
+            (
+                "not_applicable",
+                serde_json::json!({
+                    "actor_isolation": "not_applicable",
+                    "actor_count": 0,
+                    "runtime_profile": "core",
+                    "runtime": {
+                        "actor_wasm": "./actor_wasm_runtime_core.wasm",
+                        "broker_wasm": "./fetch_broker_wasm.wasm"
+                    }
+                }),
+            ),
+        ];
+
+        for base in ["/", "/wodget/"] {
+            let opts = make_builder(base);
+            let builder = Builder {
+                repo: &repo,
+                options: &opts,
+                catalog: &catalog,
+                routes: BTreeMap::new(),
+                queue: Vec::new(),
+                backlinks: BTreeMap::new(),
+                anchors: BTreeMap::new(),
+                unlinked: BTreeSet::new(),
+            };
+            for (label, manifest_json) in &cases {
+                let bundle = AppBundle {
+                    files: BTreeMap::from([(
+                        "manifest.json".to_owned(),
+                        manifest_json.to_string().into_bytes(),
+                    )]),
+                    runtime_profile: "core".into(),
+                    prerendered: BTreeMap::new(),
+                };
+                let script = builder.app_host_script(&bundle).unwrap();
+                assert!(
+                    !script.contains("compileWasmUrl"),
+                    "{label} ({base}) host.js must never precompile opaque WebAssembly.Module"
+                );
+                assert!(
+                    !script.contains("WebAssembly.compile"),
+                    "{label} ({base}) host.js must pass verifiable Uint8Array bytes, not WebAssembly.Module"
+                );
+                assert!(
+                    script.contains(&format!(
+                        "fetchBytes('{base}runtime/fetch_broker_wasm.wasm')"
+                    )),
+                    "{label} ({base}) host.js must fetch verifiable broker bytes preserving base path"
+                );
+                assert!(
+                    script.contains(&format!("new URL('{base}app/', location.href).href")),
+                    "{label} ({base}) host.js must preserve non-root assetBase"
+                );
+            }
+        }
     }
 }

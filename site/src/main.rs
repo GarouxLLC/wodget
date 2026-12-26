@@ -4,11 +4,11 @@
 mod serve;
 
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
-use wodget::wasm::WasmManifest;
+use wodget::wasm::{ActorIsolationMode, WasmManifest};
 use wodget_site::flow;
 use wodget_site::playground;
 use wodget_site::repo::Repo;
@@ -107,15 +107,16 @@ fn arguments() -> Result<Arguments, String> {
 }
 
 /// Bundle entries the host page loads from the WASM-compiled site app:
-/// the binary WIR program, its stylesheet, the tree-shaken ES module DOM
-/// shell, declared assets such as fonts, and their licenses. `manifest.json`
-/// is published alongside them; inspection artifacts such as `modules.json`
-/// are omitted.
-fn published(path: &str) -> bool {
-    matches!(
-        path,
-        "app.wir" | "app.css" | "dom-shell.mjs" | "stream-swap.mjs"
-    ) || path.starts_with("licenses/")
+/// the manifest-declared portable WIR file(s) (`actor-0..N-1.wir` in
+/// `per_actor` mode or `app.wir` in `shared` mode), its stylesheet, the
+/// tree-shaken ES module DOM shell, optional streaming swap helper, declared
+/// assets such as fonts, and their licenses. `manifest.json` is published
+/// alongside them; shared runtime `.wasm` binaries (published once under
+/// `runtime/`) and inspection artifacts such as `modules.json` are omitted.
+fn published(path: &str, declared_wir: &BTreeSet<String>) -> bool {
+    declared_wir.contains(path)
+        || matches!(path, "app.css" | "dom-shell.mjs" | "stream-swap.mjs")
+        || path.starts_with("licenses/")
         || path.starts_with("assets/")
 }
 
@@ -133,15 +134,39 @@ fn read_bundle(directory: &Path, base: &str) -> Result<AppBundle, String> {
             ));
         }
     }
-    for required in ["app.wir", "app.css", "dom-shell.mjs"] {
+    if manifest.actor_isolation == Some(ActorIsolationMode::PerActor)
+        && (manifest.artifacts.contains_key("app.wir") || directory.join("app.wir").exists())
+    {
+        return Err("per_actor WASM app bundle unexpectedly contains aggregate app.wir".into());
+    }
+    let declared_wir = site::declared_wir_paths(&manifest)?;
+    let declared_wir_set: BTreeSet<String> = declared_wir.iter().cloned().collect();
+    for required in ["app.css", "dom-shell.mjs"] {
         if !manifest.artifacts.contains_key(required) {
             return Err(format!("compiled app bundle has no {required}"));
+        }
+    }
+    for wir in &declared_wir {
+        if !manifest.artifacts.contains_key(wir) {
+            return Err(format!(
+                "compiled app bundle manifest has no digest for {wir}"
+            ));
+        }
+    }
+    if let Some(modules) = manifest.runtime.actor_modules.as_deref() {
+        for module in modules {
+            if !site::is_valid_sha256_hex(&module.sha256) {
+                return Err(format!(
+                    "compiled app actor_module `{}` has invalid sha256 digest",
+                    module.actor_name
+                ));
+            }
         }
     }
     let entries: Vec<_> = manifest
         .artifacts
         .iter()
-        .filter(|(path, _)| published(path))
+        .filter(|(path, _)| published(path, &declared_wir_set))
         .collect();
     let total: usize = manifest_bytes.len() + entries.iter().map(|(_, d)| d.bytes).sum::<usize>();
     if total > BUNDLE_BYTES {
@@ -201,6 +226,7 @@ fn prerender_app_routes(
                 dom_prefix: page.dom_prefix,
                 root_html: page.root_html,
                 replay_json: page.replay_json,
+                per_actor_replay_json: page.per_actor_replay_json,
             },
         );
     }
@@ -258,7 +284,7 @@ fn load_runtimes(root: &Path, runtime_dir: Option<&Path>) -> Result<WasmRuntimes
 /// Point a compiled `play/*` demo's `manifest.json` runtime URLs to the shared
 /// site `{base}runtime/` binaries instead of duplicating `.wasm` files per demo.
 fn point_demo_to_shared_runtime(destination: &Path, base: &str, name: &str) -> Result<(), String> {
-    for required in ["index.html", "app.wir", "dom-shell.mjs", "manifest.json"] {
+    for required in ["index.html", "dom-shell.mjs", "manifest.json"] {
         if !destination.join(required).is_file() {
             return Err(format!("compile-wasm wrote no {required} for play/{name}"));
         }
@@ -275,17 +301,73 @@ fn point_demo_to_shared_runtime(destination: &Path, base: &str, name: &str) -> R
         fs::read(&manifest_path).map_err(|e| format!("{}: {e}", manifest_path.display()))?;
     let mut manifest: WasmManifest = serde_json::from_slice(&manifest_bytes)
         .map_err(|e| format!("{}: {e}", manifest_path.display()))?;
-    let actor_file = if manifest.needs_doc_engine || manifest.runtime_profile == "full" {
-        "actor_wasm_runtime.wasm"
-    } else {
-        "actor_wasm_runtime_core.wasm"
-    };
+    if manifest.actor_isolation == Some(ActorIsolationMode::PerActor)
+        && destination.join("app.wir").exists()
+    {
+        return Err(format!(
+            "compile-wasm unexpectedly wrote aggregate app.wir for per_actor play/{name}"
+        ));
+    }
+    let declared_wir = site::declared_wir_paths(&manifest)
+        .map_err(|e| format!("play/{name} manifest WIR validation failed: {e}"))?;
+    for wir in &declared_wir {
+        if !destination.join(wir).is_file() {
+            return Err(format!("compile-wasm wrote no {wir} for play/{name}"));
+        }
+        if !manifest.artifacts.contains_key(wir) {
+            return Err(format!(
+                "play/{name} manifest has no artifact digest for {wir}"
+            ));
+        }
+    }
+    let fallback_full = manifest.needs_doc_engine || manifest.runtime_profile == "full";
+    let actor_file = site::runtime_wasm_filename(&manifest.runtime.actor_wasm, fallback_full);
     manifest.runtime.actor_wasm = format!("{base}runtime/{actor_file}");
     manifest.runtime.broker_wasm = format!("{base}runtime/fetch_broker_wasm.wasm");
+    if let Some(modules) = manifest.runtime.actor_modules.as_mut() {
+        for mod_ref in modules.iter_mut() {
+            if !site::is_valid_sha256_hex(&mod_ref.sha256) {
+                return Err(format!(
+                    "play/{name} actor_module `{}` has invalid sha256 digest",
+                    mod_ref.actor_name
+                ));
+            }
+            let mod_file = site::runtime_wasm_filename(&mod_ref.wasm, fallback_full);
+            mod_ref.wasm = format!("{base}runtime/{mod_file}");
+        }
+    }
+    for local_runtime in [
+        "actor_wasm_runtime_core.wasm",
+        "actor_wasm_runtime.wasm",
+        "fetch_broker_wasm.wasm",
+    ] {
+        let local_path = destination.join(local_runtime);
+        if local_path.is_file() {
+            fs::remove_file(&local_path)
+                .map_err(|e| format!("cannot remove duplicated {}: {e}", local_path.display()))?;
+        }
+    }
     let updated = serde_json::to_string_pretty(&manifest)
         .map_err(|e| format!("failed to serialize {}: {e}", manifest_path.display()))?
         + "\n";
     fs::write(&manifest_path, updated).map_err(|e| format!("{}: {e}", manifest_path.display()))
+}
+
+/// Stage the loaded shared runtime `.wasm` binaries into a single directory so
+/// compiler invocations can pin the exact SHA-256 digests of the binaries this
+/// build publishes under `runtime/`.
+fn stage_runtimes(runtimes: &WasmRuntimes) -> Result<PathBuf, String> {
+    let dir = std::env::temp_dir().join(format!("wodget-site-runtimes-{}", std::process::id()));
+    fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    for (name, bytes) in [
+        ("actor_wasm_runtime_core.wasm", &runtimes.actor_core),
+        ("actor_wasm_runtime.wasm", &runtimes.actor_full),
+        ("fetch_broker_wasm.wasm", &runtimes.broker),
+    ] {
+        let target = dir.join(name);
+        fs::write(&target, bytes).map_err(|e| format!("{}: {e}", target.display()))?;
+    }
+    Ok(dir)
 }
 
 /// Compile the site app (`site/app/`) with the real `providers-compile` CLI in
@@ -349,6 +431,7 @@ fn write_tree<'a, T: AsRef<[u8]> + 'a>(
 /// so static guide pages can show it running beside its source.
 fn compile_component_demos(
     arguments: &Arguments,
+    runtime_dir: &Path,
     modules: &BTreeMap<String, String>,
     assets: &BTreeMap<String, Vec<u8>>,
 ) -> Result<(), String> {
@@ -356,6 +439,7 @@ fn compile_component_demos(
         let (source, policy) = playground::demo_app(entry);
         compile_standalone(
             arguments,
+            runtime_dir,
             modules,
             assets,
             BTreeMap::new(),
@@ -370,6 +454,7 @@ fn compile_component_demos(
 /// the static overview.
 fn compile_flow_example(
     arguments: &Arguments,
+    runtime_dir: &Path,
     modules: &BTreeMap<String, String>,
     assets: &BTreeMap<String, Vec<u8>>,
     outputs: &flow::Outputs,
@@ -386,6 +471,7 @@ fn compile_flow_example(
     ]);
     compile_standalone(
         arguments,
+        runtime_dir,
         modules,
         assets,
         siblings,
@@ -398,6 +484,7 @@ fn compile_flow_example(
 /// the demo assets and `extra` files beside it into `play/NAME/`.
 fn compile_standalone(
     arguments: &Arguments,
+    runtime_dir: &Path,
     modules: &BTreeMap<String, String>,
     assets: &BTreeMap<String, Vec<u8>>,
     extra: BTreeMap<String, String>,
@@ -419,6 +506,7 @@ fn compile_standalone(
             .split('/')
             .fold(arguments.out.join("play"), |p, s| p.join(s));
         let path = |p: &Path| p.to_string_lossy().into_owned();
+        let runtime_dir_flag = format!("--runtime-dir={}", path(runtime_dir));
         run_compiler(
             &arguments.compiler,
             &arguments.root,
@@ -426,6 +514,7 @@ fn compile_standalone(
                 "--root",
                 &path(&work),
                 "--target-profile=web-uix-1",
+                &runtime_dir_flag,
                 &format!("--application-base={}play/{name}/", arguments.options.base),
                 "compile-wasm",
                 &path(&work.join("app.wodget")),
@@ -498,6 +587,7 @@ fn run_check(compiler: &Path, dir: &Path, args: &[&str]) -> Result<flow::Run, St
 
 fn compile_app(
     arguments: &Arguments,
+    runtime_dir: &Path,
     modules: &BTreeMap<String, String>,
     assets: &BTreeMap<String, Vec<u8>>,
     check_output: &str,
@@ -547,6 +637,7 @@ fn compile_app(
         let path = |p: &Path| p.to_string_lossy().into_owned();
         let file = |name: &str| path(&input_dir.join(name));
         let base_flag = format!("--application-base={}", arguments.options.base);
+        let runtime_dir_flag = format!("--runtime-dir={}", path(runtime_dir));
         let report = run_compiler(
             &arguments.compiler,
             root,
@@ -554,6 +645,9 @@ fn compile_app(
                 "--root",
                 &path(&input_dir),
                 "--target-profile=web-uix-1",
+                "--limit=text_bytes=65536",
+                "--value-profile=complete",
+                &runtime_dir_flag,
                 &base_flag,
                 "--target=wasm",
                 "--embed",
@@ -636,85 +730,110 @@ fn build(arguments: &Arguments) -> Result<(), String> {
         ));
     }
     let runtimes = load_runtimes(root, arguments.runtime_dir.as_deref())?;
-    // Hello World is checked against its flow contract, so the published
-    // output reports the contract's rule as checked.
-    let hello = &DEMOS[0];
-    let contract_flag = format!("--flow-contract={}", hello.contract);
-    let check_output = run_compiler(
-        &arguments.compiler,
-        root,
-        &[&contract_flag, "check", hello.source, hello.policy],
-    )?;
-    let flow_outputs = check_flow_edits(arguments)?;
-    let modules = load_modules(root)?;
-    let assets = load_assets(root)?;
-    let repo = Repo::new(root);
-    let catalog = site::Catalog::read(&repo)?;
-    let app = compile_app(
-        arguments,
-        &modules,
-        &assets,
-        &check_output,
-        &flow_outputs,
-        &catalog,
-    )?;
-    let site = site::build(
-        &repo,
-        &arguments.options,
-        &Demo {
-            check_output,
-            app,
-            wasm,
-            runtimes,
-            catalog,
-        },
-    )?;
-
-    prepare_output(&arguments.out, root)?;
-    for (path, bytes) in &site.files {
-        let target = path
-            .split('/')
-            .fold(arguments.out.clone(), |p, s| p.join(s));
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
-        }
-        fs::write(&target, bytes).map_err(|e| format!("{}: {e}", target.display()))?;
-    }
-    for demo in DEMOS {
-        let destination = arguments.out.join("play").join(demo.name);
-        let base = format!(
-            "--application-base={}play/{}/",
-            arguments.options.base, demo.name
-        );
-        let destination_arg = destination.to_string_lossy().into_owned();
-        run_compiler(
+    let staged_runtime_dir = if arguments.runtime_dir.is_none() {
+        Some(stage_runtimes(&runtimes)?)
+    } else {
+        None
+    };
+    let effective_runtime_dir = arguments
+        .runtime_dir
+        .as_deref()
+        .or(staged_runtime_dir.as_deref())
+        .expect("runtime dir staged or provided");
+    let result = (|| {
+        // Hello World is checked against its flow contract, so the published
+        // output reports the contract's rule as checked.
+        let hello = &DEMOS[0];
+        let contract_flag = format!("--flow-contract={}", hello.contract);
+        let check_output = run_compiler(
             &arguments.compiler,
             root,
-            &[
-                &base,
-                "compile-wasm",
-                demo.source,
-                demo.policy,
-                &destination_arg,
-            ],
+            &[&contract_flag, "check", hello.source, hello.policy],
         )?;
-        point_demo_to_shared_runtime(&destination, &arguments.options.base, demo.name)?;
-    }
-    compile_component_demos(arguments, &modules, &assets)?;
-    compile_flow_example(arguments, &modules, &assets, &flow_outputs)?;
-    println!(
-        "Wrote {} site files and {} compiled example(s) to {}.",
-        site.files.len(),
-        DEMOS.len() + wodget_site::components::ENTRIES.len() + 1,
-        arguments.out.display()
-    );
-    if !site.unlinked.is_empty() {
+        let flow_outputs = check_flow_edits(arguments)?;
+        let modules = load_modules(root)?;
+        let assets = load_assets(root)?;
+        let repo = Repo::new(root);
+        let catalog = site::Catalog::read(&repo)?;
+        let app = compile_app(
+            arguments,
+            effective_runtime_dir,
+            &modules,
+            &assets,
+            &check_output,
+            &flow_outputs,
+            &catalog,
+        )?;
+        let site = site::build(
+            &repo,
+            &arguments.options,
+            &Demo {
+                check_output,
+                app,
+                wasm,
+                runtimes,
+                catalog,
+            },
+        )?;
+
+        prepare_output(&arguments.out, root)?;
+        for (path, bytes) in &site.files {
+            let target = path
+                .split('/')
+                .fold(arguments.out.clone(), |p, s| p.join(s));
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+            }
+            fs::write(&target, bytes).map_err(|e| format!("{}: {e}", target.display()))?;
+        }
+        let runtime_dir_flag = format!("--runtime-dir={}", effective_runtime_dir.display());
+        for demo in DEMOS {
+            let destination = arguments.out.join("play").join(demo.name);
+            let base = format!(
+                "--application-base={}play/{}/",
+                arguments.options.base, demo.name
+            );
+            let destination_arg = destination.to_string_lossy().into_owned();
+            run_compiler(
+                &arguments.compiler,
+                root,
+                &[
+                    &runtime_dir_flag,
+                    &base,
+                    "compile-wasm",
+                    demo.source,
+                    demo.policy,
+                    &destination_arg,
+                ],
+            )?;
+            point_demo_to_shared_runtime(&destination, &arguments.options.base, demo.name)?;
+        }
+        compile_component_demos(arguments, effective_runtime_dir, &modules, &assets)?;
+        compile_flow_example(
+            arguments,
+            effective_runtime_dir,
+            &modules,
+            &assets,
+            &flow_outputs,
+        )?;
         println!(
-            "{} repository path(s) are shown without links because no --repository URL was given.",
-            site.unlinked.len()
+            "Wrote {} site files and {} compiled example(s) to {}.",
+            site.files.len(),
+            DEMOS.len() + wodget_site::components::ENTRIES.len() + 1,
+            arguments.out.display()
         );
+        if !site.unlinked.is_empty() {
+            println!(
+                "{} repository path(s) are shown without links because no --repository URL was given.",
+                site.unlinked.len()
+            );
+        }
+        Ok(())
+    })();
+    if let Some(dir) = staged_runtime_dir {
+        let _ = fs::remove_dir_all(&dir);
     }
-    Ok(())
+    result
 }
 
 fn main() -> ExitCode {
@@ -733,5 +852,135 @@ fn main() -> ExitCode {
             eprintln!("{message}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn point_demo_to_shared_runtime_rewrites_per_actor_modules_preserving_digests() {
+        let dir =
+            std::env::temp_dir().join(format!("wodget-site-demo-rewrite-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let source = r#"app "Demo" {
+  layout workspace;
+  actor a {
+    state n: number = 1;
+    view { <p>{n}</p> }
+  }
+  actor b {
+    state m: number = 2;
+    view { <p>{m}</p> }
+  }
+}
+"#;
+        let policy = wodget::check::Policy::from_json(
+            r#"{"schema_version":3,"data":{},"capabilities":{},"actors":{"a":{"reads":[],"uses":[]},"b":{"reads":[],"uses":[]}}}"#,
+        )
+        .unwrap();
+        let bundle = wodget::wasm::compile_wasm(
+            source,
+            &policy,
+            wodget::web::profile::Profile::Uix1,
+            &wodget::wasm::WasmEmitOptions::default(),
+        )
+        .unwrap();
+        let original_digests: Vec<String> = bundle
+            .manifest
+            .runtime
+            .actor_modules
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|m| m.sha256.clone())
+            .collect();
+        bundle.write_to(&dir).unwrap();
+        // Simulate local runtime copies placed by `--runtime-dir`.
+        fs::write(dir.join("actor_wasm_runtime_core.wasm"), b"\0asm").unwrap();
+        fs::write(dir.join("fetch_broker_wasm.wasm"), b"\0asm").unwrap();
+
+        point_demo_to_shared_runtime(&dir, "/wodget/", "demo").unwrap();
+
+        assert!(!dir.join("app.wir").exists());
+        assert!(dir.join("actor-0.wir").is_file());
+        assert!(dir.join("actor-1.wir").is_file());
+        assert!(!dir.join("actor_wasm_runtime_core.wasm").exists());
+        assert!(!dir.join("fetch_broker_wasm.wasm").exists());
+
+        let rewritten: WasmManifest =
+            serde_json::from_slice(&fs::read(dir.join("manifest.json")).unwrap()).unwrap();
+        assert_eq!(
+            rewritten.actor_isolation,
+            Some(ActorIsolationMode::PerActor)
+        );
+        assert_eq!(
+            rewritten.runtime.actor_wasm,
+            "/wodget/runtime/actor_wasm_runtime_core.wasm"
+        );
+        assert_eq!(
+            rewritten.runtime.broker_wasm,
+            "/wodget/runtime/fetch_broker_wasm.wasm"
+        );
+        let modules = rewritten.runtime.actor_modules.as_ref().unwrap();
+        assert_eq!(modules.len(), 2);
+        for (i, m) in modules.iter().enumerate() {
+            assert_eq!(m.wasm, "/wodget/runtime/actor_wasm_runtime_core.wasm");
+            assert_eq!(m.sha256, original_digests[i]);
+            assert!(site::is_valid_sha256_hex(&m.sha256));
+        }
+
+        // Reject stray app.wir inside a per_actor bundle directory.
+        fs::write(dir.join("app.wir"), b"stale").unwrap();
+        assert!(point_demo_to_shared_runtime(&dir, "/wodget/", "demo").is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_bundle_publishes_only_manifest_declared_wir_slices_and_rejects_stray_app_wir() {
+        let dir =
+            std::env::temp_dir().join(format!("wodget-site-read-bundle-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let source = r#"app "BundleTest" {
+  layout workspace;
+  actor site {
+    state count: number = 0;
+    view { <p>{count}</p> }
+  }
+}
+"#;
+        let policy = wodget::check::Policy::from_json(
+            r#"{"schema_version":3,"data":{},"capabilities":{},"actors":{"site":{"reads":[],"uses":[]}}}"#,
+        )
+        .unwrap();
+        let bundle = wodget::wasm::compile_wasm(
+            source,
+            &policy,
+            wodget::web::profile::Profile::Uix1,
+            &wodget::wasm::WasmEmitOptions {
+                embed: true,
+                enable_ssr: true,
+                ..wodget::wasm::WasmEmitOptions::default()
+            },
+        )
+        .unwrap();
+        bundle.write_to(&dir).unwrap();
+
+        let app = read_bundle(&dir, "/").unwrap();
+        assert!(app.files.contains_key("manifest.json"));
+        assert!(app.files.contains_key("actor-0.wir"));
+        assert!(app.files.contains_key("app.css"));
+        assert!(app.files.contains_key("dom-shell.mjs"));
+        assert!(!app.files.contains_key("app.wir"));
+        assert!(!app.files.contains_key("actor_wasm_runtime_core.wasm"));
+        assert!(!app.files.contains_key("fetch_broker_wasm.wasm"));
+        assert!(app.prerendered.contains_key("index.html"));
+        assert!(app.prerendered["index.html"].replay_json.is_none());
+
+        // Stray app.wir on disk in a per_actor bundle must be rejected.
+        fs::write(dir.join("app.wir"), b"stale").unwrap();
+        assert!(read_bundle(&dir, "/").is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

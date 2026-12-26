@@ -12,8 +12,8 @@ description = "Wodget compiler entry point for WebAssembly (WASI) hosts"
 # wasm-bindgen and no hand-written exports.
 [dependencies]
 wodget = { path = "../..", default-features = false }
-serde = { version = "=1.0.228", features = ["derive"] }
-serde_json = { version = "=1.0.149", features = ["arbitrary_precision"] }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = { version = "=1.0.151", features = ["arbitrary_precision"] }
 
 [lints.rust]
 unsafe_code = "forbid"

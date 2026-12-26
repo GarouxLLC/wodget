@@ -1081,6 +1081,7 @@ fn execute_option_b_run(
                 }
                 EffectIntent::RelayStoreWrite {
                     actor_idx,
+                    tx_id: _,
                     capability,
                     store,
                     field,

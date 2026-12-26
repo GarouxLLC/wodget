@@ -43,6 +43,8 @@
     "port_role_partitions_source_and_sink",
     "walk_type_path",
     "walk_type_path_sound",
+    "walk_type_path_complete",
+    "walk_type_path_err_justified",
     "resolve_source_endpoint",
     "resolve_sink_endpoint",
     "check_builder_slice",
@@ -57,7 +59,7 @@
     "Not a release acceptance report",
     "Typed-IR lowering soundness, endpoint completeness, and end-to-end exclusion remain conditional on explicit unproved premises L-A1..L-A3 and W-A1..W-A5 / F-A1..F-A6",
     "Compiler frontend parsing/type-checking, Rust adapter conversions, WASM/JS codegen refinement, and unmodeled browser side channels remain unproved",
-    "FL-03 (resolve.rs: port_role, walk_type_path, resolve_source_endpoint, resolve_sink_endpoint) is called unconditionally in production src/flow_contract/analysis.rs over the interned admitted schema graph and full PlaceTable",
+    "FL-03 (resolve.rs: port_role, walk_type_path, resolve_source_endpoint, resolve_sink_endpoint) is used in production src/flow_contract/analysis.rs via direct port_role calls and cache-miss calls to resolve_source_endpoint, resolve_sink_endpoint, and walk_type_path over the single per-analysis immutable interned admitted schema graph TypeTable (including recursive schemas, without synthetic unrolling) and full un-prefiltered PlaceTable (without PlaceTable cloning); bounded per-analysis BTreeMap cache hits (validated_paths and resolved_{source,sink,site,effect}_nodes capped at flow_contract_nodes()), empty-path PlaceTable probes for already-validated paths, unseen-endpoint walk_type_path checks, encode_path/decode_path conversion, and Rust adapter Seed/(NodeId, Vec<Seg>) reconstruction are not formally proved and remain under L-A2",
     "FL-01, FL-02, and FS-01 are verified on the self-contained reference model (CoreExpr/CoreStmt/vm_core) and have NOT yet replaced production src/flow_contract/lower.rs or unified their graph definitions with crates/flow-kernel-checked/",
     "Browser correspondence and remaining release gates are separate requirements"
   ],
@@ -131,14 +133,56 @@
     {
       "name": "resolve-walk-depth-bound",
       "file": "resolve.rs",
-      "needle": "    if path.len() > types.max_depth {\n        return WalkResult::Err(WalkError::DepthExceeded);\n    }",
-      "replacement": "    if false {\n        return WalkResult::Err(WalkError::DepthExceeded);\n    }"
+      "needle": "    if path.len() > types.max_depth {\n        proof {\n            if type_table_well_formed(types) {\n                walk_type_path_err_justified(types, root_ty, path@);\n            }\n        }\n        return WalkResult::Err(WalkError::DepthExceeded);\n    }",
+      "replacement": "    if false {\n        proof {\n            if type_table_well_formed(types) {\n                walk_type_path_err_justified(types, root_ty, path@);\n            }\n        }\n        return WalkResult::Err(WalkError::DepthExceeded);\n    }"
     },
     {
       "name": "resolve-source-site-match",
       "file": "resolve.rs",
       "needle": "                if entry.site_id == *site_id {\n                    let ghost old_seeds = seeds@;",
       "replacement": "                if true {\n                    let ghost old_seeds = seeds@;"
+    },
+    {
+      "name": "resolve-always-reject-valid-path",
+      "file": "resolve.rs",
+      "needle": "                                    match walk_type_path(types, entry.root_ty, path) {\n                                        WalkResult::Ok(_) => {\n                                            last_valid_root = Some(entry.root_ty);\n                                        }\n                                        WalkResult::Err(_) => {\n                                            proof {\n                                                assert(places.ports@[i as int].cap_id == *cap_id);",
+      "replacement": "                                    match walk_type_path(types, entry.root_ty, path) {\n                                        WalkResult::Ok(_) => {\n                                            return SourceResolution::Rejected;\n                                        }\n                                        WalkResult::Err(_) => {\n                                            proof {\n                                                assert(places.ports@[i as int].cap_id == *cap_id);"
+    },
+    {
+      "name": "resolve-unseen-despite-matching-places",
+      "file": "resolve.rs",
+      "needle": "            if probes.is_empty() {\n                proof {\n                    assert forall|k: int| 0 <= k < places.requests@.len()",
+      "replacement": "            if true {\n                proof {\n                    assert forall|k: int| 0 <= k < places.requests@.len()"
+    },
+    {
+      "name": "resolve-omit-matching-actor",
+      "file": "resolve.rs",
+      "needle": "                if entry.cap_id == *cap_id && lifecycle_port_equal(entry.port, *port) {",
+      "replacement": "                if i > 0 && entry.cap_id == *cap_id && lifecycle_port_equal(entry.port, *port) {"
+    },
+    {
+      "name": "resolve-wrong-root-type",
+      "file": "resolve.rs",
+      "needle": "                                    match walk_type_path(types, entry.root_ty, path) {\n                                        WalkResult::Ok(_) => {\n                                            last_valid_root = Some(entry.root_ty);\n                                        }\n                                        WalkResult::Err(_) => {\n                                            proof {\n                                                assert(places.requests@[i as int].cap_id == *cap_id);",
+      "replacement": "                                    match walk_type_path(types, 0, path) {\n                                        WalkResult::Ok(_) => {\n                                            last_valid_root = Some(entry.root_ty);\n                                        }\n                                        WalkResult::Err(_) => {\n                                            proof {\n                                                assert(places.requests@[i as int].cap_id == *cap_id);"
+    },
+    {
+      "name": "resolve-alter-field-identity",
+      "file": "resolve.rs",
+      "needle": "            (CoreType::Record(fields), Segment::Field(fid)) => match lookup_pair(fields, fid) {",
+      "replacement": "            (CoreType::Record(fields), Segment::Field(fid)) => match lookup_pair(fields, fid ^ 1) {"
+    },
+    {
+      "name": "resolve-accept-invalid-path",
+      "file": "resolve.rs",
+      "needle": "                None => {\n                    proof {\n                        if type_table_well_formed(types) {\n                            walk_type_path_err_justified(types, root_ty, path@);\n                        }\n                    }\n                    return WalkResult::Err(WalkError::UnknownField);\n                }",
+      "replacement": "                None => cur,"
+    },
+    {
+      "name": "resolve-wrong-terminal-type",
+      "file": "resolve.rs",
+      "needle": "    WalkResult::Ok(cur)\n}",
+      "replacement": "    WalkResult::Ok(root_ty)\n}"
     },
     {
       "name": "compose-reject-overflow",

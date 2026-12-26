@@ -39,18 +39,20 @@ use crate::{
         validate_and_prepare_credential_headers,
     },
     stream::{
-        BrokerRelayOps, EffectDisposition, MAX_SSR_DEADLINE_MS, MAX_SSR_REPLAY_STEPS_CRATE,
-        OpenedBrokerCall, OptionBActorPool, PendingB06StoreWrite, PreparedBundle, ReplayEntry,
-        SsrBundle, SsrRequest, SsrStreamReport, admit_error_replay, build_canonical_query_request,
-        build_ssr_context_for_bases, clamp_remaining_budget, classify_wire_op_kind,
-        deliver_denied_effect, deliver_error_effect, finalize_trusted_host_outcome,
-        find_actor_grant, find_approved_cap, find_approved_trust, format_final_chunk,
-        format_per_actor_replay_scripts, format_shell_chunk, format_swap_only_chunk_string,
-        format_update_chunk_string, is_actor_host_op_authorized, is_option_b_per_actor,
-        is_safe_dom_prefix, is_ssr_deferred_host_adapter, parse_route_url, resolve_actor_name,
-        resolve_binding_name, resolve_page_csp, route_response_limit,
-        serialized_replay_entries_bytes, transition_effect_disposition,
-        transition_effect_disposition_for, validate_actor_chunks_attribution, validate_wir_header,
+        BrokerRelayOps, EffectDisposition, MAX_ACTOR_REPLAY_STEPS_CRATE, MAX_SSR_DEADLINE_MS,
+        MAX_SSR_REPLAY_STEPS_CRATE, OpenedBrokerCall, OptionBActorPool, PoppedPendingEffect,
+        PreparedBundle, ReplayAccountingMode, ReplayEntry, SsrBundle, SsrRequest, SsrStreamReport,
+        admit_error_replay, admit_per_actor_error_replay, base_per_actor_replay_framing_bytes,
+        build_canonical_query_request, build_ssr_context_for_bases, clamp_remaining_budget,
+        classify_wire_op_kind, deliver_denied_effect, deliver_error_effect,
+        finalize_trusted_host_outcome, find_actor_grant, find_approved_cap, find_approved_trust,
+        format_final_chunk, format_per_actor_replay_scripts_with_observer, format_shell_chunk,
+        format_swap_only_chunk_string, format_update_chunk_string, is_actor_host_op_authorized,
+        is_non_deferrable_error_code, is_option_b_per_actor, is_safe_dom_prefix,
+        is_ssr_deferred_host_adapter, parse_route_url, resolve_actor_name, resolve_binding_name,
+        resolve_page_csp, route_response_limit, serialized_option_a_replay_script_bytes,
+        transition_effect_disposition, transition_effect_disposition_for,
+        validate_actor_chunks_attribution, validate_wir_header,
     },
     transport::{
         SsrHttpOutcome, SsrHttpRequest, SsrHttpResponse, SsrQueryOutcome, SsrQueryRequest,
@@ -91,7 +93,9 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use wodget::wasm::{CapabilityBindingEntry, NeutralResponseRule, RouteRule, WasmManifest};
+use wodget::wasm::{
+    ActorIsolationMode, CapabilityBindingEntry, NeutralResponseRule, RouteRule, WasmManifest,
+};
 
 const DEFAULT_MAX_ASYNC_CONCURRENCY: usize = 16;
 
@@ -733,6 +737,13 @@ impl Drop for AcquirePermitFuture {
 
 /// Executor-agnostic asynchronous output sink for chunked SSR streaming.
 pub trait AsyncSsrOutput: Send {
+    /// Observe the exact escaped JSON text before writing a replay batch.
+    /// Discard observations on failure. Only a successful terminal report
+    /// establishes completion. Never share replay contents across documents.
+    fn replay_batch(&mut self, _dom_prefix: &str, _json: &str) -> io::Result<()> {
+        Ok(())
+    }
+
     /// Writes one framed HTML/template/replay chunk with async backpressure.
     fn write_chunk<'a>(
         &'a mut self,
@@ -1718,8 +1729,8 @@ impl<B: BrokerEngine> OwnedBrokerSession<B> {
         self.broker.begin_relay_drain()
     }
 
-    fn route_store_write(&mut self, payload: &[u8]) -> (i32, Vec<u8>) {
-        self.broker.route_store_write(payload)
+    fn route_store_write_batch(&mut self, payload: &[u8]) -> (i32, Vec<u8>) {
+        self.broker.route_store_write_batch(payload)
     }
 }
 
@@ -1735,10 +1746,10 @@ impl<B: BrokerEngine> BrokerRelayOps for LockedBrokerRelayOps<'_, B> {
         }
     }
 
-    fn route_store_write(&mut self, payload: &[u8]) -> (i32, Vec<u8>) {
+    fn route_store_write_batch(&mut self, payload: &[u8]) -> (i32, Vec<u8>) {
         match self.broker.lock() {
-            Ok(mut b) => b.route_store_write(payload),
-            Err(_) => (0, vec![0]),
+            Ok(mut b) => b.route_store_write_batch(payload),
+            Err(_) => (0, vec![0; 9]),
         }
     }
 
@@ -2857,7 +2868,9 @@ async fn flush_async_update_chunk<O: AsyncSsrOutput + ?Sized>(
         return Ok(0);
     }
     let (out, replay_bytes) =
-        format_update_chunk_string(manifest, dom_prefix, chunks, replay_entries)?;
+        format_update_chunk_string(manifest, dom_prefix, chunks, replay_entries, |json| {
+            output.replay_batch(dom_prefix, json)
+        })?;
     let out_len = out.len();
     output.write_chunk(out.into_bytes()).await?;
     output.flush().await?;
@@ -3262,7 +3275,7 @@ where
                     operation,
                     body_json,
                 } => {
-                    if replay_steps >= MAX_SSR_REPLAY_STEPS_CRATE {
+                    if replay_steps >= MAX_ACTOR_REPLAY_STEPS_CRATE {
                         break;
                     }
                     if let Some(host_op) = bundle.manifest.host_ops.get(&operation) {
@@ -3671,7 +3684,7 @@ where
                                 continue;
                             }
                             if loop_guard.active_queries.len() + loop_guard.queued_queries.len()
-                                >= MAX_SSR_REPLAY_STEPS_CRATE
+                                >= MAX_ACTOR_REPLAY_STEPS_CRATE
                             {
                                 let _ =
                                     loop_guard.transition(effect_id, EffectDisposition::Deferred);
@@ -3788,7 +3801,7 @@ where
                                 continue;
                             }
                             if loop_guard.active_queries.len() + loop_guard.queued_queries.len()
-                                >= MAX_SSR_REPLAY_STEPS_CRATE
+                                >= MAX_ACTOR_REPLAY_STEPS_CRATE
                             {
                                 let _ =
                                     loop_guard.transition(effect_id, EffectDisposition::Deferred);
@@ -3856,7 +3869,7 @@ where
                                 continue;
                             }
                             if loop_guard.active_queries.len() + loop_guard.queued_queries.len()
-                                >= MAX_SSR_REPLAY_STEPS_CRATE
+                                >= MAX_ACTOR_REPLAY_STEPS_CRATE
                             {
                                 let _ =
                                     loop_guard.transition(effect_id, EffectDisposition::Deferred);
@@ -4002,7 +4015,7 @@ where
             }
         }
 
-        if replay_steps >= MAX_SSR_REPLAY_STEPS_CRATE {
+        if replay_steps >= MAX_ACTOR_REPLAY_STEPS_CRATE {
             report.queries_cancelled += loop_guard.cancel_all(EffectDisposition::Cancelled);
             break;
         }
@@ -4236,6 +4249,7 @@ where
                             );
                             let Some((replay, delivered_msg)) = admit_error_replay(
                                 &base_req.resource_admission,
+                                &base_req.dom_prefix,
                                 emitted_replay_bytes,
                                 effect_id,
                                 actor_idx,
@@ -4305,8 +4319,10 @@ where
                             code: None,
                             message: None,
                         };
-                        let exact_replay_bytes =
-                            serialized_replay_entries_bytes(std::slice::from_ref(&replay))?;
+                        let exact_replay_bytes = serialized_option_a_replay_script_bytes(
+                            &base_req.dom_prefix,
+                            std::slice::from_ref(&replay),
+                        )?;
                         let raw_payload = replay.payload.as_deref().unwrap_or("");
                         if base_req
                             .resource_admission
@@ -4407,6 +4423,7 @@ where
                             let err_msg = format!("actor_deliver_response failed (rc={rc})");
                             let Some((err_replay, delivered_msg)) = admit_error_replay(
                                 &base_req.resource_admission,
+                                &base_req.dom_prefix,
                                 emitted_replay_bytes,
                                 effect_id,
                                 replay.actor,
@@ -4482,6 +4499,7 @@ where
                             );
                             let Some((replay, delivered_msg)) = admit_error_replay(
                                 &base_req.resource_admission,
+                                &base_req.dom_prefix,
                                 emitted_replay_bytes,
                                 effect_id,
                                 actor_idx,
@@ -4551,8 +4569,10 @@ where
                             code: None,
                             message: None,
                         };
-                        let exact_replay_bytes =
-                            serialized_replay_entries_bytes(std::slice::from_ref(&replay))?;
+                        let exact_replay_bytes = serialized_option_a_replay_script_bytes(
+                            &base_req.dom_prefix,
+                            std::slice::from_ref(&replay),
+                        )?;
                         let raw_payload = replay.payload.as_deref().unwrap_or("");
                         if base_req
                             .resource_admission
@@ -4657,6 +4677,7 @@ where
                             let err_msg = format!("actor_deliver_tagged_response failed (rc={rc})");
                             let Some((err_replay, delivered_msg)) = admit_error_replay(
                                 &base_req.resource_admission,
+                                &base_req.dom_prefix,
                                 emitted_replay_bytes,
                                 effect_id,
                                 replay.actor,
@@ -4723,6 +4744,7 @@ where
                         }
                         let Some((replay, delivered_msg)) = admit_error_replay(
                             &base_req.resource_admission,
+                            &base_req.dom_prefix,
                             emitted_replay_bytes,
                             effect_id,
                             actor_idx,
@@ -4996,13 +5018,46 @@ where
     )?;
     if let Some(relay_bytes) = prepared.broker_init_relays_bytes() {
         broker_sess.init_relays(relay_bytes)?;
+    } else if bundle.manifest.actor_isolation == Some(ActorIsolationMode::PerActor) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "ACTOR_ISOLATION_MISMATCH: per_actor mode requires manifest.relays",
+        ));
     }
     let owned_broker = Arc::new(Mutex::new(broker_sess));
     let mut loop_guard =
         OptionBAsyncLoopGuard::new(Arc::clone(&owned_broker), req.cancellation.clone());
 
     // 2. Instantiate fresh per-actor isolated runtime pool (`aInst[0..N-1]`).
-    let mut pool = OptionBActorPool::instantiate(bundle, &resolved_page, &base_req.dom_prefix)?;
+    let mut pool = OptionBActorPool::instantiate(
+        bundle,
+        &resolved_page,
+        &base_req.dom_prefix,
+        prepared.relay_meta(),
+    )?;
+
+    // 2b. Admit mandatory per-actor replay `<script>` framing BEFORE mounting
+    //     or writing the first irreversible shell chunk (Finding 5).
+    let base_replay_bytes =
+        base_per_actor_replay_framing_bytes(&base_req.dom_prefix, pool.actors.len())?;
+    if base_req
+        .resource_admission
+        .replay_would_exceed_limit(0, base_replay_bytes)
+    {
+        loop_guard.dispose_now();
+        pool.dispose_all();
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "SSR_REPLAY_BUDGET_EXCEEDED: mandatory per-actor replay framing ({base_replay_bytes} bytes) exceeds max_ssr_replay_bytes ({})",
+                base_req
+                    .resource_admission
+                    .max_ssr_replay_bytes
+                    .unwrap_or(0)
+            ),
+        ));
+    }
+
     let runtime_profile: RuntimeValueProfile = prepared.runtime_profile();
     let (initial_chunks, mut pending_effects) =
         pool.mount_all_ssr(&bundle.manifest, runtime_profile)?;
@@ -5035,7 +5090,7 @@ where
 
     let max_concurrency = req.max_concurrency.max(1);
     let mut replay_steps: usize = 0;
-    let mut emitted_replay_bytes: usize = 0;
+    let mut emitted_replay_bytes: usize = base_replay_bytes;
     let mut pending_permit: Option<SsrConcurrencyPermit> = None;
     let mut io_aborted: Option<io::Error> = None;
 
@@ -5059,85 +5114,15 @@ where
             };
             pool.begin_relay_drain(&mut broker_ops);
         }
-        while let Some((owner_idx, effect)) = pending_effects.pop_front() {
-            if pool.faulted.get(owner_idx).copied().unwrap_or(true) {
-                continue;
-            }
-            let actor_idx = owner_idx as u32;
-            match effect {
-                EffectIntent::Cancel { effect_id } => {
-                    let key = (owner_idx, effect_id);
-                    if let Some(pos) = loop_guard
-                        .active_queries
-                        .iter()
-                        .position(|q| (q.actor_idx as usize, q.effect_id) == key)
-                    {
-                        let q = loop_guard.active_queries.remove(pos);
-                        q.cancel.cancel();
-                        if let Ok(mut b) = owned_broker.lock() {
-                            let _ = b.cancel(&q.opened);
-                        }
-                        let _ = loop_guard.transition(key, EffectDisposition::Cancelled);
-                        report.queries_cancelled += 1;
-                    }
-                    if let Some(pos) = loop_guard
-                        .queued_queries
-                        .iter()
-                        .position(|q| (q.actor_idx as usize, q.effect_id) == key)
-                        && let Some(q) = loop_guard.queued_queries.remove(pos)
-                    {
-                        if let Ok(mut b) = owned_broker.lock() {
-                            let _ = b.cancel(&q.opened);
-                        }
-                        let _ = loop_guard.transition(key, EffectDisposition::Cancelled);
-                        report.queries_cancelled += 1;
-                    }
-                }
-                EffectIntent::Timer { .. } => {
-                    if verified_classify_ssr_effect(SsrOpKind::Timer) == SsrEffectDecision::Defer {
-                        report.timers_deferred += 1;
-                    }
-                }
-                EffectIntent::RelayInvalidate { .. } => {
-                    // Safely deferred during read-only SSR (no mutations execute during SSR).
-                }
-                EffectIntent::RelayStoreWrite {
-                    actor_idx: _,
-                    capability,
-                    store,
-                    field,
-                    value_json,
+        while let Some(popped) = pending_effects.pop_next() {
+            match popped {
+                PoppedPendingEffect::B06Transaction {
+                    writer_idx,
+                    tx_id,
+                    writes,
                 } => {
-                    let mut writes = vec![PendingB06StoreWrite {
-                        writer_idx: owner_idx,
-                        capability,
-                        store,
-                        field,
-                        value_json,
-                    }];
-                    while matches!(
-                        pending_effects.front(),
-                        Some((_, EffectIntent::RelayStoreWrite { .. }))
-                    ) {
-                        if let Some((
-                            next_owner_idx,
-                            EffectIntent::RelayStoreWrite {
-                                actor_idx: _,
-                                capability,
-                                store,
-                                field,
-                                value_json,
-                            },
-                        )) = pending_effects.pop_front()
-                        {
-                            writes.push(PendingB06StoreWrite {
-                                writer_idx: next_owner_idx,
-                                capability,
-                                store,
-                                field,
-                                value_json,
-                            });
-                        }
+                    if pool.faulted.get(writer_idx).copied().unwrap_or(true) {
+                        continue;
                     }
                     let mut newly_faulted: Vec<usize> = Vec::new();
                     let mut broker_ops = LockedBrokerRelayOps {
@@ -5147,9 +5132,13 @@ where
                         &bundle.manifest,
                         runtime_profile,
                         &base_req.resource_admission,
+                        ReplayAccountingMode::StreamingScripts,
+                        writer_idx,
+                        tx_id,
                         writes,
                         &mut broker_ops,
                         |r| newly_faulted.push(r),
+                        &mut replay_steps,
                         &mut emitted_replay_bytes,
                         &mut report,
                         &mut sync_chunks,
@@ -5159,71 +5148,109 @@ where
                         report.queries_cancelled += loop_guard.cancel_actor_pending(faulted_actor);
                     }
                 }
-                EffectIntent::Fetch {
-                    effect_id,
-                    actor_idx: _,
-                    op_kind,
-                    operation,
-                    body_json,
-                } => {
-                    if replay_steps >= MAX_SSR_REPLAY_STEPS_CRATE {
-                        break;
+                PoppedPendingEffect::Other { owner_idx, effect } => {
+                    if pool.faulted.get(owner_idx).copied().unwrap_or(true) {
+                        continue;
                     }
-                    let key = (owner_idx, effect_id);
-                    if let Some(host_op) = bundle.manifest.host_ops.get(&operation) {
-                        if host_op.adapter == "history_watch" {
-                            if !matches!(op_kind, OP_STREAM | OP_QUERY)
-                                || !is_actor_host_op_authorized(bundle, actor_idx, &operation)
+                    let actor_idx = owner_idx as u32;
+                    match effect {
+                        EffectIntent::Cancel { effect_id } => {
+                            let key = (owner_idx, effect_id);
+                            if let Some(pos) = loop_guard
+                                .active_queries
+                                .iter()
+                                .position(|q| (q.actor_idx as usize, q.effect_id) == key)
                             {
-                                let _ = loop_guard.transition(key, EffectDisposition::Denied);
-                                report.queries_denied += 1;
-                                pool.deliver_denied_for_actor(
-                                    &bundle.manifest,
-                                    runtime_profile,
-                                    owner_idx,
-                                    effect_id,
-                                    operation,
-                                    body_json,
-                                    "unauthorized or invalid history_watch host operation",
-                                    &mut replay_steps,
-                                    &mut emitted_replay_bytes,
-                                    &mut report,
-                                    &mut sync_chunks,
-                                    &mut pending_effects,
-                                )?;
-                                continue;
+                                let q = loop_guard.active_queries.remove(pos);
+                                q.cancel.cancel();
+                                if let Ok(mut b) = owned_broker.lock() {
+                                    let _ = b.cancel(&q.opened);
+                                }
+                                let _ = loop_guard.transition(key, EffectDisposition::Cancelled);
+                                report.queries_cancelled += 1;
                             }
-                            let cfg = host_op
-                                .configuration
-                                .clone()
-                                .unwrap_or_else(|| serde_json::json!({}));
-                            let route_val = parse_route_url(
-                                &resolved_page.application_base,
-                                &cfg,
-                                &base_req.path,
-                                &base_req.query,
-                            );
-                            let payload_str = route_val.to_string();
-                            let encoded = encode_deliver_response(effect_id, &payload_str);
-                            let (rc, out) = pool.actors[owner_idx].deliver_response(&encoded);
-                            if rc == 0 {
-                                let frame = decode_ssr_frame_with_profile(&out, runtime_profile)
-                                    .map_err(|decode_rc| {
-                                        io::Error::other(format!(
-                                            "decode host-op WSRM frame failed with rc={decode_rc}"
-                                        ))
-                                    })?;
-                                validate_actor_chunks_attribution(
-                                    &bundle.manifest,
-                                    owner_idx,
-                                    &frame.chunks,
-                                )?;
-                                replay_steps += 1;
-                                report.host_ops_fulfilled += 1;
-                                sync_chunks.extend(frame.chunks);
-                                pool.record_replay_entry(
-                                    owner_idx,
-                                    ReplayEntry {
+                            if let Some(pos) = loop_guard
+                                .queued_queries
+                                .iter()
+                                .position(|q| (q.actor_idx as usize, q.effect_id) == key)
+                                && let Some(q) = loop_guard.queued_queries.remove(pos)
+                            {
+                                if let Ok(mut b) = owned_broker.lock() {
+                                    let _ = b.cancel(&q.opened);
+                                }
+                                let _ = loop_guard.transition(key, EffectDisposition::Cancelled);
+                                report.queries_cancelled += 1;
+                            }
+                        }
+                        EffectIntent::Timer { .. } => {
+                            if verified_classify_ssr_effect(SsrOpKind::Timer)
+                                == SsrEffectDecision::Defer
+                            {
+                                report.timers_deferred += 1;
+                            }
+                        }
+                        EffectIntent::RelayInvalidate { .. }
+                        | EffectIntent::RelayStoreWrite { .. } => {
+                            // RelayInvalidate is safely deferred during read-only SSR;
+                            // RelayStoreWrite is always delivered via `PoppedPendingEffect::B06Transaction`.
+                        }
+                        EffectIntent::Fetch {
+                            effect_id,
+                            actor_idx: _,
+                            op_kind,
+                            operation,
+                            body_json,
+                        } => {
+                            if replay_steps >= MAX_SSR_REPLAY_STEPS_CRATE {
+                                break;
+                            }
+                            let key = (owner_idx, effect_id);
+                            if let Some(host_op) = bundle.manifest.host_ops.get(&operation) {
+                                if host_op.adapter == "history_watch" {
+                                    if !matches!(op_kind, OP_STREAM | OP_QUERY)
+                                        || !is_actor_host_op_authorized(
+                                            bundle, actor_idx, &operation,
+                                        )
+                                    {
+                                        let _ =
+                                            loop_guard.transition(key, EffectDisposition::Denied);
+                                        report.queries_denied += 1;
+                                        if !pool.deliver_denied_for_actor(
+                                            &bundle.manifest,
+                                            runtime_profile,
+                                            &base_req.resource_admission,
+                                            owner_idx,
+                                            effect_id,
+                                            operation,
+                                            body_json,
+                                            "unauthorized or invalid history_watch host operation",
+                                            &mut replay_steps,
+                                            &mut emitted_replay_bytes,
+                                            &mut report,
+                                            &mut sync_chunks,
+                                            &mut pending_effects,
+                                        )? {
+                                            let mut broker_ops = LockedBrokerRelayOps {
+                                                broker: &owned_broker,
+                                            };
+                                            pool.retire_faulted_actor(owner_idx, &mut broker_ops);
+                                            report.queries_cancelled +=
+                                                loop_guard.cancel_actor_pending(owner_idx);
+                                        }
+                                        continue;
+                                    }
+                                    let cfg = host_op
+                                        .configuration
+                                        .clone()
+                                        .unwrap_or_else(|| serde_json::json!({}));
+                                    let route_val = parse_route_url(
+                                        &resolved_page.application_base,
+                                        &cfg,
+                                        &base_req.path,
+                                        &base_req.query,
+                                    );
+                                    let payload_str = route_val.to_string();
+                                    let replay = ReplayEntry {
                                         effect_id,
                                         actor: actor_idx,
                                         op: operation,
@@ -5233,471 +5260,655 @@ where
                                         payload: Some(payload_str),
                                         code: None,
                                         message: None,
-                                    },
-                                    &mut emitted_replay_bytes,
-                                    &mut report,
-                                )?;
-                                for eff in frame.effects {
-                                    pending_effects.push_back((owner_idx, eff));
+                                    };
+                                    let exact_delta = pool.per_actor_entry_delta_bytes(
+                                        owner_idx,
+                                        &replay,
+                                        ReplayAccountingMode::StreamingScripts,
+                                    )?;
+                                    if !pool.can_admit_actor_steps(owner_idx, 1, replay_steps)
+                                        || base_req.resource_admission.replay_would_exceed_limit(
+                                            emitted_replay_bytes,
+                                            exact_delta,
+                                        )
+                                    {
+                                        report.host_ops_deferred += 1;
+                                        continue;
+                                    }
+                                    let encoded = encode_deliver_response(
+                                        effect_id,
+                                        replay.payload.as_deref().unwrap_or(""),
+                                    );
+                                    let (rc, out) =
+                                        pool.actors[owner_idx].deliver_response(&encoded);
+                                    if rc == 0 {
+                                        let frame = decode_ssr_frame_with_profile(&out, runtime_profile)
+                                    .map_err(|decode_rc| {
+                                        io::Error::other(format!(
+                                            "decode host-op WSRM frame failed with rc={decode_rc}"
+                                        ))
+                                    })?;
+                                        validate_actor_chunks_attribution(
+                                            &bundle.manifest,
+                                            owner_idx,
+                                            &frame.chunks,
+                                        )?;
+                                        replay_steps += 1;
+                                        report.host_ops_fulfilled += 1;
+                                        sync_chunks.extend(frame.chunks);
+                                        pool.record_replay_entry(
+                                            owner_idx,
+                                            replay,
+                                            ReplayAccountingMode::StreamingScripts,
+                                            &mut emitted_replay_bytes,
+                                            &mut report,
+                                        )?;
+                                        for eff in frame.effects {
+                                            pending_effects.push_back(owner_idx, eff);
+                                        }
+                                    }
+                                    continue;
+                                }
+                                if host_op.adapter == "session_info" {
+                                    if classify_wire_op_kind(op_kind)
+                                        != Some((SsrOpKind::Query, SsrEffectDecision::AllowQuery))
+                                        || !is_actor_host_op_authorized(
+                                            bundle, actor_idx, &operation,
+                                        )
+                                    {
+                                        let _ =
+                                            loop_guard.transition(key, EffectDisposition::Denied);
+                                        report.queries_denied += 1;
+                                        if !pool.deliver_denied_for_actor(
+                                            &bundle.manifest,
+                                            runtime_profile,
+                                            &base_req.resource_admission,
+                                            owner_idx,
+                                            effect_id,
+                                            operation,
+                                            body_json,
+                                            "unauthorized or invalid session_info host operation",
+                                            &mut replay_steps,
+                                            &mut emitted_replay_bytes,
+                                            &mut report,
+                                            &mut sync_chunks,
+                                            &mut pending_effects,
+                                        )? {
+                                            let mut broker_ops = LockedBrokerRelayOps {
+                                                broker: &owned_broker,
+                                            };
+                                            pool.retire_faulted_actor(owner_idx, &mut broker_ops);
+                                            report.queries_cancelled +=
+                                                loop_guard.cancel_actor_pending(owner_idx);
+                                        }
+                                        continue;
+                                    }
+                                    let viewer = base_req
+                                        .host
+                                        .as_ref()
+                                        .and_then(|h| h.viewer_json.clone())
+                                        .or_else(|| transport.current_viewer());
+                                    if let Some(viewer_json) = viewer {
+                                        let replay = ReplayEntry {
+                                            effect_id,
+                                            actor: actor_idx,
+                                            op: operation,
+                                            body: body_json,
+                                            kind: "ok",
+                                            variant: None,
+                                            payload: Some(viewer_json),
+                                            code: None,
+                                            message: None,
+                                        };
+                                        let exact_delta = pool.per_actor_entry_delta_bytes(
+                                            owner_idx,
+                                            &replay,
+                                            ReplayAccountingMode::StreamingScripts,
+                                        )?;
+                                        if !pool.can_admit_actor_steps(owner_idx, 1, replay_steps)
+                                            || base_req
+                                                .resource_admission
+                                                .replay_would_exceed_limit(
+                                                    emitted_replay_bytes,
+                                                    exact_delta,
+                                                )
+                                        {
+                                            report.host_ops_deferred += 1;
+                                            continue;
+                                        }
+                                        let encoded = encode_deliver_response(
+                                            effect_id,
+                                            replay.payload.as_deref().unwrap_or(""),
+                                        );
+                                        let (rc, out) =
+                                            pool.actors[owner_idx].deliver_response(&encoded);
+                                        if rc == 0 {
+                                            let frame = decode_ssr_frame_with_profile(
+                                        &out,
+                                        runtime_profile,
+                                    )
+                                    .map_err(|decode_rc| {
+                                        io::Error::other(format!(
+                                            "decode viewer WSRM frame failed with rc={decode_rc}"
+                                        ))
+                                    })?;
+                                            validate_actor_chunks_attribution(
+                                                &bundle.manifest,
+                                                owner_idx,
+                                                &frame.chunks,
+                                            )?;
+                                            replay_steps += 1;
+                                            report.host_ops_fulfilled += 1;
+                                            sync_chunks.extend(frame.chunks);
+                                            pool.record_replay_entry(
+                                                owner_idx,
+                                                replay,
+                                                ReplayAccountingMode::StreamingScripts,
+                                                &mut emitted_replay_bytes,
+                                                &mut report,
+                                            )?;
+                                            for eff in frame.effects {
+                                                pending_effects.push_back(owner_idx, eff);
+                                            }
+                                        }
+                                    } else {
+                                        report.host_ops_deferred += 1;
+                                    }
+                                    continue;
+                                }
+                                if is_ssr_deferred_host_adapter(&host_op.adapter)
+                                    && verified_classify_ssr_effect(SsrOpKind::BrowserHostOp)
+                                        == SsrEffectDecision::Defer
+                                {
+                                    report.host_ops_deferred += 1;
+                                    continue;
                                 }
                             }
-                            continue;
-                        }
-                        if host_op.adapter == "session_info" {
-                            if classify_wire_op_kind(op_kind)
-                                != Some((SsrOpKind::Query, SsrEffectDecision::AllowQuery))
-                                || !is_actor_host_op_authorized(bundle, actor_idx, &operation)
+
+                            let is_host_viewer_op = base_req
+                                .host
+                                .as_ref()
+                                .is_some_and(|h| h.viewer_operations.contains(&operation));
+                            if is_host_viewer_op
+                                && classify_wire_op_kind(op_kind)
+                                    == Some((SsrOpKind::Query, SsrEffectDecision::AllowQuery))
+                            {
+                                let actor_id = owner_idx.saturating_add(1);
+                                let authorized_query_route = find_actor_grant(
+                                    bundle, actor_id, &operation,
+                                )
+                                .and_then(|(grant, _declared_slot, _approved_slot, route_slot)| {
+                                    let route = bundle.manifest.routes.get(route_slot)?;
+                                    let valid_grant = route_slot == grant.plan
+                                        && route.slot == route_slot
+                                        && grant.kind == 0
+                                        && grant.actor == actor_id
+                                        && route.kind == "query";
+                                    if !valid_grant {
+                                        return None;
+                                    }
+                                    let trust =
+                                        find_approved_trust(&bundle.manifest, route, &operation);
+                                    if !matches!(
+                                        trust,
+                                        None | Some(
+                                            "direct_broker" | "trusted_host" | "confined_wasm"
+                                        )
+                                    ) {
+                                        return None;
+                                    }
+                                    Some(route)
+                                });
+                                if authorized_query_route.is_some() {
+                                    let viewer = base_req
+                                        .host
+                                        .as_ref()
+                                        .and_then(|h| h.viewer_json.clone())
+                                        .or_else(|| transport.current_viewer());
+                                    if let Some(viewer_json) = viewer {
+                                        let replay = ReplayEntry {
+                                            effect_id,
+                                            actor: actor_idx,
+                                            op: operation,
+                                            body: body_json,
+                                            kind: "ok",
+                                            variant: None,
+                                            payload: Some(viewer_json),
+                                            code: None,
+                                            message: None,
+                                        };
+                                        let exact_delta = pool.per_actor_entry_delta_bytes(
+                                            owner_idx,
+                                            &replay,
+                                            ReplayAccountingMode::StreamingScripts,
+                                        )?;
+                                        if !pool.can_admit_actor_steps(owner_idx, 1, replay_steps)
+                                            || base_req
+                                                .resource_admission
+                                                .replay_would_exceed_limit(
+                                                    emitted_replay_bytes,
+                                                    exact_delta,
+                                                )
+                                        {
+                                            report.host_ops_deferred += 1;
+                                            continue;
+                                        }
+                                        let encoded = encode_deliver_response(
+                                            effect_id,
+                                            replay.payload.as_deref().unwrap_or(""),
+                                        );
+                                        let (rc, out) =
+                                            pool.actors[owner_idx].deliver_response(&encoded);
+                                        if rc == 0 {
+                                            let frame = decode_ssr_frame_with_profile(
+                                        &out,
+                                        runtime_profile,
+                                    )
+                                    .map_err(|decode_rc| {
+                                        io::Error::other(format!(
+                                            "decode viewer WSRM frame failed with rc={decode_rc}"
+                                        ))
+                                    })?;
+                                            validate_actor_chunks_attribution(
+                                                &bundle.manifest,
+                                                owner_idx,
+                                                &frame.chunks,
+                                            )?;
+                                            replay_steps += 1;
+                                            report.host_ops_fulfilled += 1;
+                                            sync_chunks.extend(frame.chunks);
+                                            pool.record_replay_entry(
+                                                owner_idx,
+                                                replay,
+                                                ReplayAccountingMode::StreamingScripts,
+                                                &mut emitted_replay_bytes,
+                                                &mut report,
+                                            )?;
+                                            for eff in frame.effects {
+                                                pending_effects.push_back(owner_idx, eff);
+                                            }
+                                        }
+                                        continue;
+                                    }
+                                }
+                            }
+
+                            match classify_wire_op_kind(op_kind) {
+                                Some((SsrOpKind::Query, SsrEffectDecision::AllowQuery)) => {}
+                                Some((SsrOpKind::Mutation, SsrEffectDecision::Defer)) => {
+                                    report.mutations_deferred += 1;
+                                    continue;
+                                }
+                                Some((SsrOpKind::Stream, SsrEffectDecision::Defer)) => {
+                                    report.streams_deferred += 1;
+                                    continue;
+                                }
+                                _ => {
+                                    let _ = loop_guard.transition(key, EffectDisposition::Denied);
+                                    report.queries_denied += 1;
+                                    if !pool.deliver_denied_for_actor(
+                                        &bundle.manifest,
+                                        runtime_profile,
+                                        &base_req.resource_admission,
+                                        owner_idx,
+                                        effect_id,
+                                        operation,
+                                        body_json,
+                                        "unsupported effect op_kind denied during SSR",
+                                        &mut replay_steps,
+                                        &mut emitted_replay_bytes,
+                                        &mut report,
+                                        &mut sync_chunks,
+                                        &mut pending_effects,
+                                    )? {
+                                        let mut broker_ops = LockedBrokerRelayOps {
+                                            broker: &owned_broker,
+                                        };
+                                        pool.retire_faulted_actor(owner_idx, &mut broker_ops);
+                                        report.queries_cancelled +=
+                                            loop_guard.cancel_actor_pending(owner_idx);
+                                    }
+                                    continue;
+                                }
+                            }
+
+                            if loop_guard.has_seen_effect(key) {
+                                report.queries_denied += 1;
+                                continue;
+                            }
+
+                            let actor_id = owner_idx.saturating_add(1);
+                            let Some((grant, declared_slot, approved_slot, route_slot)) =
+                                find_actor_grant(bundle, actor_id, &operation)
+                            else {
+                                let _ = loop_guard.transition(key, EffectDisposition::Denied);
+                                report.queries_denied += 1;
+                                if !pool.deliver_denied_for_actor(
+                                    &bundle.manifest,
+                                    runtime_profile,
+                                    &base_req.resource_admission,
+                                    owner_idx,
+                                    effect_id,
+                                    operation,
+                                    body_json,
+                                    "missing actor grant for SSR query",
+                                    &mut replay_steps,
+                                    &mut emitted_replay_bytes,
+                                    &mut report,
+                                    &mut sync_chunks,
+                                    &mut pending_effects,
+                                )? {
+                                    let mut broker_ops = LockedBrokerRelayOps {
+                                        broker: &owned_broker,
+                                    };
+                                    pool.retire_faulted_actor(owner_idx, &mut broker_ops);
+                                    report.queries_cancelled +=
+                                        loop_guard.cancel_actor_pending(owner_idx);
+                                }
+                                continue;
+                            };
+                            let Some(route) = bundle.manifest.routes.get(route_slot) else {
+                                let _ = loop_guard.transition(key, EffectDisposition::Denied);
+                                report.queries_denied += 1;
+                                if !pool.deliver_denied_for_actor(
+                                    &bundle.manifest,
+                                    runtime_profile,
+                                    &base_req.resource_admission,
+                                    owner_idx,
+                                    effect_id,
+                                    operation,
+                                    body_json,
+                                    "missing manifest route for SSR query",
+                                    &mut replay_steps,
+                                    &mut emitted_replay_bytes,
+                                    &mut report,
+                                    &mut sync_chunks,
+                                    &mut pending_effects,
+                                )? {
+                                    let mut broker_ops = LockedBrokerRelayOps {
+                                        broker: &owned_broker,
+                                    };
+                                    pool.retire_faulted_actor(owner_idx, &mut broker_ops);
+                                    report.queries_cancelled +=
+                                        loop_guard.cancel_actor_pending(owner_idx);
+                                }
+                                continue;
+                            };
+                            if route.kind == "mutation" {
+                                report.mutations_deferred += 1;
+                                continue;
+                            }
+                            if route.kind == "stream" {
+                                report.streams_deferred += 1;
+                                continue;
+                            }
+                            if route.kind != "query"
+                                || route_slot != grant.plan
+                                || route.slot != route_slot
+                                || grant.kind != 0
                             {
                                 let _ = loop_guard.transition(key, EffectDisposition::Denied);
                                 report.queries_denied += 1;
-                                pool.deliver_denied_for_actor(
+                                if !pool.deliver_denied_for_actor(
                                     &bundle.manifest,
                                     runtime_profile,
+                                    &base_req.resource_admission,
                                     owner_idx,
                                     effect_id,
                                     operation,
                                     body_json,
-                                    "unauthorized or invalid session_info host operation",
+                                    "invalid query route or grant metadata",
                                     &mut replay_steps,
                                     &mut emitted_replay_bytes,
                                     &mut report,
                                     &mut sync_chunks,
                                     &mut pending_effects,
-                                )?;
-                                continue;
-                            }
-                            let viewer = base_req
-                                .host
-                                .as_ref()
-                                .and_then(|h| h.viewer_json.clone())
-                                .or_else(|| transport.current_viewer());
-                            if let Some(viewer_json) = viewer {
-                                let encoded = encode_deliver_response(effect_id, &viewer_json);
-                                let (rc, out) = pool.actors[owner_idx].deliver_response(&encoded);
-                                if rc == 0 {
-                                    let frame = decode_ssr_frame_with_profile(
-                                        &out,
-                                        runtime_profile,
-                                    )
-                                    .map_err(|decode_rc| {
-                                        io::Error::other(format!(
-                                            "decode viewer WSRM frame failed with rc={decode_rc}"
-                                        ))
-                                    })?;
-                                    validate_actor_chunks_attribution(
-                                        &bundle.manifest,
-                                        owner_idx,
-                                        &frame.chunks,
-                                    )?;
-                                    replay_steps += 1;
-                                    report.host_ops_fulfilled += 1;
-                                    sync_chunks.extend(frame.chunks);
-                                    pool.record_replay_entry(
-                                        owner_idx,
-                                        ReplayEntry {
-                                            effect_id,
-                                            actor: actor_idx,
-                                            op: operation,
-                                            body: body_json,
-                                            kind: "ok",
-                                            variant: None,
-                                            payload: Some(viewer_json),
-                                            code: None,
-                                            message: None,
-                                        },
-                                        &mut emitted_replay_bytes,
-                                        &mut report,
-                                    )?;
-                                    for eff in frame.effects {
-                                        pending_effects.push_back((owner_idx, eff));
-                                    }
-                                }
-                            } else {
-                                report.host_ops_deferred += 1;
-                            }
-                            continue;
-                        }
-                        if is_ssr_deferred_host_adapter(&host_op.adapter)
-                            && verified_classify_ssr_effect(SsrOpKind::BrowserHostOp)
-                                == SsrEffectDecision::Defer
-                        {
-                            report.host_ops_deferred += 1;
-                            continue;
-                        }
-                    }
-
-                    let is_host_viewer_op = base_req
-                        .host
-                        .as_ref()
-                        .is_some_and(|h| h.viewer_operations.contains(&operation));
-                    if is_host_viewer_op
-                        && classify_wire_op_kind(op_kind)
-                            == Some((SsrOpKind::Query, SsrEffectDecision::AllowQuery))
-                    {
-                        let actor_id = owner_idx.saturating_add(1);
-                        let authorized_query_route = find_actor_grant(bundle, actor_id, &operation)
-                            .and_then(|(grant, _declared_slot, _approved_slot, route_slot)| {
-                                let route = bundle.manifest.routes.get(route_slot)?;
-                                let valid_grant = route_slot == grant.plan
-                                    && route.slot == route_slot
-                                    && grant.kind == 0
-                                    && grant.actor == actor_id
-                                    && route.kind == "query";
-                                if !valid_grant {
-                                    return None;
-                                }
-                                let trust =
-                                    find_approved_trust(&bundle.manifest, route, &operation);
-                                if !matches!(
-                                    trust,
-                                    None | Some("direct_broker" | "trusted_host" | "confined_wasm")
-                                ) {
-                                    return None;
-                                }
-                                Some(route)
-                            });
-                        if authorized_query_route.is_some() {
-                            let viewer = base_req
-                                .host
-                                .as_ref()
-                                .and_then(|h| h.viewer_json.clone())
-                                .or_else(|| transport.current_viewer());
-                            if let Some(viewer_json) = viewer {
-                                let encoded = encode_deliver_response(effect_id, &viewer_json);
-                                let (rc, out) = pool.actors[owner_idx].deliver_response(&encoded);
-                                if rc == 0 {
-                                    let frame = decode_ssr_frame_with_profile(
-                                        &out,
-                                        runtime_profile,
-                                    )
-                                    .map_err(|decode_rc| {
-                                        io::Error::other(format!(
-                                            "decode viewer WSRM frame failed with rc={decode_rc}"
-                                        ))
-                                    })?;
-                                    validate_actor_chunks_attribution(
-                                        &bundle.manifest,
-                                        owner_idx,
-                                        &frame.chunks,
-                                    )?;
-                                    replay_steps += 1;
-                                    report.host_ops_fulfilled += 1;
-                                    sync_chunks.extend(frame.chunks);
-                                    pool.record_replay_entry(
-                                        owner_idx,
-                                        ReplayEntry {
-                                            effect_id,
-                                            actor: actor_idx,
-                                            op: operation,
-                                            body: body_json,
-                                            kind: "ok",
-                                            variant: None,
-                                            payload: Some(viewer_json),
-                                            code: None,
-                                            message: None,
-                                        },
-                                        &mut emitted_replay_bytes,
-                                        &mut report,
-                                    )?;
-                                    for eff in frame.effects {
-                                        pending_effects.push_back((owner_idx, eff));
-                                    }
+                                )? {
+                                    let mut broker_ops = LockedBrokerRelayOps {
+                                        broker: &owned_broker,
+                                    };
+                                    pool.retire_faulted_actor(owner_idx, &mut broker_ops);
+                                    report.queries_cancelled +=
+                                        loop_guard.cancel_actor_pending(owner_idx);
                                 }
                                 continue;
                             }
-                        }
-                    }
 
-                    match classify_wire_op_kind(op_kind) {
-                        Some((SsrOpKind::Query, SsrEffectDecision::AllowQuery)) => {}
-                        Some((SsrOpKind::Mutation, SsrEffectDecision::Defer)) => {
-                            report.mutations_deferred += 1;
-                            continue;
-                        }
-                        Some((SsrOpKind::Stream, SsrEffectDecision::Defer)) => {
-                            report.streams_deferred += 1;
-                            continue;
-                        }
-                        _ => {
-                            let _ = loop_guard.transition(key, EffectDisposition::Denied);
-                            report.queries_denied += 1;
-                            pool.deliver_denied_for_actor(
-                                &bundle.manifest,
-                                runtime_profile,
-                                owner_idx,
-                                effect_id,
-                                operation,
-                                body_json,
-                                "unsupported effect op_kind denied during SSR",
-                                &mut replay_steps,
-                                &mut emitted_replay_bytes,
-                                &mut report,
-                                &mut sync_chunks,
-                                &mut pending_effects,
-                            )?;
-                            continue;
-                        }
-                    }
+                            let approved_cap =
+                                find_approved_cap(&bundle.manifest, route, &operation);
+                            let approved_trust = approved_cap.map(|c| c.trust.as_str());
+                            match approved_trust {
+                                Some("confined_adapter") => {
+                                    let _ = loop_guard.transition(key, EffectDisposition::Denied);
+                                    report.queries_denied += 1;
+                                    if !pool.deliver_denied_for_actor(
+                                        &bundle.manifest,
+                                        runtime_profile,
+                                        &base_req.resource_admission,
+                                        owner_idx,
+                                        effect_id,
+                                        operation,
+                                        body_json,
+                                        "confined_adapter trust is not supported on WASM/SSR",
+                                        &mut replay_steps,
+                                        &mut emitted_replay_bytes,
+                                        &mut report,
+                                        &mut sync_chunks,
+                                        &mut pending_effects,
+                                    )? {
+                                        let mut broker_ops = LockedBrokerRelayOps {
+                                            broker: &owned_broker,
+                                        };
+                                        pool.retire_faulted_actor(owner_idx, &mut broker_ops);
+                                        report.queries_cancelled +=
+                                            loop_guard.cancel_actor_pending(owner_idx);
+                                    }
+                                    continue;
+                                }
+                                Some("direct_broker" | "trusted_host" | "confined_wasm") | None => {
+                                }
+                                Some(_) => {
+                                    let _ = loop_guard.transition(key, EffectDisposition::Denied);
+                                    report.queries_denied += 1;
+                                    if !pool.deliver_denied_for_actor(
+                                        &bundle.manifest,
+                                        runtime_profile,
+                                        &base_req.resource_admission,
+                                        owner_idx,
+                                        effect_id,
+                                        operation,
+                                        body_json,
+                                        "unsupported capability trust mode denied",
+                                        &mut replay_steps,
+                                        &mut emitted_replay_bytes,
+                                        &mut report,
+                                        &mut sync_chunks,
+                                        &mut pending_effects,
+                                    )? {
+                                        let mut broker_ops = LockedBrokerRelayOps {
+                                            broker: &owned_broker,
+                                        };
+                                        pool.retire_faulted_actor(owner_idx, &mut broker_ops);
+                                        report.queries_cancelled +=
+                                            loop_guard.cancel_actor_pending(owner_idx);
+                                    }
+                                    continue;
+                                }
+                            }
 
-                    if loop_guard.has_seen_effect(key) {
-                        report.queries_denied += 1;
-                        continue;
-                    }
-
-                    let actor_id = owner_idx.saturating_add(1);
-                    let Some((grant, declared_slot, approved_slot, route_slot)) =
-                        find_actor_grant(bundle, actor_id, &operation)
-                    else {
-                        let _ = loop_guard.transition(key, EffectDisposition::Denied);
-                        report.queries_denied += 1;
-                        pool.deliver_denied_for_actor(
-                            &bundle.manifest,
-                            runtime_profile,
-                            owner_idx,
-                            effect_id,
-                            operation,
-                            body_json,
-                            "missing actor grant for SSR query",
-                            &mut replay_steps,
-                            &mut emitted_replay_bytes,
-                            &mut report,
-                            &mut sync_chunks,
-                            &mut pending_effects,
-                        )?;
-                        continue;
-                    };
-                    let Some(route) = bundle.manifest.routes.get(route_slot) else {
-                        let _ = loop_guard.transition(key, EffectDisposition::Denied);
-                        report.queries_denied += 1;
-                        pool.deliver_denied_for_actor(
-                            &bundle.manifest,
-                            runtime_profile,
-                            owner_idx,
-                            effect_id,
-                            operation,
-                            body_json,
-                            "missing manifest route for SSR query",
-                            &mut replay_steps,
-                            &mut emitted_replay_bytes,
-                            &mut report,
-                            &mut sync_chunks,
-                            &mut pending_effects,
-                        )?;
-                        continue;
-                    };
-                    if route.kind == "mutation" {
-                        report.mutations_deferred += 1;
-                        continue;
-                    }
-                    if route.kind == "stream" {
-                        report.streams_deferred += 1;
-                        continue;
-                    }
-                    if route.kind != "query"
-                        || route_slot != grant.plan
-                        || route.slot != route_slot
-                        || grant.kind != 0
-                    {
-                        let _ = loop_guard.transition(key, EffectDisposition::Denied);
-                        report.queries_denied += 1;
-                        pool.deliver_denied_for_actor(
-                            &bundle.manifest,
-                            runtime_profile,
-                            owner_idx,
-                            effect_id,
-                            operation,
-                            body_json,
-                            "invalid query route or grant metadata",
-                            &mut replay_steps,
-                            &mut emitted_replay_bytes,
-                            &mut report,
-                            &mut sync_chunks,
-                            &mut pending_effects,
-                        )?;
-                        continue;
-                    }
-
-                    let approved_cap = find_approved_cap(&bundle.manifest, route, &operation);
-                    let approved_trust = approved_cap.map(|c| c.trust.as_str());
-                    match approved_trust {
-                        Some("confined_adapter") => {
-                            let _ = loop_guard.transition(key, EffectDisposition::Denied);
-                            report.queries_denied += 1;
-                            pool.deliver_denied_for_actor(
-                                &bundle.manifest,
-                                runtime_profile,
-                                owner_idx,
-                                effect_id,
-                                operation,
-                                body_json,
-                                "confined_adapter trust is not supported on WASM/SSR",
-                                &mut replay_steps,
-                                &mut emitted_replay_bytes,
-                                &mut report,
-                                &mut sync_chunks,
-                                &mut pending_effects,
-                            )?;
-                            continue;
-                        }
-                        Some("direct_broker" | "trusted_host" | "confined_wasm") | None => {}
-                        Some(_) => {
-                            let _ = loop_guard.transition(key, EffectDisposition::Denied);
-                            report.queries_denied += 1;
-                            pool.deliver_denied_for_actor(
-                                &bundle.manifest,
-                                runtime_profile,
-                                owner_idx,
-                                effect_id,
-                                operation,
-                                body_json,
-                                "unsupported capability trust mode denied",
-                                &mut replay_steps,
-                                &mut emitted_replay_bytes,
-                                &mut report,
-                                &mut sync_chunks,
-                                &mut pending_effects,
-                            )?;
-                            continue;
-                        }
-                    }
-
-                    if route.ndjson || route.stream_limits.is_some() {
-                        let _ = loop_guard.transition(key, EffectDisposition::Deferred);
-                        report.queries_deferred += 1;
-                        continue;
-                    }
-
-                    let binding_opt =
-                        resolve_binding_name(&bundle.manifest, route, approved_cap, &operation);
-                    let binding_name = binding_opt.unwrap_or(operation.as_str()).to_owned();
-
-                    let admission_req = SsrResourceAdmissionRequest {
-                        operation: operation.clone(),
-                        binding: binding_name.clone(),
-                        route_response_bytes: route_response_limit(route),
-                        current_replay_bytes: emitted_replay_bytes,
-                        active_queries: loop_guard.active_queries.len()
-                            + loop_guard.queued_queries.len(),
-                    };
-                    if !base_req.resource_admission.admits_operation(&admission_req) {
-                        let _ = loop_guard.transition(key, EffectDisposition::Deferred);
-                        report.queries_deferred += 1;
-                        continue;
-                    }
-
-                    if Instant::now() >= render_deadline {
-                        let _ = loop_guard.transition(key, EffectDisposition::TimedOut);
-                        report.queries_timed_out += 1;
-                        continue;
-                    }
-                    if loop_guard.active_queries.len() + loop_guard.queued_queries.len()
-                        >= MAX_SSR_REPLAY_STEPS_CRATE
-                    {
-                        let _ = loop_guard.transition(key, EffectDisposition::Deferred);
-                        report.queries_deferred += 1;
-                        continue;
-                    }
-
-                    match approved_trust {
-                        Some("trusted_host") => {
-                            let cap_opt: Option<Arc<dyn AsyncSsrTrustedCapability>> = req
-                                .async_capabilities
-                                .as_ref()
-                                .and_then(|reg| {
-                                    reg.lookup_trusted_for_contract(approved_cap, route, &operation)
-                                })
-                                .or_else(|| {
-                                    base_req.capabilities.as_ref().and_then(|reg| {
-                                        reg.lookup_trusted_for_contract(
-                                            approved_cap,
-                                            route,
-                                            &operation,
-                                        )
-                                        .map(|sync_cap| {
-                                            Arc::new(SyncTrustedCapabilityAdapter {
-                                                inner: sync_cap,
-                                            })
-                                                as Arc<dyn AsyncSsrTrustedCapability>
-                                        })
-                                    })
-                                });
-                            let Some(capability) = cap_opt else {
+                            if !pool.can_admit_actor_steps(owner_idx, 1, replay_steps) {
                                 let _ = loop_guard.transition(key, EffectDisposition::Deferred);
                                 report.queries_deferred += 1;
                                 continue;
-                            };
+                            }
 
-                            let opened = match owned_broker.lock() {
-                                Ok(mut b) => {
-                                    b.open_call(actor_id, grant, declared_slot, approved_slot)?
-                                }
-                                Err(_) => None,
-                            };
-                            let Some(opened) = opened else {
-                                let _ = loop_guard.transition(key, EffectDisposition::Denied);
-                                report.queries_denied += 1;
-                                pool.deliver_denied_for_actor(
-                                    &bundle.manifest,
-                                    runtime_profile,
-                                    owner_idx,
-                                    effect_id,
-                                    operation,
-                                    body_json,
-                                    "broker denied trusted_host capability call",
-                                    &mut replay_steps,
-                                    &mut emitted_replay_bytes,
-                                    &mut report,
-                                    &mut sync_chunks,
-                                    &mut pending_effects,
-                                )?;
+                            if route.ndjson || route.stream_limits.is_some() {
+                                let _ = loop_guard.transition(key, EffectDisposition::Deferred);
+                                report.queries_deferred += 1;
                                 continue;
-                            };
+                            }
 
-                            let actor_name =
-                                resolve_actor_name(bundle, actor_idx, &operation, approved_cap);
-                            let work = AsyncQueryWork::TrustedHost {
-                                capability,
+                            let binding_opt = resolve_binding_name(
+                                &bundle.manifest,
+                                route,
+                                approved_cap,
+                                &operation,
+                            );
+                            let binding_name = binding_opt.unwrap_or(operation.as_str()).to_owned();
+
+                            let admission_req = SsrResourceAdmissionRequest {
                                 operation: operation.clone(),
-                                binding: binding_name,
-                                export_id: route.export.clone(),
-                                source_digest: approved_cap.and_then(|c| c.source_digest.clone()),
-                                binding_digest: approved_cap.and_then(|c| c.binding_digest.clone()),
-                                plan_digest: route.plan_digest.clone(),
-                                actor_name,
-                                arg_json: body_json.clone(),
-                                route: route.clone(),
+                                binding: binding_name.clone(),
+                                route_response_bytes: route_response_limit(route),
+                                current_replay_bytes: emitted_replay_bytes,
+                                active_queries: loop_guard.active_queries.len()
+                                    + loop_guard.queued_queries.len(),
                             };
-                            let _ = loop_guard.queue_query(QueuedAsyncQuery {
-                                effect_id,
-                                actor_idx,
-                                operation,
-                                body_json,
-                                max_response_bytes: route_response_limit(route),
-                                opened,
-                                work,
-                            });
-                        }
-                        Some("confined_wasm") => {
-                            let factory =
-                                req.async_capabilities
-                                    .as_ref()
-                                    .and_then(|reg| reg.lookup_wasm(binding_opt, &operation))
-                                    .or_else(|| {
-                                        base_req.capabilities.as_ref().and_then(|reg| {
-                                            reg.lookup_wasm(binding_opt, &operation)
-                                        })
-                                    });
-                            let Some(factory) = factory else {
+                            if !base_req.resource_admission.admits_operation(&admission_req) {
                                 let _ = loop_guard.transition(key, EffectDisposition::Deferred);
                                 report.queries_deferred += 1;
                                 continue;
-                            };
-                            let Some(cap_entry) = approved_cap else {
-                                let _ = loop_guard.transition(key, EffectDisposition::Denied);
-                                report.queries_denied += 1;
-                                pool.deliver_denied_for_actor(
+                            }
+
+                            if Instant::now() >= render_deadline {
+                                let _ = loop_guard.transition(key, EffectDisposition::TimedOut);
+                                report.queries_timed_out += 1;
+                                continue;
+                            }
+                            if loop_guard.active_queries.len() + loop_guard.queued_queries.len()
+                                >= MAX_SSR_REPLAY_STEPS_CRATE
+                            {
+                                let _ = loop_guard.transition(key, EffectDisposition::Deferred);
+                                report.queries_deferred += 1;
+                                continue;
+                            }
+
+                            match approved_trust {
+                                Some("trusted_host") => {
+                                    let cap_opt: Option<Arc<dyn AsyncSsrTrustedCapability>> = req
+                                        .async_capabilities
+                                        .as_ref()
+                                        .and_then(|reg| {
+                                            reg.lookup_trusted_for_contract(
+                                                approved_cap,
+                                                route,
+                                                &operation,
+                                            )
+                                        })
+                                        .or_else(|| {
+                                            base_req.capabilities.as_ref().and_then(|reg| {
+                                                reg.lookup_trusted_for_contract(
+                                                    approved_cap,
+                                                    route,
+                                                    &operation,
+                                                )
+                                                .map(|sync_cap| {
+                                                    Arc::new(SyncTrustedCapabilityAdapter {
+                                                        inner: sync_cap,
+                                                    })
+                                                        as Arc<dyn AsyncSsrTrustedCapability>
+                                                })
+                                            })
+                                        });
+                                    let Some(capability) = cap_opt else {
+                                        let _ =
+                                            loop_guard.transition(key, EffectDisposition::Deferred);
+                                        report.queries_deferred += 1;
+                                        continue;
+                                    };
+
+                                    let opened = match owned_broker.lock() {
+                                        Ok(mut b) => b.open_call(
+                                            actor_id,
+                                            grant,
+                                            declared_slot,
+                                            approved_slot,
+                                        )?,
+                                        Err(_) => None,
+                                    };
+                                    let Some(opened) = opened else {
+                                        let _ =
+                                            loop_guard.transition(key, EffectDisposition::Denied);
+                                        report.queries_denied += 1;
+                                        if !pool.deliver_denied_for_actor(
+                                            &bundle.manifest,
+                                            runtime_profile,
+                                            &base_req.resource_admission,
+                                            owner_idx,
+                                            effect_id,
+                                            operation,
+                                            body_json,
+                                            "broker denied trusted_host capability call",
+                                            &mut replay_steps,
+                                            &mut emitted_replay_bytes,
+                                            &mut report,
+                                            &mut sync_chunks,
+                                            &mut pending_effects,
+                                        )? {
+                                            let mut broker_ops = LockedBrokerRelayOps {
+                                                broker: &owned_broker,
+                                            };
+                                            pool.retire_faulted_actor(owner_idx, &mut broker_ops);
+                                            report.queries_cancelled +=
+                                                loop_guard.cancel_actor_pending(owner_idx);
+                                        }
+                                        continue;
+                                    };
+
+                                    let actor_name = resolve_actor_name(
+                                        bundle,
+                                        actor_idx,
+                                        &operation,
+                                        approved_cap,
+                                    );
+                                    let work = AsyncQueryWork::TrustedHost {
+                                        capability,
+                                        operation: operation.clone(),
+                                        binding: binding_name,
+                                        export_id: route.export.clone(),
+                                        source_digest: approved_cap
+                                            .and_then(|c| c.source_digest.clone()),
+                                        binding_digest: approved_cap
+                                            .and_then(|c| c.binding_digest.clone()),
+                                        plan_digest: route.plan_digest.clone(),
+                                        actor_name,
+                                        arg_json: body_json.clone(),
+                                        route: route.clone(),
+                                    };
+                                    let _ = loop_guard.queue_query(QueuedAsyncQuery {
+                                        effect_id,
+                                        actor_idx,
+                                        operation,
+                                        body_json,
+                                        max_response_bytes: route_response_limit(route),
+                                        opened,
+                                        work,
+                                    });
+                                }
+                                Some("confined_wasm") => {
+                                    let factory = req
+                                        .async_capabilities
+                                        .as_ref()
+                                        .and_then(|reg| reg.lookup_wasm(binding_opt, &operation))
+                                        .or_else(|| {
+                                            base_req.capabilities.as_ref().and_then(|reg| {
+                                                reg.lookup_wasm(binding_opt, &operation)
+                                            })
+                                        });
+                                    let Some(factory) = factory else {
+                                        let _ =
+                                            loop_guard.transition(key, EffectDisposition::Deferred);
+                                        report.queries_deferred += 1;
+                                        continue;
+                                    };
+                                    let Some(cap_entry) = approved_cap else {
+                                        let _ =
+                                            loop_guard.transition(key, EffectDisposition::Denied);
+                                        report.queries_denied += 1;
+                                        if !pool.deliver_denied_for_actor(
                                     &bundle.manifest,
                                     runtime_profile,
+                                    &base_req.resource_admission,
                                     owner_idx,
                                     effect_id,
                                     operation,
@@ -5708,198 +5919,263 @@ where
                                     &mut report,
                                     &mut sync_chunks,
                                     &mut pending_effects,
-                                )?;
-                                continue;
-                            };
-                            if let Err(pin_err) =
-                                validate_wasm_cap_pins(cap_entry, factory.as_ref())
-                            {
-                                let _ = loop_guard.transition(key, EffectDisposition::Denied);
-                                report.queries_denied += 1;
-                                pool.deliver_denied_for_actor(
-                                    &bundle.manifest,
-                                    runtime_profile,
-                                    owner_idx,
-                                    effect_id,
-                                    operation,
-                                    body_json,
-                                    &pin_err,
-                                    &mut replay_steps,
-                                    &mut emitted_replay_bytes,
-                                    &mut report,
-                                    &mut sync_chunks,
-                                    &mut pending_effects,
-                                )?;
-                                continue;
-                            }
-                            let opened = match owned_broker.lock() {
-                                Ok(mut b) => {
-                                    b.open_call(actor_id, grant, declared_slot, approved_slot)?
+                                )? {
+                                    let mut broker_ops = LockedBrokerRelayOps {
+                                        broker: &owned_broker,
+                                    };
+                                    pool.retire_faulted_actor(owner_idx, &mut broker_ops);
+                                    report.queries_cancelled +=
+                                        loop_guard.cancel_actor_pending(owner_idx);
                                 }
-                                Err(_) => None,
-                            };
-                            let Some(opened) = opened else {
-                                let _ = loop_guard.transition(key, EffectDisposition::Denied);
-                                report.queries_denied += 1;
-                                pool.deliver_denied_for_actor(
-                                    &bundle.manifest,
-                                    runtime_profile,
-                                    owner_idx,
-                                    effect_id,
-                                    operation,
-                                    body_json,
-                                    "broker denied confined_wasm capability call",
-                                    &mut replay_steps,
-                                    &mut emitted_replay_bytes,
-                                    &mut report,
-                                    &mut sync_chunks,
-                                    &mut pending_effects,
-                                )?;
-                                continue;
-                            };
-                            let work = AsyncQueryWork::ConfinedWasm {
-                                factory,
-                                operation: operation.clone(),
-                                binding: binding_name,
-                                arg_json: body_json.clone(),
-                                route: route.clone(),
-                            };
-                            let _ = loop_guard.queue_query(QueuedAsyncQuery {
-                                effect_id,
-                                actor_idx,
-                                operation,
-                                body_json,
-                                max_response_bytes: route_response_limit(route),
-                                opened,
-                                work,
-                            });
-                        }
-                        Some("direct_broker") | None => {
-                            if route.local_only {
-                                let _ = loop_guard.transition(key, EffectDisposition::Deferred);
-                                report.queries_deferred += 1;
-                                continue;
-                            }
-                            if route.credential_headers.is_empty() && transport.defers_all_queries()
-                            {
-                                let _ = loop_guard.transition(key, EffectDisposition::Deferred);
-                                report.queries_deferred += 1;
-                                continue;
-                            }
-                            let opened = match owned_broker.lock() {
-                                Ok(mut b) => {
-                                    b.open_call(actor_id, grant, declared_slot, approved_slot)?
-                                }
-                                Err(_) => None,
-                            };
-                            let Some(opened) = opened else {
-                                let _ = loop_guard.transition(key, EffectDisposition::Denied);
-                                report.queries_denied += 1;
-                                pool.deliver_denied_for_actor(
-                                    &bundle.manifest,
-                                    runtime_profile,
-                                    owner_idx,
-                                    effect_id,
-                                    operation,
-                                    body_json,
-                                    "broker denied query open_call",
-                                    &mut replay_steps,
-                                    &mut emitted_replay_bytes,
-                                    &mut report,
-                                    &mut sync_chunks,
-                                    &mut pending_effects,
-                                )?;
-                                continue;
-                            };
-                            let built = match build_canonical_query_request(
-                                effect_id,
-                                &body_json,
-                                route,
-                                &bundle.manifest.origins,
-                                base_req.host.as_ref(),
-                            ) {
-                                Ok(b) => b,
-                                Err((err_code, err_msg)) => {
-                                    if let Ok(mut b) = owned_broker.lock() {
-                                        let _ = b.cancel(&opened);
-                                    }
-                                    if err_code == "denied" {
+                                        continue;
+                                    };
+                                    if let Err(pin_err) =
+                                        validate_wasm_cap_pins(cap_entry, factory.as_ref())
+                                    {
                                         let _ =
                                             loop_guard.transition(key, EffectDisposition::Denied);
                                         report.queries_denied += 1;
-                                    } else {
-                                        let _ =
-                                            loop_guard.transition(key, EffectDisposition::Failed);
-                                        report.queries_failed += 1;
+                                        if !pool.deliver_denied_for_actor(
+                                            &bundle.manifest,
+                                            runtime_profile,
+                                            &base_req.resource_admission,
+                                            owner_idx,
+                                            effect_id,
+                                            operation,
+                                            body_json,
+                                            &pin_err,
+                                            &mut replay_steps,
+                                            &mut emitted_replay_bytes,
+                                            &mut report,
+                                            &mut sync_chunks,
+                                            &mut pending_effects,
+                                        )? {
+                                            let mut broker_ops = LockedBrokerRelayOps {
+                                                broker: &owned_broker,
+                                            };
+                                            pool.retire_faulted_actor(owner_idx, &mut broker_ops);
+                                            report.queries_cancelled +=
+                                                loop_guard.cancel_actor_pending(owner_idx);
+                                        }
+                                        continue;
                                     }
-                                    pool.deliver_error_for_actor(
-                                        &bundle.manifest,
-                                        runtime_profile,
-                                        owner_idx,
+                                    let opened = match owned_broker.lock() {
+                                        Ok(mut b) => b.open_call(
+                                            actor_id,
+                                            grant,
+                                            declared_slot,
+                                            approved_slot,
+                                        )?,
+                                        Err(_) => None,
+                                    };
+                                    let Some(opened) = opened else {
+                                        let _ =
+                                            loop_guard.transition(key, EffectDisposition::Denied);
+                                        report.queries_denied += 1;
+                                        if !pool.deliver_denied_for_actor(
+                                            &bundle.manifest,
+                                            runtime_profile,
+                                            &base_req.resource_admission,
+                                            owner_idx,
+                                            effect_id,
+                                            operation,
+                                            body_json,
+                                            "broker denied confined_wasm capability call",
+                                            &mut replay_steps,
+                                            &mut emitted_replay_bytes,
+                                            &mut report,
+                                            &mut sync_chunks,
+                                            &mut pending_effects,
+                                        )? {
+                                            let mut broker_ops = LockedBrokerRelayOps {
+                                                broker: &owned_broker,
+                                            };
+                                            pool.retire_faulted_actor(owner_idx, &mut broker_ops);
+                                            report.queries_cancelled +=
+                                                loop_guard.cancel_actor_pending(owner_idx);
+                                        }
+                                        continue;
+                                    };
+                                    let work = AsyncQueryWork::ConfinedWasm {
+                                        factory,
+                                        operation: operation.clone(),
+                                        binding: binding_name,
+                                        arg_json: body_json.clone(),
+                                        route: route.clone(),
+                                    };
+                                    let _ = loop_guard.queue_query(QueuedAsyncQuery {
                                         effect_id,
+                                        actor_idx,
                                         operation,
                                         body_json,
-                                        err_code,
-                                        &err_msg,
-                                        &mut replay_steps,
-                                        &mut emitted_replay_bytes,
-                                        &mut report,
-                                        &mut sync_chunks,
-                                        &mut pending_effects,
-                                    )?;
-                                    continue;
+                                        max_response_bytes: route_response_limit(route),
+                                        opened,
+                                        work,
+                                    });
                                 }
-                            };
-                            let issued = match owned_broker.lock() {
-                                Ok(mut b) => b.issue(&opened, built.wire_req)?,
-                                Err(_) => false,
-                            };
-                            if !issued {
-                                if let Ok(mut b) = owned_broker.lock() {
-                                    let _ = b.cancel(&opened);
+                                Some("direct_broker") | None => {
+                                    if route.local_only {
+                                        let _ =
+                                            loop_guard.transition(key, EffectDisposition::Deferred);
+                                        report.queries_deferred += 1;
+                                        continue;
+                                    }
+                                    if route.credential_headers.is_empty()
+                                        && transport.defers_all_queries()
+                                    {
+                                        let _ =
+                                            loop_guard.transition(key, EffectDisposition::Deferred);
+                                        report.queries_deferred += 1;
+                                        continue;
+                                    }
+                                    let opened = match owned_broker.lock() {
+                                        Ok(mut b) => b.open_call(
+                                            actor_id,
+                                            grant,
+                                            declared_slot,
+                                            approved_slot,
+                                        )?,
+                                        Err(_) => None,
+                                    };
+                                    let Some(opened) = opened else {
+                                        let _ =
+                                            loop_guard.transition(key, EffectDisposition::Denied);
+                                        report.queries_denied += 1;
+                                        if !pool.deliver_denied_for_actor(
+                                            &bundle.manifest,
+                                            runtime_profile,
+                                            &base_req.resource_admission,
+                                            owner_idx,
+                                            effect_id,
+                                            operation,
+                                            body_json,
+                                            "broker denied query open_call",
+                                            &mut replay_steps,
+                                            &mut emitted_replay_bytes,
+                                            &mut report,
+                                            &mut sync_chunks,
+                                            &mut pending_effects,
+                                        )? {
+                                            let mut broker_ops = LockedBrokerRelayOps {
+                                                broker: &owned_broker,
+                                            };
+                                            pool.retire_faulted_actor(owner_idx, &mut broker_ops);
+                                            report.queries_cancelled +=
+                                                loop_guard.cancel_actor_pending(owner_idx);
+                                        }
+                                        continue;
+                                    };
+                                    let built = match build_canonical_query_request(
+                                        effect_id,
+                                        &body_json,
+                                        route,
+                                        &bundle.manifest.origins,
+                                        base_req.host.as_ref(),
+                                    ) {
+                                        Ok(b) => b,
+                                        Err((err_code, err_msg)) => {
+                                            if let Ok(mut b) = owned_broker.lock() {
+                                                let _ = b.cancel(&opened);
+                                            }
+                                            if err_code == "denied" {
+                                                let _ = loop_guard
+                                                    .transition(key, EffectDisposition::Denied);
+                                                report.queries_denied += 1;
+                                            } else {
+                                                let _ = loop_guard
+                                                    .transition(key, EffectDisposition::Failed);
+                                                report.queries_failed += 1;
+                                            }
+                                            if !pool.deliver_error_for_actor(
+                                                &bundle.manifest,
+                                                runtime_profile,
+                                                &base_req.resource_admission,
+                                                owner_idx,
+                                                effect_id,
+                                                operation,
+                                                body_json,
+                                                err_code,
+                                                &err_msg,
+                                                &mut replay_steps,
+                                                &mut emitted_replay_bytes,
+                                                &mut report,
+                                                &mut sync_chunks,
+                                                &mut pending_effects,
+                                            )? {
+                                                let mut broker_ops = LockedBrokerRelayOps {
+                                                    broker: &owned_broker,
+                                                };
+                                                pool.retire_faulted_actor(
+                                                    owner_idx,
+                                                    &mut broker_ops,
+                                                );
+                                                report.queries_cancelled +=
+                                                    loop_guard.cancel_actor_pending(owner_idx);
+                                            }
+                                            continue;
+                                        }
+                                    };
+                                    let issued = match owned_broker.lock() {
+                                        Ok(mut b) => b.issue(&opened, built.wire_req)?,
+                                        Err(_) => false,
+                                    };
+                                    if !issued {
+                                        if let Ok(mut b) = owned_broker.lock() {
+                                            let _ = b.cancel(&opened);
+                                        }
+                                        let _ =
+                                            loop_guard.transition(key, EffectDisposition::Denied);
+                                        report.queries_denied += 1;
+                                        if !pool.deliver_denied_for_actor(
+                                            &bundle.manifest,
+                                            runtime_profile,
+                                            &base_req.resource_admission,
+                                            owner_idx,
+                                            effect_id,
+                                            operation,
+                                            body_json,
+                                            "broker denied query issue",
+                                            &mut replay_steps,
+                                            &mut emitted_replay_bytes,
+                                            &mut report,
+                                            &mut sync_chunks,
+                                            &mut pending_effects,
+                                        )? {
+                                            let mut broker_ops = LockedBrokerRelayOps {
+                                                broker: &owned_broker,
+                                            };
+                                            pool.retire_faulted_actor(owner_idx, &mut broker_ops);
+                                            report.queries_cancelled +=
+                                                loop_guard.cancel_actor_pending(owner_idx);
+                                        }
+                                        continue;
+                                    }
+                                    let work = if route.transport.as_deref() == Some("neutral") {
+                                        AsyncQueryWork::DirectNeutral {
+                                            query_req: built.query_req,
+                                            operation: operation.clone(),
+                                            binding: binding_name,
+                                        }
+                                    } else {
+                                        AsyncQueryWork::DirectLegacy {
+                                            query_req: built.query_req,
+                                            operation: operation.clone(),
+                                            binding: binding_name,
+                                        }
+                                    };
+                                    let _ = loop_guard.queue_query(QueuedAsyncQuery {
+                                        effect_id,
+                                        actor_idx,
+                                        operation,
+                                        body_json,
+                                        max_response_bytes: route_response_limit(route),
+                                        opened,
+                                        work,
+                                    });
                                 }
-                                let _ = loop_guard.transition(key, EffectDisposition::Denied);
-                                report.queries_denied += 1;
-                                pool.deliver_denied_for_actor(
-                                    &bundle.manifest,
-                                    runtime_profile,
-                                    owner_idx,
-                                    effect_id,
-                                    operation,
-                                    body_json,
-                                    "broker denied query issue",
-                                    &mut replay_steps,
-                                    &mut emitted_replay_bytes,
-                                    &mut report,
-                                    &mut sync_chunks,
-                                    &mut pending_effects,
-                                )?;
-                                continue;
+                                Some(_) => unreachable!(),
                             }
-                            let work = if route.transport.as_deref() == Some("neutral") {
-                                AsyncQueryWork::DirectNeutral {
-                                    query_req: built.query_req,
-                                    operation: operation.clone(),
-                                    binding: binding_name,
-                                }
-                            } else {
-                                AsyncQueryWork::DirectLegacy {
-                                    query_req: built.query_req,
-                                    operation: operation.clone(),
-                                    binding: binding_name,
-                                }
-                            };
-                            let _ = loop_guard.queue_query(QueuedAsyncQuery {
-                                effect_id,
-                                actor_idx,
-                                operation,
-                                body_json,
-                                max_response_bytes: route_response_limit(route),
-                                opened,
-                                work,
-                            });
                         }
-                        Some(_) => unreachable!(),
                     }
                 }
             }
@@ -6133,6 +6409,15 @@ where
                     report.queries_cancelled += 1;
                     continue;
                 }
+                if replay_steps >= MAX_SSR_REPLAY_STEPS_CRATE {
+                    if let Ok(mut b) = owned_broker.lock() {
+                        let _ = b.cancel(&opened);
+                    }
+                    let _ = loop_guard.transition(key, EffectDisposition::Cancelled);
+                    report.queries_cancelled += 1;
+                    report.queries_cancelled += loop_guard.cancel_all(EffectDisposition::Cancelled);
+                    break;
+                }
                 match outcome {
                     AsyncQueryOutcome::TimedOut => {
                         if let Ok(mut b) = owned_broker.lock() {
@@ -6164,13 +6449,25 @@ where
                             if let Ok(mut b) = owned_broker.lock() {
                                 let _ = b.cancel(&opened);
                             }
+                            if !pool.can_admit_actor_steps(owner_idx, 1, replay_steps) {
+                                let mut broker_ops = LockedBrokerRelayOps {
+                                    broker: &owned_broker,
+                                };
+                                pool.retire_faulted_actor(owner_idx, &mut broker_ops);
+                                report.queries_cancelled +=
+                                    loop_guard.cancel_actor_pending(owner_idx);
+                                continue;
+                            }
                             let err_msg = format!(
                                 "RESPONSE_BUDGET_EXCEEDED: response ({} bytes) exceeded {} bytes",
                                 json_payload.len(),
                                 limit
                             );
-                            let Some((replay, delivered_msg)) = admit_error_replay(
+                            let has_existing_entries =
+                                !pool.per_actor_replay[owner_idx].entries.is_empty();
+                            let Some((replay, delivered_msg)) = admit_per_actor_error_replay(
                                 &base_req.resource_admission,
+                                has_existing_entries,
                                 emitted_replay_bytes,
                                 effect_id,
                                 actor_idx,
@@ -6180,10 +6477,12 @@ where
                                 err_msg,
                             )?
                             else {
-                                let _ = loop_guard.transition(key, EffectDisposition::Deferred);
-                                report.queries_dispatched =
-                                    report.queries_dispatched.saturating_sub(1);
-                                report.queries_deferred += 1;
+                                let mut broker_ops = LockedBrokerRelayOps {
+                                    broker: &owned_broker,
+                                };
+                                pool.retire_faulted_actor(owner_idx, &mut broker_ops);
+                                report.queries_cancelled +=
+                                    loop_guard.cancel_actor_pending(owner_idx);
                                 continue;
                             };
                             let err_bytes =
@@ -6208,6 +6507,7 @@ where
                                 pool.record_replay_entry(
                                     owner_idx,
                                     replay,
+                                    ReplayAccountingMode::StreamingScripts,
                                     &mut emitted_replay_bytes,
                                     &mut report,
                                 )?;
@@ -6226,7 +6526,7 @@ where
                                     break;
                                 }
                                 for eff in frame.effects {
-                                    pending_effects.push_back((owner_idx, eff));
+                                    pending_effects.push_back(owner_idx, eff);
                                 }
                             } else if loop_guard.transition(key, EffectDisposition::Failed) {
                                 report.queries_failed += 1;
@@ -6244,12 +6544,16 @@ where
                             code: None,
                             message: None,
                         };
-                        let exact_replay_bytes =
-                            serialized_replay_entries_bytes(std::slice::from_ref(&replay))?;
+                        let exact_replay_bytes = pool.per_actor_entry_delta_bytes(
+                            owner_idx,
+                            &replay,
+                            ReplayAccountingMode::StreamingScripts,
+                        )?;
                         let raw_payload = replay.payload.as_deref().unwrap_or("");
-                        if base_req
-                            .resource_admission
-                            .response_exceeds_ssr_limit(raw_payload.len())
+                        if !pool.can_admit_actor_steps(owner_idx, 1, replay_steps)
+                            || base_req
+                                .resource_admission
+                                .response_exceeds_ssr_limit(raw_payload.len())
                             || base_req
                                 .resource_admission
                                 .replay_would_exceed_limit(emitted_replay_bytes, exact_replay_bytes)
@@ -6273,9 +6577,10 @@ where
                             let _ = loop_guard.transition(key, EffectDisposition::Denied);
                             report.queries_denied += 1;
                             let mut denied_chunks = Vec::new();
-                            pool.deliver_denied_for_actor(
+                            if !pool.deliver_denied_for_actor(
                                 &bundle.manifest,
                                 runtime_profile,
+                                &base_req.resource_admission,
                                 owner_idx,
                                 effect_id,
                                 replay.op,
@@ -6286,7 +6591,14 @@ where
                                 &mut report,
                                 &mut denied_chunks,
                                 &mut pending_effects,
-                            )?;
+                            )? {
+                                let mut broker_ops = LockedBrokerRelayOps {
+                                    broker: &owned_broker,
+                                };
+                                pool.retire_faulted_actor(owner_idx, &mut broker_ops);
+                                report.queries_cancelled +=
+                                    loop_guard.cancel_actor_pending(owner_idx);
+                            }
                             if let Err(err) = flush_async_swap_only_chunk(
                                 output,
                                 &bundle.manifest,
@@ -6323,6 +6635,7 @@ where
                             pool.record_replay_entry(
                                 owner_idx,
                                 replay,
+                                ReplayAccountingMode::StreamingScripts,
                                 &mut emitted_replay_bytes,
                                 &mut report,
                             )?;
@@ -6341,12 +6654,24 @@ where
                                 break;
                             }
                             for eff in frame.effects {
-                                pending_effects.push_back((owner_idx, eff));
+                                pending_effects.push_back(owner_idx, eff);
                             }
                         } else if rc != ERR_RUNTIME {
+                            if !pool.can_admit_actor_steps(owner_idx, 1, replay_steps) {
+                                let mut broker_ops = LockedBrokerRelayOps {
+                                    broker: &owned_broker,
+                                };
+                                pool.retire_faulted_actor(owner_idx, &mut broker_ops);
+                                report.queries_cancelled +=
+                                    loop_guard.cancel_actor_pending(owner_idx);
+                                continue;
+                            }
                             let err_msg = format!("actor_deliver_response failed (rc={rc})");
-                            let Some((err_replay, delivered_msg)) = admit_error_replay(
+                            let has_existing_entries =
+                                !pool.per_actor_replay[owner_idx].entries.is_empty();
+                            let Some((err_replay, delivered_msg)) = admit_per_actor_error_replay(
                                 &base_req.resource_admission,
+                                has_existing_entries,
                                 emitted_replay_bytes,
                                 effect_id,
                                 actor_idx,
@@ -6356,10 +6681,12 @@ where
                                 err_msg,
                             )?
                             else {
-                                let _ = loop_guard.transition(key, EffectDisposition::Deferred);
-                                report.queries_dispatched =
-                                    report.queries_dispatched.saturating_sub(1);
-                                report.queries_deferred += 1;
+                                let mut broker_ops = LockedBrokerRelayOps {
+                                    broker: &owned_broker,
+                                };
+                                pool.retire_faulted_actor(owner_idx, &mut broker_ops);
+                                report.queries_cancelled +=
+                                    loop_guard.cancel_actor_pending(owner_idx);
                                 continue;
                             };
                             let err_bytes =
@@ -6384,6 +6711,7 @@ where
                                 pool.record_replay_entry(
                                     owner_idx,
                                     err_replay,
+                                    ReplayAccountingMode::StreamingScripts,
                                     &mut emitted_replay_bytes,
                                     &mut report,
                                 )?;
@@ -6402,7 +6730,7 @@ where
                                     break;
                                 }
                                 for eff in frame.effects {
-                                    pending_effects.push_back((owner_idx, eff));
+                                    pending_effects.push_back(owner_idx, eff);
                                 }
                             } else if loop_guard.transition(key, EffectDisposition::Failed) {
                                 report.queries_failed += 1;
@@ -6419,13 +6747,25 @@ where
                             if let Ok(mut b) = owned_broker.lock() {
                                 let _ = b.cancel(&opened);
                             }
+                            if !pool.can_admit_actor_steps(owner_idx, 1, replay_steps) {
+                                let mut broker_ops = LockedBrokerRelayOps {
+                                    broker: &owned_broker,
+                                };
+                                pool.retire_faulted_actor(owner_idx, &mut broker_ops);
+                                report.queries_cancelled +=
+                                    loop_guard.cancel_actor_pending(owner_idx);
+                                continue;
+                            }
                             let err_msg = format!(
                                 "RESPONSE_BUDGET_EXCEEDED: response ({} bytes) exceeded {} bytes",
                                 raw_json.len(),
                                 limit
                             );
-                            let Some((replay, delivered_msg)) = admit_error_replay(
+                            let has_existing_entries =
+                                !pool.per_actor_replay[owner_idx].entries.is_empty();
+                            let Some((replay, delivered_msg)) = admit_per_actor_error_replay(
                                 &base_req.resource_admission,
+                                has_existing_entries,
                                 emitted_replay_bytes,
                                 effect_id,
                                 actor_idx,
@@ -6435,10 +6775,12 @@ where
                                 err_msg,
                             )?
                             else {
-                                let _ = loop_guard.transition(key, EffectDisposition::Deferred);
-                                report.queries_dispatched =
-                                    report.queries_dispatched.saturating_sub(1);
-                                report.queries_deferred += 1;
+                                let mut broker_ops = LockedBrokerRelayOps {
+                                    broker: &owned_broker,
+                                };
+                                pool.retire_faulted_actor(owner_idx, &mut broker_ops);
+                                report.queries_cancelled +=
+                                    loop_guard.cancel_actor_pending(owner_idx);
                                 continue;
                             };
                             let err_bytes =
@@ -6463,6 +6805,7 @@ where
                                 pool.record_replay_entry(
                                     owner_idx,
                                     replay,
+                                    ReplayAccountingMode::StreamingScripts,
                                     &mut emitted_replay_bytes,
                                     &mut report,
                                 )?;
@@ -6481,7 +6824,7 @@ where
                                     break;
                                 }
                                 for eff in frame.effects {
-                                    pending_effects.push_back((owner_idx, eff));
+                                    pending_effects.push_back(owner_idx, eff);
                                 }
                             } else if loop_guard.transition(key, EffectDisposition::Failed) {
                                 report.queries_failed += 1;
@@ -6499,12 +6842,16 @@ where
                             code: None,
                             message: None,
                         };
-                        let exact_replay_bytes =
-                            serialized_replay_entries_bytes(std::slice::from_ref(&replay))?;
+                        let exact_replay_bytes = pool.per_actor_entry_delta_bytes(
+                            owner_idx,
+                            &replay,
+                            ReplayAccountingMode::StreamingScripts,
+                        )?;
                         let raw_payload = replay.payload.as_deref().unwrap_or("");
-                        if base_req
-                            .resource_admission
-                            .response_exceeds_ssr_limit(raw_payload.len())
+                        if !pool.can_admit_actor_steps(owner_idx, 1, replay_steps)
+                            || base_req
+                                .resource_admission
+                                .response_exceeds_ssr_limit(raw_payload.len())
                             || base_req
                                 .resource_admission
                                 .replay_would_exceed_limit(emitted_replay_bytes, exact_replay_bytes)
@@ -6528,9 +6875,10 @@ where
                             let _ = loop_guard.transition(key, EffectDisposition::Denied);
                             report.queries_denied += 1;
                             let mut denied_chunks = Vec::new();
-                            pool.deliver_denied_for_actor(
+                            if !pool.deliver_denied_for_actor(
                                 &bundle.manifest,
                                 runtime_profile,
+                                &base_req.resource_admission,
                                 owner_idx,
                                 effect_id,
                                 replay.op,
@@ -6541,7 +6889,14 @@ where
                                 &mut report,
                                 &mut denied_chunks,
                                 &mut pending_effects,
-                            )?;
+                            )? {
+                                let mut broker_ops = LockedBrokerRelayOps {
+                                    broker: &owned_broker,
+                                };
+                                pool.retire_faulted_actor(owner_idx, &mut broker_ops);
+                                report.queries_cancelled +=
+                                    loop_guard.cancel_actor_pending(owner_idx);
+                            }
                             if let Err(err) = flush_async_swap_only_chunk(
                                 output,
                                 &bundle.manifest,
@@ -6582,6 +6937,7 @@ where
                             pool.record_replay_entry(
                                 owner_idx,
                                 replay,
+                                ReplayAccountingMode::StreamingScripts,
                                 &mut emitted_replay_bytes,
                                 &mut report,
                             )?;
@@ -6600,12 +6956,24 @@ where
                                 break;
                             }
                             for eff in frame.effects {
-                                pending_effects.push_back((owner_idx, eff));
+                                pending_effects.push_back(owner_idx, eff);
                             }
                         } else if rc != ERR_RUNTIME {
+                            if !pool.can_admit_actor_steps(owner_idx, 1, replay_steps) {
+                                let mut broker_ops = LockedBrokerRelayOps {
+                                    broker: &owned_broker,
+                                };
+                                pool.retire_faulted_actor(owner_idx, &mut broker_ops);
+                                report.queries_cancelled +=
+                                    loop_guard.cancel_actor_pending(owner_idx);
+                                continue;
+                            }
                             let err_msg = format!("actor_deliver_tagged_response failed (rc={rc})");
-                            let Some((err_replay, delivered_msg)) = admit_error_replay(
+                            let has_existing_entries =
+                                !pool.per_actor_replay[owner_idx].entries.is_empty();
+                            let Some((err_replay, delivered_msg)) = admit_per_actor_error_replay(
                                 &base_req.resource_admission,
+                                has_existing_entries,
                                 emitted_replay_bytes,
                                 effect_id,
                                 actor_idx,
@@ -6615,10 +6983,12 @@ where
                                 err_msg,
                             )?
                             else {
-                                let _ = loop_guard.transition(key, EffectDisposition::Deferred);
-                                report.queries_dispatched =
-                                    report.queries_dispatched.saturating_sub(1);
-                                report.queries_deferred += 1;
+                                let mut broker_ops = LockedBrokerRelayOps {
+                                    broker: &owned_broker,
+                                };
+                                pool.retire_faulted_actor(owner_idx, &mut broker_ops);
+                                report.queries_cancelled +=
+                                    loop_guard.cancel_actor_pending(owner_idx);
                                 continue;
                             };
                             let err_bytes =
@@ -6643,6 +7013,7 @@ where
                                 pool.record_replay_entry(
                                     owner_idx,
                                     err_replay,
+                                    ReplayAccountingMode::StreamingScripts,
                                     &mut emitted_replay_bytes,
                                     &mut report,
                                 )?;
@@ -6661,7 +7032,7 @@ where
                                     break;
                                 }
                                 for eff in frame.effects {
-                                    pending_effects.push_back((owner_idx, eff));
+                                    pending_effects.push_back(owner_idx, eff);
                                 }
                             } else if loop_guard.transition(key, EffectDisposition::Failed) {
                                 report.queries_failed += 1;
@@ -6674,8 +7045,27 @@ where
                         if let Ok(mut b) = owned_broker.lock() {
                             let _ = b.cancel(&opened);
                         }
-                        let Some((replay, delivered_msg)) = admit_error_replay(
+                        if !pool.can_admit_actor_steps(owner_idx, 1, replay_steps) {
+                            if is_non_deferrable_error_code(&code) {
+                                let mut broker_ops = LockedBrokerRelayOps {
+                                    broker: &owned_broker,
+                                };
+                                pool.retire_faulted_actor(owner_idx, &mut broker_ops);
+                                report.queries_cancelled +=
+                                    loop_guard.cancel_actor_pending(owner_idx);
+                            } else {
+                                let _ = loop_guard.transition(key, EffectDisposition::Deferred);
+                                report.queries_dispatched =
+                                    report.queries_dispatched.saturating_sub(1);
+                                report.queries_deferred += 1;
+                            }
+                            continue;
+                        }
+                        let has_existing_entries =
+                            !pool.per_actor_replay[owner_idx].entries.is_empty();
+                        let Some((replay, delivered_msg)) = admit_per_actor_error_replay(
                             &base_req.resource_admission,
+                            has_existing_entries,
                             emitted_replay_bytes,
                             effect_id,
                             actor_idx,
@@ -6685,9 +7075,19 @@ where
                             message,
                         )?
                         else {
-                            let _ = loop_guard.transition(key, EffectDisposition::Deferred);
-                            report.queries_dispatched = report.queries_dispatched.saturating_sub(1);
-                            report.queries_deferred += 1;
+                            if is_non_deferrable_error_code(&code) {
+                                let mut broker_ops = LockedBrokerRelayOps {
+                                    broker: &owned_broker,
+                                };
+                                pool.retire_faulted_actor(owner_idx, &mut broker_ops);
+                                report.queries_cancelled +=
+                                    loop_guard.cancel_actor_pending(owner_idx);
+                            } else {
+                                let _ = loop_guard.transition(key, EffectDisposition::Deferred);
+                                report.queries_dispatched =
+                                    report.queries_dispatched.saturating_sub(1);
+                                report.queries_deferred += 1;
+                            }
                             continue;
                         };
                         let encoded = encode_deliver_error(effect_id, &code, &delivered_msg);
@@ -6711,6 +7111,7 @@ where
                             pool.record_replay_entry(
                                 owner_idx,
                                 replay,
+                                ReplayAccountingMode::StreamingScripts,
                                 &mut emitted_replay_bytes,
                                 &mut report,
                             )?;
@@ -6729,12 +7130,16 @@ where
                                 break;
                             }
                             for eff in frame.effects {
-                                pending_effects.push_back((owner_idx, eff));
+                                pending_effects.push_back(owner_idx, eff);
                             }
                         } else if loop_guard.transition(key, EffectDisposition::Failed) {
                             report.queries_failed += 1;
                         }
                     }
+                }
+                if replay_steps >= MAX_SSR_REPLAY_STEPS_CRATE {
+                    report.queries_cancelled += loop_guard.cancel_all(EffectDisposition::Cancelled);
+                    break;
                 }
             }
         }
@@ -6748,8 +7153,25 @@ where
         return Err(err);
     }
 
-    let replay_scripts =
-        format_per_actor_replay_scripts(&base_req.dom_prefix, &pool.per_actor_replay)?;
+    let replay_scripts = format_per_actor_replay_scripts_with_observer(
+        &base_req.dom_prefix,
+        &pool.per_actor_replay,
+        |json| output.replay_batch(&base_req.dom_prefix, json),
+    )?;
+    debug_assert_eq!(
+        replay_scripts.len(),
+        emitted_replay_bytes,
+        "Option B async replay byte accounting must match exact serialized HTML byte-for-byte"
+    );
+    debug_assert!(
+        base_req
+            .resource_admission
+            .max_ssr_replay_bytes
+            .is_none_or(|lim| replay_scripts.len() <= lim),
+        "Option B async emitted replay bytes ({}) must not exceed max_ssr_replay_bytes ({:?})",
+        replay_scripts.len(),
+        base_req.resource_admission.max_ssr_replay_bytes
+    );
     let final_tail = format_final_chunk(bundle, &resolved_page);
     let mut final_html = String::with_capacity(replay_scripts.len() + final_tail.len());
     final_html.push_str(&replay_scripts);
@@ -7073,16 +7495,26 @@ app "Backpressure Permit Handoff" {
   }
 }"#;
         let policy: wodget::check::Policy = serde_json::from_str(TWO_QUERY_POLICY).unwrap();
+        let rt_dir =
+            std::env::temp_dir().join(format!("wodget-ssr-async-unit-rt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&rt_dir);
+        std::fs::create_dir_all(&rt_dir).expect("mkdir stub runtime dir");
+        let stub_wasm = b"\0asm\x01\0\0\0";
+        std::fs::write(rt_dir.join("actor_wasm_runtime.wasm"), stub_wasm).unwrap();
+        std::fs::write(rt_dir.join("actor_wasm_runtime_core.wasm"), stub_wasm).unwrap();
+        std::fs::write(rt_dir.join("fetch_broker_wasm.wasm"), stub_wasm).unwrap();
         let wasm_bundle = wodget::wasm::compile_wasm(
             TWO_QUERY_SRC,
             &policy,
             wodget::web::profile::Profile::Uix1,
             &wodget::wasm::WasmEmitOptions {
                 enable_ssr: true,
+                runtime_dir: Some(rt_dir.clone()),
                 ..Default::default()
             },
         )
         .expect("compile 2-query SSR app");
+        let _ = std::fs::remove_dir_all(&rt_dir);
         let ssr_bundle = SsrBundle::from_wasm_bundle(&wasm_bundle).expect("SsrBundle");
         let prepared = PreparedBundle::from_bundle(ssr_bundle).expect("PreparedBundle");
 

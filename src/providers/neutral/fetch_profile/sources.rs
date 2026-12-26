@@ -610,6 +610,14 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
+        "src/backends/wasm/dom_shell/receipt_tests.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/wasm/dom_shell/receipt_tests.rs"
+        )),
+    ),
+    (
         "src/backends/wasm/dom_shell/services.rs",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),

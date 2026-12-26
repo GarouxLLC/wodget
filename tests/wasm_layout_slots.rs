@@ -88,18 +88,22 @@ app "LegacyPlain" {
 }
 "#;
     let plain_policy = minimal_policy(&["main"]);
-    let plain_bundle = compile_wasm(
-        plain_src,
-        &plain_policy,
-        Profile::Legacy,
-        &WasmEmitOptions::default(),
-    )
-    .expect("compile plain legacy app");
+    let legacy_opts = WasmEmitOptions {
+        per_actor_isolation: false,
+        ..WasmEmitOptions::default()
+    };
+    let plain_bundle = compile_wasm(plain_src, &plain_policy, Profile::Legacy, &legacy_opts)
+        .expect("compile plain legacy app");
 
-    assert_eq!(&plain_bundle.app_wir[0..4], WIR_MAGIC);
-    let plain_ver = u32::from_le_bytes(plain_bundle.app_wir[4..8].try_into().unwrap());
+    let plain_wir = plain_bundle.app_wir.as_deref().expect("shared app.wir");
+    assert_eq!(&plain_wir[0..4], WIR_MAGIC);
+    let plain_ver = u32::from_le_bytes(plain_wir[4..8].try_into().unwrap());
     assert_eq!(plain_ver, WIR_VERSION);
     assert_eq!(plain_bundle.manifest.wir_version, WIR_VERSION);
+    assert_eq!(
+        plain_bundle.manifest.actor_isolation,
+        Some(wodget::wasm::ActorIsolationMode::Shared)
+    );
     assert!(plain_bundle.manifest.surfaces.is_empty());
     assert!(plain_bundle.manifest.layout_tree.is_empty());
     assert!(plain_bundle.manifest.layout_html.is_none());
@@ -139,19 +143,17 @@ app "LegacyCap" {
 }"#,
     )
     .expect("parse cap policy");
-    let cap_bundle = compile_wasm(
-        cap_src,
-        &cap_policy,
-        Profile::Legacy,
-        &WasmEmitOptions::default(),
-    )
-    .expect("compile legacy cap app");
-    let cap_ver = u32::from_le_bytes(cap_bundle.app_wir[4..8].try_into().unwrap());
+    let cap_bundle = compile_wasm(cap_src, &cap_policy, Profile::Legacy, &legacy_opts)
+        .expect("compile legacy cap app");
+    let cap_wir = cap_bundle.app_wir.as_deref().expect("shared cap app.wir");
+    let cap_ver = u32::from_le_bytes(cap_wir[4..8].try_into().unwrap());
     assert_eq!(cap_ver, WIR_CAP_TABLE_VERSION);
     assert_eq!(cap_bundle.manifest.wir_version, WIR_CAP_TABLE_VERSION);
     assert!(cap_bundle.manifest.surfaces.is_empty());
     assert!(cap_bundle.manifest.layout_tree.is_empty());
     assert!(cap_bundle.manifest.layout_html.is_none());
+    assert!(cap_bundle.manifest.runtime.actor_modules.is_none());
+    assert!(cap_bundle.manifest.relays.is_none());
 }
 
 #[test]
@@ -223,15 +225,52 @@ app "WasmLayoutShell" {
         )
         .expect("compile static layout WASM bundle");
 
-        // 1. WIR1 v11 header & profile byte
-        assert!(bundle.app_wir.len() >= 9);
-        assert_eq!(&bundle.app_wir[0..4], WIR_MAGIC);
-        let ver = u32::from_le_bytes(bundle.app_wir[4..8].try_into().unwrap());
-        assert_eq!(ver, WIR_LAYOUT_VERSION);
-        assert_eq!(bundle.app_wir[8], expected_profile_byte);
-        assert_eq!(bundle.manifest.wir_version, WIR_LAYOUT_VERSION);
+        // 1. Default per-actor mode emits WIR1 v12 slices (no aggregate app.wir) with exact profile byte
+        assert!(bundle.app_wir.is_none());
+        assert_eq!(bundle.manifest.runtime.wir, None);
+        assert_eq!(
+            bundle.manifest.actor_isolation,
+            Some(wodget::wasm::ActorIsolationMode::PerActor)
+        );
+        for idx in 0..3 {
+            let slice = bundle
+                .binary_files
+                .get(&format!("actor-{idx}.wir"))
+                .expect("per-actor slice");
+            assert!(slice.len() >= 9);
+            assert_eq!(&slice[0..4], WIR_MAGIC);
+            let ver = u32::from_le_bytes(slice[4..8].try_into().unwrap());
+            assert_eq!(ver, wodget::wasm::ir_encode::WIR_STORE_SCHEMA_VERSION);
+            assert_eq!(slice[8], expected_profile_byte);
+        }
+        assert_eq!(
+            bundle.manifest.wir_version,
+            wodget::wasm::ir_encode::WIR_STORE_SCHEMA_VERSION
+        );
         assert_eq!(bundle.manifest.value_profile, profile);
         assert_eq!(bundle.manifest.actor_count, 3);
+
+        // Explicit shared opt-out preserves WIR1 v11 header & profile byte on app.wir.
+        let shared_bundle = compile_wasm(
+            source,
+            &policy,
+            Profile::Legacy,
+            &WasmEmitOptions {
+                value_profile: Some(profile),
+                enable_ssr: true,
+                minify_js: false,
+                per_actor_isolation: false,
+                ..WasmEmitOptions::default()
+            },
+        )
+        .expect("compile shared static layout WASM bundle");
+        let shared_wir = shared_bundle.app_wir.as_deref().expect("shared app.wir");
+        assert!(shared_wir.len() >= 9);
+        assert_eq!(&shared_wir[0..4], WIR_MAGIC);
+        let ver = u32::from_le_bytes(shared_wir[4..8].try_into().unwrap());
+        assert_eq!(ver, WIR_LAYOUT_VERSION);
+        assert_eq!(shared_wir[8], expected_profile_byte);
+        assert_eq!(shared_bundle.manifest.wir_version, WIR_LAYOUT_VERSION);
 
         // 2. Manifest surfaces
         assert_eq!(
@@ -270,13 +309,25 @@ app "WasmLayoutShell" {
         assert!(!layout_html.contains("style="));
         assert!(!layout_html.contains("onclick="));
 
-        // Round-trip manifest JSON cleanly.
+        // Round-trip manifest JSON cleanly (default per-actor isolation populates actor_modules).
         let reparsed: wodget::wasm::WasmManifest =
             serde_json::from_str(&bundle.manifest_json).expect("reparse manifest.json");
         assert_eq!(reparsed.surfaces, bundle.manifest.surfaces);
         assert_eq!(reparsed.layout_tree, bundle.manifest.layout_tree);
         assert_eq!(reparsed.layout_html, bundle.manifest.layout_html);
-        assert_eq!(reparsed.runtime.actor_modules, None);
+        assert_eq!(
+            reparsed.runtime.actor_modules,
+            bundle.manifest.runtime.actor_modules
+        );
+        let mods = reparsed
+            .runtime
+            .actor_modules
+            .as_ref()
+            .expect("default per-actor isolation emits actor_modules");
+        assert_eq!(mods.len(), 3);
+        assert!(mods[0].headless);
+        assert!(!mods[1].headless);
+        assert!(!mods[2].headless);
 
         // 4. Unminified and minified dom-shell.mjs are CSP-clean and include all Stage 1 Wave 2A hooks.
         assert_valid_es_module("unminified layout dom-shell.mjs", &bundle.dom_shell_mjs);
@@ -398,10 +449,15 @@ app "SurfaceFeatureWalk" {
     )
     .expect("compile surface feature walk app");
 
-    // WIR v11 with profile byte and conversion type_table populated before section 10.
-    let ver = u32::from_le_bytes(bundle.app_wir[4..8].try_into().unwrap());
-    assert_eq!(ver, WIR_LAYOUT_VERSION);
-    assert_eq!(bundle.manifest.wir_version, WIR_LAYOUT_VERSION);
+    // Per-actor WIR v12 slice with profile byte and conversion type_table populated before section 10.
+    assert!(bundle.app_wir.is_none());
+    let slice0 = bundle.binary_files.get("actor-0.wir").expect("actor-0.wir");
+    let ver = u32::from_le_bytes(slice0[4..8].try_into().unwrap());
+    assert_eq!(ver, wodget::wasm::ir_encode::WIR_STORE_SCHEMA_VERSION);
+    assert_eq!(
+        bundle.manifest.wir_version,
+        wodget::wasm::ir_encode::WIR_STORE_SCHEMA_VERSION
+    );
 
     // DomShellFeatures must detect drag from the named surface view.
     assert!(
@@ -413,10 +469,10 @@ app "SurfaceFeatureWalk" {
     assert_valid_es_module("surface drag dom-shell.mjs", &bundle.dom_shell_mjs);
 
     // Verify `$decode_json:0` was interned into the string table while staging section 10.
-    let wir_str = String::from_utf8_lossy(&bundle.app_wir);
+    let wir_str = String::from_utf8_lossy(slice0);
     assert!(
         wir_str.contains("$decode_json:0"),
-        "WIR1 v11 must intern conversion type_table index for decode_json inside named surface"
+        "WIR slice must intern conversion type_table index for decode_json inside named surface"
     );
 }
 
@@ -442,12 +498,32 @@ app "EmbedHostSurfaces" {
         .expect("compile embed surfaces bundle");
 
     assert!(bundle.index_html.is_none());
-    assert_eq!(bundle.manifest.wir_version, WIR_LAYOUT_VERSION);
+    assert!(bundle.app_wir.is_none());
+    assert_eq!(
+        bundle.manifest.actor_isolation,
+        Some(wodget::wasm::ActorIsolationMode::PerActor)
+    );
+    assert_eq!(
+        bundle.manifest.wir_version,
+        wodget::wasm::ir_encode::WIR_STORE_SCHEMA_VERSION
+    );
     assert_eq!(bundle.manifest.surfaces.len(), 2);
     assert_eq!(bundle.manifest.surfaces[0].slot_id, "host_header");
     assert_eq!(bundle.manifest.surfaces[1].slot_id, "host_footer");
     assert!(bundle.manifest.layout_tree.is_empty());
     assert!(bundle.manifest.layout_html.is_none());
+
+    let shared_embed = compile_wasm(
+        source,
+        &policy,
+        Profile::Legacy,
+        &WasmEmitOptions {
+            per_actor_isolation: false,
+            ..WasmEmitOptions::embed()
+        },
+    )
+    .expect("compile shared embed surfaces bundle");
+    assert_eq!(shared_embed.manifest.wir_version, WIR_LAYOUT_VERSION);
 
     let manifest_val: serde_json::Value =
         serde_json::from_str(&bundle.manifest_json).expect("parse embed manifest");

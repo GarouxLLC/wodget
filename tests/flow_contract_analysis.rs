@@ -4722,3 +4722,364 @@ fn what_mounts_a_scroll_target_decides_how_a_scroll_call_ends() {
         Some(ContractStatus::Checked)
     );
 }
+
+#[test]
+fn nested_list_option_and_shared_schema_paths_resolve_and_check_end_to_end() {
+    let top = r#"
+record LeafItem {
+  secret: text;
+  public: text;
+}
+record NestedLayer {
+  items: list<option<LeafItem>>;
+  fallback: LeafItem;
+}
+record MatrixEnvelope {
+  layers: list<list<NestedLayer>>;
+  primary: option<NestedLayer>;
+}
+capability load_matrix query(Empty) -> MatrixEnvelope;
+capability send_matrix mutation(MatrixEnvelope) -> text;
+"#;
+    let actions = r#"
+resource mat: MatrixEnvelope = load_matrix(Empty{});
+derive blank_leaf: LeafItem = LeafItem { secret: "", public: "" };
+derive blank_layer: NestedLayer = NestedLayer { items: [], fallback: blank_leaf };
+derive blank_mat: MatrixEnvelope = MatrixEnvelope { layers: [], primary: null };
+action relay_matrix() {
+  let _r = await send_matrix(value_or(mat.data, blank_mat));
+}
+"#;
+    let view = r#"<button on:click={relay_matrix()}>Relay</button>"#;
+    let source = with_uses(&notes(top, actions, view), "load_matrix,send_matrix");
+
+    // Deeply nested List<List<Record<List<Option<Record>>>>> paths (reusing deduplicated
+    // List/Option TypeTable nodes) resolve cleanly over the shared TypeTable, preserving
+    // field-level separation and exact UnresolvedReason on invalid fields.
+    let report = failed(
+        &source,
+        &contract(
+            vec![
+                result(
+                    "deep_secret",
+                    "load_matrix",
+                    None,
+                    json!(["layers", {"each":true}, {"each":true}, "items", {"each":true}, {"variant":"some"}, "secret"]),
+                ),
+                result(
+                    "deep_public",
+                    "load_matrix",
+                    None,
+                    json!(["layers", {"each":true}, {"each":true}, "items", {"each":true}, {"variant":"some"}, "public"]),
+                ),
+                argument(
+                    "send_deep_secret",
+                    "send_matrix",
+                    json!(["layers", {"each":true}, {"each":true}, "items", {"each":true}, {"variant":"some"}, "secret"]),
+                ),
+                argument(
+                    "send_deep_public",
+                    "send_matrix",
+                    json!(["layers", {"each":true}, {"each":true}, "items", {"each":true}, {"variant":"some"}, "public"]),
+                ),
+                result(
+                    "bad_nested_field",
+                    "load_matrix",
+                    None,
+                    json!(["primary", {"variant":"some"}, "items", {"each":true}, {"variant":"some"}, "nonexistent"]),
+                ),
+                draft(),
+            ],
+            &[
+                ("r_leak", "deep_secret", "send_deep_secret"),
+                ("r_disjoint", "deep_secret", "send_deep_public"),
+                ("r_public_ok", "deep_public", "send_deep_secret"),
+                ("r_bad", "bad_nested_field", "draft"),
+            ],
+        ),
+    );
+    assert_eq!(status(&report, "r_leak"), RuleStatus::Violated);
+    assert_eq!(dependency(&report, "r_leak"), Some(DependencyKind::Value));
+    assert_eq!(status(&report, "r_disjoint"), RuleStatus::Passed);
+    assert_eq!(status(&report, "r_public_ok"), RuleStatus::Passed);
+    assert_eq!(status(&report, "r_bad"), RuleStatus::Unresolved);
+    let bad_node = report
+        .nodes
+        .iter()
+        .find(|n| n.id == "bad_nested_field")
+        .expect("bad_nested_field node");
+    assert_eq!(bad_node.unresolved, Some(UnresolvedReason::UnknownField));
+    assert!(!bad_node.used);
+}
+
+#[test]
+fn rejected_unseen_and_unsupported_endpoint_distinctions_are_preserved() {
+    // 0. Contract parser rejects non-empty field_path on `error` port (fields: false).
+    assert!(
+        Contract::from_boundary(Some(&contract(
+            vec![
+                result(
+                    "err_field",
+                    "read_customer",
+                    Some("error"),
+                    json!(["notes"])
+                ),
+                draft(),
+            ],
+            &[("r_err_field", "err_field", "draft")],
+        )))
+        .is_err()
+    );
+
+    // 1. Rejected: `item` port on query -> Unresolved / PortNotOnOperationKind.
+    // 2. Rejected: unknown field on unused capability -> Unresolved / UnknownField (still validated!).
+    // 3. Unseen (valid unused capability & unused host effect) -> Resolved with used=false, rule Passed.
+    // 4. Unseen (uninstantiated component input site) -> Resolved with used=false, rule Passed.
+    let source = notes(FIELD, "", "");
+    let report = failed(
+        &source,
+        &contract(
+            vec![
+                result("item_on_query", "read_customer", Some("item"), json!([])),
+                argument("unused_bad", "archive", json!(["nonexistent"])),
+                argument("unused_valid", "archive", json!(["reason"])),
+                effect("unused_effect", "route_publish"),
+                input("unshown_comp", "component:NoteField/body"),
+                note(),
+                draft(),
+            ],
+            &[
+                ("r_bad_port", "item_on_query", "draft"),
+                ("r_unused_bad", "note", "unused_bad"),
+                ("r_unused_valid", "note", "unused_valid"),
+                ("r_unused_effect", "note", "unused_effect"),
+                ("r_unshown_comp", "unshown_comp", "draft"),
+            ],
+        ),
+    );
+    assert_eq!(status(&report, "r_bad_port"), RuleStatus::Unresolved);
+    assert_eq!(status(&report, "r_unused_bad"), RuleStatus::Unresolved);
+    assert_eq!(status(&report, "r_unused_valid"), RuleStatus::Passed);
+    assert_eq!(status(&report, "r_unused_effect"), RuleStatus::Passed);
+    assert_eq!(status(&report, "r_unshown_comp"), RuleStatus::Passed);
+
+    let node = |id: &str| report.nodes.iter().find(|n| n.id == id).unwrap();
+    assert_eq!(
+        node("item_on_query").unresolved,
+        Some(UnresolvedReason::PortNotOnOperationKind)
+    );
+    assert_eq!(
+        node("unused_bad").unresolved,
+        Some(UnresolvedReason::UnknownField)
+    );
+    assert_eq!(
+        (node("unused_valid").unresolved, node("unused_valid").used),
+        (None, false)
+    );
+    assert_eq!(
+        (node("unused_effect").unresolved, node("unused_effect").used),
+        (None, false)
+    );
+    assert_eq!(
+        (node("unshown_comp").unresolved, node("unshown_comp").used),
+        (None, false)
+    );
+}
+
+#[test]
+fn cached_and_cap_bypassed_end_to_end_analysis_produce_identical_reports() {
+    let source = r#"app "CacheParityE2E" {layout workspace;
+ record Contact{email:text;}
+ union Status{Active(text);Idle;}
+ record Customer{name:text;notes:text;contact:option<Contact>;tags:list<text>;status:Status;}
+ record Empty{}
+ record Opened{}
+ data drafts{body:text="";}
+ capability load_a query(Empty)->Customer;
+ capability load_b query(Empty)->Customer;
+ capability save_a mutation(Customer)->Status;
+ capability unused_op mutation(Customer)->Customer;
+ capability open_help mutation(text)->Opened;
+ capability save_draft writes drafts.body;
+ actor Alpha{reads drafts;uses load_a,load_b,save_a,open_help,save_draft;
+  state note:text="";
+  resource ra:Customer=load_a(Empty{});
+  resource rb:Customer=load_b(Empty{});
+  derive blank:Customer=Customer{name:"",notes:"",contact:null,tags:[],status:Status::Idle()};
+  action push(){let _s=await save_a(value_or(ra.data,blank));invoke save_draft(value_or(rb.data,blank).notes);}
+  action help(){await open_help(note);}
+  view{
+   <input input="alpha_note" bind:value={note}>
+   <button on:click={push()}>Push</button>
+   <button on:click={help()}>Help</button>
+  }
+ }
+ actor Beta{reads drafts;uses load_a,save_a,open_help;
+  state other:text="";
+  resource ra:Customer=load_a(Empty{});
+  derive blank:Customer=Customer{name:"",notes:"",contact:null,tags:[],status:Status::Idle()};
+  action push(){let _s=await save_a(value_or(ra.data,blank));}
+  view{
+   <input input="beta_note" bind:value={other}>
+   <button on:click={push()}>Push</button>
+  }
+ }
+}"#;
+    let program = parser::parse(source).expect("parse program");
+    let pol = policy(&program);
+    let contract_json = contract(
+        vec![
+            input("alpha_in", "actor:Alpha/alpha_note"),
+            input("alpha_in_dup", "actor:Alpha/alpha_note"),
+            input("bad_in", "actor:Alpha/missing_input"),
+            result(
+                "ra_email",
+                "load_a",
+                None,
+                json!(["contact", {"variant":"some"}, "email"]),
+            ),
+            result(
+                "ra_email_dup",
+                "load_a",
+                None,
+                json!(["contact", {"variant":"some"}, "email"]),
+            ),
+            result(
+                "rb_email",
+                "load_b",
+                None,
+                json!(["contact", {"variant":"some"}, "email"]),
+            ),
+            result("rb_notes", "load_b", None, json!(["notes"])),
+            result("ra_tags", "load_a", None, json!(["tags", {"each":true}])),
+            result(
+                "unused_valid_src",
+                "unused_op",
+                None,
+                json!(["contact", {"variant":"some"}, "email"]),
+            ),
+            result("unused_bad_src", "unused_op", None, json!(["nonexistent"])),
+            result("ra_bad_field", "load_a", None, json!(["missing_field"])),
+            result(
+                "ra_bad_variant",
+                "load_a",
+                None,
+                json!(["contact", {"variant":"none"}]),
+            ),
+            result(
+                "ra_not_list",
+                "load_a",
+                None,
+                json!(["notes", {"each":true}]),
+            ),
+            result("ra_not_trav", "load_a", None, json!(["name", "sub"])),
+            argument(
+                "save_email",
+                "save_a",
+                json!(["contact", {"variant":"some"}, "email"]),
+            ),
+            argument(
+                "save_active",
+                "save_a",
+                json!(["status", {"variant":"Active"}]),
+            ),
+            argument("unused_valid_sink", "unused_op", json!(["notes"])),
+            argument(
+                "unused_bad_sink",
+                "unused_op",
+                json!(["notes", {"each":true}]),
+            ),
+            draft(),
+            effect("open", "external_open"),
+            effect("open_dup", "external_open"),
+            effect("unused_eff", "route_publish"),
+        ],
+        &[
+            ("r_leak_email", "ra_email", "save_email"),
+            ("r_leak_email_dup", "ra_email_dup", "save_email"),
+            ("r_disjoint_email", "rb_email", "save_email"),
+            ("r_leak_notes_draft", "rb_notes", "draft"),
+            ("r_tags_active_ok", "ra_tags", "save_active"),
+            ("r_open_leak", "alpha_in", "open"),
+            ("r_open_leak_dup", "alpha_in_dup", "open_dup"),
+            ("r_unused_ok", "unused_valid_src", "unused_valid_sink"),
+            ("r_unused_eff_ok", "alpha_in", "unused_eff"),
+            ("r_bad_in", "bad_in", "draft"),
+            ("r_unused_bad_src", "unused_bad_src", "draft"),
+            ("r_unused_bad_sink", "alpha_in", "unused_bad_sink"),
+            ("r_bad_field", "ra_bad_field", "draft"),
+            ("r_bad_variant", "ra_bad_variant", "draft"),
+            ("r_not_list", "ra_not_list", "draft"),
+            ("r_not_trav", "ra_not_trav", "draft"),
+        ],
+    );
+    let parsed_contract =
+        Contract::from_boundary(Some(&contract_json)).expect("parse boundary contract");
+
+    let run_with_cache_cap = |cap: Option<u64>| -> Report {
+        let exec = || {
+            let err = check::check_profile_with_contract(
+                &program,
+                &pol,
+                Profile::Uix1,
+                ContractOptions {
+                    contract: &parsed_contract,
+                    limits: Limits::default(),
+                },
+            )
+            .map(|checked| checked.flow_contract().clone())
+            .expect_err("contract contains expected violations and unresolved nodes");
+            *err.report.expect("contract report")
+        };
+        match cap {
+            Some(value) => {
+                let mut lim = wodget::limits::CompilerLimits::default();
+                lim.set("flow_contract_nodes", value)
+                    .expect("set flow_contract_nodes");
+                lim.run(exec)
+            }
+            None => exec(),
+        }
+    };
+
+    let full_cache = run_with_cache_cap(None);
+    let cap_one = run_with_cache_cap(Some(1));
+    let cap_two = run_with_cache_cap(Some(2));
+
+    for (label, other) in [("cap=1", &cap_one), ("cap=2", &cap_two)] {
+        assert_eq!(full_cache.status, other.status, "status mismatch ({label})");
+        assert_eq!(full_cache.nodes, other.nodes, "nodes mismatch ({label})");
+        assert_eq!(full_cache.rules, other.rules, "rules mismatch ({label})");
+        assert_eq!(
+            full_cache.diagnostics, other.diagnostics,
+            "diagnostics mismatch ({label})"
+        );
+    }
+
+    assert_eq!(status(&full_cache, "r_leak_email"), RuleStatus::Violated);
+    assert_eq!(
+        status(&full_cache, "r_leak_email_dup"),
+        RuleStatus::Violated
+    );
+    assert_eq!(status(&full_cache, "r_disjoint_email"), RuleStatus::Passed);
+    assert_eq!(
+        status(&full_cache, "r_leak_notes_draft"),
+        RuleStatus::Violated
+    );
+    assert_eq!(status(&full_cache, "r_tags_active_ok"), RuleStatus::Passed);
+    assert_eq!(status(&full_cache, "r_open_leak"), RuleStatus::Violated);
+    assert_eq!(status(&full_cache, "r_open_leak_dup"), RuleStatus::Violated);
+    assert_eq!(status(&full_cache, "r_unused_ok"), RuleStatus::Passed);
+    assert_eq!(status(&full_cache, "r_unused_eff_ok"), RuleStatus::Passed);
+    for bad in [
+        "r_bad_in",
+        "r_unused_bad_src",
+        "r_unused_bad_sink",
+        "r_bad_field",
+        "r_bad_variant",
+        "r_not_list",
+        "r_not_trav",
+    ] {
+        assert_eq!(status(&full_cache, bad), RuleStatus::Unresolved, "{bad}");
+    }
+}
