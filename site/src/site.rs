@@ -2231,7 +2231,8 @@ impl Builder<'_> {
                 r#"  const wirFiles = {wir_files_json};
   const actorWasmFiles = {actor_wasm_files_json};
   // Fetch modules, manifest, per-actor WIR slices, actor WASM runtime bytes,
-  // and streaming-compiled broker WASM in parallel to eliminate sequential boot waterfalls.
+  // and broker WASM runtime bytes in parallel so every pinned binary is
+  // SHA-256-verified before compilation without sequential boot waterfalls.
   Promise.all([
     import('{base}app/dom-shell.mjs'),
     import('{base}host/provider.mjs'),
@@ -2242,7 +2243,7 @@ impl Builder<'_> {
     Promise.all(actorWasmFiles.map(function (file) {{
       return fetchBytes('{base}runtime/' + file).then(function (bytes) {{ return [file, bytes]; }});
     }})),
-    compileWasmUrl('{base}runtime/fetch_broker_wasm.wasm'),
+    fetchBytes('{base}runtime/fetch_broker_wasm.wasm'),
   ])
     .then(function (loaded) {{
       const actorWir = {{}};
@@ -2269,15 +2270,15 @@ impl Builder<'_> {
                 .map(String::as_str)
                 .unwrap_or("actor_wasm_runtime_core.wasm");
             format!(
-                r#"  // Fetch modules, manifest, shared WIR bytecode, and streaming-compiled WASM runtimes
-  // in parallel to eliminate sequential boot waterfalls.
+                r#"  // Fetch modules, manifest, shared WIR bytecode, and verifiable WASM runtime bytes
+  // in parallel so every pinned binary is SHA-256-verified before compilation.
   Promise.all([
     import('{base}app/dom-shell.mjs'),
     import('{base}host/provider.mjs'),
     fetchJson('{base}app/manifest.json'),
     fetchBytes('{base}app/{shared_wir}'),
-    compileWasmUrl('{base}runtime/{actor_wasm_file}'),
-    compileWasmUrl('{base}runtime/fetch_broker_wasm.wasm'),
+    fetchBytes('{base}runtime/{actor_wasm_file}'),
+    fetchBytes('{base}runtime/fetch_broker_wasm.wasm'),
   ])
     .then(function (loaded) {{
       return loaded[0].mount(root, {{
@@ -2300,13 +2301,13 @@ impl Builder<'_> {
                 .map(String::as_str)
                 .unwrap_or("actor_wasm_runtime_core.wasm");
             format!(
-                r#"  // Fetch modules, manifest, and streaming-compiled WASM runtimes in parallel.
+                r#"  // Fetch modules, manifest, and verifiable WASM runtime bytes in parallel.
   Promise.all([
     import('{base}app/dom-shell.mjs'),
     import('{base}host/provider.mjs'),
     fetchJson('{base}app/manifest.json'),
-    compileWasmUrl('{base}runtime/{actor_wasm_file}'),
-    compileWasmUrl('{base}runtime/fetch_broker_wasm.wasm'),
+    fetchBytes('{base}runtime/{actor_wasm_file}'),
+    fetchBytes('{base}runtime/fetch_broker_wasm.wasm'),
   ])
     .then(function (loaded) {{
       return loaded[0].mount(root, {{
@@ -2399,21 +2400,6 @@ impl Builder<'_> {
   }});
   // Use `credentials: 'same-origin'` so fetches match `<link rel="preload" as="fetch" crossorigin="anonymous">`
   // cache keys and reuse preloaded WASM/WIR bytes without duplicate downloads.
-  function compileWasmUrl(url) {{
-    const req = fetch(url, {{ credentials: 'same-origin' }});
-    if (typeof WebAssembly.compileStreaming === 'function') {{
-      return WebAssembly.compileStreaming(req).catch(function () {{
-        return fetch(url, {{ credentials: 'same-origin' }}).then(function (r) {{
-          if (!r.ok) throw new Error('failed to fetch ' + url + ': HTTP ' + r.status);
-          return r.arrayBuffer();
-        }}).then(WebAssembly.compile);
-      }});
-    }}
-    return req.then(function (r) {{
-      if (!r.ok) throw new Error('failed to fetch ' + url + ': HTTP ' + r.status);
-      return r.arrayBuffer();
-    }}).then(WebAssembly.compile);
-  }}
   function fetchJson(url) {{
     return fetch(url, {{ credentials: 'same-origin' }}).then(function (r) {{
       if (!r.ok) throw new Error('failed to fetch ' + url + ': HTTP ' + r.status);
@@ -2987,5 +2973,111 @@ mod tests {
             prerendered: BTreeMap::new(),
         };
         assert!(AppRuntimeLayout::from_bundle(&bad_bundle).is_err());
+    }
+
+    #[test]
+    fn host_script_passes_verifiable_runtime_bytes_across_modes_and_subpath_bases() {
+        let repo = Repo::new(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .expect("site/ has a parent"),
+        );
+        let catalog = Catalog::read(&repo).unwrap();
+        let make_builder = |base: &str| Options {
+            repository: None,
+            revision: "main".into(),
+            base: base.into(),
+        };
+
+        let cases = [
+            (
+                "per_actor",
+                serde_json::json!({
+                    "actor_isolation": "per_actor",
+                    "actor_count": 1,
+                    "runtime_profile": "core",
+                    "runtime": {
+                        "actor_wasm": "./actor_wasm_runtime_core.wasm",
+                        "broker_wasm": "./fetch_broker_wasm.wasm",
+                        "actor_modules": [{
+                            "actor_idx": 0,
+                            "actor_name": "site",
+                            "wasm": "./actor_wasm_runtime_core.wasm",
+                            "sha256": "a6309517d47167bf62b89677048f057cab5cd12e2c822fa9f2df8688261cce4c",
+                            "needs_wir": true,
+                            "wir": "./actor-0.wir"
+                        }]
+                    }
+                }),
+            ),
+            (
+                "shared",
+                serde_json::json!({
+                    "actor_isolation": "shared",
+                    "actor_count": 1,
+                    "runtime_profile": "core",
+                    "runtime": {
+                        "actor_wasm": "./actor_wasm_runtime_core.wasm",
+                        "broker_wasm": "./fetch_broker_wasm.wasm",
+                        "wir": "./app.wir"
+                    }
+                }),
+            ),
+            (
+                "not_applicable",
+                serde_json::json!({
+                    "actor_isolation": "not_applicable",
+                    "actor_count": 0,
+                    "runtime_profile": "core",
+                    "runtime": {
+                        "actor_wasm": "./actor_wasm_runtime_core.wasm",
+                        "broker_wasm": "./fetch_broker_wasm.wasm"
+                    }
+                }),
+            ),
+        ];
+
+        for base in ["/", "/wodget/"] {
+            let opts = make_builder(base);
+            let builder = Builder {
+                repo: &repo,
+                options: &opts,
+                catalog: &catalog,
+                routes: BTreeMap::new(),
+                queue: Vec::new(),
+                backlinks: BTreeMap::new(),
+                anchors: BTreeMap::new(),
+                unlinked: BTreeSet::new(),
+            };
+            for (label, manifest_json) in &cases {
+                let bundle = AppBundle {
+                    files: BTreeMap::from([(
+                        "manifest.json".to_owned(),
+                        manifest_json.to_string().into_bytes(),
+                    )]),
+                    runtime_profile: "core".into(),
+                    prerendered: BTreeMap::new(),
+                };
+                let script = builder.app_host_script(&bundle).unwrap();
+                assert!(
+                    !script.contains("compileWasmUrl"),
+                    "{label} ({base}) host.js must never precompile opaque WebAssembly.Module"
+                );
+                assert!(
+                    !script.contains("WebAssembly.compile"),
+                    "{label} ({base}) host.js must pass verifiable Uint8Array bytes, not WebAssembly.Module"
+                );
+                assert!(
+                    script.contains(&format!(
+                        "fetchBytes('{base}runtime/fetch_broker_wasm.wasm')"
+                    )),
+                    "{label} ({base}) host.js must fetch verifiable broker bytes preserving base path"
+                );
+                assert!(
+                    script.contains(&format!("new URL('{base}app/', location.href).href")),
+                    "{label} ({base}) host.js must preserve non-root assetBase"
+                );
+            }
+        }
     }
 }

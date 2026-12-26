@@ -24,7 +24,7 @@ const runtimeCache = new Map();
 function loadRuntime(filename) {
   if (!runtimeCache.has(filename)) {
     const url = new URL('../runtime/' + filename, import.meta.url);
-    const pending = fetch(url, { credentials: 'omit' })
+    const pending = fetch(url, { credentials: 'same-origin' })
       .then(async (response) => {
         if (!response.ok) {
           throw new Error('Cannot load runtime ' + filename + ' (' + response.status + ')');
@@ -118,6 +118,16 @@ function runtimeFilename(ref, fallbackFull) {
   return fallbackFull ? 'actor_wasm_runtime.wasm' : 'actor_wasm_runtime_core.wasm';
 }
 
+function brokerRuntimeFilename(ref) {
+  if (typeof ref === 'string') {
+    const file = ref.replace(/^\.\//, '').split('/').pop();
+    if (file === 'fetch_broker_wasm.wasm') {
+      return file;
+    }
+  }
+  return 'fetch_broker_wasm.wasm';
+}
+
 // Each run gets a new frame, so no state, timers or listeners survive from an
 // earlier program. The frame is sandboxed without allow-same-origin.
 async function preview(response) {
@@ -187,8 +197,9 @@ async function preview(response) {
       }
     }
     const runtimeFiles = Array.from(neededRuntimes);
+    const brokerFile = brokerRuntimeFilename(runtimeRefs.broker_wasm);
     const [brokerWasmBytes, loadedActorRuntimes] = await Promise.all([
-      loadRuntime('fetch_broker_wasm.wasm'),
+      loadRuntime(brokerFile),
       Promise.all(runtimeFiles.map(async (file) => [file, await loadRuntime(file)])),
     ]);
     const actorWasmBytesByFile = {};
@@ -200,9 +211,10 @@ async function preview(response) {
     program.brokerWasmBytes = brokerWasmBytes;
   } else if (isNotApplicable) {
     const actorFile = runtimeFilename(runtimeRefs.actor_wasm, fallbackFull);
+    const brokerFile = brokerRuntimeFilename(runtimeRefs.broker_wasm);
     const [actorWasmBytes, brokerWasmBytes] = await Promise.all([
       loadRuntime(actorFile),
-      loadRuntime('fetch_broker_wasm.wasm'),
+      loadRuntime(brokerFile),
     ]);
     program.actorWasmBytes = actorWasmBytes;
     program.brokerWasmBytes = brokerWasmBytes;
@@ -214,9 +226,10 @@ async function preview(response) {
       throw new Error('protocol');
     }
     const actorFile = runtimeFilename(runtimeRefs.actor_wasm, fallbackFull);
+    const brokerFile = brokerRuntimeFilename(runtimeRefs.broker_wasm);
     const [actorWasmBytes, brokerWasmBytes] = await Promise.all([
       loadRuntime(actorFile),
-      loadRuntime('fetch_broker_wasm.wasm'),
+      loadRuntime(brokerFile),
     ]);
     program.wirBytes = decodeBase64(wirBase64);
     program.actorWasmBytes = actorWasmBytes;

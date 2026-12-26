@@ -192,7 +192,8 @@ fn guide_examples_and_notices_build_with_checked_links() {
     assert!(host_js.contains("const actorWasmFiles = [\"actor_wasm_runtime_core.wasm\"];"));
     assert!(host_js.contains("actorWir: actorWir"));
     assert!(host_js.contains("actorWasm: actorWasm"));
-    assert!(host_js.contains("compileWasmUrl('/runtime/fetch_broker_wasm.wasm')"));
+    assert!(host_js.contains("fetchBytes('/runtime/fetch_broker_wasm.wasm')"));
+    assert!(!host_js.contains("compileWasmUrl"));
     assert!(host_js.contains("compilerCapability"));
     let home = text(&site, "overview.html");
     assert!(home.contains("<span class=\"verdict-ok\">Admitted program</span>"));
@@ -325,7 +326,8 @@ fn a_subpath_base_only_changes_absolute_host_pages() {
     assert!(nested_host.contains("import('/wodget/app/dom-shell.mjs')"));
     assert!(nested_host.contains("fetchBytes('/wodget/app/' + file)"));
     assert!(nested_host.contains("fetchBytes('/wodget/runtime/' + file)"));
-    assert!(nested_host.contains("compileWasmUrl('/wodget/runtime/fetch_broker_wasm.wasm')"));
+    assert!(nested_host.contains("fetchBytes('/wodget/runtime/fetch_broker_wasm.wasm')"));
+    assert!(!nested_host.contains("compileWasmUrl"));
     assert!(!nested_host.contains("app.wir"));
 }
 
@@ -469,7 +471,9 @@ fn shared_mode_app_bundle_preserves_app_wir_and_shared_replay() {
     assert!(!index.contains(r#"data-wodget-replay="a0""#));
     let host_js = text(&site, "host.js");
     assert!(host_js.contains("fetchBytes('/app/app.wir')"));
-    assert!(host_js.contains("compileWasmUrl('/runtime/actor_wasm_runtime_core.wasm')"));
+    assert!(host_js.contains("fetchBytes('/runtime/actor_wasm_runtime_core.wasm')"));
+    assert!(host_js.contains("fetchBytes('/runtime/fetch_broker_wasm.wasm')"));
+    assert!(!host_js.contains("compileWasmUrl"));
     assert!(host_js.contains("wir: loaded[3]"));
 }
 

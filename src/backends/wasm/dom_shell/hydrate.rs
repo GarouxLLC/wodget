@@ -674,11 +674,8 @@ pub(super) const MOUNT_HYDRATE_PER_ACTOR: &str = r#"
 
   function storeUpdateBatchKey(item) {
     if (!item || typeof item !== 'object') return null;
-    if (typeof item.relay_batch === 'number' && Number.isFinite(item.relay_batch)) {
+    if (typeof item.relay_batch === 'number' && Number.isInteger(item.relay_batch) && item.relay_batch > 0) {
       return `b:${item.relay_batch}`;
-    }
-    if (typeof item.tx_id === 'number' && Number.isInteger(item.tx_id) && item.tx_id > 0) {
-      return `tx:${item.tx_id}`;
     }
     return null;
   }
@@ -712,6 +709,12 @@ pub(super) const MOUNT_HYDRATE_PER_ACTOR: &str = r#"
       otherList.length = 0;
     };
     try {
+    // Load and bind every actor WIR slice BEFORE any actor hydrates, mounts, or dispatches work.
+    for (let r = 0; r < actorSlots.length; r++) {
+      const slot = actorSlots[r];
+      if (!slot || slot.faulted) continue;
+      loadActorSlotProgram(slot);
+    }
     for (let r = 0; r < actorSlots.length; r++) {
       const slot = actorSlots[r];
       if (!slot || slot.faulted) continue;
@@ -721,7 +724,6 @@ pub(super) const MOUNT_HYDRATE_PER_ACTOR: &str = r#"
       try {
         if (parseErrors[r]) throw parseErrors[r];
         const block = replayBlocks[r] || { entries: [], storeUpdates: [], storeRevisions: {} };
-        loadActorSlotProgram(slot);
         setActorSlotDomPrefix(slot, domPrefix || resolveDomPrefix(null));
         const ingestActorEffects = (effects) => {
           for (const ef of effects) {
