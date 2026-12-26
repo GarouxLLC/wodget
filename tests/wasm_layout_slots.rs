@@ -850,7 +850,9 @@ fn stage1_remediation_hardens_shell_slots_skeleton_actor_modules_and_surfaces() 
     assert!(shell.contains("mountedRoots.delete(sEl);"));
 
     // P1-3: Shared clearHostSurfaceElements helper invoked across unmount + all 4 hydration fallback/error paths.
-    assert!(shell.contains("function clearHostSurfaceElements(releaseMounted = false)"));
+    assert!(shell.contains(
+        "function clearHostSurfaceElements(releaseMounted = false, preserveChildren = false)"
+    ));
     assert!(
         shell.matches("clearHostSurfaceElements(").count() >= 6,
         "clearHostSurfaceElements must be defined once and called in unmount() plus all 4 hydration fallback/error paths"
