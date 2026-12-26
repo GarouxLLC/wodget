@@ -3,6 +3,13 @@
 //! structured diagnostics.
 
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use wodget::{
+    check::Policy,
+    modules,
+    wasm::{self, WasmEmitOptions},
+    web::profile::Profile,
+};
 
 const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../");
 
@@ -15,6 +22,13 @@ fn read(path: &str) -> String {
 fn run(request: Value) -> Value {
     let output = wodget_wasm::handle(request.to_string().as_bytes());
     serde_json::from_slice(&output).unwrap()
+}
+
+fn is_sha256_hex(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
 }
 
 fn decode_base64(input: &str) -> Vec<u8> {
@@ -51,7 +65,7 @@ fn decode_base64(input: &str) -> Vec<u8> {
     out
 }
 
-fn assert_hello_world_wasm(response: &Value) {
+fn assert_common_wasm_files(response: &Value) -> Value {
     assert_eq!(response["status"], "compiled", "{response}");
     assert_eq!(response["target"], "wasm", "{response}");
     let files = response["files"].as_object().unwrap();
@@ -85,28 +99,217 @@ fn assert_hello_world_wasm(response: &Value) {
         "unexpected unsafe-eval CSP: {html}"
     );
 
+    serde_json::from_str(files["manifest.json"].as_str().unwrap()).unwrap()
+}
+
+fn assert_hello_world_wasm_per_actor(response: &Value) {
+    let manifest = assert_common_wasm_files(response);
+
+    assert_eq!(manifest["actor_isolation"], "per_actor");
+    assert_eq!(
+        manifest["dom_shell_features"]["has_per_actor_isolation"],
+        json!(true)
+    );
+    assert!(
+        manifest["runtime"].get("wir").is_none(),
+        "per_actor manifest must not reference app.wir: {}",
+        manifest["runtime"]
+    );
+    assert!(
+        manifest.get("relays").is_some(),
+        "per_actor manifest must include relays"
+    );
+
+    let binary_files = response["binary_files"].as_array().unwrap();
+    assert_eq!(binary_files, &[json!("actor-0.wir"), json!("actor-1.wir")]);
+    let binary_contents = response["binary_contents"].as_object().unwrap();
+    assert!(
+        !binary_contents.contains_key("app.wir"),
+        "per_actor mode must never emit app.wir"
+    );
+    assert!(
+        manifest["artifacts"].get("app.wir").is_none(),
+        "per_actor manifest must not record app.wir"
+    );
+
+    let actor_modules = manifest["runtime"]["actor_modules"].as_array().unwrap();
+    assert_eq!(actor_modules.len(), 2);
+    for (idx, module) in actor_modules.iter().enumerate() {
+        assert_eq!(module["actor_idx"].as_u64(), Some(idx as u64));
+        let wir_name = format!("actor-{idx}.wir");
+        assert_eq!(module["wir"], format!("./{wir_name}"));
+        let sha = module["sha256"].as_str().unwrap();
+        assert!(
+            is_sha256_hex(sha),
+            "actor_modules[{idx}].sha256 must be a real 64-hex SHA-256 digest, got `{sha}`"
+        );
+        let wasm_fname = module["wasm"].as_str().unwrap().trim_start_matches("./");
+        assert_eq!(
+            manifest["artifacts"][wasm_fname]["sha256"].as_str(),
+            Some(sha),
+            "actor_modules[{idx}] digest must match manifest.artifacts[{wasm_fname}]"
+        );
+
+        let wir_b64 = binary_contents[&wir_name].as_str().unwrap();
+        assert!(!wir_b64.is_empty());
+        let wir = decode_base64(wir_b64);
+        assert!(wir.starts_with(b"WIR1"), "{wir_name} missing WIR1 magic");
+        assert_eq!(
+            manifest["artifacts"][&wir_name]["bytes"].as_u64(),
+            Some(wir.len() as u64)
+        );
+    }
+
+    let broker_fname = manifest["runtime"]["broker_wasm"]
+        .as_str()
+        .unwrap()
+        .trim_start_matches("./");
+    let broker_sha = manifest["artifacts"][broker_fname]["sha256"]
+        .as_str()
+        .unwrap();
+    assert!(
+        is_sha256_hex(broker_sha),
+        "broker runtime pin must be a real 64-hex SHA-256 digest"
+    );
+
+    let warnings = response["warnings"].as_array().unwrap();
+    assert!(
+        !warnings.iter().any(|w| w["code"] == "WASM_SHARED_ACTOR_VM"),
+        "per_actor mode must not emit WASM_SHARED_ACTOR_VM warning: {warnings:?}"
+    );
+}
+
+fn assert_hello_world_wasm_shared(response: &Value) {
+    let manifest = assert_common_wasm_files(response);
+
+    assert_eq!(manifest["actor_isolation"], "shared");
+    assert_eq!(
+        manifest["dom_shell_features"]["has_per_actor_isolation"],
+        json!(false)
+    );
+    assert_eq!(manifest["runtime"]["wir"], "./app.wir");
+    assert!(manifest["runtime"].get("actor_modules").is_none());
+    assert!(manifest.get("relays").is_none());
+
     let binary_files = response["binary_files"].as_array().unwrap();
     assert_eq!(binary_files, &[json!("app.wir")]);
-    let wir_b64 = response["binary_contents"]["app.wir"].as_str().unwrap();
+    let binary_contents = response["binary_contents"].as_object().unwrap();
+    assert!(
+        !binary_contents
+            .keys()
+            .any(|k| k.starts_with("actor-") && k.ends_with(".wir")),
+        "shared mode must not emit actor-*.wir slices: {binary_contents:?}"
+    );
+    let wir_b64 = binary_contents["app.wir"].as_str().unwrap();
     assert!(!wir_b64.is_empty());
     let wir = decode_base64(wir_b64);
     assert!(wir.starts_with(b"WIR1"), "app.wir missing WIR1 magic");
-
-    let manifest: Value = serde_json::from_str(files["manifest.json"].as_str().unwrap()).unwrap();
     assert_eq!(
         manifest["artifacts"]["app.wir"]["bytes"].as_u64(),
         Some(wir.len() as u64)
     );
+
+    let warnings = response["warnings"].as_array().unwrap();
+    assert!(
+        warnings.iter().any(|w| w["code"] == "WASM_SHARED_ACTOR_VM"),
+        "shared mode must surface WASM_SHARED_ACTOR_VM warning: {warnings:?}"
+    );
+}
+
+fn assert_matches_cli_bundle(
+    response: &Value,
+    entry: &str,
+    sources: BTreeMap<String, String>,
+    policy_json: &str,
+    per_actor_isolation: bool,
+) {
+    let mut resolved = BTreeMap::new();
+    for (path, text) in sources {
+        resolved.insert(
+            modules::resolve_path("", &format!("./{path}")).unwrap(),
+            text,
+        );
+    }
+    let entry_path = modules::resolve_path("", &format!("./{entry}")).unwrap();
+    let linked = modules::link(&entry_path, &resolved)
+        .unwrap()
+        .with_asset_snapshots(&BTreeMap::new())
+        .unwrap();
+    let policy = Policy::from_json(policy_json).unwrap();
+    let options = WasmEmitOptions {
+        per_actor_isolation,
+        ..WasmEmitOptions::default()
+    };
+    let cli_bundle =
+        wasm::compile_wasm_linked(&linked, &policy, Profile::default(), None, &options).unwrap();
+
+    let mut expected_files = cli_bundle.extra_text_files;
+    expected_files.insert("app.css".to_owned(), cli_bundle.app_css);
+    expected_files.insert("dom-shell.mjs".to_owned(), cli_bundle.dom_shell_mjs);
+    expected_files.insert("manifest.json".to_owned(), cli_bundle.manifest_json);
+    if let Some(index_html) = cli_bundle.index_html {
+        expected_files.insert("index.html".to_owned(), index_html);
+    }
+
+    let actual_files = response["files"].as_object().unwrap();
+    assert_eq!(actual_files.len(), expected_files.len());
+    for (name, expected_text) in &expected_files {
+        assert_eq!(
+            actual_files[name].as_str(),
+            Some(expected_text.as_str()),
+            "text artifact `{name}` diverged from CLI output"
+        );
+    }
+
+    let mut expected_binaries = cli_bundle.binary_files;
+    if let Some(app_wir) = cli_bundle.app_wir {
+        expected_binaries.insert("app.wir".to_owned(), app_wir);
+    }
+    let expected_binary_names: Vec<Value> = expected_binaries.keys().map(|k| json!(k)).collect();
+    assert_eq!(
+        response["binary_files"].as_array().unwrap(),
+        &expected_binary_names
+    );
+    let actual_binaries = response["binary_contents"].as_object().unwrap();
+    assert_eq!(actual_binaries.len(), expected_binaries.len());
+    for (name, expected_bytes) in &expected_binaries {
+        let actual_bytes = decode_base64(actual_binaries[name].as_str().unwrap());
+        assert_eq!(
+            &actual_bytes, expected_bytes,
+            "binary artifact `{name}` diverged from CLI output"
+        );
+    }
+
+    let expected_warnings = serde_json::to_value(&cli_bundle.warnings).unwrap();
+    assert_eq!(response["warnings"], expected_warnings);
 }
 
 #[test]
-fn hello_world_compiles_to_wasm_files_by_default() {
-    let response = run(json!({
+fn hello_world_compiles_to_per_actor_wasm_by_default_and_matches_explicit_true_and_cli() {
+    let source = read("examples/hello-world/app.wodget");
+    let policy = read("examples/hello-world/policy.json");
+
+    let omitted = run(json!({
         "entry": "app.wodget",
-        "sources": {"app.wodget": read("examples/hello-world/app.wodget")},
-        "policy": read("examples/hello-world/policy.json"),
+        "sources": {"app.wodget": source},
+        "policy": policy,
     }));
-    assert_hello_world_wasm(&response);
+    let explicit_true = run(json!({
+        "per_actor_isolation": true,
+        "entry": "app.wodget",
+        "sources": {"app.wodget": source},
+        "policy": policy,
+    }));
+
+    assert_hello_world_wasm_per_actor(&omitted);
+    assert_eq!(
+        omitted, explicit_true,
+        "omitted per_actor_isolation must produce identical output to per_actor_isolation: true"
+    );
+
+    let mut sources = BTreeMap::new();
+    sources.insert("app.wodget".to_owned(), source);
+    assert_matches_cli_bundle(&omitted, "app.wodget", sources, &policy, true);
 }
 
 #[test]
@@ -117,7 +320,27 @@ fn hello_world_compiles_with_explicit_wasm_target() {
         "sources": {"app.wodget": read("examples/hello-world/app.wodget")},
         "policy": read("examples/hello-world/policy.json"),
     }));
-    assert_hello_world_wasm(&response);
+    assert_hello_world_wasm_per_actor(&response);
+}
+
+#[test]
+fn hello_world_compiles_to_shared_wasm_when_per_actor_isolation_is_false() {
+    let source = read("examples/hello-world/app.wodget");
+    let policy = read("examples/hello-world/policy.json");
+
+    let shared = run(json!({
+        "target": "wasm",
+        "per_actor_isolation": false,
+        "entry": "app.wodget",
+        "sources": {"app.wodget": source},
+        "policy": policy,
+    }));
+
+    assert_hello_world_wasm_shared(&shared);
+
+    let mut sources = BTreeMap::new();
+    sources.insert("app.wodget".to_owned(), source);
+    assert_matches_cli_bundle(&shared, "app.wodget", sources, &policy, false);
 }
 
 #[test]
@@ -157,6 +380,72 @@ fn unknown_target_is_rejected_as_request_format() {
 }
 
 #[test]
+fn invalid_non_boolean_per_actor_isolation_is_rejected() {
+    let source = read("examples/hello-world/app.wodget");
+    let policy = read("examples/hello-world/policy.json");
+    for invalid in [
+        json!("true"),
+        json!("false"),
+        json!(1),
+        json!(0),
+        json!(null),
+        json!([]),
+        json!({}),
+    ] {
+        let response = run(json!({
+            "per_actor_isolation": invalid,
+            "entry": "app.wodget",
+            "sources": {"app.wodget": source},
+            "policy": policy,
+        }));
+        assert_eq!(
+            response["status"], "rejected",
+            "invalid={invalid}: {response}"
+        );
+        assert_eq!(
+            response["diagnostics"][0]["code"], "REQUEST_FORMAT",
+            "invalid={invalid}: {response}"
+        );
+    }
+}
+
+#[test]
+fn per_actor_isolation_is_rejected_on_discover_and_web() {
+    let source = read("examples/hello-world/app.wodget");
+    let policy = read("examples/hello-world/policy.json");
+
+    for flag in [json!(true), json!(false), json!("yes"), json!(null)] {
+        let on_web = run(json!({
+            "target": "web",
+            "per_actor_isolation": flag,
+            "entry": "app.wodget",
+            "sources": {"app.wodget": source},
+            "policy": policy,
+        }));
+        assert_eq!(on_web["status"], "rejected", "web flag={flag}: {on_web}");
+        assert_eq!(
+            on_web["diagnostics"][0]["code"], "REQUEST_FORMAT",
+            "web flag={flag}: {on_web}"
+        );
+
+        let on_discover = run(json!({
+            "operation": "discover",
+            "per_actor_isolation": flag,
+            "entry": "app.wodget",
+            "sources": {"app.wodget": source},
+        }));
+        assert_eq!(
+            on_discover["status"], "rejected",
+            "discover flag={flag}: {on_discover}"
+        );
+        assert_eq!(
+            on_discover["diagnostics"][0]["code"], "REQUEST_FORMAT",
+            "discover flag={flag}: {on_discover}"
+        );
+    }
+}
+
+#[test]
 fn imports_resolve_within_the_supplied_sources() {
     let response = run(json!({
         "entry": "app.wodget",
@@ -168,7 +457,21 @@ fn imports_resolve_within_the_supplied_sources() {
     }));
     assert_eq!(response["status"], "compiled", "{response}");
     assert_eq!(response["target"], "wasm", "{response}");
-    assert!(response["binary_contents"]["app.wir"].as_str().is_some());
+    assert_eq!(
+        response["binary_files"],
+        json!(["actor-0.wir", "actor-1.wir"])
+    );
+    assert!(response["binary_contents"].get("app.wir").is_none());
+    assert!(
+        response["binary_contents"]["actor-0.wir"]
+            .as_str()
+            .is_some()
+    );
+    assert!(
+        response["binary_contents"]["actor-1.wir"]
+            .as_str()
+            .is_some()
+    );
 }
 
 #[test]
@@ -194,7 +497,7 @@ fn malformed_requests_and_missing_entries_are_rejected() {
     assert_eq!(missing["status"], "rejected");
 }
 
-fn pii(source: &str, contract: Option<&str>) -> Value {
+fn pii(source: &str, contract: Option<&str>, per_actor_isolation: Option<bool>) -> Value {
     let mut request = json!({
         "entry": "app.wodget",
         "sources": {"app.wodget": source},
@@ -203,56 +506,105 @@ fn pii(source: &str, contract: Option<&str>) -> Value {
     if let Some(contract) = contract {
         request["flow_contract"] = json!(contract);
     }
+    if let Some(enabled) = per_actor_isolation {
+        request["per_actor_isolation"] = json!(enabled);
+    }
     run(request)
 }
 
 #[test]
-fn a_flow_contract_is_checked_before_compiling() {
+fn a_flow_contract_is_checked_before_compiling_in_both_isolation_modes() {
     let source = read("examples/pii-flow/app.wodget");
     let contract = read("examples/pii-flow/flow.contract.json");
 
-    let unchecked = pii(&source, None);
+    let unchecked = pii(&source, None, None);
     assert_eq!(unchecked["status"], "compiled", "{unchecked}");
     assert_eq!(unchecked["target"], "wasm");
     assert_eq!(unchecked["flow"]["status"], "not_requested");
     assert_eq!(unchecked["flow"]["rules"], json!([]));
 
-    let checked = pii(&source, Some(&contract));
-    assert_eq!(checked["status"], "compiled", "{checked}");
-    assert_eq!(checked["target"], "wasm");
-    assert_eq!(checked["flow"]["status"], "checked");
+    let checked_per_actor = pii(&source, Some(&contract), None);
     assert_eq!(
-        checked["flow"]["rules"],
+        checked_per_actor["status"], "compiled",
+        "{checked_per_actor}"
+    );
+    assert_eq!(checked_per_actor["target"], "wasm");
+    assert_eq!(checked_per_actor["flow"]["status"], "checked");
+    assert_eq!(
+        checked_per_actor["flow"]["rules"],
         json!([{"id": "ssn_stays_off_the_lobby_screen", "status": "passed"}])
     );
     let evidence: Value = serde_json::from_str(
-        checked["files"]["flow-contract.evidence.json"]
+        checked_per_actor["files"]["flow-contract.evidence.json"]
             .as_str()
             .unwrap(),
     )
     .unwrap();
     assert_eq!(evidence["status"], "checked");
-    assert_eq!(evidence["contract_identity"], checked["flow"]["identity"]);
-    let wir = decode_base64(checked["binary_contents"]["app.wir"].as_str().unwrap());
-    assert!(wir.starts_with(b"WIR1"));
+    assert_eq!(
+        evidence["contract_identity"],
+        checked_per_actor["flow"]["identity"]
+    );
+    assert_eq!(
+        checked_per_actor["binary_files"],
+        json!(["actor-0.wir", "actor-1.wir"])
+    );
+    assert!(
+        checked_per_actor["binary_contents"]
+            .get("app.wir")
+            .is_none()
+    );
+    for slice in ["actor-0.wir", "actor-1.wir"] {
+        let wir = decode_base64(
+            checked_per_actor["binary_contents"][slice]
+                .as_str()
+                .unwrap(),
+        );
+        assert!(wir.starts_with(b"WIR1"), "{slice} missing WIR1 magic");
+    }
+
+    let checked_shared = pii(&source, Some(&contract), Some(false));
+    assert_eq!(checked_shared["status"], "compiled", "{checked_shared}");
+    assert_eq!(checked_shared["flow"]["status"], "checked");
+    assert_eq!(checked_shared["binary_files"], json!(["app.wir"]));
+    assert!(
+        checked_shared["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["code"] == "WASM_SHARED_ACTOR_VM")
+    );
 
     let leak = source.replace(
         "invoke post_status(status);",
         "invoke post_status(\"Case received for \" + ssn);",
     );
     assert_ne!(leak, source);
-    assert_eq!(pii(&leak, None)["status"], "compiled");
-    let rejected = pii(&leak, Some(&contract));
-    assert_eq!(rejected["status"], "rejected", "{rejected}");
-    assert_eq!(rejected["flow"]["status"], "failed");
-    assert_eq!(rejected["flow"]["rules"][0]["status"], "violated");
-    let codes: Vec<&str> = rejected["diagnostics"]
+    assert_eq!(pii(&leak, None, None)["status"], "compiled");
+    assert_eq!(pii(&leak, None, Some(false))["status"], "compiled");
+
+    let rejected_default = pii(&leak, Some(&contract), None);
+    let rejected_per_actor = pii(&leak, Some(&contract), Some(true));
+    let rejected_shared = pii(&leak, Some(&contract), Some(false));
+    assert_eq!(rejected_default, rejected_per_actor);
+    assert_eq!(
+        rejected_default, rejected_shared,
+        "flow contract violation must be rejected identically in per_actor and shared modes"
+    );
+
+    assert_eq!(rejected_default["status"], "rejected", "{rejected_default}");
+    assert_eq!(rejected_default["flow"]["status"], "failed");
+    assert_eq!(rejected_default["flow"]["rules"][0]["status"], "violated");
+    let codes: Vec<&str> = rejected_default["diagnostics"]
         .as_array()
         .unwrap()
         .iter()
         .filter_map(|d| d["code"].as_str())
         .collect();
-    assert!(codes.contains(&"FLOW_CONTRACT_VIOLATION"), "{rejected}");
+    assert!(
+        codes.contains(&"FLOW_CONTRACT_VIOLATION"),
+        "{rejected_default}"
+    );
 }
 
 #[test]
@@ -260,6 +612,7 @@ fn a_malformed_contract_is_reported_against_the_contract_file() {
     let response = pii(
         &read("examples/pii-flow/app.wodget"),
         Some("{\"schema_version\": 1}"),
+        None,
     );
     assert_eq!(response["status"], "rejected", "{response}");
     let diagnostic = &response["diagnostics"][0];
