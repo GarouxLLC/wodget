@@ -153,6 +153,13 @@ pub trait BrokerEngine {
         (0, vec![0])
     }
 
+    /// Atomically routes a B06 shared-store write transaction batch
+    /// (`broker_route_store_write_batch`), returning
+    /// `(rc, encoded_route_store_write_batch_output)`.
+    fn route_store_write_batch(&mut self, _payload: &[u8]) -> (i32, Vec<u8>) {
+        (0, vec![0; 9])
+    }
+
     /// Routes a B07 query invalidation (`broker_route_invalidation`), returning
     /// `(rc, encoded_route_invalidation_output)`.
     fn route_invalidation(&mut self, _payload: &[u8]) -> (i32, Vec<u8>) {
@@ -365,6 +372,14 @@ impl BrokerEngine for InProcessBrokerEngine {
             return (ERR_BAD_INPUT_LEN, Vec::new());
         }
         let rc = self.broker.route_store_write_bytes(payload);
+        (rc, self.broker.output().to_vec())
+    }
+
+    fn route_store_write_batch(&mut self, payload: &[u8]) -> (i32, Vec<u8>) {
+        if payload.len() > fetch_broker_wasm::wire::MAX_INPUT_BYTES {
+            return (ERR_BAD_INPUT_LEN, Vec::new());
+        }
+        let rc = self.broker.route_store_write_batch_bytes(payload);
         (rc, self.broker.output().to_vec())
     }
 

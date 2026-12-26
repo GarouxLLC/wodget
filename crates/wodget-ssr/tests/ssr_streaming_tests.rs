@@ -14082,7 +14082,8 @@ app "OptionB B06 Relay Isolation" {
                 "store": "Shared",
                 "field": "status",
                 "relay_seq": 1,
-                "value_json": "\"online-secret-42\""
+                "value_json": "\"online-secret-42\"",
+                "tx_id": 1
             }]),
             "Actor 0's raw query response must never appear in Actor 1's replay entries; B06 store updates are interleaved chronologically in entries"
         );
@@ -14132,7 +14133,8 @@ app "OptionB B06 Relay Isolation" {
                 "store": "Shared",
                 "field": "status",
                 "relay_seq": 1,
-                "value_json": "\"online-secret-42\""
+                "value_json": "\"online-secret-42\"",
+                "tx_id": 1
             }])
         );
         assert!(ar1["store_updates"].as_array().unwrap().is_empty());
@@ -14459,11 +14461,12 @@ app "OptionB B06 Relay Isolation" {
         .expect_err("prerender_route must fail closed on Option B bundles");
         assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
 
-        // 2. B06 fan-out must respect `max_ssr_replay_bytes` and retire the reader fail-closed
-        //    instead of recording an oversized per-actor replay payload.
-        //    Choose a payload that fits Actor 0's own `fetch_status` replay entry (~380B)
-        //    while Actor 0 + Actor 1 fan-out exceeds `max_ssr_replay_bytes = Some(480)`,
-        //    exercising `pump_b06_store_write`'s replay-budget retirement directly.
+        // 2. B06 fan-out must respect `max_ssr_replay_bytes` (including exact per-actor
+        //    `<script>` envelope framing) and retire the reader fail-closed instead of
+        //    recording an oversized per-actor replay payload.
+        //    With 3 actors (~549B base framing) + Actor 0's `fetch_status` entry (~380B) = ~930B,
+        //    a limit of `Some(1_050)` fits Actor 0's replay while rejecting Actor 1's B06 fan-out
+        //    (~415B) before delivery so HTML and replay never diverge.
         let mut actor = InProcessActorEngine::new();
         let mut broker = InProcessBrokerEngine::new();
         let big_payload = "x".repeat(300);
@@ -14474,7 +14477,7 @@ app "OptionB B06 Relay Isolation" {
             .with_dom_prefix("wm-b06-cap")
             .with_deadline_ms(2_000)
             .with_resource_admission(SsrResourceAdmission {
-                max_ssr_replay_bytes: Some(480),
+                max_ssr_replay_bytes: Some(1_050),
                 ..SsrResourceAdmission::default()
             });
         let mut out = Vec::new();

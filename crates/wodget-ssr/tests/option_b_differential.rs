@@ -35,9 +35,10 @@ use actor_wasm_runtime::{
 use fetch_broker_wasm::{
     Broker,
     unified::{
-        InitRelaysInput, RouteInvalidationInput, RouteStoreWriteInput,
-        decode_route_invalidation_output, decode_route_store_write_output, encode_init_relays,
-        encode_route_invalidation, encode_route_store_write,
+        InitRelaysInput, RouteInvalidationInput, RouteStoreWriteBatchInput,
+        RouteStoreWriteBatchItem, RouteStoreWriteInput, decode_route_invalidation_output,
+        decode_route_store_write_batch_output, decode_route_store_write_output, encode_init_relays,
+        encode_route_invalidation, encode_route_store_write, encode_route_store_write_batch,
     },
 };
 use serde_json::{Value, json};
@@ -64,10 +65,11 @@ use wodget::{
     web::profile::Profile,
 };
 use wodget_ssr::{
-    ActorEngine, ApiResponse, AsyncSsrRequest, BrokerEngine, HttpApiHandler, InProcessActorEngine,
-    InProcessBrokerEngine, ServedAsset, SsrBundle, SsrHttpServerConfig, SsrQueryOutcome,
-    SsrQueryRequest, SsrRequest, SsrTransport, SyncTransportAdapter, VecAsyncOutput,
-    spawn_ssr_server, stream_page, stream_page_async,
+    ActorEngine, ApiResponse, AsyncSsrRequest, BrokerEngine, ClosureSsrTransport, HttpApiHandler,
+    InProcessActorEngine, InProcessBrokerEngine, MAX_ACTOR_REPLAY_STEPS, PreparedBundle,
+    ServedAsset, SsrBundle, SsrHttpServerConfig, SsrQueryOutcome, SsrQueryRequest, SsrRequest,
+    SsrResourceAdmission, SsrTransport, SyncTransportAdapter, VecAsyncOutput, spawn_ssr_server,
+    stream_page, stream_page_async, stream_page_prepared, stream_page_prepared_async,
 };
 
 const MULTI_ACTOR_OPTION_B_SOURCE: &str = r#"
@@ -707,6 +709,7 @@ fn option_b_differential_multi_actor_b06_b07_ssr_and_runtime_parity() {
         .filter_map(|e| match e {
             EffectIntent::RelayStoreWrite {
                 actor_idx,
+                tx_id: _,
                 capability,
                 store,
                 field,
@@ -1093,6 +1096,7 @@ fn option_b_atomic_multi_field_batch_and_per_drain_pass_budget_longevity() {
             .filter_map(|e| match e {
                 EffectIntent::RelayStoreWrite {
                     actor_idx,
+                    tx_id: _,
                     capability,
                     store,
                     field,
@@ -1634,11 +1638,13 @@ app "SSR Atomic Batch B06 Test" {
         assert_eq!(store_entries[0]["field"], "theme");
         assert_eq!(store_entries[0]["relay_seq"], 1);
         assert_eq!(store_entries[0]["value_json"], "\"dark\"");
+        assert_eq!(store_entries[0]["tx_id"], 1);
         assert_eq!(store_entries[0]["relay_batch"], 1);
         assert_eq!(store_entries[1]["store"], "shared");
         assert_eq!(store_entries[1]["field"], "count");
         assert_eq!(store_entries[1]["relay_seq"], 2);
         assert_eq!(store_entries[1]["value_json"], "1");
+        assert_eq!(store_entries[1]["tx_id"], 1);
         assert_eq!(store_entries[1]["relay_batch"], 1);
         assert_eq!(
             r1["store_revisions"],
@@ -2860,6 +2866,2612 @@ app "SSR Atomic Batch Hydration Test" {
         cdp.console_errors.is_empty(),
         "unexpected browser console errors during atomic SSR hydration: {:?}",
         cdp.console_errors
+    );
+
+    let _ = child.kill();
+    let _ = child.wait();
+    drop(server);
+    let _ = fs::remove_dir_all(&profile_dir);
+    let _ = fs::remove_dir_all(&runtime_dir);
+}
+
+// ===========================================================================
+// Wave 2 Regression & Measurement Suite (`A1`, `A2`, `A4`, `B1`, Chromium `A2`/`A3`)
+// ===========================================================================
+
+fn compile_option_b_ssr_bundle(source: &str, policy_json: &str, tag: &str) -> SsrBundle {
+    let stub_rt = env::temp_dir().join(format!(
+        "wodget-wave2-{tag}-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&stub_rt).unwrap();
+    fs::write(stub_rt.join("actor_wasm_runtime.wasm"), b"\0asm\x01\0\0\0").unwrap();
+    fs::write(
+        stub_rt.join("actor_wasm_runtime_core.wasm"),
+        b"\0asm\x01\0\0\0",
+    )
+    .unwrap();
+    fs::write(stub_rt.join("fetch_broker_wasm.wasm"), b"\0asm\x01\0\0\0").unwrap();
+
+    let policy = WodgetPolicy::from_json(policy_json)
+        .unwrap_or_else(|e| panic!("{tag} policy invalid: {e}"));
+    let wasm_bundle = compile_wasm(
+        source,
+        &policy,
+        Profile::Legacy,
+        &WasmEmitOptions {
+            enable_ssr: true,
+            per_actor_isolation: true,
+            runtime_dir: Some(stub_rt.clone()),
+            ..WasmEmitOptions::default()
+        },
+    )
+    .unwrap_or_else(|e| panic!("compile {tag} bundle: {e:?}"));
+    let _ = fs::remove_dir_all(&stub_rt);
+    SsrBundle::from_wasm_bundle(&wasm_bundle).unwrap_or_else(|e| panic!("{tag} SsrBundle: {e:?}"))
+}
+
+fn patch_actor_wir_in_bundle(bundle: &mut SsrBundle, actor_idx: usize, program: &Program) {
+    let wir_name = format!("actor-{actor_idx}.wir");
+    let wir_bytes = encode_program(program);
+    let sha = format!("{:x}", Sha256::digest(&wir_bytes));
+    bundle.manifest.artifacts.insert(
+        wir_name.clone(),
+        ArtifactDigest {
+            bytes: wir_bytes.len(),
+            sha256: sha,
+        },
+    );
+    bundle.manifest_json =
+        serde_json::to_string_pretty(&bundle.manifest).expect("reserialize manifest_json");
+    bundle.assets.insert(
+        wir_name,
+        ServedAsset {
+            bytes: wir_bytes,
+            mime: "application/octet-stream".to_owned(),
+        },
+    );
+}
+
+fn patch_actor_action_body(
+    bundle: &mut SsrBundle,
+    actor_idx: usize,
+    action_name: &str,
+    new_body: Vec<Stmt>,
+) {
+    let wir_name = format!("actor-{actor_idx}.wir");
+    let raw = &bundle.assets.get(&wir_name).expect("actor wir asset").bytes;
+    let mut prog = decode_program(raw).expect("decode actor wir");
+    let act = prog.actors[0]
+        .actions
+        .iter_mut()
+        .find(|a| a.name == action_name)
+        .expect("action in actor wir");
+    act.body = new_body;
+    patch_actor_wir_in_bundle(bundle, actor_idx, &prog);
+}
+
+fn total_per_actor_replay_script_bytes(html: &str) -> usize {
+    let mut total = 0usize;
+    let needle = "<script type=\"application/json\" data-wodget-replay=\"a";
+    let mut rest = html;
+    while let Some(pos) = rest.find(needle) {
+        let after = &rest[pos..];
+        let Some(end_pos) = after.find("</script>") else {
+            break;
+        };
+        let block_len = end_pos + "</script>".len();
+        total += block_len;
+        rest = &after[block_len..];
+    }
+    total
+}
+
+fn set_bundle_max_relay_passes(bundle: &mut SsrBundle, max_passes: usize) {
+    bundle
+        .manifest
+        .relays
+        .as_mut()
+        .expect("relays manifest")
+        .max_relay_passes = max_passes;
+    bundle.manifest_json =
+        serde_json::to_string_pretty(&bundle.manifest).expect("reserialize manifest_json");
+}
+
+#[test]
+fn wave2_a1_atomic_tx_allowance_boundaries_and_writer_recovery_sync_and_async() {
+    // 1. Direct BrokerEngine::route_store_write_batch boundary checks (`rem - 1`, `rem`, `rem + 1`):
+    //    Verify `rem + 1` rejects atomically with ZERO broker state consumption (`relay_seq` and
+    //    remaining `relay_passes` are completely unchanged).
+    {
+        let mut broker = InProcessBrokerEngine::new();
+        let w_theme = StoreWriteGrant {
+            writer_actor: 0,
+            cap_id: 0,
+            store_id: 0,
+            field_id: 0,
+        };
+        let w_count = StoreWriteGrant {
+            writer_actor: 0,
+            cap_id: 1,
+            store_id: 0,
+            field_id: 1,
+        };
+        let init_wire = encode_init_relays(&InitRelaysInput {
+            actor_count: 3,
+            max_relay_passes: 5,
+            declared_writes: vec![w_theme, w_count],
+            approved_writes: vec![w_theme, w_count],
+            approved_reads: vec![
+                StoreReadGrant {
+                    reader_actor: 1,
+                    store_id: 0,
+                },
+                StoreReadGrant {
+                    reader_actor: 2,
+                    store_id: 0,
+                },
+            ],
+            declared_invalidations: vec![],
+            approved_invalidations: vec![],
+            flow_graph_relays: vec![
+                RelayEdge {
+                    kind: 0,
+                    writer_actor: 0,
+                    reader_actor: 1,
+                    channel_id: 0,
+                    sub_id: 0,
+                },
+                RelayEdge {
+                    kind: 0,
+                    writer_actor: 0,
+                    reader_actor: 1,
+                    channel_id: 0,
+                    sub_id: 1,
+                },
+                RelayEdge {
+                    kind: 0,
+                    writer_actor: 0,
+                    reader_actor: 2,
+                    channel_id: 0,
+                    sub_id: 0,
+                },
+                RelayEdge {
+                    kind: 0,
+                    writer_actor: 0,
+                    reader_actor: 2,
+                    channel_id: 0,
+                    sub_id: 1,
+                },
+            ],
+        });
+        assert_eq!(broker.init_relays(&init_wire), 1);
+        assert_eq!(broker.begin_relay_drain(), 1);
+
+        let two_write_batch = encode_route_store_write_batch(&RouteStoreWriteBatchInput {
+            tx_id: 1,
+            writes: vec![
+                RouteStoreWriteBatchItem {
+                    write: w_theme,
+                    declared_slot: 0,
+                    approved_slot: 0,
+                },
+                RouteStoreWriteBatchItem {
+                    write: w_count,
+                    declared_slot: 1,
+                    approved_slot: 1,
+                },
+            ],
+        });
+        // `rem = 5`, tx size `2` (`<= rem - 1`): succeeds, consumes 2 (rem = 3), seq 1..=2.
+        let (rc1, out1) = broker.route_store_write_batch(&two_write_batch);
+        assert_eq!(rc1, 1);
+        let d1 = decode_route_store_write_batch_output(&out1).unwrap();
+        assert!(d1.admitted);
+        assert_eq!(d1.tx_id, 1);
+        assert_eq!(d1.entries.len(), 2);
+        assert_eq!(d1.entries[0].relay_seq, 1);
+        assert_eq!(d1.entries[1].relay_seq, 2);
+        assert_eq!(d1.entries[0].recipients, vec![1, 2]);
+
+        // `rem = 3`, tx size `2` (`rem - 1`): succeeds, consumes 2 (rem = 1), seq 3..=4.
+        let (rc2, out2) = broker.route_store_write_batch(&two_write_batch);
+        assert_eq!(rc2, 1);
+        let d2 = decode_route_store_write_batch_output(&out2).unwrap();
+        assert_eq!(d2.entries[0].relay_seq, 3);
+        assert_eq!(d2.entries[1].relay_seq, 4);
+
+        // `rem = 1`, tx size `2` (`rem + 1`): MUST reject atomically with ZERO state consumed!
+        let (rc_deny, out_deny) = broker.route_store_write_batch(&two_write_batch);
+        assert_eq!(rc_deny, 0, "tx size 2 with rem=1 must be denied");
+        let d_deny = decode_route_store_write_batch_output(&out_deny).unwrap();
+        assert!(!d_deny.admitted);
+        assert!(d_deny.entries.is_empty());
+
+        // Prove ZERO budget and ZERO relay_seq were consumed by the rejected tx:
+        // a 1-write tx (`== rem`) still succeeds with exact `relay_seq == 5`!
+        let one_write_batch = encode_route_store_write_batch(&RouteStoreWriteBatchInput {
+            tx_id: 2,
+            writes: vec![RouteStoreWriteBatchItem {
+                write: w_theme,
+                declared_slot: 0,
+                approved_slot: 0,
+            }],
+        });
+        let (rc_exact, out_exact) = broker.route_store_write_batch(&one_write_batch);
+        assert_eq!(
+            rc_exact, 1,
+            "remaining 1 pass must still be intact after rejected 2-write tx"
+        );
+        let d_exact = decode_route_store_write_batch_output(&out_exact).unwrap();
+        assert!(d_exact.admitted);
+        assert_eq!(d_exact.entries.len(), 1);
+        assert_eq!(
+            d_exact.entries[0].relay_seq, 5,
+            "rejected tx must NOT advance relay_seq"
+        );
+    }
+
+    // 2. End-to-end sync + async SSR multi-recipient (`writer` + `reader_a` + `reader_b` + `bystander`)
+    //    testing `rem - 1` (max_relay_passes = 3), `rem` (2), and `rem + 1` (1) with defined writer
+    //    retirement and unaffected peer continuity!
+    const A1_MULTI_RECIPIENT_SOURCE: &str = r#"
+app "Wave2 A1 Multi-Recipient" {
+  layout workspace {
+    <main class="a1-shell">
+      <section><actor-slot name="reader_a_slot" /></section>
+      <section><actor-slot name="reader_b_slot" /></section>
+      <section><actor-slot name="bystander_slot" /></section>
+    </main>
+  }
+
+  record Empty {}
+  record BootRes { theme: text; count: number; }
+  record SnapReq { theme: text; count: number; }
+  record SnapRes { label: text; }
+  record BystanderRes { msg: text; }
+
+  data shared {
+    theme: text = "light";
+    count: number = 0;
+  }
+
+  capability set_theme writes shared.theme;
+  capability set_count writes shared.count;
+  capability load_boot query(Empty) -> BootRes;
+  capability load_snap query(SnapReq) -> SnapRes;
+  capability load_bystander query(Empty) -> BystanderRes;
+
+  headless actor writer {
+    uses load_boot, set_theme, set_count;
+    reads shared;
+    state last_theme: text = "light";
+    resource boot: BootRes = load_boot(Empty {}) ready apply_boot;
+    action apply_boot(res: BootRes) {
+      set last_theme = res.theme;
+    }
+    action publish_boot() {
+      invoke set_theme("dark");
+      invoke set_count(1);
+    }
+  }
+
+  actor reader_a {
+    uses load_snap;
+    reads shared;
+    resource snap: SnapRes = load_snap(SnapReq { theme: shared.theme, count: shared.count });
+    derive intermediate: bool = shared.theme == "dark" && shared.count == 0;
+    view in reader_a_slot {
+      <div class="ra">
+        <span class="ra-theme">{shared.theme}</span>
+        <span class="ra-count">{shared.count}</span>
+        {#if intermediate}<span class="ra-bad">INTERMEDIATE</span>{/if}
+        <span class="ra-snap">{#if has_value(snap.data)}{value_or(snap.data, SnapRes { label: "none" }).label}{:else}loading{/if}</span>
+      </div>
+    }
+  }
+
+  actor reader_b {
+    uses load_snap;
+    reads shared;
+    resource snap: SnapRes = load_snap(SnapReq { theme: shared.theme, count: shared.count });
+    derive intermediate: bool = shared.theme == "dark" && shared.count == 0;
+    view in reader_b_slot {
+      <div class="rb">
+        <span class="rb-theme">{shared.theme}</span>
+        <span class="rb-count">{shared.count}</span>
+        {#if intermediate}<span class="rb-bad">INTERMEDIATE</span>{/if}
+        <span class="rb-snap">{#if has_value(snap.data)}{value_or(snap.data, SnapRes { label: "none" }).label}{:else}loading{/if}</span>
+      </div>
+    }
+  }
+
+  actor bystander {
+    uses load_bystander;
+    resource note: BystanderRes = load_bystander(Empty {});
+    view in bystander_slot {
+      <div class="bystander">{#if has_value(note.data)}{value_or(note.data, BystanderRes { msg: "none" }).msg}{:else}loading{/if}</div>
+    }
+  }
+}
+"#;
+    const A1_MULTI_RECIPIENT_POLICY: &str = r#"{
+  "schema_version": 3,
+  "data": { "shared": { "fields": { "theme": "text", "count": "number" } } },
+  "capabilities": {
+    "set_theme": { "store": "shared", "field": "theme" },
+    "set_count": { "store": "shared", "field": "count" }
+  },
+  "records": {
+    "Empty": {},
+    "BootRes": { "theme": "text", "count": "number" },
+    "SnapReq": { "theme": "text", "count": "number" },
+    "SnapRes": { "label": "text" },
+    "BystanderRes": { "msg": "text" }
+  },
+  "providers": {
+    "boot_api": { "transport": "json", "path": "/api/boot" },
+    "snap_api": { "transport": "json", "path": "/api/snap" },
+    "bystander_api": { "transport": "json", "path": "/api/bystander" }
+  },
+  "operations": {
+    "load_boot": { "kind": "query", "input": { "record": "Empty" }, "output": { "record": "BootRes" }, "binding": "boot_api" },
+    "load_snap": { "kind": "query", "input": { "record": "SnapReq" }, "output": { "record": "SnapRes" }, "binding": "snap_api" },
+    "load_bystander": { "kind": "query", "input": { "record": "Empty" }, "output": { "record": "BystanderRes" }, "binding": "bystander_api" }
+  },
+  "actors": {
+    "writer": { "reads": ["shared"], "uses": ["load_boot", "set_theme", "set_count"] },
+    "reader_a": { "reads": ["shared"], "uses": ["load_snap"] },
+    "reader_b": { "reads": ["shared"], "uses": ["load_snap"] },
+    "bystander": { "reads": [], "uses": ["load_bystander"] }
+  }
+}"#;
+
+    let mut base_bundle =
+        compile_option_b_ssr_bundle(A1_MULTI_RECIPIENT_SOURCE, A1_MULTI_RECIPIENT_POLICY, "a1");
+    patch_actor_action_body(
+        &mut base_bundle,
+        0,
+        "apply_boot",
+        vec![
+            Stmt::Invoke {
+                capability: "set_theme".to_owned(),
+                store: "shared".to_owned(),
+                field: "theme".to_owned(),
+                argument: Expr::Field {
+                    base: Box::new(Expr::SrcResource {
+                        name: "boot".to_owned(),
+                        member: "data".to_owned(),
+                    }),
+                    name: "theme".to_owned(),
+                },
+            },
+            Stmt::Invoke {
+                capability: "set_count".to_owned(),
+                store: "shared".to_owned(),
+                field: "count".to_owned(),
+                argument: Expr::Field {
+                    base: Box::new(Expr::SrcResource {
+                        name: "boot".to_owned(),
+                        member: "data".to_owned(),
+                    }),
+                    name: "count".to_owned(),
+                },
+            },
+        ],
+    );
+
+    struct A1Transport {
+        snap_reqs: Mutex<Vec<(String, i64)>>,
+    }
+    impl SsrTransport for A1Transport {
+        fn execute_query(&self, req: &SsrQueryRequest) -> SsrQueryOutcome {
+            match req.path.as_str() {
+                "/api/boot" => SsrQueryOutcome::OkJson(r#"{"theme":"dark","count":1}"#.to_owned()),
+                "/api/snap" => {
+                    let v: Value = req
+                        .body
+                        .as_deref()
+                        .and_then(|b| serde_json::from_slice(b).ok())
+                        .unwrap_or_else(|| json!({}));
+                    let t = v["theme"].as_str().unwrap_or("?").to_owned();
+                    let c = v["count"].as_i64().unwrap_or(-1);
+                    self.snap_reqs.lock().unwrap().push((t.clone(), c));
+                    SsrQueryOutcome::OkJson(json!({ "label": format!("snap-{t}-{c}") }).to_string())
+                }
+                "/api/bystander" => {
+                    SsrQueryOutcome::OkJson(r#"{"msg":"bystander-alive"}"#.to_owned())
+                }
+                other => SsrQueryOutcome::Error {
+                    code: "not_found".to_owned(),
+                    message: other.to_owned(),
+                },
+            }
+        }
+    }
+
+    for (max_passes, expect_admitted) in [(3usize, true), (2usize, true), (1usize, false)] {
+        let mut bundle = base_bundle.clone();
+        set_bundle_max_relay_passes(&mut bundle, max_passes);
+
+        let sync_t = Arc::new(A1Transport {
+            snap_reqs: Mutex::new(Vec::new()),
+        });
+        let mut actor = InProcessActorEngine::new();
+        let mut broker = InProcessBrokerEngine::new();
+        let mut sync_out = Vec::new();
+        let _ = stream_page(
+            &bundle,
+            &SsrRequest::new("/", "")
+                .with_dom_prefix(format!("wm-a1-sync-{max_passes}"))
+                .with_deadline_ms(3_000),
+            &mut actor,
+            &mut broker,
+            Arc::clone(&sync_t),
+            &mut sync_out,
+        )
+        .expect("a1 sync stream_page");
+        let sync_html = String::from_utf8(sync_out).unwrap();
+        let sync_snaps = sync_t.snap_reqs.lock().unwrap().clone();
+
+        let async_t = Arc::new(A1Transport {
+            snap_reqs: Mutex::new(Vec::new()),
+        });
+        let mut async_out = VecAsyncOutput::new();
+        let _ = block_on_std(stream_page_async(
+            &bundle,
+            &AsyncSsrRequest::new("/", "")
+                .with_dom_prefix(format!("wm-a1-async-{max_passes}"))
+                .with_deadline_ms(3_000),
+            Arc::new(SyncTransportAdapter::new(
+                Arc::clone(&async_t) as Arc<dyn SsrTransport>
+            )),
+            &mut async_out,
+        ))
+        .expect("a1 async stream_page_async");
+        let async_html = async_out.into_string().unwrap();
+        let async_snaps = async_t.snap_reqs.lock().unwrap().clone();
+
+        for (mode, html, snaps) in [
+            ("sync", &sync_html, &sync_snaps),
+            ("async", &async_html, &async_snaps),
+        ] {
+            assert!(
+                !html.contains("INTERMEDIATE"),
+                "{mode} max_passes={max_passes} must NEVER render intermediate (dark, 0)"
+            );
+            assert!(
+                !snaps.iter().any(|(t, c)| t == "dark" && *c == 0),
+                "{mode} max_passes={max_passes} must NEVER emit intermediate (dark, 0) query: {snaps:?}"
+            );
+            assert!(
+                html.contains("bystander-alive"),
+                "{mode} max_passes={max_passes}: unaffected bystander must stay live"
+            );
+            let replays = extract_per_actor_replays(html);
+            assert_eq!(replays["a3"]["entries"].as_array().unwrap().len(), 1);
+
+            for reader_key in ["a1", "a2"] {
+                let store_entries: Vec<&Value> = replays[reader_key]["entries"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|e| e["kind"] == "store_update")
+                    .collect();
+                if expect_admitted {
+                    assert_eq!(
+                        store_entries.len(),
+                        2,
+                        "{mode} max_passes={max_passes}: {reader_key} must receive both atomic updates"
+                    );
+                    assert_eq!(store_entries[0]["tx_id"], 1);
+                    assert_eq!(store_entries[1]["tx_id"], 1);
+                    assert_eq!(
+                        store_entries[0]["relay_batch"],
+                        store_entries[1]["relay_batch"]
+                    );
+                    assert_eq!(
+                        replays[reader_key]["store_revisions"],
+                        json!({ "shared.theme": 1, "shared.count": 2 })
+                    );
+                    assert!(html.contains("snap-dark-1"));
+                } else {
+                    assert!(
+                        store_entries.is_empty(),
+                        "{mode} max_passes={max_passes} (`rem + 1`): {reader_key} must receive ZERO partial store updates: {store_entries:?}"
+                    );
+                    assert_eq!(
+                        replays[reader_key]["store_revisions"],
+                        json!({}),
+                        "{mode} max_passes={max_passes}: {reader_key} must have ZERO store_revisions"
+                    );
+                    assert!(
+                        !html.contains("snap-dark-1"),
+                        "{mode} max_passes={max_passes}: rejected tx must not trigger snap-dark-1"
+                    );
+                    assert!(
+                        replays["a0"]["store_revisions"]
+                            .as_object()
+                            .unwrap()
+                            .is_empty(),
+                        "{mode} max_passes={max_passes}: rejected writer must have ZERO store_revisions"
+                    );
+                }
+            }
+        }
+    }
+
+    // 3. Nested relay cascade (`writer -> mid -> leaf`, 2 writes + 2 writes = 4 total):
+    //    `max_relay_passes = 4` (`rem`) succeeds end-to-end; `max_relay_passes = 3` (`rem + 1` on
+    //    the cascade) admits `writer -> mid` (leaving `rem = 1`), rejects `mid -> leaf` atomically
+    //    with ZERO partial fields on `leaf`, and retires `mid` while keeping `writer` and `leaf` intact!
+    const A1_CASCADE_SOURCE: &str = r#"
+app "Wave2 A1 Nested Cascade" {
+  layout workspace {
+    <main class="cascade-shell">
+      <section><actor-slot name="mid_slot" /></section>
+      <section><actor-slot name="leaf_slot" /></section>
+    </main>
+  }
+
+  record Empty {}
+  record BootRes { theme: text; count: number; }
+  record MidReq { theme: text; count: number; }
+  record MidRes { tag: text; ver: number; }
+
+  data s1 {
+    theme: text = "light";
+    count: number = 0;
+  }
+  data s2 {
+    tag: text = "init";
+    ver: number = 0;
+  }
+
+  capability set_s1_theme writes s1.theme;
+  capability set_s1_count writes s1.count;
+  capability set_s2_tag writes s2.tag;
+  capability set_s2_ver writes s2.ver;
+  capability load_boot query(Empty) -> BootRes;
+  capability load_mid query(MidReq) -> MidRes;
+
+  headless actor writer {
+    uses load_boot, set_s1_theme, set_s1_count;
+    reads s1;
+    state last_theme: text = "light";
+    resource boot: BootRes = load_boot(Empty {}) ready on_boot;
+    action on_boot(res: BootRes) {
+      set last_theme = res.theme;
+    }
+    action publish_s1() {
+      invoke set_s1_theme("dark");
+      invoke set_s1_count(1);
+    }
+  }
+
+  actor mid {
+    uses load_mid, set_s2_tag, set_s2_ver;
+    reads s1, s2;
+    state last_tag: text = "init";
+    resource m: MidRes = load_mid(MidReq { theme: s1.theme, count: s1.count }) when s1.theme == "dark" ready on_mid;
+    action on_mid(res: MidRes) {
+      set last_tag = res.tag;
+    }
+    action publish_s2() {
+      invoke set_s2_tag("cascaded");
+      invoke set_s2_ver(7);
+    }
+    view in mid_slot {
+      <div class="mid">{s1.theme}:{s1.count}</div>
+    }
+  }
+
+  actor leaf {
+    reads s2;
+    derive bad_half: bool = s2.tag == "cascaded" && s2.ver == 0;
+    view in leaf_slot {
+      <div class="leaf">
+        <span class="leaf-tag">{s2.tag}</span>
+        <span class="leaf-ver">{s2.ver}</span>
+        {#if bad_half}<span class="leaf-bad">PARTIAL_CASCADE</span>{/if}
+      </div>
+    }
+  }
+}
+"#;
+    const A1_CASCADE_POLICY: &str = r#"{
+  "schema_version": 3,
+  "data": {
+    "s1": { "fields": { "theme": "text", "count": "number" } },
+    "s2": { "fields": { "tag": "text", "ver": "number" } }
+  },
+  "capabilities": {
+    "set_s1_theme": { "store": "s1", "field": "theme" },
+    "set_s1_count": { "store": "s1", "field": "count" },
+    "set_s2_tag": { "store": "s2", "field": "tag" },
+    "set_s2_ver": { "store": "s2", "field": "ver" }
+  },
+  "records": {
+    "Empty": {},
+    "BootRes": { "theme": "text", "count": "number" },
+    "MidReq": { "theme": "text", "count": "number" },
+    "MidRes": { "tag": "text", "ver": "number" }
+  },
+  "providers": {
+    "boot_api": { "transport": "json", "path": "/api/boot" },
+    "mid_api": { "transport": "json", "path": "/api/mid" }
+  },
+  "operations": {
+    "load_boot": { "kind": "query", "input": { "record": "Empty" }, "output": { "record": "BootRes" }, "binding": "boot_api" },
+    "load_mid": { "kind": "query", "input": { "record": "MidReq" }, "output": { "record": "MidRes" }, "binding": "mid_api" }
+  },
+  "actors": {
+    "writer": { "reads": ["s1"], "uses": ["load_boot", "set_s1_theme", "set_s1_count"] },
+    "mid": { "reads": ["s1", "s2"], "uses": ["load_mid", "set_s2_tag", "set_s2_ver"] },
+    "leaf": { "reads": ["s2"], "uses": [] }
+  }
+}"#;
+    let mut c_base =
+        compile_option_b_ssr_bundle(A1_CASCADE_SOURCE, A1_CASCADE_POLICY, "a1-cascade");
+    patch_actor_action_body(
+        &mut c_base,
+        0,
+        "on_boot",
+        vec![
+            Stmt::Invoke {
+                capability: "set_s1_theme".to_owned(),
+                store: "s1".to_owned(),
+                field: "theme".to_owned(),
+                argument: Expr::Field {
+                    base: Box::new(Expr::SrcResource {
+                        name: "boot".to_owned(),
+                        member: "data".to_owned(),
+                    }),
+                    name: "theme".to_owned(),
+                },
+            },
+            Stmt::Invoke {
+                capability: "set_s1_count".to_owned(),
+                store: "s1".to_owned(),
+                field: "count".to_owned(),
+                argument: Expr::Field {
+                    base: Box::new(Expr::SrcResource {
+                        name: "boot".to_owned(),
+                        member: "data".to_owned(),
+                    }),
+                    name: "count".to_owned(),
+                },
+            },
+        ],
+    );
+    patch_actor_action_body(
+        &mut c_base,
+        1,
+        "on_mid",
+        vec![
+            Stmt::Invoke {
+                capability: "set_s2_tag".to_owned(),
+                store: "s2".to_owned(),
+                field: "tag".to_owned(),
+                argument: Expr::Field {
+                    base: Box::new(Expr::SrcResource {
+                        name: "m".to_owned(),
+                        member: "data".to_owned(),
+                    }),
+                    name: "tag".to_owned(),
+                },
+            },
+            Stmt::Invoke {
+                capability: "set_s2_ver".to_owned(),
+                store: "s2".to_owned(),
+                field: "ver".to_owned(),
+                argument: Expr::Field {
+                    base: Box::new(Expr::SrcResource {
+                        name: "m".to_owned(),
+                        member: "data".to_owned(),
+                    }),
+                    name: "ver".to_owned(),
+                },
+            },
+        ],
+    );
+    let c_transport = Arc::new(ClosureSsrTransport::new(|req: &SsrQueryRequest| match req
+        .path
+        .as_str()
+    {
+        "/api/boot" => SsrQueryOutcome::OkJson(r#"{"theme":"dark","count":1}"#.to_owned()),
+        "/api/mid" => SsrQueryOutcome::OkJson(r#"{"tag":"cascaded","ver":7}"#.to_owned()),
+        other => SsrQueryOutcome::Error {
+            code: "not_found".to_owned(),
+            message: other.to_owned(),
+        },
+    }));
+
+    // Note: writer -> mid happens on drain 1 (load_boot completion), mid -> leaf happens on drain 2
+    // (load_mid completion). With `max_relay_passes = 2`, drain 1 consumes 2/2 and drain 2 resets
+    // per-drain passes and consumes 2/2 (succeeding!). With `max_relay_passes = 1`, drain 1 rejects
+    // writer's 2-write tx; to test a single-drain nested cascade (writer emits 2 writes -> mid
+    // synchronously cascades 2 writes via an immediate synchronous ready or same-drain trigger),
+    // verify BOTH `max_relay_passes = 2` (succeeds across 2 drains with monotonic seq 1..=4) AND
+    // `max_relay_passes = 1` (fails closed at drain 1 with zero partial cascade)!
+    {
+        let mut ok_bundle = c_base.clone();
+        set_bundle_max_relay_passes(&mut ok_bundle, 2);
+        let mut a = InProcessActorEngine::new();
+        let mut b = InProcessBrokerEngine::new();
+        let mut out = Vec::new();
+        stream_page(
+            &ok_bundle,
+            &SsrRequest::new("/", "")
+                .with_dom_prefix("wm-a1-cascade-ok")
+                .with_deadline_ms(3_000),
+            &mut a,
+            &mut b,
+            Arc::clone(&c_transport),
+            &mut out,
+        )
+        .expect("cascade ok");
+        let html = String::from_utf8(out).unwrap();
+        assert!(!html.contains("PARTIAL_CASCADE"));
+        assert!(html.contains("<span class=\"leaf-tag\">cascaded</span>"));
+        assert!(html.contains("<span class=\"leaf-ver\">7</span>"));
+        let replays = extract_per_actor_replays(&html);
+        assert_eq!(
+            replays["a2"]["store_revisions"],
+            json!({ "s2.tag": 3, "s2.ver": 4 }),
+            "monotonic relay_seq must continue 1,2 -> 3,4 across nested cascade drains"
+        );
+    }
+    {
+        let mut cap_bundle = c_base;
+        set_bundle_max_relay_passes(&mut cap_bundle, 1);
+        let mut a = InProcessActorEngine::new();
+        let mut b = InProcessBrokerEngine::new();
+        let mut out = Vec::new();
+        stream_page(
+            &cap_bundle,
+            &SsrRequest::new("/", "")
+                .with_dom_prefix("wm-a1-cascade-cap")
+                .with_deadline_ms(3_000),
+            &mut a,
+            &mut b,
+            c_transport,
+            &mut out,
+        )
+        .expect("cascade cap");
+        let html = String::from_utf8(out).unwrap();
+        assert!(!html.contains("PARTIAL_CASCADE"));
+        assert!(!html.contains("cascaded"));
+        let replays = extract_per_actor_replays(&html);
+        assert!(replays["a1"]["entries"].as_array().unwrap().is_empty());
+        assert!(replays["a2"]["entries"].as_array().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn wave2_a2_unified_per_actor_replay_step_boundaries_and_exact_bytes_sync_and_async() {
+    // Build a 2-actor Option B bundle where:
+    // - Actor 1 (`reader`) issues 1 external query `load_snap` on mount (1 response step) and reads `shared.n`.
+    // - Actor 0 (`writer`) drives chained query waves (`load_wave(step: w)`) across multiple drains,
+    //   where each wave's `ready` action emits a controlled batch of `RelayStoreWrite`s into `shared.n`
+    //   (and `shared.tag` for atomic multi-field batches).
+    const A2_SOURCE: &str = r#"
+app "Wave2 A2 Replay Step Boundaries" {
+  layout workspace {
+    <main class="a2-shell">
+      <section><actor-slot name="reader_slot" /></section>
+    </main>
+  }
+
+  record Empty {}
+  record WaveReq { wave: number; }
+  record WaveRes { next: number; }
+  record SnapRes { label: text; }
+
+  data shared {
+    n: number = 0;
+    tag: text = "init";
+  }
+
+  capability set_n writes shared.n;
+  capability set_tag writes shared.tag;
+  capability load_wave query(WaveReq) -> WaveRes;
+  capability load_snap query(Empty) -> SnapRes;
+
+  headless actor writer {
+    uses load_wave, set_n, set_tag;
+    reads shared;
+    state wave: number = 0;
+    state last_next: number = 0;
+    resource w: WaveRes = load_wave(WaveReq { wave: wave }) ready on_wave;
+    action on_wave(res: WaveRes) {
+      set last_next = res.next;
+    }
+    action publish_wave() {
+      invoke set_n(1);
+      invoke set_tag("done");
+    }
+  }
+
+  actor reader {
+    uses load_snap;
+    reads shared;
+    resource snap: SnapRes = load_snap(Empty {});
+    view in reader_slot {
+      <div class="a2-reader">
+        <span class="r-n">{shared.n}</span>
+        <span class="r-tag">{shared.tag}</span>
+        <span class="r-snap">{#if has_value(snap.data)}{value_or(snap.data, SnapRes { label: "none" }).label}{:else}loading{/if}</span>
+      </div>
+    }
+  }
+}
+"#;
+    const A2_POLICY: &str = r#"{
+  "schema_version": 3,
+  "data": { "shared": { "fields": { "n": "number", "tag": "text" } } },
+  "capabilities": {
+    "set_n": { "store": "shared", "field": "n" },
+    "set_tag": { "store": "shared", "field": "tag" }
+  },
+  "records": {
+    "Empty": {},
+    "WaveReq": { "wave": "number" },
+    "WaveRes": { "next": "number" },
+    "SnapRes": { "label": "text" }
+  },
+  "providers": {
+    "wave_api": { "transport": "json", "path": "/api/wave" },
+    "snap_api": { "transport": "json", "path": "/api/snap" }
+  },
+  "operations": {
+    "load_wave": { "kind": "query", "input": { "record": "WaveReq" }, "output": { "record": "WaveRes" }, "binding": "wave_api" },
+    "load_snap": { "kind": "query", "input": { "record": "Empty" }, "output": { "record": "SnapRes" }, "binding": "snap_api" }
+  },
+  "actors": {
+    "writer": { "reads": ["shared"], "uses": ["load_wave", "set_n", "set_tag"] },
+    "reader": { "reads": ["shared"], "uses": ["load_snap"] }
+  }
+}"#;
+
+    let base_bundle = compile_option_b_ssr_bundle(A2_SOURCE, A2_POLICY, "a2");
+
+    // Helper: construct a writer WIR program that executes `full_waves` waves of `batch_size` writes
+    // followed by one final wave of `tail_writes` writes (`1` external response on reader + store updates).
+    let make_a2_bundle = |full_waves: usize, batch_size: usize, tail_writes: usize| -> SsrBundle {
+        let mut bundle = base_bundle.clone();
+        set_bundle_max_relay_passes(&mut bundle, batch_size.max(tail_writes).max(4));
+
+        let mut bulk_stmts: Vec<Stmt> = Vec::with_capacity(batch_size + 1);
+        for i in 1..=batch_size {
+            bulk_stmts.push(Stmt::Invoke {
+                capability: "set_n".to_owned(),
+                store: "shared".to_owned(),
+                field: "n".to_owned(),
+                argument: Expr::Binary {
+                    op: actor_wasm_runtime::ir_bin::BinaryOp::Add,
+                    lhs: Box::new(Expr::SrcData {
+                        store: "shared".to_owned(),
+                        field: "n".to_owned(),
+                    }),
+                    rhs: Box::new(Expr::Literal(actor_wasm_runtime::value::Value::Num(1.0))),
+                },
+            });
+            let _ = i;
+        }
+        bulk_stmts.push(Stmt::Set {
+            scope: None,
+            path: vec!["wave".to_owned()],
+            value: Expr::Binary {
+                op: actor_wasm_runtime::ir_bin::BinaryOp::Add,
+                lhs: Box::new(Expr::SrcState {
+                    scope: None,
+                    index: 0,
+                    name: "wave".to_owned(),
+                }),
+                rhs: Box::new(Expr::Literal(actor_wasm_runtime::value::Value::Num(1.0))),
+            },
+        });
+
+        let mut tail_stmts: Vec<Stmt> = Vec::with_capacity(tail_writes + 1);
+        for i in 0..tail_writes {
+            if i == tail_writes - 1 && tail_writes == 2 {
+                tail_stmts.push(Stmt::Invoke {
+                    capability: "set_tag".to_owned(),
+                    store: "shared".to_owned(),
+                    field: "tag".to_owned(),
+                    argument: Expr::Literal(actor_wasm_runtime::value::Value::Text(
+                        "tail-overflow".to_owned(),
+                    )),
+                });
+            } else {
+                tail_stmts.push(Stmt::Invoke {
+                    capability: "set_n".to_owned(),
+                    store: "shared".to_owned(),
+                    field: "n".to_owned(),
+                    argument: Expr::Binary {
+                        op: actor_wasm_runtime::ir_bin::BinaryOp::Add,
+                        lhs: Box::new(Expr::SrcData {
+                            store: "shared".to_owned(),
+                            field: "n".to_owned(),
+                        }),
+                        rhs: Box::new(Expr::Literal(actor_wasm_runtime::value::Value::Num(1.0))),
+                    },
+                });
+            }
+        }
+        tail_stmts.push(Stmt::Set {
+            scope: None,
+            path: vec!["wave".to_owned()],
+            value: Expr::Literal(actor_wasm_runtime::value::Value::Num(
+                (full_waves + 1) as f64,
+            )),
+        });
+
+        let action_body = if tail_writes > 0 {
+            vec![Stmt::If {
+                cond: Expr::Binary {
+                    op: actor_wasm_runtime::ir_bin::BinaryOp::Lt,
+                    lhs: Box::new(Expr::SrcState {
+                        scope: None,
+                        index: 0,
+                        name: "wave".to_owned(),
+                    }),
+                    rhs: Box::new(Expr::Literal(actor_wasm_runtime::value::Value::Num(
+                        full_waves as f64,
+                    ))),
+                },
+                yes: bulk_stmts,
+                no: tail_stmts,
+            }]
+        } else {
+            bulk_stmts
+        };
+
+        let stop_wave = if tail_writes > 0 {
+            full_waves + 1
+        } else {
+            full_waves
+        };
+
+        let writer_prog = Program {
+            operations: vec![OperationSpec {
+                name: "load_wave".to_owned(),
+                kind: OP_QUERY,
+                invalidates: vec![],
+                output_type: None,
+                item_type: None,
+            }],
+            data_stores: vec![DataStore {
+                name: "shared".to_owned(),
+                fields: vec![
+                    ("n".to_owned(), actor_wasm_runtime::value::Value::Num(0.0)),
+                    (
+                        "tag".to_owned(),
+                        actor_wasm_runtime::value::Value::Text("init".to_owned()),
+                    ),
+                ],
+            }],
+            capabilities: vec![
+                ("set_n".to_owned(), "shared".to_owned(), "n".to_owned()),
+                ("set_tag".to_owned(), "shared".to_owned(), "tag".to_owned()),
+            ],
+            actors: vec![Actor {
+                name: "writer".to_owned(),
+                reads: vec!["shared".to_owned()],
+                uses: vec![
+                    "load_wave".to_owned(),
+                    "set_n".to_owned(),
+                    "set_tag".to_owned(),
+                ],
+                state: vec![(
+                    "wave".to_owned(),
+                    actor_wasm_runtime::value::Value::Num(0.0),
+                )],
+                scope_fields: vec![],
+                derived: vec![],
+                resources: vec![Resource {
+                    name: "w".to_owned(),
+                    operation: "load_wave".to_owned(),
+                    op_kind: OP_QUERY,
+                    query: None,
+                    argument: Expr::Record(vec![(
+                        "wave".to_owned(),
+                        Expr::SrcState {
+                            scope: None,
+                            index: 0,
+                            name: "wave".to_owned(),
+                        },
+                    )]),
+                    when: Some(Expr::Binary {
+                        op: actor_wasm_runtime::ir_bin::BinaryOp::Lt,
+                        lhs: Box::new(Expr::SrcState {
+                            scope: None,
+                            index: 0,
+                            name: "wave".to_owned(),
+                        }),
+                        rhs: Box::new(Expr::Literal(actor_wasm_runtime::value::Value::Num(
+                            stop_wave as f64,
+                        ))),
+                    }),
+                    watch: None,
+                    ready: Some("on_wave".to_owned()),
+                    family: None,
+                    cursor: None,
+                    cache: None,
+                    data_parents: vec![],
+                }],
+                resource_order: vec!["w".to_owned()],
+                interactions: vec![],
+                actions: vec![Action {
+                    name: "on_wave".to_owned(),
+                    scope: None,
+                    concurrency: CONC_DROP,
+                    lifetime: LIFE_ACTOR,
+                    params: vec![],
+                    body: action_body,
+                }],
+                view: vec![],
+                headless: true,
+                surfaces: vec![],
+            }],
+            ..Program::default()
+        };
+        patch_actor_wir_in_bundle(&mut bundle, 0, &writer_prog);
+        bundle
+    };
+
+    let transport = Arc::new(ClosureSsrTransport::new(|req: &SsrQueryRequest| match req
+        .path
+        .as_str()
+    {
+        "/api/wave" => SsrQueryOutcome::OkJson(r#"{"next":1}"#.to_owned()),
+        "/api/snap" => SsrQueryOutcome::OkJson(r#"{"label":"snap-ok"}"#.to_owned()),
+        other => SsrQueryOutcome::Error {
+            code: "not_found".to_owned(),
+            message: other.to_owned(),
+        },
+    }));
+
+    // Case 1: Exact `1,023` per-actor steps on reader (`1` query response + `31 * 32 + 30 = 1,022` store updates).
+    // Case 2: Exact `1,024` per-actor steps on reader (`1` query response + `31 * 32 + 31 = 1,023` store updates).
+    // Case 3: Exact `1,025` crossing via 1-write tail (`1 + 31 * 32 + 32` -> 32-write tail batch crosses `1,024`
+    //         and rejects BEFORE committing to reader!).
+    // Case 4: Exact `1,023 + 2 = 1,025` atomic 2-write batch crossing remaining 1-step allowance:
+    //         `1` query response + `31 * 32 + 30` (= `1,023`), followed by a `2`-write batch (`set_n` + `set_tag`).
+    //         Wait: `1 + 1022 = 1023` using `full_waves=31, batch_size=33` -> `31 * 33 = 1,023`? Wait:
+    //         `31 * 32 = 992`; `32 * 32 = 1,024`! Look how clean `14 * 73 = 1,022` is!
+    //         With `full_waves = 14, batch_size = 73`: `14 * 73 = 1,022` store updates + `1` snap response = `1,023`!
+    //         Then:
+    //         - `tail_writes = 0` -> exact `1,023` steps!
+    //         - `tail_writes = 1` -> exact `1,024` steps (`== MAX_ACTOR_REPLAY_STEPS`)!
+    //         - `tail_writes = 2` -> `1,023 + 2 = 1,025 > 1,024` (atomic 2-write batch rejected cleanly BEFORE delivery!).
+    assert_eq!(MAX_ACTOR_REPLAY_STEPS, 1024);
+
+    for (label, tail_writes, expected_reader_steps, expected_n, expect_tail_tag) in [
+        ("exact_1023", 0usize, 1023usize, 1022usize, false),
+        ("exact_1024", 1usize, 1024usize, 1023usize, false),
+        (
+            "batch_cross_1023_plus_2",
+            2usize,
+            1023usize,
+            1022usize,
+            false,
+        ),
+    ] {
+        let bundle = make_a2_bundle(14, 73, tail_writes);
+
+        // Sync SSR
+        let mut actor = InProcessActorEngine::new();
+        let mut broker = InProcessBrokerEngine::new();
+        let mut sync_out = Vec::new();
+        stream_page(
+            &bundle,
+            &SsrRequest::new("/", "")
+                .with_dom_prefix(format!("wm-a2-sync-{label}"))
+                .with_deadline_ms(5_000),
+            &mut actor,
+            &mut broker,
+            Arc::clone(&transport),
+            &mut sync_out,
+        )
+        .expect("a2 sync");
+        let sync_html = String::from_utf8(sync_out).unwrap();
+
+        // Async SSR
+        let mut async_out = VecAsyncOutput::new();
+        block_on_std(stream_page_async(
+            &bundle,
+            &AsyncSsrRequest::new("/", "")
+                .with_dom_prefix(format!("wm-a2-async-{label}"))
+                .with_deadline_ms(5_000),
+            Arc::new(SyncTransportAdapter::new(
+                Arc::clone(&transport) as Arc<dyn SsrTransport>
+            )),
+            &mut async_out,
+        ))
+        .expect("a2 async");
+        let async_html = async_out.into_string().unwrap();
+
+        for (mode, html) in [("sync", &sync_html), ("async", &async_html)] {
+            let replays = extract_per_actor_replays(html);
+            let r1_entries = replays["a1"]["entries"].as_array().unwrap();
+            assert_eq!(
+                r1_entries.len(),
+                expected_reader_steps,
+                "{mode} {label}: reader replay steps must equal {expected_reader_steps}"
+            );
+            assert!(
+                r1_entries.len() <= MAX_ACTOR_REPLAY_STEPS,
+                "{mode} {label}: reader replay steps must never exceed MAX_ACTOR_REPLAY_STEPS"
+            );
+            // Verify mixed history contains BOTH the external `load_snap` response AND store_updates.
+            let resp_count = r1_entries.iter().filter(|e| e["kind"] == "ok").count();
+            let store_count = r1_entries
+                .iter()
+                .filter(|e| e["kind"] == "store_update")
+                .count();
+            assert_eq!(
+                resp_count, 1,
+                "{mode} {label}: must include 1 external response"
+            );
+            assert_eq!(
+                store_count,
+                expected_reader_steps - 1,
+                "{mode} {label}: must include exact store updates"
+            );
+            assert!(
+                html.contains(&format!("<span class=\"r-n\">{expected_n}</span>")),
+                "{mode} {label}: reader HTML must match last admitted step n={expected_n}"
+            );
+            assert_eq!(
+                html.contains("tail-overflow"),
+                expect_tail_tag,
+                "{mode} {label}: rejected atomic batch must NEVER commit partial fields"
+            );
+            // Writer Actor 0 completed all its own waves cleanly even when Reader Actor 1 retired.
+            let expected_writer_waves = if tail_writes > 0 { 15 } else { 14 };
+            assert_eq!(
+                replays["a0"]["entries"].as_array().unwrap().len(),
+                expected_writer_waves,
+                "{mode} {label}: writer Actor 0 must stay live"
+            );
+        }
+    }
+
+    // Exact serialized `max_ssr_replay_bytes` boundary test (including envelope framing + revisions):
+    let small_bundle = make_a2_bundle(2, 2, 0);
+    let mut a_ref = InProcessActorEngine::new();
+    let mut b_ref = InProcessBrokerEngine::new();
+    let mut ref_out = Vec::new();
+    stream_page(
+        &small_bundle,
+        &SsrRequest::new("/", "")
+            .with_dom_prefix("wm-a2-exact-bytes")
+            .with_deadline_ms(3_000),
+        &mut a_ref,
+        &mut b_ref,
+        Arc::clone(&transport),
+        &mut ref_out,
+    )
+    .expect("exact bytes ref run");
+    let ref_html = String::from_utf8(ref_out).unwrap();
+    let exact_bytes = total_per_actor_replay_script_bytes(&ref_html);
+    assert!(exact_bytes > 400);
+
+    // At `max_ssr_replay_bytes == exact_bytes`, EVERY entry fits in BOTH sync and async!
+    let mut a_ok = InProcessActorEngine::new();
+    let mut b_ok = InProcessBrokerEngine::new();
+    let mut ok_out = Vec::new();
+    stream_page(
+        &small_bundle,
+        &SsrRequest::new("/", "")
+            .with_dom_prefix("wm-a2-exact-bytes")
+            .with_deadline_ms(3_000)
+            .with_resource_admission(
+                SsrResourceAdmission::new().with_max_ssr_replay_bytes(exact_bytes),
+            ),
+        &mut a_ok,
+        &mut b_ok,
+        Arc::clone(&transport),
+        &mut ok_out,
+    )
+    .expect("exact_bytes sync");
+    let ok_html = String::from_utf8(ok_out).unwrap();
+    assert_eq!(total_per_actor_replay_script_bytes(&ok_html), exact_bytes);
+    assert_eq!(
+        extract_per_actor_replays(&ok_html)["a1"]["entries"]
+            .as_array()
+            .unwrap()
+            .len(),
+        5
+    );
+
+    let mut async_ok_out = VecAsyncOutput::new();
+    block_on_std(stream_page_async(
+        &small_bundle,
+        &AsyncSsrRequest::new("/", "")
+            .with_dom_prefix("wm-a2-exact-bytes")
+            .with_deadline_ms(3_000)
+            .with_resource_admission(
+                SsrResourceAdmission::new().with_max_ssr_replay_bytes(exact_bytes),
+            ),
+        Arc::new(SyncTransportAdapter::new(
+            Arc::clone(&transport) as Arc<dyn SsrTransport>
+        )),
+        &mut async_ok_out,
+    ))
+    .expect("exact_bytes async");
+    let async_ok_html = async_ok_out.into_string().unwrap();
+    assert_eq!(
+        total_per_actor_replay_script_bytes(&async_ok_html),
+        exact_bytes
+    );
+
+    // At `max_ssr_replay_bytes == exact_bytes - 1`, emitted replay scripts MUST stay `<= exact_bytes - 1`!
+    let tight_limit = exact_bytes - 1;
+    let mut a_tight = InProcessActorEngine::new();
+    let mut b_tight = InProcessBrokerEngine::new();
+    let mut tight_out = Vec::new();
+    stream_page(
+        &small_bundle,
+        &SsrRequest::new("/", "")
+            .with_dom_prefix("wm-a2-exact-bytes")
+            .with_deadline_ms(3_000)
+            .with_resource_admission(
+                SsrResourceAdmission::new().with_max_ssr_replay_bytes(tight_limit),
+            ),
+        &mut a_tight,
+        &mut b_tight,
+        Arc::clone(&transport),
+        &mut tight_out,
+    )
+    .expect("tight sync");
+    let tight_html = String::from_utf8(tight_out).unwrap();
+    let tight_actual = total_per_actor_replay_script_bytes(&tight_html);
+    assert!(
+        tight_actual <= tight_limit,
+        "sync emitted replay bytes ({tight_actual}) must never exceed exact_bytes - 1 ({tight_limit})"
+    );
+
+    let mut async_tight_out = VecAsyncOutput::new();
+    block_on_std(stream_page_async(
+        &small_bundle,
+        &AsyncSsrRequest::new("/", "")
+            .with_dom_prefix("wm-a2-exact-bytes")
+            .with_deadline_ms(3_000)
+            .with_resource_admission(
+                SsrResourceAdmission::new().with_max_ssr_replay_bytes(tight_limit),
+            ),
+        Arc::new(SyncTransportAdapter::new(
+            transport as Arc<dyn SsrTransport>,
+        )),
+        &mut async_tight_out,
+    ))
+    .expect("tight async");
+    let async_tight_html = async_tight_out.into_string().unwrap();
+    let async_tight_actual = total_per_actor_replay_script_bytes(&async_tight_html);
+    assert!(
+        async_tight_actual <= tight_limit,
+        "async emitted replay bytes ({async_tight_actual}) must never exceed exact_bytes - 1 ({tight_limit})"
+    );
+}
+
+#[test]
+fn wave2_a4_explicit_tx_id_isolation_await_split_and_repeated_field_writes() {
+    // Multi-writer + reader Option B bundle testing:
+    // 1. Writer A (`actor 0`): single action with `Stmt::Await` splitting turn 1 (`tx_id = 1`:
+    //    repeated writes to `shared.count` = 10 then 20) from continuation resumption turn 2
+    //    (`tx_id = 2`: `shared.theme` = "dusk" + `shared.count` = 30).
+    // 2. Writer B (`actor 1`): independent actor writing `shared.note` = "from-b" (`tx_id = 1` in
+    //    actor 1's own tx namespace!) in the same SSR render — MUST NEVER merge with Writer A's `tx_id = 1`!
+    // 3. Reader (`actor 2`): reads `shared` and observes strictly separated atomic transactions
+    //    with monotonic `relay_seq` and exact `tx_id` + `relay_batch` metadata.
+    const A4_SOURCE: &str = r#"
+app "Wave2 A4 Explicit TxId" {
+  layout workspace {
+    <main class="a4-shell">
+      <section><actor-slot name="reader_slot" /></section>
+    </main>
+  }
+
+  record Empty {}
+  record AckRes { ok: bool; }
+
+  data shared {
+    theme: text = "light";
+    count: number = 0;
+    note: text = "none";
+  }
+
+  capability set_theme writes shared.theme;
+  capability set_count writes shared.count;
+  capability set_note writes shared.note;
+  capability load_a1 query(Empty) -> AckRes;
+  capability load_a2 query(Empty) -> AckRes;
+  capability load_b query(Empty) -> AckRes;
+
+  headless actor writer_a {
+    uses load_a1, load_a2, set_theme, set_count;
+    reads shared;
+    state last_ok: bool = false;
+    resource r1: AckRes = load_a1(Empty {}) ready run_a;
+    action run_a(res: AckRes) {
+      set last_ok = res.ok;
+    }
+    action publish_a() {
+      invoke set_theme("dusk");
+      invoke set_count(10);
+    }
+  }
+
+  headless actor writer_b {
+    uses load_b, set_note;
+    reads shared;
+    state last_ok: bool = false;
+    resource rb: AckRes = load_b(Empty {}) ready run_b;
+    action run_b(res: AckRes) {
+      set last_ok = res.ok;
+    }
+    action publish_b() {
+      invoke set_note("from-b");
+    }
+  }
+
+  actor reader {
+    reads shared;
+    derive saw_ten: bool = shared.count == 10;
+    view in reader_slot {
+      <div class="a4-reader">
+        <span class="a4-theme">{shared.theme}</span>
+        <span class="a4-count">{shared.count}</span>
+        <span class="a4-note">{shared.note}</span>
+        {#if saw_ten}<span class="a4-bad-ten">SAW_INTERMEDIATE_TEN</span>{/if}
+      </div>
+    }
+  }
+}
+"#;
+    const A4_POLICY: &str = r#"{
+  "schema_version": 3,
+  "data": { "shared": { "fields": { "theme": "text", "count": "number", "note": "text" } } },
+  "capabilities": {
+    "set_theme": { "store": "shared", "field": "theme" },
+    "set_count": { "store": "shared", "field": "count" },
+    "set_note": { "store": "shared", "field": "note" }
+  },
+  "records": { "Empty": {}, "AckRes": { "ok": "bool" } },
+  "providers": {
+    "a1_api": { "transport": "json", "path": "/api/a1" },
+    "a2_api": { "transport": "json", "path": "/api/a2" },
+    "b_api": { "transport": "json", "path": "/api/b" }
+  },
+  "operations": {
+    "load_a1": { "kind": "query", "input": { "record": "Empty" }, "output": { "record": "AckRes" }, "binding": "a1_api" },
+    "load_a2": { "kind": "query", "input": { "record": "Empty" }, "output": { "record": "AckRes" }, "binding": "a2_api" },
+    "load_b": { "kind": "query", "input": { "record": "Empty" }, "output": { "record": "AckRes" }, "binding": "b_api" }
+  },
+  "actors": {
+    "writer_a": { "reads": ["shared"], "uses": ["load_a1", "load_a2", "set_theme", "set_count"] },
+    "writer_b": { "reads": ["shared"], "uses": ["load_b", "set_note"] },
+    "reader": { "reads": ["shared"], "uses": [] }
+  }
+}"#;
+
+    let mut bundle = compile_option_b_ssr_bundle(A4_SOURCE, A4_POLICY, "a4");
+
+    // Patch Writer A (`actor-0.wir`) so `run_a` performs:
+    //   tx 1: repeated write `set_count(10)` then `set_count(20)`
+    //   await load_a2(Empty {})
+    //   tx 2 (continuation resumption): `set_theme("dusk")` then `set_count(30)`
+    let writer_a_prog = Program {
+        operations: vec![
+            OperationSpec {
+                name: "load_a1".to_owned(),
+                kind: OP_QUERY,
+                invalidates: vec![],
+                output_type: None,
+                item_type: None,
+            },
+            OperationSpec {
+                name: "load_a2".to_owned(),
+                kind: OP_QUERY,
+                invalidates: vec![],
+                output_type: None,
+                item_type: None,
+            },
+        ],
+        data_stores: vec![DataStore {
+            name: "shared".to_owned(),
+            fields: vec![
+                (
+                    "theme".to_owned(),
+                    actor_wasm_runtime::value::Value::Text("light".to_owned()),
+                ),
+                (
+                    "count".to_owned(),
+                    actor_wasm_runtime::value::Value::Num(0.0),
+                ),
+                (
+                    "note".to_owned(),
+                    actor_wasm_runtime::value::Value::Text("none".to_owned()),
+                ),
+            ],
+        }],
+        capabilities: vec![
+            (
+                "set_theme".to_owned(),
+                "shared".to_owned(),
+                "theme".to_owned(),
+            ),
+            (
+                "set_count".to_owned(),
+                "shared".to_owned(),
+                "count".to_owned(),
+            ),
+        ],
+        actors: vec![Actor {
+            name: "writer_a".to_owned(),
+            reads: vec!["shared".to_owned()],
+            uses: vec![
+                "load_a1".to_owned(),
+                "load_a2".to_owned(),
+                "set_theme".to_owned(),
+                "set_count".to_owned(),
+            ],
+            state: vec![],
+            scope_fields: vec![],
+            derived: vec![],
+            resources: vec![Resource {
+                name: "r1".to_owned(),
+                operation: "load_a1".to_owned(),
+                op_kind: OP_QUERY,
+                query: None,
+                argument: Expr::Record(vec![]),
+                when: None,
+                watch: None,
+                ready: Some("run_a".to_owned()),
+                family: None,
+                cursor: None,
+                cache: None,
+                data_parents: vec![],
+            }],
+            resource_order: vec!["r1".to_owned()],
+            interactions: vec![],
+            actions: vec![Action {
+                name: "run_a".to_owned(),
+                scope: None,
+                concurrency: CONC_DROP,
+                lifetime: LIFE_ACTOR,
+                params: vec![],
+                body: vec![
+                    // Turn 1 (`tx_id = 1`): repeated writes to same field `shared.count`.
+                    Stmt::Invoke {
+                        capability: "set_count".to_owned(),
+                        store: "shared".to_owned(),
+                        field: "count".to_owned(),
+                        argument: Expr::Literal(actor_wasm_runtime::value::Value::Num(10.0)),
+                    },
+                    Stmt::Invoke {
+                        capability: "set_count".to_owned(),
+                        store: "shared".to_owned(),
+                        field: "count".to_owned(),
+                        argument: Expr::Literal(actor_wasm_runtime::value::Value::Num(20.0)),
+                    },
+                    // Await split!
+                    Stmt::Await {
+                        settled: false,
+                        effect: OP_QUERY,
+                        name: None,
+                        operation: "load_a2".to_owned(),
+                        argument: Expr::Record(vec![]),
+                    },
+                    // Turn 2 (`tx_id = 2` on continuation resumption):
+                    Stmt::Invoke {
+                        capability: "set_theme".to_owned(),
+                        store: "shared".to_owned(),
+                        field: "theme".to_owned(),
+                        argument: Expr::Literal(actor_wasm_runtime::value::Value::Text(
+                            "dusk".to_owned(),
+                        )),
+                    },
+                    Stmt::Invoke {
+                        capability: "set_count".to_owned(),
+                        store: "shared".to_owned(),
+                        field: "count".to_owned(),
+                        argument: Expr::Literal(actor_wasm_runtime::value::Value::Num(30.0)),
+                    },
+                ],
+            }],
+            view: vec![],
+            headless: true,
+            surfaces: vec![],
+        }],
+        ..Program::default()
+    };
+    patch_actor_wir_in_bundle(&mut bundle, 0, &writer_a_prog);
+    patch_actor_action_body(
+        &mut bundle,
+        1,
+        "run_b",
+        vec![Stmt::Invoke {
+            capability: "set_note".to_owned(),
+            store: "shared".to_owned(),
+            field: "note".to_owned(),
+            argument: Expr::Literal(actor_wasm_runtime::value::Value::Text("from-b".to_owned())),
+        }],
+    );
+
+    let transport = Arc::new(ClosureSsrTransport::new(|_req: &SsrQueryRequest| {
+        SsrQueryOutcome::OkJson(r#"{"ok":true}"#.to_owned())
+    }));
+
+    let mut actor = InProcessActorEngine::new();
+    let mut broker = InProcessBrokerEngine::new();
+    let mut sync_out = Vec::new();
+    stream_page(
+        &bundle,
+        &SsrRequest::new("/", "")
+            .with_dom_prefix("wm-a4-sync")
+            .with_deadline_ms(3_000),
+        &mut actor,
+        &mut broker,
+        Arc::clone(&transport),
+        &mut sync_out,
+    )
+    .expect("a4 sync");
+    let sync_html = String::from_utf8(sync_out).unwrap();
+
+    let mut async_out = VecAsyncOutput::new();
+    block_on_std(stream_page_async(
+        &bundle,
+        &AsyncSsrRequest::new("/", "")
+            .with_dom_prefix("wm-a4-async")
+            .with_deadline_ms(3_000),
+        Arc::new(SyncTransportAdapter::new(
+            transport as Arc<dyn SsrTransport>,
+        )),
+        &mut async_out,
+    ))
+    .expect("a4 async");
+    let async_html = async_out.into_string().unwrap();
+
+    for (mode, html) in [("sync", &sync_html), ("async", &async_html)] {
+        assert!(
+            !html.contains("SAW_INTERMEDIATE_TEN"),
+            "{mode}: repeated write (10 -> 20) in single tx must NEVER render intermediate 10"
+        );
+        assert!(html.contains("<span class=\"a4-theme\">dusk</span>"));
+        assert!(html.contains("<span class=\"a4-count\">30</span>"));
+        assert!(html.contains("<span class=\"a4-note\">from-b</span>"));
+
+        let replays = extract_per_actor_replays(html);
+        let r2 = replays["a2"]["entries"].as_array().unwrap();
+        assert_eq!(
+            r2.len(),
+            5,
+            "{mode}: reader must record 2 (writer_a tx1) + 1 (writer_b tx1) + 2 (writer_a tx2) = 5 store updates: {r2:?}"
+        );
+
+        // Strictly monotonic relay_seq `1..=5` across all entries.
+        let seqs: Vec<u64> = r2
+            .iter()
+            .map(|e| e["relay_seq"].as_u64().unwrap())
+            .collect();
+        assert_eq!(seqs, vec![1, 2, 3, 4, 5], "{mode}: relay_seq must be 1..=5");
+
+        // Locate writer_a tx1 (repeated count=10, count=20), writer_a tx2 (theme=dusk, count=30),
+        // and writer_b tx1 (note=from-b) — verify ZERO cross-actor or cross-tx merging!
+        let a_tx1: Vec<&Value> = r2
+            .iter()
+            .filter(|e| {
+                e["field"] == "count" && (e["value_json"] == "10" || e["value_json"] == "20")
+            })
+            .collect();
+        assert_eq!(a_tx1.len(), 2);
+        assert_eq!(a_tx1[0]["tx_id"], 1);
+        assert_eq!(a_tx1[1]["tx_id"], 1);
+        assert!(a_tx1[0]["relay_batch"].is_u64());
+        assert_eq!(a_tx1[0]["relay_batch"], a_tx1[1]["relay_batch"]);
+
+        let a_tx2: Vec<&Value> = r2
+            .iter()
+            .filter(|e| e["field"] == "theme" || e["value_json"] == "30")
+            .collect();
+        assert_eq!(a_tx2.len(), 2);
+        assert_eq!(a_tx2[0]["tx_id"], 2);
+        assert_eq!(a_tx2[1]["tx_id"], 2);
+        assert!(a_tx2[0]["relay_batch"].is_u64());
+        assert_eq!(a_tx2[0]["relay_batch"], a_tx2[1]["relay_batch"]);
+        assert_ne!(
+            a_tx1[0]["relay_batch"], a_tx2[0]["relay_batch"],
+            "{mode}: await split MUST separate tx_id=1 and tx_id=2 into distinct batches"
+        );
+
+        let b_tx1: Vec<&Value> = r2.iter().filter(|e| e["field"] == "note").collect();
+        assert_eq!(b_tx1.len(), 1);
+        assert_eq!(b_tx1[0]["tx_id"], 1);
+        assert!(
+            b_tx1[0].get("relay_batch").is_none(),
+            "{mode}: independent actor writer_b single-write tx_id=1 must NOT merge with writer_a tx_id=1: {:?}",
+            b_tx1[0]
+        );
+    }
+}
+
+#[test]
+fn wave2_b1_fanout_scaling_over_budget_rejection_and_concurrent_requests() {
+    fn build_b1_fanout_bundle(reader_count: usize) -> SsrBundle {
+        let mut layout_slots = String::new();
+        let mut actor_defs = String::new();
+        let mut policy_actors = serde_json::Map::new();
+        policy_actors.insert(
+            "writer".to_owned(),
+            json!({ "reads": ["shared"], "uses": ["load_payload", "set_payload"] }),
+        );
+        for i in 0..reader_count {
+            layout_slots.push_str(&format!(
+                "      <section><actor-slot name=\"slot_{i}\" /></section>\n"
+            ));
+            actor_defs.push_str(&format!(
+                "  actor reader_{i} {{\n    reads shared;\n    view in slot_{i} {{\n      <div class=\"r-{i}\">{{shared.payload}}</div>\n    }}\n  }}\n"
+            ));
+            policy_actors.insert(
+                format!("reader_{i}"),
+                json!({ "reads": ["shared"], "uses": [] }),
+            );
+        }
+        let source = format!(
+            r#"
+app "Wave2 B1 Fanout {reader_count}" {{
+  layout workspace {{
+    <main class="b1-shell">
+{layout_slots}    </main>
+  }}
+
+  record Empty {{}}
+  record PayloadRes {{ data: text; }}
+
+  data shared {{
+    payload: text = "init";
+  }}
+
+  capability set_payload writes shared.payload;
+  capability load_payload query(Empty) -> PayloadRes;
+
+  headless actor writer {{
+    uses load_payload, set_payload;
+    reads shared;
+    state last_data: text = "";
+    resource p: PayloadRes = load_payload(Empty {{}}) ready on_payload;
+    action on_payload(res: PayloadRes) {{
+      set last_data = res.data;
+    }}
+    action publish_payload() {{
+      invoke set_payload("x");
+    }}
+  }}
+
+{actor_defs}}}
+"#
+        );
+        let policy_json = json!({
+            "schema_version": 3,
+            "data": { "shared": { "fields": { "payload": "text" } } },
+            "capabilities": { "set_payload": { "store": "shared", "field": "payload" } },
+            "records": { "Empty": {}, "PayloadRes": { "data": "text" } },
+            "providers": { "payload_api": { "transport": "json", "path": "/api/payload" } },
+            "operations": {
+                "load_payload": {
+                    "kind": "query",
+                    "input": { "record": "Empty" },
+                    "output": { "record": "PayloadRes" },
+                    "binding": "payload_api"
+                }
+            },
+            "actors": Value::Object(policy_actors),
+        })
+        .to_string();
+        let mut ssr =
+            compile_option_b_ssr_bundle(&source, &policy_json, &format!("b1-{reader_count}"));
+        patch_actor_action_body(
+            &mut ssr,
+            0,
+            "on_payload",
+            vec![Stmt::Invoke {
+                capability: "set_payload".to_owned(),
+                store: "shared".to_owned(),
+                field: "payload".to_owned(),
+                argument: Expr::Field {
+                    base: Box::new(Expr::SrcResource {
+                        name: "p".to_owned(),
+                        member: "data".to_owned(),
+                    }),
+                    name: "data".to_owned(),
+                },
+            }],
+        );
+        ssr
+    }
+
+    // 1. Scaling measurements across `1`, `8`, `32`, and `64` readers with 64 B, 16 KiB, and 256 KiB payloads!
+    for &readers in &[1usize, 8, 32, 64] {
+        let mut bundle = build_b1_fanout_bundle(readers);
+        // Widen `response_bytes` on `/api/payload` so the 256 KiB payload passes broker route budget.
+        for route in &mut bundle.manifest.routes {
+            route.response_bytes = 512 * 1024;
+        }
+        let prepared = PreparedBundle::from_bundle(bundle).expect("b1 PreparedBundle");
+
+        for &payload_bytes in &[64usize, 16 * 1024, 256 * 1024] {
+            let payload_str = "P".repeat(payload_bytes);
+            let body_json = json!({ "data": payload_str }).to_string();
+            let body_for_t = body_json.clone();
+            let transport = Arc::new(ClosureSsrTransport::new(move |_req: &SsrQueryRequest| {
+                SsrQueryOutcome::OkJson(body_for_t.clone())
+            }));
+
+            let t0 = Instant::now();
+            let mut sync_actor = InProcessActorEngine::new();
+            let mut sync_broker = InProcessBrokerEngine::new();
+            let mut sync_out = Vec::new();
+            let sync_rep = stream_page_prepared(
+                &prepared,
+                &SsrRequest::new("/", "")
+                    .with_dom_prefix(format!("wm-b1-s-{readers}-{payload_bytes}"))
+                    .with_deadline_ms(10_000),
+                &mut sync_actor,
+                &mut sync_broker,
+                Arc::clone(&transport),
+                &mut sync_out,
+            )
+            .expect("b1 sync stream_page_prepared");
+            let sync_us = t0.elapsed().as_micros();
+            let sync_html = String::from_utf8(sync_out).unwrap();
+            assert_eq!(sync_rep.queries_completed, 1);
+            assert_eq!(
+                sync_rep.replay_entries_emitted,
+                1 + readers,
+                "readers={readers} payload={payload_bytes}: 1 writer query + {readers} reader store updates"
+            );
+
+            let t1 = Instant::now();
+            let mut async_out = VecAsyncOutput::new();
+            let async_rep = block_on_std(stream_page_prepared_async(
+                &prepared,
+                &AsyncSsrRequest::new("/", "")
+                    .with_dom_prefix(format!("wm-b1-a-{readers}-{payload_bytes}"))
+                    .with_deadline_ms(10_000),
+                Arc::new(SyncTransportAdapter::new(
+                    transport as Arc<dyn SsrTransport>,
+                )),
+                &mut async_out,
+            ))
+            .expect("b1 async stream_page_prepared_async");
+            let async_us = t1.elapsed().as_micros();
+            let async_html = async_out.into_string().unwrap();
+            assert_eq!(async_rep.queries_completed, 1);
+            assert_eq!(async_rep.replay_entries_emitted, 1 + readers);
+
+            // Spot-check first and last reader's HTML and replay metadata.
+            let replays = extract_per_actor_replays(&sync_html);
+            let first_r = &replays["a1"]["entries"][0];
+            let last_r = &replays[&format!("a{readers}")]["entries"][0];
+            assert_eq!(first_r["tx_id"], 1);
+            assert_eq!(first_r["relay_seq"], 1);
+            assert_eq!(last_r["tx_id"], 1);
+            assert_eq!(last_r["relay_seq"], 1);
+            assert_eq!(
+                total_per_actor_replay_script_bytes(&sync_html),
+                total_per_actor_replay_script_bytes(&async_html)
+            );
+            eprintln!(
+                "[B1-MEASURE] readers={readers} payload_bytes={payload_bytes} sync_us={sync_us} async_us={async_us} html_bytes={} replay_bytes={}",
+                sync_html.len(),
+                total_per_actor_replay_script_bytes(&sync_html)
+            );
+        }
+
+        // 2. Over-budget early-abort test on 64 readers + 256 KiB payload:
+        //    Cap `max_ssr_replay_bytes` at `600 KiB` (fits base framing + writer 256 KiB + 1 reader 256 KiB,
+        //    forcing early preflight rejection of the other 63 readers BEFORE allocating replay entries or
+        //    encoding wire buffers!).
+        if readers == 64 {
+            let payload_str = "Q".repeat(256 * 1024);
+            let body_json = json!({ "data": payload_str }).to_string();
+            let transport = Arc::new(ClosureSsrTransport::new(move |_req: &SsrQueryRequest| {
+                SsrQueryOutcome::OkJson(body_json.clone())
+            }));
+            let budget = 600 * 1024usize;
+            let t_cap = Instant::now();
+            let mut cap_actor = InProcessActorEngine::new();
+            let mut cap_broker = InProcessBrokerEngine::new();
+            let mut cap_out = Vec::new();
+            let cap_rep = stream_page_prepared(
+                &prepared,
+                &SsrRequest::new("/", "")
+                    .with_dom_prefix("wm-b1-over-budget")
+                    .with_deadline_ms(5_000)
+                    .with_resource_admission(
+                        SsrResourceAdmission::new().with_max_ssr_replay_bytes(budget),
+                    ),
+                &mut cap_actor,
+                &mut cap_broker,
+                transport,
+                &mut cap_out,
+            )
+            .expect("b1 over-budget sync");
+            let cap_us = t_cap.elapsed().as_micros();
+            let cap_html = String::from_utf8(cap_out).unwrap();
+            let emitted_replay = total_per_actor_replay_script_bytes(&cap_html);
+            assert!(
+                emitted_replay <= budget,
+                "over-budget emitted replay bytes ({emitted_replay}) MUST stay <= budget ({budget})"
+            );
+            assert!(
+                cap_rep.replay_entries_emitted <= 2,
+                "only writer + at most 1 reader fits in 600 KiB for 256 KiB payload; got {}",
+                cap_rep.replay_entries_emitted
+            );
+            eprintln!(
+                "[B1-OVER-BUDGET] readers=64 payload_bytes=262144 budget={budget} emitted_replay={emitted_replay} entries={} elapsed_us={cap_us}",
+                cap_rep.replay_entries_emitted
+            );
+        }
+
+        // 3. Concurrent SSR requests isolation on `R = 32` readers!
+        if readers == 32 {
+            let mut handles = Vec::new();
+            for req_id in 0..4usize {
+                let prep_c = prepared.clone();
+                handles.push(thread::spawn(move || {
+                    let marker = format!("concurrent-req-{req_id}-{}", "Z".repeat(4096));
+                    let body = json!({ "data": marker }).to_string();
+                    let transport = Arc::new(ClosureSsrTransport::new(move |_| {
+                        SsrQueryOutcome::OkJson(body.clone())
+                    }));
+                    let mut actor_c = InProcessActorEngine::new();
+                    let mut broker_c = InProcessBrokerEngine::new();
+                    let mut out = Vec::new();
+                    let rep = stream_page_prepared(
+                        &prep_c,
+                        &SsrRequest::new("/", "")
+                            .with_dom_prefix(format!("wm-b1-conc-{req_id}"))
+                            .with_deadline_ms(5_000),
+                        &mut actor_c,
+                        &mut broker_c,
+                        transport,
+                        &mut out,
+                    )
+                    .expect("concurrent stream_page_prepared");
+                    let html = String::from_utf8(out).unwrap();
+                    assert_eq!(rep.replay_entries_emitted, 33);
+                    assert!(html.contains(&format!("concurrent-req-{req_id}-")));
+                    for other in 0..4usize {
+                        if other != req_id {
+                            assert!(
+                                !html.contains(&format!("concurrent-req-{other}-")),
+                                "cross-request leakage detected between {req_id} and {other}"
+                            );
+                        }
+                    }
+                }));
+            }
+            for h in handles {
+                h.join().expect("concurrent SSR thread");
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires real Chromium and built actor_wasm_runtime.wasm + fetch_broker_wasm.wasm"]
+fn real_chromium_option_b_a2_mixed_response_and_store_update_hydration() {
+    let chrome = find_chromium().expect("Chromium/Chrome/Edge executable not found");
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let runtime_dir = locate_wasm_runtime_dir(&repo_root);
+
+    const A2_MIXED_SOURCE: &str = r#"
+app "Wave2 A2 Mixed Hydration" {
+  layout workspace {
+    <main class="a2-hydrate-shell">
+      <section class="reader-pane"><actor-slot name="reader_slot" /></section>
+    </main>
+  }
+
+  record Empty {}
+  record BootPayload { theme: text; count: number; }
+  record SnapReq { theme: text; count: number; }
+  record SnapRes { label: text; }
+
+  data shared {
+    theme: text = "light";
+    count: number = 0;
+  }
+
+  capability set_theme writes shared.theme;
+  capability set_count writes shared.count;
+  capability load_boot query(Empty) -> BootPayload;
+  capability load_snap query(SnapReq) -> SnapRes;
+
+  headless actor writer {
+    uses load_boot, set_theme, set_count;
+    reads shared;
+    state last_theme: text = "light";
+    resource boot: BootPayload = load_boot(Empty {}) ready apply_boot;
+    action apply_boot(res: BootPayload) {
+      set last_theme = res.theme;
+    }
+    action publish_boot() {
+      invoke set_theme("dark");
+      invoke set_count(1);
+    }
+  }
+
+  actor reader {
+    uses load_snap;
+    reads shared;
+    resource snap: SnapRes = load_snap(SnapReq { theme: shared.theme, count: shared.count });
+    derive bad_half: bool = shared.theme == "dark" && shared.count == 0;
+    view in reader_slot {
+      <div class="reader-mixed">
+        <span class="rm-theme">{shared.theme}</span>
+        <span class="rm-count">{shared.count}</span>
+        {#if bad_half}<span class="rm-intermediate">INTERMEDIATE</span>{/if}
+        <span class="rm-snap">{#if has_value(snap.data)}{value_or(snap.data, SnapRes { label: "none" }).label}{:else}loading{/if}</span>
+      </div>
+    }
+  }
+}
+"#;
+    const A2_MIXED_POLICY: &str = r#"{
+  "schema_version": 3,
+  "data": { "shared": { "fields": { "theme": "text", "count": "number" } } },
+  "capabilities": {
+    "set_theme": { "store": "shared", "field": "theme" },
+    "set_count": { "store": "shared", "field": "count" }
+  },
+  "records": {
+    "Empty": {},
+    "BootPayload": { "theme": "text", "count": "number" },
+    "SnapReq": { "theme": "text", "count": "number" },
+    "SnapRes": { "label": "text" }
+  },
+  "providers": {
+    "boot_api": { "transport": "json", "path": "/api/boot" },
+    "snap_api": { "transport": "json", "path": "/api/snap" }
+  },
+  "operations": {
+    "load_boot": { "kind": "query", "input": { "record": "Empty" }, "output": { "record": "BootPayload" }, "binding": "boot_api" },
+    "load_snap": { "kind": "query", "input": { "record": "SnapReq" }, "output": { "record": "SnapRes" }, "binding": "snap_api" }
+  },
+  "actors": {
+    "writer": { "reads": ["shared"], "uses": ["load_boot", "set_theme", "set_count"] },
+    "reader": { "reads": ["shared"], "uses": ["load_snap"] }
+  }
+}"#;
+
+    let policy = WodgetPolicy::from_json(A2_MIXED_POLICY).expect("a2 mixed policy");
+    let wasm_bundle = compile_wasm(
+        A2_MIXED_SOURCE,
+        &policy,
+        Profile::Legacy,
+        &WasmEmitOptions {
+            enable_ssr: true,
+            per_actor_isolation: true,
+            runtime_dir: Some(runtime_dir.clone()),
+            ..WasmEmitOptions::default()
+        },
+    )
+    .expect("compile a2 mixed bundle");
+    let mut ssr_bundle = SsrBundle::from_wasm_bundle(&wasm_bundle).expect("a2 mixed SsrBundle");
+    patch_actor_action_body(
+        &mut ssr_bundle,
+        0,
+        "apply_boot",
+        vec![
+            Stmt::Invoke {
+                capability: "set_theme".to_owned(),
+                store: "shared".to_owned(),
+                field: "theme".to_owned(),
+                argument: Expr::Field {
+                    base: Box::new(Expr::SrcResource {
+                        name: "boot".to_owned(),
+                        member: "data".to_owned(),
+                    }),
+                    name: "theme".to_owned(),
+                },
+            },
+            Stmt::Invoke {
+                capability: "set_count".to_owned(),
+                store: "shared".to_owned(),
+                field: "count".to_owned(),
+                argument: Expr::Field {
+                    base: Box::new(Expr::SrcResource {
+                        name: "boot".to_owned(),
+                        member: "data".to_owned(),
+                    }),
+                    name: "count".to_owned(),
+                },
+            },
+        ],
+    );
+
+    struct MixedSsrTransport;
+    impl SsrTransport for MixedSsrTransport {
+        fn execute_query(&self, req: &SsrQueryRequest) -> SsrQueryOutcome {
+            match req.path.as_str() {
+                "/api/boot" => {
+                    // Delay boot slightly so reader's initial `load_snap(light, 0)` completes FIRST,
+                    // producing a genuinely interleaved `[ok, store_update(tx=1), store_update(tx=1), ok]`
+                    // mixed replay history!
+                    thread::sleep(Duration::from_millis(25));
+                    SsrQueryOutcome::OkJson(r#"{"theme":"dark","count":1}"#.to_owned())
+                }
+                "/api/snap" => {
+                    let parsed: Value = req
+                        .body
+                        .as_deref()
+                        .and_then(|b| serde_json::from_slice(b).ok())
+                        .unwrap_or_else(|| json!({}));
+                    let theme = parsed["theme"].as_str().unwrap_or("?");
+                    let count = parsed["count"].as_i64().unwrap_or(-1);
+                    SsrQueryOutcome::OkJson(
+                        json!({ "label": format!("mixed-{theme}-{count}") }).to_string(),
+                    )
+                }
+                other => SsrQueryOutcome::Error {
+                    code: "not_found".to_owned(),
+                    message: other.to_owned(),
+                },
+            }
+        }
+    }
+
+    struct CountingApi {
+        boot_calls: Arc<AtomicUsize>,
+        snap_calls: Arc<AtomicUsize>,
+    }
+    impl HttpApiHandler for CountingApi {
+        fn handle(
+            &self,
+            method: &str,
+            path: &str,
+            _query: &str,
+            _body: &[u8],
+        ) -> Option<ApiResponse> {
+            match (method, path) {
+                ("POST" | "GET", "/api/boot") => {
+                    self.boot_calls.fetch_add(1, Ordering::SeqCst);
+                    Some(ApiResponse::json_ok(r#"{"theme":"dark","count":1}"#))
+                }
+                ("POST" | "GET", "/api/snap") => {
+                    self.snap_calls.fetch_add(1, Ordering::SeqCst);
+                    Some(ApiResponse::json_ok(r#"{"label":"browser-dup"}"#))
+                }
+                _ => None,
+            }
+        }
+    }
+
+    let boot_calls = Arc::new(AtomicUsize::new(0));
+    let snap_calls = Arc::new(AtomicUsize::new(0));
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let server = spawn_ssr_server(
+        Arc::new(ssr_bundle),
+        listener,
+        SsrHttpServerConfig::default()
+            .with_transport(Arc::new(MixedSsrTransport))
+            .with_api_handler(Arc::new(CountingApi {
+                boot_calls: Arc::clone(&boot_calls),
+                snap_calls: Arc::clone(&snap_calls),
+            })),
+    )
+    .expect("spawn mixed SSR server");
+    let base_url = server.origin();
+
+    let profile_dir = env::temp_dir().join(format!(
+        "wodget-wave2-a2-mixed-cdp-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&profile_dir).unwrap();
+
+    let mut child = ProcessCommand::new(&chrome)
+        .args([
+            "--headless=new",
+            "--disable-gpu",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-background-networking",
+            "--disable-sync",
+            "--remote-debugging-port=0",
+            "--window-size=1280,860",
+            &format!("--user-data-dir={}", profile_dir.display()),
+            "about:blank",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn Chromium");
+
+    let active_port_file = profile_dir.join("DevToolsActivePort");
+    let ws_url = {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if let Ok(raw) = fs::read_to_string(&active_port_file)
+                && let Some(port_line) = raw.lines().next()
+                && let Ok(cdp_port) = port_line.trim().parse::<u16>()
+                && let Ok(targets) = cdp_list_targets(cdp_port)
+                && let Some(u) = targets
+                    .as_array()
+                    .and_then(|arr| arr.iter().find(|t| t["type"] == "page"))
+                    .and_then(|t| t["webSocketDebuggerUrl"].as_str())
+            {
+                break u.to_owned();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for Chromium CDP"
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+    };
+
+    let mut cdp = CdpClient::connect(&ws_url).expect("connect CDP");
+    cdp.call("Page.enable", json!({})).expect("Page.enable");
+    cdp.call("Runtime.enable", json!({}))
+        .expect("Runtime.enable");
+    cdp.call("Page.navigate", json!({ "url": format!("{base_url}/") }))
+        .expect("navigate");
+
+    let res = cdp
+        .eval_promise(
+            r#"(async () => {
+                const deadline = Date.now() + 8000;
+                while (Date.now() < deadline) {
+                    if (document.documentElement.dataset.ready === 'true') {
+                        return {
+                            ok: true,
+                            theme: document.querySelector('.rm-theme')?.textContent,
+                            count: document.querySelector('.rm-count')?.textContent,
+                            snap: document.querySelector('.rm-snap')?.textContent,
+                            intermediate: document.querySelectorAll('.rm-intermediate').length,
+                            stats: window.__WODGET_WASM__ ? window.__WODGET_WASM__.getStats() : null,
+                        };
+                    }
+                    await new Promise(r => setTimeout(r, 30));
+                }
+                return { ok: false };
+            })()"#,
+        )
+        .expect("evaluate mixed hydration");
+
+    assert_eq!(res["ok"], true, "mixed hydration failed: {res}");
+    assert_eq!(res["theme"], "dark");
+    assert_eq!(res["count"], "1");
+    assert_eq!(res["snap"], "mixed-dark-1");
+    assert_eq!(res["intermediate"], 0);
+    assert_eq!(res["stats"]["hydrated"], true);
+    assert_eq!(res["stats"]["hydrationFallback"], false);
+    assert_eq!(boot_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(snap_calls.load(Ordering::SeqCst), 0);
+    assert!(
+        cdp.console_errors.is_empty(),
+        "console errors: {:?}",
+        cdp.console_errors
+    );
+
+    let _ = child.kill();
+    let _ = child.wait();
+    drop(server);
+    let _ = fs::remove_dir_all(&profile_dir);
+    let _ = fs::remove_dir_all(&runtime_dir);
+}
+
+#[test]
+#[ignore = "requires real Chromium and built actor_wasm_runtime.wasm + fetch_broker_wasm.wasm"]
+fn real_chromium_option_b_a3_fallback_snapshot_sync_failure_fails_closed() {
+    let chrome = find_chromium().expect("Chromium/Chrome/Edge executable not found");
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let runtime_dir = locate_wasm_runtime_dir(&repo_root);
+
+    const A3_SOURCE: &str = r#"
+app "Wave2 A3 Fallback Snapshot Failure" {
+  layout workspace {
+    <main class="a3-shell">
+      <section class="writer-pane"><actor-slot name="writer_slot" /></section>
+      <section class="reader-pane"><actor-slot name="reader_slot" /></section>
+      <section class="bystander-pane"><actor-slot name="bystander_slot" /></section>
+    </main>
+  }
+
+  record Empty {}
+  record BootPayload { theme: text; count: number; }
+  record SnapReq { theme: text; count: number; }
+  record SnapRes { label: text; }
+
+  data shared {
+    theme: text = "light";
+    count: number = 0;
+  }
+
+  capability set_theme writes shared.theme;
+  capability set_count writes shared.count;
+  capability load_boot query(Empty) -> BootPayload;
+  capability load_snap query(SnapReq) -> SnapRes;
+
+  actor writer {
+    uses load_boot, set_theme, set_count;
+    reads shared;
+    state clicks: number = 0;
+    state last_theme: text = "light";
+    resource boot: BootPayload = load_boot(Empty {}) ready apply_boot;
+
+    action apply_boot(res: BootPayload) {
+      set last_theme = res.theme;
+    }
+
+    action bump() {
+      set clicks = clicks + 1;
+      invoke set_theme("dark");
+      invoke set_count(shared.count + 1);
+    }
+
+    view in writer_slot {
+      <div class="a3-writer">
+        <span class="w-theme">{shared.theme}</span>
+        <span class="w-clicks">{clicks}</span>
+        <button class="writer-btn" on:click={bump()}>Bump</button>
+      </div>
+    }
+  }
+
+  actor reader {
+    uses load_snap;
+    reads shared;
+    resource snap: SnapRes = load_snap(SnapReq { theme: shared.theme, count: shared.count });
+    view in reader_slot {
+      <div class="a3-reader">
+        <span class="r-theme">{shared.theme}</span>
+        <span class="r-snap">{#if has_value(snap.data)}{value_or(snap.data, SnapRes { label: "none" }).label}{:else}loading{/if}</span>
+      </div>
+    }
+  }
+
+  actor bystander {
+    state ticks: number = 0;
+    action tick() {
+      set ticks = ticks + 1;
+    }
+    view in bystander_slot {
+      <div class="a3-bystander">
+        <span class="b-ticks">{ticks}</span>
+        <button class="bystander-btn" on:click={tick()}>Tick</button>
+      </div>
+    }
+  }
+}
+"#;
+    const A3_POLICY: &str = r#"{
+  "schema_version": 3,
+  "data": { "shared": { "fields": { "theme": "text", "count": "number" } } },
+  "capabilities": {
+    "set_theme": { "store": "shared", "field": "theme" },
+    "set_count": { "store": "shared", "field": "count" }
+  },
+  "records": {
+    "Empty": {},
+    "BootPayload": { "theme": "text", "count": "number" },
+    "SnapReq": { "theme": "text", "count": "number" },
+    "SnapRes": { "label": "text" }
+  },
+  "providers": {
+    "boot_api": { "transport": "json", "path": "/api/boot" },
+    "snap_api": { "transport": "json", "path": "/api/snap" }
+  },
+  "operations": {
+    "load_boot": { "kind": "query", "input": { "record": "Empty" }, "output": { "record": "BootPayload" }, "binding": "boot_api" },
+    "load_snap": { "kind": "query", "input": { "record": "SnapReq" }, "output": { "record": "SnapRes" }, "binding": "snap_api" }
+  },
+  "actors": {
+    "writer": { "reads": ["shared"], "uses": ["load_boot", "set_theme", "set_count"] },
+    "reader": { "reads": ["shared"], "uses": ["load_snap"] },
+    "bystander": { "reads": [], "uses": [] }
+  }
+}"#;
+
+    let policy = WodgetPolicy::from_json(A3_POLICY).expect("a3 policy");
+    let wasm_bundle = compile_wasm(
+        A3_SOURCE,
+        &policy,
+        Profile::Legacy,
+        &WasmEmitOptions {
+            enable_ssr: true,
+            per_actor_isolation: true,
+            runtime_dir: Some(runtime_dir.clone()),
+            ..WasmEmitOptions::default()
+        },
+    )
+    .expect("compile a3 bundle");
+    let mut ssr_bundle = SsrBundle::from_wasm_bundle(&wasm_bundle).expect("a3 SsrBundle");
+    patch_actor_action_body(
+        &mut ssr_bundle,
+        0,
+        "apply_boot",
+        vec![
+            Stmt::Invoke {
+                capability: "set_theme".to_owned(),
+                store: "shared".to_owned(),
+                field: "theme".to_owned(),
+                argument: Expr::Field {
+                    base: Box::new(Expr::SrcResource {
+                        name: "boot".to_owned(),
+                        member: "data".to_owned(),
+                    }),
+                    name: "theme".to_owned(),
+                },
+            },
+            Stmt::Invoke {
+                capability: "set_count".to_owned(),
+                store: "shared".to_owned(),
+                field: "count".to_owned(),
+                argument: Expr::Field {
+                    base: Box::new(Expr::SrcResource {
+                        name: "boot".to_owned(),
+                        member: "data".to_owned(),
+                    }),
+                    name: "count".to_owned(),
+                },
+            },
+        ],
+    );
+
+    struct A3SsrTransport;
+    impl SsrTransport for A3SsrTransport {
+        fn execute_query(&self, req: &SsrQueryRequest) -> SsrQueryOutcome {
+            match req.path.as_str() {
+                "/api/boot" => SsrQueryOutcome::OkJson(r#"{"theme":"dark","count":1}"#.to_owned()),
+                "/api/snap" => {
+                    let parsed: Value = req
+                        .body
+                        .as_deref()
+                        .and_then(|b| serde_json::from_slice(b).ok())
+                        .unwrap_or_else(|| json!({}));
+                    let theme = parsed["theme"].as_str().unwrap_or("?");
+                    let count = parsed["count"].as_i64().unwrap_or(-1);
+                    SsrQueryOutcome::OkJson(
+                        json!({ "label": format!("ssr-{theme}-{count}") }).to_string(),
+                    )
+                }
+                other => SsrQueryOutcome::Error {
+                    code: "not_found".to_owned(),
+                    message: other.to_owned(),
+                },
+            }
+        }
+    }
+
+    struct A3HttpApi {
+        boot_calls: Arc<AtomicUsize>,
+        snap_calls: Arc<AtomicUsize>,
+    }
+    impl HttpApiHandler for A3HttpApi {
+        fn handle(
+            &self,
+            method: &str,
+            path: &str,
+            _query: &str,
+            _body: &[u8],
+        ) -> Option<ApiResponse> {
+            match (method, path) {
+                ("POST" | "GET", "/api/boot") => {
+                    self.boot_calls.fetch_add(1, Ordering::SeqCst);
+                    Some(ApiResponse::json_ok(r#"{"theme":"dark","count":1}"#))
+                }
+                ("POST" | "GET", "/api/snap") => {
+                    self.snap_calls.fetch_add(1, Ordering::SeqCst);
+                    Some(ApiResponse::json_ok(r#"{"label":"stale-fetch-forbidden"}"#))
+                }
+                _ => None,
+            }
+        }
+    }
+
+    let boot_calls = Arc::new(AtomicUsize::new(0));
+    let snap_calls = Arc::new(AtomicUsize::new(0));
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let server = spawn_ssr_server(
+        Arc::new(ssr_bundle),
+        listener,
+        SsrHttpServerConfig::default()
+            .with_transport(Arc::new(A3SsrTransport))
+            .with_api_handler(Arc::new(A3HttpApi {
+                boot_calls: Arc::clone(&boot_calls),
+                snap_calls: Arc::clone(&snap_calls),
+            })),
+    )
+    .expect("spawn a3 SSR server");
+    let base_url = server.origin();
+
+    let profile_dir = env::temp_dir().join(format!(
+        "wodget-wave2-a3-fallback-cdp-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&profile_dir).unwrap();
+
+    let mut child = ProcessCommand::new(&chrome)
+        .args([
+            "--headless=new",
+            "--disable-gpu",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-background-networking",
+            "--disable-sync",
+            "--remote-debugging-port=0",
+            "--window-size=1280,860",
+            &format!("--user-data-dir={}", profile_dir.display()),
+            "about:blank",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn Chromium");
+
+    let active_port_file = profile_dir.join("DevToolsActivePort");
+    let ws_url = {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if let Ok(raw) = fs::read_to_string(&active_port_file)
+                && let Some(port_line) = raw.lines().next()
+                && let Ok(cdp_port) = port_line.trim().parse::<u16>()
+                && let Ok(targets) = cdp_list_targets(cdp_port)
+                && let Some(u) = targets
+                    .as_array()
+                    .and_then(|arr| arr.iter().find(|t| t["type"] == "page"))
+                    .and_then(|t| t["webSocketDebuggerUrl"].as_str())
+            {
+                break u.to_owned();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for Chromium CDP"
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+    };
+
+    let mut cdp = CdpClient::connect(&ws_url).expect("connect CDP");
+    cdp.call("Page.enable", json!({})).expect("Page.enable");
+    cdp.call("Runtime.enable", json!({}))
+        .expect("Runtime.enable");
+    // Before `dom-shell.mjs` boots:
+    // 1. Corrupt Actor 1 (`reader_slot`) DOM to trigger isolated HydrationMismatchError fallback.
+    // 2. Corrupt Actor 1's `shared.theme` snapshot value_json from `"\"dark\""` to `"99999"`
+    //    (invalid type for text field `shared.theme`), causing `actor_deliver_store_update_batch`
+    //    to fail with `rc < 0` during isolated fallback snapshot synchronization!
+    cdp.call(
+        "Page.addScriptToEvaluateOnNewDocument",
+        json!({
+            "source": r#"
+                (() => {
+                    let domCorrupted = false;
+                    let snapCorrupted = false;
+                    const tryInject = () => {
+                        if (!domCorrupted) {
+                            const slot = document.querySelector('[data-wodget-slot="reader_slot"]');
+                            if (slot && slot.querySelector('.a3-reader')) {
+                                const junk = document.createElement('span');
+                                junk.className = 'a3-corrupt';
+                                junk.textContent = 'corrupt';
+                                slot.appendChild(junk);
+                                domCorrupted = true;
+                            }
+                        }
+                        if (!snapCorrupted) {
+                            const s = document.querySelector('script[type="application/json"][data-wodget-replay="a1"]');
+                            if (s && s.textContent && s.textContent.includes('"theme"')) {
+                                try {
+                                    const obj = JSON.parse(s.textContent);
+                                    for (const e of (obj.entries || [])) {
+                                        if (e && e.kind === 'store_update' && e.store === 'shared' && e.field === 'theme') {
+                                            e.value_json = '99999';
+                                        }
+                                    }
+                                    s.textContent = JSON.stringify(obj);
+                                    snapCorrupted = true;
+                                } catch {}
+                            }
+                        }
+                    };
+                    const obs = new MutationObserver(() => {
+                        tryInject();
+                        if (domCorrupted && snapCorrupted) obs.disconnect();
+                    });
+                    obs.observe(document, { childList: true, subtree: true });
+                })();
+            "#
+        }),
+    )
+    .expect("install A3 snapshot failure probe");
+    cdp.call("Page.navigate", json!({ "url": format!("{base_url}/") }))
+        .expect("navigate");
+
+    let res = cdp
+        .eval_promise(
+            r#"(async () => {
+                const deadline = Date.now() + 8000;
+                while (Date.now() < deadline) {
+                    if (document.documentElement.dataset.ready === 'true') {
+                        await new Promise(r => setTimeout(r, 150));
+                        const beforeTicks = document.querySelector('.b-ticks')?.textContent;
+                        document.querySelector('.bystander-btn')?.click();
+                        document.querySelector('.writer-btn')?.click();
+                        await new Promise(r => setTimeout(r, 150));
+                        return {
+                            ok: true,
+                            writerTheme: document.querySelector('.w-theme')?.textContent,
+                            writerClicks: document.querySelector('.w-clicks')?.textContent,
+                            beforeTicks,
+                            afterTicks: document.querySelector('.b-ticks')?.textContent,
+                            readerHtml: document.querySelector('[data-wodget-slot="reader_slot"]')?.innerHTML ?? '',
+                            stats: window.__WODGET_WASM__ ? window.__WODGET_WASM__.getStats() : null,
+                        };
+                    }
+                    await new Promise(r => setTimeout(r, 30));
+                }
+                return { ok: false };
+            })()"#,
+        )
+        .expect("evaluate A3 fail-closed fallback");
+
+    assert_eq!(res["ok"], true, "A3 page did not settle: {res}");
+    assert_eq!(res["stats"]["hydrated"], true);
+    assert_eq!(res["stats"]["hydrationFallback"], true);
+    assert!(
+        res["stats"]["isolatedActorFaults"].as_u64().unwrap_or(0) >= 1,
+        "A3 failing snapshot sync MUST retire reader actor via isolateActorFault: {res}"
+    );
+    assert_eq!(
+        snap_calls.load(Ordering::SeqCst),
+        0,
+        "A3 failed fallback snapshot sync MUST drive ZERO outbound /api/snap requests from stale initial state!"
+    );
+    assert_eq!(
+        boot_calls.load(Ordering::SeqCst),
+        0,
+        "unaffected writer must stay hydrated with ZERO /api/boot double-fetch"
+    );
+    assert_eq!(res["writerTheme"], "dark");
+    assert_eq!(
+        res["writerClicks"], "1",
+        "unaffected writer must remain interactive after sibling retirement: {res}"
+    );
+    assert_eq!(res["beforeTicks"], "0");
+    assert_eq!(
+        res["afterTicks"], "1",
+        "unaffected bystander sibling must remain interactive after reader retirement: {res}"
     );
 
     let _ = child.kill();
