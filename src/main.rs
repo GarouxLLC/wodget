@@ -384,7 +384,8 @@ fn run_with_args(
                 &options,
             )
             .map_err(report_contract_failure)?;
-            bundle.write_to(&PathBuf::from(out))?;
+            let outcome = bundle.write_to_with_outcome(&PathBuf::from(out))?;
+            report_wasm_publish_outcome(out, &outcome);
             for warning in &bundle.warnings {
                 println!("warning: {warning}");
             }
@@ -587,7 +588,8 @@ fn run_with_args(
                 )
                 .map_err(report_contract_failure)?
             };
-            bundle.write_to(&PathBuf::from(out))?;
+            let outcome = bundle.write_to_with_outcome(&PathBuf::from(out))?;
+            report_wasm_publish_outcome(out, &outcome);
             for warning in &bundle.warnings {
                 println!("warning: {warning}");
             }
@@ -644,6 +646,33 @@ fn run_with_args(
         _ => return Err("Usage: wodget [--root DIRECTORY] [--limit=NAME=VALUE] [--target-profile=web-legacy|web-uix-1] [--target=web|wasm] [--embed] [--enable-ssr] [--minify-js|--no-minify-js] [--per-actor-isolation|--no-per-actor-isolation] [--runtime-dir=DIR] [--value-profile=bounded|complete] [--provider-package=FILE --provider-approval=FILE] [--provider-plan=FILE] [--flow-contract=FILE] [--application-base=/apps/name/] fmt [--check|--write] FILE... | check SOURCE POLICY | migrate-labels [--check|--write] FILE... | ir SOURCE POLICY | ast SOURCE | schema-policy SOURCE | providers-compile --experimental SOURCE POLICY PACKAGE APPROVAL BUILD MATERIAL_ROOT OUT | providers-check SOURCE POLICY PACKAGE APPROVAL OUT | providers-report REQUIREMENTS APPROVAL | compile SOURCE POLICY OUT | compile-wasm SOURCE POLICY OUT | compile-wasm-embed SOURCE POLICY OUT | compile-web-static SOURCE POLICY ADAPTER_OR_DASH OUT | serve OUT PORT | limits | registry-check | format-data OUT [ZONE...]".into()),
     }
     Ok(())
+}
+
+fn report_wasm_publish_outcome(out: &str, outcome: &wodget::wasm::PublishOutcome) {
+    if outcome.cleanup_warnings.is_empty() && outcome.pending_cleanup.is_empty() {
+        return;
+    }
+    eprintln!(
+        "warning: committed WASM bundle generation {} into {out}, but post-commit cleanup encountered {} issue(s) (committed bundle is live):",
+        outcome.generation_id,
+        outcome.cleanup_warnings.len()
+    );
+    for warning in &outcome.cleanup_warnings {
+        eprintln!("  warning: {warning}");
+    }
+    if !outcome.pending_cleanup.is_empty() {
+        let paths: Vec<&str> = outcome
+            .pending_cleanup
+            .iter()
+            .map(|entry| entry.path.as_str())
+            .collect();
+        eprintln!(
+            "  recovery: pending stale artifact(s) [{}] are persisted in {out}/{}/{} and will be retried automatically on the next rebuild once unlocked, or you can remove them manually.",
+            paths.join(", "),
+            wodget::wasm::GENERATIONS_DIR_NAME,
+            wodget::wasm::GENERATION_STATE_FILE,
+        );
+    }
 }
 
 fn load_flow_contract(

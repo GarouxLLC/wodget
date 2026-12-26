@@ -30,8 +30,9 @@ use wodget::{
     },
     server, source_files,
     wasm::{
-        WIR_MAGIC, WasmEmitOptions, WasmManifest, compile_wasm, compile_wasm_linked,
-        compile_wasm_neutral,
+        GENERATIONS_DIR_NAME, MAX_RETAINED_GENERATIONS, WIR_MAGIC, WasmEmitOptions, WasmManifest,
+        compile_wasm, compile_wasm_linked, compile_wasm_neutral, is_valid_generation_id,
+        read_generation_state,
     },
     web::{ApplicationBase, profile::Profile},
 };
@@ -44,6 +45,14 @@ fn extract_http_csp(headers: &str) -> Option<&str> {
     headers
         .lines()
         .find_map(|line| line.strip_prefix("Content-Security-Policy: "))
+}
+
+fn extract_html_attr<'a>(html: &'a str, attr: &str) -> Option<&'a str> {
+    let marker = format!("{attr}=\"");
+    let start = html.find(&marker)? + marker.len();
+    let rest = &html[start..];
+    let end = rest.find('"')?;
+    Some(&rest[..end])
 }
 
 fn extract_meta_csp(html: &str) -> Option<&str> {
@@ -402,11 +411,37 @@ fn standalone_wasm_bundle_serves_all_artifacts_wasm_runtimes_and_bundled_assets(
         );
         assert!(!body.is_empty());
         let expected_html = bundle.index_html.as_ref().unwrap();
-        assert_eq!(body, expected_html.as_bytes());
+        let served_html = String::from_utf8(body.clone()).unwrap();
+        let expected_gen = bundle.generation_id().unwrap();
+        assert_eq!(
+            extract_html_attr(&served_html, "data-wodget-manifest"),
+            Some(format!("/_wodget_gen/{expected_gen}/manifest.json").as_str()),
+            "{path}: HTML must pin data-wodget-manifest to active generation"
+        );
+        assert_eq!(
+            extract_html_attr(&served_html, "data-app-base"),
+            Some("/"),
+            "{path}: HTML must preserve data-app-base"
+        );
+        assert!(
+            served_html.contains(&format!(
+                "src=\"/_wodget_gen/{expected_gen}/dom-shell.mjs\""
+            )),
+            "{path}: HTML must pin dom-shell.mjs to active generation"
+        );
+        assert!(
+            served_html.contains(&format!("href=\"/_wodget_gen/{expected_gen}/app.css\"")),
+            "{path}: HTML must pin app.css to active generation"
+        );
+        assert_eq!(
+            extract_http_csp(&headers),
+            extract_meta_csp(&served_html),
+            "{path}: HTTP CSP header must match served index.html <meta> CSP"
+        );
         assert_eq!(
             extract_http_csp(&headers),
             extract_meta_csp(expected_html),
-            "{path}: HTTP CSP header must match index.html <meta> CSP"
+            "{path}: HTTP CSP header must match emitted index.html <meta> CSP"
         );
     }
 
@@ -523,8 +558,9 @@ fn standalone_wasm_bundle_serves_all_artifacts_wasm_runtimes_and_bundled_assets(
     );
 
     // 8. HEAD requests return matching Content-Length and empty body.
+    let (_, pinned_index_body) = http_request(port, "GET", "/");
     for (path, expected_len) in [
-        ("/", bundle.index_html.as_ref().unwrap().len()),
+        ("/", pinned_index_body.len()),
         ("/dom-shell.mjs", bundle.dom_shell_mjs.len()),
         ("/actor-0.wir", slice0.len()),
         ("/fetch_broker_wasm.wasm", broker_wasm.len()),
@@ -623,7 +659,19 @@ fn standalone_wasm_bundle_without_fonts_enforces_font_src_none_and_supports_base
     assert!(headers.contains("font-src 'none'"));
     assert!(!headers.contains("'unsafe-eval'"));
     let expected_html = bundle.index_html.as_ref().unwrap();
-    assert_eq!(body, expected_html.as_bytes());
+    let expected_gen = bundle.generation_id().unwrap();
+    let served_html = String::from_utf8(body.clone()).unwrap();
+    assert_eq!(
+        extract_html_attr(&served_html, "data-wodget-manifest"),
+        Some(format!("/apps/demo/_wodget_gen/{expected_gen}/manifest.json").as_str())
+    );
+    assert_eq!(
+        extract_html_attr(&served_html, "data-app-base"),
+        Some("/apps/demo/")
+    );
+    assert!(served_html.contains(&format!(
+        "src=\"/apps/demo/_wodget_gen/{expected_gen}/dom-shell.mjs\""
+    )));
     assert_eq!(
         extract_http_csp(&headers),
         extract_meta_csp(expected_html),
@@ -656,11 +704,11 @@ fn standalone_wasm_bundle_without_fonts_enforces_font_src_none_and_supports_base
         assert!(!body.is_empty(), "{path}: empty body");
     }
 
-    // Admitted deep-link route from manifest.json serves index.html.
-    let (headers, body) = http_request(port, "GET", "/apps/demo/items/company-01");
+    // Admitted deep-link route from manifest.json serves generation-pinned index.html.
+    let (headers, route_body) = http_request(port, "GET", "/apps/demo/items/company-01");
     assert!(headers.starts_with("HTTP/1.1 200 OK\r\n"), "{headers}");
     assert!(headers.contains("Content-Type: text/html; charset=utf-8\r\n"));
-    assert_eq!(body, bundle.index_html.as_ref().unwrap().as_bytes());
+    assert_eq!(route_body, body);
 
     // Paths outside base path or missing .wasm return 404.
     for denied in ["/", "/dom-shell.mjs", "/apps/demo/missing.wasm"] {
@@ -996,7 +1044,12 @@ app "Neutral CSP Serve Test" {
     let (headers, body) = http_request(port, "GET", "/");
     assert!(headers.starts_with("HTTP/1.1 200 OK\r\n"), "{headers}");
     let expected_html = bundle.index_html.as_ref().unwrap();
-    assert_eq!(body, expected_html.as_bytes());
+    let served_html = String::from_utf8(body).unwrap();
+    let expected_gen = bundle.generation_id().unwrap();
+    assert_eq!(
+        extract_html_attr(&served_html, "data-wodget-manifest"),
+        Some(format!("/_wodget_gen/{expected_gen}/manifest.json").as_str())
+    );
 
     let http_csp = extract_http_csp(&headers).expect("HTTP Content-Security-Policy header");
     let meta_csp = extract_meta_csp(expected_html).expect("index.html <meta> CSP");
@@ -1220,10 +1273,361 @@ fn serve_coordinates_with_concurrent_bundle_rebuilds_via_bundle_read_lock() {
     for entry in fs::read_dir(&bundle_dir).unwrap() {
         let name = entry.unwrap().file_name().to_string_lossy().into_owned();
         assert!(
-            !name.starts_with('.'),
-            "served bundle directory must not contain lock dotfiles: `{name}`"
+            !name.starts_with('.') || name == GENERATIONS_DIR_NAME,
+            "served bundle directory must not contain lock/temp dotfiles: `{name}`"
         );
     }
 
+    let _ = fs::remove_dir_all(&bundle_dir);
+}
+
+#[test]
+fn f3_live_http_barrier_rebuilds_preserve_in_flight_generations_and_update_fresh_navigations() {
+    use std::sync::{Arc, Barrier};
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let runtime_dir = unique_temp_dir("f3-barrier-rt");
+    let bundle_dir = unique_temp_dir("f3-barrier-bundle");
+
+    let actor_core_v1 = synthetic_actor_runtime_wasm(false, b"f3_actor_core_v1");
+    let actor_full_v1 = synthetic_actor_runtime_wasm(true, b"f3_actor_full_v1");
+    let broker_v1 = synthetic_broker_runtime_wasm(b"f3_broker_v1");
+    fs::write(
+        runtime_dir.join("actor_wasm_runtime_core.wasm"),
+        &actor_core_v1,
+    )
+    .unwrap();
+    fs::write(runtime_dir.join("actor_wasm_runtime.wasm"), &actor_full_v1).unwrap();
+    fs::write(runtime_dir.join("fetch_broker_wasm.wasm"), &broker_v1).unwrap();
+
+    let two_actor_policy = Policy::from_json(
+        r#"{
+  "schema_version": 3,
+  "data": { "Shared": { "fields": { "note": "text" } } },
+  "capabilities": { "write_note": { "store": "Shared", "field": "note" } },
+  "operations": {},
+  "providers": {},
+  "actors": {
+    "writer": { "reads": [], "uses": ["write_note"] },
+    "reader": { "reads": ["Shared"], "uses": [] }
+  }
+}"#,
+    )
+    .unwrap();
+    let two_actor_src = r#"
+app "F3BarrierTwoActor" {
+  layout workspace;
+  data Shared { note: text = "gen1"; }
+  capability write_note writes Shared.note;
+  actor writer {
+    uses write_note;
+    action send() { invoke write_note("hi"); }
+    view { <button on:click={send()}>{"Send"}</button> }
+  }
+  actor reader {
+    reads Shared;
+    view { <p>{Shared.note}</p> }
+  }
+}
+"#;
+
+    let one_actor_policy = Policy::from_json(
+        r#"{
+  "schema_version": 3,
+  "data": {},
+  "capabilities": {},
+  "operations": {},
+  "providers": {},
+  "actors": { "solo": { "reads": [], "uses": [] } }
+}"#,
+    )
+    .unwrap();
+
+    // Gen 1: 2-actor isolated at base "/" with core runtime, font-src 'none'.
+    let gen1 = compile_wasm(
+        two_actor_src,
+        &two_actor_policy,
+        Profile::Legacy,
+        &WasmEmitOptions {
+            runtime_dir: Some(runtime_dir.clone()),
+            ..WasmEmitOptions::default()
+        },
+    )
+    .unwrap();
+
+    // Gen 2: 2-actor SHARED (`app.wir`) at base "/".
+    let gen2_shared = compile_wasm(
+        two_actor_src,
+        &two_actor_policy,
+        Profile::Legacy,
+        &WasmEmitOptions {
+            per_actor_isolation: false,
+            runtime_dir: Some(runtime_dir.clone()),
+            ..WasmEmitOptions::default()
+        },
+    )
+    .unwrap();
+
+    // Gen 3: 1-actor isolated with bundled fonts/images (`font-src 'self'`) at base "/apps/v2/".
+    let pres_policy: Policy = serde_json::from_str(
+        &fs::read_to_string(repo_root.join("examples/uix-presentation/policy.json")).unwrap(),
+    )
+    .unwrap();
+    let pres_linked = source_files::load(
+        &repo_root.join("examples/uix-presentation/app.wodget"),
+        Some(&repo_root.join("examples/uix-presentation")),
+    )
+    .unwrap();
+    let gen3_assets_base = compile_wasm_linked(
+        &pres_linked,
+        &pres_policy,
+        Profile::Uix1,
+        None,
+        &WasmEmitOptions {
+            base: ApplicationBase::parse("/apps/v2/").unwrap(),
+            runtime_dir: Some(runtime_dir.clone()),
+            ..WasmEmitOptions::default()
+        },
+    )
+    .unwrap();
+
+    // Gen 4: Navigation routes at base "/apps/nav/" with updated core runtime bytes.
+    let runtime_dir_v2 = unique_temp_dir("f3-barrier-rt-v2");
+    let actor_core_v2 = synthetic_actor_runtime_wasm(false, b"f3_actor_core_v2_changed");
+    let broker_v2 = synthetic_broker_runtime_wasm(b"f3_broker_v2_changed");
+    fs::write(
+        runtime_dir_v2.join("actor_wasm_runtime_core.wasm"),
+        &actor_core_v2,
+    )
+    .unwrap();
+    fs::write(runtime_dir_v2.join("fetch_broker_wasm.wasm"), &broker_v2).unwrap();
+    let gen4_routes = compile_wasm(
+        navigation_fixture::SOURCE,
+        &navigation_fixture::policy(),
+        Profile::Legacy,
+        &WasmEmitOptions {
+            base: ApplicationBase::parse("/apps/nav/").unwrap(),
+            runtime_dir: Some(runtime_dir_v2.clone()),
+            ..WasmEmitOptions::default()
+        },
+    )
+    .unwrap();
+
+    // Publish Gen 1 and start live HTTP server.
+    let g1_out = gen1.write_to_with_outcome(&bundle_dir).unwrap();
+    assert!(is_valid_generation_id(&g1_out.generation_id));
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let served_dir = bundle_dir.clone();
+    thread::spawn(move || {
+        let _ = server::serve_listener(served_dir, listener);
+    });
+
+    // Deterministic barriers between Gen 1 document/manifest fetch and slice/runtime fetches!
+    let before_rebuilds = Arc::new(Barrier::new(2));
+    let after_rebuilds = Arc::new(Barrier::new(2));
+
+    let b1 = Arc::clone(&before_rebuilds);
+    let b2 = Arc::clone(&after_rebuilds);
+    let writer_dir = bundle_dir.clone();
+    let g2_id = gen2_shared.generation_id().unwrap();
+    let g3_id = gen3_assets_base.generation_id().unwrap();
+    let g4_id = gen4_routes.generation_id().unwrap();
+    let w_g2_id = g2_id.clone();
+    let w_g3_id = g3_id.clone();
+    let w_g4_id = g4_id.clone();
+    let mut bad_bundle = compile_wasm(
+        r#"app "BadGen" { layout workspace; actor solo { view { <p>{"bad"}</p> } } }"#,
+        &one_actor_policy,
+        Profile::Legacy,
+        &WasmEmitOptions::default(),
+    )
+    .unwrap();
+    bad_bundle
+        .extra_text_files
+        .insert("../escape.txt".to_owned(), "nope".to_owned());
+
+    let writer = thread::spawn(move || {
+        // Wait until in-flight client has loaded Gen 1's index.html & manifest.json.
+        b1.wait();
+
+        // Rebuild 1: switch isolated (2 actors) -> shared (`app.wir`).
+        let o2 = gen2_shared.write_to_with_outcome(&writer_dir).unwrap();
+        assert_eq!(o2.generation_id, w_g2_id);
+        assert!(o2.cleanup_warnings.is_empty());
+
+        // Rebuild 2: switch shared -> isolated with fonts/assets and base `/apps/v2/`.
+        let o3 = gen3_assets_base.write_to_with_outcome(&writer_dir).unwrap();
+        assert_eq!(o3.generation_id, w_g3_id);
+        assert!(o3.cleanup_warnings.is_empty());
+
+        // Rebuild 3: switch to navigation routes at `/apps/nav/` with updated runtime bytes.
+        let o4 = gen4_routes.write_to_with_outcome(&writer_dir).unwrap();
+        assert_eq!(o4.generation_id, w_g4_id);
+        assert!(o4.cleanup_warnings.is_empty());
+
+        // Inject a failed replacement (invalid non-portable output) and verify active Gen 4 survives!
+        assert!(bad_bundle.write_to_with_outcome(&writer_dir).is_err());
+
+        // Signal in-flight client to finish fetching Gen 1's slices & runtimes.
+        b2.wait();
+    });
+
+    // Step 1 (in-flight old navigation): fetch `/` and pinned manifest BEFORE rebuilds.
+    let (doc_headers, doc_body) = http_request(port, "GET", "/");
+    assert!(
+        doc_headers.starts_with("HTTP/1.1 200 OK\r\n"),
+        "{doc_headers}"
+    );
+    assert!(doc_headers.contains("font-src 'none'"));
+    let doc_html = String::from_utf8(doc_body).unwrap();
+    let manifest_href =
+        extract_html_attr(&doc_html, "data-wodget-manifest").expect("data-wodget-manifest");
+    assert_eq!(
+        manifest_href,
+        format!("/_wodget_gen/{}/manifest.json", g1_out.generation_id)
+    );
+    let (m1_headers, m1_body) = http_request(port, "GET", manifest_href);
+    assert!(
+        m1_headers.starts_with("HTTP/1.1 200 OK\r\n"),
+        "{m1_headers}"
+    );
+    let m1: WasmManifest = serde_json::from_slice(&m1_body).unwrap();
+    assert_eq!(m1.title, "F3BarrierTwoActor");
+    assert_eq!(m1.actor_count, 2);
+
+    // Pause at barrier while writer executes 3 live rebuilds + 1 failed replacement!
+    before_rebuilds.wait();
+    after_rebuilds.wait();
+    writer.join().expect("writer panicked");
+
+    // Step 2 (in-flight old navigation resumes AFTER Gen 2, Gen 3, Gen 4 committed!):
+    // Every pinned Gen 1 resource MUST still serve 200 OK with exact SHA-256 digest agreement!
+    let gen1_prefix = format!("/_wodget_gen/{}", g1_out.generation_id);
+    for (rel, expected_mime) in [
+        ("dom-shell.mjs", "text/javascript; charset=utf-8"),
+        ("app.css", "text/css; charset=utf-8"),
+        ("actor-0.wir", "application/octet-stream"),
+        ("actor-1.wir", "application/octet-stream"),
+        ("actor_wasm_runtime_core.wasm", "application/wasm"),
+        ("fetch_broker_wasm.wasm", "application/wasm"),
+    ] {
+        let req_path = format!("{gen1_prefix}/{rel}");
+        let (h, b) = http_request(port, "GET", &req_path);
+        assert!(
+            h.starts_with("HTTP/1.1 200 OK\r\n"),
+            "in-flight gen1 resource `{req_path}` must remain servable: {h}"
+        );
+        assert!(h.contains(&format!("Content-Type: {expected_mime}\r\n")));
+        assert!(
+            h.contains("font-src 'none'"),
+            "gen1 resource must keep gen1 CSP: {h}"
+        );
+        let art = m1
+            .artifacts
+            .get(rel)
+            .unwrap_or_else(|| panic!("gen1 manifest missing artifact `{rel}`"));
+        assert_eq!(b.len(), art.bytes, "gen1 `{rel}` length mismatch");
+        assert_eq!(sha256_hex(&b), art.sha256, "gen1 `{rel}` sha256 mismatch");
+    }
+    // Gen 1 never declared `app.wir`, so `/_wodget_gen/<g1>/app.wir` must 404.
+    let (g1_app_wir_h, _) = http_request(port, "GET", &format!("{gen1_prefix}/app.wir"));
+    assert!(g1_app_wir_h.starts_with("HTTP/1.1 404 Not Found\r\n"));
+
+    // Retained Gen 2 (shared) still serves its `app.wir` cleanly, and retained Gen 3 serves
+    // its fonts/assets under `/apps/v2/_wodget_gen/<g3>/...` with `font-src 'self'`!
+    let (g2_wir_h, g2_wir_b) = http_request(port, "GET", &format!("/_wodget_gen/{g2_id}/app.wir"));
+    assert!(g2_wir_h.starts_with("HTTP/1.1 200 OK\r\n"), "{g2_wir_h}");
+    assert!(g2_wir_b.starts_with(WIR_MAGIC));
+
+    let (g3_m_h, g3_m_b) = http_request(
+        port,
+        "GET",
+        &format!("/apps/v2/_wodget_gen/{g3_id}/manifest.json"),
+    );
+    assert!(g3_m_h.starts_with("HTTP/1.1 200 OK\r\n"), "{g3_m_h}");
+    assert!(
+        g3_m_h.contains("font-src 'self'"),
+        "gen3 with fonts must emit font-src 'self': {g3_m_h}"
+    );
+    let m3: WasmManifest = serde_json::from_slice(&g3_m_b).unwrap();
+    for asset in m3.assets.values() {
+        let asset_url = format!("/apps/v2/_wodget_gen/{g3_id}/{}", asset.path);
+        let (ah, ab) = http_request(port, "GET", &asset_url);
+        assert!(ah.starts_with("HTTP/1.1 200 OK\r\n"), "{asset_url}: {ah}");
+        assert_eq!(ab.len(), asset.bytes);
+    }
+
+    // Step 3 (fresh navigation sees Gen 4's updated base `/apps/nav/`, routes, CSP, and runtime v2!):
+    let (old_root_h, _) = http_request(port, "GET", "/");
+    assert!(
+        old_root_h.starts_with("HTTP/1.1 404 Not Found\r\n"),
+        "after base changed to /apps/nav/, old `/` must 404: {old_root_h}"
+    );
+    let (nav_h, nav_body) = http_request(port, "GET", "/apps/nav/items/company-01");
+    assert!(nav_h.starts_with("HTTP/1.1 200 OK\r\n"), "{nav_h}");
+    let nav_html = String::from_utf8(nav_body).unwrap();
+    assert_eq!(
+        extract_html_attr(&nav_html, "data-wodget-manifest"),
+        Some(format!("/apps/nav/_wodget_gen/{g4_id}/manifest.json").as_str())
+    );
+    assert_eq!(
+        extract_html_attr(&nav_html, "data-app-base"),
+        Some("/apps/nav/")
+    );
+    let (rt4_h, rt4_b) = http_request(
+        port,
+        "GET",
+        &format!("/apps/nav/_wodget_gen/{g4_id}/actor_wasm_runtime_core.wasm"),
+    );
+    assert!(rt4_h.starts_with("HTTP/1.1 200 OK\r\n"), "{rt4_h}");
+    assert_eq!(rt4_b, actor_core_v2);
+    // Stale removed `actor-1.wir` and `app.wir` must 404 on active root!
+    for stale in ["/apps/nav/app.wir", "/apps/nav/actor-1.wir"] {
+        let (sh, _) = http_request(port, "GET", stale);
+        assert!(
+            sh.starts_with("HTTP/1.1 404 Not Found\r\n"),
+            "stale `{stale}` must 404 on active generation: {sh}"
+        );
+    }
+
+    // Step 4: Publish two more generations so Gen 1 is evicted beyond MAX_RETAINED_GENERATIONS (4).
+    for extra in 5..=6 {
+        let extra_bundle = compile_wasm(
+            &format!(
+                r#"app "F3Extra{extra}" {{ layout workspace; actor solo {{ state s: text = "v{extra}"; view {{ <p>{{s}}</p> }} }} }}"#
+            ),
+            &one_actor_policy,
+            Profile::Legacy,
+            &WasmEmitOptions::default(),
+        )
+        .unwrap();
+        extra_bundle.write_to_with_outcome(&bundle_dir).unwrap();
+    }
+    let final_state = read_generation_state(&bundle_dir).unwrap().unwrap();
+    assert!(final_state.retained_generations.len() <= MAX_RETAINED_GENERATIONS);
+    assert!(
+        !final_state
+            .retained_generations
+            .contains(&g1_out.generation_id),
+        "gen1 should be evicted after 6 distinct generations"
+    );
+    // Evicted gen1 and malformed `_wodget_gen` paths must return 404!
+    for rejected in [
+        format!("/_wodget_gen/{}/manifest.json", g1_out.generation_id),
+        "/_wodget_gen/gen-zzzzzzzzzzzzzzzz/manifest.json".to_owned(),
+        "/_wodget_gen/../manifest.json".to_owned(),
+        format!("/_wodget_gen/{}/state.json", final_state.active_generation),
+    ] {
+        let (rh, _) = http_request(port, "GET", &rejected);
+        assert!(
+            rh.starts_with("HTTP/1.1 404 Not Found\r\n"),
+            "expected 404 for `{rejected}`, got: {rh}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&runtime_dir);
+    let _ = fs::remove_dir_all(&runtime_dir_v2);
     let _ = fs::remove_dir_all(&bundle_dir);
 }

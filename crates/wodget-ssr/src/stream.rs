@@ -2415,12 +2415,30 @@ fn normalize_manifest_base_path(manifest: &mut WasmManifest) -> io::Result<()> {
 }
 
 impl SsrBundle {
-    /// Loads a compiled Wodget WASM bundle directory from disk.
+    /// Loads a compiled Wodget WASM bundle directory from disk in one
+    /// generation-consistent locked snapshot.
+    ///
+    /// Acquires [`wodget::wasm::acquire_bundle_read_lock`] across the entire
+    /// disk read (reading `manifest.json`, `.wir`, `.css`, `dom-shell.mjs`,
+    /// `stream-swap.mjs`, `.wasm`, and assets from one consistent generation)
+    /// and releases the lock before returning.
     ///
     /// Supports both Option A bundles (`manifest.runtime.wir = Some("./app.wir")`)
     /// and Option B AOT bundles (`manifest.runtime.wir = None`).
     pub fn load_from_dir(dir: &Path) -> io::Result<Self> {
         let root = dir.canonicalize()?;
+        let _bundle_lock = wodget::wasm::acquire_bundle_read_lock(&root)?;
+        let pending_cleanup_paths: BTreeSet<String> =
+            if let Some(state) = wodget::wasm::read_generation_state(&root)? {
+                let _ = wodget::wasm::resolve_generation_dir(&root, &state.active_generation)?;
+                state
+                    .pending_cleanup
+                    .into_iter()
+                    .map(|entry| entry.path)
+                    .collect()
+            } else {
+                BTreeSet::new()
+            };
         let manifest_bytes = read_regular_bounded(&root, "manifest.json", MAX_MANIFEST_BYTES)?;
         let manifest_json = String::from_utf8(manifest_bytes).map_err(|e| {
             io::Error::new(
@@ -2482,7 +2500,10 @@ impl SsrBundle {
                 String::from_utf8(bytes)
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
             )
-        } else if is_regular_non_symlink(&root.join("stream-swap.mjs")) {
+        } else if manifest.published_files.is_empty()
+            && !pending_cleanup_paths.contains("stream-swap.mjs")
+            && is_regular_non_symlink(&root.join("stream-swap.mjs"))
+        {
             let bytes = read_regular_bounded(&root, "stream-swap.mjs", MAX_ASSET_BYTES)?;
             Some(
                 String::from_utf8(bytes)
@@ -2499,6 +2520,12 @@ impl SsrBundle {
             let Some(name_str) = file_name.to_str() else {
                 continue;
             };
+            if pending_cleanup_paths.contains(name_str)
+                && !manifest.published_files.iter().any(|p| p == name_str)
+                && !manifest.artifacts.contains_key(name_str)
+            {
+                continue;
+            }
             let slash_name = format!("/{name_str}");
             if safe_root_wasm_filename(&slash_name).is_some()
                 && is_regular_non_symlink(&entry.path())
@@ -13117,5 +13144,158 @@ mod fm08_unit_tests {
         })
         .expect_err("Option B observer error must propagate");
         assert!(err_b.to_string().contains("observer rejected Option B"));
+    }
+
+    #[test]
+    fn f3_concurrent_ssr_bundle_load_from_dir_never_observes_mixed_generations() {
+        let two_actor_src = r#"
+app "SsrConcTwo" {
+  layout workspace;
+  data Shared { note: text = "init"; }
+  capability write_note writes Shared.note;
+  actor writer {
+    uses write_note;
+    action send() { invoke write_note("hello"); }
+    view { <button on:click={send()}>{"Send"}</button> }
+  }
+  actor reader {
+    reads Shared;
+    view { <p>{Shared.note}</p> }
+  }
+}
+"#;
+        let two_actor_policy = wodget::check::Policy::from_json(
+            r#"{
+  "schema_version": 3,
+  "data": { "Shared": { "fields": { "note": "text" } } },
+  "capabilities": { "write_note": { "store": "Shared", "field": "note" } },
+  "operations": {},
+  "providers": {},
+  "actors": {
+    "writer": { "reads": [], "uses": ["write_note"] },
+    "reader": { "reads": ["Shared"], "uses": [] }
+  }
+}"#,
+        )
+        .unwrap();
+        let one_actor_policy = wodget::check::Policy::from_json(
+            r#"{
+  "schema_version": 3,
+  "data": {},
+  "capabilities": {},
+  "operations": {},
+  "providers": {},
+  "actors": { "solo": { "reads": [], "uses": [] } }
+}"#,
+        )
+        .unwrap();
+
+        let iso2 = Arc::new(
+            wodget::wasm::compile_wasm(
+                two_actor_src,
+                &two_actor_policy,
+                wodget::web::profile::Profile::Legacy,
+                &wodget::wasm::WasmEmitOptions {
+                    enable_ssr: true,
+                    ..wodget::wasm::WasmEmitOptions::default()
+                },
+            )
+            .unwrap(),
+        );
+        let shared2 = Arc::new(
+            wodget::wasm::compile_wasm(
+                two_actor_src,
+                &two_actor_policy,
+                wodget::web::profile::Profile::Legacy,
+                &wodget::wasm::WasmEmitOptions {
+                    enable_ssr: true,
+                    per_actor_isolation: false,
+                    ..wodget::wasm::WasmEmitOptions::default()
+                },
+            )
+            .unwrap(),
+        );
+        let iso1 = Arc::new(
+            wodget::wasm::compile_wasm(
+                r#"app "SsrConcOne" { layout workspace; actor solo { state v: text = "one"; view { <p>{v}</p> } } }"#,
+                &one_actor_policy,
+                wodget::web::profile::Profile::Legacy,
+                &wodget::wasm::WasmEmitOptions {
+                    enable_ssr: true,
+                    ..wodget::wasm::WasmEmitOptions::default()
+                },
+            )
+            .unwrap(),
+        );
+
+        let dir = std::env::temp_dir().join(format!("wodget_ssr_f3_conc_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        iso2.write_to(&dir).unwrap();
+
+        let done = Arc::new(AtomicBool::new(false));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let mut readers = Vec::new();
+        for idx in 0..4 {
+            let dir = dir.clone();
+            let done = Arc::clone(&done);
+            let reads = Arc::clone(&reads);
+            readers.push(thread::spawn(move || {
+                while !done.load(Ordering::Relaxed) || reads.load(Ordering::Relaxed) < 12 {
+                    let loaded = if idx % 2 == 0 {
+                        SsrBundle::load_from_dir(&dir)
+                            .expect("SsrBundle::load_from_dir must never observe mixed generation")
+                    } else {
+                        PreparedBundle::from_dir(&dir)
+                            .expect("PreparedBundle::from_dir must never observe mixed generation")
+                            .bundle()
+                            .clone()
+                    };
+                    match loaded.manifest.actor_isolation {
+                        Some(ActorIsolationMode::Shared) => {
+                            assert_eq!(loaded.manifest.title, "SsrConcTwo");
+                            let wir = loaded.wir_bytes.as_ref().expect("shared wir_bytes");
+                            let expected = loaded.manifest.artifacts.get("app.wir").unwrap();
+                            assert_eq!(wir.len(), expected.bytes);
+                            assert_eq!(sha256_hex(wir), expected.sha256);
+                        }
+                        Some(ActorIsolationMode::PerActor) => {
+                            assert!(loaded.wir_bytes.is_none());
+                            let mods = loaded
+                                .manifest
+                                .runtime
+                                .actor_modules
+                                .as_ref()
+                                .expect("per-actor modules");
+                            assert_eq!(mods.len(), loaded.manifest.actor_count);
+                            for m in mods {
+                                let rel = m.wir.as_deref().unwrap().trim_start_matches("./");
+                                let asset = loaded.assets.get(rel).expect("per-actor slice bytes");
+                                let expected = loaded.manifest.artifacts.get(rel).unwrap();
+                                assert_eq!(asset.bytes.len(), expected.bytes);
+                                assert_eq!(sha256_hex(&asset.bytes), expected.sha256);
+                            }
+                        }
+                        other => panic!("unexpected actor_isolation: {other:?}"),
+                    }
+                    reads.fetch_add(1, Ordering::Relaxed);
+                }
+            }));
+        }
+
+        for i in 0..18 {
+            let b = match i % 3 {
+                0 => &shared2,
+                1 => &iso1,
+                _ => &iso2,
+            };
+            let out = b.write_to_with_outcome(&dir).unwrap();
+            assert!(out.cleanup_warnings.is_empty());
+        }
+        done.store(true, Ordering::Relaxed);
+        for h in readers {
+            h.join().expect("SSR reader panicked");
+        }
+        assert!(reads.load(Ordering::Relaxed) >= 12);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

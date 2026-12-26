@@ -4020,10 +4020,28 @@ fn collect_fn_doc_edges<'a>(
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static DOC_ENGINE_INDEX_BUILD_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_doc_engine_index_build_count() {
+    DOC_ENGINE_INDEX_BUILD_COUNT.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn doc_engine_index_build_count() -> usize {
+    DOC_ENGINE_INDEX_BUILD_COUNT.with(std::cell::Cell::get)
+}
+
 impl<'a> DocEngineIndex<'a> {
     /// Pre-indexes global host operations, declared operations, and pure helper
     /// function call reachability once for a checked program.
     pub fn new(checked: &'a Checked<'_>, derived: &'a DerivedBroker) -> Self {
+        #[cfg(test)]
+        DOC_ENGINE_INDEX_BUILD_COUNT.with(|c| c.set(c.get() + 1));
+
         let mut doc_engine_host_ops = HashSet::new();
         let mut doc_engine_ops = HashSet::new();
         #[cfg(test)]
@@ -4500,10 +4518,13 @@ pub fn build_manifest(
             .ok()
             .and_then(|bytes| wir_version_from_bytes(&bytes)),
     };
+    let doc_index = DocEngineIndex::new(checked, derived);
     build_manifest_checked(
         None,
         checked,
         derived,
+        &doc_index,
+        None,
         dom_shell_features,
         artifacts,
         runtime,
@@ -4693,6 +4714,8 @@ pub(crate) fn build_manifest_checked(
     provider_checked: Option<&ProviderChecked<'_>>,
     checked: &Checked<'_>,
     derived: &DerivedBroker,
+    doc_index: &DocEngineIndex<'_>,
+    precomputed_any_actor_needs_doc: Option<bool>,
     dom_shell_features: DomShellFeatures,
     artifacts: BTreeMap<String, ArtifactDigest>,
     runtime: RuntimeRefs,
@@ -4759,9 +4782,10 @@ pub(crate) fn build_manifest_checked(
     let layout_tree = lower_layout_nodes(&checked.program.layout_nodes);
     let layout_html = (!layout_tree.is_empty()).then(|| render_layout_html(&layout_tree));
 
-    let doc_index = DocEngineIndex::new(checked, derived);
-    let any_actor_needs_doc = (0..checked.ir.actors.len())
-        .any(|idx| doc_index.actor_needs_doc_engine(checked, derived, idx));
+    let any_actor_needs_doc = precomputed_any_actor_needs_doc.unwrap_or_else(|| {
+        (0..checked.ir.actors.len())
+            .any(|idx| doc_index.actor_needs_doc_engine(checked, derived, idx))
+    });
     let needs_doc_engine = dom_shell_features.needs_doc_engine() || any_actor_needs_doc;
     let enable_ssr = dom_shell_features.has_hydration || runtime.stream_swap.is_some();
     let required_capabilities = match actor_isolation {

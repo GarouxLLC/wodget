@@ -18,9 +18,12 @@ pub mod ir_encode;
 pub mod manifest;
 
 pub use bundle::{
-    BundleReadLock, PublishOutcome, WasmBundle, WasmEmitOptions, acquire_bundle_read_lock,
-    emit_bundle, emit_bundle_with_approval, emit_css, emit_index_html, emit_stream_swap_mjs,
-    emit_stream_swap_mjs_with_options, escape_json_for_html_script,
+    BundleReadLock, GENERATION_STATE_FILE, GENERATION_STATE_SCHEMA_VERSION, GENERATIONS_DIR_NAME,
+    GenerationState, MAX_RETAINED_GENERATIONS, PendingCleanupEntry, PublishOutcome, WasmBundle,
+    WasmEmitOptions, acquire_bundle_read_lock, active_bundle_root, emit_bundle,
+    emit_bundle_with_approval, emit_css, emit_index_html, emit_stream_swap_mjs,
+    emit_stream_swap_mjs_with_options, escape_json_for_html_script, is_valid_generation_id,
+    read_generation_state, resolve_generation_dir,
 };
 pub use dom_shell::DomShellFeatures;
 pub use ir_encode::{
