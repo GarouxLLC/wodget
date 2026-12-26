@@ -1157,6 +1157,7 @@ pub(super) const MOUNT_PER_ACTOR_STATE_AND_HELPERS: &str = r#"
   const shellEffectMeta = new Map();
   const liveStoreSnapshots = new Map();
   const relayQueue = [];
+  const pendingNonRelayEffects = [];
   let relayPumpActive = false;
   let suppressOutboundRelaysDepth = 0;
   let relaySessionReady = false;
@@ -2478,22 +2479,62 @@ pub(super) const MOUNT_DISPATCH_LEGACY: &str = r#"
 "#;
 
 pub(super) const MOUNT_DISPATCH_AND_RELAYS_PER_ACTOR: &str = r#"
+  function runNonRelayEffect(ef, triggerEvent = null) {
+    if (stats.disposed) return;
+    if (isPerActor && ef.actor !== null && ef.actor !== undefined && isActorFaulted(ef.actor)) {
+      if (ef.k === 1 || ef.k === 3) releaseShellEffect(ef.id);
+      return;
+    }
+    Promise.resolve(runEffect(ef, triggerEvent)).catch((err) => {
+      const msg = String(err && err.message || err);
+      recordError('unhandled_effect', msg);
+      if (ef.k === 1) {
+        deliverError(ef.id, ef.opKind === 1 ? 'unknown_completion' : 'unavailable', msg);
+      }
+    });
+  }
+
+  function enqueueDeferredNonRelay(ef, triggerEvent = null) {
+    if (ef.k === 2 && ef.id !== null && ef.id !== undefined && ef.id >= 0) {
+      for (let i = pendingNonRelayEffects.length - 1; i >= 0; i--) {
+        const queued = pendingNonRelayEffects[i].ef;
+        if (queued.id === ef.id && (queued.k === 1 || queued.k === 3)) {
+          pendingNonRelayEffects.splice(i, 1);
+          releaseShellEffect(ef.id);
+          return;
+        }
+      }
+    }
+    pendingNonRelayEffects.push({ ef, triggerEvent });
+  }
+
+  function flushDeferredNonRelays() {
+    while (pendingNonRelayEffects.length > 0 && !stats.disposed) {
+      const next = pendingNonRelayEffects.shift();
+      runNonRelayEffect(next.ef, next.triggerEvent);
+    }
+  }
+
   function dispatchEffects(effects, triggerEvent = null) {
+    const nonRelays = [];
     for (const ef of effects) {
       if (ef.k === 4 || ef.k === 5) {
         enqueueRelayIntent(ef);
-        continue;
+      } else {
+        nonRelays.push(ef);
       }
-      Promise.resolve(runEffect(ef, triggerEvent)).catch((err) => {
-        const msg = String(err && err.message || err);
-        recordError('unhandled_effect', msg);
-        if (ef.k === 1) {
-          deliverError(ef.id, ef.opKind === 1 ? 'unknown_completion' : 'unavailable', msg);
-        }
-      });
     }
-    if (isPerActor && relayQueue.length > 0 && suppressOutboundRelaysDepth === 0) {
-      drainRelayQueue();
+    if (isPerActor && (relayPumpActive || (relayQueue.length > 0 && suppressOutboundRelaysDepth === 0))) {
+      for (const ef of nonRelays) {
+        enqueueDeferredNonRelay(ef, triggerEvent);
+      }
+      if (!relayPumpActive && relayQueue.length > 0 && suppressOutboundRelaysDepth === 0) {
+        drainRelayQueue();
+      }
+      return;
+    }
+    for (const ef of nonRelays) {
+      runNonRelayEffect(ef, triggerEvent);
     }
   }
 
@@ -2521,12 +2562,37 @@ pub(super) const MOUNT_DISPATCH_AND_RELAYS_PER_ACTOR: &str = r#"
 
   function enqueueRelayIntent(ef) {
     if (!isPerActor || suppressOutboundRelaysDepth > 0 || stats.disposed) return;
-    relayQueue.push(ef);
+    if (ef.k === 4) {
+      const txId = (typeof ef.txId === 'number' && Number.isInteger(ef.txId) && ef.txId > 0)
+        ? (ef.txId >>> 0)
+        : 0;
+      if (txId > 0) {
+        for (let i = 0; i < relayQueue.length; i++) {
+          const q = relayQueue[i];
+          if (q.kind === 'store_tx' && q.actor === ef.actor && q.txId === txId) {
+            q.writes.push(ef);
+            return;
+          }
+        }
+        relayQueue.push({ kind: 'store_tx', actor: ef.actor, txId, writes: [ef] });
+        return;
+      }
+      const tail = relayQueue.length > 0 ? relayQueue[relayQueue.length - 1] : null;
+      if (tail && tail.kind === 'store_tx' && tail.txId === 0 && tail.actor === ef.actor) {
+        tail.writes.push(ef);
+      } else {
+        relayQueue.push({ kind: 'store_tx', actor: ef.actor, txId: 0, writes: [ef] });
+      }
+      return;
+    }
+    if (ef.k === 5) {
+      relayQueue.push({ kind: 'invalidation', ef });
+    }
   }
 
   function drainRelayQueue() {
     if (!isPerActor || relayPumpActive || stats.disposed || brokerDisposed) return;
-    const maxPasses = (relayCfg && Number.isInteger(relayCfg.max_relay_passes) && relayCfg.max_relay_passes > 0)
+    const maxPasses = (relayCfg && Number.isInteger(relayCfg.max_relay_passes) && relayCfg.max_relay_passes >= 0)
       ? relayCfg.max_relay_passes
       : 32;
     relayPumpActive = true;
@@ -2536,27 +2602,31 @@ pub(super) const MOUNT_DISPATCH_AND_RELAYS_PER_ACTOR: &str = r#"
         brokerEx.broker_begin_relay_drain();
       }
       while (relayQueue.length > 0 && !stats.disposed && !brokerDisposed) {
-        if (passes >= maxPasses) {
-          stats.blockedAttacks += 1;
-          recordError('relay_pass_limit', `relay pump exceeded max_relay_passes (${maxPasses})`);
-          relayQueue.length = 0;
-          break;
-        }
-        if (relayQueue[0].k === 4) {
-          const recipientBatches = new Map();
-          while (relayQueue.length > 0 && relayQueue[0].k === 4 && passes < maxPasses && !stats.disposed && !brokerDisposed) {
-            const item = relayQueue.shift();
-            passes += 1;
-            const writerIdx = item.actor;
-            if (!relaySessionReady || !relayCfg || isActorFaulted(writerIdx)) {
+        const entry = relayQueue.shift();
+        if (entry.kind === 'store_tx') {
+          const writerIdx = entry.actor;
+          const txId = entry.txId >>> 0;
+          const writes = entry.writes;
+          if (!Array.isArray(writes) || writes.length === 0) continue;
+          if (!relaySessionReady || !relayCfg || isActorFaulted(writerIdx)) {
+            stats.blockedAttacks += 1;
+            isolateActorFault(writerIdx, 'relay_tx_denied', `relay store tx ${txId} denied (uninitialized or retired actor ${writerIdx})`);
+            continue;
+          }
+          const hasBatchExport = typeof brokerEx.broker_route_store_write_batch === 'function';
+          if (!hasBatchExport) {
+            if (writes.length > 1 || typeof brokerEx.broker_route_store_write !== 'function') {
               stats.blockedAttacks += 1;
-              recordError('denied', 'relay intent denied (uninitialized or retired actor)');
+              isolateActorFault(writerIdx, 'relay_tx_denied', `broker_route_store_write_batch unavailable for tx ${txId} (${writes.length} writes)`);
               continue;
             }
-            if (typeof brokerEx.broker_route_store_write !== 'function') {
-              stats.blockedAttacks += 1;
-              recordError('denied', 'broker_route_store_write unavailable');
-              continue;
+          }
+          const matchedWrites = [];
+          let missingGrantMsg = null;
+          for (const item of writes) {
+            if (item.actor !== writerIdx) {
+              missingGrantMsg = `mixed writer actors in relay tx ${txId}`;
+              break;
             }
             const capId = relayCfg.cap_ids && Object.prototype.hasOwnProperty.call(relayCfg.cap_ids, item.capability)
               ? relayCfg.cap_ids[item.capability]
@@ -2574,32 +2644,120 @@ pub(super) const MOUNT_DISPATCH_AND_RELAYS_PER_ACTOR: &str = r#"
               ? findStoreWriteSlots(writerIdx, capId, storeId, fieldId)
               : null;
             if (!matched) {
-              stats.blockedAttacks += 1;
-              recordError('denied', `relay store write denied for ${item.store}.${item.field}`);
-              continue;
+              missingGrantMsg = `relay store write denied for ${item.store}.${item.field} in tx ${txId}`;
+              break;
             }
-            const rw = new BW(24);
-            rw.u32(matched.grant.writer_actor);
-            rw.u32(matched.grant.cap_id);
-            rw.u32(matched.grant.store_id);
-            rw.u32(matched.grant.field_id);
-            rw.u32(matched.declaredSlot);
-            rw.u32(matched.approvedSlot);
-            const routed = callWasm(brokerEx, 'broker', 'broker_route_store_write', rw.out());
-            if (routed.rc !== 1) {
-              stats.blockedAttacks += 1;
-              recordError('denied', `broker_route_store_write denied (rc=${routed.rc})`);
-              continue;
+            matchedWrites.push({ item, matched });
+          }
+          if (missingGrantMsg) {
+            stats.blockedAttacks += 1;
+            isolateActorFault(writerIdx, 'relay_tx_denied', missingGrantMsg);
+            continue;
+          }
+          let routedEntries = null;
+          let denyReason = null;
+          if (hasBatchExport) {
+            const bw = new BW(8 + matchedWrites.length * 24);
+            bw.u32(txId);
+            bw.u32(matchedWrites.length);
+            for (const mw of matchedWrites) {
+              bw.u32(mw.matched.grant.writer_actor);
+              bw.u32(mw.matched.grant.cap_id);
+              bw.u32(mw.matched.grant.store_id);
+              bw.u32(mw.matched.grant.field_id);
+              bw.u32(mw.matched.declaredSlot);
+              bw.u32(mw.matched.approvedSlot);
             }
-            const br = new BR(routed.out);
-            if (br.u8v() !== 1) {
-              stats.blockedAttacks += 1;
-              continue;
+            let routed = null;
+            try {
+              routed = callWasm(brokerEx, 'broker', 'broker_route_store_write_batch', bw.out());
+            } catch (err) {
+              denyReason = `broker_route_store_write_batch error for tx ${txId}: ${String(err && err.message || err)}`;
             }
-            const relaySeq = br.u32();
-            const count = br.u32();
-            const recipients = [];
-            for (let i = 0; i < count; i++) recipients.push(br.u32());
+            if (!denyReason) {
+              if (!routed || routed.rc !== 1) {
+                denyReason = `broker_route_store_write_batch denied tx ${txId} (rc=${routed ? routed.rc : 'null'})`;
+              } else {
+                try {
+                  const br = new BR(routed.out);
+                  const admitted = br.u8v();
+                  const outTxId = br.u32();
+                  const outCount = br.u32();
+                  if (admitted !== 1 || outTxId !== txId || outCount !== matchedWrites.length) {
+                    denyReason = `broker_route_store_write_batch malformed output for tx ${txId}`;
+                  } else {
+                    const parsed = [];
+                    for (let i = 0; i < outCount; i++) {
+                      const relaySeq = br.u32();
+                      const rCount = br.u32();
+                      const recipients = [];
+                      for (let j = 0; j < rCount; j++) recipients.push(br.u32());
+                      parsed.push({ item: matchedWrites[i].item, relaySeq, recipients });
+                    }
+                    if (br.o !== routed.out.length) {
+                      denyReason = `broker_route_store_write_batch trailing bytes for tx ${txId}`;
+                    } else {
+                      routedEntries = parsed;
+                    }
+                  }
+                } catch (err) {
+                  denyReason = `broker_route_store_write_batch decode error for tx ${txId}: ${String(err && err.message || err)}`;
+                }
+              }
+            }
+          } else {
+            const mw = matchedWrites[0];
+            if (passes >= maxPasses) {
+              denyReason = `relay pump exceeded max_relay_passes (${maxPasses}) for tx ${txId}`;
+            } else {
+              const rw = new BW(24);
+              rw.u32(mw.matched.grant.writer_actor);
+              rw.u32(mw.matched.grant.cap_id);
+              rw.u32(mw.matched.grant.store_id);
+              rw.u32(mw.matched.grant.field_id);
+              rw.u32(mw.matched.declaredSlot);
+              rw.u32(mw.matched.approvedSlot);
+              let routed = null;
+              try {
+                routed = callWasm(brokerEx, 'broker', 'broker_route_store_write', rw.out());
+              } catch (err) {
+                denyReason = `broker_route_store_write error for tx ${txId}: ${String(err && err.message || err)}`;
+              }
+              if (!denyReason) {
+                if (!routed || routed.rc !== 1) {
+                  denyReason = `broker_route_store_write denied tx ${txId} (rc=${routed ? routed.rc : 'null'})`;
+                } else {
+                  try {
+                    const br = new BR(routed.out);
+                    if (br.u8v() !== 1) {
+                      denyReason = `broker_route_store_write denied output for tx ${txId}`;
+                    } else {
+                      const relaySeq = br.u32();
+                      const count = br.u32();
+                      const recipients = [];
+                      for (let i = 0; i < count; i++) recipients.push(br.u32());
+                      if (br.o !== routed.out.length) {
+                        denyReason = `broker_route_store_write trailing bytes for tx ${txId}`;
+                      } else {
+                        routedEntries = [{ item: mw.item, relaySeq, recipients }];
+                      }
+                    }
+                  } catch (err) {
+                    denyReason = `broker_route_store_write decode error for tx ${txId}: ${String(err && err.message || err)}`;
+                  }
+                }
+              }
+            }
+          }
+          if (denyReason || !routedEntries) {
+            stats.blockedAttacks += 1;
+            isolateActorFault(writerIdx, 'relay_tx_denied', denyReason || `relay tx ${txId} denied`);
+            continue;
+          }
+          passes += routedEntries.length;
+          const recipientBatches = new Map();
+          for (const re of routedEntries) {
+            const { item, relaySeq, recipients } = re;
             liveStoreSnapshots.set(`${item.store}.${item.field}`, {
               store: item.store,
               field: item.field,
@@ -2650,40 +2808,42 @@ pub(super) const MOUNT_DISPATCH_AND_RELAYS_PER_ACTOR: &str = r#"
               } catch (err) {
                 isolateActorFault(recipientIdx, 'actor_deliver_store_update_batch', String(err && err.message || err));
               }
-            } else {
-              for (const u of batch) {
-                if (slot.faulted || stats.disposed || brokerDisposed) break;
-                const uw = new BW(u.store.length + u.field.length + u.valueJson.length + 24);
-                uw.str(u.store);
-                uw.str(u.field);
-                uw.u32(u.effSeq);
-                uw.str(u.valueJson);
-                try {
-                  const dr = callWasm(slot.ex, 'actor', 'actor_deliver_store_update', uw.out());
-                  if (dr.rc < 0) {
-                    isolateActorFault(recipientIdx, 'actor_deliver_store_update', `actor_deliver_store_update rc=${dr.rc}`);
-                    break;
-                  } else if (dr.out && dr.out.length >= 8) {
-                    applyFrameForActor(recipientIdx, dr.out, null, false, false);
-                  }
-                } catch (err) {
-                  isolateActorFault(recipientIdx, 'actor_deliver_store_update', String(err && err.message || err));
-                  break;
+            } else if (batch.length === 1 && typeof slot.ex.actor_deliver_store_update === 'function') {
+              const u = batch[0];
+              const uw = new BW(u.store.length + u.field.length + u.valueJson.length + 24);
+              uw.str(u.store);
+              uw.str(u.field);
+              uw.u32(u.effSeq);
+              uw.str(u.valueJson);
+              try {
+                const dr = callWasm(slot.ex, 'actor', 'actor_deliver_store_update', uw.out());
+                if (dr.rc < 0) {
+                  isolateActorFault(recipientIdx, 'actor_deliver_store_update', `actor_deliver_store_update rc=${dr.rc}`);
+                } else if (dr.out && dr.out.length >= 8) {
+                  applyFrameForActor(recipientIdx, dr.out, null, false, false);
                 }
+              } catch (err) {
+                isolateActorFault(recipientIdx, 'actor_deliver_store_update', String(err && err.message || err));
               }
+            } else {
+              isolateActorFault(recipientIdx, 'actor_deliver_store_update_batch', `actor_deliver_store_update_batch unavailable for ${batch.length} updates`);
             }
           }
           continue;
         }
-        const item = relayQueue.shift();
-        passes += 1;
-        const writerIdx = item.actor;
-        if (!relaySessionReady || !relayCfg || isActorFaulted(writerIdx)) {
-          stats.blockedAttacks += 1;
-          recordError('denied', 'relay intent denied (uninitialized or retired actor)');
-          continue;
-        }
-        if (item.k === 5) {
+        if (entry.kind === 'invalidation') {
+          const item = entry.ef;
+          if (passes >= maxPasses) {
+            stats.blockedAttacks += 1;
+            recordError('relay_pass_limit', `relay pump exceeded max_relay_passes (${maxPasses})`);
+            continue;
+          }
+          const writerIdx = item.actor;
+          if (!relaySessionReady || !relayCfg || isActorFaulted(writerIdx)) {
+            stats.blockedAttacks += 1;
+            recordError('denied', 'relay intent denied (uninitialized or retired actor)');
+            continue;
+          }
           if (typeof brokerEx.broker_route_invalidation !== 'function') {
             stats.blockedAttacks += 1;
             recordError('denied', 'broker_route_invalidation unavailable');
@@ -2719,6 +2879,7 @@ pub(super) const MOUNT_DISPATCH_AND_RELAYS_PER_ACTOR: &str = r#"
             stats.blockedAttacks += 1;
             continue;
           }
+          passes += 1;
           const relaySeq = br.u32();
           const count = br.u32();
           const targets = [];
@@ -2752,6 +2913,7 @@ pub(super) const MOUNT_DISPATCH_AND_RELAYS_PER_ACTOR: &str = r#"
     } finally {
       relayPumpActive = false;
     }
+    flushDeferredNonRelays();
   }
 
   function applyFrameForActor(actorIdx, bytes, triggerEvent = null, deferEffects = false, suppressOutboundRelays = false) {
@@ -3227,13 +3389,19 @@ pub(super) const MOUNT_APPLY_EFFECTS_PER_ACTOR: &str = r#"    for (let i = 0; i 
         const rawActor = r.u32(), capability = r.str(), store = r.str(), field = r.str(), valueJson = r.str();
         const ownerActor = (isPerActor && expectedActorIdx !== null) ? expectedActorIdx : rawActor;
         if (suppressOutboundRelaysDepth === 0) {
-          effects.push({ k: 4, actor: ownerActor, capability, store, field, valueJson });
+          effects.push({ k: 4, actor: ownerActor, txId: 0, capability, store, field, valueJson });
         }
       } else if (ek === 5) {
         const rawActor = r.u32(), op = r.str(), hasWhen = r.u8v(), whenTag = hasWhen ? r.str() : null;
         const ownerActor = (isPerActor && expectedActorIdx !== null) ? expectedActorIdx : rawActor;
         if (suppressOutboundRelaysDepth === 0) {
           effects.push({ k: 5, actor: ownerActor, op, hasWhen: Boolean(hasWhen), whenTag, isLate: false });
+        }
+      } else if (ek === 6) {
+        const rawActor = r.u32(), txId = r.u32(), capability = r.str(), store = r.str(), field = r.str(), valueJson = r.str();
+        const ownerActor = (isPerActor && expectedActorIdx !== null) ? expectedActorIdx : rawActor;
+        if (suppressOutboundRelaysDepth === 0) {
+          effects.push({ k: 4, actor: ownerActor, txId, capability, store, field, valueJson });
         }
       }
     }
@@ -3700,6 +3868,7 @@ pub(super) const MOUNT_READY_AND_UNMOUNT_OPEN_PER_ACTOR: &str = r#"  stats.ready
       }
       shellEffectMeta.clear();
       relayQueue.length = 0;
+      pendingNonRelayEffects.length = 0;
       liveStoreSnapshots.clear();
     } else {
       if (actorEx && typeof actorEx.actor_dispose === 'function') try { actorEx.actor_dispose(); } catch {}

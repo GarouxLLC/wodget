@@ -1064,7 +1064,10 @@ mod tests {
                 "deliverStoreUpdateToSlot",
                 "broker_init_relays",
                 "broker_begin_relay_drain",
+                "broker_route_store_write_batch",
                 "actor_deliver_store_update_batch",
+                "hydration_snapshot_sync",
+                "relay_tx_denied",
             ] {
                 assert!(
                     !src.contains(omitted),
@@ -1096,5 +1099,179 @@ mod tests {
             hyd_body.contains("slot.wirBytes = null;"),
             "hydrateSsrPerActor must release actor .wir byte buffers after hydration"
         );
+    }
+
+    #[test]
+    fn wave2_atomic_relay_tx_unified_replay_and_fail_closed_snapshot_sync() {
+        let matrix = [
+            DomShellFeatures {
+                has_per_actor_isolation: true,
+                ..DomShellFeatures::default()
+            },
+            DomShellFeatures {
+                has_hydration: true,
+                has_per_actor_isolation: true,
+                ..DomShellFeatures::default()
+            },
+            DomShellFeatures {
+                has_hydration: true,
+                has_history: true,
+                has_drag: true,
+                has_wasm_caps: true,
+                has_js_caps: true,
+                has_per_actor_isolation: true,
+                ..DomShellFeatures::default()
+            },
+            DomShellFeatures::all(),
+        ];
+
+        for features in matrix {
+            let src = emit_for_unminified(features);
+            let min_src = emit_for(features);
+
+            for (label, code) in [("unminified", src.as_str()), ("minified", min_src.as_str())] {
+                let allocator = oxc_allocator::Allocator::default();
+                let parsed =
+                    oxc_parser::Parser::new(&allocator, code, oxc_span::SourceType::mjs()).parse();
+                assert!(
+                    parsed.errors.is_empty(),
+                    "{label} Wave 2 dom-shell.mjs failed ES module parse for {features:?}: {:?}",
+                    parsed.errors
+                );
+            }
+
+            // A1 + A4: explicit txId decoding (ek === 6 & ek === 4), (actor, txId) grouping,
+            // atomic broker_route_store_write_batch admission, and writer isolation on denial.
+            for required in [
+                "} else if (ek === 6) {",
+                "const rawActor = r.u32(), txId = r.u32(), capability = r.str(), store = r.str(), field = r.str(), valueJson = r.str();",
+                "effects.push({ k: 4, actor: ownerActor, txId: 0, capability, store, field, valueJson });",
+                "effects.push({ k: 4, actor: ownerActor, txId, capability, store, field, valueJson });",
+                "q.kind === 'store_tx' && q.actor === ef.actor && q.txId === txId",
+                "tail.kind === 'store_tx' && tail.txId === 0 && tail.actor === ef.actor",
+                "typeof brokerEx.broker_route_store_write_batch === 'function'",
+                "callWasm(brokerEx, 'broker', 'broker_route_store_write_batch', bw.out())",
+                "isolateActorFault(writerIdx, 'relay_tx_denied'",
+                "pendingNonRelayEffects",
+                "function flushDeferredNonRelays()",
+            ] {
+                assert!(
+                    src.contains(required),
+                    "Wave 2 dom-shell.mjs missing `{required}` for {features:?}"
+                );
+            }
+
+            for min_symbol in ["broker_route_store_write_batch", "relay_tx_denied"] {
+                assert!(
+                    min_src.contains(min_symbol),
+                    "minified Wave 2 dom-shell.mjs missing `{min_symbol}` for {features:?}"
+                );
+            }
+
+            // Verify inside drainRelayQueue that denial/writer isolation happens BEFORE
+            // liveStoreSnapshots mutation and recipient delivery (zero partial prefix).
+            let drain_start = src
+                .find("function drainRelayQueue()")
+                .expect("drainRelayQueue present");
+            let drain_end = src[drain_start..]
+                .find("function applyFrameForActor(")
+                .expect("applyFrameForActor follows drainRelayQueue");
+            let drain_body = &src[drain_start..drain_start + drain_end];
+            let batch_call_idx = drain_body
+                .find("callWasm(brokerEx, 'broker', 'broker_route_store_write_batch', bw.out())")
+                .expect("broker_route_store_write_batch call in drainRelayQueue");
+            let deny_iso_idx = drain_body
+                .rfind("isolateActorFault(writerIdx, 'relay_tx_denied'")
+                .expect("writer isolation on tx denial in drainRelayQueue");
+            let snap_set_idx = drain_body
+                .find("liveStoreSnapshots.set(")
+                .expect("liveStoreSnapshots.set in drainRelayQueue");
+            let deliver_batch_idx = drain_body
+                .find("actor_deliver_store_update_batch")
+                .expect("actor_deliver_store_update_batch in drainRelayQueue");
+            assert!(
+                batch_call_idx < deny_iso_idx
+                    && deny_iso_idx < snap_set_idx
+                    && snap_set_idx < deliver_batch_idx,
+                "drainRelayQueue must admit/reject atomically before mutating liveStoreSnapshots or delivering to recipients"
+            );
+
+            if features.has_hydration {
+                // A2: decodeHydrateEffects skips ek === 6, unified MAX_ACTOR_REPLAY_STEPS across
+                // storeUpdates + entries, and relay_batch / tx_id atomic grouping.
+                // A3: fail-closed hydration_snapshot_sync before advancing offset or dispatching.
+                let hyd_start = src
+                    .find("function decodeHydrateEffects(bytes, ownerIdx = null)")
+                    .expect("per-actor decodeHydrateEffects present");
+                let hyd_end = src[hyd_start..]
+                    .find("async function hydrateSsr()")
+                    .expect("hydrateSsr follows hydrateSsrPerActor");
+                let hyd_section = &src[hyd_start..hyd_start + hyd_end];
+
+                for required_hyd in [
+                    "} else if (ek === 6) {",
+                    "r.u32(); r.u32(); r.str(); r.str(); r.str(); r.str();",
+                    "const MAX_ACTOR_REPLAY_STEPS = 1024;",
+                    "function storeUpdateBatchKey(item)",
+                    "typeof item.tx_id === 'number' && Number.isInteger(item.tx_id) && item.tx_id > 0",
+                    "if (!slot || slot.faulted) continue;",
+                    "if (++replaySteps > MAX_ACTOR_REPLAY_STEPS)",
+                    "releasePendingEffects(activeEffects, otherDeferred);",
+                    "releasePendingEffects(fbActive, fbOther);",
+                    "isolateActorFault(r, 'hydration_snapshot_sync', snapSyncErr);",
+                ] {
+                    assert!(
+                        hyd_section.contains(required_hyd),
+                        "Wave 2 hydration section missing `{required_hyd}` for {features:?}"
+                    );
+                }
+
+                assert!(
+                    min_src.contains("hydration_snapshot_sync"),
+                    "minified Wave 2 hydration dom-shell.mjs must preserve hydration_snapshot_sync for {features:?}"
+                );
+
+                // Unified replaySteps must be initialized BEFORE block.storeUpdates loop
+                // and charged in both block.storeUpdates and block.entries loops.
+                let replay_init_idx = hyd_section
+                    .find("let replaySteps = 0;")
+                    .expect("let replaySteps = 0 present");
+                let store_updates_loop_idx = hyd_section
+                    .find("for (let si = 0; si < block.storeUpdates.length; )")
+                    .expect("storeUpdates loop present");
+                let entries_loop_idx = hyd_section
+                    .find("for (let ei = 0; ei < block.entries.length; )")
+                    .expect("entries loop present");
+                assert!(
+                    replay_init_idx < store_updates_loop_idx
+                        && store_updates_loop_idx < entries_loop_idx,
+                    "unified replaySteps counter must precede both block.storeUpdates and block.entries loops"
+                );
+                let store_updates_slice = &hyd_section[store_updates_loop_idx..entries_loop_idx];
+                assert!(
+                    store_updates_slice.contains("chargeReplayStep();"),
+                    "block.storeUpdates loop must charge unified replaySteps"
+                );
+                assert!(
+                    hyd_section[entries_loop_idx..].contains("chargeReplayStep();"),
+                    "block.entries loop must charge unified replaySteps"
+                );
+
+                // Fail-closed snapshot sync isolation MUST precede offset advancement and dispatchEffects.
+                let sync_iso_idx = hyd_section
+                    .find("isolateActorFault(r, 'hydration_snapshot_sync', snapSyncErr);")
+                    .expect("hydration_snapshot_sync isolation present");
+                let offset_idx = hyd_section
+                    .find("slot.storeRelaySeqOffset = seedSeq;")
+                    .expect("slot.storeRelaySeqOffset assignment present");
+                let fb_dispatch_idx = hyd_section
+                    .find("dispatchEffects([...fbActive.values(), ...fbOther], null);")
+                    .expect("fallback dispatchEffects present");
+                assert!(
+                    sync_iso_idx < offset_idx && offset_idx < fb_dispatch_idx,
+                    "hydration_snapshot_sync fail-closed isolation must precede storeRelaySeqOffset advance and fallback dispatchEffects"
+                );
+            }
+        }
     }
 }

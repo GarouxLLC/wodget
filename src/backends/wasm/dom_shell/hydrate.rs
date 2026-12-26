@@ -574,6 +574,9 @@ pub(super) const MOUNT_HYDRATE_PER_ACTOR: &str = r#"
       } else if (ek === 5) {
         // P9: Suppress/discard outbound EFFECT_RELAY_INVALIDATE during hydration prepare/replay.
         r.u32(); r.str(); const hasWhen = r.u8v(); if (hasWhen) r.str();
+      } else if (ek === 6) {
+        // P9: Suppress/discard outbound EFFECT_RELAY_STORE_TX during hydration prepare/replay.
+        r.u32(); r.u32(); r.str(); r.str(); r.str(); r.str();
       }
     }
     for (let i = 0; i < 7; i++) stats.telemetry[i] = r.u32();
@@ -667,6 +670,19 @@ pub(super) const MOUNT_HYDRATE_PER_ACTOR: &str = r#"
     actorRoots.delete(actorIdx);
   }
 
+  const MAX_ACTOR_REPLAY_STEPS = 1024;
+
+  function storeUpdateBatchKey(item) {
+    if (!item || typeof item !== 'object') return null;
+    if (typeof item.relay_batch === 'number' && Number.isFinite(item.relay_batch)) {
+      return `b:${item.relay_batch}`;
+    }
+    if (typeof item.tx_id === 'number' && Number.isInteger(item.tx_id) && item.tx_id > 0) {
+      return `tx:${item.tx_id}`;
+    }
+    return null;
+  }
+
   async function hydrateSsrPerActor() {
     flushSwaps();
     const savedFocus = preHydrateJournal.captureFocus(rootEl);
@@ -685,16 +701,27 @@ pub(super) const MOUNT_HYDRATE_PER_ACTOR: &str = r#"
     }
     const hydratedDeferredBatches = [];
     let anyHydrated = false;
+    const releasePendingEffects = (activeMap, otherList) => {
+      for (const ef of activeMap.values()) {
+        if (ef && ef.id != null && ef.id >= 0) releaseShellEffect(ef.id);
+      }
+      activeMap.clear();
+      for (const ef of otherList) {
+        if (ef && ef.id != null && ef.id >= 0) releaseShellEffect(ef.id);
+      }
+      otherList.length = 0;
+    };
     for (let r = 0; r < actorSlots.length; r++) {
       const slot = actorSlots[r];
+      if (!slot || slot.faulted) continue;
       slot.hydrating = true;
+      const activeEffects = new Map();
+      const otherDeferred = [];
       try {
         if (parseErrors[r]) throw parseErrors[r];
         const block = replayBlocks[r] || { entries: [], storeUpdates: [], storeRevisions: {} };
         loadActorSlotProgram(slot);
         setActorSlotDomPrefix(slot, domPrefix || resolveDomPrefix(null));
-        const activeEffects = new Map();
-        const otherDeferred = [];
         const ingestActorEffects = (effects) => {
           for (const ef of effects) {
             if (ef.k === 1) {
@@ -719,77 +746,76 @@ pub(super) const MOUNT_HYDRATE_PER_ACTOR: &str = r#"
           }
           ingestActorEffects(decodeHydrateEffects(prepRes.out, r));
         }
-        for (let si = 0; si < block.storeUpdates.length; ) {
-          const first = block.storeUpdates[si];
-          const bid = typeof first.relay_batch === 'number' ? first.relay_batch : null;
-          const batch = [first];
-          si += 1;
-          if (bid !== null) {
-            while (si < block.storeUpdates.length && block.storeUpdates[si].relay_batch === bid) {
-              batch.push(block.storeUpdates[si]);
-              si += 1;
+        let replaySteps = 0;
+        const chargeReplayStep = () => {
+          if (++replaySteps > MAX_ACTOR_REPLAY_STEPS) {
+            throw new HydrationMismatchError(`hydration replay exceeded step limit (${MAX_ACTOR_REPLAY_STEPS}) for actor ${slot.name}`);
+          }
+        };
+        const deliverReplayStoreBatch = (batch) => {
+          for (const su of batch) {
+            if (typeof su.store !== 'string' || typeof su.field !== 'string' || typeof su.value_json !== 'string') {
+              throw new HydrationMismatchError(`malformed hydration store_update entry on actor ${slot.name}`);
             }
           }
-          if (batch.length > 1 && typeof slot.ex.actor_deliver_store_update_batch === 'function') {
+          if (batch.length > 1) {
+            if (typeof slot.ex.actor_deliver_store_update_batch !== 'function') {
+              throw new HydrationMismatchError(`actor_deliver_store_update_batch unavailable for hydration batch on actor ${slot.name}`);
+            }
             const suRes = deliverStoreUpdateBatchToSlot(
               slot,
               batch.map((su) => ({ store: su.store, field: su.field, relaySeq: su.relay_seq, valueJson: su.value_json })),
             );
-            if (!suRes || suRes.rc !== 0) {
+            if (!suRes || suRes.rc !== 0 || !suRes.out || suRes.out.length < 8) {
               throw new HydrationMismatchError(`hydration store_update batch failed on actor ${slot.name}`);
             }
             ingestActorEffects(decodeHydrateEffects(suRes.out, r));
           } else {
-            for (const su of batch) {
-              const suRes = deliverStoreUpdateToSlot(slot, su.store, su.field, su.relay_seq, su.value_json);
-              if (!suRes || suRes.rc !== 0) {
-                throw new HydrationMismatchError(`hydration store_update failed for ${su.store}.${su.field} on actor ${slot.name}`);
-              }
-              ingestActorEffects(decodeHydrateEffects(suRes.out, r));
+            const su = batch[0];
+            const suRes = deliverStoreUpdateToSlot(slot, su.store, su.field, su.relay_seq, su.value_json);
+            if (!suRes || suRes.rc !== 0 || !suRes.out || suRes.out.length < 8) {
+              throw new HydrationMismatchError(`hydration store_update failed for ${su.store}.${su.field} on actor ${slot.name}`);
+            }
+            ingestActorEffects(decodeHydrateEffects(suRes.out, r));
+          }
+        };
+        for (let si = 0; si < block.storeUpdates.length; ) {
+          chargeReplayStep();
+          const first = block.storeUpdates[si];
+          const bKey = storeUpdateBatchKey(first);
+          const batch = [first];
+          si += 1;
+          if (bKey !== null) {
+            while (
+              si < block.storeUpdates.length
+              && storeUpdateBatchKey(block.storeUpdates[si]) === bKey
+            ) {
+              chargeReplayStep();
+              batch.push(block.storeUpdates[si]);
+              si += 1;
             }
           }
+          deliverReplayStoreBatch(batch);
         }
-        let replaySteps = 0;
         for (let ei = 0; ei < block.entries.length; ) {
+          chargeReplayStep();
           const entry = block.entries[ei];
-          if (++replaySteps > 1024) {
-            throw new HydrationMismatchError(`hydration replay exceeded step limit for actor ${slot.name}`);
-          }
           if (entry.kind === 'store_update') {
-            const bid = typeof entry.relay_batch === 'number' ? entry.relay_batch : null;
+            const bKey = storeUpdateBatchKey(entry);
             const batch = [entry];
             ei += 1;
-            if (bid !== null) {
+            if (bKey !== null) {
               while (
                 ei < block.entries.length
                 && block.entries[ei].kind === 'store_update'
-                && block.entries[ei].relay_batch === bid
+                && storeUpdateBatchKey(block.entries[ei]) === bKey
               ) {
-                if (++replaySteps > 1024) {
-                  throw new HydrationMismatchError(`hydration replay exceeded step limit for actor ${slot.name}`);
-                }
+                chargeReplayStep();
                 batch.push(block.entries[ei]);
                 ei += 1;
               }
             }
-            if (batch.length > 1 && typeof slot.ex.actor_deliver_store_update_batch === 'function') {
-              const suRes = deliverStoreUpdateBatchToSlot(
-                slot,
-                batch.map((su) => ({ store: su.store, field: su.field, relaySeq: su.relay_seq, valueJson: su.value_json })),
-              );
-              if (!suRes || suRes.rc !== 0) {
-                throw new HydrationMismatchError(`hydration store_update batch failed on actor ${slot.name}`);
-              }
-              ingestActorEffects(decodeHydrateEffects(suRes.out, r));
-            } else {
-              for (const su of batch) {
-                const suRes = deliverStoreUpdateToSlot(slot, su.store, su.field, su.relay_seq, su.value_json);
-                if (!suRes || suRes.rc !== 0) {
-                  throw new HydrationMismatchError(`hydration store_update failed for ${su.store}.${su.field} on actor ${slot.name}`);
-                }
-                ingestActorEffects(decodeHydrateEffects(suRes.out, r));
-              }
-            }
+            deliverReplayStoreBatch(batch);
             continue;
           }
           ei += 1;
@@ -844,7 +870,11 @@ pub(super) const MOUNT_HYDRATE_PER_ACTOR: &str = r#"
         hydratedDeferredBatches.push(hydrateEffects);
       } catch (err) {
         slot.hydrating = false;
-        if (!(err instanceof HydrationMismatchError)) throw err;
+        releasePendingEffects(activeEffects, otherDeferred);
+        if (!(err instanceof HydrationMismatchError)) {
+          clearActorEffects(r);
+          throw err;
+        }
         recordError('hydration_fallback', String(err && err.message || err));
         stats.hydrationFallback = true;
         resetActorDomSlots(r);
@@ -883,21 +913,42 @@ pub(super) const MOUNT_HYDRATE_PER_ACTOR: &str = r#"
           seedSeq += 1;
           approvedSnaps.push({ store: snap.store, field: snap.field, relaySeq: seedSeq, valueJson: snap.valueJson });
         }
-        if (approvedSnaps.length > 1 && typeof slot.ex.actor_deliver_store_update_batch === 'function') {
-          const snapRes = deliverStoreUpdateBatchToSlot(slot, approvedSnaps);
-          if (snapRes && snapRes.rc === 0 && snapRes.out && snapRes.out.length >= 8) {
-            ingestFallbackEffects(applyFrameForActor(r, snapRes.out, null, true, true));
-          }
-        } else {
-          for (const snap of approvedSnaps) {
-            const snapRes = deliverStoreUpdateToSlot(slot, snap.store, snap.field, snap.relaySeq, snap.valueJson);
-            if (snapRes && snapRes.rc === 0 && snapRes.out && snapRes.out.length >= 8) {
-              ingestFallbackEffects(applyFrameForActor(r, snapRes.out, null, true, true));
+        let snapSyncErr = null;
+        if (approvedSnaps.length > 0) {
+          try {
+            if (approvedSnaps.length > 1 && typeof slot.ex.actor_deliver_store_update_batch === 'function') {
+              const snapRes = deliverStoreUpdateBatchToSlot(slot, approvedSnaps);
+              if (!snapRes || snapRes.rc !== 0 || !snapRes.out || snapRes.out.length < 8) {
+                snapSyncErr = `hydration snapshot batch sync failed for actor ${slot.name} (rc=${snapRes ? snapRes.rc : 'null'}, len=${snapRes && snapRes.out ? snapRes.out.length : 0})`;
+              } else {
+                ingestFallbackEffects(applyFrameForActor(r, snapRes.out, null, true, true));
+              }
+            } else {
+              for (const snap of approvedSnaps) {
+                const snapRes = deliverStoreUpdateToSlot(slot, snap.store, snap.field, snap.relaySeq, snap.valueJson);
+                if (!snapRes || snapRes.rc !== 0 || !snapRes.out || snapRes.out.length < 8) {
+                  snapSyncErr = `hydration snapshot sync failed for ${snap.store}.${snap.field} on actor ${slot.name} (rc=${snapRes ? snapRes.rc : 'null'}, len=${snapRes && snapRes.out ? snapRes.out.length : 0})`;
+                  break;
+                }
+                ingestFallbackEffects(applyFrameForActor(r, snapRes.out, null, true, true));
+              }
             }
+          } catch (syncEx) {
+            snapSyncErr = `hydration snapshot sync error for actor ${slot.name}: ${String(syncEx && syncEx.message || syncEx)}`;
           }
         }
+        if (snapSyncErr !== null) {
+          releasePendingEffects(fbActive, fbOther);
+          resetActorDomSlots(r);
+          isolateActorFault(r, 'hydration_snapshot_sync', snapSyncErr);
+          continue;
+        }
         slot.storeRelaySeqOffset = seedSeq;
-        dispatchEffects([...fbActive.values(), ...fbOther], null);
+        if (!slot.faulted) {
+          dispatchEffects([...fbActive.values(), ...fbOther], null);
+        } else {
+          releasePendingEffects(fbActive, fbOther);
+        }
       }
     }
     for (const slot of actorSlots) {
