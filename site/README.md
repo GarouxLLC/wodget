@@ -5,7 +5,7 @@ program, and its playground compiles Wodget in the browser.
 
 | Part | Source | What it is |
 | --- | --- | --- |
-| Site app | `site/app/app.wodget`, `types.wodget`, `flow.wodget`, `contract.wodget` | A WASM-compiled Wodget program (`app.wir`, `dom-shell.mjs`, `manifest.json`, `app.css`; `0 B app.js`, `0 B ses.js`) with typed routes for the home page (`/`), the playground (`/playground?example=KEY`) and the component library (`/components`) |
+| Site app | `site/app/app.wodget`, `types.wodget`, `flow.wodget`, `contract.wodget` | A WASM-compiled Wodget program (`actor-0.wir`, `dom-shell.mjs`, `manifest.json`, `app.css`; `0 B app.js`, `0 B ses.js`) with typed routes for the home page (`/`), the playground (`/playground?example=KEY`) and the component library (`/components`) |
 | Shared WASM runtimes | `crates/actor-wasm-runtime`, `crates/fetch-broker-wasm` | Published once under `runtime/` (`actor_wasm_runtime_core.wasm`, `actor_wasm_runtime.wasm`, `fetch_broker_wasm.wasm`) and shared by the site app, the playground preview, and every `play/*` live demo |
 | Component demos | `examples/components/*.wodget`, `src/components.rs` | One interactive WASM demo per `libraries/ui/` component, shown in the app at `/component/<name>` and beside snippets in the language tour |
 | Browser compiler | `crates/wodget-wasm` | The unchanged compiler library built for `wasm32-wasip1`, emitting WASM bundles with flow-contract checking and endpoint discovery |
@@ -49,8 +49,8 @@ contract text and any modules the example imports) and a `Compiled` record out
 (problems, emitted files, and each flow rule's status). The provider runs the
 WebAssembly compiler in the page. On `run_program`, it preloads the shared
 WASM runtime modules from `runtime/` and hands the emitted WASM bundle
-(`index.html`, `app.css`, `manifest.json`, `dom-shell.mjs`, decoded `app.wir`
-bytes, and runtime `.wasm` bytes) to a new `<iframe sandbox="allow-scripts">`,
+(`index.html`, `app.css`, `manifest.json`, `dom-shell.mjs`, decoded per-actor
+`actor-*.wir` slice bytes, and runtime `.wasm` bytes) to a new `<iframe sandbox="allow-scripts">`,
 whose Content Security Policy (`script-src 'self' blob: 'wasm-unsafe-eval'`)
 forbids both JS `eval()` and network access. The host page decides where that
 frame appears, beside the app. The app's own view cannot place or reach it.
@@ -172,9 +172,9 @@ Demos that request focus get exactly the focus service in their own policy.
 Frames load lazily with `0 B app.js` and `0 B ses.js`.
 
 Only the files the host page loads are published from the compiled bundle:
-`manifest.json`, `app.wir`, `app.css`, `dom-shell.mjs`, the declared font
-assets and their licenses. Inspection artifacts such as `modules.json` are
-omitted.
+`manifest.json`, the manifest-declared `.wir` slice(s) (`actor-*.wir`),
+`app.css`, `dom-shell.mjs`, the declared font assets and their licenses.
+Inspection artifacts such as `modules.json` are omitted.
 
 ## Look and type
 
@@ -311,7 +311,7 @@ JavaScript. The highlighter only colours tokens; it does not parse programs.
 | --- | --- |
 | `index.html`, `playground.html`, `components.html`, `component/` | The same host page; the app shows the route matching the address |
 | `host.js`, `host/` | Mounting script, the compiler capability provider (`provider.mjs`), `preview.js` and `wodget.wasm` |
-| `app/` | The WASM-compiled site app: `manifest.json`, `app.wir`, `app.css`, `dom-shell.mjs`, its Outfit faces and their licenses (`0 B app.js`, `0 B ses.js`) |
+| `app/` | The WASM-compiled site app: `manifest.json`, `actor-*.wir` slice(s), `app.css`, `dom-shell.mjs`, its Outfit faces and their licenses (`0 B app.js`, `0 B ses.js`) |
 | `runtime/` | Shared prebuilt WebAssembly runtimes (`actor_wasm_runtime_core.wasm`, `actor_wasm_runtime.wasm`, `fetch_broker_wasm.wasm`) |
 | `preview.html` | The sandboxed zero-`eval` WASM preview page |
 | `overview.html` | Static home page: the no-JavaScript fallback for `/` |
