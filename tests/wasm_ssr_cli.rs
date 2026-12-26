@@ -928,3 +928,160 @@ fn per_actor_isolation_cli_defaults_on_and_supports_explicit_flags_and_rejection
     fs::remove_dir_all(target_wasm_legacy_out).unwrap();
     let _ = fs::remove_dir_all(bad_out);
 }
+
+#[test]
+fn cli_compile_wasm_preserves_user_actor_01_wir_and_prunes_only_manifest_owned_wir() {
+    let out = unique_temp_dir("finding3-cli-publish");
+    let user_actor_01 = out.join("actor-01.wir");
+    fs::write(&user_actor_01, b"USER_OWNED_ACTOR_01_WIR").unwrap();
+
+    // 1. Multi-actor isolated build (layout-slots) writes actor-0.wir, actor-1.wir, ...
+    let res_multi = Command::new(env!("CARGO_BIN_EXE_wodget"))
+        .args([
+            "compile-wasm",
+            "examples/layout-slots/app.wodget",
+            "examples/layout-slots/policy.json",
+        ])
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert!(
+        res_multi.status.success(),
+        "layout-slots compile-wasm failed: {}",
+        String::from_utf8_lossy(&res_multi.stderr)
+    );
+    assert!(out.join("actor-0.wir").is_file());
+    assert!(out.join("actor-1.wir").is_file());
+    assert!(out.join("actor-2.wir").is_file());
+    assert_eq!(
+        fs::read(&user_actor_01).unwrap(),
+        b"USER_OWNED_ACTOR_01_WIR"
+    );
+
+    // 2. Shrinking rebuild (hello-world, 2 actors) prunes compiler-owned actor-2.wir
+    //    while preserving unrelated user file actor-01.wir.
+    let res_two = Command::new(env!("CARGO_BIN_EXE_wodget"))
+        .args([
+            "compile-wasm",
+            "examples/hello-world/app.wodget",
+            "examples/hello-world/policy.json",
+        ])
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert!(
+        res_two.status.success(),
+        "hello-world compile-wasm failed: {}",
+        String::from_utf8_lossy(&res_two.stderr)
+    );
+    assert!(out.join("actor-0.wir").is_file());
+    assert!(out.join("actor-1.wir").is_file());
+    assert!(
+        !out.join("actor-2.wir").exists(),
+        "stale compiler-owned actor-2.wir must be pruned"
+    );
+    assert_eq!(
+        fs::read(&user_actor_01).unwrap(),
+        b"USER_OWNED_ACTOR_01_WIR",
+        "unrelated user file actor-01.wir must never be pruned by filename pattern"
+    );
+
+    // 3. Switching to shared mode prunes compiler-owned actor-0.wir and actor-1.wir,
+    //    writes app.wir, and preserves actor-01.wir.
+    let res_shared = Command::new(env!("CARGO_BIN_EXE_wodget"))
+        .args([
+            "--no-per-actor-isolation",
+            "compile-wasm",
+            "examples/hello-world/app.wodget",
+            "examples/hello-world/policy.json",
+        ])
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert!(
+        res_shared.status.success(),
+        "shared compile-wasm failed: {}",
+        String::from_utf8_lossy(&res_shared.stderr)
+    );
+    assert!(out.join("app.wir").is_file());
+    assert!(!out.join("actor-0.wir").exists());
+    assert!(!out.join("actor-1.wir").exists());
+    assert_eq!(
+        fs::read(&user_actor_01).unwrap(),
+        b"USER_OWNED_ACTOR_01_WIR"
+    );
+
+    fs::remove_dir_all(out).unwrap();
+}
+
+#[test]
+fn cli_compile_wasm_runtime_dir_rejects_malformed_wasm_without_touching_live_bundle() {
+    let out = unique_temp_dir("finding4-cli-rt");
+    let bad_rt = unique_temp_dir("finding4-cli-bad-rt");
+
+    // Seed a valid live bundle first.
+    let seed = Command::new(env!("CARGO_BIN_EXE_wodget"))
+        .args([
+            "compile-wasm",
+            "examples/hello-world/app.wodget",
+            "examples/hello-world/policy.json",
+        ])
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert!(seed.status.success());
+    let prior_manifest = fs::read(out.join("manifest.json")).unwrap();
+    let prior_wir = fs::read(out.join("actor-0.wir")).unwrap();
+
+    // Provide malformed (header-only) WASM binaries in --runtime-dir.
+    fs::write(
+        bad_rt.join("actor_wasm_runtime_core.wasm"),
+        b"\0asm\x01\0\0\0",
+    )
+    .unwrap();
+    fs::write(bad_rt.join("fetch_broker_wasm.wasm"), b"\0asm\x01\0\0\0").unwrap();
+
+    let bad_res = Command::new(env!("CARGO_BIN_EXE_wodget"))
+        .args([
+            &format!("--runtime-dir={}", bad_rt.display()),
+            "compile-wasm",
+            "examples/hello-world/app.wodget",
+            "examples/hello-world/policy.json",
+        ])
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert!(
+        !bad_res.status.success(),
+        "header-only WASM without required exports must fail closed"
+    );
+    let stderr = String::from_utf8_lossy(&bad_res.stderr);
+    assert!(
+        stderr.contains("WASM_RUNTIME_INVALID"),
+        "expected WASM_RUNTIME_INVALID in stderr, got: {stderr}"
+    );
+    // Live bundle must remain bit-for-bit intact!
+    assert_eq!(fs::read(out.join("manifest.json")).unwrap(), prior_manifest);
+    assert_eq!(fs::read(out.join("actor-0.wir")).unwrap(), prior_wir);
+
+    // First build into a non-existent destination must leave zero partial files.
+    let fresh_out = out.join("never-created");
+    let fresh_res = Command::new(env!("CARGO_BIN_EXE_wodget"))
+        .args([
+            &format!("--runtime-dir={}", bad_rt.display()),
+            "compile-wasm",
+            "examples/hello-world/app.wodget",
+            "examples/hello-world/policy.json",
+        ])
+        .arg(&fresh_out)
+        .output()
+        .unwrap();
+    assert!(!fresh_res.status.success());
+    assert!(
+        !fresh_out.exists(),
+        "failed compile-wasm with invalid --runtime-dir must leave zero partial output"
+    );
+
+    fs::remove_dir_all(out).unwrap();
+    fs::remove_dir_all(bad_rt).unwrap();
+}

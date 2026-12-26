@@ -11,12 +11,13 @@ use crate::{
             dom_shell::{self, DomShellFeatures},
             ir_encode,
             manifest::{
-                ActorIsolationMode, ActorModuleRef, ArtifactDigest, MAX_RELAY_TABLE_LEN,
-                RUNTIME_ABI_VERSION, RUNTIME_CATALOG_SCHEMA_VERSION, RuntimeCatalog,
-                RuntimeCatalogEntry, RuntimeRefs, WasmManifest, actor_needs_doc_engine,
-                build_manifest_checked, derive_broker_with_neutral,
-                derive_relay_manifest_with_lowered, derive_slice_wir_header, parse_wir_header,
-                validate_relay_manifest_budget, verify_relay_ai06_coverage,
+                ActorIsolationMode, ActorModuleRef, ArtifactDigest, DocEngineIndex,
+                MANIFEST_SCHEMA_VERSION, MAX_RELAY_TABLE_LEN, RUNTIME_ABI_VERSION,
+                RUNTIME_CATALOG_SCHEMA_VERSION, RuntimeCatalog, RuntimeCatalogEntry, RuntimeRefs,
+                WasmManifest, actor_needs_doc_engine_with_index, build_manifest_checked,
+                derive_broker_with_neutral, derive_relay_manifest_with_lowered,
+                derive_slice_wir_header, parse_wir_header, validate_relay_manifest_budget,
+                verify_relay_ai06_coverage,
             },
         },
         web::{ApplicationBase, html, styles::animations},
@@ -28,8 +29,10 @@ use crate::{
 use fetch_boundary_checked::{dispatch::Plan as BrokerPlan, effect_plan::Policy as BrokerPolicy};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs, io,
-    path::{Path, PathBuf},
+    fs,
+    io::{self, Read, Write},
+    path::{Component, Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 /// Options controlling WASM target emission.
@@ -136,17 +139,1194 @@ fn is_valid_sha256_hex(s: &str) -> bool {
             .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
 }
 
-fn is_valid_wasm_magic(bytes: &[u8]) -> bool {
-    bytes.len() >= 8 && &bytes[0..4] == b"\0asm"
+// ============================================================================
+// Bounded zero-dependency static WebAssembly binary module validator
+// ============================================================================
+
+const MAX_WASM_MODULE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_WASM_SECTIONS: usize = 1024;
+const MAX_WASM_TYPES: usize = 65_536;
+const MAX_WASM_PARAMS_OR_RESULTS: usize = 1024;
+const MAX_WASM_IMPORTS: usize = 65_536;
+const MAX_WASM_FUNCTIONS: usize = 65_536;
+const MAX_WASM_MEMORIES: usize = 1024;
+const MAX_WASM_EXPORTS: usize = 65_536;
+const MAX_WASM_LOCALS: usize = 65_536;
+const MAX_WASM_NAME_BYTES: usize = 65_536;
+
+const WASM_VALTYPE_I32: u8 = 0x7F;
+const WASM_VALTYPE_I64: u8 = 0x7E;
+const WASM_VALTYPE_F32: u8 = 0x7D;
+const WASM_VALTYPE_F64: u8 = 0x7C;
+const WASM_VALTYPE_V128: u8 = 0x7B;
+const WASM_VALTYPE_FUNCREF: u8 = 0x70;
+const WASM_VALTYPE_EXTERNREF: u8 = 0x6F;
+
+/// Actor capability bitflags matching `actor-wasm-runtime/src/ir_bin.rs`.
+pub(crate) const ACTOR_CAP_NEEDS_WIR: u32 = 1 << 0;
+#[cfg(test)]
+pub(crate) const ACTOR_CAP_SSR_HTML: u32 = 1 << 1;
+pub(crate) const ACTOR_CAP_HYDRATE: u32 = 1 << 2;
+pub(crate) const ACTOR_CAP_DOC_ENGINE: u32 = 1 << 3;
+pub(crate) const ACTOR_CAP_ISOLATED_BIND: u32 = 1 << 4;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WasmFuncType {
+    params: Vec<u8>,
+    results: Vec<u8>,
 }
 
-fn remove_stale_file(path: &Path) -> io::Result<()> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_file() || meta.file_type().is_symlink() => fs::remove_file(path),
-        Ok(_) => Ok(()),
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WasmExportKind {
+    Func,
+    Table,
+    Memory,
+    Global,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WasmExport {
+    kind: WasmExportKind,
+    index: u32,
+}
+
+#[derive(Clone, Debug)]
+struct ParsedWasmModule {
+    types: Vec<WasmFuncType>,
+    imported_func_types: Vec<u32>,
+    defined_func_types: Vec<u32>,
+    exports: BTreeMap<String, WasmExport>,
+    /// Static constant `i32` return values (as `u32`) for trivial `() -> i32`
+    /// defined functions, keyed by defined function index (`func_idx - imported_func_types.len()`).
+    const_i32_returns: BTreeMap<usize, u32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WasmRuntimeRole {
+    Actor {
+        needs_doc_engine: bool,
+        enable_ssr: bool,
+        per_actor_isolation: bool,
+    },
+    Broker {
+        per_actor_isolation: bool,
+    },
+}
+
+struct WasmCursor<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> WasmCursor<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pos: 0 }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.pos >= self.bytes.len()
+    }
+
+    fn remaining(&self) -> &'a [u8] {
+        &self.bytes[self.pos..]
+    }
+
+    fn read_u8(&mut self) -> Result<u8, String> {
+        let b = *self
+            .bytes
+            .get(self.pos)
+            .ok_or_else(|| "unexpected EOF in WASM binary".to_owned())?;
+        self.pos += 1;
+        Ok(b)
+    }
+
+    fn read_bytes(&mut self, len: usize) -> Result<&'a [u8], String> {
+        let end = self
+            .pos
+            .checked_add(len)
+            .ok_or_else(|| "WASM length overflow".to_owned())?;
+        if end > self.bytes.len() {
+            return Err("truncated WASM section or payload".to_owned());
+        }
+        let slice = &self.bytes[self.pos..end];
+        self.pos = end;
+        Ok(slice)
+    }
+
+    fn read_u32_leb128(&mut self) -> Result<u32, String> {
+        let mut result = 0u32;
+        for i in 0..5u32 {
+            let byte = self.read_u8()?;
+            if i == 4 && (byte & 0xF0) != 0 {
+                return Err("malformed u32 LEB128 (overflow or overlong)".to_owned());
+            }
+            result |= u32::from(byte & 0x7F) << (7 * i);
+            if (byte & 0x80) == 0 {
+                return Ok(result);
+            }
+        }
+        Err("unterminated u32 LEB128".to_owned())
+    }
+
+    fn read_i32_leb128(&mut self) -> Result<i32, String> {
+        let mut result = 0i32;
+        let mut shift = 0u32;
+        for i in 0..5u32 {
+            let byte = self.read_u8()?;
+            if i == 4 {
+                if (byte & 0x80) != 0 {
+                    return Err("unterminated i32 LEB128".to_owned());
+                }
+                let sign_bit = byte & 0x08;
+                let upper = byte & 0x70;
+                if (sign_bit == 0 && upper != 0) || (sign_bit != 0 && upper != 0x70) {
+                    return Err("malformed i32 LEB128 sign bits".to_owned());
+                }
+            }
+            result |= i32::from(byte & 0x7F).wrapping_shl(shift);
+            shift += 7;
+            if (byte & 0x80) == 0 {
+                if shift < 32 && (byte & 0x40) != 0 {
+                    result |= !0i32 << shift;
+                }
+                return Ok(result);
+            }
+        }
+        Err("unterminated i32 LEB128".to_owned())
+    }
+
+    fn read_name(&mut self) -> Result<&'a str, String> {
+        let len = self.read_u32_leb128()? as usize;
+        if len > MAX_WASM_NAME_BYTES {
+            return Err(format!(
+                "WASM identifier length {len} exceeds bound {MAX_WASM_NAME_BYTES}"
+            ));
+        }
+        let raw = self.read_bytes(len)?;
+        std::str::from_utf8(raw).map_err(|_| "WASM identifier is not valid UTF-8".to_owned())
+    }
+
+    fn read_limits(&mut self) -> Result<(), String> {
+        let flags = self.read_u8()?;
+        match flags {
+            0x00 => {
+                let _min = self.read_u32_leb128()?;
+                Ok(())
+            }
+            0x01 | 0x03 => {
+                let min = self.read_u32_leb128()?;
+                let max = self.read_u32_leb128()?;
+                if min > max {
+                    return Err(format!("invalid WASM limits: min ({min}) > max ({max})"));
+                }
+                Ok(())
+            }
+            _ => Err(format!("invalid WASM limits flags 0x{flags:02x}")),
+        }
+    }
+}
+
+fn is_valid_wasm_valtype(b: u8) -> bool {
+    matches!(
+        b,
+        WASM_VALTYPE_I32
+            | WASM_VALTYPE_I64
+            | WASM_VALTYPE_F32
+            | WASM_VALTYPE_F64
+            | WASM_VALTYPE_V128
+            | WASM_VALTYPE_FUNCREF
+            | WASM_VALTYPE_EXTERNREF
+    )
+}
+
+fn wasm_valtype_name(b: u8) -> &'static str {
+    match b {
+        WASM_VALTYPE_I32 => "i32",
+        WASM_VALTYPE_I64 => "i64",
+        WASM_VALTYPE_F32 => "f32",
+        WASM_VALTYPE_F64 => "f64",
+        WASM_VALTYPE_V128 => "v128",
+        WASM_VALTYPE_FUNCREF => "funcref",
+        WASM_VALTYPE_EXTERNREF => "externref",
+        _ => "unknown",
+    }
+}
+
+fn format_wasm_sig(params: &[u8], results: &[u8]) -> String {
+    let p: Vec<&str> = params.iter().copied().map(wasm_valtype_name).collect();
+    let r: Vec<&str> = results.iter().copied().map(wasm_valtype_name).collect();
+    format!("({}) -> ({})", p.join(", "), r.join(", "))
+}
+
+fn eval_const_i32_expr(expr: &[u8]) -> Option<u32> {
+    let mut cur = WasmCursor::new(expr);
+    let mut stack: Vec<i32> = Vec::with_capacity(8);
+    let mut steps = 0usize;
+    loop {
+        steps += 1;
+        if steps > 64 {
+            return None;
+        }
+        let op = cur.read_u8().ok()?;
+        match op {
+            0x01 => {} // nop
+            0x41 => {
+                // i32.const
+                let v = cur.read_i32_leb128().ok()?;
+                if stack.len() >= 16 {
+                    return None;
+                }
+                stack.push(v);
+            }
+            0x71 => {
+                // i32.and
+                let b = stack.pop()?;
+                let a = stack.pop()?;
+                stack.push(a & b);
+            }
+            0x72 => {
+                // i32.or
+                let b = stack.pop()?;
+                let a = stack.pop()?;
+                stack.push(a | b);
+            }
+            0x73 => {
+                // i32.xor
+                let b = stack.pop()?;
+                let a = stack.pop()?;
+                stack.push(a ^ b);
+            }
+            0x6A => {
+                // i32.add
+                let b = stack.pop()?;
+                let a = stack.pop()?;
+                stack.push(a.wrapping_add(b));
+            }
+            0x6B => {
+                // i32.sub
+                let b = stack.pop()?;
+                let a = stack.pop()?;
+                stack.push(a.wrapping_sub(b));
+            }
+            0x0F => {
+                // return followed by end
+                if stack.len() != 1 {
+                    return None;
+                }
+                if cur.remaining() == [0x0B] {
+                    return Some(stack[0] as u32);
+                }
+                return None;
+            }
+            0x0B => {
+                // end
+                if cur.is_empty() && stack.len() == 1 {
+                    return Some(stack[0] as u32);
+                }
+                return None;
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn parse_wasm_module(bytes: &[u8]) -> Result<ParsedWasmModule, String> {
+    if bytes.len() > MAX_WASM_MODULE_BYTES {
+        return Err(format!(
+            "WASM module size {} exceeds maximum allowed {} bytes",
+            bytes.len(),
+            MAX_WASM_MODULE_BYTES
+        ));
+    }
+    if bytes.len() < 8 {
+        return Err("WASM module truncated: fewer than 8 header bytes".to_owned());
+    }
+    if &bytes[0..4] != b"\0asm" {
+        return Err("missing `\\0asm` WebAssembly magic header".to_owned());
+    }
+    if bytes[4..8] != [0x01, 0x00, 0x00, 0x00] {
+        let ver = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+        return Err(format!(
+            "unsupported WebAssembly binary version {ver} (expected 1)"
+        ));
+    }
+
+    let mut cur = WasmCursor::new(&bytes[8..]);
+    let mut section_count = 0usize;
+    let mut last_std_rank = 0u8;
+
+    let mut types: Vec<WasmFuncType> = Vec::new();
+    let mut imported_func_types: Vec<u32> = Vec::new();
+    let mut imported_memory_count = 0u32;
+    let mut defined_func_types: Vec<u32> = Vec::new();
+    let mut defined_memory_count = 0u32;
+    let mut exports: BTreeMap<String, WasmExport> = BTreeMap::new();
+    let mut start_func: Option<u32> = None;
+    let mut saw_code_section = false;
+    let mut const_i32_returns: BTreeMap<usize, u32> = BTreeMap::new();
+
+    while !cur.is_empty() {
+        section_count += 1;
+        if section_count > MAX_WASM_SECTIONS {
+            return Err(format!(
+                "WASM module exceeds maximum section count ({MAX_WASM_SECTIONS})"
+            ));
+        }
+        let section_id = cur.read_u8()?;
+        let section_len = cur.read_u32_leb128()? as usize;
+        let payload = cur.read_bytes(section_len)?;
+
+        if section_id != 0 {
+            let rank = match section_id {
+                1..=9 => section_id,
+                12 => 10, // DataCount precedes Code (10)
+                10 => 11, // Code
+                11 => 12, // Data
+                _ => return Err(format!("invalid WASM section id {section_id}")),
+            };
+            if rank <= last_std_rank {
+                return Err(format!(
+                    "duplicate or out-of-order WASM section id {section_id}"
+                ));
+            }
+            last_std_rank = rank;
+        }
+
+        let mut sec = WasmCursor::new(payload);
+        match section_id {
+            0 => {
+                // Custom section: must begin with a valid UTF-8 name.
+                let _name = sec.read_name()?;
+            }
+            1 => {
+                // Type section
+                let count = sec.read_u32_leb128()? as usize;
+                if count > MAX_WASM_TYPES {
+                    return Err(format!("WASM type count {count} exceeds bound"));
+                }
+                types.reserve(count.min(1024));
+                for _ in 0..count {
+                    let form = sec.read_u8()?;
+                    if form != 0x60 {
+                        return Err(format!("unsupported WASM type form 0x{form:02x}"));
+                    }
+                    let param_count = sec.read_u32_leb128()? as usize;
+                    if param_count > MAX_WASM_PARAMS_OR_RESULTS {
+                        return Err(format!(
+                            "WASM function param count {param_count} exceeds bound"
+                        ));
+                    }
+                    let params = sec.read_bytes(param_count)?.to_vec();
+                    if !params.iter().copied().all(is_valid_wasm_valtype) {
+                        return Err("invalid WASM parameter valtype in Type section".to_owned());
+                    }
+                    let result_count = sec.read_u32_leb128()? as usize;
+                    if result_count > MAX_WASM_PARAMS_OR_RESULTS {
+                        return Err(format!(
+                            "WASM function result count {result_count} exceeds bound"
+                        ));
+                    }
+                    let results = sec.read_bytes(result_count)?.to_vec();
+                    if !results.iter().copied().all(is_valid_wasm_valtype) {
+                        return Err("invalid WASM result valtype in Type section".to_owned());
+                    }
+                    types.push(WasmFuncType { params, results });
+                }
+                if !sec.is_empty() {
+                    return Err("trailing bytes in WASM Type section".to_owned());
+                }
+            }
+            2 => {
+                // Import section
+                let count = sec.read_u32_leb128()? as usize;
+                if count > MAX_WASM_IMPORTS {
+                    return Err(format!("WASM import count {count} exceeds bound"));
+                }
+                for _ in 0..count {
+                    let _module = sec.read_name()?;
+                    let _field = sec.read_name()?;
+                    let kind = sec.read_u8()?;
+                    match kind {
+                        0x00 => {
+                            let type_idx = sec.read_u32_leb128()?;
+                            if (type_idx as usize) >= types.len() {
+                                return Err(format!(
+                                    "imported function references out-of-bounds type index {type_idx}"
+                                ));
+                            }
+                            imported_func_types.push(type_idx);
+                        }
+                        0x01 => {
+                            let reftype = sec.read_u8()?;
+                            if !matches!(reftype, WASM_VALTYPE_FUNCREF | WASM_VALTYPE_EXTERNREF) {
+                                return Err(format!(
+                                    "invalid table import reftype 0x{reftype:02x}"
+                                ));
+                            }
+                            sec.read_limits()?;
+                        }
+                        0x02 => {
+                            sec.read_limits()?;
+                            imported_memory_count = imported_memory_count
+                                .checked_add(1)
+                                .ok_or_else(|| "WASM imported memory count overflow".to_owned())?;
+                        }
+                        0x03 => {
+                            let vt = sec.read_u8()?;
+                            if !is_valid_wasm_valtype(vt) {
+                                return Err(format!("invalid global import valtype 0x{vt:02x}"));
+                            }
+                            let mutability = sec.read_u8()?;
+                            if !matches!(mutability, 0x00 | 0x01) {
+                                return Err(format!(
+                                    "invalid global import mutability 0x{mutability:02x}"
+                                ));
+                            }
+                        }
+                        _ => return Err(format!("invalid WASM import kind 0x{kind:02x}")),
+                    }
+                }
+                if !sec.is_empty() {
+                    return Err("trailing bytes in WASM Import section".to_owned());
+                }
+            }
+            3 => {
+                // Function section
+                let count = sec.read_u32_leb128()? as usize;
+                if count > MAX_WASM_FUNCTIONS {
+                    return Err(format!("WASM function count {count} exceeds bound"));
+                }
+                defined_func_types.reserve(count.min(1024));
+                for _ in 0..count {
+                    let type_idx = sec.read_u32_leb128()?;
+                    if (type_idx as usize) >= types.len() {
+                        return Err(format!(
+                            "defined function references out-of-bounds type index {type_idx}"
+                        ));
+                    }
+                    defined_func_types.push(type_idx);
+                }
+                if !sec.is_empty() {
+                    return Err("trailing bytes in WASM Function section".to_owned());
+                }
+            }
+            5 => {
+                // Memory section
+                let count = sec.read_u32_leb128()? as usize;
+                if count > MAX_WASM_MEMORIES {
+                    return Err(format!("WASM memory count {count} exceeds bound"));
+                }
+                for _ in 0..count {
+                    sec.read_limits()?;
+                }
+                defined_memory_count = count as u32;
+                if !sec.is_empty() {
+                    return Err("trailing bytes in WASM Memory section".to_owned());
+                }
+            }
+            7 => {
+                // Export section
+                let count = sec.read_u32_leb128()? as usize;
+                if count > MAX_WASM_EXPORTS {
+                    return Err(format!("WASM export count {count} exceeds bound"));
+                }
+                for _ in 0..count {
+                    let name = sec.read_name()?.to_owned();
+                    let kind_byte = sec.read_u8()?;
+                    let kind = match kind_byte {
+                        0x00 => WasmExportKind::Func,
+                        0x01 => WasmExportKind::Table,
+                        0x02 => WasmExportKind::Memory,
+                        0x03 => WasmExportKind::Global,
+                        _ => return Err(format!("invalid WASM export kind 0x{kind_byte:02x}")),
+                    };
+                    let index = sec.read_u32_leb128()?;
+                    if exports
+                        .insert(name.clone(), WasmExport { kind, index })
+                        .is_some()
+                    {
+                        return Err(format!("duplicate WASM export `{name}`"));
+                    }
+                }
+                if !sec.is_empty() {
+                    return Err("trailing bytes in WASM Export section".to_owned());
+                }
+            }
+            8 => {
+                // Start section
+                start_func = Some(sec.read_u32_leb128()?);
+                if !sec.is_empty() {
+                    return Err("trailing bytes in WASM Start section".to_owned());
+                }
+            }
+            10 => {
+                // Code section
+                saw_code_section = true;
+                let count = sec.read_u32_leb128()? as usize;
+                if count != defined_func_types.len() {
+                    return Err(format!(
+                        "WASM Code section body count ({count}) disagrees with Function section count ({})",
+                        defined_func_types.len()
+                    ));
+                }
+                for (def_idx, &type_idx) in defined_func_types.iter().enumerate() {
+                    let body_size = sec.read_u32_leb128()? as usize;
+                    let body_bytes = sec.read_bytes(body_size)?;
+                    let mut body_cur = WasmCursor::new(body_bytes);
+                    let local_groups = body_cur.read_u32_leb128()? as usize;
+                    let mut total_locals = 0usize;
+                    for _ in 0..local_groups {
+                        let rep = body_cur.read_u32_leb128()? as usize;
+                        let vt = body_cur.read_u8()?;
+                        if !is_valid_wasm_valtype(vt) {
+                            return Err(format!(
+                                "invalid local valtype 0x{vt:02x} in function body {def_idx}"
+                            ));
+                        }
+                        total_locals = total_locals
+                            .checked_add(rep)
+                            .ok_or_else(|| "WASM local count overflow".to_owned())?;
+                        if total_locals > MAX_WASM_LOCALS {
+                            return Err(format!(
+                                "WASM function body {def_idx} local count exceeds bound"
+                            ));
+                        }
+                    }
+                    let expr = body_cur.remaining();
+                    if expr.last().copied() != Some(0x0B) {
+                        return Err(format!(
+                            "WASM function body {def_idx} missing terminating 0x0b end opcode"
+                        ));
+                    }
+                    let sig = &types[type_idx as usize];
+                    if sig.params.is_empty()
+                        && sig.results.as_slice() == [WASM_VALTYPE_I32]
+                        && let Some(val) = eval_const_i32_expr(expr)
+                    {
+                        const_i32_returns.insert(def_idx, val);
+                    }
+                }
+                if !sec.is_empty() {
+                    return Err("trailing bytes in WASM Code section".to_owned());
+                }
+            }
+            12 => {
+                // DataCount section
+                let _count = sec.read_u32_leb128()?;
+                if !sec.is_empty() {
+                    return Err("trailing bytes in WASM DataCount section".to_owned());
+                }
+            }
+            4 | 6 | 9 | 11 => {
+                // Table, Global, Element, Data: section framing & length bounds verified above.
+            }
+            _ => unreachable!("section_id validated above"),
+        }
+    }
+
+    if !defined_func_types.is_empty() && !saw_code_section {
+        return Err(format!(
+            "WASM module declares {} defined functions without a Code section",
+            defined_func_types.len()
+        ));
+    }
+
+    let total_funcs = imported_func_types.len() + defined_func_types.len();
+    let total_memories = u64::from(imported_memory_count) + u64::from(defined_memory_count);
+    if let Some(sf) = start_func
+        && (sf as usize) >= total_funcs
+    {
+        return Err(format!(
+            "WASM Start function index {sf} out of bounds (total functions: {total_funcs})"
+        ));
+    }
+    for (name, exp) in &exports {
+        match exp.kind {
+            WasmExportKind::Func => {
+                if (exp.index as usize) >= total_funcs {
+                    return Err(format!(
+                        "WASM export `{name}` references out-of-bounds function index {} (total: {total_funcs})",
+                        exp.index
+                    ));
+                }
+            }
+            WasmExportKind::Memory => {
+                if u64::from(exp.index) >= total_memories {
+                    return Err(format!(
+                        "WASM export `{name}` references out-of-bounds memory index {} (total: {total_memories})",
+                        exp.index
+                    ));
+                }
+            }
+            WasmExportKind::Table | WasmExportKind::Global => {}
+        }
+    }
+
+    Ok(ParsedWasmModule {
+        types,
+        imported_func_types,
+        defined_func_types,
+        exports,
+        const_i32_returns,
+    })
+}
+
+impl ParsedWasmModule {
+    fn func_type(&self, func_idx: u32) -> Option<&WasmFuncType> {
+        let idx = func_idx as usize;
+        let type_idx = if idx < self.imported_func_types.len() {
+            *self.imported_func_types.get(idx)?
+        } else {
+            *self
+                .defined_func_types
+                .get(idx - self.imported_func_types.len())?
+        };
+        self.types.get(type_idx as usize)
+    }
+
+    fn func_const_i32(&self, func_idx: u32) -> Option<u32> {
+        let idx = func_idx as usize;
+        let def_idx = idx.checked_sub(self.imported_func_types.len())?;
+        self.const_i32_returns.get(&def_idx).copied()
+    }
+}
+
+fn require_wasm_memory_export(parsed: &ParsedWasmModule, label: &str) -> Result<(), String> {
+    match parsed.exports.get("memory") {
+        Some(exp) if exp.kind == WasmExportKind::Memory => Ok(()),
+        Some(exp) => Err(format!(
+            "{label}: export `memory` has kind {:?} (expected Memory)",
+            exp.kind
+        )),
+        None => Err(format!("{label}: missing required `memory` export")),
+    }
+}
+
+fn require_wasm_func_export(
+    parsed: &ParsedWasmModule,
+    name: &str,
+    expected_params: &[u8],
+    expected_results: &[u8],
+    label: &str,
+) -> Result<u32, String> {
+    let exp = parsed
+        .exports
+        .get(name)
+        .ok_or_else(|| format!("{label}: missing required function export `{name}`"))?;
+    if exp.kind != WasmExportKind::Func {
+        return Err(format!(
+            "{label}: export `{name}` has kind {:?} (expected Func)",
+            exp.kind
+        ));
+    }
+    let actual = parsed
+        .func_type(exp.index)
+        .ok_or_else(|| format!("{label}: export `{name}` has unresolved function type"))?;
+    if actual.params.as_slice() != expected_params || actual.results.as_slice() != expected_results
+    {
+        return Err(format!(
+            "{label}: export `{name}` signature mismatch: got {}, expected {}",
+            format_wasm_sig(&actual.params, &actual.results),
+            format_wasm_sig(expected_params, expected_results),
+        ));
+    }
+    Ok(exp.index)
+}
+
+fn validate_parsed_wasm_role(
+    parsed: &ParsedWasmModule,
+    role: WasmRuntimeRole,
+    label: &str,
+) -> Result<(), String> {
+    const P0: &[u8] = &[];
+    const P1: &[u8] = &[WASM_VALTYPE_I32];
+    const P2: &[u8] = &[WASM_VALTYPE_I32, WASM_VALTYPE_I32];
+    const R1: &[u8] = &[WASM_VALTYPE_I32];
+
+    require_wasm_memory_export(parsed, label)?;
+
+    match role {
+        WasmRuntimeRole::Actor {
+            needs_doc_engine,
+            enable_ssr,
+            per_actor_isolation,
+        } => {
+            let abi_idx = require_wasm_func_export(parsed, "actor_abi_version", P0, R1, label)?;
+            let abi = parsed.func_const_i32(abi_idx).ok_or_else(|| {
+                format!(
+                    "{label}: `actor_abi_version` must return a static i32 constant ({RUNTIME_ABI_VERSION})"
+                )
+            })?;
+            if abi != RUNTIME_ABI_VERSION {
+                return Err(format!(
+                    "{label}: incompatible `actor_abi_version` {abi} (expected {RUNTIME_ABI_VERSION})"
+                ));
+            }
+
+            let caps_idx =
+                require_wasm_func_export(parsed, "actor_capabilities_flags", P0, R1, label)?;
+            let caps = parsed.func_const_i32(caps_idx).ok_or_else(|| {
+                format!("{label}: `actor_capabilities_flags` must return a static i32 constant")
+            })?;
+            if (caps & ACTOR_CAP_NEEDS_WIR) == 0 {
+                return Err(format!(
+                    "{label}: actor runtime flags 0x{caps:x} missing required CAP_NEEDS_WIR (0x{ACTOR_CAP_NEEDS_WIR:x})"
+                ));
+            }
+            if enable_ssr && (caps & ACTOR_CAP_HYDRATE) == 0 {
+                return Err(format!(
+                    "{label}: actor runtime flags 0x{caps:x} missing required CAP_HYDRATE (0x{ACTOR_CAP_HYDRATE:x}) for SSR hydration"
+                ));
+            }
+            if needs_doc_engine && (caps & ACTOR_CAP_DOC_ENGINE) == 0 {
+                return Err(format!(
+                    "{label}: actor runtime flags 0x{caps:x} missing required CAP_DOC_ENGINE (0x{ACTOR_CAP_DOC_ENGINE:x}) for document-engine actor (refusing core-only runtime)"
+                ));
+            }
+            if per_actor_isolation && (caps & ACTOR_CAP_ISOLATED_BIND) == 0 {
+                return Err(format!(
+                    "{label}: actor runtime flags 0x{caps:x} missing required CAP_ISOLATED_BIND (0x{ACTOR_CAP_ISOLATED_BIND:x}) for per-actor isolation"
+                ));
+            }
+
+            for (name, params, results) in [
+                ("actor_input_ptr", P1, R1),
+                ("actor_output_ptr", P0, R1),
+                ("actor_output_len", P0, R1),
+                ("actor_load_program", P1, R1),
+                ("actor_mount", P0, R1),
+                ("actor_dispatch_event", P1, R1),
+                ("actor_deliver_response", P1, R1),
+                ("actor_deliver_tagged_response", P1, R1),
+                ("actor_deliver_error", P1, R1),
+                ("actor_cancel", P1, R1),
+                ("actor_stream_complete", P1, R1),
+                ("actor_dispose", P0, R1),
+            ] {
+                require_wasm_func_export(parsed, name, params, results, label)?;
+            }
+
+            if per_actor_isolation {
+                for (name, params, results) in [
+                    ("actor_set_isolated_actor", P1, R1),
+                    ("actor_bind_isolated_actor", P2, R1),
+                    ("actor_load_program_for_actor", P2, R1),
+                    ("actor_deliver_store_update", P1, R1),
+                    ("actor_deliver_store_update_batch", P1, R1),
+                    ("actor_deliver_invalidation", P1, R1),
+                ] {
+                    require_wasm_func_export(parsed, name, params, results, label)?;
+                }
+            }
+
+            if needs_doc_engine {
+                require_wasm_func_export(parsed, "actor_doc_call", P1, R1, label)?;
+            }
+
+            if enable_ssr {
+                for (name, params, results) in [
+                    ("actor_set_dom_prefix", P1, R1),
+                    ("actor_set_ssr_context", P1, R1),
+                    ("actor_mount_ssr", P0, R1),
+                    ("actor_hydrate_prepare", P0, R1),
+                    ("actor_hydrate", P0, R1),
+                ] {
+                    require_wasm_func_export(parsed, name, params, results, label)?;
+                }
+            }
+        }
+        WasmRuntimeRole::Broker {
+            per_actor_isolation,
+        } => {
+            let abi_idx = require_wasm_func_export(parsed, "broker_abi_version", P0, R1, label)?;
+            let abi = parsed.func_const_i32(abi_idx).ok_or_else(|| {
+                format!(
+                    "{label}: `broker_abi_version` must return a static i32 constant ({RUNTIME_ABI_VERSION})"
+                )
+            })?;
+            if abi != RUNTIME_ABI_VERSION {
+                return Err(format!(
+                    "{label}: incompatible `broker_abi_version` {abi} (expected {RUNTIME_ABI_VERSION})"
+                ));
+            }
+
+            for (name, params, results) in [
+                ("broker_input_ptr", P1, R1),
+                ("broker_neutral_input_ptr", P1, R1),
+                ("broker_output_ptr", P0, R1),
+                ("broker_output_len", P0, R1),
+                ("broker_frame_count", P0, R1),
+                ("broker_reset", P0, R1),
+                ("broker_init", P1, R1),
+                ("broker_check_plan", P1, R1),
+                ("broker_step", P1, R1),
+                ("broker_check_data", P1, R1),
+                ("broker_admit_dispatch", P1, R1),
+                ("broker_execute_trace", P1, R1),
+                ("broker_evaluate_neutral_response", P1, R1),
+                ("broker_validate_credentials", P1, R1),
+                ("broker_admit_host_op", P1, R1),
+                ("broker_validate_slot_table", P1, R1),
+                ("broker_admit_dom_op", P1, R1),
+                ("broker_admit_capability_pin", P1, R1),
+            ] {
+                require_wasm_func_export(parsed, name, params, results, label)?;
+            }
+
+            if per_actor_isolation {
+                for (name, params, results) in [
+                    ("broker_check_relay_coverage", P1, R1),
+                    ("broker_check_routing_tables_covered", P1, R1),
+                    ("broker_init_relays", P1, R1),
+                    ("broker_retire_actor", P1, R1),
+                    ("broker_begin_relay_drain", P0, R1),
+                    ("broker_route_store_write", P1, R1),
+                    ("broker_route_store_write_batch", P1, R1),
+                    ("broker_route_invalidation", P1, R1),
+                ] {
+                    require_wasm_func_export(parsed, name, params, results, label)?;
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+// ============================================================================
+// Staged rollback-capable bundle publication (Finding 3)
+// ============================================================================
+
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PublishFault {
+    Stage(String),
+    Backup(String),
+    Replace(String),
+    Cleanup(String),
+}
+
+fn check_ordinary(path: &Path, expect_dir: bool) -> io::Result<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    #[cfg(windows)]
+    let reparse = {
+        use std::os::windows::fs::MetadataExt;
+        metadata.file_attributes() & 0x400 != 0
+    };
+    #[cfg(not(windows))]
+    let reparse = false;
+    if metadata.file_type().is_symlink()
+        || reparse
+        || metadata.is_dir() != expect_dir
+        || (!expect_dir && !metadata.is_file())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "bundle path `{}` must be an ordinary {}, without symlinks or reparse points",
+                path.display(),
+                if expect_dir { "directory" } else { "file" }
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn resolve_bundle_destination(directory: &Path) -> io::Result<PathBuf> {
+    let absolute = std::path::absolute(directory)?;
+    let mut path = PathBuf::new();
+    let parts: Vec<_> = absolute.components().collect();
+    if parts
+        .last()
+        .is_none_or(|part| !matches!(part, Component::Normal(_)))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "bundle destination must name a directory below a root",
+        ));
+    }
+    for (index, part) in parts.iter().enumerate() {
+        if matches!(part, Component::ParentDir) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "bundle destination must not contain parent traversal",
+            ));
+        }
+        path.push(part.as_os_str());
+        if matches!(part, Component::Prefix(_) | Component::RootDir) {
+            continue;
+        }
+        if index + 1 == parts.len() {
+            break;
+        }
+        match fs::metadata(&path) {
+            Ok(metadata) if metadata.is_dir() => (),
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("bundle parent `{}` must be a directory", path.display()),
+                ));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => fs::create_dir(&path)?,
+            Err(error) => return Err(error),
+        }
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing bundle parent"))?
+        .canonicalize()?;
+    Ok(parent.join(
+        path.file_name()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing bundle name"))?,
+    ))
+}
+
+fn create_temp_publish_dir(parent: &Path) -> io::Result<PathBuf> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    for _ in 0..128 {
+        let candidate = parent.join(format!(
+            ".wodget-wasm-pub-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        match fs::create_dir(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(io::Error::other(
+        "unable to allocate temporary WASM bundle publication directory",
+    ))
+}
+
+fn retry_windows_lock<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    for attempt in 0..6u32 {
+        match op() {
+            Err(err)
+                if cfg!(windows)
+                    && attempt < 5
+                    && matches!(err.raw_os_error(), Some(5 | 32 | 33)) =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(10 << attempt));
+            }
+            other => return other,
+        }
+    }
+    unreachable!("final retry attempt always returns")
+}
+
+fn rename_with_retry(from: &Path, to: &Path) -> io::Result<()> {
+    retry_windows_lock(|| fs::rename(from, to))
+}
+
+fn remove_file_with_retry(path: &Path) -> io::Result<()> {
+    retry_windows_lock(|| match fs::remove_file(path) {
+        Ok(()) => Ok(()),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(err),
+    })
+}
+
+fn remove_dir_with_retry(path: &Path) -> io::Result<()> {
+    retry_windows_lock(|| match fs::remove_dir(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    })
+}
+
+fn remove_ordinary_tree(root: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(root) {
+        Ok(_) => check_ordinary(root, true)?,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
     }
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)?;
+        #[cfg(windows)]
+        let reparse = {
+            use std::os::windows::fs::MetadataExt;
+            meta.file_attributes() & 0x400 != 0
+        };
+        #[cfg(not(windows))]
+        let reparse = false;
+        if meta.file_type().is_symlink() || reparse {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing to traverse symlink/reparse point during temp cleanup: {}",
+                    path.display()
+                ),
+            ));
+        }
+        if meta.is_dir() {
+            remove_ordinary_tree(&path)?;
+        } else {
+            remove_file_with_retry(&path)?;
+        }
+    }
+    remove_dir_with_retry(root)
+}
+
+fn normalize_manifest_local_path(raw: &str) -> Option<String> {
+    let cleaned = raw.strip_prefix("./").unwrap_or(raw);
+    if cleaned.is_empty()
+        || cleaned.starts_with('/')
+        || cleaned.contains("://")
+        || cleaned.contains(':')
+        || !portable_path(cleaned)
+    {
+        return None;
+    }
+    Some(cleaned.to_owned())
+}
+
+fn collect_prior_owned_artifacts(prior: &WasmManifest) -> BTreeSet<String> {
+    let mut owned = BTreeSet::new();
+    owned.insert("manifest.json".to_owned());
+
+    let mut insert_local = |raw: &str| {
+        if let Some(rel) = normalize_manifest_local_path(raw) {
+            owned.insert(rel);
+        }
+    };
+
+    for key in prior.artifacts.keys() {
+        insert_local(key);
+    }
+    if let Some(wir) = prior.runtime.wir.as_deref() {
+        insert_local(wir);
+    }
+    insert_local(&prior.runtime.css);
+    insert_local(&prior.runtime.dom_shell);
+    if let Some(swap) = prior.runtime.stream_swap.as_deref() {
+        insert_local(swap);
+    }
+    insert_local(&prior.runtime.actor_wasm);
+    insert_local(&prior.runtime.broker_wasm);
+    if let Some(modules) = prior.runtime.actor_modules.as_ref() {
+        for mod_ref in modules {
+            insert_local(&mod_ref.wasm);
+            if let Some(wir) = mod_ref.wir.as_deref() {
+                insert_local(wir);
+            }
+        }
+    }
+    for asset in prior.assets.values() {
+        insert_local(&asset.path);
+    }
+    owned
+}
+
+fn validate_live_rel_path(dest: &Path, rel: &str) -> io::Result<bool> {
+    let rel_path = Path::new(rel);
+    let mut cur = dest.to_path_buf();
+    let components: Vec<_> = rel_path.components().collect();
+    for (idx, comp) in components.iter().enumerate() {
+        let Component::Normal(part) = comp else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("non-portable artifact path `{rel}`"),
+            ));
+        };
+        cur.push(part);
+        let is_last = idx + 1 == components.len();
+        match fs::symlink_metadata(&cur) {
+            Ok(_) => check_ordinary(&cur, !is_last)?,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(true)
+}
+
+fn ensure_parent_dirs_tracked(
+    root: &Path,
+    rel: &str,
+    created_dirs: &mut Vec<PathBuf>,
+) -> io::Result<()> {
+    let rel_path = Path::new(rel);
+    let Some(parent_rel) = rel_path.parent() else {
+        return Ok(());
+    };
+    let mut cur = root.to_path_buf();
+    for comp in parent_rel.components() {
+        let Component::Normal(part) = comp else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("non-portable artifact path `{rel}`"),
+            ));
+        };
+        cur.push(part);
+        match fs::symlink_metadata(&cur) {
+            Ok(_) => check_ordinary(&cur, true)?,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir(&cur)?;
+                created_dirs.push(cur.clone());
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+fn write_staged_file(stage_dir: &Path, rel: &str, bytes: &[u8]) -> io::Result<()> {
+    let path = stage_dir.join(rel);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    let meta = fs::symlink_metadata(&path)?;
+    if !meta.is_file() || meta.len() != bytes.len() as u64 {
+        return Err(io::Error::other(format!(
+            "staged artifact `{rel}` size mismatch after write"
+        )));
+    }
+    Ok(())
+}
+
+fn read_prior_manifest(dest: &Path) -> io::Result<Option<WasmManifest>> {
+    let manifest_path = dest.join("manifest.json");
+    match fs::symlink_metadata(&manifest_path) {
+        Ok(_) => check_ordinary(&manifest_path, false)?,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    }
+    let limit = crate::limits::bundle_manifest_bytes().max(16 * 1024 * 1024);
+    let mut raw = Vec::new();
+    fs::File::open(&manifest_path)?
+        .take(limit.saturating_add(1) as u64)
+        .read_to_end(&mut raw)?;
+    if raw.len() > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "existing manifest.json exceeds maximum allowed size",
+        ));
+    }
+    let prior: WasmManifest = serde_json::from_slice(&raw).map_err(|err| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("cannot parse existing manifest.json to establish compiler-owned files: {err}"),
+        )
+    })?;
+    if prior.schema_version != MANIFEST_SCHEMA_VERSION {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "unsupported existing manifest.json schema_version {} (expected {MANIFEST_SCHEMA_VERSION})",
+                prior.schema_version
+            ),
+        ));
+    }
+    Ok(Some(prior))
 }
 
 impl WasmBundle {
@@ -173,84 +1353,410 @@ impl WasmBundle {
             .count()
     }
 
-    /// Writes the complete deterministic WASM bundle into `out_dir`, removing
-    /// stale compiler-owned `.wir` files (`app.wir` or `actor-<digits>.wir`)
-    /// from previous builds while preserving unrelated user files.
-    /// Never emits `app.js` or `ses.js`.
+    /// Writes the complete deterministic WASM bundle into `out_dir` using a
+    /// staged, rollback-capable commit.
+    ///
+    /// - Validates every output path (`portable_path`), rejects `app.js`/`ses.js`,
+    ///   and enforces ordinary-file/directory (non-symlink/reparse-point) checks
+    ///   before modifying any live file.
+    /// - Inspects any existing live `manifest.json` to establish the exact set
+    ///   of prior compiler-owned artifacts — never deleting unrelated user files
+    ///   such as `actor-01.wir` based on filename patterns.
+    /// - Stages and validates all outputs in a temporary directory on the same
+    ///   filesystem, backs up every overwritten or pruned live file, commits
+    ///   staged files with `manifest.json` written last, prunes only established
+    ///   stale compiler-owned artifacts, and restores every prior file (or leaves
+    ///   zero partial files on a first build) if any step fails.
     pub fn write_to(&self, out_dir: &Path) -> io::Result<()> {
-        for rel in self.extra_text_files.keys().chain(self.binary_files.keys()) {
+        #[cfg(test)]
+        {
+            self.write_to_impl(out_dir, None)
+        }
+        #[cfg(not(test))]
+        {
+            self.write_to_impl(out_dir)
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn write_to_with_fault(
+        &self,
+        out_dir: &Path,
+        fault: Option<&PublishFault>,
+    ) -> io::Result<()> {
+        self.write_to_impl(out_dir, fault)
+    }
+
+    fn collect_planned_outputs<'a>(&'a self) -> io::Result<BTreeMap<String, &'a [u8]>> {
+        // Validate manifest_json before touching the filesystem so a corrupt
+        // manifest can never overwrite a working live bundle.
+        let _: WasmManifest = serde_json::from_str(&self.manifest_json).map_err(|err| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("cannot publish invalid manifest.json: {err}"),
+            )
+        })?;
+
+        let mut outputs: BTreeMap<String, &'a [u8]> = BTreeMap::new();
+        let mut insert_checked = |rel: &str, bytes: &'a [u8]| -> io::Result<()> {
             if !portable_path(rel) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     format!("non-portable artifact path `{rel}`"),
                 ));
             }
-        }
-        fs::create_dir_all(out_dir)?;
+            if rel == "app.js" || rel == "ses.js" {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("WASM bundle must never emit `{rel}`"),
+                ));
+            }
+            if outputs.insert(rel.to_owned(), bytes).is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("duplicate bundle output path `{rel}`"),
+                ));
+            }
+            Ok(())
+        };
 
-        // Clean stale compiler-owned WIR files before publishing new outputs.
-        if self.app_wir.is_none() {
-            remove_stale_file(&out_dir.join("app.wir"))?;
+        if let Some(app_wir) = &self.app_wir {
+            insert_checked("app.wir", app_wir.as_slice())?;
         }
-        for entry in fs::read_dir(out_dir)? {
-            let entry = entry?;
-            let file_name = entry.file_name();
-            let Some(name) = file_name.to_str() else {
-                continue;
-            };
-            if is_compiler_owned_actor_wir(name) && !self.binary_files.contains_key(name) {
-                remove_stale_file(&entry.path())?;
+        insert_checked("app.css", self.app_css.as_bytes())?;
+        insert_checked("dom-shell.mjs", self.dom_shell_mjs.as_bytes())?;
+        insert_checked("manifest.json", self.manifest_json.as_bytes())?;
+        if let Some(html) = &self.index_html {
+            insert_checked("index.html", html.as_bytes())?;
+        }
+        for (rel, text) in &self.extra_text_files {
+            insert_checked(rel, text.as_bytes())?;
+        }
+        for (rel, bytes) in &self.binary_files {
+            insert_checked(rel, bytes.as_slice())?;
+        }
+        Ok(outputs)
+    }
+
+    fn write_to_impl(
+        &self,
+        out_dir: &Path,
+        #[cfg(test)] fault: Option<&PublishFault>,
+    ) -> io::Result<()> {
+        let outputs = self.collect_planned_outputs()?;
+        let dest = resolve_bundle_destination(out_dir)?;
+        let parent = dest
+            .parent()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing bundle parent"))?;
+
+        let dest_existed = match fs::symlink_metadata(&dest) {
+            Ok(_) => {
+                check_ordinary(&dest, true)?;
+                true
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+            Err(err) => return Err(err),
+        };
+
+        // Establish prior compiler-owned files strictly from the live manifest.json.
+        let prior_manifest = if dest_existed {
+            read_prior_manifest(&dest)?
+        } else {
+            None
+        };
+        let prior_owned = prior_manifest
+            .as_ref()
+            .map(collect_prior_owned_artifacts)
+            .unwrap_or_default();
+
+        // Validate every live path we will overwrite or prune BEFORE touching anything.
+        let mut existing_overwrite_targets: BTreeSet<String> = BTreeSet::new();
+        if dest_existed {
+            for rel in outputs.keys() {
+                if validate_live_rel_path(&dest, rel)? {
+                    existing_overwrite_targets.insert(rel.clone());
+                }
             }
         }
 
-        if let Some(app_wir) = &self.app_wir {
-            fs::write(out_dir.join("app.wir"), app_wir)?;
+        let mut stale_files: Vec<String> = Vec::new();
+        if let Some(prior) = prior_manifest.as_ref() {
+            for rel in &prior_owned {
+                if outputs.contains_key(rel) {
+                    continue;
+                }
+                // Preserve an external catalog-pinned .wasm file that the new
+                // manifest still references with the exact same digest.
+                if rel.ends_with(".wasm")
+                    && let (Some(old_art), Some(new_art)) =
+                        (prior.artifacts.get(rel), self.manifest.artifacts.get(rel))
+                    && old_art == new_art
+                {
+                    continue;
+                }
+                if validate_live_rel_path(&dest, rel)? {
+                    stale_files.push(rel.clone());
+                }
+            }
         }
-        fs::write(out_dir.join("app.css"), &self.app_css)?;
-        fs::write(out_dir.join("dom-shell.mjs"), &self.dom_shell_mjs)?;
-        fs::write(out_dir.join("manifest.json"), &self.manifest_json)?;
-        if let Some(html) = &self.index_html {
-            fs::write(out_dir.join("index.html"), html)?;
+
+        // Phase 1: Stage and validate EVERY output file on the same filesystem.
+        let temp_root = create_temp_publish_dir(parent)?;
+        let stage_dir = temp_root.join("stage");
+        let backup_dir = temp_root.join("backup");
+
+        let stage_result: io::Result<()> = (|| {
+            fs::create_dir(&stage_dir)?;
+            fs::create_dir(&backup_dir)?;
+            for (rel, bytes) in &outputs {
+                #[cfg(test)]
+                if matches!(fault, Some(PublishFault::Stage(target)) if target == rel) {
+                    // Simulate a partial write during staging before returning error.
+                    let partial_len = bytes.len() / 2;
+                    let _ = write_staged_file(&stage_dir, rel, &bytes[..partial_len]);
+                    return Err(io::Error::other(format!(
+                        "injected staging failure for `{rel}`"
+                    )));
+                }
+                write_staged_file(&stage_dir, rel, bytes)?;
+            }
+            Ok(())
+        })();
+
+        if let Err(err) = stage_result {
+            let _ = remove_ordinary_tree(&temp_root);
+            return Err(err);
         }
-        for (rel, text) in &self.extra_text_files {
-            write_portable_file(out_dir, rel, text.as_bytes())?;
+
+        // Phase 2: Backup every live file that will be overwritten or pruned.
+        let mut backed_up: BTreeSet<String> = BTreeSet::new();
+        let backup_result: io::Result<()> = (|| {
+            for rel in existing_overwrite_targets.iter().chain(stale_files.iter()) {
+                #[cfg(test)]
+                if matches!(fault, Some(PublishFault::Backup(target)) if target == rel) {
+                    return Err(io::Error::other(format!(
+                        "injected backup failure for `{rel}`"
+                    )));
+                }
+                let src = dest.join(rel);
+                let dst = backup_dir.join(rel);
+                if let Some(p) = dst.parent() {
+                    fs::create_dir_all(p)?;
+                }
+                let copied = fs::copy(&src, &dst)?;
+                let expected = fs::symlink_metadata(&src)?.len();
+                if copied != expected {
+                    return Err(io::Error::other(format!(
+                        "backup size mismatch for `{rel}` ({copied} != {expected})"
+                    )));
+                }
+                backed_up.insert(rel.clone());
+            }
+            Ok(())
+        })();
+
+        if let Err(err) = backup_result {
+            let _ = remove_ordinary_tree(&temp_root);
+            return Err(err);
         }
-        for (rel, bytes) in &self.binary_files {
-            write_portable_file(out_dir, rel, bytes)?;
+
+        // Phase 3: Commit staged files (with manifest.json LAST), then prune
+        // established stale compiler-owned files. Roll back completely on error.
+        let mut created_dest = false;
+        let mut created_dirs: Vec<PathBuf> = Vec::new();
+        let mut committed: Vec<String> = Vec::new();
+        let mut pruned: Vec<String> = Vec::new();
+
+        let commit_result: io::Result<()> = (|| {
+            if !dest_existed {
+                fs::create_dir(&dest)?;
+                created_dest = true;
+            }
+
+            // Replace/install every non-manifest file first.
+            for rel in outputs.keys() {
+                if rel == "manifest.json" {
+                    continue;
+                }
+                #[cfg(test)]
+                if matches!(fault, Some(PublishFault::Replace(target)) if target == rel) {
+                    return Err(io::Error::other(format!(
+                        "injected replacement failure for `{rel}`"
+                    )));
+                }
+                ensure_parent_dirs_tracked(&dest, rel, &mut created_dirs)?;
+                rename_with_retry(&stage_dir.join(rel), &dest.join(rel))?;
+                committed.push(rel.clone());
+            }
+
+            // Publish manifest.json LAST among bundle outputs.
+            #[cfg(test)]
+            if matches!(fault, Some(PublishFault::Replace(target)) if target == "manifest.json") {
+                return Err(io::Error::other(
+                    "injected replacement failure for `manifest.json`",
+                ));
+            }
+            rename_with_retry(
+                &stage_dir.join("manifest.json"),
+                &dest.join("manifest.json"),
+            )?;
+            committed.push("manifest.json".to_owned());
+
+            // Prune ONLY established stale compiler-owned artifacts.
+            for rel in &stale_files {
+                #[cfg(test)]
+                if matches!(fault, Some(PublishFault::Cleanup(target)) if target == rel) {
+                    return Err(io::Error::other(format!(
+                        "injected cleanup failure for `{rel}`"
+                    )));
+                }
+                let live_path = dest.join(rel);
+                check_ordinary(&live_path, false)?;
+                remove_file_with_retry(&live_path)?;
+                pruned.push(rel.clone());
+            }
+
+            // Remove any now-empty subdirectories within `dest` left behind by pruned files.
+            for rel in &pruned {
+                let mut cur = dest.join(rel);
+                while let Some(dir) = cur.parent() {
+                    if dir == dest {
+                        break;
+                    }
+                    if check_ordinary(dir, true).is_err() {
+                        break;
+                    }
+                    if remove_dir_with_retry(dir).is_err() {
+                        break;
+                    }
+                    cur = dir.to_path_buf();
+                }
+            }
+
+            #[cfg(test)]
+            if matches!(fault, Some(PublishFault::Cleanup(target)) if target == "__temp__") {
+                return Err(io::Error::other("injected cleanup failure for temp state"));
+            }
+
+            Ok(())
+        })();
+
+        if let Err(commit_err) = commit_result {
+            let mut rollback_errors: Vec<String> = Vec::new();
+
+            // 1. Remove newly-added files that did not exist before publication.
+            for rel in committed.iter().rev() {
+                if !backed_up.contains(rel)
+                    && let Err(e) = remove_file_with_retry(&dest.join(rel))
+                {
+                    rollback_errors.push(format!("remove newly added `{rel}`: {e}"));
+                }
+            }
+
+            // 2. Restore every overwritten or pruned file from backup to its exact prior bytes.
+            let mut restore_targets: BTreeSet<&str> = BTreeSet::new();
+            for rel in &committed {
+                if backed_up.contains(rel) {
+                    restore_targets.insert(rel.as_str());
+                }
+            }
+            for rel in &pruned {
+                if backed_up.contains(rel) {
+                    restore_targets.insert(rel.as_str());
+                }
+            }
+            for rel in restore_targets {
+                let live_path = dest.join(rel);
+                let backup_path = backup_dir.join(rel);
+                if let Some(p) = live_path.parent()
+                    && let Err(e) = fs::create_dir_all(p)
+                {
+                    rollback_errors.push(format!("recreate parent for `{rel}`: {e}"));
+                    continue;
+                }
+                if let Err(rename_err) = rename_with_retry(&backup_path, &live_path) {
+                    // Fallback to copy if rename hits a transient platform restriction.
+                    if let Err(copy_err) = fs::copy(&backup_path, &live_path) {
+                        rollback_errors.push(format!(
+                            "restore `{rel}` failed (rename: {rename_err}; copy: {copy_err})"
+                        ));
+                    }
+                }
+            }
+
+            // 3. Remove newly created empty subdirectories (deepest first), and
+            //    remove `dest` itself on a failed first build so zero partial state remains.
+            for dir in created_dirs.iter().rev() {
+                let _ = remove_dir_with_retry(dir);
+            }
+            if created_dest {
+                let _ = remove_dir_with_retry(&dest);
+            }
+
+            // 4. Clean up temporary staging/backup directory.
+            let _ = remove_ordinary_tree(&temp_root);
+
+            if rollback_errors.is_empty() {
+                return Err(commit_err);
+            }
+            return Err(io::Error::other(format!(
+                "{commit_err}; rollback encountered errors: {}",
+                rollback_errors.join("; ")
+            )));
         }
+
+        // Phase 4: Clean up temporary staging/backup state after successful commit.
+        remove_ordinary_tree(&temp_root)?;
         Ok(())
     }
 
     /// Attaches prebuilt actor runtime (`actor_wasm_runtime_core.wasm` for `"core"`
     /// bundles when available, otherwise `actor_wasm_runtime.wasm`) and
-    /// `fetch_broker_wasm.wasm` from `runtime_dir`, validates `\0asm` magic,
-    /// fails closed if a required runtime is missing, and updates
-    /// `manifest.json` digests consistently.
+    /// `fetch_broker_wasm.wasm` from `runtime_dir`, validates full static WASM
+    /// structure, exports, signatures, ABI version, and capability flags for
+    /// every role and profile BEFORE mutating the bundle, fails closed if any
+    /// runtime is missing or incompatible, and updates `manifest.json` digests
+    /// consistently.
     ///
     /// When `manifest.runtime.actor_modules` is populated (per-actor isolation),
     /// attaches every distinct actor runtime `.wasm` referenced across all actor
     /// modules (falling back from `actor_wasm_runtime_core.wasm` to
-    /// `actor_wasm_runtime.wasm` if the core binary is absent in `runtime_dir`)
-    /// and stamps the exact 64-hex SHA-256 digest onto each [`ActorModuleRef`].
+    /// `actor_wasm_runtime.wasm` for non-document actors if the core binary is
+    /// absent in `runtime_dir`) and stamps the exact 64-hex SHA-256 digest onto
+    /// each [`ActorModuleRef`].
     pub fn attach_runtime_dir(&mut self, runtime_dir: &Path) -> io::Result<()> {
-        let mut required_filenames: BTreeSet<String> = BTreeSet::new();
+        let is_per_actor = self.manifest.actor_isolation == Some(ActorIsolationMode::PerActor)
+            || self.manifest.dom_shell_features.has_per_actor_isolation;
+        let enable_ssr = self.manifest.dom_shell_features.has_hydration
+            || self.manifest.runtime.stream_swap.is_some();
+
+        let mut next_manifest = self.manifest.clone();
+        let mut required_roles: Vec<(String, WasmRuntimeRole)> = Vec::new();
         let mut dropped_core = false;
 
-        let broker_fname = local_runtime_filename(&self.manifest.runtime.broker_wasm)
+        let broker_fname = local_runtime_filename(&next_manifest.runtime.broker_wasm)
             .ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::InvalidInput,
                     format!(
                         "cannot resolve non-local broker runtime `{}` from --runtime-dir {}",
-                        self.manifest.runtime.broker_wasm,
+                        next_manifest.runtime.broker_wasm,
                         runtime_dir.display()
                     ),
                 )
             })?
             .to_owned();
-        required_filenames.insert(broker_fname);
+        required_roles.push((
+            broker_fname,
+            WasmRuntimeRole::Broker {
+                per_actor_isolation: is_per_actor,
+            },
+        ));
 
-        if let Some(modules) = self.manifest.runtime.actor_modules.as_mut() {
+        if let Some(modules) = next_manifest.runtime.actor_modules.as_mut() {
+            let all_core_named = modules
+                .iter()
+                .all(|m| local_runtime_filename(&m.wasm) == Some("actor_wasm_runtime_core.wasm"));
             for mod_ref in modules.iter_mut() {
                 let mut fname = local_runtime_filename(&mod_ref.wasm)
                     .ok_or_else(|| {
@@ -265,7 +1771,10 @@ impl WasmBundle {
                         )
                     })?
                     .to_owned();
-                if fname == "actor_wasm_runtime_core.wasm"
+                let actor_needs_doc = next_manifest.needs_doc_engine
+                    && (fname != "actor_wasm_runtime_core.wasm" || all_core_named);
+                if !actor_needs_doc
+                    && fname == "actor_wasm_runtime_core.wasm"
                     && !runtime_dir.join(&fname).is_file()
                     && runtime_dir.join("actor_wasm_runtime.wasm").is_file()
                 {
@@ -273,100 +1782,145 @@ impl WasmBundle {
                     fname = "actor_wasm_runtime.wasm".to_owned();
                     dropped_core = true;
                 }
-                required_filenames.insert(fname);
+                required_roles.push((
+                    fname,
+                    WasmRuntimeRole::Actor {
+                        needs_doc_engine: actor_needs_doc,
+                        enable_ssr,
+                        per_actor_isolation: is_per_actor,
+                    },
+                ));
             }
-            if !self.manifest.needs_doc_engine
-                && (self.manifest.runtime.actor_wasm == "./actor_wasm_runtime.wasm"
-                    || self.manifest.runtime.actor_wasm == "./actor_wasm_runtime_core.wasm")
+            if !next_manifest.needs_doc_engine
+                && (next_manifest.runtime.actor_wasm == "./actor_wasm_runtime.wasm"
+                    || next_manifest.runtime.actor_wasm == "./actor_wasm_runtime_core.wasm")
             {
                 if runtime_dir.join("actor_wasm_runtime_core.wasm").is_file() {
-                    self.manifest.runtime.actor_wasm = "./actor_wasm_runtime_core.wasm".to_owned();
-                    required_filenames.insert("actor_wasm_runtime_core.wasm".to_owned());
+                    next_manifest.runtime.actor_wasm = "./actor_wasm_runtime_core.wasm".to_owned();
+                    required_roles.push((
+                        "actor_wasm_runtime_core.wasm".to_owned(),
+                        WasmRuntimeRole::Actor {
+                            needs_doc_engine: false,
+                            enable_ssr,
+                            per_actor_isolation: is_per_actor,
+                        },
+                    ));
                 } else {
-                    self.manifest.runtime.actor_wasm = "./actor_wasm_runtime.wasm".to_owned();
-                    required_filenames.insert("actor_wasm_runtime.wasm".to_owned());
+                    next_manifest.runtime.actor_wasm = "./actor_wasm_runtime.wasm".to_owned();
+                    required_roles.push((
+                        "actor_wasm_runtime.wasm".to_owned(),
+                        WasmRuntimeRole::Actor {
+                            needs_doc_engine: false,
+                            enable_ssr,
+                            per_actor_isolation: is_per_actor,
+                        },
+                    ));
                     dropped_core = true;
                 }
-            } else if let Some(fname) = local_runtime_filename(&self.manifest.runtime.actor_wasm) {
-                required_filenames.insert(fname.to_owned());
+            } else if let Some(fname) = local_runtime_filename(&next_manifest.runtime.actor_wasm) {
+                required_roles.push((
+                    fname.to_owned(),
+                    WasmRuntimeRole::Actor {
+                        needs_doc_engine: next_manifest.needs_doc_engine,
+                        enable_ssr,
+                        per_actor_isolation: is_per_actor,
+                    },
+                ));
             }
         } else {
-            let actor_filename = if !self.manifest.needs_doc_engine
-                && (self.manifest.runtime.actor_wasm == "./actor_wasm_runtime.wasm"
-                    || self.manifest.runtime.actor_wasm == "./actor_wasm_runtime_core.wasm")
+            let actor_filename = if !next_manifest.needs_doc_engine
+                && (next_manifest.runtime.actor_wasm == "./actor_wasm_runtime.wasm"
+                    || next_manifest.runtime.actor_wasm == "./actor_wasm_runtime_core.wasm")
             {
                 if runtime_dir.join("actor_wasm_runtime_core.wasm").is_file() {
-                    self.manifest.runtime.actor_wasm = "./actor_wasm_runtime_core.wasm".to_owned();
+                    next_manifest.runtime.actor_wasm = "./actor_wasm_runtime_core.wasm".to_owned();
                     "actor_wasm_runtime_core.wasm".to_owned()
                 } else {
-                    self.manifest.runtime.actor_wasm = "./actor_wasm_runtime.wasm".to_owned();
+                    next_manifest.runtime.actor_wasm = "./actor_wasm_runtime.wasm".to_owned();
                     dropped_core = true;
                     "actor_wasm_runtime.wasm".to_owned()
                 }
             } else {
-                local_runtime_filename(&self.manifest.runtime.actor_wasm)
+                local_runtime_filename(&next_manifest.runtime.actor_wasm)
                     .ok_or_else(|| {
                         io::Error::new(
                             io::ErrorKind::InvalidInput,
                             format!(
                                 "cannot resolve non-local actor runtime `{}` from --runtime-dir {}",
-                                self.manifest.runtime.actor_wasm,
+                                next_manifest.runtime.actor_wasm,
                                 runtime_dir.display()
                             ),
                         )
                     })?
                     .to_owned()
             };
-            required_filenames.insert(actor_filename);
+            required_roles.push((
+                actor_filename,
+                WasmRuntimeRole::Actor {
+                    needs_doc_engine: next_manifest.needs_doc_engine,
+                    enable_ssr,
+                    per_actor_isolation: is_per_actor,
+                },
+            ));
         }
 
-        if dropped_core && !required_filenames.contains("actor_wasm_runtime_core.wasm") {
-            self.manifest
+        let mut loaded: BTreeMap<String, (Vec<u8>, String, ParsedWasmModule)> = BTreeMap::new();
+        for (filename, role) in &required_roles {
+            let src = runtime_dir.join(filename);
+            if !loaded.contains_key(filename) {
+                if !src.is_file() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!(
+                            "missing required WASM runtime `{filename}` in `{}` (provide all required runtimes via --runtime-dir or omit --runtime-dir to use a versioned runtime_catalog)",
+                            runtime_dir.display()
+                        ),
+                    ));
+                }
+                let bytes = fs::read(&src)?;
+                let parsed = parse_wasm_module(&bytes).map_err(|reason| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("invalid WASM binary `{}`: {reason}", src.display()),
+                    )
+                })?;
+                let sha256 = digest(&bytes);
+                loaded.insert(filename.clone(), (bytes, sha256, parsed));
+            }
+            let (_, _, parsed) = loaded.get(filename).expect("loaded runtime");
+            validate_parsed_wasm_role(parsed, *role, &src.display().to_string())
+                .map_err(|reason| io::Error::new(io::ErrorKind::InvalidData, reason))?;
+        }
+
+        if dropped_core && !loaded.contains_key("actor_wasm_runtime_core.wasm") {
+            next_manifest
                 .artifacts
                 .remove("actor_wasm_runtime_core.wasm");
-            self.binary_files.remove("actor_wasm_runtime_core.wasm");
         }
 
+        let mut next_binary_files = self.binary_files.clone();
+        if dropped_core && !loaded.contains_key("actor_wasm_runtime_core.wasm") {
+            next_binary_files.remove("actor_wasm_runtime_core.wasm");
+        }
         let mut digests: BTreeMap<String, String> = BTreeMap::new();
-        for filename in required_filenames {
-            let src = runtime_dir.join(&filename);
-            if !src.is_file() {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!(
-                        "missing required WASM runtime `{filename}` in `{}` (provide all required runtimes via --runtime-dir or omit --runtime-dir to use a versioned runtime_catalog)",
-                        runtime_dir.display()
-                    ),
-                ));
-            }
-            let bytes = fs::read(&src)?;
-            if !is_valid_wasm_magic(&bytes) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "invalid WASM binary `{}`: missing \\0asm header",
-                        src.display()
-                    ),
-                ));
-            }
-            let sha256 = digest(&bytes);
-            self.manifest.artifacts.insert(
+        for (filename, (bytes, sha256, _)) in loaded {
+            next_manifest.artifacts.insert(
                 filename.clone(),
                 ArtifactDigest {
                     bytes: bytes.len(),
                     sha256: sha256.clone(),
                 },
             );
-            self.binary_files.insert(filename.clone(), bytes);
+            next_binary_files.insert(filename.clone(), bytes);
             digests.insert(filename, sha256);
         }
 
-        if let Some(modules) = self.manifest.runtime.actor_modules.as_mut() {
+        if let Some(modules) = next_manifest.runtime.actor_modules.as_mut() {
             for mod_ref in modules.iter_mut() {
                 let fname = mod_ref.wasm.trim_start_matches("./");
                 let sha = digests
                     .get(fname)
-                    .or_else(|| self.manifest.artifacts.get(fname).map(|a| &a.sha256))
+                    .or_else(|| next_manifest.artifacts.get(fname).map(|a| &a.sha256))
                     .ok_or_else(|| {
                         io::Error::new(
                             io::ErrorKind::NotFound,
@@ -380,8 +1934,13 @@ impl WasmBundle {
             }
         }
 
-        self.manifest_json = serde_json::to_string_pretty(&self.manifest)
+        let next_manifest_json = serde_json::to_string_pretty(&next_manifest)
             .map_err(|e| io::Error::other(format!("manifest serialization failed: {e}")))?;
+
+        // Commit all updates atomically only after every runtime passed validation.
+        self.manifest = next_manifest;
+        self.binary_files = next_binary_files;
+        self.manifest_json = next_manifest_json;
         Ok(())
     }
 }
@@ -625,87 +2184,74 @@ fn resolve_broker_runtime_from_catalog<'a>(
 fn load_runtime_from_dir(
     runtime_dir: &Path,
     filename: &str,
-    cache: &mut BTreeMap<String, (Vec<u8>, String)>,
+    role: WasmRuntimeRole,
+    cache: &mut BTreeMap<String, (Vec<u8>, String, ParsedWasmModule)>,
     catalog: Option<&RuntimeCatalog>,
 ) -> Result<(usize, String), Diagnostic> {
-    if let Some((bytes, sha)) = cache.get(filename) {
-        return Ok((bytes.len(), sha.clone()));
-    }
     let path = runtime_dir.join(filename);
-    if !path.is_file() {
-        return Err(Diagnostic::new(
-            "WASM_RUNTIME_MISSING",
-            format!(
-                "missing required WASM runtime `{filename}` in `--runtime-dir={}`; build/copy the runtime binary into that directory or omit `--runtime-dir` to use a versioned `runtime_catalog`",
-                runtime_dir.display()
-            ),
-            0,
-            0,
-        ));
-    }
-    let bytes = fs::read(&path).map_err(|e| {
-        Diagnostic::new(
-            "WASM_RUNTIME_MISSING",
-            format!("failed to read WASM runtime `{}`: {e}", path.display()),
-            0,
-            0,
-        )
-    })?;
-    if !is_valid_wasm_magic(&bytes) {
-        return Err(Diagnostic::new(
-            "WASM_RUNTIME_INVALID",
-            format!(
-                "invalid WASM runtime `{}`: expected `\\0asm` WebAssembly binary header",
-                path.display()
-            ),
-            0,
-            0,
-        ));
-    }
-    let sha256 = digest(&bytes);
-    if let Some(cat) = catalog {
-        for entry in [
-            cat.actor_core.as_ref(),
-            cat.actor_full.as_ref(),
-            cat.broker.as_ref(),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            if entry.filename == filename && (entry.sha256 != sha256 || entry.bytes != bytes.len())
+    if !cache.contains_key(filename) {
+        if !path.is_file() {
+            return Err(Diagnostic::new(
+                "WASM_RUNTIME_MISSING",
+                format!(
+                    "missing required WASM runtime `{filename}` in `--runtime-dir={}`; build/copy the runtime binary into that directory or omit `--runtime-dir` to use a versioned `runtime_catalog`",
+                    runtime_dir.display()
+                ),
+                0,
+                0,
+            ));
+        }
+        let bytes = fs::read(&path).map_err(|e| {
+            Diagnostic::new(
+                "WASM_RUNTIME_MISSING",
+                format!("failed to read WASM runtime `{}`: {e}", path.display()),
+                0,
+                0,
+            )
+        })?;
+        let parsed = parse_wasm_module(&bytes).map_err(|reason| {
+            Diagnostic::new(
+                "WASM_RUNTIME_INVALID",
+                format!("invalid WASM runtime `{}`: {reason}", path.display()),
+                0,
+                0,
+            )
+        })?;
+        let sha256 = digest(&bytes);
+        if let Some(cat) = catalog {
+            for entry in [
+                cat.actor_core.as_ref(),
+                cat.actor_full.as_ref(),
+                cat.broker.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
             {
-                return Err(Diagnostic::new(
-                    "WASM_RUNTIME_PIN_CONFLICT",
-                    format!(
-                        "runtime `{filename}` in `--runtime-dir={}` (sha256={sha256}, {} B) conflicts with runtime_catalog pin (sha256={}, {} B)",
-                        runtime_dir.display(),
-                        bytes.len(),
-                        entry.sha256,
-                        entry.bytes
-                    ),
-                    0,
-                    0,
-                ));
+                if entry.filename == filename
+                    && (entry.sha256 != sha256 || entry.bytes != bytes.len())
+                {
+                    return Err(Diagnostic::new(
+                        "WASM_RUNTIME_PIN_CONFLICT",
+                        format!(
+                            "runtime `{filename}` in `--runtime-dir={}` (sha256={sha256}, {} B) conflicts with runtime_catalog pin (sha256={}, {} B)",
+                            runtime_dir.display(),
+                            bytes.len(),
+                            entry.sha256,
+                            entry.bytes
+                        ),
+                        0,
+                        0,
+                    ));
+                }
             }
         }
+        cache.insert(filename.to_owned(), (bytes, sha256, parsed));
     }
-    let len = bytes.len();
-    cache.insert(filename.to_owned(), (bytes, sha256.clone()));
-    Ok((len, sha256))
-}
 
-fn write_portable_file(root: &Path, rel: &str, bytes: &[u8]) -> io::Result<()> {
-    if !portable_path(rel) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("non-portable artifact path `{rel}`"),
-        ));
-    }
-    let path = root.join(rel);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(path, bytes)
+    let (bytes, sha256, parsed) = cache.get(filename).expect("cached runtime entry");
+    validate_parsed_wasm_role(parsed, role, &path.display().to_string())
+        .map_err(|reason| Diagnostic::new("WASM_RUNTIME_INVALID", reason, 0, 0))?;
+    Ok((bytes.len(), sha256.clone()))
 }
 
 /// Emits compiled CSS matching `crate::backends::web::css::emit(checked, "")`
@@ -1258,8 +2804,14 @@ fn emit_bundle_scoped(
         validate_runtime_catalog(catalog)?;
     }
 
+    let is_per_actor = actor_isolation == ActorIsolationMode::PerActor;
+    let doc_engine_index = actor_modules
+        .as_ref()
+        .map(|_| DocEngineIndex::new(checked, &derived));
+
     if let Some(runtime_dir) = &options.runtime_dir {
-        let mut loaded_cache: BTreeMap<String, (Vec<u8>, String)> = BTreeMap::new();
+        let mut loaded_cache: BTreeMap<String, (Vec<u8>, String, ParsedWasmModule)> =
+            BTreeMap::new();
         let broker_fname = local_runtime_filename(&options.broker_wasm_url).ok_or_else(|| {
             Diagnostic::new(
                 "WASM_RUNTIME_MISSING",
@@ -1275,6 +2827,9 @@ fn emit_bundle_scoped(
         let (broker_len, broker_sha) = load_runtime_from_dir(
             runtime_dir,
             broker_fname,
+            WasmRuntimeRole::Broker {
+                per_actor_isolation: is_per_actor,
+            },
             &mut loaded_cache,
             options.runtime_catalog.as_ref(),
         )?;
@@ -1288,10 +2843,18 @@ fn emit_bundle_scoped(
         )?;
 
         if let Some(modules) = actor_modules.as_mut() {
+            let doc_index = doc_engine_index
+                .as_ref()
+                .expect("doc_engine_index built for per-actor modules");
             let mut saw_full = false;
             let mut saw_core = false;
             for mod_ref in modules.iter_mut() {
-                let needs_doc = actor_needs_doc_engine(checked, &derived, mod_ref.actor_idx);
+                let needs_doc = actor_needs_doc_engine_with_index(
+                    checked,
+                    &derived,
+                    mod_ref.actor_idx,
+                    doc_index,
+                );
                 let (selected_url, selected_fname) = if options.actor_wasm_url
                     == "./actor_wasm_runtime.wasm"
                 {
@@ -1358,6 +2921,11 @@ fn emit_bundle_scoped(
                 let (rt_len, rt_sha) = load_runtime_from_dir(
                     runtime_dir,
                     selected_fname,
+                    WasmRuntimeRole::Actor {
+                        needs_doc_engine: needs_doc,
+                        enable_ssr: options.enable_ssr,
+                        per_actor_isolation: is_per_actor,
+                    },
                     &mut loaded_cache,
                     options.runtime_catalog.as_ref(),
                 )?;
@@ -1375,17 +2943,16 @@ fn emit_bundle_scoped(
                 resolved_actor_wasm = "./actor_wasm_runtime_core.wasm".to_owned();
             }
         } else {
+            let needs_doc = dom_shell_features.needs_doc_engine();
             let selected_fname = if options.actor_wasm_url == "./actor_wasm_runtime.wasm" {
-                if !dom_shell_features.needs_doc_engine()
-                    && runtime_dir.join("actor_wasm_runtime_core.wasm").is_file()
-                {
+                if !needs_doc && runtime_dir.join("actor_wasm_runtime_core.wasm").is_file() {
                     resolved_actor_wasm = "./actor_wasm_runtime_core.wasm".to_owned();
                     "actor_wasm_runtime_core.wasm"
                 } else if runtime_dir.join("actor_wasm_runtime.wasm").is_file() {
                     resolved_actor_wasm = "./actor_wasm_runtime.wasm".to_owned();
                     "actor_wasm_runtime.wasm"
                 } else {
-                    let missing = if dom_shell_features.needs_doc_engine() {
+                    let missing = if needs_doc {
                         "actor_wasm_runtime.wasm"
                     } else {
                         "actor_wasm_runtime_core.wasm (or compatible actor_wasm_runtime.wasm)"
@@ -1413,8 +2980,7 @@ fn emit_bundle_scoped(
                         0,
                     )
                 })?;
-                if dom_shell_features.needs_doc_engine() && fname == "actor_wasm_runtime_core.wasm"
-                {
+                if needs_doc && fname == "actor_wasm_runtime_core.wasm" {
                     return Err(Diagnostic::new(
                         "WASM_RUNTIME_MISSING",
                         "application requires the full document-engine runtime `actor_wasm_runtime.wasm`, not core-only `actor_wasm_runtime_core.wasm`",
@@ -1428,6 +2994,11 @@ fn emit_bundle_scoped(
             let (rt_len, rt_sha) = load_runtime_from_dir(
                 runtime_dir,
                 selected_fname,
+                WasmRuntimeRole::Actor {
+                    needs_doc_engine: needs_doc,
+                    enable_ssr: options.enable_ssr,
+                    per_actor_isolation: is_per_actor,
+                },
                 &mut loaded_cache,
                 options.runtime_catalog.as_ref(),
             )?;
@@ -1440,7 +3011,7 @@ fn emit_bundle_scoped(
             )?;
         }
 
-        for (filename, (bytes, _)) in loaded_cache {
+        for (filename, (bytes, _, _)) in loaded_cache {
             binary_files.insert(filename, bytes);
         }
     } else {
@@ -1466,10 +3037,18 @@ fn emit_bundle_scoped(
         )?;
 
         if let Some(modules) = actor_modules.as_mut() {
+            let doc_index = doc_engine_index
+                .as_ref()
+                .expect("doc_engine_index built for per-actor modules");
             let mut saw_full = false;
             let mut saw_core = false;
             for mod_ref in modules.iter_mut() {
-                let needs_doc = actor_needs_doc_engine(checked, &derived, mod_ref.actor_idx);
+                let needs_doc = actor_needs_doc_engine_with_index(
+                    checked,
+                    &derived,
+                    mod_ref.actor_idx,
+                    doc_index,
+                );
                 let (mod_url, entry) = resolve_actor_runtime_from_catalog(
                     &options.actor_wasm_url,
                     needs_doc,
@@ -2107,12 +3686,12 @@ app "PerActorIsolationBundle" {
             std::env::temp_dir().join(format!("wodget_s4_rt_both_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp_dir);
         fs::create_dir_all(&tmp_dir).expect("create tmp runtime dir");
-        let full_bytes = b"\0asm\x01\0\0\0FULL_RUNTIME_STUB";
-        let core_bytes = b"\0asm\x01\0\0\0CORE_RUNTIME_STUB";
-        let broker_bytes = b"\0asm\x01\0\0\0BROKER_RUNTIME_STUB";
-        fs::write(tmp_dir.join("actor_wasm_runtime.wasm"), full_bytes).unwrap();
-        fs::write(tmp_dir.join("actor_wasm_runtime_core.wasm"), core_bytes).unwrap();
-        fs::write(tmp_dir.join("fetch_broker_wasm.wasm"), broker_bytes).unwrap();
+        let full_bytes = synthetic_full_actor_wasm(b"FULL_RUNTIME_STUB");
+        let core_bytes = synthetic_core_actor_wasm(b"CORE_RUNTIME_STUB");
+        let broker_bytes = synthetic_broker_wasm(1, true, &[], &[], b"BROKER_RUNTIME_STUB");
+        fs::write(tmp_dir.join("actor_wasm_runtime.wasm"), &full_bytes).unwrap();
+        fs::write(tmp_dir.join("actor_wasm_runtime_core.wasm"), &core_bytes).unwrap();
+        fs::write(tmp_dir.join("fetch_broker_wasm.wasm"), &broker_bytes).unwrap();
 
         isolated
             .attach_runtime_dir(&tmp_dir)
@@ -2136,9 +3715,9 @@ app "PerActorIsolationBundle" {
             .actor_modules
             .as_ref()
             .expect("actor_modules after attach");
-        assert_eq!(mods_after[0].sha256, digest(full_bytes));
-        assert_eq!(mods_after[1].sha256, digest(core_bytes));
-        assert_eq!(mods_after[2].sha256, digest(core_bytes));
+        assert_eq!(mods_after[0].sha256, digest(&full_bytes));
+        assert_eq!(mods_after[1].sha256, digest(&core_bytes));
+        assert_eq!(mods_after[2].sha256, digest(&core_bytes));
         assert_eq!(mods_after[0].sha256.len(), 64);
         assert_eq!(mods_after[1].sha256.len(), 64);
 
@@ -2147,8 +3726,8 @@ app "PerActorIsolationBundle" {
             std::env::temp_dir().join(format!("wodget_s4_rt_full_only_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp_full_only);
         fs::create_dir_all(&tmp_full_only).expect("create tmp full-only dir");
-        fs::write(tmp_full_only.join("actor_wasm_runtime.wasm"), full_bytes).unwrap();
-        fs::write(tmp_full_only.join("fetch_broker_wasm.wasm"), broker_bytes).unwrap();
+        fs::write(tmp_full_only.join("actor_wasm_runtime.wasm"), &full_bytes).unwrap();
+        fs::write(tmp_full_only.join("fetch_broker_wasm.wasm"), &broker_bytes).unwrap();
 
         let fallback_bundle = emit_bundle(
             &checked,
@@ -2169,7 +3748,7 @@ app "PerActorIsolationBundle" {
             .expect("fallback actor_modules");
         for m in fallback_mods {
             assert_eq!(m.wasm, "./actor_wasm_runtime.wasm");
-            assert_eq!(m.sha256, digest(full_bytes));
+            assert_eq!(m.sha256, digest(&full_bytes));
         }
     }
 
@@ -2563,7 +4142,7 @@ app "Phase45TwoActor" {
         // Missing broker fails closed with WASM_RUNTIME_MISSING.
         fs::write(
             bad_rt_dir.join("actor_wasm_runtime_core.wasm"),
-            b"\0asm\x01\0\0\0CORE",
+            synthetic_core_actor_wasm(b"CORE"),
         )
         .unwrap();
         let err_missing_broker = emit_bundle(
@@ -2687,5 +4266,1122 @@ app "Phase45OneActor" {
         );
 
         let _ = fs::remove_dir_all(&pub_dir);
+    }
+
+    // ------------------------------------------------------------------------
+    // Synthetic WebAssembly 1.0 binary builder for static validator tests
+    // ------------------------------------------------------------------------
+
+    fn push_uleb128(out: &mut Vec<u8>, mut val: u32) {
+        loop {
+            let mut byte = (val & 0x7F) as u8;
+            val >>= 7;
+            if val != 0 {
+                byte |= 0x80;
+            }
+            out.push(byte);
+            if val == 0 {
+                break;
+            }
+        }
+    }
+
+    fn push_sleb128(out: &mut Vec<u8>, mut val: i32) {
+        loop {
+            let byte = (val & 0x7F) as u8;
+            val >>= 7;
+            let done = (val == 0 && (byte & 0x40) == 0) || (val == -1 && (byte & 0x40) != 0);
+            if done {
+                out.push(byte);
+                break;
+            }
+            out.push(byte | 0x80);
+        }
+    }
+
+    fn push_wasm_name(out: &mut Vec<u8>, name: &str) {
+        push_uleb128(out, name.len() as u32);
+        out.extend_from_slice(name.as_bytes());
+    }
+
+    fn push_wasm_section(out: &mut Vec<u8>, id: u8, payload: &[u8]) {
+        out.push(id);
+        push_uleb128(out, payload.len() as u32);
+        out.extend_from_slice(payload);
+    }
+
+    type SyntheticExportSpec<'a> = (&'a str, &'a [u8], &'a [u8], Option<i32>);
+
+    /// Builds a valid WebAssembly 1.0 module with one WASI function import (to
+    /// exercise non-zero imported function index offsets just like real
+    /// `wasm32-wasip1` binaries), optional `memory` export, typed function
+    /// exports with deterministic constant bodies, and an optional custom tag.
+    fn build_synthetic_wasm(
+        exports: &[SyntheticExportSpec<'_>],
+        export_memory: bool,
+        custom_tag: &[u8],
+    ) -> Vec<u8> {
+        // Deduplicate function types: type 0 is WASI import (i32) -> ().
+        let mut types: Vec<(Vec<u8>, Vec<u8>)> = vec![(vec![WASM_VALTYPE_I32], vec![])];
+        let mut defined_type_indices: Vec<u32> = Vec::with_capacity(exports.len());
+        for (_, params, results, _) in exports {
+            let key = (params.to_vec(), results.to_vec());
+            let idx = if let Some(pos) = types.iter().position(|t| *t == key) {
+                pos as u32
+            } else {
+                types.push(key);
+                (types.len() - 1) as u32
+            };
+            defined_type_indices.push(idx);
+        }
+
+        let mut wasm = vec![0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];
+
+        // Section 1: Type
+        let mut type_sec = Vec::new();
+        push_uleb128(&mut type_sec, types.len() as u32);
+        for (params, results) in &types {
+            type_sec.push(0x60);
+            push_uleb128(&mut type_sec, params.len() as u32);
+            type_sec.extend_from_slice(params);
+            push_uleb128(&mut type_sec, results.len() as u32);
+            type_sec.extend_from_slice(results);
+        }
+        push_wasm_section(&mut wasm, 1, &type_sec);
+
+        // Section 2: Import (1 WASI func import so defined funcs start at index 1)
+        let mut imp_sec = Vec::new();
+        push_uleb128(&mut imp_sec, 1);
+        push_wasm_name(&mut imp_sec, "wasi_snapshot_preview1");
+        push_wasm_name(&mut imp_sec, "proc_exit");
+        imp_sec.push(0x00); // func
+        push_uleb128(&mut imp_sec, 0); // type 0
+        push_wasm_section(&mut wasm, 2, &imp_sec);
+
+        // Section 3: Function
+        let mut func_sec = Vec::new();
+        push_uleb128(&mut func_sec, defined_type_indices.len() as u32);
+        for &tidx in &defined_type_indices {
+            push_uleb128(&mut func_sec, tidx);
+        }
+        push_wasm_section(&mut wasm, 3, &func_sec);
+
+        // Section 5: Memory (1 page minimum)
+        let mut mem_sec = Vec::new();
+        push_uleb128(&mut mem_sec, 1);
+        mem_sec.push(0x00);
+        push_uleb128(&mut mem_sec, 1);
+        push_wasm_section(&mut wasm, 5, &mem_sec);
+
+        // Section 7: Export
+        let mut exp_sec = Vec::new();
+        let exp_count = exports.len() + usize::from(export_memory);
+        push_uleb128(&mut exp_sec, exp_count as u32);
+        if export_memory {
+            push_wasm_name(&mut exp_sec, "memory");
+            exp_sec.push(0x02); // memory
+            push_uleb128(&mut exp_sec, 0);
+        }
+        for (i, (name, _, _, _)) in exports.iter().enumerate() {
+            push_wasm_name(&mut exp_sec, name);
+            exp_sec.push(0x00); // func
+            push_uleb128(&mut exp_sec, (i + 1) as u32); // +1 for the WASI import
+        }
+        push_wasm_section(&mut wasm, 7, &exp_sec);
+
+        // Section 10: Code
+        let mut code_sec = Vec::new();
+        push_uleb128(&mut code_sec, exports.len() as u32);
+        for (_, _, results, ret_const) in exports {
+            let mut body = Vec::new();
+            push_uleb128(&mut body, 0); // 0 local declarations
+            if let Some(v) = ret_const {
+                body.push(0x41); // i32.const
+                push_sleb128(&mut body, *v);
+            } else if *results == [WASM_VALTYPE_I32] {
+                body.push(0x41); // i32.const 0
+                push_sleb128(&mut body, 0);
+            } else if *results == [WASM_VALTYPE_I64] {
+                body.push(0x42); // i64.const 0
+                body.push(0x00);
+            }
+            body.push(0x0B); // end
+            push_uleb128(&mut code_sec, body.len() as u32);
+            code_sec.extend_from_slice(&body);
+        }
+        push_wasm_section(&mut wasm, 10, &code_sec);
+
+        // Optional custom section to differentiate digests across stubs
+        if !custom_tag.is_empty() {
+            let mut custom = Vec::new();
+            push_wasm_name(&mut custom, "wodget_test_tag");
+            custom.extend_from_slice(custom_tag);
+            push_wasm_section(&mut wasm, 0, &custom);
+        }
+
+        wasm
+    }
+
+    fn synthetic_actor_wasm(
+        abi: i32,
+        cap_flags: u32,
+        omit_exports: &[&str],
+        sig_overrides: &[(&str, &[u8], &[u8])],
+        export_memory: bool,
+        custom_tag: &[u8],
+    ) -> Vec<u8> {
+        const P0: &[u8] = &[];
+        const P1: &[u8] = &[WASM_VALTYPE_I32];
+        const P2: &[u8] = &[WASM_VALTYPE_I32, WASM_VALTYPE_I32];
+        const R1: &[u8] = &[WASM_VALTYPE_I32];
+
+        let all_exports: Vec<SyntheticExportSpec<'_>> = vec![
+            ("actor_abi_version", P0, R1, Some(abi)),
+            ("actor_capabilities_flags", P0, R1, Some(cap_flags as i32)),
+            ("actor_input_ptr", P1, R1, Some(0)),
+            ("actor_output_ptr", P0, R1, Some(0)),
+            ("actor_output_len", P0, R1, Some(0)),
+            ("actor_load_program", P1, R1, Some(0)),
+            ("actor_set_isolated_actor", P1, R1, Some(0)),
+            ("actor_bind_isolated_actor", P2, R1, Some(0)),
+            ("actor_load_program_for_actor", P2, R1, Some(0)),
+            ("actor_set_dom_prefix", P1, R1, Some(0)),
+            ("actor_mount", P0, R1, Some(0)),
+            ("actor_set_ssr_context", P1, R1, Some(0)),
+            ("actor_mount_ssr", P0, R1, Some(0)),
+            ("actor_hydrate_prepare", P0, R1, Some(0)),
+            ("actor_hydrate", P0, R1, Some(0)),
+            ("actor_dispatch_event", P1, R1, Some(0)),
+            ("actor_deliver_response", P1, R1, Some(0)),
+            ("actor_deliver_tagged_response", P1, R1, Some(0)),
+            ("actor_deliver_error", P1, R1, Some(0)),
+            ("actor_deliver_store_update", P1, R1, Some(0)),
+            ("actor_deliver_store_update_batch", P1, R1, Some(0)),
+            ("actor_deliver_invalidation", P1, R1, Some(0)),
+            ("actor_cancel", P1, R1, Some(0)),
+            ("actor_stream_complete", P1, R1, Some(0)),
+            ("actor_doc_call", P1, R1, Some(0)),
+            ("actor_dispose", P0, R1, Some(0)),
+        ];
+
+        let mut filtered: Vec<SyntheticExportSpec<'_>> = Vec::new();
+        for (name, p, r, val) in all_exports {
+            if omit_exports.contains(&name) {
+                continue;
+            }
+            if let Some(&(_, op, or)) = sig_overrides.iter().find(|(n, _, _)| *n == name) {
+                filtered.push((name, op, or, None));
+            } else {
+                filtered.push((name, p, r, val));
+            }
+        }
+        build_synthetic_wasm(&filtered, export_memory, custom_tag)
+    }
+
+    fn synthetic_core_actor_wasm(tag: &[u8]) -> Vec<u8> {
+        synthetic_actor_wasm(
+            1,
+            ACTOR_CAP_NEEDS_WIR | ACTOR_CAP_SSR_HTML | ACTOR_CAP_HYDRATE | ACTOR_CAP_ISOLATED_BIND,
+            &[],
+            &[],
+            true,
+            tag,
+        )
+    }
+
+    fn synthetic_full_actor_wasm(tag: &[u8]) -> Vec<u8> {
+        synthetic_actor_wasm(
+            1,
+            ACTOR_CAP_NEEDS_WIR
+                | ACTOR_CAP_SSR_HTML
+                | ACTOR_CAP_HYDRATE
+                | ACTOR_CAP_DOC_ENGINE
+                | ACTOR_CAP_ISOLATED_BIND,
+            &[],
+            &[],
+            true,
+            tag,
+        )
+    }
+
+    fn synthetic_broker_wasm(
+        abi: i32,
+        include_isolation: bool,
+        omit_exports: &[&str],
+        sig_overrides: &[(&str, &[u8], &[u8])],
+        custom_tag: &[u8],
+    ) -> Vec<u8> {
+        const P0: &[u8] = &[];
+        const P1: &[u8] = &[WASM_VALTYPE_I32];
+        const R1: &[u8] = &[WASM_VALTYPE_I32];
+
+        let mut all_exports: Vec<SyntheticExportSpec<'_>> = vec![
+            ("broker_abi_version", P0, R1, Some(abi)),
+            ("broker_input_ptr", P1, R1, Some(0)),
+            ("broker_neutral_input_ptr", P1, R1, Some(0)),
+            ("broker_output_ptr", P0, R1, Some(0)),
+            ("broker_output_len", P0, R1, Some(0)),
+            ("broker_frame_count", P0, R1, Some(0)),
+            ("broker_reset", P0, R1, Some(0)),
+            ("broker_init", P1, R1, Some(0)),
+            ("broker_check_plan", P1, R1, Some(0)),
+            ("broker_step", P1, R1, Some(0)),
+            ("broker_check_data", P1, R1, Some(0)),
+            ("broker_admit_dispatch", P1, R1, Some(0)),
+            ("broker_execute_trace", P1, R1, Some(0)),
+            ("broker_evaluate_neutral_response", P1, R1, Some(0)),
+            ("broker_validate_credentials", P1, R1, Some(0)),
+            ("broker_admit_host_op", P1, R1, Some(0)),
+            ("broker_validate_slot_table", P1, R1, Some(0)),
+            ("broker_admit_dom_op", P1, R1, Some(0)),
+            ("broker_admit_capability_pin", P1, R1, Some(0)),
+        ];
+        if include_isolation {
+            all_exports.extend([
+                ("broker_check_relay_coverage", P1, R1, Some(0)),
+                ("broker_check_routing_tables_covered", P1, R1, Some(0)),
+                ("broker_init_relays", P1, R1, Some(0)),
+                ("broker_retire_actor", P1, R1, Some(0)),
+                ("broker_begin_relay_drain", P0, R1, Some(0)),
+                ("broker_route_store_write", P1, R1, Some(0)),
+                ("broker_route_store_write_batch", P1, R1, Some(0)),
+                ("broker_route_invalidation", P1, R1, Some(0)),
+            ]);
+        }
+
+        let mut filtered: Vec<SyntheticExportSpec<'_>> = Vec::new();
+        for (name, p, r, val) in all_exports {
+            if omit_exports.contains(&name) {
+                continue;
+            }
+            if let Some(&(_, op, or)) = sig_overrides.iter().find(|(n, _, _)| *n == name) {
+                filtered.push((name, op, or, None));
+            } else {
+                filtered.push((name, p, r, val));
+            }
+        }
+        build_synthetic_wasm(&filtered, true, custom_tag)
+    }
+
+    fn snapshot_dir_digests(dir: &Path) -> BTreeMap<String, (usize, String)> {
+        let mut out = BTreeMap::new();
+        if !dir.exists() {
+            return out;
+        }
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if path.is_file() {
+                let bytes = fs::read(&path).unwrap();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                out.insert(name, (bytes.len(), digest(&bytes)));
+            }
+        }
+        out
+    }
+
+    fn assert_no_temp_publish_dirs(parent: &Path) {
+        if !parent.exists() {
+            return;
+        }
+        for entry in fs::read_dir(parent).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.starts_with(".wodget-wasm-pub-"),
+                "leaked temporary publication directory `{name}` in {}",
+                parent.display()
+            );
+        }
+    }
+
+    fn verify_live_bundle_loadable(dir: &Path) -> WasmManifest {
+        let raw = fs::read_to_string(dir.join("manifest.json")).expect("read live manifest.json");
+        let manifest: WasmManifest =
+            serde_json::from_str(&raw).expect("live manifest.json must remain valid WasmManifest");
+        for (rel, expected) in &manifest.artifacts {
+            if rel.ends_with(".wasm") && !dir.join(rel).exists() {
+                continue;
+            }
+            let bytes = fs::read(dir.join(rel))
+                .unwrap_or_else(|e| panic!("missing live artifact `{rel}`: {e}"));
+            assert_eq!(
+                bytes.len(),
+                expected.bytes,
+                "byte length mismatch for live `{rel}`"
+            );
+            assert_eq!(
+                digest(&bytes),
+                expected.sha256,
+                "sha256 mismatch for live `{rel}`"
+            );
+        }
+        manifest
+    }
+
+    #[test]
+    fn finding3_staged_publication_preserves_prior_bundle_on_faults_and_protects_user_files() {
+        let two_actor_src = r#"
+app "Finding3TwoActor" {
+  layout workspace;
+  data Shared { note: text = "init"; }
+  capability write_note writes Shared.note;
+  actor writer {
+    uses write_note;
+    action send() { invoke write_note("hello"); }
+    view { <button on:click={send()}>{"Send"}</button> }
+  }
+  actor reader {
+    reads Shared;
+    view { <p>{Shared.note}</p> }
+  }
+}
+"#;
+        let two_actor_policy = Policy::from_json(
+            r#"{
+  "schema_version": 3,
+  "data": { "Shared": { "fields": { "note": "text" } } },
+  "capabilities": { "write_note": { "store": "Shared", "field": "note" } },
+  "operations": {},
+  "providers": {},
+  "actors": {
+    "writer": { "reads": [], "uses": ["write_note"] },
+    "reader": { "reads": ["Shared"], "uses": [] }
+  }
+}"#,
+        )
+        .unwrap();
+        let two_prog = parser::parse(two_actor_src).unwrap();
+        let two_checked = check_profile(&two_prog, &two_actor_policy, Profile::Legacy).unwrap();
+
+        let one_actor_src = r#"
+app "Finding3OneActor" {
+  layout workspace;
+  actor solo {
+    state msg: text = "solo-gen2";
+    view { <p>{msg}</p> }
+  }
+}
+"#;
+        let one_prog = parser::parse(one_actor_src).unwrap();
+        let one_pol = minimal_policy(&one_prog);
+        let one_checked = check_profile(&one_prog, &one_pol, Profile::Legacy).unwrap();
+
+        let iso2 = emit_bundle(
+            &two_checked,
+            Some(&two_actor_policy),
+            &WasmEmitOptions {
+                enable_ssr: true,
+                ..WasmEmitOptions::default()
+            },
+        )
+        .unwrap();
+        let iso1 = emit_bundle(&one_checked, Some(&one_pol), &WasmEmitOptions::default()).unwrap();
+        let shared = emit_bundle(
+            &two_checked,
+            Some(&two_actor_policy),
+            &WasmEmitOptions {
+                per_actor_isolation: false,
+                ..WasmEmitOptions::default()
+            },
+        )
+        .unwrap();
+        let embed1 = emit_bundle(
+            &one_checked,
+            Some(&one_pol),
+            &WasmEmitOptions {
+                embed: true,
+                ..WasmEmitOptions::default()
+            },
+        )
+        .unwrap();
+
+        let root = std::env::temp_dir().join(format!("wodget_finding3_pub_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        // 1. Failed FIRST builds must leave zero partial files and zero destination directory.
+        let first_dir = root.join("first-build");
+        let err_stage = iso2
+            .write_to_with_fault(&first_dir, Some(&PublishFault::Stage("actor-1.wir".into())))
+            .expect_err("injected stage fault on first build must fail");
+        assert!(err_stage.to_string().contains("injected staging failure"));
+        assert!(
+            !first_dir.exists(),
+            "failed staging on first build must not create destination directory"
+        );
+        assert_no_temp_publish_dirs(&root);
+
+        let err_replace_later = iso2
+            .write_to_with_fault(
+                &first_dir,
+                Some(&PublishFault::Replace("actor-1.wir".into())),
+            )
+            .expect_err("injected replacement fault on later slice on first build must fail");
+        assert!(
+            err_replace_later
+                .to_string()
+                .contains("injected replacement failure")
+        );
+        assert!(
+            !first_dir.exists(),
+            "failed replacement on later slice during first build must leave zero partial files"
+        );
+        assert_no_temp_publish_dirs(&root);
+
+        // 2. Successful first build + unrelated user files (including `actor-01.wir`!).
+        let live_dir = root.join("live-bundle");
+        iso2.write_to(&live_dir)
+            .expect("initial isolated 2-actor publish");
+        assert_no_temp_publish_dirs(&root);
+        fs::write(live_dir.join("actor-01.wir"), b"USER_ACTOR_01_WIR").unwrap();
+        fs::write(live_dir.join("actor-99.wir"), b"USER_ACTOR_99_WIR").unwrap();
+        fs::write(live_dir.join("notes.txt"), b"KEEP_NOTES").unwrap();
+
+        let before_iso2 = snapshot_dir_digests(&live_dir);
+        let manifest_before = verify_live_bundle_loadable(&live_dir);
+        assert_eq!(manifest_before.actor_count, 2);
+        assert!(live_dir.join("stream-swap.mjs").is_file());
+
+        // 3. Inject failures across staging, backup, replacement (later slice & manifest),
+        //    and cleanup (pruning stale actor-1.wir & stream-swap.mjs):
+        //    EVERY failure must preserve exact prior digests, loadability, and user files.
+        for fault in [
+            PublishFault::Stage("actor-0.wir".into()),
+            PublishFault::Backup("dom-shell.mjs".into()),
+            PublishFault::Replace("dom-shell.mjs".into()),
+            PublishFault::Replace("manifest.json".into()),
+            PublishFault::Cleanup("actor-1.wir".into()),
+            PublishFault::Cleanup("stream-swap.mjs".into()),
+            PublishFault::Cleanup("__temp__".into()),
+        ] {
+            let err = iso1
+                .write_to_with_fault(&live_dir, Some(&fault))
+                .expect_err("injected fault must fail closed");
+            assert!(
+                err.to_string().contains("injected"),
+                "unexpected error for {fault:?}: {err}"
+            );
+            assert_eq!(
+                snapshot_dir_digests(&live_dir),
+                before_iso2,
+                "live bundle digests changed after rollback of {fault:?}"
+            );
+            let m = verify_live_bundle_loadable(&live_dir);
+            assert_eq!(m.actor_count, 2);
+            assert_eq!(
+                fs::read(live_dir.join("actor-01.wir")).unwrap(),
+                b"USER_ACTOR_01_WIR"
+            );
+            assert_eq!(
+                fs::read(live_dir.join("actor-99.wir")).unwrap(),
+                b"USER_ACTOR_99_WIR"
+            );
+            assert_no_temp_publish_dirs(&root);
+        }
+
+        // 4. Replacement fault on a LATER slice (`actor-1.wir`) when overwriting shared -> isolated
+        //    AND cleanup fault on stale `app.wir`.
+        shared.write_to(&live_dir).expect("switch iso2 -> shared");
+        assert!(live_dir.join("app.wir").is_file());
+        assert!(!live_dir.join("actor-0.wir").exists());
+        assert!(!live_dir.join("actor-1.wir").exists());
+        assert!(!live_dir.join("stream-swap.mjs").exists());
+        assert_eq!(
+            fs::read(live_dir.join("actor-01.wir")).unwrap(),
+            b"USER_ACTOR_01_WIR",
+            "user file actor-01.wir must never be pruned by filename pattern"
+        );
+        let before_shared = snapshot_dir_digests(&live_dir);
+
+        for fault in [
+            PublishFault::Replace("actor-1.wir".into()),
+            PublishFault::Cleanup("app.wir".into()),
+        ] {
+            iso2.write_to_with_fault(&live_dir, Some(&fault))
+                .expect_err("shared -> isolated fault must fail");
+            assert_eq!(
+                snapshot_dir_digests(&live_dir),
+                before_shared,
+                "shared bundle must be fully restored after {fault:?}"
+            );
+            assert!(live_dir.join("app.wir").is_file());
+            assert!(!live_dir.join("actor-0.wir").exists());
+            assert!(!live_dir.join("actor-1.wir").exists());
+            verify_live_bundle_loadable(&live_dir);
+            assert_no_temp_publish_dirs(&root);
+        }
+
+        // 5. Successful transitions: shared -> iso2 -> iso1 (shrink) -> embed1 (prunes index.html)
+        //    -> same-mode replacement; always preserving actor-01.wir & actor-99.wir.
+        iso2.write_to(&live_dir).unwrap();
+        assert!(!live_dir.join("app.wir").exists());
+        assert!(live_dir.join("actor-0.wir").is_file());
+        assert!(live_dir.join("actor-1.wir").is_file());
+        assert!(live_dir.join("stream-swap.mjs").is_file());
+        verify_live_bundle_loadable(&live_dir);
+
+        iso1.write_to(&live_dir).unwrap();
+        assert!(live_dir.join("actor-0.wir").is_file());
+        assert!(
+            !live_dir.join("actor-1.wir").exists(),
+            "stale compiler-owned actor-1.wir must be removed"
+        );
+        assert!(
+            !live_dir.join("stream-swap.mjs").exists(),
+            "stale compiler-owned stream-swap.mjs must be removed"
+        );
+        assert_eq!(
+            fs::read(live_dir.join("actor-01.wir")).unwrap(),
+            b"USER_ACTOR_01_WIR"
+        );
+        assert_eq!(
+            fs::read(live_dir.join("actor-99.wir")).unwrap(),
+            b"USER_ACTOR_99_WIR"
+        );
+        verify_live_bundle_loadable(&live_dir);
+
+        embed1.write_to(&live_dir).unwrap();
+        assert!(
+            !live_dir.join("index.html").exists(),
+            "stale compiler-owned index.html must be removed when switching to embed"
+        );
+        assert_eq!(
+            fs::read(live_dir.join("actor-01.wir")).unwrap(),
+            b"USER_ACTOR_01_WIR"
+        );
+        verify_live_bundle_loadable(&live_dir);
+
+        // Same-mode replacement succeeds cleanly.
+        embed1.write_to(&live_dir).unwrap();
+        verify_live_bundle_loadable(&live_dir);
+        assert_no_temp_publish_dirs(&root);
+
+        // 6. Non-portable path rejected BEFORE touching live bundle.
+        let mut bad_bundle =
+            emit_bundle(&one_checked, Some(&one_pol), &WasmEmitOptions::default()).unwrap();
+        bad_bundle
+            .extra_text_files
+            .insert("../escape.txt".into(), "nope".into());
+        let before_bad = snapshot_dir_digests(&live_dir);
+        assert!(bad_bundle.write_to(&live_dir).is_err());
+        assert_eq!(snapshot_dir_digests(&live_dir), before_bad);
+        assert_no_temp_publish_dirs(&root);
+
+        // 7. Corrupt live manifest.json fails closed without modifying live files.
+        let corrupt_dir = root.join("corrupt-manifest");
+        fs::create_dir_all(&corrupt_dir).unwrap();
+        fs::write(corrupt_dir.join("manifest.json"), b"{not valid json").unwrap();
+        fs::write(corrupt_dir.join("actor-01.wir"), b"USER_DATA").unwrap();
+        assert!(iso1.write_to(&corrupt_dir).is_err());
+        assert_eq!(
+            fs::read(corrupt_dir.join("manifest.json")).unwrap(),
+            b"{not valid json"
+        );
+        assert_eq!(
+            fs::read(corrupt_dir.join("actor-01.wir")).unwrap(),
+            b"USER_DATA"
+        );
+        assert_no_temp_publish_dirs(&root);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn finding4_static_wasm_validator_enforces_structure_exports_signatures_abi_and_caps() {
+        let single_actor_src = r#"
+app "SingleIsolatedActor" {
+  layout workspace;
+  actor solo {
+    state count: number = 0;
+    action inc() { set count = count + 1; }
+    view { <button on:click={inc()}>{count}</button> }
+  }
+}
+"#;
+        let single_prog = parser::parse(single_actor_src).unwrap();
+        let single_pol = minimal_policy(&single_prog);
+        let single_checked = check_profile(&single_prog, &single_pol, Profile::Legacy).unwrap();
+
+        let mixed_doc_src = r#"
+app "MixedDocAndCore" {
+  layout workspace;
+  type Format = enum { values: ["markdown", "plain"]; };
+  type ErrorCode = enum {
+    values: ["denied", "unsupported", "invalid_input", "stale_owner", "stale_handle", "limit_exceeded", "busy", "io_failure", "activation_required", "unknown_completion"];
+  };
+  type Retry = enum { values: ["never", "explicit", "reconcile"]; };
+  type Message = text { max_utf8_bytes: 512; };
+  record Problem { code: ErrorCode; retry: Retry; message: Message; }
+  record ExportInput { document: document; format: Format; }
+  record Exported { text: doc_text; }
+  union ExportReply { Ok(Exported); Error(Problem); }
+  capability export_doc query(ExportInput) -> ExportReply host document_export;
+
+  actor core_first {
+    view { <p>{"core"}</p> }
+  }
+  actor doc_second {
+    uses export_doc;
+    view { <p>{"doc"}</p> }
+  }
+}
+"#;
+        let mixed_doc_policy = Policy::from_json(
+            r#"{
+  "schema_version": 3,
+  "scalars": {
+    "Format": { "kind": "enum", "values": ["markdown", "plain"] },
+    "ErrorCode": { "kind": "enum", "values": ["denied", "unsupported", "invalid_input", "stale_owner", "stale_handle", "limit_exceeded", "busy", "io_failure", "activation_required", "unknown_completion"] },
+    "Retry": { "kind": "enum", "values": ["never", "explicit", "reconcile"] },
+    "Message": { "kind": "text", "max_utf8_bytes": 512 }
+  },
+  "records": {
+    "Problem": { "code": { "record": "ErrorCode" }, "retry": { "record": "Retry" }, "message": { "record": "Message" } },
+    "ExportInput": { "document": "document", "format": { "record": "Format" } },
+    "Exported": { "text": "doc_text" }
+  },
+  "unions": {
+    "ExportReply": { "Ok": { "record": "Exported" }, "Error": { "record": "Problem" } }
+  },
+  "data": {},
+  "capabilities": {},
+  "operations": {
+    "export_doc": {
+      "kind": "query",
+      "input": { "record": "ExportInput" },
+      "output": { "record": "ExportReply" },
+      "binding": "export"
+    }
+  },
+  "providers": {
+    "export": { "transport": "host", "adapter": "document_export" }
+  },
+  "actors": {
+    "core_first": { "reads": [], "uses": [] },
+    "doc_second": { "reads": [], "uses": ["export_doc"] }
+  }
+}"#,
+        )
+        .unwrap();
+        let mixed_prog = parser::parse(mixed_doc_src).unwrap();
+        let mixed_checked = check_profile(&mixed_prog, &mixed_doc_policy, Profile::Uix1).unwrap();
+
+        let rt_root =
+            std::env::temp_dir().join(format!("wodget_finding4_val_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&rt_root);
+        fs::create_dir_all(&rt_root).unwrap();
+
+        let valid_core = synthetic_core_actor_wasm(b"valid-core");
+        let valid_full = synthetic_full_actor_wasm(b"valid-full");
+        let valid_broker = synthetic_broker_wasm(1, true, &[], &[], b"valid-broker");
+
+        // 1. Malformed / truncated / bad-version / out-of-order / missing-code WASM binaries rejected.
+        for (label, bad_bytes) in [
+            ("empty", Vec::new()),
+            ("short_magic", b"\0asm".to_vec()),
+            ("bad_version", b"\0asm\x02\0\0\0".to_vec()),
+            (
+                "truncated_section",
+                vec![0x00, 0x61, 0x73, 0x6D, 1, 0, 0, 0, 1, 10, 0],
+            ),
+            (
+                "bad_section_id",
+                vec![0x00, 0x61, 0x73, 0x6D, 1, 0, 0, 0, 99, 0],
+            ),
+            (
+                "duplicate_type_sec",
+                vec![0x00, 0x61, 0x73, 0x6D, 1, 0, 0, 0, 1, 1, 0, 1, 1, 0],
+            ),
+            (
+                "func_without_code",
+                vec![
+                    0x00, 0x61, 0x73, 0x6D, 1, 0, 0, 0, 1, 4, 1, 0x60, 0, 0, 3, 2, 1, 0,
+                ],
+            ),
+        ] {
+            assert!(
+                parse_wasm_module(&bad_bytes).is_err(),
+                "malformed WASM `{label}` must be rejected"
+            );
+        }
+
+        // 2. Single-actor isolated program rejects actor runtime missing isolation exports or CAP_ISOLATED_BIND.
+        let dir_single_bad_actor = rt_root.join("single-bad-actor");
+        fs::create_dir_all(&dir_single_bad_actor).unwrap();
+        fs::write(
+            dir_single_bad_actor.join("fetch_broker_wasm.wasm"),
+            &valid_broker,
+        )
+        .unwrap();
+
+        // 2a. Missing `actor_bind_isolated_actor` export on single isolated actor.
+        let no_bind = synthetic_actor_wasm(
+            1,
+            ACTOR_CAP_NEEDS_WIR | ACTOR_CAP_SSR_HTML | ACTOR_CAP_HYDRATE | ACTOR_CAP_ISOLATED_BIND,
+            &["actor_bind_isolated_actor"],
+            &[],
+            true,
+            b"no-bind",
+        );
+        fs::write(
+            dir_single_bad_actor.join("actor_wasm_runtime_core.wasm"),
+            &no_bind,
+        )
+        .unwrap();
+        let err = emit_bundle(
+            &single_checked,
+            Some(&single_pol),
+            &WasmEmitOptions {
+                runtime_dir: Some(dir_single_bad_actor.clone()),
+                ..WasmEmitOptions::default()
+            },
+        )
+        .err()
+        .expect("single-actor isolated bundle must require actor_bind_isolated_actor");
+        assert_eq!(err.code, "WASM_RUNTIME_INVALID");
+        assert!(err.message.contains("actor_bind_isolated_actor"));
+
+        // 2b. Missing `CAP_ISOLATED_BIND` bit on single isolated actor.
+        let no_iso_cap = synthetic_actor_wasm(
+            1,
+            ACTOR_CAP_NEEDS_WIR | ACTOR_CAP_SSR_HTML | ACTOR_CAP_HYDRATE,
+            &[],
+            &[],
+            true,
+            b"no-iso-cap",
+        );
+        fs::write(
+            dir_single_bad_actor.join("actor_wasm_runtime_core.wasm"),
+            &no_iso_cap,
+        )
+        .unwrap();
+        let err = emit_bundle(
+            &single_checked,
+            Some(&single_pol),
+            &WasmEmitOptions {
+                runtime_dir: Some(dir_single_bad_actor.clone()),
+                ..WasmEmitOptions::default()
+            },
+        )
+        .err()
+        .expect("single-actor isolated bundle must require CAP_ISOLATED_BIND");
+        assert_eq!(err.code, "WASM_RUNTIME_INVALID");
+        assert!(err.message.contains("CAP_ISOLATED_BIND"));
+
+        // 2c. Wrong signature for `actor_bind_isolated_actor`: (i32)->(i32) instead of (i32, i32)->(i32).
+        let wrong_sig = synthetic_actor_wasm(
+            1,
+            ACTOR_CAP_NEEDS_WIR | ACTOR_CAP_SSR_HTML | ACTOR_CAP_HYDRATE | ACTOR_CAP_ISOLATED_BIND,
+            &[],
+            &[(
+                "actor_bind_isolated_actor",
+                &[WASM_VALTYPE_I32],
+                &[WASM_VALTYPE_I32],
+            )],
+            true,
+            b"wrong-sig",
+        );
+        fs::write(
+            dir_single_bad_actor.join("actor_wasm_runtime_core.wasm"),
+            &wrong_sig,
+        )
+        .unwrap();
+        let err = emit_bundle(
+            &single_checked,
+            Some(&single_pol),
+            &WasmEmitOptions {
+                runtime_dir: Some(dir_single_bad_actor.clone()),
+                ..WasmEmitOptions::default()
+            },
+        )
+        .err()
+        .expect("wrong export signature must fail closed");
+        assert_eq!(err.code, "WASM_RUNTIME_INVALID");
+        assert!(err.message.contains("signature mismatch"));
+
+        // 2d. Missing `memory` export rejected.
+        let no_mem = synthetic_actor_wasm(
+            1,
+            ACTOR_CAP_NEEDS_WIR | ACTOR_CAP_SSR_HTML | ACTOR_CAP_HYDRATE | ACTOR_CAP_ISOLATED_BIND,
+            &[],
+            &[],
+            false,
+            b"no-mem",
+        );
+        fs::write(
+            dir_single_bad_actor.join("actor_wasm_runtime_core.wasm"),
+            &no_mem,
+        )
+        .unwrap();
+        let err = emit_bundle(
+            &single_checked,
+            Some(&single_pol),
+            &WasmEmitOptions {
+                runtime_dir: Some(dir_single_bad_actor.clone()),
+                ..WasmEmitOptions::default()
+            },
+        )
+        .err()
+        .expect("missing memory export must fail closed");
+        assert_eq!(err.code, "WASM_RUNTIME_INVALID");
+        assert!(err.message.contains("memory"));
+
+        // 2e. Wrong ABI version rejected.
+        let wrong_abi = synthetic_actor_wasm(
+            2,
+            ACTOR_CAP_NEEDS_WIR | ACTOR_CAP_SSR_HTML | ACTOR_CAP_HYDRATE | ACTOR_CAP_ISOLATED_BIND,
+            &[],
+            &[],
+            true,
+            b"wrong-abi",
+        );
+        fs::write(
+            dir_single_bad_actor.join("actor_wasm_runtime_core.wasm"),
+            &wrong_abi,
+        )
+        .unwrap();
+        let err = emit_bundle(
+            &single_checked,
+            Some(&single_pol),
+            &WasmEmitOptions {
+                runtime_dir: Some(dir_single_bad_actor.clone()),
+                ..WasmEmitOptions::default()
+            },
+        )
+        .err()
+        .expect("wrong actor_abi_version must fail closed");
+        assert_eq!(err.code, "WASM_RUNTIME_INVALID");
+        assert!(err.message.contains("actor_abi_version"));
+
+        // 2f. SSR enabled rejects runtime missing CAP_HYDRATE or actor_hydrate.
+        let no_ssr = synthetic_actor_wasm(
+            1,
+            ACTOR_CAP_NEEDS_WIR | ACTOR_CAP_ISOLATED_BIND,
+            &["actor_hydrate"],
+            &[],
+            true,
+            b"no-ssr",
+        );
+        fs::write(
+            dir_single_bad_actor.join("actor_wasm_runtime_core.wasm"),
+            &no_ssr,
+        )
+        .unwrap();
+        let err = emit_bundle(
+            &single_checked,
+            Some(&single_pol),
+            &WasmEmitOptions {
+                enable_ssr: true,
+                runtime_dir: Some(dir_single_bad_actor.clone()),
+                ..WasmEmitOptions::default()
+            },
+        )
+        .err()
+        .expect("SSR-enabled bundle must require CAP_HYDRATE and hydration exports");
+        assert_eq!(err.code, "WASM_RUNTIME_INVALID");
+        assert!(err.message.contains("CAP_HYDRATE"));
+
+        // 3. Broker missing isolation exports rejected for single-actor isolated program,
+        //    and broker wrong ABI version rejected.
+        let dir_bad_broker = rt_root.join("bad-broker");
+        fs::create_dir_all(&dir_bad_broker).unwrap();
+        fs::write(
+            dir_bad_broker.join("actor_wasm_runtime_core.wasm"),
+            &valid_core,
+        )
+        .unwrap();
+        let legacy_broker = synthetic_broker_wasm(1, false, &[], &[], b"legacy-broker");
+        fs::write(
+            dir_bad_broker.join("fetch_broker_wasm.wasm"),
+            &legacy_broker,
+        )
+        .unwrap();
+        let err = emit_bundle(
+            &single_checked,
+            Some(&single_pol),
+            &WasmEmitOptions {
+                runtime_dir: Some(dir_bad_broker.clone()),
+                ..WasmEmitOptions::default()
+            },
+        )
+        .err()
+        .expect("isolated bundle must reject broker lacking relay exports");
+        assert_eq!(err.code, "WASM_RUNTIME_INVALID");
+        assert!(err.message.contains("broker_check_relay_coverage"));
+
+        // Legacy broker still works in explicit shared opt-out mode!
+        emit_bundle(
+            &single_checked,
+            Some(&single_pol),
+            &WasmEmitOptions {
+                per_actor_isolation: false,
+                runtime_dir: Some(dir_bad_broker.clone()),
+                ..WasmEmitOptions::default()
+            },
+        )
+        .expect("shared mode accepts broker without per-actor relay exports");
+
+        // Wrong broker ABI rejected even in shared mode.
+        let bad_abi_broker = synthetic_broker_wasm(2, true, &[], &[], b"bad-abi-broker");
+        fs::write(
+            dir_bad_broker.join("fetch_broker_wasm.wasm"),
+            &bad_abi_broker,
+        )
+        .unwrap();
+        let err = emit_bundle(
+            &single_checked,
+            Some(&single_pol),
+            &WasmEmitOptions {
+                per_actor_isolation: false,
+                runtime_dir: Some(dir_bad_broker.clone()),
+                ..WasmEmitOptions::default()
+            },
+        )
+        .err()
+        .expect("wrong broker_abi_version must fail closed");
+        assert_eq!(err.code, "WASM_RUNTIME_INVALID");
+        assert!(err.message.contains("broker_abi_version"));
+
+        // 4. Core-only runtime disguised as `actor_wasm_runtime.wasm` MUST fail closed
+        //    for a document-engine actor — even when actor 0 is core (cache-hit path)!
+        let dir_disguised_core = rt_root.join("disguised-core");
+        fs::create_dir_all(&dir_disguised_core).unwrap();
+        fs::write(
+            dir_disguised_core.join("actor_wasm_runtime.wasm"),
+            &valid_core,
+        )
+        .unwrap();
+        fs::write(
+            dir_disguised_core.join("fetch_broker_wasm.wasm"),
+            &valid_broker,
+        )
+        .unwrap();
+        let err = emit_bundle(
+            &mixed_checked,
+            Some(&mixed_doc_policy),
+            &WasmEmitOptions {
+                runtime_dir: Some(dir_disguised_core.clone()),
+                ..WasmEmitOptions::default()
+            },
+        )
+        .err()
+        .expect("core-only runtime lacking CAP_DOC_ENGINE must fail closed for doc-engine actor");
+        assert_eq!(err.code, "WASM_RUNTIME_INVALID");
+        assert!(err.message.contains("CAP_DOC_ENGINE"));
+
+        // Same check through `WasmBundle::attach_runtime_dir` — and failed attach leaves bundle unmutated!
+        let mut mixed_offline = emit_bundle(
+            &mixed_checked,
+            Some(&mixed_doc_policy),
+            &WasmEmitOptions::default(),
+        )
+        .expect("offline catalog build succeeds");
+        let orig_manifest_json = mixed_offline.manifest_json.clone();
+        let orig_bin_keys: Vec<String> = mixed_offline.binary_files.keys().cloned().collect();
+        let attach_err = mixed_offline
+            .attach_runtime_dir(&dir_disguised_core)
+            .expect_err("attach_runtime_dir must reject core-only runtime for doc-engine actor");
+        assert!(attach_err.to_string().contains("CAP_DOC_ENGINE"));
+        assert_eq!(
+            mixed_offline.manifest_json, orig_manifest_json,
+            "failed attach_runtime_dir must not mutate manifest_json"
+        );
+        assert_eq!(
+            mixed_offline
+                .binary_files
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>(),
+            orig_bin_keys,
+            "failed attach_runtime_dir must not mutate binary_files"
+        );
+
+        // 5. Conflicting RuntimeCatalog pin vs --runtime-dir bytes fails with WASM_RUNTIME_PIN_CONFLICT.
+        let dir_valid = rt_root.join("valid-all");
+        fs::create_dir_all(&dir_valid).unwrap();
+        fs::write(dir_valid.join("actor_wasm_runtime_core.wasm"), &valid_core).unwrap();
+        fs::write(dir_valid.join("actor_wasm_runtime.wasm"), &valid_full).unwrap();
+        fs::write(dir_valid.join("fetch_broker_wasm.wasm"), &valid_broker).unwrap();
+
+        let err_conflict = emit_bundle(
+            &single_checked,
+            Some(&single_pol),
+            &WasmEmitOptions {
+                runtime_dir: Some(dir_valid.clone()),
+                runtime_catalog: Some(RuntimeCatalog::builtin()),
+                ..WasmEmitOptions::default()
+            },
+        )
+        .err()
+        .expect("conflicting catalog pin vs runtime_dir bytes must fail closed");
+        assert_eq!(err_conflict.code, "WASM_RUNTIME_PIN_CONFLICT");
+
+        // 6. Valid packaged (--runtime-dir), external (builtin catalog), and relocated (custom catalog) all pass!
+        let packaged = emit_bundle(
+            &mixed_checked,
+            Some(&mixed_doc_policy),
+            &WasmEmitOptions {
+                enable_ssr: true,
+                runtime_dir: Some(dir_valid.clone()),
+                ..WasmEmitOptions::default()
+            },
+        )
+        .expect("valid packaged runtimes must pass");
+        let pmods = packaged.manifest.runtime.actor_modules.as_ref().unwrap();
+        assert_eq!(pmods[0].wasm, "./actor_wasm_runtime_core.wasm");
+        assert_eq!(pmods[0].sha256, digest(&valid_core));
+        assert_eq!(pmods[1].wasm, "./actor_wasm_runtime.wasm");
+        assert_eq!(pmods[1].sha256, digest(&valid_full));
+        assert_eq!(
+            packaged.manifest.artifacts["fetch_broker_wasm.wasm"].sha256,
+            digest(&valid_broker)
+        );
+
+        let custom_catalog = RuntimeCatalog {
+            schema_version: RUNTIME_CATALOG_SCHEMA_VERSION,
+            actor_core: Some(RuntimeCatalogEntry {
+                filename: "actor_wasm_runtime_core.wasm".to_owned(),
+                bytes: valid_core.len(),
+                sha256: digest(&valid_core),
+                abi_version: RUNTIME_ABI_VERSION,
+            }),
+            actor_full: Some(RuntimeCatalogEntry {
+                filename: "actor_wasm_runtime.wasm".to_owned(),
+                bytes: valid_full.len(),
+                sha256: digest(&valid_full),
+                abi_version: RUNTIME_ABI_VERSION,
+            }),
+            broker: Some(RuntimeCatalogEntry {
+                filename: "fetch_broker_wasm.wasm".to_owned(),
+                bytes: valid_broker.len(),
+                sha256: digest(&valid_broker),
+                abi_version: RUNTIME_ABI_VERSION,
+            }),
+        };
+        let relocated = emit_bundle(
+            &single_checked,
+            Some(&single_pol),
+            &WasmEmitOptions {
+                actor_wasm_url: "https://cdn.example/rt/actor_wasm_runtime_core.wasm".to_owned(),
+                broker_wasm_url: "https://cdn.example/rt/fetch_broker_wasm.wasm".to_owned(),
+                runtime_catalog: Some(custom_catalog),
+                ..WasmEmitOptions::default()
+            },
+        )
+        .expect("valid relocated catalog runtimes must pass");
+        assert_eq!(
+            relocated.manifest.runtime.actor_wasm,
+            "https://cdn.example/rt/actor_wasm_runtime_core.wasm"
+        );
+        assert_eq!(
+            relocated.manifest.runtime.broker_wasm,
+            "https://cdn.example/rt/fetch_broker_wasm.wasm"
+        );
+        assert_eq!(
+            relocated.manifest.runtime.actor_modules.as_ref().unwrap()[0].sha256,
+            digest(&valid_core)
+        );
+
+        let _ = fs::remove_dir_all(&rt_root);
     }
 }
