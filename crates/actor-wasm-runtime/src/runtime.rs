@@ -7,16 +7,16 @@ use std::sync::Arc;
 use crate::{
     ir_bin::{
         ERR_BAD_INPUT_LEN, ERR_INVALID_TAG, ERR_JSON_PARSE, ERR_LIMIT_EXCEEDED, ERR_RUNTIME,
-        ERR_UNINITIALIZED, MAX_INPUT_BYTES, PatchOp, SsrChunk, SsrContext, TelemetryStats,
-        decode_deliver_error, decode_deliver_invalidation, decode_deliver_response_with_profile,
-        decode_deliver_store_update_batch_with_profile, decode_deliver_store_update_with_profile,
-        decode_deliver_tagged_response_with_profile, decode_event_input_with_profile,
-        decode_program, decode_ssr_context,
+        ERR_UNINITIALIZED, MAX_INPUT_BYTES, PatchOp, SsrChunk, SsrContext, StoreUpdateInput,
+        TelemetryStats, decode_deliver_error, decode_deliver_invalidation,
+        decode_deliver_response_with_profile, decode_deliver_store_update_batch_with_profile,
+        decode_deliver_store_update_with_profile, decode_deliver_tagged_response_with_profile,
+        decode_event_input_with_profile, decode_program, decode_ssr_context,
         encode::{encode_response_frame, encode_ssr_frame},
         slice_program_for_actor,
     },
-    vdom::{VdomEngine, is_svg_id_ident},
-    vm::Vm,
+    vdom::{CommitPrecheck, VdomEngine, is_svg_id_ident},
+    vm::{Vm, runtime_error_code},
 };
 
 const MAX_DOM_PREFIX_BYTES: usize = 64;
@@ -43,6 +43,7 @@ pub struct Runtime {
     emit_control_ids_on_next_mount: bool,
     load_error: Option<String>,
     session: Option<LoadedSession>,
+    store_update_fallback_clones: u64,
 }
 
 const RETAINED_INPUT_CAP_BYTES: usize = 1024 * 1024;
@@ -63,7 +64,15 @@ impl Runtime {
             emit_control_ids_on_next_mount: false,
             load_error: None,
             session: None,
+            store_update_fallback_clones: 0,
         }
+    }
+
+    /// Number of store-update deliveries that required the fallback commit snapshot
+    /// (zero for Phase 1 rejections, stale/no-op batches, stage faults, resource flush
+    /// faults, and infallible VDOM commits).
+    pub fn store_update_fallback_clones(&self) -> u64 {
+        self.store_update_fallback_clones
     }
 
     fn value_profile(&self) -> crate::value::ValueProfile {
@@ -278,8 +287,11 @@ impl Runtime {
         let snapshot = session.clone();
         session.vm.clear_last_error();
         session.vdom.clear_last_error();
-        match f(session) {
+        session.vm.begin_tx_turn();
+        let res = f(session);
+        match res {
             Ok((status, patches)) => {
+                session.vm.end_tx_turn();
                 self.write_frame(patches);
                 status
             }
@@ -314,38 +326,42 @@ impl Runtime {
         let snapshot = session.clone();
         session.vm.clear_last_error();
         session.vdom.clear_last_error();
+        session.vm.begin_tx_turn();
         let outcome: Result<FrameOut, i32> = (|| {
             deliver(&mut session.vm)?;
             if let Some(err) = session.vm.take_last_error() {
+                let code = runtime_error_code(&err);
                 session.vdom.set_last_error(err);
-                return Err(ERR_RUNTIME);
+                return Err(code);
             }
             if session.hydrating && !session.mounted {
                 session
                     .vdom
                     .try_hydrate_prepare_dirty(&mut session.vm)
-                    .map_err(|_| ERR_RUNTIME)?;
+                    .map_err(|e| runtime_error_code(&e))?;
                 Ok(FrameOut::Patches(Vec::new()))
             } else if session.ssr_mode {
                 let chunks = session
                     .vdom
                     .try_render_ssr_dirty(&mut session.vm, ssr_context)
-                    .map_err(|_| ERR_RUNTIME)?;
+                    .map_err(|e| runtime_error_code(&e))?;
                 Ok(FrameOut::Ssr(chunks))
             } else {
                 let patches = session
                     .vdom
                     .try_render_dirty(&mut session.vm)
-                    .map_err(|_| ERR_RUNTIME)?;
+                    .map_err(|e| runtime_error_code(&e))?;
                 Ok(FrameOut::Patches(patches))
             }
         })();
         match outcome {
             Ok(FrameOut::Patches(patches)) => {
+                session.vm.end_tx_turn();
                 self.write_frame(patches);
                 0
             }
             Ok(FrameOut::Ssr(chunks)) => {
+                session.vm.end_tx_turn();
                 self.write_ssr_frame(chunks);
                 0
             }
@@ -366,14 +382,224 @@ impl Runtime {
         }
     }
 
+    fn run_store_update_transactional(&mut self, updates: &[StoreUpdateInput]) -> i32 {
+        let ssr_context = &self.ssr_context;
+        let Some(session) = self.session.as_mut() else {
+            return ERR_UNINITIALIZED;
+        };
+        if !session.mounted && !session.hydrating {
+            return ERR_UNINITIALIZED;
+        }
+        session.vm.clear_last_error();
+        session.vdom.clear_last_error();
+
+        // Phase 1: Validate and apply store updates via exact undo journal (zero session/VDOM clone).
+        let store_journal = match session.vm.apply_store_updates_journaled(updates) {
+            Ok(j) => j,
+            Err(code) => {
+                if let Some(msg) = session.vm.take_last_error() {
+                    session.vdom.set_last_error(msg);
+                }
+                return code;
+            }
+        };
+
+        let any_applied = store_journal.any_applied();
+        let hydrating_unmounted = session.hydrating && !session.mounted;
+        let ssr_render = !hydrating_unmounted && session.ssr_mode;
+
+        // No-op fast path: all updates stale/empty and nothing dirty.
+        if !any_applied {
+            let needs_render = session.vm.actors.iter().any(|a| a.dirty)
+                || (hydrating_unmounted && !session.vdom.is_hydrate_prepared());
+            if !needs_render {
+                if !hydrating_unmounted && !ssr_render {
+                    session.vdom.tick_emit_control_ids_budget();
+                }
+                if ssr_render {
+                    self.write_ssr_frame(Vec::new());
+                } else {
+                    self.write_frame(Vec::new());
+                }
+                return 0;
+            }
+        }
+
+        // Phase 2A: Resource reconciliation with lazy delta journal (zero full-session clone).
+        let res_journal = if any_applied {
+            let rj = session.vm.flush_all_resources_journaled();
+            if let Some(err) = session.vm.take_last_error() {
+                let code = runtime_error_code(&err);
+                rj.rollback(&mut session.vm);
+                store_journal.rollback(&mut session.vm);
+                session.vm.clear_last_error();
+                session.vdom.set_last_error(err);
+                return code;
+            }
+            Some(rj)
+        } else {
+            None
+        };
+
+        // Phase 2B: Staged view evaluation + pre-commit infallibility verification.
+        session.vm.begin_tx_turn();
+        let staged_opt = match session
+            .vdom
+            .stage_dirty_for_store_update(&mut session.vm, hydrating_unmounted)
+        {
+            Ok(opt) => opt,
+            Err(err) => {
+                let code = runtime_error_code(&err);
+                session.vm.end_tx_turn();
+                if let Some(rj) = res_journal {
+                    rj.rollback(&mut session.vm);
+                }
+                store_journal.rollback(&mut session.vm);
+                session.vm.invalidate_derived_caches();
+                session.vm.clear_last_error();
+                session.vdom.set_last_error(err);
+                return code;
+            }
+        };
+
+        let Some(mut batch) = staged_opt else {
+            session.vm.end_tx_turn();
+            if !hydrating_unmounted && !ssr_render {
+                session.vdom.tick_emit_control_ids_budget();
+            }
+            if ssr_render {
+                self.write_ssr_frame(Vec::new());
+            } else {
+                self.write_frame(Vec::new());
+            }
+            return 0;
+        };
+
+        let mut used_fallback = false;
+        let result: Result<FrameOut, i32> =
+            match session
+                .vdom
+                .precheck_staged_commit(&session.vm, &batch, ssr_render)
+            {
+                CommitPrecheck::FailImmediate(err) => {
+                    let code = runtime_error_code(&err);
+                    session.vm.end_tx_turn();
+                    batch.rollback_scopes(&mut session.vm);
+                    if let Some(rj) = res_journal {
+                        rj.rollback(&mut session.vm);
+                    }
+                    store_journal.rollback(&mut session.vm);
+                    session.vm.invalidate_derived_caches();
+                    session.vm.clear_last_error();
+                    session.vdom.set_last_error(err);
+                    Err(code)
+                }
+                CommitPrecheck::Infallible => {
+                    let outcome: Result<FrameOut, String> = if hydrating_unmounted {
+                        session
+                            .vdom
+                            .commit_staged_hydrate_prepare(&mut session.vm, batch, true)
+                            .map(|()| FrameOut::Patches(Vec::new()))
+                    } else if ssr_render {
+                        session
+                            .vdom
+                            .commit_staged_ssr(&mut session.vm, batch, ssr_context, true)
+                            .map(FrameOut::Ssr)
+                    } else {
+                        session
+                            .vdom
+                            .commit_staged_dom(&mut session.vm, batch, true)
+                            .map(FrameOut::Patches)
+                    };
+                    session.vm.end_tx_turn();
+                    match outcome {
+                        Ok(frame) => Ok(frame),
+                        Err(err) => {
+                            let code = runtime_error_code(&err);
+                            if let Some(rj) = res_journal {
+                                rj.rollback(&mut session.vm);
+                            }
+                            store_journal.rollback(&mut session.vm);
+                            session.vm.invalidate_derived_caches();
+                            session.vm.clear_last_error();
+                            session.vdom.set_last_error(err);
+                            Err(code)
+                        }
+                    }
+                }
+                CommitPrecheck::NeedsSnapshot => {
+                    used_fallback = true;
+                    let scope_snapshots = batch.take_scope_snapshots();
+                    let vdom_snap = session.vdom.clone();
+                    let vm_snap = session.vm.clone();
+                    let outcome: Result<FrameOut, String> = if hydrating_unmounted {
+                        session
+                            .vdom
+                            .commit_staged_hydrate_prepare(&mut session.vm, batch, false)
+                            .map(|()| FrameOut::Patches(Vec::new()))
+                    } else if ssr_render {
+                        session
+                            .vdom
+                            .commit_staged_ssr(&mut session.vm, batch, ssr_context, false)
+                            .map(FrameOut::Ssr)
+                    } else {
+                        session
+                            .vdom
+                            .commit_staged_dom(&mut session.vm, batch, false)
+                            .map(FrameOut::Patches)
+                    };
+                    match outcome {
+                        Ok(frame) => {
+                            session.vm.end_tx_turn();
+                            Ok(frame)
+                        }
+                        Err(err) => {
+                            let code = runtime_error_code(&err);
+                            session.vdom = vdom_snap;
+                            session.vm = vm_snap;
+                            session.vm.end_tx_turn();
+                            for snap in scope_snapshots.into_iter().rev() {
+                                session.vm.restore_actor_scopes(snap);
+                            }
+                            if let Some(rj) = res_journal {
+                                rj.rollback(&mut session.vm);
+                            }
+                            store_journal.rollback(&mut session.vm);
+                            session.vm.invalidate_derived_caches();
+                            session.vm.clear_last_error();
+                            session.vdom.clear_last_error();
+                            session.vdom.set_last_error(err);
+                            Err(code)
+                        }
+                    }
+                }
+            };
+
+        if used_fallback {
+            self.store_update_fallback_clones = self.store_update_fallback_clones.saturating_add(1);
+        }
+        match result {
+            Ok(FrameOut::Patches(patches)) => {
+                self.write_frame(patches);
+                0
+            }
+            Ok(FrameOut::Ssr(chunks)) => {
+                self.write_ssr_frame(chunks);
+                0
+            }
+            Err(code) => code,
+        }
+    }
+
     pub fn mount(&mut self) -> i32 {
         self.output.clear();
         let emit_control_ids = std::mem::take(&mut self.emit_control_ids_on_next_mount);
         self.run_transactional(false, |session| {
             session.vm.flush_all_resources();
             if let Some(err) = session.vm.take_last_error() {
+                let code = runtime_error_code(&err);
                 session.vdom.set_last_error(err);
-                return Err(ERR_RUNTIME);
+                return Err(code);
             }
             session
                 .vdom
@@ -381,7 +607,7 @@ impl Runtime {
             let patches = session
                 .vdom
                 .try_mount_all(&mut session.vm)
-                .map_err(|_| ERR_RUNTIME)?;
+                .map_err(|e| runtime_error_code(&e))?;
             session.ssr_mode = false;
             session.hydrating = false;
             session.mounted = true;
@@ -400,16 +626,18 @@ impl Runtime {
         let snapshot = session.clone();
         session.vm.clear_last_error();
         session.vdom.clear_last_error();
+        session.vm.begin_tx_turn();
         let outcome: Result<Vec<SsrChunk>, i32> = (|| {
             session.vm.flush_all_resources();
             if let Some(err) = session.vm.take_last_error() {
+                let code = runtime_error_code(&err);
                 session.vdom.set_last_error(err);
-                return Err(ERR_RUNTIME);
+                return Err(code);
             }
             let chunks = session
                 .vdom
                 .try_mount_ssr(&mut session.vm, ssr_context)
-                .map_err(|_| ERR_RUNTIME)?;
+                .map_err(|e| runtime_error_code(&e))?;
             session.ssr_mode = true;
             session.hydrating = false;
             session.mounted = true;
@@ -417,6 +645,7 @@ impl Runtime {
         })();
         match outcome {
             Ok(chunks) => {
+                session.vm.end_tx_turn();
                 self.write_ssr_frame(chunks);
                 0
             }
@@ -445,13 +674,14 @@ impl Runtime {
             session.ssr_mode = false;
             session.vm.flush_all_resources();
             if let Some(err) = session.vm.take_last_error() {
+                let code = runtime_error_code(&err);
                 session.vdom.set_last_error(err);
-                return Err(ERR_RUNTIME);
+                return Err(code);
             }
             session
                 .vdom
                 .try_hydrate_prepare(&mut session.vm)
-                .map_err(|_| ERR_RUNTIME)?;
+                .map_err(|e| runtime_error_code(&e))?;
             Ok((0, Vec::new()))
         })
     }
@@ -462,14 +692,15 @@ impl Runtime {
             if !session.hydrating {
                 session.vm.flush_all_resources();
                 if let Some(err) = session.vm.take_last_error() {
+                    let code = runtime_error_code(&err);
                     session.vdom.set_last_error(err);
-                    return Err(ERR_RUNTIME);
+                    return Err(code);
                 }
             }
             let patches = session
                 .vdom
                 .try_hydrate_all(&mut session.vm)
-                .map_err(|_| ERR_RUNTIME)?;
+                .map_err(|e| runtime_error_code(&e))?;
             session.vm.reset_relay_seq_epoch();
             session.hydrating = false;
             session.ssr_mode = false;
@@ -578,14 +809,7 @@ impl Runtime {
             }
         };
         self.release_oversized_input();
-        self.run_delivery_transactional(|vm| {
-            vm.deliver_store_update(
-                &input.store,
-                &input.field,
-                input.relay_seq,
-                &input.value_json,
-            )
-        })
+        self.run_store_update_transactional(std::slice::from_ref(&input))
     }
 
     pub fn deliver_store_update_batch_from_input(&mut self, len: usize) -> i32 {
@@ -604,10 +828,7 @@ impl Runtime {
             }
         };
         self.release_oversized_input();
-        self.run_delivery_transactional(|vm| {
-            vm.deliver_store_update_batch(&updates)?;
-            Ok(())
-        })
+        self.run_store_update_transactional(&updates)
     }
 
     pub fn deliver_store_update_batch(&mut self, input: &[u8]) -> (i32, Vec<u8>) {
@@ -807,6 +1028,284 @@ mod tests {
                 .get_doc_by_handle(0, 1)
                 .is_none(),
             "DocEngine must not be mutated when global_revision would overflow"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tx_and_b2_tests {
+    use super::*;
+    use crate::{
+        ir_bin::{
+            Action, Actor, CONC_DROP, DataStore, EventBinding, EventInput, EventPayload, Expr,
+            LIFE_ACTOR, Node, Program, Stmt, StoreUpdateRef, TypeSpec, decode_response_frame,
+            encode::{encode_deliver_store_update_batch_into, encode_event_input, encode_program},
+        },
+        value::Value,
+    };
+    use std::time::Instant;
+
+    #[test]
+    fn a4_runtime_dispatch_event_returns_err_limit_exceeded_at_u32_max() {
+        let prog = Program {
+            data_stores: vec![DataStore {
+                name: "shared".into(),
+                fields: vec![("v".into(), Value::Num(0.0))],
+            }],
+            store_field_types: vec![vec![TypeSpec::Int]],
+            capabilities: vec![("write_v".into(), "shared".into(), "v".into())],
+            actors: vec![Actor {
+                name: "writer".into(),
+                reads: vec!["shared".into()],
+                uses: vec!["write_v".into()],
+                state: vec![("local".into(), Value::Num(0.0))],
+                scope_fields: vec![],
+                derived: vec![],
+                resources: vec![],
+                resource_order: vec![],
+                interactions: vec![],
+                actions: vec![Action {
+                    name: "bump".into(),
+                    scope: None,
+                    concurrency: CONC_DROP,
+                    lifetime: LIFE_ACTOR,
+                    params: vec![],
+                    body: vec![
+                        Stmt::Set {
+                            scope: None,
+                            path: vec!["local".into()],
+                            value: Expr::Literal(Value::Num(7.0)),
+                        },
+                        Stmt::Invoke {
+                            capability: "write_v".into(),
+                            store: "shared".into(),
+                            field: "v".into(),
+                            argument: Expr::Literal(Value::Num(42.0)),
+                        },
+                    ],
+                }],
+                view: vec![Node::Element {
+                    tag: "button".into(),
+                    attributes: vec![],
+                    binding: None,
+                    events: vec![(
+                        "click".into(),
+                        EventBinding {
+                            action: "bump".into(),
+                            arguments: vec![],
+                            policy: None,
+                            activation: None,
+                        },
+                    )],
+                    dynamic: vec![],
+                    children: vec![],
+                }],
+                headless: false,
+                surfaces: vec![],
+            }],
+            ..Program::default()
+        };
+        let wir = encode_program(&prog);
+        let mut rt = Runtime::new();
+        let len = rt.set_input_bytes(&wir).unwrap();
+        assert_eq!(rt.load_program_for_actor_from_input(len, 0), 1);
+        assert_eq!(rt.mount(), 0);
+        let mf = decode_response_frame(rt.output()).unwrap();
+        let lid = mf
+            .patches
+            .iter()
+            .find_map(|p| match p {
+                PatchOp::SetEventListener { listener_id, .. } => Some(*listener_id),
+                _ => None,
+            })
+            .expect("button listener");
+
+        // Force tx_counter to u32::MAX -> dispatch_event MUST fail closed with ERR_LIMIT_EXCEEDED
+        // and roll back prior `local = 7` mutation as well!
+        rt.session.as_mut().unwrap().vm.tx_counter = u32::MAX;
+        let ev = encode_event_input(&EventInput::DomEvent {
+            listener_id: lid,
+            payload: EventPayload::None { mods: 0 },
+        });
+        let elen = rt.set_input_bytes(&ev).unwrap();
+        assert_eq!(rt.dispatch_event_from_input(elen), ERR_LIMIT_EXCEEDED);
+        assert_eq!(rt.last_error(), Some("TX_LIMIT_EXCEEDED"));
+        assert!(rt.output().is_empty());
+        let sess = rt.session.as_ref().unwrap();
+        assert_eq!(sess.vm.tx_counter, u32::MAX);
+        assert_eq!(sess.vm.active_tx_id, None);
+        assert_eq!(sess.vm.actors[0].state[0], Value::Num(0.0));
+        assert_eq!(
+            sess.vm.data_stores.get("shared").and_then(|s| s.get("v")),
+            Some(&Value::Num(0.0))
+        );
+    }
+
+    #[test]
+    fn b2_benchmark_zero_fallback_clone_store_updates_vs_full_session_clone() {
+        // Build a realistic actor with 500 live keyed VDOM rows (each with a button + listener)
+        // plus one dynamic header bound to `shared.count`.
+        let rows: Vec<Value> = (0..500)
+            .map(|i| {
+                Value::record(vec![
+                    ("id".into(), Value::Text(format!("row-{i}"))),
+                    ("label".into(), Value::Text(format!("Item #{i}"))),
+                ])
+            })
+            .collect();
+        let prog = Program {
+            data_stores: vec![DataStore {
+                name: "shared".into(),
+                fields: vec![("count".into(), Value::Num(0.0))],
+            }],
+            store_field_types: vec![vec![TypeSpec::Int]],
+            actors: vec![Actor {
+                name: "big_list".into(),
+                reads: vec!["shared".into()],
+                uses: vec![],
+                state: vec![("rows".into(), Value::list(rows))],
+                scope_fields: vec![],
+                derived: vec![],
+                resources: vec![],
+                resource_order: vec![],
+                interactions: vec![],
+                actions: vec![Action {
+                    name: "noop".into(),
+                    scope: None,
+                    concurrency: CONC_DROP,
+                    lifetime: LIFE_ACTOR,
+                    params: vec![],
+                    body: vec![],
+                }],
+                view: vec![
+                    Node::Element {
+                        tag: "h1".into(),
+                        attributes: vec![],
+                        binding: None,
+                        events: vec![],
+                        dynamic: vec![],
+                        children: vec![Node::Text {
+                            value: Expr::SrcData {
+                                store: "shared".into(),
+                                field: "count".into(),
+                            },
+                        }],
+                    },
+                    Node::Each {
+                        items: Expr::SrcState {
+                            scope: None,
+                            index: 0,
+                            name: "rows".into(),
+                        },
+                        name: "row".into(),
+                        key: Expr::Field {
+                            base: Box::new(Expr::SrcLocal { name: "row".into() }),
+                            name: "id".into(),
+                        },
+                        children: vec![Node::Element {
+                            tag: "button".into(),
+                            attributes: vec![("class".into(), "row-btn".into())],
+                            binding: None,
+                            events: vec![(
+                                "click".into(),
+                                EventBinding {
+                                    action: "noop".into(),
+                                    arguments: vec![],
+                                    policy: None,
+                                    activation: None,
+                                },
+                            )],
+                            dynamic: vec![],
+                            children: vec![Node::Text {
+                                value: Expr::Field {
+                                    base: Box::new(Expr::SrcLocal { name: "row".into() }),
+                                    name: "label".into(),
+                                },
+                            }],
+                        }],
+                    },
+                ],
+                headless: false,
+                surfaces: vec![],
+            }],
+            ..Program::default()
+        };
+
+        let wir = encode_program(&prog);
+        let mut rt = Runtime::new();
+        let len = rt.set_input_bytes(&wir).unwrap();
+        assert_eq!(rt.load_program_for_actor_from_input(len, 0), 1);
+        assert_eq!(rt.mount(), 0);
+        assert!(rt.session.as_ref().unwrap().vdom.live_node_count >= 1000);
+        assert_eq!(rt.session.as_ref().unwrap().vdom.listeners.len(), 500);
+
+        let iters: u32 = 50;
+
+        // 1. Measure baseline cost of full `LoadedSession::clone()` alone (what B2 eliminated!).
+        let t_clone = Instant::now();
+        let mut sink = 0u32;
+        for _ in 0..iters {
+            let cloned = rt.session.as_ref().unwrap().clone();
+            sink = sink.wrapping_add(cloned.vdom.live_node_count);
+        }
+        let clone_elapsed = t_clone.elapsed();
+        assert!(sink > 0);
+
+        // 2. Measure Phase 1 rejected updates (zero clone vs old full-session clone).
+        let mut wire_buf = Vec::new();
+        let bad_ref = [StoreUpdateRef {
+            store: "shared",
+            field: "count",
+            relay_seq: 1,
+            value_json: "\"not-an-int\"",
+        }];
+        encode_deliver_store_update_batch_into(&mut wire_buf, &bad_ref);
+        let t_bad = Instant::now();
+        for _ in 0..iters {
+            let in_len = rt.set_input_bytes(&wire_buf).unwrap();
+            assert_eq!(
+                rt.deliver_store_update_batch_from_input(in_len),
+                ERR_JSON_PARSE
+            );
+        }
+        let bad_elapsed = t_bad.elapsed();
+        assert_eq!(rt.store_update_fallback_clones(), 0);
+
+        // 3. Measure valid store-update batch deliveries (zero fallback clones across all iterations!).
+        let t_ok = Instant::now();
+        for seq in 1..=iters {
+            let val_s = seq.to_string();
+            let refs = [StoreUpdateRef {
+                store: "shared",
+                field: "count",
+                relay_seq: seq,
+                value_json: &val_s,
+            }];
+            encode_deliver_store_update_batch_into(&mut wire_buf, &refs);
+            let in_len = rt.set_input_bytes(&wire_buf).unwrap();
+            assert_eq!(rt.deliver_store_update_batch_from_input(in_len), 0);
+        }
+        let ok_elapsed = t_ok.elapsed();
+        assert_eq!(rt.store_update_fallback_clones(), 0);
+
+        // 4. Measure stale no-op deliveries (zero clone + zero render).
+        let t_stale = Instant::now();
+        for _ in 0..iters {
+            let in_len = rt.set_input_bytes(&wire_buf).unwrap();
+            assert_eq!(rt.deliver_store_update_batch_from_input(in_len), 0);
+        }
+        let stale_elapsed = t_stale.elapsed();
+        assert_eq!(rt.store_update_fallback_clones(), 0);
+
+        eprintln!(
+            "B2 benchmark (500 rows / {} live nodes, {} iters): full_session_clone_only={:?}, phase1_reject={:?}, stale_noop={:?}, valid_batch_e2e={:?}, fallback_clones={}",
+            rt.session.as_ref().unwrap().vdom.live_node_count,
+            iters,
+            clone_elapsed,
+            bad_elapsed,
+            stale_elapsed,
+            ok_elapsed,
+            rt.store_update_fallback_clones()
         );
     }
 }

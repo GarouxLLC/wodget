@@ -10,10 +10,10 @@ use crate::doc_engine::DocEngine;
 use crate::{
     ir_bin::{
         Action, BinaryOp, CONC_DROP, CONC_LATEST, CONC_QUEUE, CursorOptions, ERR_INVALID_TAG,
-        ERR_JSON_PARSE, ERR_RUNTIME, EffectIntent, EventPayload, Expr, LIFE_SCOPE, MatchArm,
-        MatchPattern, OP_MUTATION, OP_QUERY, OP_STREAM, POLICY_PREVENT_DEFAULT,
-        POLICY_STOP_PROPAGATION, Program, Resource, Stmt, StoreUpdateInput, StyleParam, TypeSpec,
-        UnaryOp, ZoneTable,
+        ERR_JSON_PARSE, ERR_LIMIT_EXCEEDED, ERR_RUNTIME, EffectIntent, EventPayload, Expr,
+        LIFE_SCOPE, MatchArm, MatchPattern, OP_MUTATION, OP_QUERY, OP_STREAM,
+        POLICY_PREVENT_DEFAULT, POLICY_STOP_PROPAGATION, Program, Resource, Stmt, StoreUpdateInput,
+        StyleParam, TypeSpec, UnaryOp, ZoneTable,
     },
     value::{
         CivilDateTime, FlatMap, FlatSet, IndexedMap, IndexedSet, MAX_LIST_ITEMS, MAX_SAFE_INT_F64,
@@ -314,8 +314,21 @@ impl PendingEffect {
 pub(crate) fn is_fatal_runtime_error(err: &str) -> bool {
     matches!(
         err,
-        "MATH_DOMAIN" | "VALUE_REJECTED" | "READ_DENIED" | "CAP_DENIED" | "COUNTER_OVERFLOW"
+        "MATH_DOMAIN"
+            | "VALUE_REJECTED"
+            | "READ_DENIED"
+            | "CAP_DENIED"
+            | "COUNTER_OVERFLOW"
+            | "TX_LIMIT_EXCEEDED"
     )
+}
+
+pub(crate) fn runtime_error_code(err: &str) -> i32 {
+    if err == "TX_LIMIT_EXCEEDED" {
+        ERR_LIMIT_EXCEEDED
+    } else {
+        ERR_RUNTIME
+    }
 }
 
 pub(crate) struct ActorScopeSnapshot {
@@ -323,7 +336,106 @@ pub(crate) struct ActorScopeSnapshot {
     scope_state: IndexedMap<String, FlatMap<String, Value>>,
     scope_generations: IndexedMap<String, u64>,
     next_scope_gen: u64,
+    next_form_owner: u32,
     revision: u64,
+}
+
+pub(crate) struct StoreBatchJournal {
+    orig_commits: u32,
+    orig_global_rev: u64,
+    orig_dirty: Vec<bool>,
+    undo: Vec<(String, String, Value, Option<u32>)>,
+}
+
+impl StoreBatchJournal {
+    pub(crate) fn any_applied(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    pub(crate) fn rollback(self, vm: &mut Vm) {
+        for (store, field, prev_val, prev_seq) in self.undo.into_iter().rev() {
+            if let Some(fields) = vm.data_stores.get_mut(store.as_str()) {
+                fields.insert(field.clone(), prev_val);
+            }
+            let seq_key = (store, field);
+            match prev_seq {
+                Some(s) => {
+                    vm.last_store_relay_seq.insert(seq_key, s);
+                }
+                None => {
+                    vm.last_store_relay_seq.remove(&seq_key);
+                }
+            }
+        }
+        vm.state_commits_total = self.orig_commits;
+        vm.global_revision = self.orig_global_rev;
+        for (actor, dirty) in vm.actors.iter_mut().zip(self.orig_dirty) {
+            actor.dirty = dirty;
+            actor.derived_cache_rev = (0, 0);
+        }
+    }
+}
+
+pub(crate) struct ResourceFlushJournal {
+    orig_next_effect_id: u32,
+    orig_effects_emitted_total: u32,
+    orig_out_effects_len: usize,
+    orig_actor_meta: Vec<(u64, bool, u64)>,
+    saved_resources: Vec<(usize, String, ResourceRuntime)>,
+    removed_pending: Vec<(u32, PendingEffect)>,
+}
+
+impl ResourceFlushJournal {
+    fn new(vm: &Vm) -> Self {
+        let orig_actor_meta = vm
+            .actors
+            .iter()
+            .map(|a| (a.revision, a.dirty, a.derived_evals_total))
+            .collect();
+        Self {
+            orig_next_effect_id: vm.next_effect_id,
+            orig_effects_emitted_total: vm.effects_emitted_total,
+            orig_out_effects_len: vm.out_effects.len(),
+            orig_actor_meta,
+            saved_resources: Vec::new(),
+            removed_pending: Vec::new(),
+        }
+    }
+
+    fn record_resource(&mut self, actor_idx: usize, res_name: &str, rt: &ResourceRuntime) {
+        if !self
+            .saved_resources
+            .iter()
+            .any(|(a, n, _)| *a == actor_idx && n == res_name)
+        {
+            self.saved_resources
+                .push((actor_idx, res_name.to_owned(), rt.clone()));
+        }
+    }
+
+    pub(crate) fn rollback(self, vm: &mut Vm) {
+        let end_effect_id = vm.next_effect_id;
+        for id in self.orig_next_effect_id..end_effect_id {
+            vm.pending_effects.remove(&id);
+        }
+        for (id, eff) in self.removed_pending.into_iter().rev() {
+            vm.pending_effects.insert(id, eff);
+        }
+        vm.out_effects.truncate(self.orig_out_effects_len);
+        vm.next_effect_id = self.orig_next_effect_id;
+        vm.effects_emitted_total = self.orig_effects_emitted_total;
+        for (actor_idx, res_name, rt) in self.saved_resources.into_iter().rev() {
+            if let Some(actor) = vm.actors.get_mut(actor_idx) {
+                actor.resources.insert(res_name, rt);
+            }
+        }
+        for (actor, (rev, dirty, evals)) in vm.actors.iter_mut().zip(self.orig_actor_meta) {
+            actor.revision = rev;
+            actor.dirty = dirty;
+            actor.derived_evals_total = evals;
+            actor.derived_cache_rev = (0, 0);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -349,6 +461,10 @@ pub struct Vm {
     pub isolated_actor_idx: Option<u32>,
     pub last_store_relay_seq: FlatMap<(String, String), u32>,
     pub last_inv_relay_seq: FlatMap<String, u32>,
+    pub tx_counter: u32,
+    pub active_tx_id: Option<u32>,
+    tx_turn_depth: u32,
+    tx_turn_rollback: Option<(u32, usize)>,
     pub last_error: Option<String>,
     #[cfg(feature = "doc-engine")]
     pub docs: Arc<DocEngine>,
@@ -431,6 +547,10 @@ impl Vm {
             isolated_actor_idx: None,
             last_store_relay_seq: FlatMap::new(),
             last_inv_relay_seq: FlatMap::new(),
+            tx_counter: 0,
+            active_tx_id: None,
+            tx_turn_depth: 0,
+            tx_turn_rollback: None,
             last_error: init_error,
             #[cfg(feature = "doc-engine")]
             docs: Arc::new(DocEngine::new()),
@@ -468,17 +588,126 @@ impl Vm {
             scope_state: actor_rt.scope_state.clone(),
             scope_generations: actor_rt.scope_generations.clone(),
             next_scope_gen: actor_rt.next_scope_gen,
+            next_form_owner: self.next_form_owner,
             revision: actor_rt.revision,
         }
     }
 
     pub(crate) fn restore_actor_scopes(&mut self, snap: ActorScopeSnapshot) {
+        self.next_form_owner = snap.next_form_owner;
         if let Some(actor_rt) = self.actors.get_mut(snap.actor_idx) {
             actor_rt.scope_state = snap.scope_state;
             actor_rt.scope_generations = snap.scope_generations;
             actor_rt.next_scope_gen = snap.next_scope_gen;
             actor_rt.revision = snap.revision;
+            actor_rt.derived_cache_rev = (0, 0);
         }
+    }
+
+    pub(crate) fn invalidate_derived_caches(&mut self) {
+        for actor in &mut self.actors {
+            actor.derived_cache_rev = (0, 0);
+        }
+    }
+
+    pub(crate) fn has_dead_scopes(
+        &self,
+        actor_idx: usize,
+        live_paths: &IndexedSet<String>,
+    ) -> bool {
+        let Some(actor_rt) = self.actors.get(actor_idx) else {
+            return false;
+        };
+        if actor_rt
+            .scope_state
+            .keys()
+            .any(|path| !live_paths.contains(path.as_str()))
+            || actor_rt
+                .scope_generations
+                .keys()
+                .any(|path| !live_paths.contains(path.as_str()))
+        {
+            return true;
+        }
+        self.pending_effects.values().any(|eff| {
+            if eff.actor_idx() != actor_idx {
+                return false;
+            }
+            let (scope_tag, scope_gen) = eff.scope_owner();
+            let Some(tag) = scope_tag else {
+                return false;
+            };
+            !(scope_gen != 0
+                && live_paths.contains(tag)
+                && actor_rt.scope_generations.get(tag) == Some(&scope_gen))
+        })
+    }
+
+    /// Explicitly seals/closes any active outbound store-write transaction.
+    pub fn close_transaction(&mut self) {
+        self.active_tx_id = None;
+    }
+
+    pub(crate) fn begin_tx_turn(&mut self) {
+        if self.tx_turn_depth == 0 {
+            self.tx_turn_rollback = Some((self.tx_counter, self.out_effects.len()));
+        }
+        self.tx_turn_depth = self.tx_turn_depth.saturating_add(1);
+    }
+
+    pub(crate) fn end_tx_turn(&mut self) {
+        if self.tx_turn_depth > 0 {
+            self.tx_turn_depth -= 1;
+        }
+        if self.tx_turn_depth == 0 {
+            self.active_tx_id = None;
+            let rollback = self.tx_turn_rollback.take();
+            if self.last_error.is_some()
+                && let Some((saved_tx_counter, saved_out_len)) = rollback
+            {
+                self.tx_counter = saved_tx_counter;
+                if saved_out_len < self.out_effects.len() {
+                    let before = self.out_effects.len();
+                    let mut i = saved_out_len;
+                    while i < self.out_effects.len() {
+                        if matches!(self.out_effects[i], EffectIntent::RelayStoreWrite { .. }) {
+                            self.out_effects.remove(i);
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    let removed = (before - self.out_effects.len()) as u32;
+                    self.effects_emitted_total = self.effects_emitted_total.saturating_sub(removed);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn with_tx_turn<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        self.begin_tx_turn();
+        let out = f(self);
+        self.end_tx_turn();
+        out
+    }
+
+    fn fail_tx_limit_exceeded(&mut self) -> String {
+        let err = "TX_LIMIT_EXCEEDED".to_owned();
+        self.last_error = Some(err.clone());
+        err
+    }
+
+    fn ensure_tx_id(&mut self) -> Result<u32, String> {
+        if let Some(id) = self.active_tx_id {
+            return Ok(id);
+        }
+        let next = self
+            .tx_counter
+            .checked_add(1)
+            .ok_or_else(|| self.fail_tx_limit_exceeded())?;
+        self.tx_counter = next;
+        self.active_tx_id = Some(next);
+        Ok(next)
     }
 
     fn fail_counter_overflow(&mut self) -> String {
@@ -3033,15 +3262,36 @@ impl Vm {
 
     /// Evaluates all enabled resources across actors and emits `Fetch`/`Cancel` intents.
     pub fn flush_all_resources(&mut self) {
+        self.flush_all_resources_inner(None);
+    }
+
+    pub(crate) fn flush_all_resources_journaled(&mut self) -> ResourceFlushJournal {
+        let mut journal = ResourceFlushJournal::new(self);
+        self.flush_all_resources_inner(Some(&mut journal));
+        journal
+    }
+
+    fn flush_all_resources_inner(&mut self, mut journal: Option<&mut ResourceFlushJournal>) {
         for actor_idx in 0..self.actors.len() {
             if self.last_error.is_some() {
                 break;
             }
-            self.flush_actor_resources(actor_idx);
+            if self.program.actors[actor_idx].resources.is_empty() {
+                continue;
+            }
+            self.flush_actor_resources_inner(actor_idx, journal.as_deref_mut());
         }
     }
 
     pub fn flush_actor_resources(&mut self, actor_idx: usize) {
+        self.flush_actor_resources_inner(actor_idx, None);
+    }
+
+    fn flush_actor_resources_inner(
+        &mut self,
+        actor_idx: usize,
+        mut journal: Option<&mut ResourceFlushJournal>,
+    ) {
         let program = Arc::clone(&self.program);
         let a = &program.actors[actor_idx];
         let order: Vec<&str> = if a.resource_order.is_empty() {
@@ -3055,7 +3305,7 @@ impl Vm {
                 if self.last_error.is_some() {
                     return;
                 }
-                if self.reconcile_resource(actor_idx, res_name) {
+                if self.reconcile_resource_inner(actor_idx, res_name, journal.as_deref_mut()) {
                     changed_any = true;
                 }
             }
@@ -3065,7 +3315,12 @@ impl Vm {
         }
     }
 
-    fn reconcile_resource(&mut self, actor_idx: usize, res_name: &str) -> bool {
+    fn reconcile_resource_inner(
+        &mut self,
+        actor_idx: usize,
+        res_name: &str,
+        mut journal: Option<&mut ResourceFlushJournal>,
+    ) -> bool {
         if self.last_error.is_some() {
             return false;
         }
@@ -3137,7 +3392,12 @@ impl Vm {
                 let _ = self.fail_counter_overflow();
                 return false;
             }
-            self.retire_resource(actor_idx, res_name);
+            if let Some(j) = journal.as_deref_mut()
+                && let Some(rt) = self.actors[actor_idx].resources.get(res_name)
+            {
+                j.record_resource(actor_idx, res_name, rt);
+            }
+            self.retire_resource_inner(actor_idx, res_name, journal.as_deref_mut());
             if self.last_error.is_some() {
                 return false;
             }
@@ -3306,6 +3566,11 @@ impl Vm {
                         .collect()
                 })
                 .unwrap_or_default();
+            if let Some(j) = journal.as_deref_mut()
+                && let Some(rt) = self.actors[actor_idx].resources.get(res_name)
+            {
+                j.record_resource(actor_idx, res_name, rt);
+            }
             for rk in removed_keys {
                 let active_eff = self.actors[actor_idx]
                     .resources
@@ -3313,7 +3578,7 @@ impl Vm {
                     .and_then(|rt| rt.members.remove(rk.as_str()))
                     .and_then(|c| c.active_effect);
                 if let Some(eff_id) = active_eff {
-                    self.cancel_effect_internal(eff_id);
+                    self.cancel_effect_internal_inner(eff_id, journal.as_deref_mut());
                 }
             }
 
@@ -3330,7 +3595,15 @@ impl Vm {
 
             let any_started = !planned_starts.is_empty();
             for (k, inp, identity, full_key) in planned_starts {
-                self.start_cell_query(actor_idx, res_def, Some(k), inp, identity, full_key);
+                self.start_cell_query_inner(
+                    actor_idx,
+                    res_def,
+                    Some(k),
+                    inp,
+                    identity,
+                    full_key,
+                    journal.as_deref_mut(),
+                );
                 if self.last_error.is_some() {
                     return false;
                 }
@@ -3370,15 +3643,23 @@ impl Vm {
                 let _ = self.fail_counter_overflow();
                 return false;
             }
+            if let Some(j) = journal.as_deref_mut()
+                && let Some(rt) = self.actors[actor_idx].resources.get(res_name)
+            {
+                j.record_resource(actor_idx, res_name, rt);
+            }
             if let Some(rt) = self.actors[actor_idx].resources.get_mut(res_name) {
                 rt.force = false;
             }
-            self.start_cell_query(actor_idx, res_def, None, arg_val, identity, full_key);
+            self.start_cell_query_inner(
+                actor_idx, res_def, None, arg_val, identity, full_key, journal,
+            );
             self.last_error.is_none()
         }
     }
 
-    fn start_cell_query(
+    #[allow(clippy::too_many_arguments)]
+    fn start_cell_query_inner(
         &mut self,
         actor_idx: usize,
         res_def: &Resource,
@@ -3386,6 +3667,7 @@ impl Vm {
         input: Value,
         identity: String,
         full_key: String,
+        journal: Option<&mut ResourceFlushJournal>,
     ) {
         let (next_gen, next_rev) = {
             let rt = self.actors[actor_idx]
@@ -3424,7 +3706,7 @@ impl Vm {
             cell.active_effect.take()
         };
         if let Some(eff_id) = prev_effect {
-            self.cancel_effect_internal(eff_id);
+            self.cancel_effect_internal_inner(eff_id, journal);
         }
 
         let Ok(effect_id) = self.alloc_effect_id() else {
@@ -3618,6 +3900,15 @@ impl Vm {
     }
 
     fn retire_resource(&mut self, actor_idx: usize, res_name: &str) {
+        self.retire_resource_inner(actor_idx, res_name, None);
+    }
+
+    fn retire_resource_inner(
+        &mut self,
+        actor_idx: usize,
+        res_name: &str,
+        mut journal: Option<&mut ResourceFlushJournal>,
+    ) {
         let Some(next_actor_rev) = self.actors[actor_idx].revision.checked_add(1) else {
             let _ = self.fail_counter_overflow();
             return;
@@ -3648,13 +3939,22 @@ impl Vm {
             rt.family_order.clear();
         }
         for id in to_cancel {
-            self.cancel_effect_internal(id);
+            self.cancel_effect_internal_inner(id, journal.as_deref_mut());
         }
         self.actors[actor_idx].revision = next_actor_rev;
     }
 
-    fn cancel_effect_internal(&mut self, effect_id: u32) {
-        if self.pending_effects.remove(&effect_id).is_some() {
+    fn cancel_effect_internal_inner(
+        &mut self,
+        effect_id: u32,
+        journal: Option<&mut ResourceFlushJournal>,
+    ) {
+        if let Some(removed) = self.pending_effects.remove(&effect_id) {
+            if let Some(j) = journal
+                && effect_id < j.orig_next_effect_id
+            {
+                j.removed_pending.push((effect_id, removed));
+            }
             self.push_effect(EffectIntent::Cancel { effect_id });
         }
     }
@@ -3738,10 +4038,12 @@ impl Vm {
         args: Vec<Value>,
         caller_scope: Option<&str>,
     ) {
-        let resolved = caller_scope
-            .filter(|s| !s.is_empty())
-            .map(|s| (s.to_owned(), self.scope_generation(actor_idx, s)));
-        self.dispatch_action_depth(actor_idx, action_name, args, resolved, 0);
+        self.with_tx_turn(|vm| {
+            let resolved = caller_scope
+                .filter(|s| !s.is_empty())
+                .map(|s| (s.to_owned(), vm.scope_generation(actor_idx, s)));
+            vm.dispatch_action_depth(actor_idx, action_name, args, resolved, 0);
+        });
     }
 
     fn dispatch_action_depth(
@@ -4246,6 +4548,9 @@ impl Vm {
                     operation,
                     body_json,
                 });
+                // Explicitly seal the active transaction BEFORE suspending on Await
+                // so any subsequent continuation resumption starts a strictly greater tx_id.
+                self.close_transaction();
                 Ok(true)
             }
             Stmt::Refresh { name } => {
@@ -4598,6 +4903,7 @@ impl Vm {
             .global_revision
             .checked_add(1)
             .ok_or_else(|| self.fail_counter_overflow())?;
+        let tx_id = self.ensure_tx_id()?;
         let relay_json = self.isolated_actor_idx.map(|_| val.to_json_string());
         if self.isolated_actor_idx.is_some() {
             if let Some(fields) = self.data_stores.get_mut(store) {
@@ -4618,6 +4924,7 @@ impl Vm {
         if let (Some(global_idx), Some(value_json)) = (self.isolated_actor_idx, relay_json) {
             self.push_effect(EffectIntent::RelayStoreWrite {
                 actor_idx: global_idx,
+                tx_id,
                 capability: capability.to_owned(),
                 store: store.to_owned(),
                 field: field.to_owned(),
@@ -4718,54 +5025,26 @@ impl Vm {
         Ok(Some((prev_val, prev_seq)))
     }
 
-    /// Delivers a broker-routed B06 data-store update into this VM without
-    /// emitting an outbound `RelayStoreWrite` (preventing echo loops).
-    pub fn deliver_store_update(
-        &mut self,
-        store: &str,
-        field: &str,
-        relay_seq: u32,
-        value_json: &str,
-    ) -> Result<(), i32> {
-        if self.last_error.is_some() {
-            return Err(ERR_RUNTIME);
-        }
-        if self.isolated_actor_idx.is_none() {
-            return Err(ERR_INVALID_TAG);
-        }
-        if self
-            .apply_store_update_no_flush(store, field, relay_seq, value_json)?
-            .is_some()
-        {
-            self.flush_all_resources();
-            if self.last_error.is_some() {
-                return Err(ERR_RUNTIME);
-            }
-        }
-        Ok(())
-    }
-
-    /// Atomically delivers a batch of broker-routed B06 data-store updates
-    /// into this isolated actor VM without emitting outbound `RelayStoreWrite`
-    /// effects. Reconciles dependent resources ONCE after all updates commit,
-    /// and rolls back every prior update in the batch if any update fails.
-    ///
-    /// Returns `Ok(any_applied)` or `Err(code)`.
-    pub fn deliver_store_update_batch(
+    /// Phase 1 of B2 transactional store-update delivery: validates and applies
+    /// every update in `updates` without cloning the session/VDOM/resources and
+    /// without flushing resources yet, returning an exact [`StoreBatchJournal`]
+    /// for O(k) rollback if any subsequent phase fails.
+    pub(crate) fn apply_store_updates_journaled(
         &mut self,
         updates: &[StoreUpdateInput],
-    ) -> Result<bool, i32> {
+    ) -> Result<StoreBatchJournal, i32> {
         if self.last_error.is_some() {
             return Err(ERR_RUNTIME);
         }
         if self.isolated_actor_idx.is_none() {
             return Err(ERR_INVALID_TAG);
         }
-        let orig_commits = self.state_commits_total;
-        let orig_global_rev = self.global_revision;
-        let orig_dirty: Vec<bool> = self.actors.iter().map(|a| a.dirty).collect();
-        let mut undo: Vec<(String, String, Value, Option<u32>)> = Vec::new();
-        let mut any_applied = false;
+        let mut journal = StoreBatchJournal {
+            orig_commits: self.state_commits_total,
+            orig_global_rev: self.global_revision,
+            orig_dirty: self.actors.iter().map(|a| a.dirty).collect(),
+            undo: Vec::new(),
+        };
 
         for upd in updates {
             match self.apply_store_update_no_flush(
@@ -4775,42 +5054,62 @@ impl Vm {
                 &upd.value_json,
             ) {
                 Ok(Some((prev_val, prev_seq))) => {
-                    undo.push((upd.store.clone(), upd.field.clone(), prev_val, prev_seq));
-                    any_applied = true;
+                    journal
+                        .undo
+                        .push((upd.store.clone(), upd.field.clone(), prev_val, prev_seq));
                 }
                 Ok(None) => {}
                 Err(code) => {
-                    for (store, field, prev_val, prev_seq) in undo.into_iter().rev() {
-                        if let Some(fields) = self.data_stores.get_mut(store.as_str()) {
-                            fields.insert(field.clone(), prev_val);
-                        }
-                        let seq_key = (store, field);
-                        match prev_seq {
-                            Some(s) => {
-                                self.last_store_relay_seq.insert(seq_key, s);
-                            }
-                            None => {
-                                self.last_store_relay_seq.remove(&seq_key);
-                            }
-                        }
-                    }
-                    self.state_commits_total = orig_commits;
-                    self.global_revision = orig_global_rev;
-                    for (actor, dirty) in self.actors.iter_mut().zip(orig_dirty) {
-                        actor.dirty = dirty;
-                    }
+                    journal.rollback(self);
                     return Err(code);
                 }
             }
         }
+        Ok(journal)
+    }
 
-        if any_applied {
-            self.flush_all_resources();
-            if self.last_error.is_some() {
-                return Err(ERR_RUNTIME);
+    /// Delivers a broker-routed B06 data-store update into this VM without
+    /// emitting an outbound `RelayStoreWrite` (preventing echo loops).
+    pub fn deliver_store_update(
+        &mut self,
+        store: &str,
+        field: &str,
+        relay_seq: u32,
+        value_json: &str,
+    ) -> Result<(), i32> {
+        let single = StoreUpdateInput {
+            store: store.to_owned(),
+            field: field.to_owned(),
+            relay_seq,
+            value_json: value_json.to_owned(),
+        };
+        self.deliver_store_update_batch(std::slice::from_ref(&single))?;
+        Ok(())
+    }
+
+    /// Atomically delivers a batch of broker-routed B06 data-store updates
+    /// into this isolated actor VM without emitting outbound `RelayStoreWrite`
+    /// effects. Reconciles dependent resources ONCE after all updates commit,
+    /// and rolls back every prior update and resource mutation if any step fails.
+    ///
+    /// Returns `Ok(any_applied)` or `Err(code)`.
+    pub fn deliver_store_update_batch(
+        &mut self,
+        updates: &[StoreUpdateInput],
+    ) -> Result<bool, i32> {
+        self.with_tx_turn(|vm| {
+            let store_journal = vm.apply_store_updates_journaled(updates)?;
+            let any_applied = store_journal.any_applied();
+            if any_applied {
+                let res_journal = vm.flush_all_resources_journaled();
+                if let Some(err) = vm.last_error.clone() {
+                    res_journal.rollback(vm);
+                    store_journal.rollback(vm);
+                    return Err(runtime_error_code(&err));
+                }
             }
-        }
-        Ok(any_applied)
+            Ok(any_applied)
+        })
     }
 
     /// Delivers a broker-routed B07 invalidation for `operation` to matching
@@ -4821,65 +5120,67 @@ impl Vm {
         relay_seq: u32,
         is_late: bool,
     ) -> Result<(), i32> {
-        let _ = is_late;
-        if self.last_error.is_some() {
-            return Err(ERR_RUNTIME);
-        }
-        if relay_seq == 0 {
-            return Err(ERR_INVALID_TAG);
-        }
-        if self
-            .last_inv_relay_seq
-            .get(operation)
-            .is_some_and(|&prev| relay_seq <= prev)
-        {
-            return Ok(());
-        }
-        let program = Arc::clone(&self.program);
-        for actor_idx in 0..self.actors.len() {
-            let mut actor_matched = false;
-            for r in &program.actors[actor_idx].resources {
-                if r.operation == operation {
-                    if let Some(rt) = self.actors[actor_idx].resources.get(&r.name)
-                        && rt.invalidation.checked_add(1).is_none()
-                    {
-                        let _ = self.fail_counter_overflow();
-                        return Err(ERR_RUNTIME);
-                    }
-                    actor_matched = true;
-                }
-            }
-            if actor_matched && self.actors[actor_idx].revision.checked_add(1).is_none() {
-                let _ = self.fail_counter_overflow();
+        self.with_tx_turn(|vm| {
+            let _ = is_late;
+            if vm.last_error.is_some() {
                 return Err(ERR_RUNTIME);
             }
-        }
-        let mut any_mutated = false;
-        for actor_idx in 0..self.actors.len() {
-            let mut mutated = false;
-            for r in &program.actors[actor_idx].resources {
-                if r.operation == operation {
-                    if let Some(rt) = self.actors[actor_idx].resources.get_mut(&r.name) {
-                        rt.invalidation = rt.invalidation.checked_add(1).expect("pre-checked");
-                        rt.force = true;
+            if relay_seq == 0 {
+                return Err(ERR_INVALID_TAG);
+            }
+            if vm
+                .last_inv_relay_seq
+                .get(operation)
+                .is_some_and(|&prev| relay_seq <= prev)
+            {
+                return Ok(());
+            }
+            let program = Arc::clone(&vm.program);
+            for actor_idx in 0..vm.actors.len() {
+                let mut actor_matched = false;
+                for r in &program.actors[actor_idx].resources {
+                    if r.operation == operation {
+                        if let Some(rt) = vm.actors[actor_idx].resources.get(&r.name)
+                            && rt.invalidation.checked_add(1).is_none()
+                        {
+                            let _ = vm.fail_counter_overflow();
+                            return Err(ERR_RUNTIME);
+                        }
+                        actor_matched = true;
                     }
-                    mutated = true;
+                }
+                if actor_matched && vm.actors[actor_idx].revision.checked_add(1).is_none() {
+                    let _ = vm.fail_counter_overflow();
+                    return Err(ERR_RUNTIME);
                 }
             }
-            if mutated {
-                self.mark_actor_mutated(actor_idx);
-                any_mutated = true;
+            let mut any_mutated = false;
+            for actor_idx in 0..vm.actors.len() {
+                let mut mutated = false;
+                for r in &program.actors[actor_idx].resources {
+                    if r.operation == operation {
+                        if let Some(rt) = vm.actors[actor_idx].resources.get_mut(&r.name) {
+                            rt.invalidation = rt.invalidation.checked_add(1).expect("pre-checked");
+                            rt.force = true;
+                        }
+                        mutated = true;
+                    }
+                }
+                if mutated {
+                    vm.mark_actor_mutated(actor_idx);
+                    any_mutated = true;
+                }
             }
-        }
-        self.last_inv_relay_seq
-            .insert(operation.to_owned(), relay_seq);
-        if any_mutated && self.last_error.is_none() {
-            self.flush_all_resources();
-        }
-        if self.last_error.is_some() {
-            return Err(ERR_RUNTIME);
-        }
-        Ok(())
+            vm.last_inv_relay_seq
+                .insert(operation.to_owned(), relay_seq);
+            if any_mutated && vm.last_error.is_none() {
+                vm.flush_all_resources();
+            }
+            if let Some(err) = vm.last_error.as_deref() {
+                return Err(runtime_error_code(err));
+            }
+            Ok(())
+        })
     }
 
     fn cancel_action_executions(&mut self, actor_idx: usize, action_name: &str) {
@@ -4944,6 +5245,18 @@ impl Vm {
     }
 
     fn deliver_response_with(
+        &mut self,
+        effect_id: u32,
+        decode: impl FnOnce(
+            Option<TypeSpec>,
+            &[(String, ScalarSpec)],
+            &[TypeSpec],
+        ) -> Result<Value, &'static str>,
+    ) -> Result<(), &'static str> {
+        self.with_tx_turn(|vm| vm.deliver_response_with_inner(effect_id, decode))
+    }
+
+    fn deliver_response_with_inner(
         &mut self,
         effect_id: u32,
         decode: impl FnOnce(
@@ -5180,6 +5493,10 @@ impl Vm {
     }
 
     pub fn complete_stream(&mut self, effect_id: u32) {
+        self.with_tx_turn(|vm| vm.complete_stream_inner(effect_id));
+    }
+
+    fn complete_stream_inner(&mut self, effect_id: u32) {
         let is_stream = matches!(
             self.pending_effects.get(&effect_id),
             Some(PendingEffect::ResourceQuery {
@@ -5237,11 +5554,13 @@ impl Vm {
     }
 
     pub fn deliver_error(&mut self, effect_id: u32, code: &str, message: &str) {
-        let Some(pending) = self.pending_effects.remove(&effect_id) else {
-            return;
-        };
-        self.settle_pending_error(effect_id, pending, code, message);
-        self.flush_all_resources();
+        self.with_tx_turn(|vm| {
+            let Some(pending) = vm.pending_effects.remove(&effect_id) else {
+                return;
+            };
+            vm.settle_pending_error(effect_id, pending, code, message);
+            vm.flush_all_resources();
+        });
     }
 
     fn settle_pending_error(
@@ -5595,34 +5914,36 @@ impl Vm {
         source_val: Value,
         target_val: Value,
     ) -> bool {
-        let program = Arc::clone(&self.program);
-        let Some(inter) = program
-            .actors
-            .get(actor_idx)
-            .and_then(|a| a.interactions.iter().find(|i| i.name == interaction_name))
-        else {
-            return false;
-        };
-        let locals = vec![
-            ("$dragSource".to_owned(), source_val.clone()),
-            ("$dragTarget".to_owned(), target_val.clone()),
-        ];
-        let accepted = match self.eval_expr_fresh(actor_idx, &inter.accept, &locals, None, "") {
-            Ok(v) => v.as_bool().unwrap_or(false),
-            Err(e) if is_fatal_runtime_error(&e) => {
-                self.last_error = Some(e);
+        self.with_tx_turn(|vm| {
+            let program = Arc::clone(&vm.program);
+            let Some(inter) = program
+                .actors
+                .get(actor_idx)
+                .and_then(|a| a.interactions.iter().find(|i| i.name == interaction_name))
+            else {
+                return false;
+            };
+            let locals = vec![
+                ("$dragSource".to_owned(), source_val.clone()),
+                ("$dragTarget".to_owned(), target_val.clone()),
+            ];
+            let accepted = match vm.eval_expr_fresh(actor_idx, &inter.accept, &locals, None, "") {
+                Ok(v) => v.as_bool().unwrap_or(false),
+                Err(e) if is_fatal_runtime_error(&e) => {
+                    vm.last_error = Some(e);
+                    return false;
+                }
+                Err(_) => false,
+            };
+            if !accepted {
                 return false;
             }
-            Err(_) => false,
-        };
-        if !accepted {
-            return false;
-        }
-        self.dispatch_action(actor_idx, &inter.action, vec![source_val, target_val]);
-        if self.last_error.is_none() {
-            self.flush_all_resources();
-        }
-        true
+            vm.dispatch_action(actor_idx, &inter.action, vec![source_val, target_val]);
+            if vm.last_error.is_none() {
+                vm.flush_all_resources();
+            }
+            true
+        })
     }
 
     pub fn dispose_all(&mut self) {

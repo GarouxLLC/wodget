@@ -109,6 +109,9 @@ pub const EFFECT_RELAY_STORE: u8 = 0x04;
 /// Outbound B07 query-invalidation relay intent emitted in isolated actor mode:
 /// `[0x05, actor_idx: u32, operation: str, has_when_tag: u8 (0=None|1=Some), (when_tag: str if 1)]`.
 pub const EFFECT_RELAY_INVALIDATE: u8 = 0x05;
+/// Outbound B06 data-store write relay intent with explicit transaction identity (`tx_id > 0`):
+/// `[0x06, actor_idx: u32, tx_id: u32, capability: str, store: str, field: str, value_json: str]`.
+pub const EFFECT_RELAY_STORE_TX: u8 = 0x06;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct StyleParam {
@@ -759,9 +762,12 @@ pub enum EffectIntent {
         effect_id: u32,
         delay_ms: u32,
     },
-    /// Outbound B06 data-store write relay intent (wire tag `EFFECT_RELAY_STORE = 0x04`).
+    /// Outbound B06 data-store write relay intent.
+    /// Encoded with `EFFECT_RELAY_STORE_TX = 0x06` when `tx_id > 0`, or legacy
+    /// `EFFECT_RELAY_STORE = 0x04` when `tx_id == 0`.
     RelayStoreWrite {
         actor_idx: u32,
+        tx_id: u32,
         capability: String,
         store: String,
         field: String,
@@ -782,6 +788,15 @@ pub struct StoreUpdateInput {
     pub field: String,
     pub relay_seq: u32,
     pub value_json: String,
+}
+
+/// Borrowed inbound B06 store-update delivery payload for zero-clone batch wire encoding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StoreUpdateRef<'a> {
+    pub store: &'a str,
+    pub field: &'a str,
+    pub relay_seq: u32,
+    pub value_json: &'a str,
 }
 
 /// Inbound B07 invalidation delivery payload (`[operation: str, relay_seq: u32, is_late: u8 (0|1)]`).
@@ -2893,11 +2908,27 @@ fn decode_effects_and_telemetry(
         }),
         EFFECT_RELAY_STORE => Ok(EffectIntent::RelayStoreWrite {
             actor_idx: d.read_u32()?,
+            tx_id: 0,
             capability: d.read_str()?,
             store: d.read_str()?,
             field: d.read_str()?,
             value_json: d.read_value_str(profile)?,
         }),
+        EFFECT_RELAY_STORE_TX => {
+            let actor_idx = d.read_u32()?;
+            let tx_id = d.read_u32()?;
+            if tx_id == 0 {
+                return Err(ERR_INVALID_TAG);
+            }
+            Ok(EffectIntent::RelayStoreWrite {
+                actor_idx,
+                tx_id,
+                capability: d.read_str()?,
+                store: d.read_str()?,
+                field: d.read_str()?,
+                value_json: d.read_value_str(profile)?,
+            })
+        }
         EFFECT_RELAY_INVALIDATE => Ok(EffectIntent::RelayInvalidate {
             actor_idx: d.read_u32()?,
             operation: d.read_str()?,
@@ -2998,7 +3029,7 @@ pub fn decode_ssr_context(bytes: &[u8]) -> Result<SsrContext, i32> {
 
 pub use encode::{
     encode_deliver_invalidation, encode_deliver_store_update, encode_deliver_store_update_batch,
-    encode_ssr_context, encode_ssr_frame,
+    encode_deliver_store_update_batch_into, encode_ssr_context, encode_ssr_frame,
 };
 
 /// Deterministic binary encoders for `.wir` programs, events, responses, and frames.
@@ -4011,6 +4042,39 @@ pub mod encode {
         e.into_bytes()
     }
 
+    /// Encodes a borrowed slice of B06 store updates into `buf` (clearing `buf`
+    /// while preserving its existing capacity), producing bytes identical to
+    /// [`encode_deliver_store_update_batch`] without per-item `String` cloning.
+    pub fn encode_deliver_store_update_batch_into(
+        buf: &mut Vec<u8>,
+        updates: &[StoreUpdateRef<'_>],
+    ) {
+        buf.clear();
+        let estimated = 4usize.saturating_add(updates.iter().fold(0usize, |acc, input| {
+            acc.saturating_add(16)
+                .saturating_add(input.store.len())
+                .saturating_add(input.field.len())
+                .saturating_add(input.value_json.len())
+        }));
+        if buf.capacity() < estimated {
+            buf.reserve(estimated - buf.len());
+        }
+        let count = u32::try_from(updates.len()).unwrap_or(u32::MAX);
+        buf.extend_from_slice(&count.to_le_bytes());
+        for input in updates {
+            let store_len = u32::try_from(input.store.len()).unwrap_or(u32::MAX);
+            buf.extend_from_slice(&store_len.to_le_bytes());
+            buf.extend_from_slice(input.store.as_bytes());
+            let field_len = u32::try_from(input.field.len()).unwrap_or(u32::MAX);
+            buf.extend_from_slice(&field_len.to_le_bytes());
+            buf.extend_from_slice(input.field.as_bytes());
+            buf.extend_from_slice(&input.relay_seq.to_le_bytes());
+            let val_len = u32::try_from(input.value_json.len()).unwrap_or(u32::MAX);
+            buf.extend_from_slice(&val_len.to_le_bytes());
+            buf.extend_from_slice(input.value_json.as_bytes());
+        }
+    }
+
     pub fn encode_deliver_invalidation(input: &InvalidationInput) -> Vec<u8> {
         let mut e = Encoder::new();
         e.write_str(&input.operation);
@@ -4264,13 +4328,20 @@ pub mod encode {
             }
             EffectIntent::RelayStoreWrite {
                 actor_idx,
+                tx_id,
                 capability,
                 store,
                 field,
                 value_json,
             } => {
-                e.write_u8(EFFECT_RELAY_STORE);
-                e.write_u32(*actor_idx);
+                if *tx_id > 0 {
+                    e.write_u8(EFFECT_RELAY_STORE_TX);
+                    e.write_u32(*actor_idx);
+                    e.write_u32(*tx_id);
+                } else {
+                    e.write_u8(EFFECT_RELAY_STORE);
+                    e.write_u32(*actor_idx);
+                }
                 e.write_str(capability);
                 e.write_str(store);
                 e.write_str(field);

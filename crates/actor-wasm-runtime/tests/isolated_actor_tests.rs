@@ -4,25 +4,28 @@ use actor_wasm_runtime::{
     actor_load_program_for_actor, actor_mount, actor_output_len, actor_output_ptr,
     actor_set_isolated_actor,
     ir_bin::{
-        ABI_VERSION, Action, Actor, CONC_DROP, DataStore, EFFECT_RELAY_INVALIDATE,
-        EFFECT_RELAY_STORE, ERR_INVALID_TAG, ERR_JSON_PARSE, ERR_LIMIT_EXCEEDED,
-        ERR_TRAILING_BYTES, ERR_TRUNCATED, ERR_UNINITIALIZED, EffectIntent, EventBinding,
-        EventInput, EventPayload, Expr, Function, InvalidationInput, LIFE_ACTOR, MAX_STR_BYTES,
-        MAX_VEC_LEN, Node, OP_MUTATION, OP_QUERY, OperationSpec, PatchOp, Program, Resource,
-        SsrChunk, SsrContext, Stmt, StoreUpdateInput, StyleParam, TelemetryStats, TypeSpec,
-        ZoneTable, ZoneTransition, decode_deliver_invalidation, decode_deliver_store_update,
+        ABI_VERSION, Action, Actor, BinaryOp, CONC_DROP, DataStore, EFFECT_RELAY_INVALIDATE,
+        EFFECT_RELAY_STORE, EFFECT_RELAY_STORE_TX, ERR_INVALID_TAG, ERR_JSON_PARSE,
+        ERR_LIMIT_EXCEEDED, ERR_RUNTIME, ERR_TRAILING_BYTES, ERR_TRUNCATED, ERR_UNINITIALIZED,
+        EffectIntent, EventBinding, EventInput, EventPayload, Expr, Function, InvalidationInput,
+        LIFE_ACTOR, MAX_STR_BYTES, MAX_VEC_LEN, Node, OP_MUTATION, OP_QUERY, OperationSpec,
+        PatchOp, Program, Resource, SsrChunk, SsrContext, Stmt, StoreUpdateInput, StoreUpdateRef,
+        StyleParam, TelemetryStats, TypeSpec, ZoneTable, ZoneTransition,
+        decode_deliver_invalidation, decode_deliver_store_update,
         decode_deliver_store_update_batch, decode_deliver_store_update_batch_with_profile,
         decode_program, decode_response_frame, decode_response_frame_with_profile,
         decode_ssr_frame_with_profile,
         encode::{
-            encode_deliver_invalidation, encode_deliver_response, encode_deliver_store_update,
-            encode_deliver_store_update_batch, encode_event_input, encode_program,
+            encode_deliver_error, encode_deliver_invalidation, encode_deliver_response,
+            encode_deliver_store_update, encode_deliver_store_update_batch,
+            encode_deliver_store_update_batch_into, encode_event_input, encode_program,
             encode_response_frame, encode_ssr_frame,
         },
         slice_program_for_actor,
     },
     runtime::Runtime,
     value::{ScalarSpec, Value, ValueProfile},
+    vm::Vm,
 };
 
 fn lit_str(s: &str) -> Expr {
@@ -424,10 +427,19 @@ fn relay_wire_codecs_roundtrip_and_reject_malformed_bytes() {
     let effects = vec![
         EffectIntent::RelayStoreWrite {
             actor_idx: 2,
+            tx_id: 0,
             capability: "post_msg".to_owned(),
             store: "board".to_owned(),
             field: "message".to_owned(),
             value_json: "\"hello\"".to_owned(),
+        },
+        EffectIntent::RelayStoreWrite {
+            actor_idx: 2,
+            tx_id: 7,
+            capability: "post_msg".to_owned(),
+            store: "board".to_owned(),
+            field: "message".to_owned(),
+            value_json: "\"world\"".to_owned(),
         },
         EffectIntent::RelayInvalidate {
             actor_idx: 0,
@@ -441,13 +453,14 @@ fn relay_wire_codecs_roundtrip_and_reject_malformed_bytes() {
         },
     ];
     let telemetry = TelemetryStats {
-        effects_emitted: 3,
+        effects_emitted: 4,
         ..TelemetryStats::default()
     };
 
     // WFRM roundtrip
     let wfrm = encode_response_frame(&[], &effects, telemetry);
     assert!(wfrm.contains(&EFFECT_RELAY_STORE));
+    assert!(wfrm.contains(&EFFECT_RELAY_STORE_TX));
     assert!(wfrm.contains(&EFFECT_RELAY_INVALIDATE));
     let decoded_wfrm = decode_response_frame(&wfrm).expect("decode WFRM");
     assert_eq!(decoded_wfrm.effects, effects);
@@ -653,6 +666,7 @@ fn isolated_write_data_store_and_trigger_op_invalidations_emit_relays() {
         post_frame.effects,
         vec![EffectIntent::RelayStoreWrite {
             actor_idx: 0,
+            tx_id: 1,
             capability: "post_msg".to_owned(),
             store: "board".to_owned(),
             field: "message".to_owned(),
@@ -672,6 +686,7 @@ fn isolated_write_data_store_and_trigger_op_invalidations_emit_relays() {
         bump_frame.effects,
         vec![EffectIntent::RelayStoreWrite {
             actor_idx: 0,
+            tx_id: 2,
             capability: "bump_count".to_owned(),
             store: "writer_local".to_owned(),
             field: "hits".to_owned(),
@@ -1953,4 +1968,1038 @@ fn c_abi_deliver_store_update_batch_and_complete_profile_work_end_to_end() {
     )));
 
     assert_eq!(actor_dispose(), 0);
+}
+
+#[test]
+fn a4_wire_format_versioned_tag6_and_legacy_tag4_roundtrip() {
+    // tx_id > 0 MUST emit EFFECT_RELAY_STORE_TX (6), never legacy tag 4.
+    let tx_only = vec![EffectIntent::RelayStoreWrite {
+        actor_idx: 3,
+        tx_id: 42,
+        capability: "set_a".to_owned(),
+        store: "shared".to_owned(),
+        field: "a".to_owned(),
+        value_json: "123".to_owned(),
+    }];
+    let telemetry = TelemetryStats {
+        effects_emitted: 1,
+        ..TelemetryStats::default()
+    };
+    let wfrm_tx = encode_response_frame(&[], &tx_only, telemetry);
+    // Header: 4B magic + 4B patches_len(0) + 4B effects_len(1) -> byte 12 is effect tag.
+    assert_eq!(wfrm_tx[12], EFFECT_RELAY_STORE_TX);
+    assert_eq!(
+        decode_response_frame(&wfrm_tx)
+            .expect("decode tag 6 WFRM")
+            .effects,
+        tx_only
+    );
+    let wsrm_tx = encode_ssr_frame(&[], &tx_only, telemetry);
+    assert_eq!(wsrm_tx[12], EFFECT_RELAY_STORE_TX);
+    assert_eq!(
+        decode_ssr_frame_with_profile(&wsrm_tx, ValueProfile::Bounded)
+            .expect("decode tag 6 WSRM")
+            .effects,
+        tx_only
+    );
+
+    // tx_id == 0 MUST emit legacy EFFECT_RELAY_STORE (4) and decode with tx_id: 0.
+    let legacy_only = vec![EffectIntent::RelayStoreWrite {
+        actor_idx: 3,
+        tx_id: 0,
+        capability: "set_a".to_owned(),
+        store: "shared".to_owned(),
+        field: "a".to_owned(),
+        value_json: "123".to_owned(),
+    }];
+    let wfrm_legacy = encode_response_frame(&[], &legacy_only, telemetry);
+    assert_eq!(wfrm_legacy[12], EFFECT_RELAY_STORE);
+    assert_eq!(
+        decode_response_frame(&wfrm_legacy)
+            .expect("decode legacy tag 4 WFRM")
+            .effects,
+        legacy_only
+    );
+    let wsrm_legacy = encode_ssr_frame(&[], &legacy_only, telemetry);
+    assert_eq!(wsrm_legacy[12], EFFECT_RELAY_STORE);
+    assert_eq!(
+        decode_ssr_frame_with_profile(&wsrm_legacy, ValueProfile::Bounded)
+            .expect("decode legacy tag 4 WSRM")
+            .effects,
+        legacy_only
+    );
+
+    // Tag 6 with tx_id == 0 is rejected fail-closed with ERR_INVALID_TAG.
+    let mut bad_zero_tx = wfrm_tx.clone();
+    // Byte 12 = tag(6), bytes 13..17 = actor_idx(u32), bytes 17..21 = tx_id(u32).
+    bad_zero_tx[17..21].copy_from_slice(&0u32.to_le_bytes());
+    assert_eq!(decode_response_frame(&bad_zero_tx), Err(ERR_INVALID_TAG));
+
+    // Truncated tag 6 frame fails with ERR_TRUNCATED.
+    assert_eq!(decode_response_frame(&wfrm_tx[..19]), Err(ERR_TRUNCATED));
+}
+
+#[test]
+fn b1_borrowed_batch_encoder_matches_owned_and_reuses_capacity() {
+    let owned_cases: Vec<Vec<StoreUpdateInput>> = vec![
+        vec![],
+        vec![StoreUpdateInput {
+            store: "shared".to_owned(),
+            field: "theme".to_owned(),
+            relay_seq: 1,
+            value_json: "\"dark\"".to_owned(),
+        }],
+        vec![
+            StoreUpdateInput {
+                store: "shared".to_owned(),
+                field: "theme".to_owned(),
+                relay_seq: 10,
+                value_json: "\"héllo 🌍\"".to_owned(),
+            },
+            StoreUpdateInput {
+                store: "shared".to_owned(),
+                field: "count".to_owned(),
+                relay_seq: 11,
+                value_json: "42".to_owned(),
+            },
+            StoreUpdateInput {
+                store: "metrics".to_owned(),
+                field: "nested".to_owned(),
+                relay_seq: 12,
+                value_json: "{\"a\":[1,2,3],\"ok\":true}".to_owned(),
+            },
+        ],
+    ];
+
+    let mut reusable_buf = Vec::new();
+    let mut peak_cap = 0usize;
+    for case in &owned_cases {
+        let refs: Vec<StoreUpdateRef<'_>> = case
+            .iter()
+            .map(|u| StoreUpdateRef {
+                store: &u.store,
+                field: &u.field,
+                relay_seq: u.relay_seq,
+                value_json: &u.value_json,
+            })
+            .collect();
+        let expected = encode_deliver_store_update_batch(case);
+        encode_deliver_store_update_batch_into(&mut reusable_buf, &refs);
+        assert_eq!(reusable_buf, expected);
+        if case.is_empty() {
+            assert_eq!(
+                decode_deliver_store_update_batch(&reusable_buf),
+                Err(ERR_INVALID_TAG)
+            );
+        } else {
+            let decoded = decode_deliver_store_update_batch(&reusable_buf).unwrap();
+            assert_eq!(&decoded, case);
+        }
+        peak_cap = peak_cap.max(reusable_buf.capacity());
+    }
+
+    // Re-encoding smaller batches into the warmed buffer MUST NOT reallocate or leave stale bytes.
+    let ptr_before = reusable_buf.as_ptr();
+    let cap_before = reusable_buf.capacity();
+    assert!(cap_before >= peak_cap && cap_before > 0);
+    let small_refs = [StoreUpdateRef {
+        store: "s",
+        field: "f",
+        relay_seq: 99,
+        value_json: "1",
+    }];
+    encode_deliver_store_update_batch_into(&mut reusable_buf, &small_refs);
+    assert_eq!(reusable_buf.as_ptr(), ptr_before);
+    assert_eq!(reusable_buf.capacity(), cap_before);
+    let expected_small = encode_deliver_store_update_batch(&[StoreUpdateInput {
+        store: "s".to_owned(),
+        field: "f".to_owned(),
+        relay_seq: 99,
+        value_json: "1".to_owned(),
+    }]);
+    assert_eq!(reusable_buf, expected_small);
+}
+
+fn build_a4_tx_program() -> Program {
+    let mut actor = empty_actor("tx_actor");
+    actor.reads = vec!["shared".to_owned()];
+    actor.uses = vec!["set_theme".to_owned(), "set_count".to_owned()];
+    actor.resources = vec![Resource {
+        name: "loader".to_owned(),
+        operation: "load_data".to_owned(),
+        op_kind: OP_QUERY,
+        query: Some("load_data".to_owned()),
+        argument: Expr::Record(vec![]),
+        when: Some(Expr::Binary {
+            op: BinaryOp::Gt,
+            lhs: Box::new(Expr::SrcData {
+                store: "shared".to_owned(),
+                field: "count".to_owned(),
+            }),
+            rhs: Box::new(lit_num(100.0)),
+        }),
+        watch: None,
+        ready: Some("on_ready".to_owned()),
+        family: None,
+        cursor: None,
+        cache: None,
+        data_parents: vec![],
+    }];
+    actor.actions = vec![
+        // 1. Sync multi-write + repeated writes to same field + synchronous Emit to child action.
+        Action {
+            name: "sync_tx".to_owned(),
+            scope: None,
+            concurrency: CONC_DROP,
+            lifetime: LIFE_ACTOR,
+            params: vec![],
+            body: vec![
+                Stmt::Invoke {
+                    capability: "set_theme".to_owned(),
+                    store: "shared".to_owned(),
+                    field: "theme".to_owned(),
+                    argument: lit_str("dark"),
+                },
+                Stmt::Invoke {
+                    capability: "set_count".to_owned(),
+                    store: "shared".to_owned(),
+                    field: "count".to_owned(),
+                    argument: lit_num(1.0),
+                },
+                Stmt::Invoke {
+                    capability: "set_count".to_owned(),
+                    store: "shared".to_owned(),
+                    field: "count".to_owned(),
+                    argument: lit_num(2.0),
+                },
+                Stmt::Emit {
+                    binding: "out".to_owned(),
+                    target: Some("nested_child".to_owned()),
+                    argument: lit_num(3.0),
+                    arguments: vec![Expr::SrcLocal {
+                        name: "out".to_owned(),
+                    }],
+                },
+            ],
+        },
+        Action {
+            name: "nested_child".to_owned(),
+            scope: None,
+            concurrency: CONC_DROP,
+            lifetime: LIFE_ACTOR,
+            params: vec!["v".to_owned()],
+            body: vec![Stmt::Invoke {
+                capability: "set_count".to_owned(),
+                store: "shared".to_owned(),
+                field: "count".to_owned(),
+                argument: Expr::SrcLocal {
+                    name: "v".to_owned(),
+                },
+            }],
+        },
+        // 2. Action with two Awaits splitting writes across 3 distinct transactions.
+        Action {
+            name: "await_split".to_owned(),
+            scope: None,
+            concurrency: CONC_DROP,
+            lifetime: LIFE_ACTOR,
+            params: vec![],
+            body: vec![
+                Stmt::Invoke {
+                    capability: "set_theme".to_owned(),
+                    store: "shared".to_owned(),
+                    field: "theme".to_owned(),
+                    argument: lit_str("phase1"),
+                },
+                Stmt::Await {
+                    settled: true,
+                    effect: OP_MUTATION,
+                    name: Some("r1".to_owned()),
+                    operation: "step_op".to_owned(),
+                    argument: Expr::Record(vec![]),
+                },
+                Stmt::Invoke {
+                    capability: "set_theme".to_owned(),
+                    store: "shared".to_owned(),
+                    field: "theme".to_owned(),
+                    argument: lit_str("phase2"),
+                },
+                Stmt::Invoke {
+                    capability: "set_count".to_owned(),
+                    store: "shared".to_owned(),
+                    field: "count".to_owned(),
+                    argument: lit_num(20.0),
+                },
+                Stmt::Await {
+                    settled: true,
+                    effect: OP_MUTATION,
+                    name: Some("r2".to_owned()),
+                    operation: "step_op".to_owned(),
+                    argument: Expr::Record(vec![]),
+                },
+                Stmt::Invoke {
+                    capability: "set_theme".to_owned(),
+                    store: "shared".to_owned(),
+                    field: "theme".to_owned(),
+                    argument: lit_str("phase3"),
+                },
+            ],
+        },
+        // 3. Action that writes store then traps with MATH_DOMAIN (must roll back tx & effects).
+        Action {
+            name: "trap_after_write".to_owned(),
+            scope: None,
+            concurrency: CONC_DROP,
+            lifetime: LIFE_ACTOR,
+            params: vec![],
+            body: vec![
+                Stmt::Invoke {
+                    capability: "set_theme".to_owned(),
+                    store: "shared".to_owned(),
+                    field: "theme".to_owned(),
+                    argument: lit_str("rolled-back"),
+                },
+                Stmt::Invoke {
+                    capability: "set_count".to_owned(),
+                    store: "shared".to_owned(),
+                    field: "count".to_owned(),
+                    argument: Expr::Call {
+                        name: "sqrt".to_owned(),
+                        args: vec![lit_num(-1.0)],
+                    },
+                },
+            ],
+        },
+        // 4. Resource `ready` action triggered synchronously inside deliver_response.
+        Action {
+            name: "on_ready".to_owned(),
+            scope: None,
+            concurrency: CONC_DROP,
+            lifetime: LIFE_ACTOR,
+            params: vec!["data".to_owned()],
+            body: vec![
+                Stmt::Invoke {
+                    capability: "set_theme".to_owned(),
+                    store: "shared".to_owned(),
+                    field: "theme".to_owned(),
+                    argument: lit_str("ready-theme"),
+                },
+                Stmt::Invoke {
+                    capability: "set_count".to_owned(),
+                    store: "shared".to_owned(),
+                    field: "count".to_owned(),
+                    argument: lit_num(200.0),
+                },
+            ],
+        },
+        // 5. Simple trigger to enable `loader` resource (count = 101).
+        Action {
+            name: "enable_loader".to_owned(),
+            scope: None,
+            concurrency: CONC_DROP,
+            lifetime: LIFE_ACTOR,
+            params: vec![],
+            body: vec![Stmt::Invoke {
+                capability: "set_count".to_owned(),
+                store: "shared".to_owned(),
+                field: "count".to_owned(),
+                argument: lit_num(101.0),
+            }],
+        },
+    ];
+    actor.view = vec![
+        Node::Element {
+            tag: "button".to_owned(),
+            attributes: vec![("id".to_owned(), "btn_sync".to_owned())],
+            binding: None,
+            events: vec![(
+                "click".to_owned(),
+                EventBinding {
+                    action: "sync_tx".to_owned(),
+                    arguments: vec![],
+                    policy: None,
+                    activation: None,
+                },
+            )],
+            dynamic: vec![],
+            children: vec![],
+        },
+        Node::Element {
+            tag: "button".to_owned(),
+            attributes: vec![("id".to_owned(), "btn_await".to_owned())],
+            binding: None,
+            events: vec![(
+                "click".to_owned(),
+                EventBinding {
+                    action: "await_split".to_owned(),
+                    arguments: vec![],
+                    policy: None,
+                    activation: None,
+                },
+            )],
+            dynamic: vec![],
+            children: vec![],
+        },
+        Node::Element {
+            tag: "button".to_owned(),
+            attributes: vec![("id".to_owned(), "btn_trap".to_owned())],
+            binding: None,
+            events: vec![(
+                "click".to_owned(),
+                EventBinding {
+                    action: "trap_after_write".to_owned(),
+                    arguments: vec![],
+                    policy: None,
+                    activation: None,
+                },
+            )],
+            dynamic: vec![],
+            children: vec![],
+        },
+        Node::Element {
+            tag: "button".to_owned(),
+            attributes: vec![("id".to_owned(), "btn_loader".to_owned())],
+            binding: None,
+            events: vec![(
+                "click".to_owned(),
+                EventBinding {
+                    action: "enable_loader".to_owned(),
+                    arguments: vec![],
+                    policy: None,
+                    activation: None,
+                },
+            )],
+            dynamic: vec![],
+            children: vec![],
+        },
+        Node::Text {
+            value: Expr::SrcData {
+                store: "shared".to_owned(),
+                field: "theme".to_owned(),
+            },
+        },
+    ];
+    Program {
+        operations: vec![
+            OperationSpec {
+                name: "step_op".to_owned(),
+                kind: OP_MUTATION,
+                invalidates: vec![],
+                output_type: Some(TypeSpec::Any),
+                item_type: None,
+            },
+            OperationSpec {
+                name: "load_data".to_owned(),
+                kind: OP_QUERY,
+                invalidates: vec![],
+                output_type: Some(TypeSpec::Any),
+                item_type: None,
+            },
+        ],
+        data_stores: vec![DataStore {
+            name: "shared".to_owned(),
+            fields: vec![
+                ("theme".to_owned(), Value::Text("light".to_owned())),
+                ("count".to_owned(), Value::Num(0.0)),
+            ],
+        }],
+        store_field_types: vec![vec![TypeSpec::Text, TypeSpec::Int]],
+        capabilities: vec![
+            (
+                "set_theme".to_owned(),
+                "shared".to_owned(),
+                "theme".to_owned(),
+            ),
+            (
+                "set_count".to_owned(),
+                "shared".to_owned(),
+                "count".to_owned(),
+            ),
+        ],
+        actors: vec![actor],
+        ..Program::default()
+    }
+}
+
+#[test]
+fn a4_transaction_boundaries_sync_nested_await_ready_rollback_and_repeated_writes() {
+    let prog = build_a4_tx_program();
+    let wir = encode_program(&prog);
+    let mut rt = Runtime::new();
+    let len = rt.set_input_bytes(&wir).unwrap();
+    assert_eq!(rt.load_program_for_actor_from_input(len, 0), 1);
+    assert_eq!(rt.mount(), 0);
+    let mount_frame = decode_response_frame(rt.output()).unwrap();
+    let click_lids: Vec<u32> = mount_frame
+        .patches
+        .iter()
+        .filter_map(|p| match p {
+            PatchOp::SetEventListener {
+                event_name,
+                listener_id,
+                ..
+            } if event_name == "click" => Some(*listener_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(click_lids.len(), 4);
+
+    let click = |rt: &mut Runtime, lid: u32| -> i32 {
+        let ev = encode_event_input(&EventInput::DomEvent {
+            listener_id: lid,
+            payload: EventPayload::None { mods: 0 },
+        });
+        let elen = rt.set_input_bytes(&ev).unwrap();
+        rt.dispatch_event_from_input(elen)
+    };
+
+    // 1. Synchronous action with repeated writes + synchronous Emit -> ALL share tx_id = 1 in exact write order!
+    assert_eq!(click(&mut rt, click_lids[0]), 0);
+    let f1 = decode_response_frame(rt.output()).unwrap();
+    assert_eq!(
+        f1.effects,
+        vec![
+            EffectIntent::RelayStoreWrite {
+                actor_idx: 0,
+                tx_id: 1,
+                capability: "set_theme".to_owned(),
+                store: "shared".to_owned(),
+                field: "theme".to_owned(),
+                value_json: "\"dark\"".to_owned(),
+            },
+            EffectIntent::RelayStoreWrite {
+                actor_idx: 0,
+                tx_id: 1,
+                capability: "set_count".to_owned(),
+                store: "shared".to_owned(),
+                field: "count".to_owned(),
+                value_json: "1".to_owned(),
+            },
+            EffectIntent::RelayStoreWrite {
+                actor_idx: 0,
+                tx_id: 1,
+                capability: "set_count".to_owned(),
+                store: "shared".to_owned(),
+                field: "count".to_owned(),
+                value_json: "2".to_owned(),
+            },
+            EffectIntent::RelayStoreWrite {
+                actor_idx: 0,
+                tx_id: 1,
+                capability: "set_count".to_owned(),
+                store: "shared".to_owned(),
+                field: "count".to_owned(),
+                value_json: "3".to_owned(),
+            },
+        ]
+    );
+
+    // 2. Failing action traps after first write -> rollback discards RelayStoreWrite AND restores tx_counter!
+    assert_eq!(click(&mut rt, click_lids[2]), ERR_RUNTIME);
+    assert_eq!(rt.last_error(), Some("MATH_DOMAIN"));
+    assert!(rt.output().is_empty());
+
+    // 3. Await split: pre-await gets tx_id = 2 (no gap from rolled-back trap!), seals before Fetch.
+    assert_eq!(click(&mut rt, click_lids[1]), 0);
+    let f2 = decode_response_frame(rt.output()).unwrap();
+    assert_eq!(f2.effects.len(), 2);
+    assert_eq!(
+        f2.effects[0],
+        EffectIntent::RelayStoreWrite {
+            actor_idx: 0,
+            tx_id: 2,
+            capability: "set_theme".to_owned(),
+            store: "shared".to_owned(),
+            field: "theme".to_owned(),
+            value_json: "\"phase1\"".to_owned(),
+        }
+    );
+    let eff1_id = match &f2.effects[1] {
+        EffectIntent::Fetch {
+            effect_id,
+            operation,
+            ..
+        } if operation == "step_op" => *effect_id,
+        other => panic!("expected Fetch for await 1, got {other:?}"),
+    };
+
+    // Resume after await 1 via deliver_response -> writes share NEW tx_id = 3, then seals before await 2 Fetch.
+    let resp1 = encode_deliver_response(eff1_id, "true");
+    let rlen1 = rt.set_input_bytes(&resp1).unwrap();
+    assert_eq!(rt.deliver_response_from_input(rlen1), 0);
+    let f3 = decode_response_frame(rt.output()).unwrap();
+    assert_eq!(f3.effects.len(), 3);
+    assert_eq!(
+        f3.effects[0],
+        EffectIntent::RelayStoreWrite {
+            actor_idx: 0,
+            tx_id: 3,
+            capability: "set_theme".to_owned(),
+            store: "shared".to_owned(),
+            field: "theme".to_owned(),
+            value_json: "\"phase2\"".to_owned(),
+        }
+    );
+    assert_eq!(
+        f3.effects[1],
+        EffectIntent::RelayStoreWrite {
+            actor_idx: 0,
+            tx_id: 3,
+            capability: "set_count".to_owned(),
+            store: "shared".to_owned(),
+            field: "count".to_owned(),
+            value_json: "20".to_owned(),
+        }
+    );
+    let eff2_id = match &f3.effects[2] {
+        EffectIntent::Fetch {
+            effect_id,
+            operation,
+            ..
+        } if operation == "step_op" => *effect_id,
+        other => panic!("expected Fetch for await 2, got {other:?}"),
+    };
+
+    // Resume after await 2 via deliver_error (settled await!) -> writes get NEW tx_id = 4.
+    let err2 = encode_deliver_error(eff2_id, "unavailable", "boom");
+    let elen2 = rt.set_input_bytes(&err2).unwrap();
+    assert_eq!(rt.deliver_error_from_input(elen2), 0);
+    let f4 = decode_response_frame(rt.output()).unwrap();
+    assert_eq!(
+        f4.effects,
+        vec![EffectIntent::RelayStoreWrite {
+            actor_idx: 0,
+            tx_id: 4,
+            capability: "set_theme".to_owned(),
+            store: "shared".to_owned(),
+            field: "theme".to_owned(),
+            value_json: "\"phase3\"".to_owned(),
+        }]
+    );
+
+    // 4. Enable `loader` resource (tx_id = 5), then deliver its response -> synchronous `on_ready` writes share tx_id = 6!
+    assert_eq!(click(&mut rt, click_lids[3]), 0);
+    let f5 = decode_response_frame(rt.output()).unwrap();
+    assert!(matches!(
+        &f5.effects[0],
+        EffectIntent::RelayStoreWrite { tx_id: 5, field, value_json, .. }
+            if field == "count" && value_json == "101"
+    ));
+    let loader_eff = f5
+        .effects
+        .iter()
+        .find_map(|e| match e {
+            EffectIntent::Fetch {
+                effect_id,
+                operation,
+                ..
+            } if operation == "load_data" => Some(*effect_id),
+            _ => None,
+        })
+        .expect("loader Fetch");
+    let resp_loader = encode_deliver_response(loader_eff, "1");
+    let rlen_l = rt.set_input_bytes(&resp_loader).unwrap();
+    assert_eq!(rt.deliver_response_from_input(rlen_l), 0);
+    let f6 = decode_response_frame(rt.output()).unwrap();
+    assert_eq!(
+        f6.effects,
+        vec![
+            EffectIntent::RelayStoreWrite {
+                actor_idx: 0,
+                tx_id: 6,
+                capability: "set_theme".to_owned(),
+                store: "shared".to_owned(),
+                field: "theme".to_owned(),
+                value_json: "\"ready-theme\"".to_owned(),
+            },
+            EffectIntent::RelayStoreWrite {
+                actor_idx: 0,
+                tx_id: 6,
+                capability: "set_count".to_owned(),
+                store: "shared".to_owned(),
+                field: "count".to_owned(),
+                value_json: "200".to_owned(),
+            },
+        ]
+    );
+}
+
+#[test]
+fn a4_vm_tx_counter_u32_max_fails_closed_without_wrapping_and_rollback_cleans_effects() {
+    let prog = build_a4_tx_program();
+    let mut vm = Vm::new(prog);
+    vm.set_isolated_actor(Some(0));
+
+    // Direct Vm trap rollback: pending RelayStoreWrite discarded, tx_counter restored, active_tx_id == None.
+    vm.dispatch_action(0, "trap_after_write", vec![]);
+    assert_eq!(vm.take_last_error().as_deref(), Some("MATH_DOMAIN"));
+    assert_eq!(vm.tx_counter, 0);
+    assert_eq!(vm.active_tx_id, None);
+    assert!(vm.take_effects().is_empty());
+
+    // Set tx_counter to u32::MAX - 1: one multi-write transaction succeeds with tx_id = u32::MAX.
+    vm.tx_counter = u32::MAX - 1;
+    vm.dispatch_action(0, "sync_tx", vec![]);
+    assert_eq!(vm.last_error(), None);
+    assert_eq!(vm.tx_counter, u32::MAX);
+    assert_eq!(vm.active_tx_id, None);
+    let effects = vm.take_effects();
+    assert_eq!(effects.len(), 4);
+    for eff in &effects {
+        assert!(matches!(
+            eff,
+            EffectIntent::RelayStoreWrite {
+                tx_id: u32::MAX,
+                ..
+            }
+        ));
+    }
+
+    // Next transaction MUST fail closed with TX_LIMIT_EXCEEDED without wrapping tx_counter to 0!
+    let prev_theme = vm
+        .data_stores
+        .get("shared")
+        .and_then(|s| s.get("theme"))
+        .cloned();
+    vm.dispatch_action(0, "await_split", vec![]);
+    assert_eq!(vm.take_last_error().as_deref(), Some("TX_LIMIT_EXCEEDED"));
+    assert_eq!(vm.tx_counter, u32::MAX);
+    assert_eq!(vm.active_tx_id, None);
+    assert!(vm.take_effects().is_empty());
+    assert_eq!(
+        vm.data_stores.get("shared").and_then(|s| s.get("theme")),
+        prev_theme.as_ref()
+    );
+}
+
+#[test]
+fn b2_store_update_rollback_covers_phase1_resource_flush_view_stage_ssr_hydrate_and_observe() {
+    let mut reader = empty_actor("reader");
+    reader.reads = vec!["shared".to_owned()];
+    reader.resources = vec![
+        Resource {
+            name: "res_ok".to_owned(),
+            operation: "op_ok".to_owned(),
+            op_kind: OP_QUERY,
+            query: Some("op_ok".to_owned()),
+            argument: Expr::Record(vec![(
+                "theme".to_owned(),
+                Expr::SrcData {
+                    store: "shared".to_owned(),
+                    field: "theme".to_owned(),
+                },
+            )]),
+            when: None,
+            watch: None,
+            ready: None,
+            family: None,
+            cursor: None,
+            cache: None,
+            data_parents: vec![],
+        },
+        Resource {
+            name: "res_trap".to_owned(),
+            operation: "op_trap".to_owned(),
+            op_kind: OP_QUERY,
+            query: Some("op_trap".to_owned()),
+            argument: Expr::Record(vec![(
+                "val".to_owned(),
+                Expr::Call {
+                    name: "sqrt".to_owned(),
+                    args: vec![Expr::SrcData {
+                        store: "shared".to_owned(),
+                        field: "count".to_owned(),
+                    }],
+                },
+            )]),
+            when: None,
+            watch: None,
+            ready: None,
+            family: None,
+            cursor: None,
+            cache: None,
+            data_parents: vec![],
+        },
+    ];
+    reader.view = vec![
+        Node::Text {
+            value: Expr::SrcData {
+                store: "shared".to_owned(),
+                field: "theme".to_owned(),
+            },
+        },
+        Node::Text {
+            value: Expr::Call {
+                name: "sqrt".to_owned(),
+                args: vec![Expr::Binary {
+                    op: BinaryOp::Sub,
+                    lhs: Box::new(lit_num(50.0)),
+                    rhs: Box::new(Expr::SrcData {
+                        store: "shared".to_owned(),
+                        field: "count".to_owned(),
+                    }),
+                }],
+            },
+        },
+    ];
+
+    let prog = Program {
+        operations: vec![
+            OperationSpec {
+                name: "op_ok".to_owned(),
+                kind: OP_QUERY,
+                invalidates: vec![],
+                output_type: Some(TypeSpec::Any),
+                item_type: None,
+            },
+            OperationSpec {
+                name: "op_trap".to_owned(),
+                kind: OP_QUERY,
+                invalidates: vec![],
+                output_type: Some(TypeSpec::Any),
+                item_type: None,
+            },
+        ],
+        data_stores: vec![DataStore {
+            name: "shared".to_owned(),
+            fields: vec![
+                ("theme".to_owned(), Value::Text("light".to_owned())),
+                ("count".to_owned(), Value::Num(4.0)),
+            ],
+        }],
+        store_field_types: vec![vec![TypeSpec::Text, TypeSpec::Int]],
+        actors: vec![reader],
+        ..Program::default()
+    };
+    let wir = encode_program(&prog);
+
+    // 1. Normal DOM mode: Phase 1 failure, Phase 2A resource flush fault, Phase 2B view stage fault,
+    //    and normal commit MUST ALL incur ZERO fallback clones while rolling back 100% atomically!
+    let mut rt = Runtime::new();
+    let len = rt.set_input_bytes(&wir).unwrap();
+    assert_eq!(rt.load_program_for_actor_from_input(len, 0), 1);
+    assert_eq!(rt.mount(), 0);
+    let mf = decode_response_frame(rt.output()).unwrap();
+    let renders_after_mount = mf.telemetry.renders_total;
+    assert_eq!(mf.telemetry.active_effects, 2);
+
+    // Phase 2A fault: `theme="dark"` triggers `res_ok` cancel+re-fetch, then `res_trap` traps `sqrt(-1)`!
+    let flush_fault_batch = encode_deliver_store_update_batch(&[
+        StoreUpdateInput {
+            store: "shared".to_owned(),
+            field: "theme".to_owned(),
+            relay_seq: 1,
+            value_json: "\"dark\"".to_owned(),
+        },
+        StoreUpdateInput {
+            store: "shared".to_owned(),
+            field: "count".to_owned(),
+            relay_seq: 1,
+            value_json: "-1".to_owned(),
+        },
+    ]);
+    let (rc, out) = rt.deliver_store_update_batch(&flush_fault_batch);
+    assert_eq!(rc, ERR_RUNTIME);
+    assert_eq!(rt.last_error(), Some("MATH_DOMAIN"));
+    assert!(out.is_empty());
+    assert_eq!(rt.store_update_fallback_clones(), 0);
+
+    // Phase 2B view stage fault: `count=100` succeeds in `res_trap` (`sqrt(100)=10`), `theme="blue"`
+    // succeeds in `res_ok` (BOTH resources flushed!), then view stage traps `sqrt(50 - 100)`!
+    let stage_fault_batch = encode_deliver_store_update_batch(&[
+        StoreUpdateInput {
+            store: "shared".to_owned(),
+            field: "theme".to_owned(),
+            relay_seq: 1,
+            value_json: "\"blue\"".to_owned(),
+        },
+        StoreUpdateInput {
+            store: "shared".to_owned(),
+            field: "count".to_owned(),
+            relay_seq: 1,
+            value_json: "100".to_owned(),
+        },
+    ]);
+    let (rc, out) = rt.deliver_store_update_batch(&stage_fault_batch);
+    assert_eq!(rc, ERR_RUNTIME);
+    assert_eq!(rt.last_error(), Some("MATH_DOMAIN"));
+    assert!(out.is_empty());
+    assert_eq!(rt.store_update_fallback_clones(), 0);
+
+    // Verify complete rollback: delivering `theme="ok", count=9` with relay_seq = 1 MUST succeed,
+    // proving seq watermarks, pending_effects, resource cells, next_effect_id, and renders_total rolled back!
+    let valid_batch = encode_deliver_store_update_batch(&[
+        StoreUpdateInput {
+            store: "shared".to_owned(),
+            field: "theme".to_owned(),
+            relay_seq: 1,
+            value_json: "\"ok\"".to_owned(),
+        },
+        StoreUpdateInput {
+            store: "shared".to_owned(),
+            field: "count".to_owned(),
+            relay_seq: 1,
+            value_json: "9".to_owned(),
+        },
+    ]);
+    let (rc, out) = rt.deliver_store_update_batch(&valid_batch);
+    assert_eq!(rc, 0);
+    assert_eq!(rt.store_update_fallback_clones(), 0);
+    let vf = decode_response_frame(&out).unwrap();
+    assert_eq!(vf.telemetry.renders_total, renders_after_mount + 1);
+    assert_eq!(vf.telemetry.active_effects, 2);
+    let fetch_ids: Vec<u32> = vf
+        .effects
+        .iter()
+        .filter_map(|e| match e {
+            EffectIntent::Fetch { effect_id, .. } => Some(*effect_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(fetch_ids, vec![3, 4]);
+
+    // Stale no-op batch: zero renders, zero effects, zero fallback clones.
+    let (rc, out) = rt.deliver_store_update_batch(&valid_batch);
+    assert_eq!(rc, 0);
+    assert_eq!(rt.store_update_fallback_clones(), 0);
+    let stale_f = decode_response_frame(&out).unwrap();
+    assert!(stale_f.patches.is_empty());
+    assert!(stale_f.effects.is_empty());
+
+    // 2. SSR mode: stage fault rolls back + valid update emits SSR chunk, both with ZERO fallback clones.
+    let mut ssr_rt = Runtime::new();
+    let len = ssr_rt.set_input_bytes(&wir).unwrap();
+    assert_eq!(ssr_rt.load_program_for_actor_from_input(len, 0), 1);
+    assert_eq!(ssr_rt.mount_ssr(), 0);
+    let (rc, out) = ssr_rt.deliver_store_update_batch(&stage_fault_batch);
+    assert_eq!(rc, ERR_RUNTIME);
+    assert!(out.is_empty());
+    assert_eq!(ssr_rt.store_update_fallback_clones(), 0);
+    let (rc, out) = ssr_rt.deliver_store_update_batch(&valid_batch);
+    assert_eq!(rc, 0);
+    assert_eq!(ssr_rt.store_update_fallback_clones(), 0);
+    let ssr_frame = decode_ssr_frame_with_profile(&out, ValueProfile::Bounded).unwrap();
+    assert_eq!(ssr_frame.chunks.len(), 1);
+    assert!(ssr_frame.chunks[0].html.contains("ok"));
+
+    // 3. Hydrate-prepare mode: valid update + fault rollback both run with ZERO fallback clones.
+    let mut hyd_rt = Runtime::new();
+    let len = hyd_rt.set_input_bytes(&wir).unwrap();
+    assert_eq!(hyd_rt.load_program_for_actor_from_input(len, 0), 1);
+    assert_eq!(hyd_rt.hydrate_prepare(), 0);
+    let (rc, _) = hyd_rt.deliver_store_update_batch(&stage_fault_batch);
+    assert_eq!(rc, ERR_RUNTIME);
+    assert_eq!(hyd_rt.store_update_fallback_clones(), 0);
+    let (rc, _) = hyd_rt.deliver_store_update_batch(&valid_batch);
+    assert_eq!(rc, 0);
+    assert_eq!(hyd_rt.store_update_fallback_clones(), 0);
+    assert_eq!(hyd_rt.hydrate(), 0);
+}
+
+#[test]
+fn b2_observe_trap_during_store_update_uses_fallback_and_rolls_back_atomically() {
+    let mut actor = empty_actor("obs_reader");
+    actor.reads = vec!["shared".to_owned()];
+    actor.state = vec![("seen".to_owned(), Value::Num(0.0))];
+    actor.actions = vec![Action {
+        name: "obs_trap".to_owned(),
+        scope: None,
+        concurrency: CONC_DROP,
+        lifetime: LIFE_ACTOR,
+        params: vec![],
+        body: vec![
+            Stmt::Set {
+                scope: None,
+                path: vec!["seen".to_owned()],
+                value: lit_num(99.0),
+            },
+            Stmt::Set {
+                scope: None,
+                path: vec!["seen".to_owned()],
+                value: Expr::Call {
+                    name: "sqrt".to_owned(),
+                    args: vec![lit_num(-1.0)],
+                },
+            },
+        ],
+    }];
+    actor.view = vec![
+        Node::Text {
+            value: Expr::SrcData {
+                store: "shared".to_owned(),
+                field: "phase".to_owned(),
+            },
+        },
+        Node::If {
+            condition: Expr::Binary {
+                op: BinaryOp::Eq,
+                lhs: Box::new(Expr::SrcData {
+                    store: "shared".to_owned(),
+                    field: "phase".to_owned(),
+                }),
+                rhs: Box::new(lit_str("trigger")),
+            },
+            yes: vec![Node::Element {
+                tag: "div".to_owned(),
+                attributes: vec![],
+                binding: None,
+                events: vec![(
+                    "observe".to_owned(),
+                    EventBinding {
+                        action: "obs_trap".to_owned(),
+                        arguments: vec![],
+                        policy: None,
+                        activation: None,
+                    },
+                )],
+                dynamic: vec![],
+                children: vec![],
+            }],
+            no: vec![],
+        },
+    ];
+    let prog = Program {
+        data_stores: vec![DataStore {
+            name: "shared".to_owned(),
+            fields: vec![("phase".to_owned(), Value::Text("idle".to_owned()))],
+        }],
+        store_field_types: vec![vec![TypeSpec::Text]],
+        actors: vec![actor],
+        ..Program::default()
+    };
+    let wir = encode_program(&prog);
+    let mut rt = Runtime::new();
+    let len = rt.set_input_bytes(&wir).unwrap();
+    assert_eq!(rt.load_program_for_actor_from_input(len, 0), 1);
+    assert_eq!(rt.mount(), 0);
+    let mf = decode_response_frame(rt.output()).unwrap();
+    let renders_after_mount = mf.telemetry.renders_total;
+
+    let trigger_batch = encode_deliver_store_update_batch(&[StoreUpdateInput {
+        store: "shared".to_owned(),
+        field: "phase".to_owned(),
+        relay_seq: 1,
+        value_json: "\"trigger\"".to_owned(),
+    }]);
+    let (rc, out) = rt.deliver_store_update_batch(&trigger_batch);
+    assert_eq!(rc, ERR_RUNTIME);
+    assert_eq!(rt.last_error(), Some("MATH_DOMAIN"));
+    assert!(out.is_empty());
+    assert_eq!(rt.store_update_fallback_clones(), 1);
+
+    let safe_batch = encode_deliver_store_update_batch(&[StoreUpdateInput {
+        store: "shared".to_owned(),
+        field: "phase".to_owned(),
+        relay_seq: 1,
+        value_json: "\"done\"".to_owned(),
+    }]);
+    let (rc, out) = rt.deliver_store_update_batch(&safe_batch);
+    assert_eq!(rc, 0);
+    assert_eq!(rt.store_update_fallback_clones(), 1);
+    let sf = decode_response_frame(&out).unwrap();
+    assert_eq!(sf.telemetry.renders_total, renders_after_mount + 1);
+    assert!(sf.patches.iter().any(|p| matches!(
+        p,
+        PatchOp::SetText { text, .. } if text == "done"
+    )));
 }
