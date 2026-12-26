@@ -101,9 +101,11 @@ the following remediations were applied to `crates/flow-lower-checked/`,
 3. **Honest `verified_reference_model` vs `verified_shared_core` classification (`theorems.json`, `gate.json`, `verification/README.md`, `ledger.rs`)**:
    - Reclassified `FL-01`, `FL-02`, and `FS-01` from `verified_shared_core` to
      `verified_reference_model` (retaining `FL-03` as `verified_shared_core`
-     since `src/flow_contract/analysis.rs` calls `flow_lower_checked::resolve`
-     unconditionally over the interned admitted schema graph and full
-     `PlaceTable`).
+     since `src/flow_contract/analysis.rs` delegates to
+     `flow_lower_checked::resolve` over the per-analysis immutable interned
+     admitted schema graph and full `PlaceTable`; exact cache-miss, empty-path
+     probe, and `L-A2` adapter boundaries were subsequently tightened in
+     Round 5 / Finding 6 below).
    - Updated `theorems.json` top-level `status` to `verified_reference_model`,
      `gate.json` `report_status` to
      `verified_flow_lower_reference_model_with_shared_fl03`, and documented in
@@ -163,3 +165,57 @@ three classes of findings were remediated:
    - Re-verified with pinned Verus (`--no-cheating --output-json --trace --rlimit 10 --num-threads 1`):
      **246 verified obligations, 0 errors, 0 warnings** (`431` project + `144`
      imported functions in `function-inventory.json`).
+
+## Round 5 (2026-12-26) — Phase 4.5 Finding 6: FL-03 Evidence Precision & Cached-vs-Uncached Differential Harness
+
+Following Phase 4.5 remediation review (Finding 6), FL-03 evidence claims and
+adapter testing were tightened without weakening caching or modifying verified
+Verus proofs:
+
+1. **Removed "unconditional direct resolution" claims (`theorems.json`, `gate.json`, `trusted-assumptions.json`, `reviews.md`, `verification/README.md`, `src/flow_contract/analysis.rs`)**:
+   - Replaced inaccurate unconditional-call phrasing with exact documentation of
+     how `src/flow_contract/analysis.rs` invokes `flow_lower_checked::resolve`:
+     - Direct `port_role` calls on every capability endpoint.
+     - Direct `resolve_source_endpoint`, `resolve_sink_endpoint`, and
+       `walk_type_path` calls on cache misses over the single per-analysis
+       immutable interned `TypeTable` and full un-prefiltered `PlaceTable`.
+     - Bounded per-analysis `BTreeMap` cache hits (`validated_paths` keyed by
+       `(root_ty, encoded_path)`, `resolved_source_nodes`, `resolved_sink_nodes`,
+       `resolved_site_nodes`, and `resolved_effect_nodes`, each capped at
+       `crate::limits::flow_contract_nodes().max(1)` with cache-bypass fallback
+       to direct calls once full).
+     - Empty-path `PlaceTable` probes (`probe_path = Vec::new()`) when a
+       non-empty path is already validated in `validated_paths`, unseen-endpoint
+       and rejection-diagnostic `walk_type_path` checks, and Rust adapter
+       reconstruction of `Seed { node, path }` and `(NodeId, Vec<Seg>)` via
+       `decode_path`.
+   - Kept `FL-03` (`verified_shared_core`) and `FL-01`, `FL-02`, `FS-01`
+     (`verified_reference_model`) strictly distinct.
+2. **Recorded explicit `L-A2` FL-03 adapter assumptions (`trusted-assumptions.json`)**:
+   - Explicitly recorded cache-key correctness, per-analysis immutable
+     `TypeTable`/`PlaceTable` lifetime, `encode_path`/`decode_path` bijective
+     segment conversion and error classification, and cached/empty-path-probe
+     reconstruction equivalence under `premises.L-A2`.
+3. **Added `#[cfg(test)]` cached-vs-uncached differential harness (`src/flow_contract/analysis.rs`, `tests/flow_contract_analysis.rs`)**:
+   - Added a test-only differential oracle (zero production overhead; never
+     compiled into non-test builds) comparing cached production
+     `Resolver::resolve` results against fresh uncached direct
+     `resolve_source_endpoint`, `resolve_sink_endpoint`, and `walk_type_path`
+     calls over the exact same admitted `TypeTable` and `PlaceTable`.
+   - Covers source and sink `Resolved`/`Unseen`/`Rejected` outcomes, repeated
+     and distinct paths, direct/mutual/`List`/`Option`/`Union` recursive
+     schemas, multi-actor completeness and ordering, invalid paths
+     (`UnknownField`, `UnknownVariant`, `NotAList`, `PathNotTraversable`,
+     `DepthExceeded`), unseen valid/invalid endpoints, and cache-capacity
+     boundaries (including bypass at `flow_contract_nodes()` cap).
+   - These tests supply C1 test evidence only and do not formally prove adapter
+     equivalence.
+4. **Proof preservation**:
+   - `crates/flow-lower-checked/` was not modified; all 246 verified Verus
+     obligations, 431 project + 144 imported functions in
+     `function-inventory.json`, and 23 unique executable mutation negative
+     controls in `gate.json` remain unchanged and valid without introducing any
+     proof assumptions, suppressions, or bypasses. The Verus gate was not rerun
+     because the verified crate snapshot is unchanged; `ledger-check`,
+     `cargo fmt --check`, strict `cargo clippy`, and focused `flow_contract`
+     unit/integration suites were rerun and passed.

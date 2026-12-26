@@ -11,10 +11,16 @@ model** (`crates/fetch-boundary-checked/`), and **FM-06..08 and AI-02..06 are
 verified in the unified actor-broker reference model**
 (`crates/actor-broker-checked/`), with independent clean-context reviews and
 production integration into `fetch-broker-wasm`, `dom_shell/caps.rs`, and
-`wodget-ssr`; `FM-JS` remains conditional on `F-A1..F-A6`. **FL-03 is verified
-in the shared endpoint-resolution core** (`crates/flow-lower-checked/src/resolve.rs`,
-called unconditionally in `src/flow_contract/analysis.rs`), and **FL-01, FL-02,
-and FS-01 are verified in the flow-lowering reference model**
+`wodget-ssr`; `FM-JS` remains conditional on `F-A1..F-A6`. **FL-03 is verified in the shared endpoint-resolution core**
+(`crates/flow-lower-checked/src/resolve.rs`, called by
+`src/flow_contract/analysis.rs` directly for `port_role` and on cache misses
+for `resolve_source_endpoint`, `resolve_sink_endpoint`, and `walk_type_path`
+over the per-analysis immutable interned `TypeTable` and full un-prefiltered
+`PlaceTable`, with bounded per-analysis `BTreeMap` caches capped at
+`flow_contract_nodes()`, empty-path `PlaceTable` probes on already-validated
+paths, unseen-endpoint `walk_type_path` validation, and Rust adapter
+seed/probe reconstruction tracked under `L-A2`), and **FL-01, FL-02, and FS-01
+are verified in the flow-lowering reference model**
 (`crates/flow-lower-checked/`), with independent reviews and
 `harnesses/release-hardening -- formal --target flow-lower` verification
 (246 verified Verus obligations, 23 mutation negative controls, and
@@ -73,7 +79,7 @@ identity.
 | `AI-06` | `actor-isolation` | `crates/actor-broker-checked` | `verified_reference_model` | End-to-end broker-to-flow-graph relay soundness bridge (`CheckedRelayRouter` & grant-table coverage over actual `B06`/`B07`/`B08` tables proving every emitted single and batch relay belongs to `FlowGraphRelays`) |
 | `FL-01` | `flow-lower` | `crates/flow-lower-checked` | `verified_reference_model` | Typed-IR expression and control-flow lowering soundness (`expr.rs`) |
 | `FL-02` | `flow-lower` | `crates/flow-lower-checked` | `verified_reference_model` | Actor state, derived value, action statement, ungranted capture, two-pass awaiting `For`, and shared-store lowering soundness (`actor.rs`) |
-| `FL-03` | `flow-lower` | `crates/flow-lower-checked` | `verified_shared_core` | Source and sink endpoint lowering completeness, `port_role` partitioning, finite bounded recursive type-path traversal, exact actor bijection, and justified rejection (`resolve.rs`) |
+| `FL-03` | `flow-lower` | `crates/flow-lower-checked` | `verified_shared_core` | Source and sink endpoint lowering completeness, `port_role` partitioning, finite bounded recursive type-path traversal, exact actor bijection, and justified rejection (`resolve.rs`; direct `port_role` + cache-miss calls over immutable per-analysis tables, with bounded memoization, empty-path probes, and adapter reconstruction under `L-A2`) |
 | `FS-01` | `flow-lower` | `crates/flow-lower-checked` | `verified_reference_model` | End-to-end flow-exclusion composition combining `FL-01..03`, certificate exclusion, and abstract `vm_core` stepping (`compose.rs`) |
 
 ## Completion ledger
