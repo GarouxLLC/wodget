@@ -223,6 +223,8 @@ struct SchemaInterner<'a> {
     seg_name_to_id: BTreeMap<String, usize>,
     id_to_seg_name: Vec<String>,
     named_ty_ids: BTreeMap<String, usize>,
+    list_ty_ids: BTreeMap<usize, usize>,
+    option_ty_ids: BTreeMap<usize, usize>,
 }
 
 impl<'a> SchemaInterner<'a> {
@@ -244,6 +246,8 @@ impl<'a> SchemaInterner<'a> {
             seg_name_to_id,
             id_to_seg_name,
             named_ty_ids: BTreeMap::new(),
+            list_ty_ids: BTreeMap::new(),
+            option_ty_ids: BTreeMap::new(),
         }
     }
 
@@ -262,14 +266,22 @@ impl<'a> SchemaInterner<'a> {
         match ty {
             Type::List(inner) => {
                 let elem_id = self.intern_type(inner);
+                if let Some(&id) = self.list_ty_ids.get(&elem_id) {
+                    return id;
+                }
                 let id = self.types.len();
                 self.types.push(CoreType::List(elem_id));
+                self.list_ty_ids.insert(elem_id, id);
                 id
             }
             Type::Option(inner) => {
                 let inner_id = self.intern_type(inner);
+                if let Some(&id) = self.option_ty_ids.get(&inner_id) {
+                    return id;
+                }
                 let id = self.types.len();
                 self.types.push(CoreType::Option(inner_id));
+                self.option_ty_ids.insert(inner_id, id);
                 id
             }
             Type::Record(name) => {
@@ -319,17 +331,50 @@ impl<'a> SchemaInterner<'a> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DeclInfo {
+    kind: OperationKind,
+    input_ty: usize,
+    output_ty: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ResolutionWork {
+    /// Direct `walk_type_path` calls issued by `Resolver` (outside `resolve_*_endpoint`).
+    direct_type_walks: usize,
+    /// Reuses of a cached `(root_ty, encoded_path)` validation result.
+    path_cache_hits: usize,
+    /// Calls to `resolve_source_endpoint` / `resolve_sink_endpoint` over `PlaceTable`.
+    place_scans: usize,
+    /// Reuses of cached resolved actor/site/effect nodes across repeated endpoints.
+    place_cache_hits: usize,
+}
+
+type PathValidationKey = (usize, Vec<(u8, usize)>);
+
 struct Resolver<'a> {
     inputs: &'a Inputs<'a>,
     lowered: &'a Lowered,
-    decl_index: BTreeMap<&'a str, (OperationKind, Type, Type)>,
-    decl_root_tys: BTreeMap<&'a str, (usize, usize)>,
+    decl_index: BTreeMap<&'a str, DeclInfo>,
     type_table: flow_lower_checked::resolve::TypeTable,
     seg_name_to_id: BTreeMap<String, usize>,
     id_to_seg_name: Vec<String>,
     place_table: flow_lower_checked::resolve::PlaceTable,
     site_ids: BTreeMap<String, usize>,
     cap_ids: BTreeMap<String, usize>,
+    /// Bounded deterministic per-analysis validation cache keyed by `(root_ty, encoded_path)`.
+    validated_paths: BTreeMap<PathValidationKey, Result<(), UnresolvedReason>>,
+    /// Bounded deterministic per-analysis cache of resolved actor nodes per `(cap_id, port)`.
+    resolved_source_nodes: BTreeMap<(usize, u8), Vec<NodeId>>,
+    /// Bounded deterministic per-analysis cache of resolved actor nodes per request `cap_id`.
+    resolved_sink_nodes: BTreeMap<usize, Vec<NodeId>>,
+    /// Bounded deterministic per-analysis cache of resolved site nodes per `site_id`.
+    resolved_site_nodes: BTreeMap<usize, Vec<NodeId>>,
+    /// Bounded deterministic per-analysis cache of resolved effect nodes per `effect_id`.
+    resolved_effect_nodes: BTreeMap<usize, Vec<NodeId>>,
+    /// Hard entry cap for each per-analysis memo map (never unbounded).
+    cache_entry_limit: usize,
+    work: ResolutionWork,
 }
 
 impl<'a> Resolver<'a> {
@@ -341,7 +386,7 @@ impl<'a> Resolver<'a> {
         };
         let source = inputs.source;
 
-        // Pre-index store field types, capability/operation declarations, and unions once.
+        // Pre-index store field types, unions, and capability/operation declarations once.
         let mut data_field_types: BTreeMap<(&'a str, &'a str), &'a Type> = BTreeMap::new();
         for store in &source.data {
             for field in &store.fields {
@@ -349,27 +394,6 @@ impl<'a> Resolver<'a> {
                     .entry((store.name.as_str(), field.name.as_str()))
                     .or_insert(&field.ty);
             }
-        }
-
-        let mut decl_index: BTreeMap<&'a str, (OperationKind, Type, Type)> = BTreeMap::new();
-        for operation in &source.operations {
-            decl_index
-                .entry(operation.name.as_str())
-                .or_insert_with(|| {
-                    (
-                        operation_kind(operation.kind),
-                        operation.input.clone(),
-                        operation.output.clone(),
-                    )
-                });
-        }
-        for write in &source.capabilities {
-            decl_index.entry(write.name.as_str()).or_insert_with(|| {
-                let ty = data_field_types
-                    .get(&(write.store.as_str(), write.field.as_str()))
-                    .map_or(Type::Never, |field_ty| (*field_ty).clone());
-                (OperationKind::StoreWrite, ty, Type::Never)
-            });
         }
 
         let mut union_index: BTreeMap<&'a str, BTreeMap<&'a str, Option<&'a Type>>> =
@@ -392,18 +416,33 @@ impl<'a> Resolver<'a> {
             });
         }
 
-        // Intern the real admitted schema graph once into a shared TypeTable.
+        // Intern the real admitted schema graph once into a single shared immutable TypeTable.
         let mut interner = SchemaInterner::new(inputs, &union_index);
-        let mut decl_root_tys: BTreeMap<&'a str, (usize, usize)> = BTreeMap::new();
-        for (&cap_name, (_, input_ty, output_ty)) in &decl_index {
-            let input_id = interner.intern_type(input_ty);
-            let output_id = interner.intern_type(output_ty);
-            decl_root_tys.insert(cap_name, (input_id, output_id));
+        let mut decl_index: BTreeMap<&'a str, DeclInfo> = BTreeMap::new();
+        for operation in &source.operations {
+            decl_index
+                .entry(operation.name.as_str())
+                .or_insert_with(|| DeclInfo {
+                    kind: operation_kind(operation.kind),
+                    input_ty: interner.intern_type(&operation.input),
+                    output_ty: interner.intern_type(&operation.output),
+                });
         }
-        let max_depth = interner
-            .types
-            .len()
-            .max(crate::limits::flow_contract_path());
+        for write in &source.capabilities {
+            decl_index.entry(write.name.as_str()).or_insert_with(|| {
+                let input_ty = data_field_types
+                    .get(&(write.store.as_str(), write.field.as_str()))
+                    .map_or(SchemaInterner::PRIM_TY_ID, |field_ty| {
+                        interner.intern_type(field_ty)
+                    });
+                DeclInfo {
+                    kind: OperationKind::StoreWrite,
+                    input_ty,
+                    output_ty: SchemaInterner::PRIM_TY_ID,
+                }
+            });
+        }
+        let max_depth = crate::limits::flow_contract_path();
         let type_table = TypeTable {
             types: interner.types,
             max_depth,
@@ -431,10 +470,7 @@ impl<'a> Resolver<'a> {
                     capability,
                     port,
                 } => {
-                    if let (Some((kind, _, _)), Some(&(_, output_ty))) = (
-                        decl_index.get(capability.as_str()),
-                        decl_root_tys.get(capability.as_str()),
-                    ) {
+                    if let Some(&decl) = decl_index.get(capability.as_str()) {
                         let next_actor = actor_ids.len();
                         let actor_id = *actor_ids.entry(actor.clone()).or_insert(next_actor);
                         let next_cap = cap_ids.len();
@@ -442,18 +478,15 @@ impl<'a> Resolver<'a> {
                         ports.push(PortEntry {
                             actor_id,
                             cap_id,
-                            kind: Self::checked_kind(*kind),
+                            kind: Self::checked_kind(decl.kind),
                             port: Self::checked_port(*port),
                             node,
-                            root_ty: output_ty,
+                            root_ty: decl.output_ty,
                         });
                     }
                 }
                 Place::Request { actor, capability } => {
-                    if let (Some((kind, _, _)), Some(&(input_ty, _))) = (
-                        decl_index.get(capability.as_str()),
-                        decl_root_tys.get(capability.as_str()),
-                    ) {
+                    if let Some(&decl) = decl_index.get(capability.as_str()) {
                         let next_actor = actor_ids.len();
                         let actor_id = *actor_ids.entry(actor.clone()).or_insert(next_actor);
                         let next_cap = cap_ids.len();
@@ -461,9 +494,9 @@ impl<'a> Resolver<'a> {
                         requests.push(RequestEntry {
                             actor_id,
                             cap_id,
-                            kind: Self::checked_kind(*kind),
+                            kind: Self::checked_kind(decl.kind),
                             node,
-                            root_ty: input_ty,
+                            root_ty: decl.input_ty,
                         });
                     }
                 }
@@ -481,7 +514,6 @@ impl<'a> Resolver<'a> {
             inputs,
             lowered,
             decl_index,
-            decl_root_tys,
             type_table,
             seg_name_to_id,
             id_to_seg_name,
@@ -493,6 +525,13 @@ impl<'a> Resolver<'a> {
             },
             site_ids,
             cap_ids,
+            validated_paths: BTreeMap::new(),
+            resolved_source_nodes: BTreeMap::new(),
+            resolved_sink_nodes: BTreeMap::new(),
+            resolved_site_nodes: BTreeMap::new(),
+            resolved_effect_nodes: BTreeMap::new(),
+            cache_entry_limit: crate::limits::flow_contract_nodes().max(1),
+            work: ResolutionWork::default(),
         }
     }
 
@@ -504,6 +543,64 @@ impl<'a> Resolver<'a> {
             HostEffect::PreferenceStore => 3,
             HostEffect::AssetRequest => 4,
         }
+    }
+
+    const fn port_key(port: flow_lower_checked::resolve::LifecyclePort) -> u8 {
+        use flow_lower_checked::resolve::LifecyclePort as CheckedPort;
+        match port {
+            CheckedPort::Request => 0,
+            CheckedPort::Result => 1,
+            CheckedPort::Item => 2,
+            CheckedPort::Error => 3,
+            CheckedPort::Terminal => 4,
+            CheckedPort::Cleanup => 5,
+        }
+    }
+
+    fn path_validation_key(
+        root_ty: usize,
+        encoded_path: &[flow_lower_checked::model::Segment],
+    ) -> PathValidationKey {
+        use flow_lower_checked::model::Segment as CheckedSegment;
+        let segs = encoded_path
+            .iter()
+            .map(|seg| match *seg {
+                CheckedSegment::Field(id) => (0u8, id),
+                CheckedSegment::Each => (1u8, 0usize),
+                CheckedSegment::Variant(id) => (2u8, id),
+            })
+            .collect();
+        (root_ty, segs)
+    }
+
+    fn record_validated_path(
+        &mut self,
+        key: PathValidationKey,
+        outcome: Result<(), UnresolvedReason>,
+    ) {
+        if self.validated_paths.len() < self.cache_entry_limit {
+            self.validated_paths.insert(key, outcome);
+        }
+    }
+
+    fn validate_type_path(
+        &mut self,
+        root_ty: usize,
+        encoded_path: &Vec<flow_lower_checked::model::Segment>,
+    ) -> Result<(), UnresolvedReason> {
+        use flow_lower_checked::resolve::{WalkResult, walk_type_path};
+        let key = Self::path_validation_key(root_ty, encoded_path);
+        if let Some(&cached) = self.validated_paths.get(&key) {
+            self.work.path_cache_hits += 1;
+            return cached;
+        }
+        self.work.direct_type_walks += 1;
+        let outcome = match walk_type_path(&self.type_table, root_ty, encoded_path) {
+            WalkResult::Ok(_) => Ok(()),
+            WalkResult::Err(err) => Err(self.classify_walk_error(root_ty, encoded_path, err)),
+        };
+        self.record_validated_path(key, outcome);
+        outcome
     }
 
     fn encode_path(&self, segments: &[Segment]) -> Vec<flow_lower_checked::model::Segment> {
@@ -569,7 +666,7 @@ impl<'a> Resolver<'a> {
                 }
                 _ => UnresolvedReason::PathNotTraversable,
             },
-            WalkError::OutOfBoundsType | WalkError::DepthExceeded | WalkError::CycleDetected => {
+            WalkError::OutOfBoundsType | WalkError::DepthExceeded => {
                 UnresolvedReason::PathNotTraversable
             }
         }
@@ -618,118 +715,6 @@ impl<'a> Resolver<'a> {
             }
         }
         UnresolvedReason::PathNotTraversable
-    }
-
-    /// Unrolls strictly a single cyclic traversal on a genuinely recursive type
-    /// declaration when `walk_type_path` reports `WalkError::CycleDetected`.
-    fn unroll_cyclic_path(
-        &self,
-        root_ty: usize,
-        encoded_path: &[flow_lower_checked::model::Segment],
-    ) -> Result<flow_lower_checked::resolve::TypeTable, UnresolvedReason> {
-        use flow_lower_checked::{
-            model::Segment as CheckedSegment,
-            resolve::{CoreType, OPTION_SOME_VARIANT, TypeTable, WalkError},
-        };
-        let mut types = Vec::with_capacity(encoded_path.len() + 1);
-        let mut cur = root_ty;
-        for (idx, &seg) in encoded_path.iter().enumerate() {
-            let next_slot = idx + 1;
-            let Some(cur_ty) = self.type_table.types.get(cur) else {
-                return Err(UnresolvedReason::PathNotTraversable);
-            };
-            let (node, next_ty) = match (cur_ty, seg) {
-                (CoreType::Record(fields), CheckedSegment::Field(fid)) => {
-                    let Some(&(_, next)) = fields.iter().find(|(k, _)| *k == fid) else {
-                        return Err(UnresolvedReason::UnknownField);
-                    };
-                    (CoreType::Record(vec![(fid, next_slot)]), next)
-                }
-                (CoreType::List(elem), CheckedSegment::Each) => (CoreType::List(next_slot), *elem),
-                (CoreType::Option(inner), CheckedSegment::Variant(vid)) => {
-                    if vid != OPTION_SOME_VARIANT {
-                        return Err(UnresolvedReason::UnknownVariant);
-                    }
-                    (CoreType::Option(next_slot), *inner)
-                }
-                (CoreType::Union(variants), CheckedSegment::Variant(vid)) => {
-                    let Some(&(_, next)) = variants.iter().find(|(k, _)| *k == vid) else {
-                        return Err(UnresolvedReason::UnknownVariant);
-                    };
-                    (CoreType::Union(vec![(vid, next_slot)]), next)
-                }
-                (_, CheckedSegment::Each) => return Err(UnresolvedReason::NotAList),
-                _ => {
-                    return Err(Self::classify_step_error(
-                        cur_ty,
-                        seg,
-                        WalkError::PathNotTraversable,
-                    ));
-                }
-            };
-            types.push(node);
-            cur = next_ty;
-        }
-        types.push(CoreType::Prim);
-        Ok(TypeTable {
-            max_depth: encoded_path.len(),
-            types,
-        })
-    }
-
-    fn place_table_with_port_root(
-        &self,
-        cap_id: usize,
-        port: flow_lower_checked::resolve::LifecyclePort,
-        root_ty: usize,
-    ) -> flow_lower_checked::resolve::PlaceTable {
-        use flow_lower_checked::resolve::{PlaceTable, PortEntry};
-        let ports = self
-            .place_table
-            .ports
-            .iter()
-            .map(|entry| PortEntry {
-                root_ty: if entry.cap_id == cap_id && entry.port == port {
-                    root_ty
-                } else {
-                    entry.root_ty
-                },
-                ..*entry
-            })
-            .collect();
-        PlaceTable {
-            sites: self.place_table.sites.clone(),
-            ports,
-            requests: self.place_table.requests.clone(),
-            effects: self.place_table.effects.clone(),
-        }
-    }
-
-    fn place_table_with_request_root(
-        &self,
-        cap_id: usize,
-        root_ty: usize,
-    ) -> flow_lower_checked::resolve::PlaceTable {
-        use flow_lower_checked::resolve::{PlaceTable, RequestEntry};
-        let requests = self
-            .place_table
-            .requests
-            .iter()
-            .map(|entry| RequestEntry {
-                root_ty: if entry.cap_id == cap_id {
-                    root_ty
-                } else {
-                    entry.root_ty
-                },
-                ..*entry
-            })
-            .collect();
-        PlaceTable {
-            sites: self.place_table.sites.clone(),
-            ports: self.place_table.ports.clone(),
-            requests,
-            effects: self.place_table.effects.clone(),
-        }
     }
 
     /// Whether the view that owns `input` was walked by the lowering.
@@ -793,10 +778,10 @@ impl<'a> Resolver<'a> {
         }
     }
 
-    fn resolve(&self, endpoint: &Endpoint) -> Result<Target, UnresolvedReason> {
+    fn resolve(&mut self, endpoint: &Endpoint) -> Result<Target, UnresolvedReason> {
         use flow_lower_checked::resolve::{
-            SinkEndpoint, SinkResolution, SourceEndpoint, SourceResolution, WalkError, WalkResult,
-            resolve_sink_endpoint, resolve_source_endpoint, walk_type_path,
+            SinkEndpoint, SinkResolution, SourceEndpoint, SourceResolution, resolve_sink_endpoint,
+            resolve_source_endpoint,
         };
         match endpoint {
             Endpoint::UserInput { input } => {
@@ -806,26 +791,64 @@ impl<'a> Resolver<'a> {
                     .declared()
                     .get(input)
                     .ok_or(UnresolvedReason::UnknownInput)?;
-                let site_id = self.site_ids.get(input).copied().unwrap_or(usize::MAX);
+                let Some(&site_id) = self.site_ids.get(input) else {
+                    return Ok(Target::Source {
+                        seeds: Vec::new(),
+                        unseen: self.owner_walked(input).then_some(*declared),
+                    });
+                };
+                if let Some(nodes) = self.resolved_site_nodes.get(&site_id) {
+                    self.work.place_cache_hits += 1;
+                    if nodes.is_empty() {
+                        return Ok(Target::Source {
+                            seeds: Vec::new(),
+                            unseen: self.owner_walked(input).then_some(*declared),
+                        });
+                    }
+                    let seeds = nodes
+                        .iter()
+                        .map(|&node| Seed {
+                            node,
+                            path: Vec::new(),
+                        })
+                        .collect();
+                    return Ok(Target::Source {
+                        seeds,
+                        unseen: None,
+                    });
+                }
+                self.work.place_scans += 1;
                 match resolve_source_endpoint(
                     &self.place_table,
                     &self.type_table,
                     &SourceEndpoint::UserInput { site_id },
                 ) {
-                    SourceResolution::Resolved(resolved) => Ok(Target::Source {
-                        seeds: resolved
-                            .into_iter()
-                            .map(|s| Seed {
-                                node: s.node,
-                                path: self.decode_path(&s.path),
-                            })
-                            .collect(),
-                        unseen: None,
-                    }),
-                    SourceResolution::Unseen | SourceResolution::Rejected => Ok(Target::Source {
-                        seeds: Vec::new(),
-                        unseen: self.owner_walked(input).then_some(*declared),
-                    }),
+                    SourceResolution::Resolved(resolved) => {
+                        let nodes: Vec<NodeId> = resolved.iter().map(|s| s.node).collect();
+                        if self.resolved_site_nodes.len() < self.cache_entry_limit {
+                            self.resolved_site_nodes.insert(site_id, nodes);
+                        }
+                        Ok(Target::Source {
+                            seeds: resolved
+                                .into_iter()
+                                .map(|s| Seed {
+                                    node: s.node,
+                                    path: self.decode_path(&s.path),
+                                })
+                                .collect(),
+                            unseen: None,
+                        })
+                    }
+                    SourceResolution::Unseen => {
+                        if self.resolved_site_nodes.len() < self.cache_entry_limit {
+                            self.resolved_site_nodes.insert(site_id, Vec::new());
+                        }
+                        Ok(Target::Source {
+                            seeds: Vec::new(),
+                            unseen: self.owner_walked(input).then_some(*declared),
+                        })
+                    }
+                    SourceResolution::Rejected => Err(UnresolvedReason::UnknownInput),
                 }
             }
             Endpoint::CapabilityResult {
@@ -833,12 +856,8 @@ impl<'a> Resolver<'a> {
                 port,
                 field_path,
             } => {
-                let (kind, _, _) = self
+                let &decl = self
                     .decl_index
-                    .get(capability.as_str())
-                    .ok_or(UnresolvedReason::UnknownCapability)?;
-                let &(_, output_ty) = self
-                    .decl_root_tys
                     .get(capability.as_str())
                     .ok_or(UnresolvedReason::UnknownCapability)?;
                 let port = match port {
@@ -847,7 +866,7 @@ impl<'a> Resolver<'a> {
                     Some(ResultPort::Item) => LifecyclePort::Item,
                     Some(ResultPort::Terminal) => LifecyclePort::Terminal,
                 };
-                match Self::checked_port_role(*kind, port) {
+                match Self::checked_port_role(decl.kind, port) {
                     PortRole::Source { fields: true } => {}
                     PortRole::Source { fields: false } => {
                         if !field_path.is_empty() {
@@ -858,90 +877,115 @@ impl<'a> Resolver<'a> {
                         return Err(UnresolvedReason::PortNotOnOperationKind);
                     }
                 }
-                let cap_id = self.cap_ids.get(capability).copied().unwrap_or(usize::MAX);
-                let cport = Self::checked_port(port);
                 let encoded_path = self.encode_path(field_path);
+                let path_key = (!encoded_path.is_empty())
+                    .then(|| Self::path_validation_key(decl.output_ty, &encoded_path));
+                let cached_path = path_key
+                    .as_ref()
+                    .and_then(|key| self.validated_paths.get(key).copied());
+                if let Some(outcome) = cached_path {
+                    self.work.path_cache_hits += 1;
+                    outcome?;
+                }
+                let Some(&cap_id) = self.cap_ids.get(capability) else {
+                    if !encoded_path.is_empty() && cached_path.is_none() {
+                        self.validate_type_path(decl.output_ty, &encoded_path)?;
+                    }
+                    return Ok(Target::Source {
+                        seeds: Vec::new(),
+                        unseen: None,
+                    });
+                };
+                let cport = Self::checked_port(port);
+                let port_key = (cap_id, Self::port_key(cport));
+                if let Some(nodes) = self.resolved_source_nodes.get(&port_key) {
+                    let nodes_len = nodes.len();
+                    self.work.place_cache_hits += 1;
+                    if !encoded_path.is_empty() && cached_path.is_none() {
+                        self.validate_type_path(decl.output_ty, &encoded_path)?;
+                    }
+                    if nodes_len == 0 {
+                        return Ok(Target::Source {
+                            seeds: Vec::new(),
+                            unseen: None,
+                        });
+                    }
+                    let decoded = self.decode_path(&encoded_path);
+                    let seeds = self.resolved_source_nodes[&port_key]
+                        .iter()
+                        .map(|&node| Seed {
+                            node,
+                            path: decoded.clone(),
+                        })
+                        .collect();
+                    return Ok(Target::Source {
+                        seeds,
+                        unseen: None,
+                    });
+                }
+                // First resolution of `(cap_id, port)`: delegate to verified FL-03
+                // `resolve_source_endpoint` directly over the shared immutable
+                // `PlaceTable` and `TypeTable`. When the non-empty path was already
+                // validated for `decl.output_ty`, pass an empty path to gather the
+                // exact multi-actor node bijection without re-walking the schema.
+                self.work.place_scans += 1;
+                let probe_path = if cached_path.is_some() {
+                    Vec::new()
+                } else {
+                    encoded_path.clone()
+                };
                 let seeds = match resolve_source_endpoint(
                     &self.place_table,
                     &self.type_table,
                     &SourceEndpoint::CapabilityResult {
                         cap_id,
                         port: cport,
-                        path: encoded_path.clone(),
+                        path: probe_path,
                     },
                 ) {
-                    SourceResolution::Resolved(resolved) => resolved
-                        .into_iter()
-                        .map(|s| Seed {
-                            node: s.node,
-                            path: self.decode_path(&s.path),
-                        })
-                        .collect(),
+                    SourceResolution::Resolved(resolved) => {
+                        if let Some(key) = path_key
+                            && cached_path.is_none()
+                        {
+                            self.record_validated_path(key, Ok(()));
+                        }
+                        let nodes: Vec<NodeId> = resolved.iter().map(|s| s.node).collect();
+                        if self.resolved_source_nodes.len() < self.cache_entry_limit {
+                            self.resolved_source_nodes.insert(port_key, nodes);
+                        }
+                        if cached_path.is_some() {
+                            let decoded = self.decode_path(&encoded_path);
+                            resolved
+                                .into_iter()
+                                .map(|s| Seed {
+                                    node: s.node,
+                                    path: decoded.clone(),
+                                })
+                                .collect()
+                        } else {
+                            resolved
+                                .into_iter()
+                                .map(|s| Seed {
+                                    node: s.node,
+                                    path: self.decode_path(&s.path),
+                                })
+                                .collect()
+                        }
+                    }
                     SourceResolution::Unseen => {
-                        if !encoded_path.is_empty() {
-                            match walk_type_path(&self.type_table, output_ty, &encoded_path) {
-                                WalkResult::Ok(_) => {}
-                                WalkResult::Err(WalkError::CycleDetected) => {
-                                    let unrolled =
-                                        self.unroll_cyclic_path(output_ty, &encoded_path)?;
-                                    if !matches!(
-                                        walk_type_path(&unrolled, 0, &encoded_path),
-                                        WalkResult::Ok(_)
-                                    ) {
-                                        return Err(UnresolvedReason::PathNotTraversable);
-                                    }
-                                }
-                                WalkResult::Err(err) => {
-                                    return Err(self.classify_walk_error(
-                                        output_ty,
-                                        &encoded_path,
-                                        err,
-                                    ));
-                                }
-                            }
+                        if self.resolved_source_nodes.len() < self.cache_entry_limit {
+                            self.resolved_source_nodes.insert(port_key, Vec::new());
+                        }
+                        if !encoded_path.is_empty() && cached_path.is_none() {
+                            self.validate_type_path(decl.output_ty, &encoded_path)?;
                         }
                         Vec::new()
                     }
                     SourceResolution::Rejected => {
-                        match walk_type_path(&self.type_table, output_ty, &encoded_path) {
-                            WalkResult::Err(WalkError::CycleDetected) => {
-                                let unrolled_types =
-                                    self.unroll_cyclic_path(output_ty, &encoded_path)?;
-                                let unrolled_places =
-                                    self.place_table_with_port_root(cap_id, cport, 0);
-                                match resolve_source_endpoint(
-                                    &unrolled_places,
-                                    &unrolled_types,
-                                    &SourceEndpoint::CapabilityResult {
-                                        cap_id,
-                                        port: cport,
-                                        path: encoded_path,
-                                    },
-                                ) {
-                                    SourceResolution::Resolved(resolved) => resolved
-                                        .into_iter()
-                                        .map(|s| Seed {
-                                            node: s.node,
-                                            path: self.decode_path(&s.path),
-                                        })
-                                        .collect(),
-                                    SourceResolution::Unseen => Vec::new(),
-                                    SourceResolution::Rejected => {
-                                        return Err(UnresolvedReason::PathNotTraversable);
-                                    }
-                                }
-                            }
-                            WalkResult::Err(err) => {
-                                return Err(self.classify_walk_error(
-                                    output_ty,
-                                    &encoded_path,
-                                    err,
-                                ));
-                            }
-                            WalkResult::Ok(_) => {
-                                return Err(UnresolvedReason::PortNotOnOperationKind);
-                            }
+                        if !encoded_path.is_empty() {
+                            self.validate_type_path(decl.output_ty, &encoded_path)?;
                         }
+                        return Err(UnresolvedReason::PortNotOnOperationKind);
                     }
                 };
                 Ok(Target::Source {
@@ -953,103 +997,132 @@ impl<'a> Resolver<'a> {
                 capability,
                 field_path,
             } => {
-                let (kind, _, _) = self
+                let &decl = self
                     .decl_index
                     .get(capability.as_str())
                     .ok_or(UnresolvedReason::UnknownCapability)?;
-                let &(input_ty, _) = self
-                    .decl_root_tys
-                    .get(capability.as_str())
-                    .ok_or(UnresolvedReason::UnknownCapability)?;
-                if Self::checked_port_role(*kind, LifecyclePort::Request) != PortRole::Sink {
+                if Self::checked_port_role(decl.kind, LifecyclePort::Request) != PortRole::Sink {
                     return Err(UnresolvedReason::PortNotOnOperationKind);
                 }
-                let cap_id = self.cap_ids.get(capability).copied().unwrap_or(usize::MAX);
                 let encoded_path = self.encode_path(field_path);
+                let path_key = (!encoded_path.is_empty())
+                    .then(|| Self::path_validation_key(decl.input_ty, &encoded_path));
+                let cached_path = path_key
+                    .as_ref()
+                    .and_then(|key| self.validated_paths.get(key).copied());
+                if let Some(outcome) = cached_path {
+                    self.work.path_cache_hits += 1;
+                    outcome?;
+                }
+                let Some(&cap_id) = self.cap_ids.get(capability) else {
+                    if !encoded_path.is_empty() && cached_path.is_none() {
+                        self.validate_type_path(decl.input_ty, &encoded_path)?;
+                    }
+                    return Ok(Target::Sink { probes: Vec::new() });
+                };
+                if let Some(nodes) = self.resolved_sink_nodes.get(&cap_id) {
+                    let nodes_len = nodes.len();
+                    self.work.place_cache_hits += 1;
+                    if !encoded_path.is_empty() && cached_path.is_none() {
+                        self.validate_type_path(decl.input_ty, &encoded_path)?;
+                    }
+                    if nodes_len == 0 {
+                        return Ok(Target::Sink { probes: Vec::new() });
+                    }
+                    let decoded = self.decode_path(&encoded_path);
+                    let probes = self.resolved_sink_nodes[&cap_id]
+                        .iter()
+                        .map(|&node| (node, decoded.clone()))
+                        .collect();
+                    return Ok(Target::Sink { probes });
+                }
+                self.work.place_scans += 1;
+                let probe_path = if cached_path.is_some() {
+                    Vec::new()
+                } else {
+                    encoded_path.clone()
+                };
                 let probes = match resolve_sink_endpoint(
                     &self.place_table,
                     &self.type_table,
                     &SinkEndpoint::CapabilityArgument {
                         cap_id,
-                        path: encoded_path.clone(),
+                        path: probe_path,
                     },
                 ) {
-                    SinkResolution::Resolved(resolved) => resolved
-                        .into_iter()
-                        .map(|p| (p.node, self.decode_path(&p.path)))
-                        .collect(),
+                    SinkResolution::Resolved(resolved) => {
+                        if let Some(key) = path_key
+                            && cached_path.is_none()
+                        {
+                            self.record_validated_path(key, Ok(()));
+                        }
+                        let nodes: Vec<NodeId> = resolved.iter().map(|p| p.node).collect();
+                        if self.resolved_sink_nodes.len() < self.cache_entry_limit {
+                            self.resolved_sink_nodes.insert(cap_id, nodes);
+                        }
+                        if cached_path.is_some() {
+                            let decoded = self.decode_path(&encoded_path);
+                            resolved
+                                .into_iter()
+                                .map(|p| (p.node, decoded.clone()))
+                                .collect()
+                        } else {
+                            resolved
+                                .into_iter()
+                                .map(|p| (p.node, self.decode_path(&p.path)))
+                                .collect()
+                        }
+                    }
                     SinkResolution::Unseen => {
-                        if !encoded_path.is_empty() {
-                            match walk_type_path(&self.type_table, input_ty, &encoded_path) {
-                                WalkResult::Ok(_) => {}
-                                WalkResult::Err(WalkError::CycleDetected) => {
-                                    let unrolled =
-                                        self.unroll_cyclic_path(input_ty, &encoded_path)?;
-                                    if !matches!(
-                                        walk_type_path(&unrolled, 0, &encoded_path),
-                                        WalkResult::Ok(_)
-                                    ) {
-                                        return Err(UnresolvedReason::PathNotTraversable);
-                                    }
-                                }
-                                WalkResult::Err(err) => {
-                                    return Err(self.classify_walk_error(
-                                        input_ty,
-                                        &encoded_path,
-                                        err,
-                                    ));
-                                }
-                            }
+                        if self.resolved_sink_nodes.len() < self.cache_entry_limit {
+                            self.resolved_sink_nodes.insert(cap_id, Vec::new());
+                        }
+                        if !encoded_path.is_empty() && cached_path.is_none() {
+                            self.validate_type_path(decl.input_ty, &encoded_path)?;
                         }
                         Vec::new()
                     }
                     SinkResolution::Rejected => {
-                        match walk_type_path(&self.type_table, input_ty, &encoded_path) {
-                            WalkResult::Err(WalkError::CycleDetected) => {
-                                let unrolled_types =
-                                    self.unroll_cyclic_path(input_ty, &encoded_path)?;
-                                let unrolled_places = self.place_table_with_request_root(cap_id, 0);
-                                match resolve_sink_endpoint(
-                                    &unrolled_places,
-                                    &unrolled_types,
-                                    &SinkEndpoint::CapabilityArgument {
-                                        cap_id,
-                                        path: encoded_path,
-                                    },
-                                ) {
-                                    SinkResolution::Resolved(resolved) => resolved
-                                        .into_iter()
-                                        .map(|p| (p.node, self.decode_path(&p.path)))
-                                        .collect(),
-                                    SinkResolution::Unseen => Vec::new(),
-                                    SinkResolution::Rejected => {
-                                        return Err(UnresolvedReason::PathNotTraversable);
-                                    }
-                                }
-                            }
-                            WalkResult::Err(err) => {
-                                return Err(self.classify_walk_error(input_ty, &encoded_path, err));
-                            }
-                            WalkResult::Ok(_) => {
-                                return Err(UnresolvedReason::PortNotOnOperationKind);
-                            }
+                        if !encoded_path.is_empty() {
+                            self.validate_type_path(decl.input_ty, &encoded_path)?;
                         }
+                        return Err(UnresolvedReason::PortNotOnOperationKind);
                     }
                 };
                 Ok(Target::Sink { probes })
             }
             Endpoint::HostEffect { effect } => {
                 let effect_id = Self::checked_effect_id(*effect);
+                if let Some(nodes) = self.resolved_effect_nodes.get(&effect_id) {
+                    self.work.place_cache_hits += 1;
+                    let probes = nodes.iter().map(|&node| (node, Vec::new())).collect();
+                    return Ok(Target::Sink { probes });
+                }
+                self.work.place_scans += 1;
                 let probes = match resolve_sink_endpoint(
                     &self.place_table,
                     &self.type_table,
                     &SinkEndpoint::HostEffect { effect_id },
                 ) {
-                    SinkResolution::Resolved(resolved) => resolved
-                        .into_iter()
-                        .map(|p| (p.node, self.decode_path(&p.path)))
-                        .collect(),
-                    SinkResolution::Unseen | SinkResolution::Rejected => Vec::new(),
+                    SinkResolution::Resolved(resolved) => {
+                        let nodes: Vec<NodeId> = resolved.iter().map(|p| p.node).collect();
+                        if self.resolved_effect_nodes.len() < self.cache_entry_limit {
+                            self.resolved_effect_nodes.insert(effect_id, nodes);
+                        }
+                        resolved
+                            .into_iter()
+                            .map(|p| (p.node, self.decode_path(&p.path)))
+                            .collect()
+                    }
+                    SinkResolution::Unseen => {
+                        if self.resolved_effect_nodes.len() < self.cache_entry_limit {
+                            self.resolved_effect_nodes.insert(effect_id, Vec::new());
+                        }
+                        Vec::new()
+                    }
+                    SinkResolution::Rejected => {
+                        return Err(UnresolvedReason::PathNotTraversable);
+                    }
                 };
                 Ok(Target::Sink { probes })
             }
@@ -1492,7 +1565,7 @@ pub fn analyse(inputs: &Inputs<'_>, limits: Limits) -> Result<Report, Diagnostic
             "the flow graph delivers to a capability the actor is not granted",
         ));
     }
-    let resolver = Resolver::new(inputs, &lowered);
+    let mut resolver = Resolver::new(inputs, &lowered);
     let targets: BTreeMap<&str, Result<Target, UnresolvedReason>> = contract
         .nodes()
         .iter()
@@ -2003,7 +2076,7 @@ app "MultiActorPlaceTable" {
             capture: None,
         };
         let lowered = super::lower::lower(&inputs, Limits::default().graph_edges);
-        let resolver = Resolver::new(&inputs, &lowered);
+        let mut resolver = Resolver::new(&inputs, &lowered);
 
         // Full PlaceTable must contain ALL sites, ports, requests, and effects un-prefiltered.
         assert_eq!(resolver.place_table.sites.len(), 2);
@@ -2192,7 +2265,7 @@ app "RealSchemaFL03" {
             capture: None,
         };
         let lowered = super::lower::lower(&inputs, Limits::default().graph_edges);
-        let resolver = Resolver::new(&inputs, &lowered);
+        let mut resolver = Resolver::new(&inputs, &lowered);
 
         // 1. Real TypeTable contains non-zero Record, List, Option, and Union nodes.
         assert!(resolver.type_table.types.len() > 1);
@@ -2238,7 +2311,7 @@ app "RealSchemaFL03" {
         // Every PortEntry and RequestEntry for structured operations carries a real non-zero root_ty.
         let load_cap_id = resolver.cap_ids["load_customer"];
         let save_cap_id = resolver.cap_ids["save_customer"];
-        let load_result_entry = resolver
+        let load_result_entry = *resolver
             .place_table
             .ports
             .iter()
@@ -2488,5 +2561,562 @@ app "RealSchemaFL03" {
                 .unwrap_or_else(|| panic!("expected {expected:?} for {bad_path:?}"));
             assert_eq!(err, expected, "wrong UnresolvedReason for {bad_path:?}");
         }
+    }
+
+    fn with_resolver<R>(
+        source: &str,
+        policy: &crate::check::Policy,
+        f: impl FnOnce(&mut Resolver<'_>) -> R,
+    ) -> R {
+        let mut program = crate::parser::parse(source).expect("parse program");
+        let sites = crate::flow_contract::sites::collect(&mut program).expect("collect sites");
+        let checked = crate::check::check_profile(
+            &program,
+            policy,
+            crate::backends::web::profile::Profile::Uix1,
+        )
+        .expect("check program");
+        let reader = |_b: &crate::providers::Binding, _k: crate::ast::OperationKind| {
+            super::lower::DocumentUse {
+                links: false,
+                images: false,
+            }
+        };
+        let contract = Contract::empty();
+        let inputs = Inputs {
+            contract: &contract,
+            source: &checked.program,
+            ir: &checked.ir,
+            policy,
+            bindings: &checked.deployment.operations,
+            schemas: &checked.schemas,
+            sites: &sites,
+            reader: &reader,
+            asset_files: false,
+            #[cfg(feature = "release-evidence")]
+            capture: None,
+        };
+        let lowered = super::lower::lower(&inputs, Limits::default().graph_edges);
+        let mut resolver = Resolver::new(&inputs, &lowered);
+        f(&mut resolver)
+    }
+
+    #[test]
+    fn resolver_walks_recursive_and_mutually_recursive_schemas_directly() {
+        use flow_lower_checked::resolve::{CoreType, WalkError, WalkResult, walk_type_path};
+
+        // Construct admitted recursive schemas directly (direct recursion, mutual recursion,
+        // recursive union) to exercise `SchemaInterner`, `Resolver::new`, `walk_type_path`,
+        // `resolve_source_endpoint`, and `resolve_sink_endpoint` over a cyclic `TypeTable`.
+        let source = r#"
+app "RecursiveSchemaFL03" {
+  layout workspace;
+  record TreeNode { label: text; }
+  record Alpha { tag: text; }
+  union Expr { Leaf(text); }
+  capability load_tree query(TreeNode) -> TreeNode;
+  capability load_alpha query(Alpha) -> Alpha;
+  capability eval_expr mutation(Expr) -> Expr;
+  actor worker {
+    uses load_tree, load_alpha, eval_expr;
+    state out: text = "";
+    view { <span>{out}</span> }
+  }
+}
+"#;
+        let mut program = crate::parser::parse(source).expect("parse program");
+        let sites = crate::flow_contract::sites::collect(&mut program).expect("collect sites");
+        let base_policy = crate::check::Policy::from_json(
+            r#"{
+  "schema_version": 3,
+  "records": { "TreeNode": { "label": "text" }, "Alpha": { "tag": "text" } },
+  "unions": { "Expr": { "Leaf": "text" } },
+  "data": {},
+  "capabilities": {},
+  "operations": {
+    "load_tree": {
+      "kind": "query",
+      "input": { "record": "TreeNode" },
+      "output": { "record": "TreeNode" },
+      "binding": "api_tree"
+    },
+    "load_alpha": {
+      "kind": "query",
+      "input": { "record": "Alpha" },
+      "output": { "record": "Alpha" },
+      "binding": "api_alpha"
+    },
+    "eval_expr": {
+      "kind": "mutation",
+      "input": { "record": "Expr" },
+      "output": { "record": "Expr" },
+      "binding": "api_expr"
+    }
+  },
+  "providers": {
+    "api_tree": { "transport": "json", "path": "/api/tree" },
+    "api_alpha": { "transport": "json", "path": "/api/alpha" },
+    "api_expr": { "transport": "json", "path": "/api/expr" }
+  },
+  "actors": {
+    "worker": { "reads": [], "uses": ["load_tree", "load_alpha", "eval_expr"] }
+  }
+}"#,
+        )
+        .expect("parse base policy");
+        let checked = crate::check::check_profile(
+            &program,
+            &base_policy,
+            crate::backends::web::profile::Profile::Uix1,
+        )
+        .expect("check base program");
+        let recursive_policy = crate::check::Policy::from_json(
+            r#"{
+  "schema_version": 3,
+  "records": {
+    "TreeNode": {
+      "label": "text",
+      "next": { "option": { "record": "TreeNode" } },
+      "children": { "list": { "record": "TreeNode" } }
+    },
+    "Alpha": {
+      "tag": "text",
+      "beta": { "option": { "record": "Beta" } }
+    },
+    "Beta": {
+      "alphas": { "list": { "record": "Alpha" } }
+    },
+    "PairNode": {
+      "left": { "record": "Expr" },
+      "right": { "record": "Expr" }
+    }
+  },
+  "unions": {
+    "Expr": { "Leaf": "text", "Pair": { "record": "PairNode" } }
+  },
+  "data": {},
+  "capabilities": {},
+  "operations": {},
+  "providers": {},
+  "actors": {}
+}"#,
+        )
+        .expect("parse recursive policy");
+        let schemas = recursive_policy.records.clone();
+        let mut rec_program = checked.program.clone();
+        rec_program.unions.clear();
+        let reader = |_b: &crate::providers::Binding, _k: crate::ast::OperationKind| {
+            super::lower::DocumentUse {
+                links: false,
+                images: false,
+            }
+        };
+        let contract = Contract::empty();
+        let inputs = Inputs {
+            contract: &contract,
+            source: &rec_program,
+            ir: &checked.ir,
+            policy: &recursive_policy,
+            bindings: &checked.deployment.operations,
+            schemas: &schemas,
+            sites: &sites,
+            reader: &reader,
+            asset_files: false,
+            #[cfg(feature = "release-evidence")]
+            capture: None,
+        };
+        let lowered = Lowered {
+            graph: Graph {
+                nodes: 12,
+                edges: Vec::new(),
+            },
+            places: BTreeMap::from([
+                (
+                    Place::Port {
+                        actor: "worker_a".into(),
+                        capability: "load_tree".into(),
+                        port: LifecyclePort::Result,
+                    },
+                    1,
+                ),
+                (
+                    Place::Port {
+                        actor: "worker_b".into(),
+                        capability: "load_tree".into(),
+                        port: LifecyclePort::Result,
+                    },
+                    2,
+                ),
+                (
+                    Place::Request {
+                        actor: "worker_a".into(),
+                        capability: "load_tree".into(),
+                    },
+                    3,
+                ),
+                (
+                    Place::Port {
+                        actor: "worker_a".into(),
+                        capability: "load_alpha".into(),
+                        port: LifecyclePort::Result,
+                    },
+                    4,
+                ),
+                (
+                    Place::Request {
+                        actor: "worker_a".into(),
+                        capability: "eval_expr".into(),
+                    },
+                    5,
+                ),
+            ]),
+            spans: vec![Span::default()],
+            ungranted: BTreeSet::new(),
+            instantiated: BTreeSet::new(),
+            unplaced_generic: false,
+            overflow: false,
+        };
+        let mut resolver = Resolver::new(&inputs, &lowered);
+
+        // TypeTable enforces the declared path depth limit and well-formedness.
+        assert_eq!(
+            resolver.type_table.max_depth,
+            crate::limits::flow_contract_path()
+        );
+        let ty_len = resolver.type_table.types.len();
+        for ty in &resolver.type_table.types {
+            match ty {
+                CoreType::Prim => {}
+                CoreType::Record(fields) => {
+                    let mut seen = BTreeSet::new();
+                    for &(fid, target) in fields {
+                        assert!(seen.insert(fid), "duplicate field key {fid}");
+                        assert!(target < ty_len, "out-of-bounds field target {target}");
+                    }
+                }
+                CoreType::List(elem) => assert!(*elem < ty_len),
+                CoreType::Option(inner) => assert!(*inner < ty_len),
+                CoreType::Union(variants) => {
+                    let mut seen = BTreeSet::new();
+                    for &(vid, target) in variants {
+                        assert!(seen.insert(vid), "duplicate variant key {vid}");
+                        assert!(target < ty_len, "out-of-bounds variant target {target}");
+                    }
+                }
+            }
+        }
+
+        // Direct self-recursion via Option and List traverses directly over the single shared TypeTable
+        // across BOTH actors (`worker_a` and `worker_b`) without synthetic unrolling or PlaceTable cloning.
+        let deep_tree_path = vec![
+            Segment::Field("next".into()),
+            Segment::Variant("some".into()),
+            Segment::Field("children".into()),
+            Segment::Each,
+            Segment::Field("next".into()),
+            Segment::Variant("some".into()),
+            Segment::Field("label".into()),
+        ];
+        let Ok(Target::Source {
+            seeds,
+            unseen: None,
+        }) = resolver.resolve(&Endpoint::CapabilityResult {
+            capability: "load_tree".into(),
+            port: None,
+            field_path: deep_tree_path.clone(),
+        })
+        else {
+            panic!("direct recursive source path must resolve");
+        };
+        assert_eq!(seeds.len(), 2);
+        assert_eq!(seeds[0].node, 1);
+        assert_eq!(seeds[1].node, 2);
+        assert_eq!(seeds[0].path.len(), deep_tree_path.len());
+
+        let Ok(Target::Sink { probes }) = resolver.resolve(&Endpoint::CapabilityArgument {
+            capability: "load_tree".into(),
+            field_path: deep_tree_path,
+        }) else {
+            panic!("direct recursive sink path must resolve");
+        };
+        assert_eq!(probes.len(), 1);
+        assert_eq!(probes[0].0, 3);
+
+        // Mutual recursion (Alpha -> Option<Beta> -> List<Alpha> -> Option<Beta> -> List<Alpha> -> text).
+        let mutual_path = vec![
+            Segment::Field("beta".into()),
+            Segment::Variant("some".into()),
+            Segment::Field("alphas".into()),
+            Segment::Each,
+            Segment::Field("beta".into()),
+            Segment::Variant("some".into()),
+            Segment::Field("alphas".into()),
+            Segment::Each,
+            Segment::Field("tag".into()),
+        ];
+        let Ok(Target::Source {
+            seeds,
+            unseen: None,
+        }) = resolver.resolve(&Endpoint::CapabilityResult {
+            capability: "load_alpha".into(),
+            port: None,
+            field_path: mutual_path,
+        })
+        else {
+            panic!("mutually recursive source path must resolve");
+        };
+        assert_eq!(seeds.len(), 1);
+        assert_eq!(seeds[0].node, 4);
+
+        // Recursive union (Expr::Pair -> left -> Expr::Pair -> right -> Expr::Leaf).
+        let union_rec_path = vec![
+            Segment::Variant("Pair".into()),
+            Segment::Field("left".into()),
+            Segment::Variant("Pair".into()),
+            Segment::Field("right".into()),
+            Segment::Variant("Leaf".into()),
+        ];
+        let Ok(Target::Sink { probes }) = resolver.resolve(&Endpoint::CapabilityArgument {
+            capability: "eval_expr".into(),
+            field_path: union_rec_path,
+        }) else {
+            panic!("recursive union sink path must resolve");
+        };
+        assert_eq!(probes.len(), 1);
+        assert_eq!(probes[0].0, 5);
+
+        // Invalid field inside recursive cycle returns exact UnresolvedReason.
+        assert_eq!(
+            resolver
+                .resolve(&Endpoint::CapabilityResult {
+                    capability: "load_tree".into(),
+                    port: None,
+                    field_path: vec![
+                        Segment::Field("next".into()),
+                        Segment::Variant("some".into()),
+                        Segment::Field("nonexistent".into()),
+                    ],
+                })
+                .err(),
+            Some(UnresolvedReason::UnknownField)
+        );
+
+        // Exceeding declared flow_contract_path depth limit fails cleanly with DepthExceeded.
+        let mut too_deep = Vec::new();
+        for _ in 0..=crate::limits::flow_contract_path() {
+            too_deep.push(Segment::Field("children".into()));
+            too_deep.push(Segment::Each);
+        }
+        let encoded_too_deep = resolver.encode_path(&too_deep);
+        let tree_root = resolver.decl_index["load_tree"].output_ty;
+        assert_eq!(
+            walk_type_path(&resolver.type_table, tree_root, &encoded_too_deep),
+            WalkResult::Err(WalkError::DepthExceeded)
+        );
+        assert_eq!(
+            resolver
+                .resolve(&Endpoint::CapabilityResult {
+                    capability: "load_tree".into(),
+                    port: None,
+                    field_path: too_deep,
+                })
+                .err(),
+            Some(UnresolvedReason::PathNotTraversable)
+        );
+    }
+
+    #[test]
+    fn resolver_bounded_cache_scales_across_schema_endpoints_capabilities_and_actors() {
+        let build_program = |extra_records: usize, shared_caps: usize, actor_count: usize| {
+            let mut src = String::from("app \"ScaleTest\" {\n  layout workspace;\n");
+            let mut rec_json = serde_json::Map::new();
+            src.push_str("  record Leaf { email: text; }\n");
+            rec_json.insert("Leaf".into(), serde_json::json!({ "email": "text" }));
+            src.push_str(
+                "  record Payload { name: text; leaf: option<Leaf>; tags: list<text>; }\n",
+            );
+            rec_json.insert(
+                "Payload".into(),
+                serde_json::json!({
+                    "name": "text",
+                    "leaf": { "option": { "record": "Leaf" } },
+                    "tags": { "list": "text" }
+                }),
+            );
+            for i in 0..extra_records {
+                let rname = format!("ExtraRec{i}");
+                src.push_str(&format!("  record {rname} {{ a: text; b: text; }}\n"));
+                rec_json.insert(rname, serde_json::json!({ "a": "text", "b": "text" }));
+            }
+            let mut ops_json = serde_json::Map::new();
+            let mut prov_json = serde_json::Map::new();
+            for c in 0..shared_caps {
+                let cname = format!("cap_{c}");
+                src.push_str(&format!(
+                    "  capability {cname} query(Payload) -> Payload;\n"
+                ));
+                ops_json.insert(
+                    cname.clone(),
+                    serde_json::json!({
+                        "kind": "query",
+                        "input": { "record": "Payload" },
+                        "output": { "record": "Payload" },
+                        "binding": format!("b_{c}")
+                    }),
+                );
+                prov_json.insert(
+                    format!("b_{c}"),
+                    serde_json::json!({ "transport": "json", "path": format!("/api/{c}") }),
+                );
+            }
+            // Add one unused extra capability referencing the last extra record so all records intern.
+            if extra_records > 0 {
+                let last = format!("ExtraRec{}", extra_records - 1);
+                src.push_str(&format!(
+                    "  capability extra_cap query({last}) -> {last};\n"
+                ));
+                ops_json.insert(
+                    "extra_cap".into(),
+                    serde_json::json!({
+                        "kind": "query",
+                        "input": { "record": last },
+                        "output": { "record": last },
+                        "binding": "b_extra"
+                    }),
+                );
+                prov_json.insert(
+                    "b_extra".into(),
+                    serde_json::json!({ "transport": "json", "path": "/api/extra" }),
+                );
+            }
+            let mut actors_json = serde_json::Map::new();
+            let all_caps: Vec<String> = (0..shared_caps).map(|c| format!("cap_{c}")).collect();
+            let uses_list = all_caps.join(", ");
+            for a in 0..actor_count {
+                let aname = format!("Actor{a}");
+                src.push_str(&format!(
+                    "  actor {aname} {{\n    uses {uses_list};\n    derive blank: Payload = Payload {{ name: \"\", leaf: null, tags: [] }};\n"
+                ));
+                for c in 0..shared_caps {
+                    src.push_str(&format!("    resource r_{c}: Payload = cap_{c}(blank);\n"));
+                }
+                src.push_str("    view { <span>ok</span> }\n  }\n");
+                actors_json.insert(aname, serde_json::json!({ "reads": [], "uses": all_caps }));
+            }
+            src.push_str("}\n");
+            let policy_val = serde_json::json!({
+                "schema_version": 3,
+                "records": rec_json,
+                "data": {},
+                "capabilities": {},
+                "operations": ops_json,
+                "providers": prov_json,
+                "actors": actors_json,
+            });
+            let policy = crate::check::Policy::from_json(&policy_val.to_string()).unwrap();
+            (src, policy)
+        };
+
+        let email_path = vec![
+            Segment::Field("leaf".into()),
+            Segment::Variant("some".into()),
+            Segment::Field("email".into()),
+        ];
+
+        // 1. Scaling across schema size (small vs large schema) keeps resolver work identical.
+        let run_case =
+            |extra_records: usize, shared_caps: usize, actor_count: usize, repeats: usize| {
+                let (src, policy) = build_program(extra_records, shared_caps, actor_count);
+                with_resolver(&src, &policy, |resolver| {
+                    for _ in 0..repeats {
+                        for c in 0..shared_caps {
+                            let Ok(Target::Source {
+                                seeds,
+                                unseen: None,
+                            }) = resolver.resolve(&Endpoint::CapabilityResult {
+                                capability: format!("cap_{c}"),
+                                port: None,
+                                field_path: email_path.clone(),
+                            })
+                            else {
+                                panic!("expected cap_{c} source to resolve");
+                            };
+                            assert_eq!(seeds.len(), actor_count);
+                            let Ok(Target::Sink { probes }) =
+                                resolver.resolve(&Endpoint::CapabilityArgument {
+                                    capability: format!("cap_{c}"),
+                                    field_path: email_path.clone(),
+                                })
+                            else {
+                                panic!("expected cap_{c} sink to resolve");
+                            };
+                            assert_eq!(probes.len(), actor_count);
+                        }
+                    }
+                    (
+                        resolver.type_table.types.len(),
+                        resolver.validated_paths.len(),
+                        resolver.work,
+                    )
+                })
+            };
+
+        // Schema size scaling: 4 records vs 80 records -> exact same work counts!
+        let (small_tys, small_cache, small_work) = run_case(4, 1, 2, 10);
+        let (large_tys, large_cache, large_work) = run_case(80, 1, 2, 10);
+        assert!(large_tys >= small_tys);
+        assert_eq!(small_cache, 1, "one distinct (Payload, email_path) cached");
+        assert_eq!(large_cache, 1);
+        assert_eq!(small_work, large_work);
+        assert_eq!(small_work.direct_type_walks, 0);
+        assert_eq!(small_work.place_scans, 2, "one source scan + one sink scan");
+        assert_eq!(small_work.path_cache_hits, 19);
+        assert_eq!(small_work.place_cache_hits, 18);
+
+        // Repeated capabilities + actor scaling: 10 capabilities sharing Payload across 12 actors,
+        // queried 5 times each (100 endpoints total): ONLY 1 distinct validated path entry!
+        let (_, shared_cache, shared_work) = run_case(0, 10, 12, 5);
+        assert_eq!(shared_cache, 1);
+        assert_eq!(shared_work.direct_type_walks, 0);
+        assert_eq!(
+            shared_work.place_scans, 20,
+            "at most 1 source + 1 sink scan per capability"
+        );
+        assert_eq!(shared_work.path_cache_hits, 99);
+        assert_eq!(shared_work.place_cache_hits, 80);
+
+        // Bounded cache cap: cache never exceeds cache_entry_limit and remains exact.
+        let (src, policy) = build_program(0, 2, 2);
+        with_resolver(&src, &policy, |resolver| {
+            resolver.cache_entry_limit = 2;
+            for path in [
+                vec![Segment::Field("name".into())],
+                vec![Segment::Field("tags".into()), Segment::Each],
+                vec![
+                    Segment::Field("leaf".into()),
+                    Segment::Variant("some".into()),
+                    Segment::Field("email".into()),
+                ],
+                vec![Segment::Field("missing".into())],
+            ] {
+                let res = resolver.resolve(&Endpoint::CapabilityResult {
+                    capability: "cap_0".into(),
+                    port: None,
+                    field_path: path.clone(),
+                });
+                if path == vec![Segment::Field("missing".into())] {
+                    assert_eq!(res.err(), Some(UnresolvedReason::UnknownField));
+                } else {
+                    assert!(
+                        matches!(res, Ok(Target::Source { seeds, unseen: None }) if seeds.len() == 2)
+                    );
+                }
+            }
+            assert!(
+                resolver.validated_paths.len() <= 2,
+                "validated_paths exceeded bound: {}",
+                resolver.validated_paths.len()
+            );
+        });
     }
 }

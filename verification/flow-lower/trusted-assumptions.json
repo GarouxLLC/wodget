@@ -48,7 +48,7 @@
   "obligation_scope": {
     "FL-03": {
       "status": "verified_shared_core",
-      "statement": "Production src/flow_contract/analysis.rs delegates port_role, walk_type_path, resolve_source_endpoint, and resolve_sink_endpoint over the real interned admitted schema graph TypeTable and full un-prefiltered PlaceTable, consuming returned Seed.path and SinkProbe.path directly."
+      "statement": "Production src/flow_contract/analysis.rs delegates port_role, walk_type_path, resolve_source_endpoint, and resolve_sink_endpoint directly over the single shared immutable interned admitted schema graph TypeTable (including recursive and mutually recursive types, with no synthetic unrolling or PlaceTable cloning) and full un-prefiltered PlaceTable, reusing bounded per-analysis (root_ty, encoded_path) validation and resolved actor places across matching endpoints."
     },
     "FL-01": {
       "status": "verified_reference_model",

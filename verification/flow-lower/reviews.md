@@ -117,3 +117,49 @@ the following remediations were applied to `crates/flow-lower-checked/`,
      **238 verified obligations, 0 errors, 0 warnings** (`408` project + `149`
      imported functions in `function-inventory.json`; `831` total verified Verus
      obligations across all 4 families in `ledger.rs`).
+
+## Round 4 (2026-12-26) — FL-03 Recursive Traversal, Allocation Remediation & Completeness Strengthening (C1, C2, C3)
+
+Following review of `FL-03` (`resolve.rs` and `src/flow_contract/analysis.rs`),
+three classes of findings were remediated:
+
+1. **C2 — Finite traversal over recursive schemas (`resolve.rs`, `src/flow_contract/analysis.rs`)**:
+   - Eliminated the `visited: Vec<bool>` whole-schema cycle guard (`make_false_vec`)
+     and `WalkError::CycleDetected` from `walk_type_path`. Termination now relies
+     solely on remaining path length (`path.len() - i`) under `path.len() <= types.max_depth`,
+     allowing finite paths to traverse direct recursion, mutual recursion, nested
+     `List`/`Option` cycles, and recursive `Union`s directly over the single shared
+     immutable `TypeTable`.
+   - Removed the synthetic unrolling helper (`unroll_cyclic_path`) and
+     `PlaceTable` cloning fallbacks (`place_table_with_port_root`,
+     `place_table_with_request_root`) completely from `src/flow_contract/analysis.rs`,
+     and pinned `TypeTable::max_depth` directly to `crate::limits::flow_contract_path()`.
+2. **C1 — Elimination of repeated whole-schema allocations (`resolve.rs`, `src/flow_contract/analysis.rs`)**:
+   - Removing `visited: vec![false; types.types.len()]` makes `walk_type_path`
+     O(1) space (zero heap allocations per walk, independent of `|TypeTable|`).
+   - Added `last_valid_root` deduplication inside `resolve_source_endpoint` and
+     `resolve_sink_endpoint` so multi-actor capabilities sharing a `root_ty` walk
+     the schema path once across all matching actors.
+   - Added bounded deterministic per-analysis maps (`validated_paths`,
+     `resolved_{source,sink,site,effect}_nodes`, capped at
+     `crate::limits::flow_contract_nodes()`) plus `List`/`Option` slot
+     deduplication in `SchemaInterner` and single-lookup `DeclInfo` indexing in
+     `Resolver`, with scaling tests and `ResolutionWork` counters covering schema
+     size, endpoint count, repeated capabilities, and actor count.
+3. **C3 — Strengthened completeness, actor bijection, justified rejection & 7 new mutation controls (`resolve.rs`, `gate.json`, `theorems.json`)**:
+   - Replaced weak `WalkResult::Err(_) => true` and `SourceResolution::Rejected => true` /
+     `SinkResolution::Rejected => true` postconditions with deterministic
+     `walk_type_path_spec`, `type_table_well_formed`, `walk_type_path_complete`,
+     `walk_type_path_err_justified`, `source_seeds_bijection`,
+     `sink_probes_bijection`, `source_rejected_spec`, and `sink_rejected_spec`.
+   - Preserved explicit distinctions between rejected (`Err(UnresolvedReason)`),
+     unseen (`Ok` with empty seeds/probes), and unsupported (`Verdict::Unseen`)
+     endpoints in `src/flow_contract/analysis.rs`.
+   - Added all 7 executable mutation negative controls to `verification/flow-lower/gate.json`
+     (`resolve-always-reject-valid-path`, `resolve-unseen-despite-matching-places`,
+     `resolve-omit-matching-actor`, `resolve-wrong-root-type`,
+     `resolve-alter-field-identity`, `resolve-accept-invalid-path`,
+     `resolve-wrong-terminal-type`) — 23 executable mutations total.
+   - Re-verified with pinned Verus (`--no-cheating --output-json --trace --rlimit 10 --num-threads 1`):
+     **246 verified obligations, 0 errors, 0 warnings** (`431` project + `144`
+     imported functions in `function-inventory.json`).

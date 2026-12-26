@@ -4722,3 +4722,166 @@ fn what_mounts_a_scroll_target_decides_how_a_scroll_call_ends() {
         Some(ContractStatus::Checked)
     );
 }
+
+#[test]
+fn nested_list_option_and_shared_schema_paths_resolve_and_check_end_to_end() {
+    let top = r#"
+record LeafItem {
+  secret: text;
+  public: text;
+}
+record NestedLayer {
+  items: list<option<LeafItem>>;
+  fallback: LeafItem;
+}
+record MatrixEnvelope {
+  layers: list<list<NestedLayer>>;
+  primary: option<NestedLayer>;
+}
+capability load_matrix query(Empty) -> MatrixEnvelope;
+capability send_matrix mutation(MatrixEnvelope) -> text;
+"#;
+    let actions = r#"
+resource mat: MatrixEnvelope = load_matrix(Empty{});
+derive blank_leaf: LeafItem = LeafItem { secret: "", public: "" };
+derive blank_layer: NestedLayer = NestedLayer { items: [], fallback: blank_leaf };
+derive blank_mat: MatrixEnvelope = MatrixEnvelope { layers: [], primary: null };
+action relay_matrix() {
+  let _r = await send_matrix(value_or(mat.data, blank_mat));
+}
+"#;
+    let view = r#"<button on:click={relay_matrix()}>Relay</button>"#;
+    let source = with_uses(&notes(top, actions, view), "load_matrix,send_matrix");
+
+    // Deeply nested List<List<Record<List<Option<Record>>>>> paths (reusing deduplicated
+    // List/Option TypeTable nodes) resolve cleanly over the shared TypeTable, preserving
+    // field-level separation and exact UnresolvedReason on invalid fields.
+    let report = failed(
+        &source,
+        &contract(
+            vec![
+                result(
+                    "deep_secret",
+                    "load_matrix",
+                    None,
+                    json!(["layers", {"each":true}, {"each":true}, "items", {"each":true}, {"variant":"some"}, "secret"]),
+                ),
+                result(
+                    "deep_public",
+                    "load_matrix",
+                    None,
+                    json!(["layers", {"each":true}, {"each":true}, "items", {"each":true}, {"variant":"some"}, "public"]),
+                ),
+                argument(
+                    "send_deep_secret",
+                    "send_matrix",
+                    json!(["layers", {"each":true}, {"each":true}, "items", {"each":true}, {"variant":"some"}, "secret"]),
+                ),
+                argument(
+                    "send_deep_public",
+                    "send_matrix",
+                    json!(["layers", {"each":true}, {"each":true}, "items", {"each":true}, {"variant":"some"}, "public"]),
+                ),
+                result(
+                    "bad_nested_field",
+                    "load_matrix",
+                    None,
+                    json!(["primary", {"variant":"some"}, "items", {"each":true}, {"variant":"some"}, "nonexistent"]),
+                ),
+                draft(),
+            ],
+            &[
+                ("r_leak", "deep_secret", "send_deep_secret"),
+                ("r_disjoint", "deep_secret", "send_deep_public"),
+                ("r_public_ok", "deep_public", "send_deep_secret"),
+                ("r_bad", "bad_nested_field", "draft"),
+            ],
+        ),
+    );
+    assert_eq!(status(&report, "r_leak"), RuleStatus::Violated);
+    assert_eq!(dependency(&report, "r_leak"), Some(DependencyKind::Value));
+    assert_eq!(status(&report, "r_disjoint"), RuleStatus::Passed);
+    assert_eq!(status(&report, "r_public_ok"), RuleStatus::Passed);
+    assert_eq!(status(&report, "r_bad"), RuleStatus::Unresolved);
+    let bad_node = report
+        .nodes
+        .iter()
+        .find(|n| n.id == "bad_nested_field")
+        .expect("bad_nested_field node");
+    assert_eq!(bad_node.unresolved, Some(UnresolvedReason::UnknownField));
+    assert!(!bad_node.used);
+}
+
+#[test]
+fn rejected_unseen_and_unsupported_endpoint_distinctions_are_preserved() {
+    // 0. Contract parser rejects non-empty field_path on `error` port (fields: false).
+    assert!(
+        Contract::from_boundary(Some(&contract(
+            vec![
+                result(
+                    "err_field",
+                    "read_customer",
+                    Some("error"),
+                    json!(["notes"])
+                ),
+                draft(),
+            ],
+            &[("r_err_field", "err_field", "draft")],
+        )))
+        .is_err()
+    );
+
+    // 1. Rejected: `item` port on query -> Unresolved / PortNotOnOperationKind.
+    // 2. Rejected: unknown field on unused capability -> Unresolved / UnknownField (still validated!).
+    // 3. Unseen (valid unused capability & unused host effect) -> Resolved with used=false, rule Passed.
+    // 4. Unseen (uninstantiated component input site) -> Resolved with used=false, rule Passed.
+    let source = notes(FIELD, "", "");
+    let report = failed(
+        &source,
+        &contract(
+            vec![
+                result("item_on_query", "read_customer", Some("item"), json!([])),
+                argument("unused_bad", "archive", json!(["nonexistent"])),
+                argument("unused_valid", "archive", json!(["reason"])),
+                effect("unused_effect", "route_publish"),
+                input("unshown_comp", "component:NoteField/body"),
+                note(),
+                draft(),
+            ],
+            &[
+                ("r_bad_port", "item_on_query", "draft"),
+                ("r_unused_bad", "note", "unused_bad"),
+                ("r_unused_valid", "note", "unused_valid"),
+                ("r_unused_effect", "note", "unused_effect"),
+                ("r_unshown_comp", "unshown_comp", "draft"),
+            ],
+        ),
+    );
+    assert_eq!(status(&report, "r_bad_port"), RuleStatus::Unresolved);
+    assert_eq!(status(&report, "r_unused_bad"), RuleStatus::Unresolved);
+    assert_eq!(status(&report, "r_unused_valid"), RuleStatus::Passed);
+    assert_eq!(status(&report, "r_unused_effect"), RuleStatus::Passed);
+    assert_eq!(status(&report, "r_unshown_comp"), RuleStatus::Passed);
+
+    let node = |id: &str| report.nodes.iter().find(|n| n.id == id).unwrap();
+    assert_eq!(
+        node("item_on_query").unresolved,
+        Some(UnresolvedReason::PortNotOnOperationKind)
+    );
+    assert_eq!(
+        node("unused_bad").unresolved,
+        Some(UnresolvedReason::UnknownField)
+    );
+    assert_eq!(
+        (node("unused_valid").unresolved, node("unused_valid").used),
+        (None, false)
+    );
+    assert_eq!(
+        (node("unused_effect").unresolved, node("unused_effect").used),
+        (None, false)
+    );
+    assert_eq!(
+        (node("unshown_comp").unresolved, node("unshown_comp").used),
+        (None, false)
+    );
+}
