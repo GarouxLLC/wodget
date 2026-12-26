@@ -296,6 +296,26 @@ fn build_wasm_artifact(crate_rel: &str, artifact_name: &str, extra_args: &[&str]
     }
 
     let root = repo_root();
+    let is_actor_core =
+        crate_rel == "crates/actor-wasm-runtime" && extra_args.contains(&"--no-default-features");
+    let prebuilt_name = if is_actor_core {
+        "actor_wasm_runtime_core.wasm"
+    } else {
+        artifact_name
+    };
+    let prebuilt_path = root
+        .join(crate_rel)
+        .join("target")
+        .join("wasm32-wasip1")
+        .join("release")
+        .join(prebuilt_name);
+    if prebuilt_path.is_file() {
+        let bytes = fs::read(&prebuilt_path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", prebuilt_path.display()));
+        cache.lock().unwrap().insert(key, bytes.clone());
+        return bytes;
+    }
+
     let manifest_path = root.join(crate_rel).join("Cargo.toml");
     let mut cmd = ProcessCommand::new("cargo");
     cmd.current_dir(&root)
@@ -304,12 +324,12 @@ fn build_wasm_artifact(crate_rel: &str, artifact_name: &str, extra_args: &[&str]
             "--offline",
             "--release",
             "--target",
-            "wasm32-unknown-unknown",
+            "wasm32-wasip1",
             "--manifest-path",
         ])
         .arg(&manifest_path)
         .args(extra_args);
-    let output = cmd.output().expect("invoke cargo build for wasm32");
+    let output = cmd.output().expect("invoke cargo build for wasm32-wasip1");
     assert!(
         output.status.success(),
         "failed to build {crate_rel} ({artifact_name}):\nstdout: {}\nstderr: {}",
@@ -319,13 +339,45 @@ fn build_wasm_artifact(crate_rel: &str, artifact_name: &str, extra_args: &[&str]
     let wasm_path = env::var_os("CARGO_TARGET_DIR")
         .map(|path| root.join(path))
         .unwrap_or_else(|| root.join(crate_rel).join("target"))
-        .join("wasm32-unknown-unknown")
+        .join("wasm32-wasip1")
         .join("release")
         .join(artifact_name);
     let bytes =
         fs::read(&wasm_path).unwrap_or_else(|e| panic!("read {}: {e}", wasm_path.display()));
     cache.lock().unwrap().insert(key, bytes.clone());
     bytes
+}
+
+fn stage_wasm_runtime_dir() -> PathBuf {
+    static STAGED: OnceLock<PathBuf> = OnceLock::new();
+    STAGED
+        .get_or_init(|| {
+            let dir = unique_temp_dir("validated-rt");
+            let actor_full =
+                build_wasm_artifact("crates/actor-wasm-runtime", "actor_wasm_runtime.wasm", &[]);
+            let actor_core = build_wasm_artifact(
+                "crates/actor-wasm-runtime",
+                "actor_wasm_runtime.wasm",
+                &["--no-default-features"],
+            );
+            let broker =
+                build_wasm_artifact("crates/fetch-broker-wasm", "fetch_broker_wasm.wasm", &[]);
+            fs::write(dir.join("actor_wasm_runtime.wasm"), &actor_full)
+                .expect("stage actor_wasm_runtime.wasm");
+            fs::write(dir.join("actor_wasm_runtime_core.wasm"), &actor_core)
+                .expect("stage actor_wasm_runtime_core.wasm");
+            fs::write(dir.join("fetch_broker_wasm.wasm"), &broker)
+                .expect("stage fetch_broker_wasm.wasm");
+            dir
+        })
+        .clone()
+}
+
+fn attach_validated_wasm_runtimes(bundle: &mut wodget::wasm::WasmBundle) {
+    let rt_dir = stage_wasm_runtime_dir();
+    bundle
+        .attach_runtime_dir(&rt_dir)
+        .expect("attach Finding 4 wasmparser-validated WASM runtimes");
 }
 
 fn unique_temp_dir(label: &str) -> PathBuf {
@@ -342,13 +394,21 @@ fn unique_temp_dir(label: &str) -> PathBuf {
 }
 
 fn find_browser() -> PathBuf {
-    if let Some(path) = env::var_os("BROWSER_BIN") {
-        return PathBuf::from(path);
+    for var in ["BROWSER_BIN", "WODGET_CHROMIUM"] {
+        if let Some(path) = env::var_os(var) {
+            let p = PathBuf::from(path);
+            if p.is_file() {
+                return p;
+            }
+        }
     }
     for candidate in [
         r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
         r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
         "/usr/bin/chromium",
+        "/usr/bin/chromium-browser",
         "/usr/bin/google-chrome",
     ] {
         let p = PathBuf::from(candidate);
@@ -356,7 +416,7 @@ fn find_browser() -> PathBuf {
             return p;
         }
     }
-    panic!("Set BROWSER_BIN to a Chromium executable.");
+    panic!("Set BROWSER_BIN or WODGET_CHROMIUM to a Chromium executable.");
 }
 
 struct CdpClient {
@@ -554,6 +614,17 @@ impl CdpClient {
         let res = self.call(
             "Runtime.evaluate",
             json!({ "expression": expr, "returnByValue": true }),
+        )?;
+        if !res["exceptionDetails"].is_null() {
+            return Err(format!("JS exception in `{expr}`: {}", res["exceptionDetails"]).into());
+        }
+        Ok(res["result"]["value"].clone())
+    }
+
+    fn eval_promise(&mut self, expr: &str) -> Result<Value, Box<dyn std::error::Error>> {
+        let res = self.call(
+            "Runtime.evaluate",
+            json!({ "expression": expr, "awaitPromise": true, "returnByValue": true }),
         )?;
         if !res["exceptionDetails"].is_null() {
             return Err(format!("JS exception in `{expr}`: {}", res["exceptionDetails"]).into());
@@ -802,12 +873,8 @@ fn real_chromium_ssr_streaming_hydration_zero_double_fetch_and_fallback() {
         },
     )
     .expect("compile E2E SSR bundle");
-    wasm_bundle
-        .binary_files
-        .insert("actor_wasm_runtime_core.wasm".to_owned(), actor_wasm);
-    wasm_bundle
-        .binary_files
-        .insert("fetch_broker_wasm.wasm".to_owned(), broker_wasm);
+    let _ = (&actor_wasm, &broker_wasm);
+    attach_validated_wasm_runtimes(&mut wasm_bundle);
 
     let bundle = Arc::new(SsrBundle::from_wasm_bundle(&wasm_bundle).expect("SsrBundle"));
 
@@ -1336,12 +1403,7 @@ fn benchmark_ssr_streaming_vs_csr_and_classic() {
             );
             ui_controls_csr_files = Some(w_map);
 
-            ssr.binary_files.insert(
-                "actor_wasm_runtime_core.wasm".to_owned(),
-                actor_core_wasm.clone(),
-            );
-            ssr.binary_files
-                .insert("fetch_broker_wasm.wasm".to_owned(), broker_wasm.clone());
+            attach_validated_wasm_runtimes(&mut ssr);
             ui_controls_ssr_bundle = Some(Arc::new(SsrBundle::from_wasm_bundle(&ssr).unwrap()));
         }
     }
@@ -1383,13 +1445,7 @@ fn benchmark_ssr_streaming_vs_csr_and_classic() {
         },
     )
     .unwrap();
-    st_ssr.binary_files.insert(
-        "actor_wasm_runtime_core.wasm".to_owned(),
-        actor_core_wasm.clone(),
-    );
-    st_ssr
-        .binary_files
-        .insert("fetch_broker_wasm.wasm".to_owned(), broker_wasm.clone());
+    attach_validated_wasm_runtimes(&mut st_ssr);
     let st_ssr_bundle = Arc::new(SsrBundle::from_wasm_bundle(&st_ssr).unwrap());
 
     let mut st_classic_files = std::collections::BTreeMap::new();
@@ -1743,12 +1799,8 @@ fn real_chromium_ssr_preserves_input_across_swap_skips_untouched_select_and_repl
         build_wasm_artifact("crates/fetch-broker-wasm", "fetch_broker_wasm.wasm", &[]);
 
     let attach_wasm = |b: &mut wodget::wasm::WasmBundle| {
-        b.binary_files.insert(
-            "actor_wasm_runtime_core.wasm".to_owned(),
-            actor_wasm.clone(),
-        );
-        b.binary_files
-            .insert("fetch_broker_wasm.wasm".to_owned(), broker_wasm.clone());
+        let _ = (&actor_wasm, &broker_wasm);
+        attach_validated_wasm_runtimes(b);
     };
 
     // Bundle 1: Station Directory (typing "Relay" while 450ms SSR query is still pending!)
@@ -2160,12 +2212,8 @@ fn real_chromium_ssr_hardening_cid_select_range_table_and_radio() {
         build_wasm_artifact("crates/fetch-broker-wasm", "fetch_broker_wasm.wasm", &[]);
 
     let attach_wasm = |b: &mut wodget::wasm::WasmBundle| {
-        b.binary_files.insert(
-            "actor_wasm_runtime_core.wasm".to_owned(),
-            actor_wasm.clone(),
-        );
-        b.binary_files
-            .insert("fetch_broker_wasm.wasm".to_owned(), broker_wasm.clone());
+        let _ = (&actor_wasm, &broker_wasm);
+        attach_validated_wasm_runtimes(b);
     };
 
     let delay_policy = WodgetPolicy::from_json(
@@ -2627,12 +2675,8 @@ fn real_chromium_ssr_delayed_swap_script_and_keyed_each_radio_group() {
         build_wasm_artifact("crates/fetch-broker-wasm", "fetch_broker_wasm.wasm", &[]);
 
     let attach_wasm = |b: &mut wodget::wasm::WasmBundle| {
-        b.binary_files.insert(
-            "actor_wasm_runtime_core.wasm".to_owned(),
-            actor_wasm.clone(),
-        );
-        b.binary_files
-            .insert("fetch_broker_wasm.wasm".to_owned(), broker_wasm.clone());
+        let _ = (&actor_wasm, &broker_wasm);
+        attach_validated_wasm_runtimes(b);
     };
 
     // 1. Delayed /stream-swap.mjs (250ms) + slow query (550ms): type "Relay" and blur before swap!
@@ -2991,7 +3035,7 @@ app "QueryGatedFallback" {
     let broker_wasm =
         build_wasm_artifact("crates/fetch-broker-wasm", "fetch_broker_wasm.wasm", &[]);
     let policy = WodgetPolicy::from_json(E2E_APP_POLICY).expect("parse policy");
-    let wasm_bundle = compile_wasm(
+    let mut wasm_bundle = compile_wasm(
         gated_source,
         &policy,
         Profile::Uix1,
@@ -3004,26 +3048,9 @@ app "QueryGatedFallback" {
         },
     )
     .expect("compile query-gated app");
-    let mut bundle = SsrBundle::from_wasm_bundle(&wasm_bundle).expect("ssr bundle");
-    bundle.wasm_files.insert(
-        bundle
-            .manifest
-            .runtime
-            .actor_wasm
-            .trim_start_matches("./")
-            .to_owned(),
-        actor_wasm,
-    );
-    bundle.wasm_files.insert(
-        bundle
-            .manifest
-            .runtime
-            .broker_wasm
-            .trim_start_matches("./")
-            .to_owned(),
-        broker_wasm,
-    );
-    let bundle = Arc::new(bundle);
+    let _ = (&actor_wasm, &broker_wasm);
+    attach_validated_wasm_runtimes(&mut wasm_bundle);
+    let bundle = Arc::new(SsrBundle::from_wasm_bundle(&wasm_bundle).expect("ssr bundle"));
 
     let backend = Arc::new(SharedStationBackend::new(60));
     let release_dom_shell = Arc::new(AtomicBool::new(false));
@@ -3213,7 +3240,7 @@ app "Fallback Per-Control Recovery" {
     let broker_wasm =
         build_wasm_artifact("crates/fetch-broker-wasm", "fetch_broker_wasm.wasm", &[]);
     let policy = WodgetPolicy::from_json(E2E_APP_POLICY).expect("parse policy");
-    let wasm_bundle = compile_wasm(
+    let mut wasm_bundle = compile_wasm(
         app_source,
         &policy,
         Profile::Uix1,
@@ -3226,26 +3253,9 @@ app "Fallback Per-Control Recovery" {
         },
     )
     .expect("compile per-control fallback app");
-    let mut bundle = SsrBundle::from_wasm_bundle(&wasm_bundle).expect("ssr bundle");
-    bundle.wasm_files.insert(
-        bundle
-            .manifest
-            .runtime
-            .actor_wasm
-            .trim_start_matches("./")
-            .to_owned(),
-        actor_wasm,
-    );
-    bundle.wasm_files.insert(
-        bundle
-            .manifest
-            .runtime
-            .broker_wasm
-            .trim_start_matches("./")
-            .to_owned(),
-        broker_wasm,
-    );
-    let bundle = Arc::new(bundle);
+    let _ = (&actor_wasm, &broker_wasm);
+    attach_validated_wasm_runtimes(&mut wasm_bundle);
+    let bundle = Arc::new(SsrBundle::from_wasm_bundle(&wasm_bundle).expect("ssr bundle"));
 
     // Use 300ms backend latency so we have a reliable window during CSR fallback
     // refetch to click the static heading and inspect retained data-wodget-cid.
@@ -5342,13 +5352,8 @@ app "Orders & Inventory {revision_tag}" {{
         },
     )
     .expect("compile Orders & Inventory neutral SSR bundle");
-    wasm_bundle.binary_files.insert(
-        "actor_wasm_runtime_core.wasm".to_owned(),
-        actor_wasm.to_vec(),
-    );
-    wasm_bundle
-        .binary_files
-        .insert("fetch_broker_wasm.wasm".to_owned(), broker_wasm.to_vec());
+    let _ = (actor_wasm, broker_wasm);
+    attach_validated_wasm_runtimes(&mut wasm_bundle);
 
     let mut ssr_bundle = SsrBundle::from_wasm_bundle(&wasm_bundle).expect("SsrBundle");
     ssr_bundle.assets.insert(
@@ -7235,13 +7240,8 @@ app "Orders 4-Query Benchmark" {
         },
     )
     .expect("compile CSR benchmark bundle");
-    csr_wasm.binary_files.insert(
-        "actor_wasm_runtime_core.wasm".to_owned(),
-        actor_wasm.clone(),
-    );
-    csr_wasm
-        .binary_files
-        .insert("fetch_broker_wasm.wasm".to_owned(), broker_wasm.clone());
+    let _ = (&actor_wasm, &broker_wasm);
+    attach_validated_wasm_runtimes(&mut csr_wasm);
 
     let mut ssr_wasm = compile_wasm(
         bench_source,
@@ -7256,13 +7256,7 @@ app "Orders 4-Query Benchmark" {
         },
     )
     .expect("compile SSR benchmark bundle");
-    ssr_wasm.binary_files.insert(
-        "actor_wasm_runtime_core.wasm".to_owned(),
-        actor_wasm.clone(),
-    );
-    ssr_wasm
-        .binary_files
-        .insert("fetch_broker_wasm.wasm".to_owned(), broker_wasm.clone());
+    attach_validated_wasm_runtimes(&mut ssr_wasm);
 
     let prepared_ssr = PreparedBundle::from_wasm_bundle(&ssr_wasm).expect("PreparedBundle");
     let bundle_footprint_bytes: usize = prepared_ssr.bundle().manifest_json.len()
@@ -7855,4 +7849,730 @@ app "Orders 4-Query Benchmark" {
         conc_first < csr_first,
         "concurrent SSR first visible data ({conc_first:.2}ms) must beat CSR ({csr_first:.2}ms)"
     );
+}
+
+// ============================================================================
+// Phase 4.5 F6 — Strict Hydration Receipt, Async Observer & Remount Coverage
+// ============================================================================
+
+const RECEIPT_OBSERVER_APP_SOURCE: &str = r#"
+app "Strict Receipt Async Observer App" {
+  layout shell;
+
+  record Empty {}
+  record BannerRes { title: text; }
+  record LiveRes { status: text; }
+
+  capability load_banner query(Empty) -> BannerRes;
+  capability load_live query(Empty) -> LiveRes;
+
+  actor viewer {
+    uses load_banner, load_live;
+    state clicks: number = 0;
+    resource banner: BannerRes = load_banner(Empty {});
+    resource live: LiveRes = load_live(Empty {});
+
+    action bump() {
+      set clicks = clicks + 1;
+    }
+
+    view {
+      <section class="receipt-panel">
+        <span class="banner-title">{#if has_value(banner.data)}{value_or(banner.data, BannerRes { title: "" }).title}{:else}loading-banner{/if}</span>
+        <span class="live-status">{#if has_value(live.data)}{value_or(live.data, LiveRes { status: "" }).status}{:else}pending-live{/if}</span>
+        <span class="click-count">{clicks}</span>
+        <button type="button" class="bump-btn" on:click={bump()}>Bump</button>
+      </section>
+    }
+  }
+}
+"#;
+
+const RECEIPT_OBSERVER_APP_POLICY: &str = r#"{
+  "schema_version": 3,
+  "data": {},
+  "capabilities": {},
+  "records": {
+    "Empty": {},
+    "BannerRes": { "title": "text" },
+    "LiveRes": { "status": "text" }
+  },
+  "providers": {
+    "banner_api": { "transport": "json", "path": "/api/receipt/banner" },
+    "live_api": { "transport": "json", "path": "/api/receipt/live" }
+  },
+  "operations": {
+    "load_banner": {
+      "kind": "query",
+      "input": { "record": "Empty" },
+      "output": { "record": "BannerRes" },
+      "binding": "banner_api"
+    },
+    "load_live": {
+      "kind": "query",
+      "input": { "record": "Empty" },
+      "output": { "record": "LiveRes" },
+      "binding": "live_api"
+    }
+  },
+  "actors": {
+    "viewer": { "reads": [], "uses": ["load_banner", "load_live"] }
+  }
+}"#;
+
+struct RecordingReplayAsyncOutput {
+    inner: VecAsyncOutput,
+    observed: Vec<(String, String)>,
+    fail_on_batch: Option<usize>,
+}
+
+impl RecordingReplayAsyncOutput {
+    fn new() -> Self {
+        Self {
+            inner: VecAsyncOutput::new(),
+            observed: Vec::new(),
+            fail_on_batch: None,
+        }
+    }
+
+    fn failing_on(batch_idx: usize) -> Self {
+        Self {
+            inner: VecAsyncOutput::new(),
+            observed: Vec::new(),
+            fail_on_batch: Some(batch_idx),
+        }
+    }
+}
+
+impl AsyncSsrOutput for RecordingReplayAsyncOutput {
+    fn replay_batch(&mut self, dom_prefix: &str, json: &str) -> std::io::Result<()> {
+        let idx = self.observed.len();
+        if self.fail_on_batch == Some(idx) {
+            return Err(std::io::Error::other("observer rejected replay batch"));
+        }
+        self.observed.push((dom_prefix.to_owned(), json.to_owned()));
+        Ok(())
+    }
+
+    fn write_chunk<'a>(
+        &'a mut self,
+        chunk: Vec<u8>,
+    ) -> Pin<Box<dyn Future<Output = std::io::Result<()>> + Send + 'a>> {
+        self.inner.write_chunk(chunk)
+    }
+
+    fn flush<'a>(&'a mut self) -> Pin<Box<dyn Future<Output = std::io::Result<()>> + Send + 'a>> {
+        self.inner.flush()
+    }
+}
+
+struct ReceiptObserverAsyncTransport {
+    banner_title: String,
+    defer_live: bool,
+    live_delay_ms: u64,
+}
+
+impl AsyncSsrTransport for ReceiptObserverAsyncTransport {
+    fn execute_http_async<'a>(
+        &'a self,
+        _req: SsrHttpRequest,
+        _cancel: SsrCancellationToken,
+    ) -> Pin<Box<dyn Future<Output = SsrHttpOutcome> + Send + 'a>> {
+        Box::pin(async { SsrHttpOutcome::Defer })
+    }
+
+    fn execute_query_async<'a>(
+        &'a self,
+        req: SsrQueryRequest,
+        cancel: SsrCancellationToken,
+    ) -> Pin<Box<dyn Future<Output = SsrQueryOutcome> + Send + 'a>> {
+        let banner_title = self.banner_title.clone();
+        let defer_live = self.defer_live;
+        let live_delay_ms = self.live_delay_ms;
+        Box::pin(async move {
+            match req.path.as_str() {
+                "/api/receipt/banner" => {
+                    if cancel.is_cancelled() {
+                        return SsrQueryOutcome::Defer;
+                    }
+                    SsrQueryOutcome::OkJson(json!({ "title": banner_title }).to_string())
+                }
+                "/api/receipt/live" => {
+                    if defer_live {
+                        return SsrQueryOutcome::Defer;
+                    }
+                    if live_delay_ms > 0 {
+                        async_sleep(Duration::from_millis(live_delay_ms)).await;
+                    }
+                    if cancel.is_cancelled() {
+                        return SsrQueryOutcome::Defer;
+                    }
+                    SsrQueryOutcome::OkJson(json!({ "status": "SSR-Live" }).to_string())
+                }
+                other => SsrQueryOutcome::Error {
+                    code: "not_found".to_owned(),
+                    message: format!("unexpected {other}"),
+                },
+            }
+        })
+    }
+}
+
+fn expected_consumed_from_observed_batches(
+    observed: &[(String, String)],
+    per_actor: bool,
+) -> Vec<Value> {
+    let mut rows = Vec::new();
+    for (_prefix, escaped_json) in observed {
+        let parsed: Value = serde_json::from_str(escaped_json).unwrap_or_else(|e| {
+            panic!("observed replay_batch must be valid JSON: {e}: {escaped_json}")
+        });
+        if per_actor {
+            let actor_idx = parsed["actor_idx"]
+                .as_u64()
+                .expect("per-actor envelope actor_idx");
+            if let Some(su_arr) = parsed["store_updates"].as_array() {
+                for su in su_arr {
+                    let mut row = su.clone();
+                    row["actor"] = json!(actor_idx);
+                    rows.push(row);
+                }
+            }
+            if let Some(entries) = parsed["entries"].as_array() {
+                for entry in entries {
+                    let mut row = entry.clone();
+                    if row["kind"] == "store_update" {
+                        row["actor"] = json!(actor_idx);
+                    }
+                    rows.push(row);
+                }
+            }
+        } else {
+            let arr = parsed
+                .as_array()
+                .expect("shared replay_batch must be a JSON array");
+            for item in arr {
+                rows.push(item.clone());
+            }
+        }
+    }
+    rows
+}
+
+#[test]
+fn ssr_browser_runtime_attachment_and_async_observer_preflight() {
+    let policy = WodgetPolicy::from_json(RECEIPT_OBSERVER_APP_POLICY).expect("parse policy");
+    let special_title = "Banner </script><ok>&\u{2028}end";
+
+    for per_actor in [false, true] {
+        for minify_js in [false, true] {
+            let mut wasm_bundle = compile_wasm(
+                RECEIPT_OBSERVER_APP_SOURCE,
+                &policy,
+                Profile::Uix1,
+                &WasmEmitOptions {
+                    enable_ssr: true,
+                    per_actor_isolation: per_actor,
+                    minify_js,
+                    ..WasmEmitOptions::default()
+                },
+            )
+            .expect("compile strict receipt observer bundle");
+            attach_validated_wasm_runtimes(&mut wasm_bundle);
+            let prepared = PreparedBundle::from_wasm_bundle(&wasm_bundle).expect("PreparedBundle");
+
+            let prefix = format!(
+                "pref-{}-{}",
+                if per_actor { "pa" } else { "sh" },
+                if minify_js { "min" } else { "raw" }
+            );
+            let transport = Arc::new(ReceiptObserverAsyncTransport {
+                banner_title: special_title.to_owned(),
+                defer_live: true,
+                live_delay_ms: 0,
+            });
+            let mut out = RecordingReplayAsyncOutput::new();
+            let req = AsyncSsrRequest::new("/", "")
+                .with_dom_prefix(&prefix)
+                .with_autostart(false)
+                .with_deadline_ms(2_000);
+            let rep = block_on_std(stream_page_prepared_async(
+                &prepared,
+                &req,
+                Arc::clone(&transport),
+                &mut out,
+            ))
+            .expect("stream_page_prepared_async");
+            assert_eq!(rep.queries_completed, 1);
+            assert_eq!(rep.queries_deferred, 1);
+
+            let html = String::from_utf8(out.inner.bytes().to_vec()).expect("utf8 html");
+            assert!(!out.observed.is_empty(), "must observe replay_batch");
+            for (obs_prefix, obs_json) in &out.observed {
+                assert_eq!(obs_prefix, &prefix);
+                assert!(
+                    !obs_json.contains("</script>") && !obs_json.contains("<ok>"),
+                    "observed JSON must escape HTML-significant sequences: {obs_json}"
+                );
+                assert!(
+                    html.contains(obs_json),
+                    "streamed HTML must embed exact observed JSON verbatim"
+                );
+            }
+            let expected = expected_consumed_from_observed_batches(&out.observed, per_actor);
+            assert_eq!(expected.len(), 1);
+            assert_eq!(expected[0]["op"], "load_banner");
+            let payload: Value =
+                serde_json::from_str(expected[0]["payload"].as_str().unwrap()).unwrap();
+            assert_eq!(payload["title"], special_title);
+
+            // Observer error must propagate cleanly so host discards observations.
+            let mut failing_out = RecordingReplayAsyncOutput::failing_on(0);
+            let err = block_on_std(stream_page_prepared_async(
+                &prepared,
+                &req,
+                Arc::clone(&transport),
+                &mut failing_out,
+            ))
+            .expect_err("replay_batch observer failure must abort stream");
+            assert!(
+                err.to_string().contains("observer rejected replay batch"),
+                "unexpected observer error: {err}"
+            );
+            assert!(failing_out.observed.is_empty());
+
+            // Pre-cancelled token must fail closed with ErrorKind::Interrupted so host discards observations.
+            let cancel = SsrCancellationToken::new();
+            cancel.cancel();
+            let mut cancel_out = RecordingReplayAsyncOutput::new();
+            let cancel_req = AsyncSsrRequest::new("/", "")
+                .with_dom_prefix(format!("{prefix}-cancel"))
+                .with_autostart(false)
+                .with_cancellation(cancel)
+                .with_deadline_ms(2_000);
+            let cancel_err = block_on_std(stream_page_prepared_async(
+                &prepared,
+                &cancel_req,
+                transport,
+                &mut cancel_out,
+            ))
+            .expect_err("pre-cancelled render must fail closed with Interrupted");
+            assert_eq!(cancel_err.kind(), std::io::ErrorKind::Interrupted);
+            assert!(cancel_out.observed.is_empty());
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires real Chromium and built wasm32-wasip1 runtimes"]
+fn real_chromium_ssr_async_observer_strict_receipt_and_remount() {
+    let policy = WodgetPolicy::from_json(RECEIPT_OBSERVER_APP_POLICY).expect("parse policy");
+    let special_title = "Banner </script><ok>&\u{2028}end";
+
+    let browser_bin = find_browser();
+    let work_dir = unique_temp_dir("strict-receipt-observer");
+    let profile_dir = work_dir.join("profile");
+    fs::create_dir_all(&profile_dir).unwrap();
+
+    let mut child = ProcessCommand::new(&browser_bin)
+        .args([
+            "--headless=new",
+            "--disable-gpu",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-background-networking",
+            "--disable-sync",
+            "--remote-debugging-port=0",
+            "--window-size=1280,860",
+        ])
+        .arg(format!("--user-data-dir={}", profile_dir.display()))
+        .arg("about:blank")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("launch Chromium");
+
+    let active_port_file = profile_dir.join("DevToolsActivePort");
+    let res: Result<(), Box<dyn std::error::Error>> = (|| {
+        let mut cdp = CdpClient::connect_when_ready(&active_port_file, Duration::from_secs(15))?;
+        cdp.call("Page.enable", json!({}))?;
+        cdp.call("Runtime.enable", json!({}))?;
+        cdp.call("Log.enable", json!({}))?;
+
+        for per_actor in [false, true] {
+            for minify_js in [false, true] {
+                let mode_tag = format!(
+                    "{}-{}",
+                    if per_actor { "per_actor" } else { "shared" },
+                    if minify_js { "min" } else { "unmin" }
+                );
+                let mut wasm_bundle = compile_wasm(
+                    RECEIPT_OBSERVER_APP_SOURCE,
+                    &policy,
+                    Profile::Uix1,
+                    &WasmEmitOptions {
+                        enable_ssr: true,
+                        per_actor_isolation: per_actor,
+                        minify_js,
+                        ..WasmEmitOptions::default()
+                    },
+                )
+                .expect("compile strict receipt bundle");
+                attach_validated_wasm_runtimes(&mut wasm_bundle);
+                let prepared =
+                    PreparedBundle::from_wasm_bundle(&wasm_bundle).expect("PreparedBundle");
+
+                let dom_prefix = format!(
+                    "obs-{}-{}",
+                    if per_actor { "pa" } else { "sh" },
+                    if minify_js { "m" } else { "u" }
+                );
+                let mut rec_out = RecordingReplayAsyncOutput::new();
+                let req = AsyncSsrRequest::new("/", "")
+                    .with_dom_prefix(&dom_prefix)
+                    .with_autostart(false)
+                    .with_deadline_ms(2_000);
+                let report = block_on_std(stream_page_prepared_async(
+                    &prepared,
+                    &req,
+                    Arc::new(ReceiptObserverAsyncTransport {
+                        banner_title: special_title.to_owned(),
+                        defer_live: true,
+                        live_delay_ms: 0,
+                    }),
+                    &mut rec_out,
+                ))
+                .expect("stream_page_prepared_async");
+                assert_eq!(report.queries_completed, 1, "{mode_tag}");
+                assert_eq!(report.queries_deferred, 1, "{mode_tag}");
+                assert!(!rec_out.observed.is_empty(), "{mode_tag}");
+
+                let streamed_html = Arc::new(rec_out.inner.bytes().to_vec());
+                let html_str = std::str::from_utf8(&streamed_html).expect("utf8 html");
+                for (obs_prefix, obs_json) in &rec_out.observed {
+                    assert_eq!(obs_prefix, &dom_prefix, "{mode_tag}");
+                    assert!(
+                        !obs_json.contains("</script>") && !obs_json.contains("<ok>"),
+                        "{mode_tag}: escaped JSON must not contain raw HTML tags: {obs_json}"
+                    );
+                    assert!(
+                        html_str.contains(obs_json),
+                        "{mode_tag}: streamed HTML must contain exact observed JSON"
+                    );
+                }
+                let expected_consumed =
+                    expected_consumed_from_observed_batches(&rec_out.observed, per_actor);
+
+                let banner_hits = Arc::new(AtomicUsize::new(0));
+                let live_hits = Arc::new(AtomicUsize::new(0));
+                let listener = TcpListener::bind(("127.0.0.1", 0))?;
+                let port = listener.local_addr()?.port();
+                let stop = Arc::new(AtomicBool::new(false));
+                let stop_srv = Arc::clone(&stop);
+                let bundle_srv = Arc::new(prepared.bundle().clone());
+                let html_srv = Arc::clone(&streamed_html);
+                let banner_hits_srv = Arc::clone(&banner_hits);
+                let live_hits_srv = Arc::clone(&live_hits);
+                let title_srv = special_title.to_owned();
+
+                thread::spawn(move || {
+                    for stream in listener.incoming() {
+                        if stop_srv.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        let Ok(mut stream) = stream else { continue };
+                        let bundle = Arc::clone(&bundle_srv);
+                        let html = Arc::clone(&html_srv);
+                        let banner_hits = Arc::clone(&banner_hits_srv);
+                        let live_hits = Arc::clone(&live_hits_srv);
+                        let title = title_srv.clone();
+                        thread::spawn(move || {
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                            let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                            let mut head = Vec::new();
+                            let mut buf = [0u8; 1024];
+                            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                                let Ok(n) = stream.read(&mut buf) else { return };
+                                if n == 0 {
+                                    return;
+                                }
+                                head.extend_from_slice(&buf[..n]);
+                            }
+                            let head_end =
+                                head.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+                            let req_str = String::from_utf8_lossy(&head[..head_end]);
+                            let mut parts = req_str
+                                .lines()
+                                .next()
+                                .unwrap_or_default()
+                                .split_whitespace();
+                            let method = parts.next().unwrap_or_default().to_owned();
+                            let target = parts.next().unwrap_or_default().to_owned();
+                            let (path, _) = target.split_once('?').unwrap_or((&target, ""));
+
+                            let (status, mime, body): (&str, &str, Vec<u8>) =
+                                if method == "POST" && path == "/api/receipt/banner" {
+                                    banner_hits.fetch_add(1, Ordering::SeqCst);
+                                    (
+                                        "200 OK",
+                                        "application/json",
+                                        json!({ "title": title }).to_string().into_bytes(),
+                                    )
+                                } else if method == "POST" && path == "/api/receipt/live" {
+                                    let n = live_hits.fetch_add(1, Ordering::SeqCst) + 1;
+                                    (
+                                        "200 OK",
+                                        "application/json",
+                                        json!({ "status": format!("Live-Approved-{n}") })
+                                            .to_string()
+                                            .into_bytes(),
+                                    )
+                                } else if path == "/" {
+                                    ("200 OK", "text/html; charset=utf-8", (*html).clone())
+                                } else if path == "/dom-shell.mjs" {
+                                    (
+                                        "200 OK",
+                                        "text/javascript; charset=utf-8",
+                                        bundle.dom_shell_mjs.as_bytes().to_vec(),
+                                    )
+                                } else if path == "/stream-swap.mjs" {
+                                    (
+                                        "200 OK",
+                                        "text/javascript; charset=utf-8",
+                                        bundle
+                                            .stream_swap_mjs
+                                            .as_deref()
+                                            .unwrap_or("")
+                                            .as_bytes()
+                                            .to_vec(),
+                                    )
+                                } else if path == "/app.css" {
+                                    (
+                                        "200 OK",
+                                        "text/css; charset=utf-8",
+                                        bundle.app_css.as_bytes().to_vec(),
+                                    )
+                                } else if path == "/app.wir" {
+                                    if let Some(wir) = &bundle.wir_bytes {
+                                        ("200 OK", "application/octet-stream", wir.clone())
+                                    } else {
+                                        ("404 Not Found", "text/plain", b"Not found".to_vec())
+                                    }
+                                } else if path == "/manifest.json" {
+                                    (
+                                        "200 OK",
+                                        "application/json; charset=utf-8",
+                                        bundle.manifest_json.as_bytes().to_vec(),
+                                    )
+                                } else if let Some(name) = path.strip_prefix('/')
+                                    && let Some(bytes) = bundle.wasm_files.get(name)
+                                {
+                                    ("200 OK", "application/wasm", bytes.clone())
+                                } else if let Some(name) = path.strip_prefix('/')
+                                    && let Some(asset) = bundle.assets.get(name)
+                                {
+                                    ("200 OK", asset.mime.as_str(), asset.bytes.clone())
+                                } else {
+                                    ("404 Not Found", "text/plain", b"Not found".to_vec())
+                                };
+
+                            let _ = write!(
+                                stream,
+                                "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nContent-Security-Policy: {}\r\nConnection: close\r\n\r\n",
+                                body.len(),
+                                bundle.csp
+                            );
+                            let _ = stream.write_all(&body);
+                        });
+                    }
+                });
+
+                cdp.console_errors.clear();
+                cdp.call(
+                    "Page.navigate",
+                    json!({ "url": format!("http://127.0.0.1:{port}/") }),
+                )?;
+                wait_until(
+                    &mut cdp,
+                    "document.readyState === 'complete' && Boolean(document.querySelector('#app[data-wodget-ssr=\"true\"] .banner-title'))",
+                    &format!("{mode_tag}: SSR page did not finish initial stream"),
+                )?;
+
+                let script = format!(
+                    r#"(async () => {{
+                        const mod = await import('/dom-shell.mjs');
+                        const root = document.getElementById('app');
+                        const expectedPrefix = {prefix_json};
+                        const expectedConsumed = {expected_json};
+
+                        let firstReceipt = null;
+                        let falseErr = null;
+                        try {{
+                            await mod.mount(root, {{
+                                config: './manifest.json',
+                                confirmReplay: (receipt) => {{
+                                    firstReceipt = {{
+                                        version: receipt.version,
+                                        prefix: receipt.prefix,
+                                        pending: receipt.pending,
+                                        frozen: Object.isFrozen(receipt),
+                                        consumedFrozen: Object.isFrozen(receipt.consumed),
+                                        consumed: receipt.consumed.map((x) => ({{ ...x }})),
+                                    }};
+                                    return false;
+                                }},
+                            }});
+                        }} catch (e) {{
+                            falseErr = String(e && e.message || e);
+                        }}
+                        // Click after rejection must have zero effect (listeners torn down).
+                        root.querySelector('.bump-btn').click();
+                        await new Promise((r) => setTimeout(r, 80));
+                        const clicksAfterFalse = root.querySelector('.click-count')?.textContent;
+
+                        let throwErr = null;
+                        try {{
+                            await mod.mount(root, {{
+                                config: './manifest.json',
+                                confirmReplay: () => {{
+                                    throw new Error('host-veto-abort');
+                                }},
+                            }});
+                        }} catch (e) {{
+                            throwErr = String(e && e.message || e);
+                        }}
+                        await new Promise((r) => setTimeout(r, 80));
+
+                        // Clean remount on the SAME rootEl with literal true approval!
+                        let approveCalls = 0;
+                        let approvedReceipt = null;
+                        const handle = await mod.mount(root, {{
+                            config: './manifest.json',
+                            confirmReplay: (receipt) => {{
+                                approveCalls += 1;
+                                approvedReceipt = {{
+                                    version: receipt.version,
+                                    prefix: receipt.prefix,
+                                    pending: receipt.pending,
+                                    frozen: Object.isFrozen(receipt),
+                                    consumedFrozen: Object.isFrozen(receipt.consumed),
+                                    consumed: receipt.consumed.map((x) => ({{ ...x }})),
+                                }};
+                                return receipt.version === 1
+                                    && receipt.prefix === expectedPrefix
+                                    && receipt.pending === 1
+                                    && receipt.consumed.length === expectedConsumed.length;
+                            }},
+                        }});
+
+                        const deadline = Date.now() + 5000;
+                        while (Date.now() < deadline) {{
+                            if (root.querySelector('.live-status')?.textContent === 'Live-Approved-1') break;
+                            await new Promise((r) => setTimeout(r, 25));
+                        }}
+                        root.querySelector('.bump-btn').click();
+                        await new Promise((r) => setTimeout(r, 60));
+
+                        const out = {{
+                            falseErr,
+                            clicksAfterFalse,
+                            throwErr,
+                            firstReceipt,
+                            approveCalls,
+                            approvedReceipt,
+                            bannerText: root.querySelector('.banner-title')?.textContent,
+                            liveText: root.querySelector('.live-status')?.textContent,
+                            clicksAfterApprove: root.querySelector('.click-count')?.textContent,
+                            stats: handle.getStats(),
+                        }};
+                        handle.unmount();
+                        return out;
+                    }})()"#,
+                    prefix_json = serde_json::to_string(&dom_prefix).unwrap(),
+                    expected_json = serde_json::to_string(&expected_consumed).unwrap(),
+                );
+                let outcome = cdp.eval_promise(&script)?;
+
+                stop.store(true, Ordering::SeqCst);
+                let _ = TcpStream::connect(("127.0.0.1", port));
+
+                assert_eq!(
+                    outcome["falseErr"],
+                    json!("SSR replay not confirmed"),
+                    "{mode_tag}: {outcome}"
+                );
+                assert_eq!(
+                    outcome["clicksAfterFalse"],
+                    json!("0"),
+                    "{mode_tag}: rejected mount must remove all DOM listeners: {outcome}"
+                );
+                assert_eq!(
+                    outcome["throwErr"],
+                    json!("host-veto-abort"),
+                    "{mode_tag}: {outcome}"
+                );
+                assert_eq!(outcome["approveCalls"], json!(1), "{mode_tag}: {outcome}");
+
+                for key in ["firstReceipt", "approvedReceipt"] {
+                    let r = &outcome[key];
+                    assert_eq!(r["version"], json!(1), "{mode_tag} {key}: {r}");
+                    assert_eq!(r["prefix"], json!(dom_prefix), "{mode_tag} {key}: {r}");
+                    assert_eq!(r["pending"], json!(1), "{mode_tag} {key}: {r}");
+                    assert_eq!(r["frozen"], json!(true), "{mode_tag} {key}: {r}");
+                    assert_eq!(r["consumedFrozen"], json!(true), "{mode_tag} {key}: {r}");
+                    assert_eq!(
+                        r["consumed"],
+                        Value::Array(expected_consumed.clone()),
+                        "{mode_tag} {key}: browser receipt.consumed must match AsyncSsrOutput::replay_batch"
+                    );
+                }
+
+                assert_eq!(
+                    outcome["bannerText"],
+                    json!(special_title),
+                    "{mode_tag}: {outcome}"
+                );
+                assert_eq!(
+                    outcome["liveText"],
+                    json!("Live-Approved-1"),
+                    "{mode_tag}: {outcome}"
+                );
+                assert_eq!(
+                    outcome["clicksAfterApprove"],
+                    json!("1"),
+                    "{mode_tag}: {outcome}"
+                );
+                assert_eq!(outcome["stats"]["hydrated"], json!(true), "{mode_tag}");
+                assert_eq!(
+                    outcome["stats"]["hydrationFallback"],
+                    json!(false),
+                    "{mode_tag}"
+                );
+                assert_eq!(
+                    banner_hits.load(Ordering::SeqCst),
+                    0,
+                    "{mode_tag}: replayed banner query must NOT refetch in Chromium"
+                );
+                assert_eq!(
+                    live_hits.load(Ordering::SeqCst),
+                    1,
+                    "{mode_tag}: deferred live query must run ZERO times on rejections and EXACTLY ONCE after approval"
+                );
+                assert!(
+                    cdp.console_errors.is_empty(),
+                    "{mode_tag}: unexpected console errors: {:?}",
+                    cdp.console_errors
+                );
+            }
+        }
+        Ok(())
+    })();
+
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = fs::remove_dir_all(&work_dir);
+
+    if let Err(err) = res {
+        panic!("strict receipt observer Chromium test failed: {err}");
+    }
 }
