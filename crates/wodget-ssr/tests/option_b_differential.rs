@@ -47,7 +47,7 @@ use std::{
     collections::BTreeMap,
     env, fs,
     future::Future,
-    io::{Read, Write},
+    io::{Cursor, Read, Write},
     net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
     process::{Command as ProcessCommand, Stdio},
@@ -61,15 +61,19 @@ use std::{
 };
 use wodget::{
     check::Policy as WodgetPolicy,
-    wasm::{ArtifactDigest, RelayManifest, WasmBundle, WasmEmitOptions, compile_wasm},
+    wasm::{
+        ActorIsolationMode, ArtifactDigest, RelayManifest, WasmBundle, WasmEmitOptions,
+        compile_wasm,
+    },
     web::profile::Profile,
 };
 use wodget_ssr::{
     ActorEngine, ApiResponse, AsyncSsrRequest, BrokerEngine, ClosureSsrTransport, HttpApiHandler,
     InProcessActorEngine, InProcessBrokerEngine, MAX_ACTOR_REPLAY_STEPS, PreparedBundle,
     ServedAsset, SsrBundle, SsrHttpServerConfig, SsrQueryOutcome, SsrQueryRequest, SsrRequest,
-    SsrResourceAdmission, SsrTransport, SyncTransportAdapter, VecAsyncOutput, spawn_ssr_server,
-    stream_page, stream_page_async, stream_page_prepared, stream_page_prepared_async,
+    SsrResourceAdmission, SsrServerOptions, SsrTransport, SyncTransportAdapter, VecAsyncOutput,
+    handle_http_bytes, prerender_route, spawn_ssr_server, stream_page, stream_page_async,
+    stream_page_prepared, stream_page_prepared_async,
 };
 
 const MULTI_ACTOR_OPTION_B_SOURCE: &str = r#"
@@ -651,7 +655,9 @@ fn option_b_differential_multi_actor_b06_b07_ssr_and_runtime_parity() {
 
     // 3. Live Runtime Differential Parity: Legacy Single-VM vs Per-Actor Option B + CheckedRelayRouter.
     let mut legacy_rt = Runtime::new();
-    let len = legacy_rt.set_input_bytes(&legacy_bundle.app_wir).unwrap();
+    let len = legacy_rt
+        .set_input_bytes(legacy_bundle.app_wir.as_deref().expect("legacy app.wir"))
+        .unwrap();
     assert_eq!(legacy_rt.load_program_from_input(len), 4);
     assert_eq!(legacy_rt.mount(), 0);
     let legacy_mount_frame = legacy_rt.output().to_vec();
@@ -5478,5 +5484,921 @@ app "Wave2 A3 Fallback Snapshot Failure" {
     let _ = child.wait();
     drop(server);
     let _ = fs::remove_dir_all(&profile_dir);
+    let _ = fs::remove_dir_all(&runtime_dir);
+}
+
+// ============================================================================
+// Phase 4.5 — Per-Actor Confinement by Default: SSR Mode/Shape Validation,
+// Zero `app.wir` Dependency, Legacy Compatibility, and Default-CLI Chromium E2E
+// ============================================================================
+
+#[test]
+fn phase45_actor_isolation_mode_shape_validation_and_legacy_compat() {
+    let policy = WodgetPolicy::from_json(MULTI_ACTOR_OPTION_B_POLICY).expect("parse policy");
+
+    // 1. Default `WasmEmitOptions` compiles in `per_actor` mode with externally hosted `.wasm`
+    //    (no `--runtime-dir`), `app_wir: None`, `runtime.wir: None`, and real catalog SHA-256 pins.
+    let default_wasm = compile_wasm(
+        MULTI_ACTOR_OPTION_B_SOURCE,
+        &policy,
+        Profile::Legacy,
+        &WasmEmitOptions {
+            enable_ssr: true,
+            ..WasmEmitOptions::default()
+        },
+    )
+    .expect("compile default per_actor bundle without runtime_dir");
+    assert_eq!(
+        default_wasm.manifest.actor_isolation,
+        Some(ActorIsolationMode::PerActor)
+    );
+    assert!(
+        default_wasm.app_wir.is_none(),
+        "default per_actor WasmBundle must not carry aggregate app_wir"
+    );
+    assert!(
+        default_wasm.manifest.runtime.wir.is_none(),
+        "default per_actor manifest must omit runtime.wir"
+    );
+    assert_eq!(
+        default_wasm
+            .manifest
+            .runtime
+            .actor_modules
+            .as_ref()
+            .map(Vec::len),
+        Some(4)
+    );
+    assert!(default_wasm.manifest.relays.is_some());
+
+    // Externally hosted `.wasm` runtimes work cleanly in `from_wasm_bundle` and `PreparedBundle`.
+    let default_ssr = SsrBundle::from_wasm_bundle(&default_wasm)
+        .expect("externally hosted per_actor SsrBundle must load cleanly");
+    assert!(default_ssr.wir_bytes.is_none());
+    let _ = PreparedBundle::from_bundle(default_ssr.clone())
+        .expect("externally hosted per_actor PreparedBundle must succeed");
+
+    // 2. Fail-closed mode/shape mismatch rejections for `actor_isolation: "per_actor"`:
+    // 2a. `runtime.wir = Some("./app.wir")` rejected.
+    {
+        let mut bad = default_ssr.clone();
+        bad.manifest.runtime.wir = Some("./app.wir".to_owned());
+        let err = PreparedBundle::from_bundle(bad)
+            .expect_err("per_actor with runtime.wir=Some must fail closed");
+        assert!(
+            err.to_string().contains("ACTOR_ISOLATION_MISMATCH"),
+            "unexpected error: {err}"
+        );
+    }
+    // 2b. `actor_modules = None` rejected.
+    {
+        let mut bad = default_ssr.clone();
+        bad.manifest.runtime.actor_modules = None;
+        let err = PreparedBundle::from_bundle(bad)
+            .expect_err("per_actor with actor_modules=None must fail closed");
+        assert!(err.to_string().contains("ACTOR_ISOLATION_MISMATCH"));
+    }
+    // 2c. `actor_modules = Some(vec![])` rejected.
+    {
+        let mut bad = default_ssr.clone();
+        bad.manifest.runtime.actor_modules = Some(Vec::new());
+        let err = PreparedBundle::from_bundle(bad)
+            .expect_err("per_actor with empty actor_modules must fail closed");
+        assert!(err.to_string().contains("ACTOR_ISOLATION_MISMATCH"));
+    }
+    // 2d. `relays = None` rejected.
+    {
+        let mut bad = default_ssr.clone();
+        bad.manifest.relays = None;
+        let err = PreparedBundle::from_bundle(bad)
+            .expect_err("per_actor with relays=None must fail closed");
+        assert!(err.to_string().contains("ACTOR_ISOLATION_MISMATCH"));
+    }
+    // 2e. Non-contiguous `actor_idx` ordering rejected.
+    {
+        let mut bad = default_ssr.clone();
+        bad.manifest
+            .runtime
+            .actor_modules
+            .as_mut()
+            .unwrap()
+            .swap(0, 1);
+        let err = PreparedBundle::from_bundle(bad)
+            .expect_err("per_actor with out-of-order actor_idx must fail closed");
+        assert!(
+            err.to_string().contains("contiguous"),
+            "unexpected error: {err}"
+        );
+    }
+    // 2f. Missing slice bytes in memory rejected (never falls back to shared).
+    {
+        let mut bad = default_ssr.clone();
+        bad.assets.remove("actor-1.wir");
+        let err = PreparedBundle::from_bundle(bad)
+            .expect_err("per_actor missing actor-1.wir must fail closed");
+        assert!(
+            err.to_string().contains("missing per-actor WIR slice"),
+            "unexpected error: {err}"
+        );
+    }
+    // 2g. Tampered slice bytes rejected.
+    {
+        let mut bad = default_ssr.clone();
+        bad.assets.get_mut("actor-0.wir").unwrap().bytes.push(0xff);
+        let err = PreparedBundle::from_bundle(bad)
+            .expect_err("per_actor tampered actor-0.wir must fail closed");
+        assert!(
+            err.to_string().contains("SHA-256 mismatch"),
+            "unexpected error: {err}"
+        );
+    }
+    // 2h. Manually attached aggregate `wir_bytes` rejected in `per_actor`.
+    {
+        let mut bad = default_ssr.clone();
+        bad.wir_bytes = Some(default_ssr.assets["actor-0.wir"].bytes.clone());
+        let err = PreparedBundle::from_bundle(bad)
+            .expect_err("per_actor with non-None wir_bytes must fail closed");
+        assert!(err.to_string().contains("ACTOR_ISOLATION_MISMATCH"));
+    }
+    // 2i. Missing slice on disk rejected by `SsrBundle::load_from_dir`.
+    {
+        let tmp_dir = env::temp_dir().join(format!(
+            "wodget-p45-missing-slice-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        default_wasm
+            .write_to(&tmp_dir)
+            .expect("write per_actor dir");
+        assert!(
+            !tmp_dir.join("app.wir").exists(),
+            "per_actor write_to must never write app.wir"
+        );
+        // Valid on-disk load succeeds without app.wir or local .wasm files!
+        let loaded = SsrBundle::load_from_dir(&tmp_dir).expect(
+            "load_from_dir must succeed on externally hosted per_actor dir without app.wir",
+        );
+        assert!(loaded.wir_bytes.is_none());
+        // Removing actor-2.wir must fail closed in `load_from_dir`!
+        fs::remove_file(tmp_dir.join("actor-2.wir")).unwrap();
+        let err = SsrBundle::load_from_dir(&tmp_dir)
+            .expect_err("load_from_dir must fail closed when actor-2.wir is missing");
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    // 3. Fail-closed mode/shape mismatch rejections for `actor_isolation: "shared"`:
+    let shared_wasm = compile_wasm(
+        MULTI_ACTOR_OPTION_B_SOURCE,
+        &policy,
+        Profile::Legacy,
+        &WasmEmitOptions {
+            enable_ssr: true,
+            per_actor_isolation: false,
+            ..WasmEmitOptions::default()
+        },
+    )
+    .expect("compile shared bundle");
+    assert_eq!(
+        shared_wasm.manifest.actor_isolation,
+        Some(ActorIsolationMode::Shared)
+    );
+    assert!(shared_wasm.app_wir.is_some());
+    assert!(shared_wasm.manifest.runtime.wir.is_some());
+    assert!(shared_wasm.manifest.runtime.actor_modules.is_none());
+    assert!(shared_wasm.manifest.relays.is_none());
+
+    let shared_ssr = SsrBundle::from_wasm_bundle(&shared_wasm).expect("shared SsrBundle");
+    assert!(shared_ssr.wir_bytes.is_some());
+
+    // 3a. `shared` with `actor_modules = Some(...)` rejected.
+    {
+        let mut bad = shared_ssr.clone();
+        bad.manifest.runtime.actor_modules = default_ssr.manifest.runtime.actor_modules.clone();
+        let err = PreparedBundle::from_bundle(bad)
+            .expect_err("shared with actor_modules=Some must fail closed");
+        assert!(err.to_string().contains("ACTOR_ISOLATION_MISMATCH"));
+    }
+    // 3b. `shared` with `relays = Some(...)` rejected.
+    {
+        let mut bad = shared_ssr.clone();
+        bad.manifest.relays = default_ssr.manifest.relays.clone();
+        let err =
+            PreparedBundle::from_bundle(bad).expect_err("shared with relays=Some must fail closed");
+        assert!(err.to_string().contains("ACTOR_ISOLATION_MISMATCH"));
+    }
+    // 3c. `shared` with `runtime.wir = None` rejected.
+    {
+        let mut bad = shared_ssr.clone();
+        bad.manifest.runtime.wir = None;
+        let err = PreparedBundle::from_bundle(bad)
+            .expect_err("shared with runtime.wir=None must fail closed");
+        assert!(err.to_string().contains("ACTOR_ISOLATION_MISMATCH"));
+    }
+
+    // 4. `actor_isolation: "not_applicable"` validation:
+    {
+        let mut na = shared_ssr.clone();
+        na.manifest.actor_isolation = Some(ActorIsolationMode::NotApplicable);
+        na.manifest.actor_count = 0;
+        na.manifest.actor_names.clear();
+        na.manifest.surfaces.clear();
+        na.manifest.layout_tree.clear();
+        na.manifest.layout_html = None;
+        na.manifest.runtime.wir = None;
+        na.manifest.runtime.actor_modules = None;
+        na.manifest.relays = None;
+        na.wir_bytes = None;
+        let _ = PreparedBundle::from_bundle(na.clone())
+            .expect("valid not_applicable bundle must validate cleanly");
+
+        let mut bad_count = na.clone();
+        bad_count.manifest.actor_count = 1;
+        assert!(PreparedBundle::from_bundle(bad_count).is_err());
+
+        let mut bad_mods = na.clone();
+        bad_mods.manifest.runtime.actor_modules =
+            default_ssr.manifest.runtime.actor_modules.clone();
+        assert!(PreparedBundle::from_bundle(bad_mods).is_err());
+
+        let mut bad_relays = na;
+        bad_relays.manifest.relays = default_ssr.manifest.relays.clone();
+        assert!(PreparedBundle::from_bundle(bad_relays).is_err());
+    }
+
+    // 5. Backwards-compatible legacy pre-4.5 manifests (`actor_isolation: None`):
+    {
+        // 5a. Legacy shared manifest (`actor_isolation: None`, `runtime.wir: Some`, `actor_modules: None`).
+        let mut legacy_shared = shared_ssr.clone();
+        legacy_shared.manifest.actor_isolation = None;
+        let mut a = InProcessActorEngine::new();
+        let mut b = InProcessBrokerEngine::new();
+        let mut out = Vec::new();
+        stream_page(
+            &legacy_shared,
+            &SsrRequest::new("/", "").with_dom_prefix("wm-leg-shared"),
+            &mut a,
+            &mut b,
+            Arc::new(DifferentialTransport {
+                notes_version: AtomicUsize::new(0),
+            }),
+            &mut out,
+        )
+        .expect("legacy shared manifest must stream cleanly");
+
+        // 5b. Legacy per-actor manifest (`actor_isolation: None`, `actor_modules: Some`).
+        let mut legacy_per_actor = default_ssr.clone();
+        legacy_per_actor.manifest.actor_isolation = None;
+        let mut a2 = InProcessActorEngine::new();
+        let mut b2 = InProcessBrokerEngine::new();
+        let mut out2 = Vec::new();
+        stream_page(
+            &legacy_per_actor,
+            &SsrRequest::new("/", "").with_dom_prefix("wm-leg-iso"),
+            &mut a2,
+            &mut b2,
+            Arc::new(DifferentialTransport {
+                notes_version: AtomicUsize::new(0),
+            }),
+            &mut out2,
+        )
+        .expect("legacy per-actor manifest must stream cleanly");
+
+        // 5c. Ambiguous/incomplete legacy manifests fail closed.
+        let mut empty_mods = legacy_shared.clone();
+        empty_mods.manifest.runtime.actor_modules = Some(Vec::new());
+        assert!(PreparedBundle::from_bundle(empty_mods).is_err());
+
+        let mut orphan_relays = legacy_shared;
+        orphan_relays.manifest.relays = default_ssr.manifest.relays.clone();
+        assert!(PreparedBundle::from_bundle(orphan_relays).is_err());
+    }
+}
+
+#[test]
+fn phase45_per_actor_zero_app_wir_dependency_across_all_ssr_apis_and_http() {
+    let policy = WodgetPolicy::from_json(MULTI_ACTOR_OPTION_B_POLICY).expect("parse policy");
+    let stub_rt = env::temp_dir().join(format!(
+        "wodget-p45-stub-rt-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let out_dir = env::temp_dir().join(format!(
+        "wodget-p45-out-dir-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&stub_rt).unwrap();
+    let stub_wasm = b"\0asm\x01\0\0\0";
+    fs::write(stub_rt.join("actor_wasm_runtime.wasm"), stub_wasm).unwrap();
+    fs::write(stub_rt.join("actor_wasm_runtime_core.wasm"), stub_wasm).unwrap();
+    fs::write(stub_rt.join("fetch_broker_wasm.wasm"), stub_wasm).unwrap();
+
+    // Compile with default `WasmEmitOptions` (`per_actor_isolation` omitted -> true!).
+    let wasm = compile_wasm(
+        MULTI_ACTOR_OPTION_B_SOURCE,
+        &policy,
+        Profile::Legacy,
+        &WasmEmitOptions {
+            enable_ssr: true,
+            runtime_dir: Some(stub_rt.clone()),
+            ..WasmEmitOptions::default()
+        },
+    )
+    .expect("compile default per_actor SSR bundle");
+    assert_eq!(
+        wasm.manifest.actor_isolation,
+        Some(ActorIsolationMode::PerActor)
+    );
+    assert!(wasm.app_wir.is_none());
+    assert!(wasm.manifest.runtime.wir.is_none());
+
+    wasm.write_to(&out_dir).expect("write bundle to disk");
+    assert!(
+        !out_dir.join("app.wir").exists(),
+        "per_actor bundle on disk must NEVER contain app.wir"
+    );
+    for i in 0..4 {
+        assert!(
+            out_dir.join(format!("actor-{i}.wir")).is_file(),
+            "missing actor-{i}.wir on disk"
+        );
+    }
+
+    let from_mem = SsrBundle::from_wasm_bundle(&wasm).expect("from_wasm_bundle");
+    let from_disk = SsrBundle::load_from_dir(&out_dir).expect("load_from_dir");
+    assert!(from_mem.wir_bytes.is_none());
+    assert!(from_disk.wir_bytes.is_none());
+
+    for (label, bundle) in [
+        ("from_wasm_bundle", &from_mem),
+        ("load_from_dir", &from_disk),
+    ] {
+        let prepared = PreparedBundle::from_bundle(bundle.clone()).expect("PreparedBundle");
+
+        // 1. `stream_page`
+        let mut a = InProcessActorEngine::new();
+        let mut b = InProcessBrokerEngine::new();
+        let mut sync_out = Vec::new();
+        let sync_rep = stream_page(
+            bundle,
+            &SsrRequest::new("/", "").with_dom_prefix("wm-p45-sync"),
+            &mut a,
+            &mut b,
+            Arc::new(DifferentialTransport {
+                notes_version: AtomicUsize::new(0),
+            }),
+            &mut sync_out,
+        )
+        .unwrap_or_else(|e| panic!("{label} stream_page failed: {e}"));
+        assert!(sync_rep.queries_completed >= 2);
+        let sync_html = String::from_utf8(sync_out).unwrap();
+        assert!(
+            !sync_html.contains("app.wir"),
+            "{label} stream_page must NEVER preload or reference app.wir"
+        );
+        for i in 0..4 {
+            assert!(
+                sync_html.contains(&format!(
+                    "<link rel=\"preload\" as=\"fetch\" crossorigin href=\"/actor-{i}.wir\">"
+                )),
+                "{label} stream_page must preload /actor-{i}.wir"
+            );
+        }
+
+        // 2. `stream_page_async`
+        let mut async_out = VecAsyncOutput::new();
+        let async_rep = block_on_std(stream_page_async(
+            bundle,
+            &AsyncSsrRequest::new("/", "").with_dom_prefix("wm-p45-async"),
+            Arc::new(SyncTransportAdapter::new(Arc::new(DifferentialTransport {
+                notes_version: AtomicUsize::new(0),
+            }))),
+            &mut async_out,
+        ))
+        .unwrap_or_else(|e| panic!("{label} stream_page_async failed: {e}"));
+        assert!(async_rep.queries_completed >= 2);
+        let async_html = async_out.into_string().unwrap();
+        assert!(!async_html.contains("app.wir"));
+        assert!(async_html.contains("/actor-0.wir"));
+
+        // 3. `stream_page_prepared_async`
+        let mut prep_async_out = VecAsyncOutput::new();
+        let prep_async_rep = block_on_std(stream_page_prepared_async(
+            &prepared,
+            &AsyncSsrRequest::new("/", "").with_dom_prefix("wm-p45-pasync"),
+            Arc::new(SyncTransportAdapter::new(Arc::new(DifferentialTransport {
+                notes_version: AtomicUsize::new(0),
+            }))),
+            &mut prep_async_out,
+        ))
+        .unwrap_or_else(|e| panic!("{label} stream_page_prepared_async failed: {e}"));
+        assert!(prep_async_rep.queries_completed >= 2);
+        let prep_async_html = prep_async_out.into_string().unwrap();
+        assert!(!prep_async_html.contains("app.wir"));
+        assert!(prep_async_html.contains("/actor-3.wir"));
+
+        // 4. `prerender_route`
+        let prerendered = prerender_route(
+            bundle,
+            &SsrRequest::new("/", "").with_dom_prefix("wm-p45-pre"),
+        )
+        .unwrap_or_else(|e| panic!("{label} prerender_route failed: {e}"));
+        assert!(prerendered.replay_json.is_none());
+        assert!(prerendered.root_html.contains("writer-box"));
+        assert!(prerendered.root_html.contains("reader-box"));
+        assert!(
+            prerendered
+                .root_html
+                .contains("bystander-private-token-991")
+        );
+    }
+
+    // 5. HTTP static serving: `GET /app.wir` and undeclared `/actor-99.wir` MUST return 404,
+    //    while declared `/actor-0.wir`..`/actor-3.wir` return 200 OK with exact slice bytes.
+    let disk_arc = Arc::new(from_disk);
+    for (req_path, expect_ok) in [
+        ("/app.wir", false),
+        ("/actor-99.wir", false),
+        ("/actor-0.wir", true),
+        ("/actor-1.wir", true),
+        ("/actor-2.wir", true),
+        ("/actor-3.wir", true),
+    ] {
+        let raw_req = format!("GET {req_path} HTTP/1.1\r\nHost: 127.0.0.1:4145\r\n\r\n");
+        let mut reader = Cursor::new(raw_req.as_bytes());
+        let mut resp = Vec::new();
+        handle_http_bytes(
+            Arc::clone(&disk_arc),
+            4145,
+            SsrServerOptions::static_only(250),
+            &mut reader,
+            &mut resp,
+        )
+        .expect("handle_http_bytes");
+        let hdr_end = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let hdr = std::str::from_utf8(&resp[..hdr_end]).unwrap();
+        if expect_ok {
+            assert!(
+                hdr.starts_with("HTTP/1.1 200 OK\r\n"),
+                "expected 200 for {req_path}, got:\n{hdr}"
+            );
+            assert!(hdr.contains("Content-Type: application/octet-stream\r\n"));
+            let clean = req_path.trim_start_matches('/');
+            assert_eq!(
+                &resp[hdr_end + 4..],
+                disk_arc.assets[clean].bytes.as_slice()
+            );
+        } else {
+            assert!(
+                hdr.starts_with("HTTP/1.1 404 Not Found\r\n"),
+                "expected 404 for {req_path}, got:\n{hdr}"
+            );
+        }
+    }
+
+    let _ = fs::remove_dir_all(&out_dir);
+    let _ = fs::remove_dir_all(&stub_rt);
+}
+
+#[test]
+#[ignore = "requires real Chromium and built actor_wasm_runtime.wasm + fetch_broker_wasm.wasm"]
+fn real_chromium_phase45_default_cli_per_actor_confinement_e2e() {
+    let chrome = find_chromium().expect("Chromium/Chrome/Edge executable not found");
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let runtime_dir = locate_wasm_runtime_dir(&repo_root);
+
+    let stamp = format!(
+        "{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let work_dir = env::temp_dir().join(format!("wodget-p45-cli-e2e-{stamp}"));
+    let out_dir = work_dir.join("out");
+    fs::create_dir_all(&work_dir).unwrap();
+    let app_path = work_dir.join("app.wodget");
+    let policy_path = work_dir.join("policy.json");
+    fs::write(&app_path, MULTI_ACTOR_OPTION_B_SOURCE).unwrap();
+    fs::write(&policy_path, MULTI_ACTOR_OPTION_B_POLICY).unwrap();
+
+    // 1. Compile through the ORDINARY CLI WITHOUT any isolation flag!
+    let cli_target_dir = repo_root.join("crates").join("wodget-ssr").join("target");
+    let cli_out = ProcessCommand::new("cargo")
+        .current_dir(&repo_root)
+        .args([
+            "run",
+            "--locked",
+            "--quiet",
+            "--target-dir",
+            &cli_target_dir.display().to_string(),
+            "--bin",
+            "wodget",
+            "--",
+            &format!("--runtime-dir={}", runtime_dir.display()),
+            "--enable-ssr",
+            "compile-wasm",
+        ])
+        .arg(&app_path)
+        .arg(&policy_path)
+        .arg(&out_dir)
+        .output()
+        .expect("invoke ordinary wodget CLI");
+    assert!(
+        cli_out.status.success(),
+        "ordinary CLI compile-wasm failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&cli_out.stdout),
+        String::from_utf8_lossy(&cli_out.stderr)
+    );
+
+    // 2. Verify real on-disk CLI output: default `per_actor`, NO `app.wir`, ONLY `actor-0..3.wir`.
+    assert!(
+        !out_dir.join("app.wir").exists(),
+        "default CLI compile-wasm must NOT emit app.wir"
+    );
+    for i in 0..4 {
+        assert!(
+            out_dir.join(format!("actor-{i}.wir")).is_file(),
+            "default CLI compile-wasm must emit actor-{i}.wir"
+        );
+    }
+    let manifest_raw: Value = serde_json::from_str(
+        &fs::read_to_string(out_dir.join("manifest.json")).expect("read manifest.json"),
+    )
+    .expect("parse manifest.json");
+    assert_eq!(manifest_raw["actor_isolation"], "per_actor");
+    assert!(manifest_raw["runtime"]["wir"].is_null());
+    assert_eq!(
+        manifest_raw["runtime"]["actor_modules"]
+            .as_array()
+            .map(Vec::len),
+        Some(4)
+    );
+    assert_eq!(
+        manifest_raw["dom_shell_features"]["has_per_actor_isolation"],
+        true
+    );
+
+    // 3. Load real on-disk output via `SsrBundle::load_from_dir` and serve via `spawn_ssr_server`.
+    let ssr_bundle = SsrBundle::load_from_dir(&out_dir).expect("load_from_dir on CLI output");
+    assert!(ssr_bundle.wir_bytes.is_none());
+    assert_eq!(
+        ssr_bundle.manifest.actor_isolation,
+        Some(ActorIsolationMode::PerActor)
+    );
+
+    let boot_calls = Arc::new(AtomicUsize::new(0));
+    let notes_calls = Arc::new(AtomicUsize::new(0));
+    let save_calls = Arc::new(AtomicUsize::new(0));
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback SSR port");
+    let server = spawn_ssr_server(
+        Arc::new(ssr_bundle),
+        listener,
+        SsrHttpServerConfig::default()
+            .with_transport(Arc::new(DifferentialTransport {
+                notes_version: AtomicUsize::new(0),
+            }))
+            .with_api_handler(Arc::new(LiveApiHandler {
+                boot_calls: Arc::clone(&boot_calls),
+                notes_calls: Arc::clone(&notes_calls),
+                save_calls: Arc::clone(&save_calls),
+            })),
+    )
+    .expect("spawn SSR server for CLI output");
+    let base_url = server.origin();
+
+    let profile_dir = env::temp_dir().join(format!("wodget-p45-cli-cdp-{stamp}"));
+    fs::create_dir_all(&profile_dir).unwrap();
+
+    let mut child = ProcessCommand::new(&chrome)
+        .args([
+            "--headless=new",
+            "--disable-gpu",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-background-networking",
+            "--disable-sync",
+            "--remote-debugging-port=0",
+            "--window-size=1280,860",
+            &format!("--user-data-dir={}", profile_dir.display()),
+            "about:blank",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn Chromium");
+
+    let active_port_file = profile_dir.join("DevToolsActivePort");
+    let ws_url = {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if let Ok(raw) = fs::read_to_string(&active_port_file)
+                && let Some(port_line) = raw.lines().next()
+                && let Ok(cdp_port) = port_line.trim().parse::<u16>()
+                && let Ok(targets) = cdp_list_targets(cdp_port)
+                && let Some(u) = targets
+                    .as_array()
+                    .and_then(|arr| arr.iter().find(|t| t["type"] == "page"))
+                    .and_then(|t| t["webSocketDebuggerUrl"].as_str())
+            {
+                break u.to_owned();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for Chromium CDP endpoint"
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+    };
+
+    let mut cdp = CdpClient::connect(&ws_url).expect("connect CDP");
+    cdp.call("Page.enable", json!({})).expect("Page.enable");
+    cdp.call("Runtime.enable", json!({}))
+        .expect("Runtime.enable");
+
+    // Pre-load probe: record every distinct WebAssembly actor Instance & Memory, and provide
+    // a clean fault injection switch (`window.__P45_FAULT_READER__`) for actor 1 (`reader`)
+    // to prove isolated retirement & sibling continuity on the live page.
+    cdp.call(
+        "Page.addScriptToEvaluateOnNewDocument",
+        json!({
+            "source": r#"
+                (() => {
+                    const actorInstances = new Set();
+                    const actorMemories = new Set();
+                    const brokerInstances = new Set();
+                    window.__P45_FAULT_READER__ = false;
+                    const origFetch = window.fetch.bind(window);
+                    window.__P45_PROBE_FETCH__ = origFetch;
+                    const origInstantiate = WebAssembly.instantiate.bind(WebAssembly);
+                    WebAssembly.instantiate = async function(modOrBytes, imports) {
+                        const res = await origInstantiate(modOrBytes, imports);
+                        const inst = res && res.instance ? res.instance : res;
+                        const ex = inst && inst.exports;
+                        if (ex && typeof ex.broker_init === 'function') {
+                            brokerInstances.add(inst);
+                            return res;
+                        }
+                        if (ex && typeof ex.actor_mount === 'function') {
+                            actorInstances.add(inst);
+                            if (ex.memory) actorMemories.add(ex.memory);
+                            let boundActorIdx = -1;
+                            const wrappedExports = Object.assign({}, ex);
+                            wrappedExports.actor_set_isolated_actor = (idx) => {
+                                boundActorIdx = Number(idx);
+                                return ex.actor_set_isolated_actor(idx);
+                            };
+                            wrappedExports.actor_deliver_store_update_batch = (...args) => {
+                                if (boundActorIdx === 1 && window.__P45_FAULT_READER__) {
+                                    throw new WebAssembly.RuntimeError('simulated actor-1 trap');
+                                }
+                                return ex.actor_deliver_store_update_batch(...args);
+                            };
+                            const wrappedInst = { exports: wrappedExports };
+                            return res && res.instance ? { instance: wrappedInst, module: res.module } : wrappedInst;
+                        }
+                        return res;
+                    };
+                    window.__P45_WASM_AUDIT__ = () => ({
+                        distinctActorInstances: actorInstances.size,
+                        distinctActorMemories: actorMemories.size,
+                        distinctBrokerInstances: brokerInstances.size,
+                    });
+                })();
+            "#
+        }),
+    )
+    .expect("install Phase 4.5 WASM confinement probe");
+
+    cdp.call("Page.navigate", json!({ "url": format!("{base_url}/") }))
+        .expect("navigate to default-CLI SSR page");
+
+    // 4. Verify initial hydration, distinct instances & memories, and slice-only HTTP requests.
+    let initial = cdp
+        .eval_promise(
+            r#"(async () => {
+                const deadline = Date.now() + 8000;
+                while (Date.now() < deadline) {
+                    if (document.documentElement.dataset.ready === 'true') {
+                        const resources = performance.getEntriesByType('resource').map(e => new URL(e.name).pathname);
+                        const appWirStatus = (await window.__P45_PROBE_FETCH__('/app.wir')).status;
+                        return {
+                            ready: true,
+                            writerTheme: document.querySelector('.writer-theme')?.textContent,
+                            readerTheme: document.querySelector('.reader-theme')?.textContent,
+                            readerVersion: document.querySelector('.reader-version')?.textContent,
+                            bystander: document.querySelector('.bystander-label')?.textContent,
+                            stats: window.__WODGET_WASM__ ? window.__WODGET_WASM__.getStats() : null,
+                            wasmAudit: window.__P45_WASM_AUDIT__ ? window.__P45_WASM_AUDIT__() : null,
+                            resources,
+                            appWirStatus,
+                        };
+                    }
+                    await new Promise(r => setTimeout(r, 40));
+                }
+                return {
+                    ready: false,
+                    docReady: document.documentElement.dataset.ready || null,
+                    bodyText: document.body ? document.body.innerText.slice(0, 600) : null,
+                    stats: window.__WODGET_WASM__ ? window.__WODGET_WASM__.getStats() : null,
+                    wasmAudit: window.__P45_WASM_AUDIT__ ? window.__P45_WASM_AUDIT__() : null,
+                };
+            })()"#,
+        )
+        .expect("evaluate Phase 4.5 initial load");
+
+    assert_eq!(
+        initial["ready"], true,
+        "default-CLI SSR page failed to settle: {initial}; console_errors={:?}",
+        cdp.console_errors
+    );
+    assert_eq!(initial["stats"]["perActorIsolation"], true);
+    assert_eq!(initial["stats"]["actorInstanceCount"], 4);
+    assert_eq!(initial["stats"]["hydrated"], true);
+    assert_eq!(initial["stats"]["hydrationFallback"], false);
+    assert_eq!(
+        initial["wasmAudit"]["distinctActorInstances"], 4,
+        "must instantiate 4 distinct actor WebAssembly.Instances: {initial}"
+    );
+    assert_eq!(
+        initial["wasmAudit"]["distinctActorMemories"], 4,
+        "must allocate 4 distinct WebAssembly.Memory linear memories: {initial}"
+    );
+    assert_eq!(initial["wasmAudit"]["distinctBrokerInstances"], 1);
+    assert_eq!(
+        initial["appWirStatus"], 404,
+        "GET /app.wir must return 404 in default per_actor mode"
+    );
+    assert_eq!(boot_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(notes_calls.load(Ordering::SeqCst), 0);
+
+    // Check server-side requested paths BEFORE our explicit `fetch('/app.wir')` probe:
+    // Slice-only requests (`actor-0.wir`..`actor-3.wir`), ZERO `/app.wir` requested by shell!
+    let browser_resources: Vec<String> = initial["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str().map(str::to_owned))
+        .collect();
+    for i in 0..4 {
+        let slice_path = format!("/actor-{i}.wir");
+        assert!(
+            browser_resources.iter().any(|p| p == &slice_path),
+            "browser must fetch {slice_path}: {browser_resources:?}"
+        );
+    }
+    assert!(
+        !browser_resources.iter().any(|p| p.contains("app.wir")),
+        "browser shell must NEVER request app.wir: {browser_resources:?}"
+    );
+    let server_paths = server.requested_paths();
+    for i in 0..4 {
+        let slice_path = format!("/actor-{i}.wir");
+        assert!(
+            server_paths.iter().any(|p| p == &slice_path),
+            "SSR server must serve {slice_path}: {server_paths:?}"
+        );
+    }
+    // Exactly one `/app.wir` hit from our explicit 404 probe above, zero prior shell hits.
+    assert_eq!(
+        server_paths
+            .iter()
+            .filter(|p| p.as_str() == "/app.wir")
+            .count(),
+        1,
+        "only the explicit 404 test probe may hit /app.wir; shell must make zero /app.wir requests: {server_paths:?}"
+    );
+
+    // 5. Verify working broker grants, atomic B06 relay delivery, and B07 cross-actor invalidation.
+    let after_relays = cdp
+        .eval_promise(
+            r#"(async () => {
+                document.querySelector('.bump-btn').click();
+                const d1 = Date.now() + 4000;
+                while (Date.now() < d1) {
+                    if (document.querySelector('.reader-theme')?.textContent === 'dark'
+                        && document.querySelector('.reader-count')?.textContent === '1') {
+                        break;
+                    }
+                    await new Promise(r => setTimeout(r, 25));
+                }
+                document.querySelector('.save-btn').click();
+                const d2 = Date.now() + 4000;
+                while (Date.now() < d2) {
+                    if (document.querySelector('.writer-saves')?.textContent === '1'
+                        && document.querySelector('.reader-version')?.textContent === '101') {
+                        return {
+                            ok: true,
+                            writerTheme: document.querySelector('.writer-theme')?.textContent,
+                            writerCount: document.querySelector('.writer-count')?.textContent,
+                            readerTheme: document.querySelector('.reader-theme')?.textContent,
+                            readerCount: document.querySelector('.reader-count')?.textContent,
+                            readerVersion: document.querySelector('.reader-version')?.textContent,
+                            stats: window.__WODGET_WASM__ ? window.__WODGET_WASM__.getStats() : null,
+                        };
+                    }
+                    await new Promise(r => setTimeout(r, 25));
+                }
+                return { ok: false };
+            })()"#,
+        )
+        .expect("evaluate B06/B07 relays");
+    assert_eq!(
+        after_relays["ok"], true,
+        "B06/B07 relay failed: {after_relays}"
+    );
+    assert_eq!(after_relays["writerTheme"], "dark");
+    assert_eq!(after_relays["writerCount"], "1");
+    assert_eq!(after_relays["readerTheme"], "dark");
+    assert_eq!(after_relays["readerCount"], "1");
+    assert_eq!(after_relays["readerVersion"], "101");
+    assert_eq!(save_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(notes_calls.load(Ordering::SeqCst), 1);
+
+    // 6. Trigger an isolated fault in actor 1 (`reader`) during a B06 relay and confirm:
+    //    - `reader` is retired in the broker (`isolatedActorFaults == 1`),
+    //    - sibling `writer` continues updating state & executing broker-mediated `save_note`,
+    //    - sibling `bystander` stays intact,
+    //    - retired `reader` receives ZERO further B06 relays or B07 invalidations!
+    let after_fault = cdp
+        .eval_promise(
+            r#"(async () => {
+                window.__P45_FAULT_READER__ = true;
+                // Click 1: triggers actor-1 trap on B06 relay -> actor-1 retired (`writerCount` -> 2).
+                document.querySelector('.bump-btn').click();
+                const d1 = Date.now() + 4000;
+                while (Date.now() < d1) {
+                    const st = window.__WODGET_WASM__ ? window.__WODGET_WASM__.getStats() : null;
+                    if (document.querySelector('.writer-count')?.textContent === '2'
+                        && st && st.isolatedActorFaults >= 1) {
+                        break;
+                    }
+                    await new Promise(r => setTimeout(r, 25));
+                }
+                // Click 2: sibling `writer` keeps working (`writerCount` -> 3) AND `save_note` -> 2.
+                document.querySelector('.bump-btn').click();
+                document.querySelector('.save-btn').click();
+                const d2 = Date.now() + 4000;
+                while (Date.now() < d2) {
+                    if (document.querySelector('.writer-count')?.textContent === '3'
+                        && document.querySelector('.writer-saves')?.textContent === '2') {
+                        await new Promise(r => setTimeout(r, 120));
+                        return {
+                            ok: true,
+                            writerCount: document.querySelector('.writer-count')?.textContent,
+                            writerSaves: document.querySelector('.writer-saves')?.textContent,
+                            bystander: document.querySelector('.bystander-label')?.textContent,
+                            readerCount: document.querySelector('.reader-count')?.textContent ?? null,
+                            stats: window.__WODGET_WASM__ ? window.__WODGET_WASM__.getStats() : null,
+                        };
+                    }
+                    await new Promise(r => setTimeout(r, 25));
+                }
+                return { ok: false };
+            })()"#,
+        )
+        .expect("evaluate sibling continuity after reader fault");
+
+    assert_eq!(
+        after_fault["ok"], true,
+        "sibling continuity check failed after actor-1 fault: {after_fault}"
+    );
+    assert_eq!(after_fault["stats"]["isolatedActorFaults"], 1);
+    assert_eq!(after_fault["writerCount"], "3");
+    assert_eq!(after_fault["writerSaves"], "2");
+    assert_eq!(after_fault["bystander"], "bystander-private-token-991");
+    assert_eq!(
+        save_calls.load(Ordering::SeqCst),
+        2,
+        "sibling writer must continue executing broker-mediated mutations after reader retirement"
+    );
+    assert_eq!(
+        notes_calls.load(Ordering::SeqCst),
+        1,
+        "retired reader must NOT receive B07 invalidation or re-fetch list_notes"
+    );
+
+    let _ = child.kill();
+    let _ = child.wait();
+    drop(server);
+    let _ = fs::remove_dir_all(&profile_dir);
+    let _ = fs::remove_dir_all(&work_dir);
     let _ = fs::remove_dir_all(&runtime_dir);
 }

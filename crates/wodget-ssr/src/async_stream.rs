@@ -93,7 +93,9 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use wodget::wasm::{CapabilityBindingEntry, NeutralResponseRule, RouteRule, WasmManifest};
+use wodget::wasm::{
+    ActorIsolationMode, CapabilityBindingEntry, NeutralResponseRule, RouteRule, WasmManifest,
+};
 
 const DEFAULT_MAX_ASYNC_CONCURRENCY: usize = 16;
 
@@ -5007,6 +5009,11 @@ where
     )?;
     if let Some(relay_bytes) = prepared.broker_init_relays_bytes() {
         broker_sess.init_relays(relay_bytes)?;
+    } else if bundle.manifest.actor_isolation == Some(ActorIsolationMode::PerActor) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "ACTOR_ISOLATION_MISMATCH: per_actor mode requires manifest.relays",
+        ));
     }
     let owned_broker = Arc::new(Mutex::new(broker_sess));
     let mut loop_guard =

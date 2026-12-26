@@ -98,9 +98,9 @@ use std::{
 use wodget::{
     assets::bundle::AssetKind,
     wasm::{
-        ActorGrantEntry, CapabilityBindingEntry, LayoutManifestNode, RelayManifest, RouteRule,
-        ValueProfile, WasmBundle, WasmManifest, WireGrant, escape_json_for_html_script,
-        render_layout_html,
+        ActorGrantEntry, ActorIsolationMode, ActorModuleRef, CapabilityBindingEntry,
+        LayoutManifestNode, RelayManifest, RouteRule, ValueProfile, WasmBundle, WasmManifest,
+        WireGrant, escape_json_for_html_script, render_layout_html,
     },
     web::ApplicationBase,
 };
@@ -1668,16 +1668,145 @@ pub(crate) fn validate_manifest_layout_and_surfaces(manifest: &WasmManifest) -> 
     Ok(())
 }
 
-/// Validates optional P8 `manifest.runtime.actor_modules` metadata fail-closed:
-/// portable relative paths, strict 64-char lowercase hex SHA-256 digests, no
-/// duplicate or out-of-range `actor_idx`, and exact correspondence with
-/// `manifest.artifacts` when present.
+/// Validates `manifest.actor_isolation` and `manifest.runtime.actor_modules`
+/// metadata fail-closed:
+/// - `Some(PerActor)`: requires `actor_count > 0`, `runtime.wir.is_none()`,
+///   `relays.is_some()`, non-empty `actor_modules` with contiguous `0..N-1`
+///   indices, valid 64-hex `sha256` & portable `.wasm`/`.wir` paths, and
+///   matching `manifest.artifacts` digests.
+/// - `Some(Shared)`: requires `actor_count > 0`, `runtime.wir.is_some()`,
+///   `actor_modules.is_none()`, and `relays.is_none()`.
+/// - `Some(NotApplicable)`: requires `actor_count == 0`, `runtime.wir.is_none()`,
+///   `actor_modules.is_none()`, and `relays.is_none()`.
+/// - `None` (pre-4.5 legacy manifests ONLY): preserves backwards-compatible
+///   detection while rejecting ambiguous/incomplete metadata fail-closed.
 pub(crate) fn validate_manifest_actor_modules(manifest: &WasmManifest) -> io::Result<()> {
-    let Some(modules) = manifest.runtime.actor_modules.as_deref() else {
-        return Ok(());
-    };
+    match manifest.actor_isolation {
+        Some(ActorIsolationMode::PerActor) => {
+            if manifest.actor_count == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "ACTOR_ISOLATION_MISMATCH: per_actor mode requires manifest.actor_count > 0",
+                ));
+            }
+            if manifest.runtime.wir.is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "ACTOR_ISOLATION_MISMATCH: per_actor mode forbids aggregate manifest.runtime.wir",
+                ));
+            }
+            if manifest.relays.is_none() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "ACTOR_ISOLATION_MISMATCH: per_actor mode requires manifest.relays",
+                ));
+            }
+            let Some(modules) = manifest.runtime.actor_modules.as_deref() else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "ACTOR_ISOLATION_MISMATCH: per_actor mode requires manifest.runtime.actor_modules",
+                ));
+            };
+            if modules.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "ACTOR_ISOLATION_MISMATCH: per_actor mode requires non-empty manifest.runtime.actor_modules",
+                ));
+            }
+            validate_actor_module_entries(manifest, modules, true)
+        }
+        Some(ActorIsolationMode::Shared) => {
+            if manifest.actor_count == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "ACTOR_ISOLATION_MISMATCH: shared mode requires manifest.actor_count > 0",
+                ));
+            }
+            if manifest
+                .runtime
+                .wir
+                .as_deref()
+                .map(clean_rel_ref)
+                .is_none_or(str::is_empty)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "ACTOR_ISOLATION_MISMATCH: shared mode requires manifest.runtime.wir",
+                ));
+            }
+            if manifest.runtime.actor_modules.is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "ACTOR_ISOLATION_MISMATCH: shared mode forbids manifest.runtime.actor_modules",
+                ));
+            }
+            if manifest.relays.is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "ACTOR_ISOLATION_MISMATCH: shared mode forbids manifest.relays",
+                ));
+            }
+            Ok(())
+        }
+        Some(ActorIsolationMode::NotApplicable) => {
+            if manifest.actor_count != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "ACTOR_ISOLATION_MISMATCH: not_applicable mode requires manifest.actor_count == 0 (got {})",
+                        manifest.actor_count
+                    ),
+                ));
+            }
+            if manifest.runtime.actor_modules.is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "ACTOR_ISOLATION_MISMATCH: not_applicable mode forbids manifest.runtime.actor_modules",
+                ));
+            }
+            if manifest.relays.is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "ACTOR_ISOLATION_MISMATCH: not_applicable mode forbids manifest.relays",
+                ));
+            }
+            if manifest.runtime.wir.is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "ACTOR_ISOLATION_MISMATCH: not_applicable mode forbids manifest.runtime.wir",
+                ));
+            }
+            Ok(())
+        }
+        None => {
+            let Some(modules) = manifest.runtime.actor_modules.as_deref() else {
+                if manifest.relays.is_some() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "ambiguous legacy manifest: manifest.relays present without manifest.runtime.actor_modules",
+                    ));
+                }
+                return Ok(());
+            };
+            if modules.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "incomplete legacy manifest: manifest.runtime.actor_modules is empty",
+                ));
+            }
+            validate_actor_module_entries(manifest, modules, false)
+        }
+    }
+}
+
+fn validate_actor_module_entries(
+    manifest: &WasmManifest,
+    modules: &[ActorModuleRef],
+    strict_per_actor: bool,
+) -> io::Result<()> {
     let mut seen_actors: BTreeSet<usize> = BTreeSet::new();
-    for m in modules {
+    let mut wasm_sha_pins: BTreeMap<&str, &str> = BTreeMap::new();
+    for (order_idx, m) in modules.iter().enumerate() {
         validate_portable_manifest_path("runtime.actor_modules.wasm", &m.wasm)?;
         let clean_wasm = clean_rel_ref(&m.wasm);
         if !clean_wasm.ends_with(".wasm") {
@@ -1689,28 +1818,6 @@ pub(crate) fn validate_manifest_actor_modules(manifest: &WasmManifest) -> io::Re
                 ),
             ));
         }
-        if let Some(wir_rel) = m.wir.as_deref() {
-            validate_portable_manifest_path("runtime.actor_modules.wir", wir_rel)?;
-            let clean_wir = clean_rel_ref(wir_rel);
-            if !clean_wir.ends_with(".wir") {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "manifest.runtime.actor_modules wir path `{wir_rel}` must end with .wir"
-                    ),
-                ));
-            }
-            if let Some(art) = manifest.artifacts.get(clean_wir)
-                && !is_strict_sha256_hex(&art.sha256)
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "manifest.artifacts entry for actor_modules wir `{clean_wir}` has invalid SHA-256 digest"
-                    ),
-                ));
-            }
-        }
         if !is_strict_sha256_hex(&m.sha256) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -1719,6 +1826,18 @@ pub(crate) fn validate_manifest_actor_modules(manifest: &WasmManifest) -> io::Re
                     m.actor_idx
                 ),
             ));
+        }
+        if let Some(&prev_sha) = wasm_sha_pins.get(clean_wasm) {
+            if prev_sha != m.sha256 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "conflicting sha256 digests for shared actor module `{clean_wasm}` in manifest.runtime.actor_modules"
+                    ),
+                ));
+            }
+        } else {
+            wasm_sha_pins.insert(clean_wasm, m.sha256.as_str());
         }
         if !seen_actors.insert(m.actor_idx) {
             return Err(io::Error::new(
@@ -1735,6 +1854,15 @@ pub(crate) fn validate_manifest_actor_modules(manifest: &WasmManifest) -> io::Re
                 format!(
                     "actor_idx {} out of range in manifest.runtime.actor_modules (actor_count={})",
                     m.actor_idx, manifest.actor_count
+                ),
+            ));
+        }
+        if m.actor_idx != order_idx {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "manifest.runtime.actor_modules must have contiguous actor_idx 0..{}; expected {order_idx}, got {}",
+                    manifest.actor_count, m.actor_idx
                 ),
             ));
         }
@@ -1759,7 +1887,7 @@ pub(crate) fn validate_manifest_actor_modules(manifest: &WasmManifest) -> io::Re
             ));
         }
         if let Some(art) = manifest.artifacts.get(clean_wasm)
-            && art.sha256 != m.sha256
+            && (!is_strict_sha256_hex(&art.sha256) || art.sha256 != m.sha256)
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -1768,14 +1896,115 @@ pub(crate) fn validate_manifest_actor_modules(manifest: &WasmManifest) -> io::Re
                 ),
             ));
         }
+        if let Some(wir_rel) = m.wir.as_deref() {
+            validate_portable_manifest_path("runtime.actor_modules.wir", wir_rel)?;
+            let clean_wir = clean_rel_ref(wir_rel);
+            if !clean_wir.ends_with(".wir") {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "manifest.runtime.actor_modules wir path `{wir_rel}` must end with .wir"
+                    ),
+                ));
+            }
+            if strict_per_actor {
+                let Some(art) = manifest.artifacts.get(clean_wir) else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "missing manifest.artifacts SHA-256 entry for per-actor WIR slice `{clean_wir}`"
+                        ),
+                    ));
+                };
+                if !is_strict_sha256_hex(&art.sha256) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "manifest.artifacts entry for actor_modules wir `{clean_wir}` has invalid SHA-256 digest"
+                        ),
+                    ));
+                }
+            } else if let Some(art) = manifest.artifacts.get(clean_wir)
+                && !is_strict_sha256_hex(&art.sha256)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "manifest.artifacts entry for actor_modules wir `{clean_wir}` has invalid SHA-256 digest"
+                    ),
+                ));
+            }
+        } else if m.needs_wir {
+            if strict_per_actor {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "ACTOR_ISOLATION_MISMATCH: per_actor module actor_idx {} (`{}`) with needs_wir requires a portable wir slice path",
+                        m.actor_idx, m.actor_name
+                    ),
+                ));
+            } else if manifest
+                .runtime
+                .wir
+                .as_deref()
+                .map(clean_rel_ref)
+                .is_none_or(str::is_empty)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "incomplete legacy manifest: actor_modules[{}] (`{}`) requires WIR but neither m.wir nor runtime.wir is set",
+                        m.actor_idx, m.actor_name
+                    ),
+                ));
+            }
+        }
+    }
+    if modules.len() != manifest.actor_count {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "manifest.runtime.actor_modules length ({}) must equal manifest.actor_count ({})",
+                modules.len(),
+                manifest.actor_count
+            ),
+        ));
+    }
+    if !manifest.actor_names.is_empty() && manifest.actor_names.len() != manifest.actor_count {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "manifest.actor_names length ({}) must equal manifest.actor_count ({})",
+                manifest.actor_names.len(),
+                manifest.actor_count
+            ),
+        ));
     }
     Ok(())
 }
 
 /// Verifies that any loaded binary bytes matching a `manifest.runtime.actor_modules`
-/// entry match that entry's pinned SHA-256 digest (and that any per-actor `.wir`
-/// bytes pass `validate_wir_header` and match `manifest.artifacts` when present).
+/// entry match that entry's pinned SHA-256 digest, that every required per-actor
+/// `.wir` slice is present and passes `validate_wir_header` + `manifest.artifacts`
+/// digest checks, and that `per_actor`/`not_applicable` bundles carry no aggregate
+/// `wir_bytes`. Externally hosted `.wasm` binaries (absent from local `wasm_files`/
+/// `assets`) remain allowed here and are checked by `validate_http_runnable`.
 pub(crate) fn validate_bundle_actor_module_binaries(bundle: &SsrBundle) -> io::Result<()> {
+    let is_strict_per_actor = bundle.manifest.actor_isolation == Some(ActorIsolationMode::PerActor);
+    if is_strict_per_actor && bundle.wir_bytes.is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "ACTOR_ISOLATION_MISMATCH: per_actor bundle must not carry aggregate app.wir bytes",
+        ));
+    }
+    if bundle.manifest.actor_isolation == Some(ActorIsolationMode::NotApplicable)
+        && bundle.wir_bytes.is_some()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "ACTOR_ISOLATION_MISMATCH: not_applicable bundle must not carry aggregate app.wir bytes",
+        ));
+    }
     let Some(modules) = bundle.manifest.runtime.actor_modules.as_deref() else {
         return Ok(());
     };
@@ -1805,28 +2034,51 @@ pub(crate) fn validate_bundle_actor_module_binaries(bundle: &SsrBundle) -> io::R
                 .get(clean_wir)
                 .map(|a| a.bytes.as_slice())
                 .or_else(|| {
-                    bundle
-                        .manifest
-                        .runtime
-                        .wir
-                        .as_deref()
-                        .filter(|w| clean_rel_ref(w) == clean_wir)
-                        .and(bundle.wir_bytes.as_deref())
+                    (!is_strict_per_actor)
+                        .then(|| {
+                            bundle
+                                .manifest
+                                .runtime
+                                .wir
+                                .as_deref()
+                                .filter(|w| clean_rel_ref(w) == clean_wir)
+                                .and(bundle.wir_bytes.as_deref())
+                        })
+                        .flatten()
                 });
-            if let Some(bytes) = wir_bytes_opt {
-                validate_wir_header(bytes, bundle.manifest.value_profile)?;
-                if let Some(art) = bundle.manifest.artifacts.get(clean_wir) {
-                    let actual = sha256_hex(bytes);
-                    if actual != art.sha256 {
+            match wir_bytes_opt {
+                Some(bytes) => {
+                    validate_wir_header(bytes, bundle.manifest.value_profile)?;
+                    if let Some(art) = bundle.manifest.artifacts.get(clean_wir) {
+                        let actual = sha256_hex(bytes);
+                        if actual != art.sha256 {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!(
+                                    "actor_modules wir `{clean_wir}` SHA-256 mismatch against manifest.artifacts (expected {}, got {actual})",
+                                    art.sha256
+                                ),
+                            ));
+                        }
+                    } else if is_strict_per_actor {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
                             format!(
-                                "actor_modules wir `{clean_wir}` SHA-256 mismatch against manifest.artifacts (expected {}, got {actual})",
-                                art.sha256
+                                "missing manifest.artifacts SHA-256 entry for per-actor WIR slice `{clean_wir}`"
                             ),
                         ));
                     }
                 }
+                None if is_strict_per_actor || m.needs_wir => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "missing per-actor WIR slice `{clean_wir}` for actor {} (`{}`)",
+                            m.actor_idx, m.actor_name
+                        ),
+                    ));
+                }
+                None => {}
             }
         }
     }
@@ -2224,10 +2476,10 @@ impl SsrBundle {
         }
         if let Some(modules) = manifest.runtime.actor_modules.as_deref() {
             for m in modules {
-                let clean_wasm = m.wasm.trim_start_matches("./");
+                let clean_wasm = clean_rel_ref(&m.wasm);
                 if !wasm_files.contains_key(clean_wasm)
                     && !assets.contains_key(clean_wasm)
-                    && is_regular_non_symlink(&root.join(clean_wasm))
+                    && fs::symlink_metadata(root.join(clean_wasm)).is_ok()
                 {
                     let bytes = read_regular_bounded(&root, clean_wasm, MAX_ASSET_BYTES * 4)?;
                     assets.insert(
@@ -2240,9 +2492,7 @@ impl SsrBundle {
                 }
                 if let Some(wir_rel) = m.wir.as_deref() {
                     let clean_wir = clean_rel_ref(wir_rel);
-                    if !assets.contains_key(clean_wir)
-                        && is_regular_non_symlink(&root.join(clean_wir))
-                    {
+                    if !assets.contains_key(clean_wir) {
                         let bytes = read_regular_bounded(&root, clean_wir, MAX_ASSET_BYTES)?;
                         validate_wir_header(&bytes, manifest.value_profile)?;
                         assets.insert(
@@ -2392,14 +2642,33 @@ impl SsrBundle {
             .iter()
             .find(|(rel, _)| clean_rel_ref(rel) == swap_ref)
             .map(|(_, text)| text.clone());
-        let wir_bytes = manifest
-            .runtime
-            .wir
-            .as_ref()
-            .map(|_| bundle.app_wir.clone());
-        if let Some(ref wir) = wir_bytes {
-            validate_wir_header(wir, manifest.value_profile)?;
-        }
+        let wir_bytes = match manifest.runtime.wir.as_deref() {
+            Some(wir_rel) => {
+                let Some(ref wir) = bundle.app_wir else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "manifest declares runtime.wir `{wir_rel}` but WasmBundle.app_wir is absent"
+                        ),
+                    ));
+                };
+                validate_wir_header(wir, manifest.value_profile)?;
+                Some(wir.clone())
+            }
+            None => {
+                if matches!(
+                    manifest.actor_isolation,
+                    Some(ActorIsolationMode::PerActor | ActorIsolationMode::NotApplicable)
+                ) && bundle.app_wir.is_some()
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "ACTOR_ISOLATION_MISMATCH: WasmBundle.app_wir must be None when runtime.wir is absent in per_actor/not_applicable mode",
+                    ));
+                }
+                None
+            }
+        };
         let has_fonts = manifest
             .assets
             .values()
@@ -2471,18 +2740,22 @@ impl SsrBundle {
                 if m.needs_wir {
                     if let Some(wir_rel) = m.wir.as_deref() {
                         let clean_wir = clean_rel_ref(wir_rel);
-                        if !clean_wir.is_empty()
-                            && !self.assets.contains_key(clean_wir)
-                            && !(self.wir_bytes.is_some()
-                                && self
-                                    .manifest
-                                    .runtime
-                                    .wir
-                                    .as_deref()
-                                    .is_some_and(|w| clean_rel_ref(w) == clean_wir))
-                        {
+                        let has_slice = !clean_wir.is_empty()
+                            && (self.assets.contains_key(clean_wir)
+                                || (self.manifest.actor_isolation
+                                    != Some(ActorIsolationMode::PerActor)
+                                    && self.wir_bytes.is_some()
+                                    && self
+                                        .manifest
+                                        .runtime
+                                        .wir
+                                        .as_deref()
+                                        .is_some_and(|w| clean_rel_ref(w) == clean_wir)));
+                        if !has_slice {
                             missing.push(clean_wir.to_owned());
                         }
+                    } else if self.manifest.actor_isolation == Some(ActorIsolationMode::PerActor) {
+                        missing.push(format!("actor-{}.wir", m.actor_idx));
                     } else if self.wir_bytes.is_none() {
                         missing.push("app.wir".to_owned());
                     }
@@ -3927,7 +4200,8 @@ pub(crate) fn format_shell_chunk(
             out.push_str(&escape_attr(&format!("{asset_base}{broker_rel}")));
             out.push_str("\">");
         }
-        if modules.iter().any(|m| m.needs_wir && m.wir.is_none())
+        if manifest.actor_isolation != Some(ActorIsolationMode::PerActor)
+            && modules.iter().any(|m| m.needs_wir && m.wir.is_none())
             && let Some(wir_rel) = manifest
                 .runtime
                 .wir
@@ -7631,12 +7905,16 @@ where
 // ============================================================================
 
 pub(crate) fn is_option_b_per_actor(bundle: &SsrBundle) -> bool {
-    bundle
-        .manifest
-        .runtime
-        .actor_modules
-        .as_deref()
-        .is_some_and(|mods| !mods.is_empty())
+    match bundle.manifest.actor_isolation {
+        Some(ActorIsolationMode::PerActor) => true,
+        Some(ActorIsolationMode::Shared | ActorIsolationMode::NotApplicable) => false,
+        None => bundle
+            .manifest
+            .runtime
+            .actor_modules
+            .as_deref()
+            .is_some_and(|mods| !mods.is_empty()),
+    }
 }
 
 pub(crate) fn pre_encode_broker_relays(bundle: &SsrBundle) -> io::Result<Option<Vec<u8>>> {
@@ -8128,13 +8406,17 @@ impl OptionBActorPool {
                     .get(clean_wir)
                     .map(|a| a.bytes.as_slice())
                     .or_else(|| {
-                        bundle
-                            .manifest
-                            .runtime
-                            .wir
-                            .as_deref()
-                            .filter(|w| clean_rel_ref(w) == clean_wir)
-                            .and(bundle.wir_bytes.as_deref())
+                        (bundle.manifest.actor_isolation != Some(ActorIsolationMode::PerActor))
+                            .then(|| {
+                                bundle
+                                    .manifest
+                                    .runtime
+                                    .wir
+                                    .as_deref()
+                                    .filter(|w| clean_rel_ref(w) == clean_wir)
+                                    .and(bundle.wir_bytes.as_deref())
+                            })
+                            .flatten()
                     })
                 else {
                     return Err(io::Error::new(
@@ -8177,6 +8459,17 @@ impl OptionBActorPool {
                     return Err(io::Error::other(format!(
                         "actor[{i}] set_isolated_actor({i}) failed with rc={iso_rc}"
                     )));
+                }
+            } else if bundle.manifest.actor_isolation == Some(ActorIsolationMode::PerActor) {
+                if m.needs_wir || (cap_flags & CAP_NEEDS_WIR) != 0 {
+                    let _ = engine.dispose();
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "ACTOR_ISOLATION_MISMATCH: per_actor module actor[{i}] (`{}`) is missing per-actor WIR slice path",
+                            m.actor_name
+                        ),
+                    ));
                 }
             } else if (cap_flags & CAP_NEEDS_WIR) != 0 {
                 let Some(wir) = bundle.wir_bytes.as_deref() else {
@@ -9091,6 +9384,11 @@ where
     };
     if let Some(relay_bytes) = relay_init_owned.as_deref() {
         broker_sess.init_relays(relay_bytes)?;
+    } else if bundle.manifest.actor_isolation == Some(ActorIsolationMode::PerActor) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "ACTOR_ISOLATION_MISMATCH: per_actor mode requires manifest.relays",
+        ));
     }
 
     // 2. Instantiate fresh isolated per-actor engines (`aInst[0..N-1]`).
@@ -10968,6 +11266,11 @@ fn prerender_route_option_b(bundle: &SsrBundle, req: &SsrRequest) -> io::Result<
     let mut broker_sess = BrokerSession::initialize(&mut broker, bundle)?;
     if let Some(relay_bytes) = pre_encode_broker_relays(bundle)? {
         broker_sess.init_relays(&relay_bytes)?;
+    } else if bundle.manifest.actor_isolation == Some(ActorIsolationMode::PerActor) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "ACTOR_ISOLATION_MISMATCH: per_actor mode requires manifest.relays",
+        ));
     }
 
     // 2. Instantiate isolated per-actor engines (`aInst[0..N-1]`) verifying per-actor WIR digests.

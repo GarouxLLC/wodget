@@ -1242,7 +1242,7 @@ fn benchmark_ssr_streaming_vs_csr_and_classic() {
             ..WasmEmitOptions::default()
         };
         let csr = wodget::wasm::emit_with_options(&checked, Some(&policy), &csr_opts).unwrap();
-        let csr_app_bytes = csr.app_wir.len()
+        let csr_app_bytes = csr.app_wir.as_deref().map_or(0, <[u8]>::len)
             + csr.app_css.len()
             + csr.dom_shell_mjs.len()
             + csr.index_html.as_deref().map_or(0, str::len)
@@ -1260,7 +1260,7 @@ fn benchmark_ssr_streaming_vs_csr_and_classic() {
             .extra_text_files
             .get("stream-swap.mjs")
             .map_or(0, String::len);
-        let ssr_app_bytes = ssr.app_wir.len()
+        let ssr_app_bytes = ssr.app_wir.as_deref().map_or(0, <[u8]>::len)
             + ssr.app_css.len()
             + ssr.dom_shell_mjs.len()
             + ssr.index_html.as_deref().map_or(0, str::len)
@@ -1321,7 +1321,10 @@ fn benchmark_ssr_streaming_vs_csr_and_classic() {
             );
             w_map.insert(
                 "/app.wir".to_owned(),
-                ("application/octet-stream".to_owned(), csr.app_wir),
+                (
+                    "application/octet-stream".to_owned(),
+                    csr.app_wir.expect("shared csr app.wir"),
+                ),
             );
             w_map.insert(
                 "/actor_wasm_runtime_core.wasm".to_owned(),
@@ -1433,7 +1436,10 @@ fn benchmark_ssr_streaming_vs_csr_and_classic() {
     );
     st_csr_files.insert(
         "/app.wir".to_owned(),
-        ("application/octet-stream".to_owned(), st_csr.app_wir),
+        (
+            "application/octet-stream".to_owned(),
+            st_csr.app_wir.expect("shared st_csr app.wir"),
+        ),
     );
     st_csr_files.insert(
         "/actor_wasm_runtime_core.wasm".to_owned(),
@@ -7354,7 +7360,10 @@ app "Orders 4-Query Benchmark" {
         );
         m.insert(
             "/app.wir".to_owned(),
-            ("application/octet-stream", csr_wasm.app_wir.clone()),
+            (
+                "application/octet-stream",
+                csr_wasm.app_wir.clone().expect("shared bench csr app.wir"),
+            ),
         );
         for (name, bytes) in &csr_wasm.binary_files {
             let mime = if name.ends_with(".wasm") {

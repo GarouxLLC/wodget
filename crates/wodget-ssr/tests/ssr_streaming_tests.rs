@@ -735,6 +735,7 @@ fn http_server_headers_chunked_encoding_and_404_on_unknown_route() {
 #[test]
 fn option_b_precaution_p1_streams_without_wir_or_load_program() {
     let mut bundle = compile_catalog_bundle();
+    bundle.manifest.actor_isolation = None;
     bundle.manifest.runtime.wir = None;
     bundle.manifest.runtime.actor_wasm = "./app.wasm".to_owned();
     bundle.manifest.artifacts.remove("app.wir");
@@ -11398,7 +11399,12 @@ app "Round2 Neutral" {
         fs::write(tmp_dir.join("manifest.json"), &bad_manifest_json).unwrap();
         fs::write(tmp_dir.join("app.css"), &wasm_bundle.app_css).unwrap();
         fs::write(tmp_dir.join("dom-shell.mjs"), &wasm_bundle.dom_shell_mjs).unwrap();
-        fs::write(tmp_dir.join("app.wir"), &wasm_bundle.app_wir).unwrap();
+        if let Some(ref wir) = wasm_bundle.app_wir {
+            fs::write(tmp_dir.join("app.wir"), wir).unwrap();
+        }
+        for (name, bytes) in &wasm_bundle.binary_files {
+            fs::write(tmp_dir.join(name), bytes).unwrap();
+        }
         let load_res = SsrBundle::load_from_dir(&tmp_dir);
         let _ = fs::remove_dir_all(&tmp_dir);
         assert!(

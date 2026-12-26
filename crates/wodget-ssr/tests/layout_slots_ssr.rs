@@ -768,8 +768,16 @@ app "SurfacesOnlySSR" {
         ),
         "unexpected html: {html}"
     );
+    assert!(
+        bundle.wir_bytes.is_none(),
+        "default per_actor bundle must not carry aggregate app.wir"
+    );
     verify_hydration_bind_slot_roots(
-        bundle.wir_bytes.as_deref().expect("app.wir"),
+        bundle
+            .assets
+            .get("actor-0.wir")
+            .map(|a| a.bytes.as_slice())
+            .expect("actor-0.wir"),
         "wm-surf-only",
         &html,
         &[(0, "host_top", "panel"), (0, "host_side", "panel")],
@@ -1332,8 +1340,9 @@ fn p8_actor_modules_validation_and_http_allowlist() {
     let fake_actor_sha = sha256_hex(&fake_actor_wasm);
     let fake_broker_wasm = b"\0asm\x01\0\0\0broker-module".to_vec();
 
-    // 1. Valid `actor_modules` with matching digest, `manifest.artifacts`, and binary bytes.
+    // 1. Valid legacy (pre-4.5 `actor_isolation: None`) `actor_modules` with matching digest, `manifest.artifacts`, and binary bytes.
     let mut valid = base.clone();
+    valid.manifest.actor_isolation = None;
     valid.manifest.runtime.actor_modules = Some(vec![ActorModuleRef {
         actor_idx: 0,
         actor_name: "chrome".to_owned(),
@@ -1847,12 +1856,14 @@ fn p1_4_actor_modules_zero_actor_count_wir_suffix_header_and_digest_checks() {
             Profile::Uix1,
             &WasmEmitOptions {
                 enable_ssr: true,
+                per_actor_isolation: false,
                 ..WasmEmitOptions::default()
             },
         )
         .expect("compile multi-surface Stage 1 app");
-        let valid_wir = wasm.app_wir.clone();
+        let valid_wir = wasm.app_wir.clone().expect("shared app.wir");
         let valid_wir_sha = sha256_hex(&valid_wir);
+        wasm.manifest.actor_isolation = None;
         wasm.manifest.runtime.actor_modules = Some(vec![ActorModuleRef {
             actor_idx: 0,
             actor_name: "chrome".to_owned(),
@@ -1888,7 +1899,7 @@ fn p1_4_actor_modules_zero_actor_count_wir_suffix_header_and_digest_checks() {
     };
 
     let valid_wasm = make_valid_wasm();
-    let valid_wir = valid_wasm.app_wir.clone();
+    let valid_wir = valid_wasm.app_wir.clone().expect("shared app.wir");
 
     // 1. Valid per-actor `.wir` succeeds in `from_wasm_bundle` and HTTP allowlist serves it.
     let ssr_valid = SsrBundle::from_wasm_bundle(&valid_wasm)
