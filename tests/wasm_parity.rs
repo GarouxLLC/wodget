@@ -105,18 +105,53 @@ fn assert_clean_wasm_bundle_dir(name: &str, out_dir: &Path) -> WasmManifest {
         "{name}: ses.js must not be emitted"
     );
 
-    let wir = fs::read(out_dir.join("app.wir")).expect("app.wir");
-    assert!(wir.len() > 16, "{name}: app.wir too small");
-    assert_eq!(&wir[..4], WIR_MAGIC, "{name}: bad WIR1 magic");
-    let wir_ver = u32::from_le_bytes(wir[4..8].try_into().unwrap());
-    assert!(
-        matches!(
-            wir_ver,
-            WIR_VERSION | wodget::wasm::ir_encode::WIR_CAP_TABLE_VERSION
-        ),
-        "{name}: expected WIR v{WIR_VERSION} or v{}, got v{wir_ver}",
-        wodget::wasm::ir_encode::WIR_CAP_TABLE_VERSION
-    );
+    let manifest_text = fs::read_to_string(out_dir.join("manifest.json")).expect("manifest.json");
+    let manifest: WasmManifest =
+        serde_json::from_str(&manifest_text).expect("valid WasmManifest JSON");
+    assert!(!manifest.ses_required, "{name}: ses_required must be false");
+
+    let wir_paths: Vec<String> = if let Some(modules) = &manifest.runtime.actor_modules {
+        assert!(
+            !out_dir.join("app.wir").exists(),
+            "{name}: per-actor bundle must not emit aggregate app.wir"
+        );
+        modules
+            .iter()
+            .map(|m| {
+                m.wir
+                    .as_deref()
+                    .expect("actor module wir path")
+                    .trim_start_matches("./")
+                    .to_owned()
+            })
+            .collect()
+    } else {
+        vec!["app.wir".to_owned()]
+    };
+    let mut wir_ver = None;
+    for rel in &wir_paths {
+        let wir = fs::read(out_dir.join(rel)).unwrap_or_else(|e| panic!("{name}: {rel}: {e}"));
+        assert!(wir.len() > 16, "{name}: {rel} too small");
+        assert_eq!(&wir[..4], WIR_MAGIC, "{name}: {rel} bad WIR1 magic");
+        let v = u32::from_le_bytes(wir[4..8].try_into().unwrap());
+        assert!(
+            matches!(
+                v,
+                WIR_VERSION
+                    | wodget::wasm::ir_encode::WIR_CAP_TABLE_VERSION
+                    | wodget::wasm::ir_encode::WIR_LAYOUT_VERSION
+                    | wodget::wasm::ir_encode::WIR_STORE_SCHEMA_VERSION
+            ),
+            "{name}: unexpected WIR v{v} in {rel}"
+        );
+        if let Some(prev) = wir_ver {
+            assert_eq!(prev, v, "{name}: mismatched WIR versions across slices");
+        }
+        wir_ver = Some(v);
+    }
+    if let Some(v) = wir_ver {
+        assert_eq!(manifest.wir_version, v);
+    }
 
     let shell = fs::read_to_string(out_dir.join("dom-shell.mjs")).expect("dom-shell.mjs");
     let shell_code = strip_js_comments(&shell);
@@ -136,14 +171,18 @@ fn assert_clean_wasm_bundle_dir(name: &str, out_dir: &Path) -> WasmManifest {
         );
     }
 
-    let manifest_text = fs::read_to_string(out_dir.join("manifest.json")).expect("manifest.json");
-    let manifest: WasmManifest =
-        serde_json::from_str(&manifest_text).expect("valid WasmManifest JSON");
-    assert!(!manifest.ses_required, "{name}: ses_required must be false");
-    assert_eq!(manifest.wir_version, wir_ver);
-
     for (rel, digest_entry) in &manifest.artifacts {
-        let disk_bytes = fs::read(out_dir.join(rel))
+        assert_eq!(
+            digest_entry.sha256.len(),
+            64,
+            "{name}: {rel} must have 64-hex sha256"
+        );
+        let disk_path = out_dir.join(rel);
+        if rel.ends_with(".wasm") && !disk_path.exists() {
+            // Externally hosted runtime catalog entry (no --runtime-dir).
+            continue;
+        }
+        let disk_bytes = fs::read(&disk_path)
             .unwrap_or_else(|e| panic!("{name}: missing manifest artifact {rel}: {e}"));
         assert_eq!(
             disk_bytes.len(),

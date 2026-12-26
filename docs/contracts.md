@@ -1086,7 +1086,32 @@ Stage 4.5 default across API and CLI, with explicit `--no-per-actor-isolation` /
 `per_actor_isolation: false` opt-out retaining backwards-compatible shared-VM
 emission; all guarantees remain conditional on `W-A1..W-A5`):
 
-- **Per-actor WIR slicing & isolated actor ABI (`src/backends/wasm/{ir_encode,manifest,bundle,mod}.rs`, `crates/actor-wasm-runtime/`):**
+- **Per-actor WIR slicing, runtime catalog & isolated actor ABI (`src/backends/wasm/{ir_encode,manifest,bundle,mod}.rs`, `crates/actor-wasm-runtime/`, `crates/wodget-wasm/`, `src/server.rs`, `site/`):**
+  - `WasmManifest.actor_isolation` records the explicit mode (`per_actor`,
+    `shared`, or `not_applicable` for zero-actor bundles; kept independent of
+    `fetch_profile`, `runtime_profile`, and `flow_contract`). In `per_actor`
+    mode (the Stage 4.5 default across API, CLI, and browser compiler
+    `crates/wodget-wasm/`), aggregate `app.wir` encoding is skipped completely
+    (`WasmBundle.app_wir = None`, `manifest.runtime.wir = None`, no `app.wir`
+    artifact or preload), WIR version and value profile are derived and
+    cross-checked across actual `actor-{0..N-1}.wir` slice headers
+    (`WASM_SLICE_HEADER` on mismatch), and `WasmBundle::write_to` cleans stale
+    compiler-owned `app.wir` / `actor-*.wir` files while preserving unrelated
+    files. Explicit opt-out (`per_actor_isolation = false` /
+    `--no-per-actor-isolation`) emits `app.wir` plus one structured
+    `WASM_SHARED_ACTOR_VM` warning; value-bearing or conflicting flags and
+    non-WASM/discover uses are rejected fail-closed.
+  - Runtime provisioning (`--runtime-dir` or versioned `RuntimeCatalog` /
+    `RuntimeCatalog::builtin()`) binds every `actor_modules[i].sha256` and
+    distinct runtime artifact entry to a real 64-hex SHA-256 digest (supporting
+    compatible full-over-core fallback with consistent URL + digest updates,
+    failing closed with `WASM_RUNTIME_MISSING` / `WASM_RUNTIME_INVALID` /
+    `WASM_RUNTIME_PIN_CONFLICT`, and never emitting empty hashes or implicitly
+    downgrading to shared mode). Local serving (`src/server.rs`), `wodget-ssr`
+    (`http.rs`, `stream.rs`, `async_stream.rs`, `prerender_route`), and the
+    `site/` builder + playground enumerate manifest-declared portable `.wir`
+    slices and actor-indexed prerendered replay envelopes without requiring
+    `app.wir`.
   - `encode_actor_slice` / `slice_program_for_actor` emit single-actor `WIR1`
     v12 slices (`actor-{i}.wir`) containing only Actor `i`'s state, views,
     resources, actions, reachable functions/scalars, and read stores/operations

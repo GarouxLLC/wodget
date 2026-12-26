@@ -870,12 +870,13 @@ fn sankey_wasm_layout_compiles_confined_local_only_zero_app_js_and_zero_ses() {
         Observation::Returned { .. }
     ));
 
-    // 6. Verify writing bundle to disk emits zero app.js / ses.js and matching artifact digests.
+    // 6. Verify writing bundle to disk emits zero app.js / ses.js / app.wir and matching slice digests.
     let out_dir = unique_temp_dir("sankey-bundle");
     bundle.write_to(&out_dir).unwrap();
     assert!(!out_dir.join("app.js").exists());
     assert!(!out_dir.join("ses.js").exists());
-    assert!(out_dir.join("app.wir").is_file());
+    assert!(!out_dir.join("app.wir").exists());
+    assert!(out_dir.join("actor-0.wir").is_file());
     assert!(out_dir.join("app.css").is_file());
     assert!(out_dir.join("dom-shell.mjs").is_file());
     assert!(out_dir.join("manifest.json").is_file());
