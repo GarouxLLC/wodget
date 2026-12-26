@@ -74,7 +74,11 @@
         "crates/wodget-ssr/src/async_stream.rs",
         "crates/wodget-ssr/tests/ssr_streaming_tests.rs",
         "crates/wodget-ssr/tests/option_b_differential.rs",
+        "crates/wodget-ssr/tests/layout_slots_ssr.rs",
+        "crates/wodget-ssr/tests/differential_parity.rs",
+        "src/main.rs",
         "tests/wasm_actor_isolation.rs",
+        "tests/wasm_ssr_cli.rs",
         "verification/actor-fetch/runtime-sources.json",
         "src/providers/neutral/fetch_profile/sources.rs"
       ]

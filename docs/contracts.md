@@ -1077,12 +1077,14 @@ Wasmtime, or production-security claim follows:
 
 ## STAGE-4-OPTION-B-RUNTIME
 
-Stage 4 implements the Option B per-actor isolated WebAssembly runtime rollout,
-bounded cross-actor `B06`/`B07` relay routing through the Verus-verified
-`CheckedRelayRouter` (`AI-05`/`AI-06`), per-actor SSR streaming + boundary
-replay (`data-wodget-replay="a{r}"`), and the differential oracle suite (with
-`WasmEmitOptions::per_actor_isolation = false` as the backwards-compatible
-default during rollout; all guarantees remain conditional on `W-A1..W-A5`):
+Stage 4 / 4.5 implements and enables by default the Option B per-actor isolated
+WebAssembly runtime, bounded cross-actor `B06`/`B07` relay routing through the
+Verus-verified `CheckedRelayRouter` (`AI-05`/`AI-06`), per-actor SSR streaming +
+prerendering + boundary replay (`data-wodget-replay="a{r}"`), and the
+differential oracle suite (`WasmEmitOptions::per_actor_isolation = true` is the
+Stage 4.5 default across API and CLI, with explicit `--no-per-actor-isolation` /
+`per_actor_isolation: false` opt-out retaining backwards-compatible shared-VM
+emission; all guarantees remain conditional on `W-A1..W-A5`):
 
 - **Per-actor WIR slicing & isolated actor ABI (`src/backends/wasm/{ir_encode,manifest,bundle,mod}.rs`, `crates/actor-wasm-runtime/`):**
   - `encode_actor_slice` / `slice_program_for_actor` emit single-actor `WIR1`
@@ -1163,19 +1165,22 @@ default during rollout; all guarantees remain conditional on `W-A1..W-A5`):
     and delivering admitted updates atomically per recipient via
     `actor_deliver_store_update_batch` with per-recipient fault retirement.
   - `wodget-ssr` instantiates fresh per-request per-actor engines (`aInst[0..N-1]`)
-    for Option B bundles in both `stream_page` and `stream_page_async` (while
-    `prerender_route` fails closed with `Unsupported`), groups SSR `B06` writes
-    strictly by `(writer_idx, tx_id)`, admits each transaction atomically
-    through `CheckedRelayRouter::route_store_write_batch` (retiring the writer
-    on denial with zero partial delivery or broker consumption) + `FM-08`
-    `admit_ssr_replay_store_entry`, shares `Arc<str>` payloads and encodes
-    borrowed `StoreUpdateRef` slices into a bounded reusable `wire_scratch`
-    buffer, enforces unified per-actor (`MAX_ACTOR_REPLAY_STEPS = 1024`),
-    aggregate (`MAX_SSR_REPLAY_STEPS = 16_384`), and exact HTML-script-escaped
-    serialized byte limits (including envelope framing, commas, and
-    `store_revisions` deltas) BEFORE fan-out delivery, and emits prefix-scoped
-    per-actor replay scripts (`data-wodget-replay="a{r}"`) with optional
-    `tx_id` and `relay_batch` grouping.
+    for Option B bundles across `stream_page`, `stream_page_async`,
+    `stream_page_prepared_async`, and `prerender_route` (which populates
+    isolated `PrerenderedPage::per_actor_replay_json` per actor with
+    `replay_json: None` and supports `history_watch` + atomic `B06` relays),
+    groups SSR `B06` writes strictly by `(writer_idx, tx_id)`, admits each
+    transaction atomically through `CheckedRelayRouter::route_store_write_batch`
+    (retiring the writer on denial with zero partial delivery or broker
+    consumption) + `FM-08` `admit_ssr_replay_store_entry`, shares `Arc<str>`
+    payloads and encodes borrowed `StoreUpdateRef` slices into a bounded
+    reusable `wire_scratch` buffer, enforces unified per-actor
+    (`MAX_ACTOR_REPLAY_STEPS = 1024`), aggregate (`MAX_SSR_REPLAY_STEPS =
+    16_384`), and exact HTML-script-escaped serialized byte limits (including
+    envelope framing, commas, and `store_revisions` deltas) BEFORE fan-out
+    delivery, and emits prefix-scoped per-actor replay scripts
+    (`data-wodget-replay="a{r}"`) with optional `tx_id` and `relay_batch`
+    grouping.
   - Differential parity and live Chromium E2E tests live in
     `crates/wodget-ssr/tests/option_b_differential.rs`.
 
