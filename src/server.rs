@@ -135,150 +135,157 @@ fn serve_mode(
         None
     };
     let directory = directory.canonicalize()?;
-    let assets = crate::assets::delivery::capture(&directory)?;
-    let wasm_manifest_file = directory.join("manifest.json");
-    let wasm_bundle = (is_regular_non_symlink(&directory.join("dom-shell.mjs"))
-        || is_regular_non_symlink(&wasm_manifest_file))
-        && !directory.join("app.js").is_file();
-    #[derive(serde::Deserialize)]
-    struct WasmServeActorModule {
-        #[serde(default)]
-        wir: Option<String>,
-    }
-    #[derive(serde::Deserialize)]
-    struct WasmServeRuntime {
-        #[serde(default)]
-        wir: Option<String>,
-        #[serde(default)]
-        actor_modules: Option<Vec<WasmServeActorModule>>,
-    }
-    #[derive(serde::Deserialize)]
-    struct WasmServeManifest {
-        #[serde(default)]
-        base_path: Option<String>,
-        #[serde(default)]
-        navigation_routes: Vec<crate::web::navigation::Plan>,
-        #[serde(default)]
-        origins: std::collections::BTreeMap<String, usize>,
-        #[serde(default)]
-        img_origins: Vec<String>,
-        #[serde(default)]
-        artifacts: std::collections::BTreeMap<String, serde_json::Value>,
-        #[serde(default)]
-        runtime: Option<WasmServeRuntime>,
-    }
-    let wasm_manifest = if wasm_bundle && is_regular_non_symlink(&wasm_manifest_file) {
-        let mut bytes = Vec::new();
-        fs::File::open(&wasm_manifest_file)?
-            .take(2_000_001)
-            .read_to_end(&mut bytes)?;
-        if bytes.len() > 2_000_000 {
-            return Err(std::io::Error::other("wasm manifest too large"));
-        }
-        Some(serde_json::from_slice::<WasmServeManifest>(&bytes).map_err(std::io::Error::other)?)
-    } else {
-        None
-    };
-    let wasm_csp = if wasm_bundle {
-        let has_fonts = assets.values().any(|asset| asset.mime.starts_with("font/"));
-        let empty_origins = std::collections::BTreeMap::new();
-        let origins = wasm_manifest
-            .as_ref()
-            .map(|manifest| &manifest.origins)
-            .unwrap_or(&empty_origins);
-        let img_origins = wasm_manifest
-            .as_ref()
-            .map(|manifest| manifest.img_origins.as_slice())
-            .unwrap_or(&[]);
-        Some(build_wasm_csp(has_fonts, origins, img_origins)?)
-    } else {
-        None
-    };
-    let application = directory.join("application.json");
-    let base = if application.exists() {
+    let (assets, wasm_csp, base, wir_files, routes) = {
+        let _bundle_lock = crate::backends::wasm::acquire_bundle_read_lock(&directory)?;
+        let assets = crate::assets::delivery::capture(&directory)?;
+        let wasm_manifest_file = directory.join("manifest.json");
+        let wasm_bundle = (is_regular_non_symlink(&directory.join("dom-shell.mjs"))
+            || is_regular_non_symlink(&wasm_manifest_file))
+            && !directory.join("app.js").is_file();
         #[derive(serde::Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Application {
-            schema_version: u32,
-            base: String,
+        struct WasmServeActorModule {
+            #[serde(default)]
+            wir: Option<String>,
         }
-        let mut bytes = vec![];
-        fs::File::open(application)?
-            .take(2049)
-            .read_to_end(&mut bytes)?;
-        if bytes.len() > 2048 {
-            return Err(std::io::Error::other("application manifest too large"));
+        #[derive(serde::Deserialize)]
+        struct WasmServeRuntime {
+            #[serde(default)]
+            wir: Option<String>,
+            #[serde(default)]
+            actor_modules: Option<Vec<WasmServeActorModule>>,
         }
-        let application: Application =
-            serde_json::from_slice(&bytes).map_err(std::io::Error::other)?;
-        if application.schema_version != 1 {
-            return Err(std::io::Error::other("unsupported application manifest"));
+        #[derive(serde::Deserialize)]
+        struct WasmServeManifest {
+            #[serde(default)]
+            base_path: Option<String>,
+            #[serde(default)]
+            navigation_routes: Vec<crate::web::navigation::Plan>,
+            #[serde(default)]
+            origins: std::collections::BTreeMap<String, usize>,
+            #[serde(default)]
+            img_origins: Vec<String>,
+            #[serde(default)]
+            artifacts: std::collections::BTreeMap<String, serde_json::Value>,
+            #[serde(default)]
+            runtime: Option<WasmServeRuntime>,
         }
-        crate::web::ApplicationBase::parse(&application.base).map_err(std::io::Error::other)?
-    } else if let Some(base_path) = wasm_manifest
-        .as_ref()
-        .and_then(|manifest| manifest.base_path.as_deref())
-    {
-        crate::web::ApplicationBase::parse(base_path).map_err(std::io::Error::other)?
-    } else {
-        crate::web::ApplicationBase::default()
-    };
-    let feature_file = directory.join("features.json");
-    if feature_file.exists() {
-        let mut bytes = Vec::new();
-        fs::File::open(feature_file)?
-            .take(16_385)
-            .read_to_end(&mut bytes)?;
-        if bytes.len() > 16_384 {
-            return Err(std::io::Error::other(
-                "UIX_PROFILE: feature manifest too large",
-            ));
-        }
-        let features: crate::web::profile::Features =
-            serde_json::from_slice(&bytes).map_err(std::io::Error::other)?;
-        features.validate().map_err(std::io::Error::other)?;
-    }
-    // Only compiler-emitted route shapes receive the document fallback. Never
-    // reinterpret an arbitrary URL as a local filesystem path.
-    let wir_files = wasm_manifest.as_ref().map(|manifest| {
-        let mut declared = std::collections::BTreeSet::new();
-        let mut record = |raw: &str| {
-            let cleaned = raw.trim_start_matches("./");
-            if crate::artifacts::portable_path(cleaned)
-                && safe_root_wir_filename(&format!("/{cleaned}")).is_some()
-            {
-                declared.insert(cleaned.to_owned());
+        let wasm_manifest = if wasm_bundle && is_regular_non_symlink(&wasm_manifest_file) {
+            let mut bytes = Vec::new();
+            fs::File::open(&wasm_manifest_file)?
+                .take(2_000_001)
+                .read_to_end(&mut bytes)?;
+            if bytes.len() > 2_000_000 {
+                return Err(std::io::Error::other("wasm manifest too large"));
             }
+            Some(
+                serde_json::from_slice::<WasmServeManifest>(&bytes)
+                    .map_err(std::io::Error::other)?,
+            )
+        } else {
+            None
         };
-        for key in manifest.artifacts.keys() {
-            if key.ends_with(".wir") {
-                record(key);
+        let wasm_csp = if wasm_bundle {
+            let has_fonts = assets.values().any(|asset| asset.mime.starts_with("font/"));
+            let empty_origins = std::collections::BTreeMap::new();
+            let origins = wasm_manifest
+                .as_ref()
+                .map(|manifest| &manifest.origins)
+                .unwrap_or(&empty_origins);
+            let img_origins = wasm_manifest
+                .as_ref()
+                .map(|manifest| manifest.img_origins.as_slice())
+                .unwrap_or(&[]);
+            Some(build_wasm_csp(has_fonts, origins, img_origins)?)
+        } else {
+            None
+        };
+        let application = directory.join("application.json");
+        let base = if application.exists() {
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Application {
+                schema_version: u32,
+                base: String,
             }
+            let mut bytes = vec![];
+            fs::File::open(application)?
+                .take(2049)
+                .read_to_end(&mut bytes)?;
+            if bytes.len() > 2048 {
+                return Err(std::io::Error::other("application manifest too large"));
+            }
+            let application: Application =
+                serde_json::from_slice(&bytes).map_err(std::io::Error::other)?;
+            if application.schema_version != 1 {
+                return Err(std::io::Error::other("unsupported application manifest"));
+            }
+            crate::web::ApplicationBase::parse(&application.base).map_err(std::io::Error::other)?
+        } else if let Some(base_path) = wasm_manifest
+            .as_ref()
+            .and_then(|manifest| manifest.base_path.as_deref())
+        {
+            crate::web::ApplicationBase::parse(base_path).map_err(std::io::Error::other)?
+        } else {
+            crate::web::ApplicationBase::default()
+        };
+        let feature_file = directory.join("features.json");
+        if feature_file.exists() {
+            let mut bytes = Vec::new();
+            fs::File::open(feature_file)?
+                .take(16_385)
+                .read_to_end(&mut bytes)?;
+            if bytes.len() > 16_384 {
+                return Err(std::io::Error::other(
+                    "UIX_PROFILE: feature manifest too large",
+                ));
+            }
+            let features: crate::web::profile::Features =
+                serde_json::from_slice(&bytes).map_err(std::io::Error::other)?;
+            features.validate().map_err(std::io::Error::other)?;
         }
-        if let Some(rt) = &manifest.runtime {
-            if let Some(wir) = rt.wir.as_deref() {
-                record(wir);
+        // Only compiler-emitted route shapes receive the document fallback. Never
+        // reinterpret an arbitrary URL as a local filesystem path.
+        let wir_files = wasm_manifest.as_ref().map(|manifest| {
+            let mut declared = std::collections::BTreeSet::new();
+            let mut record = |raw: &str| {
+                let cleaned = raw.trim_start_matches("./");
+                if crate::artifacts::portable_path(cleaned)
+                    && safe_root_wir_filename(&format!("/{cleaned}")).is_some()
+                {
+                    declared.insert(cleaned.to_owned());
+                }
+            };
+            for key in manifest.artifacts.keys() {
+                if key.ends_with(".wir") {
+                    record(key);
+                }
             }
-            if let Some(mods) = &rt.actor_modules {
-                for m in mods {
-                    if let Some(wir) = m.wir.as_deref() {
-                        record(wir);
+            if let Some(rt) = &manifest.runtime {
+                if let Some(wir) = rt.wir.as_deref() {
+                    record(wir);
+                }
+                if let Some(mods) = &rt.actor_modules {
+                    for m in mods {
+                        if let Some(wir) = m.wir.as_deref() {
+                            record(wir);
+                        }
                     }
                 }
             }
-        }
-        declared
-    });
-    let route_file = directory.join("routes.json");
-    let routes: Vec<crate::web::navigation::Plan> = if route_file.is_file() {
-        if fs::metadata(&route_file)?.len() > 2_000_000 {
-            return Err(std::io::Error::other("route manifest too large"));
-        }
-        serde_json::from_slice(&fs::read(route_file)?).map_err(std::io::Error::other)?
-    } else if let Some(manifest) = wasm_manifest {
-        manifest.navigation_routes
-    } else {
-        vec![]
+            declared
+        });
+        let route_file = directory.join("routes.json");
+        let routes: Vec<crate::web::navigation::Plan> = if route_file.is_file() {
+            if fs::metadata(&route_file)?.len() > 2_000_000 {
+                return Err(std::io::Error::other("route manifest too large"));
+            }
+            serde_json::from_slice(&fs::read(route_file)?).map_err(std::io::Error::other)?
+        } else if let Some(manifest) = wasm_manifest.as_ref() {
+            manifest.navigation_routes.clone()
+        } else {
+            vec![]
+        };
+        (assets, wasm_csp, base, wir_files, routes)
     };
     let port = listener.local_addr()?.port();
     if let Some(name) = announce {
@@ -550,9 +557,15 @@ fn handle(mut stream: TcpStream, state: Arc<ServeState>) -> std::io::Result<()> 
     }
     if let Some(wasm_file) = safe_root_wasm_filename(path) {
         let full = directory.join(wasm_file);
-        if is_regular_non_symlink(&full)
-            && let Ok(body) = fs::read(full)
-        {
+        let body = {
+            let _lock = crate::backends::wasm::acquire_bundle_read_lock(directory)?;
+            if is_regular_non_symlink(&full) {
+                fs::read(full).ok()
+            } else {
+                None
+            }
+        };
+        if let Some(body) = body {
             return response_with_csp(
                 &mut stream,
                 "200 OK",
@@ -576,10 +589,17 @@ fn handle(mut stream: TcpStream, state: Arc<ServeState>) -> std::io::Result<()> 
             .as_ref()
             .is_none_or(|declared| declared.contains(wir_file));
         let full = directory.join(wir_file);
-        if allowed
-            && is_regular_non_symlink(&full)
-            && let Ok(body) = fs::read(full)
-        {
+        let body = if allowed {
+            let _lock = crate::backends::wasm::acquire_bundle_read_lock(directory)?;
+            if is_regular_non_symlink(&full) {
+                fs::read(full).ok()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(body) = body {
             return response_with_csp(
                 &mut stream,
                 "200 OK",
@@ -629,17 +649,16 @@ fn handle(mut stream: TcpStream, state: Arc<ServeState>) -> std::io::Result<()> 
         }
     };
     let full = directory.join(file);
-    if reject_symlink && !is_regular_non_symlink(&full) {
-        return response(
-            &mut stream,
-            "404 Not Found",
-            "text/plain",
-            b"Not found",
-            method == "HEAD",
-        );
-    }
-    match fs::read(full) {
-        Ok(body) => response_with_csp(
+    let read_result = {
+        let _lock = crate::backends::wasm::acquire_bundle_read_lock(directory)?;
+        if reject_symlink && !is_regular_non_symlink(&full) {
+            None
+        } else {
+            fs::read(full).ok()
+        }
+    };
+    match read_result {
+        Some(body) => response_with_csp(
             &mut stream,
             "200 OK",
             mime,
@@ -647,7 +666,7 @@ fn handle(mut stream: TcpStream, state: Arc<ServeState>) -> std::io::Result<()> 
             method == "HEAD",
             wasm_csp,
         ),
-        Err(_) => response(
+        None => response(
             &mut stream,
             "404 Not Found",
             "text/plain",

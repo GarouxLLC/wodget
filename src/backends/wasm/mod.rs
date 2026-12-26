@@ -18,8 +18,9 @@ pub mod ir_encode;
 pub mod manifest;
 
 pub use bundle::{
-    WasmBundle, WasmEmitOptions, emit_bundle, emit_bundle_with_approval, emit_css, emit_index_html,
-    emit_stream_swap_mjs, emit_stream_swap_mjs_with_options, escape_json_for_html_script,
+    BundleReadLock, PublishOutcome, WasmBundle, WasmEmitOptions, acquire_bundle_read_lock,
+    emit_bundle, emit_bundle_with_approval, emit_css, emit_index_html, emit_stream_swap_mjs,
+    emit_stream_swap_mjs_with_options, escape_json_for_html_script,
 };
 pub use dom_shell::DomShellFeatures;
 pub use ir_encode::{
@@ -27,16 +28,17 @@ pub use ir_encode::{
     encode_checked, encode_program, encode_wir,
 };
 pub use manifest::{
-    ActorGrantEntry, ActorIsolationMode, ActorModuleRef, ArtifactDigest, CapabilityBindingEntry,
-    CapabilityManifest, DEFAULT_MAX_RELAY_PASSES, DerivedBroker, FlowContractManifest,
-    HostOpConfig, LayoutManifestNode, MANIFEST_SCHEMA_VERSION, NeutralResponseCompletion,
-    NeutralResponseRule, NeutralStreamLimits, QueryParamSpec, RELAY_KIND_INVALIDATION,
-    RELAY_KIND_STORE, RUNTIME_ABI_VERSION, RUNTIME_CATALOG_SCHEMA_VERSION, RelayFlowEdge,
-    RelayInvalidationEdge, RelayManifest, RelayStoreReadGrant, RelayStoreWriteGrant, RouteRule,
-    RuntimeCatalog, RuntimeCatalogEntry, RuntimeRefs, SurfaceManifestEntry, WasmManifest,
-    WireBodyPlan, WireFieldRule, WireGrant, WireParamMapping, WirePlan, WireRequestPlan,
-    WireResponseRule, actor_needs_doc_engine, derive_broker, derive_broker_with_neutral,
-    derive_relay_manifest, render_layout_html,
+    ACTOR_CAP_DOC_ENGINE, ACTOR_CAP_HYDRATE, ACTOR_CAP_ISOLATED_BIND, ACTOR_CAP_NEEDS_WIR,
+    ACTOR_CAP_SSR_HTML, ActorGrantEntry, ActorIsolationMode, ActorModuleRef, ArtifactDigest,
+    CapabilityBindingEntry, CapabilityManifest, DEFAULT_MAX_RELAY_PASSES, DerivedBroker,
+    FlowContractManifest, HostOpConfig, LayoutManifestNode, MANIFEST_SCHEMA_VERSION,
+    NeutralResponseCompletion, NeutralResponseRule, NeutralStreamLimits, QueryParamSpec,
+    RELAY_KIND_INVALIDATION, RELAY_KIND_STORE, RUNTIME_ABI_VERSION, RUNTIME_CATALOG_SCHEMA_VERSION,
+    RelayFlowEdge, RelayInvalidationEdge, RelayManifest, RelayStoreReadGrant, RelayStoreWriteGrant,
+    RouteRule, RuntimeCatalog, RuntimeCatalogEntry, RuntimeRefs, SurfaceManifestEntry,
+    WasmManifest, WireBodyPlan, WireFieldRule, WireGrant, WireParamMapping, WirePlan,
+    WireRequestPlan, WireResponseRule, actor_needs_doc_engine, compute_required_capabilities,
+    derive_broker, derive_broker_with_neutral, derive_relay_manifest, render_layout_html,
 };
 
 use crate::{
@@ -293,6 +295,7 @@ pub fn compile_wasm_neutral_linked_with_contract(
     bundle
         .extra_text_files
         .insert("modules.json".to_owned(), modules_json);
+    bundle.refresh_published_files();
     bundle.manifest_json =
         serde_json::to_string_pretty(&bundle.manifest).map_err(|e| ContractFailure {
             diagnostic: Diagnostic::new("WASM_MANIFEST", e.to_string(), 0, 0),
@@ -368,6 +371,7 @@ pub fn compile_wasm_linked(
     bundle
         .extra_text_files
         .insert("modules.json".to_owned(), modules_json);
+    bundle.refresh_published_files();
     bundle.manifest_json =
         serde_json::to_string_pretty(&bundle.manifest).map_err(|e| ContractFailure {
             diagnostic: Diagnostic::new("WASM_MANIFEST", e.to_string(), 0, 0),

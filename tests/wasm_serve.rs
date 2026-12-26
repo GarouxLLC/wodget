@@ -1128,3 +1128,102 @@ fn ssr_enabled_wasm_bundle_serves_stream_swap_with_strict_csp_and_rejects_symlin
     let _ = fs::remove_dir_all(&bundle_dir);
     let _ = fs::remove_dir_all(&outside_dir);
 }
+
+#[test]
+fn serve_coordinates_with_concurrent_bundle_rebuilds_via_bundle_read_lock() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let policy = Policy::from_json(
+        r#"{
+  "schema_version": 3,
+  "data": {},
+  "capabilities": {},
+  "operations": {},
+  "providers": {},
+  "records": {},
+  "actors": { "solo": { "reads": [], "uses": [] } }
+}"#,
+    )
+    .unwrap();
+    let gen1 = Arc::new(
+        compile_wasm(
+            r#"app "ServeConcGen1" { layout workspace; actor solo { state v: text = "gen1"; view { <p>{v}</p> } } }"#,
+            &policy,
+            Profile::Legacy,
+            &WasmEmitOptions::default(),
+        )
+        .unwrap(),
+    );
+    let gen2 = Arc::new(
+        compile_wasm(
+            r#"app "ServeConcGen2" { layout workspace; actor solo { state v: text = "gen2-updated"; view { <p>{v}</p> } } }"#,
+            &policy,
+            Profile::Legacy,
+            &WasmEmitOptions::default(),
+        )
+        .unwrap(),
+    );
+
+    let g1_wir_sha = sha256_hex(&gen1.binary_files["actor-0.wir"]);
+    let g2_wir_sha = sha256_hex(&gen2.binary_files["actor-0.wir"]);
+
+    let bundle_dir = unique_temp_dir("serve-concurrent-rebuild");
+    gen1.write_to(&bundle_dir).unwrap();
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let served_dir = bundle_dir.clone();
+    thread::spawn(move || {
+        let _ = server::serve_listener(served_dir, listener);
+    });
+
+    let done = Arc::new(AtomicBool::new(false));
+    let writer_dir = bundle_dir.clone();
+    let w_done = Arc::clone(&done);
+    let w_gen1 = Arc::clone(&gen1);
+    let w_gen2 = Arc::clone(&gen2);
+    let writer = thread::spawn(move || {
+        for i in 0..12 {
+            let b = if i % 2 == 0 { &w_gen2 } else { &w_gen1 };
+            b.write_to(&writer_dir)
+                .expect("concurrent bundle rebuild should succeed cleanly");
+        }
+        w_done.store(true, Ordering::Relaxed);
+    });
+
+    let mut checks = 0usize;
+    while !done.load(Ordering::Relaxed) || checks < 8 {
+        let (m_headers, m_body) = http_request(port, "GET", "/manifest.json");
+        assert!(m_headers.starts_with("HTTP/1.1 200 OK\r\n"), "{m_headers}");
+        let parsed: WasmManifest =
+            serde_json::from_slice(&m_body).expect("manifest.json must parse cleanly");
+        assert!(
+            parsed.title == "ServeConcGen1" || parsed.title == "ServeConcGen2",
+            "unexpected manifest title: {}",
+            parsed.title
+        );
+
+        let (w_headers, w_body) = http_request(port, "GET", "/actor-0.wir");
+        assert!(w_headers.starts_with("HTTP/1.1 200 OK\r\n"), "{w_headers}");
+        let got_sha = sha256_hex(&w_body);
+        assert!(
+            got_sha == g1_wir_sha || got_sha == g2_wir_sha,
+            "actor-0.wir must match a complete generation digest, got {got_sha}"
+        );
+        checks += 1;
+    }
+
+    writer.join().expect("writer thread panicked");
+    for entry in fs::read_dir(&bundle_dir).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+        assert!(
+            !name.starts_with('.'),
+            "served bundle directory must not contain lock dotfiles: `{name}`"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&bundle_dir);
+}

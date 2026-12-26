@@ -551,6 +551,7 @@ fn p8_actor_modules_manifest_and_layout_html_sanitization_behave_deterministical
                 needs_wir: false,
                 wir: None,
                 headless: true,
+                required_capabilities: None,
             },
             ActorModuleRef {
                 actor_idx: 1,
@@ -560,6 +561,7 @@ fn p8_actor_modules_manifest_and_layout_html_sanitization_behave_deterministical
                 needs_wir: true,
                 wir: Some("./actors/chrome.wir".to_owned()),
                 headless: false,
+                required_capabilities: None,
             },
         ]),
     };
