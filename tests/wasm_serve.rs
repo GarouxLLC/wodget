@@ -226,12 +226,21 @@ fn standalone_wasm_bundle_serves_all_artifacts_wasm_runtimes_and_bundled_assets(
     assert_eq!(served_manifest.target, "wasm-standalone");
     assert!(!served_manifest.assets.is_empty());
 
-    // 4. /app.wir
-    let (headers, body) = http_request(port, "GET", "/app.wir");
+    // 4. Per-actor /actor-0.wir served; undeclared /app.wir returns 404
+    let slice0 = bundle
+        .binary_files
+        .get("actor-0.wir")
+        .expect("default per-actor bundle emits actor-0.wir");
+    let (headers, body) = http_request(port, "GET", "/actor-0.wir");
     assert!(headers.starts_with("HTTP/1.1 200 OK\r\n"));
     assert!(headers.contains("Content-Type: application/octet-stream\r\n"));
     assert!(body.starts_with(WIR_MAGIC));
-    assert_eq!(body, bundle.app_wir);
+    assert_eq!(&body, slice0);
+    let (app_wir_headers, _) = http_request(port, "GET", "/app.wir");
+    assert!(
+        app_wir_headers.starts_with("HTTP/1.1 404 Not Found\r\n"),
+        "per-actor bundle must not serve undeclared /app.wir: {app_wir_headers}"
+    );
 
     // 5. /app.css and /modules.json
     let (headers, body) = http_request(port, "GET", "/app.css");
@@ -316,7 +325,7 @@ fn standalone_wasm_bundle_serves_all_artifacts_wasm_runtimes_and_bundled_assets(
     for (path, expected_len) in [
         ("/", bundle.index_html.as_ref().unwrap().len()),
         ("/dom-shell.mjs", bundle.dom_shell_mjs.len()),
-        ("/app.wir", bundle.app_wir.len()),
+        ("/actor-0.wir", slice0.len()),
         ("/fetch_broker_wasm.wasm", broker_wasm.len()),
     ] {
         let (headers, body) = http_request(port, "HEAD", path);
@@ -427,7 +436,7 @@ fn standalone_wasm_bundle_without_fonts_enforces_font_src_none_and_supports_base
             "/apps/demo/manifest.json",
             "application/json; charset=utf-8",
         ),
-        ("/apps/demo/app.wir", "application/octet-stream"),
+        ("/apps/demo/actor-0.wir", "application/octet-stream"),
         (
             "/apps/demo/actor_wasm_runtime_core.wasm",
             "application/wasm",

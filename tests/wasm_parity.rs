@@ -1693,7 +1693,6 @@ const hookLog = {{ copied: [], printed: 0, opened: [] }};
 
 const handle = await mount(document.getElementById('app'), {{
   config: '/bundle/manifest.json',
-  wir: '/bundle/app.wir',
   actorWasm: '/runtime/actor_wasm_runtime.wasm',
   brokerWasm: '/runtime/fetch_broker_wasm.wasm',
   disableAmbientFetch: true,
@@ -1735,10 +1734,20 @@ document.documentElement.dataset.ready = 'true';
             harness_mjs.into_bytes(),
         ),
     );
-    files.insert(
-        "/bundle/app.wir".to_owned(),
-        ("application/octet-stream".to_owned(), bundle.app_wir),
-    );
+    if let Some(app_wir) = bundle.app_wir {
+        files.insert(
+            "/bundle/app.wir".to_owned(),
+            ("application/octet-stream".to_owned(), app_wir),
+        );
+    }
+    for (name, bytes) in bundle.binary_files {
+        if name.ends_with(".wir") {
+            files.insert(
+                format!("/bundle/{name}"),
+                ("application/octet-stream".to_owned(), bytes),
+            );
+        }
+    }
     files.insert(
         "/bundle/app.css".to_owned(),
         (

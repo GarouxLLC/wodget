@@ -65,7 +65,7 @@ fn ecommerce_store_compiles_to_wasm_with_zero_app_js_and_least_privilege_broker(
     assert!(!bundle.manifest.artifacts.contains_key("app.js"));
     assert!(!bundle.manifest.artifacts.contains_key("ses.js"));
     assert!(
-        bundle.app_wir.len() > 20_000,
+        bundle.total_wir_bytes() > 20_000,
         "rich storefront WIR should be non-trivial"
     );
     assert_eq!(bundle.broker_plans.len(), 5, "5 brokered JSON routes");

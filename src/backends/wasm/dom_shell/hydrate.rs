@@ -711,6 +711,7 @@ pub(super) const MOUNT_HYDRATE_PER_ACTOR: &str = r#"
       }
       otherList.length = 0;
     };
+    try {
     for (let r = 0; r < actorSlots.length; r++) {
       const slot = actorSlots[r];
       if (!slot || slot.faulted) continue;
@@ -865,6 +866,7 @@ pub(super) const MOUNT_HYDRATE_PER_ACTOR: &str = r#"
         }
         const hydrateEffects = applyFrameForActor(r, hydrateRes.out, null, true, true);
         slot.hydrating = false;
+        slot.wirBytes = null;
         anyHydrated = true;
         hydratedDeferredBatches.push([...activeEffects.values(), ...otherDeferred]);
         hydratedDeferredBatches.push(hydrateEffects);
@@ -880,6 +882,7 @@ pub(super) const MOUNT_HYDRATE_PER_ACTOR: &str = r#"
         resetActorDomSlots(r);
         await resetActorSlot(slot);
         loadActorSlotProgram(slot);
+        slot.wirBytes = null;
         setActorSlotDomPrefix(slot, domPrefix || resolveDomPrefix(null));
         const mountRes = callWasm(slot.ex, 'actor', 'actor_mount', null);
         if (mountRes.rc !== 0) {
@@ -951,10 +954,12 @@ pub(super) const MOUNT_HYDRATE_PER_ACTOR: &str = r#"
         }
       }
     }
-    for (const slot of actorSlots) {
-      slot.wirBytes = null;
+    } finally {
+      for (const slot of actorSlots) {
+        slot.wirBytes = null;
+      }
+      wirBytes = null;
     }
-    wirBytes = null;
     if (anyHydrated) {
       stats.hydrated = true;
     }
@@ -1063,7 +1068,10 @@ pub(super) const MOUNT_HYDRATE_MID: &str = r#"        const res = deliverReplayE
       dispatchEffects(hydrateEffects, null);
       preHydrateJournal.replayEdits(rootEl, listeners, savedFocus);
     } catch (err) {
-      if (!(err instanceof HydrationMismatchError)) throw err;
+      if (!(err instanceof HydrationMismatchError)) {
+        wirBytes = null;
+        throw err;
+      }
       stats.patchTotal = prevPatchTotal;
       recordError('hydration_fallback', String(err && err.message || err));
       for (const hv of hostViews.values()) { try { hv.inst.dispose(); } catch {} }

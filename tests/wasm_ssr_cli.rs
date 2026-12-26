@@ -9,7 +9,7 @@ use std::{
     process::Command,
     time::{SystemTime, UNIX_EPOCH},
 };
-use wodget::wasm::{RuntimeRefs, WasmManifest};
+use wodget::wasm::{ActorIsolationMode, RuntimeRefs, WasmManifest};
 
 fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
@@ -99,7 +99,10 @@ fn enable_ssr_cli_compile_wasm_emits_stream_swap_manifest_preloads_and_strict_cs
         manifest.runtime.stream_swap.as_deref(),
         Some("./stream-swap.mjs")
     );
-    assert_eq!(manifest.runtime.wir.as_deref(), Some("./app.wir"));
+    assert_eq!(manifest.actor_isolation, Some(ActorIsolationMode::PerActor));
+    assert_eq!(manifest.runtime.wir, None);
+    assert!(!out.join("app.wir").exists());
+    assert!(!manifest.artifacts.contains_key("app.wir"));
     assert!(
         manifest.dom_shell_features.has_hydration,
         "dom_shell_features.has_hydration must be enabled"
@@ -365,6 +368,7 @@ fn wasm_manifest_option_b_deserializes_cleanly_when_runtime_wir_is_omitted() {
     let res = Command::new(env!("CARGO_BIN_EXE_wodget"))
         .args([
             "--enable-ssr",
+            "--no-per-actor-isolation",
             "compile-wasm",
             "examples/hello-world/app.wodget",
             "examples/hello-world/policy.json",
@@ -621,6 +625,7 @@ fn per_actor_isolation_cli_defaults_on_and_supports_explicit_flags_and_rejection
     let embed_legacy_out = unique_temp_dir("isolation-embed-legacy");
     let target_wasm_legacy_out = unique_temp_dir("isolation-target-wasm-legacy");
 
+    let mut outputs: Vec<(Vec<&str>, String)> = Vec::new();
     for (args, out_dir) in [
         (
             vec![
@@ -682,16 +687,44 @@ fn per_actor_isolation_cli_defaults_on_and_supports_explicit_flags_and_rejection
             args,
             String::from_utf8_lossy(&res.stderr)
         );
+        outputs.push((args, String::from_utf8_lossy(&res.stdout).into_owned()));
     }
+    assert!(
+        outputs[0].1.contains("actor_isolation=per_actor"),
+        "default compile-wasm summary must report actor_isolation=per_actor: {}",
+        outputs[0].1
+    );
+    assert!(
+        !outputs[0].1.contains("WASM_SHARED_ACTOR_VM"),
+        "default per-actor compile-wasm must not emit WASM_SHARED_ACTOR_VM warning: {}",
+        outputs[0].1
+    );
+    assert!(
+        outputs[2].1.contains("actor_isolation=shared")
+            && outputs[2].1.contains("0 slices")
+            && outputs[2].1.contains("WASM_SHARED_ACTOR_VM"),
+        "--no-per-actor-isolation summary must report shared mode, 0 slices, and WASM_SHARED_ACTOR_VM warning: {}",
+        outputs[2].1
+    );
 
-    // 1. Default compile-wasm emits per-actor slices, actor_modules, relays, and Option B shell.
+    // 1. Default compile-wasm emits per-actor slices, actor_modules, relays, real sha256 pins, and NO app.wir.
     let default_manifest_raw = fs::read_to_string(default_out.join("manifest.json")).unwrap();
     let explicit_manifest_raw = fs::read_to_string(explicit_out.join("manifest.json")).unwrap();
     assert_eq!(
         default_manifest_raw, explicit_manifest_raw,
         "--per-actor-isolation must produce identical manifest.json to default compile-wasm"
     );
+    assert!(
+        !default_out.join("app.wir").exists(),
+        "default per-actor compile-wasm must not write app.wir"
+    );
     let default_manifest: WasmManifest = serde_json::from_str(&default_manifest_raw).unwrap();
+    assert_eq!(
+        default_manifest.actor_isolation,
+        Some(ActorIsolationMode::PerActor)
+    );
+    assert_eq!(default_manifest.runtime.wir, None);
+    assert!(!default_manifest.artifacts.contains_key("app.wir"));
     assert!(default_manifest.dom_shell_features.has_per_actor_isolation);
     let actor_modules = default_manifest
         .runtime
@@ -704,6 +737,11 @@ fn per_actor_isolation_cli_defaults_on_and_supports_explicit_flags_and_rejection
         "layout-slots example should exercise multiple isolated actors"
     );
     for (idx, m) in actor_modules.iter().enumerate() {
+        assert_eq!(
+            m.sha256.len(),
+            64,
+            "actor_modules[{idx}].sha256 must be a valid 64-hex catalog digest, never empty"
+        );
         let wir_name = format!("actor-{idx}.wir");
         let wir_path = default_out.join(&wir_name);
         assert!(
@@ -731,8 +769,14 @@ fn per_actor_isolation_cli_defaults_on_and_supports_explicit_flags_and_rejection
     assert!(!default_html.contains("href=\"/app.wir\""));
 
     // 2. `--no-per-actor-isolation` emits legacy shared-VM bundle without actor_modules/relays/slices.
+    assert!(legacy_out.join("app.wir").is_file());
     let legacy_manifest_raw = fs::read_to_string(legacy_out.join("manifest.json")).unwrap();
     let legacy_manifest: WasmManifest = serde_json::from_str(&legacy_manifest_raw).unwrap();
+    assert_eq!(
+        legacy_manifest.actor_isolation,
+        Some(ActorIsolationMode::Shared)
+    );
+    assert_eq!(legacy_manifest.runtime.wir.as_deref(), Some("./app.wir"));
     assert!(!legacy_manifest.dom_shell_features.has_per_actor_isolation);
     assert_eq!(legacy_manifest.runtime.actor_modules, None);
     assert_eq!(legacy_manifest.relays, None);
@@ -808,6 +852,44 @@ fn per_actor_isolation_cli_defaults_on_and_supports_explicit_flags_and_rejection
                 "check",
                 "examples/hello-world/app.wodget",
                 "examples/hello-world/policy.json",
+            ],
+            "--per-actor-isolation and --no-per-actor-isolation require a WASM compile target",
+        ),
+        (
+            vec![
+                "--per-actor-isolation=true",
+                "compile-wasm",
+                "examples/hello-world/app.wodget",
+                "examples/hello-world/policy.json",
+                bad_out.to_str().unwrap(),
+            ],
+            "--per-actor-isolation does not accept a value",
+        ),
+        (
+            vec![
+                "--no-per-actor-isolation=false",
+                "compile-wasm",
+                "examples/hello-world/app.wodget",
+                "examples/hello-world/policy.json",
+                bad_out.to_str().unwrap(),
+            ],
+            "--no-per-actor-isolation does not accept a value",
+        ),
+        (
+            vec![
+                "--per-actor-isolation",
+                "serve",
+                bad_out.to_str().unwrap(),
+                "0",
+            ],
+            "--per-actor-isolation and --no-per-actor-isolation require a WASM compile target",
+        ),
+        (
+            vec![
+                "--no-per-actor-isolation",
+                "serve",
+                bad_out.to_str().unwrap(),
+                "0",
             ],
             "--per-actor-isolation and --no-per-actor-isolation require a WASM compile target",
         ),

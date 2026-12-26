@@ -645,7 +645,58 @@ export async function mount(rootEl, hostEnv = {}) {
   };
 "#;
 
-pub(super) const MOUNT_OPEN_ACTORS_LEGACY: &str = r#"  let actorModuleRefs = null;
+pub(super) const MOUNT_OPEN_ACTORS_LEGACY: &str = r#"  const declaredIsolation = config.actor_isolation;
+  if (
+    declaredIsolation !== undefined
+    && declaredIsolation !== null
+    && declaredIsolation !== 'per_actor'
+    && declaredIsolation !== 'shared'
+    && declaredIsolation !== 'not_applicable'
+  ) {
+    const err = new Error(`ACTOR_ISOLATION_MISMATCH: invalid manifest.actor_isolation "${String(declaredIsolation)}"`);
+    err.code = 'ACTOR_ISOLATION_MISMATCH';
+    throw err;
+  }
+  if (declaredIsolation === 'per_actor') {
+    const err = new Error('ACTOR_ISOLATION_MISMATCH: manifest requires per_actor isolation but dom-shell was built without per-actor isolation');
+    err.code = 'ACTOR_ISOLATION_MISMATCH';
+    throw err;
+  }
+  if (declaredIsolation === 'shared') {
+    const declaredActorCount = Number(config.actor_count);
+    if (!Number.isInteger(declaredActorCount) || declaredActorCount <= 0) {
+      const err = new Error('ACTOR_ISOLATION_MISMATCH: shared mode requires positive integer manifest.actor_count');
+      err.code = 'ACTOR_ISOLATION_MISMATCH';
+      throw err;
+    }
+    if (runtimeRefs.actor_modules !== undefined && runtimeRefs.actor_modules !== null) {
+      const err = new Error('ACTOR_ISOLATION_MISMATCH: shared mode forbids manifest.runtime.actor_modules');
+      err.code = 'ACTOR_ISOLATION_MISMATCH';
+      throw err;
+    }
+    if (typeof runtimeRefs.wir !== 'string' || !runtimeRefs.wir) {
+      const err = new Error('ACTOR_ISOLATION_MISMATCH: shared mode requires manifest.runtime.wir');
+      err.code = 'ACTOR_ISOLATION_MISMATCH';
+      throw err;
+    }
+  } else if (declaredIsolation === 'not_applicable') {
+    if (Number(config.actor_count) !== 0) {
+      const err = new Error(`ACTOR_ISOLATION_MISMATCH: not_applicable mode requires manifest.actor_count === 0 (got ${String(config.actor_count)})`);
+      err.code = 'ACTOR_ISOLATION_MISMATCH';
+      throw err;
+    }
+    if (runtimeRefs.actor_modules !== undefined && runtimeRefs.actor_modules !== null) {
+      const err = new Error('ACTOR_ISOLATION_MISMATCH: not_applicable mode forbids manifest.runtime.actor_modules');
+      err.code = 'ACTOR_ISOLATION_MISMATCH';
+      throw err;
+    }
+    if (runtimeRefs.wir !== undefined && runtimeRefs.wir !== null) {
+      const err = new Error('ACTOR_ISOLATION_MISMATCH: not_applicable mode forbids manifest.runtime.wir');
+      err.code = 'ACTOR_ISOLATION_MISMATCH';
+      throw err;
+    }
+  }
+  let actorModuleRefs = null;
   let primaryActorModRef = null;
   let primaryActorArtifactSha256 = null;
   if (runtimeRefs.actor_modules !== undefined && runtimeRefs.actor_modules !== null) {
@@ -773,7 +824,112 @@ pub(super) const MOUNT_OPEN_ACTORS_LEGACY: &str = r#"  let actorModuleRefs = nul
     : 1;
 "#;
 
-pub(super) const MOUNT_OPEN_ACTORS_PER_ACTOR: &str = r#"  let actorModuleRefs = null;
+pub(super) const MOUNT_OPEN_ACTORS_PER_ACTOR: &str = r#"  const declaredIsolation = config.actor_isolation;
+  if (
+    declaredIsolation !== undefined
+    && declaredIsolation !== null
+    && declaredIsolation !== 'per_actor'
+    && declaredIsolation !== 'shared'
+    && declaredIsolation !== 'not_applicable'
+  ) {
+    const err = new Error(`ACTOR_ISOLATION_MISMATCH: invalid manifest.actor_isolation "${String(declaredIsolation)}"`);
+    err.code = 'ACTOR_ISOLATION_MISMATCH';
+    throw err;
+  }
+  const explicitPerActor = declaredIsolation === 'per_actor';
+  if (explicitPerActor) {
+    const declaredActorCount = Number(config.actor_count);
+    if (!Number.isInteger(declaredActorCount) || declaredActorCount <= 0) {
+      const err = new Error('ACTOR_ISOLATION_MISMATCH: per_actor mode requires positive integer manifest.actor_count');
+      err.code = 'ACTOR_ISOLATION_MISMATCH';
+      throw err;
+    }
+    if (!Array.isArray(runtimeRefs.actor_modules) || runtimeRefs.actor_modules.length === 0) {
+      const err = new Error('ACTOR_ISOLATION_MISMATCH: per_actor mode requires non-empty manifest.runtime.actor_modules');
+      err.code = 'ACTOR_ISOLATION_MISMATCH';
+      throw err;
+    }
+    if (runtimeRefs.actor_modules.length !== declaredActorCount) {
+      const err = new Error(`ACTOR_ISOLATION_MISMATCH: actor_modules length (${runtimeRefs.actor_modules.length}) must match manifest.actor_count (${declaredActorCount})`);
+      err.code = 'ACTOR_ISOLATION_MISMATCH';
+      throw err;
+    }
+    if (runtimeRefs.wir !== undefined && runtimeRefs.wir !== null) {
+      const err = new Error('ACTOR_ISOLATION_MISMATCH: per_actor mode forbids aggregate manifest.runtime.wir');
+      err.code = 'ACTOR_ISOLATION_MISMATCH';
+      throw err;
+    }
+    if (!config.relays || typeof config.relays !== 'object' || Array.isArray(config.relays)) {
+      const err = new Error('ACTOR_ISOLATION_MISMATCH: per_actor mode requires manifest.relays');
+      err.code = 'ACTOR_ISOLATION_MISMATCH';
+      throw err;
+    }
+    if (hostEnv.wir !== undefined && hostEnv.wir !== null) {
+      const err = new Error('ACTOR_ISOLATION_MISMATCH: hostEnv.wir cannot replace per-actor WIR slices in per_actor mode; use hostEnv.actorWir');
+      err.code = 'ACTOR_ISOLATION_MISMATCH';
+      throw err;
+    }
+  } else if (declaredIsolation === 'shared') {
+    const declaredActorCount = Number(config.actor_count);
+    if (!Number.isInteger(declaredActorCount) || declaredActorCount <= 0) {
+      const err = new Error('ACTOR_ISOLATION_MISMATCH: shared mode requires positive integer manifest.actor_count');
+      err.code = 'ACTOR_ISOLATION_MISMATCH';
+      throw err;
+    }
+    if (runtimeRefs.actor_modules !== undefined && runtimeRefs.actor_modules !== null) {
+      const err = new Error('ACTOR_ISOLATION_MISMATCH: shared mode forbids manifest.runtime.actor_modules');
+      err.code = 'ACTOR_ISOLATION_MISMATCH';
+      throw err;
+    }
+    if (typeof runtimeRefs.wir !== 'string' || !runtimeRefs.wir) {
+      const err = new Error('ACTOR_ISOLATION_MISMATCH: shared mode requires manifest.runtime.wir');
+      err.code = 'ACTOR_ISOLATION_MISMATCH';
+      throw err;
+    }
+  } else if (declaredIsolation === 'not_applicable') {
+    if (Number(config.actor_count) !== 0) {
+      const err = new Error(`ACTOR_ISOLATION_MISMATCH: not_applicable mode requires manifest.actor_count === 0 (got ${String(config.actor_count)})`);
+      err.code = 'ACTOR_ISOLATION_MISMATCH';
+      throw err;
+    }
+    if (runtimeRefs.actor_modules !== undefined && runtimeRefs.actor_modules !== null) {
+      const err = new Error('ACTOR_ISOLATION_MISMATCH: not_applicable mode forbids manifest.runtime.actor_modules');
+      err.code = 'ACTOR_ISOLATION_MISMATCH';
+      throw err;
+    }
+    if (runtimeRefs.wir !== undefined && runtimeRefs.wir !== null) {
+      const err = new Error('ACTOR_ISOLATION_MISMATCH: not_applicable mode forbids manifest.runtime.wir');
+      err.code = 'ACTOR_ISOLATION_MISMATCH';
+      throw err;
+    }
+  }
+
+  const resolvePerActorOverride = (overrides, modRef, refPath) => {
+    if (overrides === undefined || overrides === null) return undefined;
+    if (Array.isArray(overrides)) return overrides[modRef.actor_idx];
+    if (typeof overrides === 'object' && !(overrides instanceof Uint8Array) && !(overrides instanceof ArrayBuffer) && !(overrides instanceof WebAssembly.Module)) {
+      const idxKey = String(modRef.actor_idx);
+      if (Object.prototype.hasOwnProperty.call(overrides, idxKey)) return overrides[idxKey];
+      if (Object.prototype.hasOwnProperty.call(overrides, modRef.actor_name)) return overrides[modRef.actor_name];
+      if (typeof refPath === 'string') {
+        if (Object.prototype.hasOwnProperty.call(overrides, refPath)) return overrides[refPath];
+        const cleaned = refPath.replace(/^\.\//, '');
+        if (Object.prototype.hasOwnProperty.call(overrides, cleaned)) return overrides[cleaned];
+      }
+    }
+    return undefined;
+  };
+  if (
+    hostEnv.actorWir !== undefined
+    && hostEnv.actorWir !== null
+    && (typeof hostEnv.actorWir !== 'object' || hostEnv.actorWir instanceof Uint8Array || hostEnv.actorWir instanceof ArrayBuffer)
+  ) {
+    const err = new Error('ACTOR_ISOLATION_MISMATCH: hostEnv.actorWir must be an array or map keyed by actor index, actor name, or slice path');
+    err.code = 'ACTOR_ISOLATION_MISMATCH';
+    throw err;
+  }
+
+  let actorModuleRefs = null;
   let primaryActorModRef = null;
   let primaryActorArtifactSha256 = null;
   const validatedActorSpecs = [];
@@ -792,7 +948,8 @@ pub(super) const MOUNT_OPEN_ACTORS_PER_ACTOR: &str = r#"  let actorModuleRefs = 
       }
       const seenActorIdxs = new Set();
       const urlExpectedSha = new Map();
-      for (const modRef of runtimeRefs.actor_modules) {
+      for (let orderIdx = 0; orderIdx < runtimeRefs.actor_modules.length; orderIdx++) {
+        const modRef = runtimeRefs.actor_modules[orderIdx];
         if (!modRef || typeof modRef !== 'object' || Array.isArray(modRef)) {
           const err = new Error('INVALID_ACTOR_MODULES: actor_module entry must be an object');
           err.code = 'INVALID_ACTOR_MODULES';
@@ -800,6 +957,11 @@ pub(super) const MOUNT_OPEN_ACTORS_PER_ACTOR: &str = r#"  let actorModuleRefs = 
         }
         if (!Number.isInteger(modRef.actor_idx) || modRef.actor_idx < 0 || modRef.actor_idx >= declaredActorCount) {
           const err = new Error(`INVALID_ACTOR_MODULES: actor_idx out of range (${String(modRef.actor_idx)})`);
+          err.code = 'INVALID_ACTOR_MODULES';
+          throw err;
+        }
+        if (explicitPerActor && modRef.actor_idx !== orderIdx) {
+          const err = new Error(`INVALID_ACTOR_MODULES: per_actor actor_modules must be in contiguous actor_idx order (expected ${orderIdx}, got ${modRef.actor_idx})`);
           err.code = 'INVALID_ACTOR_MODULES';
           throw err;
         }
@@ -846,12 +1008,18 @@ pub(super) const MOUNT_OPEN_ACTORS_PER_ACTOR: &str = r#"  let actorModuleRefs = 
           throw err;
         }
         urlExpectedSha.set(modWasmUrl, modRef.sha256);
-        let modWirUrl = null;
+        let modWirSrc = null;
+        let modWirKey = null;
         let modWirSha = null;
         let usesSharedWir = false;
         if (modRef.needs_wir) {
-          if (modRef.wir && !hostEnv.wir) {
-            modWirUrl = resolveResourceUrl(modRef.wir, assetBase, allowedAssetOrigins);
+          if (explicitPerActor) {
+            if (typeof modRef.wir !== 'string' || !modRef.wir) {
+              const err = new Error(`INVALID_ACTOR_MODULES: per_actor module ${modRef.actor_name} requires portable wir slice path`);
+              err.code = 'INVALID_ACTOR_MODULES';
+              throw err;
+            }
+            const defaultWirUrl = resolveResourceUrl(modRef.wir, assetBase, allowedAssetOrigins);
             const wirArt = lookupArtifactEntry(modRef.wir);
             if (!wirArt || typeof wirArt.sha256 !== 'string' || !SHA256_HEX_RE.test(wirArt.sha256)) {
               const err = new Error(`ACTOR_MODULE_DIGEST_MISMATCH: missing or invalid wir sha256 in manifest.artifacts for ${modRef.actor_name}`);
@@ -859,7 +1027,55 @@ pub(super) const MOUNT_OPEN_ACTORS_PER_ACTOR: &str = r#"  let actorModuleRefs = 
               throw err;
             }
             modWirSha = wirArt.sha256;
+            const overrideWir = resolvePerActorOverride(hostEnv.actorWir, modRef, modRef.wir);
+            if (overrideWir !== undefined && overrideWir !== null) {
+              if (typeof overrideWir === 'string') {
+                modWirSrc = resolveResourceUrl(overrideWir, assetBase, allowedAssetOrigins);
+                modWirKey = `url:${modWirSrc}`;
+              } else if (overrideWir instanceof Uint8Array || overrideWir instanceof ArrayBuffer) {
+                modWirSrc = overrideWir;
+                modWirKey = `inline:${modRef.actor_idx}`;
+              } else {
+                const err = new Error(`ACTOR_ISOLATION_MISMATCH: invalid hostEnv.actorWir entry for actor ${modRef.actor_name}`);
+                err.code = 'ACTOR_ISOLATION_MISMATCH';
+                throw err;
+              }
+            } else {
+              modWirSrc = defaultWirUrl;
+              modWirKey = `url:${defaultWirUrl}`;
+            }
+          } else if (modRef.wir && !hostEnv.wir) {
+            const defaultWirUrl = resolveResourceUrl(modRef.wir, assetBase, allowedAssetOrigins);
+            const wirArt = lookupArtifactEntry(modRef.wir);
+            if (!wirArt || typeof wirArt.sha256 !== 'string' || !SHA256_HEX_RE.test(wirArt.sha256)) {
+              const err = new Error(`ACTOR_MODULE_DIGEST_MISMATCH: missing or invalid wir sha256 in manifest.artifacts for ${modRef.actor_name}`);
+              err.code = 'ACTOR_MODULE_DIGEST_MISMATCH';
+              throw err;
+            }
+            modWirSha = wirArt.sha256;
+            const overrideWir = resolvePerActorOverride(hostEnv.actorWir, modRef, modRef.wir);
+            if (overrideWir !== undefined && overrideWir !== null) {
+              if (typeof overrideWir === 'string') {
+                modWirSrc = resolveResourceUrl(overrideWir, assetBase, allowedAssetOrigins);
+                modWirKey = `url:${modWirSrc}`;
+              } else if (overrideWir instanceof Uint8Array || overrideWir instanceof ArrayBuffer) {
+                modWirSrc = overrideWir;
+                modWirKey = `inline:${modRef.actor_idx}`;
+              } else {
+                const err = new Error(`ACTOR_ISOLATION_MISMATCH: invalid hostEnv.actorWir entry for actor ${modRef.actor_name}`);
+                err.code = 'ACTOR_ISOLATION_MISMATCH';
+                throw err;
+              }
+            } else {
+              modWirSrc = defaultWirUrl;
+              modWirKey = `url:${defaultWirUrl}`;
+            }
           } else {
+            if (hostEnv.wir !== undefined && hostEnv.wir !== null && runtimeRefs.actor_modules.length > 1) {
+              const err = new Error('ACTOR_ISOLATION_MISMATCH: hostEnv.wir cannot replace per-actor WIR slices; use hostEnv.actorWir');
+              err.code = 'ACTOR_ISOLATION_MISMATCH';
+              throw err;
+            }
             usesSharedWir = true;
           }
         }
@@ -867,7 +1083,8 @@ pub(super) const MOUNT_OPEN_ACTORS_PER_ACTOR: &str = r#"  let actorModuleRefs = 
           modRef,
           artSha,
           modWasmUrl,
-          modWirUrl,
+          modWirSrc,
+          modWirKey,
           modWirSha,
           usesSharedWir,
         });
@@ -911,36 +1128,62 @@ pub(super) const MOUNT_OPEN_ACTORS_PER_ACTOR: &str = r#"  let actorModuleRefs = 
       ? resolveResourceUrl(hostEnv.wir || runtimeRefs.wir || './app.wir', assetBase, allowedAssetOrigins)
       : null;
     const compiledModuleByUrl = new Map();
-    const wirPromiseByUrl = new Map();
-    const hostActorModPromise = hostEnv.actorWasm
-      ? loadWasmModule(
-          typeof hostEnv.actorWasm === 'string'
-            ? resolveResourceUrl(hostEnv.actorWasm, assetBase, allowedAssetOrigins)
-            : hostEnv.actorWasm,
-          baseFetch,
-          artifactBytesHint(typeof hostEnv.actorWasm === 'string' ? hostEnv.actorWasm : ''),
-        )
-      : null;
+    const wirPromiseByKey = new Map();
+    const hostActorWasmIsMap = Boolean(
+      hostEnv.actorWasm
+      && typeof hostEnv.actorWasm === 'object'
+      && !(hostEnv.actorWasm instanceof Uint8Array)
+      && !(hostEnv.actorWasm instanceof ArrayBuffer)
+      && !(hostEnv.actorWasm instanceof WebAssembly.Module)
+    );
+    const resolvedWasmKeyBySpec = new Map();
     for (const spec of validatedActorSpecs) {
-      if (!hostActorModPromise && !compiledModuleByUrl.has(spec.modWasmUrl)) {
+      let wasmSrc = spec.modWasmUrl;
+      let wasmKey = `url:${spec.modWasmUrl}:${spec.modRef.sha256}`;
+      if (hostEnv.actorWasm !== undefined && hostEnv.actorWasm !== null) {
+        const overrideWasm = hostActorWasmIsMap
+          ? resolvePerActorOverride(hostEnv.actorWasm, spec.modRef, spec.modRef.wasm)
+          : hostEnv.actorWasm;
+        if (overrideWasm !== undefined && overrideWasm !== null) {
+          if (overrideWasm instanceof WebAssembly.Module) {
+            const err = new Error(`ACTOR_MODULE_DIGEST_MISMATCH: precompiled WebAssembly.Module override for ${spec.modRef.actor_name} cannot be sha256-verified in per_actor mode; pass URL or Uint8Array bytes`);
+            err.code = 'ACTOR_MODULE_DIGEST_MISMATCH';
+            throw err;
+          }
+          if (typeof overrideWasm === 'string') {
+            wasmSrc = resolveResourceUrl(overrideWasm, assetBase, allowedAssetOrigins);
+            wasmKey = `url:${wasmSrc}:${spec.modRef.sha256}`;
+          } else if (overrideWasm instanceof Uint8Array || overrideWasm instanceof ArrayBuffer) {
+            wasmSrc = overrideWasm;
+            wasmKey = hostActorWasmIsMap
+              ? `bytes:${spec.modRef.wasm}:${spec.modRef.sha256}`
+              : `bytes:single:${spec.modRef.sha256}`;
+          } else {
+            const err = new Error(`ACTOR_ISOLATION_MISMATCH: invalid hostEnv.actorWasm entry for actor ${spec.modRef.actor_name}`);
+            err.code = 'ACTOR_ISOLATION_MISMATCH';
+            throw err;
+          }
+        }
+      }
+      resolvedWasmKeyBySpec.set(spec, wasmKey);
+      if (!compiledModuleByUrl.has(wasmKey)) {
         compiledModuleByUrl.set(
-          spec.modWasmUrl,
-          loadVerifiedWasmModule(spec.modWasmUrl, baseFetch, spec.modRef.sha256, spec.artSha),
+          wasmKey,
+          loadVerifiedWasmModule(wasmSrc, baseFetch, spec.modRef.sha256, spec.artSha),
         );
       }
-      if (spec.modWirUrl && !wirPromiseByUrl.has(spec.modWirUrl)) {
-        wirPromiseByUrl.set(
-          spec.modWirUrl,
-          loadVerifiedBinaryResource(spec.modWirUrl, baseFetch, spec.modWirSha, wirCacheMode),
+      if (spec.modWirSrc != null && spec.modWirKey && !wirPromiseByKey.has(spec.modWirKey)) {
+        wirPromiseByKey.set(
+          spec.modWirKey,
+          loadVerifiedBinaryResource(spec.modWirSrc, baseFetch, spec.modWirSha, wirCacheMode),
         );
       }
     }
-    const [sharedWirLoaded, brokerRes, hostActorRes, distinctMods, distinctWirs] = await Promise.all([
+    const [sharedWirLoaded, brokerRes, distinctMods, distinctWirs] = await Promise.all([
       sharedWirSrc != null ? loadBinaryResource(sharedWirSrc, baseFetch, wirCacheMode) : Promise.resolve(null),
       loadWasmModule(brokerSrc, baseFetch, artifactBytesHint(hostEnv.brokerWasm || runtimeRefs.broker_wasm || './fetch_broker_wasm.wasm')),
-      hostActorModPromise || Promise.resolve(null),
-      Promise.all(Array.from(compiledModuleByUrl.entries()).map(async ([u, p]) => [u, await p])),
-      Promise.all(Array.from(wirPromiseByUrl.entries()).map(async ([u, p]) => [u, await p])),
+      Promise.all(Array.from(compiledModuleByUrl.entries()).map(async ([k, p]) => [k, await p])),
+      Promise.all(Array.from(wirPromiseByKey.entries()).map(async ([k, p]) => [k, await p])),
     ]);
     brokerLoaded = brokerRes;
     wirBytes = sharedWirLoaded;
@@ -948,20 +1191,16 @@ pub(super) const MOUNT_OPEN_ACTORS_PER_ACTOR: &str = r#"  let actorModuleRefs = 
       validateWirBytes(wirBytes);
       totalWirBytes += wirBytes.length;
     }
-    const modByUrl = new Map(distinctMods);
-    const wirByUrl = new Map(distinctWirs);
-    if (hostActorRes) {
-      totalActorWasmBytes = hostActorRes.bytesLen;
-    } else {
-      for (const m of modByUrl.values()) totalActorWasmBytes += m.bytesLen;
-    }
-    for (const wb of wirByUrl.values()) {
+    const modByKey = new Map(distinctMods);
+    const wirByKey = new Map(distinctWirs);
+    for (const m of modByKey.values()) totalActorWasmBytes += m.bytesLen;
+    for (const wb of wirByKey.values()) {
       validateWirBytes(wb);
       totalWirBytes += wb.length;
     }
     for (const spec of validatedActorSpecs) {
-      const loadedMod = hostActorRes || modByUrl.get(spec.modWasmUrl);
-      const slotWir = spec.modWirUrl ? wirByUrl.get(spec.modWirUrl) : (spec.usesSharedWir ? wirBytes : null);
+      const loadedMod = modByKey.get(resolvedWasmKeyBySpec.get(spec));
+      const slotWir = spec.modWirKey ? wirByKey.get(spec.modWirKey) : (spec.usesSharedWir ? wirBytes : null);
       actorSlots.push({
         idx: spec.modRef.actor_idx,
         actorId: spec.modRef.actor_idx + 1,
@@ -1080,14 +1319,14 @@ pub(super) const MOUNT_OPEN_STATS_PREFIX: &str = r#"
 "#;
 
 pub(super) const MOUNT_OPEN_STATS_PER_ACTOR_FIELDS: &str = r#"    perActorIsolation: isPerActor,
-    actorInstanceCount: isPerActor ? actorSlots.length : 1,
+    actorInstanceCount: declaredIsolation === 'not_applicable' ? 0 : (isPerActor ? actorSlots.length : 1),
     relayStoreWrites: 0,
     relayInvalidations: 0,
     isolatedActorFaults: 0,
 "#;
 
 pub(super) const MOUNT_OPEN_STATS_LEGACY_FIELDS: &str = r#"    perActorIsolation: false,
-    actorInstanceCount: 1,
+    actorInstanceCount: declaredIsolation === 'not_applicable' ? 0 : 1,
     relayStoreWrites: 0,
     relayInvalidations: 0,
     isolatedActorFaults: 0,
@@ -3772,6 +4011,10 @@ pub(super) const MOUNT_BOOT_HELPERS_PER_ACTOR: &str = r#"
 
   function mountCsrFresh() {
     mountLayoutSkeletonIfNeeded();
+    if (declaredIsolation === 'not_applicable') {
+      wirBytes = null;
+      return;
+    }
     loadActorProgramIfNeeded();
     setActorDomPrefix(null);
     if (isPerActor) {
@@ -3832,6 +4075,10 @@ pub(super) const MOUNT_BOOT_HELPERS_LEGACY: &str = r#"
 
   function mountCsrFresh() {
     mountLayoutSkeletonIfNeeded();
+    if (declaredIsolation === 'not_applicable') {
+      wirBytes = null;
+      return;
+    }
     loadActorProgramIfNeeded();
     setActorDomPrefix(null);
     const mountRes = callWasm(actorEx, 'actor', 'actor_mount', null);
@@ -3865,12 +4112,15 @@ pub(super) const MOUNT_READY_AND_UNMOUNT_OPEN_PER_ACTOR: &str = r#"  stats.ready
         slot.nodes.clear();
         slot.listeners.clear();
         slot.localToShellEffect.clear();
+        slot.wirBytes = null;
       }
+      wirBytes = null;
       shellEffectMeta.clear();
       relayQueue.length = 0;
       pendingNonRelayEffects.length = 0;
       liveStoreSnapshots.clear();
     } else {
+      wirBytes = null;
       if (actorEx && typeof actorEx.actor_dispose === 'function') try { actorEx.actor_dispose(); } catch {}
     }
     try { brokerDispose(); } catch {}
@@ -3887,6 +4137,7 @@ pub(super) const MOUNT_READY_AND_UNMOUNT_OPEN_LEGACY: &str = r#"  stats.ready = 
     for (const hv of hostViews.values()) { try { hv.inst.dispose(); } catch {} }
     hostViews.clear();
     if (actorEx && typeof actorEx.actor_dispose === 'function') try { actorEx.actor_dispose(); } catch {}
+    wirBytes = null;
     try { brokerDispose(); } catch {}
     actorApiSlots.clear();
 "#;

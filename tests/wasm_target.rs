@@ -304,16 +304,21 @@ fn wasm_cli_value_profile_is_explicit_and_versioned() {
     let out = unique_temp_dir("value-profile");
     // examples/hello-world declares a store capability (`capability post writes board.message`),
     // so it emits WIR v10 carrying the capability table plus the explicit value-profile byte.
+    let slice_v = wodget::wasm::ir_encode::WIR_STORE_SCHEMA_VERSION;
     let cap_v = wodget::wasm::ir_encode::WIR_CAP_TABLE_VERSION;
     for (flags, expected) in [
-        (vec![], Some(("bounded", cap_v, 0u8))),
+        (vec![], Some(("bounded", slice_v, 0u8, "actor-0.wir"))),
         (
             vec!["--value-profile=bounded"],
-            Some(("bounded", cap_v, 0u8)),
+            Some(("bounded", slice_v, 0u8, "actor-0.wir")),
         ),
         (
             vec!["--value-profile=complete"],
-            Some(("complete", cap_v, 1u8)),
+            Some(("complete", slice_v, 1u8, "actor-0.wir")),
+        ),
+        (
+            vec!["--no-per-actor-isolation", "--value-profile=complete"],
+            Some(("complete", cap_v, 1u8, "app.wir")),
         ),
         (vec!["--value-profile=other"], None),
         (
@@ -337,10 +342,10 @@ fn wasm_cli_value_profile_is_explicit_and_versioned() {
             "{}",
             String::from_utf8_lossy(&result.stderr)
         );
-        if let Some((profile, version, profile_byte)) = expected {
+        if let Some((profile, version, profile_byte, wir_file)) = expected {
             let manifest: Value =
                 serde_json::from_slice(&fs::read(out.join("manifest.json")).unwrap()).unwrap();
-            let wir = fs::read(out.join("app.wir")).unwrap();
+            let wir = fs::read(out.join(wir_file)).unwrap();
             assert_eq!(manifest["value_profile"], profile);
             assert_eq!(manifest["wir_version"], version);
             assert_eq!(u32::from_le_bytes(wir[4..8].try_into().unwrap()), version);
@@ -428,18 +433,10 @@ fn compile_wasm_cli_compiles_real_apps_with_zero_app_js_and_zero_ses_js() {
             "{name}: ses.js must not be emitted"
         );
 
-        // Valid WIR1 binary IR (v7 without store capabilities, v10 with store capability table).
-        let wir = fs::read(out_dir.join("app.wir")).expect("app.wir");
-        assert!(wir.len() > 32, "{name}: app.wir too small");
-        assert_eq!(&wir[..4], WIR_MAGIC, "{name}: bad WIR1 magic");
-        let wir_ver = u32::from_le_bytes(wir[4..8].try_into().unwrap());
+        // Default per-actor mode emits ZERO app.wir and valid WIR1 v12 slices.
         assert!(
-            matches!(
-                wir_ver,
-                WIR_VERSION | wodget::wasm::ir_encode::WIR_CAP_TABLE_VERSION
-            ),
-            "{name}: expected WIR v{WIR_VERSION} or v{}, got v{wir_ver}",
-            wodget::wasm::ir_encode::WIR_CAP_TABLE_VERSION
+            !out_dir.join("app.wir").exists(),
+            "{name}: default per-actor compile-wasm must not emit app.wir"
         );
 
         // Compiled CSS present.
@@ -453,8 +450,27 @@ fn compile_wasm_cli_compiles_real_apps_with_zero_app_js_and_zero_ses_js() {
             serde_json::from_str(&manifest_text).expect("valid WasmManifest");
         assert_eq!(manifest.schema_version, 1);
         assert_eq!(manifest.target, "wasm-standalone");
-        assert_eq!(manifest.wir_version, wir_ver);
+        assert_eq!(
+            manifest.actor_isolation,
+            Some(wodget::wasm::ActorIsolationMode::PerActor)
+        );
+        assert_eq!(
+            manifest.wir_version,
+            wodget::wasm::ir_encode::WIR_STORE_SCHEMA_VERSION
+        );
         assert!(!manifest.ses_required);
+        for idx in 0..manifest.actor_count {
+            let wir = fs::read(out_dir.join(format!("actor-{idx}.wir")))
+                .unwrap_or_else(|e| panic!("{name}: missing actor-{idx}.wir: {e}"));
+            assert!(wir.len() > 32, "{name}: actor-{idx}.wir too small");
+            assert_eq!(&wir[..4], WIR_MAGIC, "{name}: bad WIR1 magic");
+            let wir_ver = u32::from_le_bytes(wir[4..8].try_into().unwrap());
+            assert_eq!(
+                wir_ver,
+                wodget::wasm::ir_encode::WIR_STORE_SCHEMA_VERSION,
+                "{name}: expected WIR v12 slice"
+            );
+        }
 
         // Clean ES module dom-shell.mjs without eval/Function/innerHTML/SES.
         let shell = fs::read_to_string(out_dir.join("dom-shell.mjs")).expect("dom-shell.mjs");
@@ -511,6 +527,17 @@ fn compile_wasm_cli_compiles_real_apps_with_zero_app_js_and_zero_ses_js() {
         );
 
         for (rel, digest_entry) in &manifest.artifacts {
+            assert_eq!(
+                digest_entry.sha256.len(),
+                64,
+                "{name}: {rel} must have a valid 64-hex sha256 digest"
+            );
+            // Externally hosted runtime `.wasm` entries are catalog-pinned in
+            // `manifest.artifacts` without `--runtime-dir` copying bytes to disk.
+            if rel.ends_with(".wasm") && !out_dir.join(rel).exists() {
+                assert!(digest_entry.bytes > 0, "{name}: {rel} catalog bytes");
+                continue;
+            }
             let disk_bytes = fs::read(out_dir.join(rel))
                 .unwrap_or_else(|e| panic!("{name}: missing manifest artifact {rel}: {e}"));
             assert_eq!(
@@ -547,10 +574,11 @@ fn compile_wasm_cli_compiles_real_apps_with_zero_app_js_and_zero_ses_js() {
             String::from_utf8_lossy(&output.stderr)
         );
         assert!(!dir.join("index.html").exists());
+        assert!(!dir.join("app.wir").exists());
         assert!(!dir.join("app.js").exists());
         assert!(!dir.join("ses.js").exists());
     }
-    for file in ["app.wir", "app.css", "dom-shell.mjs", "manifest.json"] {
+    for file in ["actor-0.wir", "app.css", "dom-shell.mjs", "manifest.json"] {
         assert_eq!(
             fs::read(embed_a.join(file)).unwrap(),
             fs::read(embed_b.join(file)).unwrap(),
@@ -587,43 +615,50 @@ fn dom_shell_tree_shaking_runtime_profile_and_wir_v4_string_table() {
             "{name}: compile-wasm failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
-        let wir = fs::read(out_dir.join("app.wir")).expect("app.wir");
-        let shell = fs::read_to_string(out_dir.join("dom-shell.mjs")).expect("dom-shell.mjs");
         let manifest: WasmManifest =
             serde_json::from_str(&fs::read_to_string(out_dir.join("manifest.json")).unwrap())
                 .expect("valid WasmManifest");
-        (wir, shell, manifest)
+        let wir = fs::read(out_dir.join("actor-0.wir")).expect("actor-0.wir");
+        let total_wir_bytes: usize = (0..manifest.actor_count)
+            .map(|i| {
+                fs::metadata(out_dir.join(format!("actor-{i}.wir")))
+                    .unwrap()
+                    .len() as usize
+            })
+            .sum();
+        let shell = fs::read_to_string(out_dir.join("dom-shell.mjs")).expect("dom-shell.mjs");
+        (wir, total_wir_bytes, shell, manifest)
     };
 
-    let (ui_wir, ui_shell, ui_manifest) = compile_app(
+    let (ui_wir, _ui_total, ui_shell, ui_manifest) = compile_app(
         "ui-controls",
         "examples/ui-controls/app.wodget",
         "examples/ui-controls/policy.json",
         Some("web-uix-1"),
         true,
     );
-    let (map_wir, map_shell, map_manifest) = compile_app(
+    let (map_wir, _map_total, map_shell, map_manifest) = compile_app(
         "interactive-map",
         "examples/wasm-actor-prototype/apps/interactive-map/app.wodget",
         "examples/wasm-actor-prototype/apps/interactive-map/policy.json",
         None,
         false,
     );
-    let (board_wir, board_shell, board_manifest) = compile_app(
+    let (board_wir, _board_total, board_shell, board_manifest) = compile_app(
         "crm-board",
         "examples/crm-board/app.wodget",
         "examples/crm-board/policy.json",
         None,
         false,
     );
-    let (crm_wir, crm_shell, crm_manifest) = compile_app(
+    let (crm_wir, crm_total_wir, crm_shell, crm_manifest) = compile_app(
         "crm",
         "examples/crm/app.wodget",
         "examples/crm/policy.json",
         None,
         false,
     );
-    let (pr_wir, pr_shell, pr_manifest) = compile_app(
+    let (pr_wir, _pr_total, pr_shell, pr_manifest) = compile_app(
         "plan-review",
         "examples/plan-review/app.wodget",
         "examples/plan-review/policy.json",
@@ -631,7 +666,7 @@ fn dom_shell_tree_shaking_runtime_profile_and_wir_v4_string_table() {
         true,
     );
 
-    // 1. WIR1 v7 magic, version == 7, non-empty StringTable, and smaller .wir size on CRM.
+    // 1. WIR1 v12 magic, non-empty StringTable, and compact total .wir size on CRM.
     assert_eq!(WIR_VERSION, 7);
     for (name, wir) in [
         ("ui-controls", &ui_wir),
@@ -642,23 +677,19 @@ fn dom_shell_tree_shaking_runtime_profile_and_wir_v4_string_table() {
     ] {
         assert_eq!(&wir[..4], WIR_MAGIC, "{name}: bad WIR1 magic");
         let wir_ver = u32::from_le_bytes(wir[4..8].try_into().unwrap());
-        assert!(
-            matches!(
-                wir_ver,
-                WIR_VERSION | wodget::wasm::ir_encode::WIR_CAP_TABLE_VERSION
-            ),
-            "{name}: expected WIR1 v{WIR_VERSION} or v{}, got v{wir_ver}",
-            wodget::wasm::ir_encode::WIR_CAP_TABLE_VERSION
+        assert_eq!(
+            wir_ver,
+            wodget::wasm::ir_encode::WIR_STORE_SCHEMA_VERSION,
+            "{name}: expected WIR1 v12 slice, got v{wir_ver}"
         );
         let str_offset = if wir_ver >= 8 { 9 } else { 8 };
         let str_count = u32::from_le_bytes(wir[str_offset..str_offset + 4].try_into().unwrap());
         assert!(str_count > 0, "{name}: expected non-empty StringTable");
     }
-    // WIR1 v3 baseline for crm was 380,758 B; v4 StringTable interning cuts it dramatically.
+    // WIR1 v3 baseline for crm was 380,758 B; StringTable interning keeps total per-actor slices well below v3.
     assert!(
-        crm_wir.len() < 260_000,
-        "expected WIR1 v4 StringTable to shrink crm .wir well below v3 (380,758 B), got {} B",
-        crm_wir.len()
+        crm_total_wir < 310_000,
+        "expected WIR1 StringTable to shrink crm total per-actor .wir well below v3 (380,758 B), got {crm_total_wir} B"
     );
 
     // 2. Runtime profile (`core` vs `full` / `needs_doc_engine`).
@@ -808,10 +839,19 @@ fn dual_capability_app_compiles_with_verified_broker_policy_and_distinct_binding
         .expect("compile dual cap app to WASM embed");
 
     assert!(bundle.index_html.is_none());
-    assert_eq!(&bundle.app_wir[..4], WIR_MAGIC);
+    assert!(bundle.app_wir.is_none());
     assert_eq!(
-        u32::from_le_bytes(bundle.app_wir[4..8].try_into().unwrap()),
-        WIR_VERSION
+        bundle.manifest.actor_isolation,
+        Some(wodget::wasm::ActorIsolationMode::PerActor)
+    );
+    let slice0 = bundle
+        .binary_files
+        .get("actor-0.wir")
+        .expect("per-actor slice actor-0.wir");
+    assert_eq!(&slice0[..4], WIR_MAGIC);
+    assert_eq!(
+        u32::from_le_bytes(slice0[4..8].try_into().unwrap()),
+        wodget::wasm::ir_encode::WIR_STORE_SCHEMA_VERSION
     );
     assert_eq!(
         bundle
@@ -2229,11 +2269,19 @@ app "WIR v5 TypeSpec & AssetBase" {
 }"#,
     )
     .unwrap();
-    let bundle = compile_wasm(source, &policy, Profile::Legacy, &unminified_options())
-        .expect("compile WIR v5 app");
+    let bundle = compile_wasm(
+        source,
+        &policy,
+        Profile::Legacy,
+        &WasmEmitOptions {
+            per_actor_isolation: false,
+            ..unminified_options()
+        },
+    )
+    .expect("compile WIR v5 app");
 
     // Parse WIR1 v7 header, StringTable, scalars, and operations section byte-for-byte!
-    let wir = &bundle.app_wir;
+    let wir = bundle.app_wir.as_deref().expect("shared app.wir");
     assert_eq!(&wir[..4], WIR_MAGIC);
     assert_eq!(
         u32::from_le_bytes(wir[4..8].try_into().unwrap()),
@@ -2419,7 +2467,9 @@ app "WIR v5 TypeSpec & AssetBase" {
     assert_eq!(lout.as_ref(), Some(litem));
 
     // Verify Finding #6 (deliverJson / deliverError check non-zero rc) & Finding #10 (assetBase URL resolution).
-    let shell_code = strip_js_comments(&bundle.dom_shell_mjs);
+    let iso_bundle = compile_wasm(source, &policy, Profile::Legacy, &unminified_options())
+        .expect("compile isolated WIR app");
+    let shell_code = strip_js_comments(&iso_bundle.dom_shell_mjs);
     assert!(shell_code.contains("recordError('actor_deliver_response'"));
     assert!(shell_code.contains("recordError('actor_deliver_error'"));
     assert!(
@@ -2430,8 +2480,7 @@ app "WIR v5 TypeSpec & AssetBase" {
     assert!(shell_code.contains("resolveResourceUrl(modRef.wasm, assetBase, allowedAssetOrigins)"));
     assert!(shell_code.contains("resolveResourceUrl(modRef.wir, assetBase, allowedAssetOrigins)"));
     assert!(
-        shell_code
-            .contains("resolveResourceUrl(hostEnv.actorWasm, assetBase, allowedAssetOrigins)")
+        shell_code.contains("resolveResourceUrl(overrideWasm, assetBase, allowedAssetOrigins)")
     );
     assert!(shell_code.contains("const actorWasmRef = hostEnv.actorWasm || runtimeRefs.actor_wasm || './actor_wasm_runtime.wasm';"));
     assert!(shell_code.contains(
@@ -8025,10 +8074,20 @@ document.documentElement.dataset.ready = 'true';
             host_mount_mjs.into_bytes(),
         ),
     );
-    static_files.insert(
-        "/bundle/app.wir".to_owned(),
-        ("application/octet-stream", bundle.app_wir.clone()),
-    );
+    if let Some(app_wir) = &bundle.app_wir {
+        static_files.insert(
+            "/bundle/app.wir".to_owned(),
+            ("application/octet-stream", app_wir.clone()),
+        );
+    }
+    for (name, bytes) in &bundle.binary_files {
+        if name.ends_with(".wir") {
+            static_files.insert(
+                format!("/bundle/{name}"),
+                ("application/octet-stream", bytes.clone()),
+            );
+        }
+    }
     static_files.insert(
         "/bundle/app.css".to_owned(),
         (
@@ -8047,10 +8106,20 @@ document.documentElement.dataset.ready = 'true';
         "/bundle/manifest.json".to_owned(),
         ("application/json", bundle.manifest_json.as_bytes().to_vec()),
     );
-    static_files.insert(
-        "/drag/app.wir".to_owned(),
-        ("application/octet-stream", drag_bundle.app_wir.clone()),
-    );
+    if let Some(app_wir) = &drag_bundle.app_wir {
+        static_files.insert(
+            "/drag/app.wir".to_owned(),
+            ("application/octet-stream", app_wir.clone()),
+        );
+    }
+    for (name, bytes) in &drag_bundle.binary_files {
+        if name.ends_with(".wir") {
+            static_files.insert(
+                format!("/drag/{name}"),
+                ("application/octet-stream", bytes.clone()),
+            );
+        }
+    }
     static_files.insert(
         "/drag/dom-shell.mjs".to_owned(),
         (
@@ -14014,10 +14083,25 @@ document.documentElement.dataset.ready = 'true';
             host_mjs.as_bytes().to_vec(),
         ),
     );
-    static_files.insert(
-        "/p4/app.wir".to_owned(),
-        ("application/octet-stream", p4_bundle.app_wir.clone()),
-    );
+    let insert_wir = |files: &mut BTreeMap<String, (&'static str, Vec<u8>)>,
+                      prefix: &str,
+                      b: &wodget::wasm::WasmBundle| {
+        if let Some(app_wir) = &b.app_wir {
+            files.insert(
+                format!("{prefix}/app.wir"),
+                ("application/octet-stream", app_wir.clone()),
+            );
+        }
+        for (name, bytes) in &b.binary_files {
+            if name.ends_with(".wir") {
+                files.insert(
+                    format!("{prefix}/{name}"),
+                    ("application/octet-stream", bytes.clone()),
+                );
+            }
+        }
+    };
+    insert_wir(&mut static_files, "/p4", &p4_bundle);
     static_files.insert(
         "/p4/dom-shell.mjs".to_owned(),
         (
@@ -14032,10 +14116,7 @@ document.documentElement.dataset.ready = 'true';
             p4_bundle.manifest_json.as_bytes().to_vec(),
         ),
     );
-    static_files.insert(
-        "/multi/app.wir".to_owned(),
-        ("application/octet-stream", multi_bundle.app_wir.clone()),
-    );
+    insert_wir(&mut static_files, "/multi", &multi_bundle);
     static_files.insert(
         "/multi/dom-shell.mjs".to_owned(),
         (
@@ -14051,10 +14132,7 @@ document.documentElement.dataset.ready = 'true';
         ),
     );
     // Nested subpath `/nested/sub/app/` for Finding #5 + #10!
-    static_files.insert(
-        "/nested/sub/app/app.wir".to_owned(),
-        ("application/octet-stream", neutral_bundle.app_wir.clone()),
-    );
+    insert_wir(&mut static_files, "/nested/sub/app", &neutral_bundle);
     static_files.insert(
         "/nested/sub/app/dom-shell.mjs".to_owned(),
         (
@@ -14081,10 +14159,7 @@ document.documentElement.dataset.ready = 'true';
         "/nested/sub/app/gateway_capability_wasm.wasm".to_owned(),
         ("application/wasm", cap_wasm.clone()),
     );
-    static_files.insert(
-        "/doc-iso/app.wir".to_owned(),
-        ("application/octet-stream", doc_iso_bundle.app_wir.clone()),
-    );
+    insert_wir(&mut static_files, "/doc-iso", &doc_iso_bundle);
     static_files.insert(
         "/doc-iso/dom-shell.mjs".to_owned(),
         (
@@ -14099,10 +14174,7 @@ document.documentElement.dataset.ready = 'true';
             doc_iso_bundle.manifest_json.as_bytes().to_vec(),
         ),
     );
-    static_files.insert(
-        "/wire-q/app.wir".to_owned(),
-        ("application/octet-stream", wire_q_bundle.app_wir.clone()),
-    );
+    insert_wir(&mut static_files, "/wire-q", &wire_q_bundle);
     static_files.insert(
         "/wire-q/dom-shell.mjs".to_owned(),
         (
@@ -14117,10 +14189,7 @@ document.documentElement.dataset.ready = 'true';
             wire_q_bundle.manifest_json.as_bytes().to_vec(),
         ),
     );
-    static_files.insert(
-        "/stream-p4/app.wir".to_owned(),
-        ("application/octet-stream", stream_p4_bundle.app_wir.clone()),
-    );
+    insert_wir(&mut static_files, "/stream-p4", &stream_p4_bundle);
     static_files.insert(
         "/stream-p4/dom-shell.mjs".to_owned(),
         (
@@ -14143,10 +14212,7 @@ document.documentElement.dataset.ready = 'true';
         "/stream-p4/fetch_broker_wasm.wasm".to_owned(),
         ("application/wasm", broker_wasm.clone()),
     );
-    static_files.insert(
-        "/p5-budget/app.wir".to_owned(),
-        ("application/octet-stream", p5_budget_bundle.app_wir.clone()),
-    );
+    insert_wir(&mut static_files, "/p5-budget", &p5_budget_bundle);
     static_files.insert(
         "/p5-budget/dom-shell.mjs".to_owned(),
         (
@@ -14169,10 +14235,7 @@ document.documentElement.dataset.ready = 'true';
         "/p5-budget/fetch_broker_wasm.wasm".to_owned(),
         ("application/wasm", broker_wasm.clone()),
     );
-    static_files.insert(
-        "/p5-stream/app.wir".to_owned(),
-        ("application/octet-stream", p5_stream_bundle.app_wir.clone()),
-    );
+    insert_wir(&mut static_files, "/p5-stream", &p5_stream_bundle);
     static_files.insert(
         "/p5-stream/dom-shell.mjs".to_owned(),
         (
@@ -14195,13 +14258,7 @@ document.documentElement.dataset.ready = 'true';
         "/p5-stream/fetch_broker_wasm.wasm".to_owned(),
         ("application/wasm", broker_wasm.clone()),
     );
-    static_files.insert(
-        "/p5-early-eof/app.wir".to_owned(),
-        (
-            "application/octet-stream",
-            p5_early_eof_bundle.app_wir.clone(),
-        ),
-    );
+    insert_wir(&mut static_files, "/p5-early-eof", &p5_early_eof_bundle);
     static_files.insert(
         "/p5-early-eof/dom-shell.mjs".to_owned(),
         (
@@ -14228,13 +14285,7 @@ document.documentElement.dataset.ready = 'true';
         "/p5-early-eof/early_eof_cap.wasm".to_owned(),
         ("application/wasm", early_eof_cap_wasm),
     );
-    static_files.insert(
-        "/p5-strict-err/app.wir".to_owned(),
-        (
-            "application/octet-stream",
-            p5_strict_err_bundle.app_wir.clone(),
-        ),
-    );
+    insert_wir(&mut static_files, "/p5-strict-err", &p5_strict_err_bundle);
     static_files.insert(
         "/p5-strict-err/dom-shell.mjs".to_owned(),
         (
@@ -14265,10 +14316,7 @@ document.documentElement.dataset.ready = 'true';
         "/p5-strict-err/codeless_err_cap.wasm".to_owned(),
         ("application/wasm", codeless_err_cap_wasm),
     );
-    static_files.insert(
-        "/p6-stream/app.wir".to_owned(),
-        ("application/octet-stream", p6_stream_bundle.app_wir.clone()),
-    );
+    insert_wir(&mut static_files, "/p6-stream", &p6_stream_bundle);
     static_files.insert(
         "/p6-stream/dom-shell.mjs".to_owned(),
         (
@@ -14299,6 +14347,7 @@ document.documentElement.dataset.ready = 'true';
         "/p6-stream/forbid_cap.wasm".to_owned(),
         ("application/wasm", p6_forbid_on_resp_wasm),
     );
+    insert_wir(&mut static_files, "/complete-js", &complete_js_bundle);
     static_files.insert(
         "/complete-js/manifest.json".into(),
         (
@@ -14306,14 +14355,7 @@ document.documentElement.dataset.ready = 'true';
             complete_js_bundle.manifest_json.into_bytes(),
         ),
     );
-    static_files.insert(
-        "/complete-js/app.wir".into(),
-        ("application/octet-stream", complete_js_bundle.app_wir),
-    );
-    static_files.insert(
-        "/p6-js/app.wir".to_owned(),
-        ("application/octet-stream", p6_js_bundle.app_wir.clone()),
-    );
+    insert_wir(&mut static_files, "/p6-js", &p6_js_bundle);
     static_files.insert(
         "/p6-js/dom-shell.mjs".to_owned(),
         (
@@ -14336,10 +14378,7 @@ document.documentElement.dataset.ready = 'true';
         "/p6-js/fetch_broker_wasm.wasm".to_owned(),
         ("application/wasm", broker_wasm.clone()),
     );
-    static_files.insert(
-        "/p6-wire/app.wir".to_owned(),
-        ("application/octet-stream", p6_wire_bundle.app_wir.clone()),
-    );
+    insert_wir(&mut static_files, "/p6-wire", &p6_wire_bundle);
     static_files.insert(
         "/p6-wire/dom-shell.mjs".to_owned(),
         (
@@ -14358,10 +14397,7 @@ document.documentElement.dataset.ready = 'true';
         "/runtime/actor_wasm_runtime_core.wasm".to_owned(),
         ("application/wasm", actor_core_wasm.clone()),
     );
-    static_files.insert(
-        "/p6-v2/app.wir".to_owned(),
-        ("application/octet-stream", p6_v2_bundle.app_wir.clone()),
-    );
+    insert_wir(&mut static_files, "/p6-v2", &p6_v2_bundle);
     static_files.insert(
         "/p6-v2/dom-shell.mjs".to_owned(),
         (
@@ -14384,13 +14420,7 @@ document.documentElement.dataset.ready = 'true';
         "/p6-v2/fetch_broker_wasm.wasm".to_owned(),
         ("application/wasm", broker_wasm.clone()),
     );
-    static_files.insert(
-        "/p7-wasm-stream/app.wir".to_owned(),
-        (
-            "application/octet-stream",
-            p7_wasm_stream_bundle.app_wir.clone(),
-        ),
-    );
+    insert_wir(&mut static_files, "/p7-wasm-stream", &p7_wasm_stream_bundle);
     static_files.insert(
         "/p7-wasm-stream/dom-shell.mjs".to_owned(),
         (
@@ -14417,13 +14447,7 @@ document.documentElement.dataset.ready = 'true';
         "/p7-wasm-stream/no_chunk_cap.wasm".to_owned(),
         ("application/wasm", p7_no_chunk_wasm),
     );
-    static_files.insert(
-        "/p7-js-stream/app.wir".to_owned(),
-        (
-            "application/octet-stream",
-            p7_js_stream_bundle.app_wir.clone(),
-        ),
-    );
+    insert_wir(&mut static_files, "/p7-js-stream", &p7_js_stream_bundle);
     static_files.insert(
         "/p7-js-stream/dom-shell.mjs".to_owned(),
         (
@@ -14446,13 +14470,7 @@ document.documentElement.dataset.ready = 'true';
         "/p7-js-stream/fetch_broker_wasm.wasm".to_owned(),
         ("application/wasm", broker_wasm.clone()),
     );
-    static_files.insert(
-        "/p7-wire-long/app.wir".to_owned(),
-        (
-            "application/octet-stream",
-            p7_wire_long_bundle.app_wir.clone(),
-        ),
-    );
+    insert_wir(&mut static_files, "/p7-wire-long", &p7_wire_long_bundle);
     static_files.insert(
         "/p7-wire-long/dom-shell.mjs".to_owned(),
         (
@@ -14467,12 +14485,10 @@ document.documentElement.dataset.ready = 'true';
             p7_wire_long_bundle.manifest_json.as_bytes().to_vec(),
         ),
     );
-    static_files.insert(
-        "/p8-stream-query/app.wir".to_owned(),
-        (
-            "application/octet-stream",
-            p8_stream_query_bundle.app_wir.clone(),
-        ),
+    insert_wir(
+        &mut static_files,
+        "/p8-stream-query",
+        &p8_stream_query_bundle,
     );
     static_files.insert(
         "/p8-stream-query/dom-shell.mjs".to_owned(),
@@ -14504,13 +14520,7 @@ document.documentElement.dataset.ready = 'true';
         "/p8-stream-query/resp_only_cap.wasm".to_owned(),
         ("application/wasm", p8_resp_only_wasm),
     );
-    static_files.insert(
-        "/p8-path-cap/app.wir".to_owned(),
-        (
-            "application/octet-stream",
-            p8_path_cap_bundle.app_wir.clone(),
-        ),
-    );
+    insert_wir(&mut static_files, "/p8-path-cap", &p8_path_cap_bundle);
     static_files.insert(
         "/p8-path-cap/dom-shell.mjs".to_owned(),
         (
@@ -16549,11 +16559,19 @@ app "WIR v7 Style Params & Shell Guards" {
         r#"{"schema_version":3,"data":{},"capabilities":{},"actors":{"main":{"reads":[],"uses":[]}}}"#,
     )
     .unwrap();
-    let bundle = compile_wasm(source, &policy, Profile::Uix1, &unminified_options())
-        .expect("compile WIR v7 app");
+    let bundle = compile_wasm(
+        source,
+        &policy,
+        Profile::Uix1,
+        &WasmEmitOptions {
+            per_actor_isolation: false,
+            ..unminified_options()
+        },
+    )
+    .expect("compile WIR v7 app");
 
     // 1. WIR v7 header and trailing style_params encode exact (name, unit, min, max) tuples.
-    let wir = &bundle.app_wir;
+    let wir = bundle.app_wir.as_deref().expect("shared app.wir");
     assert_eq!(&wir[..4], WIR_MAGIC);
     assert_eq!(
         u32::from_le_bytes(wir[4..8].try_into().unwrap()),

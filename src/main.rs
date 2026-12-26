@@ -146,6 +146,15 @@ fn run_with_args(
         return Err("--minify-js and --no-minify-js cannot be combined".into());
     }
     let minify_js = wodget::wasm::dom_shell::JS_MINIFICATION_AVAILABLE && !no_minify_js_flag;
+    if args.iter().any(|a| a.starts_with("--per-actor-isolation=")) {
+        return Err("--per-actor-isolation does not accept a value".into());
+    }
+    if args
+        .iter()
+        .any(|a| a.starts_with("--no-per-actor-isolation="))
+    {
+        return Err("--no-per-actor-isolation does not accept a value".into());
+    }
     let mut per_actor_isolation_flag = false;
     while let Some(index) = args.iter().position(|a| a == "--per-actor-isolation") {
         if per_actor_isolation_flag {
@@ -381,9 +390,16 @@ fn run_with_args(
             }
             let fc = &bundle.manifest.flow_contract;
             let mode = if wasm_embed { "embed" } else { "standalone" };
+            let isolation = bundle
+                .manifest
+                .actor_isolation
+                .map(wodget::wasm::ActorIsolationMode::as_str)
+                .unwrap_or("shared");
             println!(
-                "Compiled provider-neutral WASM ({mode}) bundle into {out} ({} B app.wir, 0 B app.js, 0 B ses.js); flow contract {}: {} ({} rules).",
-                bundle.app_wir.len(),
+                "Compiled provider-neutral WASM ({mode}, actor_isolation={isolation}, {} actors, {} slices, {} B WIR, 0 B app.js, 0 B ses.js) bundle into {out}; flow contract {}: {} ({} rules).",
+                bundle.manifest.actor_count,
+                bundle.wir_slice_count(),
+                bundle.total_wir_bytes(),
                 fc.contract_identity,
                 fc.status,
                 fc.rule_count
@@ -577,9 +593,16 @@ fn run_with_args(
             }
             let fc = &bundle.manifest.flow_contract;
             let mode = if embed { "embed" } else { "standalone" };
+            let isolation = bundle
+                .manifest
+                .actor_isolation
+                .map(wodget::wasm::ActorIsolationMode::as_str)
+                .unwrap_or("shared");
             println!(
-                "Compiled WASM ({mode}) bundle into {out} ({} B app.wir, 0 B app.js, 0 B ses.js); flow contract {}: {} ({} rules).",
-                bundle.app_wir.len(),
+                "Compiled WASM ({mode}, actor_isolation={isolation}, {} actors, {} slices, {} B WIR, 0 B app.js, 0 B ses.js) bundle into {out}; flow contract {}: {} ({} rules).",
+                bundle.manifest.actor_count,
+                bundle.wir_slice_count(),
+                bundle.total_wir_bytes(),
                 fc.contract_identity,
                 fc.status,
                 fc.rule_count

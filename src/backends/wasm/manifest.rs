@@ -455,6 +455,87 @@ pub struct HostOpConfig {
     pub configuration: Option<serde_json::Value>,
 }
 
+/// Execution confinement mode recorded in `manifest.json`.
+///
+/// Strictly separate from `fetch_profile`, `runtime_profile`, and `flow_contract`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActorIsolationMode {
+    PerActor,
+    Shared,
+    NotApplicable,
+}
+
+impl ActorIsolationMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PerActor => "per_actor",
+            Self::Shared => "shared",
+            Self::NotApplicable => "not_applicable",
+        }
+    }
+}
+
+/// Schema version for [`RuntimeCatalog`].
+pub const RUNTIME_CATALOG_SCHEMA_VERSION: u32 = 1;
+
+/// Supported actor/broker WASM runtime ABI version.
+pub const RUNTIME_ABI_VERSION: u32 = 1;
+
+/// Pinned runtime binary identity inside a [`RuntimeCatalog`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeCatalogEntry {
+    pub filename: String,
+    pub bytes: usize,
+    pub sha256: String,
+    pub abi_version: u32,
+}
+
+/// Versioned runtime identity catalog used to resolve and pin externally hosted
+/// WASM runtimes without filesystem access (`runtime_dir: None`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeCatalog {
+    pub schema_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor_core: Option<RuntimeCatalogEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor_full: Option<RuntimeCatalogEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub broker: Option<RuntimeCatalogEntry>,
+}
+
+impl RuntimeCatalog {
+    /// Built-in release WASM runtime identities matching the workspace
+    /// `actor_wasm_runtime_core.wasm`, `actor_wasm_runtime.wasm`, and
+    /// `fetch_broker_wasm.wasm` binaries.
+    pub fn builtin() -> Self {
+        Self {
+            schema_version: RUNTIME_CATALOG_SCHEMA_VERSION,
+            actor_core: Some(RuntimeCatalogEntry {
+                filename: "actor_wasm_runtime_core.wasm".to_owned(),
+                bytes: 668_646,
+                sha256: "a6309517d47167bf62b89677048f057cab5cd12e2c822fa9f2df8688261cce4c"
+                    .to_owned(),
+                abi_version: RUNTIME_ABI_VERSION,
+            }),
+            actor_full: Some(RuntimeCatalogEntry {
+                filename: "actor_wasm_runtime.wasm".to_owned(),
+                bytes: 904_964,
+                sha256: "0610857cc6ab2eea4cc0bcca077980fe27a995f8304771ba885f5a41b395e4e0"
+                    .to_owned(),
+                abi_version: RUNTIME_ABI_VERSION,
+            }),
+            broker: Some(RuntimeCatalogEntry {
+                filename: "fetch_broker_wasm.wasm".to_owned(),
+                bytes: 102_770,
+                sha256: "443623df95d354a5e35ffa1064ef0af690e7a0381df5371051c1b16f3ab1c8ac"
+                    .to_owned(),
+                abi_version: RUNTIME_ABI_VERSION,
+            }),
+        }
+    }
+}
+
 /// Complete deterministic manifest emitted as `manifest.json`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WasmManifest {
@@ -464,6 +545,8 @@ pub struct WasmManifest {
     pub title: String,
     pub layout: String,
     pub base_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor_isolation: Option<ActorIsolationMode>,
     pub actor_count: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub actor_names: Vec<String>,
@@ -2193,6 +2276,167 @@ pub(crate) fn wir_version_from_bytes(app_wir: &[u8]) -> Option<u32> {
         .map(u32::from_le_bytes)
 }
 
+/// Parses and validates a WIR binary header, returning `(wir_version, value_profile)`.
+/// Fails closed with `WASM_SLICE_HEADER` on invalid magic, truncated header, or
+/// unknown value profile tag.
+pub(crate) fn parse_wir_header(
+    wir: &[u8],
+    label: &str,
+) -> Result<(u32, super::ValueProfile), Diagnostic> {
+    if wir.len() < 8 {
+        return Err(Diagnostic::new(
+            "WASM_SLICE_HEADER",
+            format!("{label}: WIR header truncated ({} bytes)", wir.len()),
+            0,
+            0,
+        ));
+    }
+    if &wir[0..4] != super::ir_encode::WIR_MAGIC {
+        return Err(Diagnostic::new(
+            "WASM_SLICE_HEADER",
+            format!("{label}: invalid WIR magic bytes"),
+            0,
+            0,
+        ));
+    }
+    let version = u32::from_le_bytes(wir[4..8].try_into().expect("4-byte WIR version"));
+    let has_profile_byte = version == 6 || version == 8 || version == 9 || version >= 10;
+    let profile = if has_profile_byte {
+        let Some(&tag) = wir.get(8) else {
+            return Err(Diagnostic::new(
+                "WASM_SLICE_HEADER",
+                format!("{label}: WIR v{version} header truncated before value profile byte"),
+                0,
+                0,
+            ));
+        };
+        match tag {
+            0 => super::ValueProfile::Bounded,
+            1 => super::ValueProfile::Complete,
+            other => {
+                return Err(Diagnostic::new(
+                    "WASM_SLICE_HEADER",
+                    format!("{label}: unknown WIR v{version} value profile tag {other}"),
+                    0,
+                    0,
+                ));
+            }
+        }
+    } else {
+        super::ValueProfile::Bounded
+    };
+    Ok((version, profile))
+}
+
+/// Derives `(wir_version, value_profile)` from per-actor slice headers and fails
+/// closed (`WASM_SLICE_HEADER`) if the slice list is empty, any header is invalid,
+/// any two slices disagree, or any slice disagrees with `expected_profile`.
+pub(crate) fn derive_slice_wir_header(
+    slices: &[(&str, &[u8])],
+    expected_profile: super::ValueProfile,
+) -> Result<(u32, super::ValueProfile), Diagnostic> {
+    let Some((first_label, first_bytes)) = slices.first() else {
+        return Err(Diagnostic::new(
+            "WASM_SLICE_HEADER",
+            "per-actor bundle has no actor WIR slices to derive header metadata from",
+            0,
+            0,
+        ));
+    };
+    let (expected_version, first_profile) = parse_wir_header(first_bytes, first_label)?;
+    if first_profile != expected_profile {
+        return Err(Diagnostic::new(
+            "WASM_SLICE_HEADER",
+            format!(
+                "{first_label}: WIR value profile {first_profile:?} disagrees with expected {expected_profile:?}"
+            ),
+            0,
+            0,
+        ));
+    }
+    for &(label, bytes) in &slices[1..] {
+        let (version, profile) = parse_wir_header(bytes, label)?;
+        if version != expected_version {
+            return Err(Diagnostic::new(
+                "WASM_SLICE_HEADER",
+                format!(
+                    "{label}: WIR version v{version} disagrees with {first_label} (v{expected_version})"
+                ),
+                0,
+                0,
+            ));
+        }
+        if profile != first_profile {
+            return Err(Diagnostic::new(
+                "WASM_SLICE_HEADER",
+                format!(
+                    "{label}: WIR value profile {profile:?} disagrees with {first_label} ({first_profile:?})"
+                ),
+                0,
+                0,
+            ));
+        }
+    }
+    Ok((expected_version, first_profile))
+}
+
+fn policy_from_checked(checked: &Checked<'_>) -> Policy {
+    Policy {
+        formatting: None,
+        scalars: checked.authority.scalars.as_ref().clone(),
+        unions: checked.authority.unions.as_ref().clone(),
+        schema_version: checked.authority.schema_version,
+        data: checked.authority.data.as_ref().clone(),
+        capabilities: checked
+            .authority
+            .capabilities
+            .iter()
+            .map(|(k, v)| {
+                (
+                    k.clone(),
+                    crate::check::CapPolicy {
+                        store: v.store.clone(),
+                        field: v.field.clone(),
+                    },
+                )
+            })
+            .collect(),
+        actors: checked
+            .authority
+            .actors
+            .iter()
+            .map(|(k, v)| {
+                (
+                    k.clone(),
+                    crate::check::ActorPolicy {
+                        reads: v.reads.clone(),
+                        uses: v.uses.clone(),
+                    },
+                )
+            })
+            .collect(),
+        operations: checked
+            .authority
+            .operations
+            .iter()
+            .map(|(k, op)| {
+                (
+                    k.clone(),
+                    crate::check::OperationPolicy {
+                        invalidates: op.invalidates.clone(),
+                        kind: op.kind,
+                        input: op.input.clone(),
+                        output: op.output.clone(),
+                        binding: k.clone(),
+                    },
+                )
+            })
+            .collect(),
+        records: checked.authority.records.as_ref().clone(),
+        providers: checked.deployment.operations.clone(),
+    }
+}
+
 fn collect_stmt_store_writes(
     stmts: &[crate::ir::Statement],
     out: &mut BTreeSet<(String, String, String)>,
@@ -3163,7 +3407,15 @@ fn derive_relay_manifest_with_lowered_and_budget(
     let mut fg_store_writes: BTreeSet<(usize, usize, usize)> = BTreeSet::new();
     let mut fg_store_readers: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); store_ids.len()];
     let mut flow_graph_valid = false;
-    if let Some(pol) = policy {
+    {
+        let reconstructed_policy;
+        let effective_policy = match policy {
+            Some(pol) => pol,
+            None => {
+                reconstructed_policy = policy_from_checked(checked);
+                &reconstructed_policy
+            }
+        };
         let owned_lowered;
         let lowered = match prelowered {
             Some(existing) => {
@@ -3172,7 +3424,7 @@ fn derive_relay_manifest_with_lowered_and_budget(
             }
             None => {
                 lowered_fresh = true;
-                owned_lowered = lower_flow_graph_for_relays(checked, pol);
+                owned_lowered = lower_flow_graph_for_relays(checked, effective_policy);
                 &owned_lowered
             }
         };
@@ -3954,9 +4206,20 @@ pub fn build_manifest(
         .as_ref()
         .map(|n| n.value_profile)
         .unwrap_or_default();
-    let wir_version = super::ir_encode::encode_with_profile(checked, value_profile)
-        .ok()
-        .and_then(|bytes| wir_version_from_bytes(&bytes));
+    let actor_isolation = if checked.ir.actors.is_empty() {
+        ActorIsolationMode::NotApplicable
+    } else if dom_shell_features.has_per_actor_isolation || runtime.actor_modules.is_some() {
+        ActorIsolationMode::PerActor
+    } else {
+        ActorIsolationMode::Shared
+    };
+    let wir_version = match actor_isolation {
+        ActorIsolationMode::PerActor => Some(super::ir_encode::WIR_STORE_SCHEMA_VERSION),
+        ActorIsolationMode::NotApplicable => None,
+        ActorIsolationMode::Shared => super::ir_encode::encode_with_profile(checked, value_profile)
+            .ok()
+            .and_then(|bytes| wir_version_from_bytes(&bytes)),
+    };
     build_manifest_checked(
         None,
         checked,
@@ -3966,6 +4229,7 @@ pub fn build_manifest(
         runtime,
         base,
         embed,
+        actor_isolation,
         value_profile,
         wir_version,
         None,
@@ -4154,6 +4418,7 @@ pub(crate) fn build_manifest_checked(
     runtime: RuntimeRefs,
     base: &ApplicationBase,
     embed: bool,
+    actor_isolation: ActorIsolationMode,
     value_profile: super::ValueProfile,
     wir_version: Option<u32>,
     source_pins: Option<&str>,
@@ -4225,6 +4490,7 @@ pub(crate) fn build_manifest_checked(
         title: checked.program.title.clone(),
         layout: checked.program.layout.clone(),
         base_path: base.as_str().to_owned(),
+        actor_isolation: Some(actor_isolation),
         actor_count: checked.ir.actors.len(),
         actor_names: derived.actor_names.clone(),
         actor_host_ops: derived.actor_host_ops.clone(),

@@ -949,7 +949,7 @@ mod tests {
                 "actor_set_isolated_actor",
                 "actor_load_program_for_actor",
                 "perActorIsolation: isPerActor",
-                "actorInstanceCount: isPerActor ? actorSlots.length : 1",
+                "actorInstanceCount: declaredIsolation === 'not_applicable' ? 0 : (isPerActor ? actorSlots.length : 1)",
                 "relayStoreWrites: 0",
                 "relayInvalidations: 0",
                 "isolatedActorFaults: 0",
@@ -974,6 +974,11 @@ mod tests {
                 "slot.wirBytes = null;",
                 "} else if (ek === 4) {",
                 "} else if (ek === 5) {",
+                // 4. Phase 4.5 actor_isolation contract validation and hostEnv.actorWir support.
+                "ACTOR_ISOLATION_MISMATCH",
+                "config.actor_isolation",
+                "hostEnv.actorWir",
+                "hostEnv.wir cannot replace per-actor WIR slices",
             ] {
                 assert!(
                     src.contains(required),

@@ -107,7 +107,7 @@ fn assert_common_wasm_invariants(app: &CompiledApp, base_path: &str, expected_ac
     assert!(!bundle.manifest.artifacts.contains_key("app.js"));
     assert!(!bundle.manifest.artifacts.contains_key("ses.js"));
     assert!(
-        bundle.app_wir.len() > 10_000,
+        bundle.total_wir_bytes() > 10_000,
         "compiled WIR should be non-trivial"
     );
     assert!(
@@ -367,9 +367,9 @@ fn start_embedded_showcase_server() -> EmbeddedServer {
         ("sankey", &sankey),
     ] {
         println!(
-            "  /{name}/: wasm={:.1} ms | app.wir={} B | app.css={} B | dom-shell.mjs={} B | app.js=0 B | ses.js=0 B | classic={:.1} ms (app.js={} B, ses.js={} B) | actors={} | routes={}",
+            "  /{name}/: wasm={:.1} ms | wir={} B | app.css={} B | dom-shell.mjs={} B | app.js=0 B | ses.js=0 B | classic={:.1} ms (app.js={} B, ses.js={} B) | actors={} | routes={}",
             app.wasm_ms,
-            app.bundle.app_wir.len(),
+            app.bundle.total_wir_bytes(),
             app.bundle.app_css.len(),
             app.bundle.dom_shell_mjs.len(),
             app.classic_ms,
@@ -423,10 +423,10 @@ fn start_embedded_showcase_server() -> EmbeddedServer {
 
     let hub_html = format!(
         r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Wodget Visualization Showcase</title></head><body><h1>Wodget Visualization Showcase</h1><p>0 B app.js · 0 B ses.js</p><nav><a href="/force/">Force Graph ({} B WIR)</a> <a href="/d3/">D3 Gallery ({} B WIR)</a> <a href="/plotly/">Plotly Studio ({} B WIR)</a> <a href="/sankey/">Sankey Studio ({} B WIR)</a></nav></body></html>"#,
-        force.bundle.app_wir.len(),
-        d3.bundle.app_wir.len(),
-        plotly.bundle.app_wir.len(),
-        sankey.bundle.app_wir.len()
+        force.bundle.total_wir_bytes(),
+        d3.bundle.total_wir_bytes(),
+        plotly.bundle.total_wir_bytes(),
+        sankey.bundle.total_wir_bytes()
     );
 
     let state = Arc::new(EmbeddedState {
@@ -589,13 +589,25 @@ fn serve_bundle_asset(
             bundle.app_css.as_bytes(),
             &[],
         ),
-        "app.wir" => write_response(
+        "app.wir" if bundle.app_wir.is_some() => write_response(
             stream,
             "200 OK",
             "application/octet-stream",
-            &bundle.app_wir,
+            bundle.app_wir.as_deref().unwrap_or_default(),
             &[],
         ),
+        p if p.starts_with("actor-")
+            && p.ends_with(".wir")
+            && bundle.binary_files.contains_key(p) =>
+        {
+            write_response(
+                stream,
+                "200 OK",
+                "application/octet-stream",
+                &bundle.binary_files[p],
+                &[],
+            )
+        }
         "actor_wasm_runtime.wasm" | "actor_wasm_runtime_core.wasm" => {
             write_response(stream, "200 OK", "application/wasm", actor_wasm, &[])
         }
