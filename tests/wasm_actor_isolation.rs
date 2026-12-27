@@ -868,7 +868,7 @@ fn slot_root_ops_and_set_attr_enforce_stage1_actor_isolation_guards() {
     let cap_hydrate_fallback = slice_between(
         &shell,
         "if ((capFlags & 4) !== 0 && typeof actorEx.actor_hydrate === 'function') {",
-        "} else {\n    mountCsrFresh();",
+        "mountCsrFallback(domPrefix, savedFocus);",
     );
     assert!(cap_hydrate_fallback.contains("clearHostSurfaceElements(false);"));
 }

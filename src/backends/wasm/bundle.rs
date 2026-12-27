@@ -361,6 +361,8 @@ fn format_wasm_sig(params: &[u8], results: &[u8]) -> String {
 fn eval_const_i32_expr(
     expr: &[u8],
     imported_count: usize,
+    types: &[WasmFuncType],
+    defined_func_types: &[u32],
     candidates: &BTreeMap<usize, Vec<u8>>,
     depth: usize,
 ) -> Option<u32> {
@@ -369,6 +371,8 @@ fn eval_const_i32_expr(
     }
     let mut cur = WasmCursor::new(expr);
     let mut stack: Vec<i32> = Vec::with_capacity(8);
+    let mut locals: BTreeMap<u32, i32> = BTreeMap::new();
+    let mut void_calls = 0usize;
     let mut steps = 0usize;
     loop {
         steps += 1;
@@ -378,16 +382,63 @@ fn eval_const_i32_expr(
         let op = cur.read_u8().ok()?;
         match op {
             0x01 => {} // nop
-            0x10 => {
-                // call: follow trivial zero-arg () -> i32 helper thunks (depth-bounded)
-                let func_idx = cur.read_u32_leb128().ok()? as usize;
-                let callee_def = func_idx.checked_sub(imported_count)?;
-                let callee_expr = candidates.get(&callee_def)?;
-                let v = eval_const_i32_expr(callee_expr, imported_count, candidates, depth + 1)?;
+            0x20 => {
+                // local.get
+                let idx = cur.read_u32_leb128().ok()?;
                 if stack.len() >= 16 {
                     return None;
                 }
-                stack.push(v as i32);
+                stack.push(locals.get(&idx).copied().unwrap_or(0));
+            }
+            0x21 => {
+                // local.set
+                let idx = cur.read_u32_leb128().ok()?;
+                let v = stack.pop()?;
+                if locals.len() >= 16 && !locals.contains_key(&idx) {
+                    return None;
+                }
+                locals.insert(idx, v);
+            }
+            0x22 => {
+                // local.tee
+                let idx = cur.read_u32_leb128().ok()?;
+                let v = *stack.last()?;
+                if locals.len() >= 16 && !locals.contains_key(&idx) {
+                    return None;
+                }
+                locals.insert(idx, v);
+            }
+            0x10 => {
+                // call: allow defined () -> () CRT hooks (e.g. wasm32-wasip1 __wasm_call_dtors)
+                // or () -> i32 helper thunks returning a static i32 constant.
+                let func_idx = cur.read_u32_leb128().ok()? as usize;
+                let callee_def = func_idx.checked_sub(imported_count)?;
+                let callee_type_idx = *defined_func_types.get(callee_def)?;
+                let callee_sig = types.get(callee_type_idx as usize)?;
+                if callee_sig.params.is_empty() && callee_sig.results.is_empty() {
+                    void_calls += 1;
+                    if void_calls > 4 {
+                        return None;
+                    }
+                } else if callee_sig.params.is_empty()
+                    && callee_sig.results.as_slice() == [WASM_VALTYPE_I32]
+                {
+                    let callee_expr = candidates.get(&callee_def)?;
+                    let v = eval_const_i32_expr(
+                        callee_expr,
+                        imported_count,
+                        types,
+                        defined_func_types,
+                        candidates,
+                        depth + 1,
+                    )?;
+                    if stack.len() >= 16 {
+                        return None;
+                    }
+                    stack.push(v as i32);
+                } else {
+                    return None;
+                }
             }
             0x41 => {
                 // i32.const
@@ -725,9 +776,14 @@ fn parse_wasm_module(bytes: &[u8]) -> Result<ParsedWasmModule, String> {
                 }
                 let imported_count = imported_func_types.len();
                 for (&def_idx, expr) in &candidate_const_exprs {
-                    if let Some(val) =
-                        eval_const_i32_expr(expr, imported_count, &candidate_const_exprs, 0)
-                    {
+                    if let Some(val) = eval_const_i32_expr(
+                        expr,
+                        imported_count,
+                        &types,
+                        &defined_func_types,
+                        &candidate_const_exprs,
+                        0,
+                    ) {
                         const_i32_returns.insert(def_idx, val);
                     }
                 }
