@@ -1144,26 +1144,43 @@ emission; all guarantees remain conditional on `W-A1..W-A5`):
     `B06`/`B07` grants (with fail-closed `late_allowed: false`), and
     `flow_graph_relays` derived independently from `flow_contract::lower::lower`
     (supplemented by view-only store reads). `WasmBundle::write_to` /
-    `write_to_with_outcome` stages outputs in a same-filesystem temporary
-    directory, validates packaged `.wasm` binaries via standards-compliant
-    `wasmparser` (strict `wasi_snapshot_preview1` allowlist, ABI/capability
-    constants, exports, and signatures), publishes immutable generation
-    snapshots in `.wodget-generations/<gen_id>/` (bounded to
-    `MAX_RETAINED_GENERATIONS = 4` in `.wodget-generations/state.json`),
-    coordinates concurrent readers via cross-platform `acquire_bundle_read_lock`
-    / `acquire_bundle_write_lock` (`src/server.rs` dynamically reloads active
-    generation metadata per navigation under brief read locks never held across
-    TCP I/O and pins served documents to `<base>_wodget_gen/<gen_id>/...`;
-    `SsrBundle::load_from_dir` and `PreparedBundle::from_dir` hold the shared
-    read lock across the entire disk load), preserves intact `backup_dir`
-    recovery material whenever rollback encounters errors, separates post-commit
-    cleanup warnings (`PublishOutcome`) from pre-commit publication failures
-    (surfaced on `stderr` by CLI publish paths while exiting `0`), and persists
-    failed stale-file deletions durably in `state.json` (`pending_cleanup` with
-    prior SHA-256 and byte size) so subsequent rebuilds—including identical
-    restarts—safely retry deletion only when the file remains unreferenced and
-    matches its recorded compiler-owned digest. `DocEngineIndex::new` is
-    constructed once per bundle emission and shared with manifest derivation.
+    `write_to_with_outcome` validates packaged `.wasm` binaries via
+    standards-compliant `wasmparser` (strict `wasi_snapshot_preview1` allowlist,
+    ABI/capability constants, exports, and signatures; bounded
+    `(sha256, policy_version)` parse cache plus bounded parallel validation of
+    distinct runtime binaries while always validating role/capabilities per
+    binding), publishes each generation as a single durable immutable indexed
+    archive `.wodget-generations/<gen_id>.wgen` (trailing SHA-256 checksum,
+    embedding external `application.json`/`routes.json`/runtime `.wasm`
+    snapshots with zero writable aliases between retained generations and flat
+    root outputs, bounded to `MAX_RETAINED_GENERATIONS = 4` unpinned
+    generations plus a bounded active pin-lease registry of up to
+    `MAX_PINNED_GENERATIONS = 16` leases with `DEFAULT_PIN_LEASE_TTL_SECS = 60`
+    in `.wodget-generations/state.json`), commits via atomic `state.json`
+    replacement with independent flat-output publication and crash recovery
+    (`recover_flat_from_active_generation`), coordinates concurrent readers via
+    cross-platform `acquire_bundle_read_lock` / `acquire_bundle_write_lock`
+    (`src/server.rs` caches validated immutable generation metadata and
+    lightweight `assets.json` indexes in a bounded 16-entry `WasmGenCache`,
+    reads and hashes only the single requested asset per request, never falls
+    back to flat root files for pinned generations, acquires pin leases per
+    navigation without holding locks across TCP I/O, supports explicit opt-in
+    HTTP/1.1 persistent keep-alive, and pins served documents to
+    `<base>_wodget_gen/<gen_id>/...`; `SsrBundle::load_from_dir` and
+    `PreparedBundle::from_dir` hold the shared read lock across the entire disk
+    load and read consistently from `.wgen` archives), preserves intact
+    `backup_dir` recovery material whenever rollback encounters errors,
+    separates post-commit cleanup warnings (`PublishOutcome`) from pre-commit
+    publication failures (surfaced on `stderr` by CLI publish paths while
+    exiting `0`), and persists failed stale-file deletions durably in
+    `state.json` (`pending_cleanup` with prior SHA-256 and byte size) so
+    subsequent rebuilds—including identical restarts—safely retry deletion only
+    when the file remains unreferenced and matches its recorded compiler-owned
+    digest. `DocEngineIndex::new` is constructed once per bundle emission and
+    shared with manifest derivation; frequent exact minified `dom-shell.mjs`
+    feature masks use `(bitmask, raw_sha256)`-verified precomputed entries
+    (`dom_shell/precomputed.rs`, byte-parity tested against live Oxc
+    minification with automatic fallback).
   - `actor-wasm-runtime` preserves `ABI_VERSION = 1`, exports capability bits
     `CAP_DOC_ENGINE = 1 << 3` (doc-engine builds only) and
     `CAP_ISOLATED_BIND = 1 << 4` in `actor_capabilities_flags()`, and adds
@@ -1223,14 +1240,19 @@ emission; all guarantees remain conditional on `W-A1..W-A5`):
     failed prerequisite; only synchronous literal `true` approves a frozen v1
     receipt). During strict hydration, `strictHydrationHold` gates all
     application event ingress, host views, timers, history, relay delivery, and
-    provider callbacks, defers `FocusNode`/`SyncDialog`/`SyncPopover`/`SyncHost`
-    until after confirmation, buffers legitimate external user events as plain
-    bounded payloads (`MAX_PENDING_STRICT_EVENTS = 64`), validates complete
-    prefix-scoped replay inputs strictly (`collectReplayEntries` and
-    `collectActorReplayBlock`, supporting multi-batch Option A, sparse prerender
-    Option B, and multi-root pages while rejecting malformed JSON, invalid rows,
-    mismatched actor identity, unsupported schemas, and duplicate per-actor
-    envelopes), binds all required actors before requesting one frozen v1
+    provider callbacks, coordinates pre-hydration edits (`preHydrateJournal`),
+    deferred DOM activations (`FocusNode`/`SyncDialog`/`SyncPopover`/`SyncHost`),
+    and post-bind user events in one unified causal queue bounded by both entry
+    count (`MAX_PENDING_STRICT_EVENTS = 256`) and retained bytes
+    (`MAX_PENDING_STRICT_BYTES = 65536`, failing closed with
+    `STRICT_HYDRATION_QUEUE_OVERFLOW` and zero partial dispatch on overflow
+    before confirmation, during reentrant confirmation, or during delayed
+    capability loading), classifies matching replay scripts once per mount
+    (`indexReplayScripts`) enforcing canonical actor tags (`^a(0|[1-9]\d*)$`),
+    exact prefix ownership, and consistent `tx_id` within each `relay_batch`
+    while rejecting malformed JSON, invalid rows, unknown tags, mismatched actor
+    identity, unsupported schemas, and duplicate per-actor envelopes, binds all
+    required actors before requesting one frozen v1
     receipt (`pending = deferredEffects + hydrateEffects`), and releases all
     listeners, hostViews, timers, actor/broker state, retained buffers, and
     `mountedRoots` on rejection so clean remounts succeed. `dom-shell.mjs` also
