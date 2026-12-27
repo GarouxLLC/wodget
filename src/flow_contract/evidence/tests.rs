@@ -376,4 +376,162 @@ fn replay_independently_verifies_allow_only_restriction_expansions_and_rejects_t
     assert_eq!(fail_replay.status, Status::RuleFailure);
     assert!(fail_replay.certificates > 0);
     assert!(fail_replay.witnesses > 0);
+
+    // Tampering fail_ev by dropping the disallowed outward capability `post_lobby`
+    // from restriction_expansions[0].forbidden_probes (with matching runs/rules/status)
+    // must be rejected by replay() rather than accepted as Checked.
+    let mut dropped_cap_probe = fail_ev.clone();
+    dropped_cap_probe.restriction_expansions[0]
+        .forbidden_probes
+        .clear();
+    for run in &mut dropped_cap_probe.runs {
+        for q in &mut run.queries {
+            q.probes.clear();
+            q.witness = None;
+        }
+    }
+    dropped_cap_probe.rules[0].status = "passed".into();
+    dropped_cap_probe.rules[0].dependency = None;
+    dropped_cap_probe.status = Status::Checked;
+    dropped_cap_probe.diagnostic = None;
+    let err = replay(&encode(&dropped_cap_probe).unwrap(), &build_id)
+        .expect_err("dropping disallowed outward capability probe must fail replay");
+    assert!(
+        err.contains("disallowed outward capability"),
+        "unexpected error: {err}"
+    );
+
+    // Also dropping `post_lobby` from `capabilities` must fail replay.
+    let mut dropped_cap_cls = dropped_cap_probe.clone();
+    dropped_cap_cls
+        .capabilities
+        .retain(|c| c.capability != "post_lobby");
+    let err = replay(&encode(&dropped_cap_cls).unwrap(), &build_id)
+        .expect_err("dropping capability classification must fail replay");
+    assert!(
+        err.contains("missing capability classification"),
+        "unexpected error: {err}"
+    );
+
+    // Forging a store_write capability as a NoOutwardEffect host adapter must fail replay.
+    let mut forged_no_outward = dropped_cap_probe;
+    for entry in &mut forged_no_outward.capabilities {
+        if entry.capability == "post_lobby" {
+            entry.effect = CapabilityEffect::NoOutwardEffect {
+                adapter: "focus".into(),
+            };
+        }
+    }
+    let err = replay(&encode(&forged_no_outward).unwrap(), &build_id)
+        .expect_err("forging store_write capability as no_outward_effect must fail replay");
+    assert!(
+        err.contains("writes directly to store"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn replay_verifies_selectable_adapter_allow_only_and_direct_effect_tampering() {
+    let build_id = "d".repeat(64);
+    let policy: check::Policy = serde_json::from_str(
+        r#"{
+            "schema_version": 3,
+            "data": {},
+            "capabilities": {},
+            "records": {
+                "Opened": {}
+            },
+            "operations": {
+                "open_ext": {
+                    "kind": "mutation",
+                    "input": "text",
+                    "output": {"record": "Opened"},
+                    "binding": "open_ext"
+                }
+            },
+            "providers": {
+                "open_ext": {
+                    "transport": "host",
+                    "adapter": "external_open",
+                    "configuration": {"hosts": ["allowed.test"]}
+                }
+            },
+            "actors": {
+                "Portal": {"reads": [], "uses": ["open_ext"]}
+            }
+        }"#,
+    )
+    .unwrap();
+    let contract = Contract::from_boundary(Some(
+        r#"{
+            "schema_version": 2,
+            "nodes": [
+                {"id": "ssn", "kind": "source", "endpoint": {"kind": "user_input", "input": "actor:Portal/ssn", "field_path": []}},
+                {"id": "open_ext_sink", "kind": "sink", "endpoint": {"kind": "capability_argument", "capability": "open_ext", "field_path": []}}
+            ],
+            "edges": [],
+            "restrictions": [
+                {"id": "ssn_only_open_ext", "from": "ssn", "allow": ["open_ext_sink"], "label": "allow_only"}
+            ]
+        }"#,
+    ))
+    .unwrap();
+
+    // Direct DOM link bypass must violate and replay as RuleFailure; dropping
+    // DirectEffect(external_open) from forbidden_probes must be rejected by replay.
+    let dom_program = crate::parser::parse(
+        r#"app "DirectEffectReplay" {
+            layout workspace;
+            record Opened {}
+            capability open_ext mutation(text) -> Opened;
+            actor Portal {
+                uses open_ext;
+                state ssn: text = "";
+                action go_allowed() { let _r = await open_ext(ssn); }
+                view {
+                    <input type="text" input="ssn" bind:value={ssn}>
+                    <a external:open_ext={ssn}>Link</a>
+                    <button on:click={go_allowed()}>Allowed</button>
+                }
+            }
+        }"#,
+    )
+    .unwrap();
+    let cap = Capture::new(build_id.clone());
+    assert!(
+        check::check_profile_with_evidence(
+            &dom_program,
+            &policy,
+            Profile::Uix1,
+            check::ContractOptions::new(&contract),
+            &cap,
+        )
+        .is_err()
+    );
+    let ev = cap.snapshot().unwrap();
+    assert_eq!(ev.status, Status::RuleFailure);
+    let rep = replay(&encode(&ev).unwrap(), &build_id).unwrap();
+    assert_eq!(rep.status, Status::RuleFailure);
+    assert!(rep.witnesses > 0);
+
+    let mut dropped_direct = ev;
+    dropped_direct.restriction_expansions[0]
+        .forbidden_probes
+        .clear();
+    for run in &mut dropped_direct.runs {
+        for q in &mut run.queries {
+            q.probes.clear();
+            q.witness = None;
+        }
+    }
+    dropped_direct.rules[0].status = "passed".into();
+    dropped_direct.rules[0].dependency = None;
+    dropped_direct.status = Status::Checked;
+    dropped_direct.diagnostic = None;
+    let err = replay(&encode(&dropped_direct).unwrap(), &build_id)
+        .expect_err("dropping DirectEffect probe must fail replay");
+    assert!(
+        err.contains("disallowed direct host effect"),
+        "unexpected error: {err}"
+    );
 }

@@ -5696,3 +5696,162 @@ fn cli_require_flow_contract_rejects_missing_or_empty_and_admits_v2_allow_only()
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn allow_only_selectable_host_adapter_allows_named_cap_and_forbids_siblings_and_direct_dom() {
+    let ext_policy: Policy = serde_json::from_str(
+        r#"{
+            "schema_version": 3,
+            "data": {},
+            "capabilities": {},
+            "records": {
+                "Opened": {}
+            },
+            "operations": {
+                "open_ext": {
+                    "kind": "mutation",
+                    "input": "text",
+                    "output": {"record": "Opened"},
+                    "binding": "open_ext"
+                },
+                "open_other": {
+                    "kind": "mutation",
+                    "input": "text",
+                    "output": {"record": "Opened"},
+                    "binding": "open_other"
+                }
+            },
+            "providers": {
+                "open_ext": {
+                    "transport": "host",
+                    "adapter": "external_open",
+                    "configuration": {"hosts": ["allowed.test"]}
+                },
+                "open_other": {
+                    "transport": "host",
+                    "adapter": "external_open",
+                    "configuration": {"hosts": ["other.test"]}
+                }
+            },
+            "actors": {
+                "Portal": {"reads": [], "uses": ["open_ext", "open_other"]}
+            }
+        }"#,
+    )
+    .unwrap();
+
+    let allow_ext_only = Contract::from_boundary(Some(
+        r#"{
+            "schema_version": 2,
+            "nodes": [
+                {"id": "ssn", "kind": "source", "endpoint": {"kind": "user_input", "input": "actor:Portal/ssn", "field_path": []}},
+                {"id": "open_ext_sink", "kind": "sink", "endpoint": {"kind": "capability_argument", "capability": "open_ext", "field_path": []}}
+            ],
+            "edges": [],
+            "restrictions": [
+                {"id": "ssn_only_open_ext", "from": "ssn", "allow": ["open_ext_sink"], "label": "allow_only"}
+            ]
+        }"#,
+    ))
+    .unwrap();
+
+    // (a) Passes when `ssn` flows only to the explicitly allowed `open_ext` capability.
+    let pass_src = r#"app "ExtAllowPass" {
+        layout workspace;
+        record Opened {}
+        capability open_ext mutation(text) -> Opened;
+        capability open_other mutation(text) -> Opened;
+        actor Portal {
+            uses open_ext, open_other;
+            state ssn: text = "";
+            action go_allowed() { let _r = await open_ext(ssn); }
+            action go_other() { let _r = await open_other("https://other.test/static"); }
+            view {
+                <input type="text" input="ssn" bind:value={ssn}>
+                <button on:click={go_allowed()}>Allowed</button>
+                <button on:click={go_other()}>Other</button>
+            }
+        }
+    }"#;
+    let pass_prog = parser::parse(pass_src).unwrap();
+    let checked = check::check_profile_with_contract(
+        &pass_prog,
+        &ext_policy,
+        Profile::Uix1,
+        ContractOptions::new(&allow_ext_only),
+    )
+    .expect("allowing selectable external_open capability must pass when only that cap is reached");
+    let report = checked.flow_contract();
+    assert_eq!(report.status, Some(ContractStatus::Checked));
+    assert_eq!(status(report, "ssn_only_open_ext"), RuleStatus::Passed);
+
+    // (b) Fails when `ssn` flows to a sibling `external_open` capability (`open_other`).
+    let sibling_src = r#"app "ExtAllowSiblingFail" {
+        layout workspace;
+        record Opened {}
+        capability open_ext mutation(text) -> Opened;
+        capability open_other mutation(text) -> Opened;
+        actor Portal {
+            uses open_ext, open_other;
+            state ssn: text = "";
+            action go_allowed() { let _r = await open_ext(ssn); }
+            action go_other() { let _r = await open_other(ssn); }
+            view {
+                <input type="text" input="ssn" bind:value={ssn}>
+                <button on:click={go_allowed()}>Allowed</button>
+                <button on:click={go_other()}>Other</button>
+            }
+        }
+    }"#;
+    let sibling_prog = parser::parse(sibling_src).unwrap();
+    let failure = check::check_profile_with_contract(
+        &sibling_prog,
+        &ext_policy,
+        Profile::Uix1,
+        ContractOptions::new(&allow_ext_only),
+    )
+    .err()
+    .expect("sibling external_open capability must still be rejected");
+    let report = failure.report.as_ref().unwrap();
+    assert_eq!(status(report, "ssn_only_open_ext"), RuleStatus::Violated);
+    assert!(
+        failure.diagnostic.message.contains("open_other"),
+        "expected sibling capability in diagnostic, got: {}",
+        failure.diagnostic.message
+    );
+
+    // (c) Fails when `ssn` flows to a direct DOM external link (`<a external:...={ssn}>`),
+    // ensuring direct DOM host effects cannot bypass capability-scoped `allow_only`.
+    let dom_src = r#"app "ExtAllowDomFail" {
+        layout workspace;
+        record Opened {}
+        capability open_ext mutation(text) -> Opened;
+        capability open_other mutation(text) -> Opened;
+        actor Portal {
+            uses open_ext, open_other;
+            state ssn: text = "";
+            action go_allowed() { let _r = await open_ext(ssn); }
+            view {
+                <input type="text" input="ssn" bind:value={ssn}>
+                <a external:open_ext={ssn}>Direct Link</a>
+                <button on:click={go_allowed()}>Allowed</button>
+            }
+        }
+    }"#;
+    let dom_prog = parser::parse(dom_src).unwrap();
+    let failure = check::check_profile_with_contract(
+        &dom_prog,
+        &ext_policy,
+        Profile::Uix1,
+        ContractOptions::new(&allow_ext_only),
+    )
+    .err()
+    .expect("direct DOM external link must fail closed under capability-scoped allow_only");
+    let report = failure.report.as_ref().unwrap();
+    assert_eq!(status(report, "ssn_only_open_ext"), RuleStatus::Violated);
+    assert!(
+        failure.diagnostic.message.contains("external_open"),
+        "expected host_effect external_open in diagnostic, got: {}",
+        failure.diagnostic.message
+    );
+}

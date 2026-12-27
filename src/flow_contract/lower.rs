@@ -124,6 +124,7 @@ enum InternedPlace {
         index: usize,
     },
     Effect(HostEffect),
+    DirectEffect(HostEffect),
     Preference(Sym),
     Navigation,
     Layers,
@@ -195,6 +196,7 @@ impl InternedPlace {
                 index,
             },
             Self::Effect(effect) => Place::Effect(effect),
+            Self::DirectEffect(effect) => Place::DirectEffect(effect),
             Self::Preference(id) => Place::Preference(interner.resolve(id).to_owned()),
             Self::Navigation => Place::Navigation,
             Self::Layers => Place::Layers,
@@ -268,6 +270,13 @@ pub enum Place {
         index: usize,
     },
     Effect(HostEffect),
+    /// Direct non-capability writers into a [`HostEffect`] (for example DOM
+    /// `external:*` / `route:*` attributes, inline asset fetches, fallback
+    /// `history_watch`, and `session_end` / `preference_read`), connected to
+    /// [`Place::Effect`] so `forbid host_effect` still sees every writer while
+    /// `allow_only` on a specific `Selectable` host adapter can forbid direct
+    /// bypasses without falsely flagging the explicitly allowed capability.
+    DirectEffect(HostEffect),
     /// What the browser holds under one preference storage identity.
     Preference(String),
     /// Whether the page navigates: what each navigation guard of the page
@@ -687,6 +696,17 @@ impl Lower<'_> {
         self.places.insert(place, id);
         self.place_keys.push(place);
         id
+    }
+
+    fn direct_effect(&mut self, effect: HostEffect) -> NodeId {
+        let key = InternedPlace::DirectEffect(effect);
+        if let Some(&existing) = self.places.get(&key) {
+            return existing;
+        }
+        let direct = self.place(key);
+        let total = self.place(InternedPlace::Effect(effect));
+        self.edge(direct, total, Vec::new());
+        direct
     }
 
     fn has_sym(&self, set: &HashSet<Sym>, name: &str) -> bool {
@@ -3322,7 +3342,7 @@ impl Lower<'_> {
                         };
                         if let Some(effect) = effect {
                             let value = self.eval(actor, env, value);
-                            let to = self.place(InternedPlace::Effect(effect));
+                            let to = self.direct_effect(effect);
                             self.write(&value, to, &[Step::Flatten]);
                             // An asset is requested when the element is
                             // shown, whether it loads at once or lazily:
@@ -3648,7 +3668,7 @@ impl Lower<'_> {
                 continue;
             };
             if uses.images && self.asset_files {
-                let to = self.place(InternedPlace::Effect(HostEffect::AssetRequest));
+                let to = self.direct_effect(HostEffect::AssetRequest);
                 self.edge(node, to, vec![Step::Flatten]);
                 if self.host(self.interner.resolve(cap_sym)) == Some(HostAdapter::DocumentEditor) {
                     // An editor requests the images of the document it
@@ -3765,7 +3785,7 @@ impl Lower<'_> {
             if self.host(self.interner.resolve(cap_sym)) == Some(HostAdapter::HistoryWatch)
                 && self.falls_back(self.interner.resolve(cap_sym))
             {
-                let to = self.place(InternedPlace::Effect(HostEffect::RoutePublish));
+                let to = self.direct_effect(HostEffect::RoutePublish);
                 self.edge(node, to, vec![Step::Flatten, Step::Control]);
             }
             // A `focus` call moves focus: the person's next key presses and
@@ -3814,7 +3834,7 @@ impl Lower<'_> {
                 host,
                 Some(HostAdapter::SessionEnd | HostAdapter::PreferenceRead)
             ) {
-                let to = self.place(InternedPlace::Effect(HostEffect::PreferenceStore));
+                let to = self.direct_effect(HostEffect::PreferenceStore);
                 self.edge(node, to, vec![Step::Flatten, Step::Control]);
             }
         }

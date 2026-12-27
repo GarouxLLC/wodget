@@ -959,7 +959,6 @@ impl<'a> Resolver<'a> {
             if let Some(adapter) = self.host_adapter(&cap_name)
                 && let AdapterEffect::Selectable(effect) = host_adapter_effect(adapter)
                 && allowed_effects.contains(&effect)
-                && !explicit_effect_caps.contains(&effect)
             {
                 continue;
             }
@@ -984,9 +983,14 @@ impl<'a> Resolver<'a> {
             }
         }
 
+        let mut direct_effect_probes: Vec<HostEffect> = Vec::new();
         for &effect in HostEffect::ALL {
             if !allowed_effects.contains(&effect) {
-                forbidden_endpoints.push(Endpoint::HostEffect { effect });
+                if explicit_effect_caps.contains(&effect) {
+                    direct_effect_probes.push(effect);
+                } else {
+                    forbidden_endpoints.push(Endpoint::HostEffect { effect });
+                }
             }
         }
 
@@ -1009,6 +1013,15 @@ impl<'a> Resolver<'a> {
                     return Err(incomplete(
                         "an expanded allow_only sink failed to resolve against the program",
                     ));
+                }
+            }
+        }
+        for effect in direct_effect_probes {
+            if let Some(&node) = self.lowered.places.get(&Place::DirectEffect(effect)) {
+                let probe = (node, Vec::new());
+                if seen.insert(probe.clone()) {
+                    probes.push(probe);
+                    endpoints.push(Endpoint::HostEffect { effect });
                 }
             }
         }

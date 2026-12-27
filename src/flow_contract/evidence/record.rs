@@ -101,6 +101,9 @@ fn location(p: &lower::Place) -> Location {
         P::Effect(effect) => Location::Effect {
             effect: effect.name().into(),
         },
+        P::DirectEffect(effect) => Location::DirectEffect {
+            effect: effect.name().into(),
+        },
         P::Preference(identity) => Location::Preference {
             identity: identity.clone(),
         },
@@ -184,8 +187,56 @@ impl Capture {
             // Worst-case JSON escaping plus the closed tag/key/number overhead.
             place_bytes = place_bytes.saturating_add(bytes.saturating_mul(6).saturating_add(512));
         }
+        let mut request_caps: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+        for place in lowered.places.keys() {
+            if let lower::Place::Request { capability, .. } = place {
+                request_caps.insert(capability.as_str());
+            }
+        }
+        let capabilities: Vec<CapabilityClassification> = request_caps
+            .into_iter()
+            .map(|capability| {
+                let effect = if inputs.policy.capabilities.contains_key(capability) {
+                    CapabilityEffect::Outward
+                } else {
+                    match inputs
+                        .bindings
+                        .get(capability)
+                        .and_then(|binding| binding.adapter.as_deref())
+                        .and_then(crate::providers::host::HostAdapter::parse)
+                    {
+                        Some(adapter) => match crate::flow_contract::vocabulary::host_adapter_effect(
+                            adapter,
+                        ) {
+                            crate::flow_contract::vocabulary::AdapterEffect::NoOutwardEffect => {
+                                CapabilityEffect::NoOutwardEffect {
+                                    adapter: adapter.name().into(),
+                                }
+                            }
+                            crate::flow_contract::vocabulary::AdapterEffect::Selectable(eff) => {
+                                CapabilityEffect::Selectable {
+                                    adapter: adapter.name().into(),
+                                    effect: eff.name().into(),
+                                }
+                            }
+                            crate::flow_contract::vocabulary::AdapterEffect::OutsideContract(_) => {
+                                CapabilityEffect::Outward
+                            }
+                        },
+                        None => CapabilityEffect::Outward,
+                    }
+                };
+                CapabilityClassification {
+                    capability: capability.to_owned(),
+                    effect,
+                }
+            })
+            .collect();
         if !self.reserve_bytes(place_bytes.saturating_add(1024))
-            || !self.reserve(&(&lowered.ungranted, &lowered.instantiated), 1)
+            || !self.reserve(
+                &(&lowered.ungranted, &lowered.instantiated, &capabilities),
+                1,
+            )
         {
             return;
         }
@@ -214,6 +265,7 @@ impl Capture {
                     location: location(p),
                 })
                 .collect();
+            data.capabilities = capabilities;
             data.lowering = Some(Lowering {
                 overflow: lowered.overflow,
                 ungranted: lowered.ungranted.iter().cloned().collect(),

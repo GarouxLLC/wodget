@@ -121,6 +121,7 @@ impl Capture {
                 graph: None,
                 numeric_graph: None,
                 places: vec![],
+                capabilities: vec![],
                 lowering: None,
                 resolutions: vec![],
                 restriction_expansions: vec![],

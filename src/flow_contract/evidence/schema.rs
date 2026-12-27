@@ -48,6 +48,8 @@ pub struct Evidence {
     pub graph: Option<kernel::Graph>,
     pub numeric_graph: Option<NumericGraph>,
     pub places: Vec<Place>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<CapabilityClassification>,
     pub lowering: Option<Lowering>,
     pub resolutions: Vec<Resolution>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -111,6 +113,9 @@ pub enum Location {
     Effect {
         effect: String,
     },
+    DirectEffect {
+        effect: String,
+    },
     Preference {
         identity: String,
     },
@@ -164,6 +169,21 @@ pub struct NodeResult {
     pub used: bool,
     pub unresolved: Option<String>,
 }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CapabilityEffect {
+    Outward,
+    Selectable { adapter: String, effect: String },
+    NoOutwardEffect { adapter: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CapabilityClassification {
+    pub capability: String,
+    pub effect: CapabilityEffect,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RestrictionExpansion {

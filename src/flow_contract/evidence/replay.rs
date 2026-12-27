@@ -6,6 +6,7 @@ use crate::flow_contract::{
     kernel,
     vocabulary::*,
 };
+use crate::providers::host::HostAdapter;
 use flow_kernel_checked::{certificate, decide, interning, model as m, transfer, witness};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -640,6 +641,11 @@ fn rules(e: &Evidence, contract: &Contract, out: &mut Replay) -> Result<()> {
             "duplicate restriction expansion ID",
         )?;
     }
+    let cap_map: BTreeMap<&str, &CapabilityEffect> = e
+        .capabilities
+        .iter()
+        .map(|entry| (entry.capability.as_str(), &entry.effect))
+        .collect();
 
     enum ExpectedRule<'a> {
         Forbid(&'a crate::flow_contract::Edge),
@@ -736,14 +742,26 @@ fn rules(e: &Evidence, contract: &Contract, out: &mut Replay) -> Result<()> {
                 let from = selected(&rule.from)?;
                 let mut sink_unresolved = false;
                 let mut allowed_effects = BTreeSet::new();
+                let mut allowed_caps: BTreeSet<&str> = BTreeSet::new();
+                let mut explicit_effect_caps = BTreeSet::new();
                 for sink_id in &expected.allow {
                     if selected(sink_id)?.unresolved.is_some() {
                         sink_unresolved = true;
                     }
-                    if let Some(Endpoint::HostEffect { effect }) =
-                        contract.node(sink_id).map(|n| &n.endpoint)
-                    {
-                        allowed_effects.insert(*effect);
+                    match contract.node(sink_id).map(|n| &n.endpoint) {
+                        Some(Endpoint::HostEffect { effect }) => {
+                            allowed_effects.insert(*effect);
+                        }
+                        Some(Endpoint::CapabilityArgument { capability, .. }) => {
+                            allowed_caps.insert(capability.as_str());
+                            if let Some(CapabilityEffect::Selectable { effect, .. }) =
+                                cap_map.get(capability.as_str())
+                                && let Some(parsed) = HostEffect::parse(effect)
+                            {
+                                explicit_effect_caps.insert(parsed);
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 let (status, dependency) = if from.unresolved.is_some() || sink_unresolved {
@@ -762,21 +780,70 @@ fn rules(e: &Evidence, contract: &Contract, out: &mut Replay) -> Result<()> {
                         "restriction expansion identity mismatch",
                     )?;
                     checked_expansions += 1;
-                    // Independently confirm every non-allowed host effect place in the
-                    // lowered graph is covered by the recorded forbidden probes.
-                    let probe_set: BTreeSet<&Probe> = exp.forbidden_probes.iter().collect();
+                    // Independently confirm every disallowed outward capability request,
+                    // host effect, and direct host effect place in the lowered graph is
+                    // covered by the recorded forbidden probes without duplicates.
+                    let mut probe_set: BTreeSet<&Probe> = BTreeSet::new();
+                    for probe in &exp.forbidden_probes {
+                        ensure(
+                            probe_set.insert(probe),
+                            "duplicate probe in restriction expansion",
+                        )?;
+                    }
                     for place in &e.places {
-                        if let Location::Effect { effect } = &place.location
-                            && let Some(parsed) = HostEffect::parse(effect)
-                            && !allowed_effects.contains(&parsed)
-                        {
-                            ensure(
-                                probe_set.contains(&Probe {
-                                    node: place.node,
-                                    path: vec![],
-                                }),
-                                "restriction expansion omitted a disallowed host effect",
-                            )?;
+                        match &place.location {
+                            Location::Request { capability, .. } => {
+                                let cls = cap_map
+                                    .get(capability.as_str())
+                                    .ok_or("missing capability classification for request place")?;
+                                match cls {
+                                    CapabilityEffect::NoOutwardEffect { .. } => {}
+                                    CapabilityEffect::Selectable { effect, .. }
+                                        if HostEffect::parse(effect)
+                                            .is_some_and(|eff| allowed_effects.contains(&eff)) => {}
+                                    CapabilityEffect::Outward
+                                    | CapabilityEffect::Selectable { .. } => {
+                                        if !allowed_caps.contains(capability.as_str()) {
+                                            ensure(
+                                                probe_set.contains(&Probe {
+                                                    node: place.node,
+                                                    path: vec![],
+                                                }),
+                                                "restriction expansion omitted a disallowed outward capability",
+                                            )?;
+                                        }
+                                    }
+                                }
+                            }
+                            Location::Effect { effect } => {
+                                if let Some(parsed) = HostEffect::parse(effect)
+                                    && !allowed_effects.contains(&parsed)
+                                    && !explicit_effect_caps.contains(&parsed)
+                                {
+                                    ensure(
+                                        probe_set.contains(&Probe {
+                                            node: place.node,
+                                            path: vec![],
+                                        }),
+                                        "restriction expansion omitted a disallowed host effect",
+                                    )?;
+                                }
+                            }
+                            Location::DirectEffect { effect } => {
+                                if let Some(parsed) = HostEffect::parse(effect)
+                                    && !allowed_effects.contains(&parsed)
+                                    && explicit_effect_caps.contains(&parsed)
+                                {
+                                    ensure(
+                                        probe_set.contains(&Probe {
+                                            node: place.node,
+                                            path: vec![],
+                                        }),
+                                        "restriction expansion omitted a disallowed direct host effect",
+                                    )?;
+                                }
+                            }
+                            _ => {}
                         }
                     }
                     if let Some(control) = query(&queries, &from.seeds, &exp.forbidden_probes)? {
@@ -958,10 +1025,101 @@ pub fn replay(bytes: &[u8], expected_build: &str) -> Result<Replay> {
                 LifecyclePort::parse(port).is_some(),
                 "unknown lifecycle port",
             )?,
-            Location::Effect { effect } => {
+            Location::Effect { effect } | Location::DirectEffect { effect } => {
                 ensure(HostEffect::parse(effect).is_some(), "unknown host effect")?
             }
             _ => {}
+        }
+    }
+    let effect_nodes: BTreeMap<&str, usize> = e
+        .places
+        .iter()
+        .filter_map(|p| match &p.location {
+            Location::Effect { effect } => Some((effect.as_str(), p.node)),
+            _ => None,
+        })
+        .collect();
+    for p in &e.places {
+        if let Location::DirectEffect { effect } = &p.location {
+            let total = effect_nodes
+                .get(effect.as_str())
+                .copied()
+                .ok_or("direct effect place missing matching host effect place")?;
+            ensure(
+                graph
+                    .edges
+                    .iter()
+                    .any(|edge| edge.from == p.node && edge.to == total),
+                "direct effect place missing edge to host effect",
+            )?;
+        }
+    }
+    let mut cap_names = BTreeSet::new();
+    let mut prev_cap: Option<&str> = None;
+    let mut no_outward_caps = BTreeSet::new();
+    for entry in &e.capabilities {
+        ensure(
+            cap_names.insert(entry.capability.as_str()),
+            "duplicate capability classification",
+        )?;
+        if let Some(prev) = prev_cap {
+            ensure(
+                prev < entry.capability.as_str(),
+                "capability classifications not sorted",
+            )?;
+        }
+        prev_cap = Some(entry.capability.as_str());
+        match &entry.effect {
+            CapabilityEffect::Outward => {}
+            CapabilityEffect::Selectable { adapter, effect } => {
+                let parsed_adapter = HostAdapter::parse(adapter)
+                    .ok_or("unknown host adapter in capability classification")?;
+                let parsed_effect = HostEffect::parse(effect)
+                    .ok_or("unknown host effect in capability classification")?;
+                ensure(
+                    host_adapter_effect(parsed_adapter) == AdapterEffect::Selectable(parsed_effect),
+                    "selectable capability classification mismatch",
+                )?;
+            }
+            CapabilityEffect::NoOutwardEffect { adapter } => {
+                let parsed_adapter = HostAdapter::parse(adapter)
+                    .ok_or("unknown host adapter in capability classification")?;
+                ensure(
+                    host_adapter_effect(parsed_adapter) == AdapterEffect::NoOutwardEffect,
+                    "no_outward_effect capability classification mismatch",
+                )?;
+                no_outward_caps.insert(entry.capability.as_str());
+            }
+        }
+    }
+    if !no_outward_caps.is_empty() {
+        let store_nodes: BTreeSet<usize> = e
+            .places
+            .iter()
+            .filter_map(|p| matches!(p.location, Location::Store { .. }).then_some(p.node))
+            .collect();
+        for p in &e.places {
+            if let Location::Request { capability, .. } = &p.location
+                && no_outward_caps.contains(capability.as_str())
+            {
+                ensure(
+                    !graph
+                        .edges
+                        .iter()
+                        .any(|edge| edge.from == p.node && store_nodes.contains(&edge.to)),
+                    "no_outward_effect capability writes directly to store",
+                )?;
+            }
+        }
+    }
+    if !contract.restrictions().is_empty() {
+        for p in &e.places {
+            if let Location::Request { capability, .. } = &p.location {
+                ensure(
+                    cap_names.contains(capability.as_str()),
+                    "missing capability classification for request place",
+                )?;
+            }
         }
     }
     for r in &e.resolutions {
