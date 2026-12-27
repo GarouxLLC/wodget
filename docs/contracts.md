@@ -1277,7 +1277,29 @@ emission; all guarantees remain conditional on `W-A1..W-A5`):
     required actors before requesting one frozen v1
     receipt (`pending = deferredEffects + hydrateEffects`), and releases all
     listeners, hostViews, timers, actor/broker state, retained buffers, and
-    `mountedRoots` on rejection so clean remounts succeed. `dom-shell.mjs` also
+    `mountedRoots` on rejection so clean remounts succeed. `dom-shell.mjs`
+    returns a frozen lightweight forwarding handle (`createDetachedAppHandle`,
+    constructed outside `mount()`'s lexical scope) whose forwarding reference to
+    the live mount runtime is deterministically cleared in `unmount()`'s
+    `finally` block after actor disposal, broker retirement/disposal, host-view
+    teardown, timer/controller abort, DOM cleanup, and internal reference
+    clearing (`clearMountReferences`, preserving `compiledWasmModuleCache`
+    immutable `WebAssembly.Module` reuse). Post-disposal `getStats()` returns a
+    fresh plain-data clone with live memory/mapping/timer/in-flight counters set
+    to `0` (`actorMemoryBytes = 0`, `brokerMemoryBytes = 0`) while preserving
+    historical cumulative totals (`actorWasmBytes`, `brokerWasmBytes`,
+    `wirBytes`, `actionsTotal`, `rendersTotal`, `stateCommitsTotal`,
+    `brokerSteps`, `lastErrors`); post-disposal security probes return
+    `{ denied: true, observation: 'Denied', brokerUs: 0 }` with zero broker
+    steps. `unmount()` clears `globalThis.__WODGET_WASM__` identity-sensitively
+    only when `globalThis.__WODGET_WASM__ === handle`, `disableAmbientFetch`
+    assigns a top-level `ambientFetchDisabled` function without capturing
+    `mount()`'s closure, partial/concurrent WASM instantiation failures abort
+    and dispose already-instantiated and late-resolving instances while leaving
+    `rootEl` reusable, and WASM memory allocation `RangeError`s surface
+    `WASM_MEMORY_ALLOCATION_FAILED` (preserving `cause`, `role`,
+    `requestedActors`, and `instantiatedActors` without misclassifying unrelated
+    WASM or JS exceptions). `dom-shell.mjs` also
     resolves actor `.wir`/`.wasm` and broker `.wasm` pins from
     `manifest.artifacts` independently of host URL relocation, rejects
     conflicting expected digests/sizes for any canonical URL before loading,

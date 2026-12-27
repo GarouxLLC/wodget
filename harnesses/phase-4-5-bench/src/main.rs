@@ -1,5 +1,6 @@
 mod cdp;
 mod gzip_audit;
+mod lifecycle_bench;
 mod report;
 mod reproduce;
 mod stats;
@@ -607,6 +608,10 @@ fn render_ssr_html_and_observer_rows(
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args: Vec<String> = env::args().skip(1).collect();
+
+    if args.first().map(String::as_str) == Some("lifecycle-bench") {
+        return lifecycle_bench::run(&args[1..]);
+    }
 
     if args.first().map(String::as_str) == Some("build-artifacts") {
         let mut repo = PathBuf::from(".");

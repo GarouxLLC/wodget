@@ -265,10 +265,30 @@ pub(super) const MOUNT_HYDRATE_OPEN: &str = r#"
   }
 
   async function resetActorInstance() {
+    if (actorEx && typeof actorEx.actor_dispose === 'function') {
+      try { actorEx.actor_dispose(); } catch {}
+    }
+    actorEx = null;
     aMem = null;
-    const freshInst = await WebAssembly.instantiate(actorLoaded.mod, makeWasiImports(() => aMem, null));
-    actorEx = freshInst.exports;
-    aMem = actorEx.memory;
+    if (stats.disposed || mountAborted || !actorLoaded) return;
+    let freshInst;
+    try {
+      freshInst = await WebAssembly.instantiate(actorLoaded.mod, makeWasiImports(() => aMem, null));
+    } catch (err) {
+      if (isWasmMemoryAllocationError(err)) {
+        throw makeWasmAllocationError(err, 'actor', 1, 0);
+      }
+      throw err;
+    }
+    const freshEx = freshInst && freshInst.exports ? freshInst.exports : null;
+    if (stats.disposed || mountAborted) {
+      if (freshEx && typeof freshEx.actor_dispose === 'function') {
+        try { freshEx.actor_dispose(); } catch {}
+      }
+      return;
+    }
+    actorEx = freshEx;
+    aMem = actorEx ? actorEx.memory : null;
   }
 
   function finalizeHydratedRoot() {
@@ -709,14 +729,35 @@ pub(super) const MOUNT_HYDRATE_LEGACY_DECODE_AND_OPEN: &str = r#"
 
 pub(super) const MOUNT_HYDRATE_PER_ACTOR: &str = r#"
   async function resetActorSlot(slot) {
+    if (slot.ex && typeof slot.ex.actor_dispose === 'function') {
+      try { slot.ex.actor_dispose(); } catch {}
+    }
+    slot.ex = null;
     slot.mem = null;
-    const freshInst = await WebAssembly.instantiate(slot.mod, makeWasiImports(() => slot.mem, null));
-    slot.ex = freshInst.exports;
-    slot.mem = slot.ex.memory;
+    if (stats.disposed || mountAborted || !slot.mod) return;
+    let freshInst;
+    try {
+      freshInst = await WebAssembly.instantiate(slot.mod, makeWasiImports(() => slot.mem, null));
+    } catch (err) {
+      if (isWasmMemoryAllocationError(err)) {
+        const liveCount = actorSlots.reduce((n, s) => n + (s && s.ex ? 1 : 0), 0);
+        throw makeWasmAllocationError(err, 'actor', actorSlots.length, liveCount);
+      }
+      throw err;
+    }
+    const freshEx = freshInst && freshInst.exports ? freshInst.exports : null;
+    if (stats.disposed || mountAborted) {
+      if (freshEx && typeof freshEx.actor_dispose === 'function') {
+        try { freshEx.actor_dispose(); } catch {}
+      }
+      return;
+    }
+    slot.ex = freshEx;
+    slot.mem = slot.ex ? slot.ex.memory : null;
     slot.faulted = false;
     slot.hydrating = false;
     slot.storeRelaySeqOffset = 0;
-    slot.capFlags = typeof slot.ex.actor_capabilities_flags === 'function'
+    slot.capFlags = slot.ex && typeof slot.ex.actor_capabilities_flags === 'function'
       ? (slot.ex.actor_capabilities_flags() >>> 0)
       : 1;
     if (slot.idx === 0) {
@@ -1741,6 +1782,7 @@ pub(super) const MOUNT_HYDRATE_TAIL: &str = r#"    if (!hasPendingEdits) {
     let reason = 'pre-hydration context validation rejected stale SSR context';
     try {
       const verdict = await hostEnv.validateContext(contextInfo);
+      if (stats.disposed || mountAborted) return false;
       valid = verdict === true;
     } catch (err) {
       valid = false;

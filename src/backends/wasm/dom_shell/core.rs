@@ -10,6 +10,118 @@ const dec = new TextDecoder();
 const decFatal = new TextDecoder('utf-8', { fatal: true });
 const mountedRoots = new WeakSet();
 
+function ambientFetchDisabled() {
+  return Promise.reject(new Error('WASM_BROKER_DENIED: ambient fetch disabled'));
+}
+
+function isWasmMemoryAllocationError(err) {
+  if (!err || typeof err !== 'object') return false;
+  if (err.code === 'WASM_MEMORY_ALLOCATION_FAILED') return true;
+  const isRange = err instanceof RangeError || err.name === 'RangeError';
+  if (!isRange) return false;
+  const msg = typeof err.message === 'string' ? err.message : '';
+  return /out of memory|cannot allocate.*wasm|wasm.*memory|could not allocate.*memory|memory.*allocat/i.test(msg);
+}
+
+function makeWasmAllocationError(cause, role, requestedActors, instantiatedActors) {
+  if (cause && typeof cause === 'object' && cause.code === 'WASM_MEMORY_ALLOCATION_FAILED') {
+    return cause;
+  }
+  const reqCount = Number.isInteger(requestedActors) && requestedActors >= 0 ? requestedActors : 0;
+  const okCount = Number.isInteger(instantiatedActors) && instantiatedActors >= 0 ? instantiatedActors : 0;
+  const roleLabel = role === 'broker' ? 'broker' : 'actor';
+  const msg = `WASM_MEMORY_ALLOCATION_FAILED: failed to allocate WebAssembly linear memory during ${roleLabel} instantiation `
+    + `(requestedActors=${reqCount}, instantiatedActors=${okCount}). `
+    + 'The browser may have insufficient available WebAssembly memory reservations or too many concurrently live WebAssembly instances; '
+    + 'ensure prior mounts are unmounted and no longer retained.';
+  let err;
+  try {
+    err = new Error(msg, { cause });
+  } catch {
+    err = new Error(msg);
+    err.cause = cause;
+  }
+  if (err.cause === undefined && cause !== undefined) err.cause = cause;
+  err.code = 'WASM_MEMORY_ALLOCATION_FAILED';
+  err.role = roleLabel;
+  err.requestedActors = reqCount;
+  err.instantiatedActors = okCount;
+  return err;
+}
+
+function cloneDetachedStats(src) {
+  if (!src || typeof src !== 'object') {
+    return {
+      ready: false,
+      disposed: true,
+      actorMemoryBytes: 0,
+      brokerMemoryBytes: 0,
+      telemetry: [0, 0, 0, 0, 0, 0, 0],
+      lastErrors: [],
+    };
+  }
+  const out = { ...src };
+  out.telemetry = Array.isArray(src.telemetry)
+    ? src.telemetry.map((v) => Number(v) || 0)
+    : [0, 0, 0, 0, 0, 0, 0];
+  out.lastErrors = Array.isArray(src.lastErrors)
+    ? src.lastErrors.map((e) => ({
+      code: String(e && e.code || ''),
+      message: String(e && e.message || ''),
+    }))
+    : [];
+  return out;
+}
+
+function createDetachedAppHandle(live) {
+  let disposing = false;
+  let disposedStats = null;
+  const handle = Object.freeze({
+    unmount() {
+      if (!live || disposing) return;
+      disposing = true;
+      const target = live;
+      try {
+        target.dispose();
+      } finally {
+        try {
+          disposedStats = cloneDetachedStats(target.snapshotDisposedStats());
+        } catch {
+          disposedStats = cloneDetachedStats(null);
+        }
+        live = null;
+        disposing = false;
+        try {
+          if (typeof globalThis !== 'undefined' && globalThis.__WODGET_WASM__ === handle) {
+            globalThis.__WODGET_WASM__ = null;
+          }
+        } catch {}
+      }
+    },
+    getStats() {
+      if (live) return live.getStats();
+      return cloneDetachedStats(disposedStats);
+    },
+    testUnauthorizedFetch(path = '/admin/secret') {
+      if (live) return live.testUnauthorizedFetch(path);
+      return { denied: true, path, observation: 'Denied', brokerUs: 0 };
+    },
+    testCrossActorCall(actorId, opName) {
+      if (live) return live.testCrossActorCall(actorId, opName);
+      return { denied: true, observation: 'Denied', brokerUs: 0 };
+    },
+    testReplayAttack() {
+      if (live) return live.testReplayAttack();
+      return { denied: true, observation: 'Denied', brokerUs: 0 };
+    },
+    testAmbientAttack() {
+      if (live) return live.testAmbientAttack();
+      return { denied: true, observation: 'Denied', brokerUs: 0 };
+    },
+  });
+  return handle;
+}
+
 const WFRM = 0x5746524d;
 const ERR_LIMIT_EXCEEDED = -6;
 const ERR_RUNTIME = -10;
@@ -841,6 +953,9 @@ export async function mount(rootEl, hostEnv = {}) {
   }
   mountedRoots.add(rootEl);
   let mountCommitted = false;
+  let mountAborted = false;
+  let unmountStarted = false;
+  let finalDisposedStats = null;
   let disposeOnMountError = null;
   try {
   const rawConfirmReplay = hostEnv ? hostEnv.confirmReplay : undefined;
@@ -867,8 +982,8 @@ pub(super) const MOUNT_OPEN_PREAMBLE_TAIL: &str = r#"
     }
     return v;
   };
-  const snapHostBrokerWasm = hostEnv ? snapshotInlineBytes(hostEnv.brokerWasm) : undefined;
-  const snapHostActorWasm = hostEnv ? snapshotInlineBytes(hostEnv.actorWasm) : undefined;
+  let snapHostBrokerWasm = hostEnv ? snapshotInlineBytes(hostEnv.brokerWasm) : undefined;
+  let snapHostActorWasm = hostEnv ? snapshotInlineBytes(hostEnv.actorWasm) : undefined;
   const baseFetch = (hostEnv.transport && typeof hostEnv.transport.fetch === 'function')
     ? hostEnv.transport.fetch.bind(hostEnv.transport)
     : snapshottedFetch;
@@ -1213,26 +1328,116 @@ pub(super) const MOUNT_OPEN_ACTORS_LEGACY: &str = r#"  const declaredIsolation =
     brokerLoadPromise,
   ]);
   let wirBytes = wirRes;
-  const actorLoaded = actorRes;
-  const brokerLoaded = brokerRes;
+  let actorLoaded = actorRes;
+  let brokerLoaded = brokerRes;
+  snapHostBrokerWasm = undefined;
+  snapHostActorWasm = undefined;
   const totalActorWasmBytes = actorLoaded.bytesLen;
   const totalWirBytes = wirBytes ? wirBytes.length : 0;
   validateWirBytes(wirBytes);
 
   if (hostEnv.disableAmbientFetch) {
-    globalThis.fetch = () => Promise.reject(new Error('WASM_BROKER_DENIED: ambient fetch disabled'));
+    globalThis.fetch = ambientFetchDisabled;
   }
 
   let aMem = null;
   let bMem = null;
-  const [aInst, bInst] = await Promise.all([
-    WebAssembly.instantiate(actorLoaded.mod, makeWasiImports(() => aMem, null)),
-    WebAssembly.instantiate(brokerLoaded.mod, makeWasiImports(() => bMem, null)),
-  ]);
-  let actorEx = aInst.exports;
-  aMem = actorEx.memory;
-  const brokerEx = bInst.exports;
-  bMem = brokerEx.memory;
+  let actorEx = null;
+  let brokerEx = null;
+  {
+    const requestedActorCount = declaredIsolation === 'not_applicable' ? 0 : 1;
+    let instantiatedActors = 0;
+    let partialActorEx = null;
+    let partialBrokerEx = null;
+    const disposePartialLegacy = () => {
+      mountAborted = true;
+      if (partialActorEx && typeof partialActorEx.actor_dispose === 'function') {
+        try { partialActorEx.actor_dispose(); } catch {}
+      }
+      partialActorEx = null;
+      if (partialBrokerEx && typeof partialBrokerEx.broker_step === 'function') {
+        try {
+          const dw = new BW(16);
+          dw.owner({ k: 0 });
+          dw.u8(7);
+          callWasm(partialBrokerEx, 'broker', 'broker_step', dw.out());
+        } catch {}
+      }
+      partialBrokerEx = null;
+      actorEx = null;
+      aMem = null;
+      brokerEx = null;
+      bMem = null;
+      actorLoaded = null;
+      brokerLoaded = null;
+      wirBytes = null;
+    };
+    disposeOnMountError = disposePartialLegacy;
+    const abortAndClassify = (err, role) => {
+      mountAborted = true;
+      return isWasmMemoryAllocationError(err)
+        ? makeWasmAllocationError(err, role, requestedActorCount, instantiatedActors)
+        : err;
+    };
+    const instActor = async () => {
+      if (mountAborted) return null;
+      let inst;
+      try {
+        inst = await WebAssembly.instantiate(actorLoaded.mod, makeWasiImports(() => aMem, null));
+      } catch (err) {
+        throw abortAndClassify(err, 'actor');
+      }
+      const ex = inst && inst.exports ? inst.exports : null;
+      if (mountAborted) {
+        if (ex && typeof ex.actor_dispose === 'function') {
+          try { ex.actor_dispose(); } catch {}
+        }
+        return null;
+      }
+      instantiatedActors = 1;
+      partialActorEx = ex;
+      actorEx = ex;
+      aMem = ex ? ex.memory : null;
+      return ex;
+    };
+    const instBroker = async () => {
+      if (mountAborted) return null;
+      let inst;
+      try {
+        inst = await WebAssembly.instantiate(brokerLoaded.mod, makeWasiImports(() => bMem, null));
+      } catch (err) {
+        throw abortAndClassify(err, 'broker');
+      }
+      const ex = inst && inst.exports ? inst.exports : null;
+      if (mountAborted) {
+        if (ex && typeof ex.broker_step === 'function') {
+          try {
+            const dw = new BW(16);
+            dw.owner({ k: 0 });
+            dw.u8(7);
+            callWasm(ex, 'broker', 'broker_step', dw.out());
+          } catch {}
+        }
+        return null;
+      }
+      partialBrokerEx = ex;
+      brokerEx = ex;
+      bMem = ex ? ex.memory : null;
+      return ex;
+    };
+    const settled = await Promise.allSettled([instActor(), instBroker()]);
+    let firstReject = null;
+    for (const s of settled) {
+      if (s.status === 'rejected') {
+        if (isWasmMemoryAllocationError(s.reason)) {
+          firstReject = s.reason;
+          break;
+        }
+        if (firstReject === null) firstReject = s.reason;
+      }
+    }
+    if (firstReject !== null) throw firstReject;
+  }
   validateBrokerInstanceExports(brokerEx, declaredIsolation != null);
   const capFlags = validateActorInstanceExports(actorEx, {
     label: (primaryActorModRef && primaryActorModRef.actor_name) || 'actor',
@@ -1782,8 +1987,10 @@ pub(super) const MOUNT_OPEN_ACTORS_PER_ACTOR: &str = r#"  const declaredIsolatio
     validateWirBytes(wirBytes);
   }
 
+  snapHostBrokerWasm = undefined;
+  snapHostActorWasm = undefined;
   if (hostEnv.disableAmbientFetch) {
-    globalThis.fetch = () => Promise.reject(new Error('WASM_BROKER_DENIED: ambient fetch disabled'));
+    globalThis.fetch = ambientFetchDisabled;
   }
 
   let aMem = null;
@@ -1791,81 +1998,215 @@ pub(super) const MOUNT_OPEN_ACTORS_PER_ACTOR: &str = r#"  const declaredIsolatio
   let actorEx = null;
   let brokerEx = null;
   let capFlags = 1;
-  if (isPerActor) {
-    const instConcurrency = (
-      Number.isInteger(hostEnv.instantiateConcurrency)
-      && hostEnv.instantiateConcurrency >= 1
-      && hostEnv.instantiateConcurrency <= 64
-    ) ? hostEnv.instantiateConcurrency : 8;
-    const [instList, bInst] = await Promise.all([
-      runBoundedWork(actorSlots, instConcurrency, (slot) =>
-        WebAssembly.instantiate(slot.mod, makeWasiImports(() => slot.mem, null))
-      ),
-      WebAssembly.instantiate(brokerLoaded.mod, makeWasiImports(() => bMem, null)),
-    ]);
-    brokerEx = bInst.exports;
-    bMem = brokerEx.memory;
-    const hasLegacyRelays = Boolean(
-      config.relays
-      && typeof config.relays === 'object'
-      && ((Array.isArray(config.relays.declared_writes) && config.relays.declared_writes.length > 0)
-        || (Array.isArray(config.relays.declared_invalidations) && config.relays.declared_invalidations.length > 0))
-    );
-    validateBrokerInstanceExports(brokerEx, declaredIsolation != null);
-    if (explicitPerActor || hasLegacyRelays) {
-      validateIsolatedBrokerExports(brokerEx);
-    }
-    for (let i = 0; i < actorSlots.length; i++) {
-      const slot = actorSlots[i];
-      slot.ex = instList[i].exports;
-      slot.mem = slot.ex.memory;
-      slot.capFlags = validateActorInstanceExports(slot.ex, {
-        label: slot.name,
-        requiredCapabilities: slot.requiredCapabilities,
-        needsWir: slot.needsWir,
-        needsDocEngine: slot.requiredCapabilities === null && actorNeedsDocEngine(slot.idx),
-        requireHydration: declaredIsolation != null && requireHydrationSurface,
-        requireIsolated: explicitPerActor,
+  {
+    const requestedActorCount = isPerActor
+      ? actorSlots.length
+      : (declaredIsolation === 'not_applicable' ? 0 : 1);
+    let instantiatedActors = 0;
+    const partialActorExports = [];
+    let partialBrokerEx = null;
+    const disposePartialPerActor = () => {
+      mountAborted = true;
+      for (let i = 0; i < partialActorExports.length; i++) {
+        const ex = partialActorExports[i];
+        if (ex && typeof ex.actor_dispose === 'function') {
+          try { ex.actor_dispose(); } catch {}
+        }
+        partialActorExports[i] = null;
+      }
+      partialActorExports.length = 0;
+      if (partialBrokerEx && typeof partialBrokerEx.broker_step === 'function') {
+        try {
+          const dw = new BW(16);
+          dw.owner({ k: 0 });
+          dw.u8(7);
+          callWasm(partialBrokerEx, 'broker', 'broker_step', dw.out());
+        } catch {}
+      }
+      partialBrokerEx = null;
+      for (let i = 0; i < actorSlots.length; i++) {
+        const slot = actorSlots[i];
+        if (!slot) continue;
+        if (slot.ex && typeof slot.ex.actor_dispose === 'function') {
+          try { slot.ex.actor_dispose(); } catch {}
+        }
+        slot.ex = null;
+        slot.mem = null;
+        slot.mod = null;
+        slot.wirBytes = null;
+        slot.nodes.clear();
+        slot.listeners.clear();
+        slot.hostViews.clear();
+        slot.localToShellEffect.clear();
+      }
+      actorSlots.length = 0;
+      actorEx = null;
+      aMem = null;
+      brokerEx = null;
+      bMem = null;
+      actorLoaded = null;
+      brokerLoaded = null;
+      wirBytes = null;
+    };
+    disposeOnMountError = disposePartialPerActor;
+    const abortAndClassify = (err, role) => {
+      mountAborted = true;
+      return isWasmMemoryAllocationError(err)
+        ? makeWasmAllocationError(err, role, requestedActorCount, instantiatedActors)
+        : err;
+    };
+    const instBroker = async () => {
+      if (mountAborted) return null;
+      let inst;
+      try {
+        inst = await WebAssembly.instantiate(brokerLoaded.mod, makeWasiImports(() => bMem, null));
+      } catch (err) {
+        throw abortAndClassify(err, 'broker');
+      }
+      const ex = inst && inst.exports ? inst.exports : null;
+      if (mountAborted) {
+        if (ex && typeof ex.broker_step === 'function') {
+          try {
+            const dw = new BW(16);
+            dw.owner({ k: 0 });
+            dw.u8(7);
+            callWasm(ex, 'broker', 'broker_step', dw.out());
+          } catch {}
+        }
+        return null;
+      }
+      partialBrokerEx = ex;
+      brokerEx = ex;
+      bMem = ex ? ex.memory : null;
+      return ex;
+    };
+    if (isPerActor) {
+      const instConcurrency = (
+        Number.isInteger(hostEnv.instantiateConcurrency)
+        && hostEnv.instantiateConcurrency >= 1
+        && hostEnv.instantiateConcurrency <= 64
+      ) ? hostEnv.instantiateConcurrency : 8;
+      const instSlot = async (slot) => {
+        if (mountAborted) return null;
+        let inst;
+        try {
+          inst = await WebAssembly.instantiate(slot.mod, makeWasiImports(() => slot.mem, null));
+        } catch (err) {
+          throw abortAndClassify(err, 'actor');
+        }
+        const ex = inst && inst.exports ? inst.exports : null;
+        if (mountAborted) {
+          if (ex && typeof ex.actor_dispose === 'function') {
+            try { ex.actor_dispose(); } catch {}
+          }
+          return null;
+        }
+        instantiatedActors += 1;
+        slot.ex = ex;
+        slot.mem = ex ? ex.memory : null;
+        if (ex) partialActorExports.push(ex);
+        return ex;
+      };
+      const settled = await Promise.allSettled([
+        runBoundedWork(actorSlots, instConcurrency, instSlot),
+        instBroker(),
+      ]);
+      let firstReject = null;
+      for (const s of settled) {
+        if (s.status === 'rejected') {
+          if (isWasmMemoryAllocationError(s.reason)) {
+            firstReject = s.reason;
+            break;
+          }
+          if (firstReject === null) firstReject = s.reason;
+        }
+      }
+      if (firstReject !== null) throw firstReject;
+      const hasLegacyRelays = Boolean(
+        config.relays
+        && typeof config.relays === 'object'
+        && ((Array.isArray(config.relays.declared_writes) && config.relays.declared_writes.length > 0)
+          || (Array.isArray(config.relays.declared_invalidations) && config.relays.declared_invalidations.length > 0))
+      );
+      validateBrokerInstanceExports(brokerEx, declaredIsolation != null);
+      if (explicitPerActor || hasLegacyRelays) {
+        validateIsolatedBrokerExports(brokerEx);
+      }
+      for (let i = 0; i < actorSlots.length; i++) {
+        const slot = actorSlots[i];
+        slot.capFlags = validateActorInstanceExports(slot.ex, {
+          label: slot.name,
+          requiredCapabilities: slot.requiredCapabilities,
+          needsWir: slot.needsWir,
+          needsDocEngine: slot.requiredCapabilities === null && actorNeedsDocEngine(slot.idx),
+          requireHydration: declaredIsolation != null && requireHydrationSurface,
+          requireIsolated: explicitPerActor,
+          validateIsolated: validateIsolatedActorExports,
+          requireCapsExport: declaredIsolation != null,
+        });
+        if (!explicitPerActor && actorSlots.length > 1 && (slot.capFlags & CAP_NEEDS_WIR) !== 0) {
+          const hasIsolatedExport = slot.usesSharedWir
+            ? typeof slot.ex.actor_load_program_for_actor === 'function'
+            : (typeof slot.ex.actor_bind_isolated_actor === 'function' || typeof slot.ex.actor_set_isolated_actor === 'function');
+          if (!hasIsolatedExport) {
+            const err = new Error('MULTI_ACTOR_WASM_UNSUPPORTED: actor runtime lacks isolated per-actor exports');
+            err.code = 'MULTI_ACTOR_WASM_UNSUPPORTED';
+            throw err;
+          }
+        }
+      }
+      actorEx = actorSlots[0].ex;
+      aMem = actorSlots[0].mem;
+      capFlags = actorSlots.reduce((acc, s) => (acc & s.capFlags) >>> 0, 0xffffffff);
+      if (actorSlots.length === 0 || !actorSlots.every((s) => typeof s.ex.actor_hydrate === 'function')) {
+        capFlags &= ~CAP_HYDRATE;
+      }
+    } else {
+      const instActor = async () => {
+        if (mountAborted) return null;
+        let inst;
+        try {
+          inst = await WebAssembly.instantiate(actorLoaded.mod, makeWasiImports(() => aMem, null));
+        } catch (err) {
+          throw abortAndClassify(err, 'actor');
+        }
+        const ex = inst && inst.exports ? inst.exports : null;
+        if (mountAborted) {
+          if (ex && typeof ex.actor_dispose === 'function') {
+            try { ex.actor_dispose(); } catch {}
+          }
+          return null;
+        }
+        instantiatedActors = 1;
+        actorEx = ex;
+        aMem = ex ? ex.memory : null;
+        if (ex) partialActorExports.push(ex);
+        return ex;
+      };
+      const settled = await Promise.allSettled([instActor(), instBroker()]);
+      let firstReject = null;
+      for (const s of settled) {
+        if (s.status === 'rejected') {
+          if (isWasmMemoryAllocationError(s.reason)) {
+            firstReject = s.reason;
+            break;
+          }
+          if (firstReject === null) firstReject = s.reason;
+        }
+      }
+      if (firstReject !== null) throw firstReject;
+      validateBrokerInstanceExports(brokerEx, declaredIsolation != null);
+      capFlags = validateActorInstanceExports(actorEx, {
+        label: 'actor',
+        requiredCapabilities: sharedRequiredCaps,
+        needsWir: declaredIsolation !== 'not_applicable' && sharedHasWirRef,
+        needsDocEngine: declaredIsolation !== 'not_applicable' && sharedRequiredCaps === null && sharedNeedsDocEngine,
+        requireHydration: declaredIsolation != null && declaredIsolation !== 'not_applicable' && requireHydrationSurface,
+        requireIsolated: false,
         validateIsolated: validateIsolatedActorExports,
         requireCapsExport: declaredIsolation != null,
       });
-      if (!explicitPerActor && actorSlots.length > 1 && (slot.capFlags & CAP_NEEDS_WIR) !== 0) {
-        const hasIsolatedExport = slot.usesSharedWir
-          ? typeof slot.ex.actor_load_program_for_actor === 'function'
-          : (typeof slot.ex.actor_bind_isolated_actor === 'function' || typeof slot.ex.actor_set_isolated_actor === 'function');
-        if (!hasIsolatedExport) {
-          const err = new Error('MULTI_ACTOR_WASM_UNSUPPORTED: actor runtime lacks isolated per-actor exports');
-          err.code = 'MULTI_ACTOR_WASM_UNSUPPORTED';
-          throw err;
-        }
-      }
     }
-    actorEx = actorSlots[0].ex;
-    aMem = actorSlots[0].mem;
-    capFlags = actorSlots.reduce((acc, s) => (acc & s.capFlags) >>> 0, 0xffffffff);
-    if (actorSlots.length === 0 || !actorSlots.every((s) => typeof s.ex.actor_hydrate === 'function')) {
-      capFlags &= ~CAP_HYDRATE;
-    }
-  } else {
-    const [aInst, bInst] = await Promise.all([
-      WebAssembly.instantiate(actorLoaded.mod, makeWasiImports(() => aMem, null)),
-      WebAssembly.instantiate(brokerLoaded.mod, makeWasiImports(() => bMem, null)),
-    ]);
-    actorEx = aInst.exports;
-    aMem = actorEx.memory;
-    brokerEx = bInst.exports;
-    bMem = brokerEx.memory;
-    validateBrokerInstanceExports(brokerEx, declaredIsolation != null);
-    capFlags = validateActorInstanceExports(actorEx, {
-      label: 'actor',
-      requiredCapabilities: sharedRequiredCaps,
-      needsWir: declaredIsolation !== 'not_applicable' && sharedHasWirRef,
-      needsDocEngine: declaredIsolation !== 'not_applicable' && sharedRequiredCaps === null && sharedNeedsDocEngine,
-      requireHydration: declaredIsolation != null && declaredIsolation !== 'not_applicable' && requireHydrationSurface,
-      requireIsolated: false,
-      validateIsolated: validateIsolatedActorExports,
-      requireCapsExport: declaredIsolation != null,
-    });
   }
 "#;
 
@@ -5101,10 +5442,45 @@ pub(super) const MOUNT_BOOT_HELPERS_LEGACY: &str = r#"
 
 pub(super) const MOUNT_READY_AND_UNMOUNT_OPEN_PER_ACTOR: &str = r#"  stats.ready = true;
 
+  function clearMountReferences() {
+    for (let i = 0; i < actorSlots.length; i++) {
+      const slot = actorSlots[i];
+      if (!slot) continue;
+      slot.ex = null;
+      slot.mem = null;
+      slot.mod = null;
+      slot.wirBytes = null;
+      slot.nodes.clear();
+      slot.listeners.clear();
+      slot.hostViews.clear();
+      slot.localToShellEffect.clear();
+    }
+    actorSlots.length = 0;
+    actorEx = null;
+    aMem = null;
+    brokerEx = null;
+    bMem = null;
+    actorLoaded = null;
+    brokerLoaded = null;
+    wirBytes = null;
+    lastDisp = null;
+    activeNativeEvent = null;
+    disposeOnMountError = null;
+    actorTelemetryByIdx.clear();
+    originToId.clear();
+    idToOrigin.clear();
+    actorGrantMap.clear();
+    relayQueryIdToName.clear();
+    relayStoreIdToName.clear();
+    approvedReaderStores.clear();
+  }
+
   function unmount() {
-    if (stats.disposed) return;
+    if (unmountStarted || stats.disposed) return;
+    unmountStarted = true;
+    mountAborted = true;
     stats.disposed = true;
-    discardStrictHydrationHold();
+    try { discardStrictHydrationHold(); } catch {}
     try { shellDomAbort.abort(); } catch {}
     for (const effectId of Array.from(liveBrokerCalls.keys())) { try { cancelBrokerEffect(effectId); } catch {} }
     liveBrokerCalls.clear();
@@ -5118,8 +5494,8 @@ pub(super) const MOUNT_READY_AND_UNMOUNT_OPEN_PER_ACTOR: &str = r#"  stats.ready
     hostViews.clear();
     if (isPerActor) {
       for (const slot of actorSlots) {
-        removeAllDomListeners(slot.nodes, slot.listeners);
-        if (preserveDomOnUnmount) clearNodeShellProps(slot.nodes);
+        try { removeAllDomListeners(slot.nodes, slot.listeners); } catch {}
+        if (preserveDomOnUnmount) { try { clearNodeShellProps(slot.nodes); } catch {} }
         if (slot.ex && typeof slot.ex.actor_dispose === 'function') try { slot.ex.actor_dispose(); } catch {}
         try { brokerRetireActor(slot.idx); } catch {}
         slot.nodes.clear();
@@ -5146,10 +5522,29 @@ pub(super) const MOUNT_READY_AND_UNMOUNT_OPEN_PER_ACTOR: &str = r#"  stats.ready
 
 pub(super) const MOUNT_READY_AND_UNMOUNT_OPEN_LEGACY: &str = r#"  stats.ready = true;
 
+  function clearMountReferences() {
+    actorEx = null;
+    aMem = null;
+    brokerEx = null;
+    bMem = null;
+    actorLoaded = null;
+    brokerLoaded = null;
+    wirBytes = null;
+    lastDisp = null;
+    activeNativeEvent = null;
+    disposeOnMountError = null;
+    actorTelemetryByIdx.clear();
+    originToId.clear();
+    idToOrigin.clear();
+    actorGrantMap.clear();
+  }
+
   function unmount() {
-    if (stats.disposed) return;
+    if (unmountStarted || stats.disposed) return;
+    unmountStarted = true;
+    mountAborted = true;
     stats.disposed = true;
-    discardStrictHydrationHold();
+    try { discardStrictHydrationHold(); } catch {}
     try { shellDomAbort.abort(); } catch {}
     for (const effectId of Array.from(liveBrokerCalls.keys())) { try { cancelBrokerEffect(effectId); } catch {} }
     liveBrokerCalls.clear();
@@ -5163,11 +5558,12 @@ pub(super) const MOUNT_READY_AND_UNMOUNT_OPEN_LEGACY: &str = r#"  stats.ready = 
 
 pub(super) const MOUNT_UNMOUNT_CLOSE_PREFIX: &str = r#"    for (const c of inFlightCtrl.values()) { try { c.abort(); } catch {} }
     inFlightCtrl.clear();
+    stats.inFlight = 0;
     for (const t of timers.values()) { try { clearTimeout(t); } catch {} }
     timers.clear();
-    removeAllDomListeners(nodes, listeners);
+    try { removeAllDomListeners(nodes, listeners); } catch {}
     if (preserveDomOnUnmount) {
-      clearNodeShellProps(nodes);
+      try { clearNodeShellProps(nodes); } catch {}
       for (let i = strictHydrateCommentSwaps.length - 1; i >= 0; i--) {
         const swap = strictHydrateCommentSwaps[i];
         try {
@@ -5181,7 +5577,7 @@ pub(super) const MOUNT_UNMOUNT_CLOSE_PREFIX: &str = r#"    for (const c of inFli
     if (!preserveDomOnUnmount) {
       try { rootEl.replaceChildren(); } catch {}
     }
-    clearHostSurfaceElements(true, preserveDomOnUnmount);
+    try { clearHostSurfaceElements(true, preserveDomOnUnmount); } catch {}
     nodes.clear();
     actorRoots.clear();
     layoutSlots.clear();
@@ -5190,21 +5586,26 @@ pub(super) const MOUNT_UNMOUNT_CLOSE_PREFIX: &str = r#"    for (const c of inFli
     slotOwners.clear();
     listeners.clear();
     mountedRoots.delete(rootEl);
+    try {
+      finalDisposedStats = cloneDetachedStats(buildStatsSnapshot(true));
+    } catch {
+      finalDisposedStats = cloneDetachedStats(null);
+    }
+    clearMountReferences();
   }
 
-  preserveDomOnUnmount = false;
-  mountCommitted = true;
-  return Object.freeze({
-    unmount,
-    getStats: () => ({
+  function buildStatsSnapshot(isDisposedSnapshot = false) {
+    return {
       ...stats,
       compiledActorJsBytes: 0,
       sesJsBytes: 0,
 "#;
 
-pub(super) const MOUNT_GET_STATS_ACTOR_MEM_PER_ACTOR: &str = r#"      actorMemoryBytes: isPerActor
-        ? actorSlots.reduce((sum, s) => sum + (s.mem ? s.mem.buffer.byteLength : 0), 0)
-        : (aMem ? aMem.buffer.byteLength : 0),
+pub(super) const MOUNT_GET_STATS_ACTOR_MEM_PER_ACTOR: &str = r#"      actorMemoryBytes: isDisposedSnapshot
+        ? 0
+        : (isPerActor
+          ? actorSlots.reduce((sum, s) => sum + (s.mem ? s.mem.buffer.byteLength : 0), 0)
+          : (aMem ? aMem.buffer.byteLength : 0)),
       ...(() => {
         let vdomLive = 0, actSum = 0, renSum = 0, comSum = 0;
         if (actorTelemetryByIdx.size > 0) {
@@ -5224,36 +5625,38 @@ pub(super) const MOUNT_GET_STATS_ACTOR_MEM_PER_ACTOR: &str = r#"      actorMemor
         let persistentEffectMappings = 0;
         let terminalEffectMappings = 0;
         let orphanedLocalMappings = 0;
-        if (isPerActor) {
-          for (const [sid, meta] of shellEffectMeta.entries()) {
-            const isPersistentOrLive = Boolean(
-              (meta && (meta.persistent || meta.stream))
-              || liveBrokerCalls.has(sid)
-              || inFlightCtrl.has(sid)
-              || timers.has(sid)
-              || (typeof historyWatchers !== 'undefined' && historyWatchers.has(sid))
-            );
-            if (isPersistentOrLive) persistentEffectMappings += 1;
-            else terminalEffectMappings += 1;
-          }
-          for (const s of actorSlots) {
-            localToShellTotal += s.localToShellEffect.size;
-            for (const sid of s.localToShellEffect.values()) {
-              if (!shellEffectMeta.has(sid)) {
-                orphanedLocalMappings += 1;
-                terminalEffectMappings += 1;
+        if (!isDisposedSnapshot) {
+          if (isPerActor) {
+            for (const [sid, meta] of shellEffectMeta.entries()) {
+              const isPersistentOrLive = Boolean(
+                (meta && (meta.persistent || meta.stream))
+                || liveBrokerCalls.has(sid)
+                || inFlightCtrl.has(sid)
+                || timers.has(sid)
+                || (typeof historyWatchers !== 'undefined' && historyWatchers.has(sid))
+              );
+              if (isPersistentOrLive) persistentEffectMappings += 1;
+              else terminalEffectMappings += 1;
+            }
+            for (const s of actorSlots) {
+              localToShellTotal += s.localToShellEffect.size;
+              for (const sid of s.localToShellEffect.values()) {
+                if (!shellEffectMeta.has(sid)) {
+                  orphanedLocalMappings += 1;
+                  terminalEffectMappings += 1;
+                }
               }
             }
+          } else {
+            persistentEffectMappings = liveBrokerCalls.size + inFlightCtrl.size + timers.size;
           }
-        } else {
-          persistentEffectMappings = liveBrokerCalls.size + inFlightCtrl.size + timers.size;
         }
         return {
-          vdomNodesLive: vdomLive,
+          vdomNodesLive: isDisposedSnapshot ? 0 : vdomLive,
           actionsTotal: actSum,
           rendersTotal: renSum,
           stateCommitsTotal: comSum,
-          activeEffectMappings: isPerActor ? shellEffectMeta.size : persistentEffectMappings,
+          activeEffectMappings: isDisposedSnapshot ? 0 : (isPerActor ? shellEffectMeta.size : persistentEffectMappings),
           localToShellMappings: localToShellTotal,
           persistentEffectMappings,
           terminalEffectMappings,
@@ -5262,35 +5665,46 @@ pub(super) const MOUNT_GET_STATS_ACTOR_MEM_PER_ACTOR: &str = r#"      actorMemor
       })(),
 "#;
 
-pub(super) const MOUNT_GET_STATS_ACTOR_MEM_LEGACY: &str = r#"      actorMemoryBytes: aMem ? aMem.buffer.byteLength : 0,
-      vdomNodesLive: stats.telemetry[0],
+pub(super) const MOUNT_GET_STATS_ACTOR_MEM_LEGACY: &str = r#"      actorMemoryBytes: isDisposedSnapshot ? 0 : (aMem ? aMem.buffer.byteLength : 0),
+      vdomNodesLive: isDisposedSnapshot ? 0 : stats.telemetry[0],
       actionsTotal: stats.telemetry[4],
       rendersTotal: stats.telemetry[5],
       stateCommitsTotal: stats.telemetry[6],
-      activeEffectMappings: liveBrokerCalls.size + inFlightCtrl.size + timers.size,
+      activeEffectMappings: isDisposedSnapshot ? 0 : (liveBrokerCalls.size + inFlightCtrl.size + timers.size),
       localToShellMappings: 0,
-      persistentEffectMappings: liveBrokerCalls.size + inFlightCtrl.size + timers.size,
+      persistentEffectMappings: isDisposedSnapshot ? 0 : (liveBrokerCalls.size + inFlightCtrl.size + timers.size),
       terminalEffectMappings: 0,
       orphanedLocalMappings: 0,
 "#;
 
-pub(super) const MOUNT_UNMOUNT_CLOSE_SUFFIX: &str = r#"      brokerMemoryBytes: bMem ? bMem.buffer.byteLength : 0,
-      liveBrokerCalls: liveBrokerCalls.size,
-      inFlightRequests: inFlightCtrl.size,
-      activeTimers: timers.size,
-      strictPendingEvents: pendingStrictEvents.length,
-      strictPendingBytes: pendingStrictBytes,
-    }),
+pub(super) const MOUNT_UNMOUNT_CLOSE_SUFFIX: &str = r#"      brokerMemoryBytes: isDisposedSnapshot ? 0 : (bMem ? bMem.buffer.byteLength : 0),
+      liveBrokerCalls: isDisposedSnapshot ? 0 : liveBrokerCalls.size,
+      inFlightRequests: isDisposedSnapshot ? 0 : inFlightCtrl.size,
+      activeTimers: isDisposedSnapshot ? 0 : timers.size,
+      strictPendingEvents: isDisposedSnapshot ? 0 : pendingStrictEvents.length,
+      strictPendingBytes: isDisposedSnapshot ? 0 : pendingStrictBytes,
+    };
+  }
+
+  preserveDomOnUnmount = false;
+  mountCommitted = true;
+  disposeOnMountError = null;
+  return createDetachedAppHandle({
+    dispose: unmount,
+    snapshotDisposedStats: () => finalDisposedStats || cloneDetachedStats(buildStatsSnapshot(true)),
+    getStats: () => buildStatsSnapshot(false),
     testUnauthorizedFetch,
     testCrossActorCall,
     testReplayAttack,
     testAmbientAttack: runAmbient,
   });
   } catch (mountErr) {
+    mountAborted = true;
     if (!mountCommitted) {
       if (disposeOnMountError) {
         try { disposeOnMountError(); } catch {}
       }
+      disposeOnMountError = null;
       mountedRoots.delete(rootEl);
     }
     throw mountErr;

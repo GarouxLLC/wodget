@@ -711,6 +711,9 @@ pub fn emit_for_unminified(features: DomShellFeatures) -> String {
             "    try { window.removeEventListener('popstate', onPopState); } catch {}\n    try { historyWatchers.clear(); } catch {}\n    try { navGuards.clear(); } catch {}\n",
         );
     }
+    if features.has_wasm_caps {
+        out.push_str("    try { preloadedWasmCaps.clear(); compiledWasmCaps.clear(); } catch {}\n");
+    }
     out.push_str(core::MOUNT_UNMOUNT_CLOSE_PREFIX);
     if features.has_per_actor_isolation {
         out.push_str(core::MOUNT_GET_STATS_ACTOR_MEM_PER_ACTOR);
@@ -1839,6 +1842,47 @@ mod tests {
     }
 
     #[cfg(feature = "minify-js")]
+    #[test]
+    fn wasm_lifecycle_teardown_and_allocation_diagnostics_present_in_all_shells() {
+        for per_actor in [false, true] {
+            for has_hydration in [false, true] {
+                let features = DomShellFeatures {
+                    has_per_actor_isolation: per_actor,
+                    has_hydration,
+                    has_wasm_caps: true,
+                    ..DomShellFeatures::default()
+                };
+                let raw = emit_for_unminified(features);
+                let min = emit_for(features);
+                for marker in [
+                    "function ambientFetchDisabled()",
+                    "function isWasmMemoryAllocationError(err)",
+                    "function makeWasmAllocationError(",
+                    "function createDetachedAppHandle(live)",
+                    "function clearMountReferences()",
+                    "WASM_MEMORY_ALLOCATION_FAILED",
+                    "globalThis.__WODGET_WASM__ === handle",
+                    "preloadedWasmCaps.clear()",
+                ] {
+                    assert!(
+                        raw.contains(marker),
+                        "unminified shell (per_actor={per_actor}, has_hydration={has_hydration}) missing marker: {marker}"
+                    );
+                }
+                assert!(
+                    min.contains("WASM_MEMORY_ALLOCATION_FAILED"),
+                    "minified shell (per_actor={per_actor}, has_hydration={has_hydration}) missing WASM_MEMORY_ALLOCATION_FAILED"
+                );
+                assert!(
+                    !raw.contains(
+                        "globalThis.fetch = () => Promise.reject(new Error('WASM_BROKER_DENIED: ambient fetch disabled'))"
+                    ),
+                    "mount() must not assign an inline closure to globalThis.fetch"
+                );
+            }
+        }
+    }
+
     #[test]
     #[ignore = "generator utility: updates src/backends/wasm/dom_shell/precomputed.rs"]
     fn regenerate_precomputed_shell_variants() {
