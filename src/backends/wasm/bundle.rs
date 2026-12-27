@@ -801,6 +801,9 @@ pub const MAX_RETAINED_GENERATIONS: usize = 4;
 /// lease pin files (`<gen_id>.pin`).
 pub const GENERATION_PINS_DIR_NAME: &str = "pins";
 
+/// Durable pre-mutation publication intent filename inside `.wodget-generations/`.
+pub const GENERATION_PUBLISH_INTENT_FILE: &str = "publish-intent.json";
+
 /// Hard upper bound on concurrently pinned generations beyond
 /// [`MAX_RETAINED_GENERATIONS`] so retained storage stays strictly bounded.
 pub const MAX_PINNED_GENERATIONS: usize = 16;
@@ -934,6 +937,33 @@ pub struct GenerationState {
     pub retained_generations: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending_cleanup: Vec<PendingCleanupEntry>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub flat_sync_pending: bool,
+}
+
+/// Durable pre-mutation publication intent persisted at
+/// `<bundle_dir>/.wodget-generations/publish-intent.json` so a process crash
+/// mid-flat-replacement can be recovered cleanly on restart without touching
+/// unrelated user files (Finding 1).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct PublishIntent {
+    schema_version: u32,
+    prior_generation: Option<String>,
+    candidate_generation: String,
+    #[serde(default)]
+    added_paths: BTreeMap<String, String>,
+    #[serde(default)]
+    overwritten_paths: Vec<String>,
+}
+
+/// Result of [`recover_managed_bundle`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RecoveryOutcome {
+    pub recovered_generation: Option<String>,
+    pub restored_flat_files: usize,
+    pub removed_partial_files: usize,
+    pub pruned_stale_files: usize,
+    pub cleanup_warnings: Vec<String>,
 }
 
 /// Outcome of a committed [`WasmBundle`] publication.
@@ -973,6 +1003,34 @@ impl Drop for BundleWriteLock {
     fn drop(&mut self) {
         let _ = self.file.unlock();
     }
+}
+
+struct PinsLock {
+    file: fs::File,
+}
+
+impl Drop for PinsLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+fn open_pins_lock_file(dir: &Path) -> io::Result<fs::File> {
+    let key_path = canonical_lock_key_path(dir)?;
+    let key_hash = digest(key_path.as_os_str().as_encoded_bytes());
+    let lock_path = std::env::temp_dir().join(format!("wodget-wasm-pins-{key_hash}.lock"));
+    fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_path)
+}
+
+fn acquire_pins_lock(dir: &Path) -> io::Result<PinsLock> {
+    let file = open_pins_lock_file(dir)?;
+    file.lock()?;
+    Ok(PinsLock { file })
 }
 
 fn canonical_lock_key_path(dir: &Path) -> io::Result<PathBuf> {
@@ -1342,7 +1400,11 @@ pub fn open_generation_archive(dir: &Path, gen_id: &str) -> io::Result<Generatio
     })
 }
 
-/// Verifies the full trailing SHA-256 checksum of a `.wgen` archive.
+/// Verifies the full structural, per-entry, and trailing SHA-256 integrity of
+/// a `.wgen` archive in a single sequential streaming pass (Finding 2).
+///
+/// Rejects damaged payloads, out-of-order or overlapping offsets, trailing
+/// unindexed gaps, index corruption, or trailer mismatch.
 pub fn verify_generation_archive_integrity(
     dir: &Path,
     gen_id: &str,
@@ -1351,19 +1413,72 @@ pub fn verify_generation_archive_integrity(
 
     let archive = open_generation_archive(dir, gen_id)?;
     let mut f = fs::File::open(&archive.path)?;
-    let mut hasher = Sha256::new();
-    let payload_len = archive.file_len - 32;
-    let mut remaining = payload_len;
+    let mut whole_hasher = Sha256::new();
+
+    // Stream header (magic + 8-byte index length + index bytes).
+    let mut header_prefix = [0u8; 16];
+    f.read_exact(&mut header_prefix)?;
+    whole_hasher.update(header_prefix);
+    let index_len = u64::from_le_bytes(header_prefix[8..16].try_into().unwrap());
+    let mut idx_bytes = vec![0u8; index_len as usize];
+    f.read_exact(&mut idx_bytes)?;
+    whole_hasher.update(&idx_bytes);
+
+    let data_start = 16u64 + index_len;
+    let data_end = archive.file_len - 32;
+
+    // Sort entries by offset and require exact contiguous coverage of `[data_start, data_end)`.
+    let mut ordered: Vec<&GenerationArchiveEntry> = archive.index.entries.values().collect();
+    ordered.sort_by_key(|e| (e.offset, e.path.as_str()));
+
+    let mut cursor = data_start;
     let mut buf = [0u8; 16384];
-    while remaining > 0 {
-        let to_read = (remaining as usize).min(buf.len());
-        f.read_exact(&mut buf[..to_read])?;
-        hasher.update(&buf[..to_read]);
-        remaining -= to_read as u64;
+    for entry in ordered {
+        if entry.offset != cursor {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "generation archive `{gen_id}` entry `{}` offset mismatch (expected {cursor}, got {})",
+                    entry.path, entry.offset
+                ),
+            ));
+        }
+        let mut entry_hasher = Sha256::new();
+        let mut remaining = entry.length;
+        while remaining > 0 {
+            let to_read = (remaining as usize).min(buf.len());
+            f.read_exact(&mut buf[..to_read])?;
+            whole_hasher.update(&buf[..to_read]);
+            entry_hasher.update(&buf[..to_read]);
+            remaining -= to_read as u64;
+        }
+        let actual_entry_sha = format!("{:x}", entry_hasher.finalize());
+        if actual_entry_sha != entry.sha256 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "generation archive `{gen_id}` entry `{}` payload SHA-256 mismatch",
+                    entry.path
+                ),
+            ));
+        }
+        cursor = cursor.checked_add(entry.length).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "generation archive size overflow",
+            )
+        })?;
     }
+    if cursor != data_end {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("generation archive `{gen_id}` unindexed payload gap ({cursor} != {data_end})"),
+        ));
+    }
+
     let mut trailer = [0u8; 32];
     f.read_exact(&mut trailer)?;
-    if hasher.finalize().as_slice() != trailer {
+    if whole_hasher.finalize().as_slice() != trailer {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("generation archive `{gen_id}` checksum mismatch"),
@@ -1421,12 +1536,18 @@ pub fn read_generation_entry(
 /// Pins an existing generation with a bounded lease TTL in milliseconds so
 /// in-flight navigations survive beyond [`MAX_RETAINED_GENERATIONS`] publishes.
 ///
-/// Enforces [`MAX_PINNED_GENERATIONS`] capacity after purging expired leases;
-/// returns `Ok(true)` if pinned/refreshed, or `Ok(false)` if capacity is full.
+/// Serialized across threads and processes via a dedicated pins lock, renews on
+/// disk only when the existing lease has less than half its TTL remaining,
+/// preserves active pins on transient read errors, and enforces
+/// [`MAX_PINNED_GENERATIONS`] capacity after purging expired leases.
+///
+/// Returns `Ok(true)` if pinned/refreshed, or `Ok(false)` if capacity is full
+/// or the generation does not exist.
 pub fn pin_generation_ms(dir: &Path, gen_id: &str, ttl_ms: u64) -> io::Result<bool> {
     if !is_valid_generation_id(gen_id) || !generation_exists(dir, gen_id)? {
         return Ok(false);
     }
+    let _pins_lock = acquire_pins_lock(dir)?;
     let gens_dir = dir.join(GENERATIONS_DIR_NAME);
     check_ordinary(&gens_dir, true)?;
     let pins_dir = gens_dir.join(GENERATION_PINS_DIR_NAME);
@@ -1437,6 +1558,22 @@ pub fn pin_generation_ms(dir: &Path, gen_id: &str, ttl_ms: u64) -> io::Result<bo
     }
 
     let now = now_unix_ms();
+    let pin_path = pins_dir.join(format!("{gen_id}.pin"));
+
+    // Fast path: if this generation already holds a valid lease with >= 50% TTL
+    // remaining (and not exceeding the requested TTL), skip both directory scan
+    // and disk write (Finding 3).
+    if ttl_ms > 0
+        && check_ordinary(&pin_path, false).is_ok()
+        && let Ok(raw) = fs::read(&pin_path)
+        && let Ok(existing) = serde_json::from_slice::<GenerationPinLease>(&raw)
+        && existing.gen_id == gen_id
+        && existing.expires_unix_ms <= now.saturating_add(ttl_ms)
+        && existing.expires_unix_ms >= now.saturating_add(ttl_ms / 2).saturating_add(1)
+    {
+        return Ok(true);
+    }
+
     let active = read_and_prune_pins_dir(&pins_dir, now)?;
     if !active.contains(gen_id) && active.len() >= MAX_PINNED_GENERATIONS {
         return Ok(false);
@@ -1449,7 +1586,6 @@ pub fn pin_generation_ms(dir: &Path, gen_id: &str, ttl_ms: u64) -> io::Result<bo
     let bytes = serde_json::to_vec(&lease)
         .map_err(|e| io::Error::other(format!("serialize pin lease: {e}")))?;
     static PIN_TMP_NEXT: AtomicU64 = AtomicU64::new(0);
-    let pin_path = pins_dir.join(format!("{gen_id}.pin"));
     let tmp_name = format!(
         ".pin-tmp-{}-{}.tmp",
         std::process::id(),
@@ -1457,7 +1593,10 @@ pub fn pin_generation_ms(dir: &Path, gen_id: &str, ttl_ms: u64) -> io::Result<bo
     );
     let tmp_path = pins_dir.join(tmp_name);
     fs::write(&tmp_path, &bytes)?;
-    rename_with_retry(&tmp_path, &pin_path)?;
+    if let Err(err) = rename_with_retry(&tmp_path, &pin_path) {
+        let _ = remove_file_with_retry(&tmp_path);
+        return Err(err);
+    }
     Ok(true)
 }
 
@@ -1475,6 +1614,7 @@ pub fn unpin_generation(dir: &Path, gen_id: &str) -> io::Result<()> {
     if !is_valid_generation_id(gen_id) {
         return Ok(());
     }
+    let _pins_lock = acquire_pins_lock(dir)?;
     let pin_path = dir
         .join(GENERATIONS_DIR_NAME)
         .join(GENERATION_PINS_DIR_NAME)
@@ -1510,15 +1650,20 @@ fn read_and_prune_pins_dir(pins_dir: &Path, now_ms: u64) -> io::Result<BTreeSet<
         if check_ordinary(&path, false).is_err() {
             continue;
         }
-        match fs::read(&path)
-            .ok()
-            .and_then(|raw| serde_json::from_slice::<GenerationPinLease>(&raw).ok())
-        {
-            Some(lease) if lease.gen_id == gen_id && lease.expires_unix_ms > now_ms => {
+        match fs::read(&path) {
+            Ok(raw) => match serde_json::from_slice::<GenerationPinLease>(&raw) {
+                Ok(lease) if lease.gen_id == gen_id && lease.expires_unix_ms > now_ms => {
+                    active.insert(gen_id.to_owned());
+                }
+                Ok(_) | Err(_) => {
+                    let _ = remove_file_with_retry(&path);
+                }
+            },
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => {
+                // Transient I/O / sharing error reading lease file: preserve
+                // conservatively as active and NEVER delete it (Finding 3).
                 active.insert(gen_id.to_owned());
-            }
-            _ => {
-                let _ = remove_file_with_retry(&path);
             }
         }
     }
@@ -1527,6 +1672,7 @@ fn read_and_prune_pins_dir(pins_dir: &Path, now_ms: u64) -> io::Result<BTreeSet<
 
 /// Returns all currently active (unexpired) pinned generation IDs for `dir`.
 pub fn list_active_pinned_generations(dir: &Path) -> io::Result<BTreeSet<String>> {
+    let _pins_lock = acquire_pins_lock(dir)?;
     let pins_dir = dir
         .join(GENERATIONS_DIR_NAME)
         .join(GENERATION_PINS_DIR_NAME);
@@ -1554,14 +1700,105 @@ pub fn is_generation_accessible(dir: &Path, gen_id: &str) -> io::Result<bool> {
     generation_exists(dir, gen_id)
 }
 
-/// Recovers flat root outputs verbatim from the committed active `.wgen`
-/// archive (ignoring externally provisioned files marked `external: true`).
-pub fn recover_flat_from_active_generation(dir: &Path) -> io::Result<usize> {
-    let _write_lock = acquire_bundle_write_lock(dir)?;
-    let Some(state) = read_generation_state(dir)? else {
-        return Ok(0);
-    };
-    let archive = verify_generation_archive_integrity(dir, &state.active_generation)?;
+/// Returns `true` when a managed bundle directory has a pending restart
+/// recovery obligation (an interrupted `publish-intent.json`, unfinished
+/// `flat_sync_pending`, or unexecuted `pending_cleanup`).
+pub fn needs_managed_recovery(dir: &Path) -> io::Result<bool> {
+    let gens_dir = dir.join(GENERATIONS_DIR_NAME);
+    if check_ordinary(&gens_dir, true).is_err() {
+        return Ok(false);
+    }
+    if fs::symlink_metadata(gens_dir.join(GENERATION_PUBLISH_INTENT_FILE)).is_ok() {
+        return Ok(true);
+    }
+    if let Some(state) = read_generation_state(dir)?
+        && (state.flat_sync_pending || !state.pending_cleanup.is_empty())
+    {
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn read_publish_intent(dir: &Path) -> io::Result<Option<PublishIntent>> {
+    let path = dir
+        .join(GENERATIONS_DIR_NAME)
+        .join(GENERATION_PUBLISH_INTENT_FILE);
+    match fs::symlink_metadata(&path) {
+        Ok(_) => check_ordinary(&path, false)?,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    }
+    let mut raw = Vec::new();
+    fs::File::open(&path)?
+        .take((1024 * 1024 + 1) as u64)
+        .read_to_end(&mut raw)?;
+    if raw.len() > 1024 * 1024 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "publish-intent.json exceeds maximum allowed size",
+        ));
+    }
+    let intent: PublishIntent = serde_json::from_slice(&raw).map_err(|err| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("cannot parse publish-intent.json: {err}"),
+        )
+    })?;
+    if intent.schema_version != GENERATION_STATE_SCHEMA_VERSION
+        || !is_valid_generation_id(&intent.candidate_generation)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid publish-intent.json metadata",
+        ));
+    }
+    Ok(Some(intent))
+}
+
+fn write_publish_intent(dir: &Path, intent: &PublishIntent) -> io::Result<()> {
+    let gens_dir = dir.join(GENERATIONS_DIR_NAME);
+    match fs::symlink_metadata(&gens_dir) {
+        Ok(_) => check_ordinary(&gens_dir, true)?,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => fs::create_dir(&gens_dir)?,
+        Err(err) => return Err(err),
+    }
+    let bytes = serde_json::to_vec_pretty(intent)
+        .map_err(|e| io::Error::other(format!("serialize publish-intent.json: {e}")))?;
+    let intent_path = gens_dir.join(GENERATION_PUBLISH_INTENT_FILE);
+    static INTENT_TMP_NEXT: AtomicU64 = AtomicU64::new(0);
+    let tmp_path = gens_dir.join(format!(
+        ".publish-intent-{}-{}.tmp",
+        std::process::id(),
+        INTENT_TMP_NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)?;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    drop(file);
+    if let Err(err) = rename_with_retry(&tmp_path, &intent_path) {
+        let _ = remove_file_with_retry(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn remove_publish_intent(dir: &Path) -> io::Result<()> {
+    let path = dir
+        .join(GENERATIONS_DIR_NAME)
+        .join(GENERATION_PUBLISH_INTENT_FILE);
+    if fs::symlink_metadata(&path).is_ok() {
+        remove_file_with_retry(&path)?;
+    }
+    Ok(())
+}
+
+fn restore_flat_from_verified_archive(
+    dir: &Path,
+    archive: &GenerationArchive,
+) -> io::Result<usize> {
     let mut restored = 0usize;
     let mut created_dirs = Vec::new();
     for (rel, entry) in &archive.index.entries {
@@ -1583,10 +1820,185 @@ pub fn recover_flat_from_active_generation(dir: &Path) -> io::Result<usize> {
             RECOVER_TMP_NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         fs::write(&tmp, &bytes)?;
-        rename_with_retry(&tmp, &target)?;
+        if let Err(err) = rename_with_retry(&tmp, &target) {
+            let _ = remove_file_with_retry(&tmp);
+            return Err(err);
+        }
         restored += 1;
     }
     Ok(restored)
+}
+
+fn recover_managed_bundle_locked(dir: &Path) -> io::Result<RecoveryOutcome> {
+    let gens_dir = dir.join(GENERATIONS_DIR_NAME);
+    if check_ordinary(&gens_dir, true).is_err() {
+        return Ok(RecoveryOutcome::default());
+    }
+    let intent = read_publish_intent(dir)?;
+    let state = read_generation_state(dir)?;
+
+    let mut outcome = RecoveryOutcome::default();
+
+    let Some(state) = state else {
+        // Interrupted first publication before `state.json` committed: remove
+        // ONLY compiler-added files matching their recorded candidate SHA-256
+        // and the unreferenced candidate `.wgen`, preserving unrelated user files.
+        if let Some(intent) = intent {
+            for (rel, expected_sha) in &intent.added_paths {
+                if !portable_path(rel)
+                    || is_reserved_generation_rel_path(rel)
+                    || !is_valid_sha256_hex(expected_sha)
+                {
+                    continue;
+                }
+                if validate_live_rel_path(dir, rel)? {
+                    let live = dir.join(rel);
+                    if let Ok((_, actual_sha)) = live_file_identity(&live)
+                        && &actual_sha == expected_sha
+                    {
+                        remove_file_with_retry(&live)?;
+                        outcome.removed_partial_files += 1;
+                    }
+                }
+            }
+            let orphan_archive = gens_dir.join(format!(
+                "{}{GENERATION_ARCHIVE_EXT}",
+                intent.candidate_generation
+            ));
+            if fs::symlink_metadata(&orphan_archive).is_ok() {
+                let _ = remove_file_with_retry(&orphan_archive);
+            }
+            remove_publish_intent(dir)?;
+        }
+        return Ok(outcome);
+    };
+
+    if intent.is_none() && !state.flat_sync_pending && state.pending_cleanup.is_empty() {
+        return Ok(outcome);
+    }
+
+    // Verify committed active generation integrity before modifying anything.
+    // If damaged, fail closed without clearing `publish-intent.json` or backups!
+    let archive = verify_generation_archive_integrity(dir, &state.active_generation)?;
+    outcome.recovered_generation = Some(state.active_generation.clone());
+
+    if let Some(ref intent) = intent
+        && intent.candidate_generation != state.active_generation
+    {
+        for (rel, expected_sha) in &intent.added_paths {
+            if archive.index.entries.contains_key(rel)
+                || !portable_path(rel)
+                || is_reserved_generation_rel_path(rel)
+                || !is_valid_sha256_hex(expected_sha)
+            {
+                continue;
+            }
+            if validate_live_rel_path(dir, rel)? {
+                let live = dir.join(rel);
+                if let Ok((_, actual_sha)) = live_file_identity(&live)
+                    && &actual_sha == expected_sha
+                {
+                    remove_file_with_retry(&live)?;
+                    outcome.removed_partial_files += 1;
+                }
+            }
+        }
+    }
+
+    outcome.restored_flat_files = restore_flat_from_verified_archive(dir, &archive)?;
+
+    let mut remaining_pending = state.pending_cleanup.clone();
+    if !state.pending_cleanup.is_empty() {
+        let manifest_bytes = archive
+            .read_entry("manifest.json", 8 * 1024 * 1024)?
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "committed generation `{}` missing manifest.json",
+                        state.active_generation
+                    ),
+                )
+            })?;
+        let manifest: WasmManifest = serde_json::from_slice(&manifest_bytes).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("committed generation manifest invalid: {e}"),
+            )
+        })?;
+        let active_outputs: BTreeMap<String, &[u8]> = archive
+            .index
+            .entries
+            .iter()
+            .filter(|(_, e)| !e.external)
+            .map(|(k, _)| (k.clone(), &[][..]))
+            .collect();
+        let (pruned, remaining, warnings) = process_pending_cleanup_entries(
+            dir,
+            &state.pending_cleanup,
+            &active_outputs,
+            &manifest,
+            #[cfg(test)]
+            None,
+        );
+        outcome.pruned_stale_files = pruned.len();
+        outcome.cleanup_warnings.extend(warnings);
+        remaining_pending = remaining;
+    }
+
+    prune_retired_generations(
+        dir,
+        &state.retained_generations,
+        &mut outcome.cleanup_warnings,
+    );
+
+    let next_state = GenerationState {
+        schema_version: GENERATION_STATE_SCHEMA_VERSION,
+        active_generation: state.active_generation.clone(),
+        retained_generations: state.retained_generations.clone(),
+        pending_cleanup: remaining_pending,
+        flat_sync_pending: false,
+    };
+    if next_state != state {
+        static REC_STATE_TMP: AtomicU64 = AtomicU64::new(0);
+        let tmp_state = gens_dir.join(format!(
+            ".state-recover-{}-{}.tmp",
+            std::process::id(),
+            REC_STATE_TMP.fetch_add(1, Ordering::Relaxed)
+        ));
+        write_staged_state_file(&tmp_state, &next_state)?;
+        if let Err(err) = rename_with_retry(&tmp_state, &gens_dir.join(GENERATION_STATE_FILE)) {
+            let _ = remove_file_with_retry(&tmp_state);
+            return Err(err);
+        }
+    }
+    if intent.is_some() {
+        remove_publish_intent(dir)?;
+    }
+    Ok(outcome)
+}
+
+/// Safe restart recovery for a managed WASM bundle directory (Finding 1).
+///
+/// Acquires the exclusive bundle write lock, reconciles flat root outputs with
+/// the committed active `.wgen` archive (rolling back partial pre-commit flat
+/// writes or finishing post-commit flat sync + `pending_cleanup` without ever
+/// overwriting unrelated user files), and fails closed if the committed archive
+/// is damaged. No-op for flat-only / legacy deployments without generation state.
+pub fn recover_managed_bundle(dir: &Path) -> io::Result<RecoveryOutcome> {
+    let _write_lock = acquire_bundle_write_lock(dir)?;
+    recover_managed_bundle_locked(dir)
+}
+
+/// Recovers flat root outputs verbatim from the committed active `.wgen`
+/// archive (ignoring externally provisioned files marked `external: true`).
+pub fn recover_flat_from_active_generation(dir: &Path) -> io::Result<usize> {
+    let _write_lock = acquire_bundle_write_lock(dir)?;
+    let Some(state) = read_generation_state(dir)? else {
+        return Ok(0);
+    };
+    let archive = verify_generation_archive_integrity(dir, &state.active_generation)?;
+    restore_flat_from_verified_archive(dir, &archive)
 }
 
 /// Collects externally provisioned config/runtime files (`application.json`,
@@ -1729,11 +2141,59 @@ fn write_staged_generation_archive(
     Ok(())
 }
 
-fn archive_matches_generation(archive_path: &Path, gen_id: &str) -> bool {
-    let Some(parent) = archive_path.parent().and_then(|p| p.parent()) else {
+/// Full integrity and identity check for reusing an existing `.wgen` archive
+/// on identical rebuilds (Finding 2).
+///
+/// Validates magic, index JSON, contiguous offsets, every entry's payload
+/// SHA-256, trailing archive SHA-256, exact generation ID, and exact entry set
+/// against `(outputs, externals)`. Returns `false` on ANY corruption or
+/// mismatch so the publisher atomically recreates the archive.
+fn verify_archive_matches_expected(
+    dest: &Path,
+    gen_id: &str,
+    outputs: &BTreeMap<String, &[u8]>,
+    externals: &BTreeMap<String, Vec<u8>>,
+) -> bool {
+    use sha2::{Digest, Sha256};
+
+    let Ok(archive) = verify_generation_archive_integrity(dest, gen_id) else {
         return false;
     };
-    open_generation_archive(parent, gen_id).is_ok()
+    let mut expected_count = outputs.len();
+    for k in externals.keys() {
+        if !outputs.contains_key(k) {
+            expected_count += 1;
+        }
+    }
+    if archive.index.entries.len() != expected_count {
+        return false;
+    }
+    for (rel, &bytes) in outputs {
+        let Some(entry) = archive.index.entries.get(rel) else {
+            return false;
+        };
+        if entry.external
+            || entry.length != bytes.len() as u64
+            || entry.sha256 != format!("{:x}", Sha256::digest(bytes))
+        {
+            return false;
+        }
+    }
+    for (rel, bytes) in externals {
+        if outputs.contains_key(rel) {
+            continue;
+        }
+        let Some(entry) = archive.index.entries.get(rel) else {
+            return false;
+        };
+        if !entry.external
+            || entry.length != bytes.len() as u64
+            || entry.sha256 != format!("{:x}", Sha256::digest(bytes))
+        {
+            return false;
+        }
+    }
+    true
 }
 
 fn write_staged_state_file(path: &Path, state: &GenerationState) -> io::Result<()> {
@@ -1788,13 +2248,33 @@ fn prune_retired_generations(dest: &Path, retained: &[String], cleanup_warnings:
     if check_ordinary(&gens_dir, true).is_err() {
         return;
     }
+    // Hold the pins lock across pin inspection + retired archive removal so
+    // stale pruning can NEVER race with or remove a concurrently refreshed lease (Finding 3).
+    let _pins_lock = match acquire_pins_lock(dest) {
+        Ok(lock) => lock,
+        Err(err) => {
+            cleanup_warnings.push(format!(
+                "failed to acquire generation pins lock before pruning: {err}"
+            ));
+            return;
+        }
+    };
     let mut keep_set: BTreeSet<String> = retained.iter().cloned().collect();
-    if let Ok(pinned) = list_active_pinned_generations(dest) {
-        for id in pinned {
-            if keep_set.len() >= MAX_RETAINED_GENERATIONS + MAX_PINNED_GENERATIONS {
-                break;
+    let pins_dir = gens_dir.join(GENERATION_PINS_DIR_NAME);
+    match read_and_prune_pins_dir(&pins_dir, now_unix_ms()) {
+        Ok(pinned) => {
+            for id in pinned {
+                if keep_set.len() >= MAX_RETAINED_GENERATIONS + MAX_PINNED_GENERATIONS {
+                    break;
+                }
+                keep_set.insert(id);
             }
-            keep_set.insert(id);
+        }
+        Err(err) => {
+            cleanup_warnings.push(format!(
+                "failed to inspect active generation pins before pruning; skipping pruning to preserve active leases: {err}"
+            ));
+            return;
         }
     }
     let entries = match fs::read_dir(&gens_dir) {
@@ -2009,6 +2489,9 @@ pub(crate) enum PublishFault {
     Backup(String),
     Replace(String),
     Cleanup(String),
+    /// Simulates an abrupt process kill (without running in-process rollback)
+    /// immediately after the named publication boundary (Finding 1).
+    CrashAfter(&'static str),
 }
 
 fn check_ordinary(path: &Path, expect_dir: bool) -> io::Result<()> {
@@ -2528,6 +3011,13 @@ impl WasmBundle {
             Err(err) => return Err(err),
         };
 
+        // Reconcile any interrupted prior publication before reading prior
+        // state/manifest so crash recovery is always part of the production
+        // publish path (Finding 1).
+        if dest_existed {
+            let _ = recover_managed_bundle_locked(&dest)?;
+        }
+
         // Snapshot any externally provisioned config/runtime files (`application.json`,
         // `routes.json`, and external `.wasm` modules referenced by manifest) so the
         // immutable `.wgen` archive is completely self-contained and never falls back
@@ -2540,15 +3030,27 @@ impl WasmBundle {
         let gen_id =
             compute_generation_id_from_outputs_and_externals(&outputs, &external_snapshots);
 
-        // Establish prior compiler-owned files strictly from the live
-        // manifest.json and load any durable generation / pending-cleanup state.
-        let prior_manifest = if dest_existed {
-            read_prior_manifest(&dest)?
+        // Establish prior compiler-owned files strictly from the committed
+        // active generation (or live manifest.json for flat-only bundles) and
+        // load any durable generation / pending-cleanup state.
+        let prior_state = if dest_existed {
+            read_generation_state(&dest)?
         } else {
             None
         };
-        let prior_state = if dest_existed {
-            read_generation_state(&dest)?
+        let prior_manifest = if dest_existed {
+            if let Some(ref st) = prior_state {
+                if let Ok(arch) = open_generation_archive(&dest, &st.active_generation)
+                    && let Ok(Some(bytes)) = arch.read_entry("manifest.json", 8 * 1024 * 1024)
+                    && let Ok(parsed) = serde_json::from_slice::<WasmManifest>(&bytes)
+                {
+                    Some(parsed)
+                } else {
+                    read_prior_manifest(&dest)?
+                }
+            } else {
+                read_prior_manifest(&dest)?
+            }
         } else {
             None
         };
@@ -2652,11 +3154,13 @@ impl WasmBundle {
         let gens_dir = dest.join(GENERATIONS_DIR_NAME);
         let gen_archive_path = gens_dir.join(format!("{gen_id}{GENERATION_ARCHIVE_EXT}"));
         let state_path = gens_dir.join(GENERATION_STATE_FILE);
-        let gen_snapshot_ready =
-            dest_existed && archive_matches_generation(&gen_archive_path, &gen_id);
+        // Finding 2: full structural, per-entry SHA-256, trailing checksum, and
+        // expected-output identity validation before reusing an existing archive.
+        let gen_snapshot_ready = dest_existed
+            && verify_archive_matches_expected(&dest, &gen_id, &outputs, &external_snapshots);
 
-        // Fast no-op rebuild: every output (including manifest.json) and the
-        // active immutable generation snapshot already match on disk. Still
+        // Fast no-op rebuild: every output (including manifest.json) AND the
+        // full verified immutable `.wgen` archive already match on disk. Still
         // process any durable `pending_cleanup` obligations (F4) and retired
         // generation pruning so identical rebuilds in a fresh process finish
         // pending cleanups automatically!
@@ -2672,7 +3176,7 @@ impl WasmBundle {
             && gen_snapshot_ready
             && prior_state
                 .as_ref()
-                .is_some_and(|s| s.active_generation == gen_id)
+                .is_some_and(|s| s.active_generation == gen_id && !s.flat_sync_pending)
         {
             let prior_pending_empty = prior_state
                 .as_ref()
@@ -2701,6 +3205,7 @@ impl WasmBundle {
                 active_generation: gen_id.clone(),
                 retained_generations: new_retained,
                 pending_cleanup: remaining_pending.clone(),
+                flat_sync_pending: false,
             };
             if prior_state.as_ref() != Some(&next_state) {
                 let temp_root = create_temp_publish_dir(parent)?;
@@ -2726,6 +3231,81 @@ impl WasmBundle {
             });
         }
 
+        // First publication into a non-existent directory (Finding 1): assemble
+        // the complete bundle (flat outputs + durable `.wgen` archive +
+        // `state.json`) inside `temp_root/bundle` and publish with ONE atomic
+        // directory rename so an abrupt crash can NEVER leave a partial bundle.
+        #[cfg(test)]
+        let use_atomic_first_dir = !dest_existed
+            && !matches!(
+                fault,
+                Some(PublishFault::Replace(_) | PublishFault::Backup(_))
+            );
+        #[cfg(not(test))]
+        let use_atomic_first_dir = !dest_existed;
+
+        if use_atomic_first_dir {
+            let temp_root = create_temp_publish_dir(parent)?;
+            let first_dest = temp_root.join("bundle");
+            let first_gens = first_dest.join(GENERATIONS_DIR_NAME);
+            let first_archive = first_gens.join(format!("{gen_id}{GENERATION_ARCHIVE_EXT}"));
+            let first_state_path = first_gens.join(GENERATION_STATE_FILE);
+            let first_state = GenerationState {
+                schema_version: GENERATION_STATE_SCHEMA_VERSION,
+                active_generation: gen_id.clone(),
+                retained_generations: new_retained.clone(),
+                pending_cleanup: Vec::new(),
+                flat_sync_pending: false,
+            };
+            let stage_res: io::Result<()> = (|| {
+                fs::create_dir(&first_dest)?;
+                fs::create_dir(&first_gens)?;
+                for (rel, bytes) in &files_to_write {
+                    #[cfg(test)]
+                    if matches!(fault, Some(PublishFault::Stage(target)) if target == rel) {
+                        let partial_len = bytes.len() / 2;
+                        let _ = write_staged_file(&first_dest, rel, &bytes[..partial_len]);
+                        return Err(io::Error::other(format!(
+                            "injected staging failure for `{rel}`"
+                        )));
+                    }
+                    write_staged_file(&first_dest, rel, bytes)?;
+                }
+                write_staged_generation_archive(
+                    &first_archive,
+                    &gen_id,
+                    &outputs,
+                    &external_snapshots,
+                )?;
+                write_staged_state_file(&first_state_path, &first_state)?;
+                Ok(())
+            })();
+            if let Err(err) = stage_res {
+                let _ = remove_ordinary_tree(&temp_root);
+                return Err(err);
+            }
+            #[cfg(test)]
+            if matches!(fault, Some(PublishFault::CrashAfter("first_before_rename"))) {
+                return Err(io::Error::other("simulated crash before first dir rename"));
+            }
+            if let Err(err) = rename_with_retry(&first_dest, &dest) {
+                let _ = remove_ordinary_tree(&temp_root);
+                return Err(err);
+            }
+            let mut cleanup_warnings = Vec::new();
+            if let Err(err) = remove_ordinary_tree(&temp_root) {
+                cleanup_warnings.push(format!(
+                    "failed to remove temporary publication directory `{}`: {err}",
+                    temp_root.display()
+                ));
+            }
+            return Ok(PublishOutcome {
+                generation_id: gen_id,
+                cleanup_warnings,
+                pending_cleanup: Vec::new(),
+            });
+        }
+
         // Phase 1: Stage and validate every changed output file, the single
         // durable immutable `.wgen` generation archive (zero writable aliases,
         // one `sync_all()`), and the candidate `state.json` on the same filesystem.
@@ -2734,11 +3314,14 @@ impl WasmBundle {
         let backup_dir = temp_root.join("backup");
         let gen_archive_stage_path = temp_root.join(format!("{gen_id}{GENERATION_ARCHIVE_EXT}"));
         let staged_state_path = temp_root.join("state.json");
+        let is_first_into_existing_dir =
+            dest_existed && prior_state.is_none() && prior_manifest.is_none();
         let commit_state = GenerationState {
             schema_version: GENERATION_STATE_SCHEMA_VERSION,
             active_generation: gen_id.clone(),
             retained_generations: new_retained.clone(),
             pending_cleanup: merged_pending.clone(),
+            flat_sync_pending: is_first_into_existing_dir,
         };
 
         let stage_result: io::Result<()> = (|| {
@@ -2774,9 +3357,11 @@ impl WasmBundle {
         }
 
         // Phase 2: Backup every live file that will be overwritten before commit
-        // (preferring O(1) hard links with copy fallback). Stale files and
-        // `state.json` are never modified pre-commit.
+        // (independent copies, never hard links). Also back up any existing
+        // damaged `.wgen` archive being repaired so rollback preserves it (Finding 2).
         let mut backed_up: BTreeSet<String> = BTreeSet::new();
+        let mut backed_up_archive = false;
+        let archive_backup_path = backup_dir.join(format!("{gen_id}{GENERATION_ARCHIVE_EXT}"));
         let backup_result: io::Result<()> = (|| {
             for rel in &existing_overwrite_targets {
                 #[cfg(test)]
@@ -2790,6 +3375,18 @@ impl WasmBundle {
                 backup_live_file(&src, &dst, rel)?;
                 backed_up.insert(rel.clone());
             }
+            if !gen_snapshot_ready
+                && dest_existed
+                && fs::symlink_metadata(&gen_archive_path).is_ok()
+                && check_ordinary(&gen_archive_path, false).is_ok()
+            {
+                backup_live_file(
+                    &gen_archive_path,
+                    &archive_backup_path,
+                    &format!("{GENERATIONS_DIR_NAME}/{gen_id}{GENERATION_ARCHIVE_EXT}"),
+                )?;
+                backed_up_archive = true;
+            }
             Ok(())
         })();
 
@@ -2798,23 +3395,136 @@ impl WasmBundle {
             return Err(err);
         }
 
-        // Phase 3 (Pre-commit): Commit staged files with `manifest.json` and
-        // `.wodget-generations/state.json` LAST. Any failure up to and including
-        // commit triggers full rollback, leaving prior generation and state.json
-        // untouched.
+        // First publication into an ALREADY-EXISTING empty/user directory:
+        // commit `.wgen` + `state.json` (`flat_sync_pending: true`) FIRST so
+        // readers immediately see either nothing (pre-commit) or the complete
+        // `.wgen` archive (post-commit), then materialize flat files and clear
+        // `flat_sync_pending` (Finding 1).
+        if is_first_into_existing_dir {
+            match fs::symlink_metadata(&gens_dir) {
+                Ok(_) => check_ordinary(&gens_dir, true)?,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => fs::create_dir(&gens_dir)?,
+                Err(err) => {
+                    let _ = remove_ordinary_tree(&temp_root);
+                    return Err(err);
+                }
+            }
+            if !gen_snapshot_ready {
+                rename_with_retry(&gen_archive_stage_path, &gen_archive_path)?;
+            }
+            #[cfg(test)]
+            if matches!(
+                fault,
+                Some(PublishFault::CrashAfter("first_existing_before_state"))
+            ) {
+                return Err(io::Error::other(
+                    "simulated crash before first-into-existing state.json commit",
+                ));
+            }
+            rename_with_retry(&staged_state_path, &state_path)?;
+            #[cfg(test)]
+            if matches!(
+                fault,
+                Some(PublishFault::CrashAfter("first_existing_after_state"))
+            ) {
+                return Err(io::Error::other(
+                    "simulated crash after first-into-existing state.json commit",
+                ));
+            }
+            let mut created_dirs = Vec::new();
+            for rel in files_to_write.keys() {
+                if rel == "manifest.json" {
+                    continue;
+                }
+                ensure_parent_dirs_tracked(&dest, rel, &mut created_dirs)?;
+                rename_with_retry(&stage_dir.join(rel), &dest.join(rel))?;
+            }
+            rename_with_retry(
+                &stage_dir.join("manifest.json"),
+                &dest.join("manifest.json"),
+            )?;
+            let cleared_state = GenerationState {
+                schema_version: GENERATION_STATE_SCHEMA_VERSION,
+                active_generation: gen_id.clone(),
+                retained_generations: new_retained,
+                pending_cleanup: Vec::new(),
+                flat_sync_pending: false,
+            };
+            let cleared_state_path = temp_root.join("state-clear.json");
+            let mut cleanup_warnings = Vec::new();
+            if let Err(err) = write_staged_state_file(&cleared_state_path, &cleared_state)
+                .and_then(|()| rename_with_retry(&cleared_state_path, &state_path))
+            {
+                cleanup_warnings.push(format!(
+                    "failed to clear flat_sync_pending in `{GENERATIONS_DIR_NAME}/{GENERATION_STATE_FILE}`: {err}"
+                ));
+            }
+            if let Err(err) = remove_ordinary_tree(&temp_root) {
+                cleanup_warnings.push(format!(
+                    "failed to remove temporary publication directory `{}`: {err}",
+                    temp_root.display()
+                ));
+            }
+            return Ok(PublishOutcome {
+                generation_id: gen_id,
+                cleanup_warnings,
+                pending_cleanup: Vec::new(),
+            });
+        }
+
+        // Phase 3 (Pre-commit): Record durable `publish-intent.json` before
+        // touching flat outputs, then replace flat files, install the immutable
+        // `.wgen` archive, and flip `state.json` LAST. Any in-process error up
+        // to and including commit triggers full rollback; any abrupt process
+        // crash before `state.json` leaves `state.json` on the complete prior
+        // generation and lets `recover_managed_bundle` restore flat outputs on
+        // restart (Finding 1).
         let mut created_dest = false;
         let mut created_gens_dir = false;
         let mut installed_gen_archive = false;
+        let mut wrote_intent = false;
         let mut created_dirs: Vec<PathBuf> = Vec::new();
         let mut committed: Vec<String> = Vec::new();
+
+        let intent = {
+            use sha2::{Digest, Sha256};
+            let mut added_paths = BTreeMap::new();
+            for (rel, &bytes) in &files_to_write {
+                if !existing_overwrite_targets.contains(rel) {
+                    added_paths.insert(rel.clone(), format!("{:x}", Sha256::digest(bytes)));
+                }
+            }
+            PublishIntent {
+                schema_version: GENERATION_STATE_SCHEMA_VERSION,
+                prior_generation: prior_state.as_ref().map(|s| s.active_generation.clone()),
+                candidate_generation: gen_id.clone(),
+                added_paths,
+                overwritten_paths: existing_overwrite_targets.iter().cloned().collect(),
+            }
+        };
 
         let commit_result: io::Result<()> = (|| {
             if !dest_existed {
                 fs::create_dir(&dest)?;
                 created_dest = true;
             }
+            match fs::symlink_metadata(&gens_dir) {
+                Ok(_) => check_ordinary(&gens_dir, true)?,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    fs::create_dir(&gens_dir)?;
+                    created_gens_dir = true;
+                }
+                Err(err) => return Err(err),
+            }
+            write_publish_intent(&dest, &intent)?;
+            wrote_intent = true;
+            #[cfg(test)]
+            if matches!(fault, Some(PublishFault::CrashAfter("intent_written"))) {
+                return Err(io::Error::other("simulated crash after intent_written"));
+            }
 
             // Replace/install every changed non-manifest file first.
+            let mut replaced_non_manifest = 0usize;
             for rel in files_to_write.keys() {
                 if rel == "manifest.json" {
                     continue;
@@ -2828,9 +3538,17 @@ impl WasmBundle {
                 ensure_parent_dirs_tracked(&dest, rel, &mut created_dirs)?;
                 rename_with_retry(&stage_dir.join(rel), &dest.join(rel))?;
                 committed.push(rel.clone());
+                replaced_non_manifest += 1;
+                #[cfg(test)]
+                if replaced_non_manifest == 1
+                    && matches!(fault, Some(PublishFault::CrashAfter("mid_flat_replace")))
+                {
+                    return Err(io::Error::other("simulated crash mid_flat_replace"));
+                }
             }
+            let _ = replaced_non_manifest;
 
-            // Publish manifest.json (atomic commit point for flat root readers).
+            // Publish flat manifest.json.
             #[cfg(test)]
             if matches!(fault, Some(PublishFault::Replace(target)) if target == "manifest.json") {
                 return Err(io::Error::other(
@@ -2842,28 +3560,32 @@ impl WasmBundle {
                 &dest.join("manifest.json"),
             )?;
             committed.push("manifest.json".to_owned());
-
-            // Install the immutable `.wgen` archive and flip `state.json`
-            // atomically under the same exclusive write lock.
-            match fs::symlink_metadata(&gens_dir) {
-                Ok(_) => check_ordinary(&gens_dir, true)?,
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                    fs::create_dir(&gens_dir)?;
-                    created_gens_dir = true;
-                }
-                Err(err) => return Err(err),
+            #[cfg(test)]
+            if matches!(fault, Some(PublishFault::CrashAfter("manifest_replaced"))) {
+                return Err(io::Error::other("simulated crash after manifest_replaced"));
             }
+
+            // Install the immutable `.wgen` archive atomically and flip
+            // `state.json` atomically under the same exclusive write lock.
             if !gen_snapshot_ready {
-                if fs::symlink_metadata(&gen_archive_path).is_ok() {
-                    remove_file_with_retry(&gen_archive_path)?;
-                }
                 rename_with_retry(&gen_archive_stage_path, &gen_archive_path)?;
                 installed_gen_archive = true;
+            }
+            #[cfg(test)]
+            if matches!(fault, Some(PublishFault::CrashAfter("archive_installed"))) {
+                return Err(io::Error::other("simulated crash after archive_installed"));
             }
             rename_with_retry(&staged_state_path, &state_path)?;
 
             Ok(())
         })();
+
+        #[cfg(test)]
+        if let Err(ref err) = commit_result
+            && matches!(fault, Some(PublishFault::CrashAfter(_)))
+        {
+            return Err(io::Error::other(err.to_string()));
+        }
 
         if let Err(commit_err) = commit_result {
             #[cfg(test)]
@@ -2873,11 +3595,25 @@ impl WasmBundle {
 
             let mut rollback_errors: Vec<String> = Vec::new();
 
-            // 1. Remove newly installed generation archive (if created).
-            if installed_gen_archive && let Err(e) = remove_file_with_retry(&gen_archive_path) {
-                rollback_errors.push(format!(
-                    "remove uncommitted generation `{GENERATIONS_DIR_NAME}/{gen_id}{GENERATION_ARCHIVE_EXT}`: {e}"
-                ));
+            // 1. Remove or restore generation archive (if modified).
+            if installed_gen_archive {
+                if backed_up_archive {
+                    if let Err(rename_err) =
+                        rename_with_retry(&archive_backup_path, &gen_archive_path)
+                        && let Err(copy_err) = fs::copy(&archive_backup_path, &gen_archive_path)
+                    {
+                        rollback_errors.push(format!(
+                            "restore generation archive `{GENERATIONS_DIR_NAME}/{gen_id}{GENERATION_ARCHIVE_EXT}` failed (rename: {rename_err}; copy: {copy_err})"
+                        ));
+                    }
+                } else if let Err(e) = remove_file_with_retry(&gen_archive_path) {
+                    rollback_errors.push(format!(
+                        "remove uncommitted generation `{GENERATIONS_DIR_NAME}/{gen_id}{GENERATION_ARCHIVE_EXT}`: {e}"
+                    ));
+                }
+            }
+            if wrote_intent && let Err(e) = remove_publish_intent(&dest) {
+                rollback_errors.push(format!("remove uncommitted publish-intent.json: {e}"));
             }
             if created_gens_dir {
                 let _ = remove_dir_with_retry(&gens_dir);
@@ -2941,11 +3677,16 @@ impl WasmBundle {
             )));
         }
 
-        // Phase 4 (Post-commit cleanup): `manifest.json` and `state.json` are
-        // ALREADY committed! Never roll back the committed generation; process
-        // pending cleanups, prune retired generations beyond retention bound,
-        // update `state.json` with any still-pending cleanups, and record any
-        // non-fatal failure in `PublishOutcome.cleanup_warnings`.
+        #[cfg(test)]
+        if matches!(fault, Some(PublishFault::CrashAfter("state_committed"))) {
+            return Err(io::Error::other("simulated crash after state_committed"));
+        }
+
+        // Phase 4 (Post-commit cleanup): `state.json` is ALREADY committed!
+        // Never roll back the committed generation; process pending cleanups,
+        // prune retired generations beyond retention bound, clear
+        // `publish-intent.json`, update `state.json`, and record any non-fatal
+        // failure in `PublishOutcome.cleanup_warnings`.
         let (_pruned, remaining_pending, mut cleanup_warnings) = process_pending_cleanup_entries(
             &dest,
             &merged_pending,
@@ -2963,6 +3704,7 @@ impl WasmBundle {
                 active_generation: gen_id.clone(),
                 retained_generations: new_retained,
                 pending_cleanup: remaining_pending.clone(),
+                flat_sync_pending: false,
             };
             let post_state_path = temp_root.join("state-post.json");
             let state_update = write_staged_state_file(&post_state_path, &final_state)
@@ -2972,6 +3714,11 @@ impl WasmBundle {
                     "failed to persist updated `{GENERATIONS_DIR_NAME}/{GENERATION_STATE_FILE}` after cleanup: {err}"
                 ));
             }
+        }
+        if let Err(err) = remove_publish_intent(&dest) {
+            cleanup_warnings.push(format!(
+                "failed to remove `{GENERATIONS_DIR_NAME}/{GENERATION_PUBLISH_INTENT_FILE}` after commit: {err}"
+            ));
         }
 
         #[cfg(test)]
@@ -8283,6 +9030,364 @@ app "{title}" {{
         assert!(
             !generation_exists(&live_dir, &expired_target).unwrap(),
             "expired pinned generation must be reclaimed"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn r2_finding1_crash_recovery_at_every_publication_boundary_and_failed_recovery() {
+        let root = std::env::temp_dir().join(format!(
+            "wodget-r2-f1-crash-recovery-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let make_bundle = |title: &str, actors: usize, label: &str| {
+            let mut body = format!("app \"{title}\" {{\n  layout workspace;\n");
+            for i in 0..actors {
+                body.push_str(&format!(
+                    "  actor a{i} {{ state x: text = \"{label}-{i}\"; view {{ <div><p>{{x}}</p></div> }} }}\n"
+                ));
+            }
+            body.push_str("}\n");
+            let prog = parser::parse(&body).expect("parse");
+            let pol = minimal_policy(&prog);
+            let checked = check_profile(&prog, &pol, Profile::Legacy).expect("check");
+            emit_bundle(
+                &checked,
+                Some(&pol),
+                &WasmEmitOptions {
+                    per_actor_isolation: true,
+                    ..WasmEmitOptions::default()
+                },
+            )
+            .expect("emit bundle")
+        };
+
+        let b1 = make_bundle("CrashV1", 1, "v1");
+        let b2 = make_bundle("CrashV2", 3, "v2");
+
+        // 1. First publication into non-existent dir: crash before atomic dir rename leaves zero partial dir.
+        let fresh_dir = root.join("first-nonexistent");
+        assert!(
+            b1.write_to_with_fault(
+                &fresh_dir,
+                Some(&PublishFault::CrashAfter("first_before_rename"))
+            )
+            .is_err()
+        );
+        assert!(
+            !fresh_dir.exists(),
+            "crash before first atomic rename must leave zero partial output directory"
+        );
+
+        // 2. First publication into ALREADY-EXISTING dir containing an unrelated user file:
+        //    2a. Crash before state.json commit -> no committed state; user file untouched.
+        let existing_dir = root.join("first-existing");
+        fs::create_dir_all(&existing_dir).unwrap();
+        fs::write(existing_dir.join("user-notes.txt"), b"KEEP_ME_USER").unwrap();
+        assert!(
+            b1.write_to_with_fault(
+                &existing_dir,
+                Some(&PublishFault::CrashAfter("first_existing_before_state"))
+            )
+            .is_err()
+        );
+        assert!(read_generation_state(&existing_dir).unwrap().is_none());
+        assert_eq!(
+            fs::read(existing_dir.join("user-notes.txt")).unwrap(),
+            b"KEEP_ME_USER"
+        );
+
+        //    2b. Crash AFTER state.json commit (before flat files materialized) -> committed archive
+        //        is authoritative; `recover_managed_bundle` materializes flat files and preserves user file!
+        let existing_dir2 = root.join("first-existing-after");
+        fs::create_dir_all(&existing_dir2).unwrap();
+        fs::write(existing_dir2.join("user-notes.txt"), b"KEEP_ME_USER_2").unwrap();
+        assert!(
+            b1.write_to_with_fault(
+                &existing_dir2,
+                Some(&PublishFault::CrashAfter("first_existing_after_state"))
+            )
+            .is_err()
+        );
+        let st_after = read_generation_state(&existing_dir2)
+            .unwrap()
+            .expect("state.json committed");
+        assert!(st_after.flat_sync_pending);
+        assert!(!existing_dir2.join("manifest.json").exists());
+        assert!(needs_managed_recovery(&existing_dir2).unwrap());
+        let rec_first = recover_managed_bundle(&existing_dir2).unwrap();
+        assert_eq!(
+            rec_first.recovered_generation.as_deref(),
+            Some(st_after.active_generation.as_str())
+        );
+        assert!(rec_first.restored_flat_files >= 3);
+        assert!(existing_dir2.join("manifest.json").is_file());
+        assert_eq!(
+            fs::read(existing_dir2.join("user-notes.txt")).unwrap(),
+            b"KEEP_ME_USER_2"
+        );
+        assert!(!needs_managed_recovery(&existing_dir2).unwrap());
+
+        // 3. Subsequent publication crashes at every boundary:
+        for boundary in [
+            "intent_written",
+            "mid_flat_replace",
+            "manifest_replaced",
+            "archive_installed",
+            "state_committed",
+        ] {
+            let dir = root.join(format!("crash-{boundary}"));
+            let g1 = b1.write_to_with_outcome(&dir).unwrap().generation_id;
+            fs::write(dir.join("user-notes.txt"), b"UNRELATED_USER_FILE").unwrap();
+            let g1_manifest = fs::read(dir.join("manifest.json")).unwrap();
+
+            assert!(
+                b2.write_to_with_fault(&dir, Some(&PublishFault::CrashAfter(boundary)))
+                    .is_err(),
+                "crash injection `{boundary}` must return Err"
+            );
+            assert!(
+                needs_managed_recovery(&dir).unwrap(),
+                "directory crashed at `{boundary}` must report needs_managed_recovery"
+            );
+
+            let expect_new = boundary == "state_committed";
+            let expected_gen = if expect_new {
+                b2.generation_id().unwrap()
+            } else {
+                g1.clone()
+            };
+
+            // Committed archive is ALWAYS complete & readable BEFORE recovery runs!
+            let state = read_generation_state(&dir).unwrap().expect("state.json");
+            assert_eq!(
+                state.active_generation, expected_gen,
+                "boundary `{boundary}`"
+            );
+            let arch = verify_generation_archive_integrity(&dir, &expected_gen)
+                .expect("committed archive must be intact before recovery");
+            assert_eq!(
+                arch.read_entry("manifest.json", 4 * 1024 * 1024)
+                    .unwrap()
+                    .unwrap(),
+                if expect_new {
+                    b2.manifest_json.as_bytes()
+                } else {
+                    g1_manifest.as_slice()
+                }
+            );
+
+            // Safe restart recovery reconciles flat outputs cleanly and preserves user file!
+            let rec = recover_managed_bundle(&dir).unwrap();
+            assert_eq!(
+                rec.recovered_generation.as_deref(),
+                Some(expected_gen.as_str())
+            );
+            assert_eq!(
+                fs::read(dir.join("manifest.json")).unwrap(),
+                if expect_new {
+                    b2.manifest_json.as_bytes()
+                } else {
+                    g1_manifest.as_slice()
+                },
+                "flat manifest.json must match committed generation after recovery at `{boundary}`"
+            );
+            assert_eq!(
+                fs::read(dir.join("user-notes.txt")).unwrap(),
+                b"UNRELATED_USER_FILE",
+                "recovery must never touch unrelated user files at `{boundary}`"
+            );
+            if !expect_new {
+                assert!(
+                    !dir.join("actor-2.wir").exists(),
+                    "pre-commit partial added file actor-2.wir must be removed on recovery at `{boundary}`"
+                );
+            }
+            assert!(!needs_managed_recovery(&dir).unwrap());
+        }
+
+        // 4. Failed recovery: corrupted committed archive must fail closed and preserve publish-intent.json!
+        let fail_dir = root.join("failed-recovery");
+        let g1 = b1.write_to_with_outcome(&fail_dir).unwrap().generation_id;
+        assert!(
+            b2.write_to_with_fault(
+                &fail_dir,
+                Some(&PublishFault::CrashAfter("mid_flat_replace"))
+            )
+            .is_err()
+        );
+        let arch_path = resolve_generation_archive_path(&fail_dir, &g1).unwrap();
+        let mut arch_bytes = fs::read(&arch_path).unwrap();
+        let mid = arch_bytes.len() - 40;
+        arch_bytes[mid] ^= 0xFF;
+        fs::write(&arch_path, &arch_bytes).unwrap();
+        let rec_err = recover_managed_bundle(&fail_dir)
+            .expect_err("corrupted active archive must fail closed during recovery");
+        assert_eq!(rec_err.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            fail_dir
+                .join(GENERATIONS_DIR_NAME)
+                .join(GENERATION_PUBLISH_INTENT_FILE)
+                .is_file(),
+            "failed recovery must leave publish-intent.json intact"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn r2_finding2_damaged_archive_with_intact_index_is_repaired_on_unchanged_rebuild() {
+        let root = std::env::temp_dir().join(format!(
+            "wodget-r2-f2-archive-repair-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let src = "app \"ArchiveRepair\" {\n  layout workspace;\n  actor a { state s: text = \"hello-intact-index\"; view { <div><p>{s}</p></div> } }\n}\n";
+        let prog = parser::parse(src).expect("parse");
+        let policy = minimal_policy(&prog);
+        let checked = check_profile(&prog, &policy, Profile::Legacy).expect("check");
+        let bundle =
+            emit_bundle(&checked, Some(&policy), &WasmEmitOptions::default()).expect("emit");
+
+        let dir = root.join("live");
+        let out = bundle.write_to_with_outcome(&dir).unwrap();
+        let arch_path = resolve_generation_archive_path(&dir, &out.generation_id).unwrap();
+
+        // Corrupt a payload byte INSIDE `dom-shell.mjs` while keeping the JSON index 100% intact!
+        let arch_before = open_generation_archive(&dir, &out.generation_id).unwrap();
+        let shell_entry = arch_before
+            .index
+            .entries
+            .get("dom-shell.mjs")
+            .unwrap()
+            .clone();
+        let mut raw = fs::read(&arch_path).unwrap();
+        let corrupt_pos = shell_entry.offset as usize + 16;
+        raw[corrupt_pos] ^= 0x5A;
+        fs::write(&arch_path, &raw).unwrap();
+
+        // Index still parses cleanly, yet full integrity & entry read reject the corruption!
+        assert!(open_generation_archive(&dir, &out.generation_id).is_ok());
+        assert!(verify_generation_archive_integrity(&dir, &out.generation_id).is_err());
+        assert!(
+            open_generation_archive(&dir, &out.generation_id)
+                .unwrap()
+                .read_entry("dom-shell.mjs", 8 * 1024 * 1024)
+                .is_err()
+        );
+
+        // Identical unchanged rebuild MUST detect damaged payload and atomically recreate `.wgen`!
+        let repaired = bundle.write_to_with_outcome(&dir).unwrap();
+        assert_eq!(repaired.generation_id, out.generation_id);
+        let verified = verify_generation_archive_integrity(&dir, &repaired.generation_id)
+            .expect("repaired archive must pass full integrity verification");
+        assert_eq!(
+            verified
+                .read_entry("dom-shell.mjs", 8 * 1024 * 1024)
+                .unwrap()
+                .unwrap(),
+            bundle.dom_shell_mjs.as_bytes()
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn r2_finding3_serialized_pin_leases_and_concurrent_capacity_enforcement() {
+        let root = std::env::temp_dir().join(format!(
+            "wodget-r2-f3-pin-leases-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let dir = root.join("live");
+
+        // Publish 20 distinct generations so >16 exist on disk.
+        let mut gens = Vec::new();
+        for i in 0..20 {
+            let src = format!(
+                "app \"PinCap{i}\" {{\n  layout workspace;\n  actor a {{ state s: text = \"v-{i}\"; view {{ <div><p>{{s}}</p></div> }} }}\n}}\n"
+            );
+            let prog = parser::parse(&src).unwrap();
+            let pol = minimal_policy(&prog);
+            let checked = check_profile(&prog, &pol, Profile::Legacy).unwrap();
+            let b = emit_bundle(&checked, Some(&pol), &WasmEmitOptions::default()).unwrap();
+            let gid = b.write_to_with_outcome(&dir).unwrap().generation_id;
+            // Pin first 16 generations so all 16 survive pruning, plus last 4 are retained!
+            if i < MAX_PINNED_GENERATIONS {
+                assert!(pin_generation_ms(&dir, &gid, 60_000).unwrap());
+            }
+            gens.push(gid);
+        }
+
+        // Release all 16 pins, then race 20 concurrent threads trying to pin 20 distinct generations:
+        // serialized PinsLock MUST guarantee at most MAX_PINNED_GENERATIONS (16) succeed!
+        let pins_dir = dir
+            .join(GENERATIONS_DIR_NAME)
+            .join(GENERATION_PINS_DIR_NAME);
+        for gid in &gens {
+            let _ = unpin_generation(&dir, gid);
+        }
+        // Re-create dummy valid archives for any pruned ones so all 20 exist for the concurrency test.
+        let latest_arch = resolve_generation_archive_path(&dir, gens.last().unwrap()).unwrap();
+        for gid in &gens {
+            let p = dir
+                .join(GENERATIONS_DIR_NAME)
+                .join(format!("{gid}{GENERATION_ARCHIVE_EXT}"));
+            if !p.exists() {
+                fs::copy(&latest_arch, &p).unwrap();
+            }
+        }
+
+        let dir_arc = std::sync::Arc::new(dir.clone());
+        let handles: Vec<_> = gens
+            .iter()
+            .map(|gid| {
+                let d = std::sync::Arc::clone(&dir_arc);
+                let g = gid.clone();
+                std::thread::spawn(move || pin_generation_ms(&d, &g, 60_000).unwrap())
+            })
+            .collect();
+        let admitted: usize = handles
+            .into_iter()
+            .map(|h| usize::from(h.join().unwrap()))
+            .sum();
+        assert_eq!(
+            admitted, MAX_PINNED_GENERATIONS,
+            "concurrent pins must admit exactly MAX_PINNED_GENERATIONS (16) and refuse the rest"
+        );
+        assert_eq!(
+            list_active_pinned_generations(&dir).unwrap().len(),
+            MAX_PINNED_GENERATIONS
+        );
+
+        // Renewing an already-fresh lease skips rewriting the `.pin` file (same mtime)!
+        let active_one = list_active_pinned_generations(&dir)
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        let pin_file = pins_dir.join(format!("{active_one}.pin"));
+        let raw_before = fs::read(&pin_file).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(pin_generation_ms(&dir, &active_one, 60_000).unwrap());
+        assert_eq!(
+            fs::read(&pin_file).unwrap(),
+            raw_before,
+            "renewing a lease with >50% TTL left must not rewrite the pin file"
         );
 
         let _ = fs::remove_dir_all(&root);

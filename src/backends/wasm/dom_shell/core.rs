@@ -425,6 +425,22 @@ async function loadBinaryResource(src, fetcher, cacheMode = 'no-store') {
   throw new Error('invalid binary resource input');
 }
 
+function copyIntoPrivateUint8Array(rawBytes) {
+  const copy = new Uint8Array(rawBytes.byteLength);
+  copy.set(rawBytes);
+  return copy;
+}
+
+function hasExclusiveNativeBufferOwnership(src, fetcher, rawBytes) {
+  return (
+    typeof src === 'string'
+    && fetcher === snapshottedFetch
+    && rawBytes instanceof Uint8Array
+    && rawBytes.byteOffset === 0
+    && rawBytes.byteLength === rawBytes.buffer.byteLength
+  );
+}
+
 async function loadWasmModule(src, fetcher, artifactBytesHint = 0) {
   const hint = Number(artifactBytesHint);
   const fallbackBytes = Number.isFinite(hint) && hint > 0 ? hint : 0;
@@ -452,11 +468,15 @@ async function loadWasmModule(src, fetcher, artifactBytesHint = 0) {
         return { mod, bytesLen: bytes.length };
       }
     }
-    const bytes = new Uint8Array(await resp.arrayBuffer());
+    const raw = new Uint8Array(await resp.arrayBuffer());
+    const bytes = hasExclusiveNativeBufferOwnership(src, fetcher, raw)
+      ? raw
+      : copyIntoPrivateUint8Array(raw);
     const mod = await WebAssembly.compile(bytes);
     return { mod, bytesLen: bytes.length };
   }
-  const bytes = await loadBinaryResource(src, fetcher);
+  const raw = await loadBinaryResource(src, fetcher);
+  const bytes = copyIntoPrivateUint8Array(raw);
   const mod = await WebAssembly.compile(bytes);
   return { mod, bytesLen: bytes.length };
 }
@@ -483,9 +503,14 @@ async function loadVerifiedWasmModule(src, fetcher, expectedSha256, artifactSha2
   }
   const cacheMode = fetcher === snapshottedFetch ? 'default' : 'no-store';
   const rawBytes = await loadBinaryResource(src, fetcher, cacheMode);
-  // URL fetches already return a freshly allocated private Uint8Array; copy
-  // caller-owned inline buffers for TOCTOU isolation before SHA-256 & compile.
-  const snapshot = typeof src === 'string' ? rawBytes : rawBytes.slice();
+  // Finding 4: retain the zero-copy path ONLY when exclusive buffer ownership
+  // is guaranteed (native snapshottedFetch returning a fresh full-buffer
+  // Uint8Array). Snapshot custom-transport responses and caller-supplied
+  // Uint8Array/ArrayBuffer inputs into private storage BEFORE async SHA-256
+  // verification and WebAssembly.compile.
+  const snapshot = hasExclusiveNativeBufferOwnership(src, fetcher, rawBytes)
+    ? rawBytes
+    : copyIntoPrivateUint8Array(rawBytes);
   if (expectedBytes !== null && expectedBytes !== undefined) {
     if (!Number.isInteger(expectedBytes) || expectedBytes <= 0 || snapshot.byteLength !== expectedBytes) {
       const err = new Error(`${errCode}: byte length mismatch for ${typeof src === 'string' ? src : role} (expected ${expectedBytes}, got ${snapshot.byteLength})`);
@@ -502,8 +527,13 @@ async function loadVerifiedWasmModule(src, fetcher, expectedSha256, artifactSha2
   }
   const cacheKey = `${expectedSha256}:${snapshot.byteLength}`;
   let mod = compiledWasmModuleCache.get(cacheKey);
-  if (!mod) {
+  if (!(mod instanceof WebAssembly.Module)) {
     mod = await WebAssembly.compile(snapshot);
+    if (!(mod instanceof WebAssembly.Module)) {
+      const err = new Error(`${errCode}: WebAssembly.compile did not return a WebAssembly.Module for ${role}`);
+      err.code = errCode;
+      throw err;
+    }
     if (compiledWasmModuleCache.size >= MAX_COMPILED_WASM_CACHE) {
       const oldest = compiledWasmModuleCache.keys().next().value;
       if (oldest !== undefined) compiledWasmModuleCache.delete(oldest);
@@ -821,6 +851,24 @@ export async function mount(rootEl, hostEnv = {}) {
 "#;
 
 pub(super) const MOUNT_OPEN_PREAMBLE_TAIL: &str = r#"
+  const snapshotInlineBytes = (v) => {
+    if (v instanceof Uint8Array || v instanceof ArrayBuffer) {
+      return copyIntoPrivateUint8Array(v);
+    }
+    if (v && typeof v === 'object' && !(v instanceof WebAssembly.Module)) {
+      const out = Object.create(null);
+      for (const k of Object.keys(v)) {
+        const entry = v[k];
+        out[k] = (entry instanceof Uint8Array || entry instanceof ArrayBuffer)
+          ? copyIntoPrivateUint8Array(entry)
+          : entry;
+      }
+      return out;
+    }
+    return v;
+  };
+  const snapHostBrokerWasm = hostEnv ? snapshotInlineBytes(hostEnv.brokerWasm) : undefined;
+  const snapHostActorWasm = hostEnv ? snapshotInlineBytes(hostEnv.actorWasm) : undefined;
   const baseFetch = (hostEnv.transport && typeof hostEnv.transport.fetch === 'function')
     ? hostEnv.transport.fetch.bind(hostEnv.transport)
     : snapshottedFetch;
@@ -1107,7 +1155,7 @@ pub(super) const MOUNT_OPEN_ACTORS_LEGACY: &str = r#"  const declaredIsolation =
   const explicitRequiredCaps = primaryRequiredCaps !== null ? primaryRequiredCaps : sharedRequiredCaps;
   const brokerManifestRef = runtimeRefs.broker_wasm || './fetch_broker_wasm.wasm';
   const brokerPin = resolveRuntimePin(brokerManifestRef, 'broker', declaredIsolation != null);
-  const brokerSrc = resolveResourceUrl(hostEnv.brokerWasm || runtimeRefs.broker_wasm || './fetch_broker_wasm.wasm', assetBase, allowedAssetOrigins);
+  const brokerSrc = resolveResourceUrl(snapHostBrokerWasm || runtimeRefs.broker_wasm || './fetch_broker_wasm.wasm', assetBase, allowedAssetOrigins);
   const artifactBytesHint = (ref) => {
     if (typeof ref !== 'string' || !config.artifacts || typeof config.artifacts !== 'object') return 0;
     const cleaned = ref.replace(/^\.\//, '');
@@ -1129,7 +1177,7 @@ pub(super) const MOUNT_OPEN_ACTORS_LEGACY: &str = r#"  const declaredIsolation =
   const actorPin = resolveRuntimePin(actorManifestRef, 'actor', declaredIsolation === 'shared');
   const actorExpectedSha = primaryActorModRef ? primaryActorModRef.sha256 : actorPin.sha256;
   const actorArtSha = primaryActorArtifactSha256 || actorPin.sha256;
-  const actorWasmRef = hostEnv.actorWasm || (primaryActorModRef && primaryActorModRef.wasm) || runtimeRefs.actor_wasm || './actor_wasm_runtime.wasm';
+  const actorWasmRef = snapHostActorWasm || (primaryActorModRef && primaryActorModRef.wasm) || runtimeRefs.actor_wasm || './actor_wasm_runtime.wasm';
   const actorSrc = resolveResourceUrl(actorWasmRef, assetBase, allowedAssetOrigins);
   if (actorExpectedSha && actorSrc instanceof WebAssembly.Module) {
     const err = new Error('ACTOR_MODULE_DIGEST_MISMATCH: precompiled WebAssembly.Module override for actorWasm cannot be sha256-verified on a pinned manifest; pass URL or Uint8Array bytes');
@@ -1531,7 +1579,7 @@ pub(super) const MOUNT_OPEN_ACTORS_PER_ACTOR: &str = r#"  const declaredIsolatio
   const isPerActor = Boolean(actorModuleRefs && actorModuleRefs.length > 0);
   const brokerManifestRef = runtimeRefs.broker_wasm || './fetch_broker_wasm.wasm';
   const brokerPin = resolveRuntimePin(brokerManifestRef, 'broker', declaredIsolation != null);
-  const brokerSrc = resolveResourceUrl(hostEnv.brokerWasm || runtimeRefs.broker_wasm || './fetch_broker_wasm.wasm', assetBase, allowedAssetOrigins);
+  const brokerSrc = resolveResourceUrl(snapHostBrokerWasm || runtimeRefs.broker_wasm || './fetch_broker_wasm.wasm', assetBase, allowedAssetOrigins);
   if (brokerPin.sha256 && brokerSrc instanceof WebAssembly.Module) {
     const err = new Error('BROKER_MODULE_DIGEST_MISMATCH: precompiled WebAssembly.Module override for brokerWasm cannot be sha256-verified on a pinned manifest; pass URL or Uint8Array bytes');
     err.code = 'BROKER_MODULE_DIGEST_MISMATCH';
@@ -1563,11 +1611,11 @@ pub(super) const MOUNT_OPEN_ACTORS_PER_ACTOR: &str = r#"  const declaredIsolatio
       : null;
     const compiledModuleByUrl = new Map();
     const hostActorWasmIsMap = Boolean(
-      hostEnv.actorWasm
-      && typeof hostEnv.actorWasm === 'object'
-      && !(hostEnv.actorWasm instanceof Uint8Array)
-      && !(hostEnv.actorWasm instanceof ArrayBuffer)
-      && !(hostEnv.actorWasm instanceof WebAssembly.Module)
+      snapHostActorWasm
+      && typeof snapHostActorWasm === 'object'
+      && !(snapHostActorWasm instanceof Uint8Array)
+      && !(snapHostActorWasm instanceof ArrayBuffer)
+      && !(snapHostActorWasm instanceof WebAssembly.Module)
     );
     const resolvedWasmUrlPins = new Map();
     if (typeof brokerSrc === 'string' && brokerPin.sha256) {
@@ -1577,10 +1625,10 @@ pub(super) const MOUNT_OPEN_ACTORS_PER_ACTOR: &str = r#"  const declaredIsolatio
     for (const spec of validatedActorSpecs) {
       let wasmSrc = spec.modWasmUrl;
       let wasmKey = `url:${spec.modWasmUrl}#sha256:${spec.modRef.sha256}`;
-      if (hostEnv.actorWasm !== undefined && hostEnv.actorWasm !== null) {
+      if (snapHostActorWasm !== undefined && snapHostActorWasm !== null) {
         const overrideWasm = hostActorWasmIsMap
-          ? resolvePerActorOverride(hostEnv.actorWasm, spec.modRef, spec.modRef.wasm, true)
-          : hostEnv.actorWasm;
+          ? resolvePerActorOverride(snapHostActorWasm, spec.modRef, spec.modRef.wasm, true)
+          : snapHostActorWasm;
         if (overrideWasm !== undefined && overrideWasm !== null) {
           if (overrideWasm instanceof WebAssembly.Module) {
             const err = new Error(`ACTOR_MODULE_DIGEST_MISMATCH: precompiled WebAssembly.Module override for ${spec.modRef.actor_name} cannot be sha256-verified in per_actor mode; pass URL or Uint8Array bytes`);
@@ -1696,7 +1744,7 @@ pub(super) const MOUNT_OPEN_ACTORS_PER_ACTOR: &str = r#"  const declaredIsolatio
       : null;
     const actorManifestRef = runtimeRefs.actor_wasm || './actor_wasm_runtime.wasm';
     const actorPin = resolveRuntimePin(actorManifestRef, 'actor', declaredIsolation === 'shared');
-    const actorWasmRef = hostEnv.actorWasm || runtimeRefs.actor_wasm || './actor_wasm_runtime.wasm';
+    const actorWasmRef = snapHostActorWasm || runtimeRefs.actor_wasm || './actor_wasm_runtime.wasm';
     const actorSrc = resolveResourceUrl(actorWasmRef, assetBase, allowedAssetOrigins);
     if (actorPin.sha256 && actorSrc instanceof WebAssembly.Module) {
       const err = new Error('ACTOR_MODULE_DIGEST_MISMATCH: precompiled WebAssembly.Module override for actorWasm cannot be sha256-verified on a pinned manifest; pass URL or Uint8Array bytes');
@@ -1856,6 +1904,9 @@ pub(super) const MOUNT_OPEN_STATS_SUFFIX: &str = r#"    error: null,
     syncPreventCount: 0,
     controlledInputWrites: 0,
     patchTotal: 0,
+    frameApplyCount: 0,
+    domCommitCount: 0,
+    reconcileCount: 0,
     brokerSteps: 0,
     dispatches: 0,
     blockedAttacks: 0,
@@ -1874,6 +1925,8 @@ pub(super) const MOUNT_OPEN_STATS_SUFFIX: &str = r#"    error: null,
     lastErrors: [],
   };
 
+  const actorTelemetryByIdx = new Map();
+  const onFrameCommitHook = typeof hostEnv.onFrameCommit === 'function' ? hostEnv.onFrameCommit : null;
   const actorApiSlots = new Map();
   let brokerDisposed = false;
   const liveBrokerCalls = new Map();
@@ -4570,7 +4623,33 @@ pub(super) const MOUNT_APPLY_EFFECTS_LEGACY: &str = r#"    for (let i = 0; i < e
     }
 "#;
 
-pub(super) const MOUNT_APPLY_TELEMETRY_AND_DISPATCH: &str = r#"    for (let i = 0; i < 7; i++) stats.telemetry[i] = r.u32();
+pub(super) const MOUNT_APPLY_TELEMETRY_AND_DISPATCH: &str = r#"    const telKey = expectedActorIdx !== null ? expectedActorIdx : 0;
+    const prevTel = actorTelemetryByIdx.get(telKey) || [0, 0, 0, 0, 0, 0, 0];
+    const nextTel = [0, 0, 0, 0, 0, 0, 0];
+    for (let i = 0; i < 7; i++) {
+      nextTel[i] = r.u32();
+      stats.telemetry[i] = nextTel[i];
+    }
+    actorTelemetryByIdx.set(telKey, nextTel);
+    const renderDelta = nextTel[5] >= prevTel[5] ? (nextTel[5] - prevTel[5]) : nextTel[5];
+    const commitDelta = nextTel[6] >= prevTel[6] ? (nextTel[6] - prevTel[6]) : nextTel[6];
+    stats.frameApplyCount += 1;
+    if (pCount > 0) stats.domCommitCount += 1;
+    if (pCount > 0 || eCount > 0 || renderDelta > 0 || commitDelta > 0) stats.reconcileCount += 1;
+    if (onFrameCommitHook) {
+      try {
+        onFrameCommitHook({
+          actorIdx: expectedActorIdx,
+          patchCount: pCount,
+          effectCount: eCount,
+          renderDelta,
+          commitDelta,
+          frameApplyCount: stats.frameApplyCount,
+          domCommitCount: stats.domCommitCount,
+          reconcileCount: stats.reconcileCount,
+        });
+      } catch {}
+    }
     if (!deferEffects) {
       dispatchEffects(effects, triggerEvent);
     }
@@ -5126,18 +5205,76 @@ pub(super) const MOUNT_UNMOUNT_CLOSE_PREFIX: &str = r#"    for (const c of inFli
 pub(super) const MOUNT_GET_STATS_ACTOR_MEM_PER_ACTOR: &str = r#"      actorMemoryBytes: isPerActor
         ? actorSlots.reduce((sum, s) => sum + (s.mem ? s.mem.buffer.byteLength : 0), 0)
         : (aMem ? aMem.buffer.byteLength : 0),
+      ...(() => {
+        let vdomLive = 0, actSum = 0, renSum = 0, comSum = 0;
+        if (actorTelemetryByIdx.size > 0) {
+          for (const t of actorTelemetryByIdx.values()) {
+            vdomLive += t[0];
+            actSum += t[4];
+            renSum += t[5];
+            comSum += t[6];
+          }
+        } else {
+          vdomLive = stats.telemetry[0];
+          actSum = stats.telemetry[4];
+          renSum = stats.telemetry[5];
+          comSum = stats.telemetry[6];
+        }
+        let localToShellTotal = 0;
+        let persistentEffectMappings = 0;
+        let terminalEffectMappings = 0;
+        let orphanedLocalMappings = 0;
+        if (isPerActor) {
+          for (const [sid, meta] of shellEffectMeta.entries()) {
+            const isPersistentOrLive = Boolean(
+              (meta && (meta.persistent || meta.stream))
+              || liveBrokerCalls.has(sid)
+              || inFlightCtrl.has(sid)
+              || timers.has(sid)
+              || (typeof historyWatchers !== 'undefined' && historyWatchers.has(sid))
+            );
+            if (isPersistentOrLive) persistentEffectMappings += 1;
+            else terminalEffectMappings += 1;
+          }
+          for (const s of actorSlots) {
+            localToShellTotal += s.localToShellEffect.size;
+            for (const sid of s.localToShellEffect.values()) {
+              if (!shellEffectMeta.has(sid)) {
+                orphanedLocalMappings += 1;
+                terminalEffectMappings += 1;
+              }
+            }
+          }
+        } else {
+          persistentEffectMappings = liveBrokerCalls.size + inFlightCtrl.size + timers.size;
+        }
+        return {
+          vdomNodesLive: vdomLive,
+          actionsTotal: actSum,
+          rendersTotal: renSum,
+          stateCommitsTotal: comSum,
+          activeEffectMappings: isPerActor ? shellEffectMeta.size : persistentEffectMappings,
+          localToShellMappings: localToShellTotal,
+          persistentEffectMappings,
+          terminalEffectMappings,
+          orphanedLocalMappings,
+        };
+      })(),
 "#;
 
 pub(super) const MOUNT_GET_STATS_ACTOR_MEM_LEGACY: &str = r#"      actorMemoryBytes: aMem ? aMem.buffer.byteLength : 0,
-"#;
-
-pub(super) const MOUNT_UNMOUNT_CLOSE_SUFFIX: &str = r#"      brokerMemoryBytes: bMem ? bMem.buffer.byteLength : 0,
       vdomNodesLive: stats.telemetry[0],
       actionsTotal: stats.telemetry[4],
       rendersTotal: stats.telemetry[5],
       stateCommitsTotal: stats.telemetry[6],
-      activeEffectMappings: typeof shellEffectMeta !== 'undefined' ? shellEffectMeta.size : 0,
-      localToShellMappings: typeof localToShellEffect !== 'undefined' ? localToShellEffect.size : 0,
+      activeEffectMappings: liveBrokerCalls.size + inFlightCtrl.size + timers.size,
+      localToShellMappings: 0,
+      persistentEffectMappings: liveBrokerCalls.size + inFlightCtrl.size + timers.size,
+      terminalEffectMappings: 0,
+      orphanedLocalMappings: 0,
+"#;
+
+pub(super) const MOUNT_UNMOUNT_CLOSE_SUFFIX: &str = r#"      brokerMemoryBytes: bMem ? bMem.buffer.byteLength : 0,
       liveBrokerCalls: liveBrokerCalls.size,
       inFlightRequests: inFlightCtrl.size,
       activeTimers: timers.size,

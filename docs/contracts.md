@@ -1157,18 +1157,33 @@ emission; all guarantees remain conditional on `W-A1..W-A5`):
     generations plus a bounded active pin-lease registry of up to
     `MAX_PINNED_GENERATIONS = 16` leases with `DEFAULT_PIN_LEASE_TTL_SECS = 60`
     in `.wodget-generations/state.json`), commits via atomic `state.json`
-    replacement with independent flat-output publication and crash recovery
-    (`recover_flat_from_active_generation`), coordinates concurrent readers via
-    cross-platform `acquire_bundle_read_lock` / `acquire_bundle_write_lock`
-    (`src/server.rs` caches validated immutable generation metadata and
-    lightweight `assets.json` indexes in a bounded 16-entry `WasmGenCache`,
-    reads and hashes only the single requested asset per request, never falls
-    back to flat root files for pinned generations, acquires pin leases per
-    navigation without holding locks across TCP I/O, supports explicit opt-in
-    HTTP/1.1 persistent keep-alive, and pins served documents to
+    replacement with `publish-intent.json` / `flat_sync_pending` crash markers
+    and automatic startup/publish restart recovery (`needs_managed_recovery`,
+    `recover_managed_bundle`, `recover_flat_from_active_generation`), validates
+    retained `.wgen` archives via single-pass sequential integrity + expected
+    output verification (`verify_generation_archive_integrity`,
+    `verify_archive_matches_expected`) and atomically repairs damaged archives
+    on identical rebuilds while preserving rollback backups, coordinates
+    concurrent readers via cross-platform `acquire_bundle_read_lock` /
+    `acquire_bundle_write_lock` and serializes lease updates across threads and
+    processes via a dedicated `PinsLock` (`pin_generation_ms` skips redundant
+    rewrites when >= 50% TTL remains and preserves active pins on transient
+    read errors; `src/server.rs` runs `recover_managed_bundle` on startup when
+    recovery markers are present, reads managed bundles strictly from the
+    committed generation snapshot without falling back to mutable flat files,
+    caches validated immutable generation metadata and lightweight `assets.json`
+    indexes in a bounded 16-entry `WasmGenCache` keyed with 32-byte `.wgen`
+    trailer signatures `ArchiveFileSig` so repaired archives immediately
+    invalidate stale entries, reads and hashes only the single requested asset
+    per request, fails closed with `503 Service Unavailable` instead of issuing
+    a pinned document whenever `pin_generation_ms` refuses at capacity or fails
+    with an I/O error, caches active leases per generation in memory so a
+    multi-actor navigation performs at most one lease write, supports explicit
+    opt-in HTTP/1.1 persistent keep-alive, and pins served documents to
     `<base>_wodget_gen/<gen_id>/...`; `SsrBundle::load_from_dir` and
     `PreparedBundle::from_dir` hold the shared read lock across the entire disk
-    load and read consistently from `.wgen` archives), preserves intact
+    load and read managed bundles authoritatively from `.wgen` archives while
+    preserving flat-only legacy deployments), preserves intact
     `backup_dir` recovery material whenever rollback encounters errors,
     separates post-commit cleanup warnings (`PublishOutcome`) from pre-commit
     publication failures (surfaced on `stderr` by CLI publish paths while
@@ -1180,7 +1195,14 @@ emission; all guarantees remain conditional on `W-A1..W-A5`):
     shared with manifest derivation; frequent exact minified `dom-shell.mjs`
     feature masks use `(bitmask, raw_sha256)`-verified precomputed entries
     (`dom_shell/precomputed.rs`, byte-parity tested against live Oxc
-    minification with automatic fallback).
+    minification with automatic fallback). In `dom_shell/core.rs`,
+    `loadVerifiedWasmModule` / `loadWasmModule` retain zero-copy compilation
+    only when exclusive native buffer ownership is established (`typeof src ===
+    'string'` fetched via the snapshotted native `fetch` with a full-buffer
+    `Uint8Array`), snapshot custom-transport responses and caller-supplied
+    `Uint8Array`/`ArrayBuffer` inputs into private storage before asynchronous
+    SHA-256 verification and `WebAssembly.compile`, and cache only verified
+    `WebAssembly.Module` instances.
   - `actor-wasm-runtime` preserves `ABI_VERSION = 1`, exports capability bits
     `CAP_DOC_ENGINE = 1 << 3` (doc-engine builds only) and
     `CAP_ISOLATED_BIND = 1 << 4` in `actor_capabilities_flags()`, and adds

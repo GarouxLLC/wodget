@@ -2428,20 +2428,63 @@ impl SsrBundle {
     pub fn load_from_dir(dir: &Path) -> io::Result<Self> {
         let root = dir.canonicalize()?;
         let _bundle_lock = wodget::wasm::acquire_bundle_read_lock(&root)?;
-        let pending_cleanup_paths: BTreeSet<String> =
-            if let Some(state) = wodget::wasm::read_generation_state(&root)? {
-                if wodget::wasm::open_generation_archive(&root, &state.active_generation).is_err() {
-                    let _ = wodget::wasm::resolve_generation_dir(&root, &state.active_generation)?;
+        // Finding 1: for managed bundles (`.wodget-generations/state.json`
+        // present), the committed generation snapshot is strictly authoritative
+        // so HTTP and SSR readers consume one consistent generation and never
+        // observe mixed flat files during a crash or rebuild. Flat-only / legacy
+        // deployments without generation state continue reading from `root`.
+        enum SsrSource {
+            Archive(wodget::wasm::GenerationArchive),
+            Directory(std::path::PathBuf),
+        }
+        let (source, pending_cleanup_paths): (SsrSource, BTreeSet<String>) = if let Some(state) =
+            wodget::wasm::read_generation_state(&root)?
+        {
+            let src = match wodget::wasm::open_generation_archive(&root, &state.active_generation) {
+                Ok(arch) => SsrSource::Archive(arch),
+                Err(arch_err) => {
+                    match wodget::wasm::resolve_generation_dir(&root, &state.active_generation) {
+                        Ok(gen_dir) => SsrSource::Directory(gen_dir),
+                        Err(_) => return Err(arch_err),
+                    }
                 }
+            };
+            (
+                src,
                 state
                     .pending_cleanup
                     .into_iter()
                     .map(|entry| entry.path)
-                    .collect()
-            } else {
-                BTreeSet::new()
-            };
-        let manifest_bytes = read_regular_bounded(&root, "manifest.json", MAX_MANIFEST_BYTES)?;
+                    .collect(),
+            )
+        } else {
+            (SsrSource::Directory(root.clone()), BTreeSet::new())
+        };
+
+        let read_src_bounded = |rel: &str, max_bytes: usize| -> io::Result<Vec<u8>> {
+            match &source {
+                SsrSource::Archive(arch) => {
+                    let clean = rel.trim_start_matches("./");
+                    arch.read_entry(clean, max_bytes)?.ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::NotFound,
+                            format!("committed generation missing `{clean}`"),
+                        )
+                    })
+                }
+                SsrSource::Directory(base_dir) => read_regular_bounded(base_dir, rel, max_bytes),
+            }
+        };
+        let src_has_file = |rel: &str| -> bool {
+            match &source {
+                SsrSource::Archive(arch) => arch
+                    .index
+                    .entries
+                    .contains_key(rel.trim_start_matches("./")),
+                SsrSource::Directory(base_dir) => is_regular_non_symlink(&base_dir.join(rel)),
+            }
+        };
+        let manifest_bytes = read_src_bounded("manifest.json", MAX_MANIFEST_BYTES)?;
         let manifest_json = String::from_utf8(manifest_bytes).map_err(|e| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -2472,7 +2515,7 @@ impl SsrBundle {
 
         let wir_bytes = match manifest.runtime.wir.as_deref() {
             Some(rel) => {
-                let bytes = read_regular_bounded(&root, rel, MAX_ASSET_BYTES)?;
+                let bytes = read_src_bounded(rel, MAX_ASSET_BYTES)?;
                 validate_wir_header(&bytes, manifest.value_profile)?;
                 Some(bytes)
             }
@@ -2484,7 +2527,7 @@ impl SsrBundle {
         } else {
             manifest.runtime.css.as_str()
         };
-        let app_css = String::from_utf8(read_regular_bounded(&root, css_rel, MAX_ASSET_BYTES)?)
+        let app_css = String::from_utf8(read_src_bounded(css_rel, MAX_ASSET_BYTES)?)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
         let shell_rel = if manifest.runtime.dom_shell.is_empty() {
@@ -2492,21 +2535,20 @@ impl SsrBundle {
         } else {
             manifest.runtime.dom_shell.as_str()
         };
-        let dom_shell_mjs =
-            String::from_utf8(read_regular_bounded(&root, shell_rel, MAX_ASSET_BYTES)?)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let dom_shell_mjs = String::from_utf8(read_src_bounded(shell_rel, MAX_ASSET_BYTES)?)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
         let stream_swap_mjs = if let Some(rel) = manifest.runtime.stream_swap.as_deref() {
-            let bytes = read_regular_bounded(&root, rel, MAX_ASSET_BYTES)?;
+            let bytes = read_src_bounded(rel, MAX_ASSET_BYTES)?;
             Some(
                 String::from_utf8(bytes)
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
             )
         } else if manifest.published_files.is_empty()
             && !pending_cleanup_paths.contains("stream-swap.mjs")
-            && is_regular_non_symlink(&root.join("stream-swap.mjs"))
+            && src_has_file("stream-swap.mjs")
         {
-            let bytes = read_regular_bounded(&root, "stream-swap.mjs", MAX_ASSET_BYTES)?;
+            let bytes = read_src_bounded("stream-swap.mjs", MAX_ASSET_BYTES)?;
             Some(
                 String::from_utf8(bytes)
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
@@ -2516,24 +2558,38 @@ impl SsrBundle {
         };
 
         let mut wasm_files = BTreeMap::new();
-        for entry in fs::read_dir(&root)? {
-            let entry = entry?;
-            let file_name = entry.file_name();
-            let Some(name_str) = file_name.to_str() else {
-                continue;
-            };
-            if pending_cleanup_paths.contains(name_str)
-                && !manifest.published_files.iter().any(|p| p == name_str)
-                && !manifest.artifacts.contains_key(name_str)
-            {
-                continue;
+        match &source {
+            SsrSource::Archive(arch) => {
+                for name_str in arch.index.entries.keys() {
+                    let slash_name = format!("/{name_str}");
+                    if safe_root_wasm_filename(&slash_name).is_some()
+                        && let Some(bytes) = arch.read_entry(name_str, MAX_ASSET_BYTES * 4)?
+                    {
+                        wasm_files.insert(name_str.clone(), bytes);
+                    }
+                }
             }
-            let slash_name = format!("/{name_str}");
-            if safe_root_wasm_filename(&slash_name).is_some()
-                && is_regular_non_symlink(&entry.path())
-            {
-                let bytes = read_regular_bounded(&root, name_str, MAX_ASSET_BYTES * 4)?;
-                wasm_files.insert(name_str.to_owned(), bytes);
+            SsrSource::Directory(base_dir) => {
+                for entry in fs::read_dir(base_dir)? {
+                    let entry = entry?;
+                    let file_name = entry.file_name();
+                    let Some(name_str) = file_name.to_str() else {
+                        continue;
+                    };
+                    if pending_cleanup_paths.contains(name_str)
+                        && !manifest.published_files.iter().any(|p| p == name_str)
+                        && !manifest.artifacts.contains_key(name_str)
+                    {
+                        continue;
+                    }
+                    let slash_name = format!("/{name_str}");
+                    if safe_root_wasm_filename(&slash_name).is_some()
+                        && is_regular_non_symlink(&entry.path())
+                    {
+                        let bytes = read_regular_bounded(base_dir, name_str, MAX_ASSET_BYTES * 4)?;
+                        wasm_files.insert(name_str.to_owned(), bytes);
+                    }
+                }
             }
         }
 
@@ -2552,11 +2608,9 @@ impl SsrBundle {
                     format!("non-portable manifest runtime wasm path `{runtime_wasm}`"),
                 ));
             }
-            if !wasm_files.contains_key(clean)
-                && !assets.contains_key(clean)
-                && is_regular_non_symlink(&root.join(clean))
+            if !wasm_files.contains_key(clean) && !assets.contains_key(clean) && src_has_file(clean)
             {
-                let bytes = read_regular_bounded(&root, clean, MAX_ASSET_BYTES * 4)?;
+                let bytes = read_src_bounded(clean, MAX_ASSET_BYTES * 4)?;
                 assets.insert(
                     clean.to_owned(),
                     ServedAsset {
@@ -2569,11 +2623,17 @@ impl SsrBundle {
         if let Some(modules) = manifest.runtime.actor_modules.as_deref() {
             for m in modules {
                 let clean_wasm = clean_rel_ref(&m.wasm);
+                let has_wasm = match &source {
+                    SsrSource::Archive(arch) => arch.index.entries.contains_key(clean_wasm),
+                    SsrSource::Directory(base_dir) => {
+                        fs::symlink_metadata(base_dir.join(clean_wasm)).is_ok()
+                    }
+                };
                 if !wasm_files.contains_key(clean_wasm)
                     && !assets.contains_key(clean_wasm)
-                    && fs::symlink_metadata(root.join(clean_wasm)).is_ok()
+                    && has_wasm
                 {
-                    let bytes = read_regular_bounded(&root, clean_wasm, MAX_ASSET_BYTES * 4)?;
+                    let bytes = read_src_bounded(clean_wasm, MAX_ASSET_BYTES * 4)?;
                     assets.insert(
                         clean_wasm.to_owned(),
                         ServedAsset {
@@ -2585,7 +2645,7 @@ impl SsrBundle {
                 if let Some(wir_rel) = m.wir.as_deref() {
                     let clean_wir = clean_rel_ref(wir_rel);
                     if !assets.contains_key(clean_wir) {
-                        let bytes = read_regular_bounded(&root, clean_wir, MAX_ASSET_BYTES)?;
+                        let bytes = read_src_bounded(clean_wir, MAX_ASSET_BYTES)?;
                         validate_wir_header(&bytes, manifest.value_profile)?;
                         assets.insert(
                             clean_wir.to_owned(),
@@ -2602,7 +2662,7 @@ impl SsrBundle {
             validate_asset_mime(&asset.mime)?;
             let asset_key = clean_rel_ref(&asset.path).to_owned();
             if let std::collections::btree_map::Entry::Vacant(e) = assets.entry(asset_key) {
-                let bytes = read_regular_bounded(&root, &asset.path, MAX_ASSET_BYTES)?;
+                let bytes = read_src_bounded(&asset.path, MAX_ASSET_BYTES)?;
                 e.insert(ServedAsset {
                     bytes,
                     mime: asset.mime.clone(),
@@ -2611,7 +2671,7 @@ impl SsrBundle {
             for lic in &asset.licenses {
                 let lic_key = clean_rel_ref(lic).to_owned();
                 if let std::collections::btree_map::Entry::Vacant(e) = assets.entry(lic_key) {
-                    let bytes = read_regular_bounded(&root, lic, MAX_ASSET_BYTES)?;
+                    let bytes = read_src_bounded(lic, MAX_ASSET_BYTES)?;
                     e.insert(ServedAsset {
                         bytes,
                         mime: "text/plain; charset=utf-8".to_owned(),
@@ -2619,8 +2679,8 @@ impl SsrBundle {
                 }
             }
         }
-        if is_regular_non_symlink(&root.join("assets.json")) {
-            let bytes = read_regular_bounded(&root, "assets.json", MAX_MANIFEST_BYTES)?;
+        if src_has_file("assets.json") {
+            let bytes = read_src_bounded("assets.json", MAX_MANIFEST_BYTES)?;
             assets.insert(
                 "assets.json".to_owned(),
                 ServedAsset {

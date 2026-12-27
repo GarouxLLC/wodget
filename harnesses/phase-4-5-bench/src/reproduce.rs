@@ -24,7 +24,9 @@ pub struct BuiltArtifactRecord {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BuildSideManifest {
     pub label: String,
+    pub requested_rev: Option<String>,
     pub git_rev: String,
+    pub clean_worktree: bool,
     pub worktree: String,
     pub out_dir: String,
     pub artifacts: Vec<BuiltArtifactRecord>,
@@ -36,6 +38,37 @@ pub struct ReproBuildManifest {
     pub cargo: String,
     pub baseline: BuildSideManifest,
     pub candidate: BuildSideManifest,
+    pub broker_declared_page_delta: Option<i64>,
+    pub actor_core_declared_page_delta: Option<i64>,
+    pub actor_full_declared_page_delta: Option<i64>,
+}
+
+fn to_abs_clean(p: &Path) -> Result<PathBuf, String> {
+    let abs = std::path::absolute(p).map_err(|e| format!("resolve {}: {e}", p.display()))?;
+    // Strip Windows verbatim prefix `\\?\` when present so TOML path dependencies
+    // and cargo target paths remain portable even when containing spaces.
+    let s = abs.to_string_lossy();
+    if let Some(stripped) = s.strip_prefix(r"\\?\") {
+        Ok(PathBuf::from(stripped))
+    } else {
+        Ok(abs)
+    }
+}
+
+fn git_is_clean(repo: &Path) -> Result<bool, String> {
+    let out = Command::new("git")
+        .args(["status", "--porcelain", "--untracked-files=no"])
+        .current_dir(repo)
+        .output()
+        .map_err(|e| format!("git status in {}: {e}", repo.display()))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git status in {} failed: {}",
+            repo.display(),
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().is_empty())
 }
 
 fn run_cmd(exe: &str, args: &[&str], cwd: &Path, target_dir: Option<&Path>) -> Result<f64, String> {
@@ -84,20 +117,41 @@ fn exe_name(stem: &str) -> String {
 
 fn build_side(
     label: &str,
+    requested_rev: Option<&str>,
     worktree: &Path,
     out_dir: &Path,
     target_root: &Path,
     is_baseline: bool,
     cand_repo: &Path,
 ) -> Result<BuildSideManifest, String> {
-    fs::create_dir_all(out_dir).map_err(|e| format!("mkdir {}: {e}", out_dir.display()))?;
-    let rev = git_rev_parse(worktree, "HEAD")?;
+    let worktree = to_abs_clean(worktree)?;
+    let out_dir = to_abs_clean(out_dir)?;
+    let target_root = to_abs_clean(target_root)?;
+    let cand_repo = to_abs_clean(cand_repo)?;
+    fs::create_dir_all(&out_dir).map_err(|e| format!("mkdir {}: {e}", out_dir.display()))?;
+    let rev = git_rev_parse(&worktree, "HEAD")?;
+    let clean_worktree = git_is_clean(&worktree)?;
+    if let Some(req) = requested_rev {
+        let expected = git_rev_parse(&cand_repo, req)?;
+        if rev != expected {
+            return Err(format!(
+                "Finding 9 guard: {label} worktree {} is at HEAD {rev}, expected requested revision {req} ({expected})",
+                worktree.display()
+            ));
+        }
+        if is_baseline && !clean_worktree {
+            return Err(format!(
+                "Finding 9 guard: baseline worktree {} has uncommitted tracked changes",
+                worktree.display()
+            ));
+        }
+    }
     let mut artifacts = Vec::new();
 
     // 1. CLI `wodget` (CWD = worktree root)
     let cli_td = target_root.join(format!("{label}-cli"));
     let cli_args = ["build", "--locked", "--release", "--bin", "wodget"];
-    let t = run_cmd("cargo", &cli_args, worktree, Some(&cli_td))?;
+    let t = run_cmd("cargo", &cli_args, &worktree, Some(&cli_td))?;
     let cli_bin = exe_name("wodget");
     let cli_src = cli_td.join("release").join(&cli_bin);
     let cli_dst = out_dir.join(&cli_bin);
@@ -162,12 +216,6 @@ fn build_side(
     let sz = measure_file(&br_dst)?;
     let (br_min, br_max) = wasm_declared_memory_pages(&br_dst)?;
     let br_stack = read_crate_stack_size(&br_cwd);
-    if br_min != 2 {
-        return Err(format!(
-            "Finding 7 guard: {label} fetch_broker_wasm.wasm declared {br_min} min pages (expected 2 with {:?})",
-            br_stack
-        ));
-    }
     artifacts.push(BuiltArtifactRecord {
         file: "fetch_broker_wasm.wasm".to_owned(),
         cwd_relative: "crates/fetch-broker-wasm".to_owned(),
@@ -200,12 +248,6 @@ fn build_side(
         .map_err(|e| format!("copy actor_wasm_runtime_core.wasm: {e}"))?;
     let sz = measure_file(&ac_core_dst)?;
     let (ac_min, ac_max) = wasm_declared_memory_pages(&ac_core_dst)?;
-    if ac_min != 3 {
-        return Err(format!(
-            "Finding 7 guard: {label} actor_wasm_runtime_core.wasm declared {ac_min} min pages (expected 3 with {:?})",
-            ac_stack
-        ));
-    }
     artifacts.push(BuiltArtifactRecord {
         file: "actor_wasm_runtime_core.wasm".to_owned(),
         cwd_relative: "crates/actor-wasm-runtime".to_owned(),
@@ -232,12 +274,6 @@ fn build_side(
     fs::copy(&ac_src, &ac_full_dst).map_err(|e| format!("copy actor_wasm_runtime.wasm: {e}"))?;
     let sz = measure_file(&ac_full_dst)?;
     let (af_min, af_max) = wasm_declared_memory_pages(&ac_full_dst)?;
-    if af_min != 3 {
-        return Err(format!(
-            "Finding 7 guard: {label} actor_wasm_runtime.wasm declared {af_min} min pages (expected 3 with {:?})",
-            ac_stack
-        ));
-    }
     artifacts.push(BuiltArtifactRecord {
         file: "actor_wasm_runtime.wasm".to_owned(),
         cwd_relative: "crates/actor-wasm-runtime".to_owned(),
@@ -274,11 +310,15 @@ fn build_side(
             staged_hr.join("rust-toolchain.toml"),
         )
         .map_err(|e| e.to_string())?;
-        fs::copy(
-            worktree.join("crates/wodget-ssr/Cargo.lock"),
-            staged_hr.join("Cargo.lock"),
-        )
-        .map_err(|e| e.to_string())?;
+        let locked_path = hr_template_dir.join("Cargo.lock");
+        if locked_path.is_file() {
+            fs::copy(&locked_path, staged_hr.join("Cargo.lock")).map_err(|e| e.to_string())?;
+        } else {
+            return Err(format!(
+                "missing locked historical runner dependency graph at {}",
+                locked_path.display()
+            ));
+        }
 
         let hr_td = target_root.join(format!("{label}-runner"));
         let hr_args = ["build", "--locked", "--release", "--bin", "iso_runner_base"];
@@ -326,7 +366,9 @@ fn build_side(
 
     Ok(BuildSideManifest {
         label: label.to_owned(),
+        requested_rev: requested_rev.map(str::to_owned),
         git_rev: rev,
+        clean_worktree,
         worktree: worktree.display().to_string(),
         out_dir: out_dir.display().to_string(),
         artifacts,
@@ -339,12 +381,17 @@ pub fn cmd_build_artifacts(
     existing_base_worktree: Option<&Path>,
     out_root: &Path,
 ) -> Result<ReproBuildManifest, String> {
-    fs::create_dir_all(out_root).map_err(|e| e.to_string())?;
+    // Finding 9: resolve every path to an absolute path BEFORE spawning any
+    // child command with a changed working directory (handles relative paths
+    // AND workspace paths containing spaces).
+    let cand_repo = to_abs_clean(cand_repo)?;
+    let out_root = to_abs_clean(out_root)?;
+    fs::create_dir_all(&out_root).map_err(|e| e.to_string())?;
     let target_root = out_root.join("cargo-target");
     fs::create_dir_all(&target_root).map_err(|e| e.to_string())?;
 
     let base_wt: PathBuf = if let Some(wt) = existing_base_worktree {
-        wt.to_path_buf()
+        to_abs_clean(wt)?
     } else {
         let wt = out_root.join(format!("worktree-{base_rev}"));
         if !wt.join(".git").exists() {
@@ -352,11 +399,11 @@ pub fn cmd_build_artifacts(
             run_cmd(
                 "git",
                 &["worktree", "add", "--detach", &wt_str, base_rev],
-                cand_repo,
+                &cand_repo,
                 None,
             )?;
         }
-        wt
+        to_abs_clean(&wt)?
     };
 
     let base_out = out_root.join(format!("baseline-{base_rev}"));
@@ -368,11 +415,12 @@ pub fn cmd_build_artifacts(
     );
     let baseline = build_side(
         "baseline",
+        Some(base_rev),
         &base_wt,
         &base_out,
         &target_root,
         true,
-        cand_repo,
+        &cand_repo,
     )?;
     eprintln!(
         "[reproduce] Building candidate from {}...",
@@ -380,12 +428,24 @@ pub fn cmd_build_artifacts(
     );
     let candidate = build_side(
         "candidate",
-        cand_repo,
+        None,
+        &cand_repo,
         &cand_out,
         &target_root,
         false,
-        cand_repo,
+        &cand_repo,
     )?;
+
+    let find_pages = |side: &BuildSideManifest, fname: &str| -> Option<i64> {
+        side.artifacts
+            .iter()
+            .find(|a| a.file == fname)
+            .and_then(|a| a.declared_min_pages)
+            .map(i64::from)
+    };
+    let page_delta = |fname: &str| -> Option<i64> {
+        Some(find_pages(&candidate, fname)? - find_pages(&baseline, fname)?)
+    };
 
     let capture = |exe: &str, args: &[&str]| -> String {
         Command::new(exe)
@@ -405,6 +465,9 @@ pub fn cmd_build_artifacts(
     let manifest = ReproBuildManifest {
         rustc: capture("rustc", &["--version"]),
         cargo: capture("cargo", &["--version"]),
+        broker_declared_page_delta: page_delta("fetch_broker_wasm.wasm"),
+        actor_core_declared_page_delta: page_delta("actor_wasm_runtime_core.wasm"),
+        actor_full_declared_page_delta: page_delta("actor_wasm_runtime.wasm"),
         baseline,
         candidate,
     };

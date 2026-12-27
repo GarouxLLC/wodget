@@ -8,10 +8,11 @@ mod workloads;
 
 use cdp::{
     BrowserCancelStormReport, BrowserHydrationReport, BrowserInteractionReport,
-    BrowserStartupReport, BrowserStrictReceiptReport, ListScalingReport, ProductionServerReport,
-    StartupDiagnosticBreakdown, bench_browser_cancellation_storm, bench_browser_ssr_and_strict,
-    bench_browser_startup_and_interaction, bench_list_scaling, bench_production_server_asset_heavy,
-    bench_startup_diagnostic_breakdown, chromium_version, find_chromium,
+    BrowserStartupReport, BrowserStrictReceiptReport, ExpectedStrictReceipt, ListScalingReport,
+    ProductionServerReport, StartupDiagnosticBreakdown, bench_browser_cancellation_storm,
+    bench_browser_ssr_and_strict, bench_browser_startup_and_interaction, bench_list_scaling,
+    bench_production_server_asset_heavy, bench_startup_diagnostic_breakdown, chromium_version,
+    find_chromium, parse_observed_replay_batches,
 };
 use gzip_audit::{
     BundleSizeAudit, FileSizeEntry, audit_bundle, measure_file, sha256_file,
@@ -19,7 +20,10 @@ use gzip_audit::{
 };
 use serde::Serialize;
 use serde_json::{Value, json};
-use stats::{MemoryStats, TimeStats, pct_delta, round3, summarize_memory, summarize_times};
+use stats::{
+    MemoryStats, TimeStats, pct_delta, round3, summarize_memory, summarize_times,
+    summarize_times_paired,
+};
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
@@ -347,6 +351,7 @@ fn run_four_way_compile(
     ];
 
     let mut walls = [vec![], vec![], vec![], vec![]];
+    let mut pair_ids = [vec![], vec![], vec![], vec![]];
     let mut rss = [vec![], vec![], vec![], vec![]];
     let mut pf = [vec![], vec![], vec![], vec![]];
     let mut p_load = [vec![], vec![], vec![], vec![]];
@@ -397,6 +402,7 @@ fn run_four_way_compile(
             last_rc[idx] = run.exit_code;
             if iter >= warmup {
                 walls[idx].push(run.wall_ms);
+                pair_ids[idx].push(iter - warmup);
                 rss[idx].push(run.peak_working_set_bytes);
                 pf[idx].push(run.peak_pagefile_bytes);
                 if run.exit_code == 0
@@ -440,7 +446,7 @@ fn run_four_way_compile(
             embed,
             flow_contract: use_contract,
             samples,
-            wall_time: summarize_times(&walls[idx]),
+            wall_time: summarize_times_paired(&walls[idx], &pair_ids[idx]),
             memory: summarize_memory(&rss[idx], &pf[idx]),
             phases,
             bundle_size: audits[idx].clone(),
@@ -517,12 +523,13 @@ fn parse_samples_ms(v: &Value, field: &str) -> Vec<f64> {
 
 struct CapturingAsyncOut {
     html: Vec<u8>,
-    observed_batches: Vec<String>,
+    observed_batches: Vec<(String, String)>,
 }
 
 impl AsyncSsrOutput for CapturingAsyncOut {
-    fn replay_batch(&mut self, _dom_prefix: &str, escaped_json: &str) -> std::io::Result<()> {
-        self.observed_batches.push(escaped_json.to_owned());
+    fn replay_batch(&mut self, dom_prefix: &str, escaped_json: &str) -> std::io::Result<()> {
+        self.observed_batches
+            .push((dom_prefix.to_owned(), escaped_json.to_owned()));
         Ok(())
     }
 
@@ -551,7 +558,20 @@ fn block_on_ready<F: Future>(fut: F) -> F::Output {
     }
 }
 
-fn render_ssr_html_and_observer_rows(bundle_dir: &Path) -> Result<(String, Vec<Value>), String> {
+fn extract_ssr_dom_prefix(html: &str) -> String {
+    let needle = "data-wodget-dom-prefix=\"";
+    if let Some(pos) = html.find(needle) {
+        let rest = &html[pos + needle.len()..];
+        if let Some(end) = rest.find('"') {
+            return rest[..end].to_owned();
+        }
+    }
+    String::new()
+}
+
+fn render_ssr_html_and_observer_rows(
+    bundle_dir: &Path,
+) -> Result<(String, ExpectedStrictReceipt), String> {
     let prepared = PreparedBundle::from_dir(bundle_dir).map_err(|e| format!("prepare ssr: {e}"))?;
     let transport = Arc::new(SyncTransportAdapter::new(Arc::new(
         ClosureSsrTransport::new(|req| {
@@ -570,35 +590,19 @@ fn render_ssr_html_and_observer_rows(bundle_dir: &Path) -> Result<(String, Vec<V
         html: Vec::new(),
         observed_batches: Vec::new(),
     };
-    block_on_ready(stream_page_prepared_async(
+    let ssr_report = block_on_ready(stream_page_prepared_async(
         &prepared, &req, transport, &mut out,
     ))
     .map_err(|e| format!("stream_page_prepared_async: {e}"))?;
 
-    let mut expected_rows = Vec::new();
-    for raw_batch in &out.observed_batches {
-        if let Ok(v) = serde_json::from_str::<Value>(raw_batch) {
-            if let Some(arr) = v.as_array() {
-                expected_rows.extend(arr.iter().cloned());
-            } else if let Some(obj) = v.as_object() {
-                if let Some(su) = obj.get("store_updates").and_then(|x| x.as_array()) {
-                    for row in su {
-                        let mut r = row.clone();
-                        if let Some(m) = r.as_object_mut() {
-                            m.entry("kind".to_owned())
-                                .or_insert_with(|| json!("store_update"));
-                        }
-                        expected_rows.push(r);
-                    }
-                }
-                if let Some(entries) = obj.get("entries").and_then(|x| x.as_array()) {
-                    expected_rows.extend(entries.iter().cloned());
-                }
-            }
-        }
-    }
     let html = String::from_utf8(out.html).map_err(|e| format!("utf8: {e}"))?;
-    Ok((html, expected_rows))
+    let expected_prefix = extract_ssr_dom_prefix(&html);
+    let expected_pending = ssr_report
+        .queries_dispatched
+        .saturating_sub(ssr_report.queries_completed);
+    let expected_receipt =
+        parse_observed_replay_batches(&out.observed_batches, &expected_prefix, expected_pending)?;
+    Ok((html, expected_receipt))
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -683,15 +687,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("{md}");
         }
         eprintln!(
-            "[report] total={} passed={} breaches={} pending={}",
-            rep.total_checks, rep.passed, rep.breaches, rep.pending
+            "[report] total={} passed={} breaches={} pending={} failures={} exit_code={}",
+            rep.total_checks,
+            rep.passed,
+            rep.breaches,
+            rep.pending,
+            rep.failure_count,
+            rep.exit_code()
         );
-        if strict_complete && rep.pending > 0 {
-            return Err(format!(
-                "{} checks pending due to missing/undersized samples",
-                rep.pending
-            )
-            .into());
+        let code = rep.exit_code();
+        if strict_complete && code != 0 {
+            std::process::exit(code);
+        }
+        if code != 0 {
+            std::process::exit(code);
         }
         return Ok(());
     }
@@ -894,7 +903,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 mode_label,
                 &bdir,
                 rdir,
-                median_runs.min(30),
+                median_runs,
             ) {
                 Ok(cs) => browser_cancel_storms.push(cs),
                 Err(e) => failures.push(format!("chromium cancel storm {mode_label}: {e}")),
@@ -1092,13 +1101,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         )?;
         compiler_apps.push(rep);
     }
-    eprintln!("[p45-bench] 4-way compile `crm-board` embed mode (n={median_runs})...");
+    eprintln!("[p45-bench] 4-way compile `crm-board` embed mode (n={p95_runs})...");
     compiler_apps.push(run_four_way_compile(
         &crm_board_w,
         false,
         true,
         false,
-        median_runs,
+        p95_runs,
         3,
         &base_runner,
         &cand_runner,
@@ -1788,59 +1797,59 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    // 11f. List scaling (20 / 200 / 1,000 rows: cold/warm mount + all-row tick + unrelated-field tick)
+    // 11f. List scaling (20 / 200 / 1,000 rows × all 4 modes: cold/warm mount + all-row tick + unrelated-field tick; NO sample caps!)
     let mut list_scaling = Vec::new();
     for rows in [20usize, 200, 1000] {
         let lw_dir = workloads_dir.join(format!("list_scale_{rows}"));
-        if let Ok(lw) = generate_list_scaling_app(&lw_dir, rows) {
-            for (mode_label, runner, rdir, iso) in [
-                ("base_iso", &base_runner, &base_dir, true),
-                ("cand_iso", &cand_runner, &cand_dir, true),
-                ("cand_shared", &cand_runner, &cand_dir, false),
-            ] {
-                let bdir = bundles_dir.join(format!("list_scale_{rows}_{mode_label}"));
-                let _ = fs::remove_dir_all(&bdir);
-                let mut cargs = vec![
-                    "compile".to_owned(),
-                    lw.source.to_string_lossy().into_owned(),
-                    lw.policy.to_string_lossy().into_owned(),
-                    bdir.to_string_lossy().into_owned(),
-                    rdir.to_string_lossy().into_owned(),
-                    if iso {
-                        "--per-actor-isolation".to_owned()
-                    } else {
-                        "--shared-instance".to_owned()
-                    },
-                ];
-                if let Some(p) = &lw.profile {
-                    cargs.push("--profile".to_owned());
-                    cargs.push(p.clone());
-                }
-                if let Ok(r) = run_measured(runner, &cargs, Some(&repo_root))
-                    && r.exit_code == 0
-                {
-                    eprintln!("[p45-bench] List scaling rows={rows} ({mode_label})...");
-                    match bench_list_scaling(
-                        &chrome_bin,
-                        rows,
-                        mode_label,
-                        &bdir,
-                        rdir,
-                        median_runs.min(15),
-                        median_runs.min(30),
-                    ) {
-                        Ok(rep) => list_scaling.push(rep),
-                        Err(e) => failures.push(format!("list_scaling {rows} {mode_label}: {e}")),
+        match generate_list_scaling_app(&lw_dir, rows) {
+            Ok(lw) => {
+                for (mode_label, runner, rdir, iso) in [
+                    ("base_shared", &base_runner, &base_dir, false),
+                    ("base_iso", &base_runner, &base_dir, true),
+                    ("cand_shared", &cand_runner, &cand_dir, false),
+                    ("cand_iso", &cand_runner, &cand_dir, true),
+                ] {
+                    let bdir = bundles_dir.join(format!("list_scale_{rows}_{mode_label}"));
+                    let _ = fs::remove_dir_all(&bdir);
+                    let cargs = build_runner_args(&lw, &bdir, iso, false, false, false, Some(rdir));
+                    match run_measured(runner, &cargs, Some(&repo_root)) {
+                        Ok(r) if r.exit_code == 0 => {
+                            eprintln!(
+                                "[p45-bench] List scaling rows={rows} ({mode_label}, n={median_runs})..."
+                            );
+                            match bench_list_scaling(
+                                &chrome_bin,
+                                rows,
+                                mode_label,
+                                &bdir,
+                                rdir,
+                                median_runs,
+                                median_runs,
+                            ) {
+                                Ok(rep) => list_scaling.push(rep),
+                                Err(e) => {
+                                    failures.push(format!("list_scaling {rows} {mode_label}: {e}"))
+                                }
+                            }
+                        }
+                        Ok(r) => failures.push(format!(
+                            "list_scaling compile {rows} {mode_label} failed rc={}: {}",
+                            r.exit_code, r.stderr
+                        )),
+                        Err(e) => failures
+                            .push(format!("list_scaling compile {rows} {mode_label} err: {e}")),
                     }
                 }
             }
+            Err(e) => failures.push(format!("generate_list_scaling_app {rows}: {e}")),
         }
     }
 
     // 11g. Production server (`wodget::server`, Finding 8) asset-heavy concurrent navigation + rebuilds
     eprintln!("[p45-bench] Production server asset-heavy concurrent benchmark (Finding 8)...");
+    let reqs_per_worker = p95_runs.div_ceil(4).max(25);
     let production_server =
-        match bench_production_server_asset_heavy(&repo_root, &out_dir, p95_runs.min(50)) {
+        match bench_production_server_asset_heavy(&repo_root, &out_dir, reqs_per_worker) {
             Ok(rep) => Some(rep),
             Err(e) => {
                 failures.push(format!("production_server_asset_heavy: {e}"));
@@ -1893,13 +1902,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         serde_json::to_string_pretty(&checksums)?,
     )?;
 
+    let code = breach_rep.exit_code();
     eprintln!(
-        "[p45-bench] DONE! Raw samples: {} (sha256: {}, failures: {}, breaches: {}, pending: {})",
+        "[p45-bench] DONE! Raw samples: {} (sha256: {}, failures: {}, breaches: {}, pending: {}, exit_code: {})",
         json_path.display(),
         json_sha,
         full_report.failures_and_exclusions.len(),
         breach_rep.breaches,
-        breach_rep.pending
+        breach_rep.pending,
+        code
     );
+    if code != 0 {
+        std::process::exit(code);
+    }
     Ok(())
 }

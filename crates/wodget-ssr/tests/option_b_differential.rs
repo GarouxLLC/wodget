@@ -5606,10 +5606,17 @@ fn phase45_actor_isolation_mode_shape_validation_and_legacy_compat() {
             "load_from_dir must succeed on externally hosted per_actor dir without app.wir",
         );
         assert!(loaded.wir_bytes.is_none());
-        // Removing actor-2.wir must fail closed in `load_from_dir`!
+        // Finding 1: for a managed bundle, removing flat `actor-2.wir` STILL loads
+        // consistently from the authoritative committed `.wgen` archive!
         fs::remove_file(tmp_dir.join("actor-2.wir")).unwrap();
+        let managed_loaded = SsrBundle::load_from_dir(&tmp_dir)
+            .expect("managed bundle must load authoritatively from committed .wgen archive");
+        assert!(managed_loaded.assets.contains_key("actor-2.wir"));
+        // For a flat-only deployment (without `.wodget-generations`), missing `actor-2.wir`
+        // must fail closed with NotFound!
+        fs::remove_dir_all(tmp_dir.join(wodget::wasm::GENERATIONS_DIR_NAME)).unwrap();
         let err = SsrBundle::load_from_dir(&tmp_dir)
-            .expect_err("load_from_dir must fail closed when actor-2.wir is missing");
+            .expect_err("flat-only load_from_dir must fail closed when actor-2.wir is missing");
         assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
         let _ = fs::remove_dir_all(&tmp_dir);
     }

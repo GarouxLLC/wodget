@@ -28,6 +28,8 @@ pub struct ServeDiagnostics {
     pub resource_reads: AtomicU64,
     pub resource_bytes_read: AtomicU64,
     pub asset_bytes_hashed: AtomicU64,
+    pub pin_disk_ops: AtomicU64,
+    pub pin_refusals: AtomicU64,
 }
 
 impl ServeDiagnostics {
@@ -38,6 +40,8 @@ impl ServeDiagnostics {
             resource_reads: self.resource_reads.load(Ordering::Relaxed),
             resource_bytes_read: self.resource_bytes_read.load(Ordering::Relaxed),
             asset_bytes_hashed: self.asset_bytes_hashed.load(Ordering::Relaxed),
+            pin_disk_ops: self.pin_disk_ops.load(Ordering::Relaxed),
+            pin_refusals: self.pin_refusals.load(Ordering::Relaxed),
         }
     }
 
@@ -47,6 +51,8 @@ impl ServeDiagnostics {
         self.resource_reads.store(0, Ordering::Relaxed);
         self.resource_bytes_read.store(0, Ordering::Relaxed);
         self.asset_bytes_hashed.store(0, Ordering::Relaxed);
+        self.pin_disk_ops.store(0, Ordering::Relaxed);
+        self.pin_refusals.store(0, Ordering::Relaxed);
     }
 }
 
@@ -57,6 +63,8 @@ pub struct ServeDiagnosticsSnapshot {
     pub resource_reads: u64,
     pub resource_bytes_read: u64,
     pub asset_bytes_hashed: u64,
+    pub pin_disk_ops: u64,
+    pub pin_refusals: u64,
 }
 
 /// Builds the HTTP `Content-Security-Policy` header for a WASM bundle,
@@ -222,7 +230,15 @@ struct ServeState {
     base: crate::web::ApplicationBase,
     pin_ttl_ms: u64,
     wasm_cache: Mutex<WasmGenCache>,
+    pin_cache: Mutex<BTreeMap<String, u64>>,
     diagnostics: Arc<ServeDiagnostics>,
+}
+
+fn server_now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 #[derive(Default)]
@@ -234,6 +250,11 @@ struct WasmGenCache {
 impl WasmGenCache {
     fn get(&self, gen_id: &str) -> Option<Arc<CachedWasmGeneration>> {
         self.entries.get(gen_id).cloned()
+    }
+
+    fn remove(&mut self, gen_id: &str) {
+        self.entries.remove(gen_id);
+        self.order.retain(|id| id != gen_id);
     }
 
     fn insert(&mut self, gen_id: String, value: Arc<CachedWasmGeneration>) {
@@ -261,6 +282,13 @@ enum GenerationReadSource {
 }
 
 impl GenerationReadSource {
+    fn contains_entry(&self, rel: &str) -> bool {
+        match self {
+            GenerationReadSource::Archive(arch) => arch.index.entries.contains_key(rel),
+            GenerationReadSource::Directory(dir) => dir.join(rel).is_file(),
+        }
+    }
+
     fn read_entry(
         &self,
         rel_path: &str,
@@ -296,10 +324,35 @@ enum IndexedAssetEntry {
     License,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ArchiveFileSig {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    trailer: [u8; 32],
+}
+
+fn read_archive_file_sig(path: &Path) -> Option<ArchiveFileSig> {
+    use std::io::Seek as _;
+    let meta = fs::symlink_metadata(path).ok()?;
+    let len = meta.len();
+    if len < 32 {
+        return None;
+    }
+    let mut f = fs::File::open(path).ok()?;
+    f.seek(std::io::SeekFrom::End(-32)).ok()?;
+    let mut trailer = [0u8; 32];
+    f.read_exact(&mut trailer).ok()?;
+    Some(ArchiveFileSig {
+        len,
+        modified: meta.modified().ok(),
+        trailer,
+    })
+}
+
 struct CachedWasmGeneration {
     meta: WasmGenerationMeta,
     source: GenerationReadSource,
-    manifest_bytes: Option<Vec<u8>>,
+    archive_sig: Option<ArchiveFileSig>,
 }
 
 #[derive(serde::Deserialize)]
@@ -552,9 +605,18 @@ fn load_or_cache_generation(
     cache: &Mutex<WasmGenCache>,
     diag: &ServeDiagnostics,
 ) -> std::io::Result<Arc<CachedWasmGeneration>> {
-    if let Some(hit) = cache.lock().expect("wasm_cache lock").get(gen_id) {
-        diag.gen_cache_hits.fetch_add(1, Ordering::Relaxed);
-        return Ok(hit);
+    let archive_path =
+        crate::backends::wasm::resolve_generation_archive_path(directory, gen_id).ok();
+    let current_sig = archive_path.as_deref().and_then(read_archive_file_sig);
+    {
+        let mut guard = cache.lock().expect("wasm_cache lock");
+        if let Some(hit) = guard.get(gen_id) {
+            if hit.archive_sig == current_sig {
+                diag.gen_cache_hits.fetch_add(1, Ordering::Relaxed);
+                return Ok(hit);
+            }
+            guard.remove(gen_id);
+        }
     }
     diag.gen_cache_misses.fetch_add(1, Ordering::Relaxed);
     let source =
@@ -581,7 +643,7 @@ fn load_or_cache_generation(
     let entry = Arc::new(CachedWasmGeneration {
         meta,
         source,
-        manifest_bytes: Some(manifest_bytes),
+        archive_sig: current_sig,
     });
     cache
         .lock()
@@ -591,34 +653,22 @@ fn load_or_cache_generation(
 }
 
 /// Loads metadata for the currently active WASM generation under a caller-held
-/// `BundleReadLock`, reusing the bounded in-memory generation cache when root
-/// `manifest.json` matches the active immutable generation.
+/// `BundleReadLock`.
+///
+/// For managed bundles (`.wodget-generations/state.json` present), the committed
+/// generation snapshot is strictly authoritative — never switching back to
+/// mutable flat files when manifests disagree (Finding 1). Flat-only / legacy
+/// deployments without generation state continue reading from `directory`.
 fn load_active_wasm_generation(
     directory: &Path,
     cache: &Mutex<WasmGenCache>,
     diag: &ServeDiagnostics,
 ) -> std::io::Result<Arc<CachedWasmGeneration>> {
-    let root_manifest_path = directory.join("manifest.json");
     if let Some(state) = crate::backends::wasm::read_generation_state(directory)? {
-        let cached = load_or_cache_generation(directory, &state.active_generation, cache, diag)?;
-        if is_regular_non_symlink(&root_manifest_path) {
-            let root_manifest_bytes = read_bounded_regular_file(&root_manifest_path, 2_000_000)?;
-            if cached.manifest_bytes.as_deref() != Some(root_manifest_bytes.as_slice()) {
-                // Root manifest was modified out-of-band; validate and serve from root
-                // (fails closed on tampered origins, invalid base_path, or bad JSON).
-                let source = GenerationReadSource::Directory(directory.to_path_buf());
-                let meta =
-                    build_wasm_generation_meta(&source, None, Some(&root_manifest_bytes), diag)?;
-                return Ok(Arc::new(CachedWasmGeneration {
-                    meta,
-                    source,
-                    manifest_bytes: Some(root_manifest_bytes),
-                }));
-            }
-        }
-        return Ok(cached);
+        return load_or_cache_generation(directory, &state.active_generation, cache, diag);
     }
 
+    let root_manifest_path = directory.join("manifest.json");
     let source = GenerationReadSource::Directory(directory.to_path_buf());
     if is_regular_non_symlink(&root_manifest_path) {
         let root_manifest_bytes = read_bounded_regular_file(&root_manifest_path, 2_000_000)?;
@@ -626,15 +676,56 @@ fn load_active_wasm_generation(
         Ok(Arc::new(CachedWasmGeneration {
             meta,
             source,
-            manifest_bytes: Some(root_manifest_bytes),
+            archive_sig: None,
         }))
     } else {
         let meta = build_wasm_generation_meta(&source, None, None, diag)?;
         Ok(Arc::new(CachedWasmGeneration {
             meta,
             source,
-            manifest_bytes: None,
+            archive_sig: None,
         }))
+    }
+}
+
+/// Ensures a valid navigation pin lease exists for `gen_id`, renewing on disk
+/// only when needed (or when `force_disk_check` is true on a document
+/// navigation) and failing closed on BOTH capacity refusal and I/O errors
+/// (Finding 3).
+fn ensure_generation_lease(state: &ServeState, gen_id: &str, force_disk_check: bool) -> bool {
+    let now = server_now_unix_ms();
+    let half_ttl = state.pin_ttl_ms / 2;
+    if !force_disk_check
+        && let Some(&valid_until) = state.pin_cache.lock().expect("pin_cache lock").get(gen_id)
+        && valid_until >= now.saturating_add(half_ttl).saturating_add(1)
+    {
+        return true;
+    }
+    state
+        .diagnostics
+        .pin_disk_ops
+        .fetch_add(1, Ordering::Relaxed);
+    match crate::backends::wasm::pin_generation_ms(&state.directory, gen_id, state.pin_ttl_ms) {
+        Ok(true) => {
+            let mut cache = state.pin_cache.lock().expect("pin_cache lock");
+            if cache.len() >= 32 && !cache.contains_key(gen_id) {
+                cache.retain(|_, exp| *exp > now);
+            }
+            cache.insert(gen_id.to_owned(), now.saturating_add(state.pin_ttl_ms));
+            true
+        }
+        Ok(false) | Err(_) => {
+            state
+                .pin_cache
+                .lock()
+                .expect("pin_cache lock")
+                .remove(gen_id);
+            state
+                .diagnostics
+                .pin_refusals
+                .fetch_add(1, Ordering::Relaxed);
+            false
+        }
     }
 }
 
@@ -764,6 +855,12 @@ fn serve_mode(
         None
     };
     let directory = directory.canonicalize()?;
+    // Finding 1: run safe restart recovery on startup if an interrupted
+    // publication left `publish-intent.json`, `flat_sync_pending`, or pending
+    // cleanups. Clean bundles skip the write lock completely.
+    if crate::backends::wasm::needs_managed_recovery(&directory)? {
+        let _ = crate::backends::wasm::recover_managed_bundle(&directory)?;
+    }
     let wasm_cache = Mutex::new(WasmGenCache::default());
     let (is_wasm, assets, base, routes) = {
         let _bundle_lock = crate::backends::wasm::acquire_bundle_read_lock(&directory)?;
@@ -820,6 +917,7 @@ fn serve_mode(
         base,
         pin_ttl_ms,
         wasm_cache,
+        pin_cache: Mutex::new(BTreeMap::new()),
         diagnostics,
     });
     let (tx, rx) = std::sync::mpsc::sync_channel::<TcpStream>(32);
@@ -1267,13 +1365,18 @@ fn handle_one(
             Ok(Some((prefix_base, gen_id, rel_path))) => {
                 // Hold the shared bundle read lock ONLY across local disk reads,
                 // NEVER across TCP network writes!
-                let resolved: Option<(String, Vec<u8>, String)> = {
+                enum GenFetchResult {
+                    Ok(String, Vec<u8>, String),
+                    NotFound,
+                    LeaseUnavailable,
+                }
+                let resolved: GenFetchResult = {
                     let _lock = crate::backends::wasm::acquire_bundle_read_lock(directory)?;
                     let accessible =
                         crate::backends::wasm::is_generation_accessible(directory, gen_id)
                             .unwrap_or(false);
                     if !accessible {
-                        None
+                        GenFetchResult::NotFound
                     } else if let Ok(cached) = load_or_cache_generation(
                         directory,
                         gen_id,
@@ -1281,24 +1384,45 @@ fn handle_one(
                         &state.diagnostics,
                     ) && cached.meta.base.as_str() == prefix_base
                     {
-                        let _ = crate::backends::wasm::pin_generation_ms(
-                            directory,
-                            gen_id,
-                            state.pin_ttl_ms,
-                        );
-                        resolve_wasm_resource_locked(
-                            &cached.source,
-                            &cached.meta,
-                            rel_path,
-                            &state.diagnostics,
-                        )
-                        .map(|(mime, body)| (mime, body, cached.meta.wasm_csp.clone()))
+                        let renewed = ensure_generation_lease(state, gen_id, false);
+                        let allow_serve = if renewed {
+                            true
+                        } else {
+                            crate::backends::wasm::read_generation_state(directory)
+                                .ok()
+                                .flatten()
+                                .is_some_and(|st| {
+                                    st.retained_generations.iter().any(|id| id == gen_id)
+                                })
+                        };
+                        if !allow_serve {
+                            GenFetchResult::LeaseUnavailable
+                        } else {
+                            match resolve_wasm_resource_locked(
+                                &cached.source,
+                                &cached.meta,
+                                rel_path,
+                                &state.diagnostics,
+                            ) {
+                                Some((mime, body)) => {
+                                    GenFetchResult::Ok(mime, body, cached.meta.wasm_csp.clone())
+                                }
+                                None => {
+                                    state
+                                        .wasm_cache
+                                        .lock()
+                                        .expect("wasm_cache lock")
+                                        .remove(gen_id);
+                                    GenFetchResult::NotFound
+                                }
+                            }
+                        }
                     } else {
-                        None
+                        GenFetchResult::NotFound
                     }
                 };
                 match resolved {
-                    Some((mime, body, csp)) => {
+                    GenFetchResult::Ok(mime, body, csp) => {
                         response_with_options(
                             stream,
                             "200 OK",
@@ -1309,7 +1433,18 @@ fn handle_one(
                             keep_alive,
                         )?;
                     }
-                    None => {
+                    GenFetchResult::LeaseUnavailable => {
+                        response_with_options(
+                            stream,
+                            "503 Service Unavailable",
+                            "text/plain",
+                            b"Generation pin lease unavailable",
+                            head,
+                            None,
+                            keep_alive,
+                        )?;
+                    }
+                    GenFetchResult::NotFound => {
                         response_with_options(
                             stream,
                             "404 Not Found",
@@ -1328,12 +1463,20 @@ fn handle_one(
 
         // 2. Active-generation navigation and unpinned root resource requests.
         //    Briefly acquire the shared read lock to inspect active metadata,
-        //    acquire a bounded pin lease on document navigations (Finding 2),
-        //    and read ONLY the requested file; release BEFORE writing to TCP.
-        let active_resolved: Result<Option<(String, Vec<u8>, String)>, ()> = {
+        //    acquire a mandatory bounded pin lease on document navigations
+        //    (Finding 3: NEVER issue a pinned document without a valid lease!),
+        //    and read strictly from the authoritative committed snapshot for
+        //    managed bundles (Finding 1).
+        enum ActiveFetchResult {
+            Ok(String, Vec<u8>, String),
+            NotFound,
+            LeaseUnavailable,
+            Error,
+        }
+        let active_resolved: ActiveFetchResult = {
             let _lock = crate::backends::wasm::acquire_bundle_read_lock(directory)?;
             match load_active_wasm_generation(directory, &state.wasm_cache, &state.diagnostics) {
-                Err(_) => Err(()),
+                Err(_) => ActiveFetchResult::Error,
                 Ok(cached) => {
                     if let Some(rel_with_slash) = cached.meta.base.strip(path) {
                         let is_document = rel_with_slash == "/"
@@ -1343,43 +1486,79 @@ fn handle_one(
                                 .routes
                                 .iter()
                                 .any(|r| r.matches_path(rel_with_slash));
-                        let resolved = if is_document {
-                            if let Some(gen_id) = cached.meta.gen_id.as_deref() {
-                                let _ = crate::backends::wasm::pin_generation_ms(
-                                    directory,
-                                    gen_id,
-                                    state.pin_ttl_ms,
-                                );
+                        if is_document {
+                            if let Some(gen_id) = cached.meta.gen_id.as_deref()
+                                && !ensure_generation_lease(state, gen_id, true)
+                            {
+                                ActiveFetchResult::LeaseUnavailable
+                            } else {
+                                match resolve_wasm_resource_locked(
+                                    &cached.source,
+                                    &cached.meta,
+                                    "index.html",
+                                    &state.diagnostics,
+                                ) {
+                                    Some((mime, body)) => ActiveFetchResult::Ok(
+                                        mime,
+                                        body,
+                                        cached.meta.wasm_csp.clone(),
+                                    ),
+                                    None => {
+                                        if let Some(gid) = cached.meta.gen_id.as_deref() {
+                                            state
+                                                .wasm_cache
+                                                .lock()
+                                                .expect("wasm_cache lock")
+                                                .remove(gid);
+                                        }
+                                        ActiveFetchResult::NotFound
+                                    }
+                                }
                             }
-                            resolve_wasm_resource_locked(
-                                &cached.source,
-                                &cached.meta,
-                                "index.html",
-                                &state.diagnostics,
-                            )
                         } else {
                             let rel = rel_with_slash.trim_start_matches('/');
-                            // Unpinned direct root requests read from the live root
-                            // (so explicit root symlink/file checks still apply) while
-                            // gated by the active generation's validated allowlists.
-                            let root_source =
-                                GenerationReadSource::Directory(directory.to_path_buf());
-                            resolve_wasm_resource_locked(
-                                &root_source,
+                            match resolve_wasm_resource_locked(
+                                &cached.source,
                                 &cached.meta,
                                 rel,
                                 &state.diagnostics,
-                            )
-                        };
-                        Ok(resolved.map(|(mime, body)| (mime, body, cached.meta.wasm_csp.clone())))
+                            ) {
+                                Some((mime, body)) => {
+                                    ActiveFetchResult::Ok(mime, body, cached.meta.wasm_csp.clone())
+                                }
+                                None => {
+                                    // Unpinned root requests may still serve externally provisioned
+                                    // capability/runtime `.wasm` modules placed at bundle root after
+                                    // publish, ONLY when they are neither compiler-published nor
+                                    // present in the committed generation archive (Finding 1/2).
+                                    if let Some(wasm_file) = safe_root_wasm_filename(rel_with_slash)
+                                        && !cached.meta.published_files.contains(wasm_file)
+                                        && !cached.source.contains_entry(wasm_file)
+                                        && is_regular_non_symlink(&directory.join(wasm_file))
+                                        && let Ok(body) = read_bounded_regular_file(
+                                            &directory.join(wasm_file),
+                                            32 * 1024 * 1024,
+                                        )
+                                    {
+                                        ActiveFetchResult::Ok(
+                                            "application/wasm".to_owned(),
+                                            body,
+                                            cached.meta.wasm_csp.clone(),
+                                        )
+                                    } else {
+                                        ActiveFetchResult::NotFound
+                                    }
+                                }
+                            }
+                        }
                     } else {
-                        Ok(None)
+                        ActiveFetchResult::NotFound
                     }
                 }
             }
         };
         match active_resolved {
-            Ok(Some((mime, body, csp))) => {
+            ActiveFetchResult::Ok(mime, body, csp) => {
                 response_with_options(
                     stream,
                     "200 OK",
@@ -1390,7 +1569,18 @@ fn handle_one(
                     keep_alive,
                 )?;
             }
-            Ok(None) => {
+            ActiveFetchResult::LeaseUnavailable => {
+                response_with_options(
+                    stream,
+                    "503 Service Unavailable",
+                    "text/plain",
+                    b"Generation pin lease unavailable",
+                    head,
+                    None,
+                    keep_alive,
+                )?;
+            }
+            ActiveFetchResult::NotFound => {
                 response_with_options(
                     stream,
                     "404 Not Found",
@@ -1401,7 +1591,7 @@ fn handle_one(
                     keep_alive,
                 )?;
             }
-            Err(()) => {
+            ActiveFetchResult::Error => {
                 response_with_options(
                     stream,
                     "500 Internal Server Error",

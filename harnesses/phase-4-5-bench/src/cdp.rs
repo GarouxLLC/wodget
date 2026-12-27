@@ -1,5 +1,5 @@
 use crate::gzip_audit::{gzip_bytes, wasm_declared_memory_pages};
-use crate::stats::{TimeStats, summarize_times};
+use crate::stats::{TimeStats, round3, summarize_times, summarize_times_paired};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -56,9 +56,22 @@ pub struct BrowserInteractionReport {
     pub mode: String,
     pub event_count: usize,
     pub event_to_commit_ms: TimeStats,
-    /// True browser-trace event-to-presentation latency (`Tracing.start` / `Tracing.end`).
+    /// True browser-trace correlated event-to-presentation latency (`Tracing.start` / `Tracing.end`).
+    /// Never silently substituted with paint/commit when presentation events are missing or dropped.
     pub event_to_presentation_ms: TimeStats,
     pub presentation_trace_event_kind: String,
+    #[serde(default)]
+    pub event_to_paint_ms: Option<TimeStats>,
+    #[serde(default)]
+    pub event_to_submit_ms: Option<TimeStats>,
+    #[serde(default)]
+    pub presentation_coverage_pct: f64,
+    #[serde(default)]
+    pub unmatched_presentation_samples: usize,
+    #[serde(default)]
+    pub dropped_frames: usize,
+    #[serde(default)]
+    pub coalesced_inputs: usize,
     /// Separate rAF callback proxy timing (explicitly labeled as callback timing, NOT presentation).
     pub event_to_raf_callback_ms: TimeStats,
     pub total_dom_mutations: u64,
@@ -66,12 +79,26 @@ pub struct BrowserInteractionReport {
     pub actions_total: Option<u64>,
     pub state_commits_total: Option<u64>,
     pub patches_total: Option<u64>,
+    #[serde(default)]
+    pub frame_applies_total: Option<u64>,
+    #[serde(default)]
+    pub dom_commits_total: Option<u64>,
+    #[serde(default)]
+    pub reconciles_total: Option<u64>,
+    #[serde(default)]
+    pub extra_renders_observed: usize,
     pub relay_queue_ops: Option<u64>,
     pub relay_slot_lookups: Option<u64>,
     pub intermediate_states_observed: usize,
     pub unintended_api_requests: usize,
-    /// Measured from `handle.getStats()` after quiescence (`None` when unexposed on `d014ef1`).
+    /// Measured from `handle.getStats().terminalEffectMappings` after quiescence (`None` when unexposed on `d014ef1`).
     pub retained_terminal_mappings_after_quiescence: Option<usize>,
+    #[serde(default)]
+    pub persistent_effect_mappings_after_quiescence: Option<usize>,
+    #[serde(default)]
+    pub orphaned_local_mappings_after_quiescence: Option<usize>,
+    #[serde(default)]
+    pub retained_terminal_mappings_after_teardown: Option<usize>,
     pub live_broker_calls_after_quiescence: Option<usize>,
     pub in_flight_requests_after_quiescence: Option<usize>,
     pub active_timers_after_quiescence: Option<usize>,
@@ -105,9 +132,37 @@ pub struct BrowserStrictReceiptReport {
     pub peak_retained_replay_bytes: usize,
     pub expected_observer_rows: usize,
     pub observer_receipt_mismatches: usize,
+    #[serde(default)]
+    pub failed_approvals: usize,
     pub api_requests_before_approval: usize,
     pub api_requests_after_rejection: usize,
+    #[serde(default)]
+    pub api_requests_on_remount: usize,
+    #[serde(default)]
+    pub mismatch_details: Vec<String>,
     pub console_errors: Vec<String>,
+}
+
+/// Independently derived strict hydration receipt expectation from `AsyncSsrOutput::replay_batch`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExpectedStrictReceipt {
+    pub prefix: String,
+    pub expected_pending: usize,
+    pub rows: Vec<Value>,
+}
+
+/// Finding 6: Correlated trace presentation breakdown keeping paint, submit, and presentation separate.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TracePresentationAnalysis {
+    pub paint_ms: Vec<f64>,
+    pub submit_ms: Vec<f64>,
+    pub presentation_ms: Vec<f64>,
+    pub presentation_kind: String,
+    pub expected_events: usize,
+    pub unmatched_presentation_samples: usize,
+    pub dropped_frames: usize,
+    pub coalesced_inputs: usize,
+    pub coverage_pct: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -446,6 +501,23 @@ fn handle_http_conn(
         let keep_alive = !client_close && req_idx + 1 < 256;
         let conn_hdr = if keep_alive { "keep-alive" } else { "close" };
 
+        if path == "/__bench_api_count" {
+            let api_cnt = stats.api_requests.load(Ordering::SeqCst);
+            let body = format!(r#"{{"api_requests":{api_cnt}}}"#);
+            let bytes = body.as_bytes();
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: {conn_hdr}\r\n\r\n",
+                bytes.len()
+            );
+            if stream.write_all(header.as_bytes()).is_err() || stream.write_all(bytes).is_err() {
+                return;
+            }
+            if !keep_alive {
+                return;
+            }
+            continue;
+        }
+
         if path.starts_with("/api/") {
             stats.api_requests.fetch_add(1, Ordering::SeqCst);
             stats.requests.fetch_add(1, Ordering::SeqCst);
@@ -706,7 +778,8 @@ impl CdpClient {
                         "blink.user_timing",
                         "cc",
                         "viz",
-                        "benchmark"
+                        "benchmark",
+                        "latencyInfo"
                     ]
                 }
             }),
@@ -1227,29 +1300,17 @@ pub fn bench_browser_startup_and_interaction(
               return true;
             })()"#,
         )?;
+        // Phase 3a (CLEAN): Measure `interact_events` (1,000) synchronous click-to-commit cycles
+        // with ZERO MutationObserver or diagnostic callback overhead!
         server.stats.reset();
         let js_commit = format!(
             r#"(async () => {{
               const byId = (s) => document.getElementById(s) || document.querySelector('[id$="-' + s + '"]') || document.querySelector('[id$="' + s + '"]');
               const btn = byId('btn-bump');
-              const readerTheme = () => byId('reader-theme')?.textContent?.trim() || '';
               const readerCount = () => byId('reader-count')?.textContent?.trim() || '';
               const writerCount = () => byId('writer-count')?.textContent?.trim() || '';
               if (!btn) throw new Error('missing #btn-bump');
-              let mutations = 0;
-              let intermediate = 0;
-              const obs = new MutationObserver((list) => {{
-                mutations += list.length;
-                const rc = readerCount();
-                const rt = readerTheme();
-                if (rc !== '0' && rt !== 'dark') intermediate += 1;
-              }});
-              obs.observe(document.getElementById('app'), {{ subtree: true, childList: true, characterData: true, attributes: true }});
-
               const baseCount = Number(writerCount());
-              mutations = 0;
-              intermediate = 0;
-
               const commitSamples = [];
               for (let i = 1; i <= {n}; i++) {{
                 const t0 = performance.now();
@@ -1262,8 +1323,7 @@ pub fn bench_browser_startup_and_interaction(
                 }}
                 commitSamples.push(dt);
               }}
-              obs.disconnect();
-              return {{ commitSamples, mutations, intermediate }};
+              return {{ commitSamples }};
             }})()"#,
             n = interact_events
         );
@@ -1273,8 +1333,8 @@ pub fn bench_browser_startup_and_interaction(
             .map(|a| a.iter().filter_map(|v| v.as_f64()).collect())
             .unwrap_or_default();
 
-        // Measure `interact_events` (1,000) real browser-trace event-to-presentation cycles
-        // alongside the rAF callback proxy (explicitly labeled separately).
+        // Phase 3b (CLEAN): Measure `interact_events` (1,000) real browser-trace event-to-presentation
+        // cycles with distinct start, commit, and rAF marks (Finding 6).
         chrome.cdp.start_trace()?;
         let js_pres = format!(
             r#"(async () => {{
@@ -1282,14 +1342,18 @@ pub fn bench_browser_startup_and_interaction(
               const btn = byId('btn-bump');
               const rafSamples = [];
               for (let p = 0; p < {n}; p++) {{
-                performance.mark('wodget-ev-' + p);
+                performance.mark('wodget-ev-start-' + p);
                 const t0 = performance.now();
                 btn.click();
-                await new Promise(r => requestAnimationFrame(() => r()));
+                performance.mark('wodget-ev-commit-' + p);
+                await new Promise(r => requestAnimationFrame(() => {{
+                  performance.mark('wodget-ev-raf-' + p);
+                  r();
+                }}));
                 rafSamples.push(performance.now() - t0);
               }}
               await new Promise(r => requestAnimationFrame(() => r()));
-              await new Promise(r => setTimeout(r, 40));
+              await new Promise(r => setTimeout(r, 60));
               const stats = window.__handle && window.__handle.getStats ? window.__handle.getStats() : null;
               const peakSnap = window.__bench ? window.__bench.wasmPageSnapshot(true) : null;
               return {{ rafSamples, stats, peakSnap }};
@@ -1298,8 +1362,7 @@ pub fn bench_browser_startup_and_interaction(
         );
         let pv = chrome.cdp.eval_promise(&js_pres)?;
         let trace_events = chrome.cdp.end_trace_and_read()?;
-        let (pres_samples, pres_kind) =
-            extract_trace_event_to_presentation_ms(&trace_events, interact_events);
+        let trace_analysis = analyze_trace_presentation(&trace_events, interact_events);
         let raf_samples: Vec<f64> = pv["rafSamples"]
             .as_array()
             .map(|a| a.iter().filter_map(|v| v.as_f64()).collect())
@@ -1329,14 +1392,77 @@ pub fn bench_browser_startup_and_interaction(
             peak_actor_pages = peak_a.clone();
         }
 
-        let retained_mappings = match (
-            st.get("activeEffectMappings").and_then(|v| v.as_u64()),
-            st.get("localToShellMappings").and_then(|v| v.as_u64()),
-        ) {
-            (Some(a), Some(b)) => Some((a + b) as usize),
-            (Some(a), None) => Some(a as usize),
-            _ => None,
-        };
+        // Measure post-teardown retained mappings on the clean interaction handle before diagnostic pass.
+        let teardown_st = chrome.cdp.eval_promise(
+            r#"(() => {
+              const h = window.__handle;
+              if (!h) return null;
+              if (h.unmount) h.unmount();
+              const st = h.getStats ? h.getStats() : null;
+              window.__handle = null;
+              return st;
+            })()"#,
+        )?;
+
+        // Phase 3c (SEPARATE INSTRUMENTED DIAGNOSTIC PASS, Finding 5):
+        // Mount a fresh instance with synchronous `onFrameCommit` instrumentation + MutationObserver
+        // to detect transient intermediate states and extra synchronous renders within a single turn,
+        // completely isolated from clean timing runs!
+        let diag_clicks = interact_events.clamp(5, 30);
+        let diag_v = chrome.cdp.eval_promise(&format!(
+            r#"(async () => {{
+              const root = document.getElementById('app');
+              const byId = (s) => document.getElementById(s) || document.querySelector('[id$="-' + s + '"]') || document.querySelector('[id$="' + s + '"]');
+              const readerTheme = () => byId('reader-theme')?.textContent?.trim() || '';
+              const readerCount = () => byId('reader-count')?.textContent?.trim() || '';
+              let inClick = false;
+              let clickEvents = [];
+              let mutations = 0;
+              let mutIntermediate = 0;
+              const h = await window.__wodgetShell.mount(root, {{
+                config: './manifest.json',
+                onFrameCommit(ev) {{
+                  if (!inClick) return;
+                  clickEvents.push({{
+                    actorIdx: ev.actorIdx,
+                    domMutated: Boolean(ev.domMutated),
+                    readerTheme: readerTheme(),
+                    readerCount: readerCount(),
+                  }});
+                }}
+              }});
+              await new Promise(r => setTimeout(r, 80));
+              const obs = new MutationObserver((list) => {{
+                mutations += list.length;
+                const rc = readerCount();
+                const rt = readerTheme();
+                if (rc !== '0' && rt !== 'dark') mutIntermediate += 1;
+              }});
+              obs.observe(root, {{ subtree: true, childList: true, characterData: true, attributes: true }});
+              const btn = byId('btn-bump');
+              const perClickTraces = [];
+              for (let c = 0; c < {diag_clicks}; c++) {{
+                clickEvents = [];
+                inClick = true;
+                btn.click();
+                inClick = false;
+                perClickTraces.push(clickEvents);
+              }}
+              await new Promise(r => requestAnimationFrame(() => r()));
+              await new Promise(r => setTimeout(r, 60));
+              obs.disconnect();
+              const diagStats = h.getStats ? h.getStats() : null;
+              if (h.unmount) h.unmount();
+              return {{ mutations, mutIntermediate, perClickTraces, diagStats }};
+            }})()"#
+        ))?;
+
+        let (sync_intermediate, extra_renders) =
+            analyze_frame_commit_traces(&diag_v["perClickTraces"]);
+        let intermediate_total =
+            sync_intermediate + diag_v["mutIntermediate"].as_u64().unwrap_or(0) as usize;
+
+        let mapping_counts = extract_retained_mapping_counts(st, &teardown_st);
         let live_broker = st
             .get("liveBrokerCalls")
             .and_then(|v| v.as_u64())
@@ -1356,19 +1482,40 @@ pub fn bench_browser_startup_and_interaction(
             mode: mode.to_owned(),
             event_count: commit_samples.len(),
             event_to_commit_ms: summarize_times(&commit_samples),
-            event_to_presentation_ms: summarize_times(&pres_samples),
-            presentation_trace_event_kind: pres_kind,
+            event_to_presentation_ms: summarize_times(&trace_analysis.presentation_ms),
+            presentation_trace_event_kind: trace_analysis.presentation_kind,
+            event_to_paint_ms: if trace_analysis.paint_ms.is_empty() {
+                None
+            } else {
+                Some(summarize_times(&trace_analysis.paint_ms))
+            },
+            event_to_submit_ms: if trace_analysis.submit_ms.is_empty() {
+                None
+            } else {
+                Some(summarize_times(&trace_analysis.submit_ms))
+            },
+            presentation_coverage_pct: trace_analysis.coverage_pct,
+            unmatched_presentation_samples: trace_analysis.unmatched_presentation_samples,
+            dropped_frames: trace_analysis.dropped_frames,
+            coalesced_inputs: trace_analysis.coalesced_inputs,
             event_to_raf_callback_ms: summarize_times(&raf_samples),
-            total_dom_mutations: iv["mutations"].as_u64().unwrap_or(0),
+            total_dom_mutations: diag_v["mutations"].as_u64().unwrap_or(0),
             renders_total: st.get("rendersTotal").and_then(|v| v.as_u64()),
             actions_total: st.get("actionsTotal").and_then(|v| v.as_u64()),
             state_commits_total: st.get("stateCommitsTotal").and_then(|v| v.as_u64()),
             patches_total: st.get("patchTotal").and_then(|v| v.as_u64()),
+            frame_applies_total: st.get("frameApplyCount").and_then(|v| v.as_u64()),
+            dom_commits_total: st.get("domCommitCount").and_then(|v| v.as_u64()),
+            reconciles_total: st.get("reconcileCount").and_then(|v| v.as_u64()),
+            extra_renders_observed: extra_renders,
             relay_queue_ops: st.get("relayQueueOps").and_then(|v| v.as_u64()),
             relay_slot_lookups: st.get("relaySlotLookups").and_then(|v| v.as_u64()),
-            intermediate_states_observed: iv["intermediate"].as_u64().unwrap_or(0) as usize,
+            intermediate_states_observed: intermediate_total,
             unintended_api_requests: unintended_api,
-            retained_terminal_mappings_after_quiescence: retained_mappings,
+            retained_terminal_mappings_after_quiescence: mapping_counts.terminal_after_quiescence,
+            persistent_effect_mappings_after_quiescence: mapping_counts.persistent_after_quiescence,
+            orphaned_local_mappings_after_quiescence: mapping_counts.orphaned_after_quiescence,
+            retained_terminal_mappings_after_teardown: mapping_counts.retained_after_teardown,
             live_broker_calls_after_quiescence: live_broker,
             in_flight_requests_after_quiescence: in_flight,
             active_timers_after_quiescence: active_timers,
@@ -1413,16 +1560,160 @@ pub fn bench_browser_startup_and_interaction(
     Ok((startup, interact_report))
 }
 
-/// Pairs each `performance.mark('wodget-ev-<i>')` event in Chrome's trace JSON with
-/// the first subsequent compositor frame presentation/draw/commit event (`ts` in µs).
-pub fn extract_trace_event_to_presentation_ms(
+/// Finding 5: Non-double-counted retained mapping summary extracted from `handle.getStats()`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RetainedMappingCounts {
+    pub terminal_after_quiescence: Option<usize>,
+    pub persistent_after_quiescence: Option<usize>,
+    pub orphaned_after_quiescence: Option<usize>,
+    pub retained_after_teardown: Option<usize>,
+}
+
+/// Extracts exact, non-double-counted effect mapping metrics from shell stats before and after teardown.
+/// Never sums `activeEffectMappings + localToShellMappings` (which double-counts the same effect).
+pub fn extract_retained_mapping_counts(
+    quiescence_stats: &Value,
+    teardown_stats: &Value,
+) -> RetainedMappingCounts {
+    let terminal_q = quiescence_stats
+        .get("terminalEffectMappings")
+        .and_then(|v| v.as_u64())
+        .map(|v| v as usize);
+    let persistent_q = quiescence_stats
+        .get("persistentEffectMappings")
+        .and_then(|v| v.as_u64())
+        .map(|v| v as usize);
+    let orphaned_q = quiescence_stats
+        .get("orphanedLocalMappings")
+        .and_then(|v| v.as_u64())
+        .map(|v| v as usize);
+    // Include orphaned local mappings in terminal retention so leaked actor-local maps fail the zero gate!
+    let effective_terminal_q = match (terminal_q, orphaned_q) {
+        (Some(t), Some(o)) => Some(t + o),
+        (Some(t), None) => Some(t),
+        (None, Some(o)) => Some(o),
+        (None, None) => None,
+    };
+    // After teardown (`handle.unmount()`), ALL mappings (terminal + active + localToShell + orphaned) must be 0!
+    let retained_td = if teardown_stats.is_object() {
+        let a = teardown_stats
+            .get("activeEffectMappings")
+            .and_then(|v| v.as_u64());
+        let l = teardown_stats
+            .get("localToShellMappings")
+            .and_then(|v| v.as_u64());
+        let t = teardown_stats
+            .get("terminalEffectMappings")
+            .and_then(|v| v.as_u64());
+        let o = teardown_stats
+            .get("orphanedLocalMappings")
+            .and_then(|v| v.as_u64());
+        if a.is_some() || l.is_some() || t.is_some() || o.is_some() {
+            Some(
+                a.unwrap_or(0).max(l.unwrap_or(0)).max(t.unwrap_or(0)) as usize
+                    + o.unwrap_or(0) as usize,
+            )
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    RetainedMappingCounts {
+        terminal_after_quiescence: effective_terminal_q,
+        persistent_after_quiescence: persistent_q,
+        orphaned_after_quiescence: orphaned_q,
+        retained_after_teardown: retained_td,
+    }
+}
+
+/// Finding 5: Analyzes synchronous `onFrameCommit` traces recorded per click.
+/// Detects transient intermediate states (even within one synchronous event-loop turn)
+/// AND extra synchronous renders (any actor committing > 1 DOM mutation in one click).
+pub fn analyze_frame_commit_traces(per_click_traces: &Value) -> (usize, usize) {
+    let Some(clicks) = per_click_traces.as_array() else {
+        return (0, 0);
+    };
+    let mut intermediate = 0usize;
+    let mut extra_renders = 0usize;
+    for click in clicks {
+        let Some(events) = click.as_array() else {
+            continue;
+        };
+        let mut commits_per_actor: BTreeMap<i64, usize> = BTreeMap::new();
+        for ev in events {
+            let rt = ev["readerTheme"].as_str().unwrap_or("");
+            let rc = ev["readerCount"].as_str().unwrap_or("");
+            if !rc.is_empty() && rc != "0" && rt != "dark" {
+                intermediate += 1;
+            }
+            if ev["domMutated"].as_bool().unwrap_or(false) {
+                let aidx = ev["actorIdx"].as_i64().unwrap_or(-1);
+                let cnt = commits_per_actor.entry(aidx).or_insert(0);
+                *cnt += 1;
+                if *cnt > 1 {
+                    extra_renders += 1;
+                }
+            }
+        }
+    }
+    (intermediate, extra_renders)
+}
+
+#[derive(Debug, Clone)]
+struct TraceSpan {
+    start_us: f64,
+    end_us: f64,
+    frame_seq_id: Option<u64>,
+    dropped: bool,
+}
+
+fn extract_frame_seq_id(ev: &Value) -> Option<u64> {
+    let args = ev.get("args")?;
+    for path in [
+        &["beginMainFrameData", "frame_seq_id"][..],
+        &["data", "frameSeqId"][..],
+        &["data", "frame_seq_id"][..],
+        &["chrome_frame_reporter", "frame_sequence"][..],
+        &["chrome_graphics_pipeline", "surface_frame_trace_id"][..],
+    ] {
+        let mut cur = args;
+        let mut ok = true;
+        for seg in path {
+            if let Some(next) = cur.get(*seg) {
+                cur = next;
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if ok && let Some(v) = cur.as_u64() {
+            return Some(v);
+        }
+    }
+    args.get("frameSeqId")
+        .or_else(|| args.get("frame_seq_id"))
+        .or_else(|| args.get("sequence_number"))
+        .and_then(|v| v.as_u64())
+}
+
+/// Finding 6: Correlates each interaction (`wodget-ev-start-<i>` / `wodget-ev-commit-<i>`)
+/// to its causally subsequent paint/commit, compositor submission, and true presented frame.
+/// - Rejects unrelated frames that started BEFORE our DOM commit (`commit_us`).
+/// - Rejects dropped frames (`STATE_DROPPED`) and counts them explicitly.
+/// - Detects coalesced inputs (next input starts before any main-thread commit).
+/// - Keeps paint, submission, and presentation strictly separate.
+/// - NEVER silently substitutes paint/commit when presentation events are missing.
+pub fn analyze_trace_presentation(
     events: &[Value],
     expected_events: usize,
-) -> (Vec<f64>, String) {
-    let mut marks: Vec<(usize, f64)> = Vec::with_capacity(expected_events);
-    let mut present_ts: Vec<f64> = Vec::new();
-    let mut draw_ts: Vec<f64> = Vec::new();
-    let mut commit_ts: Vec<f64> = Vec::new();
+) -> TracePresentationAnalysis {
+    let mut starts: BTreeMap<usize, f64> = BTreeMap::new();
+    let mut commits: BTreeMap<usize, f64> = BTreeMap::new();
+    let mut paints: Vec<TraceSpan> = Vec::new();
+    let mut submits: Vec<TraceSpan> = Vec::new();
+    let mut presents: Vec<TraceSpan> = Vec::new();
+    let mut dropped_spans: Vec<TraceSpan> = Vec::new();
 
     for ev in events {
         let name = ev["name"].as_str().unwrap_or("");
@@ -1430,46 +1721,423 @@ pub fn extract_trace_event_to_presentation_ms(
             Some(v) => v,
             None => continue,
         };
+        if let Some(rest) = name.strip_prefix("wodget-ev-start-")
+            && let Ok(idx) = rest.parse::<usize>()
+        {
+            starts.insert(idx, ts);
+            continue;
+        }
+        if let Some(rest) = name.strip_prefix("wodget-ev-commit-")
+            && let Ok(idx) = rest.parse::<usize>()
+        {
+            commits.insert(idx, ts);
+            continue;
+        }
+        // Back-compat with legacy mark name `wodget-ev-<i>`.
         if let Some(rest) = name.strip_prefix("wodget-ev-")
             && let Ok(idx) = rest.parse::<usize>()
         {
-            marks.push((idx, ts));
+            starts.entry(idx).or_insert(ts);
+            commits.entry(idx).or_insert(ts);
             continue;
         }
-        let dur = ev["dur"].as_f64().unwrap_or(0.0);
+
+        let dur = ev["dur"].as_f64().unwrap_or(0.0).max(0.0);
         let end_ts = ts + dur;
+        let frame_seq_id = extract_frame_seq_id(ev);
+
         match name {
-            "Display::DrawAndSwap" | "DrawFrame" | "Graphics.Pipeline" => {
-                present_ts.push(end_ts);
+            "BeginMainFrame"
+            | "ProxyMain::BeginMainFrame"
+            | "Commit"
+            | "UpdateLayerTree"
+            | "Paint" => {
+                paints.push(TraceSpan {
+                    start_us: ts,
+                    end_us: end_ts,
+                    frame_seq_id,
+                    dropped: false,
+                });
             }
-            "CompositeLayers" | "SubmitCompositorFrame" | "PipelineReporter" => {
-                draw_ts.push(end_ts);
+            "SubmitCompositorFrame" | "CompositeLayers" | "Scheduler::DrawAndSwapIfPossible" => {
+                submits.push(TraceSpan {
+                    start_us: ts,
+                    end_us: end_ts,
+                    frame_seq_id,
+                    dropped: false,
+                });
             }
-            "Commit" | "UpdateLayerTree" | "Paint" => {
-                commit_ts.push(end_ts);
+            "Display::DrawAndSwap" | "DrawFrame" => {
+                presents.push(TraceSpan {
+                    start_us: ts,
+                    end_us: end_ts,
+                    frame_seq_id,
+                    dropped: false,
+                });
+            }
+            "PipelineReporter" => {
+                let state = ev["args"]["chrome_frame_reporter"]["state"]
+                    .as_str()
+                    .unwrap_or("");
+                if state == "STATE_DROPPED" {
+                    dropped_spans.push(TraceSpan {
+                        start_us: ts,
+                        end_us: end_ts,
+                        frame_seq_id,
+                        dropped: true,
+                    });
+                } else if state == "STATE_PRESENTED_ALL" || state == "STATE_PRESENTED_PARTIAL" {
+                    presents.push(TraceSpan {
+                        start_us: ts,
+                        end_us: end_ts,
+                        frame_seq_id,
+                        dropped: false,
+                    });
+                }
+            }
+            "Graphics.Pipeline" => {
+                let step = ev["args"]["step"].as_str().unwrap_or("");
+                if step.is_empty()
+                    || step.contains("DrawAndSwap")
+                    || step.contains("SwapBuffers")
+                    || step.contains("Present")
+                {
+                    presents.push(TraceSpan {
+                        start_us: ts,
+                        end_us: end_ts,
+                        frame_seq_id,
+                        dropped: false,
+                    });
+                }
             }
             _ => {}
         }
     }
 
-    let (mut frame_ts, kind) = if !present_ts.is_empty() {
-        (present_ts, "Display::DrawAndSwap/DrawFrame".to_owned())
-    } else if !draw_ts.is_empty() {
-        (draw_ts, "CompositeLayers/PipelineReporter".to_owned())
-    } else {
-        (commit_ts, "Commit/Paint".to_owned())
-    };
-    frame_ts.sort_by(|a, b| a.total_cmp(b));
-    marks.sort_by_key(|(idx, _)| *idx);
+    paints.sort_by(|a, b| a.start_us.total_cmp(&b.start_us));
+    submits.sort_by(|a, b| a.start_us.total_cmp(&b.start_us));
+    presents.sort_by(|a, b| a.start_us.total_cmp(&b.start_us));
+    dropped_spans.sort_by(|a, b| a.start_us.total_cmp(&b.start_us));
 
-    let mut samples = Vec::with_capacity(marks.len());
-    for (_, start_us) in marks {
-        let pos = frame_ts.partition_point(|&t| t < start_us);
-        if pos < frame_ts.len() {
-            samples.push((frame_ts[pos] - start_us) / 1000.0);
+    let ordered_inputs: Vec<(usize, f64, f64)> = starts
+        .into_iter()
+        .map(|(idx, s)| {
+            let c = commits.get(&idx).copied().unwrap_or(s).max(s);
+            (idx, s, c)
+        })
+        .collect();
+
+    let mut paint_ms = Vec::new();
+    let mut submit_ms = Vec::new();
+    let mut presentation_ms = Vec::new();
+    let mut unmatched_presentation_samples = 0usize;
+    let mut dropped_frames = 0usize;
+    let mut coalesced_inputs = 0usize;
+
+    for (pos_i, &(_idx, start_us, commit_us)) in ordered_inputs.iter().enumerate() {
+        let next_start_us = ordered_inputs
+            .get(pos_i + 1)
+            .map(|&(_, ns, _)| ns)
+            .unwrap_or(f64::INFINITY);
+
+        // 1. Correlate main-thread Paint/Commit that began AT OR AFTER `commit_us` (never an earlier unrelated frame!).
+        let p_idx = paints.partition_point(|s| s.start_us < commit_us);
+        let paint_span = paints.get(p_idx).filter(|s| s.start_us < next_start_us);
+        if paint_span.is_none() && next_start_us.is_finite() {
+            // Check if a later paint exists after `next_start_us` -> input was coalesced into a later frame.
+            if paints.get(p_idx).is_some() {
+                coalesced_inputs += 1;
+            }
+            unmatched_presentation_samples += 1;
+            continue;
+        }
+        let Some(p_span) = paint_span else {
+            unmatched_presentation_samples += 1;
+            continue;
+        };
+        paint_ms.push((p_span.end_us - start_us) / 1000.0);
+
+        let next_paint_start = ordered_inputs
+            .get(pos_i + 1)
+            .and_then(|&(_, _, nc)| {
+                let np = paints.partition_point(|s| s.start_us < nc);
+                paints.get(np).map(|s| s.start_us)
+            })
+            .unwrap_or(f64::INFINITY);
+
+        // 2. Correlate compositor submission (prefer exact `frame_seq_id`, else causally after paint).
+        let submit_span = if let Some(fseq) = p_span.frame_seq_id {
+            submits
+                .iter()
+                .find(|s| s.frame_seq_id == Some(fseq) && s.start_us >= p_span.start_us)
+        } else {
+            let s_idx = submits.partition_point(|s| s.start_us < p_span.end_us);
+            submits.get(s_idx).filter(|s| s.start_us < next_paint_start)
+        };
+        if let Some(s_span) = submit_span {
+            submit_ms.push((s_span.end_us - start_us) / 1000.0);
+        }
+
+        // 3. Check for explicit dropped frame matching this commit/submit!
+        let target_fseq = submit_span
+            .and_then(|s| s.frame_seq_id)
+            .or(p_span.frame_seq_id);
+        let min_pres_start = submit_span.map(|s| s.end_us).unwrap_or(p_span.end_us);
+        let was_dropped = if let Some(fseq) = target_fseq {
+            dropped_spans
+                .iter()
+                .any(|d| d.dropped && d.frame_seq_id == Some(fseq))
+        } else {
+            let d_idx = dropped_spans.partition_point(|d| d.start_us < p_span.start_us);
+            dropped_spans
+                .get(d_idx)
+                .is_some_and(|d| d.dropped && d.start_us < next_paint_start)
+        };
+        if was_dropped {
+            dropped_frames += 1;
+            unmatched_presentation_samples += 1;
+            continue;
+        }
+
+        // 4. Correlate TRUE presentation event (NEVER substitute Paint/Commit!).
+        let pres_span = if let Some(fseq) = target_fseq {
+            presents
+                .iter()
+                .find(|pr| pr.frame_seq_id == Some(fseq) && pr.end_us >= p_span.start_us)
+                .or_else(|| {
+                    // Display::DrawAndSwap often lacks frame_seq_id; accept it strictly after min_pres_start and before next frame.
+                    let pr_idx = presents.partition_point(|pr| pr.start_us < min_pres_start);
+                    presents
+                        .get(pr_idx)
+                        .filter(|pr| pr.frame_seq_id.is_none() && pr.start_us < next_paint_start)
+                })
+        } else {
+            let pr_idx = presents.partition_point(|pr| pr.start_us < min_pres_start);
+            presents
+                .get(pr_idx)
+                .filter(|pr| pr.start_us < next_paint_start)
+        };
+
+        if let Some(pr) = pres_span {
+            presentation_ms.push((pr.end_us - start_us) / 1000.0);
+        } else {
+            unmatched_presentation_samples += 1;
         }
     }
-    (samples, kind)
+
+    // Account for any expected events that didn't even emit a mark.
+    if expected_events > ordered_inputs.len() {
+        unmatched_presentation_samples += expected_events - ordered_inputs.len();
+    }
+    let denom = expected_events.max(ordered_inputs.len()).max(1) as f64;
+    let coverage_pct = round3((presentation_ms.len() as f64 / denom) * 100.0);
+    let presentation_kind = if presentation_ms.is_empty() {
+        "UNAVAILABLE_NO_PRESENTATION_TRACE".to_owned()
+    } else {
+        "Correlated(Paint->Submit->Display::DrawAndSwap/PipelineReporter)".to_owned()
+    };
+
+    TracePresentationAnalysis {
+        paint_ms,
+        submit_ms,
+        presentation_ms,
+        presentation_kind,
+        expected_events,
+        unmatched_presentation_samples,
+        dropped_frames,
+        coalesced_inputs,
+        coverage_pct,
+    }
+}
+
+/// Finding 7: Strictly parses observed async SSR replay batches (`(dom_prefix, escaped_json)`)
+/// into an independent `ExpectedStrictReceipt`. Fails closed on any malformed JSON,
+/// unexpected prefix, or unknown row shape!
+pub fn parse_observed_replay_batches(
+    observed_batches: &[(String, String)],
+    expected_prefix: &str,
+    expected_pending: usize,
+) -> Result<ExpectedStrictReceipt, String> {
+    let mut rows: Vec<Value> = Vec::new();
+    for (idx, (dom_prefix, raw_json)) in observed_batches.iter().enumerate() {
+        if dom_prefix != expected_prefix {
+            return Err(format!(
+                "observed batch #{idx} prefix mismatch: expected {:?}, got {:?}",
+                expected_prefix, dom_prefix
+            ));
+        }
+        let parsed: Value = serde_json::from_str(raw_json)
+            .map_err(|e| format!("observed batch #{idx} malformed JSON: {e}"))?;
+        if let Some(arr) = parsed.as_array() {
+            for (r_idx, row) in arr.iter().enumerate() {
+                if !row.is_object() {
+                    return Err(format!(
+                        "observed batch #{idx} row #{r_idx} is not a JSON object"
+                    ));
+                }
+                rows.push(row.clone());
+            }
+        } else if let Some(obj) = parsed.as_object() {
+            let actor_idx = obj.get("actor").and_then(|v| v.as_u64());
+            if let Some(su_val) = obj.get("store_updates") {
+                let Some(su_arr) = su_val.as_array() else {
+                    return Err(format!(
+                        "observed batch #{idx} `store_updates` is not an array"
+                    ));
+                };
+                for (r_idx, row) in su_arr.iter().enumerate() {
+                    let Some(m) = row.as_object() else {
+                        return Err(format!(
+                            "observed batch #{idx} store_update #{r_idx} is not an object"
+                        ));
+                    };
+                    let mut normalized = m.clone();
+                    normalized
+                        .entry("kind".to_owned())
+                        .or_insert_with(|| json!("store_update"));
+                    if let Some(a) = actor_idx {
+                        normalized
+                            .entry("actor".to_owned())
+                            .or_insert_with(|| json!(a));
+                    }
+                    rows.push(Value::Object(normalized));
+                }
+            }
+            if let Some(en_val) = obj.get("entries") {
+                let Some(en_arr) = en_val.as_array() else {
+                    return Err(format!("observed batch #{idx} `entries` is not an array"));
+                };
+                for (r_idx, row) in en_arr.iter().enumerate() {
+                    let Some(m) = row.as_object() else {
+                        return Err(format!(
+                            "observed batch #{idx} entry #{r_idx} is not an object"
+                        ));
+                    };
+                    let mut normalized = m.clone();
+                    if let Some(a) = actor_idx {
+                        normalized
+                            .entry("actor".to_owned())
+                            .or_insert_with(|| json!(a));
+                    }
+                    rows.push(Value::Object(normalized));
+                }
+            }
+            if obj.get("store_updates").is_none() && obj.get("entries").is_none() {
+                return Err(format!(
+                    "observed batch #{idx} object missing both `store_updates` and `entries`"
+                ));
+            }
+        } else {
+            return Err(format!(
+                "observed batch #{idx} must be a JSON array or per-actor object"
+            ));
+        }
+    }
+    Ok(ExpectedStrictReceipt {
+        prefix: expected_prefix.to_owned(),
+        expected_pending,
+        rows,
+    })
+}
+
+/// Finding 7: Decisive Rust-side verifier matching the exact JS `confirmReplay` validator.
+/// Rejects empty-history unexpected rows, prefix/pending mismatches, and ANY field mismatch
+/// across `kind`, `actor`, `effect_id`, `op`, `body`, `payload`, `variant`, `code`, `message`,
+/// `store`, `field`, `relay_seq`, `value_json`, `tx_id`, and `relay_batch`.
+#[allow(dead_code)]
+pub fn verify_strict_receipt(
+    expected: &ExpectedStrictReceipt,
+    receipt: &Value,
+) -> Result<(), String> {
+    if receipt.get("version").and_then(|v| v.as_u64()) != Some(1) {
+        return Err(format!(
+            "invalid receipt version: {:?}",
+            receipt.get("version")
+        ));
+    }
+    if receipt.get("prefix").and_then(|v| v.as_str()) != Some(expected.prefix.as_str()) {
+        return Err(format!(
+            "receipt prefix mismatch: expected {:?}, got {:?}",
+            expected.prefix,
+            receipt.get("prefix")
+        ));
+    }
+    if receipt.get("pending").and_then(|v| v.as_u64()) != Some(expected.expected_pending as u64) {
+        return Err(format!(
+            "receipt pending mismatch: expected {}, got {:?}",
+            expected.expected_pending,
+            receipt.get("pending")
+        ));
+    }
+    let Some(consumed) = receipt.get("consumed").and_then(|v| v.as_array()) else {
+        return Err("receipt missing `consumed` array".to_owned());
+    };
+    if consumed.len() != expected.rows.len() {
+        return Err(format!(
+            "receipt consumed length mismatch: expected {}, got {}",
+            expected.rows.len(),
+            consumed.len()
+        ));
+    }
+    for (idx, (exp, got)) in expected.rows.iter().zip(consumed.iter()).enumerate() {
+        let Some(got_obj) = got.as_object() else {
+            return Err(format!("receipt row #{idx} is not an object"));
+        };
+        let Some(exp_obj) = exp.as_object() else {
+            return Err(format!("expected row #{idx} is not an object"));
+        };
+        if exp_obj.get("kind") != got_obj.get("kind") {
+            return Err(format!(
+                "row #{idx} kind mismatch: expected {:?}, got {:?}",
+                exp_obj.get("kind"),
+                got_obj.get("kind")
+            ));
+        }
+        let kind = exp_obj.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+        if kind == "store_update" {
+            for field in [
+                "actor",
+                "store",
+                "field",
+                "relay_seq",
+                "value_json",
+                "tx_id",
+                "relay_batch",
+            ] {
+                if (exp_obj.contains_key(field) || got_obj.contains_key(field))
+                    && exp_obj.get(field) != got_obj.get(field)
+                {
+                    return Err(format!(
+                        "row #{idx} store_update `{field}` mismatch: expected {:?}, got {:?}",
+                        exp_obj.get(field),
+                        got_obj.get(field)
+                    ));
+                }
+            }
+        } else {
+            for field in [
+                "actor",
+                "effect_id",
+                "op",
+                "body",
+                "payload",
+                "variant",
+                "code",
+                "message",
+            ] {
+                if (exp_obj.contains_key(field) || got_obj.contains_key(field))
+                    && exp_obj.get(field) != got_obj.get(field)
+                {
+                    return Err(format!(
+                        "row #{idx} effect `{field}` mismatch: expected {:?}, got {:?}",
+                        exp_obj.get(field),
+                        got_obj.get(field)
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Real Chromium SSR hydration + hydration recovery + strict confirmation benchmark.
@@ -1483,7 +2151,7 @@ pub fn bench_browser_ssr_and_strict(
     bundle_dir: &Path,
     runtime_dir: &Path,
     ssr_html: &str,
-    expected_observer_rows: &[Value],
+    expected_receipt: &ExpectedStrictReceipt,
     measure_strict: bool,
     runs: usize,
 ) -> Result<(BrowserHydrationReport, Option<BrowserStrictReceiptReport>), String> {
@@ -1637,73 +2305,118 @@ import('./dom-shell.mjs').then((shell) => {{
     };
 
     // 3. Strict confirmation enabled vs omitted (candidate only; FULL `runs` for BOTH approve and reject!)
+    // Finding 7: decisive verification against `expected_receipt` returning `false` on ANY mismatch,
+    // excluding failed approvals from successful timings, and correlating provider API calls per boundary.
     let strict_report = if measure_strict {
-        let mut omitted_s = Vec::with_capacity(runs);
-        let mut approve_s = Vec::with_capacity(runs);
-        let mut verify_s = Vec::with_capacity(runs);
-        let mut first_int_s = Vec::with_capacity(runs);
-        let mut reject_remount_s = Vec::with_capacity(runs);
-        let expected_rows_json =
-            serde_json::to_string(expected_observer_rows).unwrap_or_else(|_| "[]".to_owned());
+        let expected_spec_json = serde_json::to_string(expected_receipt)
+            .map_err(|e| format!("serialize expected receipt: {e}"))?;
 
-        // Interleave omitted vs strict-approved; verify receipt row-by-row against independent async SSR observer!
         server.stats.reset();
         let sv = chrome.cdp.eval_promise(&format!(
             r#"(async () => {{
-              const expectedRows = {expected_rows_json};
+              const expectedSpec = {expected_spec_json};
+              const getApiCount = async () => {{
+                const r = await fetch('/__bench_api_count', {{ cache: 'no-store' }});
+                const j = await r.json();
+                return Number(j.api_requests || 0);
+              }};
+              const verifyReceipt = (receipt) => {{
+                if (!receipt || receipt.version !== 1 || !Object.isFrozen(receipt) || !Array.isArray(receipt.consumed) || !Object.isFrozen(receipt.consumed)) {{
+                  return 'invalid receipt envelope or unfrozen';
+                }}
+                if (receipt.prefix !== expectedSpec.prefix) {{
+                  return 'prefix mismatch: expected ' + JSON.stringify(expectedSpec.prefix) + ' got ' + JSON.stringify(receipt.prefix);
+                }}
+                if (receipt.pending !== expectedSpec.expected_pending) {{
+                  return 'pending mismatch: expected ' + expectedSpec.expected_pending + ' got ' + receipt.pending;
+                }}
+                if (receipt.consumed.length !== expectedSpec.rows.length) {{
+                  return 'row count mismatch: expected ' + expectedSpec.rows.length + ' got ' + receipt.consumed.length;
+                }}
+                for (let r = 0; r < expectedSpec.rows.length; r++) {{
+                  const exp = expectedSpec.rows[r];
+                  const got = receipt.consumed[r];
+                  if (!got || typeof got !== 'object') return 'row #' + r + ' not object';
+                  if (got.kind !== exp.kind) return 'row #' + r + ' kind mismatch: ' + exp.kind + ' vs ' + got.kind;
+                  const keys = exp.kind === 'store_update'
+                    ? ['actor', 'store', 'field', 'relay_seq', 'value_json', 'tx_id', 'relay_batch']
+                    : ['actor', 'effect_id', 'op', 'body', 'payload', 'variant', 'code', 'message'];
+                  for (const k of keys) {{
+                    const hasExp = Object.prototype.hasOwnProperty.call(exp, k) && exp[k] !== undefined;
+                    const hasGot = Object.prototype.hasOwnProperty.call(got, k) && got[k] !== undefined;
+                    if (hasExp || hasGot) {{
+                      if (exp[k] !== got[k]) {{
+                        return 'row #' + r + ' field ' + k + ' mismatch: ' + JSON.stringify(exp[k]) + ' vs ' + JSON.stringify(got[k]);
+                      }}
+                    }}
+                  }}
+                }}
+                return null;
+              }};
+
               const omitted = [];
+              const omittedPairIds = [];
               const approved = [];
+              const approvedPairIds = [];
               const verify = [];
               const firstInt = [];
               let peakBytes = 0;
               let observerMismatches = 0;
+              let failedApprovals = 0;
+              let apiBeforeApproval = 0;
+              const mismatchDetails = [];
+
               for (let i = 0; i < {runs}; i++) {{
                 // A: omitted
                 const rootA = window.__resetStage();
                 const tA = performance.now();
                 const hA = await window.__wodgetShell.mount(rootA, {{ config: './manifest.json' }});
                 omitted.push(performance.now() - tA);
+                omittedPairIds.push(i);
                 if (hA && hA.unmount) hA.unmount();
 
-                // B: strict confirmReplay approved
+                // B: strict confirmReplay approved (decisive: returns false on ANY mismatch!)
                 const rootB = window.__resetStage();
+                const apiBeforeMount = await getApiCount();
                 let vMs = 0;
+                let mismatchErr = null;
+                let callbackRan = false;
                 const tB = performance.now();
-                const hB = await window.__wodgetShell.mount(rootB, {{
-                  config: './manifest.json',
-                  confirmReplay(receipt) {{
-                    const tv0 = performance.now();
-                    const s = JSON.stringify(receipt);
-                    if (s.length > peakBytes) peakBytes = s.length;
-                    let ok = receipt && receipt.version === 1 && Object.isFrozen(receipt) && Array.isArray(receipt.consumed);
-                    if (ok && expectedRows.length > 0) {{
-                      if (receipt.consumed.length !== expectedRows.length) {{
-                        observerMismatches += 1;
-                      }} else {{
-                        for (let r = 0; r < expectedRows.length; r++) {{
-                          const exp = expectedRows[r];
-                          const got = receipt.consumed[r];
-                          if (!got || got.kind !== exp.kind) {{
-                            observerMismatches += 1;
-                            break;
-                          }}
-                          if (exp.kind === 'store_update') {{
-                            if (got.store !== exp.store || got.field !== exp.field || got.value_json !== exp.value_json) {{
-                              observerMismatches += 1;
-                              break;
-                            }}
-                          }} else if (got.effect_id !== exp.effect_id || got.op !== exp.op) {{
-                            observerMismatches += 1;
-                            break;
-                          }}
-                        }}
-                      }}
+                let hB = null;
+                let mountFailed = false;
+                try {{
+                  hB = await window.__wodgetShell.mount(rootB, {{
+                    config: './manifest.json',
+                    confirmReplay(receipt) {{
+                      callbackRan = true;
+                      const tv0 = performance.now();
+                      const s = JSON.stringify(receipt);
+                      if (s.length > peakBytes) peakBytes = s.length;
+                      mismatchErr = verifyReceipt(receipt);
+                      vMs = performance.now() - tv0;
+                      return mismatchErr === null;
                     }}
-                    vMs = performance.now() - tv0;
-                    return ok === true;
+                  }});
+                }} catch (e) {{
+                  mountFailed = true;
+                  if (mismatchErr === null) mismatchErr = String(e && e.message || e);
+                }}
+                const dtB = performance.now() - tB;
+                const apiAfterApprove = await getApiCount();
+                apiBeforeApproval += Math.max(0, apiAfterApprove - apiBeforeMount);
+
+                if (mismatchErr !== null || mountFailed || !callbackRan) {{
+                  observerMismatches += 1;
+                  failedApprovals += 1;
+                  if (mismatchDetails.length < 10) {{
+                    mismatchDetails.push('run ' + i + ': ' + (mismatchErr || 'callback did not run'));
                   }}
-                }});
-                approved.push(performance.now() - tB);
+                  if (hB && hB.unmount) hB.unmount();
+                  continue;
+                }}
+
+                approved.push(dtB);
+                approvedPairIds.push(i);
                 verify.push(vMs);
                 const byId = (s) => document.getElementById(s) || document.querySelector('[id$="-' + s + '"]') || document.querySelector('[id$="' + s + '"]');
                 const beforeCnt = Number(byId('writer-count')?.textContent?.trim() || '0');
@@ -1720,48 +2433,59 @@ import('./dom-shell.mjs').then((shell) => {{
                 if (typeof gc === 'function') gc();
               }}
               await new Promise(r => setTimeout(r, 80));
-              return {{ omitted, approved, verify, firstInt, peakBytes, observerMismatches }};
+              return {{
+                omitted, omittedPairIds, approved, approvedPairIds, verify, firstInt,
+                peakBytes, observerMismatches, failedApprovals, apiBeforeApproval, mismatchDetails
+              }};
             }})()"#
         ))?;
-        let (_, _, _, api_during_strict) = server.stats.snapshot();
-        omitted_s.extend(
-            sv["omitted"]
-                .as_array()
+        let parse_f64 = |v: &Value| -> Vec<f64> {
+            v.as_array()
                 .into_iter()
                 .flatten()
-                .filter_map(|v| v.as_f64()),
-        );
-        approve_s.extend(
-            sv["approved"]
-                .as_array()
+                .filter_map(|x| x.as_f64())
+                .collect()
+        };
+        let parse_usize = |v: &Value| -> Vec<usize> {
+            v.as_array()
                 .into_iter()
                 .flatten()
-                .filter_map(|v| v.as_f64()),
-        );
-        verify_s.extend(
-            sv["verify"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|v| v.as_f64()),
-        );
-        first_int_s.extend(
-            sv["firstInt"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|v| v.as_f64()),
-        );
+                .filter_map(|x| x.as_u64().map(|n| n as usize))
+                .collect()
+        };
+        let omitted_s = parse_f64(&sv["omitted"]);
+        let omitted_pids = parse_usize(&sv["omittedPairIds"]);
+        let approve_s = parse_f64(&sv["approved"]);
+        let approve_pids = parse_usize(&sv["approvedPairIds"]);
+        let verify_s = parse_f64(&sv["verify"]);
+        let first_int_s = parse_f64(&sv["firstInt"]);
         let peak_replay_bytes = sv["peakBytes"].as_u64().unwrap_or(0) as usize;
         let observer_mismatches = sv["observerMismatches"].as_u64().unwrap_or(0) as usize;
+        let failed_approvals = sv["failedApprovals"].as_u64().unwrap_or(0) as usize;
+        let api_before_approval = sv["apiBeforeApproval"].as_u64().unwrap_or(0) as usize;
+        let mismatch_details: Vec<String> = sv["mismatchDetails"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|x| x.as_str().map(str::to_owned))
+            .collect();
 
-        // Rejection + teardown + clean remount (NO 30 cap! Full `runs` cycles!)
+        // Rejection + teardown + clean remount (FULL `runs` cycles, correlated API counts per step!)
         server.stats.reset();
         let rv = chrome.cdp.eval_promise(&format!(
             r#"(async () => {{
+              const expectedSpec = {expected_spec_json};
+              const getApiCount = async () => {{
+                const r = await fetch('/__bench_api_count', {{ cache: 'no-store' }});
+                const j = await r.json();
+                return Number(j.api_requests || 0);
+              }};
               const samples = [];
+              let apiAfterReject = 0;
+              let apiOnRemount = 0;
               for (let i = 0; i < {runs}; i++) {{
                 const root = window.__resetStage();
+                const api0 = await getApiCount();
                 const t0 = performance.now();
                 let rejected = false;
                 try {{
@@ -1773,39 +2497,48 @@ import('./dom-shell.mjs').then((shell) => {{
                   rejected = true;
                 }}
                 if (!rejected) throw new Error('expected strict rejection');
+                const api1 = await getApiCount();
+                apiAfterReject += Math.max(0, api1 - api0);
                 const h2 = await window.__wodgetShell.mount(root, {{
                   config: './manifest.json',
-                  confirmReplay(receipt) {{ return receipt && receipt.version === 1; }}
+                  confirmReplay(receipt) {{
+                    return receipt && receipt.version === 1
+                      && receipt.prefix === expectedSpec.prefix
+                      && receipt.pending === expectedSpec.expected_pending
+                      && Array.isArray(receipt.consumed)
+                      && receipt.consumed.length === expectedSpec.rows.length;
+                  }}
                 }});
                 const dt = performance.now() - t0;
+                const api2 = await getApiCount();
+                apiOnRemount += Math.max(0, api2 - api1);
                 samples.push(dt);
                 if (h2 && h2.unmount) h2.unmount();
                 if (typeof gc === 'function') gc();
               }}
               await new Promise(r => setTimeout(r, 80));
-              return samples;
+              return {{ samples, apiAfterReject, apiOnRemount }};
             }})()"#
         ))?;
-        let (_, _, _, api_after_reject) = server.stats.snapshot();
-        reject_remount_s.extend(
-            rv.as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|v| v.as_f64()),
-        );
+        let reject_remount_s = parse_f64(&rv["samples"]);
+        let api_after_reject = rv["apiAfterReject"].as_u64().unwrap_or(0) as usize;
+        let api_on_remount = rv["apiOnRemount"].as_u64().unwrap_or(0) as usize;
 
         Some(BrowserStrictReceiptReport {
             mode: mode.to_owned(),
-            omitted_hydrate_ms: summarize_times(&omitted_s),
-            strict_approve_hydrate_ms: summarize_times(&approve_s),
-            strict_receipt_verify_ms: summarize_times(&verify_s),
-            strict_first_interaction_ms: summarize_times(&first_int_s),
+            omitted_hydrate_ms: summarize_times_paired(&omitted_s, &omitted_pids),
+            strict_approve_hydrate_ms: summarize_times_paired(&approve_s, &approve_pids),
+            strict_receipt_verify_ms: summarize_times_paired(&verify_s, &approve_pids),
+            strict_first_interaction_ms: summarize_times_paired(&first_int_s, &approve_pids),
             strict_reject_teardown_remount_ms: summarize_times(&reject_remount_s),
             peak_retained_replay_bytes: peak_replay_bytes,
-            expected_observer_rows: expected_observer_rows.len(),
+            expected_observer_rows: expected_receipt.rows.len(),
             observer_receipt_mismatches: observer_mismatches,
-            api_requests_before_approval: api_during_strict,
+            failed_approvals,
+            api_requests_before_approval: api_before_approval,
             api_requests_after_rejection: api_after_reject,
+            api_requests_on_remount: api_on_remount,
+            mismatch_details,
             console_errors: chrome.cdp.console_errors.clone(),
         })
     } else {
@@ -1873,14 +2606,8 @@ pub fn bench_browser_cancellation_storm(
         .as_array()
         .map(|a| a.iter().filter_map(|x| x.as_f64()).collect())
         .unwrap_or_default();
-    let retained_mappings = match (
-        v["st"].get("activeEffectMappings").and_then(|x| x.as_u64()),
-        v["st"].get("localToShellMappings").and_then(|x| x.as_u64()),
-    ) {
-        (Some(a), Some(b)) => Some((a + b) as usize),
-        (Some(a), None) => Some(a as usize),
-        _ => None,
-    };
+    let mapping_counts = extract_retained_mapping_counts(&v["st"], &Value::Null);
+    let retained_mappings = mapping_counts.terminal_after_quiescence;
     let (_, _, _, total_api) = server.stats.snapshot();
     Ok(BrowserCancelStormReport {
         label: label.to_owned(),
@@ -2375,7 +3102,6 @@ fn strip_module_scripts(html: &str) -> String {
 }
 
 /// Evaluates whether an interaction report violates any zero-tolerance invariant.
-/// Used both by gate checks and by Finding 5 negative-control unit tests.
 #[allow(dead_code)]
 pub fn check_interaction_invariants(rep: &BrowserInteractionReport) -> Vec<String> {
     let mut errs = Vec::new();
@@ -2383,6 +3109,12 @@ pub fn check_interaction_invariants(rep: &BrowserInteractionReport) -> Vec<Strin
         errs.push(format!(
             "intermediate states observed: {}",
             rep.intermediate_states_observed
+        ));
+    }
+    if rep.extra_renders_observed > 0 {
+        errs.push(format!(
+            "extra synchronous renders observed: {}",
+            rep.extra_renders_observed
         ));
     }
     if rep.unintended_api_requests > 0 {
@@ -2396,6 +3128,11 @@ pub fn check_interaction_invariants(rep: &BrowserInteractionReport) -> Vec<Strin
     {
         errs.push(format!("retained terminal mappings: {m}"));
     }
+    if let Some(m) = rep.retained_terminal_mappings_after_teardown
+        && m > 0
+    {
+        errs.push(format!("retained mappings after teardown: {m}"));
+    }
     if let Some(b) = rep.live_broker_calls_after_quiescence
         && b > 0
     {
@@ -2404,113 +3141,266 @@ pub fn check_interaction_invariants(rep: &BrowserInteractionReport) -> Vec<Strin
     errs
 }
 
-/// Evaluates whether strict receipt rows match independently captured async SSR observer rows.
-#[allow(dead_code)]
-pub fn count_observer_receipt_mismatches(expected: &[Value], consumed: &[Value]) -> usize {
-    if expected.len() != consumed.len() {
-        return expected.len().abs_diff(consumed.len()).max(1);
-    }
-    let mut mismatches = 0usize;
-    for (exp, got) in expected.iter().zip(consumed.iter()) {
-        if exp["kind"] != got["kind"] {
-            mismatches += 1;
-            continue;
-        }
-        if exp["kind"].as_str() == Some("store_update") {
-            if exp["store"] != got["store"]
-                || exp["field"] != got["field"]
-                || exp["value_json"] != got["value_json"]
-            {
-                mismatches += 1;
-            }
-        } else if exp["effect_id"] != got["effect_id"] || exp["op"] != got["op"] {
-            mismatches += 1;
-        }
-    }
-    mismatches
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn negative_controls_detect_every_interaction_invariant_violation() {
-        let base = BrowserInteractionReport {
-            label: "test".to_owned(),
-            mode: "cand_iso".to_owned(),
-            event_count: 1000,
-            event_to_commit_ms: summarize_times(&[0.2]),
-            event_to_presentation_ms: summarize_times(&[16.0]),
-            presentation_trace_event_kind: "DrawFrame".to_owned(),
-            event_to_raf_callback_ms: summarize_times(&[16.0]),
-            total_dom_mutations: 10,
-            renders_total: Some(10),
-            actions_total: Some(10),
-            state_commits_total: Some(10),
-            patches_total: Some(10),
-            relay_queue_ops: Some(10),
-            relay_slot_lookups: Some(10),
-            intermediate_states_observed: 0,
-            unintended_api_requests: 0,
-            retained_terminal_mappings_after_quiescence: Some(0),
-            live_broker_calls_after_quiescence: Some(0),
-            in_flight_requests_after_quiescence: Some(0),
-            active_timers_after_quiescence: Some(0),
-            peak_broker_pages_under_load: vec![2],
-            peak_actor_pages_under_load: vec![4],
-            console_errors: Vec::new(),
-        };
-        assert!(check_interaction_invariants(&base).is_empty());
+    fn finding5_real_detectors_catch_extra_synchronous_renders_intermediate_states_and_retained_mappings()
+     {
+        // 1. Clean synchronous click trace: writer (0) and reader (1) each commit once, dark theme visible.
+        let clean_traces = json!([
+            [
+                { "actorIdx": 0, "domMutated": true, "readerTheme": "dark", "readerCount": "1" },
+                { "actorIdx": 1, "domMutated": true, "readerTheme": "dark", "readerCount": "1" }
+            ]
+        ]);
+        assert_eq!(analyze_frame_commit_traces(&clean_traces), (0, 0));
 
-        let mut bad_interm = base.clone();
-        bad_interm.intermediate_states_observed = 1;
-        assert!(!check_interaction_invariants(&bad_interm).is_empty());
+        // 2. Negative control A: transient intermediate state within a single synchronous turn!
+        let transient_intermediate = json!([
+            [
+                { "actorIdx": 0, "domMutated": true, "readerTheme": "light", "readerCount": "1" },
+                { "actorIdx": 1, "domMutated": true, "readerTheme": "dark", "readerCount": "1" }
+            ]
+        ]);
+        let (interm, extra) = analyze_frame_commit_traces(&transient_intermediate);
+        assert_eq!(
+            interm, 1,
+            "must catch transient intermediate state inside one turn"
+        );
+        assert_eq!(extra, 0);
 
-        let mut bad_api = base.clone();
-        bad_api.unintended_api_requests = 1;
-        assert!(!check_interaction_invariants(&bad_api).is_empty());
+        // 3. Negative control B: extra synchronous render on same actor within one click!
+        let extra_sync_render = json!([
+            [
+                { "actorIdx": 1, "domMutated": true, "readerTheme": "dark", "readerCount": "1" },
+                { "actorIdx": 1, "domMutated": true, "readerTheme": "dark", "readerCount": "1" }
+            ]
+        ]);
+        let (interm2, extra2) = analyze_frame_commit_traces(&extra_sync_render);
+        assert_eq!(interm2, 0);
+        assert_eq!(extra2, 1, "must catch extra synchronous render on actor 1");
 
-        let mut bad_map = base.clone();
-        bad_map.retained_terminal_mappings_after_quiescence = Some(1);
-        assert!(!check_interaction_invariants(&bad_map).is_empty());
+        // 4. Negative control C: persistent mapping is NOT double-counted as terminal, while terminal & orphaned ARE caught!
+        let clean_stats = json!({
+            "activeEffectMappings": 1,
+            "localToShellMappings": 1,
+            "persistentEffectMappings": 1,
+            "terminalEffectMappings": 0,
+            "orphanedLocalMappings": 0
+        });
+        let clean_td = json!({
+            "activeEffectMappings": 0,
+            "localToShellMappings": 0,
+            "persistentEffectMappings": 0,
+            "terminalEffectMappings": 0,
+            "orphanedLocalMappings": 0
+        });
+        let c = extract_retained_mapping_counts(&clean_stats, &clean_td);
+        assert_eq!(c.terminal_after_quiescence, Some(0));
+        assert_eq!(c.persistent_after_quiescence, Some(1));
+        assert_eq!(c.retained_after_teardown, Some(0));
 
-        let mut bad_broker = base.clone();
-        bad_broker.live_broker_calls_after_quiescence = Some(2);
-        assert!(!check_interaction_invariants(&bad_broker).is_empty());
+        let leaked_stats = json!({
+            "activeEffectMappings": 2,
+            "localToShellMappings": 3,
+            "persistentEffectMappings": 1,
+            "terminalEffectMappings": 1,
+            "orphanedLocalMappings": 1
+        });
+        let leaked_td = json!({
+            "activeEffectMappings": 1,
+            "localToShellMappings": 1,
+            "terminalEffectMappings": 0,
+            "orphanedLocalMappings": 0
+        });
+        let l = extract_retained_mapping_counts(&leaked_stats, &leaked_td);
+        assert_eq!(l.terminal_after_quiescence, Some(2));
+        assert_eq!(l.retained_after_teardown, Some(1));
     }
 
     #[test]
-    fn negative_controls_detect_observer_receipt_mismatches() {
-        let exp = vec![
-            json!({"kind": "response", "effect_id": 1, "op": "load_boot"}),
-            json!({"kind": "store_update", "store": "shared", "field": "count", "value_json": "7"}),
-        ];
-        assert_eq!(count_observer_receipt_mismatches(&exp, &exp), 0);
-
-        let mut tampered_val = exp.clone();
-        tampered_val[1]["value_json"] = json!("8");
-        assert_eq!(count_observer_receipt_mismatches(&exp, &tampered_val), 1);
-
-        let reordered = vec![exp[1].clone(), exp[0].clone()];
-        assert!(count_observer_receipt_mismatches(&exp, &reordered) >= 2);
-
-        let truncated = vec![exp[0].clone()];
-        assert!(count_observer_receipt_mismatches(&exp, &truncated) >= 1);
-    }
-
-    #[test]
-    fn trace_parser_extracts_presentation_durations() {
+    fn finding6_trace_correlator_handles_unrelated_dropped_coalesced_and_missing_presentation() {
+        // 1. Clean correlated chain with frameSeqId + unrelated early frame BEFORE commit_us (must be ignored!).
         let events = vec![
-            json!({"name": "wodget-ev-0", "ts": 10000.0}),
-            json!({"name": "DrawFrame", "ts": 25000.0, "dur": 1200.0}),
-            json!({"name": "wodget-ev-1", "ts": 30000.0}),
-            json!({"name": "Display::DrawAndSwap", "ts": 44000.0, "dur": 500.0}),
+            json!({"name": "wodget-ev-start-0", "ts": 10_000.0}),
+            // Unrelated in-flight frame that started BEFORE commit!
+            json!({"name": "BeginMainFrame", "ts": 10_100.0, "dur": 400.0, "args": {"data": {"frameSeqId": 99}}}),
+            json!({"name": "Display::DrawAndSwap", "ts": 10_600.0, "dur": 200.0, "args": {"data": {"frameSeqId": 99}}}),
+            json!({"name": "wodget-ev-commit-0", "ts": 10_500.0}),
+            // Real correlated frame for input 0:
+            json!({"name": "Paint", "ts": 12_000.0, "dur": 500.0, "args": {"data": {"frameSeqId": 100}}}),
+            json!({"name": "SubmitCompositorFrame", "ts": 13_000.0, "dur": 300.0, "args": {"data": {"frameSeqId": 100}}}),
+            json!({"name": "Display::DrawAndSwap", "ts": 25_000.0, "dur": 1_200.0, "args": {"data": {"frameSeqId": 100}}}),
+            // Input 1 whose frame is DROPPED (STATE_DROPPED):
+            json!({"name": "wodget-ev-start-1", "ts": 30_000.0}),
+            json!({"name": "wodget-ev-commit-1", "ts": 30_400.0}),
+            json!({"name": "Paint", "ts": 31_000.0, "dur": 400.0, "args": {"data": {"frameSeqId": 101}}}),
+            json!({"name": "PipelineReporter", "ts": 31_000.0, "dur": 2_000.0, "args": {"chrome_frame_reporter": {"state": "STATE_DROPPED", "frame_sequence": 101}}}),
+            // Input 2 COALESCED with Input 3 (no Paint before input 3 starts):
+            json!({"name": "wodget-ev-start-2", "ts": 40_000.0}),
+            json!({"name": "wodget-ev-commit-2", "ts": 40_200.0}),
+            json!({"name": "wodget-ev-start-3", "ts": 41_000.0}),
+            json!({"name": "wodget-ev-commit-3", "ts": 41_200.0}),
+            json!({"name": "Paint", "ts": 42_000.0, "dur": 500.0, "args": {"data": {"frameSeqId": 102}}}),
+            json!({"name": "PipelineReporter", "ts": 42_000.0, "dur": 10_000.0, "args": {"chrome_frame_reporter": {"state": "STATE_PRESENTED_ALL", "frame_sequence": 102}}}),
         ];
-        let (samples, kind) = extract_trace_event_to_presentation_ms(&events, 2);
-        assert_eq!(kind, "Display::DrawAndSwap/DrawFrame");
-        assert_eq!(samples.len(), 2);
-        assert!((samples[0] - 16.2).abs() < 0.01);
-        assert!((samples[1] - 14.5).abs() < 0.01);
+        let a = analyze_trace_presentation(&events, 4);
+        assert_eq!(
+            a.presentation_ms.len(),
+            2,
+            "only inputs 0 and 3 were presented"
+        );
+        assert!(
+            (a.presentation_ms[0] - 16.2).abs() < 0.01,
+            "input 0 must match frame 100 (16.2ms), not unrelated frame 99!"
+        );
+        assert!(
+            (a.presentation_ms[1] - 11.0).abs() < 0.01,
+            "input 3 must match frame 102 (11.0ms)"
+        );
+        assert_eq!(a.dropped_frames, 1, "input 1 frame was dropped");
+        assert_eq!(a.coalesced_inputs, 1, "input 2 was coalesced");
+        assert_eq!(a.unmatched_presentation_samples, 2);
+        assert_eq!(
+            a.paint_ms.len(),
+            3,
+            "paint measured separately from presentation"
+        );
+        assert_eq!(
+            a.submit_ms.len(),
+            1,
+            "submit measured separately from presentation"
+        );
+
+        // 2. Missing presentation trace events: MUST NOT silently fall back to Paint/Commit!
+        let paint_only = vec![
+            json!({"name": "wodget-ev-start-0", "ts": 10_000.0}),
+            json!({"name": "wodget-ev-commit-0", "ts": 10_200.0}),
+            json!({"name": "Paint", "ts": 11_000.0, "dur": 500.0}),
+            json!({"name": "SubmitCompositorFrame", "ts": 12_000.0, "dur": 200.0}),
+        ];
+        let a2 = analyze_trace_presentation(&paint_only, 1);
+        assert!(
+            a2.presentation_ms.is_empty(),
+            "must never silently substitute Paint/Submit for Presentation"
+        );
+        assert_eq!(a2.paint_ms.len(), 1);
+        assert_eq!(a2.submit_ms.len(), 1);
+        assert_eq!(a2.unmatched_presentation_samples, 1);
+        assert_eq!(a2.coverage_pct, 0.0);
+    }
+
+    #[test]
+    fn finding7_decisive_strict_receipt_verifier_rejects_malformed_empty_and_field_mismatches() {
+        // 1. Malformed observer JSON fails closed
+        let bad_obs = vec![("".to_owned(), "{not-json".to_owned())];
+        assert!(parse_observed_replay_batches(&bad_obs, "", 0).is_err());
+
+        // 2. Prefix mismatch in observer fails closed
+        let wrong_pfx = vec![("other".to_owned(), "[]".to_owned())];
+        assert!(parse_observed_replay_batches(&wrong_pfx, "p0", 0).is_err());
+
+        // 3. Empty history rejects unexpected consumed rows!
+        let empty_spec = parse_observed_replay_batches(&[], "p0", 0).unwrap();
+        let bad_empty_receipt = json!({
+            "version": 1, "prefix": "p0", "pending": 0,
+            "consumed": [{"kind": "ok", "actor": 0, "effect_id": 1, "op": "q", "body": "{}", "payload": "{}"}]
+        });
+        assert!(verify_strict_receipt(&empty_spec, &bad_empty_receipt).is_err());
+
+        // 4. Valid multi-row per-actor batch matches, and tampering ANY field fails!
+        let batch_json = serde_json::to_string(&json!({
+            "actor": 1,
+            "store_updates": [{
+                "store": "shared", "field": "count", "relay_seq": 2,
+                "value_json": "7", "tx_id": 1, "relay_batch": 1
+            }],
+            "entries": [{
+                "kind": "ok", "actor": 1, "effect_id": 1, "op": "load_boot",
+                "body": "{}", "payload": "{\"ok\":true}"
+            }, {
+                "kind": "error", "actor": 1, "effect_id": 2, "op": "fail_q",
+                "body": "{}", "code": "UPSTREAM_500", "message": "boom"
+            }]
+        }))
+        .unwrap();
+        let spec =
+            parse_observed_replay_batches(&[("p0".to_owned(), batch_json)], "p0", 0).unwrap();
+        let good_receipt = json!({
+            "version": 1, "prefix": "p0", "pending": 0,
+            "consumed": [
+                {"kind": "store_update", "actor": 1, "store": "shared", "field": "count", "relay_seq": 2, "value_json": "7", "tx_id": 1, "relay_batch": 1},
+                {"kind": "ok", "actor": 1, "effect_id": 1, "op": "load_boot", "body": "{}", "payload": "{\"ok\":true}"},
+                {"kind": "error", "actor": 1, "effect_id": 2, "op": "fail_q", "body": "{}", "code": "UPSTREAM_500", "message": "boom"}
+            ]
+        });
+        assert!(verify_strict_receipt(&spec, &good_receipt).is_ok());
+
+        // Tamper every single checked dimension:
+        let mutations: Vec<(&str, Value)> = vec![
+            ("prefix", {
+                let mut r = good_receipt.clone();
+                r["prefix"] = json!("p1");
+                r
+            }),
+            ("pending", {
+                let mut r = good_receipt.clone();
+                r["pending"] = json!(1);
+                r
+            }),
+            ("actor", {
+                let mut r = good_receipt.clone();
+                r["consumed"][0]["actor"] = json!(2);
+                r
+            }),
+            ("relay_seq", {
+                let mut r = good_receipt.clone();
+                r["consumed"][0]["relay_seq"] = json!(3);
+                r
+            }),
+            ("tx_id", {
+                let mut r = good_receipt.clone();
+                r["consumed"][0]["tx_id"] = json!(9);
+                r
+            }),
+            ("relay_batch", {
+                let mut r = good_receipt.clone();
+                r["consumed"][0]["relay_batch"] = json!(9);
+                r
+            }),
+            ("value_json", {
+                let mut r = good_receipt.clone();
+                r["consumed"][0]["value_json"] = json!("8");
+                r
+            }),
+            ("payload", {
+                let mut r = good_receipt.clone();
+                r["consumed"][1]["payload"] = json!("{\"ok\":false}");
+                r
+            }),
+            ("body", {
+                let mut r = good_receipt.clone();
+                r["consumed"][1]["body"] = json!("{\"a\":1}");
+                r
+            }),
+            ("error_code", {
+                let mut r = good_receipt.clone();
+                r["consumed"][2]["code"] = json!("OTHER");
+                r
+            }),
+            ("error_message", {
+                let mut r = good_receipt.clone();
+                r["consumed"][2]["message"] = json!("diff");
+                r
+            }),
+        ];
+        for (name, mutated) in mutations {
+            assert!(
+                verify_strict_receipt(&spec, &mutated).is_err(),
+                "tampered `{name}` must be rejected!"
+            );
+        }
     }
 }

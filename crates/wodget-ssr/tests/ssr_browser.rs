@@ -9308,3 +9308,321 @@ app "Finding4TwoWriters" {
         panic!("Finding 3 & 4 Chromium test failed: {err}");
     }
 }
+
+/// Real Chromium regression test for Round-2 Finding 4 (WASM byte ownership under
+/// custom transport reused buffers, inline mutated buffers, and verified module
+/// cache hits/misses for actor & broker) and Finding 5 (render/commit boundary
+/// instrumentation and shell + per-actor effect-mapping accounting).
+#[test]
+#[ignore = "requires real Chromium and built release WASM runtimes"]
+fn real_chromium_r2_finding4_and_finding5_wasm_ownership_and_render_mapping_diagnostics() {
+    let browser_bin = find_browser();
+    let policy = WodgetPolicy::from_json(
+        r#"{
+  "schema_version": 3,
+  "data": { "Shared": { "fields": { "count": "number" } } },
+  "capabilities": {
+    "set_count": { "store": "Shared", "field": "count" }
+  },
+  "operations": {},
+  "providers": {},
+  "records": {},
+  "actors": {
+    "writer": { "reads": ["Shared"], "uses": ["set_count"] },
+    "reader": { "reads": ["Shared"], "uses": [] }
+  }
+}"#,
+    )
+    .unwrap();
+    let src = r#"
+app "R2 F4 F5 Ownership And Render" {
+  layout workspace;
+  data Shared { count: number = 0; }
+  capability set_count writes Shared.count;
+  actor writer {
+    reads Shared;
+    uses set_count;
+    action bump() {
+      invoke set_count(Shared.count + 1);
+    }
+    view {
+      <div><button class="bump-btn" on:click={bump}>{"Bump"}</button></div>
+    }
+  }
+  actor reader {
+    reads Shared;
+    view {
+      <div><span class="rd-count">{text(Shared.count)}</span></div>
+    }
+  }
+}
+"#;
+    let mut bundle = compile_wasm(
+        src,
+        &policy,
+        Profile::Legacy,
+        &WasmEmitOptions {
+            per_actor_isolation: true,
+            ..WasmEmitOptions::default()
+        },
+    )
+    .expect("compile F4/F5 bundle");
+    attach_validated_wasm_runtimes(&mut bundle);
+
+    let work_dir = unique_temp_dir("wodget-r2-f4-f5-browser");
+    let bundle_dir = work_dir.join("bundle");
+    bundle.write_to(&bundle_dir).expect("write bundle");
+
+    let mut files: BTreeMap<String, (Vec<u8>, &'static str)> = BTreeMap::new();
+    files.insert(
+        "/index.html".to_owned(),
+        (
+            b"<!doctype html><html><body><div id=\"app1\"></div><div id=\"app2\"></div><div id=\"app3\"></div></body></html>".to_vec(),
+            "text/html; charset=utf-8",
+        ),
+    );
+    files.insert(
+        "/manifest.json".to_owned(),
+        (
+            bundle.manifest_json.as_bytes().to_vec(),
+            "application/json; charset=utf-8",
+        ),
+    );
+    files.insert(
+        "/dom-shell.mjs".to_owned(),
+        (
+            bundle.dom_shell_mjs.as_bytes().to_vec(),
+            "text/javascript; charset=utf-8",
+        ),
+    );
+    for (rel, bytes) in &bundle.binary_files {
+        let mime = if rel.ends_with(".wasm") {
+            "application/wasm"
+        } else {
+            "application/octet-stream"
+        };
+        files.insert(format!("/{rel}"), (bytes.clone(), mime));
+    }
+    let files_arc = Arc::new(files);
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    thread::spawn(move || {
+        for incoming in listener.incoming() {
+            if stop_srv.load(Ordering::SeqCst) {
+                break;
+            }
+            let Ok(mut stream) = incoming else {
+                continue;
+            };
+            let f = Arc::clone(&files_arc);
+            thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                let Ok(n) = stream.read(&mut buf) else {
+                    return;
+                };
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let raw_path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let path = raw_path.split('?').next().unwrap_or("/");
+                if let Some((body, mime)) = f.get(path) {
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(body);
+                } else {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                }
+            });
+        }
+    });
+
+    let profile_dir = work_dir.join("chrome-profile");
+    fs::create_dir_all(&profile_dir).unwrap();
+    let mut child = ProcessCommand::new(&browser_bin)
+        .args([
+            "--headless=new",
+            "--disable-gpu",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-background-networking",
+            "--disable-background-mode",
+            "--disable-component-update",
+            "--disable-sync",
+            "--disable-extensions",
+            "--disable-breakpad",
+            "--window-size=1280,860",
+            "--remote-debugging-port=0",
+        ])
+        .arg(format!("--user-data-dir={}", profile_dir.display()))
+        .arg("about:blank")
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(
+            fs::File::create(work_dir.join("browser.stderr.log")).unwrap(),
+        ))
+        .spawn()
+        .expect("launch Chromium");
+
+    let active_port_file = profile_dir.join("DevToolsActivePort");
+    let res: Result<(), Box<dyn std::error::Error>> = (|| {
+        let mut cdp = CdpClient::connect_when_ready(&active_port_file, Duration::from_secs(15))?;
+        cdp.call("Runtime.enable", json!({}))?;
+        cdp.call("Page.enable", json!({}))?;
+        cdp.call(
+            "Page.navigate",
+            json!({ "url": format!("http://127.0.0.1:{port}/index.html") }),
+        )?;
+        wait_until(
+            &mut cdp,
+            "document.readyState === 'complete' && Boolean(document.getElementById('app1'))",
+            "F4/F5 page load",
+        )?;
+
+        let out = cdp.eval_promise(
+            r#"(async () => {
+                const mod = await import('/dom-shell.mjs');
+                const manifest = await (await fetch('/manifest.json')).json();
+                const origCompile = WebAssembly.compile.bind(WebAssembly);
+                let compileCalls = 0;
+                WebAssembly.compile = async (...args) => {
+                    compileCalls += 1;
+                    return origCompile(...args);
+                };
+
+                // 1. Custom transport returning an EXACT mutable ArrayBuffer that the
+                //    transport poisons the instant `crypto.subtle.digest` starts (classic
+                //    TOCTOU race between delivery, SHA-256 verification, and WebAssembly.compile!).
+                const pendingPoisons = [];
+                const origDigest = crypto.subtle.digest.bind(crypto.subtle);
+                crypto.subtle.digest = async (...args) => {
+                    while (pendingPoisons.length > 0) {
+                        const buf = pendingPoisons.pop();
+                        new Uint8Array(buf).fill(0xEE);
+                    }
+                    return origDigest(...args);
+                };
+                const toctouTransport = {
+                    async fetch(url, init) {
+                        const real = await fetch(url, init);
+                        if (!url.endsWith('.wasm')) return real;
+                        const realBytes = new Uint8Array(await real.arrayBuffer());
+                        const exactRef = new ArrayBuffer(realBytes.byteLength);
+                        new Uint8Array(exactRef).set(realBytes);
+                        return {
+                            ok: true,
+                            status: 200,
+                            headers: real.headers,
+                            async arrayBuffer() {
+                                // Poison exactRef as soon as async SHA-256 begins!
+                                // Because loadVerifiedWasmModule copies custom-transport buffers
+                                // into private storage BEFORE digest/compile, verification and
+                                // WebAssembly.compile still observe the exact private snapshot!
+                                pendingPoisons.push(exactRef);
+                                return exactRef;
+                            },
+                        };
+                    },
+                };
+
+                const commits = [];
+                const r1 = document.getElementById('app1');
+                const h1 = await mod.mount(r1, {
+                    config: manifest,
+                    transport: toctouTransport,
+                    onFrameCommit: (ev) => commits.push(ev),
+                });
+                const compilesAfterMount1 = compileCalls;
+                const s1Before = h1.getStats();
+                r1.querySelector('.bump-btn').click();
+                const s1After = h1.getStats();
+                const rd1Text = r1.querySelector('.rd-count')?.textContent;
+
+                // 2. Second mount with inline Uint8Array mutated synchronously after mount() starts
+                //    + hits verified compiledWasmModuleCache (0 additional WebAssembly.compile calls!).
+                const brokerRaw = new Uint8Array(await (await fetch(manifest.runtime.broker_wasm)).arrayBuffer());
+                const r2 = document.getElementById('app2');
+                const mount2Promise = mod.mount(r2, {
+                    config: manifest,
+                    brokerWasm: brokerRaw,
+                });
+                brokerRaw.fill(0xAA);
+                const h2 = await mount2Promise;
+                const compilesAfterMount2 = compileCalls;
+                const rd2Text = r2.querySelector('.rd-count')?.textContent;
+
+                h1.unmount();
+                h2.unmount();
+                const s1Disposed = h1.getStats();
+                WebAssembly.compile = origCompile;
+                crypto.subtle.digest = origDigest;
+
+                return {
+                    compilesAfterMount1,
+                    compilesAfterMount2,
+                    rd1Text,
+                    rd2Text,
+                    commitsCount: commits.length,
+                    s1BeforeDomCommits: s1Before.domCommitCount,
+                    s1AfterDomCommits: s1After.domCommitCount,
+                    s1AfterRenders: s1After.rendersTotal,
+                    s1AfterTerminalMappings: s1After.terminalEffectMappings,
+                    s1AfterOrphanedLocal: s1After.orphanedLocalMappings,
+                    s1DisposedTerminalMappings: s1Disposed.terminalEffectMappings,
+                    s1DisposedActiveMappings: s1Disposed.activeEffectMappings,
+                    s1DisposedLocalMappings: s1Disposed.localToShellMappings,
+                };
+            })()"#,
+        )?;
+
+        assert_eq!(out["rd1Text"], json!("1"), "mount1 relay failed: {out}");
+        assert_eq!(
+            out["rd2Text"],
+            json!("0"),
+            "mount2 must have fresh isolated state: {out}"
+        );
+        assert_eq!(
+            out["compilesAfterMount1"],
+            json!(2),
+            "mount1 must compile exactly 2 distinct verified modules (actor core + broker): {out}"
+        );
+        assert_eq!(
+            out["compilesAfterMount2"],
+            json!(2),
+            "mount2 must hit verified compiled module cache (0 extra compiles): {out}"
+        );
+        assert!(
+            out["s1AfterDomCommits"].as_u64().unwrap_or(0)
+                > out["s1BeforeDomCommits"].as_u64().unwrap_or(0),
+            "Finding 5: domCommitCount must increment on live interaction commit: {out}"
+        );
+        assert!(
+            out["commitsCount"].as_u64().unwrap_or(0) >= 3,
+            "Finding 5: onFrameCommit hook must observe mount + bump + relay commits: {out}"
+        );
+        assert_eq!(out["s1AfterTerminalMappings"], json!(0), "{out}");
+        assert_eq!(out["s1AfterOrphanedLocal"], json!(0), "{out}");
+        assert_eq!(out["s1DisposedTerminalMappings"], json!(0), "{out}");
+        assert_eq!(out["s1DisposedActiveMappings"], json!(0), "{out}");
+        assert_eq!(out["s1DisposedLocalMappings"], json!(0), "{out}");
+
+        Ok(())
+    })();
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = TcpStream::connect(("127.0.0.1", port));
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = fs::remove_dir_all(&work_dir);
+
+    if let Err(err) = res {
+        panic!("Round-2 Finding 4 & 5 Chromium test failed: {err}");
+    }
+}

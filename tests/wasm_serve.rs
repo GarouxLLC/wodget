@@ -1062,9 +1062,11 @@ app "Neutral CSP Serve Test" {
         "HTTP CSP header must match index.html <meta> CSP byte-for-byte"
     );
 
-    // Tampered manifest.json with invalid or injection origins must fail closed before dispatch.
+    // Tampered manifest.json on a flat-only deployment (without `.wodget-generations`)
+    // with invalid or injection origins must fail closed before dispatch.
     let tampered_dir = unique_temp_dir("tampered-origin-csp");
     bundle.write_to(&tampered_dir).unwrap();
+    fs::remove_dir_all(tampered_dir.join(wodget::wasm::GENERATIONS_DIR_NAME)).unwrap();
     for bad_origin in [
         "https://evil.com; script-src 'unsafe-inline'",
         "https://evil.com/path",
@@ -1142,8 +1144,17 @@ fn ssr_enabled_wasm_bundle_serves_stream_swap_with_strict_csp_and_rejects_symlin
     assert!(head_headers.contains(&format!("Content-Length: {}\r\n", expected_swap.len())));
     assert!(head_body.is_empty());
 
-    // 2. Replacing stream-swap.mjs with a symlink (or non-regular file) must fail closed with 404.
-    let swap_path = bundle_dir.join("stream-swap.mjs");
+    // 2. On a flat-only deployment (without `.wodget-generations`), replacing
+    //    stream-swap.mjs with a symlink (or non-regular file) must fail closed with 404.
+    let flat_dir = unique_temp_dir("ssr-stream-swap-flat");
+    bundle.write_to(&flat_dir).unwrap();
+    fs::remove_dir_all(flat_dir.join(wodget::wasm::GENERATIONS_DIR_NAME)).unwrap();
+    let flat_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let flat_port = flat_listener.local_addr().unwrap().port();
+    let flat_served = flat_dir.clone();
+    thread::spawn(move || server::serve_listener(flat_served, flat_listener).unwrap());
+
+    let swap_path = flat_dir.join("stream-swap.mjs");
     let secret_target = outside_dir.join("secret-swap.mjs");
     fs::write(&secret_target, "export const leaked = true;\n").unwrap();
     fs::remove_file(&swap_path).unwrap();
@@ -1158,7 +1169,7 @@ fn ssr_enabled_wasm_bundle_serves_stream_swap_with_strict_csp_and_rejects_symlin
     };
 
     if symlink_created {
-        let (sym_headers, sym_body) = http_request(port, "GET", "/stream-swap.mjs");
+        let (sym_headers, sym_body) = http_request(flat_port, "GET", "/stream-swap.mjs");
         assert!(
             sym_headers.starts_with("HTTP/1.1 404 Not Found\r\n"),
             "symlinked /stream-swap.mjs must return 404, got: {sym_headers}"
@@ -1172,12 +1183,13 @@ fn ssr_enabled_wasm_bundle_serves_stream_swap_with_strict_csp_and_rejects_symlin
 
     // Non-regular directory at stream-swap.mjs also fails closed with 404 on every OS.
     fs::create_dir(&swap_path).unwrap();
-    let (dir_headers, _) = http_request(port, "GET", "/stream-swap.mjs");
+    let (dir_headers, _) = http_request(flat_port, "GET", "/stream-swap.mjs");
     assert!(
         dir_headers.starts_with("HTTP/1.1 404 Not Found\r\n"),
         "non-regular /stream-swap.mjs must return 404, got: {dir_headers}"
     );
 
+    let _ = fs::remove_dir_all(&flat_dir);
     let _ = fs::remove_dir_all(&bundle_dir);
     let _ = fs::remove_dir_all(&outside_dir);
 }
@@ -1878,7 +1890,11 @@ fn finding8_cached_generation_serving_reads_only_requested_asset_and_supports_ke
     let served_dir = bundle_dir.clone();
     let diag_srv = std::sync::Arc::clone(&diag);
     thread::spawn(move || {
-        let _ = server::serve_listener_with_diagnostics(served_dir, listener, 60_000, diag_srv);
+        if let Err(err) =
+            server::serve_listener_with_diagnostics(served_dir, listener, 60_000, diag_srv)
+        {
+            eprintln!("r2 test server 1 exited with error: {err}");
+        }
     });
 
     // Warm up the generation cache once via `/`.
@@ -1941,5 +1957,173 @@ fn finding8_cached_generation_serving_reads_only_requested_asset_and_supports_ke
         "must hash ONLY the requested asset bytes, not the entire asset directory"
     );
 
+    let _ = fs::remove_dir_all(&bundle_dir);
+}
+
+#[test]
+fn r2_finding1_finding2_finding3_authoritative_archive_repair_and_lease_fail_closed() {
+    let bundle_dir = unique_temp_dir("r2-f1-f2-f3-serve");
+    let make_bundle = |title: &str, actors: usize| {
+        let mut src = format!("app \"{title}\" {{\n  layout workspace;\n");
+        let mut actors_json = String::new();
+        for i in 0..actors {
+            src.push_str(&format!(
+                "  actor a{i} {{ state x: text = \"{title}-{i}\"; view {{ <div><p>{{x}}</p></div> }} }}\n"
+            ));
+            if i > 0 {
+                actors_json.push(',');
+            }
+            actors_json.push_str(&format!("\"a{i}\":{{\"reads\":[],\"uses\":[]}}"));
+        }
+        src.push_str("}\n");
+        let policy = Policy::from_json(&format!(
+            "{{\"schema_version\":3,\"operations\":{{}},\"providers\":{{}},\"actors\":{{{actors_json}}},\"capabilities\":{{}},\"data\":{{}}}}"
+        ))
+        .unwrap();
+        compile_wasm(
+            &src,
+            &policy,
+            Profile::Legacy,
+            &WasmEmitOptions {
+                per_actor_isolation: true,
+                ..WasmEmitOptions::default()
+            },
+        )
+        .unwrap()
+    };
+
+    // 1. Finding 1: Mutating flat `manifest.json` on a managed bundle NEVER switches
+    //    `server.rs` back to mutable flat files; committed `.wgen` stays authoritative!
+    let b1 = make_bundle("AuthV1", 2);
+    let out1 = b1.write_to_with_outcome(&bundle_dir).unwrap();
+    fs::write(bundle_dir.join("manifest.json"), b"{\"corrupt\":true").unwrap();
+
+    let diag = std::sync::Arc::new(server::ServeDiagnostics::default());
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let served_dir = bundle_dir.clone();
+    let diag_srv = std::sync::Arc::clone(&diag);
+    thread::spawn(move || {
+        if let Err(err) =
+            server::serve_listener_with_diagnostics(served_dir, listener, 60_000, diag_srv)
+        {
+            eprintln!("r2 test server 1 exited with error: {err}");
+        }
+    });
+
+    let (h_doc, body_doc) = http_request(port, "GET", "/");
+    assert!(h_doc.starts_with("HTTP/1.1 200 OK\r\n"), "{h_doc}");
+    assert!(
+        String::from_utf8_lossy(&body_doc)
+            .contains(&format!("/_wodget_gen/{}/", out1.generation_id))
+    );
+    let (h_man, body_man) = http_request(port, "GET", "/manifest.json");
+    assert!(h_man.starts_with("HTTP/1.1 200 OK\r\n"), "{h_man}");
+    assert_eq!(body_man, b1.manifest_json.as_bytes());
+
+    // 2. Finding 2: Corrupt a payload byte inside `.wgen` while index stays intact ->
+    //    HTTP read of that asset fails closed -> unchanged rebuild repairs `.wgen` ->
+    //    running server immediately invalidates stale cache and serves valid bytes!
+    let arch_path =
+        wodget::wasm::resolve_generation_archive_path(&bundle_dir, &out1.generation_id).unwrap();
+    let arch = wodget::wasm::open_generation_archive(&bundle_dir, &out1.generation_id).unwrap();
+    let css_entry = arch.index.entries.get("app.css").unwrap().clone();
+    let mut raw = fs::read(&arch_path).unwrap();
+    raw[css_entry.offset as usize] ^= 0xFF;
+    fs::write(&arch_path, &raw).unwrap();
+
+    let css_url = format!("/_wodget_gen/{}/app.css", out1.generation_id);
+    let (h_corrupt, _) = http_request(port, "GET", &css_url);
+    assert!(
+        h_corrupt.starts_with("HTTP/1.1 404 Not Found\r\n"),
+        "corrupted archive entry must fail closed, got: {h_corrupt}"
+    );
+    let repaired_out = b1.write_to_with_outcome(&bundle_dir).unwrap();
+    assert_eq!(repaired_out.generation_id, out1.generation_id);
+    let (h_ok, body_ok) = http_request(port, "GET", &css_url);
+    assert!(
+        h_ok.starts_with("HTTP/1.1 200 OK\r\n"),
+        "repaired archive must invalidate server cache and serve 200, got: {h_ok}"
+    );
+    assert_eq!(body_ok, b1.app_css.as_bytes());
+
+    // 3. Finding 3: 64-actor navigation performs O(1) pin disk ops (1 for doc, 0 for 64 slices)!
+    let b64 = make_bundle("Actors64", 64);
+    let out64 = b64.write_to_with_outcome(&bundle_dir).unwrap();
+    diag.reset();
+    let (h64, _) = http_request(port, "GET", "/");
+    assert!(h64.starts_with("HTTP/1.1 200 OK\r\n"), "{h64}");
+    for i in 0..64 {
+        let slice_url = format!("/_wodget_gen/{}/actor-{i}.wir", out64.generation_id);
+        let (hs, _) = http_request(port, "GET", &slice_url);
+        assert!(hs.starts_with("HTTP/1.1 200 OK\r\n"), "actor-{i}.wir: {hs}");
+    }
+    let snap64 = diag.snapshot();
+    assert_eq!(
+        snap64.pin_disk_ops, 1,
+        "64-actor navigation must incur exactly 1 pin disk op on doc nav and 0 on all 64 slice requests"
+    );
+
+    // 4. Finding 3: Fill all 16 pin slots with distinct generations -> 17th generation navigation
+    //    MUST fail closed with 503 Service Unavailable (NEVER issuing an unleased pinned doc)!
+    let cap_dir = unique_temp_dir("r2-f3-pin-capacity");
+    let mut cap_gens = Vec::new();
+    for i in 0..wodget::wasm::MAX_PINNED_GENERATIONS {
+        let bi = make_bundle(&format!("CapNav{i}"), 1);
+        let gi = bi.write_to_with_outcome(&cap_dir).unwrap().generation_id;
+        assert!(wodget::wasm::pin_generation_ms(&cap_dir, &gi, 60_000).unwrap());
+        cap_gens.push(gi);
+    }
+    let b17 = make_bundle("CapNav17", 1);
+    let _g17 = b17.write_to_with_outcome(&cap_dir).unwrap().generation_id;
+
+    let cap_diag = std::sync::Arc::new(server::ServeDiagnostics::default());
+    let cap_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let cap_port = cap_listener.local_addr().unwrap().port();
+    let cap_served = cap_dir.clone();
+    let cap_diag_srv = std::sync::Arc::clone(&cap_diag);
+    thread::spawn(move || {
+        if let Err(err) =
+            server::serve_listener_with_diagnostics(cap_served, cap_listener, 60_000, cap_diag_srv)
+        {
+            eprintln!("r2 test server 2 exited with error: {err}");
+        }
+    });
+
+    let (h503, body503) = http_request(cap_port, "GET", "/");
+    assert!(
+        h503.starts_with("HTTP/1.1 503 Service Unavailable\r\n"),
+        "refused pin lease at capacity must return 503, got: {h503}"
+    );
+    assert!(
+        !String::from_utf8_lossy(&body503).contains("_wodget_gen/"),
+        "503 response must NEVER issue a pinned HTML document"
+    );
+    assert_eq!(cap_diag.snapshot().pin_refusals, 1);
+
+    // Unpin one slot -> 17th generation now succeeds with 200 OK!
+    wodget::wasm::unpin_generation(&cap_dir, &cap_gens[0]).unwrap();
+    let (h200, _) = http_request(cap_port, "GET", "/");
+    assert!(
+        h200.starts_with("HTTP/1.1 200 OK\r\n"),
+        "after freeing a lease slot, navigation must succeed, got: {h200}"
+    );
+
+    // Lease persistence I/O failure on a fresh generation: replace pins dir with a regular file ->
+    // server MUST fail closed with 503 Service Unavailable!
+    let b18 = make_bundle("CapNav18", 1);
+    let _g18 = b18.write_to_with_outcome(&cap_dir).unwrap().generation_id;
+    let pins_dir = cap_dir
+        .join(wodget::wasm::GENERATIONS_DIR_NAME)
+        .join(wodget::wasm::GENERATION_PINS_DIR_NAME);
+    fs::remove_dir_all(&pins_dir).unwrap();
+    fs::write(&pins_dir, b"not-a-directory").unwrap();
+    let (h_io_503, _) = http_request(cap_port, "GET", "/");
+    assert!(
+        h_io_503.starts_with("HTTP/1.1 503 Service Unavailable\r\n"),
+        "lease persistence I/O error must fail closed with 503, got: {h_io_503}"
+    );
+
+    let _ = fs::remove_dir_all(&cap_dir);
     let _ = fs::remove_dir_all(&bundle_dir);
 }
