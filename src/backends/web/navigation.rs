@@ -140,7 +140,9 @@ pub(crate) fn admit_links(p: &Program, policy: &crate::check::Policy) -> Result<
         Ok(())
     }
     for a in &p.actors {
-        visit(&a.view, p, policy)?;
+        for view in a.all_views() {
+            visit(view, p, policy)?;
+        }
     }
     Ok(())
 }

@@ -18,7 +18,9 @@ use crate::{
     host::{SsrCredentialMode, SsrHostContext, SsrPageOptions, SsrResourceAdmission},
     stream::{
         MAX_SSR_DEADLINE_MS, SsrBundle, SsrRequest, clean_rel_ref, resolve_page_csp,
-        safe_root_wasm_filename, stream_page, validate_manifest_portable_paths,
+        safe_root_wasm_filename, stream_page, validate_bundle_actor_module_binaries,
+        validate_manifest_actor_modules, validate_manifest_layout_and_surfaces,
+        validate_manifest_portable_paths,
     },
     transport::{DeferringSsrTransport, FixtureSsrTransport, SsrTransport},
 };
@@ -517,6 +519,9 @@ fn build_server_state(
 ) -> io::Result<Arc<ServerState>> {
     bundle.validate_http_runnable()?;
     validate_manifest_portable_paths(&bundle.manifest)?;
+    validate_manifest_layout_and_surfaces(&bundle.manifest)?;
+    validate_manifest_actor_modules(&bundle.manifest)?;
+    validate_bundle_actor_module_binaries(&bundle)?;
     let resolved_page = config
         .page_options
         .resolve(&bundle.manifest.base_path, &bundle.manifest.origins)?;
@@ -875,6 +880,94 @@ fn handle_http_io<R: Read, W: Write>(
 
     // Helper to serve static bundle assets under a stripped relative path.
     let try_serve_static = |rel_path: &str, writer: &mut W| -> io::Result<bool> {
+        // P8 per-actor WASM / WIR modules explicitly allowlisted from `manifest.runtime.actor_modules`
+        if let Some(rel_no_slash) = rel_path.strip_prefix('/')
+            && let Some(modules) = state.bundle.manifest.runtime.actor_modules.as_deref()
+        {
+            for m in modules {
+                let clean_wasm = clean_rel_ref(&m.wasm);
+                if clean_wasm.ends_with(".wasm") && rel_no_slash == clean_wasm {
+                    let bytes_opt = state
+                        .bundle
+                        .wasm_files
+                        .get(clean_wasm)
+                        .map(Vec::as_slice)
+                        .or_else(|| {
+                            state
+                                .bundle
+                                .assets
+                                .get(clean_wasm)
+                                .map(|a| a.bytes.as_slice())
+                        });
+                    if let Some(bytes) = bytes_opt {
+                        send_response(
+                            writer,
+                            "200 OK",
+                            "application/wasm",
+                            bytes,
+                            is_head,
+                            csp,
+                            "no-store",
+                        )?;
+                    } else {
+                        send_response(
+                            writer,
+                            "404 Not Found",
+                            "text/plain",
+                            b"Not found",
+                            is_head,
+                            None,
+                            "no-store",
+                        )?;
+                    }
+                    return Ok(true);
+                }
+                if let Some(wir_rel) = m.wir.as_deref().map(clean_rel_ref)
+                    && !wir_rel.is_empty()
+                    && wir_rel.ends_with(".wir")
+                    && rel_no_slash == wir_rel
+                {
+                    let bytes_opt = state
+                        .bundle
+                        .assets
+                        .get(wir_rel)
+                        .map(|a| a.bytes.as_slice())
+                        .or_else(|| {
+                            state
+                                .bundle
+                                .manifest
+                                .runtime
+                                .wir
+                                .as_deref()
+                                .filter(|w| clean_rel_ref(w) == wir_rel)
+                                .and_then(|_| state.bundle.wir_bytes.as_deref())
+                        });
+                    if let Some(bytes) = bytes_opt {
+                        send_response(
+                            writer,
+                            "200 OK",
+                            "application/octet-stream",
+                            bytes,
+                            is_head,
+                            csp,
+                            "no-store",
+                        )?;
+                    } else {
+                        send_response(
+                            writer,
+                            "404 Not Found",
+                            "text/plain",
+                            b"Not found",
+                            is_head,
+                            None,
+                            "no-store",
+                        )?;
+                    }
+                    return Ok(true);
+                }
+            }
+        }
+
         // Static manifest-declared assets
         if let Some(asset) = rel_path
             .strip_prefix('/')

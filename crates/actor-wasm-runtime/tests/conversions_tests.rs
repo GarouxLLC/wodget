@@ -28,6 +28,8 @@ fn base_actor() -> Actor {
         interactions: vec![],
         actions: vec![],
         view: vec![],
+        headless: false,
+        surfaces: vec![],
     }
 }
 

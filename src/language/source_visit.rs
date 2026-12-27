@@ -20,6 +20,7 @@ pub(crate) fn program(program: &mut Program, visit: &mut impl Visitor) {
     if let Some(span) = &mut program.host_contract_span {
         visit.span(span);
     }
+    layout_nodes(&mut program.layout_nodes, visit);
     for asset in &mut program.assets {
         visit.span(&mut asset.span);
     }
@@ -173,6 +174,24 @@ pub(crate) fn actor_spans(actor: &mut Actor, visit: &mut impl Visitor) {
     }
     actions(&mut actor.actions, visit);
     nodes(&mut actor.view, visit);
+    for surface in &mut actor.surfaces {
+        visit.span(&mut surface.span);
+        nodes(&mut surface.view, visit);
+    }
+}
+
+fn layout_nodes(items: &mut [LayoutNode], visit: &mut impl Visitor) {
+    for node in items {
+        match node {
+            LayoutNode::Element { children, span, .. } => {
+                visit.span(span);
+                layout_nodes(children, visit);
+            }
+            LayoutNode::Text { span, .. } | LayoutNode::ActorSlot { span, .. } => {
+                visit.span(span);
+            }
+        }
+    }
 }
 
 fn actions(actions: &mut [Action], visit: &mut impl Visitor) {

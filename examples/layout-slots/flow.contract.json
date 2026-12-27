@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "nodes": [
+    {
+      "id": "internal_note",
+      "kind": "source",
+      "endpoint": {"kind": "user_input", "input": "actor:triage/internal_note", "field_path": []}
+    },
+    {
+      "id": "public_bulletin_message",
+      "kind": "sink",
+      "endpoint": {"kind": "capability_argument", "capability": "post_bulletin", "field_path": []}
+    }
+  ],
+  "edges": [
+    {
+      "id": "private_note_stays_off_public_bulletin",
+      "from": "internal_note",
+      "to": "public_bulletin_message",
+      "label": "forbid"
+    }
+  ]
+}

@@ -28,7 +28,8 @@ function referenceWebPrepare(a){
  const facts=new Map(),attachments=[],aliases=[],legacyIds=new Set(),legacyNodes=new Map();let idBytes=0;
  const addId=id=>{if(!id)return;idBytes+=new TextEncoder().encode(id).length;if(legacyIds.size>=__IFC_LIMIT_reference_slots__||idBytes>__IFC_LIMIT_reference_id_bytes__)fail('REFERENCE_LIMIT');legacyIds.add(id);};
  // Retained actor DOM is replaced by candidate facts, not mixed with them.
- for(const el of document.querySelectorAll('[id]'))if(el===a.root||!a.root.contains(el))addId(el.id);
+ const roots=actorRoots(a);
+ for(const el of document.querySelectorAll('[id]'))if(roots.every(root=>el===root||!root.contains(el)))addId(el.id);
  function fact(r){
    if(facts.has(r))return facts.get(r);
    const path=[];let current=r;
@@ -119,6 +120,6 @@ function referenceWebPresent(a,plan){
    const result=referenceRelationship(a,plan.candidate,patch.r,patch.name,patch.references,patch.members);
    referenceWebRelationship(plan,{...patch,...result});diagnostic||=result.invalidActiveDescendant;
  }
- if(diagnostic)a.root.dataset.referenceDiagnostic='invalid_active_descendant';else delete a.root.dataset.referenceDiagnostic;
+ if(a.root){if(diagnostic)a.root.dataset.referenceDiagnostic='invalid_active_descendant';else delete a.root.dataset.referenceDiagnostic;}
 }
 "#;

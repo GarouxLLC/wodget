@@ -193,7 +193,12 @@ impl Walk<'_> {
     }
 
     fn actor(&mut self, owner: Option<&str>, actor: &mut Actor) -> Result<(), Diagnostic> {
-        self.nodes(owner, &mut BTreeSet::new(), &mut actor.view)
+        let mut names = BTreeSet::new();
+        self.nodes(owner, &mut names, &mut actor.view)?;
+        for surface in &mut actor.surfaces {
+            self.nodes(owner, &mut names, &mut surface.view)?;
+        }
+        Ok(())
     }
 }
 

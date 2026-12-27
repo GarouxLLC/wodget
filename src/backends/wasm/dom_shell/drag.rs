@@ -56,13 +56,12 @@ pub(super) const MOUNT_DRAG: &str = r#"
   function resolveDragSurface(el) {
     const sourceActor = nodeActorIdx(el);
     if (sourceActor < 0) return null;
-    const actorRoot = actorRoots.get(sourceActor);
-    if (!actorRoot || !rootEl.contains(actorRoot) || !actorRoot.contains(el)) return null;
+    const actorRoot = findContainingActorRoot(sourceActor, el);
+    if (!actorRoot) return null;
     const declared = el.closest ? el.closest('[data-drag-surface]') : null;
-    const surfaceEl = (declared && actorRoot.contains(declared) && nodeActorIdx(declared) === sourceActor)
-      ? declared
-      : actorRoot;
-    return { sourceActor, actorRoot, surfaceEl };
+    const explicitSurface = Boolean(declared && actorRoot.contains(declared) && nodeActorIdx(declared) === sourceActor);
+    const surfaceEl = explicitSurface ? declared : actorRoot;
+    return { sourceActor, actorRoot, surfaceEl, explicitSurface };
   }
 
   function clearDragVisuals(sourceActor) {
@@ -91,8 +90,10 @@ pub(super) const MOUNT_DRAG: &str = r#"
   function hitTestDragTarget(session, clientX, clientY) {
     const sourceActor = session.sourceActor;
     if (!Number.isInteger(sourceActor) || sourceActor < 0) return null;
-    const surface = session.surfaceEl || actorRoots.get(sourceActor);
-    if (!surface) return null;
+    const searchRoots = session.explicitSurface && session.surfaceEl
+      ? [session.surfaceEl]
+      : Array.from(actorRoots.get(sourceActor) || []).filter(isActiveActorRoot);
+    if (!searchRoots.length) return null;
     const rawSourceCol = session.sourceEl.closest('[data-drag-target]');
     const sourceCol = (rawSourceCol && nodeActorIdx(rawSourceCol) === sourceActor) ? rawSourceCol : null;
     const isEligible = (el) => {
@@ -103,16 +104,18 @@ pub(super) const MOUNT_DRAG: &str = r#"
       return true;
     };
     let cur = document.elementFromPoint(clientX, clientY);
-    while (cur && surface.contains(cur)) {
+    while (cur && searchRoots.some((s) => s.contains(cur))) {
       if (isEligible(cur)) return cur;
       cur = cur.parentElement;
     }
-    const candidates = surface.querySelectorAll('[data-drag-target]');
-    for (const el of candidates) {
-      if (!isEligible(el)) continue;
-      const r = el.getBoundingClientRect();
-      if (r.width > 0 && r.height > 0 && clientX >= r.left && clientX <= r.right && clientY >= r.top && clientY <= r.bottom) {
-        return el;
+    for (const surface of searchRoots) {
+      const candidates = surface.querySelectorAll('[data-drag-target]');
+      for (const el of candidates) {
+        if (!isEligible(el)) continue;
+        const r = el.getBoundingClientRect();
+        if (r.width > 0 && r.height > 0 && clientX >= r.left && clientX <= r.right && clientY >= r.top && clientY <= r.bottom) {
+          return el;
+        }
       }
     }
     return null;
@@ -187,7 +190,7 @@ pub(super) const MOUNT_DRAG: &str = r#"
       if (!el.hasAttribute('data-drag-source') || el.disabled) return;
       const resolved = resolveDragSurface(el);
       if (!resolved) return;
-      const { sourceActor, surfaceEl } = resolved;
+      const { sourceActor, surfaceEl, explicitSurface } = resolved;
       if (surfaceEl.getAttribute('data-drag-disabled') === 'true') return;
       cancelDragSession();
       const abort = new AbortController();
@@ -196,6 +199,7 @@ pub(super) const MOUNT_DRAG: &str = r#"
         sourceActor,
         sourceEl: el,
         surfaceEl,
+        explicitSurface,
         keyboard: false,
         active: false,
         pointerId: e.pointerId,
@@ -252,15 +256,23 @@ pub(super) const MOUNT_DRAG: &str = r#"
       if ((e.key === ' ' || e.code === 'Space') && !dragSession) {
         const resolved = resolveDragSurface(el);
         if (!resolved) return;
-        const { sourceActor, surfaceEl } = resolved;
+        const { sourceActor, surfaceEl, explicitSurface } = resolved;
         if (surfaceEl.getAttribute('data-drag-disabled') === 'true') return;
         e.preventDefault();
         stats.syncPreventCount += 1;
         const rawSourceCol = el.closest('[data-drag-target]');
         const sourceCol = (rawSourceCol && nodeActorIdx(rawSourceCol) === sourceActor) ? rawSourceCol : null;
-        const allTargets = Array.from(surfaceEl.querySelectorAll('[data-drag-target]')).filter(
-          (n) => n._wid && n !== sourceCol && nodeActorIdx(n) === sourceActor && n.getAttribute('data-drag-disabled') !== 'true'
-        );
+        const targetRoots = explicitSurface
+          ? [surfaceEl]
+          : Array.from(actorRoots.get(sourceActor) || []).filter(isActiveActorRoot);
+        const allTargets = [];
+        for (const tRoot of targetRoots) {
+          for (const n of tRoot.querySelectorAll('[data-drag-target]')) {
+            if (n._wid && n !== sourceCol && nodeActorIdx(n) === sourceActor && n.getAttribute('data-drag-disabled') !== 'true') {
+              allTargets.push(n);
+            }
+          }
+        }
         if (!allTargets.length) return;
         const abort = new AbortController();
         const session = {
@@ -268,6 +280,7 @@ pub(super) const MOUNT_DRAG: &str = r#"
           sourceActor,
           sourceEl: el,
           surfaceEl,
+          explicitSurface,
           keyboard: true,
           active: false,
           pointerId: -1,

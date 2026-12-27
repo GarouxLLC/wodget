@@ -83,11 +83,13 @@ pub(crate) fn automatic(
         }
     }
     let mut effects = BTreeSet::new();
-    visit(&actor.view, focusable_hosts, &mut effects);
+    for view in actor.all_views() {
+        visit(view, focusable_hosts, &mut effects);
+    }
     // Chromium can include scroll containers in sequential focus even without
     // tabindex. Styles are shared and responsive; conservatively account for
     // any admitted scroll rule without guessing selector/layout outcomes.
-    if !actor.view.is_empty()
+    if actor.has_any_view()
         && program.styles.iter().any(|style| {
             style.properties.iter().any(|(name, value)| {
                 ["overflow", "overflow-x", "overflow-y"].contains(&name.as_str())

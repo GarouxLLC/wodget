@@ -155,6 +155,17 @@ pub fn is_valid_ssr_tag(tag: &str) -> bool {
     !FORBIDDEN_TAGS.iter().any(|t| tag.eq_ignore_ascii_case(t))
 }
 
+/// Returns true for reserved host/framework `data-*` attributes that actor
+/// templates must not inject into SSR HTML. The controlled `data-wodget-cid`
+/// attribute is emitted separately from `control_id`.
+fn is_reserved_ssr_attr(name: &str) -> bool {
+    name.eq_ignore_ascii_case("data-wodget")
+        || (name.len() >= 12 && name.as_bytes()[..12].eq_ignore_ascii_case(b"data-wodget-"))
+        || name.eq_ignore_ascii_case("data-actor-root")
+        || name.eq_ignore_ascii_case("data-compartment")
+        || name.eq_ignore_ascii_case("data-ifc-actor")
+}
+
 /// Validates an HTML/SVG attribute name against strict ASCII grammar and
 /// rejects inline `on*` event handler attributes fail-closed.
 pub fn is_valid_ssr_attr_name(name: &str) -> bool {
@@ -694,6 +705,12 @@ fn write_node(
                 if !is_valid_ssr_attr_name(name) {
                     return Err("SSR_INVALID_ATTR".to_owned());
                 }
+                // Omit reserved host/framework attributes (`data-wodget`, `data-wodget-*`,
+                // `data-actor-root`, `data-compartment`, `data-ifc-actor`). The controlled
+                // `data-wodget-cid` attribute is emitted separately from `control_id`.
+                if is_reserved_ssr_attr(name) {
+                    continue;
+                }
                 // Omit compiler-only `native:*` attributes and JS-only `indeterminate`.
                 if (name.len() >= 7 && name.as_bytes()[..7].eq_ignore_ascii_case(b"native:"))
                     || name.eq_ignore_ascii_case("indeterminate")
@@ -763,9 +780,7 @@ fn write_node(
                 w.write_attr("href", formatted);
             }
 
-            if let Some(cid) = control_id.as_deref()
-                && !has_attr_ci(attrs, "data-wodget-cid")
-            {
+            if let Some(cid) = control_id.as_deref() {
                 w.write_attr("data-wodget-cid", cid);
             }
 

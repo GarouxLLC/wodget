@@ -54,17 +54,28 @@ pub fn lex(input: &str) -> Result<Vec<Token>, Diagnostic> {
             }
             continue;
         }
-        let boundary = out.len() >= 2
-            && matches!(
-                out[out.len() - 2].kind,
+        let is_boundary = |idx: usize| {
+            matches!(
+                out[idx].kind,
                 Kind::Symbol('{' | '}' | ';') | Kind::Block(_)
-            );
-        let raw = boundary
-            && out.last().is_some_and(
-                |t: &Token| matches!(&t.kind, Kind::Ident(s) if s == "view" || s == "style"),
-            );
+            )
+        };
+        let raw_view_or_style = out.len() >= 2
+            && is_boundary(out.len() - 2)
+            && matches!(&out[out.len() - 1].kind, Kind::Ident(s) if s == "view" || s == "style");
+        let raw_layout = out.len() >= 3
+            && is_boundary(out.len() - 3)
+            && matches!(&out[out.len() - 2].kind, Kind::Ident(s) if s == "layout")
+            && matches!(&out[out.len() - 1].kind, Kind::Ident(_));
+        let raw_surface_view = out.len() >= 4
+            && is_boundary(out.len() - 4)
+            && matches!(&out[out.len() - 3].kind, Kind::Ident(s) if s == "view")
+            && matches!(&out[out.len() - 2].kind, Kind::Ident(s) if s == "in")
+            && matches!(&out[out.len() - 1].kind, Kind::Ident(_));
+        let raw = raw_view_or_style || raw_layout || raw_surface_view;
         let kind = if c == '{' && raw {
-            let css = matches!(&out.last().unwrap().kind, Kind::Ident(s) if s == "style");
+            let css = raw_view_or_style
+                && matches!(&out.last().unwrap().kind, Kind::Ident(s) if s == "style");
             let mut depth = 1;
             let mut quoted = false;
             let mut quote_char = '"';

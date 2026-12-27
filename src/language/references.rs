@@ -10,7 +10,7 @@ pub(crate) fn uses_syntax(program: &Program) -> bool {
     let mut pending: Vec<_> = program
         .actors
         .iter()
-        .map(|a| a.view.as_slice())
+        .flat_map(Actor::all_views)
         .chain(program.components.iter().map(|c| c.view.as_slice()))
         .collect();
     while let Some(nodes) = pending.pop() {

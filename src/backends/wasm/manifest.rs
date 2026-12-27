@@ -68,6 +68,48 @@ pub struct ArtifactDigest {
     pub sha256: String,
 }
 
+/// Per-actor compiled WASM module reference (P8; omitted when using the shared
+/// interpreter runtime module).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActorModuleRef {
+    pub actor_idx: usize,
+    pub actor_name: String,
+    pub wasm: String,
+    pub sha256: String,
+    pub needs_wir: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wir: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub headless: bool,
+}
+
+/// Named actor surface binding recorded in `manifest.json`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SurfaceManifestEntry {
+    pub slot_id: String,
+    pub actor_idx: usize,
+    pub actor_name: String,
+}
+
+/// Static layout skeleton node recorded in `manifest.json` (`layout_tree`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum LayoutManifestNode {
+    Element {
+        tag: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attrs: Vec<(String, String)>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        children: Vec<LayoutManifestNode>,
+    },
+    Text {
+        text: String,
+    },
+    Slot {
+        slot_id: String,
+    },
+}
+
 /// Relative URLs/paths to the WASM runtime modules and app artifacts.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimeRefs {
@@ -79,6 +121,8 @@ pub struct RuntimeRefs {
     pub dom_shell: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stream_swap: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor_modules: Option<Vec<ActorModuleRef>>,
 }
 
 /// Flow-contract check status and canonical identity recorded in `manifest.json`.
@@ -363,6 +407,12 @@ pub struct WasmManifest {
     pub host_ops: BTreeMap<String, HostOpConfig>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub navigation_routes: Vec<navigation::Plan>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub surfaces: Vec<SurfaceManifestEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub layout_tree: Vec<LayoutManifestNode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout_html: Option<String>,
 }
 
 /// Derived broker configuration and verified effect plans for a checked program.
@@ -2081,6 +2131,176 @@ pub fn build_manifest(
     )
 }
 
+fn lower_layout_nodes(nodes: &[crate::ast::LayoutNode]) -> Vec<LayoutManifestNode> {
+    nodes
+        .iter()
+        .map(|node| match node {
+            crate::ast::LayoutNode::Element {
+                tag,
+                attributes,
+                children,
+                ..
+            } => LayoutManifestNode::Element {
+                tag: tag.clone(),
+                attrs: attributes.clone(),
+                children: lower_layout_nodes(children),
+            },
+            crate::ast::LayoutNode::Text { value, .. } => LayoutManifestNode::Text {
+                text: value.clone(),
+            },
+            crate::ast::LayoutNode::ActorSlot { name, .. } => LayoutManifestNode::Slot {
+                slot_id: name.clone(),
+            },
+        })
+        .collect()
+}
+
+const MAX_LAYOUT_DEPTH: usize = 32;
+const MAX_LAYOUT_NODES: usize = 512;
+const MAX_LAYOUT_SLOTS: usize = 64;
+
+fn is_valid_layout_slot_id(slot_id: &str) -> bool {
+    let bytes = slot_id.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 64
+        && (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
+}
+
+fn is_allowed_layout_tag(tag: &str) -> bool {
+    matches!(
+        tag.to_ascii_lowercase().as_str(),
+        "div"
+            | "section"
+            | "main"
+            | "header"
+            | "footer"
+            | "nav"
+            | "aside"
+            | "article"
+            | "span"
+            | "p"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "ul"
+            | "ol"
+            | "li"
+            | "figure"
+            | "figcaption"
+    )
+}
+
+fn is_allowed_layout_attr(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if lower.is_empty() || lower.len() > 64 {
+        return false;
+    }
+    if matches!(lower.as_str(), "class" | "id" | "role") {
+        return true;
+    }
+    if let Some(suffix) = lower.strip_prefix("aria-") {
+        return !suffix.is_empty()
+            && suffix
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    }
+    if let Some(suffix) = lower.strip_prefix("data-") {
+        if lower == "data-wodget"
+            || lower.starts_with("data-wodget-")
+            || matches!(
+                lower.as_str(),
+                "data-actor-root" | "data-compartment" | "data-ifc-actor"
+            )
+        {
+            return false;
+        }
+        return !suffix.is_empty()
+            && suffix
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_');
+    }
+    false
+}
+
+fn write_layout_html_nodes<'a>(
+    nodes: &'a [LayoutManifestNode],
+    depth: usize,
+    node_count: &mut usize,
+    seen_slots: &mut std::collections::BTreeSet<&'a str>,
+    out: &mut String,
+) {
+    if depth > MAX_LAYOUT_DEPTH {
+        return;
+    }
+    for node in nodes {
+        if *node_count >= MAX_LAYOUT_NODES {
+            return;
+        }
+        *node_count += 1;
+        match node {
+            LayoutManifestNode::Text { text } => {
+                out.push_str(&crate::backends::web::html::escape(text));
+            }
+            LayoutManifestNode::Slot { slot_id } => {
+                if !is_valid_layout_slot_id(slot_id)
+                    || seen_slots.len() >= MAX_LAYOUT_SLOTS
+                    || !seen_slots.insert(slot_id.as_str())
+                {
+                    continue;
+                }
+                out.push_str("<div data-wodget-slot=\"");
+                out.push_str(&crate::backends::web::html::escape(slot_id));
+                out.push_str("\"></div>");
+            }
+            LayoutManifestNode::Element {
+                tag,
+                attrs,
+                children,
+            } => {
+                if !is_allowed_layout_tag(tag) || depth + 1 > MAX_LAYOUT_DEPTH {
+                    continue;
+                }
+                let lower_tag = tag.to_ascii_lowercase();
+                out.push('<');
+                out.push_str(&lower_tag);
+                for (name, value) in attrs {
+                    if !is_allowed_layout_attr(name) {
+                        continue;
+                    }
+                    out.push(' ');
+                    out.push_str(&name.to_ascii_lowercase());
+                    out.push_str("=\"");
+                    out.push_str(&crate::backends::web::html::escape(value));
+                    out.push('"');
+                }
+                out.push('>');
+                write_layout_html_nodes(children, depth + 1, node_count, seen_slots, out);
+                out.push_str("</");
+                out.push_str(&lower_tag);
+                out.push('>');
+            }
+        }
+    }
+}
+
+/// Renders a deterministic, HTML-escaped static layout skeleton string using
+/// only the closed 21-tag structural allowlist, closed attribute allowlist,
+/// strict slot IDs, and bounded depth/node/slot limits, with
+/// `<div data-wodget-slot="<slot_id>"></div>` placeholders.
+pub fn render_layout_html(nodes: &[LayoutManifestNode]) -> String {
+    let mut out = String::new();
+    let mut node_count = 0usize;
+    let mut seen_slots = std::collections::BTreeSet::new();
+    write_layout_html_nodes(nodes, 0, &mut node_count, &mut seen_slots, &mut out);
+    out
+}
+
 /// Builds a complete [`WasmManifest`] deriving `fetch_profile` through
 /// `fetch_profile::build_wasm_report` (including source-pin inventory checks).
 #[allow(clippy::too_many_arguments)]
@@ -2139,6 +2359,19 @@ pub(crate) fn build_manifest_checked(
         .map(WireGrant::from)
         .collect();
 
+    let mut surfaces = Vec::new();
+    for (actor_idx, actor) in checked.ir.actors.iter().enumerate() {
+        for surf in &actor.surfaces {
+            surfaces.push(SurfaceManifestEntry {
+                slot_id: surf.slot.clone(),
+                actor_idx,
+                actor_name: actor.name.clone(),
+            });
+        }
+    }
+    let layout_tree = lower_layout_nodes(&checked.program.layout_nodes);
+    let layout_html = (!layout_tree.is_empty()).then(|| render_layout_html(&layout_tree));
+
     WasmManifest {
         schema_version: MANIFEST_SCHEMA_VERSION,
         target: if embed {
@@ -2179,5 +2412,8 @@ pub(crate) fn build_manifest_checked(
         actor_grants: derived.actor_grants.clone(),
         host_ops: derived.host_ops.clone(),
         navigation_routes: navigation::plans(checked),
+        surfaces,
+        layout_tree,
+        layout_html,
     }
 }

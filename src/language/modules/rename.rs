@@ -506,5 +506,8 @@ fn actor(a: &mut Actor, env: &Bindings, library: bool) -> Result<(), Diagnostic>
     }
     actions(&mut a.actions, env)?;
     nodes(&mut a.view, env, library)?;
+    for surface in &mut a.surfaces {
+        nodes(&mut surface.view, env, library)?;
+    }
     Ok(())
 }

@@ -824,6 +824,8 @@ pub(crate) fn check_bodies(
             || !b.body.reads.is_empty()
             || !b.body.uses.is_empty()
             || !b.body.view.is_empty()
+            || !b.body.surfaces.is_empty()
+            || b.body.headless
             || !b.body.interactions.is_empty()
             || !b.body.references.is_empty()
         {

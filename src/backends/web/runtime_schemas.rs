@@ -425,7 +425,9 @@ pub(super) fn select(checked: &Checked<'_>) -> RuntimeSchemas {
             }
             visitor.visit_statements(&action.body);
         }
-        visitor.visit_nodes(&actor.view);
+        for view in actor.all_views() {
+            visitor.visit_nodes(view);
+        }
     }
     let records = checked
         .schemas

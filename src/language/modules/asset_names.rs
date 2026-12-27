@@ -312,6 +312,9 @@ fn actor(actor: &mut Actor, env: &Bindings, outer: &Locals) {
     }
     actions(&mut actor.actions, env, &locals);
     nodes(&mut actor.view, env, &locals);
+    for surface in &mut actor.surfaces {
+        nodes(&mut surface.view, env, &locals);
+    }
 }
 pub(super) fn program(program: &mut Program, env: &Bindings) {
     if !env.values().any(|s| s.kind == Kind::Asset) {

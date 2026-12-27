@@ -5,7 +5,14 @@ fn actor_declaration_limit_has_real_app_headroom_and_rejects_overflow() {
     let source = format!(
         "app \"actors\" {{layout workspace;{}}}",
         (0..check::MAX_ACTORS)
-            .map(|i| format!("actor a{i} {{view{{<p>Local</p>}}}}"))
+            .map(|i| {
+                if i >= 1023 {
+                    // MAX_SLOTS caps visual surfaces at 1023; actors beyond 1023 are headless.
+                    format!("headless actor a{i} {{}}")
+                } else {
+                    format!("actor a{i} {{view{{<p>Local</p>}}}}")
+                }
+            })
             .collect::<String>()
     );
     let mut program = parser::parse(&source).unwrap();

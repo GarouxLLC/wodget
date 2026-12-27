@@ -48,7 +48,7 @@ function focusDrain(a){
    const meta=referenceMeta(a,job.ticket.reference),target=meta.state.aliases.get(meta)||meta,m=meta.state.mounted.get(target);
    if(m){
      const r=m.facts.node;
-     if(!r.live||!r.lifetime.live||!a.root.contains(r.el)){job.finish(focusOk('not_mounted'));return;}
+     if(!r.live||!r.lifetime.live||!actorOwns(a,r.el)){job.finish(focusOk('not_mounted'));return;}
      Object.assign(m.facts,referencePresentationReader()(r));
    }
    const modal=modalStack.findLast(r=>r.live&&r.el.isConnected&&r.el.open&&r.el.matches(':modal'))??null;

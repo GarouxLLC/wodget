@@ -180,7 +180,9 @@ pub fn source(text: &str) -> Result<Outcome, Diagnostic> {
     // A native link took only a public destination, whatever its capability
     // accepted. A link is admitted only in the view of an actor.
     for actor in &unit.program.actors {
-        links(&actor.view, &mut report.former_gates);
+        for view in actor.all_views() {
+            links(view, &mut report.former_gates);
+        }
     }
     report
         .former_gates

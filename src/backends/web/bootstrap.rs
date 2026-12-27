@@ -6,7 +6,7 @@ function startActor(initialConfig,existingFrame=null){
  const container=document.createElement('div');container.dataset.compartment=config.name;
  const owner=lifetime();const a={config,initialConfig,instances:new Map(),nextInstances:null,lifetime:owner,viewLifetime:lifetime(owner),root:container,live:true,dirtyView:false,dirtyResources:new Set(Object.keys(config.resources)),rendering:false,versions:new Map(),executions:owner.executions,message:'Ready.',resources:{},actions:{},mounted:false};
  initBehaviorScopes(a);
- for(const name of Object.keys(config.resources))a.resources[name]=queryCell(a);owner.cleanup.add(()=>{for(const r of Object.values(a.resources))queryRetire(r,true);clearRecovery(a);});
+ for(const name of Object.keys(config.resources))a.resources[name]=queryCell(a);owner.cleanup.add(()=>{for(const r of Object.values(a.resources))queryRetire(r,true);a.errorElement?.remove();a.errorElement=null;clearRecovery(a);});
  for(const name of Object.keys(config.actions))a.actions[name]={pending:false,error:null,active:new Set(),queue:[],generation:0};
  actors.set(config.name,a);const api=apiFor(a);const compartment=new Compartment({api});a.instance=compartment.evaluate(config.code);
  if(Object.values(a.instance.probe()).some(v=>v!=='undefined'))fail('SES_AMBIENT_AUTHORITY');

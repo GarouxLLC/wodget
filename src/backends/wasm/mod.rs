@@ -22,13 +22,16 @@ pub use bundle::{
     emit_stream_swap_mjs, emit_stream_swap_mjs_with_options, escape_json_for_html_script,
 };
 pub use dom_shell::DomShellFeatures;
-pub use ir_encode::{WIR_MAGIC, WIR_VERSION, encode_checked, encode_program, encode_wir};
+pub use ir_encode::{
+    WIR_LAYOUT_VERSION, WIR_MAGIC, WIR_VERSION, encode_checked, encode_program, encode_wir,
+};
 pub use manifest::{
-    ActorGrantEntry, ArtifactDigest, CapabilityBindingEntry, CapabilityManifest, DerivedBroker,
-    FlowContractManifest, HostOpConfig, MANIFEST_SCHEMA_VERSION, NeutralResponseCompletion,
-    NeutralResponseRule, NeutralStreamLimits, QueryParamSpec, RouteRule, RuntimeRefs, WasmManifest,
-    WireBodyPlan, WireFieldRule, WireGrant, WireParamMapping, WirePlan, WireRequestPlan,
-    WireResponseRule, derive_broker, derive_broker_with_neutral,
+    ActorGrantEntry, ActorModuleRef, ArtifactDigest, CapabilityBindingEntry, CapabilityManifest,
+    DerivedBroker, FlowContractManifest, HostOpConfig, LayoutManifestNode, MANIFEST_SCHEMA_VERSION,
+    NeutralResponseCompletion, NeutralResponseRule, NeutralStreamLimits, QueryParamSpec, RouteRule,
+    RuntimeRefs, SurfaceManifestEntry, WasmManifest, WireBodyPlan, WireFieldRule, WireGrant,
+    WireParamMapping, WirePlan, WireRequestPlan, WireResponseRule, derive_broker,
+    derive_broker_with_neutral, render_layout_html,
 };
 
 use crate::{

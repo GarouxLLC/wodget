@@ -268,7 +268,10 @@ fn nodes_have_svg(nodes: &[crate::ir::Node]) -> bool {
 }
 
 pub(super) fn has_svg(program: &crate::ir::Program) -> bool {
-    program.actors.iter().any(|a| nodes_have_svg(&a.view))
+    program
+        .actors
+        .iter()
+        .any(|a| a.all_views().any(nodes_have_svg))
 }
 
 /// Feature-gate SVG presentation runtime helpers so non-SVG bundles stay byte-stable.

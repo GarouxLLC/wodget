@@ -49,6 +49,8 @@ fn empty_actor(name: &str) -> Actor {
         interactions: vec![],
         actions: vec![],
         view: vec![],
+        headless: false,
+        surfaces: vec![],
     }
 }
 

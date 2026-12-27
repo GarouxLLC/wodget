@@ -85,7 +85,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use wodget::wasm::{CapabilityBindingEntry, NeutralResponseRule, RouteRule};
+use wodget::wasm::{CapabilityBindingEntry, NeutralResponseRule, RouteRule, WasmManifest};
 
 const DEFAULT_MAX_ASYNC_CONCURRENCY: usize = 16;
 
@@ -2789,6 +2789,7 @@ enum DriverEvent {
 
 async fn flush_async_update_chunk<O: AsyncSsrOutput + ?Sized>(
     output: &mut O,
+    manifest: &WasmManifest,
     dom_prefix: &str,
     chunks: &[SsrChunk],
     replay_entries: &[ReplayEntry],
@@ -2797,7 +2798,8 @@ async fn flush_async_update_chunk<O: AsyncSsrOutput + ?Sized>(
     if chunks.is_empty() && replay_entries.is_empty() {
         return Ok(0);
     }
-    let (out, replay_bytes) = format_update_chunk_string(dom_prefix, chunks, replay_entries)?;
+    let (out, replay_bytes) =
+        format_update_chunk_string(manifest, dom_prefix, chunks, replay_entries)?;
     let out_len = out.len();
     output.write_chunk(out.into_bytes()).await?;
     output.flush().await?;
@@ -3076,7 +3078,7 @@ where
         &resolved_page,
         &resolved_csp,
         &mount_frame.chunks,
-    );
+    )?;
     let shell_len = shell_html.len();
     report.shell_prep_us = render_start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
     output.write_chunk(shell_html.into_bytes()).await?;
@@ -3829,6 +3831,7 @@ where
         if !sync_chunks.is_empty() || !sync_replays.is_empty() {
             match flush_async_update_chunk(
                 output,
+                &bundle.manifest,
                 &base_req.dom_prefix,
                 &sync_chunks,
                 &sync_replays,
@@ -4098,6 +4101,7 @@ where
                                 report.queries_failed += 1;
                                 match flush_async_update_chunk(
                                     output,
+                                    &bundle.manifest,
                                     &base_req.dom_prefix,
                                     &frame.chunks,
                                     &[replay],
@@ -4175,6 +4179,7 @@ where
                             )?;
                             match flush_async_update_chunk(
                                 output,
+                                &bundle.manifest,
                                 &base_req.dom_prefix,
                                 &denied_chunks,
                                 &denied_replays,
@@ -4206,6 +4211,7 @@ where
                             report.queries_completed += 1;
                             match flush_async_update_chunk(
                                 output,
+                                &bundle.manifest,
                                 &base_req.dom_prefix,
                                 &frame.chunks,
                                 &[replay],
@@ -4256,6 +4262,7 @@ where
                                 report.queries_failed += 1;
                                 match flush_async_update_chunk(
                                     output,
+                                    &bundle.manifest,
                                     &base_req.dom_prefix,
                                     &frame.chunks,
                                     &[err_replay],
@@ -4325,6 +4332,7 @@ where
                                 report.queries_failed += 1;
                                 match flush_async_update_chunk(
                                     output,
+                                    &bundle.manifest,
                                     &base_req.dom_prefix,
                                     &frame.chunks,
                                     &[replay],
@@ -4402,6 +4410,7 @@ where
                             )?;
                             match flush_async_update_chunk(
                                 output,
+                                &bundle.manifest,
                                 &base_req.dom_prefix,
                                 &denied_chunks,
                                 &denied_replays,
@@ -4437,6 +4446,7 @@ where
                             report.queries_completed += 1;
                             match flush_async_update_chunk(
                                 output,
+                                &bundle.manifest,
                                 &base_req.dom_prefix,
                                 &frame.chunks,
                                 &[replay],
@@ -4487,6 +4497,7 @@ where
                                 report.queries_failed += 1;
                                 match flush_async_update_chunk(
                                     output,
+                                    &bundle.manifest,
                                     &base_req.dom_prefix,
                                     &frame.chunks,
                                     &[err_replay],
@@ -4545,6 +4556,7 @@ where
                             report.queries_failed += 1;
                             match flush_async_update_chunk(
                                 output,
+                                &bundle.manifest,
                                 &base_req.dom_prefix,
                                 &frame.chunks,
                                 &[replay],

@@ -135,13 +135,19 @@ fn tokens(
             out.space();
             out.write("{");
             out.depth += 1;
-            let indent_close = if previous == "view" {
-                template::format(body, out)?
-            } else {
+            let is_style = i >= 2
+                && matches!(
+                    tokens[i - 2].kind,
+                    Kind::Symbol('{' | '}' | ';') | Kind::Block(_)
+                )
+                && matches!(&tokens[i - 1].kind, Kind::Ident(s) if s == "style");
+            let indent_close = if is_style {
                 out.newline();
                 style::format(body, out);
                 out.newline();
                 true
+            } else {
+                template::format(body, out)?
             };
             out.depth -= 1;
             if indent_close {

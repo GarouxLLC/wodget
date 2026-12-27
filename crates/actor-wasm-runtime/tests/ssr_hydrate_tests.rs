@@ -54,6 +54,8 @@ fn empty_actor(name: &str) -> Actor {
         interactions: vec![],
         actions: vec![],
         view: vec![],
+        headless: false,
+        surfaces: vec![],
     }
 }
 
@@ -348,7 +350,8 @@ fn verify_hydration_binds_against_html(actor_htmls: &[(u32, &str, &str)], patche
             PatchOp::CreateElement { .. }
             | PatchOp::CreateText { .. }
             | PatchOp::InsertChild { .. }
-            | PatchOp::MountRoot { .. } => {
+            | PatchOp::MountRoot { .. }
+            | PatchOp::MountSlotRoot { .. } => {
                 panic!("hydration frame must not emit DOM creation/insertion op: {patch:?}");
             }
             _ => {}

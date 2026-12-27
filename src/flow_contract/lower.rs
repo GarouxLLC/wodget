@@ -4639,7 +4639,9 @@ pub fn lower(inputs: &super::analysis::Inputs<'_>, max_edges: usize) -> Lowered 
     // moves or a captured pointer in one actor decides the events of every
     // other.
     for actor in &program.actors {
-        lower.layers(&actor.name, &actor.view);
+        for view in actor.all_views() {
+            lower.layers(&actor.name, view);
+        }
         if actor
             .uses
             .iter()
@@ -4657,7 +4659,7 @@ pub fn lower(inputs: &super::analysis::Inputs<'_>, max_edges: usize) -> Lowered 
             break;
         }
         let actor_sym = lower.sym(&actor.name);
-        if lower.tells_apart(&actor.view) {
+        if actor.all_views().any(|view| lower.tells_apart(view)) {
             lower.apart.insert(actor_sym);
         }
         let env = Env::default();
@@ -4682,7 +4684,9 @@ pub fn lower(inputs: &super::analysis::Inputs<'_>, max_edges: usize) -> Lowered 
         } else {
             Val::new()
         };
-        lower.view(actor, &env, &layout, &actor.view);
+        for view in actor.all_views() {
+            lower.view(actor, &env, &layout, view);
+        }
         // After the view, which says what each interaction's roles hold.
         for interaction in &actor.interactions {
             lower.interaction(actor, interaction);

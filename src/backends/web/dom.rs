@@ -9,6 +9,8 @@ function render(a){
  catch(e){rejectView(a,e);}
 }
 function setStatus(a,m){a.message=m;if(uix&&a.degraded)return;for(const el of a.root.querySelectorAll('[data-runtime-status]'))el.textContent=m;}
+function actorRoots(a){return a?.roots?[...a.roots.values()]:a?.root?[a.root]:[];}
+function actorOwns(a,el){return !!el&&actorRoots(a).some(r=>r.contains(el));}
 function localId(a,id,scope){return "#,$prefix,r#"'lab-'+a.config.name.length+'-'+a.config.name+'-'+(scope?scope+'-':'')+id;}
 function flat(records){return records.flatMap(r=>r.el?[r.el]:[r.start,...flat(r.children),r.end]);}
 function dispose(r){

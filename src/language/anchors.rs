@@ -85,7 +85,9 @@ pub(crate) fn editor_selection(nodes: &[crate::ir::Node]) -> bool {
 
 /// Diagnose unconditional actor-reference cycles statically. Conditional,
 /// keyed and component alias relationships receive the same check at preflight.
-pub(crate) fn validate_cycles(nodes: &[crate::ir::Node]) -> Result<(), crate::Diagnostic> {
+pub(crate) fn validate_cycles<'a>(
+    views: impl IntoIterator<Item = &'a [crate::ir::Node]>,
+) -> Result<(), crate::Diagnostic> {
     use crate::ir::{Expr, ExprKind, Node};
     use std::collections::{BTreeMap, BTreeSet};
     fn reference(e: &Expr) -> Option<usize> {
@@ -147,7 +149,9 @@ pub(crate) fn validate_cycles(nodes: &[crate::ir::Node]) -> Result<(), crate::Di
     }
     let mut popups = Vec::new();
     let mut attached = BTreeMap::new();
-    walk(nodes, &[], &mut popups, &mut attached);
+    for nodes in views {
+        walk(nodes, &[], &mut popups, &mut attached);
+    }
     let edges: Vec<_> = popups
         .iter()
         .map(|(_, r, parents)| {

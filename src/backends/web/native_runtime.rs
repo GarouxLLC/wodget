@@ -7,7 +7,7 @@ function nativeValidationFocus(a,el){
  // focus/blur effects, including effects in a different actor.
  if(focusManaged(a)){
    if(a.focusPending||a.focusCommitting||a.focusRecovering)return;
-   try{if(!focusHostEligible(a,el))return;}catch{a.root.dataset.referenceDiagnostic='validation_focus_failed';return;}
+   try{if(!focusHostEligible(a,el))return;}catch{if(a.root)a.root.dataset.referenceDiagnostic='validation_focus_failed';return;}
  }
  nativeFocusDepth++;try{el?.focus();}finally{nativeFocusDepth--;}
 }
@@ -132,10 +132,11 @@ function nativePlan(nodes,v,parent=null,interactive=false,context={component:'ac
 }
 function nativeSync(a){
  if(!uix)return;
- const groups=new Map();
- for(const el of a.root.querySelectorAll('input[type=radio]')){
+ const groups=new Map(),roots=actorRoots(a);
+ for(const [si,root]of roots.entries())for(const el of root.querySelectorAll('input[type=radio]')){
   const c=controlStates.get(el),r=c?.record;if(!r)continue;
-  const name='lab-radio-'+r.lifetime.nativeComponent+'-'+r.lifetime.nativeForm+'-'+r.n.attrs.group;
+  const scopePrefix=a.roots?'s'+si+'-':'';
+  const name='lab-radio-'+scopePrefix+r.lifetime.nativeComponent+'-'+r.lifetime.nativeForm+'-'+r.n.attrs.group;
   el.name=name;let group=groups.get(name);if(!group){group=[];groups.set(name,group);}group.push(r);
  }
  for(const group of groups.values()){
@@ -143,7 +144,7 @@ function nativeSync(a){
   const found=selected!==null&&group.some(r=>r.v[r.n.dynamic.option]===selected);
   for(const r of group){const c=controlStates.get(r.el);c.model=selected;c.option=r.v[r.n.dynamic.option];r.el.checked=found&&c.option===selected;r.el.dataset.selectionMissing=String(selected!==null&&!found);}
  }
- for(const el of a.root.querySelectorAll('select')){
+ for(const root of roots)for(const el of root.querySelectorAll('select')){
   const r=nativeRecords.get(el);if(!r)continue;const b=r.n.binding||{type:'text',slot:r.n.dynamic.value};
   const value=r.v[b.slot],list=!!b.type.list,selected=list?value:[value],keys=[];
   for(const [i,option]of Array.from(el.options).entries()){

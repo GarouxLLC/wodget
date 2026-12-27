@@ -1,0 +1,371 @@
+app "Layout slots workspace" {
+  layout workspace {
+    <div class="console" role="application" aria-label="Operations console">
+      <header class="topbar">
+        <div class="brand">
+          <p class="eyebrow">Static layout shell</p>
+          <h1 class="brand-title">Operations console</h1>
+        </div>
+        <div class="topbar-slot">
+          <actor-slot name="topbar_controls" />
+        </div>
+      </header>
+      <div class="workspace-grid">
+        <aside class="sidebar" aria-label="Triage workbench">
+          <actor-slot name="triage_workbench" />
+        </aside>
+        <main class="stage" aria-label="Public status board">
+          <actor-slot name="public_bulletin" />
+        </main>
+      </div>
+      <footer class="shell-footer">
+        <p class="footer-note">Static layout HTML flushes once. Actor triage renders into two slots (topbar_controls and triage_workbench), public_screen owns public_bulletin, and headless actor audit_digest runs with zero DOM slots.</p>
+      </footer>
+    </div>
+  }
+  style {
+    .console {
+      max-width: 920px;
+      margin: 24px auto;
+      padding: 0 18px 28px;
+      font-family: system-ui, sans-serif;
+      color: #262b26;
+    }
+    .topbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      padding: 16px 20px;
+      margin-bottom: 18px;
+      background: #ffffff;
+      border: 1px solid #dde3dc;
+      border-radius: 12px;
+      box-shadow: 0 1px 3px #262b2614;
+    }
+    .eyebrow {
+      margin: 0 0 2px;
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: #0f5f54;
+    }
+    .brand-title {
+      margin: 0;
+      font-size: 20px;
+      font-weight: 700;
+      color: #262b26;
+    }
+    .topbar-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+    }
+    .workspace-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 18px;
+      align-items: start;
+    }
+    @media (max-width: 720px) {
+      .workspace-grid {
+        grid-template-columns: 1fr;
+      }
+    }
+    .card {
+      padding: 20px 22px;
+      background: #ffffff;
+      border: 1px solid #dde3dc;
+      border-top: 3px solid #5a2fd0;
+      border-radius: 12px;
+      box-shadow: 0 1px 3px #262b2614;
+    }
+    .card-public {
+      border-top-color: #12786a;
+    }
+    .card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 14px;
+    }
+    .card-title {
+      margin: 0;
+      font-size: 17px;
+      font-weight: 600;
+    }
+    .slot-tag {
+      padding: 2px 9px;
+      border-radius: 999px;
+      font-size: 11.5px;
+      font-weight: 600;
+      background: #f1ecfc;
+      color: #5a2fd0;
+    }
+    .slot-tag-public {
+      background: #dff2ee;
+      color: #0f5f54;
+    }
+    .pill {
+      display: inline-block;
+      padding: 4px 11px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      background: #dff2ee;
+      color: #0f5f54;
+    }
+    .pill-advisory {
+      background: #f5eedd;
+      color: #7a5a17;
+    }
+    .pill-critical {
+      background: #fde8e8;
+      color: #9b1c1c;
+    }
+    .count-chip {
+      font-size: 12.5px;
+      color: #5e6b57;
+    }
+    .group {
+      padding-top: 12px;
+      margin-top: 12px;
+      border-top: 1px solid #edf0ed;
+    }
+    .label {
+      display: block;
+      font-size: 13px;
+      font-weight: 600;
+      margin-bottom: 4px;
+    }
+    .hint {
+      margin: 0 0 8px;
+      font-size: 12.5px;
+      color: #5e6b57;
+    }
+    .input {
+      display: block;
+      width: 100%;
+      box-sizing: border-box;
+      padding: 8px 11px;
+      margin-bottom: 8px;
+      border: 1px solid #c8d1c6;
+      border-radius: 8px;
+      background: #fafbfa;
+      font-size: 14px;
+    }
+    .btn-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 6px;
+    }
+    .btn {
+      padding: 7px 13px;
+      border: 1px solid #c8d1c6;
+      border-radius: 7px;
+      font-size: 13px;
+      font-weight: 600;
+      color: #262b26;
+      background: #f4f6f4;
+      cursor: pointer;
+    }
+    .btn:hover {
+      background: #e9eee8;
+    }
+    .btn-active {
+      border-color: #5a2fd0;
+      background: #f1ecfc;
+      color: #5a2fd0;
+    }
+    .btn-primary {
+      border: 0;
+      color: #ffffff;
+      background: #0f5f54;
+    }
+    .btn-primary:hover {
+      background: #12786a;
+    }
+    .btn-subtle {
+      padding: 6px 11px;
+      font-size: 12.5px;
+    }
+    .bulletin-box {
+      padding: 16px 18px;
+      border-radius: 9px;
+      background: #f4f6f4;
+      border: 1px solid #dde3dc;
+      border-left: 4px solid #12786a;
+    }
+    .bulletin-message {
+      margin: 10px 0 8px;
+      font-size: 15.5px;
+      font-weight: 500;
+      color: #262b26;
+    }
+    .bulletin-meta {
+      margin: 0;
+      font-size: 12.5px;
+      color: #5e6b57;
+    }
+    .boundary-list {
+      margin: 14px 0 0;
+      padding-left: 18px;
+      font-size: 13px;
+      color: #4a5547;
+    }
+    .boundary-item {
+      margin-bottom: 6px;
+    }
+    .mono {
+      font-family: ui-monospace, monospace;
+      font-size: 12px;
+      padding: 1px 5px;
+      border-radius: 4px;
+      background: #edf0ed;
+      color: #262b26;
+    }
+    .shell-footer {
+      margin-top: 18px;
+      padding: 12px 16px;
+      border-radius: 10px;
+      background: #f4f6f4;
+      border: 1px solid #dde3dc;
+    }
+    .footer-note {
+      margin: 0;
+      font-size: 12.5px;
+      color: #5e6b57;
+    }
+  }
+  data bulletin {
+    severity: text = "Normal";
+    message: text = "All regional services operating normally.";
+    revision: number = 1;
+  }
+  capability post_bulletin writes bulletin.message;
+  capability set_severity writes bulletin.severity;
+  capability bump_revision writes bulletin.revision;
+  component SeverityPill {
+    prop level: text;
+    view {
+      {#if level == "Critical"}
+        <span class="pill pill-critical">Critical</span>
+      {:else}
+        {#if level == "Advisory"}
+          <span class="pill pill-advisory">Advisory</span>
+        {:else}
+          <span class="pill">Normal</span>
+        {/if}
+      {/if}
+    }
+  }
+  headless actor audit_digest {
+    reads bulletin;
+    derive is_escalated: bool = bulletin.severity == "Critical";
+    derive summary_line: text = "[" + bulletin.severity + "] rev " + text(bulletin.revision) + ": " + bulletin.message;
+  }
+  actor triage {
+    uses post_bulletin,
+    set_severity,
+    bump_revision;
+    state severity: text = "Normal";
+    state internal_note: text = "";
+    state public_summary: text = "All regional services operating normally.";
+    state published_count: number = 1;
+    derive draft_label: text = "Draft: " + severity;
+    action choose_normal() {
+      set severity = "Normal";
+    }
+    action choose_advisory() {
+      set severity = "Advisory";
+    }
+    action choose_critical() {
+      set severity = "Critical";
+    }
+    action reset_draft() {
+      set severity = "Normal";
+      set internal_note = "";
+      set public_summary = "All regional services operating normally.";
+    }
+    action publish() {
+      set published_count = published_count + 1;
+      invoke set_severity(severity);
+      invoke post_bulletin(public_summary);
+      invoke bump_revision(published_count);
+    }
+    view in topbar_controls {
+      <div class="topbar-bar">
+        <SeverityPill level={severity}></SeverityPill>
+        <span class="count-chip">{draft_label} · published {published_count}</span>
+        <button class="btn btn-subtle" on:click={reset_draft()}>Reset draft</button>
+      </div>
+    }
+    view in triage_workbench {
+      <section class="card">
+        <div class="card-head">
+          <h2 class="card-title">Operator triage</h2>
+          <span class="slot-tag">actor: triage</span>
+        </div>
+        <p class="hint">This single actor renders into both <span class="mono">topbar_controls</span> and <span class="mono">triage_workbench</span> with one shared state boundary.</p>
+        <div>
+          <span class="label">Severity level</span>
+          <div class="btn-row">
+            <button class="btn" on:click={choose_normal()}>Normal</button>
+            <button class="btn" on:click={choose_advisory()}>Advisory</button>
+            <button class="btn" on:click={choose_critical()}>Critical</button>
+          </div>
+        </div>
+        <div class="group">
+          <label class="label" for="internal-note">Internal investigation note</label>
+          <p class="hint">Local to actor triage. The flow contract forbids this text from reaching post_bulletin.</p>
+          <input
+            class="input"
+            id="internal-note"
+            input="internal_note"
+            bind:value={internal_note}
+            placeholder="e.g. suspect node-04 auth token rotation"
+          >
+        </div>
+        <div class="group">
+          <label class="label" for="public-summary">Public status message</label>
+          <p class="hint">Published to the shared bulletin store shown in public_bulletin.</p>
+          <input
+            class="input"
+            id="public-summary"
+            input="public_summary"
+            bind:value={public_summary}
+          >
+          <div class="btn-row">
+            <button class="btn btn-primary" on:click={publish()}>Publish bulletin</button>
+          </div>
+        </div>
+      </section>
+    }
+  }
+  actor public_screen {
+    reads bulletin;
+    view in public_bulletin {
+      <section class="card card-public">
+        <div class="card-head">
+          <h2 class="card-title">Public status screen</h2>
+          <span class="slot-tag slot-tag-public">actor: public_screen</span>
+        </div>
+        <div class="bulletin-box">
+          <SeverityPill level={bulletin.severity}></SeverityPill>
+          <p class="bulletin-message">{bulletin.message}</p>
+          <p class="bulletin-meta">Shared store revision #{bulletin.revision}</p>
+        </div>
+        <ul class="boundary-list">
+          <li class="boundary-item">Mounted into slot <span class="mono">public_bulletin</span> by the static layout shell.</li>
+          <li class="boundary-item">May read <span class="mono">bulletin</span> only — no access to <span class="mono">triage</span> local state or <span class="mono">internal_note</span>.</li>
+          <li class="boundary-item">Try passing <span class="mono">internal_note</span> to <span class="mono">post_bulletin()</span> in <span class="mono">publish()</span> to trigger a flow-contract violation.</li>
+        </ul>
+      </section>
+    }
+  }
+}
