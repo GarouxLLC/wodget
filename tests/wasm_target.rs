@@ -2424,10 +2424,14 @@ app "WIR v5 TypeSpec & AssetBase" {
     assert!(shell_code.contains("recordError('actor_deliver_error'"));
     assert!(
         shell_code.contains(
+            "resolveResourceUrl(hostEnv.wir || (primaryActorModRef && primaryActorModRef.wir) || runtimeRefs.wir || './app.wir', assetBase, allowedAssetOrigins)"
+        ) || shell_code.contains(
             "resolveResourceUrl(hostEnv.wir || runtimeRefs.wir || './app.wir', assetBase, allowedAssetOrigins)"
         )
     );
-    assert!(shell_code.contains("resolveResourceUrl(hostEnv.actorWasm || runtimeRefs.actor_wasm || './actor_wasm_runtime.wasm', assetBase, allowedAssetOrigins)"));
+    assert!(
+        shell_code.contains("resolveResourceUrl(actorWasmRef, assetBase, allowedAssetOrigins)")
+    );
     assert!(shell_code.contains("resolveResourceUrl(hostEnv.brokerWasm || runtimeRefs.broker_wasm || './fetch_broker_wasm.wasm', assetBase, allowedAssetOrigins)"));
     assert!(shell_code.contains("resolveResourceUrl(capUrl, assetBase, allowedAssetOrigins)"));
 }
@@ -4190,7 +4194,8 @@ fn pass3_finding_5_wire_v2_delivers_raw_json_via_deliver_tagged_json_without_js_
         .find("function deliverTaggedJson(id, variant, rawJson)")
         .expect("deliverTaggedJson helper");
     let fn_body = &shell_code[fn_start..(fn_start + 700).min(shell_code.len())];
-    assert!(fn_body.contains("dw.u32(id);"));
+    assert!(fn_body.contains("const target = resolveEffectTarget(id);"));
+    assert!(fn_body.contains("dw.u32(target.localId);"));
     assert!(fn_body.contains("dw.str(tagStr);"));
     assert!(fn_body.contains("dw.str(text);"));
     assert!(fn_body.contains("'actor_deliver_tagged_response'"));
