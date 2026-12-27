@@ -39,10 +39,11 @@ use actor_broker_checked::relay::{InvalidationEdge, RelayEdge, StoreReadGrant, S
 use actor_broker_checked::ssr_mediation::{
     EffectDisposition as VerifiedEffectDisposition, ReplayErrorAction, ReplayErrorClass,
     SsrEffectDecision, SsrOpKind, admit_forward_header as verified_admit_forward_header,
-    admit_ssr_replay_store_entry as verified_admit_ssr_replay_store_entry,
+    admit_ssr_replay_store_entry_sorted_counted as verified_admit_ssr_replay_store_entry_sorted_counted,
     can_transition_disposition as verified_can_transition_disposition,
     classify_replay_error as verified_classify_replay_error,
     classify_ssr_effect as verified_classify_ssr_effect,
+    is_sorted_read_grants_exec as verified_is_sorted_read_grants_exec,
     is_terminal_disposition as verified_is_terminal_disposition,
 };
 use actor_wasm_runtime::{
@@ -405,7 +406,7 @@ impl PreparedBundle {
         let deployment_digest = compute_deployment_digest(&bundle);
         let (broker_init_bytes, broker_check_plan_bytes) = pre_encode_broker_startup(&bundle);
         let broker_init_relays_bytes = pre_encode_broker_relays(&bundle)?;
-        let relay_meta = build_relay_runtime_meta(&bundle).map(Arc::new);
+        let relay_meta = build_relay_runtime_meta(&bundle)?.map(Arc::new);
         let runtime_profile = match bundle.manifest.value_profile {
             ValueProfile::Complete => RuntimeValueProfile::Complete,
             ValueProfile::Bounded => RuntimeValueProfile::Bounded,
@@ -2414,13 +2415,76 @@ fn normalize_manifest_base_path(manifest: &mut WasmManifest) -> io::Result<()> {
 }
 
 impl SsrBundle {
-    /// Loads a compiled Wodget WASM bundle directory from disk.
+    /// Loads a compiled Wodget WASM bundle directory from disk in one
+    /// generation-consistent locked snapshot.
+    ///
+    /// Acquires [`wodget::wasm::acquire_bundle_read_lock`] across the entire
+    /// disk read (reading `manifest.json`, `.wir`, `.css`, `dom-shell.mjs`,
+    /// `stream-swap.mjs`, `.wasm`, and assets from one consistent generation)
+    /// and releases the lock before returning.
     ///
     /// Supports both Option A bundles (`manifest.runtime.wir = Some("./app.wir")`)
     /// and Option B AOT bundles (`manifest.runtime.wir = None`).
     pub fn load_from_dir(dir: &Path) -> io::Result<Self> {
         let root = dir.canonicalize()?;
-        let manifest_bytes = read_regular_bounded(&root, "manifest.json", MAX_MANIFEST_BYTES)?;
+        let _bundle_lock = wodget::wasm::acquire_bundle_read_lock(&root)?;
+        // Finding 1: for managed bundles (`.wodget-generations/state.json`
+        // present), the committed generation snapshot is strictly authoritative
+        // so HTTP and SSR readers consume one consistent generation and never
+        // observe mixed flat files during a crash or rebuild. Flat-only / legacy
+        // deployments without generation state continue reading from `root`.
+        enum SsrSource {
+            Archive(wodget::wasm::GenerationArchive),
+            Directory(std::path::PathBuf),
+        }
+        let (source, pending_cleanup_paths): (SsrSource, BTreeSet<String>) = if let Some(state) =
+            wodget::wasm::read_generation_state(&root)?
+        {
+            let src = match wodget::wasm::open_generation_archive(&root, &state.active_generation) {
+                Ok(arch) => SsrSource::Archive(arch),
+                Err(arch_err) => {
+                    match wodget::wasm::resolve_generation_dir(&root, &state.active_generation) {
+                        Ok(gen_dir) => SsrSource::Directory(gen_dir),
+                        Err(_) => return Err(arch_err),
+                    }
+                }
+            };
+            (
+                src,
+                state
+                    .pending_cleanup
+                    .into_iter()
+                    .map(|entry| entry.path)
+                    .collect(),
+            )
+        } else {
+            (SsrSource::Directory(root.clone()), BTreeSet::new())
+        };
+
+        let read_src_bounded = |rel: &str, max_bytes: usize| -> io::Result<Vec<u8>> {
+            match &source {
+                SsrSource::Archive(arch) => {
+                    let clean = rel.trim_start_matches("./");
+                    arch.read_entry(clean, max_bytes)?.ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::NotFound,
+                            format!("committed generation missing `{clean}`"),
+                        )
+                    })
+                }
+                SsrSource::Directory(base_dir) => read_regular_bounded(base_dir, rel, max_bytes),
+            }
+        };
+        let src_has_file = |rel: &str| -> bool {
+            match &source {
+                SsrSource::Archive(arch) => arch
+                    .index
+                    .entries
+                    .contains_key(rel.trim_start_matches("./")),
+                SsrSource::Directory(base_dir) => is_regular_non_symlink(&base_dir.join(rel)),
+            }
+        };
+        let manifest_bytes = read_src_bounded("manifest.json", MAX_MANIFEST_BYTES)?;
         let manifest_json = String::from_utf8(manifest_bytes).map_err(|e| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -2451,7 +2515,7 @@ impl SsrBundle {
 
         let wir_bytes = match manifest.runtime.wir.as_deref() {
             Some(rel) => {
-                let bytes = read_regular_bounded(&root, rel, MAX_ASSET_BYTES)?;
+                let bytes = read_src_bounded(rel, MAX_ASSET_BYTES)?;
                 validate_wir_header(&bytes, manifest.value_profile)?;
                 Some(bytes)
             }
@@ -2463,7 +2527,7 @@ impl SsrBundle {
         } else {
             manifest.runtime.css.as_str()
         };
-        let app_css = String::from_utf8(read_regular_bounded(&root, css_rel, MAX_ASSET_BYTES)?)
+        let app_css = String::from_utf8(read_src_bounded(css_rel, MAX_ASSET_BYTES)?)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
         let shell_rel = if manifest.runtime.dom_shell.is_empty() {
@@ -2471,18 +2535,20 @@ impl SsrBundle {
         } else {
             manifest.runtime.dom_shell.as_str()
         };
-        let dom_shell_mjs =
-            String::from_utf8(read_regular_bounded(&root, shell_rel, MAX_ASSET_BYTES)?)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let dom_shell_mjs = String::from_utf8(read_src_bounded(shell_rel, MAX_ASSET_BYTES)?)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
         let stream_swap_mjs = if let Some(rel) = manifest.runtime.stream_swap.as_deref() {
-            let bytes = read_regular_bounded(&root, rel, MAX_ASSET_BYTES)?;
+            let bytes = read_src_bounded(rel, MAX_ASSET_BYTES)?;
             Some(
                 String::from_utf8(bytes)
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
             )
-        } else if is_regular_non_symlink(&root.join("stream-swap.mjs")) {
-            let bytes = read_regular_bounded(&root, "stream-swap.mjs", MAX_ASSET_BYTES)?;
+        } else if manifest.published_files.is_empty()
+            && !pending_cleanup_paths.contains("stream-swap.mjs")
+            && src_has_file("stream-swap.mjs")
+        {
+            let bytes = read_src_bounded("stream-swap.mjs", MAX_ASSET_BYTES)?;
             Some(
                 String::from_utf8(bytes)
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
@@ -2492,18 +2558,38 @@ impl SsrBundle {
         };
 
         let mut wasm_files = BTreeMap::new();
-        for entry in fs::read_dir(&root)? {
-            let entry = entry?;
-            let file_name = entry.file_name();
-            let Some(name_str) = file_name.to_str() else {
-                continue;
-            };
-            let slash_name = format!("/{name_str}");
-            if safe_root_wasm_filename(&slash_name).is_some()
-                && is_regular_non_symlink(&entry.path())
-            {
-                let bytes = read_regular_bounded(&root, name_str, MAX_ASSET_BYTES * 4)?;
-                wasm_files.insert(name_str.to_owned(), bytes);
+        match &source {
+            SsrSource::Archive(arch) => {
+                for name_str in arch.index.entries.keys() {
+                    let slash_name = format!("/{name_str}");
+                    if safe_root_wasm_filename(&slash_name).is_some()
+                        && let Some(bytes) = arch.read_entry(name_str, MAX_ASSET_BYTES * 4)?
+                    {
+                        wasm_files.insert(name_str.clone(), bytes);
+                    }
+                }
+            }
+            SsrSource::Directory(base_dir) => {
+                for entry in fs::read_dir(base_dir)? {
+                    let entry = entry?;
+                    let file_name = entry.file_name();
+                    let Some(name_str) = file_name.to_str() else {
+                        continue;
+                    };
+                    if pending_cleanup_paths.contains(name_str)
+                        && !manifest.published_files.iter().any(|p| p == name_str)
+                        && !manifest.artifacts.contains_key(name_str)
+                    {
+                        continue;
+                    }
+                    let slash_name = format!("/{name_str}");
+                    if safe_root_wasm_filename(&slash_name).is_some()
+                        && is_regular_non_symlink(&entry.path())
+                    {
+                        let bytes = read_regular_bounded(base_dir, name_str, MAX_ASSET_BYTES * 4)?;
+                        wasm_files.insert(name_str.to_owned(), bytes);
+                    }
+                }
             }
         }
 
@@ -2522,11 +2608,9 @@ impl SsrBundle {
                     format!("non-portable manifest runtime wasm path `{runtime_wasm}`"),
                 ));
             }
-            if !wasm_files.contains_key(clean)
-                && !assets.contains_key(clean)
-                && is_regular_non_symlink(&root.join(clean))
+            if !wasm_files.contains_key(clean) && !assets.contains_key(clean) && src_has_file(clean)
             {
-                let bytes = read_regular_bounded(&root, clean, MAX_ASSET_BYTES * 4)?;
+                let bytes = read_src_bounded(clean, MAX_ASSET_BYTES * 4)?;
                 assets.insert(
                     clean.to_owned(),
                     ServedAsset {
@@ -2539,11 +2623,17 @@ impl SsrBundle {
         if let Some(modules) = manifest.runtime.actor_modules.as_deref() {
             for m in modules {
                 let clean_wasm = clean_rel_ref(&m.wasm);
+                let has_wasm = match &source {
+                    SsrSource::Archive(arch) => arch.index.entries.contains_key(clean_wasm),
+                    SsrSource::Directory(base_dir) => {
+                        fs::symlink_metadata(base_dir.join(clean_wasm)).is_ok()
+                    }
+                };
                 if !wasm_files.contains_key(clean_wasm)
                     && !assets.contains_key(clean_wasm)
-                    && fs::symlink_metadata(root.join(clean_wasm)).is_ok()
+                    && has_wasm
                 {
-                    let bytes = read_regular_bounded(&root, clean_wasm, MAX_ASSET_BYTES * 4)?;
+                    let bytes = read_src_bounded(clean_wasm, MAX_ASSET_BYTES * 4)?;
                     assets.insert(
                         clean_wasm.to_owned(),
                         ServedAsset {
@@ -2555,7 +2645,7 @@ impl SsrBundle {
                 if let Some(wir_rel) = m.wir.as_deref() {
                     let clean_wir = clean_rel_ref(wir_rel);
                     if !assets.contains_key(clean_wir) {
-                        let bytes = read_regular_bounded(&root, clean_wir, MAX_ASSET_BYTES)?;
+                        let bytes = read_src_bounded(clean_wir, MAX_ASSET_BYTES)?;
                         validate_wir_header(&bytes, manifest.value_profile)?;
                         assets.insert(
                             clean_wir.to_owned(),
@@ -2572,7 +2662,7 @@ impl SsrBundle {
             validate_asset_mime(&asset.mime)?;
             let asset_key = clean_rel_ref(&asset.path).to_owned();
             if let std::collections::btree_map::Entry::Vacant(e) = assets.entry(asset_key) {
-                let bytes = read_regular_bounded(&root, &asset.path, MAX_ASSET_BYTES)?;
+                let bytes = read_src_bounded(&asset.path, MAX_ASSET_BYTES)?;
                 e.insert(ServedAsset {
                     bytes,
                     mime: asset.mime.clone(),
@@ -2581,7 +2671,7 @@ impl SsrBundle {
             for lic in &asset.licenses {
                 let lic_key = clean_rel_ref(lic).to_owned();
                 if let std::collections::btree_map::Entry::Vacant(e) = assets.entry(lic_key) {
-                    let bytes = read_regular_bounded(&root, lic, MAX_ASSET_BYTES)?;
+                    let bytes = read_src_bounded(lic, MAX_ASSET_BYTES)?;
                     e.insert(ServedAsset {
                         bytes,
                         mime: "text/plain; charset=utf-8".to_owned(),
@@ -2589,8 +2679,8 @@ impl SsrBundle {
                 }
             }
         }
-        if is_regular_non_symlink(&root.join("assets.json")) {
-            let bytes = read_regular_bounded(&root, "assets.json", MAX_MANIFEST_BYTES)?;
+        if src_has_file("assets.json") {
+            let bytes = read_src_bounded("assets.json", MAX_MANIFEST_BYTES)?;
             assets.insert(
                 "assets.json".to_owned(),
                 ServedAsset {
@@ -8084,6 +8174,9 @@ pub struct RelayWorkCounters {
     pub bucket_lookups: usize,
     /// Total indexed store-write grant lookups (declared + approved).
     pub grant_lookups: usize,
+    /// Total Verus-verified binary-search comparisons performed against sorted
+    /// `approved_read_pairs` during SSR store-update recipient admission.
+    pub read_grant_comparisons: usize,
     /// Peak simultaneously open `(writer_idx, tx_id)` transaction buckets.
     pub max_pending_buckets: usize,
 }
@@ -8093,6 +8186,9 @@ type StoreWriteGrantKey = (usize, usize, usize, usize);
 #[derive(Debug)]
 pub(crate) struct RelayRuntimeMeta {
     pub(crate) max_relay_passes: usize,
+    /// Strictly ascending, deduplicated `(reader_actor, store_id)` pairs
+    /// validated once via `is_sorted_read_grants_exec` for O(log G) verified
+    /// binary search.
     pub(crate) approved_read_pairs: Vec<(usize, usize)>,
     /// Pre-indexed first-matching slot in `relays.declared_writes` keyed by
     /// `(writer_actor, cap_id, store_id, field_id)`.
@@ -8104,7 +8200,7 @@ pub(crate) struct RelayRuntimeMeta {
 }
 
 impl RelayRuntimeMeta {
-    pub(crate) fn from_relays(relays: &RelayManifest) -> Self {
+    pub(crate) fn from_relays(relays: &RelayManifest) -> io::Result<Self> {
         let mut declared_write_slots = HashMap::with_capacity(relays.declared_writes.len());
         for (slot, g) in relays.declared_writes.iter().enumerate() {
             declared_write_slots
@@ -8117,16 +8213,46 @@ impl RelayRuntimeMeta {
                 .entry((g.writer_actor, g.cap_id, g.store_id, g.field_id))
                 .or_insert(slot);
         }
-        Self {
+        let mut approved_read_pairs: Vec<(usize, usize)> = relays
+            .approved_reads
+            .iter()
+            .map(|g| (g.reader_actor, g.store_id))
+            .collect();
+        approved_read_pairs.sort_unstable();
+        approved_read_pairs.dedup();
+        if !verified_is_sorted_read_grants_exec(&approved_read_pairs) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "approved_read_pairs failed verified strict-order invariant",
+            ));
+        }
+        Ok(Self {
             max_relay_passes: relays.max_relay_passes,
-            approved_read_pairs: relays
-                .approved_reads
-                .iter()
-                .map(|g| (g.reader_actor, g.store_id))
-                .collect(),
+            approved_read_pairs,
             declared_write_slots,
             approved_write_slots,
-        }
+        })
+    }
+
+    /// O(log G) Verus-verified binary-search admission check against sorted
+    /// `approved_read_pairs`, accumulating exact comparisons in
+    /// `counters.read_grant_comparisons`.
+    pub(crate) fn admit_replay_store_read(
+        &self,
+        broker_admitted: bool,
+        reader_actor: usize,
+        store_id: usize,
+        counters: &mut RelayWorkCounters,
+    ) -> bool {
+        let (admitted, comparisons) = verified_admit_ssr_replay_store_entry_sorted_counted(
+            broker_admitted,
+            reader_actor,
+            store_id,
+            &self.approved_read_pairs,
+        );
+        counters.read_grant_comparisons =
+            counters.read_grant_comparisons.saturating_add(comparisons);
+        admitted
     }
 
     /// O(1) indexed lookup of independent `declared_writes` and `approved_writes`
@@ -8164,9 +8290,11 @@ impl RelayRuntimeMeta {
     }
 }
 
-pub(crate) fn build_relay_runtime_meta(bundle: &SsrBundle) -> Option<RelayRuntimeMeta> {
-    let relays = bundle.manifest.relays.as_ref()?;
-    Some(RelayRuntimeMeta::from_relays(relays))
+pub(crate) fn build_relay_runtime_meta(bundle: &SsrBundle) -> io::Result<Option<RelayRuntimeMeta>> {
+    match bundle.manifest.relays.as_ref() {
+        Some(relays) => Ok(Some(RelayRuntimeMeta::from_relays(relays)?)),
+        None => Ok(None),
+    }
 }
 
 /// Builds an [`SsrContext`] strictly scoped to Actor `actor_idx` so no peer
@@ -8569,8 +8697,10 @@ impl OptionBActorPool {
             ));
         }
 
-        let relay_meta =
-            prepared_relay_meta.or_else(|| build_relay_runtime_meta(bundle).map(Arc::new));
+        let relay_meta = match prepared_relay_meta {
+            Some(meta) => Some(meta),
+            None => build_relay_runtime_meta(bundle)?.map(Arc::new),
+        };
         let mut pool = Self {
             actors: Vec::with_capacity(n),
             faulted: vec![false; n],
@@ -9161,12 +9291,8 @@ impl OptionBActorPool {
                 if r >= self.actors.len() || self.faulted[r] {
                     continue;
                 }
-                let admitted = verified_admit_ssr_replay_store_entry(
-                    true,
-                    r,
-                    store_id,
-                    &relay_meta.approved_read_pairs,
-                );
+                let admitted =
+                    relay_meta.admit_replay_store_read(true, r, store_id, &mut self.work_counters);
                 if !admitted {
                     continue;
                 }
@@ -12818,7 +12944,7 @@ mod fm08_unit_tests {
 
         for dense_n in [64usize, 512usize] {
             let relays = make_relays(dense_n);
-            let meta = RelayRuntimeMeta::from_relays(&relays);
+            let meta = RelayRuntimeMeta::from_relays(&relays).expect("valid relay runtime meta");
             // Memory overhead strictly bounded by actual grant table entries (no Cartesian product).
             assert_eq!(
                 meta.declared_write_slots.len(),
@@ -12877,6 +13003,113 @@ mod fm08_unit_tests {
                 .is_none()
             );
         }
+    }
+
+    #[test]
+    fn relay_runtime_meta_read_grant_admission_is_o_log_g_and_fail_closed() {
+        use wodget::wasm::RelayStoreReadGrant;
+
+        let ceil_log2_plus_1 = |g: usize| -> usize {
+            if g == 0 {
+                0
+            } else {
+                (usize::BITS - g.leading_zeros()) as usize
+            }
+        };
+
+        let make_read_relays = |g: usize| -> RelayManifest {
+            // Insert in reverse order with duplicates to verify sorting + deduplication.
+            let mut approved_reads = Vec::with_capacity(g + 8);
+            for i in (0..g).rev() {
+                let reader_actor = i / 8;
+                let store_id = (i % 8) * 2 + 2; // even store IDs >= 2 leave odd gaps
+                approved_reads.push(RelayStoreReadGrant {
+                    reader_actor,
+                    store_id,
+                });
+                if i % 17 == 0 {
+                    approved_reads.push(RelayStoreReadGrant {
+                        reader_actor,
+                        store_id,
+                    });
+                }
+            }
+            RelayManifest {
+                max_relay_passes: 1024,
+                store_ids: BTreeMap::new(),
+                field_ids: BTreeMap::new(),
+                cap_ids: BTreeMap::new(),
+                op_ids: BTreeMap::new(),
+                query_ids: BTreeMap::new(),
+                when_tag_ids: BTreeMap::new(),
+                declared_writes: Vec::new(),
+                approved_writes: Vec::new(),
+                approved_reads,
+                declared_invalidations: Vec::new(),
+                approved_invalidations: Vec::new(),
+                flow_graph_relays: Vec::new(),
+            }
+        };
+
+        let mut max_cmp_by_g: BTreeMap<usize, usize> = BTreeMap::new();
+        for g in [64usize, 512usize, 1024usize] {
+            let relays = make_read_relays(g);
+            let meta = RelayRuntimeMeta::from_relays(&relays).expect("sorted deduplicated meta");
+            assert_eq!(
+                meta.approved_read_pairs.len(),
+                g,
+                "duplicates must be removed while keeping all {g} distinct grants"
+            );
+            assert!(verified_is_sorted_read_grants_exec(
+                &meta.approved_read_pairs
+            ));
+
+            let bound = ceil_log2_plus_1(g);
+            let mut counters = RelayWorkCounters::default();
+            let mut worst_case = 0usize;
+
+            // Denied by broker must fail closed in 0 comparisons even for an approved grant.
+            assert!(!meta.admit_replay_store_read(false, 0, 2, &mut counters));
+            assert_eq!(counters.read_grant_comparisons, 0);
+
+            // Check every approved grant (hits) and odd/out-of-range gaps (misses).
+            for i in 0..g {
+                let reader_actor = i / 8;
+                let store_id = (i % 8) * 2 + 2;
+                let before = counters.read_grant_comparisons;
+                assert!(meta.admit_replay_store_read(true, reader_actor, store_id, &mut counters));
+                let delta = counters.read_grant_comparisons - before;
+                assert!(
+                    delta >= 1 && delta <= bound,
+                    "G={g} hit ({reader_actor}, {store_id}): expected 1 <= delta ({delta}) <= {bound}"
+                );
+                worst_case = worst_case.max(delta);
+
+                // Adjacent unauthorized store_id must be rejected in <= bound comparisons.
+                let before_miss = counters.read_grant_comparisons;
+                assert!(!meta.admit_replay_store_read(
+                    true,
+                    reader_actor,
+                    store_id + 1,
+                    &mut counters
+                ));
+                let miss_delta = counters.read_grant_comparisons - before_miss;
+                assert!(
+                    miss_delta >= 1 && miss_delta <= bound,
+                    "G={g} miss ({reader_actor}, {}): expected 1 <= delta ({miss_delta}) <= {bound}",
+                    store_id + 1
+                );
+                worst_case = worst_case.max(miss_delta);
+            }
+            max_cmp_by_g.insert(g, worst_case);
+        }
+
+        // Verify logarithmic growth across 16x table expansion (64 -> 1024):
+        // O(log G) grows by +4 comparisons (7 -> 11), NEVER 16x linear (64 -> 1024)!
+        assert!(max_cmp_by_g[&64] <= 7);
+        assert!(max_cmp_by_g[&512] <= 10);
+        assert!(max_cmp_by_g[&1024] <= 11);
+        assert!(max_cmp_by_g[&1024] < max_cmp_by_g[&64] * 2);
     }
 
     #[test]
@@ -12973,5 +13206,158 @@ mod fm08_unit_tests {
         })
         .expect_err("Option B observer error must propagate");
         assert!(err_b.to_string().contains("observer rejected Option B"));
+    }
+
+    #[test]
+    fn f3_concurrent_ssr_bundle_load_from_dir_never_observes_mixed_generations() {
+        let two_actor_src = r#"
+app "SsrConcTwo" {
+  layout workspace;
+  data Shared { note: text = "init"; }
+  capability write_note writes Shared.note;
+  actor writer {
+    uses write_note;
+    action send() { invoke write_note("hello"); }
+    view { <button on:click={send()}>{"Send"}</button> }
+  }
+  actor reader {
+    reads Shared;
+    view { <p>{Shared.note}</p> }
+  }
+}
+"#;
+        let two_actor_policy = wodget::check::Policy::from_json(
+            r#"{
+  "schema_version": 3,
+  "data": { "Shared": { "fields": { "note": "text" } } },
+  "capabilities": { "write_note": { "store": "Shared", "field": "note" } },
+  "operations": {},
+  "providers": {},
+  "actors": {
+    "writer": { "reads": [], "uses": ["write_note"] },
+    "reader": { "reads": ["Shared"], "uses": [] }
+  }
+}"#,
+        )
+        .unwrap();
+        let one_actor_policy = wodget::check::Policy::from_json(
+            r#"{
+  "schema_version": 3,
+  "data": {},
+  "capabilities": {},
+  "operations": {},
+  "providers": {},
+  "actors": { "solo": { "reads": [], "uses": [] } }
+}"#,
+        )
+        .unwrap();
+
+        let iso2 = Arc::new(
+            wodget::wasm::compile_wasm(
+                two_actor_src,
+                &two_actor_policy,
+                wodget::web::profile::Profile::Legacy,
+                &wodget::wasm::WasmEmitOptions {
+                    enable_ssr: true,
+                    ..wodget::wasm::WasmEmitOptions::default()
+                },
+            )
+            .unwrap(),
+        );
+        let shared2 = Arc::new(
+            wodget::wasm::compile_wasm(
+                two_actor_src,
+                &two_actor_policy,
+                wodget::web::profile::Profile::Legacy,
+                &wodget::wasm::WasmEmitOptions {
+                    enable_ssr: true,
+                    per_actor_isolation: false,
+                    ..wodget::wasm::WasmEmitOptions::default()
+                },
+            )
+            .unwrap(),
+        );
+        let iso1 = Arc::new(
+            wodget::wasm::compile_wasm(
+                r#"app "SsrConcOne" { layout workspace; actor solo { state v: text = "one"; view { <p>{v}</p> } } }"#,
+                &one_actor_policy,
+                wodget::web::profile::Profile::Legacy,
+                &wodget::wasm::WasmEmitOptions {
+                    enable_ssr: true,
+                    ..wodget::wasm::WasmEmitOptions::default()
+                },
+            )
+            .unwrap(),
+        );
+
+        let dir = std::env::temp_dir().join(format!("wodget_ssr_f3_conc_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        iso2.write_to(&dir).unwrap();
+
+        let done = Arc::new(AtomicBool::new(false));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let mut readers = Vec::new();
+        for idx in 0..4 {
+            let dir = dir.clone();
+            let done = Arc::clone(&done);
+            let reads = Arc::clone(&reads);
+            readers.push(thread::spawn(move || {
+                while !done.load(Ordering::Relaxed) || reads.load(Ordering::Relaxed) < 12 {
+                    let loaded = if idx % 2 == 0 {
+                        SsrBundle::load_from_dir(&dir)
+                            .expect("SsrBundle::load_from_dir must never observe mixed generation")
+                    } else {
+                        PreparedBundle::from_dir(&dir)
+                            .expect("PreparedBundle::from_dir must never observe mixed generation")
+                            .bundle()
+                            .clone()
+                    };
+                    match loaded.manifest.actor_isolation {
+                        Some(ActorIsolationMode::Shared) => {
+                            assert_eq!(loaded.manifest.title, "SsrConcTwo");
+                            let wir = loaded.wir_bytes.as_ref().expect("shared wir_bytes");
+                            let expected = loaded.manifest.artifacts.get("app.wir").unwrap();
+                            assert_eq!(wir.len(), expected.bytes);
+                            assert_eq!(sha256_hex(wir), expected.sha256);
+                        }
+                        Some(ActorIsolationMode::PerActor) => {
+                            assert!(loaded.wir_bytes.is_none());
+                            let mods = loaded
+                                .manifest
+                                .runtime
+                                .actor_modules
+                                .as_ref()
+                                .expect("per-actor modules");
+                            assert_eq!(mods.len(), loaded.manifest.actor_count);
+                            for m in mods {
+                                let rel = m.wir.as_deref().unwrap().trim_start_matches("./");
+                                let asset = loaded.assets.get(rel).expect("per-actor slice bytes");
+                                let expected = loaded.manifest.artifacts.get(rel).unwrap();
+                                assert_eq!(asset.bytes.len(), expected.bytes);
+                                assert_eq!(sha256_hex(&asset.bytes), expected.sha256);
+                            }
+                        }
+                        other => panic!("unexpected actor_isolation: {other:?}"),
+                    }
+                    reads.fetch_add(1, Ordering::Relaxed);
+                }
+            }));
+        }
+
+        for i in 0..18 {
+            let b = match i % 3 {
+                0 => &shared2,
+                1 => &iso1,
+                _ => &iso2,
+            };
+            let out = b.write_to_with_outcome(&dir).unwrap();
+            assert!(out.cleanup_warnings.is_empty());
+        }
+        done.store(true, Ordering::Relaxed);
+        for h in readers {
+            h.join().expect("SSR reader panicked");
+        }
+        assert!(reads.load(Ordering::Relaxed) >= 12);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

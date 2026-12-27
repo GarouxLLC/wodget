@@ -17,6 +17,8 @@ mod drag;
 mod force_graph;
 mod history;
 mod hydrate;
+#[cfg(feature = "minify-js")]
+mod precomputed;
 mod services;
 mod stream_swap;
 mod tile_map;
@@ -77,6 +79,50 @@ impl DomShellFeatures {
             has_js_caps: true,
             has_hydration: true,
             has_per_actor_isolation: true,
+        }
+    }
+
+    /// Compact deterministic bitmask across all 13 feature flags.
+    pub const fn bitmask(self) -> u16 {
+        (if self.has_drag { 1 << 0 } else { 0 })
+            | (if self.has_canvas { 1 << 1 } else { 0 })
+            | (if self.has_force_graph { 1 << 2 } else { 0 })
+            | (if self.has_tile_map { 1 << 3 } else { 0 })
+            | (if self.has_documents { 1 << 4 } else { 0 })
+            | (if self.has_history { 1 << 5 } else { 0 })
+            | (if self.has_timers_shortcuts { 1 << 6 } else { 0 })
+            | (if self.has_clipboard_print { 1 << 7 } else { 0 })
+            | (if self.has_preferences_session {
+                1 << 8
+            } else {
+                0
+            })
+            | (if self.has_wasm_caps { 1 << 9 } else { 0 })
+            | (if self.has_js_caps { 1 << 10 } else { 0 })
+            | (if self.has_hydration { 1 << 11 } else { 0 })
+            | (if self.has_per_actor_isolation {
+                1 << 12
+            } else {
+                0
+            })
+    }
+
+    /// Reconstructs [`DomShellFeatures`] from a 13-bit mask produced by [`Self::bitmask`].
+    pub const fn from_bitmask(mask: u16) -> Self {
+        Self {
+            has_drag: (mask & (1 << 0)) != 0,
+            has_canvas: (mask & (1 << 1)) != 0,
+            has_force_graph: (mask & (1 << 2)) != 0,
+            has_tile_map: (mask & (1 << 3)) != 0,
+            has_documents: (mask & (1 << 4)) != 0,
+            has_history: (mask & (1 << 5)) != 0,
+            has_timers_shortcuts: (mask & (1 << 6)) != 0,
+            has_clipboard_print: (mask & (1 << 7)) != 0,
+            has_preferences_session: (mask & (1 << 8)) != 0,
+            has_wasm_caps: (mask & (1 << 9)) != 0,
+            has_js_caps: (mask & (1 << 10)) != 0,
+            has_hydration: (mask & (1 << 11)) != 0,
+            has_per_actor_isolation: (mask & (1 << 12)) != 0,
         }
     }
 
@@ -260,6 +306,18 @@ pub fn emit_for_with_options(features: DomShellFeatures, minify: bool) -> String
             return cached.clone();
         }
         let raw = emit_for_unminified(features);
+        let mask = features.bitmask();
+        if let Some(entry) = precomputed::PRECOMPUTED_SHELL_VARIANTS
+            .iter()
+            .find(|v| v.bitmask == mask)
+            && crate::artifacts::digest(raw.as_bytes()) == entry.raw_sha256
+        {
+            let hit = entry.minified.to_owned();
+            if let Ok(mut guard) = cache.lock() {
+                guard.insert(features, hit.clone());
+            }
+            return hit;
+        }
         let minified = minify_js(&raw, true);
         if let Ok(mut guard) = cache.lock() {
             guard.insert(features, minified.clone());
@@ -280,10 +338,10 @@ pub fn emit_for_unminified(features: DomShellFeatures) -> String {
     out.push_str(core::TOP_LEVEL_CORE);
     if features.has_documents {
         out.push_str(
-            "const DOC_ENGINE_ADAPTERS = new Set([\n  'document_editor', 'editor_command', 'editor_state',\n  'document_reader', 'document_reader_v2', 'document_parse', 'document_export',\n]);\n",
+            "const DOC_ENGINE_ADAPTERS = new Set(['document_editor','editor_command','editor_state','document_reader','document_reader_v2','document_parse','document_export']);\n",
         );
     } else {
-        out.push_str("const DOC_ENGINE_ADAPTERS = new Set([]);\n");
+        out.push_str("const DOC_ENGINE_ADAPTERS = null;\n");
     }
     if features.has_per_actor_isolation {
         out.push_str(core::TOP_LEVEL_PER_ACTOR_HELPERS);
@@ -307,7 +365,15 @@ pub fn emit_for_unminified(features: DomShellFeatures) -> String {
     }
 
     // 2. mount() preamble & broker initialization
-    out.push_str(core::MOUNT_OPEN_PREAMBLE);
+    out.push_str(core::MOUNT_OPEN_PREAMBLE_HEAD);
+    if features.has_hydration {
+        out.push_str(
+            "  if (confirmReplay && !(rootEl.dataset && rootEl.dataset.wodgetSsr === 'true')) {\n    throw new Error('SSR document required');\n  }\n",
+        );
+    } else {
+        out.push_str("  if (confirmReplay) throw new Error('SSR hydration unavailable');\n");
+    }
+    out.push_str(core::MOUNT_OPEN_PREAMBLE_TAIL);
     if features.has_per_actor_isolation {
         out.push_str(core::MOUNT_OPEN_ACTORS_PER_ACTOR);
     } else {
@@ -591,7 +657,11 @@ pub fn emit_for_unminified(features: DomShellFeatures) -> String {
     // 9. Broker security probes, initial mount, and unmount
     out.push_str(core::MOUNT_PROBES);
     if features.has_wasm_caps {
-        out.push_str("\n  await preloadWasmCapabilities();\n");
+        if features.has_hydration {
+            out.push_str("\n  if (!confirmReplay) await preloadWasmCapabilities();\n");
+        } else {
+            out.push_str("\n  await preloadWasmCapabilities();\n");
+        }
     }
     if features.has_per_actor_isolation {
         out.push_str(core::MOUNT_BOOT_HELPERS_PER_ACTOR);
@@ -629,7 +699,9 @@ pub fn emit_for_unminified(features: DomShellFeatures) -> String {
         out.push_str(core::MOUNT_READY_AND_UNMOUNT_OPEN_LEGACY);
     }
     if features.has_hydration {
-        out.push_str("    try { endFallbackRecovery(); } catch {}\n");
+        out.push_str(
+            "    try { endFallbackRecovery(); } catch {}\n    try { preHydrateJournal.clearRoot(rootEl); } catch {}\n",
+        );
     }
     if features.has_drag {
         out.push_str("    try { cancelDragSession(); } catch {}\n");
@@ -638,6 +710,9 @@ pub fn emit_for_unminified(features: DomShellFeatures) -> String {
         out.push_str(
             "    try { window.removeEventListener('popstate', onPopState); } catch {}\n    try { historyWatchers.clear(); } catch {}\n    try { navGuards.clear(); } catch {}\n",
         );
+    }
+    if features.has_wasm_caps {
+        out.push_str("    try { preloadedWasmCaps.clear(); compiledWasmCaps.clear(); } catch {}\n");
     }
     out.push_str(core::MOUNT_UNMOUNT_CLOSE_PREFIX);
     if features.has_per_actor_isolation {
@@ -1016,11 +1091,11 @@ mod tests {
             if features.has_hydration {
                 for required_hydrate in [
                     "async function hydrateSsrPerActor()",
-                    "function collectActorReplayBlock(actorIdx, domPrefix)",
+                    "function collectActorReplayBlock(actorIdx, domPrefix, preIndexedScripts = null)",
                     "function resetActorSlot(slot)",
                     "function resetActorDomSlots(actorIdx)",
-                    "data-wodget-replay=\"${expectedTag}\"",
-                    "/^a\\d+$/.test(tag)",
+                    "function indexReplayScripts(domPrefix, isPerActorMode, actorCount = 0)",
+                    "CANONICAL_ACTOR_TAG_RE",
                     "store_updates",
                     "store_revisions",
                     "kind === 'store_update'",
@@ -1338,7 +1413,6 @@ mod tests {
                 "const CAP_HYDRATE = 4;",
                 "const CAP_DOC_ENGINE = 8;",
                 "const CAP_ISOLATED_BIND = 16;",
-                "const DOC_ENGINE_ADAPTERS = new Set([",
                 "function validateBrokerInstanceExports(",
                 "function validateActorInstanceExports(",
                 "RUNTIME_INCOMPATIBLE",
@@ -1356,6 +1430,17 @@ mod tests {
                 assert!(
                     src.contains(required),
                     "dom-shell.mjs missing Finding 4/7 guard `{required}` for {features:?}"
+                );
+            }
+            if features.has_documents {
+                assert!(
+                    src.contains("const DOC_ENGINE_ADAPTERS = new Set(["),
+                    "dom-shell.mjs with has_documents must emit DOC_ENGINE_ADAPTERS set for {features:?}"
+                );
+            } else {
+                assert!(
+                    src.contains("const DOC_ENGINE_ADAPTERS = null;"),
+                    "dom-shell.mjs without has_documents must tree-shake DOC_ENGINE_ADAPTERS for {features:?}"
                 );
             }
 
@@ -1646,5 +1731,323 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn phase45_f1_f2_f5_and_o1_cancel_parse_and_minify_across_all_feature_combos() {
+        let matrix = [
+            DomShellFeatures::default(),
+            DomShellFeatures {
+                has_per_actor_isolation: true,
+                ..DomShellFeatures::default()
+            },
+            DomShellFeatures {
+                has_hydration: true,
+                ..DomShellFeatures::default()
+            },
+            DomShellFeatures {
+                has_hydration: true,
+                has_per_actor_isolation: true,
+                ..DomShellFeatures::default()
+            },
+            DomShellFeatures {
+                has_hydration: true,
+                has_history: true,
+                has_drag: true,
+                has_documents: true,
+                has_clipboard_print: true,
+                has_wasm_caps: true,
+                has_js_caps: true,
+                has_per_actor_isolation: false,
+                ..DomShellFeatures::default()
+            },
+            DomShellFeatures::all(),
+        ];
+
+        for features in matrix {
+            let src = emit_for_unminified(features);
+            let min_src = emit_for(features);
+            for (label, code) in [("unminified", src.as_str()), ("minified", min_src.as_str())] {
+                let allocator = oxc_allocator::Allocator::default();
+                let parsed =
+                    oxc_parser::Parser::new(&allocator, code, oxc_span::SourceType::mjs()).parse();
+                assert!(
+                    parsed.errors.is_empty(),
+                    "{label} dom-shell.mjs failed ES module parse for {features:?}: {:?}",
+                    parsed.errors
+                );
+            }
+            assert!(
+                src.contains("SSR confirmReplay must be a function")
+                    && min_src.contains("SSR confirmReplay must be a function"),
+                "all shells must validate confirmReplay type at mount entry for {features:?}"
+            );
+            if !features.has_hydration {
+                assert!(
+                    src.contains(
+                        "if (confirmReplay) throw new Error('SSR hydration unavailable');"
+                    ) && min_src.contains("SSR hydration unavailable"),
+                    "non-SSR shell must fail closed on confirmReplay for {features:?}"
+                );
+            } else {
+                assert!(
+                    src.contains("function validateStrictReplayEffectEntry(")
+                        && src.contains("let strictHydrationHold = false;"),
+                    "SSR shell must include F2/F5 strict guards for {features:?}"
+                );
+            }
+            if features.has_per_actor_isolation {
+                assert!(
+                    src.contains("const pendingNonRelayById = new Map();")
+                        && !src.contains(
+                            "for (let i = pendingNonRelayEffects.length - 1; i >= pendingNonRelayHead; i--)"
+                        ),
+                    "per-actor shell must use O(1) pendingNonRelayById cancel lookup for {features:?}"
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "minify-js")]
+    #[test]
+    fn precomputed_minified_shell_variants_match_oxc_byte_for_byte() {
+        assert!(
+            !precomputed::PRECOMPUTED_SHELL_VARIANTS.is_empty(),
+            "PRECOMPUTED_SHELL_VARIANTS must contain frequent minified shell variants"
+        );
+        let mut seen = std::collections::BTreeSet::new();
+        for entry in precomputed::PRECOMPUTED_SHELL_VARIANTS {
+            assert!(
+                seen.insert(entry.bitmask),
+                "duplicate precomputed bitmask 0x{:04x}",
+                entry.bitmask
+            );
+            let features = DomShellFeatures::from_bitmask(entry.bitmask);
+            assert_eq!(features.bitmask(), entry.bitmask);
+            let raw = emit_for_unminified(features);
+            let actual_sha = crate::artifacts::digest(raw.as_bytes());
+            assert_eq!(
+                entry.raw_sha256, actual_sha,
+                "precomputed shell raw_sha256 out of sync for bitmask 0x{:04x} ({features:?}); run `cargo test --lib regenerate_precomputed_shell_variants -- --ignored`",
+                entry.bitmask
+            );
+            let live_min = minify_js(&raw, true);
+            assert_eq!(
+                entry.minified, live_min,
+                "precomputed minified shell differs from live Oxc minifier for bitmask 0x{:04x}",
+                entry.bitmask
+            );
+            assert_eq!(emit_for(features), live_min);
+        }
+    }
+
+    #[cfg(feature = "minify-js")]
+    #[test]
+    fn wasm_lifecycle_teardown_and_allocation_diagnostics_present_in_all_shells() {
+        for per_actor in [false, true] {
+            for has_hydration in [false, true] {
+                let features = DomShellFeatures {
+                    has_per_actor_isolation: per_actor,
+                    has_hydration,
+                    has_wasm_caps: true,
+                    ..DomShellFeatures::default()
+                };
+                let raw = emit_for_unminified(features);
+                let min = emit_for(features);
+                for marker in [
+                    "function ambientFetchDisabled()",
+                    "function isWasmMemoryAllocationError(err)",
+                    "function makeWasmAllocationError(",
+                    "function createDetachedAppHandle(live)",
+                    "function clearMountReferences()",
+                    "WASM_MEMORY_ALLOCATION_FAILED",
+                    "globalThis.__WODGET_WASM__ === handle",
+                    "preloadedWasmCaps.clear()",
+                ] {
+                    assert!(
+                        raw.contains(marker),
+                        "unminified shell (per_actor={per_actor}, has_hydration={has_hydration}) missing marker: {marker}"
+                    );
+                }
+                assert!(
+                    min.contains("WASM_MEMORY_ALLOCATION_FAILED"),
+                    "minified shell (per_actor={per_actor}, has_hydration={has_hydration}) missing WASM_MEMORY_ALLOCATION_FAILED"
+                );
+                assert!(
+                    !raw.contains(
+                        "globalThis.fetch = () => Promise.reject(new Error('WASM_BROKER_DENIED: ambient fetch disabled'))"
+                    ),
+                    "mount() must not assign an inline closure to globalThis.fetch"
+                );
+                assert!(
+                    !raw.contains("partialActorExports") && !raw.contains("partialBrokerEx"),
+                    "partial initialization must use single-owner slot/alias disposal without redundant bookkeeping"
+                );
+                if per_actor && has_hydration {
+                    assert!(
+                        raw.contains("if (slot.idx === 0 || actorEx === slot.ex)"),
+                        "resetActorSlot must clear primary actorEx/aMem aliases before awaiting replacement"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "generator utility: updates src/backends/wasm/dom_shell/precomputed.rs"]
+    fn regenerate_precomputed_shell_variants() {
+        use std::collections::BTreeSet;
+        use std::path::Path;
+
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut masks: BTreeSet<u16> = BTreeSet::new();
+
+        // Most frequent exact CSR/SSR combos (both per-actor and shared).
+        for per_actor in [false, true] {
+            for hydration in [false, true] {
+                masks.insert(
+                    DomShellFeatures {
+                        has_per_actor_isolation: per_actor,
+                        has_hydration: hydration,
+                        ..DomShellFeatures::default()
+                    }
+                    .bitmask(),
+                );
+            }
+            // Doc-engine core + full mix (CSR)
+            masks.insert(
+                DomShellFeatures {
+                    has_per_actor_isolation: per_actor,
+                    has_documents: true,
+                    ..DomShellFeatures::default()
+                }
+                .bitmask(),
+            );
+        }
+
+        // Exact CSR feature sets of all 6 representative apps (both per-actor and shared).
+        let examples: [(&str, &str, bool, Option<crate::web::profile::Profile>); 6] = [
+            (
+                "examples/crm/app.wodget",
+                "examples/crm/policy.json",
+                false,
+                None,
+            ),
+            (
+                "examples/crm-board/app.wodget",
+                "examples/crm-board/policy.json",
+                false,
+                None,
+            ),
+            (
+                "examples/map.wodget",
+                "examples/map-policy.json",
+                false,
+                None,
+            ),
+            (
+                "examples/plan-review/app.wodget",
+                "examples/plan-review/policy.json",
+                true,
+                Some(crate::web::profile::Profile::Uix1),
+            ),
+            (
+                "examples/ui-controls/app.wodget",
+                "examples/ui-controls/policy.json",
+                true,
+                Some(crate::web::profile::Profile::Uix1),
+            ),
+            (
+                "site/app/app.wodget",
+                "site/app/policy.json",
+                true,
+                Some(crate::web::profile::Profile::Uix1),
+            ),
+        ];
+        for (src_rel, pol_rel, use_repo_root, prof) in examples {
+            let src_path = repo.join(src_rel);
+            let pol_path = repo.join(pol_rel);
+            if !src_path.exists() || !pol_path.exists() {
+                continue;
+            }
+            let pol_text = std::fs::read_to_string(&pol_path).expect("read example policy");
+            let policy = crate::check::Policy::from_json(&pol_text).expect("parse example policy");
+            let root_opt = if use_repo_root {
+                Some(repo)
+            } else {
+                src_path.parent()
+            };
+            let linked = crate::source_files::load(&src_path, root_opt).expect("load example");
+            let profile = prof.unwrap_or(crate::web::profile::Profile::Legacy);
+            for per_actor in [false, true] {
+                let bundle = crate::backends::wasm::compile_wasm_linked(
+                    &linked,
+                    &policy,
+                    profile,
+                    None,
+                    &crate::backends::wasm::WasmEmitOptions {
+                        per_actor_isolation: per_actor,
+                        ..crate::backends::wasm::WasmEmitOptions::default()
+                    },
+                )
+                .expect("compile example");
+                masks.insert(bundle.manifest.dom_shell_features.bitmask());
+            }
+        }
+        // wodget-site exact feature set (history + clipboard_print + wasm_caps + js_caps)
+        for per_actor in [false, true] {
+            masks.insert(
+                DomShellFeatures {
+                    has_history: true,
+                    has_clipboard_print: true,
+                    has_wasm_caps: true,
+                    has_js_caps: true,
+                    has_per_actor_isolation: per_actor,
+                    ..DomShellFeatures::default()
+                }
+                .bitmask(),
+            );
+        }
+
+        let mut out = String::from(
+            "//! Precomputed Oxc-minified `dom-shell.mjs` variants for the most frequent\n\
+             //! exact [`super::DomShellFeatures`] feature masks.\n\
+             //!\n\
+             //! Each entry stores `(bitmask, raw_source_sha256_hex, minified_js)`. At\n\
+             //! emission time `dom_shell::emit_for_with_options` verifies that the SHA-256\n\
+             //! of `emit_for_unminified(features)` matches `raw_source_sha256_hex` before\n\
+             //! returning the precomputed string, falling back automatically to live\n\
+             //! `minify_js` on any mismatch or uncached mask. Byte-for-byte parity with\n\
+             //! live Oxc minification is enforced unconditionally by\n\
+             //! `dom_shell::tests::precomputed_minified_shell_variants_match_oxc_byte_for_byte`.\n\n\
+             pub(super) struct PrecomputedShellVariant {\n\
+             \x20   pub bitmask: u16,\n\
+             \x20   pub raw_sha256: &'static str,\n\
+             \x20   pub minified: &'static str,\n\
+             }\n\n\
+             pub(super) static PRECOMPUTED_SHELL_VARIANTS: &[PrecomputedShellVariant] = &[\n",
+        );
+        for mask in &masks {
+            let features = DomShellFeatures::from_bitmask(*mask);
+            let raw = emit_for_unminified(features);
+            let sha = crate::artifacts::digest(raw.as_bytes());
+            let min = minify_js(&raw, true);
+            out.push_str(&format!(
+                "    PrecomputedShellVariant {{\n\
+                 \x20       bitmask: 0x{mask:04x},\n\
+                 \x20       raw_sha256: {sha:?},\n\
+                 \x20       minified: {min:?},\n\
+                 \x20   }},\n"
+            ));
+        }
+        out.push_str("];\n");
+        let target = repo.join("src/backends/wasm/dom_shell/precomputed.rs");
+        std::fs::write(&target, &out).expect("write precomputed.rs");
+        eprintln!(
+            "Wrote {} precomputed minified shell variants ({} bytes) to {}",
+            masks.len(),
+            out.len(),
+            target.display()
+        );
     }
 }

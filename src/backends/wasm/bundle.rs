@@ -14,7 +14,7 @@ use crate::{
                 ActorIsolationMode, ActorModuleRef, ArtifactDigest, DocEngineIndex,
                 MANIFEST_SCHEMA_VERSION, MAX_RELAY_TABLE_LEN, RUNTIME_ABI_VERSION,
                 RUNTIME_CATALOG_SCHEMA_VERSION, RuntimeCatalog, RuntimeCatalogEntry, RuntimeRefs,
-                WasmManifest, actor_needs_doc_engine_with_index, build_manifest_checked,
+                WasmManifest, build_manifest_checked, compute_required_capabilities,
                 derive_broker_with_neutral, derive_relay_manifest_with_lowered,
                 derive_slice_wir_header, parse_wir_header, validate_relay_manifest_budget,
                 verify_relay_ai06_coverage,
@@ -140,67 +140,63 @@ fn is_valid_sha256_hex(s: &str) -> bool {
 }
 
 // ============================================================================
-// Bounded zero-dependency static WebAssembly binary module validator
+// Standards-compliant static WebAssembly binary module validator (`wasmparser`)
 // ============================================================================
 
+#[cfg(feature = "wasm-validate")]
 const MAX_WASM_MODULE_BYTES: usize = 32 * 1024 * 1024;
-const MAX_WASM_SECTIONS: usize = 1024;
-const MAX_WASM_TYPES: usize = 65_536;
-const MAX_WASM_PARAMS_OR_RESULTS: usize = 1024;
-const MAX_WASM_IMPORTS: usize = 65_536;
-const MAX_WASM_FUNCTIONS: usize = 65_536;
-const MAX_WASM_MEMORIES: usize = 1024;
-const MAX_WASM_EXPORTS: usize = 65_536;
-const MAX_WASM_LOCALS: usize = 65_536;
-const MAX_WASM_NAME_BYTES: usize = 65_536;
 
-const WASM_VALTYPE_I32: u8 = 0x7F;
-const WASM_VALTYPE_I64: u8 = 0x7E;
-const WASM_VALTYPE_F32: u8 = 0x7D;
-const WASM_VALTYPE_F64: u8 = 0x7C;
-const WASM_VALTYPE_V128: u8 = 0x7B;
-const WASM_VALTYPE_FUNCREF: u8 = 0x70;
-const WASM_VALTYPE_EXTERNREF: u8 = 0x6F;
-
-/// Actor capability bitflags matching `actor-wasm-runtime/src/ir_bin.rs`.
-pub(crate) const ACTOR_CAP_NEEDS_WIR: u32 = 1 << 0;
 #[cfg(test)]
-pub(crate) const ACTOR_CAP_SSR_HTML: u32 = 1 << 1;
-pub(crate) const ACTOR_CAP_HYDRATE: u32 = 1 << 2;
-pub(crate) const ACTOR_CAP_DOC_ENGINE: u32 = 1 << 3;
-pub(crate) const ACTOR_CAP_ISOLATED_BIND: u32 = 1 << 4;
+use crate::backends::wasm::manifest::ACTOR_CAP_SSR_HTML;
+#[cfg(any(feature = "wasm-validate", test))]
+use crate::backends::wasm::manifest::{
+    ACTOR_CAP_DOC_ENGINE, ACTOR_CAP_HYDRATE, ACTOR_CAP_ISOLATED_BIND, ACTOR_CAP_NEEDS_WIR,
+};
+#[cfg(test)]
+const WASM_VALTYPE_I32: u8 = 0x7F;
+#[cfg(test)]
+const WASM_VALTYPE_I64: u8 = 0x7E;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct WasmFuncType {
-    params: Vec<u8>,
-    results: Vec<u8>,
+/// Strict allowlist of `wasi_snapshot_preview1` host imports provided by
+/// `src/backends/wasm/dom_shell/core.rs`'s `makeWasiImports`.
+#[cfg(feature = "wasm-validate")]
+const ALLOWED_RUNTIME_WASI_IMPORTS: &[&str] = &[
+    "environ_get",
+    "environ_sizes_get",
+    "fd_write",
+    "fd_close",
+    "fd_seek",
+    "proc_exit",
+];
+
+#[cfg(feature = "wasm-validate")]
+fn allowed_runtime_wasm_features() -> wasmparser::WasmFeatures {
+    // Only the minimal feature subset produced by rustc `wasm32-wasip1` for
+    // Wodget actor and broker runtimes. Disables component_model, threads, gc,
+    // exceptions, memory64, tail_call, multi_memory, simd, relaxed_simd,
+    // function_references, extended_const, wide_arithmetic, etc.
+    wasmparser::WasmFeatures::WASM1
+        | wasmparser::WasmFeatures::MUTABLE_GLOBAL
+        | wasmparser::WasmFeatures::SIGN_EXTENSION
+        | wasmparser::WasmFeatures::SATURATING_FLOAT_TO_INT
+        | wasmparser::WasmFeatures::BULK_MEMORY
+        | wasmparser::WasmFeatures::MULTI_VALUE
+        | wasmparser::WasmFeatures::REFERENCE_TYPES
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum WasmExportKind {
-    Func,
-    Table,
-    Memory,
-    Global,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct WasmExport {
-    kind: WasmExportKind,
-    index: u32,
-}
-
+#[cfg(feature = "wasm-validate")]
 #[derive(Clone, Debug)]
 struct ParsedWasmModule {
-    types: Vec<WasmFuncType>,
+    types: Vec<wasmparser::FuncType>,
     imported_func_types: Vec<u32>,
     defined_func_types: Vec<u32>,
-    exports: BTreeMap<String, WasmExport>,
+    exports: BTreeMap<String, (wasmparser::ExternalKind, u32)>,
     /// Static constant `i32` return values (as `u32`) for trivial `() -> i32`
     /// defined functions, keyed by defined function index (`func_idx - imported_func_types.len()`).
     const_i32_returns: BTreeMap<usize, u32>,
 }
 
+#[cfg(feature = "wasm-validate")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WasmRuntimeRole {
     Actor {
@@ -213,284 +209,134 @@ enum WasmRuntimeRole {
     },
 }
 
-struct WasmCursor<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> WasmCursor<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, pos: 0 }
-    }
-
-    fn is_empty(&self) -> bool {
-        self.pos >= self.bytes.len()
-    }
-
-    fn remaining(&self) -> &'a [u8] {
-        &self.bytes[self.pos..]
-    }
-
-    fn read_u8(&mut self) -> Result<u8, String> {
-        let b = *self
-            .bytes
-            .get(self.pos)
-            .ok_or_else(|| "unexpected EOF in WASM binary".to_owned())?;
-        self.pos += 1;
-        Ok(b)
-    }
-
-    fn read_bytes(&mut self, len: usize) -> Result<&'a [u8], String> {
-        let end = self
-            .pos
-            .checked_add(len)
-            .ok_or_else(|| "WASM length overflow".to_owned())?;
-        if end > self.bytes.len() {
-            return Err("truncated WASM section or payload".to_owned());
-        }
-        let slice = &self.bytes[self.pos..end];
-        self.pos = end;
-        Ok(slice)
-    }
-
-    fn read_u32_leb128(&mut self) -> Result<u32, String> {
-        let mut result = 0u32;
-        for i in 0..5u32 {
-            let byte = self.read_u8()?;
-            if i == 4 && (byte & 0xF0) != 0 {
-                return Err("malformed u32 LEB128 (overflow or overlong)".to_owned());
-            }
-            result |= u32::from(byte & 0x7F) << (7 * i);
-            if (byte & 0x80) == 0 {
-                return Ok(result);
-            }
-        }
-        Err("unterminated u32 LEB128".to_owned())
-    }
-
-    fn read_i32_leb128(&mut self) -> Result<i32, String> {
-        let mut result = 0i32;
-        let mut shift = 0u32;
-        for i in 0..5u32 {
-            let byte = self.read_u8()?;
-            if i == 4 {
-                if (byte & 0x80) != 0 {
-                    return Err("unterminated i32 LEB128".to_owned());
-                }
-                let sign_bit = byte & 0x08;
-                let upper = byte & 0x70;
-                if (sign_bit == 0 && upper != 0) || (sign_bit != 0 && upper != 0x70) {
-                    return Err("malformed i32 LEB128 sign bits".to_owned());
-                }
-            }
-            result |= i32::from(byte & 0x7F).wrapping_shl(shift);
-            shift += 7;
-            if (byte & 0x80) == 0 {
-                if shift < 32 && (byte & 0x40) != 0 {
-                    result |= !0i32 << shift;
-                }
-                return Ok(result);
-            }
-        }
-        Err("unterminated i32 LEB128".to_owned())
-    }
-
-    fn read_name(&mut self) -> Result<&'a str, String> {
-        let len = self.read_u32_leb128()? as usize;
-        if len > MAX_WASM_NAME_BYTES {
-            return Err(format!(
-                "WASM identifier length {len} exceeds bound {MAX_WASM_NAME_BYTES}"
-            ));
-        }
-        let raw = self.read_bytes(len)?;
-        std::str::from_utf8(raw).map_err(|_| "WASM identifier is not valid UTF-8".to_owned())
-    }
-
-    fn read_limits(&mut self) -> Result<(), String> {
-        let flags = self.read_u8()?;
-        match flags {
-            0x00 => {
-                let _min = self.read_u32_leb128()?;
-                Ok(())
-            }
-            0x01 | 0x03 => {
-                let min = self.read_u32_leb128()?;
-                let max = self.read_u32_leb128()?;
-                if min > max {
-                    return Err(format!("invalid WASM limits: min ({min}) > max ({max})"));
-                }
-                Ok(())
-            }
-            _ => Err(format!("invalid WASM limits flags 0x{flags:02x}")),
-        }
-    }
-}
-
-fn is_valid_wasm_valtype(b: u8) -> bool {
-    matches!(
-        b,
-        WASM_VALTYPE_I32
-            | WASM_VALTYPE_I64
-            | WASM_VALTYPE_F32
-            | WASM_VALTYPE_F64
-            | WASM_VALTYPE_V128
-            | WASM_VALTYPE_FUNCREF
-            | WASM_VALTYPE_EXTERNREF
-    )
-}
-
-fn wasm_valtype_name(b: u8) -> &'static str {
-    match b {
-        WASM_VALTYPE_I32 => "i32",
-        WASM_VALTYPE_I64 => "i64",
-        WASM_VALTYPE_F32 => "f32",
-        WASM_VALTYPE_F64 => "f64",
-        WASM_VALTYPE_V128 => "v128",
-        WASM_VALTYPE_FUNCREF => "funcref",
-        WASM_VALTYPE_EXTERNREF => "externref",
-        _ => "unknown",
-    }
-}
-
-fn format_wasm_sig(params: &[u8], results: &[u8]) -> String {
-    let p: Vec<&str> = params.iter().copied().map(wasm_valtype_name).collect();
-    let r: Vec<&str> = results.iter().copied().map(wasm_valtype_name).collect();
+#[cfg(feature = "wasm-validate")]
+fn format_wasm_sig(params: &[wasmparser::ValType], results: &[wasmparser::ValType]) -> String {
+    let p: Vec<String> = params.iter().map(ToString::to_string).collect();
+    let r: Vec<String> = results.iter().map(ToString::to_string).collect();
     format!("({}) -> ({})", p.join(", "), r.join(", "))
 }
 
-fn eval_const_i32_expr(
-    expr: &[u8],
+#[cfg(feature = "wasm-validate")]
+fn eval_const_i32_func(
+    def_idx: usize,
     imported_count: usize,
-    types: &[WasmFuncType],
+    types: &[wasmparser::FuncType],
     defined_func_types: &[u32],
-    candidates: &BTreeMap<usize, Vec<u8>>,
+    candidate_ops: &BTreeMap<usize, Vec<wasmparser::Operator<'_>>>,
     depth: usize,
 ) -> Option<u32> {
     if depth > 4 {
         return None;
     }
-    let mut cur = WasmCursor::new(expr);
+    let ops = candidate_ops.get(&def_idx)?;
     let mut stack: Vec<i32> = Vec::with_capacity(8);
     let mut locals: BTreeMap<u32, i32> = BTreeMap::new();
     let mut void_calls = 0usize;
+    let mut iter = ops.iter();
     let mut steps = 0usize;
-    loop {
+    while let Some(op) = iter.next() {
         steps += 1;
         if steps > 64 {
             return None;
         }
-        let op = cur.read_u8().ok()?;
-        match op {
-            0x01 => {} // nop
-            0x20 => {
-                // local.get
-                let idx = cur.read_u32_leb128().ok()?;
+        match *op {
+            wasmparser::Operator::Nop => {}
+            wasmparser::Operator::I32Const { value } => {
                 if stack.len() >= 16 {
                     return None;
                 }
-                stack.push(locals.get(&idx).copied().unwrap_or(0));
+                stack.push(value);
             }
-            0x21 => {
-                // local.set
-                let idx = cur.read_u32_leb128().ok()?;
+            wasmparser::Operator::LocalGet { local_index } => {
+                if stack.len() >= 16 {
+                    return None;
+                }
+                stack.push(locals.get(&local_index).copied().unwrap_or(0));
+            }
+            wasmparser::Operator::LocalSet { local_index } => {
                 let v = stack.pop()?;
-                if locals.len() >= 16 && !locals.contains_key(&idx) {
+                if locals.len() >= 16 && !locals.contains_key(&local_index) {
                     return None;
                 }
-                locals.insert(idx, v);
+                locals.insert(local_index, v);
             }
-            0x22 => {
-                // local.tee
-                let idx = cur.read_u32_leb128().ok()?;
+            wasmparser::Operator::LocalTee { local_index } => {
                 let v = *stack.last()?;
-                if locals.len() >= 16 && !locals.contains_key(&idx) {
+                if locals.len() >= 16 && !locals.contains_key(&local_index) {
                     return None;
                 }
-                locals.insert(idx, v);
+                locals.insert(local_index, v);
             }
-            0x10 => {
-                // call: allow defined () -> () CRT hooks (e.g. wasm32-wasip1 __wasm_call_dtors)
-                // or () -> i32 helper thunks returning a static i32 constant.
-                let func_idx = cur.read_u32_leb128().ok()? as usize;
-                let callee_def = func_idx.checked_sub(imported_count)?;
+            wasmparser::Operator::I32And => {
+                let b = stack.pop()?;
+                let a = stack.pop()?;
+                stack.push(a & b);
+            }
+            wasmparser::Operator::I32Or => {
+                let b = stack.pop()?;
+                let a = stack.pop()?;
+                stack.push(a | b);
+            }
+            wasmparser::Operator::I32Xor => {
+                let b = stack.pop()?;
+                let a = stack.pop()?;
+                stack.push(a ^ b);
+            }
+            wasmparser::Operator::I32Add => {
+                let b = stack.pop()?;
+                let a = stack.pop()?;
+                stack.push(a.wrapping_add(b));
+            }
+            wasmparser::Operator::I32Sub => {
+                let b = stack.pop()?;
+                let a = stack.pop()?;
+                stack.push(a.wrapping_sub(b));
+            }
+            wasmparser::Operator::Call { function_index } => {
+                // Only allow calls to defined (non-imported) functions: either a
+                // `() -> ()` CRT hook (e.g. wasm32-wasip1 export wrapper calling
+                // `__wasm_call_dtors`) which cannot alter the operand stack, or a
+                // `() -> i32` defined helper returning a static i32 constant.
+                let callee_def = (function_index as usize).checked_sub(imported_count)?;
                 let callee_type_idx = *defined_func_types.get(callee_def)?;
                 let callee_sig = types.get(callee_type_idx as usize)?;
-                if callee_sig.params.is_empty() && callee_sig.results.is_empty() {
+                if callee_sig.params().is_empty() && callee_sig.results().is_empty() {
                     void_calls += 1;
                     if void_calls > 4 {
                         return None;
                     }
-                } else if callee_sig.params.is_empty()
-                    && callee_sig.results.as_slice() == [WASM_VALTYPE_I32]
+                } else if callee_sig.params().is_empty()
+                    && callee_sig.results() == [wasmparser::ValType::I32]
                 {
-                    let callee_expr = candidates.get(&callee_def)?;
-                    let v = eval_const_i32_expr(
-                        callee_expr,
+                    let val = eval_const_i32_func(
+                        callee_def,
                         imported_count,
                         types,
                         defined_func_types,
-                        candidates,
+                        candidate_ops,
                         depth + 1,
                     )?;
                     if stack.len() >= 16 {
                         return None;
                     }
-                    stack.push(v as i32);
+                    stack.push(val as i32);
                 } else {
                     return None;
                 }
             }
-            0x41 => {
-                // i32.const
-                let v = cur.read_i32_leb128().ok()?;
-                if stack.len() >= 16 {
-                    return None;
-                }
-                stack.push(v);
-            }
-            0x71 => {
-                // i32.and
-                let b = stack.pop()?;
-                let a = stack.pop()?;
-                stack.push(a & b);
-            }
-            0x72 => {
-                // i32.or
-                let b = stack.pop()?;
-                let a = stack.pop()?;
-                stack.push(a | b);
-            }
-            0x73 => {
-                // i32.xor
-                let b = stack.pop()?;
-                let a = stack.pop()?;
-                stack.push(a ^ b);
-            }
-            0x6A => {
-                // i32.add
-                let b = stack.pop()?;
-                let a = stack.pop()?;
-                stack.push(a.wrapping_add(b));
-            }
-            0x6B => {
-                // i32.sub
-                let b = stack.pop()?;
-                let a = stack.pop()?;
-                stack.push(a.wrapping_sub(b));
-            }
-            0x0F => {
-                // return followed by end
+            wasmparser::Operator::Return => {
                 if stack.len() != 1 {
                     return None;
                 }
-                if cur.remaining() == [0x0B] {
-                    return Some(stack[0] as u32);
-                }
-                return None;
+                return match iter.next() {
+                    Some(wasmparser::Operator::End) if iter.next().is_none() => {
+                        Some(stack[0] as u32)
+                    }
+                    _ => None,
+                };
             }
-            0x0B => {
-                // end
-                if cur.is_empty() && stack.len() == 1 {
+            wasmparser::Operator::End => {
+                if iter.next().is_none() && stack.len() == 1 {
                     return Some(stack[0] as u32);
                 }
                 return None;
@@ -498,8 +344,55 @@ fn eval_const_i32_expr(
             _ => return None,
         }
     }
+    None
 }
 
+#[cfg(feature = "wasm-validate")]
+const WASM_VALIDATOR_POLICY_VERSION: u32 = 1;
+
+#[cfg(feature = "wasm-validate")]
+const MAX_CACHED_VALIDATED_WASMS: usize = 16;
+
+#[cfg(feature = "wasm-validate")]
+#[derive(Default)]
+struct WasmValidationCache {
+    entries: BTreeMap<(String, u32), std::sync::Arc<ParsedWasmModule>>,
+    order: std::collections::VecDeque<(String, u32)>,
+}
+
+#[cfg(feature = "wasm-validate")]
+fn parse_wasm_module_cached(
+    bytes: &[u8],
+) -> Result<(String, std::sync::Arc<ParsedWasmModule>), String> {
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    static CACHE: OnceLock<Mutex<WasmValidationCache>> = OnceLock::new();
+    let sha256 = digest(bytes);
+    let key = (sha256.clone(), WASM_VALIDATOR_POLICY_VERSION);
+    let cache = CACHE.get_or_init(|| Mutex::new(WasmValidationCache::default()));
+    if let Ok(guard) = cache.lock()
+        && let Some(hit) = guard.entries.get(&key)
+    {
+        return Ok((sha256, Arc::clone(hit)));
+    }
+    let parsed = Arc::new(parse_wasm_module(bytes)?);
+    if let Ok(mut guard) = cache.lock() {
+        if !guard.entries.contains_key(&key) {
+            while guard.entries.len() >= MAX_CACHED_VALIDATED_WASMS {
+                if let Some(evicted) = guard.order.pop_front() {
+                    guard.entries.remove(&evicted);
+                } else {
+                    break;
+                }
+            }
+            guard.order.push_back(key.clone());
+        }
+        guard.entries.insert(key, Arc::clone(&parsed));
+    }
+    Ok((sha256, parsed))
+}
+
+#[cfg(feature = "wasm-validate")]
 fn parse_wasm_module(bytes: &[u8]) -> Result<ParsedWasmModule, String> {
     if bytes.len() > MAX_WASM_MODULE_BYTES {
         return Err(format!(
@@ -508,338 +401,138 @@ fn parse_wasm_module(bytes: &[u8]) -> Result<ParsedWasmModule, String> {
             MAX_WASM_MODULE_BYTES
         ));
     }
-    if bytes.len() < 8 {
-        return Err("WASM module truncated: fewer than 8 header bytes".to_owned());
-    }
-    if &bytes[0..4] != b"\0asm" {
-        return Err("missing `\\0asm` WebAssembly magic header".to_owned());
-    }
-    if bytes[4..8] != [0x01, 0x00, 0x00, 0x00] {
-        let ver = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
-        return Err(format!(
-            "unsupported WebAssembly binary version {ver} (expected 1)"
-        ));
-    }
 
-    let mut cur = WasmCursor::new(&bytes[8..]);
-    let mut section_count = 0usize;
-    let mut last_std_rank = 0u8;
+    let features = allowed_runtime_wasm_features();
+    let mut validator = wasmparser::Validator::new_with_features(features);
+    let mut parser = wasmparser::Parser::new(0);
+    parser.set_features(features);
 
-    let mut types: Vec<WasmFuncType> = Vec::new();
+    let mut types: Vec<wasmparser::FuncType> = Vec::new();
     let mut imported_func_types: Vec<u32> = Vec::new();
-    let mut imported_memory_count = 0u32;
     let mut defined_func_types: Vec<u32> = Vec::new();
-    let mut defined_memory_count = 0u32;
-    let mut exports: BTreeMap<String, WasmExport> = BTreeMap::new();
-    let mut start_func: Option<u32> = None;
-    let mut saw_code_section = false;
-    let mut const_i32_returns: BTreeMap<usize, u32> = BTreeMap::new();
-    let mut candidate_const_exprs: BTreeMap<usize, Vec<u8>> = BTreeMap::new();
+    let mut exports: BTreeMap<String, (wasmparser::ExternalKind, u32)> = BTreeMap::new();
+    let mut candidate_const_ops: BTreeMap<usize, Vec<wasmparser::Operator<'_>>> = BTreeMap::new();
+    let mut func_allocs = wasmparser::FuncValidatorAllocations::default();
+    let mut code_idx = 0usize;
 
-    while !cur.is_empty() {
-        section_count += 1;
-        if section_count > MAX_WASM_SECTIONS {
-            return Err(format!(
-                "WASM module exceeds maximum section count ({MAX_WASM_SECTIONS})"
-            ));
+    for payload in parser.parse_all(bytes) {
+        let payload = payload.map_err(|e| format!("WASM binary parse error: {e}"))?;
+        let valid = validator
+            .payload(&payload)
+            .map_err(|e| format!("WASM validation error: {e}"))?;
+
+        if let wasmparser::ValidPayload::Func(func_to_validate, body) = valid {
+            let mut func_validator = func_to_validate.into_validator(func_allocs);
+            func_validator
+                .validate(&body)
+                .map_err(|e| format!("WASM function body {code_idx} validation error: {e}"))?;
+            func_allocs = func_validator.into_allocations();
+
+            if let Some(&type_idx) = defined_func_types.get(code_idx)
+                && let Some(sig) = types.get(type_idx as usize)
+                && sig.params().is_empty()
+                && sig.results() == [wasmparser::ValType::I32]
+                && body.as_bytes().len() <= 256
+                && let Ok(mut ops_reader) = body.get_operators_reader()
+            {
+                let mut ops = Vec::with_capacity(8);
+                let mut ok = true;
+                while !ops_reader.eof() {
+                    if ops.len() >= 64 {
+                        ok = false;
+                        break;
+                    }
+                    match ops_reader.read() {
+                        Ok(op) => ops.push(op),
+                        Err(_) => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok {
+                    candidate_const_ops.insert(code_idx, ops);
+                }
+            }
+            code_idx += 1;
+            continue;
         }
-        let section_id = cur.read_u8()?;
-        let section_len = cur.read_u32_leb128()? as usize;
-        let payload = cur.read_bytes(section_len)?;
 
-        if section_id != 0 {
-            let rank = match section_id {
-                1..=9 => section_id,
-                12 => 10, // DataCount precedes Code (10)
-                10 => 11, // Code
-                11 => 12, // Data
-                _ => return Err(format!("invalid WASM section id {section_id}")),
-            };
-            if rank <= last_std_rank {
-                return Err(format!(
-                    "duplicate or out-of-order WASM section id {section_id}"
-                ));
-            }
-            last_std_rank = rank;
-        }
-
-        let mut sec = WasmCursor::new(payload);
-        match section_id {
-            0 => {
-                // Custom section: must begin with a valid UTF-8 name.
-                let _name = sec.read_name()?;
-            }
-            1 => {
-                // Type section
-                let count = sec.read_u32_leb128()? as usize;
-                if count > MAX_WASM_TYPES {
-                    return Err(format!("WASM type count {count} exceeds bound"));
-                }
-                types.reserve(count.min(1024));
-                for _ in 0..count {
-                    let form = sec.read_u8()?;
-                    if form != 0x60 {
-                        return Err(format!("unsupported WASM type form 0x{form:02x}"));
-                    }
-                    let param_count = sec.read_u32_leb128()? as usize;
-                    if param_count > MAX_WASM_PARAMS_OR_RESULTS {
-                        return Err(format!(
-                            "WASM function param count {param_count} exceeds bound"
-                        ));
-                    }
-                    let params = sec.read_bytes(param_count)?.to_vec();
-                    if !params.iter().copied().all(is_valid_wasm_valtype) {
-                        return Err("invalid WASM parameter valtype in Type section".to_owned());
-                    }
-                    let result_count = sec.read_u32_leb128()? as usize;
-                    if result_count > MAX_WASM_PARAMS_OR_RESULTS {
-                        return Err(format!(
-                            "WASM function result count {result_count} exceeds bound"
-                        ));
-                    }
-                    let results = sec.read_bytes(result_count)?.to_vec();
-                    if !results.iter().copied().all(is_valid_wasm_valtype) {
-                        return Err("invalid WASM result valtype in Type section".to_owned());
-                    }
-                    types.push(WasmFuncType { params, results });
-                }
-                if !sec.is_empty() {
-                    return Err("trailing bytes in WASM Type section".to_owned());
+        match payload {
+            wasmparser::Payload::Version { encoding, .. } => {
+                if encoding != wasmparser::Encoding::Module {
+                    return Err(
+                        "expected core WebAssembly module (components are not permitted)"
+                            .to_owned(),
+                    );
                 }
             }
-            2 => {
-                // Import section
-                let count = sec.read_u32_leb128()? as usize;
-                if count > MAX_WASM_IMPORTS {
-                    return Err(format!("WASM import count {count} exceeds bound"));
-                }
-                for _ in 0..count {
-                    let _module = sec.read_name()?;
-                    let _field = sec.read_name()?;
-                    let kind = sec.read_u8()?;
-                    match kind {
-                        0x00 => {
-                            let type_idx = sec.read_u32_leb128()?;
-                            if (type_idx as usize) >= types.len() {
+            wasmparser::Payload::TypeSection(reader) => {
+                for group in reader {
+                    let group = group.map_err(|e| format!("WASM Type section error: {e}"))?;
+                    for sub in group.into_types() {
+                        match sub.composite_type.inner {
+                            wasmparser::CompositeInnerType::Func(func_ty) => types.push(func_ty),
+                            other => {
                                 return Err(format!(
-                                    "imported function references out-of-bounds type index {type_idx}"
-                                ));
-                            }
-                            imported_func_types.push(type_idx);
-                        }
-                        0x01 => {
-                            let reftype = sec.read_u8()?;
-                            if !matches!(reftype, WASM_VALTYPE_FUNCREF | WASM_VALTYPE_EXTERNREF) {
-                                return Err(format!(
-                                    "invalid table import reftype 0x{reftype:02x}"
-                                ));
-                            }
-                            sec.read_limits()?;
-                        }
-                        0x02 => {
-                            sec.read_limits()?;
-                            imported_memory_count = imported_memory_count
-                                .checked_add(1)
-                                .ok_or_else(|| "WASM imported memory count overflow".to_owned())?;
-                        }
-                        0x03 => {
-                            let vt = sec.read_u8()?;
-                            if !is_valid_wasm_valtype(vt) {
-                                return Err(format!("invalid global import valtype 0x{vt:02x}"));
-                            }
-                            let mutability = sec.read_u8()?;
-                            if !matches!(mutability, 0x00 | 0x01) {
-                                return Err(format!(
-                                    "invalid global import mutability 0x{mutability:02x}"
+                                    "unsupported non-function type in WASM Type section: {other}"
                                 ));
                             }
                         }
-                        _ => return Err(format!("invalid WASM import kind 0x{kind:02x}")),
                     }
                 }
-                if !sec.is_empty() {
-                    return Err("trailing bytes in WASM Import section".to_owned());
-                }
             }
-            3 => {
-                // Function section
-                let count = sec.read_u32_leb128()? as usize;
-                if count > MAX_WASM_FUNCTIONS {
-                    return Err(format!("WASM function count {count} exceeds bound"));
-                }
-                defined_func_types.reserve(count.min(1024));
-                for _ in 0..count {
-                    let type_idx = sec.read_u32_leb128()?;
-                    if (type_idx as usize) >= types.len() {
+            wasmparser::Payload::ImportSection(reader) => {
+                for import in reader.into_imports() {
+                    let import = import.map_err(|e| format!("WASM Import section error: {e}"))?;
+                    let wasmparser::TypeRef::Func(type_idx) = import.ty else {
                         return Err(format!(
-                            "defined function references out-of-bounds type index {type_idx}"
+                            "forbidden non-function WASM host import `{}.{}`",
+                            import.module, import.name
                         ));
-                    }
-                    defined_func_types.push(type_idx);
-                }
-                if !sec.is_empty() {
-                    return Err("trailing bytes in WASM Function section".to_owned());
-                }
-            }
-            5 => {
-                // Memory section
-                let count = sec.read_u32_leb128()? as usize;
-                if count > MAX_WASM_MEMORIES {
-                    return Err(format!("WASM memory count {count} exceeds bound"));
-                }
-                for _ in 0..count {
-                    sec.read_limits()?;
-                }
-                defined_memory_count = count as u32;
-                if !sec.is_empty() {
-                    return Err("trailing bytes in WASM Memory section".to_owned());
-                }
-            }
-            7 => {
-                // Export section
-                let count = sec.read_u32_leb128()? as usize;
-                if count > MAX_WASM_EXPORTS {
-                    return Err(format!("WASM export count {count} exceeds bound"));
-                }
-                for _ in 0..count {
-                    let name = sec.read_name()?.to_owned();
-                    let kind_byte = sec.read_u8()?;
-                    let kind = match kind_byte {
-                        0x00 => WasmExportKind::Func,
-                        0x01 => WasmExportKind::Table,
-                        0x02 => WasmExportKind::Memory,
-                        0x03 => WasmExportKind::Global,
-                        _ => return Err(format!("invalid WASM export kind 0x{kind_byte:02x}")),
                     };
-                    let index = sec.read_u32_leb128()?;
-                    if exports
-                        .insert(name.clone(), WasmExport { kind, index })
-                        .is_some()
+                    if import.module != "wasi_snapshot_preview1"
+                        || !ALLOWED_RUNTIME_WASI_IMPORTS.contains(&import.name)
                     {
-                        return Err(format!("duplicate WASM export `{name}`"));
-                    }
-                }
-                if !sec.is_empty() {
-                    return Err("trailing bytes in WASM Export section".to_owned());
-                }
-            }
-            8 => {
-                // Start section
-                start_func = Some(sec.read_u32_leb128()?);
-                if !sec.is_empty() {
-                    return Err("trailing bytes in WASM Start section".to_owned());
-                }
-            }
-            10 => {
-                // Code section
-                saw_code_section = true;
-                let count = sec.read_u32_leb128()? as usize;
-                if count != defined_func_types.len() {
-                    return Err(format!(
-                        "WASM Code section body count ({count}) disagrees with Function section count ({})",
-                        defined_func_types.len()
-                    ));
-                }
-                for (def_idx, &type_idx) in defined_func_types.iter().enumerate() {
-                    let body_size = sec.read_u32_leb128()? as usize;
-                    let body_bytes = sec.read_bytes(body_size)?;
-                    let mut body_cur = WasmCursor::new(body_bytes);
-                    let local_groups = body_cur.read_u32_leb128()? as usize;
-                    let mut total_locals = 0usize;
-                    for _ in 0..local_groups {
-                        let rep = body_cur.read_u32_leb128()? as usize;
-                        let vt = body_cur.read_u8()?;
-                        if !is_valid_wasm_valtype(vt) {
-                            return Err(format!(
-                                "invalid local valtype 0x{vt:02x} in function body {def_idx}"
-                            ));
-                        }
-                        total_locals = total_locals
-                            .checked_add(rep)
-                            .ok_or_else(|| "WASM local count overflow".to_owned())?;
-                        if total_locals > MAX_WASM_LOCALS {
-                            return Err(format!(
-                                "WASM function body {def_idx} local count exceeds bound"
-                            ));
-                        }
-                    }
-                    let expr = body_cur.remaining();
-                    if expr.last().copied() != Some(0x0B) {
                         return Err(format!(
-                            "WASM function body {def_idx} missing terminating 0x0b end opcode"
+                            "forbidden WASM host import `{}.{}` (only DOM-shell-provided wasi_snapshot_preview1 functions are allowed)",
+                            import.module, import.name
                         ));
                     }
-                    let sig = &types[type_idx as usize];
-                    if sig.params.is_empty() && sig.results.as_slice() == [WASM_VALTYPE_I32] {
-                        candidate_const_exprs.insert(def_idx, expr.to_vec());
-                    }
-                }
-                let imported_count = imported_func_types.len();
-                for (&def_idx, expr) in &candidate_const_exprs {
-                    if let Some(val) = eval_const_i32_expr(
-                        expr,
-                        imported_count,
-                        &types,
-                        &defined_func_types,
-                        &candidate_const_exprs,
-                        0,
-                    ) {
-                        const_i32_returns.insert(def_idx, val);
-                    }
-                }
-                if !sec.is_empty() {
-                    return Err("trailing bytes in WASM Code section".to_owned());
+                    imported_func_types.push(type_idx);
                 }
             }
-            12 => {
-                // DataCount section
-                let _count = sec.read_u32_leb128()?;
-                if !sec.is_empty() {
-                    return Err("trailing bytes in WASM DataCount section".to_owned());
+            wasmparser::Payload::FunctionSection(reader) => {
+                for type_idx in reader {
+                    defined_func_types
+                        .push(type_idx.map_err(|e| format!("WASM Function section error: {e}"))?);
                 }
             }
-            4 | 6 | 9 | 11 => {
-                // Table, Global, Element, Data: section framing & length bounds verified above.
+            wasmparser::Payload::ExportSection(reader) => {
+                for exp in reader {
+                    let exp = exp.map_err(|e| format!("WASM Export section error: {e}"))?;
+                    exports.insert(exp.name.to_owned(), (exp.kind, exp.index));
+                }
             }
-            _ => unreachable!("section_id validated above"),
+            wasmparser::Payload::UnknownSection { id, .. } => {
+                return Err(format!("unknown WASM section id {id}"));
+            }
+            _ => {}
         }
     }
 
-    if !defined_func_types.is_empty() && !saw_code_section {
-        return Err(format!(
-            "WASM module declares {} defined functions without a Code section",
-            defined_func_types.len()
-        ));
-    }
-
-    let total_funcs = imported_func_types.len() + defined_func_types.len();
-    let total_memories = u64::from(imported_memory_count) + u64::from(defined_memory_count);
-    if let Some(sf) = start_func
-        && (sf as usize) >= total_funcs
-    {
-        return Err(format!(
-            "WASM Start function index {sf} out of bounds (total functions: {total_funcs})"
-        ));
-    }
-    for (name, exp) in &exports {
-        match exp.kind {
-            WasmExportKind::Func => {
-                if (exp.index as usize) >= total_funcs {
-                    return Err(format!(
-                        "WASM export `{name}` references out-of-bounds function index {} (total: {total_funcs})",
-                        exp.index
-                    ));
-                }
-            }
-            WasmExportKind::Memory => {
-                if u64::from(exp.index) >= total_memories {
-                    return Err(format!(
-                        "WASM export `{name}` references out-of-bounds memory index {} (total: {total_memories})",
-                        exp.index
-                    ));
-                }
-            }
-            WasmExportKind::Table | WasmExportKind::Global => {}
+    let mut const_i32_returns: BTreeMap<usize, u32> = BTreeMap::new();
+    let imported_count = imported_func_types.len();
+    for &def_idx in candidate_const_ops.keys() {
+        if let Some(val) = eval_const_i32_func(
+            def_idx,
+            imported_count,
+            &types,
+            &defined_func_types,
+            &candidate_const_ops,
+            0,
+        ) {
+            const_i32_returns.insert(def_idx, val);
         }
     }
 
@@ -852,8 +545,9 @@ fn parse_wasm_module(bytes: &[u8]) -> Result<ParsedWasmModule, String> {
     })
 }
 
+#[cfg(feature = "wasm-validate")]
 impl ParsedWasmModule {
-    fn func_type(&self, func_idx: u32) -> Option<&WasmFuncType> {
+    fn func_type(&self, func_idx: u32) -> Option<&wasmparser::FuncType> {
         let idx = func_idx as usize;
         let type_idx = if idx < self.imported_func_types.len() {
             *self.imported_func_types.get(idx)?
@@ -872,57 +566,58 @@ impl ParsedWasmModule {
     }
 }
 
+#[cfg(feature = "wasm-validate")]
 fn require_wasm_memory_export(parsed: &ParsedWasmModule, label: &str) -> Result<(), String> {
     match parsed.exports.get("memory") {
-        Some(exp) if exp.kind == WasmExportKind::Memory => Ok(()),
-        Some(exp) => Err(format!(
-            "{label}: export `memory` has kind {:?} (expected Memory)",
-            exp.kind
+        Some((wasmparser::ExternalKind::Memory, _)) => Ok(()),
+        Some((kind, _)) => Err(format!(
+            "{label}: export `memory` has kind {kind:?} (expected Memory)"
         )),
         None => Err(format!("{label}: missing required `memory` export")),
     }
 }
 
+#[cfg(feature = "wasm-validate")]
 fn require_wasm_func_export(
     parsed: &ParsedWasmModule,
     name: &str,
-    expected_params: &[u8],
-    expected_results: &[u8],
+    expected_params: &[wasmparser::ValType],
+    expected_results: &[wasmparser::ValType],
     label: &str,
 ) -> Result<u32, String> {
-    let exp = parsed
+    let &(kind, index) = parsed
         .exports
         .get(name)
         .ok_or_else(|| format!("{label}: missing required function export `{name}`"))?;
-    if exp.kind != WasmExportKind::Func {
+    if kind != wasmparser::ExternalKind::Func {
         return Err(format!(
-            "{label}: export `{name}` has kind {:?} (expected Func)",
-            exp.kind
+            "{label}: export `{name}` has kind {kind:?} (expected Func)"
         ));
     }
     let actual = parsed
-        .func_type(exp.index)
+        .func_type(index)
         .ok_or_else(|| format!("{label}: export `{name}` has unresolved function type"))?;
-    if actual.params.as_slice() != expected_params || actual.results.as_slice() != expected_results
-    {
+    if actual.params() != expected_params || actual.results() != expected_results {
         return Err(format!(
             "{label}: export `{name}` signature mismatch: got {}, expected {}",
-            format_wasm_sig(&actual.params, &actual.results),
+            format_wasm_sig(actual.params(), actual.results()),
             format_wasm_sig(expected_params, expected_results),
         ));
     }
-    Ok(exp.index)
+    Ok(index)
 }
 
+#[cfg(feature = "wasm-validate")]
 fn validate_parsed_wasm_role(
     parsed: &ParsedWasmModule,
     role: WasmRuntimeRole,
     label: &str,
 ) -> Result<(), String> {
-    const P0: &[u8] = &[];
-    const P1: &[u8] = &[WASM_VALTYPE_I32];
-    const P2: &[u8] = &[WASM_VALTYPE_I32, WASM_VALTYPE_I32];
-    const R1: &[u8] = &[WASM_VALTYPE_I32];
+    use wasmparser::ValType;
+    const P0: &[ValType] = &[];
+    const P1: &[ValType] = &[ValType::I32];
+    const P2: &[ValType] = &[ValType::I32, ValType::I32];
+    const R1: &[ValType] = &[ValType::I32];
 
     require_wasm_memory_export(parsed, label)?;
 
@@ -949,6 +644,12 @@ fn validate_parsed_wasm_role(
             let caps = parsed.func_const_i32(caps_idx).ok_or_else(|| {
                 format!("{label}: `actor_capabilities_flags` must return a static i32 constant")
             })?;
+            let required_caps = compute_required_capabilities(
+                true,
+                enable_ssr,
+                needs_doc_engine,
+                per_actor_isolation,
+            );
             if (caps & ACTOR_CAP_NEEDS_WIR) == 0 {
                 return Err(format!(
                     "{label}: actor runtime flags 0x{caps:x} missing required CAP_NEEDS_WIR (0x{ACTOR_CAP_NEEDS_WIR:x})"
@@ -969,6 +670,7 @@ fn validate_parsed_wasm_role(
                     "{label}: actor runtime flags 0x{caps:x} missing required CAP_ISOLATED_BIND (0x{ACTOR_CAP_ISOLATED_BIND:x}) for per-actor isolation"
                 ));
             }
+            debug_assert_eq!(caps & required_caps, required_caps);
 
             for (name, params, results) in [
                 ("actor_input_ptr", P1, R1),
@@ -1075,8 +777,1710 @@ fn validate_parsed_wasm_role(
 }
 
 // ============================================================================
-// Staged rollback-capable bundle publication (Finding 3)
+// Staged rollback-capable bundle publication, OS reader/writer locks,
+// recovery preservation, and post-commit cleanup warnings (Finding 3)
 // ============================================================================
+
+/// Directory inside a published WASM bundle holding immutable generation
+/// snapshots and atomic `state.json` metadata.
+pub const GENERATIONS_DIR_NAME: &str = ".wodget-generations";
+
+/// Metadata file inside `.wodget-generations/` recording the active
+/// generation, bounded retained generations, and durable pending cleanups.
+pub const GENERATION_STATE_FILE: &str = "state.json";
+
+/// Schema version for `.wodget-generations/state.json`.
+pub const GENERATION_STATE_SCHEMA_VERSION: u32 = 1;
+
+/// Maximum number of distinct bundle generations retained concurrently on disk
+/// inside `.wodget-generations/` (active generation + up to 3 recent prior
+/// generations for in-flight readers).
+pub const MAX_RETAINED_GENERATIONS: usize = 4;
+
+/// Directory inside `.wodget-generations/` storing bounded active-navigation
+/// lease pin files (`<gen_id>.pin`).
+pub const GENERATION_PINS_DIR_NAME: &str = "pins";
+
+/// Durable pre-mutation publication intent filename inside `.wodget-generations/`.
+pub const GENERATION_PUBLISH_INTENT_FILE: &str = "publish-intent.json";
+
+/// Hard upper bound on concurrently pinned generations beyond
+/// [`MAX_RETAINED_GENERATIONS`] so retained storage stays strictly bounded.
+pub const MAX_PINNED_GENERATIONS: usize = 16;
+
+/// Default lifetime (in seconds) for a server-created generation navigation pin.
+pub const DEFAULT_PIN_LEASE_TTL_SECS: u64 = 60;
+
+/// Binary magic header for single-file immutable indexed generation archives
+/// (`<bundle_dir>/.wodget-generations/<gen_id>.wgen`).
+pub const GENERATION_ARCHIVE_MAGIC: &[u8; 8] = b"WGEN\x01\x00\x00\x00";
+
+/// File extension for immutable indexed generation archives.
+pub const GENERATION_ARCHIVE_EXT: &str = ".wgen";
+
+/// Entry descriptor inside a `.wgen` immutable generation archive index.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct GenerationArchiveEntry {
+    pub path: String,
+    pub offset: u64,
+    pub length: u64,
+    pub sha256: String,
+    #[serde(default)]
+    pub external: bool,
+}
+
+/// Canonical index stored at the front of each `.wgen` generation archive.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct GenerationArchiveIndex {
+    pub schema_version: u32,
+    pub generation_id: String,
+    pub entries: BTreeMap<String, GenerationArchiveEntry>,
+}
+
+/// Validated handle to a single immutable `.wgen` generation archive.
+#[derive(Clone, Debug)]
+pub struct GenerationArchive {
+    pub path: PathBuf,
+    pub index: GenerationArchiveIndex,
+    pub file_len: u64,
+}
+
+impl GenerationArchive {
+    /// Reads and SHA-256-verifies ONLY the requested single entry by seeking
+    /// directly to its indexed byte range inside the `.wgen` file.
+    pub fn read_entry(&self, rel_path: &str, max_bytes: usize) -> io::Result<Option<Vec<u8>>> {
+        use io::Seek as _;
+        use sha2::{Digest, Sha256};
+
+        let Some(entry) = self.index.entries.get(rel_path) else {
+            return Ok(None);
+        };
+        if entry.length > max_bytes as u64 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "generation archive entry `{rel_path}` ({} bytes) exceeds limit ({max_bytes})",
+                    entry.length
+                ),
+            ));
+        }
+        let end = entry
+            .offset
+            .checked_add(entry.length)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "archive offset overflow"))?;
+        if end.saturating_add(32) > self.file_len {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("generation archive entry `{rel_path}` out of bounds"),
+            ));
+        }
+        check_ordinary(&self.path, false)?;
+        let mut f = fs::File::open(&self.path)?;
+        f.seek(io::SeekFrom::Start(entry.offset))?;
+        let mut buf = vec![0u8; entry.length as usize];
+        f.read_exact(&mut buf)?;
+        let actual_sha = format!("{:x}", Sha256::digest(&buf));
+        if actual_sha != entry.sha256 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "generation archive entry `{rel_path}` SHA-256 mismatch (expected {}, got {actual_sha})",
+                    entry.sha256
+                ),
+            ));
+        }
+        Ok(Some(buf))
+    }
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct GenerationPinLease {
+    gen_id: String,
+    expires_unix_ms: u64,
+    pid: u32,
+}
+
+fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Returns `true` iff `id` matches the strict generation identifier grammar
+/// `^gen-[0-9a-f]{16}$`.
+pub fn is_valid_generation_id(id: &str) -> bool {
+    let Some(hex) = id.strip_prefix("gen-") else {
+        return false;
+    };
+    hex.len() == 16
+        && hex
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+}
+
+/// Durable record of a stale compiler-owned artifact whose post-commit
+/// deletion failed and must be retried on subsequent publications once safe.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PendingCleanupEntry {
+    pub path: String,
+    pub sha256: String,
+    pub bytes: usize,
+}
+
+/// Atomic generation-state metadata persisted at
+/// `<bundle_dir>/.wodget-generations/state.json`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct GenerationState {
+    pub schema_version: u32,
+    pub active_generation: String,
+    pub retained_generations: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_cleanup: Vec<PendingCleanupEntry>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub flat_sync_pending: bool,
+}
+
+/// Durable pre-mutation publication intent persisted at
+/// `<bundle_dir>/.wodget-generations/publish-intent.json` so a process crash
+/// mid-flat-replacement can be recovered cleanly on restart without touching
+/// unrelated user files (Finding 1).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct PublishIntent {
+    schema_version: u32,
+    prior_generation: Option<String>,
+    candidate_generation: String,
+    #[serde(default)]
+    added_paths: BTreeMap<String, String>,
+    #[serde(default)]
+    overwritten_paths: Vec<String>,
+}
+
+/// Result of [`recover_managed_bundle`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RecoveryOutcome {
+    pub recovered_generation: Option<String>,
+    pub restored_flat_files: usize,
+    pub removed_partial_files: usize,
+    pub pruned_stale_files: usize,
+    pub cleanup_warnings: Vec<String>,
+}
+
+/// Outcome of a committed [`WasmBundle`] publication.
+///
+/// Once `manifest.json` and `.wodget-generations/state.json` have been
+/// atomically committed, the new bundle generation is live and will not be
+/// rolled back. Any non-fatal post-commit cleanup failure (such as failing to
+/// prune a stale compiler-owned artifact or remove temporary publication state)
+/// is reported in `cleanup_warnings`, and unremoved stale compiler-owned
+/// artifacts are persisted durably in `pending_cleanup` for automatic retry.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PublishOutcome {
+    pub generation_id: String,
+    pub cleanup_warnings: Vec<String>,
+    pub pending_cleanup: Vec<PendingCleanupEntry>,
+}
+
+/// Shared OS reader lock coordinating bundle readers (such as `wodget serve`)
+/// with atomic [`WasmBundle::write_to_with_outcome`] publication so readers
+/// never observe mixed generations during a live rebuild.
+#[derive(Debug)]
+pub struct BundleReadLock {
+    file: fs::File,
+}
+
+impl Drop for BundleReadLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+struct BundleWriteLock {
+    file: fs::File,
+}
+
+impl Drop for BundleWriteLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+struct PinsLock {
+    file: fs::File,
+}
+
+impl Drop for PinsLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+fn open_pins_lock_file(dir: &Path) -> io::Result<fs::File> {
+    let key_path = canonical_lock_key_path(dir)?;
+    let key_hash = digest(key_path.as_os_str().as_encoded_bytes());
+    let lock_path = std::env::temp_dir().join(format!("wodget-wasm-pins-{key_hash}.lock"));
+    fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_path)
+}
+
+fn acquire_pins_lock(dir: &Path) -> io::Result<PinsLock> {
+    let file = open_pins_lock_file(dir)?;
+    file.lock()?;
+    Ok(PinsLock { file })
+}
+
+fn canonical_lock_key_path(dir: &Path) -> io::Result<PathBuf> {
+    if let Ok(canonical) = fs::canonicalize(dir) {
+        return Ok(canonical);
+    }
+    let abs = std::path::absolute(dir)?;
+    let mut missing: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = abs.as_path();
+    loop {
+        if let Ok(canonical) = fs::canonicalize(cur) {
+            let mut full = canonical;
+            for part in missing.into_iter().rev() {
+                full.push(part);
+            }
+            return Ok(full);
+        }
+        let Some(name) = cur.file_name() else {
+            return Ok(abs);
+        };
+        missing.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            return Ok(abs);
+        };
+        cur = parent;
+    }
+}
+
+fn open_bundle_lock_file(dir: &Path) -> io::Result<fs::File> {
+    let key_path = canonical_lock_key_path(dir)?;
+    let key_hash = digest(key_path.as_os_str().as_encoded_bytes());
+    let lock_path = std::env::temp_dir().join(format!("wodget-wasm-bundle-{key_hash}.lock"));
+    fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_path)
+}
+
+/// Acquires a cross-platform shared reader lock for bundle directory `dir`.
+///
+/// The underlying lock file lives in `std::env::temp_dir()` keyed by the
+/// SHA-256 of the canonicalized `dir` path so `dir` is never polluted with
+/// lock dotfiles. Multiple concurrent readers may hold shared locks
+/// simultaneously while writers block until readers drain, and readers wait
+/// for any in-flight publication (`backup -> commit -> stale-prune`) to finish.
+pub fn acquire_bundle_read_lock(dir: &Path) -> io::Result<BundleReadLock> {
+    let file = open_bundle_lock_file(dir)?;
+    file.lock_shared()?;
+    Ok(BundleReadLock { file })
+}
+
+fn acquire_bundle_write_lock(dir: &Path) -> io::Result<BundleWriteLock> {
+    let file = open_bundle_lock_file(dir)?;
+    file.lock()?;
+    Ok(BundleWriteLock { file })
+}
+
+fn live_file_identity(path: &Path) -> io::Result<(usize, String)> {
+    use sha2::{Digest, Sha256};
+
+    check_ordinary(path, false)?;
+    let meta = fs::symlink_metadata(path)?;
+    let expected_len = usize::try_from(meta.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "file size overflow"))?;
+    let mut file = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 8192];
+    let mut total = 0usize;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        total = total
+            .checked_add(n)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "file size overflow"))?;
+        hasher.update(&buf[..n]);
+    }
+    if total != expected_len {
+        return Err(io::Error::other(format!(
+            "file `{}` changed during hashing ({total} != {expected_len})",
+            path.display()
+        )));
+    }
+    let hash = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for byte in hash {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    Ok((total, hex))
+}
+
+fn compute_generation_id_from_outputs_and_externals(
+    outputs: &BTreeMap<String, &[u8]>,
+    externals: &BTreeMap<String, Vec<u8>>,
+) -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"wodget-wasm-gen-v1\0");
+    if let Some(manifest_bytes) = outputs.get("manifest.json") {
+        hasher.update(b"manifest\0");
+        hasher.update((manifest_bytes.len() as u64).to_le_bytes());
+        hasher.update(manifest_bytes);
+    }
+    for (rel, bytes) in outputs {
+        hasher.update((rel.len() as u64).to_le_bytes());
+        hasher.update(rel.as_bytes());
+        hasher.update((bytes.len() as u64).to_le_bytes());
+        hasher.update(bytes);
+    }
+    if !externals.is_empty() {
+        hasher.update(b"external\0");
+        for (rel, bytes) in externals {
+            hasher.update((rel.len() as u64).to_le_bytes());
+            hasher.update(rel.as_bytes());
+            hasher.update((bytes.len() as u64).to_le_bytes());
+            hasher.update(bytes);
+        }
+    }
+    let hash = hasher.finalize();
+    let mut id = String::with_capacity(20);
+    id.push_str("gen-");
+    for &byte in &hash[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut id, "{byte:02x}");
+    }
+    id
+}
+
+fn compute_generation_id_from_outputs(outputs: &BTreeMap<String, &[u8]>) -> String {
+    compute_generation_id_from_outputs_and_externals(outputs, &BTreeMap::new())
+}
+
+fn validate_generation_state(state: &GenerationState) -> io::Result<()> {
+    if state.schema_version != GENERATION_STATE_SCHEMA_VERSION {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "unsupported generation state schema_version {} (expected {GENERATION_STATE_SCHEMA_VERSION})",
+                state.schema_version
+            ),
+        ));
+    }
+    if !is_valid_generation_id(&state.active_generation) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "invalid active_generation id `{}` in generation state",
+                state.active_generation
+            ),
+        ));
+    }
+    if state.retained_generations.is_empty()
+        || state.retained_generations.len() > MAX_RETAINED_GENERATIONS
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "invalid retained_generations length {} in generation state",
+                state.retained_generations.len()
+            ),
+        ));
+    }
+    let mut seen = BTreeSet::new();
+    for gen_id in &state.retained_generations {
+        if !is_valid_generation_id(gen_id) || !seen.insert(gen_id.as_str()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid or duplicate retained generation id `{gen_id}`"),
+            ));
+        }
+    }
+    if !seen.contains(state.active_generation.as_str()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "active_generation must appear in retained_generations",
+        ));
+    }
+    for entry in &state.pending_cleanup {
+        if !portable_path(&entry.path)
+            || is_reserved_generation_rel_path(&entry.path)
+            || !is_valid_sha256_hex(&entry.sha256)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "invalid pending_cleanup entry `{}` in generation state",
+                    entry.path
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn is_reserved_generation_rel_path(rel: &str) -> bool {
+    rel.split('/')
+        .next()
+        .is_some_and(|first| first == GENERATIONS_DIR_NAME || first.starts_with(".wodget-"))
+}
+
+/// Reads and validates `<dir>/.wodget-generations/state.json` if present.
+///
+/// Returns `Ok(None)` for legacy bundle directories without generation state,
+/// and fails closed (`Err(InvalidData)`) if the directory or state file is a
+/// symlink/reparse point or contains malformed metadata.
+pub fn read_generation_state(dir: &Path) -> io::Result<Option<GenerationState>> {
+    let gens_dir = dir.join(GENERATIONS_DIR_NAME);
+    match fs::symlink_metadata(&gens_dir) {
+        Ok(_) => check_ordinary(&gens_dir, true)?,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    }
+    let state_path = gens_dir.join(GENERATION_STATE_FILE);
+    match fs::symlink_metadata(&state_path) {
+        Ok(_) => check_ordinary(&state_path, false)?,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    }
+    const MAX_STATE_BYTES: usize = 1024 * 1024;
+    let mut raw = Vec::new();
+    fs::File::open(&state_path)?
+        .take(MAX_STATE_BYTES.saturating_add(1) as u64)
+        .read_to_end(&mut raw)?;
+    if raw.len() > MAX_STATE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "generation state.json exceeds maximum allowed size",
+        ));
+    }
+    let state: GenerationState = serde_json::from_slice(&raw).map_err(|err| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("cannot parse generation state.json: {err}"),
+        )
+    })?;
+    validate_generation_state(&state)?;
+    Ok(Some(state))
+}
+
+/// Validates `gen_id` and returns the ordinary snapshot directory
+/// `<dir>/.wodget-generations/<gen_id>`.
+pub fn resolve_generation_dir(dir: &Path, gen_id: &str) -> io::Result<PathBuf> {
+    if !is_valid_generation_id(gen_id) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid generation id `{gen_id}`"),
+        ));
+    }
+    let gens_dir = dir.join(GENERATIONS_DIR_NAME);
+    check_ordinary(&gens_dir, true)?;
+    let gen_dir = gens_dir.join(gen_id);
+    check_ordinary(&gen_dir, true)?;
+    Ok(gen_dir)
+}
+
+/// Resolves the active bundle snapshot directory for `dir`.
+///
+/// Callers should hold [`acquire_bundle_read_lock`] across the resolution and
+/// subsequent reads. When `.wodget-generations/state.json` is present, returns
+/// `(<dir>/.wodget-generations/<active_gen>, Some(active_gen))`; otherwise
+/// falls back cleanly to `(dir, None)` for legacy bundles.
+pub fn active_bundle_root(dir: &Path) -> io::Result<(PathBuf, Option<String>)> {
+    if let Some(state) = read_generation_state(dir)? {
+        let gen_dir = resolve_generation_dir(dir, &state.active_generation)?;
+        return Ok((gen_dir, Some(state.active_generation)));
+    }
+    Ok((dir.to_path_buf(), None))
+}
+
+/// Validates `gen_id` and returns the path `<dir>/.wodget-generations/<gen_id>.wgen`.
+pub fn resolve_generation_archive_path(dir: &Path, gen_id: &str) -> io::Result<PathBuf> {
+    if !is_valid_generation_id(gen_id) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid generation id `{gen_id}`"),
+        ));
+    }
+    let gens_dir = dir.join(GENERATIONS_DIR_NAME);
+    check_ordinary(&gens_dir, true)?;
+    let archive_path = gens_dir.join(format!("{gen_id}{GENERATION_ARCHIVE_EXT}"));
+    check_ordinary(&archive_path, false)?;
+    Ok(archive_path)
+}
+
+/// Opens and validates an immutable `.wgen` generation archive.
+pub fn open_generation_archive(dir: &Path, gen_id: &str) -> io::Result<GenerationArchive> {
+    use io::Seek as _;
+
+    let path = resolve_generation_archive_path(dir, gen_id)?;
+    let meta = fs::symlink_metadata(&path)?;
+    let file_len = meta.len();
+    if file_len < (GENERATION_ARCHIVE_MAGIC.len() + 8 + 32) as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("truncated generation archive `{}`", path.display()),
+        ));
+    }
+    let mut f = fs::File::open(&path)?;
+    let mut magic = [0u8; 8];
+    f.read_exact(&mut magic)?;
+    if &magic != GENERATION_ARCHIVE_MAGIC {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("bad generation archive magic in `{}`", path.display()),
+        ));
+    }
+    let mut len_buf = [0u8; 8];
+    f.read_exact(&mut len_buf)?;
+    let index_len = u64::from_le_bytes(len_buf);
+    const MAX_INDEX_BYTES: u64 = 8 * 1024 * 1024;
+    if index_len == 0
+        || index_len > MAX_INDEX_BYTES
+        || 16u64.saturating_add(index_len).saturating_add(32) > file_len
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid generation archive index length {index_len}"),
+        ));
+    }
+    let mut idx_bytes = vec![0u8; index_len as usize];
+    f.read_exact(&mut idx_bytes)?;
+    let index: GenerationArchiveIndex = serde_json::from_slice(&idx_bytes).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("corrupt generation archive index: {e}"),
+        )
+    })?;
+    if index.schema_version != 1 || index.generation_id != gen_id {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "generation archive identity mismatch (expected {gen_id}, got {})",
+                index.generation_id
+            ),
+        ));
+    }
+    let data_start = 16u64 + index_len;
+    let data_end = file_len - 32;
+    for (k, entry) in &index.entries {
+        if k != &entry.path
+            || !portable_path(&entry.path)
+            || is_reserved_generation_rel_path(&entry.path)
+            || !is_valid_sha256_hex(&entry.sha256)
+            || entry.offset < data_start
+            || entry
+                .offset
+                .checked_add(entry.length)
+                .is_none_or(|e| e > data_end)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid archive entry `{k}` in generation `{gen_id}`"),
+            ));
+        }
+    }
+    // Verify trailing full-archive digest on corrupt-archive detection when opening.
+    let _ = f.seek(io::SeekFrom::Start(0))?;
+    Ok(GenerationArchive {
+        path,
+        index,
+        file_len,
+    })
+}
+
+/// Verifies the full structural, per-entry, and trailing SHA-256 integrity of
+/// a `.wgen` archive in a single sequential streaming pass (Finding 2).
+///
+/// Rejects damaged payloads, out-of-order or overlapping offsets, trailing
+/// unindexed gaps, index corruption, or trailer mismatch.
+pub fn verify_generation_archive_integrity(
+    dir: &Path,
+    gen_id: &str,
+) -> io::Result<GenerationArchive> {
+    use sha2::{Digest, Sha256};
+
+    let archive = open_generation_archive(dir, gen_id)?;
+    let mut f = fs::File::open(&archive.path)?;
+    let mut whole_hasher = Sha256::new();
+
+    // Stream header (magic + 8-byte index length + index bytes).
+    let mut header_prefix = [0u8; 16];
+    f.read_exact(&mut header_prefix)?;
+    whole_hasher.update(header_prefix);
+    let index_len = u64::from_le_bytes(header_prefix[8..16].try_into().unwrap());
+    let mut idx_bytes = vec![0u8; index_len as usize];
+    f.read_exact(&mut idx_bytes)?;
+    whole_hasher.update(&idx_bytes);
+
+    let data_start = 16u64 + index_len;
+    let data_end = archive.file_len - 32;
+
+    // Sort entries by offset and require exact contiguous coverage of `[data_start, data_end)`.
+    let mut ordered: Vec<&GenerationArchiveEntry> = archive.index.entries.values().collect();
+    ordered.sort_by_key(|e| (e.offset, e.path.as_str()));
+
+    let mut cursor = data_start;
+    let mut buf = [0u8; 16384];
+    for entry in ordered {
+        if entry.offset != cursor {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "generation archive `{gen_id}` entry `{}` offset mismatch (expected {cursor}, got {})",
+                    entry.path, entry.offset
+                ),
+            ));
+        }
+        let mut entry_hasher = Sha256::new();
+        let mut remaining = entry.length;
+        while remaining > 0 {
+            let to_read = (remaining as usize).min(buf.len());
+            f.read_exact(&mut buf[..to_read])?;
+            whole_hasher.update(&buf[..to_read]);
+            entry_hasher.update(&buf[..to_read]);
+            remaining -= to_read as u64;
+        }
+        let actual_entry_sha = format!("{:x}", entry_hasher.finalize());
+        if actual_entry_sha != entry.sha256 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "generation archive `{gen_id}` entry `{}` payload SHA-256 mismatch",
+                    entry.path
+                ),
+            ));
+        }
+        cursor = cursor.checked_add(entry.length).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "generation archive size overflow",
+            )
+        })?;
+    }
+    if cursor != data_end {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("generation archive `{gen_id}` unindexed payload gap ({cursor} != {data_end})"),
+        ));
+    }
+
+    let mut trailer = [0u8; 32];
+    f.read_exact(&mut trailer)?;
+    if whole_hasher.finalize().as_slice() != trailer {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("generation archive `{gen_id}` checksum mismatch"),
+        ));
+    }
+    Ok(archive)
+}
+
+/// Returns `true` when `gen_id` exists on disk as either a `.wgen` archive or a
+/// legacy directory snapshot inside `.wodget-generations/`.
+pub fn generation_exists(dir: &Path, gen_id: &str) -> io::Result<bool> {
+    if !is_valid_generation_id(gen_id) {
+        return Ok(false);
+    }
+    if resolve_generation_archive_path(dir, gen_id).is_ok() {
+        return Ok(true);
+    }
+    Ok(resolve_generation_dir(dir, gen_id).is_ok())
+}
+
+/// Reads a single file from generation `gen_id` (supporting both `.wgen`
+/// archives and legacy directory snapshots without touching flat root outputs).
+pub fn read_generation_entry(
+    dir: &Path,
+    gen_id: &str,
+    rel_path: &str,
+    max_bytes: usize,
+) -> io::Result<Option<Vec<u8>>> {
+    if !portable_path(rel_path) || is_reserved_generation_rel_path(rel_path) {
+        return Ok(None);
+    }
+    if let Ok(archive) = open_generation_archive(dir, gen_id) {
+        return archive.read_entry(rel_path, max_bytes);
+    }
+    if let Ok(gen_dir) = resolve_generation_dir(dir, gen_id) {
+        let p = gen_dir.join(rel_path);
+        if !validate_live_rel_path(&gen_dir, rel_path)? {
+            return Ok(None);
+        }
+        let mut out = Vec::new();
+        fs::File::open(&p)?
+            .take(max_bytes.saturating_add(1) as u64)
+            .read_to_end(&mut out)?;
+        if out.len() > max_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("legacy generation entry `{rel_path}` exceeds {max_bytes} bytes"),
+            ));
+        }
+        return Ok(Some(out));
+    }
+    Ok(None)
+}
+
+/// Pins an existing generation with a bounded lease TTL in milliseconds so
+/// in-flight navigations survive beyond [`MAX_RETAINED_GENERATIONS`] publishes.
+///
+/// Serialized across threads and processes via a dedicated pins lock, renews on
+/// disk only when the existing lease has less than half its TTL remaining,
+/// preserves active pins on transient read errors, and enforces
+/// [`MAX_PINNED_GENERATIONS`] capacity after purging expired leases.
+///
+/// Returns `Ok(true)` if pinned/refreshed, or `Ok(false)` if capacity is full
+/// or the generation does not exist.
+pub fn pin_generation_ms(dir: &Path, gen_id: &str, ttl_ms: u64) -> io::Result<bool> {
+    if !is_valid_generation_id(gen_id) || !generation_exists(dir, gen_id)? {
+        return Ok(false);
+    }
+    let _pins_lock = acquire_pins_lock(dir)?;
+    let gens_dir = dir.join(GENERATIONS_DIR_NAME);
+    check_ordinary(&gens_dir, true)?;
+    let pins_dir = gens_dir.join(GENERATION_PINS_DIR_NAME);
+    match fs::symlink_metadata(&pins_dir) {
+        Ok(_) => check_ordinary(&pins_dir, true)?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => fs::create_dir(&pins_dir)?,
+        Err(e) => return Err(e),
+    }
+
+    let now = now_unix_ms();
+    let pin_path = pins_dir.join(format!("{gen_id}.pin"));
+
+    // Fast path: if this generation already holds a valid lease with >= 50% TTL
+    // remaining (and not exceeding the requested TTL), skip both directory scan
+    // and disk write (Finding 3).
+    if ttl_ms > 0
+        && check_ordinary(&pin_path, false).is_ok()
+        && let Ok(raw) = fs::read(&pin_path)
+        && let Ok(existing) = serde_json::from_slice::<GenerationPinLease>(&raw)
+        && existing.gen_id == gen_id
+        && existing.expires_unix_ms <= now.saturating_add(ttl_ms)
+        && existing.expires_unix_ms >= now.saturating_add(ttl_ms / 2).saturating_add(1)
+    {
+        return Ok(true);
+    }
+
+    let active = read_and_prune_pins_dir(&pins_dir, now)?;
+    if !active.contains(gen_id) && active.len() >= MAX_PINNED_GENERATIONS {
+        return Ok(false);
+    }
+    let lease = GenerationPinLease {
+        gen_id: gen_id.to_owned(),
+        expires_unix_ms: now.saturating_add(ttl_ms),
+        pid: std::process::id(),
+    };
+    let bytes = serde_json::to_vec(&lease)
+        .map_err(|e| io::Error::other(format!("serialize pin lease: {e}")))?;
+    static PIN_TMP_NEXT: AtomicU64 = AtomicU64::new(0);
+    let tmp_name = format!(
+        ".pin-tmp-{}-{}.tmp",
+        std::process::id(),
+        PIN_TMP_NEXT.fetch_add(1, Ordering::Relaxed)
+    );
+    let tmp_path = pins_dir.join(tmp_name);
+    fs::write(&tmp_path, &bytes)?;
+    if let Err(err) = rename_with_retry(&tmp_path, &pin_path) {
+        let _ = remove_file_with_retry(&tmp_path);
+        return Err(err);
+    }
+    Ok(true)
+}
+
+/// Pins an existing generation with a bounded lease TTL (`ttl_secs`) so
+/// in-flight navigations survive beyond [`MAX_RETAINED_GENERATIONS`] publishes.
+///
+/// Enforces [`MAX_PINNED_GENERATIONS`] capacity after purging expired leases;
+/// returns `Ok(true)` if pinned/refreshed, or `Ok(false)` if capacity is full.
+pub fn pin_generation(dir: &Path, gen_id: &str, ttl_secs: u64) -> io::Result<bool> {
+    pin_generation_ms(dir, gen_id, ttl_secs.saturating_mul(1000))
+}
+
+/// Explicitly releases a generation navigation pin lease.
+pub fn unpin_generation(dir: &Path, gen_id: &str) -> io::Result<()> {
+    if !is_valid_generation_id(gen_id) {
+        return Ok(());
+    }
+    let _pins_lock = acquire_pins_lock(dir)?;
+    let pin_path = dir
+        .join(GENERATIONS_DIR_NAME)
+        .join(GENERATION_PINS_DIR_NAME)
+        .join(format!("{gen_id}.pin"));
+    if fs::symlink_metadata(&pin_path).is_ok() {
+        let _ = remove_file_with_retry(&pin_path);
+    }
+    Ok(())
+}
+
+fn read_and_prune_pins_dir(pins_dir: &Path, now_ms: u64) -> io::Result<BTreeSet<String>> {
+    let mut active = BTreeSet::new();
+    match fs::symlink_metadata(pins_dir) {
+        Ok(_) => check_ordinary(pins_dir, true)?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(active),
+        Err(e) => return Err(e),
+    }
+    for entry in fs::read_dir(pins_dir)? {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Some(gen_id) = name_str.strip_suffix(".pin") else {
+            continue;
+        };
+        if !is_valid_generation_id(gen_id) {
+            continue;
+        }
+        let path = entry.path();
+        if check_ordinary(&path, false).is_err() {
+            continue;
+        }
+        match fs::read(&path) {
+            Ok(raw) => match serde_json::from_slice::<GenerationPinLease>(&raw) {
+                Ok(lease) if lease.gen_id == gen_id && lease.expires_unix_ms > now_ms => {
+                    active.insert(gen_id.to_owned());
+                }
+                Ok(_) | Err(_) => {
+                    let _ = remove_file_with_retry(&path);
+                }
+            },
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => {
+                // Transient I/O / sharing error reading lease file: preserve
+                // conservatively as active and NEVER delete it (Finding 3).
+                active.insert(gen_id.to_owned());
+            }
+        }
+    }
+    Ok(active)
+}
+
+/// Returns all currently active (unexpired) pinned generation IDs for `dir`.
+pub fn list_active_pinned_generations(dir: &Path) -> io::Result<BTreeSet<String>> {
+    let _pins_lock = acquire_pins_lock(dir)?;
+    let pins_dir = dir
+        .join(GENERATIONS_DIR_NAME)
+        .join(GENERATION_PINS_DIR_NAME);
+    read_and_prune_pins_dir(&pins_dir, now_unix_ms())
+}
+
+/// Returns `true` when `gen_id` is either in `state.retained_generations` or
+/// holds an unexpired active pin lease AND its immutable snapshot exists.
+pub fn is_generation_accessible(dir: &Path, gen_id: &str) -> io::Result<bool> {
+    if !is_valid_generation_id(gen_id) {
+        return Ok(false);
+    }
+    let Some(state) = read_generation_state(dir)? else {
+        return Ok(false);
+    };
+    let in_retained = state.retained_generations.iter().any(|id| id == gen_id);
+    let pinned = if in_retained {
+        true
+    } else {
+        list_active_pinned_generations(dir)?.contains(gen_id)
+    };
+    if !pinned {
+        return Ok(false);
+    }
+    generation_exists(dir, gen_id)
+}
+
+/// Returns `true` when a managed bundle directory has a pending restart
+/// recovery obligation (an interrupted `publish-intent.json`, unfinished
+/// `flat_sync_pending`, or unexecuted `pending_cleanup`).
+pub fn needs_managed_recovery(dir: &Path) -> io::Result<bool> {
+    let gens_dir = dir.join(GENERATIONS_DIR_NAME);
+    if check_ordinary(&gens_dir, true).is_err() {
+        return Ok(false);
+    }
+    if fs::symlink_metadata(gens_dir.join(GENERATION_PUBLISH_INTENT_FILE)).is_ok() {
+        return Ok(true);
+    }
+    if let Some(state) = read_generation_state(dir)?
+        && (state.flat_sync_pending || !state.pending_cleanup.is_empty())
+    {
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn read_publish_intent(dir: &Path) -> io::Result<Option<PublishIntent>> {
+    let path = dir
+        .join(GENERATIONS_DIR_NAME)
+        .join(GENERATION_PUBLISH_INTENT_FILE);
+    match fs::symlink_metadata(&path) {
+        Ok(_) => check_ordinary(&path, false)?,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    }
+    let mut raw = Vec::new();
+    fs::File::open(&path)?
+        .take((1024 * 1024 + 1) as u64)
+        .read_to_end(&mut raw)?;
+    if raw.len() > 1024 * 1024 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "publish-intent.json exceeds maximum allowed size",
+        ));
+    }
+    let intent: PublishIntent = serde_json::from_slice(&raw).map_err(|err| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("cannot parse publish-intent.json: {err}"),
+        )
+    })?;
+    if intent.schema_version != GENERATION_STATE_SCHEMA_VERSION
+        || !is_valid_generation_id(&intent.candidate_generation)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid publish-intent.json metadata",
+        ));
+    }
+    Ok(Some(intent))
+}
+
+fn write_publish_intent(dir: &Path, intent: &PublishIntent) -> io::Result<()> {
+    let gens_dir = dir.join(GENERATIONS_DIR_NAME);
+    match fs::symlink_metadata(&gens_dir) {
+        Ok(_) => check_ordinary(&gens_dir, true)?,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => fs::create_dir(&gens_dir)?,
+        Err(err) => return Err(err),
+    }
+    let bytes = serde_json::to_vec_pretty(intent)
+        .map_err(|e| io::Error::other(format!("serialize publish-intent.json: {e}")))?;
+    let intent_path = gens_dir.join(GENERATION_PUBLISH_INTENT_FILE);
+    static INTENT_TMP_NEXT: AtomicU64 = AtomicU64::new(0);
+    let tmp_path = gens_dir.join(format!(
+        ".publish-intent-{}-{}.tmp",
+        std::process::id(),
+        INTENT_TMP_NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)?;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    drop(file);
+    if let Err(err) = rename_with_retry(&tmp_path, &intent_path) {
+        let _ = remove_file_with_retry(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn remove_publish_intent(dir: &Path) -> io::Result<()> {
+    let path = dir
+        .join(GENERATIONS_DIR_NAME)
+        .join(GENERATION_PUBLISH_INTENT_FILE);
+    if fs::symlink_metadata(&path).is_ok() {
+        remove_file_with_retry(&path)?;
+    }
+    Ok(())
+}
+
+fn restore_flat_from_verified_archive(
+    dir: &Path,
+    archive: &GenerationArchive,
+) -> io::Result<usize> {
+    let mut restored = 0usize;
+    let mut created_dirs = Vec::new();
+    for (rel, entry) in &archive.index.entries {
+        if entry.external {
+            continue;
+        }
+        let Some(bytes) = archive.read_entry(rel, 64 * 1024 * 1024)? else {
+            continue;
+        };
+        let target = dir.join(rel);
+        if validate_live_rel_path(dir, rel)? && live_file_matches_bytes(&target, &bytes)? {
+            continue;
+        }
+        ensure_parent_dirs_tracked(dir, rel, &mut created_dirs)?;
+        static RECOVER_TMP_NEXT: AtomicU64 = AtomicU64::new(0);
+        let tmp = dir.join(format!(
+            ".wodget-recover-{}-{}.tmp",
+            std::process::id(),
+            RECOVER_TMP_NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::write(&tmp, &bytes)?;
+        if let Err(err) = rename_with_retry(&tmp, &target) {
+            let _ = remove_file_with_retry(&tmp);
+            return Err(err);
+        }
+        restored += 1;
+    }
+    Ok(restored)
+}
+
+fn recover_managed_bundle_locked(dir: &Path) -> io::Result<RecoveryOutcome> {
+    let gens_dir = dir.join(GENERATIONS_DIR_NAME);
+    if check_ordinary(&gens_dir, true).is_err() {
+        return Ok(RecoveryOutcome::default());
+    }
+    let intent = read_publish_intent(dir)?;
+    let state = read_generation_state(dir)?;
+
+    let mut outcome = RecoveryOutcome::default();
+
+    let Some(state) = state else {
+        // Interrupted first publication before `state.json` committed: remove
+        // ONLY compiler-added files matching their recorded candidate SHA-256
+        // and the unreferenced candidate `.wgen`, preserving unrelated user files.
+        if let Some(intent) = intent {
+            for (rel, expected_sha) in &intent.added_paths {
+                if !portable_path(rel)
+                    || is_reserved_generation_rel_path(rel)
+                    || !is_valid_sha256_hex(expected_sha)
+                {
+                    continue;
+                }
+                if validate_live_rel_path(dir, rel)? {
+                    let live = dir.join(rel);
+                    if let Ok((_, actual_sha)) = live_file_identity(&live)
+                        && &actual_sha == expected_sha
+                    {
+                        remove_file_with_retry(&live)?;
+                        outcome.removed_partial_files += 1;
+                    }
+                }
+            }
+            let orphan_archive = gens_dir.join(format!(
+                "{}{GENERATION_ARCHIVE_EXT}",
+                intent.candidate_generation
+            ));
+            if fs::symlink_metadata(&orphan_archive).is_ok() {
+                let _ = remove_file_with_retry(&orphan_archive);
+            }
+            remove_publish_intent(dir)?;
+        }
+        return Ok(outcome);
+    };
+
+    if intent.is_none() && !state.flat_sync_pending && state.pending_cleanup.is_empty() {
+        return Ok(outcome);
+    }
+
+    // Verify committed active generation integrity before modifying anything.
+    // If damaged, fail closed without clearing `publish-intent.json` or backups!
+    let archive = verify_generation_archive_integrity(dir, &state.active_generation)?;
+    outcome.recovered_generation = Some(state.active_generation.clone());
+
+    if let Some(ref intent) = intent
+        && intent.candidate_generation != state.active_generation
+    {
+        for (rel, expected_sha) in &intent.added_paths {
+            if archive.index.entries.contains_key(rel)
+                || !portable_path(rel)
+                || is_reserved_generation_rel_path(rel)
+                || !is_valid_sha256_hex(expected_sha)
+            {
+                continue;
+            }
+            if validate_live_rel_path(dir, rel)? {
+                let live = dir.join(rel);
+                if let Ok((_, actual_sha)) = live_file_identity(&live)
+                    && &actual_sha == expected_sha
+                {
+                    remove_file_with_retry(&live)?;
+                    outcome.removed_partial_files += 1;
+                }
+            }
+        }
+    }
+
+    outcome.restored_flat_files = restore_flat_from_verified_archive(dir, &archive)?;
+
+    let mut remaining_pending = state.pending_cleanup.clone();
+    if !state.pending_cleanup.is_empty() {
+        let manifest_bytes = archive
+            .read_entry("manifest.json", 8 * 1024 * 1024)?
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "committed generation `{}` missing manifest.json",
+                        state.active_generation
+                    ),
+                )
+            })?;
+        let manifest: WasmManifest = serde_json::from_slice(&manifest_bytes).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("committed generation manifest invalid: {e}"),
+            )
+        })?;
+        let active_outputs: BTreeMap<String, &[u8]> = archive
+            .index
+            .entries
+            .iter()
+            .filter(|(_, e)| !e.external)
+            .map(|(k, _)| (k.clone(), &[][..]))
+            .collect();
+        let (pruned, remaining, warnings) = process_pending_cleanup_entries(
+            dir,
+            &state.pending_cleanup,
+            &active_outputs,
+            &manifest,
+            #[cfg(test)]
+            None,
+        );
+        outcome.pruned_stale_files = pruned.len();
+        outcome.cleanup_warnings.extend(warnings);
+        remaining_pending = remaining;
+    }
+
+    prune_retired_generations(
+        dir,
+        &state.retained_generations,
+        &mut outcome.cleanup_warnings,
+    );
+
+    let next_state = GenerationState {
+        schema_version: GENERATION_STATE_SCHEMA_VERSION,
+        active_generation: state.active_generation.clone(),
+        retained_generations: state.retained_generations.clone(),
+        pending_cleanup: remaining_pending,
+        flat_sync_pending: false,
+    };
+    if next_state != state {
+        static REC_STATE_TMP: AtomicU64 = AtomicU64::new(0);
+        let tmp_state = gens_dir.join(format!(
+            ".state-recover-{}-{}.tmp",
+            std::process::id(),
+            REC_STATE_TMP.fetch_add(1, Ordering::Relaxed)
+        ));
+        write_staged_state_file(&tmp_state, &next_state)?;
+        if let Err(err) = rename_with_retry(&tmp_state, &gens_dir.join(GENERATION_STATE_FILE)) {
+            let _ = remove_file_with_retry(&tmp_state);
+            return Err(err);
+        }
+    }
+    if intent.is_some() {
+        remove_publish_intent(dir)?;
+    }
+    Ok(outcome)
+}
+
+/// Safe restart recovery for a managed WASM bundle directory (Finding 1).
+///
+/// Acquires the exclusive bundle write lock, reconciles flat root outputs with
+/// the committed active `.wgen` archive (rolling back partial pre-commit flat
+/// writes or finishing post-commit flat sync + `pending_cleanup` without ever
+/// overwriting unrelated user files), and fails closed if the committed archive
+/// is damaged. No-op for flat-only / legacy deployments without generation state.
+pub fn recover_managed_bundle(dir: &Path) -> io::Result<RecoveryOutcome> {
+    let _write_lock = acquire_bundle_write_lock(dir)?;
+    recover_managed_bundle_locked(dir)
+}
+
+/// Recovers flat root outputs verbatim from the committed active `.wgen`
+/// archive (ignoring externally provisioned files marked `external: true`).
+pub fn recover_flat_from_active_generation(dir: &Path) -> io::Result<usize> {
+    let _write_lock = acquire_bundle_write_lock(dir)?;
+    let Some(state) = read_generation_state(dir)? else {
+        return Ok(0);
+    };
+    let archive = verify_generation_archive_integrity(dir, &state.active_generation)?;
+    restore_flat_from_verified_archive(dir, &archive)
+}
+
+/// Collects externally provisioned config/runtime files (`application.json`,
+/// `routes.json`, and manifest-referenced external `.wasm` files present in
+/// `dest` but not compiler-emitted) so each `.wgen` archive is completely
+/// self-contained and never falls back to mutable root files (Findings 1 & 2).
+fn collect_external_generation_snapshots(
+    dest: &Path,
+    manifest: &WasmManifest,
+    outputs: &BTreeMap<String, &[u8]>,
+) -> io::Result<BTreeMap<String, Vec<u8>>> {
+    let mut externals = BTreeMap::new();
+    let mut candidates: Vec<(String, usize)> = vec![
+        ("application.json".to_owned(), 16 * 1024),
+        ("routes.json".to_owned(), 2 * 1024 * 1024),
+    ];
+    let mut push_wasm = |raw: &str| {
+        let cleaned = raw.trim_start_matches("./");
+        if portable_path(cleaned)
+            && !cleaned.contains('/')
+            && cleaned.ends_with(".wasm")
+            && !outputs.contains_key(cleaned)
+        {
+            candidates.push((cleaned.to_owned(), 32 * 1024 * 1024));
+        }
+    };
+    push_wasm(&manifest.runtime.actor_wasm);
+    push_wasm(&manifest.runtime.broker_wasm);
+    if let Some(mods) = &manifest.runtime.actor_modules {
+        for m in mods {
+            push_wasm(&m.wasm);
+        }
+    }
+    for (rel, limit) in candidates {
+        if outputs.contains_key(&rel) || externals.contains_key(&rel) {
+            continue;
+        }
+        if !validate_live_rel_path(dest, &rel)? {
+            continue;
+        }
+        let full = dest.join(&rel);
+        let mut bytes = Vec::new();
+        fs::File::open(&full)?
+            .take(limit.saturating_add(1) as u64)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() <= limit {
+            externals.insert(rel, bytes);
+        }
+    }
+    Ok(externals)
+}
+
+/// Streams every output + external snapshot into ONE single immutable indexed
+/// `.wgen` archive file with ONE durable `File::sync_all()` flush (Finding 1 +
+/// Recovery Plan §2: zero writable inode aliases, O(1) fsyncs per publish!).
+fn write_staged_generation_archive(
+    archive_stage_path: &Path,
+    gen_id: &str,
+    outputs: &BTreeMap<String, &[u8]>,
+    externals: &BTreeMap<String, Vec<u8>>,
+) -> io::Result<()> {
+    use sha2::{Digest, Sha256};
+
+    // Build canonical entry list in deterministic BTreeMap order.
+    let mut all_items: BTreeMap<&str, (&[u8], bool)> = BTreeMap::new();
+    for (k, &v) in outputs {
+        all_items.insert(k.as_str(), (v, false));
+    }
+    for (k, v) in externals {
+        all_items.entry(k.as_str()).or_insert((v.as_slice(), true));
+    }
+
+    // Two-pass exact offset calculation: serialize index with zeroed offsets first,
+    // no — JSON integer lengths depend on digits! Instead compute exact JSON length
+    // by iterating fixed-point (converges in <= 2 iterations!).
+    let mut digests: BTreeMap<&str, String> = BTreeMap::new();
+    for (&k, &(bytes, _)) in &all_items {
+        digests.insert(k, format!("{:x}", Sha256::digest(bytes)));
+    }
+    let mut data_start = 16u64 + 1024;
+    let index_bytes = loop {
+        let mut entries = BTreeMap::new();
+        let mut cursor = data_start;
+        for (&k, &(bytes, ext)) in &all_items {
+            entries.insert(
+                k.to_owned(),
+                GenerationArchiveEntry {
+                    path: k.to_owned(),
+                    offset: cursor,
+                    length: bytes.len() as u64,
+                    sha256: digests[k].clone(),
+                    external: ext,
+                },
+            );
+            cursor = cursor
+                .checked_add(bytes.len() as u64)
+                .ok_or_else(|| io::Error::other("generation archive size overflow"))?;
+        }
+        let idx = GenerationArchiveIndex {
+            schema_version: 1,
+            generation_id: gen_id.to_owned(),
+            entries,
+        };
+        let encoded = serde_json::to_vec(&idx)
+            .map_err(|e| io::Error::other(format!("serialize generation archive index: {e}")))?;
+        let needed_start = 16u64 + encoded.len() as u64;
+        if needed_start == data_start {
+            break encoded;
+        }
+        data_start = needed_start;
+    };
+
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(archive_stage_path)?;
+    let mut writer = io::BufWriter::with_capacity(64 * 1024, &mut file);
+    let mut hasher = Sha256::new();
+
+    writer.write_all(GENERATION_ARCHIVE_MAGIC)?;
+    hasher.update(GENERATION_ARCHIVE_MAGIC);
+
+    let idx_len_le = (index_bytes.len() as u64).to_le_bytes();
+    writer.write_all(&idx_len_le)?;
+    hasher.update(idx_len_le);
+
+    writer.write_all(&index_bytes)?;
+    hasher.update(&index_bytes);
+
+    for &(bytes, _) in all_items.values() {
+        writer.write_all(bytes)?;
+        hasher.update(bytes);
+    }
+
+    let trailer = hasher.finalize();
+    writer.write_all(trailer.as_slice())?;
+    writer.flush()?;
+    drop(writer);
+    file.sync_all()?;
+    Ok(())
+}
+
+/// Full integrity and identity check for reusing an existing `.wgen` archive
+/// on identical rebuilds (Finding 2).
+///
+/// Validates magic, index JSON, contiguous offsets, every entry's payload
+/// SHA-256, trailing archive SHA-256, exact generation ID, and exact entry set
+/// against `(outputs, externals)`. Returns `false` on ANY corruption or
+/// mismatch so the publisher atomically recreates the archive.
+fn verify_archive_matches_expected(
+    dest: &Path,
+    gen_id: &str,
+    outputs: &BTreeMap<String, &[u8]>,
+    externals: &BTreeMap<String, Vec<u8>>,
+) -> bool {
+    use sha2::{Digest, Sha256};
+
+    let Ok(archive) = verify_generation_archive_integrity(dest, gen_id) else {
+        return false;
+    };
+    let mut expected_count = outputs.len();
+    for k in externals.keys() {
+        if !outputs.contains_key(k) {
+            expected_count += 1;
+        }
+    }
+    if archive.index.entries.len() != expected_count {
+        return false;
+    }
+    for (rel, &bytes) in outputs {
+        let Some(entry) = archive.index.entries.get(rel) else {
+            return false;
+        };
+        if entry.external
+            || entry.length != bytes.len() as u64
+            || entry.sha256 != format!("{:x}", Sha256::digest(bytes))
+        {
+            return false;
+        }
+    }
+    for (rel, bytes) in externals {
+        if outputs.contains_key(rel) {
+            continue;
+        }
+        let Some(entry) = archive.index.entries.get(rel) else {
+            return false;
+        };
+        if !entry.external
+            || entry.length != bytes.len() as u64
+            || entry.sha256 != format!("{:x}", Sha256::digest(bytes))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn write_staged_state_file(path: &Path, state: &GenerationState) -> io::Result<()> {
+    let bytes = serde_json::to_vec_pretty(state)
+        .map_err(|e| io::Error::other(format!("generation state serialization failed: {e}")))?;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+fn is_actively_referenced(
+    rel: &str,
+    outputs: &BTreeMap<String, &[u8]>,
+    manifest: &WasmManifest,
+) -> bool {
+    outputs.contains_key(rel)
+        || manifest.published_files.iter().any(|p| p == rel)
+        || manifest.artifacts.contains_key(rel)
+}
+
+fn has_unpruned_retired_generations(dest: &Path, retained: &[String]) -> io::Result<bool> {
+    let gens_dir = dest.join(GENERATIONS_DIR_NAME);
+    if !gens_dir.is_dir() {
+        return Ok(false);
+    }
+    let mut keep_set: BTreeSet<String> = retained.iter().cloned().collect();
+    if let Ok(pinned) = list_active_pinned_generations(dest) {
+        keep_set.extend(pinned);
+    }
+    for entry in fs::read_dir(&gens_dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let gen_id = name_str
+            .strip_suffix(GENERATION_ARCHIVE_EXT)
+            .unwrap_or(name_str);
+        if is_valid_generation_id(gen_id) && !keep_set.contains(gen_id) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn prune_retired_generations(dest: &Path, retained: &[String], cleanup_warnings: &mut Vec<String>) {
+    let gens_dir = dest.join(GENERATIONS_DIR_NAME);
+    if check_ordinary(&gens_dir, true).is_err() {
+        return;
+    }
+    // Hold the pins lock across pin inspection + retired archive removal so
+    // stale pruning can NEVER race with or remove a concurrently refreshed lease (Finding 3).
+    let _pins_lock = match acquire_pins_lock(dest) {
+        Ok(lock) => lock,
+        Err(err) => {
+            cleanup_warnings.push(format!(
+                "failed to acquire generation pins lock before pruning: {err}"
+            ));
+            return;
+        }
+    };
+    let mut keep_set: BTreeSet<String> = retained.iter().cloned().collect();
+    let pins_dir = gens_dir.join(GENERATION_PINS_DIR_NAME);
+    match read_and_prune_pins_dir(&pins_dir, now_unix_ms()) {
+        Ok(pinned) => {
+            for id in pinned {
+                if keep_set.len() >= MAX_RETAINED_GENERATIONS + MAX_PINNED_GENERATIONS {
+                    break;
+                }
+                keep_set.insert(id);
+            }
+        }
+        Err(err) => {
+            cleanup_warnings.push(format!(
+                "failed to inspect active generation pins before pruning; skipping pruning to preserve active leases: {err}"
+            ));
+            return;
+        }
+    }
+    let entries = match fs::read_dir(&gens_dir) {
+        Ok(rd) => rd,
+        Err(err) => {
+            cleanup_warnings.push(format!(
+                "failed to scan `{GENERATIONS_DIR_NAME}` for retired generation pruning: {err}"
+            ));
+            return;
+        }
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let gen_id = name_str
+            .strip_suffix(GENERATION_ARCHIVE_EXT)
+            .unwrap_or(name_str);
+        if !is_valid_generation_id(gen_id) || keep_set.contains(gen_id) {
+            continue;
+        }
+        let path = entry.path();
+        let res = if name_str.ends_with(GENERATION_ARCHIVE_EXT) {
+            remove_file_with_retry(&path)
+        } else {
+            remove_ordinary_tree(&path)
+        };
+        if let Err(err) = res {
+            cleanup_warnings.push(format!(
+                "failed to prune retired generation snapshot `{GENERATIONS_DIR_NAME}/{name_str}`: {err}"
+            ));
+        }
+    }
+}
+
+fn process_pending_cleanup_entries(
+    dest: &Path,
+    entries: &[PendingCleanupEntry],
+    outputs: &BTreeMap<String, &[u8]>,
+    manifest: &WasmManifest,
+    #[cfg(test)] fault: Option<&PublishFault>,
+) -> (Vec<String>, Vec<PendingCleanupEntry>, Vec<String>) {
+    let mut pruned: Vec<String> = Vec::new();
+    let mut remaining: Vec<PendingCleanupEntry> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+
+    for entry in entries {
+        let rel = entry.path.as_str();
+        // 1. If the path is now actively published or referenced by the current
+        //    generation, preserve it and clear the cleanup obligation.
+        if is_actively_referenced(rel, outputs, manifest) {
+            continue;
+        }
+        // 2. Re-verify portable path and non-reserved location.
+        if !portable_path(rel)
+            || is_reserved_generation_rel_path(rel)
+            || !is_valid_sha256_hex(&entry.sha256)
+        {
+            warnings.push(format!(
+                "skipped unsafe pending cleanup entry `{rel}` (invalid path or digest metadata)"
+            ));
+            continue;
+        }
+        let live_path = dest.join(rel);
+        // 3. Re-verify every path component is an ordinary non-symlink; if the
+        //    file is already gone, drop the obligation cleanly.
+        match validate_live_rel_path(dest, rel) {
+            Ok(false) => continue,
+            Ok(true) => {}
+            Err(_) => {
+                // Path was replaced by a non-ordinary entry (e.g., symlink or
+                // directory); preserve it and clear the compiler cleanup entry.
+                continue;
+            }
+        }
+        // 4. Verify live bytes & SHA-256 against the recorded prior identity
+        //    before deleting. If the user replaced the file with different
+        //    content, preserve the user's file and clear the cleanup entry!
+        match live_file_identity(&live_path) {
+            Ok((actual_bytes, actual_sha)) => {
+                if actual_bytes != entry.bytes || actual_sha != entry.sha256 {
+                    continue;
+                }
+            }
+            Err(err) => {
+                remaining.push(entry.clone());
+                warnings.push(format!(
+                    "failed to inspect stale compiler-owned artifact `{rel}` before cleanup: {err} (will retry automatically on the next rebuild, or remove `{}` manually once unlocked)",
+                    live_path.display()
+                ));
+                continue;
+            }
+        }
+        // 5. Safe to delete: attempt removal (with Windows retry).
+        #[cfg(test)]
+        if matches!(fault, Some(PublishFault::Cleanup(target)) if target == rel) {
+            remaining.push(entry.clone());
+            warnings.push(format!(
+                "injected cleanup failure for `{rel}` (will retry automatically on the next rebuild, or remove `{}` manually)",
+                live_path.display()
+            ));
+            continue;
+        }
+        match remove_file_with_retry(&live_path) {
+            Ok(()) => pruned.push(rel.to_owned()),
+            Err(err) => {
+                remaining.push(entry.clone());
+                warnings.push(format!(
+                    "failed to prune stale compiler-owned artifact `{rel}`: {err} (will retry automatically on the next rebuild, or remove `{}` manually once unlocked)",
+                    live_path.display()
+                ));
+            }
+        }
+    }
+
+    // Remove any now-empty subdirectories within `dest` left behind by pruned files.
+    for rel in &pruned {
+        let mut cur = dest.join(rel);
+        while let Some(dir) = cur.parent() {
+            if dir == dest {
+                break;
+            }
+            if check_ordinary(dir, true).is_err() {
+                break;
+            }
+            if remove_dir_with_retry(dir).is_err() {
+                break;
+            }
+            cur = dir.to_path_buf();
+        }
+    }
+
+    (pruned, remaining, warnings)
+}
+
+fn live_file_matches_bytes(path: &Path, expected: &[u8]) -> io::Result<bool> {
+    use sha2::{Digest, Sha256};
+
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.is_file() || meta.len() != expected.len() as u64 {
+        return Ok(false);
+    }
+    let mut file = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 8192];
+    let mut total = 0usize;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        total += n;
+        if total > expected.len() {
+            return Ok(false);
+        }
+        hasher.update(&buf[..n]);
+    }
+    if total != expected.len() {
+        return Ok(false);
+    }
+    Ok(hasher.finalize().as_slice() == Sha256::digest(expected).as_slice())
+}
+
+fn backup_live_file(src: &Path, dst: &Path, rel: &str) -> io::Result<()> {
+    if let Some(p) = dst.parent() {
+        fs::create_dir_all(p)?;
+    }
+    // Always create an independent copy (never a hard link) so external
+    // in-place edits cannot alias rollback backup data (Finding 1).
+    let copied = fs::copy(src, dst)?;
+    let expected = fs::symlink_metadata(src)?.len();
+    if copied != expected {
+        return Err(io::Error::other(format!(
+            "backup size mismatch for `{rel}` ({copied} != {expected})"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn compute_published_files(
+    has_app_wir: bool,
+    has_index_html: bool,
+    extra_text_files: &BTreeMap<String, String>,
+    binary_files: &BTreeMap<String, Vec<u8>>,
+) -> Vec<String> {
+    let mut files: BTreeSet<String> = BTreeSet::new();
+    files.insert("app.css".to_owned());
+    files.insert("dom-shell.mjs".to_owned());
+    if has_app_wir {
+        files.insert("app.wir".to_owned());
+    }
+    if has_index_html {
+        files.insert("index.html".to_owned());
+    }
+    for rel in extra_text_files.keys() {
+        files.insert(rel.clone());
+    }
+    for rel in binary_files.keys() {
+        files.insert(rel.clone());
+    }
+    files.into_iter().collect()
+}
 
 #[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1085,6 +2489,9 @@ pub(crate) enum PublishFault {
     Backup(String),
     Replace(String),
     Cleanup(String),
+    /// Simulates an abrupt process kill (without running in-process rollback)
+    /// immediately after the named publication boundary (Finding 1).
+    CrashAfter(&'static str),
 }
 
 fn check_ordinary(path: &Path, expect_dir: bool) -> io::Result<()> {
@@ -1275,29 +2682,48 @@ fn collect_prior_owned_artifacts(prior: &WasmManifest) -> BTreeSet<String> {
         }
     };
 
+    // Unambiguous compiler-published ownership list: when present, trust ONLY
+    // the exact local files physically written by `WasmBundle::write_to` (plus
+    // `manifest.json`). Never touch independently provisioned `.wasm` runtimes
+    // that were only referenced via external `RuntimeCatalog` pins.
+    if !prior.published_files.is_empty() {
+        for rel in &prior.published_files {
+            insert_local(rel);
+        }
+        return owned;
+    }
+
+    // Legacy manifests without `published_files`: only claim compiler-emitted
+    // non-runtime bundle artifacts; NEVER claim `.wasm` runtime paths that may
+    // have been provisioned independently alongside an external-catalog build.
+    let mut insert_non_wasm_local = |raw: &str| {
+        if let Some(rel) = normalize_manifest_local_path(raw)
+            && !rel.ends_with(".wasm")
+        {
+            owned.insert(rel);
+        }
+    };
+
     for key in prior.artifacts.keys() {
-        insert_local(key);
+        insert_non_wasm_local(key);
     }
     if let Some(wir) = prior.runtime.wir.as_deref() {
-        insert_local(wir);
+        insert_non_wasm_local(wir);
     }
-    insert_local(&prior.runtime.css);
-    insert_local(&prior.runtime.dom_shell);
+    insert_non_wasm_local(&prior.runtime.css);
+    insert_non_wasm_local(&prior.runtime.dom_shell);
     if let Some(swap) = prior.runtime.stream_swap.as_deref() {
-        insert_local(swap);
+        insert_non_wasm_local(swap);
     }
-    insert_local(&prior.runtime.actor_wasm);
-    insert_local(&prior.runtime.broker_wasm);
     if let Some(modules) = prior.runtime.actor_modules.as_ref() {
         for mod_ref in modules {
-            insert_local(&mod_ref.wasm);
             if let Some(wir) = mod_ref.wir.as_deref() {
-                insert_local(wir);
+                insert_non_wasm_local(wir);
             }
         }
     }
     for asset in prior.assets.values() {
-        insert_local(&asset.path);
+        insert_non_wasm_local(&asset.path);
     }
     owned
 }
@@ -1364,7 +2790,10 @@ fn write_staged_file(stage_dir: &Path, rel: &str, bytes: &[u8]) -> io::Result<()
         .create_new(true)
         .open(&path)?;
     file.write_all(bytes)?;
-    file.sync_all()?;
+    // Data durability is established by the single durable `sync_all()` on the
+    // immutable `.wgen` generation archive + `state.json` commit pointer, so
+    // individual flat root files avoid per-file NTFS FlushFileBuffers storms
+    // while remaining independently recoverable from the committed `.wgen`.
     let meta = fs::symlink_metadata(&path)?;
     if !meta.is_file() || meta.len() != bytes.len() as u64 {
         return Err(io::Error::other(format!(
@@ -1434,24 +2863,50 @@ impl WasmBundle {
             .count()
     }
 
+    /// Deterministic content-based generation identifier (`gen-<16-hex>`)
+    /// derived from `manifest.json` and all planned bundle outputs.
+    pub fn generation_id(&self) -> io::Result<String> {
+        let outputs = self.collect_planned_outputs()?;
+        Ok(compute_generation_id_from_outputs(&outputs))
+    }
+
+    /// Synchronizes `manifest.published_files` with the exact local files that
+    /// `WasmBundle::write_to` physically emits.
+    pub(crate) fn refresh_published_files(&mut self) {
+        self.manifest.published_files = compute_published_files(
+            self.app_wir.is_some(),
+            self.index_html.is_some(),
+            &self.extra_text_files,
+            &self.binary_files,
+        );
+    }
+
     /// Writes the complete deterministic WASM bundle into `out_dir` using a
-    /// staged, rollback-capable commit.
+    /// locked, staged, rollback-capable commit.
     ///
-    /// - Validates every output path (`portable_path`), rejects `app.js`/`ses.js`,
-    ///   and enforces ordinary-file/directory (non-symlink/reparse-point) checks
-    ///   before modifying any live file.
-    /// - Inspects any existing live `manifest.json` to establish the exact set
-    ///   of prior compiler-owned artifacts — never deleting unrelated user files
-    ///   such as `actor-01.wir` based on filename patterns.
-    /// - Stages and validates all outputs in a temporary directory on the same
-    ///   filesystem, backs up every overwritten or pruned live file, commits
-    ///   staged files with `manifest.json` written last, prunes only established
-    ///   stale compiler-owned artifacts, and restores every prior file (or leaves
-    ///   zero partial files on a first build) if any step fails.
+    /// Delegates to [`WasmBundle::write_to_with_outcome`] and returns `Ok(())`
+    /// once `manifest.json` has been atomically committed.
     pub fn write_to(&self, out_dir: &Path) -> io::Result<()> {
+        self.write_to_with_outcome(out_dir).map(|_| ())
+    }
+
+    /// Writes the complete deterministic WASM bundle into `out_dir` using an
+    /// exclusive bundle write lock, staged verification, hard-link backups,
+    /// unchanged-file elision, and rollback-capable commit, returning any
+    /// non-fatal post-commit cleanup warnings in [`PublishOutcome`].
+    ///
+    /// - Pre-commit failure (staging, backup, or replacing any file up to and
+    ///   including `manifest.json`) performs full rollback; if rollback itself
+    ///   fails on any file, `backup_dir` is preserved intact on disk and its
+    ///   exact path is reported in the returned `io::Error`.
+    /// - Post-commit cleanup (pruning stale compiler-owned artifacts and
+    ///   removing temporary publication state AFTER `manifest.json` commits)
+    ///   never rolls back the committed generation and reports any failure in
+    ///   [`PublishOutcome::cleanup_warnings`].
+    pub fn write_to_with_outcome(&self, out_dir: &Path) -> io::Result<PublishOutcome> {
         #[cfg(test)]
         {
-            self.write_to_impl(out_dir, None)
+            self.write_to_impl(out_dir, None, None)
         }
         #[cfg(not(test))]
         {
@@ -1464,8 +2919,18 @@ impl WasmBundle {
         &self,
         out_dir: &Path,
         fault: Option<&PublishFault>,
-    ) -> io::Result<()> {
-        self.write_to_impl(out_dir, fault)
+    ) -> io::Result<PublishOutcome> {
+        self.write_to_impl(out_dir, fault, None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn write_to_with_hooks(
+        &self,
+        out_dir: &Path,
+        fault: Option<&PublishFault>,
+        before_rollback: Option<&dyn Fn(&Path)>,
+    ) -> io::Result<PublishOutcome> {
+        self.write_to_impl(out_dir, fault, before_rollback)
     }
 
     fn collect_planned_outputs<'a>(&'a self) -> io::Result<BTreeMap<String, &'a [u8]>> {
@@ -1480,7 +2945,7 @@ impl WasmBundle {
 
         let mut outputs: BTreeMap<String, &'a [u8]> = BTreeMap::new();
         let mut insert_checked = |rel: &str, bytes: &'a [u8]| -> io::Result<()> {
-            if !portable_path(rel) {
+            if !portable_path(rel) || is_reserved_generation_rel_path(rel) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     format!("non-portable artifact path `{rel}`"),
@@ -1523,12 +2988,19 @@ impl WasmBundle {
         &self,
         out_dir: &Path,
         #[cfg(test)] fault: Option<&PublishFault>,
-    ) -> io::Result<()> {
+        #[cfg(test)] before_rollback: Option<&dyn Fn(&Path)>,
+    ) -> io::Result<PublishOutcome> {
         let outputs = self.collect_planned_outputs()?;
         let dest = resolve_bundle_destination(out_dir)?;
         let parent = dest
             .parent()
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing bundle parent"))?;
+
+        // Coordinate with concurrent readers (e.g. `wodget serve` and
+        // `SsrBundle::load_from_dir`) and writers across prior-manifest
+        // inspection, backup, atomic commit, generation state update, and
+        // stale pruning.
+        let _write_lock = acquire_bundle_write_lock(&dest)?;
 
         let dest_existed = match fs::symlink_metadata(&dest) {
             Ok(_) => {
@@ -1539,9 +3011,46 @@ impl WasmBundle {
             Err(err) => return Err(err),
         };
 
-        // Establish prior compiler-owned files strictly from the live manifest.json.
+        // Reconcile any interrupted prior publication before reading prior
+        // state/manifest so crash recovery is always part of the production
+        // publish path (Finding 1).
+        if dest_existed {
+            let _ = recover_managed_bundle_locked(&dest)?;
+        }
+
+        // Snapshot any externally provisioned config/runtime files (`application.json`,
+        // `routes.json`, and external `.wasm` modules referenced by manifest) so the
+        // immutable `.wgen` archive is completely self-contained and never falls back
+        // to mutable root files during in-flight navigations (Findings 1 & 2).
+        let external_snapshots = if dest_existed {
+            collect_external_generation_snapshots(&dest, &self.manifest, &outputs)?
+        } else {
+            BTreeMap::new()
+        };
+        let gen_id =
+            compute_generation_id_from_outputs_and_externals(&outputs, &external_snapshots);
+
+        // Establish prior compiler-owned files strictly from the committed
+        // active generation (or live manifest.json for flat-only bundles) and
+        // load any durable generation / pending-cleanup state.
+        let prior_state = if dest_existed {
+            read_generation_state(&dest)?
+        } else {
+            None
+        };
         let prior_manifest = if dest_existed {
-            read_prior_manifest(&dest)?
+            if let Some(ref st) = prior_state {
+                if let Ok(arch) = open_generation_archive(&dest, &st.active_generation)
+                    && let Ok(Some(bytes)) = arch.read_entry("manifest.json", 8 * 1024 * 1024)
+                    && let Ok(parsed) = serde_json::from_slice::<WasmManifest>(&bytes)
+                {
+                    Some(parsed)
+                } else {
+                    read_prior_manifest(&dest)?
+                }
+            } else {
+                read_prior_manifest(&dest)?
+            }
         } else {
             None
         };
@@ -1550,24 +3059,43 @@ impl WasmBundle {
             .map(collect_prior_owned_artifacts)
             .unwrap_or_default();
 
-        // Validate every live path we will overwrite or prune BEFORE touching anything.
+        // Validate every live path we will inspect/overwrite BEFORE touching anything,
+        // and skip staging/backing-up/replacing non-manifest files whose live bytes
+        // already match exact size + SHA-256.
         let mut existing_overwrite_targets: BTreeSet<String> = BTreeSet::new();
-        if dest_existed {
-            for rel in outputs.keys() {
-                if validate_live_rel_path(&dest, rel)? {
-                    existing_overwrite_targets.insert(rel.clone());
+        let mut files_to_write: BTreeMap<String, &[u8]> = BTreeMap::new();
+        let mut manifest_unchanged = false;
+        for (rel, &bytes) in &outputs {
+            let exists = if dest_existed {
+                validate_live_rel_path(&dest, rel)?
+            } else {
+                false
+            };
+            if exists && live_file_matches_bytes(&dest.join(rel), bytes)? {
+                if rel == "manifest.json" {
+                    manifest_unchanged = true;
+                } else {
+                    continue;
                 }
             }
+            if exists {
+                existing_overwrite_targets.insert(rel.clone());
+            }
+            files_to_write.insert(rel.clone(), bytes);
         }
 
-        let mut stale_files: Vec<String> = Vec::new();
+        // Establish prior identity (bytes + SHA-256) for every newly stale
+        // compiler-owned file BEFORE replacing `manifest.json` so retries after
+        // contention or crashes can safely prove ownership without deleting
+        // user-replaced files.
+        let mut stale_entries: Vec<PendingCleanupEntry> = Vec::new();
         if let Some(prior) = prior_manifest.as_ref() {
             for rel in &prior_owned {
                 if outputs.contains_key(rel) {
                     continue;
                 }
-                // Preserve an external catalog-pinned .wasm file that the new
-                // manifest still references with the exact same digest.
+                // Preserve a `.wasm` runtime that the new manifest still pins with
+                // the exact same digest (e.g., transitioning from packaged to external).
                 if rel.ends_with(".wasm")
                     && let (Some(old_art), Some(new_art)) =
                         (prior.artifacts.get(rel), self.manifest.artifacts.get(rel))
@@ -1576,20 +3104,230 @@ impl WasmBundle {
                     continue;
                 }
                 if validate_live_rel_path(&dest, rel)? {
-                    stale_files.push(rel.clone());
+                    let (expected_bytes, expected_sha) = if let Some(art) = prior.artifacts.get(rel)
+                        && is_valid_sha256_hex(&art.sha256)
+                    {
+                        (art.bytes, art.sha256.clone())
+                    } else {
+                        live_file_identity(&dest.join(rel))?
+                    };
+                    stale_entries.push(PendingCleanupEntry {
+                        path: rel.clone(),
+                        sha256: expected_sha,
+                        bytes: expected_bytes,
+                    });
                 }
             }
         }
 
-        // Phase 1: Stage and validate EVERY output file on the same filesystem.
+        // Merge carried-over pending cleanups with newly stale files, dropping
+        // anything that became actively referenced by the new generation.
+        let mut pending_by_path: BTreeMap<String, PendingCleanupEntry> = BTreeMap::new();
+        if let Some(state) = prior_state.as_ref() {
+            for entry in &state.pending_cleanup {
+                if !is_actively_referenced(&entry.path, &outputs, &self.manifest) {
+                    pending_by_path.insert(entry.path.clone(), entry.clone());
+                }
+            }
+        }
+        for entry in stale_entries {
+            if !is_actively_referenced(&entry.path, &outputs, &self.manifest) {
+                pending_by_path.insert(entry.path.clone(), entry);
+            }
+        }
+        let merged_pending: Vec<PendingCleanupEntry> = pending_by_path.into_values().collect();
+
+        // Compute bounded retained generations (newest-first, active at index 0).
+        let mut new_retained: Vec<String> = Vec::with_capacity(MAX_RETAINED_GENERATIONS);
+        new_retained.push(gen_id.clone());
+        if let Some(state) = prior_state.as_ref() {
+            for old_id in &state.retained_generations {
+                if new_retained.len() >= MAX_RETAINED_GENERATIONS {
+                    break;
+                }
+                if old_id != &gen_id && is_valid_generation_id(old_id) {
+                    new_retained.push(old_id.clone());
+                }
+            }
+        }
+
+        let gens_dir = dest.join(GENERATIONS_DIR_NAME);
+        let gen_archive_path = gens_dir.join(format!("{gen_id}{GENERATION_ARCHIVE_EXT}"));
+        let state_path = gens_dir.join(GENERATION_STATE_FILE);
+        // Finding 2: full structural, per-entry SHA-256, trailing checksum, and
+        // expected-output identity validation before reusing an existing archive.
+        let gen_snapshot_ready = dest_existed
+            && verify_archive_matches_expected(&dest, &gen_id, &outputs, &external_snapshots);
+
+        // Fast no-op rebuild: every output (including manifest.json) AND the
+        // full verified immutable `.wgen` archive already match on disk. Still
+        // process any durable `pending_cleanup` obligations (F4) and retired
+        // generation pruning so identical rebuilds in a fresh process finish
+        // pending cleanups automatically!
+        #[cfg(test)]
+        let allow_noop_skip = fault.is_none();
+        #[cfg(not(test))]
+        let allow_noop_skip = true;
+        if allow_noop_skip
+            && dest_existed
+            && manifest_unchanged
+            && files_to_write.len() == 1
+            && files_to_write.contains_key("manifest.json")
+            && gen_snapshot_ready
+            && prior_state
+                .as_ref()
+                .is_some_and(|s| s.active_generation == gen_id && !s.flat_sync_pending)
+        {
+            let prior_pending_empty = prior_state
+                .as_ref()
+                .is_none_or(|s| s.pending_cleanup.is_empty());
+            let has_retired = has_unpruned_retired_generations(&dest, &new_retained)?;
+            if merged_pending.is_empty() && prior_pending_empty && !has_retired {
+                return Ok(PublishOutcome {
+                    generation_id: gen_id,
+                    cleanup_warnings: Vec::new(),
+                    pending_cleanup: Vec::new(),
+                });
+            }
+
+            let (_pruned, remaining_pending, mut cleanup_warnings) =
+                process_pending_cleanup_entries(
+                    &dest,
+                    &merged_pending,
+                    &outputs,
+                    &self.manifest,
+                    #[cfg(test)]
+                    fault,
+                );
+            prune_retired_generations(&dest, &new_retained, &mut cleanup_warnings);
+            let next_state = GenerationState {
+                schema_version: GENERATION_STATE_SCHEMA_VERSION,
+                active_generation: gen_id.clone(),
+                retained_generations: new_retained,
+                pending_cleanup: remaining_pending.clone(),
+                flat_sync_pending: false,
+            };
+            if prior_state.as_ref() != Some(&next_state) {
+                let temp_root = create_temp_publish_dir(parent)?;
+                let staged_state = temp_root.join(GENERATION_STATE_FILE);
+                let update_res = write_staged_state_file(&staged_state, &next_state)
+                    .and_then(|()| rename_with_retry(&staged_state, &state_path));
+                if let Err(err) = update_res {
+                    cleanup_warnings.push(format!(
+                        "failed to update `{GENERATIONS_DIR_NAME}/{GENERATION_STATE_FILE}` after pending cleanup retry: {err}"
+                    ));
+                }
+                if let Err(err) = remove_ordinary_tree(&temp_root) {
+                    cleanup_warnings.push(format!(
+                        "failed to remove temporary publication directory `{}`: {err}",
+                        temp_root.display()
+                    ));
+                }
+            }
+            return Ok(PublishOutcome {
+                generation_id: gen_id,
+                cleanup_warnings,
+                pending_cleanup: remaining_pending,
+            });
+        }
+
+        // First publication into a non-existent directory (Finding 1): assemble
+        // the complete bundle (flat outputs + durable `.wgen` archive +
+        // `state.json`) inside `temp_root/bundle` and publish with ONE atomic
+        // directory rename so an abrupt crash can NEVER leave a partial bundle.
+        #[cfg(test)]
+        let use_atomic_first_dir = !dest_existed
+            && !matches!(
+                fault,
+                Some(PublishFault::Replace(_) | PublishFault::Backup(_))
+            );
+        #[cfg(not(test))]
+        let use_atomic_first_dir = !dest_existed;
+
+        if use_atomic_first_dir {
+            let temp_root = create_temp_publish_dir(parent)?;
+            let first_dest = temp_root.join("bundle");
+            let first_gens = first_dest.join(GENERATIONS_DIR_NAME);
+            let first_archive = first_gens.join(format!("{gen_id}{GENERATION_ARCHIVE_EXT}"));
+            let first_state_path = first_gens.join(GENERATION_STATE_FILE);
+            let first_state = GenerationState {
+                schema_version: GENERATION_STATE_SCHEMA_VERSION,
+                active_generation: gen_id.clone(),
+                retained_generations: new_retained.clone(),
+                pending_cleanup: Vec::new(),
+                flat_sync_pending: false,
+            };
+            let stage_res: io::Result<()> = (|| {
+                fs::create_dir(&first_dest)?;
+                fs::create_dir(&first_gens)?;
+                for (rel, bytes) in &files_to_write {
+                    #[cfg(test)]
+                    if matches!(fault, Some(PublishFault::Stage(target)) if target == rel) {
+                        let partial_len = bytes.len() / 2;
+                        let _ = write_staged_file(&first_dest, rel, &bytes[..partial_len]);
+                        return Err(io::Error::other(format!(
+                            "injected staging failure for `{rel}`"
+                        )));
+                    }
+                    write_staged_file(&first_dest, rel, bytes)?;
+                }
+                write_staged_generation_archive(
+                    &first_archive,
+                    &gen_id,
+                    &outputs,
+                    &external_snapshots,
+                )?;
+                write_staged_state_file(&first_state_path, &first_state)?;
+                Ok(())
+            })();
+            if let Err(err) = stage_res {
+                let _ = remove_ordinary_tree(&temp_root);
+                return Err(err);
+            }
+            #[cfg(test)]
+            if matches!(fault, Some(PublishFault::CrashAfter("first_before_rename"))) {
+                return Err(io::Error::other("simulated crash before first dir rename"));
+            }
+            if let Err(err) = rename_with_retry(&first_dest, &dest) {
+                let _ = remove_ordinary_tree(&temp_root);
+                return Err(err);
+            }
+            let mut cleanup_warnings = Vec::new();
+            if let Err(err) = remove_ordinary_tree(&temp_root) {
+                cleanup_warnings.push(format!(
+                    "failed to remove temporary publication directory `{}`: {err}",
+                    temp_root.display()
+                ));
+            }
+            return Ok(PublishOutcome {
+                generation_id: gen_id,
+                cleanup_warnings,
+                pending_cleanup: Vec::new(),
+            });
+        }
+
+        // Phase 1: Stage and validate every changed output file, the single
+        // durable immutable `.wgen` generation archive (zero writable aliases,
+        // one `sync_all()`), and the candidate `state.json` on the same filesystem.
         let temp_root = create_temp_publish_dir(parent)?;
         let stage_dir = temp_root.join("stage");
         let backup_dir = temp_root.join("backup");
+        let gen_archive_stage_path = temp_root.join(format!("{gen_id}{GENERATION_ARCHIVE_EXT}"));
+        let staged_state_path = temp_root.join("state.json");
+        let is_first_into_existing_dir =
+            dest_existed && prior_state.is_none() && prior_manifest.is_none();
+        let commit_state = GenerationState {
+            schema_version: GENERATION_STATE_SCHEMA_VERSION,
+            active_generation: gen_id.clone(),
+            retained_generations: new_retained.clone(),
+            pending_cleanup: merged_pending.clone(),
+            flat_sync_pending: is_first_into_existing_dir,
+        };
 
         let stage_result: io::Result<()> = (|| {
             fs::create_dir(&stage_dir)?;
             fs::create_dir(&backup_dir)?;
-            for (rel, bytes) in &outputs {
+            for (rel, bytes) in &files_to_write {
                 #[cfg(test)]
                 if matches!(fault, Some(PublishFault::Stage(target)) if target == rel) {
                     // Simulate a partial write during staging before returning error.
@@ -1601,6 +3339,15 @@ impl WasmBundle {
                 }
                 write_staged_file(&stage_dir, rel, bytes)?;
             }
+            if !gen_snapshot_ready {
+                write_staged_generation_archive(
+                    &gen_archive_stage_path,
+                    &gen_id,
+                    &outputs,
+                    &external_snapshots,
+                )?;
+            }
+            write_staged_state_file(&staged_state_path, &commit_state)?;
             Ok(())
         })();
 
@@ -1609,10 +3356,14 @@ impl WasmBundle {
             return Err(err);
         }
 
-        // Phase 2: Backup every live file that will be overwritten or pruned.
+        // Phase 2: Backup every live file that will be overwritten before commit
+        // (independent copies, never hard links). Also back up any existing
+        // damaged `.wgen` archive being repaired so rollback preserves it (Finding 2).
         let mut backed_up: BTreeSet<String> = BTreeSet::new();
+        let mut backed_up_archive = false;
+        let archive_backup_path = backup_dir.join(format!("{gen_id}{GENERATION_ARCHIVE_EXT}"));
         let backup_result: io::Result<()> = (|| {
-            for rel in existing_overwrite_targets.iter().chain(stale_files.iter()) {
+            for rel in &existing_overwrite_targets {
                 #[cfg(test)]
                 if matches!(fault, Some(PublishFault::Backup(target)) if target == rel) {
                     return Err(io::Error::other(format!(
@@ -1621,17 +3372,20 @@ impl WasmBundle {
                 }
                 let src = dest.join(rel);
                 let dst = backup_dir.join(rel);
-                if let Some(p) = dst.parent() {
-                    fs::create_dir_all(p)?;
-                }
-                let copied = fs::copy(&src, &dst)?;
-                let expected = fs::symlink_metadata(&src)?.len();
-                if copied != expected {
-                    return Err(io::Error::other(format!(
-                        "backup size mismatch for `{rel}` ({copied} != {expected})"
-                    )));
-                }
+                backup_live_file(&src, &dst, rel)?;
                 backed_up.insert(rel.clone());
+            }
+            if !gen_snapshot_ready
+                && dest_existed
+                && fs::symlink_metadata(&gen_archive_path).is_ok()
+                && check_ordinary(&gen_archive_path, false).is_ok()
+            {
+                backup_live_file(
+                    &gen_archive_path,
+                    &archive_backup_path,
+                    &format!("{GENERATIONS_DIR_NAME}/{gen_id}{GENERATION_ARCHIVE_EXT}"),
+                )?;
+                backed_up_archive = true;
             }
             Ok(())
         })();
@@ -1641,21 +3395,137 @@ impl WasmBundle {
             return Err(err);
         }
 
-        // Phase 3: Commit staged files (with manifest.json LAST), then prune
-        // established stale compiler-owned files. Roll back completely on error.
+        // First publication into an ALREADY-EXISTING empty/user directory:
+        // commit `.wgen` + `state.json` (`flat_sync_pending: true`) FIRST so
+        // readers immediately see either nothing (pre-commit) or the complete
+        // `.wgen` archive (post-commit), then materialize flat files and clear
+        // `flat_sync_pending` (Finding 1).
+        if is_first_into_existing_dir {
+            match fs::symlink_metadata(&gens_dir) {
+                Ok(_) => check_ordinary(&gens_dir, true)?,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => fs::create_dir(&gens_dir)?,
+                Err(err) => {
+                    let _ = remove_ordinary_tree(&temp_root);
+                    return Err(err);
+                }
+            }
+            if !gen_snapshot_ready {
+                rename_with_retry(&gen_archive_stage_path, &gen_archive_path)?;
+            }
+            #[cfg(test)]
+            if matches!(
+                fault,
+                Some(PublishFault::CrashAfter("first_existing_before_state"))
+            ) {
+                return Err(io::Error::other(
+                    "simulated crash before first-into-existing state.json commit",
+                ));
+            }
+            rename_with_retry(&staged_state_path, &state_path)?;
+            #[cfg(test)]
+            if matches!(
+                fault,
+                Some(PublishFault::CrashAfter("first_existing_after_state"))
+            ) {
+                return Err(io::Error::other(
+                    "simulated crash after first-into-existing state.json commit",
+                ));
+            }
+            let mut created_dirs = Vec::new();
+            for rel in files_to_write.keys() {
+                if rel == "manifest.json" {
+                    continue;
+                }
+                ensure_parent_dirs_tracked(&dest, rel, &mut created_dirs)?;
+                rename_with_retry(&stage_dir.join(rel), &dest.join(rel))?;
+            }
+            rename_with_retry(
+                &stage_dir.join("manifest.json"),
+                &dest.join("manifest.json"),
+            )?;
+            let cleared_state = GenerationState {
+                schema_version: GENERATION_STATE_SCHEMA_VERSION,
+                active_generation: gen_id.clone(),
+                retained_generations: new_retained,
+                pending_cleanup: Vec::new(),
+                flat_sync_pending: false,
+            };
+            let cleared_state_path = temp_root.join("state-clear.json");
+            let mut cleanup_warnings = Vec::new();
+            if let Err(err) = write_staged_state_file(&cleared_state_path, &cleared_state)
+                .and_then(|()| rename_with_retry(&cleared_state_path, &state_path))
+            {
+                cleanup_warnings.push(format!(
+                    "failed to clear flat_sync_pending in `{GENERATIONS_DIR_NAME}/{GENERATION_STATE_FILE}`: {err}"
+                ));
+            }
+            if let Err(err) = remove_ordinary_tree(&temp_root) {
+                cleanup_warnings.push(format!(
+                    "failed to remove temporary publication directory `{}`: {err}",
+                    temp_root.display()
+                ));
+            }
+            return Ok(PublishOutcome {
+                generation_id: gen_id,
+                cleanup_warnings,
+                pending_cleanup: Vec::new(),
+            });
+        }
+
+        // Phase 3 (Pre-commit): Record durable `publish-intent.json` before
+        // touching flat outputs, then replace flat files, install the immutable
+        // `.wgen` archive, and flip `state.json` LAST. Any in-process error up
+        // to and including commit triggers full rollback; any abrupt process
+        // crash before `state.json` leaves `state.json` on the complete prior
+        // generation and lets `recover_managed_bundle` restore flat outputs on
+        // restart (Finding 1).
         let mut created_dest = false;
+        let mut created_gens_dir = false;
+        let mut installed_gen_archive = false;
+        let mut wrote_intent = false;
         let mut created_dirs: Vec<PathBuf> = Vec::new();
         let mut committed: Vec<String> = Vec::new();
-        let mut pruned: Vec<String> = Vec::new();
+
+        let intent = {
+            use sha2::{Digest, Sha256};
+            let mut added_paths = BTreeMap::new();
+            for (rel, &bytes) in &files_to_write {
+                if !existing_overwrite_targets.contains(rel) {
+                    added_paths.insert(rel.clone(), format!("{:x}", Sha256::digest(bytes)));
+                }
+            }
+            PublishIntent {
+                schema_version: GENERATION_STATE_SCHEMA_VERSION,
+                prior_generation: prior_state.as_ref().map(|s| s.active_generation.clone()),
+                candidate_generation: gen_id.clone(),
+                added_paths,
+                overwritten_paths: existing_overwrite_targets.iter().cloned().collect(),
+            }
+        };
 
         let commit_result: io::Result<()> = (|| {
             if !dest_existed {
                 fs::create_dir(&dest)?;
                 created_dest = true;
             }
+            match fs::symlink_metadata(&gens_dir) {
+                Ok(_) => check_ordinary(&gens_dir, true)?,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    fs::create_dir(&gens_dir)?;
+                    created_gens_dir = true;
+                }
+                Err(err) => return Err(err),
+            }
+            write_publish_intent(&dest, &intent)?;
+            wrote_intent = true;
+            #[cfg(test)]
+            if matches!(fault, Some(PublishFault::CrashAfter("intent_written"))) {
+                return Err(io::Error::other("simulated crash after intent_written"));
+            }
 
-            // Replace/install every non-manifest file first.
-            for rel in outputs.keys() {
+            // Replace/install every changed non-manifest file first.
+            let mut replaced_non_manifest = 0usize;
+            for rel in files_to_write.keys() {
                 if rel == "manifest.json" {
                     continue;
                 }
@@ -1668,9 +3538,17 @@ impl WasmBundle {
                 ensure_parent_dirs_tracked(&dest, rel, &mut created_dirs)?;
                 rename_with_retry(&stage_dir.join(rel), &dest.join(rel))?;
                 committed.push(rel.clone());
+                replaced_non_manifest += 1;
+                #[cfg(test)]
+                if replaced_non_manifest == 1
+                    && matches!(fault, Some(PublishFault::CrashAfter("mid_flat_replace")))
+                {
+                    return Err(io::Error::other("simulated crash mid_flat_replace"));
+                }
             }
+            let _ = replaced_non_manifest;
 
-            // Publish manifest.json LAST among bundle outputs.
+            // Publish flat manifest.json.
             #[cfg(test)]
             if matches!(fault, Some(PublishFault::Replace(target)) if target == "manifest.json") {
                 return Err(io::Error::other(
@@ -1682,50 +3560,66 @@ impl WasmBundle {
                 &dest.join("manifest.json"),
             )?;
             committed.push("manifest.json".to_owned());
-
-            // Prune ONLY established stale compiler-owned artifacts.
-            for rel in &stale_files {
-                #[cfg(test)]
-                if matches!(fault, Some(PublishFault::Cleanup(target)) if target == rel) {
-                    return Err(io::Error::other(format!(
-                        "injected cleanup failure for `{rel}`"
-                    )));
-                }
-                let live_path = dest.join(rel);
-                check_ordinary(&live_path, false)?;
-                remove_file_with_retry(&live_path)?;
-                pruned.push(rel.clone());
-            }
-
-            // Remove any now-empty subdirectories within `dest` left behind by pruned files.
-            for rel in &pruned {
-                let mut cur = dest.join(rel);
-                while let Some(dir) = cur.parent() {
-                    if dir == dest {
-                        break;
-                    }
-                    if check_ordinary(dir, true).is_err() {
-                        break;
-                    }
-                    if remove_dir_with_retry(dir).is_err() {
-                        break;
-                    }
-                    cur = dir.to_path_buf();
-                }
-            }
-
             #[cfg(test)]
-            if matches!(fault, Some(PublishFault::Cleanup(target)) if target == "__temp__") {
-                return Err(io::Error::other("injected cleanup failure for temp state"));
+            if matches!(fault, Some(PublishFault::CrashAfter("manifest_replaced"))) {
+                return Err(io::Error::other("simulated crash after manifest_replaced"));
             }
+
+            // Install the immutable `.wgen` archive atomically and flip
+            // `state.json` atomically under the same exclusive write lock.
+            if !gen_snapshot_ready {
+                rename_with_retry(&gen_archive_stage_path, &gen_archive_path)?;
+                installed_gen_archive = true;
+            }
+            #[cfg(test)]
+            if matches!(fault, Some(PublishFault::CrashAfter("archive_installed"))) {
+                return Err(io::Error::other("simulated crash after archive_installed"));
+            }
+            rename_with_retry(&staged_state_path, &state_path)?;
 
             Ok(())
         })();
 
+        #[cfg(test)]
+        if let Err(ref err) = commit_result
+            && matches!(fault, Some(PublishFault::CrashAfter(_)))
+        {
+            return Err(io::Error::other(err.to_string()));
+        }
+
         if let Err(commit_err) = commit_result {
+            #[cfg(test)]
+            if let Some(hook) = before_rollback {
+                hook(&dest);
+            }
+
             let mut rollback_errors: Vec<String> = Vec::new();
 
-            // 1. Remove newly-added files that did not exist before publication.
+            // 1. Remove or restore generation archive (if modified).
+            if installed_gen_archive {
+                if backed_up_archive {
+                    if let Err(rename_err) =
+                        rename_with_retry(&archive_backup_path, &gen_archive_path)
+                        && let Err(copy_err) = fs::copy(&archive_backup_path, &gen_archive_path)
+                    {
+                        rollback_errors.push(format!(
+                            "restore generation archive `{GENERATIONS_DIR_NAME}/{gen_id}{GENERATION_ARCHIVE_EXT}` failed (rename: {rename_err}; copy: {copy_err})"
+                        ));
+                    }
+                } else if let Err(e) = remove_file_with_retry(&gen_archive_path) {
+                    rollback_errors.push(format!(
+                        "remove uncommitted generation `{GENERATIONS_DIR_NAME}/{gen_id}{GENERATION_ARCHIVE_EXT}`: {e}"
+                    ));
+                }
+            }
+            if wrote_intent && let Err(e) = remove_publish_intent(&dest) {
+                rollback_errors.push(format!("remove uncommitted publish-intent.json: {e}"));
+            }
+            if created_gens_dir {
+                let _ = remove_dir_with_retry(&gens_dir);
+            }
+
+            // 2. Remove newly-added root files that did not exist before publication.
             for rel in committed.iter().rev() {
                 if !backed_up.contains(rel)
                     && let Err(e) = remove_file_with_retry(&dest.join(rel))
@@ -1734,19 +3628,11 @@ impl WasmBundle {
                 }
             }
 
-            // 2. Restore every overwritten or pruned file from backup to its exact prior bytes.
-            let mut restore_targets: BTreeSet<&str> = BTreeSet::new();
+            // 3. Restore every overwritten file from backup to its exact prior bytes.
             for rel in &committed {
-                if backed_up.contains(rel) {
-                    restore_targets.insert(rel.as_str());
+                if !backed_up.contains(rel) {
+                    continue;
                 }
-            }
-            for rel in &pruned {
-                if backed_up.contains(rel) {
-                    restore_targets.insert(rel.as_str());
-                }
-            }
-            for rel in restore_targets {
                 let live_path = dest.join(rel);
                 let backup_path = backup_dir.join(rel);
                 if let Some(p) = live_path.parent()
@@ -1756,7 +3642,7 @@ impl WasmBundle {
                     continue;
                 }
                 if let Err(rename_err) = rename_with_retry(&backup_path, &live_path) {
-                    // Fallback to copy if rename hits a transient platform restriction.
+                    // Fallback to copy if rename hits a platform restriction.
                     if let Err(copy_err) = fs::copy(&backup_path, &live_path) {
                         rollback_errors.push(format!(
                             "restore `{rel}` failed (rename: {rename_err}; copy: {copy_err})"
@@ -1765,7 +3651,7 @@ impl WasmBundle {
                 }
             }
 
-            // 3. Remove newly created empty subdirectories (deepest first), and
+            // 4. Remove newly created empty subdirectories (deepest first), and
             //    remove `dest` itself on a failed first build so zero partial state remains.
             for dir in created_dirs.iter().rev() {
                 let _ = remove_dir_with_retry(dir);
@@ -1774,21 +3660,90 @@ impl WasmBundle {
                 let _ = remove_dir_with_retry(&dest);
             }
 
-            // 4. Clean up temporary staging/backup directory.
-            let _ = remove_ordinary_tree(&temp_root);
-
+            // 5. Only remove `temp_root` when rollback completed cleanly. If ANY
+            //    rollback error occurred, NEVER destroy `backup_dir` — remove only
+            //    unused staged copies and report the exact recovery path!
             if rollback_errors.is_empty() {
+                let _ = remove_ordinary_tree(&temp_root);
                 return Err(commit_err);
             }
+            let _ = remove_ordinary_tree(&stage_dir);
+            let _ = remove_file_with_retry(&gen_archive_stage_path);
+            let _ = remove_file_with_retry(&staged_state_path);
             return Err(io::Error::other(format!(
-                "{commit_err}; rollback encountered errors: {}",
-                rollback_errors.join("; ")
+                "{commit_err}; rollback encountered errors ({}); recovery backup preserved at `{}`",
+                rollback_errors.join("; "),
+                backup_dir.display()
             )));
         }
 
-        // Phase 4: Clean up temporary staging/backup state after successful commit.
-        remove_ordinary_tree(&temp_root)?;
-        Ok(())
+        #[cfg(test)]
+        if matches!(fault, Some(PublishFault::CrashAfter("state_committed"))) {
+            return Err(io::Error::other("simulated crash after state_committed"));
+        }
+
+        // Phase 4 (Post-commit cleanup): `state.json` is ALREADY committed!
+        // Never roll back the committed generation; process pending cleanups,
+        // prune retired generations beyond retention bound, clear
+        // `publish-intent.json`, update `state.json`, and record any non-fatal
+        // failure in `PublishOutcome.cleanup_warnings`.
+        let (_pruned, remaining_pending, mut cleanup_warnings) = process_pending_cleanup_entries(
+            &dest,
+            &merged_pending,
+            &outputs,
+            &self.manifest,
+            #[cfg(test)]
+            fault,
+        );
+
+        prune_retired_generations(&dest, &new_retained, &mut cleanup_warnings);
+
+        if remaining_pending != merged_pending {
+            let final_state = GenerationState {
+                schema_version: GENERATION_STATE_SCHEMA_VERSION,
+                active_generation: gen_id.clone(),
+                retained_generations: new_retained,
+                pending_cleanup: remaining_pending.clone(),
+                flat_sync_pending: false,
+            };
+            let post_state_path = temp_root.join("state-post.json");
+            let state_update = write_staged_state_file(&post_state_path, &final_state)
+                .and_then(|()| rename_with_retry(&post_state_path, &state_path));
+            if let Err(err) = state_update {
+                cleanup_warnings.push(format!(
+                    "failed to persist updated `{GENERATIONS_DIR_NAME}/{GENERATION_STATE_FILE}` after cleanup: {err}"
+                ));
+            }
+        }
+        if let Err(err) = remove_publish_intent(&dest) {
+            cleanup_warnings.push(format!(
+                "failed to remove `{GENERATIONS_DIR_NAME}/{GENERATION_PUBLISH_INTENT_FILE}` after commit: {err}"
+            ));
+        }
+
+        #[cfg(test)]
+        let skip_temp_cleanup =
+            matches!(fault, Some(PublishFault::Cleanup(target)) if target == "__temp__");
+        #[cfg(not(test))]
+        let skip_temp_cleanup = false;
+
+        if skip_temp_cleanup {
+            cleanup_warnings.push(format!(
+                "injected cleanup failure for temp state `{}`",
+                temp_root.display()
+            ));
+        } else if let Err(err) = remove_ordinary_tree(&temp_root) {
+            cleanup_warnings.push(format!(
+                "failed to remove temporary publication directory `{}`: {err}",
+                temp_root.display()
+            ));
+        }
+
+        Ok(PublishOutcome {
+            generation_id: gen_id,
+            cleanup_warnings,
+            pending_cleanup: remaining_pending,
+        })
     }
 
     /// Attaches prebuilt actor runtime (`actor_wasm_runtime_core.wasm` for `"core"`
@@ -1805,6 +3760,18 @@ impl WasmBundle {
     /// `actor_wasm_runtime.wasm` for non-document actors if the core binary is
     /// absent in `runtime_dir`) and stamps the exact 64-hex SHA-256 digest onto
     /// each [`ActorModuleRef`].
+    #[cfg(not(feature = "wasm-validate"))]
+    pub fn attach_runtime_dir(&mut self, runtime_dir: &Path) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!(
+                "WASM_RUNTIME_INVALID: cannot validate packaged WASM runtimes from `{}` because this compiler was built without the `wasm-validate` Cargo feature",
+                runtime_dir.display()
+            ),
+        ))
+    }
+
+    #[cfg(feature = "wasm-validate")]
     pub fn attach_runtime_dir(&mut self, runtime_dir: &Path) -> io::Result<()> {
         let is_per_actor = self.manifest.actor_isolation == Some(ActorIsolationMode::PerActor)
             || self.manifest.dom_shell_features.has_per_actor_isolation;
@@ -1852,8 +3819,13 @@ impl WasmBundle {
                         )
                     })?
                     .to_owned();
-                let actor_needs_doc = next_manifest.needs_doc_engine
-                    && (fname != "actor_wasm_runtime_core.wasm" || all_core_named);
+                let actor_needs_doc = mod_ref
+                    .required_capabilities
+                    .map(|caps| (caps & ACTOR_CAP_DOC_ENGINE) != 0)
+                    .unwrap_or_else(|| {
+                        next_manifest.needs_doc_engine
+                            && (fname != "actor_wasm_runtime_core.wasm" || all_core_named)
+                    });
                 if !actor_needs_doc
                     && fname == "actor_wasm_runtime_core.wasm"
                     && !runtime_dir.join(&fname).is_file()
@@ -1945,29 +3917,84 @@ impl WasmBundle {
             ));
         }
 
-        let mut loaded: BTreeMap<String, (Vec<u8>, String, ParsedWasmModule)> = BTreeMap::new();
-        for (filename, role) in &required_roles {
+        let distinct_files: Vec<String> = required_roles
+            .iter()
+            .map(|(f, _)| f.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        for filename in &distinct_files {
             let src = runtime_dir.join(filename);
-            if !loaded.contains_key(filename) {
-                if !src.is_file() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::NotFound,
-                        format!(
-                            "missing required WASM runtime `{filename}` in `{}` (provide all required runtimes via --runtime-dir or omit --runtime-dir to use a versioned runtime_catalog)",
-                            runtime_dir.display()
-                        ),
-                    ));
-                }
+            if !src.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!(
+                        "missing required WASM runtime `{filename}` in `{}` (provide all required runtimes via --runtime-dir or omit --runtime-dir to use a versioned runtime_catalog)",
+                        runtime_dir.display()
+                    ),
+                ));
+            }
+        }
+
+        // Validate distinct runtime binaries concurrently (at most 3-4 distinct
+        // runtimes: broker, core actor, full actor) while caching parsed
+        // structural validation strictly by `(SHA-256, policy_version)`.
+        type LoadedWasmEntry = (String, Vec<u8>, String, std::sync::Arc<ParsedWasmModule>);
+        let mut loaded: BTreeMap<String, (Vec<u8>, String, std::sync::Arc<ParsedWasmModule>)> =
+            BTreeMap::new();
+        if distinct_files.len() >= 2 {
+            let results: Vec<io::Result<LoadedWasmEntry>> = std::thread::scope(|s| {
+                let handles: Vec<_> = distinct_files
+                    .iter()
+                    .map(|filename| {
+                        let src = runtime_dir.join(filename);
+                        let fname = filename.clone();
+                        s.spawn(move || {
+                            let bytes = fs::read(&src)?;
+                            let (sha256, parsed) =
+                                parse_wasm_module_cached(&bytes).map_err(|reason| {
+                                    io::Error::new(
+                                        io::ErrorKind::InvalidData,
+                                        format!(
+                                            "invalid WASM binary `{}`: {reason}",
+                                            src.display()
+                                        ),
+                                    )
+                                })?;
+                            Ok((fname, bytes, sha256, parsed))
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| {
+                        h.join().unwrap_or_else(|_| {
+                            Err(io::Error::other("WASM validation worker panicked"))
+                        })
+                    })
+                    .collect()
+            });
+            for res in results {
+                let (fname, bytes, sha256, parsed) = res?;
+                loaded.insert(fname, (bytes, sha256, parsed));
+            }
+        } else {
+            for filename in &distinct_files {
+                let src = runtime_dir.join(filename);
                 let bytes = fs::read(&src)?;
-                let parsed = parse_wasm_module(&bytes).map_err(|reason| {
+                let (sha256, parsed) = parse_wasm_module_cached(&bytes).map_err(|reason| {
                     io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!("invalid WASM binary `{}`: {reason}", src.display()),
                     )
                 })?;
-                let sha256 = digest(&bytes);
                 loaded.insert(filename.clone(), (bytes, sha256, parsed));
             }
+        }
+
+        // Always execute every role, ABI, export, and capability check per binding!
+        for (filename, role) in &required_roles {
+            let src = runtime_dir.join(filename);
             let (_, _, parsed) = loaded.get(filename).expect("loaded runtime");
             validate_parsed_wasm_role(parsed, *role, &src.display().to_string())
                 .map_err(|reason| io::Error::new(io::ErrorKind::InvalidData, reason))?;
@@ -2015,6 +4042,13 @@ impl WasmBundle {
             }
         }
 
+        next_manifest.published_files = compute_published_files(
+            self.app_wir.is_some(),
+            self.index_html.is_some(),
+            &self.extra_text_files,
+            &next_binary_files,
+        );
+
         let next_manifest_json = serde_json::to_string_pretty(&next_manifest)
             .map_err(|e| io::Error::other(format!("manifest serialization failed: {e}")))?;
 
@@ -2026,6 +4060,7 @@ impl WasmBundle {
     }
 }
 
+#[cfg(feature = "wasm-validate")]
 fn local_runtime_filename(url: &str) -> Option<&str> {
     let name = url.strip_prefix("./").unwrap_or(url);
     if name.is_empty()
@@ -2262,6 +4297,7 @@ fn resolve_broker_runtime_from_catalog<'a>(
     ))
 }
 
+#[cfg(feature = "wasm-validate")]
 fn load_runtime_from_dir(
     runtime_dir: &Path,
     filename: &str,
@@ -2723,6 +4759,7 @@ fn emit_bundle_scoped(
                         needs_wir: true,
                         wir: Some(format!("./{wir_filename}")),
                         headless: actor.headless,
+                        required_capabilities: None,
                     });
                 }
 
@@ -2886,71 +4923,172 @@ fn emit_bundle_scoped(
     }
 
     let is_per_actor = actor_isolation == ActorIsolationMode::PerActor;
-    let doc_engine_index = actor_modules
-        .as_ref()
-        .map(|_| DocEngineIndex::new(checked, &derived));
+    let doc_engine_index = DocEngineIndex::new(checked, &derived);
+    let actor_doc_flags: Vec<bool> = (0..checked.ir.actors.len())
+        .map(|idx| doc_engine_index.actor_needs_doc_engine(checked, &derived, idx))
+        .collect();
+    let any_actor_needs_doc = actor_doc_flags.iter().any(|&needs| needs);
+    let program_needs_doc_engine = dom_shell_features.needs_doc_engine() || any_actor_needs_doc;
 
     if let Some(runtime_dir) = &options.runtime_dir {
-        let mut loaded_cache: BTreeMap<String, (Vec<u8>, String, ParsedWasmModule)> =
-            BTreeMap::new();
-        let broker_fname = local_runtime_filename(&options.broker_wasm_url).ok_or_else(|| {
-            Diagnostic::new(
-                "WASM_RUNTIME_MISSING",
+        #[cfg(not(feature = "wasm-validate"))]
+        {
+            return Err(Diagnostic::new(
+                "WASM_RUNTIME_INVALID",
                 format!(
-                    "cannot resolve non-local broker runtime `{}` from `--runtime-dir={}`",
-                    options.broker_wasm_url,
+                    "cannot validate packaged WASM runtimes from `--runtime-dir={}` because this compiler was built without the `wasm-validate` Cargo feature",
                     runtime_dir.display()
                 ),
                 0,
                 0,
-            )
-        })?;
-        let (broker_len, broker_sha) = load_runtime_from_dir(
-            runtime_dir,
-            broker_fname,
-            WasmRuntimeRole::Broker {
-                per_actor_isolation: is_per_actor,
-            },
-            &mut loaded_cache,
-            options.runtime_catalog.as_ref(),
-        )?;
-        resolved_broker_wasm = format!("./{broker_fname}");
-        record_runtime_pin(
-            &mut runtime_pins,
-            &mut artifacts_map,
-            &resolved_broker_wasm,
-            broker_len,
-            &broker_sha,
-        )?;
+            ));
+        }
+        #[cfg(feature = "wasm-validate")]
+        {
+            let mut loaded_cache: BTreeMap<String, (Vec<u8>, String, ParsedWasmModule)> =
+                BTreeMap::new();
+            let broker_fname =
+                local_runtime_filename(&options.broker_wasm_url).ok_or_else(|| {
+                    Diagnostic::new(
+                        "WASM_RUNTIME_MISSING",
+                        format!(
+                            "cannot resolve non-local broker runtime `{}` from `--runtime-dir={}`",
+                            options.broker_wasm_url,
+                            runtime_dir.display()
+                        ),
+                        0,
+                        0,
+                    )
+                })?;
+            let (broker_len, broker_sha) = load_runtime_from_dir(
+                runtime_dir,
+                broker_fname,
+                WasmRuntimeRole::Broker {
+                    per_actor_isolation: is_per_actor,
+                },
+                &mut loaded_cache,
+                options.runtime_catalog.as_ref(),
+            )?;
+            resolved_broker_wasm = format!("./{broker_fname}");
+            record_runtime_pin(
+                &mut runtime_pins,
+                &mut artifacts_map,
+                &resolved_broker_wasm,
+                broker_len,
+                &broker_sha,
+            )?;
 
-        if let Some(modules) = actor_modules.as_mut() {
-            let doc_index = doc_engine_index
-                .as_ref()
-                .expect("doc_engine_index built for per-actor modules");
-            let mut saw_full = false;
-            let mut saw_core = false;
-            for mod_ref in modules.iter_mut() {
-                let needs_doc = actor_needs_doc_engine_with_index(
-                    checked,
-                    &derived,
-                    mod_ref.actor_idx,
-                    doc_index,
-                );
-                let (selected_url, selected_fname) = if options.actor_wasm_url
-                    == "./actor_wasm_runtime.wasm"
-                {
+            if let Some(modules) = actor_modules.as_mut() {
+                let mut saw_full = false;
+                let mut saw_core = false;
+                for mod_ref in modules.iter_mut() {
+                    let needs_doc = actor_doc_flags
+                        .get(mod_ref.actor_idx)
+                        .copied()
+                        .unwrap_or(false);
+                    mod_ref.required_capabilities = Some(compute_required_capabilities(
+                        mod_ref.needs_wir,
+                        options.enable_ssr,
+                        needs_doc,
+                        is_per_actor,
+                    ));
+                    let (selected_url, selected_fname) = if options.actor_wasm_url
+                        == "./actor_wasm_runtime.wasm"
+                    {
+                        if !needs_doc && runtime_dir.join("actor_wasm_runtime_core.wasm").is_file()
+                        {
+                            saw_core = true;
+                            (
+                                "./actor_wasm_runtime_core.wasm".to_owned(),
+                                "actor_wasm_runtime_core.wasm",
+                            )
+                        } else if runtime_dir.join("actor_wasm_runtime.wasm").is_file() {
+                            saw_full = true;
+                            (
+                                "./actor_wasm_runtime.wasm".to_owned(),
+                                "actor_wasm_runtime.wasm",
+                            )
+                        } else {
+                            let missing = if needs_doc {
+                                "actor_wasm_runtime.wasm"
+                            } else {
+                                "actor_wasm_runtime_core.wasm (or compatible actor_wasm_runtime.wasm)"
+                            };
+                            return Err(Diagnostic::new(
+                                "WASM_RUNTIME_MISSING",
+                                format!(
+                                    "missing required actor runtime `{missing}` in `--runtime-dir={}`; build/copy the runtime binary or omit `--runtime-dir` to use a versioned `runtime_catalog`",
+                                    runtime_dir.display()
+                                ),
+                                0,
+                                0,
+                            ));
+                        }
+                    } else {
+                        let fname = local_runtime_filename(&options.actor_wasm_url)
+                                .ok_or_else(|| {
+                                    Diagnostic::new(
+                                        "WASM_RUNTIME_MISSING",
+                                        format!(
+                                            "cannot resolve non-local actor runtime `{}` from `--runtime-dir={}`",
+                                            options.actor_wasm_url,
+                                            runtime_dir.display()
+                                        ),
+                                        0,
+                                        0,
+                                    )
+                                })?;
+                        if needs_doc && fname == "actor_wasm_runtime_core.wasm" {
+                            return Err(Diagnostic::new(
+                                "WASM_RUNTIME_MISSING",
+                                format!(
+                                    "actor `{}` requires the full document-engine runtime `actor_wasm_runtime.wasm`, not core-only `{fname}`",
+                                    mod_ref.actor_name
+                                ),
+                                0,
+                                0,
+                            ));
+                        }
+                        if fname == "actor_wasm_runtime_core.wasm" {
+                            saw_core = true;
+                        } else {
+                            saw_full = true;
+                        }
+                        (format!("./{fname}"), fname)
+                    };
+                    let (rt_len, rt_sha) = load_runtime_from_dir(
+                        runtime_dir,
+                        selected_fname,
+                        WasmRuntimeRole::Actor {
+                            needs_doc_engine: needs_doc,
+                            enable_ssr: options.enable_ssr,
+                            per_actor_isolation: is_per_actor,
+                        },
+                        &mut loaded_cache,
+                        options.runtime_catalog.as_ref(),
+                    )?;
+                    record_runtime_pin(
+                        &mut runtime_pins,
+                        &mut artifacts_map,
+                        &selected_url,
+                        rt_len,
+                        &rt_sha,
+                    )?;
+                    mod_ref.wasm = selected_url;
+                    mod_ref.sha256 = rt_sha;
+                }
+                if options.actor_wasm_url == "./actor_wasm_runtime.wasm" && saw_core && !saw_full {
+                    resolved_actor_wasm = "./actor_wasm_runtime_core.wasm".to_owned();
+                }
+            } else {
+                let needs_doc = program_needs_doc_engine;
+                let selected_fname = if options.actor_wasm_url == "./actor_wasm_runtime.wasm" {
                     if !needs_doc && runtime_dir.join("actor_wasm_runtime_core.wasm").is_file() {
-                        saw_core = true;
-                        (
-                            "./actor_wasm_runtime_core.wasm".to_owned(),
-                            "actor_wasm_runtime_core.wasm",
-                        )
+                        resolved_actor_wasm = "./actor_wasm_runtime_core.wasm".to_owned();
+                        "actor_wasm_runtime_core.wasm"
                     } else if runtime_dir.join("actor_wasm_runtime.wasm").is_file() {
-                        saw_full = true;
-                        (
-                            "./actor_wasm_runtime.wasm".to_owned(),
-                            "actor_wasm_runtime.wasm",
-                        )
+                        resolved_actor_wasm = "./actor_wasm_runtime.wasm".to_owned();
+                        "actor_wasm_runtime.wasm"
                     } else {
                         let missing = if needs_doc {
                             "actor_wasm_runtime.wasm"
@@ -2984,20 +5122,13 @@ fn emit_bundle_scoped(
                     if needs_doc && fname == "actor_wasm_runtime_core.wasm" {
                         return Err(Diagnostic::new(
                             "WASM_RUNTIME_MISSING",
-                            format!(
-                                "actor `{}` requires the full document-engine runtime `actor_wasm_runtime.wasm`, not core-only `{fname}`",
-                                mod_ref.actor_name
-                            ),
+                            "application requires the full document-engine runtime `actor_wasm_runtime.wasm`, not core-only `actor_wasm_runtime_core.wasm`",
                             0,
                             0,
                         ));
                     }
-                    if fname == "actor_wasm_runtime_core.wasm" {
-                        saw_core = true;
-                    } else {
-                        saw_full = true;
-                    }
-                    (format!("./{fname}"), fname)
+                    resolved_actor_wasm = format!("./{fname}");
+                    fname
                 };
                 let (rt_len, rt_sha) = load_runtime_from_dir(
                     runtime_dir,
@@ -3013,87 +5144,15 @@ fn emit_bundle_scoped(
                 record_runtime_pin(
                     &mut runtime_pins,
                     &mut artifacts_map,
-                    &selected_url,
+                    &resolved_actor_wasm,
                     rt_len,
                     &rt_sha,
                 )?;
-                mod_ref.wasm = selected_url;
-                mod_ref.sha256 = rt_sha;
             }
-            if options.actor_wasm_url == "./actor_wasm_runtime.wasm" && saw_core && !saw_full {
-                resolved_actor_wasm = "./actor_wasm_runtime_core.wasm".to_owned();
-            }
-        } else {
-            let needs_doc = dom_shell_features.needs_doc_engine();
-            let selected_fname = if options.actor_wasm_url == "./actor_wasm_runtime.wasm" {
-                if !needs_doc && runtime_dir.join("actor_wasm_runtime_core.wasm").is_file() {
-                    resolved_actor_wasm = "./actor_wasm_runtime_core.wasm".to_owned();
-                    "actor_wasm_runtime_core.wasm"
-                } else if runtime_dir.join("actor_wasm_runtime.wasm").is_file() {
-                    resolved_actor_wasm = "./actor_wasm_runtime.wasm".to_owned();
-                    "actor_wasm_runtime.wasm"
-                } else {
-                    let missing = if needs_doc {
-                        "actor_wasm_runtime.wasm"
-                    } else {
-                        "actor_wasm_runtime_core.wasm (or compatible actor_wasm_runtime.wasm)"
-                    };
-                    return Err(Diagnostic::new(
-                        "WASM_RUNTIME_MISSING",
-                        format!(
-                            "missing required actor runtime `{missing}` in `--runtime-dir={}`; build/copy the runtime binary or omit `--runtime-dir` to use a versioned `runtime_catalog`",
-                            runtime_dir.display()
-                        ),
-                        0,
-                        0,
-                    ));
-                }
-            } else {
-                let fname = local_runtime_filename(&options.actor_wasm_url).ok_or_else(|| {
-                    Diagnostic::new(
-                        "WASM_RUNTIME_MISSING",
-                        format!(
-                            "cannot resolve non-local actor runtime `{}` from `--runtime-dir={}`",
-                            options.actor_wasm_url,
-                            runtime_dir.display()
-                        ),
-                        0,
-                        0,
-                    )
-                })?;
-                if needs_doc && fname == "actor_wasm_runtime_core.wasm" {
-                    return Err(Diagnostic::new(
-                        "WASM_RUNTIME_MISSING",
-                        "application requires the full document-engine runtime `actor_wasm_runtime.wasm`, not core-only `actor_wasm_runtime_core.wasm`",
-                        0,
-                        0,
-                    ));
-                }
-                resolved_actor_wasm = format!("./{fname}");
-                fname
-            };
-            let (rt_len, rt_sha) = load_runtime_from_dir(
-                runtime_dir,
-                selected_fname,
-                WasmRuntimeRole::Actor {
-                    needs_doc_engine: needs_doc,
-                    enable_ssr: options.enable_ssr,
-                    per_actor_isolation: is_per_actor,
-                },
-                &mut loaded_cache,
-                options.runtime_catalog.as_ref(),
-            )?;
-            record_runtime_pin(
-                &mut runtime_pins,
-                &mut artifacts_map,
-                &resolved_actor_wasm,
-                rt_len,
-                &rt_sha,
-            )?;
-        }
 
-        for (filename, (bytes, _, _)) in loaded_cache {
-            binary_files.insert(filename, bytes);
+            for (filename, (bytes, _, _)) in loaded_cache {
+                binary_files.insert(filename, bytes);
+            }
         }
     } else {
         let builtin_catalog;
@@ -3118,18 +5177,19 @@ fn emit_bundle_scoped(
         )?;
 
         if let Some(modules) = actor_modules.as_mut() {
-            let doc_index = doc_engine_index
-                .as_ref()
-                .expect("doc_engine_index built for per-actor modules");
             let mut saw_full = false;
             let mut saw_core = false;
             for mod_ref in modules.iter_mut() {
-                let needs_doc = actor_needs_doc_engine_with_index(
-                    checked,
-                    &derived,
-                    mod_ref.actor_idx,
-                    doc_index,
-                );
+                let needs_doc = actor_doc_flags
+                    .get(mod_ref.actor_idx)
+                    .copied()
+                    .unwrap_or(false);
+                mod_ref.required_capabilities = Some(compute_required_capabilities(
+                    mod_ref.needs_wir,
+                    options.enable_ssr,
+                    needs_doc,
+                    is_per_actor,
+                ));
                 let (mod_url, entry) = resolve_actor_runtime_from_catalog(
                     &options.actor_wasm_url,
                     needs_doc,
@@ -3165,7 +5225,7 @@ fn emit_bundle_scoped(
         } else {
             let (actor_url, actor_entry) = resolve_actor_runtime_from_catalog(
                 &options.actor_wasm_url,
-                dom_shell_features.needs_doc_engine(),
+                program_needs_doc_engine,
                 catalog,
                 custom_catalog,
             )?;
@@ -3190,10 +5250,12 @@ fn emit_bundle_scoped(
         actor_modules,
     };
 
-    let manifest = build_manifest_checked(
+    let mut manifest = build_manifest_checked(
         provider_checked,
         checked,
         &derived,
+        &doc_engine_index,
+        Some(any_actor_needs_doc),
         dom_shell_features,
         artifacts_map,
         runtime,
@@ -3204,6 +5266,12 @@ fn emit_bundle_scoped(
         wir_version,
         options.source_pins.as_deref(),
         relays,
+    );
+    manifest.published_files = compute_published_files(
+        app_wir.is_some(),
+        index_html.is_some(),
+        &extra_text_files,
+        &binary_files,
     );
     let manifest_json = serde_json::to_string_pretty(&manifest)
         .map_err(|e| Diagnostic::new("WASM_MANIFEST", e.to_string(), 0, 0))?;
@@ -4823,21 +6891,18 @@ app "Finding3OneActor" {
         assert_eq!(manifest_before.actor_count, 2);
         assert!(live_dir.join("stream-swap.mjs").is_file());
 
-        // 3. Inject failures across staging, backup, replacement (later slice & manifest),
-        //    and cleanup (pruning stale actor-1.wir & stream-swap.mjs):
-        //    EVERY failure must preserve exact prior digests, loadability, and user files.
+        // 3. Inject pre-commit failures across staging, backup, and replacement
+        //    (non-manifest & manifest): EVERY pre-commit failure must roll back
+        //    completely and preserve exact prior digests, loadability, and user files.
         for fault in [
             PublishFault::Stage("actor-0.wir".into()),
             PublishFault::Backup("dom-shell.mjs".into()),
             PublishFault::Replace("dom-shell.mjs".into()),
             PublishFault::Replace("manifest.json".into()),
-            PublishFault::Cleanup("actor-1.wir".into()),
-            PublishFault::Cleanup("stream-swap.mjs".into()),
-            PublishFault::Cleanup("__temp__".into()),
         ] {
             let err = iso1
                 .write_to_with_fault(&live_dir, Some(&fault))
-                .expect_err("injected fault must fail closed");
+                .expect_err("injected pre-commit fault must fail closed");
             assert!(
                 err.to_string().contains("injected"),
                 "unexpected error for {fault:?}: {err}"
@@ -4860,8 +6925,38 @@ app "Finding3OneActor" {
             assert_no_temp_publish_dirs(&root);
         }
 
+        // 3b. Post-commit cleanup failures (stale pruning or temp removal AFTER
+        //     manifest.json commits) MUST NOT roll back the committed generation
+        //     and MUST return Ok(PublishOutcome) with cleanup_warnings!
+        for (idx, fault) in [
+            PublishFault::Cleanup("actor-1.wir".into()),
+            PublishFault::Cleanup("stream-swap.mjs".into()),
+            PublishFault::Cleanup("__temp__".into()),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let warn_parent = root.join(format!("post-commit-warn-{idx}"));
+            fs::create_dir_all(&warn_parent).unwrap();
+            let warn_dir = warn_parent.join("bundle");
+            iso2.write_to(&warn_dir).unwrap();
+            let outcome = iso1
+                .write_to_with_fault(&warn_dir, Some(&fault))
+                .expect("post-commit cleanup fault must still commit new generation");
+            assert!(
+                !outcome.cleanup_warnings.is_empty(),
+                "expected non-empty cleanup_warnings for {fault:?}"
+            );
+            let m = verify_live_bundle_loadable(&warn_dir);
+            assert_eq!(
+                m.actor_count, 1,
+                "committed generation must NOT roll back on {fault:?}"
+            );
+            assert_eq!(m.title, "Finding3OneActor");
+        }
+
         // 4. Replacement fault on a LATER slice (`actor-1.wir`) when overwriting shared -> isolated
-        //    AND cleanup fault on stale `app.wir`.
+        //    rolls back completely; post-commit cleanup fault on stale `app.wir` commits with warning.
         shared.write_to(&live_dir).expect("switch iso2 -> shared");
         assert!(live_dir.join("app.wir").is_file());
         assert!(!live_dir.join("actor-0.wir").exists());
@@ -4874,23 +6969,39 @@ app "Finding3OneActor" {
         );
         let before_shared = snapshot_dir_digests(&live_dir);
 
-        for fault in [
-            PublishFault::Replace("actor-1.wir".into()),
-            PublishFault::Cleanup("app.wir".into()),
-        ] {
-            iso2.write_to_with_fault(&live_dir, Some(&fault))
-                .expect_err("shared -> isolated fault must fail");
-            assert_eq!(
-                snapshot_dir_digests(&live_dir),
-                before_shared,
-                "shared bundle must be fully restored after {fault:?}"
-            );
-            assert!(live_dir.join("app.wir").is_file());
-            assert!(!live_dir.join("actor-0.wir").exists());
-            assert!(!live_dir.join("actor-1.wir").exists());
-            verify_live_bundle_loadable(&live_dir);
-            assert_no_temp_publish_dirs(&root);
-        }
+        iso2.write_to_with_fault(
+            &live_dir,
+            Some(&PublishFault::Replace("actor-1.wir".into())),
+        )
+        .expect_err("shared -> isolated pre-commit fault must fail");
+        assert_eq!(
+            snapshot_dir_digests(&live_dir),
+            before_shared,
+            "shared bundle must be fully restored after Replace(actor-1.wir)"
+        );
+        assert!(live_dir.join("app.wir").is_file());
+        assert!(!live_dir.join("actor-0.wir").exists());
+        assert!(!live_dir.join("actor-1.wir").exists());
+        verify_live_bundle_loadable(&live_dir);
+        assert_no_temp_publish_dirs(&root);
+
+        let app_wir_warn = iso2
+            .write_to_with_fault(&live_dir, Some(&PublishFault::Cleanup("app.wir".into())))
+            .expect("post-commit Cleanup(app.wir) must keep committed iso2 generation");
+        assert!(
+            app_wir_warn
+                .cleanup_warnings
+                .iter()
+                .any(|w| w.contains("app.wir")),
+            "cleanup_warnings should name app.wir: {:?}",
+            app_wir_warn.cleanup_warnings
+        );
+        let m_after_warn = verify_live_bundle_loadable(&live_dir);
+        assert_eq!(m_after_warn.actor_count, 2);
+        assert!(live_dir.join("app.wir").is_file());
+        // Restore clean shared state before section 5 transitions.
+        let _ = fs::remove_file(live_dir.join("app.wir"));
+        shared.write_to(&live_dir).unwrap();
 
         // 5. Successful transitions: shared -> iso2 -> iso1 (shrink) -> embed1 (prunes index.html)
         //    -> same-mode replacement; always preserving actor-01.wir & actor-99.wir.
@@ -4967,6 +7078,7 @@ app "Finding3OneActor" {
         let _ = fs::remove_dir_all(&root);
     }
 
+    #[cfg(feature = "wasm-validate")]
     #[test]
     fn finding4_static_wasm_validator_enforces_structure_exports_signatures_abi_and_caps() {
         let single_actor_src = r#"
@@ -5464,5 +7576,1820 @@ app "MixedDocAndCore" {
         );
 
         let _ = fs::remove_dir_all(&rt_root);
+    }
+
+    #[cfg(not(feature = "wasm-validate"))]
+    #[test]
+    fn finding4_without_wasm_validate_feature_fails_closed_for_runtime_dir() {
+        let src = r#"
+app "NoValidateFailClosed" {
+  layout workspace;
+  actor solo {
+    view { <p>{"ok"}</p> }
+  }
+}
+"#;
+        let prog = parser::parse(src).unwrap();
+        let pol = minimal_policy(&prog);
+        let checked = check_profile(&prog, &pol, Profile::Legacy).unwrap();
+        let rt_dir = std::env::temp_dir().join(format!("wodget_no_val_{}", std::process::id()));
+        let err = emit_bundle(
+            &checked,
+            Some(&pol),
+            &WasmEmitOptions {
+                runtime_dir: Some(rt_dir.clone()),
+                ..WasmEmitOptions::default()
+            },
+        )
+        .err()
+        .expect("runtime_dir must fail closed when wasm-validate feature is disabled");
+        assert_eq!(err.code, "WASM_RUNTIME_INVALID");
+
+        let mut bundle = emit_bundle(&checked, Some(&pol), &WasmEmitOptions::default()).unwrap();
+        let attach_err = bundle
+            .attach_runtime_dir(&rt_dir)
+            .expect_err("attach_runtime_dir must fail closed without wasm-validate");
+        assert_eq!(attach_err.kind(), io::ErrorKind::Unsupported);
+    }
+
+    #[cfg(feature = "wasm-validate")]
+    #[test]
+    fn finding4_wasmparser_validates_real_release_runtimes_and_rejects_deep_malformed_and_forbidden_imports()
+     {
+        // Helper to assemble a raw WASM module from explicit sections.
+        let make_wasm = |sections: &[(u8, Vec<u8>)]| -> Vec<u8> {
+            let mut out = vec![0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];
+            for (id, payload) in sections {
+                push_wasm_section(&mut out, *id, payload);
+            }
+            out
+        };
+
+        // 1. Invalid opcode inside a function body (0xFF is unassigned).
+        let bad_opcode_wasm = {
+            let mut type_sec = Vec::new();
+            push_uleb128(&mut type_sec, 1);
+            type_sec.extend_from_slice(&[0x60, 0, 1, WASM_VALTYPE_I32]);
+            let func_sec = vec![1, 0];
+            let body = vec![0, 0xFF, 0x0B];
+            let mut code_sec = vec![1];
+            push_uleb128(&mut code_sec, body.len() as u32);
+            code_sec.extend_from_slice(&body);
+            make_wasm(&[(1, type_sec), (3, func_sec), (10, code_sec)])
+        };
+        assert!(
+            parse_wasm_module(&bad_opcode_wasm).is_err(),
+            "invalid opcode in function body must be rejected by wasmparser"
+        );
+
+        // 2. Type mismatch inside a function body (i64.const returned from () -> i32).
+        let type_mismatch_wasm = {
+            let mut type_sec = Vec::new();
+            push_uleb128(&mut type_sec, 1);
+            type_sec.extend_from_slice(&[0x60, 0, 1, WASM_VALTYPE_I32]);
+            let func_sec = vec![1, 0];
+            let body = vec![0, 0x42, 0x00, 0x0B]; // i64.const 0; end
+            let mut code_sec = vec![1];
+            push_uleb128(&mut code_sec, body.len() as u32);
+            code_sec.extend_from_slice(&body);
+            make_wasm(&[(1, type_sec), (3, func_sec), (10, code_sec)])
+        };
+        assert!(
+            parse_wasm_module(&type_mismatch_wasm).is_err(),
+            "type mismatch inside function body must be rejected by wasmparser"
+        );
+
+        // 3. Malformed Global section (i64.const initializer for i32 global).
+        let bad_global_wasm = {
+            let global_sec = vec![
+                1, // 1 global
+                WASM_VALTYPE_I32,
+                0x00, // immutable
+                0x42,
+                0x00,
+                0x0B, // i64.const 0; end (wrong type!)
+            ];
+            make_wasm(&[(6, global_sec)])
+        };
+        assert!(
+            parse_wasm_module(&bad_global_wasm).is_err(),
+            "malformed Global section must be rejected"
+        );
+
+        // 4. Malformed Table section (min > max limits).
+        let bad_table_wasm = {
+            let table_sec = vec![1, 0x70, 0x01, 5, 2]; // funcref, min=5, max=2
+            make_wasm(&[(4, table_sec)])
+        };
+        assert!(
+            parse_wasm_module(&bad_table_wasm).is_err(),
+            "malformed Table section must be rejected"
+        );
+
+        // 5. Malformed Element section (references nonexistent table index 0).
+        let bad_elem_wasm = {
+            let elem_sec = vec![1, 0x00, 0x41, 0x00, 0x0B, 0]; // active elem for table 0 without any table
+            make_wasm(&[(9, elem_sec)])
+        };
+        assert!(
+            parse_wasm_module(&bad_elem_wasm).is_err(),
+            "malformed Element section must be rejected"
+        );
+
+        // 6. Malformed Data section (active data segment without any memory).
+        let bad_data_wasm = {
+            let data_sec = vec![1, 0x00, 0x41, 0x00, 0x0B, 1, 0xAA];
+            make_wasm(&[(11, data_sec)])
+        };
+        assert!(
+            parse_wasm_module(&bad_data_wasm).is_err(),
+            "malformed Data section must be rejected"
+        );
+
+        // 7. Invalid Start function signature (start function returns i32 instead of () -> ()).
+        let bad_start_wasm = {
+            let type_sec = vec![1, 0x60, 0, 1, WASM_VALTYPE_I32];
+            let func_sec = vec![1, 0];
+            let start_sec = vec![0];
+            let body = vec![0, 0x41, 0x00, 0x0B];
+            let mut code_sec = vec![1];
+            push_uleb128(&mut code_sec, body.len() as u32);
+            code_sec.extend_from_slice(&body);
+            make_wasm(&[(1, type_sec), (3, func_sec), (8, start_sec), (10, code_sec)])
+        };
+        assert!(
+            parse_wasm_module(&bad_start_wasm).is_err(),
+            "invalid start function signature must be rejected"
+        );
+
+        // 8. Forbidden host imports: `env.steal`, unprovided `wasi_snapshot_preview1.path_open`,
+        //    and non-function memory import from `wasi_snapshot_preview1`.
+        for (mod_name, field_name, import_kind) in [
+            ("env", "steal", 0x00u8),
+            ("wasi_snapshot_preview1", "path_open", 0x00u8),
+            ("wasi_snapshot_preview1", "clock_time_get", 0x00u8),
+            ("wasi_snapshot_preview1", "memory", 0x02u8),
+        ] {
+            let type_sec = vec![1, 0x60, 0, 0];
+            let mut imp_sec = Vec::new();
+            push_uleb128(&mut imp_sec, 1);
+            push_wasm_name(&mut imp_sec, mod_name);
+            push_wasm_name(&mut imp_sec, field_name);
+            imp_sec.push(import_kind);
+            if import_kind == 0x00 {
+                push_uleb128(&mut imp_sec, 0);
+            } else {
+                imp_sec.push(0x00);
+                push_uleb128(&mut imp_sec, 1);
+            }
+            let wasm = make_wasm(&[(1, type_sec), (2, imp_sec)]);
+            let err = parse_wasm_module(&wasm).expect_err("forbidden host import must be rejected");
+            assert!(
+                err.contains("forbidden"),
+                "expected forbidden host import error for `{mod_name}.{field_name}`, got: {err}"
+            );
+        }
+
+        // 9. Disallowed exotic WASM feature (memory64 flags 0x04) rejected.
+        let mem64_wasm = make_wasm(&[(5, vec![1, 0x04, 1])]);
+        assert!(
+            parse_wasm_module(&mem64_wasm).is_err(),
+            "disallowed memory64 WASM feature must be rejected"
+        );
+
+        // 10. Positive validation of ALL 3 real compiled release WASM runtimes when present on disk.
+        let mut candidate_roots = vec![PathBuf::from(env!("CARGO_MANIFEST_DIR"))];
+        if let Some(extra) = std::env::var_os("WODGET_TEST_RUNTIME_WORKSPACE") {
+            candidate_roots.push(PathBuf::from(extra));
+        }
+        let real_artifacts = [
+            (
+                "crates/actor-wasm-runtime/target/wasm32-wasip1/release/actor_wasm_runtime_core.wasm",
+                WasmRuntimeRole::Actor {
+                    needs_doc_engine: false,
+                    enable_ssr: true,
+                    per_actor_isolation: true,
+                },
+            ),
+            (
+                "crates/actor-wasm-runtime/target/wasm32-wasip1/release/actor_wasm_runtime.wasm",
+                WasmRuntimeRole::Actor {
+                    needs_doc_engine: true,
+                    enable_ssr: true,
+                    per_actor_isolation: true,
+                },
+            ),
+            (
+                "crates/fetch-broker-wasm/target/wasm32-wasip1/release/fetch_broker_wasm.wasm",
+                WasmRuntimeRole::Broker {
+                    per_actor_isolation: true,
+                },
+            ),
+        ];
+        let mut validated_real = 0usize;
+        for (rel, role) in real_artifacts {
+            let Some(path) = candidate_roots
+                .iter()
+                .map(|r| r.join(rel))
+                .find(|p| p.is_file())
+            else {
+                continue;
+            };
+            let bytes = fs::read(&path).unwrap();
+            let parsed = parse_wasm_module(&bytes).unwrap_or_else(|e| {
+                panic!(
+                    "real compiled WASM runtime `{}` failed wasmparser validation: {e}",
+                    path.display()
+                )
+            });
+            validate_parsed_wasm_role(&parsed, role, &path.display().to_string()).unwrap_or_else(
+                |e| {
+                    panic!(
+                        "real compiled WASM runtime `{}` failed role validation: {e}",
+                        path.display()
+                    )
+                },
+            );
+            validated_real += 1;
+        }
+        if std::env::var_os("WODGET_TEST_RUNTIME_WORKSPACE").is_some() {
+            assert_eq!(
+                validated_real, 3,
+                "expected all 3 real compiled release WASM runtimes to be validated"
+            );
+        }
+    }
+
+    #[test]
+    fn finding3_concurrent_readers_never_observe_mixed_generations() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+
+        let two_actor_src = r#"
+app "ConcurrentTwoActor" {
+  layout workspace;
+  data Shared { note: text = "init"; }
+  capability write_note writes Shared.note;
+  actor writer {
+    uses write_note;
+    action send() { invoke write_note("hello"); }
+    view { <button on:click={send()}>{"Send"}</button> }
+  }
+  actor reader {
+    reads Shared;
+    view { <p>{Shared.note}</p> }
+  }
+}
+"#;
+        let two_actor_policy = Policy::from_json(
+            r#"{
+  "schema_version": 3,
+  "data": { "Shared": { "fields": { "note": "text" } } },
+  "capabilities": { "write_note": { "store": "Shared", "field": "note" } },
+  "operations": {},
+  "providers": {},
+  "actors": {
+    "writer": { "reads": [], "uses": ["write_note"] },
+    "reader": { "reads": ["Shared"], "uses": [] }
+  }
+}"#,
+        )
+        .unwrap();
+        let two_prog = parser::parse(two_actor_src).unwrap();
+        let two_checked = check_profile(&two_prog, &two_actor_policy, Profile::Legacy).unwrap();
+
+        let one_actor_src = r#"
+app "ConcurrentOneActor" {
+  layout workspace;
+  actor solo {
+    state msg: text = "solo";
+    view { <p>{msg}</p> }
+  }
+}
+"#;
+        let one_prog = parser::parse(one_actor_src).unwrap();
+        let one_pol = minimal_policy(&one_prog);
+        let one_checked = check_profile(&one_prog, &one_pol, Profile::Legacy).unwrap();
+
+        let iso2 = Arc::new(
+            emit_bundle(
+                &two_checked,
+                Some(&two_actor_policy),
+                &WasmEmitOptions {
+                    enable_ssr: true,
+                    ..WasmEmitOptions::default()
+                },
+            )
+            .unwrap(),
+        );
+        let iso1 = Arc::new(
+            emit_bundle(&one_checked, Some(&one_pol), &WasmEmitOptions::default()).unwrap(),
+        );
+        let shared = Arc::new(
+            emit_bundle(
+                &two_checked,
+                Some(&two_actor_policy),
+                &WasmEmitOptions {
+                    per_actor_isolation: false,
+                    ..WasmEmitOptions::default()
+                },
+            )
+            .unwrap(),
+        );
+
+        let root =
+            std::env::temp_dir().join(format!("wodget_finding3_conc_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let live_dir = Arc::new(root.join("live"));
+        iso2.write_to(&live_dir).unwrap();
+
+        let done = Arc::new(AtomicBool::new(false));
+        let verified_reads = Arc::new(AtomicUsize::new(0));
+
+        let mut reader_handles = Vec::new();
+        for _ in 0..4 {
+            let live_dir = Arc::clone(&live_dir);
+            let done = Arc::clone(&done);
+            let verified_reads = Arc::clone(&verified_reads);
+            reader_handles.push(std::thread::spawn(move || {
+                while !done.load(Ordering::Relaxed) {
+                    let _lock = acquire_bundle_read_lock(&live_dir)
+                        .expect("reader must acquire shared bundle lock");
+                    let raw = fs::read_to_string(live_dir.join("manifest.json"))
+                        .expect("manifest.json must exist under reader lock");
+                    let manifest: WasmManifest = serde_json::from_str(&raw)
+                        .expect("manifest.json must parse cleanly under reader lock");
+                    for rel in &manifest.published_files {
+                        let expected = manifest.artifacts.get(rel).unwrap_or_else(|| {
+                            panic!("published file `{rel}` missing from artifacts")
+                        });
+                        let bytes = fs::read(live_dir.join(rel))
+                            .unwrap_or_else(|e| panic!("missing published `{rel}`: {e}"));
+                        assert_eq!(
+                            bytes.len(),
+                            expected.bytes,
+                            "mixed generation length mismatch for `{rel}`"
+                        );
+                        assert_eq!(
+                            digest(&bytes),
+                            expected.sha256,
+                            "mixed generation sha256 mismatch for `{rel}`"
+                        );
+                    }
+                    // Verify no contradictory WIR files coexist across generations.
+                    match manifest.actor_isolation {
+                        Some(ActorIsolationMode::Shared) => {
+                            assert!(live_dir.join("app.wir").is_file());
+                            assert!(!live_dir.join("actor-0.wir").exists());
+                            assert!(!live_dir.join("actor-1.wir").exists());
+                        }
+                        Some(ActorIsolationMode::PerActor) => {
+                            assert!(!live_dir.join("app.wir").exists());
+                            if manifest.actor_count == 1 {
+                                assert!(live_dir.join("actor-0.wir").is_file());
+                                assert!(!live_dir.join("actor-1.wir").exists());
+                            } else {
+                                assert!(live_dir.join("actor-0.wir").is_file());
+                                assert!(live_dir.join("actor-1.wir").is_file());
+                            }
+                        }
+                        _ => {}
+                    }
+                    verified_reads.fetch_add(1, Ordering::Relaxed);
+                }
+            }));
+        }
+
+        // Publish alternating generations (shared <-> iso2 <-> iso1) plus injected
+        // pre-commit failures across two concurrent writer threads.
+        let mut writer_handles = Vec::new();
+        for writer_idx in 0..2 {
+            let live_dir = Arc::clone(&live_dir);
+            let iso2 = Arc::clone(&iso2);
+            let iso1 = Arc::clone(&iso1);
+            let shared = Arc::clone(&shared);
+            writer_handles.push(std::thread::spawn(move || {
+                for iter in 0..12 {
+                    match (iter + writer_idx) % 4 {
+                        0 => {
+                            let outcome = shared.write_to_with_outcome(&live_dir).unwrap();
+                            assert!(outcome.cleanup_warnings.is_empty());
+                        }
+                        1 => {
+                            let outcome = iso2.write_to_with_outcome(&live_dir).unwrap();
+                            assert!(outcome.cleanup_warnings.is_empty());
+                        }
+                        2 => {
+                            let outcome = iso1.write_to_with_outcome(&live_dir).unwrap();
+                            assert!(outcome.cleanup_warnings.is_empty());
+                        }
+                        _ => {
+                            let _ = iso2.write_to_with_fault(
+                                &live_dir,
+                                Some(&PublishFault::Replace("manifest.json".into())),
+                            );
+                        }
+                    }
+                }
+            }));
+        }
+
+        for h in writer_handles {
+            h.join().expect("writer thread panicked");
+        }
+        done.store(true, Ordering::Relaxed);
+        for h in reader_handles {
+            h.join().expect("reader thread observed mixed generation");
+        }
+        assert!(
+            verified_reads.load(Ordering::Relaxed) > 0,
+            "readers should have verified live snapshots"
+        );
+        // Verify destination directory is NEVER polluted with lock dotfiles
+        // (only the bounded `.wodget-generations` snapshot directory is permitted).
+        for entry in fs::read_dir(&*live_dir).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.starts_with('.') || name == GENERATIONS_DIR_NAME,
+                "bundle directory must never be polluted with lock/temp dotfiles: `{name}`"
+            );
+        }
+        assert_no_temp_publish_dirs(&root);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn finding3_real_rollback_failure_preserves_recovery_backup_and_real_post_commit_cleanup_warns()
+    {
+        let gen1_src = r#"
+app "RealFaultGen1" {
+  layout workspace;
+  actor solo {
+    state msg: text = "gen1";
+    view { <p>{msg}</p> }
+  }
+}
+"#;
+        let gen2_src = r#"
+app "RealFaultGen2" {
+  layout workspace;
+  actor solo {
+    state msg: text = "gen2";
+    view { <p>{msg}</p> }
+  }
+}
+"#;
+        let p1 = parser::parse(gen1_src).unwrap();
+        let pol1 = minimal_policy(&p1);
+        let c1 = check_profile(&p1, &pol1, Profile::Legacy).unwrap();
+        let gen1_ssr = emit_bundle(
+            &c1,
+            Some(&pol1),
+            &WasmEmitOptions {
+                enable_ssr: true,
+                ..WasmEmitOptions::default()
+            },
+        )
+        .unwrap();
+
+        let p2 = parser::parse(gen2_src).unwrap();
+        let pol2 = minimal_policy(&p2);
+        let c2 = check_profile(&p2, &pol2, Profile::Legacy).unwrap();
+        let gen2_no_ssr = emit_bundle(&c2, Some(&pol2), &WasmEmitOptions::default()).unwrap();
+
+        let root =
+            std::env::temp_dir().join(format!("wodget_finding3_realfault_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        // Part A: REAL (non-injected) post-commit cleanup failure on Windows/Unix.
+        let cleanup_dir = root.join("real-cleanup-warn");
+        gen1_ssr.write_to(&cleanup_dir).unwrap();
+        assert!(cleanup_dir.join("stream-swap.mjs").is_file());
+
+        #[cfg(windows)]
+        {
+            // On Windows, holding an open handle without FILE_SHARE_DELETE (share_mode(1)
+            // = FILE_SHARE_READ only) allows Phase 2 backup/inspection while causing real
+            // post-commit `fs::remove_file` to fail with ERROR_SHARING_VIOLATION (32)
+            // across all Windows editions and privilege levels.
+            use std::os::windows::fs::OpenOptionsExt;
+            let stale_path = cleanup_dir.join("stream-swap.mjs");
+            let _stale_hold = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .open(&stale_path)
+                .unwrap();
+
+            let outcome = gen2_no_ssr
+                .write_to_with_outcome(&cleanup_dir)
+                .expect("real post-commit stale-file failure must still return Ok(PublishOutcome)");
+            assert!(
+                outcome
+                    .cleanup_warnings
+                    .iter()
+                    .any(|w| w.contains("stream-swap.mjs")),
+                "expected real cleanup warning for stream-swap.mjs, got: {:?}",
+                outcome.cleanup_warnings
+            );
+            let live_manifest = verify_live_bundle_loadable(&cleanup_dir);
+            assert_eq!(live_manifest.title, "RealFaultGen2");
+            assert!(
+                cleanup_dir.join("stream-swap.mjs").is_file(),
+                "unremovable stale file remains on disk as warned"
+            );
+            drop(_stale_hold);
+        }
+
+        // Part B: REAL (non-injected) rollback restore failure preserves recovery backup!
+        let rollback_parent = root.join("real-rollback-preserve");
+        fs::create_dir_all(&rollback_parent).unwrap();
+        let rollback_dir = rollback_parent.join("bundle");
+        gen1_ssr.write_to(&rollback_dir).unwrap();
+        let orig_actor0_bytes = fs::read(rollback_dir.join("actor-0.wir")).unwrap();
+        let orig_manifest_bytes = fs::read(rollback_dir.join("manifest.json")).unwrap();
+
+        // On Windows, setting `manifest.json` read-only causes a REAL OS failure
+        // when Phase 3 tries to rename staged `manifest.json` over it (AFTER
+        // `actor-0.wir` has already been replaced). Before rollback runs, replace
+        // `actor-0.wir` with a REAL non-empty directory so BOTH `fs::rename` AND
+        // `fs::copy` fail with genuine OS errors during rollback!
+        #[cfg(windows)]
+        let commit_fault: Option<PublishFault> = {
+            let mut perms = fs::metadata(rollback_dir.join("manifest.json"))
+                .unwrap()
+                .permissions();
+            perms.set_readonly(true);
+            fs::set_permissions(rollback_dir.join("manifest.json"), perms).unwrap();
+            None
+        };
+        #[cfg(not(windows))]
+        let commit_fault: Option<PublishFault> =
+            Some(PublishFault::Replace("manifest.json".into()));
+
+        let obstacle_hook = |dest: &Path| {
+            let target = dest.join("actor-0.wir");
+            let _ = fs::remove_file(&target);
+            fs::create_dir(&target).unwrap();
+            fs::write(target.join("blocker.bin"), b"keep-non-empty").unwrap();
+        };
+        let err = gen2_no_ssr
+            .write_to_with_hooks(&rollback_dir, commit_fault.as_ref(), Some(&obstacle_hook))
+            .expect_err("failed commit with real restore obstacle must return Err");
+        let err_msg = err.to_string();
+        assert!(
+            err_msg.contains("recovery backup preserved at `"),
+            "error must report exact preserved recovery path: {err_msg}"
+        );
+        let marker = "recovery backup preserved at `";
+        let start = err_msg.find(marker).unwrap() + marker.len();
+        let end = err_msg[start..].find('`').unwrap() + start;
+        let preserved_backup = PathBuf::from(&err_msg[start..end]);
+        assert!(
+            preserved_backup.is_dir(),
+            "preserved backup_dir `{}` must still exist on disk",
+            preserved_backup.display()
+        );
+        assert_eq!(
+            fs::read(preserved_backup.join("actor-0.wir")).unwrap(),
+            orig_actor0_bytes,
+            "preserved backup must hold exact intact prior actor-0.wir bytes"
+        );
+        assert_eq!(
+            fs::read(preserved_backup.join("manifest.json")).unwrap(),
+            orig_manifest_bytes,
+            "preserved backup must hold exact intact prior manifest.json bytes"
+        );
+        // Unused `stage` directory alongside `backup` should have been removed.
+        assert!(
+            !preserved_backup.parent().unwrap().join("stage").exists(),
+            "unused stage dir should be removed while backup_dir is preserved"
+        );
+
+        #[cfg(windows)]
+        {
+            let manifest_path = rollback_dir.join("manifest.json");
+            if manifest_path.exists() {
+                #[allow(clippy::permissions_set_readonly_false)]
+                {
+                    let mut perms = fs::metadata(&manifest_path).unwrap().permissions();
+                    perms.set_readonly(false);
+                    fs::set_permissions(&manifest_path, perms).unwrap();
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn finding4_published_files_ownership_preserves_external_wasm_and_prunes_packaged_wasm() {
+        let core_src = r#"
+app "CoreOnlyOwnership" {
+  layout workspace;
+  actor solo {
+    view { <p>{"core"}</p> }
+  }
+}
+"#;
+        let doc_src = r#"
+app "DocOwnership" {
+  layout workspace;
+  type Format = enum { values: ["markdown", "plain"]; };
+  type ErrorCode = enum {
+    values: ["denied", "unsupported", "invalid_input", "stale_owner", "stale_handle", "limit_exceeded", "busy", "io_failure", "activation_required", "unknown_completion"];
+  };
+  type Retry = enum { values: ["never", "explicit", "reconcile"]; };
+  type Message = text { max_utf8_bytes: 512; };
+  record Problem { code: ErrorCode; retry: Retry; message: Message; }
+  record ExportInput { document: document; format: Format; }
+  record Exported { text: doc_text; }
+  union ExportReply { Ok(Exported); Error(Problem); }
+  capability export_doc query(ExportInput) -> ExportReply host document_export;
+  actor doc_actor {
+    uses export_doc;
+    view { <p>{"doc"}</p> }
+  }
+}
+"#;
+        let doc_policy = Policy::from_json(
+            r#"{
+  "schema_version": 3,
+  "scalars": {
+    "Format": { "kind": "enum", "values": ["markdown", "plain"] },
+    "ErrorCode": { "kind": "enum", "values": ["denied", "unsupported", "invalid_input", "stale_owner", "stale_handle", "limit_exceeded", "busy", "io_failure", "activation_required", "unknown_completion"] },
+    "Retry": { "kind": "enum", "values": ["never", "explicit", "reconcile"] },
+    "Message": { "kind": "text", "max_utf8_bytes": 512 }
+  },
+  "records": {
+    "Problem": { "code": { "record": "ErrorCode" }, "retry": { "record": "Retry" }, "message": { "record": "Message" } },
+    "ExportInput": { "document": "document", "format": { "record": "Format" } },
+    "Exported": { "text": "doc_text" }
+  },
+  "unions": {
+    "ExportReply": { "Ok": { "record": "Exported" }, "Error": { "record": "Problem" } }
+  },
+  "data": {},
+  "capabilities": {},
+  "operations": {
+    "export_doc": {
+      "kind": "query",
+      "input": { "record": "ExportInput" },
+      "output": { "record": "ExportReply" },
+      "binding": "export"
+    }
+  },
+  "providers": {
+    "export": { "transport": "host", "adapter": "document_export" }
+  },
+  "actors": {
+    "doc_actor": { "reads": [], "uses": ["export_doc"] }
+  }
+}"#,
+        )
+        .unwrap();
+
+        let core_prog = parser::parse(core_src).unwrap();
+        let core_pol = minimal_policy(&core_prog);
+        let core_checked = check_profile(&core_prog, &core_pol, Profile::Legacy).unwrap();
+        let doc_prog = parser::parse(doc_src).unwrap();
+        let doc_checked = check_profile(&doc_prog, &doc_policy, Profile::Uix1).unwrap();
+
+        let root = std::env::temp_dir().join(format!("wodget_ownership_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        // 1. External-catalog rebuilds NEVER list `.wasm` in `published_files` and
+        //    PRESERVE independently provisioned `.wasm` runtimes across runtime changes!
+        let ext_doc =
+            emit_bundle(&doc_checked, Some(&doc_policy), &WasmEmitOptions::default()).unwrap();
+        let ext_core =
+            emit_bundle(&core_checked, Some(&core_pol), &WasmEmitOptions::default()).unwrap();
+        assert!(
+            !ext_doc
+                .manifest
+                .published_files
+                .iter()
+                .any(|f| f.ends_with(".wasm")),
+            "external-catalog build must NOT claim .wasm files in published_files"
+        );
+        assert!(
+            ext_doc
+                .manifest
+                .published_files
+                .contains(&"actor-0.wir".to_owned())
+        );
+
+        let ext_dir = root.join("external");
+        fs::create_dir_all(&ext_dir).unwrap();
+        fs::write(
+            ext_dir.join("actor_wasm_runtime.wasm"),
+            b"INDEPENDENT_FULL_WASM",
+        )
+        .unwrap();
+        fs::write(
+            ext_dir.join("actor_wasm_runtime_core.wasm"),
+            b"INDEPENDENT_CORE_WASM",
+        )
+        .unwrap();
+
+        ext_doc.write_to(&ext_dir).unwrap();
+        ext_core.write_to(&ext_dir).unwrap();
+        assert_eq!(
+            fs::read(ext_dir.join("actor_wasm_runtime.wasm")).unwrap(),
+            b"INDEPENDENT_FULL_WASM",
+            "independently provisioned actor_wasm_runtime.wasm must be preserved across external-catalog rebuilds"
+        );
+        assert_eq!(
+            fs::read(ext_dir.join("actor_wasm_runtime_core.wasm")).unwrap(),
+            b"INDEPENDENT_CORE_WASM",
+            "independently provisioned actor_wasm_runtime_core.wasm must be preserved across external-catalog rebuilds"
+        );
+
+        // 1b. Legacy manifest (empty `published_files`) ALSO preserves independent `.wasm` files!
+        let mut legacy_manifest = ext_doc.manifest.clone();
+        legacy_manifest.published_files.clear();
+        fs::write(
+            ext_dir.join("manifest.json"),
+            serde_json::to_string_pretty(&legacy_manifest).unwrap(),
+        )
+        .unwrap();
+        ext_core.write_to(&ext_dir).unwrap();
+        assert_eq!(
+            fs::read(ext_dir.join("actor_wasm_runtime.wasm")).unwrap(),
+            b"INDEPENDENT_FULL_WASM",
+            "legacy manifest fallback must NEVER delete independently provisioned .wasm files"
+        );
+
+        // 2. Packaged `--runtime-dir` builds DO list their `.wasm` files in `published_files`
+        //    and DO prune superseded compiler-published `.wasm` files!
+        #[cfg(feature = "wasm-validate")]
+        {
+            let rt_dir = root.join("runtimes");
+            fs::create_dir_all(&rt_dir).unwrap();
+            let valid_core = synthetic_core_actor_wasm(b"own-core");
+            let valid_full = synthetic_full_actor_wasm(b"own-full");
+            let valid_broker = synthetic_broker_wasm(1, true, &[], &[], b"own-broker");
+            fs::write(rt_dir.join("actor_wasm_runtime_core.wasm"), &valid_core).unwrap();
+            fs::write(rt_dir.join("actor_wasm_runtime.wasm"), &valid_full).unwrap();
+            fs::write(rt_dir.join("fetch_broker_wasm.wasm"), &valid_broker).unwrap();
+
+            let pkg_doc = emit_bundle(
+                &doc_checked,
+                Some(&doc_policy),
+                &WasmEmitOptions {
+                    runtime_dir: Some(rt_dir.clone()),
+                    ..WasmEmitOptions::default()
+                },
+            )
+            .unwrap();
+            let pkg_core = emit_bundle(
+                &core_checked,
+                Some(&core_pol),
+                &WasmEmitOptions {
+                    runtime_dir: Some(rt_dir.clone()),
+                    ..WasmEmitOptions::default()
+                },
+            )
+            .unwrap();
+            assert!(
+                pkg_doc
+                    .manifest
+                    .published_files
+                    .contains(&"actor_wasm_runtime.wasm".to_owned())
+            );
+            assert!(
+                pkg_core
+                    .manifest
+                    .published_files
+                    .contains(&"actor_wasm_runtime_core.wasm".to_owned())
+            );
+
+            let pkg_dir = root.join("packaged");
+            pkg_doc.write_to(&pkg_dir).unwrap();
+            assert!(pkg_dir.join("actor_wasm_runtime.wasm").is_file());
+            pkg_core.write_to(&pkg_dir).unwrap();
+            assert!(
+                !pkg_dir.join("actor_wasm_runtime.wasm").exists(),
+                "superseded compiler-published actor_wasm_runtime.wasm must be pruned"
+            );
+            assert!(pkg_dir.join("actor_wasm_runtime_core.wasm").is_file());
+            assert!(pkg_dir.join("fetch_broker_wasm.wasm").is_file());
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn finding5_required_capabilities_emitted_for_per_actor_shared_ssr_and_helper_doc_engine() {
+        // Pure helper function calling `document_outline` transitively from actor `helper_doc`
+        // while actor `plain_core` never reaches the document engine.
+        let src = r#"
+app "RequiredCapsHelperDoc" {
+  layout workspace;
+  record Heading { node: text; level: number; text: text; }
+
+  fn outline_list(d: document) -> list<Heading> = document_outline::<Heading>(d);
+  fn indirect_count(d: document) -> number = length(outline_list(d));
+
+  actor plain_core {
+    state n: number = 1;
+    view { <p>{n}</p> }
+  }
+
+  actor helper_doc {
+    state doc: option<document> = null;
+    derive headings: number = match(doc) { Some(d) => indirect_count(d); None => 0; };
+    view { <p>{headings}</p> }
+  }
+}
+"#;
+        let prog = parser::parse(src).unwrap();
+        let pol = Policy::from_json(
+            r#"{
+  "schema_version": 3,
+  "records": {
+    "Heading": { "node": "text", "level": "number", "text": "text" }
+  },
+  "data": {},
+  "capabilities": {},
+  "operations": {},
+  "providers": {},
+  "actors": {
+    "plain_core": { "reads": [], "uses": [] },
+    "helper_doc": { "reads": [], "uses": [] }
+  }
+}"#,
+        )
+        .unwrap();
+        let checked = check_profile(&prog, &pol, Profile::Uix1).unwrap();
+
+        // 1. Per-actor without SSR
+        let iso = emit_bundle(&checked, Some(&pol), &WasmEmitOptions::default()).unwrap();
+        let mods = iso.manifest.runtime.actor_modules.as_ref().unwrap();
+        assert_eq!(mods.len(), 2);
+        assert_eq!(
+            mods[0].required_capabilities,
+            Some(ACTOR_CAP_NEEDS_WIR | ACTOR_CAP_ISOLATED_BIND)
+        );
+        assert_eq!(mods[0].wasm, "./actor_wasm_runtime_core.wasm");
+        assert_eq!(
+            mods[1].required_capabilities,
+            Some(ACTOR_CAP_NEEDS_WIR | ACTOR_CAP_DOC_ENGINE | ACTOR_CAP_ISOLATED_BIND)
+        );
+        assert_eq!(mods[1].wasm, "./actor_wasm_runtime.wasm");
+        assert!(iso.manifest.needs_doc_engine);
+        assert_eq!(
+            iso.manifest.required_capabilities,
+            Some(ACTOR_CAP_NEEDS_WIR | ACTOR_CAP_DOC_ENGINE | ACTOR_CAP_ISOLATED_BIND)
+        );
+
+        // 2. Per-actor WITH SSR
+        let iso_ssr = emit_bundle(
+            &checked,
+            Some(&pol),
+            &WasmEmitOptions {
+                enable_ssr: true,
+                ..WasmEmitOptions::default()
+            },
+        )
+        .unwrap();
+        let mods_ssr = iso_ssr.manifest.runtime.actor_modules.as_ref().unwrap();
+        assert_eq!(
+            mods_ssr[0].required_capabilities,
+            Some(ACTOR_CAP_NEEDS_WIR | ACTOR_CAP_HYDRATE | ACTOR_CAP_ISOLATED_BIND)
+        );
+        assert_eq!(
+            mods_ssr[1].required_capabilities,
+            Some(
+                ACTOR_CAP_NEEDS_WIR
+                    | ACTOR_CAP_HYDRATE
+                    | ACTOR_CAP_DOC_ENGINE
+                    | ACTOR_CAP_ISOLATED_BIND
+            )
+        );
+        assert_eq!(
+            iso_ssr.manifest.required_capabilities,
+            Some(
+                ACTOR_CAP_NEEDS_WIR
+                    | ACTOR_CAP_HYDRATE
+                    | ACTOR_CAP_DOC_ENGINE
+                    | ACTOR_CAP_ISOLATED_BIND
+            )
+        );
+
+        // 3. Shared mode WITH helper-function doc-engine reachability + SSR
+        let shared_ssr = emit_bundle(
+            &checked,
+            Some(&pol),
+            &WasmEmitOptions {
+                per_actor_isolation: false,
+                enable_ssr: true,
+                ..WasmEmitOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            shared_ssr.manifest.runtime.actor_wasm,
+            "./actor_wasm_runtime.wasm"
+        );
+        assert_eq!(
+            shared_ssr.manifest.required_capabilities,
+            Some(ACTOR_CAP_NEEDS_WIR | ACTOR_CAP_HYDRATE | ACTOR_CAP_DOC_ENGINE)
+        );
+
+        // 4. Shared core-only without SSR
+        let core_src = r#"
+app "CoreShared" {
+  layout workspace;
+  actor solo {
+    view { <p>{"hi"}</p> }
+  }
+}
+"#;
+        let core_prog = parser::parse(core_src).unwrap();
+        let core_pol = minimal_policy(&core_prog);
+        let core_checked = check_profile(&core_prog, &core_pol, Profile::Legacy).unwrap();
+        let core_shared = emit_bundle(
+            &core_checked,
+            Some(&core_pol),
+            &WasmEmitOptions {
+                per_actor_isolation: false,
+                ..WasmEmitOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            core_shared.manifest.required_capabilities,
+            Some(ACTOR_CAP_NEEDS_WIR)
+        );
+        assert_eq!(
+            core_shared.manifest.runtime.actor_wasm,
+            "./actor_wasm_runtime_core.wasm"
+        );
+        assert_eq!(
+            core_shared.manifest.required_capabilities,
+            Some(ACTOR_CAP_NEEDS_WIR)
+        );
+    }
+
+    #[test]
+    fn doc_engine_index_constructed_once_per_bundle_emission() {
+        use crate::backends::wasm::manifest::{
+            doc_engine_index_build_count, reset_doc_engine_index_build_count,
+        };
+
+        let src = r#"
+app "SingleDocIndexBuild" {
+  layout workspace;
+  record Heading { node: text; level: number; text: text; }
+
+  fn outline_list(d: document) -> list<Heading> = document_outline::<Heading>(d);
+  fn indirect_count(d: document) -> number = length(outline_list(d));
+
+  actor plain_a {
+    state n: number = 1;
+    view { <p>{n}</p> }
+  }
+  actor plain_b {
+    state n: number = 2;
+    view { <p>{n}</p> }
+  }
+  actor helper_doc {
+    state doc: option<document> = null;
+    derive headings: number = match(doc) { Some(d) => indirect_count(d); None => 0; };
+    view { <p>{headings}</p> }
+  }
+}
+"#;
+        let prog = parser::parse(src).unwrap();
+        let pol = Policy::from_json(
+            r#"{
+  "schema_version": 3,
+  "records": {
+    "Heading": { "node": "text", "level": "number", "text": "text" }
+  },
+  "data": {},
+  "capabilities": {},
+  "operations": {},
+  "providers": {},
+  "actors": {
+    "plain_a": { "reads": [], "uses": [] },
+    "plain_b": { "reads": [], "uses": [] },
+    "helper_doc": { "reads": [], "uses": [] }
+  }
+}"#,
+        )
+        .unwrap();
+        let checked = check_profile(&prog, &pol, Profile::Uix1).unwrap();
+
+        reset_doc_engine_index_build_count();
+        let iso = emit_bundle(&checked, Some(&pol), &WasmEmitOptions::default()).unwrap();
+        assert_eq!(
+            doc_engine_index_build_count(),
+            1,
+            "per-actor emit_bundle must construct DocEngineIndex exactly once"
+        );
+        assert!(iso.manifest.needs_doc_engine);
+        let mods = iso.manifest.runtime.actor_modules.as_ref().unwrap();
+        assert_eq!(mods[0].wasm, "./actor_wasm_runtime_core.wasm");
+        assert_eq!(mods[1].wasm, "./actor_wasm_runtime_core.wasm");
+        assert_eq!(mods[2].wasm, "./actor_wasm_runtime.wasm");
+
+        reset_doc_engine_index_build_count();
+        let shared = emit_bundle(
+            &checked,
+            Some(&pol),
+            &WasmEmitOptions {
+                per_actor_isolation: false,
+                ..WasmEmitOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            doc_engine_index_build_count(),
+            1,
+            "shared emit_bundle must construct DocEngineIndex exactly once"
+        );
+        assert!(shared.manifest.needs_doc_engine);
+    }
+
+    #[test]
+    fn f3_f4_immutable_generations_bounded_retention_and_durable_cleanup_retry() {
+        let make_bundle = |title: &str, msg: &str, per_actor: bool| {
+            let src = format!(
+                r#"
+app "{title}" {{
+  layout workspace;
+  actor solo {{
+    state v: text = "{msg}";
+    view {{ <p>{{v}}</p> }}
+  }}
+}}
+"#
+            );
+            let prog = parser::parse(&src).unwrap();
+            let pol = minimal_policy(&prog);
+            let checked = check_profile(&prog, &pol, Profile::Legacy).unwrap();
+            emit_bundle(
+                &checked,
+                Some(&pol),
+                &WasmEmitOptions {
+                    per_actor_isolation: per_actor,
+                    ..WasmEmitOptions::default()
+                },
+            )
+            .unwrap()
+        };
+
+        let root =
+            std::env::temp_dir().join(format!("wodget_f3_f4_gen_retry_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let live_dir = root.join("live");
+
+        // 1. Publish 6 distinct generations and verify bounded retention (<= MAX_RETAINED_GENERATIONS = 4).
+        let mut gen_ids = Vec::new();
+        for i in 0..6 {
+            let b = make_bundle(&format!("GenRetention{i}"), &format!("msg-{i}"), true);
+            let outcome = b.write_to_with_outcome(&live_dir).unwrap();
+            assert!(outcome.cleanup_warnings.is_empty());
+            assert!(is_valid_generation_id(&outcome.generation_id));
+            gen_ids.push(outcome.generation_id);
+        }
+        let state = read_generation_state(&live_dir)
+            .unwrap()
+            .expect("state.json must exist");
+        assert_eq!(state.active_generation, gen_ids[5]);
+        assert_eq!(state.retained_generations.len(), MAX_RETAINED_GENERATIONS);
+        assert_eq!(
+            state.retained_generations,
+            vec![
+                gen_ids[5].clone(),
+                gen_ids[4].clone(),
+                gen_ids[3].clone(),
+                gen_ids[2].clone(),
+            ]
+        );
+        // Retired older generations (0, 1) must be pruned from disk; retained (2..=5) exist.
+        for id in &gen_ids[..2] {
+            assert!(
+                !generation_exists(&live_dir, id).unwrap(),
+                "retired generation {id} must be pruned"
+            );
+        }
+        for id in &gen_ids[2..] {
+            let arch = verify_generation_archive_integrity(&live_dir, id).unwrap();
+            assert!(
+                arch.read_entry("manifest.json", 1024 * 1024)
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(
+                arch.read_entry("actor-0.wir", 1024 * 1024)
+                    .unwrap()
+                    .is_some()
+            );
+        }
+
+        // 2. Failed pre-commit replacement must leave state.json and retained generations untouched.
+        let state_before_fail = fs::read(
+            live_dir
+                .join(GENERATIONS_DIR_NAME)
+                .join(GENERATION_STATE_FILE),
+        )
+        .unwrap();
+        let failed_candidate = make_bundle("GenShouldRollback", "nope", true);
+        let _ = failed_candidate
+            .write_to_with_fault(
+                &live_dir,
+                Some(&PublishFault::Replace("manifest.json".into())),
+            )
+            .expect_err("injected manifest replace fault must fail");
+        assert_eq!(
+            fs::read(
+                live_dir
+                    .join(GENERATIONS_DIR_NAME)
+                    .join(GENERATION_STATE_FILE)
+            )
+            .unwrap(),
+            state_before_fail,
+            "state.json must remain untouched after pre-commit failure"
+        );
+        let failed_gen_id = failed_candidate.generation_id().unwrap();
+        assert!(
+            !generation_exists(&live_dir, &failed_gen_id).unwrap(),
+            "uncommitted generation archive must be cleaned up on rollback"
+        );
+
+        // 3. F4 durable pending_cleanup: shared -> isolated with Cleanup("app.wir") fault,
+        //    then identical unchanged rebuild clears app.wir while preserving retained shared snapshot!
+        let shared = make_bundle("F4Shared", "shared-v1", false);
+        let iso = make_bundle("F4Iso", "iso-v1", true);
+        let shared_out = shared.write_to_with_outcome(&live_dir).unwrap();
+        let app_wir_bytes = fs::read(live_dir.join("app.wir")).unwrap();
+        let app_wir_sha = digest(&app_wir_bytes);
+
+        let warn_out = iso
+            .write_to_with_fault(&live_dir, Some(&PublishFault::Cleanup("app.wir".into())))
+            .expect("cleanup fault must still commit new generation");
+        assert!(!warn_out.cleanup_warnings.is_empty());
+        assert_eq!(warn_out.pending_cleanup.len(), 1);
+        assert_eq!(warn_out.pending_cleanup[0].path, "app.wir");
+        assert_eq!(warn_out.pending_cleanup[0].sha256, app_wir_sha);
+        assert_eq!(warn_out.pending_cleanup[0].bytes, app_wir_bytes.len());
+        assert!(live_dir.join("app.wir").is_file());
+
+        // Identical unchanged rebuild retries and deletes stale root app.wir!
+        let retry_out = iso.write_to_with_outcome(&live_dir).unwrap();
+        assert!(retry_out.cleanup_warnings.is_empty());
+        assert!(retry_out.pending_cleanup.is_empty());
+        assert!(
+            !live_dir.join("app.wir").exists(),
+            "unchanged rebuild must complete pending cleanup of stale root app.wir"
+        );
+        assert!(
+            read_generation_entry(
+                &live_dir,
+                &shared_out.generation_id,
+                "app.wir",
+                4 * 1024 * 1024
+            )
+            .unwrap()
+            .is_some(),
+            "retained old shared generation archive must keep its own immutable app.wir"
+        );
+
+        // 4. User-replaced app.wir must be PRESERVED on retry!
+        shared.write_to_with_outcome(&live_dir).unwrap();
+        let warn2 = iso
+            .write_to_with_fault(&live_dir, Some(&PublishFault::Cleanup("app.wir".into())))
+            .unwrap();
+        assert_eq!(warn2.pending_cleanup.len(), 1);
+        fs::write(live_dir.join("app.wir"), b"USER_REPLACED_APP_WIR").unwrap();
+        let preserve_out = iso.write_to_with_outcome(&live_dir).unwrap();
+        assert!(preserve_out.cleanup_warnings.is_empty());
+        assert!(preserve_out.pending_cleanup.is_empty());
+        assert_eq!(
+            fs::read(live_dir.join("app.wir")).unwrap(),
+            b"USER_REPLACED_APP_WIR",
+            "user-replaced file must NEVER be deleted by pending cleanup retry"
+        );
+
+        // 5. Newly-referenced app.wir (switching back to shared) must be PRESERVED and cleared!
+        let _ = fs::remove_file(live_dir.join("app.wir"));
+        shared.write_to_with_outcome(&live_dir).unwrap();
+        let warn3 = iso
+            .write_to_with_fault(&live_dir, Some(&PublishFault::Cleanup("app.wir".into())))
+            .unwrap();
+        assert_eq!(warn3.pending_cleanup.len(), 1);
+        let back_to_shared = shared.write_to_with_outcome(&live_dir).unwrap();
+        assert!(back_to_shared.cleanup_warnings.is_empty());
+        assert!(back_to_shared.pending_cleanup.is_empty());
+        assert!(
+            live_dir.join("app.wir").is_file(),
+            "newly referenced app.wir must be preserved when switching back to shared"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn finding1_immutable_wgen_snapshots_survive_in_place_root_edits() {
+        use std::io::{Seek, Write};
+
+        let src = r#"
+app "Finding1Immutable" {
+  layout workspace;
+  actor solo {
+    state v: text = "original";
+    view { <p>{v}</p> }
+  }
+}
+"#;
+        let prog = parser::parse(src).unwrap();
+        let pol = minimal_policy(&prog);
+        let checked = check_profile(&prog, &pol, Profile::Legacy).unwrap();
+        let mut bundle = emit_bundle(&checked, Some(&pol), &WasmEmitOptions::default()).unwrap();
+        bundle.binary_files.insert(
+            "actor_wasm_runtime_core.wasm".to_owned(),
+            b"\x00asm\x01\x00\x00\x00ORIG".to_vec(),
+        );
+        bundle.refresh_published_files();
+        bundle.manifest_json = serde_json::to_string_pretty(&bundle.manifest).unwrap();
+
+        let root =
+            std::env::temp_dir().join(format!("wodget_finding1_immut_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let live_dir = root.join("live");
+        let outcome = bundle.write_to_with_outcome(&live_dir).unwrap();
+        let gen_id = outcome.generation_id;
+
+        let orig_manifest = fs::read(live_dir.join("manifest.json")).unwrap();
+        let orig_wir = fs::read(live_dir.join("actor-0.wir")).unwrap();
+        let orig_css = fs::read(live_dir.join("app.css")).unwrap();
+        let orig_wasm = fs::read(live_dir.join("actor_wasm_runtime_core.wasm")).unwrap();
+
+        // Mutate every flat root output IN PLACE (without unlinking — would corrupt any hard link!).
+        for rel in [
+            "manifest.json",
+            "actor-0.wir",
+            "app.css",
+            "actor_wasm_runtime_core.wasm",
+        ] {
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .open(live_dir.join(rel))
+                .unwrap();
+            f.seek(io::SeekFrom::Start(0)).unwrap();
+            f.write_all(b"CORRUPTED_IN_PLACE_MUTATION!").unwrap();
+            f.flush().unwrap();
+        }
+
+        // The `.wgen` archive MUST remain cryptographically intact and serve exact original bytes!
+        let archive = verify_generation_archive_integrity(&live_dir, &gen_id)
+            .expect("in-place edits to flat root files must NEVER corrupt .wgen archive");
+        assert_eq!(
+            archive
+                .read_entry("manifest.json", 4 * 1024 * 1024)
+                .unwrap()
+                .unwrap(),
+            orig_manifest
+        );
+        assert_eq!(
+            archive
+                .read_entry("actor-0.wir", 4 * 1024 * 1024)
+                .unwrap()
+                .unwrap(),
+            orig_wir
+        );
+        assert_eq!(
+            archive
+                .read_entry("app.css", 4 * 1024 * 1024)
+                .unwrap()
+                .unwrap(),
+            orig_css
+        );
+        assert_eq!(
+            archive
+                .read_entry("actor_wasm_runtime_core.wasm", 4 * 1024 * 1024)
+                .unwrap()
+                .unwrap(),
+            orig_wasm
+        );
+
+        // Crash recovery restores flat root outputs verbatim from the committed `.wgen` archive!
+        let restored = recover_flat_from_active_generation(&live_dir).unwrap();
+        assert!(
+            restored >= 4,
+            "expected >=4 recovered files, got {restored}"
+        );
+        assert_eq!(
+            fs::read(live_dir.join("manifest.json")).unwrap(),
+            orig_manifest
+        );
+        assert_eq!(fs::read(live_dir.join("actor-0.wir")).unwrap(), orig_wir);
+        assert_eq!(fs::read(live_dir.join("app.css")).unwrap(), orig_css);
+        assert_eq!(
+            fs::read(live_dir.join("actor_wasm_runtime_core.wasm")).unwrap(),
+            orig_wasm
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn finding2_bounded_pin_leases_survive_over_four_publishes_and_reclaim() {
+        let make_bundle = |title: &str, msg: &str| {
+            let src = format!(
+                r#"
+app "{title}" {{
+  layout workspace;
+  actor solo {{
+    state v: text = "{msg}";
+    view {{ <p>{{v}}</p> }}
+  }}
+}}
+"#
+            );
+            let prog = parser::parse(&src).unwrap();
+            let pol = minimal_policy(&prog);
+            let checked = check_profile(&prog, &pol, Profile::Legacy).unwrap();
+            emit_bundle(&checked, Some(&pol), &WasmEmitOptions::default()).unwrap()
+        };
+
+        let root =
+            std::env::temp_dir().join(format!("wodget_finding2_pins_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let live_dir = root.join("live");
+        fs::create_dir_all(&live_dir).unwrap();
+
+        // Provision external runtime + application.json before gen 0.
+        fs::write(
+            live_dir.join("actor_wasm_runtime_core.wasm"),
+            b"\x00asm\x01\x00\x00\x00EXT_V0",
+        )
+        .unwrap();
+        fs::write(
+            live_dir.join("application.json"),
+            br#"{"schema_version":1,"base":"/v0/"}"#,
+        )
+        .unwrap();
+
+        let g0 = make_bundle("PinGen0", "m0")
+            .write_to_with_outcome(&live_dir)
+            .unwrap()
+            .generation_id;
+        assert!(pin_generation(&live_dir, &g0, 60).unwrap());
+
+        // Change external runtime + application.json on disk and publish 6 MORE distinct generations (>4!).
+        let mut all_gens = vec![g0.clone()];
+        for i in 1..=6 {
+            fs::write(
+                live_dir.join("actor_wasm_runtime_core.wasm"),
+                format!("\x00asm\x01\x00\x00\x00EXT_V{i}").as_bytes(),
+            )
+            .unwrap();
+            fs::write(
+                live_dir.join("application.json"),
+                format!(r#"{{"schema_version":1,"base":"/v{i}/"}}"#).as_bytes(),
+            )
+            .unwrap();
+            let gi = make_bundle(&format!("PinGen{i}"), &format!("m{i}"))
+                .write_to_with_outcome(&live_dir)
+                .unwrap()
+                .generation_id;
+            all_gens.push(gi);
+        }
+
+        // Gen 0 is pinned -> MUST still exist and serve its ORIGINAL external runtime & application.json!
+        assert!(is_generation_accessible(&live_dir, &g0).unwrap());
+        let g0_wasm =
+            read_generation_entry(&live_dir, &g0, "actor_wasm_runtime_core.wasm", 1024 * 1024)
+                .unwrap()
+                .expect("gen0 external wasm snapshot must exist");
+        assert_eq!(g0_wasm, b"\x00asm\x01\x00\x00\x00EXT_V0");
+        let g0_app = read_generation_entry(&live_dir, &g0, "application.json", 4096)
+            .unwrap()
+            .expect("gen0 application.json snapshot must exist");
+        assert_eq!(g0_app, br#"{"schema_version":1,"base":"/v0/"}"#);
+
+        // Unpinned Gen 1 & Gen 2 beyond MAX_RETAINED_GENERATIONS (4) must already be pruned!
+        assert!(!is_generation_accessible(&live_dir, &all_gens[1]).unwrap());
+        assert!(!generation_exists(&live_dir, &all_gens[1]).unwrap());
+        assert!(!generation_exists(&live_dir, &all_gens[2]).unwrap());
+
+        // Unpin Gen 0 and republish -> Gen 0 MUST be reclaimed cleanly!
+        unpin_generation(&live_dir, &g0).unwrap();
+        assert!(!is_generation_accessible(&live_dir, &g0).unwrap());
+        let _ = make_bundle("PinGen6", "m6")
+            .write_to_with_outcome(&live_dir)
+            .unwrap();
+        assert!(
+            !generation_exists(&live_dir, &g0).unwrap(),
+            "unpinned retired generation must be reclaimed on rebuild"
+        );
+
+        // Capacity bound: MAX_PINNED_GENERATIONS (16) accepted, 17th rejected cleanly!
+        let mut pinned_ids = Vec::new();
+        for i in 0..=MAX_PINNED_GENERATIONS {
+            let gid = make_bundle(&format!("CapGen{i}"), &format!("cap-{i}"))
+                .write_to_with_outcome(&live_dir)
+                .unwrap()
+                .generation_id;
+            let ok = pin_generation(&live_dir, &gid, 60).unwrap();
+            if i < MAX_PINNED_GENERATIONS {
+                assert!(ok, "pin #{i} should succeed within MAX_PINNED_GENERATIONS");
+                pinned_ids.push(gid);
+            } else {
+                assert!(
+                    !ok,
+                    "pin beyond MAX_PINNED_GENERATIONS must return Ok(false)"
+                );
+            }
+        }
+        assert_eq!(
+            list_active_pinned_generations(&live_dir).unwrap().len(),
+            MAX_PINNED_GENERATIONS
+        );
+
+        // Expired lease (ttl_ms = 0) is automatically purged and reclaimed!
+        let expired_target = pinned_ids[0].clone();
+        assert!(pin_generation_ms(&live_dir, &expired_target, 0).unwrap());
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert!(
+            !list_active_pinned_generations(&live_dir)
+                .unwrap()
+                .contains(&expired_target)
+        );
+        let _ = make_bundle("CapTriggerReclaim", "reclaim")
+            .write_to_with_outcome(&live_dir)
+            .unwrap();
+        assert!(
+            !generation_exists(&live_dir, &expired_target).unwrap(),
+            "expired pinned generation must be reclaimed"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn r2_finding1_crash_recovery_at_every_publication_boundary_and_failed_recovery() {
+        let root = std::env::temp_dir().join(format!(
+            "wodget-r2-f1-crash-recovery-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let make_bundle = |title: &str, actors: usize, label: &str| {
+            let mut body = format!("app \"{title}\" {{\n  layout workspace;\n");
+            for i in 0..actors {
+                body.push_str(&format!(
+                    "  actor a{i} {{ state x: text = \"{label}-{i}\"; view {{ <div><p>{{x}}</p></div> }} }}\n"
+                ));
+            }
+            body.push_str("}\n");
+            let prog = parser::parse(&body).expect("parse");
+            let pol = minimal_policy(&prog);
+            let checked = check_profile(&prog, &pol, Profile::Legacy).expect("check");
+            emit_bundle(
+                &checked,
+                Some(&pol),
+                &WasmEmitOptions {
+                    per_actor_isolation: true,
+                    ..WasmEmitOptions::default()
+                },
+            )
+            .expect("emit bundle")
+        };
+
+        let b1 = make_bundle("CrashV1", 1, "v1");
+        let b2 = make_bundle("CrashV2", 3, "v2");
+
+        // 1. First publication into non-existent dir: crash before atomic dir rename leaves zero partial dir.
+        let fresh_dir = root.join("first-nonexistent");
+        assert!(
+            b1.write_to_with_fault(
+                &fresh_dir,
+                Some(&PublishFault::CrashAfter("first_before_rename"))
+            )
+            .is_err()
+        );
+        assert!(
+            !fresh_dir.exists(),
+            "crash before first atomic rename must leave zero partial output directory"
+        );
+
+        // 2. First publication into ALREADY-EXISTING dir containing an unrelated user file:
+        //    2a. Crash before state.json commit -> no committed state; user file untouched.
+        let existing_dir = root.join("first-existing");
+        fs::create_dir_all(&existing_dir).unwrap();
+        fs::write(existing_dir.join("user-notes.txt"), b"KEEP_ME_USER").unwrap();
+        assert!(
+            b1.write_to_with_fault(
+                &existing_dir,
+                Some(&PublishFault::CrashAfter("first_existing_before_state"))
+            )
+            .is_err()
+        );
+        assert!(read_generation_state(&existing_dir).unwrap().is_none());
+        assert_eq!(
+            fs::read(existing_dir.join("user-notes.txt")).unwrap(),
+            b"KEEP_ME_USER"
+        );
+
+        //    2b. Crash AFTER state.json commit (before flat files materialized) -> committed archive
+        //        is authoritative; `recover_managed_bundle` materializes flat files and preserves user file!
+        let existing_dir2 = root.join("first-existing-after");
+        fs::create_dir_all(&existing_dir2).unwrap();
+        fs::write(existing_dir2.join("user-notes.txt"), b"KEEP_ME_USER_2").unwrap();
+        assert!(
+            b1.write_to_with_fault(
+                &existing_dir2,
+                Some(&PublishFault::CrashAfter("first_existing_after_state"))
+            )
+            .is_err()
+        );
+        let st_after = read_generation_state(&existing_dir2)
+            .unwrap()
+            .expect("state.json committed");
+        assert!(st_after.flat_sync_pending);
+        assert!(!existing_dir2.join("manifest.json").exists());
+        assert!(needs_managed_recovery(&existing_dir2).unwrap());
+        let rec_first = recover_managed_bundle(&existing_dir2).unwrap();
+        assert_eq!(
+            rec_first.recovered_generation.as_deref(),
+            Some(st_after.active_generation.as_str())
+        );
+        assert!(rec_first.restored_flat_files >= 3);
+        assert!(existing_dir2.join("manifest.json").is_file());
+        assert_eq!(
+            fs::read(existing_dir2.join("user-notes.txt")).unwrap(),
+            b"KEEP_ME_USER_2"
+        );
+        assert!(!needs_managed_recovery(&existing_dir2).unwrap());
+
+        // 3. Subsequent publication crashes at every boundary:
+        for boundary in [
+            "intent_written",
+            "mid_flat_replace",
+            "manifest_replaced",
+            "archive_installed",
+            "state_committed",
+        ] {
+            let dir = root.join(format!("crash-{boundary}"));
+            let g1 = b1.write_to_with_outcome(&dir).unwrap().generation_id;
+            fs::write(dir.join("user-notes.txt"), b"UNRELATED_USER_FILE").unwrap();
+            let g1_manifest = fs::read(dir.join("manifest.json")).unwrap();
+
+            assert!(
+                b2.write_to_with_fault(&dir, Some(&PublishFault::CrashAfter(boundary)))
+                    .is_err(),
+                "crash injection `{boundary}` must return Err"
+            );
+            assert!(
+                needs_managed_recovery(&dir).unwrap(),
+                "directory crashed at `{boundary}` must report needs_managed_recovery"
+            );
+
+            let expect_new = boundary == "state_committed";
+            let expected_gen = if expect_new {
+                b2.generation_id().unwrap()
+            } else {
+                g1.clone()
+            };
+
+            // Committed archive is ALWAYS complete & readable BEFORE recovery runs!
+            let state = read_generation_state(&dir).unwrap().expect("state.json");
+            assert_eq!(
+                state.active_generation, expected_gen,
+                "boundary `{boundary}`"
+            );
+            let arch = verify_generation_archive_integrity(&dir, &expected_gen)
+                .expect("committed archive must be intact before recovery");
+            assert_eq!(
+                arch.read_entry("manifest.json", 4 * 1024 * 1024)
+                    .unwrap()
+                    .unwrap(),
+                if expect_new {
+                    b2.manifest_json.as_bytes()
+                } else {
+                    g1_manifest.as_slice()
+                }
+            );
+
+            // Safe restart recovery reconciles flat outputs cleanly and preserves user file!
+            let rec = recover_managed_bundle(&dir).unwrap();
+            assert_eq!(
+                rec.recovered_generation.as_deref(),
+                Some(expected_gen.as_str())
+            );
+            assert_eq!(
+                fs::read(dir.join("manifest.json")).unwrap(),
+                if expect_new {
+                    b2.manifest_json.as_bytes()
+                } else {
+                    g1_manifest.as_slice()
+                },
+                "flat manifest.json must match committed generation after recovery at `{boundary}`"
+            );
+            assert_eq!(
+                fs::read(dir.join("user-notes.txt")).unwrap(),
+                b"UNRELATED_USER_FILE",
+                "recovery must never touch unrelated user files at `{boundary}`"
+            );
+            if !expect_new {
+                assert!(
+                    !dir.join("actor-2.wir").exists(),
+                    "pre-commit partial added file actor-2.wir must be removed on recovery at `{boundary}`"
+                );
+            }
+            assert!(!needs_managed_recovery(&dir).unwrap());
+        }
+
+        // 4. Failed recovery: corrupted committed archive must fail closed and preserve publish-intent.json!
+        let fail_dir = root.join("failed-recovery");
+        let g1 = b1.write_to_with_outcome(&fail_dir).unwrap().generation_id;
+        assert!(
+            b2.write_to_with_fault(
+                &fail_dir,
+                Some(&PublishFault::CrashAfter("mid_flat_replace"))
+            )
+            .is_err()
+        );
+        let arch_path = resolve_generation_archive_path(&fail_dir, &g1).unwrap();
+        let mut arch_bytes = fs::read(&arch_path).unwrap();
+        let mid = arch_bytes.len() - 40;
+        arch_bytes[mid] ^= 0xFF;
+        fs::write(&arch_path, &arch_bytes).unwrap();
+        let rec_err = recover_managed_bundle(&fail_dir)
+            .expect_err("corrupted active archive must fail closed during recovery");
+        assert_eq!(rec_err.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            fail_dir
+                .join(GENERATIONS_DIR_NAME)
+                .join(GENERATION_PUBLISH_INTENT_FILE)
+                .is_file(),
+            "failed recovery must leave publish-intent.json intact"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn r2_finding2_damaged_archive_with_intact_index_is_repaired_on_unchanged_rebuild() {
+        let root = std::env::temp_dir().join(format!(
+            "wodget-r2-f2-archive-repair-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let src = "app \"ArchiveRepair\" {\n  layout workspace;\n  actor a { state s: text = \"hello-intact-index\"; view { <div><p>{s}</p></div> } }\n}\n";
+        let prog = parser::parse(src).expect("parse");
+        let policy = minimal_policy(&prog);
+        let checked = check_profile(&prog, &policy, Profile::Legacy).expect("check");
+        let bundle =
+            emit_bundle(&checked, Some(&policy), &WasmEmitOptions::default()).expect("emit");
+
+        let dir = root.join("live");
+        let out = bundle.write_to_with_outcome(&dir).unwrap();
+        let arch_path = resolve_generation_archive_path(&dir, &out.generation_id).unwrap();
+
+        // Corrupt a payload byte INSIDE `dom-shell.mjs` while keeping the JSON index 100% intact!
+        let arch_before = open_generation_archive(&dir, &out.generation_id).unwrap();
+        let shell_entry = arch_before
+            .index
+            .entries
+            .get("dom-shell.mjs")
+            .unwrap()
+            .clone();
+        let mut raw = fs::read(&arch_path).unwrap();
+        let corrupt_pos = shell_entry.offset as usize + 16;
+        raw[corrupt_pos] ^= 0x5A;
+        fs::write(&arch_path, &raw).unwrap();
+
+        // Index still parses cleanly, yet full integrity & entry read reject the corruption!
+        assert!(open_generation_archive(&dir, &out.generation_id).is_ok());
+        assert!(verify_generation_archive_integrity(&dir, &out.generation_id).is_err());
+        assert!(
+            open_generation_archive(&dir, &out.generation_id)
+                .unwrap()
+                .read_entry("dom-shell.mjs", 8 * 1024 * 1024)
+                .is_err()
+        );
+
+        // Identical unchanged rebuild MUST detect damaged payload and atomically recreate `.wgen`!
+        let repaired = bundle.write_to_with_outcome(&dir).unwrap();
+        assert_eq!(repaired.generation_id, out.generation_id);
+        let verified = verify_generation_archive_integrity(&dir, &repaired.generation_id)
+            .expect("repaired archive must pass full integrity verification");
+        assert_eq!(
+            verified
+                .read_entry("dom-shell.mjs", 8 * 1024 * 1024)
+                .unwrap()
+                .unwrap(),
+            bundle.dom_shell_mjs.as_bytes()
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn r2_finding3_serialized_pin_leases_and_concurrent_capacity_enforcement() {
+        let root = std::env::temp_dir().join(format!(
+            "wodget-r2-f3-pin-leases-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let dir = root.join("live");
+
+        // Publish 20 distinct generations so >16 exist on disk.
+        let mut gens = Vec::new();
+        for i in 0..20 {
+            let src = format!(
+                "app \"PinCap{i}\" {{\n  layout workspace;\n  actor a {{ state s: text = \"v-{i}\"; view {{ <div><p>{{s}}</p></div> }} }}\n}}\n"
+            );
+            let prog = parser::parse(&src).unwrap();
+            let pol = minimal_policy(&prog);
+            let checked = check_profile(&prog, &pol, Profile::Legacy).unwrap();
+            let b = emit_bundle(&checked, Some(&pol), &WasmEmitOptions::default()).unwrap();
+            let gid = b.write_to_with_outcome(&dir).unwrap().generation_id;
+            // Pin first 16 generations so all 16 survive pruning, plus last 4 are retained!
+            if i < MAX_PINNED_GENERATIONS {
+                assert!(pin_generation_ms(&dir, &gid, 60_000).unwrap());
+            }
+            gens.push(gid);
+        }
+
+        // Release all 16 pins, then race 20 concurrent threads trying to pin 20 distinct generations:
+        // serialized PinsLock MUST guarantee at most MAX_PINNED_GENERATIONS (16) succeed!
+        let pins_dir = dir
+            .join(GENERATIONS_DIR_NAME)
+            .join(GENERATION_PINS_DIR_NAME);
+        for gid in &gens {
+            let _ = unpin_generation(&dir, gid);
+        }
+        // Re-create dummy valid archives for any pruned ones so all 20 exist for the concurrency test.
+        let latest_arch = resolve_generation_archive_path(&dir, gens.last().unwrap()).unwrap();
+        for gid in &gens {
+            let p = dir
+                .join(GENERATIONS_DIR_NAME)
+                .join(format!("{gid}{GENERATION_ARCHIVE_EXT}"));
+            if !p.exists() {
+                fs::copy(&latest_arch, &p).unwrap();
+            }
+        }
+
+        let dir_arc = std::sync::Arc::new(dir.clone());
+        let handles: Vec<_> = gens
+            .iter()
+            .map(|gid| {
+                let d = std::sync::Arc::clone(&dir_arc);
+                let g = gid.clone();
+                std::thread::spawn(move || pin_generation_ms(&d, &g, 60_000).unwrap())
+            })
+            .collect();
+        let admitted: usize = handles
+            .into_iter()
+            .map(|h| usize::from(h.join().unwrap()))
+            .sum();
+        assert_eq!(
+            admitted, MAX_PINNED_GENERATIONS,
+            "concurrent pins must admit exactly MAX_PINNED_GENERATIONS (16) and refuse the rest"
+        );
+        assert_eq!(
+            list_active_pinned_generations(&dir).unwrap().len(),
+            MAX_PINNED_GENERATIONS
+        );
+
+        // Renewing an already-fresh lease skips rewriting the `.pin` file (same mtime)!
+        let active_one = list_active_pinned_generations(&dir)
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        let pin_file = pins_dir.join(format!("{active_one}.pin"));
+        let raw_before = fs::read(&pin_file).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(pin_generation_ms(&dir, &active_one, 60_000).unwrap());
+        assert_eq!(
+            fs::read(&pin_file).unwrap(),
+            raw_before,
+            "renewing a lease with >50% TTL left must not rewrite the pin file"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

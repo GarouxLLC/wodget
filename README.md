@@ -47,8 +47,10 @@ Open `http://127.0.0.1:4000/` (loopback only; press `Ctrl+C` to stop).
 4. [Language tour](docs/developers/language-tour.md) — types, state, views, modules, components, resources, and providers.
 5. [Shared data and capabilities](docs/developers/tutorial.md) — two-actor notebook/noticeboard tutorial.
 6. [Language and UI model](docs/developers/language.md) — complete syntax, values, and lifecycle semantics.
-7. [Authority and information flow](docs/developers/security.md) — compiler checks, flow contracts, and host/server duties.
-8. [Build, test, and integrate](docs/developers/building.md) — CLI reference, configurable limits, and provider integration.
+7. [Authority and information flow](docs/developers/security.md) — compiler checks, flow contracts, per-actor WASM boundaries, and host/server duties.
+8. [SSR, per-actor isolation, and AOT](docs/developers/ssr-and-aot.md) — per-actor WASM linear-memory isolation, static layout slots, streaming HTML SSR, strict hydration receipts, and the AOT roadmap.
+9. [Formal models and proof progress](docs/developers/formal-verification.md) — what we aim to prove, the four Verus formal models, verified obligation counts, and unproved premises.
+10. [Build, test, and integrate](docs/developers/building.md) — CLI reference, configurable limits, and provider integration.
 
 ---
 
@@ -83,7 +85,7 @@ cargo run --locked -- limits
 
 ### Explicit flow contracts
 
-Flow rules are checked **only** when you pass an explicit contract to `check`:
+Flow rules are checked **only** when you pass an explicit contract:
 
 ```text
 cargo run --locked -- --flow-contract=examples/hello-world/flow.contract.json check examples/hello-world/app.wodget examples/hello-world/policy.json
@@ -91,9 +93,20 @@ cargo run --locked -- --flow-contract=examples/invalid-private-flow.contract.jso
 cargo run --locked -- --flow-contract=examples/invalid-control-flow.contract.json check examples/invalid-control-flow.wodget examples/policy.json
 ```
 
-Compile commands (`compile`, `compile-web`, `compile-web-static`,
-`providers-compile`) do not read a flow contract; without `--flow-contract`,
+`check`, `compile-wasm`, and `compile-wasm-embed` enforce `--flow-contract=FILE`
+when provided; legacy JS targets (`compile`, `compile-web`, `compile-web-static`)
+and `providers-compile` do not read a flow contract, and without `--flow-contract`,
 **no flow rule is checked**.
+
+### WebAssembly per-actor isolation and streaming SSR
+
+`compile-wasm` is the primary compilation target. Multi-actor apps default to
+**per-actor WebAssembly linear-memory isolation** (`actor-0.wir`..`actor-N.wir`),
+mediated by the Verus-verified `fetch_broker_wasm.wasm` broker with `0 B app.js`,
+`0 B ses.js`, and optional streaming HTML SSR (`--enable-ssr` + `crates/wodget-ssr`
+with strict `confirmReplay` hydration receipts). Pass `--shared-actor-runtime` to
+opt out to the legacy shared-VM bundle. See
+[SSR, per-actor isolation, and AOT](docs/developers/ssr-and-aot.md).
 
 ### Custom local provider (provider-neutral `pn2`)
 
@@ -114,23 +127,49 @@ All records are synthetic and held in memory in the local loopback server.
 
 ---
 
+## Formal verification: goals and current status
+
+**What we aim to prove:** Machine-checked guarantees for **information-flow exclusion**
+and **per-actor capability/memory isolation** for untrusted `.wodget` application code
+against a trusted policy and flow contract, explicitly conditional on the unproved
+premises that the browser, its WebAssembly engine, Rust-to-WASM compilation, the thin
+DOM app shell, and server-side authorization behave as specified (`W-A1..W-A5`,
+`F-A1..F-A6`, `L-A1..L-A3`). We do not verify the browser itself or claim whole-compiler
+or production-security proofs.
+
+**What is verified now (854 Verus obligations across 4 active CI gates):**
+
+| Family | Obligations | Status | Summary |
+| --- | --- | --- | --- |
+| `flow-kernel` | `FG-01..07` (106) | Verified shared core | Flow-contract graph slicing, certificate coverage, probe exclusion, witness replay, composed rule decisions, transfer algebra, and work/interning bounds (called unconditionally by the compiler). |
+| `actor-fetch` | `FM-01..08` (270) | Verified reference model | Per-actor fetch/stream authority, bounded binary wire codec, neutral response evaluation, value-oblivious credential policy, and SSR query-only mediation (compiled unmodified into `fetch_broker_wasm.wasm` and `wodget-ssr`). |
+| `actor-isolation` | `AI-02..06` (232) | Verified reference model | Per-actor host-op/preference mediation, static slot ownership, generational revocation, atomic batched `B06`/`B07` relays, and broker-to-flow-graph relay soundness. |
+| `flow-lower` | `FL-01..03`, `FS-01` (246) | `FL-03` shared core; `FL-01..02`, `FS-01` reference model | Shared endpoint resolution (`FL-03`) plus verified abstract typed-IR expression/actor lowering and end-to-end flow-exclusion composition (`FL-01..02`, `FS-01`). |
+
+**Planned next (Stages 6–7):** Closing the correspondence between `flow-lower-checked`
+and the production compiler/VM (`FL-01..02`, `FS-01`), transactional actor-VM
+verification, and extending assurance to full AOT-compiled per-actor WebAssembly
+modules. See [Formal models and proof progress](docs/developers/formal-verification.md)
+and [`verification/README.md`](verification/README.md) for the full ledger.
+
+---
+
 ## Supported features and assurance matrix
 
 | Area | Status | Notes |
 | --- | --- | --- |
-| Core language (`web-legacy` default) | `0.1.0` | Typed values, actors, shared stores, modules, components, resources, actions, formatter, configurable `--limit=...` |
-| Native UI profile (`--target-profile=web-uix-1`) | `0.1.0` | Native controls, slots, generics, document reader/editor, anchored popovers, motion, local CSS graphics, formatting |
-| Provider-neutral builds (`pn2`) | `0.1.0` | `providers-compile --experimental`; runtime injection and bundling; flow contracts are not accepted by `providers-compile` |
-| Static execution (`compile-web-static`) | `0.1.0` | Trusts compiler/generated code and admitted adapter bytes; not an arbitrary-JS sandbox |
-| Capability-flow graph checker (`FG-01..04`) | Scoped Verus proof | Verified shared Rust checker in [`crates/flow-kernel-checked`](crates/flow-kernel-checked/) called unconditionally by `check`; graph lowering and JS remain unproved |
-| Actor fetch mediation (`FM-01..03`, `FM-JS`) | Scoped Verus proof + conditional runtime corollary | Verified model in [`crates/fetch-boundary-checked`](crates/fetch-boundary-checked/); `FM-JS` applies only to confined `embed` SES profiles under unproved premises `F-A1..F-A6` |
-| Strict AM/CB profile, LSP, package registry, Firefox/WebKit, macOS | Not supported / deferred | See [`docs/actor-capability-boundary-spec.md`](docs/actor-capability-boundary-spec.md) and [`docs/releases/README.md`](docs/releases/README.md) |
+| WebAssembly per-actor target (`compile-wasm` / `compile-wasm-embed`) | `0.1.0` (primary) | Default per-actor WASM linear-memory isolation (`actor-0.wir`..`actor-N.wir`), `0 B app.js`, `0 B ses.js`, Verus-verified `fetch_broker_wasm.wasm`, deterministic lifecycle teardown; explicit `--shared-actor-runtime` opt-out |
+| Streaming HTML SSR & hydration (`--enable-ssr`, `crates/wodget-ssr`) | `0.1.0` | Out-of-order streaming HTML, build-time prerendering, zero-double-fetch replay, strict `confirmReplay` receipts, immutable generation snapshots & leases |
+| Static layout slots & headless actors | `0.1.0` | Static `layout { ... }` skeletons, multi-surface named actor views, and `headless actor` support (`examples/layout-slots`) |
+| Core language (`web-legacy`) & native UI (`web-uix-1`) | `0.1.0` | Typed values, actors, shared stores, modules, components, resources, actions, native controls, document reader/editor, formatter, configurable `--limit=...` |
+| Provider-neutral builds (`pn2` / `pn3`) | `0.1.0` | `providers-compile` (WASM and legacy JS); supports confined WASM and trusted-host JS capabilities |
+| Verus formal gates (`FG-01..07`, `FM-01..08`, `AI-02..06`, `FL-01..03`, `FS-01`) | 854 verified obligations (4 CI gates) | Scoped proofs conditional on explicit unproved premises `W-A1..W-A5`, `F-A1..F-A6`, `L-A1..L-A3`; `FM-JS` remains conditional; see [`verification/README.md`](verification/README.md) |
+| Full AOT actor compilation (no WIR VM), LSP, package registry, Firefox/WebKit, macOS | Planned / deferred | Stages 6–7 roadmap for AOT/lowering correspondence; see [`docs/releases/README.md`](docs/releases/README.md) |
 
 See [`verification/README.md`](verification/README.md),
 [`verification/production-applicability.md`](verification/production-applicability.md),
 and [`docs/flow-path-inventory.md`](docs/flow-path-inventory.md) for exact
-verified function inventories, unproved `F-A1..F-A6` premises, and known flow
-analysis exclusions.
+verified function inventories, unproved premises, and known flow analysis exclusions.
 
 ---
 
@@ -143,17 +182,20 @@ cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 cargo run --locked -- registry-check
+cargo run --locked --manifest-path harnesses/release-hardening/Cargo.toml -- ledger-check
 cargo test --locked --manifest-path site/Cargo.toml
 cargo test --locked --manifest-path crates/wodget-wasm/Cargo.toml
 ```
 
-Browser correspondence and Verus verification are driven by
+Browser correspondence and per-family Verus gates are driven by
 `harnesses/release-hardening`:
 
 ```text
 cargo run --locked --manifest-path harnesses/release-hardening/Cargo.toml -- release-browser . target/release-browser
-cargo run --locked --manifest-path harnesses/release-hardening/Cargo.toml -- formal . PATH_TO_VERUS target/formal-graph
-cargo run --locked --manifest-path harnesses/release-hardening/Cargo.toml -- fetch-formal . PATH_TO_VERUS target/formal-fetch
+cargo run --locked --manifest-path harnesses/release-hardening/Cargo.toml -- formal --target flow-kernel . PATH_TO_VERUS target/formal-flow-kernel
+cargo run --locked --manifest-path harnesses/release-hardening/Cargo.toml -- formal --target actor-fetch . PATH_TO_VERUS target/formal-actor-fetch
+cargo run --locked --manifest-path harnesses/release-hardening/Cargo.toml -- formal --target actor-isolation . PATH_TO_VERUS target/formal-actor-isolation
+cargo run --locked --manifest-path harnesses/release-hardening/Cargo.toml -- formal --target flow-lower . PATH_TO_VERUS target/formal-flow-lower
 ```
 
 See [`docs/releases/README.md`](docs/releases/README.md) and

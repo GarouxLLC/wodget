@@ -573,7 +573,7 @@ mod tests {
         assert_eq!(isolation.package_name, "actor-broker-checked");
         assert!(!isolation.root_dependency);
         assert_eq!(isolation.correspondence_suite, None);
-        assert_eq!(isolation.negative_mutations.len(), 30);
+        assert_eq!(isolation.negative_mutations.len(), 31);
 
         let flow_lower = GateConfig::load(&root, "flow-lower").unwrap();
         assert_eq!(flow_lower.crate_name, "flow_lower_checked");

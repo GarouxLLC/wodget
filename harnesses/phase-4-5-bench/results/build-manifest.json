@@ -1,0 +1,245 @@
+{
+  "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+  "cargo": "cargo 1.99.1 (5f94df478 2026-08-27)",
+  "baseline": {
+    "label": "baseline",
+    "requested_rev": "d014ef1",
+    "git_rev": "d014ef194c7a040f97e7109b68e02ffe38240630",
+    "clean_worktree": true,
+    "worktree": "C:\\tmp\\p45 space test\\wodget repo\\rel-repro-out\\worktree-d014ef1",
+    "out_dir": "C:\\tmp\\p45 space test\\wodget repo\\rel-repro-out\\baseline-d014ef1",
+    "artifacts": [
+      {
+        "file": "wodget.exe",
+        "cwd_relative": ".",
+        "cargo_args": [
+          "build",
+          "--locked",
+          "--release",
+          "--bin",
+          "wodget"
+        ],
+        "effective_stack_flag": null,
+        "declared_min_pages": null,
+        "declared_max_pages": null,
+        "build_secs": 0.21,
+        "raw_bytes": 21675520,
+        "gzip_bytes": 6471795,
+        "sha256": "87dd655a72eb6ef917c2750b46c51de856af107756c0c63e8c984698ccdf5ad2"
+      },
+      {
+        "file": "wodget-wasm.wasm",
+        "cwd_relative": "crates/wodget-wasm",
+        "cargo_args": [
+          "build",
+          "--locked",
+          "--release",
+          "--target",
+          "wasm32-wasip1"
+        ],
+        "effective_stack_flag": null,
+        "declared_min_pages": 1134,
+        "declared_max_pages": null,
+        "build_secs": 397.75,
+        "raw_bytes": 11808956,
+        "gzip_bytes": 3028321,
+        "sha256": "d89d6ce663780e94965623cbb2b037afc3b4e8fcd6982987dcea6b6e139c4e0e"
+      },
+      {
+        "file": "fetch_broker_wasm.wasm",
+        "cwd_relative": "crates/fetch-broker-wasm",
+        "cargo_args": [
+          "build",
+          "--locked",
+          "--release",
+          "--target",
+          "wasm32-wasip1"
+        ],
+        "effective_stack_flag": null,
+        "declared_min_pages": 2,
+        "declared_max_pages": null,
+        "build_secs": 26.3,
+        "raw_bytes": 102943,
+        "gzip_bytes": 36490,
+        "sha256": "9d73461ed2303fc728df084147baac5f7bd69fd5912880940da1b255758b3293"
+      },
+      {
+        "file": "actor_wasm_runtime_core.wasm",
+        "cwd_relative": "crates/actor-wasm-runtime",
+        "cargo_args": [
+          "build",
+          "--locked",
+          "--release",
+          "--target",
+          "wasm32-wasip1",
+          "--no-default-features"
+        ],
+        "effective_stack_flag": null,
+        "declared_min_pages": 3,
+        "declared_max_pages": null,
+        "build_secs": 19.77,
+        "raw_bytes": 668643,
+        "gzip_bytes": 245262,
+        "sha256": "42d70d90f079ee83ecf61a5c8fa5f20cdc19c96a953a3f374098c92a350df8c4"
+      },
+      {
+        "file": "actor_wasm_runtime.wasm",
+        "cwd_relative": "crates/actor-wasm-runtime",
+        "cargo_args": [
+          "build",
+          "--locked",
+          "--release",
+          "--target",
+          "wasm32-wasip1"
+        ],
+        "effective_stack_flag": null,
+        "declared_min_pages": 3,
+        "declared_max_pages": null,
+        "build_secs": 27.83,
+        "raw_bytes": 904961,
+        "gzip_bytes": 320023,
+        "sha256": "d723ef238a098160fb05ff95aa1186f2d59d23ff0daeb484f7210eb9032dfe2e"
+      },
+      {
+        "file": "iso_runner_base.exe",
+        "cwd_relative": "staged-historical-runner",
+        "cargo_args": [
+          "build",
+          "--locked",
+          "--release",
+          "--bin",
+          "iso_runner_base"
+        ],
+        "effective_stack_flag": null,
+        "declared_min_pages": null,
+        "declared_max_pages": null,
+        "build_secs": 433.37,
+        "raw_bytes": 20930048,
+        "gzip_bytes": 6396647,
+        "sha256": "a5fdba5e362d6f10b751dfc35c08c828152a45189496df25222662d3d6cae225"
+      }
+    ]
+  },
+  "candidate": {
+    "label": "candidate",
+    "requested_rev": null,
+    "git_rev": "f228e86e60f7652510b7ea9042fa68dda2182652",
+    "clean_worktree": true,
+    "worktree": "C:\\tmp\\p45 space test\\wodget repo",
+    "out_dir": "C:\\tmp\\p45 space test\\wodget repo\\rel-repro-out\\candidate",
+    "artifacts": [
+      {
+        "file": "wodget.exe",
+        "cwd_relative": ".",
+        "cargo_args": [
+          "build",
+          "--locked",
+          "--release",
+          "--bin",
+          "wodget"
+        ],
+        "effective_stack_flag": null,
+        "declared_min_pages": null,
+        "declared_max_pages": null,
+        "build_secs": 363.91,
+        "raw_bytes": 29456384,
+        "gzip_bytes": 8586189,
+        "sha256": "1f8f0756ac1411e7059e0b6438515c5e43f01dc92b8948a77d3e2a1b070ae9b3"
+      },
+      {
+        "file": "wodget-wasm.wasm",
+        "cwd_relative": "crates/wodget-wasm",
+        "cargo_args": [
+          "build",
+          "--locked",
+          "--release",
+          "--target",
+          "wasm32-wasip1"
+        ],
+        "effective_stack_flag": null,
+        "declared_min_pages": 1182,
+        "declared_max_pages": null,
+        "build_secs": 408.05,
+        "raw_bytes": 14951697,
+        "gzip_bytes": 3818788,
+        "sha256": "7bb3ad757975912c296e0e5562ee9c576a7941267f9f5335a02e624d35fae92a"
+      },
+      {
+        "file": "fetch_broker_wasm.wasm",
+        "cwd_relative": "crates/fetch-broker-wasm",
+        "cargo_args": [
+          "build",
+          "--locked",
+          "--release",
+          "--target",
+          "wasm32-wasip1"
+        ],
+        "effective_stack_flag": null,
+        "declared_min_pages": 2,
+        "declared_max_pages": null,
+        "build_secs": 12.25,
+        "raw_bytes": 102636,
+        "gzip_bytes": 36434,
+        "sha256": "282f58baf92eed622f8ede123bccd09e6c7445fbb43a7c72e5f455b49b6aeff3"
+      },
+      {
+        "file": "actor_wasm_runtime_core.wasm",
+        "cwd_relative": "crates/actor-wasm-runtime",
+        "cargo_args": [
+          "build",
+          "--locked",
+          "--release",
+          "--target",
+          "wasm32-wasip1",
+          "--no-default-features"
+        ],
+        "effective_stack_flag": null,
+        "declared_min_pages": 3,
+        "declared_max_pages": null,
+        "build_secs": 20.88,
+        "raw_bytes": 669736,
+        "gzip_bytes": 245658,
+        "sha256": "ef4e6929c82d95202fa6a2bfbe6d34ef95e7cf1810cfbffeb13ef7ea74ee70e6"
+      },
+      {
+        "file": "actor_wasm_runtime.wasm",
+        "cwd_relative": "crates/actor-wasm-runtime",
+        "cargo_args": [
+          "build",
+          "--locked",
+          "--release",
+          "--target",
+          "wasm32-wasip1"
+        ],
+        "effective_stack_flag": null,
+        "declared_min_pages": 3,
+        "declared_max_pages": null,
+        "build_secs": 28.14,
+        "raw_bytes": 906054,
+        "gzip_bytes": 320391,
+        "sha256": "9256553f22e2d31e180a66344703a4334de85e5b5dc8741479f1a7e58d069eae"
+      },
+      {
+        "file": "iso-runner-cand.exe",
+        "cwd_relative": "harnesses/phase-4-5-bench",
+        "cargo_args": [
+          "build",
+          "--locked",
+          "--release",
+          "--bin",
+          "iso-runner-cand"
+        ],
+        "effective_stack_flag": null,
+        "declared_min_pages": null,
+        "declared_max_pages": null,
+        "build_secs": 421.55,
+        "raw_bytes": 29198848,
+        "gzip_bytes": 8707602,
+        "sha256": "951eb6fb7eb60aed5e80307f8e028a92dde8713af57d4307fe964e3b2b593e53"
+      }
+    ]
+  },
+  "broker_declared_page_delta": 0,
+  "actor_core_declared_page_delta": 0,
+  "actor_full_declared_page_delta": 0
+}

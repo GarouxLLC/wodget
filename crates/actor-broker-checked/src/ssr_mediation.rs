@@ -274,6 +274,247 @@ pub fn admit_ssr_replay_store_entry(
     false
 }
 
+pub open spec fn pair_lt_spec(a: (usize, usize), b: (usize, usize)) -> bool {
+    a.0 < b.0 || (a.0 == b.0 && a.1 < b.1)
+}
+
+pub fn pair_lt(a: (usize, usize), b: (usize, usize)) -> (lt: bool)
+    ensures
+        lt == pair_lt_spec(a, b),
+{
+    a.0 < b.0 || (a.0 == b.0 && a.1 < b.1)
+}
+
+pub open spec fn is_sorted_read_grants(grants: Seq<(usize, usize)>) -> bool {
+    forall|i: int, j: int|
+        0 <= i < j < grants.len() ==> pair_lt_spec(#[trigger] grants[i], #[trigger] grants[j])
+}
+
+pub fn is_sorted_read_grants_exec(grants: &Vec<(usize, usize)>) -> (ok: bool)
+    ensures
+        ok == is_sorted_read_grants(grants@),
+{
+    if grants.len() <= 1 {
+        return true;
+    }
+    let mut i: usize = 1;
+    while i < grants.len()
+        invariant
+            1 <= i <= grants.len(),
+            forall|a: int, b: int|
+                0 <= a < b < i ==> pair_lt_spec(#[trigger] grants@[a], #[trigger] grants@[b]),
+        decreases grants.len() - i,
+    {
+        let prev = (grants[i - 1].0, grants[i - 1].1);
+        let curr = (grants[i].0, grants[i].1);
+        if !pair_lt(prev, curr) {
+            proof {
+                assert(prev == grants@[(i - 1) as int]);
+                assert(curr == grants@[i as int]);
+                assert(!pair_lt_spec(grants@[(i - 1) as int], grants@[i as int]));
+                assert(0 <= (i - 1) as int);
+                assert(((i - 1) as int) < (i as int));
+                assert((i as int) < grants@.len());
+            }
+            return false;
+        }
+        proof {
+            assert(prev == grants@[(i - 1) as int]);
+            assert(curr == grants@[i as int]);
+            assert forall|a: int, b: int| 0 <= a < b < i + 1 implies pair_lt_spec(
+                #[trigger] grants@[a],
+                #[trigger] grants@[b],
+            ) by {
+                if b < i {
+                    assert(pair_lt_spec(grants@[a], grants@[b]));
+                } else if a == i - 1 {
+                    assert(pair_lt_spec(grants@[(i - 1) as int], grants@[i as int]));
+                } else {
+                    assert(pair_lt_spec(grants@[a], grants@[(i - 1) as int]));
+                    assert(pair_lt_spec(grants@[(i - 1) as int], grants@[i as int]));
+                }
+            }
+        }
+        i += 1;
+    }
+    true
+}
+
+pub open spec fn max_binary_search_steps(len: nat) -> nat
+    decreases len,
+{
+    if len == 0 {
+        0
+    } else {
+        1 + max_binary_search_steps(len / 2)
+    }
+}
+
+proof fn max_binary_search_steps_mono(a: nat, b: nat)
+    requires
+        a <= b,
+    ensures
+        max_binary_search_steps(a) <= max_binary_search_steps(b),
+    decreases a,
+{
+    if a > 0 {
+        max_binary_search_steps_mono(a / 2, b / 2);
+    }
+}
+
+pub fn admit_ssr_replay_store_entry_sorted_counted(
+    broker_admitted: bool,
+    reader_actor: usize,
+    store_id: usize,
+    sorted_approved_reads: &Vec<(usize, usize)>,
+) -> (res: (bool, usize))
+    requires
+        is_sorted_read_grants(sorted_approved_reads@),
+    ensures
+        res.0 == admit_ssr_replay_store_entry_spec(
+            broker_admitted,
+            reader_actor,
+            store_id,
+            sorted_approved_reads@,
+        ),
+        res.0 <==> (broker_admitted
+            && exists|i: int|
+                0 <= i < sorted_approved_reads@.len()
+                    && #[trigger] sorted_approved_reads@[i] == (reader_actor, store_id)),
+        res.1 <= sorted_approved_reads.len(),
+        res.1 <= max_binary_search_steps(sorted_approved_reads@.len()),
+        !broker_admitted ==> (!res.0 && res.1 == 0),
+{
+    if !broker_admitted || sorted_approved_reads.is_empty() {
+        return (false, 0);
+    }
+    let target: (usize, usize) = (reader_actor, store_id);
+    let mut lo: usize = 0;
+    let mut hi: usize = sorted_approved_reads.len();
+    let mut comparisons: usize = 0;
+    while lo < hi
+        invariant
+            broker_admitted,
+            target == (reader_actor, store_id),
+            is_sorted_read_grants(sorted_approved_reads@),
+            lo <= hi <= sorted_approved_reads.len(),
+            comparisons + (hi - lo) <= sorted_approved_reads.len(),
+            comparisons + max_binary_search_steps((hi - lo) as nat)
+                <= max_binary_search_steps(sorted_approved_reads@.len()),
+            forall|k: int|
+                0 <= k < lo ==> pair_lt_spec(#[trigger] sorted_approved_reads@[k], target),
+            forall|k: int|
+                hi <= k < sorted_approved_reads@.len() ==> pair_lt_spec(
+                    target,
+                    #[trigger] sorted_approved_reads@[k],
+                ),
+        decreases hi - lo,
+    {
+        let mid: usize = lo + (hi - lo) / 2;
+        comparisons += 1;
+        let entry: (usize, usize) = (
+            sorted_approved_reads[mid].0,
+            sorted_approved_reads[mid].1,
+        );
+        if entry.0 == reader_actor && entry.1 == store_id {
+            proof {
+                assert(entry == sorted_approved_reads@[mid as int]);
+                assert(sorted_approved_reads@[mid as int] == (reader_actor, store_id));
+                assert(max_binary_search_steps((hi - lo) as nat)
+                    == 1 + max_binary_search_steps(((hi - lo) / 2) as nat));
+            }
+            return (true, comparisons);
+        } else if pair_lt(entry, target) {
+            proof {
+                assert(entry == sorted_approved_reads@[mid as int]);
+                assert(pair_lt_spec(sorted_approved_reads@[mid as int], target));
+                assert forall|k: int| 0 <= k < mid + 1 implies pair_lt_spec(
+                    #[trigger] sorted_approved_reads@[k],
+                    target,
+                ) by {
+                    if k < mid as int {
+                        assert(pair_lt_spec(
+                            sorted_approved_reads@[k],
+                            sorted_approved_reads@[mid as int],
+                        ));
+                    } else {
+                        assert(k == mid as int);
+                    }
+                }
+                assert(max_binary_search_steps((hi - lo) as nat)
+                    == 1 + max_binary_search_steps(((hi - lo) / 2) as nat));
+                max_binary_search_steps_mono(
+                    (hi - (mid + 1)) as nat,
+                    ((hi - lo) / 2) as nat,
+                );
+            }
+            lo = mid + 1;
+        } else {
+            proof {
+                assert(entry == sorted_approved_reads@[mid as int]);
+                assert(pair_lt_spec(target, sorted_approved_reads@[mid as int]));
+                assert forall|k: int| mid <= k < sorted_approved_reads@.len() implies pair_lt_spec(
+                    target,
+                    #[trigger] sorted_approved_reads@[k],
+                ) by {
+                    if k > mid as int {
+                        assert(pair_lt_spec(
+                            sorted_approved_reads@[mid as int],
+                            sorted_approved_reads@[k],
+                        ));
+                    } else {
+                        assert(k == mid as int);
+                    }
+                }
+                assert(max_binary_search_steps((hi - lo) as nat)
+                    == 1 + max_binary_search_steps(((hi - lo) / 2) as nat));
+                assert((mid - lo) as nat == ((hi - lo) / 2) as nat);
+            }
+            hi = mid;
+        }
+    }
+    proof {
+        assert forall|k: int| 0 <= k < sorted_approved_reads@.len() implies
+            #[trigger] sorted_approved_reads@[k] != (reader_actor, store_id) by {
+            if k < lo as int {
+                assert(pair_lt_spec(sorted_approved_reads@[k], target));
+            } else {
+                assert(pair_lt_spec(target, sorted_approved_reads@[k]));
+            }
+        }
+    }
+    (false, comparisons)
+}
+
+pub fn admit_ssr_replay_store_entry_sorted(
+    broker_admitted: bool,
+    reader_actor: usize,
+    store_id: usize,
+    sorted_approved_reads: &Vec<(usize, usize)>,
+) -> (ok: bool)
+    requires
+        is_sorted_read_grants(sorted_approved_reads@),
+    ensures
+        ok == admit_ssr_replay_store_entry_spec(
+            broker_admitted,
+            reader_actor,
+            store_id,
+            sorted_approved_reads@,
+        ),
+        ok <==> (broker_admitted
+            && exists|i: int|
+                0 <= i < sorted_approved_reads@.len()
+                    && #[trigger] sorted_approved_reads@[i] == (reader_actor, store_id)),
+{
+    admit_ssr_replay_store_entry_sorted_counted(
+        broker_admitted,
+        reader_actor,
+        store_id,
+        sorted_approved_reads,
+    )
+    .0
+}
+
 pub open spec fn import_allowed_spec(import: Seq<u8>, allowed_imports: Seq<Vec<u8>>) -> bool {
     exists|j: int| 0 <= j < allowed_imports.len() && (#[trigger] allowed_imports[j])@ == import
 }

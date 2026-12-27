@@ -551,6 +551,7 @@ fn p8_actor_modules_manifest_and_layout_html_sanitization_behave_deterministical
                 needs_wir: false,
                 wir: None,
                 headless: true,
+                required_capabilities: None,
             },
             ActorModuleRef {
                 actor_idx: 1,
@@ -560,6 +561,7 @@ fn p8_actor_modules_manifest_and_layout_html_sanitization_behave_deterministical
                 needs_wir: true,
                 wir: Some("./actors/chrome.wir".to_owned()),
                 headless: false,
+                required_capabilities: None,
             },
         ]),
     };
@@ -848,7 +850,9 @@ fn stage1_remediation_hardens_shell_slots_skeleton_actor_modules_and_surfaces() 
     assert!(shell.contains("mountedRoots.delete(sEl);"));
 
     // P1-3: Shared clearHostSurfaceElements helper invoked across unmount + all 4 hydration fallback/error paths.
-    assert!(shell.contains("function clearHostSurfaceElements(releaseMounted = false)"));
+    assert!(shell.contains(
+        "function clearHostSurfaceElements(releaseMounted = false, preserveChildren = false)"
+    ));
     assert!(
         shell.matches("clearHostSurfaceElements(").count() >= 6,
         "clearHostSurfaceElements must be defined once and called in unmount() plus all 4 hydration fallback/error paths"

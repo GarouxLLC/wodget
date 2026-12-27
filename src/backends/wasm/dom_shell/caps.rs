@@ -598,7 +598,7 @@ pub(super) const MOUNT_WASM_CAPS: &str = r#"
       return;
     }
 
-    if (stats.disposed || brokerDisposed || ctrl.signal.aborted) return;
+    if (stats.disposed || strictHydrationHold || brokerDisposed || ctrl.signal.aborted) return;
 
     const grantEntry = findActorGrant(actorId, ef.op, route);
     const opened = grantEntry ? brokerOpenCall(actorId, grantEntry) : null;
@@ -610,7 +610,7 @@ pub(super) const MOUNT_WASM_CAPS: &str = r#"
     if (opened && opened.ok) {
       liveBrokerCalls.set(ef.id, { opened, cancelled: false });
     }
-    const effectStillLive = () => (opened ? isEffectLive(ef.id, ctrl) : (!stats.disposed && !brokerDisposed && !ctrl.signal.aborted));
+    const effectStillLive = () => (opened ? isEffectLive(ef.id, ctrl) : (!stats.disposed && !strictHydrationHold && !brokerDisposed && !ctrl.signal.aborted));
 
     let capMem = null;
     let capEx = null;
@@ -1686,7 +1686,7 @@ pub(super) const MOUNT_JS_CAPS: &str = r#"
     if (opened && opened.ok) {
       liveBrokerCalls.set(ef.id, { opened, cancelled: false });
     }
-    const effectStillLive = () => (opened ? isEffectLive(ef.id, ctrl) : (!stats.disposed && !brokerDisposed && !ctrl.signal.aborted));
+    const effectStillLive = () => (opened ? isEffectLive(ef.id, ctrl) : (!stats.disposed && !strictHydrationHold && !brokerDisposed && !ctrl.signal.aborted));
 
     let decodedArg = {};
     try { decodedArg = JSON.parse(ef.body || '{}'); } catch {}

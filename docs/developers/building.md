@@ -116,13 +116,19 @@ Global and WebAssembly options (place before the command for clarity):
 Common WebAssembly build invocations:
 
 ```powershell
-# Standalone WebAssembly bundle with local runtimes and flow contract
+# Standalone WebAssembly bundle (per-actor isolation by default) with local runtimes and flow contract
 cargo run --locked -- --runtime-dir=dist-runtime --flow-contract=examples/hello-world/flow.contract.json compile-wasm examples/hello-world/app.wodget examples/hello-world/policy.json dist-hello
+
+# Streaming HTML SSR-enabled WebAssembly bundle (emits stream-swap.mjs and hydration support)
+cargo run --locked -- --runtime-dir=dist-runtime --enable-ssr compile-wasm examples/hello-world/app.wodget examples/hello-world/policy.json dist-hello-ssr
+
+# Explicit legacy shared-VM opt-out (single app.wir instead of per-actor slices)
+cargo run --locked -- --runtime-dir=dist-runtime --shared-actor-runtime compile-wasm examples/hello-world/app.wodget examples/hello-world/policy.json dist-hello-shared
 
 # Embeddable WebAssembly module bundle (omits index.html)
 cargo run --locked -- --runtime-dir=dist-runtime compile-wasm-embed examples/hello-world/app.wodget examples/hello-world/policy.json dist-hello-embed
 
-# Complete value profile (WIR1 v6) for large application values
+# Complete value profile (WIR1) for large application values
 cargo run --locked -- --runtime-dir=dist-runtime --value-profile=complete compile-wasm examples/hello-world/app.wodget examples/hello-world/policy.json dist-hello-complete
 
 # Provider-neutral WebAssembly bundle with verified CheckedPlan inputs
@@ -179,7 +185,8 @@ Primary WebAssembly compilation (`compile-wasm` / `compile-wasm-embed`) emits:
 
 | File | Standalone (`compile-wasm`) | Embed (`compile-wasm-embed`) | Meaning |
 | --- | --- | --- | --- |
-| `app.wir` | Yes | Yes | Deterministic `WIR1` binary IR (v5 for `bounded`, v6 for `complete`) with deduplicated `StringTable` and checked output/stream-item `TypeSpec` schemas. |
+| `actor-<idx>.wir` (default) / `app.wir` (`--shared-actor-runtime`) | Yes | Yes | Deterministic `WIR1` binary IR per isolated actor (default) or aggregate shared bundle (`--shared-actor-runtime`) with deduplicated `StringTable`, layout-slot bindings, and checked output/stream-item `TypeSpec` schemas. See [SSR, per-actor isolation, and AOT](ssr-and-aot.md). |
+| `stream-swap.mjs` | Optional (`--enable-ssr`) | Optional (`--enable-ssr`) | CSP-safe streaming HTML swap and pre-hydration input journal helper emitted when `--enable-ssr` is enabled. |
 | `app.css` | Yes | Yes | Checked styles in cascade order plus backend defaults (including drag/focus rules and `@font-face`). |
 | `dom-shell.mjs` | Yes | Yes | Modular, tree-shaken ES module DOM shell exporting `mount(rootEl, hostEnv)` and `verifyWasmCapability(spec)` with only the host adapters the program uses. |
 | `manifest.json` | Yes | Yes | Schema v1 manifest: SHA-256 digests, `value_profile`, `wir_version`, `runtime_profile` (`"core"` or `"full"`), `needs_doc_engine`, `dom_shell_features`, `ses_required: false`, `fetch_profile` (`pn3.embed.wasm.confined.v1`), approved origins, per-actor broker grants/routes, authoritative capability pins (`trust`, `source_digest`, `allowed_imports`), and flow-contract metadata. |

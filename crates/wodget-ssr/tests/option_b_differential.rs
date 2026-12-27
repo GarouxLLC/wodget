@@ -22,6 +22,10 @@
 mod common;
 
 use actor_broker_checked::relay::{InvalidationEdge, RelayEdge, StoreReadGrant, StoreWriteGrant};
+use actor_broker_checked::ssr_mediation::{
+    admit_ssr_replay_store_entry, admit_ssr_replay_store_entry_sorted_counted,
+    is_sorted_read_grants_exec,
+};
 use actor_wasm_runtime::{
     Runtime,
     ir_bin::{
@@ -52,10 +56,11 @@ use std::{
     io::{Cursor, Read, Write},
     net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
+    pin::Pin,
     process::{Command as ProcessCommand, Stdio},
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     task::{Context, Poll, Wake, Waker},
     thread,
@@ -70,12 +75,13 @@ use wodget::{
     web::profile::Profile,
 };
 use wodget_ssr::{
-    ActorEngine, ApiResponse, AsyncSsrRequest, BrokerEngine, ClosureSsrTransport, HttpApiHandler,
-    InProcessActorEngine, InProcessBrokerEngine, MAX_ACTOR_REPLAY_STEPS, PreparedBundle,
-    ServedAsset, SsrBundle, SsrHttpServerConfig, SsrQueryOutcome, SsrQueryRequest, SsrRequest,
-    SsrResourceAdmission, SsrServerOptions, SsrTransport, SyncTransportAdapter, VecAsyncOutput,
-    handle_http_bytes, prerender_route, spawn_ssr_server, stream_page, stream_page_async,
-    stream_page_prepared, stream_page_prepared_async,
+    ActorEngine, ApiResponse, AsyncSsrOutput, AsyncSsrRequest, AsyncSsrTransport, BrokerEngine,
+    ClosureSsrTransport, HttpApiHandler, InProcessActorEngine, InProcessBrokerEngine,
+    MAX_ACTOR_REPLAY_STEPS, PreparedBundle, ServedAsset, SsrBundle, SsrCancellationToken,
+    SsrHttpOutcome, SsrHttpRequest, SsrHttpServerConfig, SsrQueryOutcome, SsrQueryRequest,
+    SsrRequest, SsrResourceAdmission, SsrServerOptions, SsrTransport, SyncTransportAdapter,
+    VecAsyncOutput, handle_http_bytes, prerender_route, spawn_ssr_server, stream_page,
+    stream_page_async, stream_page_prepared, stream_page_prepared_async,
 };
 
 const MULTI_ACTOR_OPTION_B_SOURCE: &str = r#"
@@ -5600,10 +5606,17 @@ fn phase45_actor_isolation_mode_shape_validation_and_legacy_compat() {
             "load_from_dir must succeed on externally hosted per_actor dir without app.wir",
         );
         assert!(loaded.wir_bytes.is_none());
-        // Removing actor-2.wir must fail closed in `load_from_dir`!
+        // Finding 1: for a managed bundle, removing flat `actor-2.wir` STILL loads
+        // consistently from the authoritative committed `.wgen` archive!
         fs::remove_file(tmp_dir.join("actor-2.wir")).unwrap();
+        let managed_loaded = SsrBundle::load_from_dir(&tmp_dir)
+            .expect("managed bundle must load authoritatively from committed .wgen archive");
+        assert!(managed_loaded.assets.contains_key("actor-2.wir"));
+        // For a flat-only deployment (without `.wodget-generations`), missing `actor-2.wir`
+        // must fail closed with NotFound!
+        fs::remove_dir_all(tmp_dir.join(wodget::wasm::GENERATIONS_DIR_NAME)).unwrap();
         let err = SsrBundle::load_from_dir(&tmp_dir)
-            .expect_err("load_from_dir must fail closed when actor-2.wir is missing");
+            .expect_err("flat-only load_from_dir must fail closed when actor-2.wir is missing");
         assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
         let _ = fs::remove_dir_all(&tmp_dir);
     }
@@ -6112,6 +6125,12 @@ fn real_chromium_phase45_default_cli_per_actor_confinement_e2e() {
                                 boundActorIdx = Number(idx);
                                 return ex.actor_set_isolated_actor(idx);
                             };
+                            if (typeof ex.actor_bind_isolated_actor === 'function') {
+                                wrappedExports.actor_bind_isolated_actor = (idx, nameLen) => {
+                                    boundActorIdx = Number(idx);
+                                    return ex.actor_bind_isolated_actor(idx, nameLen);
+                                };
+                            }
                             wrappedExports.actor_deliver_store_update_batch = (...args) => {
                                 if (boundActorIdx === 1 && window.__P45_FAULT_READER__) {
                                     throw new WebAssembly.RuntimeError('simulated actor-1 trap');
@@ -7883,7 +7902,15 @@ fn real_chromium_remediation_f1_f4_slice_binding_relocation_broker_pins_and_runt
     let mut ssr_bundle = SsrBundle::from_wasm_bundle(&opt_b_bundle).expect("Option B SsrBundle");
 
     let broker_bytes = ssr_bundle.wasm_files["fetch_broker_wasm.wasm"].clone();
-    let actor_bytes = ssr_bundle.wasm_files["actor_wasm_runtime.wasm"].clone();
+    let actor_bytes = ssr_bundle
+        .wasm_files
+        .get("actor_wasm_runtime.wasm")
+        .cloned()
+        .unwrap_or_else(|| fs::read(runtime_dir.join("actor_wasm_runtime.wasm")).unwrap());
+    ssr_bundle
+        .wasm_files
+        .entry("actor_wasm_runtime.wasm".to_owned())
+        .or_insert_with(|| actor_bytes.clone());
     let mut wrong_same_abi_broker = broker_bytes.clone();
     // Append a valid WASM custom section (id=0, payload_len=5, name_len=3, "tag", '!')
     // so the binary is a valid same-ABI WASM module with identical exports whose SHA-256 differs!
@@ -7958,7 +7985,7 @@ fn real_chromium_remediation_f1_f4_slice_binding_relocation_broker_pins_and_runt
     ssr_bundle.assets.insert(
         "relocated/rt/actor.wasm".to_owned(),
         ServedAsset {
-            bytes: actor_bytes.clone(),
+            bytes: core_wasm_bytes.clone(),
             mime: "application/wasm".to_owned(),
         },
     );
@@ -8057,6 +8084,7 @@ fn real_chromium_remediation_f1_f4_slice_binding_relocation_broker_pins_and_runt
     let mut core_for_doc_manifest = ssr_bundle.manifest.clone();
     let core_sha = sha256_hex_bytes(&core_wasm_bytes);
     core_for_doc_manifest.runtime_profile = "full".to_owned();
+    core_for_doc_manifest.needs_doc_engine = true;
     for m in core_for_doc_manifest
         .runtime
         .actor_modules
@@ -8065,6 +8093,9 @@ fn real_chromium_remediation_f1_f4_slice_binding_relocation_broker_pins_and_runt
     {
         m.wasm = "./bad/core_no_doc.wasm".to_owned();
         m.sha256 = core_sha.clone();
+        if let Some(rc) = m.required_capabilities.as_mut() {
+            *rc |= 8u32;
+        }
     }
     core_for_doc_manifest.artifacts.insert(
         "bad/core_no_doc.wasm".to_owned(),
@@ -8726,4 +8757,2666 @@ fn remediation_f7_ssr_interleaved_writers_cancellation_and_fault_scaling() {
     .expect("f7 fault async");
     assert!(!fault_sync_out.is_empty());
     assert!(!fault_async_out.bytes().is_empty());
+}
+
+#[test]
+fn p2_ssr_read_grant_admission_scales_logarithmically_with_dense_approved_reads() {
+    use wodget::wasm::RelayStoreReadGrant;
+
+    let ceil_log2_plus_1 = |g: usize| -> usize {
+        if g == 0 {
+            0
+        } else {
+            (usize::BITS - g.leading_zeros()) as usize
+        }
+    };
+
+    struct DenseReadsTransport;
+    impl SsrTransport for DenseReadsTransport {
+        fn execute_query(&self, req: &SsrQueryRequest) -> SsrQueryOutcome {
+            match req.path.as_str() {
+                "/api/w1" => SsrQueryOutcome::OkJson(r#"{"val":"a1"}"#.to_owned()),
+                "/api/w2" => SsrQueryOutcome::OkJson(r#"{"val":"b1"}"#.to_owned()),
+                "/api/obs" => {
+                    let parsed: Value = req
+                        .body
+                        .as_deref()
+                        .and_then(|b| serde_json::from_slice(b).ok())
+                        .unwrap_or_else(|| json!({}));
+                    let a = parsed["a"].as_str().unwrap_or("?");
+                    let b = parsed["b"].as_str().unwrap_or("?");
+                    SsrQueryOutcome::OkJson(json!({ "tag": format!("dense-{a}-{b}") }).to_string())
+                }
+                _ => SsrQueryOutcome::Defer,
+            }
+        }
+    }
+
+    let mut max_cmp_by_g = BTreeMap::new();
+    for g in [64usize, 512usize, 1024usize] {
+        let mut bundle = build_f2_two_writers_bundle(None);
+        let relays = bundle
+            .manifest
+            .relays
+            .as_mut()
+            .expect("f2 bundle must carry relays");
+        let existing_count = relays.approved_reads.len();
+        assert!(existing_count > 0 && existing_count < g);
+
+        // Pad `approved_reads` in unsorted order with synthetic high-numbered
+        // `(reader_actor, store_id)` grants (plus duplicates) so total unique
+        // grants == `g`, while keeping actor 2's real read grant intact and
+        // NEVER granting unauthorized synthetic reader 99_999.
+        let extra = g - existing_count;
+        let mut padded = Vec::with_capacity(g + 8);
+        for i in (0..extra).rev() {
+            let grant = RelayStoreReadGrant {
+                reader_actor: 100 + (i / 16),
+                store_id: (i % 16) * 2 + 2,
+            };
+            padded.push(grant.clone());
+            if i % 13 == 0 {
+                padded.push(grant);
+            }
+        }
+        padded.extend(relays.approved_reads.iter().cloned());
+        relays.approved_reads = padded;
+        bundle.manifest_json = serde_json::to_string_pretty(&bundle.manifest).unwrap();
+
+        // Verify sorted binary search exact equivalence + O(log G) comparisons on this manifest.
+        let mut sorted_pairs: Vec<(usize, usize)> = bundle
+            .manifest
+            .relays
+            .as_ref()
+            .unwrap()
+            .approved_reads
+            .iter()
+            .map(|r| (r.reader_actor, r.store_id))
+            .collect();
+        sorted_pairs.sort_unstable();
+        sorted_pairs.dedup();
+        assert_eq!(sorted_pairs.len(), g);
+        assert!(is_sorted_read_grants_exec(&sorted_pairs));
+
+        let bound = ceil_log2_plus_1(g);
+        let mut worst = 0usize;
+        for &(reader, store) in &sorted_pairs {
+            let linear = admit_ssr_replay_store_entry(true, reader, store, &sorted_pairs);
+            let (admitted, cmp) =
+                admit_ssr_replay_store_entry_sorted_counted(true, reader, store, &sorted_pairs);
+            assert!(linear && admitted);
+            assert!(cmp >= 1 && cmp <= bound);
+            worst = worst.max(cmp);
+        }
+        for unauthorized in [(99_999usize, 0usize), (100, 1), (100, 3)] {
+            let linear =
+                admit_ssr_replay_store_entry(true, unauthorized.0, unauthorized.1, &sorted_pairs);
+            let (admitted, cmp) = admit_ssr_replay_store_entry_sorted_counted(
+                true,
+                unauthorized.0,
+                unauthorized.1,
+                &sorted_pairs,
+            );
+            assert!(!linear && !admitted);
+            assert!(cmp >= 1 && cmp <= bound);
+            worst = worst.max(cmp);
+        }
+        max_cmp_by_g.insert(g, worst);
+
+        // End-to-end sync + async SSR parity with dense `approved_reads` table.
+        let mut sync_out = Vec::new();
+        let sync_rep = stream_page(
+            &bundle,
+            &SsrRequest::new("/", "")
+                .with_dom_prefix(format!("wm-p2-sync-{g}"))
+                .with_deadline_ms(3_000),
+            &mut InProcessActorEngine::new(),
+            &mut InProcessBrokerEngine::new(),
+            Arc::new(DenseReadsTransport),
+            &mut sync_out,
+        )
+        .expect("p2 dense approved_reads sync SSR");
+        let sync_html = String::from_utf8(sync_out).unwrap();
+        assert!(sync_html.contains("<span class=\"f2-obs\">dense-a1-b1</span>"));
+        assert_eq!(sync_rep.queries_deferred, 0);
+
+        let mut async_out = VecAsyncOutput::new();
+        let async_rep = block_on_std(stream_page_async(
+            &bundle,
+            &AsyncSsrRequest::new("/", "")
+                .with_dom_prefix(format!("wm-p2-async-{g}"))
+                .with_deadline_ms(3_000),
+            Arc::new(SyncTransportAdapter::new(Arc::new(DenseReadsTransport))),
+            &mut async_out,
+        ))
+        .expect("p2 dense approved_reads async SSR");
+        let async_html = async_out.into_string().unwrap();
+        assert!(async_html.contains("<span class=\"f2-obs\">dense-a1-b1</span>"));
+        assert_eq!(async_rep.queries_deferred, 0);
+    }
+
+    assert!(max_cmp_by_g[&64] <= 7);
+    assert!(max_cmp_by_g[&512] <= 10);
+    assert!(max_cmp_by_g[&1024] <= 11);
+    assert!(max_cmp_by_g[&1024] < max_cmp_by_g[&64] * 2);
+}
+
+// ============================================================================
+// Phase 4.5 F6 — Behavioral Receipt Coverage (F1, F2, F5, F6) in Real Chromium
+// ============================================================================
+
+const F6_F1_APP_SOURCE: &str = r#"
+app "F6 F1 Strict Prerequisite App" {
+  layout shell;
+
+  record Empty {}
+  record PingRes { ok: bool; label: text; }
+
+  capability load_ping query(Empty) -> PingRes;
+
+  actor main {
+    uses load_ping;
+    resource ping: PingRes = load_ping(Empty {});
+
+    view {
+      <section class="f1-box">
+        <span class="f1-label">{#if has_value(ping.data)}{value_or(ping.data, PingRes { ok: false, label: "" }).label}{:else}loading{/if}</span>
+      </section>
+    }
+  }
+}
+"#;
+
+const F6_F1_APP_POLICY: &str = r#"{
+  "schema_version": 3,
+  "data": {},
+  "capabilities": {},
+  "records": {
+    "Empty": {},
+    "PingRes": { "ok": "bool", "label": "text" }
+  },
+  "providers": {
+    "ping_api": { "transport": "json", "path": "/api/f1-ping" }
+  },
+  "operations": {
+    "load_ping": {
+      "kind": "query",
+      "input": { "record": "Empty" },
+      "output": { "record": "PingRes" },
+      "binding": "ping_api"
+    }
+  },
+  "actors": {
+    "main": { "reads": [], "uses": ["load_ping"] }
+  }
+}"#;
+
+const F6_F2_FOCUS_APP_SOURCE: &str = r#"
+app "F6 F2 Focus-On-Mount Guard App" {
+  layout shell;
+
+  record Empty {}
+  record GreetRes { label: text; }
+  record FocusAuditReq { seq: number; }
+  record FocusAuditRes { ack: text; }
+
+  capability load_greeting query(Empty) -> GreetRes;
+  capability audit_focus mutation(FocusAuditReq) -> FocusAuditRes;
+
+  actor focus_panel {
+    uses load_greeting, audit_focus;
+    state focus_events: number = 0;
+    state focus_ack: text = "idle";
+    state manual_clicks: number = 0;
+    resource greeting: GreetRes = load_greeting(Empty {});
+
+    action on_focus_change(within: bool) {
+      if (within) {
+        set focus_events = focus_events + 1;
+        let res = await audit_focus(FocusAuditReq { seq: focus_events });
+        set focus_ack = res.ack;
+      }
+    }
+
+    action manual_bump() {
+      set manual_clicks = manual_clicks + 1;
+    }
+
+    view {
+      <section class="focus-zone" on:focuswithin={on_focus_change(event.within)}>
+        <span class="greet-text">{#if has_value(greeting.data)}{value_or(greeting.data, GreetRes { label: "" }).label}{:else}loading{/if}</span>
+        <span class="focus-count">{focus_events}</span>
+        <span class="focus-ack">{focus_ack}</span>
+        <span class="manual-count">{manual_clicks}</span>
+        <button type="button" class="autofocus-target" focus-on-mount="true">Auto Focus Target</button>
+        <button type="button" class="manual-btn" on:click={manual_bump()}>Manual</button>
+      </section>
+    }
+  }
+}
+"#;
+
+const F6_F2_FOCUS_APP_POLICY: &str = r#"{
+  "schema_version": 3,
+  "data": {},
+  "capabilities": {},
+  "records": {
+    "Empty": {},
+    "GreetRes": { "label": "text" },
+    "FocusAuditReq": { "seq": "number" },
+    "FocusAuditRes": { "ack": "text" }
+  },
+  "providers": {
+    "greet_api": { "transport": "json", "path": "/api/f2-greet" },
+    "focus_audit_api": { "transport": "json", "path": "/api/f2-focus-audit" }
+  },
+  "operations": {
+    "load_greeting": {
+      "kind": "query",
+      "input": { "record": "Empty" },
+      "output": { "record": "GreetRes" },
+      "binding": "greet_api"
+    },
+    "audit_focus": {
+      "kind": "mutation",
+      "input": { "record": "FocusAuditReq" },
+      "output": { "record": "FocusAuditRes" },
+      "binding": "focus_audit_api"
+    }
+  },
+  "actors": {
+    "focus_panel": { "reads": [], "uses": ["load_greeting", "audit_focus"] }
+  }
+}"#;
+
+const F6_OPT_A_MULTIBATCH_SOURCE: &str = r#"
+app "F6 Option A Multi-Batch Observer App" {
+  layout shell;
+
+  record Empty {}
+  record ChunkRes { label: text; }
+
+  capability load_fast query(Empty) -> ChunkRes;
+  capability load_slow query(Empty) -> ChunkRes;
+  capability load_deferred query(Empty) -> ChunkRes;
+
+  actor dashboard {
+    uses load_fast, load_slow, load_deferred;
+    resource fast: ChunkRes = load_fast(Empty {});
+    resource slow: ChunkRes = load_slow(Empty {});
+    resource deferred: ChunkRes = load_deferred(Empty {});
+
+    view {
+      <section class="multibatch-box">
+        <span class="mb-fast">{#if has_value(fast.data)}{value_or(fast.data, ChunkRes { label: "" }).label}{:else}loading-fast{/if}</span>
+        <span class="mb-slow">{#if has_value(slow.data)}{value_or(slow.data, ChunkRes { label: "" }).label}{:else}loading-slow{/if}</span>
+        <span class="mb-def">{#if has_value(deferred.data)}{value_or(deferred.data, ChunkRes { label: "" }).label}{:else}pending-def{/if}</span>
+      </section>
+    }
+  }
+}
+"#;
+
+const F6_OPT_A_MULTIBATCH_POLICY: &str = r#"{
+  "schema_version": 3,
+  "data": {},
+  "capabilities": {},
+  "records": {
+    "Empty": {},
+    "ChunkRes": { "label": "text" }
+  },
+  "providers": {
+    "fast_api": { "transport": "json", "path": "/api/mb/fast" },
+    "slow_api": { "transport": "json", "path": "/api/mb/slow" },
+    "def_api": { "transport": "json", "path": "/api/mb/deferred" }
+  },
+  "operations": {
+    "load_fast": { "kind": "query", "input": { "record": "Empty" }, "output": { "record": "ChunkRes" }, "binding": "fast_api" },
+    "load_slow": { "kind": "query", "input": { "record": "Empty" }, "output": { "record": "ChunkRes" }, "binding": "slow_api" },
+    "load_deferred": { "kind": "query", "input": { "record": "Empty" }, "output": { "record": "ChunkRes" }, "binding": "def_api" }
+  },
+  "actors": {
+    "dashboard": { "reads": [], "uses": ["load_fast", "load_slow", "load_deferred"] }
+  }
+}"#;
+
+struct F6SleepFuture {
+    done: Arc<AtomicBool>,
+    waker: Arc<Mutex<Option<Waker>>>,
+}
+
+impl F6SleepFuture {
+    fn new(dur: Duration) -> Self {
+        let done = Arc::new(AtomicBool::new(false));
+        let waker: Arc<Mutex<Option<Waker>>> = Arc::new(Mutex::new(None));
+        let done_c = Arc::clone(&done);
+        let waker_c = Arc::clone(&waker);
+        thread::spawn(move || {
+            thread::sleep(dur);
+            done_c.store(true, Ordering::SeqCst);
+            if let Some(w) = waker_c.lock().unwrap().take() {
+                w.wake();
+            }
+        });
+        Self { done, waker }
+    }
+}
+
+impl Future for F6SleepFuture {
+    type Output = ();
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        if self.done.load(Ordering::SeqCst) {
+            return Poll::Ready(());
+        }
+        *self.waker.lock().unwrap() = Some(cx.waker().clone());
+        if self.done.load(Ordering::SeqCst) {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    }
+}
+
+struct F6RecordingAsyncOutput {
+    inner: VecAsyncOutput,
+    observed: Vec<(String, String)>,
+    fail_on_batch: Option<usize>,
+}
+
+impl F6RecordingAsyncOutput {
+    fn new() -> Self {
+        Self {
+            inner: VecAsyncOutput::new(),
+            observed: Vec::new(),
+            fail_on_batch: None,
+        }
+    }
+
+    fn failing_on(batch_idx: usize) -> Self {
+        Self {
+            inner: VecAsyncOutput::new(),
+            observed: Vec::new(),
+            fail_on_batch: Some(batch_idx),
+        }
+    }
+}
+
+impl AsyncSsrOutput for F6RecordingAsyncOutput {
+    fn replay_batch(&mut self, dom_prefix: &str, json: &str) -> std::io::Result<()> {
+        let idx = self.observed.len();
+        if self.fail_on_batch == Some(idx) {
+            return Err(std::io::Error::other("f6 host observer rejected batch"));
+        }
+        self.observed.push((dom_prefix.to_owned(), json.to_owned()));
+        Ok(())
+    }
+
+    fn write_chunk<'a>(
+        &'a mut self,
+        chunk: Vec<u8>,
+    ) -> Pin<Box<dyn Future<Output = std::io::Result<()>> + Send + 'a>> {
+        self.inner.write_chunk(chunk)
+    }
+
+    fn flush<'a>(&'a mut self) -> Pin<Box<dyn Future<Output = std::io::Result<()>> + Send + 'a>> {
+        self.inner.flush()
+    }
+}
+
+fn f6_expected_consumed_from_observed(
+    observed: &[(String, String)],
+    per_actor: bool,
+) -> Vec<Value> {
+    let mut rows = Vec::new();
+    for (_prefix, escaped_json) in observed {
+        let parsed: Value = serde_json::from_str(escaped_json)
+            .unwrap_or_else(|e| panic!("observed JSON must parse: {e}: {escaped_json}"));
+        if per_actor {
+            let actor_idx = parsed["actor_idx"].as_u64().expect("envelope actor_idx");
+            if let Some(su_arr) = parsed["store_updates"].as_array() {
+                for su in su_arr {
+                    let mut row = su.clone();
+                    row["actor"] = json!(actor_idx);
+                    rows.push(row);
+                }
+            }
+            if let Some(entries) = parsed["entries"].as_array() {
+                for entry in entries {
+                    let mut row = entry.clone();
+                    if row["kind"] == "store_update" {
+                        row["actor"] = json!(actor_idx);
+                    }
+                    rows.push(row);
+                }
+            }
+        } else {
+            let arr = parsed.as_array().expect("shared batch must be array");
+            for item in arr {
+                rows.push(item.clone());
+            }
+        }
+    }
+    rows
+}
+
+fn f6_build_two_writers_bundle(runtime_dir: Option<&Path>, minify_js: bool) -> SsrBundle {
+    let policy = WodgetPolicy::from_json(F2_TWO_WRITERS_POLICY).expect("f2 policy");
+    let wasm = compile_wasm(
+        F2_TWO_WRITERS_SOURCE,
+        &policy,
+        Profile::Legacy,
+        &WasmEmitOptions {
+            enable_ssr: true,
+            per_actor_isolation: true,
+            minify_js,
+            runtime_dir: runtime_dir.map(Path::to_path_buf),
+            ..WasmEmitOptions::default()
+        },
+    )
+    .expect("compile f6 two-writers bundle");
+    let mut bundle = SsrBundle::from_wasm_bundle(&wasm).expect("f6 two-writers SsrBundle");
+
+    let make_writer_prog =
+        |name: &str, op: &str, cap: &str, field: &str, res_name: &str, action_name: &str| Program {
+            operations: vec![OperationSpec {
+                name: op.to_owned(),
+                kind: OP_QUERY,
+                invalidates: vec![],
+                output_type: None,
+                item_type: None,
+            }],
+            data_stores: vec![DataStore {
+                name: "shared".to_owned(),
+                fields: vec![
+                    (
+                        "a".to_owned(),
+                        actor_wasm_runtime::value::Value::Text("init-a".to_owned()),
+                    ),
+                    (
+                        "b".to_owned(),
+                        actor_wasm_runtime::value::Value::Text("init-b".to_owned()),
+                    ),
+                ],
+            }],
+            capabilities: vec![(cap.to_owned(), "shared".to_owned(), field.to_owned())],
+            actors: vec![Actor {
+                name: name.to_owned(),
+                reads: vec!["shared".to_owned()],
+                uses: vec![op.to_owned(), cap.to_owned()],
+                state: vec![],
+                scope_fields: vec![],
+                derived: vec![],
+                resources: vec![Resource {
+                    name: res_name.to_owned(),
+                    operation: op.to_owned(),
+                    op_kind: OP_QUERY,
+                    query: None,
+                    argument: Expr::Record(vec![]),
+                    when: None,
+                    watch: None,
+                    ready: Some(action_name.to_owned()),
+                    family: None,
+                    cursor: None,
+                    cache: None,
+                    data_parents: vec![],
+                }],
+                resource_order: vec![res_name.to_owned()],
+                interactions: vec![],
+                actions: vec![Action {
+                    name: action_name.to_owned(),
+                    scope: None,
+                    concurrency: CONC_DROP,
+                    lifetime: LIFE_ACTOR,
+                    params: vec![],
+                    body: vec![Stmt::Invoke {
+                        capability: cap.to_owned(),
+                        store: "shared".to_owned(),
+                        field: field.to_owned(),
+                        argument: Expr::Field {
+                            base: Box::new(Expr::SrcResource {
+                                name: res_name.to_owned(),
+                                member: "data".to_owned(),
+                            }),
+                            name: "val".to_owned(),
+                        },
+                    }],
+                }],
+                view: vec![],
+                headless: true,
+                surfaces: vec![],
+            }],
+            ..Program::default()
+        };
+
+    let w0_wir = encode_program(&make_writer_prog(
+        "writer_a", "load_w1", "set_a", "a", "r1", "apply_a",
+    ));
+    let w1_wir = encode_program(&make_writer_prog(
+        "writer_b", "load_w2", "set_b", "b", "r2", "apply_b",
+    ));
+    for (file, bytes) in [("actor-0.wir", w0_wir), ("actor-1.wir", w1_wir)] {
+        bundle.manifest.artifacts.insert(
+            file.to_owned(),
+            ArtifactDigest {
+                bytes: bytes.len(),
+                sha256: sha256_hex_bytes(&bytes),
+            },
+        );
+        bundle.assets.insert(
+            file.to_owned(),
+            ServedAsset {
+                bytes,
+                mime: "application/octet-stream".to_owned(),
+            },
+        );
+    }
+    bundle.manifest_json = serde_json::to_string_pretty(&bundle.manifest).unwrap();
+    bundle
+}
+
+struct F6OptAMultiBatchTransport {
+    fast_label: String,
+    slow_label: String,
+    slow_delay_ms: u64,
+    defer_third: bool,
+}
+
+impl AsyncSsrTransport for F6OptAMultiBatchTransport {
+    fn execute_http_async<'a>(
+        &'a self,
+        _req: SsrHttpRequest,
+        _cancel: SsrCancellationToken,
+    ) -> Pin<Box<dyn Future<Output = SsrHttpOutcome> + Send + 'a>> {
+        Box::pin(async { SsrHttpOutcome::Defer })
+    }
+
+    fn execute_query_async<'a>(
+        &'a self,
+        req: SsrQueryRequest,
+        cancel: SsrCancellationToken,
+    ) -> Pin<Box<dyn Future<Output = SsrQueryOutcome> + Send + 'a>> {
+        let fast = self.fast_label.clone();
+        let slow = self.slow_label.clone();
+        let delay = self.slow_delay_ms;
+        let defer_third = self.defer_third;
+        Box::pin(async move {
+            match req.path.as_str() {
+                "/api/mb/fast" => {
+                    if cancel.is_cancelled() {
+                        return SsrQueryOutcome::Defer;
+                    }
+                    SsrQueryOutcome::OkJson(json!({ "label": fast }).to_string())
+                }
+                "/api/mb/slow" => {
+                    if delay > 0 {
+                        F6SleepFuture::new(Duration::from_millis(delay)).await;
+                    }
+                    if cancel.is_cancelled() {
+                        return SsrQueryOutcome::Defer;
+                    }
+                    SsrQueryOutcome::OkJson(json!({ "label": slow }).to_string())
+                }
+                "/api/mb/deferred" => {
+                    if defer_third || cancel.is_cancelled() {
+                        SsrQueryOutcome::Defer
+                    } else {
+                        SsrQueryOutcome::OkJson(json!({ "label": "ssr-def" }).to_string())
+                    }
+                }
+                other => SsrQueryOutcome::Error {
+                    code: "not_found".to_owned(),
+                    message: format!("unexpected {other}"),
+                },
+            }
+        })
+    }
+}
+
+struct F6TwoWritersSpecialTransport {
+    val_a: String,
+    val_b: String,
+    state: Mutex<(bool, bool)>,
+    cv: Condvar,
+}
+
+impl F6TwoWritersSpecialTransport {
+    fn new(val_a: &str, val_b: &str) -> Self {
+        Self {
+            val_a: val_a.to_owned(),
+            val_b: val_b.to_owned(),
+            state: Mutex::new((false, false)),
+            cv: Condvar::new(),
+        }
+    }
+}
+
+impl SsrTransport for F6TwoWritersSpecialTransport {
+    fn execute_query(&self, req: &SsrQueryRequest) -> SsrQueryOutcome {
+        match req.path.as_str() {
+            "/api/w1" => SsrQueryOutcome::OkJson(json!({ "val": self.val_a }).to_string()),
+            "/api/w2" => {
+                let mut st = self.state.lock().unwrap();
+                let deadline = Instant::now() + Duration::from_millis(500);
+                while !st.0 {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        break;
+                    }
+                    let (guard, _) = self.cv.wait_timeout(st, rem).unwrap();
+                    st = guard;
+                }
+                SsrQueryOutcome::OkJson(json!({ "val": self.val_b }).to_string())
+            }
+            "/api/obs" => {
+                let parsed: Value = req
+                    .body
+                    .as_deref()
+                    .and_then(|b| serde_json::from_slice(b).ok())
+                    .unwrap_or_else(|| json!({}));
+                let a = parsed["a"].as_str().unwrap_or("?");
+                let b = parsed["b"].as_str().unwrap_or("?");
+                let mut st = self.state.lock().unwrap();
+                if a == self.val_a && b == "init-b" {
+                    st.0 = true;
+                    self.cv.notify_all();
+                }
+                if a == self.val_a && b == self.val_b {
+                    st.1 = true;
+                    self.cv.notify_all();
+                    drop(st);
+                    return SsrQueryOutcome::OkJson(
+                        json!({ "tag": format!("obs-{a}-{b}") }).to_string(),
+                    );
+                }
+                let deadline = Instant::now() + Duration::from_millis(500);
+                while !st.1 {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        break;
+                    }
+                    let (guard, _) = self.cv.wait_timeout(st, rem).unwrap();
+                    st = guard;
+                }
+                SsrQueryOutcome::OkJson(json!({ "tag": format!("obs-{a}-{b}") }).to_string())
+            }
+            other => SsrQueryOutcome::Error {
+                code: "not_found".to_owned(),
+                message: format!("unexpected {other}"),
+            },
+        }
+    }
+}
+
+/// Spawns a tiny static+API HTTP server serving an arbitrary map of routes
+/// (`path -> (mime, bytes)`) plus a dynamic API handler callback.
+struct F6HttpServer {
+    port: u16,
+    stop: Arc<AtomicBool>,
+}
+
+impl F6HttpServer {
+    fn origin(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+}
+
+impl Drop for F6HttpServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(("127.0.0.1", self.port));
+    }
+}
+
+fn spawn_f6_http_server<F>(
+    routes: BTreeMap<String, (String, Vec<u8>)>,
+    csp: String,
+    api_handler: F,
+) -> F6HttpServer
+where
+    F: Fn(&str, &str, &[u8]) -> Option<(&'static str, Vec<u8>)> + Send + Sync + 'static,
+{
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind F6 HTTP server");
+    let port = listener.local_addr().unwrap().port();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let routes = Arc::new(routes);
+    let api = Arc::new(api_handler);
+
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            if stop_srv.load(Ordering::SeqCst) {
+                break;
+            }
+            let Ok(mut stream) = stream else { continue };
+            let routes = Arc::clone(&routes);
+            let api = Arc::clone(&api);
+            let csp = csp.clone();
+            thread::spawn(move || {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                let mut head = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let Ok(n) = stream.read(&mut buf) else { return };
+                    if n == 0 {
+                        return;
+                    }
+                    head.extend_from_slice(&buf[..n]);
+                }
+                let head_end = head.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+                let req_str = String::from_utf8_lossy(&head[..head_end]);
+                let mut parts = req_str
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .split_whitespace();
+                let method = parts.next().unwrap_or_default().to_owned();
+                let target = parts.next().unwrap_or_default().to_owned();
+                let (path, _) = target.split_once('?').unwrap_or((&target, ""));
+                let content_len: usize = req_str
+                    .lines()
+                    .filter_map(|l| l.split_once(':'))
+                    .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                    .and_then(|(_, v)| v.trim().parse().ok())
+                    .unwrap_or(0);
+                let mut req_body = head[head_end..].to_vec();
+                while req_body.len() < content_len {
+                    let Ok(n) = stream.read(&mut buf) else { break };
+                    if n == 0 {
+                        break;
+                    }
+                    req_body.extend_from_slice(&buf[..n]);
+                }
+                req_body.truncate(content_len);
+
+                let (status, mime, body): (&str, String, Vec<u8>) =
+                    if let Some((m, b)) = api(&method, path, &req_body) {
+                        ("200 OK", m.to_owned(), b)
+                    } else if let Some((m, b)) = routes.get(path) {
+                        ("200 OK", m.clone(), b.clone())
+                    } else {
+                        (
+                            "404 Not Found",
+                            "text/plain".to_owned(),
+                            b"Not found".to_vec(),
+                        )
+                    };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nContent-Security-Policy: {csp}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(&body);
+            });
+        }
+    });
+
+    F6HttpServer { port, stop }
+}
+
+fn routes_from_wasm_bundle(bundle: &WasmBundle) -> BTreeMap<String, (String, Vec<u8>)> {
+    let mut routes = BTreeMap::new();
+    routes.insert(
+        "/app.css".to_owned(),
+        (
+            "text/css; charset=utf-8".to_owned(),
+            bundle.app_css.as_bytes().to_vec(),
+        ),
+    );
+    routes.insert(
+        "/dom-shell.mjs".to_owned(),
+        (
+            "text/javascript; charset=utf-8".to_owned(),
+            bundle.dom_shell_mjs.as_bytes().to_vec(),
+        ),
+    );
+    routes.insert(
+        "/manifest.json".to_owned(),
+        (
+            "application/json; charset=utf-8".to_owned(),
+            bundle.manifest_json.as_bytes().to_vec(),
+        ),
+    );
+    if let Some(wir) = &bundle.app_wir {
+        routes.insert(
+            "/app.wir".to_owned(),
+            ("application/octet-stream".to_owned(), wir.clone()),
+        );
+    }
+    for (name, text) in &bundle.extra_text_files {
+        let mime = if name.ends_with(".mjs") || name.ends_with(".js") {
+            "text/javascript; charset=utf-8"
+        } else {
+            "text/plain; charset=utf-8"
+        };
+        routes.insert(
+            format!("/{name}"),
+            (mime.to_owned(), text.as_bytes().to_vec()),
+        );
+    }
+    for (name, bytes) in &bundle.binary_files {
+        let mime = if name.ends_with(".wasm") {
+            "application/wasm"
+        } else {
+            "application/octet-stream"
+        };
+        routes.insert(format!("/{name}"), (mime.to_owned(), bytes.clone()));
+    }
+    routes
+}
+
+fn routes_from_ssr_bundle(bundle: &SsrBundle) -> BTreeMap<String, (String, Vec<u8>)> {
+    let mut routes = BTreeMap::new();
+    routes.insert(
+        "/app.css".to_owned(),
+        (
+            "text/css; charset=utf-8".to_owned(),
+            bundle.app_css.as_bytes().to_vec(),
+        ),
+    );
+    routes.insert(
+        "/dom-shell.mjs".to_owned(),
+        (
+            "text/javascript; charset=utf-8".to_owned(),
+            bundle.dom_shell_mjs.as_bytes().to_vec(),
+        ),
+    );
+    if let Some(swap) = &bundle.stream_swap_mjs {
+        routes.insert(
+            "/stream-swap.mjs".to_owned(),
+            (
+                "text/javascript; charset=utf-8".to_owned(),
+                swap.as_bytes().to_vec(),
+            ),
+        );
+    }
+    routes.insert(
+        "/manifest.json".to_owned(),
+        (
+            "application/json; charset=utf-8".to_owned(),
+            bundle.manifest_json.as_bytes().to_vec(),
+        ),
+    );
+    if let Some(wir) = &bundle.wir_bytes {
+        routes.insert(
+            "/app.wir".to_owned(),
+            ("application/octet-stream".to_owned(), wir.clone()),
+        );
+    }
+    for (name, bytes) in &bundle.wasm_files {
+        routes.insert(
+            format!("/{name}"),
+            ("application/wasm".to_owned(), bytes.clone()),
+        );
+    }
+    for (name, asset) in &bundle.assets {
+        routes.insert(
+            format!("/{name}"),
+            (asset.mime.clone(), asset.bytes.clone()),
+        );
+    }
+    routes
+}
+
+struct F6BrowserSession {
+    child: std::process::Child,
+    profile_dir: PathBuf,
+    cdp: CdpClient,
+}
+
+impl F6BrowserSession {
+    fn launch(label: &str) -> Self {
+        let chrome = find_chromium().expect("Chromium/Chrome/Edge executable not found");
+        let profile_dir = env::temp_dir().join(format!(
+            "wodget-f6-{label}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&profile_dir).unwrap();
+        let child = ProcessCommand::new(&chrome)
+            .args([
+                "--headless=new",
+                "--disable-gpu",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--disable-background-networking",
+                "--disable-sync",
+                "--remote-debugging-port=0",
+                "--window-size=1280,860",
+                &format!("--user-data-dir={}", profile_dir.display()),
+                "about:blank",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn Chromium for F6 receipt suite");
+
+        let active_port_file = profile_dir.join("DevToolsActivePort");
+        let ws_url = {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                if let Ok(raw) = fs::read_to_string(&active_port_file)
+                    && let Some(port_line) = raw.lines().next()
+                    && let Ok(cdp_port) = port_line.trim().parse::<u16>()
+                    && let Ok(targets) = cdp_list_targets(cdp_port)
+                    && let Some(u) = targets
+                        .as_array()
+                        .and_then(|arr| arr.iter().find(|t| t["type"] == "page"))
+                        .and_then(|t| t["webSocketDebuggerUrl"].as_str())
+                {
+                    break u.to_owned();
+                }
+                assert!(Instant::now() < deadline, "timed out waiting for CDP");
+                thread::sleep(Duration::from_millis(50));
+            }
+        };
+        let mut cdp = CdpClient::connect(&ws_url).expect("connect CDP");
+        let _ = cdp.call(
+            "Emulation.setFocusEmulationEnabled",
+            json!({ "enabled": true }),
+        );
+        Self {
+            child,
+            profile_dir,
+            cdp,
+        }
+    }
+
+    fn navigate_and_wait(&mut self, url: &str, ready_expr: &str) {
+        self.cdp.console_errors.clear();
+        self.cdp
+            .call("Page.navigate", json!({ "url": url }))
+            .expect("Page.navigate");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Ok(Value::Bool(true)) = self.cdp.eval_promise(&format!(
+                "(async () => document.readyState === 'complete' && Boolean({ready_expr}))()"
+            )) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for `{ready_expr}` on {url}; errors={:?}",
+                self.cdp.console_errors
+            );
+            thread::sleep(Duration::from_millis(30));
+        }
+    }
+}
+
+impl Drop for F6BrowserSession {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = fs::remove_dir_all(&self.profile_dir);
+    }
+}
+
+fn render_prerendered_page_html(page: &wodget_ssr::PrerenderedPage) -> String {
+    let mut html = format!(
+        "<!doctype html><html><body><div id=\"app\" data-wodget-ssr=\"true\" data-wodget-dom-prefix=\"{}\">{}</div>",
+        page.dom_prefix, page.root_html
+    );
+    if let Some(replay) = &page.replay_json {
+        html.push_str(&format!(
+            "<script type=\"application/json\" data-wodget-replay=\"{}\">{replay}</script>",
+            page.dom_prefix
+        ));
+    }
+    for (actor_idx, json_text) in &page.per_actor_replay_json {
+        html.push_str(&format!(
+            "<script type=\"application/json\" data-wodget-replay=\"a{actor_idx}\" data-wodget-prefix=\"{}\">{json_text}</script>",
+            page.dom_prefix
+        ));
+    }
+    html.push_str("</body></html>");
+    html
+}
+
+fn synthetic_no_hydrate_actor_wasm(per_actor: bool) -> Vec<u8> {
+    const P0: &[u8] = &[];
+    const P1: &[u8] = &[0x7F];
+    const P2: &[u8] = &[0x7F, 0x7F];
+    const R1: &[u8] = &[0x7F];
+    // CAP_NEEDS_WIR (1) [+ CAP_ISOLATED_BIND (16)], deliberately OMITTING CAP_HYDRATE (4)
+    // and omitting `actor_hydrate` / `actor_hydrate_prepare`!
+    let caps = 1 | if per_actor { 16 } else { 0 };
+    let exports: &[(&str, &[u8], &[u8], i32)] = &[
+        ("actor_abi_version", P0, R1, 1),
+        ("actor_capabilities_flags", P0, R1, caps),
+        ("actor_input_ptr", P1, R1, 0),
+        ("actor_output_ptr", P0, R1, 0),
+        ("actor_output_len", P0, R1, 0),
+        ("actor_load_program", P1, R1, 0),
+        ("actor_set_isolated_actor", P1, R1, 0),
+        ("actor_bind_isolated_actor", P2, R1, 0),
+        ("actor_load_program_for_actor", P2, R1, 0),
+        ("actor_set_dom_prefix", P1, R1, 0),
+        ("actor_mount", P0, R1, 0),
+        ("actor_dispatch_event", P1, R1, 0),
+        ("actor_deliver_response", P1, R1, 0),
+        ("actor_deliver_tagged_response", P1, R1, 0),
+        ("actor_deliver_error", P1, R1, 0),
+        ("actor_deliver_store_update", P1, R1, 0),
+        ("actor_deliver_store_update_batch", P1, R1, 0),
+        ("actor_deliver_invalidation", P1, R1, 0),
+        ("actor_cancel", P1, R1, 0),
+        ("actor_stream_complete", P1, R1, 0),
+        ("actor_dispose", P0, R1, 0),
+    ];
+    common::build_synthetic_runtime_wasm(exports, b"no_hydrate")
+}
+
+/// Deterministic non-ignored preflight verifying all F6 fixtures compile across
+/// `(shared, per_actor) x (unminified, minified)`, pass Finding 4 `wasmparser`
+/// validation, emit `FocusNode` + `focuswithin`, emit exact HTML-escaped JSON to
+/// `AsyncSsrOutput::replay_batch` (both Option A multi-batch and Option B
+/// two-writer `tx_id = 1`), and discard observations on cancellation/error.
+#[test]
+fn f6_receipt_fixtures_compile_stream_and_observer_parity() {
+    let f1_policy = WodgetPolicy::from_json(F6_F1_APP_POLICY).expect("f1 policy");
+    let f2_policy = WodgetPolicy::from_json(F6_F2_FOCUS_APP_POLICY).expect("f2 policy");
+    let mb_policy = WodgetPolicy::from_json(F6_OPT_A_MULTIBATCH_POLICY).expect("mb policy");
+
+    for per_actor in [false, true] {
+        for minify_js in [false, true] {
+            // F1 non-SSR CLI bundle + SSR bundle compile & validate cleanly
+            let non_ssr = compile_wasm(
+                F6_F1_APP_SOURCE,
+                &f1_policy,
+                Profile::Uix1,
+                &WasmEmitOptions {
+                    enable_ssr: false,
+                    per_actor_isolation: per_actor,
+                    minify_js,
+                    ..WasmEmitOptions::default()
+                },
+            )
+            .expect("compile F1 non-SSR bundle");
+            assert!(non_ssr.dom_shell_mjs.contains("SSR hydration unavailable"));
+            assert!(
+                non_ssr
+                    .dom_shell_mjs
+                    .contains("SSR confirmReplay must be a function")
+            );
+
+            // F2 focus-on-mount + on:focuswithin compiles, hydrates, and emits FocusNode!
+            let f2_bundle = compile_wasm(
+                F6_F2_FOCUS_APP_SOURCE,
+                &f2_policy,
+                Profile::Uix1,
+                &WasmEmitOptions {
+                    enable_ssr: true,
+                    per_actor_isolation: per_actor,
+                    minify_js,
+                    ..WasmEmitOptions::default()
+                },
+            )
+            .expect("compile F2 focus-on-mount bundle");
+            let wir_slice = if per_actor {
+                f2_bundle
+                    .binary_files
+                    .get("actor-0.wir")
+                    .expect("actor-0.wir")
+            } else {
+                f2_bundle.app_wir.as_ref().expect("app.wir")
+            };
+            let mut rt = Runtime::new();
+            let l = rt.set_input_bytes(wir_slice).unwrap();
+            assert_eq!(rt.load_program_from_input(l), 1);
+            assert_eq!(rt.hydrate_prepare(), 0);
+            assert_eq!(rt.hydrate(), 0);
+            let frame = decode_response_frame(rt.output()).expect("decode F2 hydrate WFRM");
+            assert!(
+                frame
+                    .patches
+                    .iter()
+                    .any(|p| matches!(p, actor_wasm_runtime::ir_bin::PatchOp::FocusNode { .. })),
+                "F2 focus-on-mount app must emit PatchOp::FocusNode during hydrate"
+            );
+            assert!(
+                frame.patches.iter().any(|p| matches!(
+                    p,
+                    actor_wasm_runtime::ir_bin::PatchOp::SetEventListener { event_name, .. }
+                        if event_name == "focuswithin"
+                )),
+                "F2 focus-on-mount app must bind on:focuswithin listener during hydrate"
+            );
+        }
+    }
+
+    // Option A multi-batch observer parity with special HTML chars + deferred pending query
+    let mb_wasm = compile_wasm(
+        F6_OPT_A_MULTIBATCH_SOURCE,
+        &mb_policy,
+        Profile::Uix1,
+        &WasmEmitOptions {
+            enable_ssr: true,
+            per_actor_isolation: false,
+            minify_js: true,
+            ..WasmEmitOptions::default()
+        },
+    )
+    .expect("compile Option A multibatch");
+    let mb_ssr = SsrBundle::from_wasm_bundle(&mb_wasm).expect("mb SsrBundle");
+    let mut rec_a = F6RecordingAsyncOutput::new();
+    let rep_a = block_on_std(stream_page_async(
+        &mb_ssr,
+        &AsyncSsrRequest::new("/", "")
+            .with_dom_prefix("mb-pref")
+            .with_autostart(false)
+            .with_deadline_ms(3_000),
+        Arc::new(F6OptAMultiBatchTransport {
+            fast_label: "fast</script><ok>".to_owned(),
+            slow_label: "slow&<tag>".to_owned(),
+            slow_delay_ms: 80,
+            defer_third: true,
+        }),
+        &mut rec_a,
+    ))
+    .expect("stream Option A multibatch");
+    assert_eq!(rep_a.queries_completed, 2);
+    assert_eq!(rep_a.queries_deferred, 1);
+    assert_eq!(
+        rec_a.observed.len(),
+        2,
+        "Option A multi-batch must observe 2 distinct streamed replay batches"
+    );
+    let html_a = String::from_utf8(rec_a.inner.bytes().to_vec()).unwrap();
+    for (pref, raw_json) in &rec_a.observed {
+        assert_eq!(pref, "mb-pref");
+        assert!(!raw_json.contains("</script>") && !raw_json.contains("<ok>"));
+        assert!(html_a.contains(raw_json));
+    }
+    let rows_a = f6_expected_consumed_from_observed(&rec_a.observed, false);
+    assert_eq!(rows_a.len(), 2);
+
+    // Observer failure propagates and cancellation prevents unverified completion
+    let mut fail_a = F6RecordingAsyncOutput::failing_on(0);
+    let err = block_on_std(stream_page_async(
+        &mb_ssr,
+        &AsyncSsrRequest::new("/", "")
+            .with_dom_prefix("mb-fail")
+            .with_autostart(false)
+            .with_deadline_ms(2_000),
+        Arc::new(F6OptAMultiBatchTransport {
+            fast_label: "fast".to_owned(),
+            slow_label: "slow".to_owned(),
+            slow_delay_ms: 0,
+            defer_third: true,
+        }),
+        &mut fail_a,
+    ))
+    .expect_err("observer failure must propagate");
+    assert!(err.to_string().contains("f6 host observer rejected batch"));
+
+    let cancel = SsrCancellationToken::new();
+    cancel.cancel();
+    let mut cancel_a = F6RecordingAsyncOutput::new();
+    let cancel_err = block_on_std(stream_page_async(
+        &mb_ssr,
+        &AsyncSsrRequest::new("/", "")
+            .with_dom_prefix("mb-cancel")
+            .with_autostart(false)
+            .with_cancellation(cancel)
+            .with_deadline_ms(2_000),
+        Arc::new(F6OptAMultiBatchTransport {
+            fast_label: "fast".to_owned(),
+            slow_label: "slow".to_owned(),
+            slow_delay_ms: 0,
+            defer_third: true,
+        }),
+        &mut cancel_a,
+    ))
+    .expect_err("pre-cancelled render must fail closed with Interrupted");
+    assert_eq!(cancel_err.kind(), std::io::ErrorKind::Interrupted);
+    assert!(cancel_a.observed.is_empty());
+
+    // Option B two writers (both tx_id=1) observer parity with special HTML chars
+    let tw_ssr = f6_build_two_writers_bundle(None, true);
+    let mut rec_b = F6RecordingAsyncOutput::new();
+    let rep_b = block_on_std(stream_page_async(
+        &tw_ssr,
+        &AsyncSsrRequest::new("/", "")
+            .with_dom_prefix("tw-pref")
+            .with_autostart(false)
+            .with_deadline_ms(3_000),
+        Arc::new(SyncTransportAdapter::new(Arc::new(
+            F6TwoWritersSpecialTransport::new("a1</script><ok>", "b1&<tag>"),
+        ))),
+        &mut rec_b,
+    ))
+    .expect("stream Option B two-writers");
+    assert_eq!(rep_b.queries_deferred, 0);
+    assert_eq!(rec_b.observed.len(), 3, "3 actor envelopes observed");
+    let html_b = String::from_utf8(rec_b.inner.bytes().to_vec()).unwrap();
+    for (pref, raw_json) in &rec_b.observed {
+        assert_eq!(pref, "tw-pref");
+        assert!(!raw_json.contains("</script>") && !raw_json.contains("<ok>"));
+        assert!(html_b.contains(raw_json));
+    }
+    let rows_b = f6_expected_consumed_from_observed(&rec_b.observed, true);
+    let store_rows: Vec<&Value> = rows_b
+        .iter()
+        .filter(|r| r["kind"] == "store_update")
+        .collect();
+    assert_eq!(store_rows.len(), 2);
+    assert_eq!(store_rows[0]["tx_id"], 1);
+    assert_eq!(store_rows[1]["tx_id"], 1);
+    assert_ne!(store_rows[0]["relay_batch"], store_rows[1]["relay_batch"]);
+}
+
+#[test]
+#[ignore = "requires real Chromium and built actor_wasm_runtime.wasm + fetch_broker_wasm.wasm"]
+fn real_chromium_f6_f1_non_ssr_and_prerequisites_matrix() {
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let runtime_dir = locate_wasm_runtime_dir(&repo_root);
+    let policy = WodgetPolicy::from_json(F6_F1_APP_POLICY).expect("f1 policy");
+    let mut browser = F6BrowserSession::launch("f1-prereqs");
+
+    for per_actor in [false, true] {
+        for minify_js in [false, true] {
+            let mode = format!(
+                "{}-{}",
+                if per_actor { "per_actor" } else { "shared" },
+                if minify_js { "min" } else { "unmin" }
+            );
+
+            // ---- Part 1: Ordinary CLI-produced non-SSR bundle (`enable_ssr: false`) ----
+            let non_ssr_wasm = compile_wasm(
+                F6_F1_APP_SOURCE,
+                &policy,
+                Profile::Uix1,
+                &WasmEmitOptions {
+                    enable_ssr: false,
+                    per_actor_isolation: per_actor,
+                    minify_js,
+                    runtime_dir: Some(runtime_dir.clone()),
+                    ..WasmEmitOptions::default()
+                },
+            )
+            .expect("compile non-SSR CLI bundle");
+
+            let non_ssr_api_hits = Arc::new(AtomicUsize::new(0));
+            let non_ssr_api_hits_srv = Arc::clone(&non_ssr_api_hits);
+            let mut non_ssr_routes = routes_from_wasm_bundle(&non_ssr_wasm);
+            non_ssr_routes.insert(
+                "/".to_owned(),
+                (
+                    "text/html; charset=utf-8".to_owned(),
+                    b"<!doctype html><html><body><div id=\"app\"></div></body></html>".to_vec(),
+                ),
+            );
+            let non_ssr_srv = spawn_f6_http_server(
+                non_ssr_routes,
+                "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'; style-src 'self'"
+                    .to_owned(),
+                move |method, path, _body| {
+                    if method == "POST" && path == "/api/f1-ping" {
+                        non_ssr_api_hits_srv.fetch_add(1, Ordering::SeqCst);
+                        Some((
+                            "application/json",
+                            r#"{"ok":true,"label":"CSR-Live"}"#.as_bytes().to_vec(),
+                        ))
+                    } else {
+                        None
+                    }
+                },
+            );
+
+            browser.navigate_and_wait(
+                &format!("{}/", non_ssr_srv.origin()),
+                "Boolean(document.getElementById('app'))",
+            );
+
+            let f1_non_ssr = browser
+                .cdp
+                .eval_promise(
+                    r#"(async () => {
+                        const mod = await import('/dom-shell.mjs');
+                        const root = document.getElementById('app');
+
+                        let cbCalls = 0;
+                        const fetchesA = [];
+                        let errA = null;
+                        try {
+                            await mod.mount(root, {
+                                config: './manifest.json',
+                                transport: { fetch: (u, o) => { fetchesA.push(String(u)); return fetch(u, o); } },
+                                confirmReplay: () => { cbCalls += 1; return true; },
+                            });
+                        } catch (e) {
+                            errA = String(e && e.message || e);
+                        }
+                        const childrenA = root.childElementCount;
+
+                        const fetchesB = [];
+                        let errB = null;
+                        let isTypeErrB = false;
+                        try {
+                            await mod.mount(root, {
+                                config: './manifest.json',
+                                transport: { fetch: (u, o) => { fetchesB.push(String(u)); return fetch(u, o); } },
+                                confirmReplay: 'yes',
+                            });
+                        } catch (e) {
+                            errB = String(e && e.message || e);
+                            isTypeErrB = e instanceof TypeError;
+                        }
+                        const childrenB = root.childElementCount;
+
+                        const fetchesC = [];
+                        let isTypeErrC = false;
+                        try {
+                            await mod.mount(root, {
+                                config: './manifest.json',
+                                transport: { fetch: (u, o) => { fetchesC.push(String(u)); return fetch(u, o); } },
+                                confirmReplay: 123,
+                            });
+                        } catch (e) {
+                            isTypeErrC = e instanceof TypeError;
+                        }
+
+                        return {
+                            cbCalls,
+                            errA,
+                            childrenA,
+                            fetchCountA: fetchesA.length,
+                            errB,
+                            isTypeErrB,
+                            childrenB,
+                            fetchCountB: fetchesB.length,
+                            isTypeErrC,
+                            fetchCountC: fetchesC.length,
+                        };
+                    })()"#,
+                )
+                .expect("eval non-SSR F1 cases");
+
+            assert_eq!(
+                non_ssr_api_hits.load(Ordering::SeqCst),
+                0,
+                "{mode}: rejected non-SSR confirmReplay mounts must issue ZERO app requests"
+            );
+            assert_eq!(f1_non_ssr["cbCalls"], json!(0), "{mode}: {f1_non_ssr}");
+            assert_eq!(
+                f1_non_ssr["errA"],
+                json!("SSR hydration unavailable"),
+                "{mode}: {f1_non_ssr}"
+            );
+            assert_eq!(f1_non_ssr["childrenA"], json!(0), "{mode}: {f1_non_ssr}");
+            assert_eq!(f1_non_ssr["fetchCountA"], json!(0), "{mode}: {f1_non_ssr}");
+            assert_eq!(
+                f1_non_ssr["isTypeErrB"],
+                json!(true),
+                "{mode}: {f1_non_ssr}"
+            );
+            assert_eq!(
+                f1_non_ssr["errB"],
+                json!("SSR confirmReplay must be a function"),
+                "{mode}: {f1_non_ssr}"
+            );
+            assert_eq!(f1_non_ssr["childrenB"], json!(0), "{mode}: {f1_non_ssr}");
+            assert_eq!(f1_non_ssr["fetchCountB"], json!(0), "{mode}: {f1_non_ssr}");
+            assert_eq!(
+                f1_non_ssr["isTypeErrC"],
+                json!(true),
+                "{mode}: {f1_non_ssr}"
+            );
+            assert_eq!(f1_non_ssr["fetchCountC"], json!(0), "{mode}: {f1_non_ssr}");
+
+            // Subsequent clean CSR mount without confirmReplay on the SAME rootEl must work!
+            let csr_ok = browser
+                .cdp
+                .eval_promise(
+                    r#"(async () => {
+                        const mod = await import('/dom-shell.mjs');
+                        const root = document.getElementById('app');
+                        const h = await mod.mount(root, { config: './manifest.json' });
+                        const deadline = Date.now() + 4000;
+                        while (Date.now() < deadline) {
+                            if (root.querySelector('.f1-label')?.textContent === 'CSR-Live') break;
+                            await new Promise((r) => setTimeout(r, 25));
+                        }
+                        const label = root.querySelector('.f1-label')?.textContent;
+                        h.unmount();
+                        return { label };
+                    })()"#,
+                )
+                .expect("clean CSR mount after F1 rejection");
+            assert_eq!(csr_ok["label"], json!("CSR-Live"), "{mode}: {csr_ok}");
+            assert_eq!(non_ssr_api_hits.load(Ordering::SeqCst), 1, "{mode}");
+            assert!(
+                browser.cdp.console_errors.is_empty(),
+                "{mode} non-SSR errors: {:?}",
+                browser.cdp.console_errors
+            );
+            drop(non_ssr_srv);
+
+            // ---- Part 2: SSR bundle prerequisites (missing SSR markup, stale context, missing CAP_HYDRATE) ----
+            let ssr_wasm = compile_wasm(
+                F6_F1_APP_SOURCE,
+                &policy,
+                Profile::Uix1,
+                &WasmEmitOptions {
+                    enable_ssr: true,
+                    per_actor_isolation: per_actor,
+                    minify_js,
+                    runtime_dir: Some(runtime_dir.clone()),
+                    ..WasmEmitOptions::default()
+                },
+            )
+            .expect("compile SSR prerequisite bundle");
+            let ssr_bundle = SsrBundle::from_wasm_bundle(&ssr_wasm).expect("f1 SsrBundle");
+
+            let no_hydrate_wasm = synthetic_no_hydrate_actor_wasm(per_actor);
+            let no_hydrate_sha = sha256_hex_bytes(&no_hydrate_wasm);
+
+            // Manifest A: keeps CAP_HYDRATE in required_capabilities -> RUNTIME_INCOMPATIBLE
+            let mut mf_missing_cap_strict = ssr_bundle.manifest.clone();
+            mf_missing_cap_strict.runtime.actor_wasm = "./bad/no_hydrate.wasm".to_owned();
+            if let Some(mods) = mf_missing_cap_strict.runtime.actor_modules.as_mut() {
+                for m in mods {
+                    m.wasm = "./bad/no_hydrate.wasm".to_owned();
+                    m.sha256 = no_hydrate_sha.clone();
+                }
+            }
+            mf_missing_cap_strict.artifacts.insert(
+                "bad/no_hydrate.wasm".to_owned(),
+                ArtifactDigest {
+                    bytes: no_hydrate_wasm.len(),
+                    sha256: no_hydrate_sha.clone(),
+                },
+            );
+
+            // Manifest B: strips CAP_HYDRATE from required_capabilities and sets
+            // dom_shell_features.has_hydration = false so validateActorExports allows
+            // instantiation and execution reaches hydrate.rs's CAP_HYDRATE gate -> SSR hydration unavailable
+            let mut mf_missing_cap_fallback_gate = mf_missing_cap_strict.clone();
+            mf_missing_cap_fallback_gate
+                .dom_shell_features
+                .has_hydration = false;
+            if let Some(rc) = mf_missing_cap_fallback_gate.required_capabilities.as_mut() {
+                *rc &= !4u32;
+            }
+            if let Some(mods) = mf_missing_cap_fallback_gate.runtime.actor_modules.as_mut() {
+                for m in mods {
+                    if let Some(rc) = m.required_capabilities.as_mut() {
+                        *rc &= !4u32;
+                    }
+                }
+            }
+
+            let ssr_api_hits = Arc::new(AtomicUsize::new(0));
+            let ssr_api_hits_srv = Arc::clone(&ssr_api_hits);
+            let mut ssr_routes = routes_from_ssr_bundle(&ssr_bundle);
+            ssr_routes.insert(
+                "/".to_owned(),
+                (
+                    "text/html; charset=utf-8".to_owned(),
+                    b"<!doctype html><html><body><div id=\"no-ssr\"></div><div id=\"with-ssr\" data-wodget-ssr=\"true\" data-wodget-dom-prefix=\"p1\"></div></body></html>".to_vec(),
+                ),
+            );
+            ssr_routes.insert(
+                "/bad/no_hydrate.wasm".to_owned(),
+                ("application/wasm".to_owned(), no_hydrate_wasm),
+            );
+            ssr_routes.insert(
+                "/manifest-no-hydrate-req.json".to_owned(),
+                (
+                    "application/json; charset=utf-8".to_owned(),
+                    serde_json::to_vec(&mf_missing_cap_strict).unwrap(),
+                ),
+            );
+            ssr_routes.insert(
+                "/manifest-no-hydrate-gate.json".to_owned(),
+                (
+                    "application/json; charset=utf-8".to_owned(),
+                    serde_json::to_vec(&mf_missing_cap_fallback_gate).unwrap(),
+                ),
+            );
+
+            let ssr_srv = spawn_f6_http_server(
+                ssr_routes,
+                ssr_bundle.csp.clone(),
+                move |method, path, _body| {
+                    if method == "POST" && path == "/api/f1-ping" {
+                        ssr_api_hits_srv.fetch_add(1, Ordering::SeqCst);
+                        Some((
+                            "application/json",
+                            r#"{"ok":true,"label":"UNEXPECTED"}"#.as_bytes().to_vec(),
+                        ))
+                    } else {
+                        None
+                    }
+                },
+            );
+
+            browser.navigate_and_wait(
+                &format!("{}/", ssr_srv.origin()),
+                "Boolean(document.getElementById('with-ssr'))",
+            );
+
+            let prereq_res = browser
+                .cdp
+                .eval_promise(
+                    r#"(async () => {
+                        const mod = await import('/dom-shell.mjs');
+                        const noSsr = document.getElementById('no-ssr');
+                        const withSsr = document.getElementById('with-ssr');
+
+                        // 1. Missing data-wodget-ssr -> rejected BEFORE loadConfig/WASM/CSR!
+                        let cb1 = 0;
+                        const fetches1 = [];
+                        let err1 = null;
+                        try {
+                            await mod.mount(noSsr, {
+                                config: './manifest.json',
+                                transport: { fetch: (u, o) => { fetches1.push(String(u)); return fetch(u, o); } },
+                                confirmReplay: () => { cb1 += 1; return true; },
+                            });
+                        } catch (e) {
+                            err1 = String(e && e.message || e);
+                        }
+
+                        // 2. Stale context (validateContext -> false, even with onStaleContext:'csr_fallback')
+                        let cb2 = 0;
+                        let err2 = null;
+                        try {
+                            await mod.mount(withSsr, {
+                                config: './manifest.json',
+                                validateContext: () => false,
+                                onStaleContext: 'csr_fallback',
+                                confirmReplay: () => { cb2 += 1; return true; },
+                            });
+                        } catch (e) {
+                            err2 = String(e && e.message || e);
+                        }
+
+                        // 3a. Missing runtime CAP_HYDRATE / actor_hydrate (with CAP_HYDRATE required in manifest)
+                        let cb3a = 0;
+                        let err3a = null;
+                        let code3a = null;
+                        try {
+                            await mod.mount(withSsr, {
+                                config: './manifest-no-hydrate-req.json',
+                                confirmReplay: () => { cb3a += 1; return true; },
+                            });
+                        } catch (e) {
+                            err3a = String(e && e.message || e);
+                            code3a = e && e.code || null;
+                        }
+
+                        // 3b. Missing runtime CAP_HYDRATE / actor_hydrate (reaching hydrate.rs gate)
+                        let cb3b = 0;
+                        let err3b = null;
+                        try {
+                            await mod.mount(withSsr, {
+                                config: './manifest-no-hydrate-gate.json',
+                                confirmReplay: () => { cb3b += 1; return true; },
+                            });
+                        } catch (e) {
+                            err3b = String(e && e.message || e);
+                        }
+
+                        return {
+                            cb1, err1, fetchCount1: fetches1.length, noSsrChildren: noSsr.childElementCount,
+                            cb2, err2, withSsrChildren: withSsr.childElementCount,
+                            cb3a, err3a, code3a,
+                            cb3b, err3b,
+                        };
+                    })()"#,
+                )
+                .expect("eval SSR F1 prerequisite cases");
+
+            assert_eq!(
+                ssr_api_hits.load(Ordering::SeqCst),
+                0,
+                "{mode}: failed prerequisites must dispatch ZERO app requests"
+            );
+            assert_eq!(prereq_res["cb1"], json!(0), "{mode}: {prereq_res}");
+            assert_eq!(
+                prereq_res["err1"],
+                json!("SSR document required"),
+                "{mode}: {prereq_res}"
+            );
+            assert_eq!(prereq_res["fetchCount1"], json!(0), "{mode}: {prereq_res}");
+            assert_eq!(
+                prereq_res["noSsrChildren"],
+                json!(0),
+                "{mode}: {prereq_res}"
+            );
+
+            assert_eq!(prereq_res["cb2"], json!(0), "{mode}: {prereq_res}");
+            assert_eq!(
+                prereq_res["err2"],
+                json!("SSR context rejected"),
+                "{mode}: {prereq_res}"
+            );
+            assert_eq!(
+                prereq_res["withSsrChildren"],
+                json!(0),
+                "{mode}: {prereq_res}"
+            );
+
+            assert_eq!(prereq_res["cb3a"], json!(0), "{mode}: {prereq_res}");
+            assert_eq!(
+                prereq_res["code3a"],
+                json!("RUNTIME_INCOMPATIBLE"),
+                "{mode}: {prereq_res}"
+            );
+            assert_eq!(prereq_res["cb3b"], json!(0), "{mode}: {prereq_res}");
+            assert_eq!(
+                prereq_res["err3b"],
+                json!("SSR hydration unavailable"),
+                "{mode}: {prereq_res}"
+            );
+            assert!(
+                browser.cdp.console_errors.is_empty(),
+                "{mode} SSR prereq errors: {:?}",
+                browser.cdp.console_errors
+            );
+        }
+    }
+
+    let _ = fs::remove_dir_all(&runtime_dir);
+}
+
+#[test]
+#[ignore = "requires real Chromium and built actor_wasm_runtime.wasm + fetch_broker_wasm.wasm"]
+fn real_chromium_f6_f2_zero_actor_execution_before_confirmation_focus_on_mount() {
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let runtime_dir = locate_wasm_runtime_dir(&repo_root);
+    let policy = WodgetPolicy::from_json(F6_F2_FOCUS_APP_POLICY).expect("f2 focus policy");
+    let mut browser = F6BrowserSession::launch("f2-focus");
+
+    let greet_label = "Hydrated </script><ok>";
+
+    for per_actor in [false, true] {
+        for minify_js in [false, true] {
+            let mode = format!(
+                "{}-{}",
+                if per_actor { "per_actor" } else { "shared" },
+                if minify_js { "min" } else { "unmin" }
+            );
+            let wasm_bundle = compile_wasm(
+                F6_F2_FOCUS_APP_SOURCE,
+                &policy,
+                Profile::Uix1,
+                &WasmEmitOptions {
+                    enable_ssr: true,
+                    per_actor_isolation: per_actor,
+                    minify_js,
+                    runtime_dir: Some(runtime_dir.clone()),
+                    ..WasmEmitOptions::default()
+                },
+            )
+            .expect("compile F2 focus bundle");
+            let ssr_bundle = SsrBundle::from_wasm_bundle(&wasm_bundle).expect("f2 SsrBundle");
+
+            let dom_prefix = format!(
+                "f2-{}-{}",
+                if per_actor { "pa" } else { "sh" },
+                if minify_js { "m" } else { "u" }
+            );
+            let mut rec_out = F6RecordingAsyncOutput::new();
+            let rep = block_on_std(stream_page_async(
+                &ssr_bundle,
+                &AsyncSsrRequest::new("/", "")
+                    .with_dom_prefix(&dom_prefix)
+                    .with_autostart(false)
+                    .with_deadline_ms(3_000),
+                Arc::new(SyncTransportAdapter::new(Arc::new(
+                    ClosureSsrTransport::new(move |req| {
+                        if req.path == "/api/f2-greet" {
+                            SsrQueryOutcome::OkJson(json!({ "label": greet_label }).to_string())
+                        } else {
+                            SsrQueryOutcome::Defer
+                        }
+                    }),
+                ))),
+                &mut rec_out,
+            ))
+            .expect("stream F2 focus page");
+            assert_eq!(rep.queries_completed, 1, "{mode}");
+            assert_eq!(rep.queries_deferred, 0, "{mode}");
+            let expected_consumed =
+                f6_expected_consumed_from_observed(&rec_out.observed, per_actor);
+
+            let greet_hits = Arc::new(AtomicUsize::new(0));
+            let focus_audit_hits = Arc::new(AtomicUsize::new(0));
+            let greet_hits_srv = Arc::clone(&greet_hits);
+            let focus_hits_srv = Arc::clone(&focus_audit_hits);
+
+            let mut routes = routes_from_ssr_bundle(&ssr_bundle);
+            routes.insert(
+                "/".to_owned(),
+                (
+                    "text/html; charset=utf-8".to_owned(),
+                    rec_out.inner.bytes().to_vec(),
+                ),
+            );
+            let srv =
+                spawn_f6_http_server(routes, ssr_bundle.csp.clone(), move |method, path, body| {
+                    if method == "POST" && path == "/api/f2-greet" {
+                        greet_hits_srv.fetch_add(1, Ordering::SeqCst);
+                        Some((
+                            "application/json",
+                            json!({ "label": "UNEXPECTED-REFETCH" })
+                                .to_string()
+                                .into_bytes(),
+                        ))
+                    } else if method == "POST" && path == "/api/f2-focus-audit" {
+                        let n = focus_hits_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                        let parsed: Value =
+                            serde_json::from_slice(body).unwrap_or_else(|_| json!({}));
+                        let seq = parsed["seq"].as_u64().unwrap_or(0);
+                        Some((
+                            "application/json",
+                            json!({ "ack": format!("ack-{n}-seq-{seq}") })
+                                .to_string()
+                                .into_bytes(),
+                        ))
+                    } else {
+                        None
+                    }
+                });
+
+            browser.navigate_and_wait(
+                &format!("{}/", srv.origin()),
+                "Boolean(document.querySelector('#app[data-wodget-ssr=\"true\"] .autofocus-target'))",
+            );
+
+            let script = format!(
+                r#"(async () => {{
+                    const mod = await import('/dom-shell.mjs');
+                    const root = document.getElementById('app');
+                    const expectedPrefix = {prefix_json};
+                    const expectedConsumed = {expected_json};
+
+                    const auditFetches = [];
+                    const greetFetches = [];
+                    const spyTransport = {{
+                        fetch: (url, opts) => {{
+                            const s = String(url);
+                            if (s.includes('/api/f2-focus-audit')) auditFetches.push(s);
+                            if (s.includes('/api/f2-greet')) greetFetches.push(s);
+                            return fetch(url, opts);
+                        }},
+                    }};
+
+                    const runReject = async (label, cb) => {{
+                        const target = root.querySelector('.autofocus-target');
+                        if (document.activeElement === target) target.blur();
+                        let snapshotInside = null;
+                        let errMsg = null;
+                        try {{
+                            await mod.mount(root, {{
+                                config: './manifest.json',
+                                transport: spyTransport,
+                                confirmReplay: (receipt) => {{
+                                    // Trigger a reentrant DOM click inside confirmReplay: must NOT execute actor action!
+                                    root.querySelector('.manual-btn').click();
+                                    snapshotInside = {{
+                                        version: receipt.version,
+                                        prefix: receipt.prefix,
+                                        pending: receipt.pending,
+                                        frozen: Object.isFrozen(receipt),
+                                        consumedFrozen: Object.isFrozen(receipt.consumed),
+                                        consumed: receipt.consumed.map((x) => ({{ ...x }})),
+                                        activeIsTarget: document.activeElement === target,
+                                        focusCount: root.querySelector('.focus-count')?.textContent,
+                                        focusAck: root.querySelector('.focus-ack')?.textContent,
+                                        manualCount: root.querySelector('.manual-count')?.textContent,
+                                        auditFetchCount: auditFetches.length,
+                                        greetFetchCount: greetFetches.length,
+                                    }};
+                                    return cb(receipt);
+                                }},
+                            }});
+                        }} catch (e) {{
+                            errMsg = String(e && e.message || e);
+                        }}
+                        // Post-rejection teardown verification: focusing target and clicking button must do NOTHING!
+                        target.focus();
+                        root.querySelector('.manual-btn').click();
+                        await new Promise((r) => setTimeout(r, 80));
+                        target.blur();
+                        return {{
+                            label,
+                            errMsg,
+                            snapshotInside,
+                            afterFocusCount: root.querySelector('.focus-count')?.textContent,
+                            afterFocusAck: root.querySelector('.focus-ack')?.textContent,
+                            afterManualCount: root.querySelector('.manual-count')?.textContent,
+                            afterAuditFetches: auditFetches.length,
+                            afterGreetFetches: greetFetches.length,
+                        }};
+                    }};
+
+                    const rFalse = await runReject('false', () => false);
+                    const rThrow = await runReject('throw', () => {{ throw new Error('f2-callback-boom'); }});
+                    const rAsync = await runReject('async_promise', () => Promise.resolve(true));
+                    const rNonBool = await runReject('non_bool', () => 1);
+
+                    // Now perform a clean approved mount on the SAME rootEl!
+                    const target = root.querySelector('.autofocus-target');
+                    if (document.activeElement === target) target.blur();
+                    let approveInside = null;
+                    const handle = await mod.mount(root, {{
+                        config: './manifest.json',
+                        transport: spyTransport,
+                        confirmReplay: (receipt) => {{
+                            approveInside = {{
+                                version: receipt.version,
+                                prefix: receipt.prefix,
+                                pending: receipt.pending,
+                                frozen: Object.isFrozen(receipt),
+                                consumedFrozen: Object.isFrozen(receipt.consumed),
+                                consumed: receipt.consumed.map((x) => ({{ ...x }})),
+                                activeIsTarget: document.activeElement === target,
+                                focusCount: root.querySelector('.focus-count')?.textContent,
+                                focusAck: root.querySelector('.focus-ack')?.textContent,
+                                auditFetchCount: auditFetches.length,
+                                greetFetchCount: greetFetches.length,
+                            }};
+                            return receipt.version === 1
+                                && receipt.prefix === expectedPrefix
+                                && receipt.pending === 0
+                                && receipt.consumed.length === expectedConsumed.length;
+                        }},
+                    }});
+
+                    const deadline = Date.now() + 5000;
+                    while (Date.now() < deadline) {{
+                        if (root.querySelector('.focus-ack')?.textContent === 'ack-1-seq-1') break;
+                        await new Promise((r) => setTimeout(r, 25));
+                    }}
+                    // Wait slightly to verify no duplicate focus-audit or greet refetch fires.
+                    await new Promise((r) => setTimeout(r, 120));
+                    const afterApprove = {{
+                        greetText: root.querySelector('.greet-text')?.textContent,
+                        focusCount: root.querySelector('.focus-count')?.textContent,
+                        focusAck: root.querySelector('.focus-ack')?.textContent,
+                        manualCountBeforeClick: root.querySelector('.manual-count')?.textContent,
+                        activeIsTarget: document.activeElement === target,
+                        auditFetchCount: auditFetches.length,
+                        greetFetchCount: greetFetches.length,
+                        stats: handle.getStats(),
+                    }};
+
+                    root.querySelector('.manual-btn').click();
+                    await new Promise((r) => setTimeout(r, 60));
+                    afterApprove.manualCountAfterClick = root.querySelector('.manual-count')?.textContent;
+
+                    handle.unmount();
+                    return {{ rFalse, rThrow, rAsync, rNonBool, approveInside, afterApprove }};
+                }})()"#,
+                prefix_json = serde_json::to_string(&dom_prefix).unwrap(),
+                expected_json = serde_json::to_string(&expected_consumed).unwrap(),
+            );
+
+            let out = browser
+                .cdp
+                .eval_promise(&script)
+                .expect("eval F2 focus suite");
+
+            // Check every rejection mode: zero execution before AND after rejection!
+            for (key, expected_err) in [
+                ("rFalse", "SSR replay not confirmed"),
+                ("rThrow", "f2-callback-boom"),
+                ("rAsync", "SSR replay not confirmed"),
+                ("rNonBool", "SSR replay not confirmed"),
+            ] {
+                let r = &out[key];
+                assert_eq!(r["errMsg"], json!(expected_err), "{mode} {key}: {r}");
+                let snap = &r["snapshotInside"];
+                assert_eq!(snap["version"], json!(1), "{mode} {key}: {snap}");
+                assert_eq!(snap["prefix"], json!(dom_prefix), "{mode} {key}: {snap}");
+                assert_eq!(snap["pending"], json!(0), "{mode} {key}: {snap}");
+                assert_eq!(snap["frozen"], json!(true), "{mode} {key}: {snap}");
+                assert_eq!(snap["consumedFrozen"], json!(true), "{mode} {key}: {snap}");
+                assert_eq!(
+                    snap["consumed"],
+                    Value::Array(expected_consumed.clone()),
+                    "{mode} {key}: receipt.consumed parity"
+                );
+                assert_eq!(
+                    snap["activeIsTarget"],
+                    json!(false),
+                    "{mode} {key}: focus-on-mount must be deferred before confirmReplay returns true"
+                );
+                assert_eq!(snap["focusCount"], json!("0"), "{mode} {key}: {snap}");
+                assert_eq!(snap["focusAck"], json!("idle"), "{mode} {key}: {snap}");
+                assert_eq!(snap["manualCount"], json!("0"), "{mode} {key}: {snap}");
+                assert_eq!(snap["auditFetchCount"], json!(0), "{mode} {key}: {snap}");
+                assert_eq!(snap["greetFetchCount"], json!(0), "{mode} {key}: {snap}");
+
+                assert_eq!(r["afterFocusCount"], json!("0"), "{mode} {key}: {r}");
+                assert_eq!(r["afterFocusAck"], json!("idle"), "{mode} {key}: {r}");
+                assert_eq!(r["afterManualCount"], json!("0"), "{mode} {key}: {r}");
+                assert_eq!(r["afterAuditFetches"], json!(0), "{mode} {key}: {r}");
+                assert_eq!(r["afterGreetFetches"], json!(0), "{mode} {key}: {r}");
+            }
+
+            // Inside confirmReplay on approved mount: still ZERO actions/fetches before returning true!
+            let ai = &out["approveInside"];
+            assert_eq!(ai["activeIsTarget"], json!(false), "{mode}: {ai}");
+            assert_eq!(ai["focusCount"], json!("0"), "{mode}: {ai}");
+            assert_eq!(ai["focusAck"], json!("idle"), "{mode}: {ai}");
+            assert_eq!(ai["auditFetchCount"], json!(0), "{mode}: {ai}");
+            assert_eq!(ai["greetFetchCount"], json!(0), "{mode}: {ai}");
+
+            // After literal true approval: focus-on-mount -> on:focuswithin runs EXACTLY ONCE!
+            let aa = &out["afterApprove"];
+            assert_eq!(aa["greetText"], json!(greet_label), "{mode}: {aa}");
+            assert_eq!(aa["focusCount"], json!("1"), "{mode}: {aa}");
+            assert_eq!(aa["focusAck"], json!("ack-1-seq-1"), "{mode}: {aa}");
+            assert_eq!(aa["manualCountBeforeClick"], json!("0"), "{mode}: {aa}");
+            assert_eq!(aa["manualCountAfterClick"], json!("1"), "{mode}: {aa}");
+            assert_eq!(aa["auditFetchCount"], json!(1), "{mode}: {aa}");
+            assert_eq!(aa["greetFetchCount"], json!(0), "{mode}: {aa}");
+            assert_eq!(aa["stats"]["hydrated"], json!(true), "{mode}: {aa}");
+            assert_eq!(
+                aa["stats"]["hydrationFallback"],
+                json!(false),
+                "{mode}: {aa}"
+            );
+
+            assert_eq!(
+                focus_audit_hits.load(Ordering::SeqCst),
+                1,
+                "{mode}: server must see EXACTLY ONE /api/f2-focus-audit request across all 4 rejections + 1 approval"
+            );
+            assert_eq!(
+                greet_hits.load(Ordering::SeqCst),
+                0,
+                "{mode}: server must see ZERO unintended /api/f2-greet refetches"
+            );
+            assert!(
+                browser.cdp.console_errors.is_empty(),
+                "{mode}: console errors: {:?}",
+                browser.cdp.console_errors
+            );
+        }
+    }
+
+    let _ = fs::remove_dir_all(&runtime_dir);
+}
+
+#[test]
+#[ignore = "requires real Chromium and built actor_wasm_runtime.wasm + fetch_broker_wasm.wasm"]
+fn real_chromium_f6_f5_observer_parity_malformed_two_writers_and_fallback() {
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let runtime_dir = locate_wasm_runtime_dir(&repo_root);
+    let mb_policy = WodgetPolicy::from_json(F6_OPT_A_MULTIBATCH_POLICY).expect("mb policy");
+    let mut browser = F6BrowserSession::launch("f5-f6-observer");
+
+    // ---- Part 1: Option A (shared) multi-batch AsyncSsrOutput::replay_batch + malformed + sibling + sparse prerender + fallback ----
+    for minify_js in [false, true] {
+        let mode = format!("shared-{}", if minify_js { "min" } else { "unmin" });
+        let mb_wasm = compile_wasm(
+            F6_OPT_A_MULTIBATCH_SOURCE,
+            &mb_policy,
+            Profile::Uix1,
+            &WasmEmitOptions {
+                enable_ssr: true,
+                per_actor_isolation: false,
+                minify_js,
+                runtime_dir: Some(runtime_dir.clone()),
+                ..WasmEmitOptions::default()
+            },
+        )
+        .expect("compile Option A multibatch");
+        let mb_ssr = SsrBundle::from_wasm_bundle(&mb_wasm).expect("mb SsrBundle");
+
+        let fast_val = "fast</script><ok>&1";
+        let slow_val = "slow&<tag></script>2";
+        let dom_prefix = format!("shmb-{}", if minify_js { "m" } else { "u" });
+        let mut rec_out = F6RecordingAsyncOutput::new();
+        let rep = block_on_std(stream_page_async(
+            &mb_ssr,
+            &AsyncSsrRequest::new("/", "")
+                .with_dom_prefix(&dom_prefix)
+                .with_autostart(false)
+                .with_deadline_ms(3_000),
+            Arc::new(F6OptAMultiBatchTransport {
+                fast_label: fast_val.to_owned(),
+                slow_label: slow_val.to_owned(),
+                slow_delay_ms: 80,
+                defer_third: true,
+            }),
+            &mut rec_out,
+        ))
+        .expect("stream Option A multibatch");
+        assert_eq!(rep.queries_completed, 2, "{mode}");
+        assert_eq!(rep.queries_deferred, 1, "{mode}");
+        assert_eq!(
+            rec_out.observed.len(),
+            2,
+            "{mode}: Option A must stream 2 separate observed batches"
+        );
+        let html_str = String::from_utf8(rec_out.inner.bytes().to_vec()).unwrap();
+        for (p, j) in &rec_out.observed {
+            assert_eq!(p, &dom_prefix, "{mode}");
+            assert!(
+                !j.contains("</script>") && !j.contains("<ok>"),
+                "{mode}: {j}"
+            );
+            assert!(html_str.contains(j), "{mode}");
+        }
+        let expected_consumed = f6_expected_consumed_from_observed(&rec_out.observed, false);
+
+        // Also prepare a sparse prerender HTML page (via `prerender_route`) with zero queries completed.
+        let prerendered = prerender_route(
+            &mb_ssr,
+            &SsrRequest::new("/", "")
+                .with_dom_prefix(format!("shpre-{}", if minify_js { "m" } else { "u" }))
+                .with_autostart(false),
+        )
+        .expect("prerender Option A");
+        let prerender_html = render_prerendered_page_html(&prerendered);
+
+        let fast_hits = Arc::new(AtomicUsize::new(0));
+        let slow_hits = Arc::new(AtomicUsize::new(0));
+        let def_hits = Arc::new(AtomicUsize::new(0));
+        let fh_srv = Arc::clone(&fast_hits);
+        let sh_srv = Arc::clone(&slow_hits);
+        let dh_srv = Arc::clone(&def_hits);
+
+        let mut routes = routes_from_ssr_bundle(&mb_ssr);
+        routes.insert(
+            "/".to_owned(),
+            ("text/html; charset=utf-8".to_owned(), html_str.into_bytes()),
+        );
+        routes.insert(
+            "/prerender".to_owned(),
+            (
+                "text/html; charset=utf-8".to_owned(),
+                prerender_html.into_bytes(),
+            ),
+        );
+        let srv = spawn_f6_http_server(routes, mb_ssr.csp.clone(), move |method, path, _body| {
+            if method == "POST" && path == "/api/mb/fast" {
+                fh_srv.fetch_add(1, Ordering::SeqCst);
+                Some((
+                    "application/json",
+                    json!({ "label": "CSR-fast" }).to_string().into_bytes(),
+                ))
+            } else if method == "POST" && path == "/api/mb/slow" {
+                sh_srv.fetch_add(1, Ordering::SeqCst);
+                Some((
+                    "application/json",
+                    json!({ "label": "CSR-slow" }).to_string().into_bytes(),
+                ))
+            } else if method == "POST" && path == "/api/mb/deferred" {
+                let n = dh_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                Some((
+                    "application/json",
+                    json!({ "label": format!("Deferred-Live-{n}") })
+                        .to_string()
+                        .into_bytes(),
+                ))
+            } else {
+                None
+            }
+        });
+
+        browser.navigate_and_wait(
+            &format!("{}/", srv.origin()),
+            "Boolean(document.querySelector('#app[data-wodget-ssr=\"true\"] .mb-slow'))",
+        );
+
+        let opt_a_script = format!(
+            r#"(async () => {{
+                const mod = await import('/dom-shell.mjs');
+                const root = document.getElementById('app');
+                const prefix = {prefix_json};
+                const expectedConsumed = {expected_json};
+
+                // Inject an UNRELATED sibling root + corrupted sibling replay script with a DIFFERENT prefix!
+                const siblingRoot = document.createElement('div');
+                siblingRoot.id = 'sibling-root';
+                siblingRoot.dataset.wodgetSsr = 'true';
+                siblingRoot.dataset.wodgetDomPrefix = 'other-sibling-prefix';
+                document.body.appendChild(siblingRoot);
+                const siblingBad = document.createElement('script');
+                siblingBad.type = 'application/json';
+                siblingBad.setAttribute('data-wodget-replay', 'other-sibling-prefix');
+                siblingBad.textContent = '{{malformed sibling json';
+                document.body.appendChild(siblingBad);
+
+                // Save original valid replay scripts for restoring between strict rejection tests.
+                const origScripts = Array.from(document.querySelectorAll(`script[data-wodget-replay="${{prefix}}"]`)).map((s) => s.textContent);
+                const replaceReplays = (texts) => {{
+                    for (const s of document.querySelectorAll(`script[data-wodget-replay="${{prefix}}"]`)) s.remove();
+                    for (const txt of texts) {{
+                        const el = document.createElement('script');
+                        el.type = 'application/json';
+                        el.setAttribute('data-wodget-replay', prefix);
+                        el.textContent = txt;
+                        document.body.appendChild(el);
+                    }}
+                }};
+
+                const testStrictReject = async (label, texts) => {{
+                    replaceReplays(texts);
+                    let cbCalls = 0;
+                    let errMsg = null;
+                    try {{
+                        await mod.mount(root, {{
+                            config: './manifest.json',
+                            confirmReplay: () => {{ cbCalls += 1; return true; }},
+                        }});
+                    }} catch (e) {{
+                        errMsg = String(e && e.message || e);
+                    }}
+                    return {{ label, cbCalls, errMsg }};
+                }};
+
+                const badJson = await testStrictReject('malformed_json', ['{{broken']);
+                const badRow = await testStrictReject('invalid_row', [JSON.stringify([{{ ...expectedConsumed[0], rogue_field: 1 }}])]);
+                const badActor = await testStrictReject('mismatched_actor', [JSON.stringify([{{ ...expectedConsumed[0], actor: 99 }}])]);
+
+                // Restore valid multi-batch replays (while malformed sibling script STILL exists!) -> MUST SUCCEED!
+                const savedSsrNodes = Array.from(root.childNodes, (n) => n.cloneNode(true));
+                replaceReplays(origScripts);
+                let approvedReceipt = null;
+                const handle = await mod.mount(root, {{
+                    config: './manifest.json',
+                    confirmReplay: (r) => {{
+                        approvedReceipt = {{
+                            version: r.version,
+                            prefix: r.prefix,
+                            pending: r.pending,
+                            frozen: Object.isFrozen(r),
+                            consumedFrozen: Object.isFrozen(r.consumed),
+                            consumed: r.consumed.map((x) => ({{ ...x }})),
+                        }};
+                        return true;
+                    }},
+                }});
+                const deadline = Date.now() + 5000;
+                while (Date.now() < deadline) {{
+                    if (root.querySelector('.mb-def')?.textContent === 'Deferred-Live-1') break;
+                    await new Promise((r) => setTimeout(r, 25));
+                }}
+                await new Promise((r) => setTimeout(r, 80));
+                const okState = {{
+                    fastText: root.querySelector('.mb-fast')?.textContent,
+                    slowText: root.querySelector('.mb-slow')?.textContent,
+                    defText: root.querySelector('.mb-def')?.textContent,
+                    stats: handle.getStats(),
+                }};
+                handle.unmount();
+
+                // Ordinary fallback WITHOUT confirmReplay when replay is corrupted -> succeeds cleanly via CSR fallback!
+                root.replaceChildren(...savedSsrNodes);
+                delete root.dataset.wodgetHydrated;
+                replaceReplays(['{{corrupted-for-fallback']);
+                const fbHandle = await mod.mount(root, {{ config: './manifest.json' }});
+                const fbDeadline = Date.now() + 5000;
+                while (Date.now() < fbDeadline) {{
+                    if (root.querySelector('.mb-fast')?.textContent === 'CSR-fast'
+                        && root.querySelector('.mb-slow')?.textContent === 'CSR-slow') break;
+                    await new Promise((r) => setTimeout(r, 25));
+                }}
+                const fbState = {{
+                    fastText: root.querySelector('.mb-fast')?.textContent,
+                    slowText: root.querySelector('.mb-slow')?.textContent,
+                    stats: fbHandle.getStats(),
+                }};
+                fbHandle.unmount();
+                return {{ badJson, badRow, badActor, approvedReceipt, okState, fbState }};
+            }})()"#,
+            prefix_json = serde_json::to_string(&dom_prefix).unwrap(),
+            expected_json = serde_json::to_string(&expected_consumed).unwrap(),
+        );
+
+        let res_a = browser
+            .cdp
+            .eval_promise(&opt_a_script)
+            .expect("eval Option A F5/F6");
+
+        assert_eq!(res_a["badJson"]["cbCalls"], json!(0), "{mode}: {res_a}");
+        assert!(
+            res_a["badJson"]["errMsg"]
+                .as_str()
+                .unwrap_or("")
+                .contains("malformed replay JSON"),
+            "{mode}: {res_a}"
+        );
+        assert_eq!(res_a["badRow"]["cbCalls"], json!(0), "{mode}: {res_a}");
+        assert!(
+            res_a["badRow"]["errMsg"]
+                .as_str()
+                .unwrap_or("")
+                .contains("unsupported field"),
+            "{mode}: {res_a}"
+        );
+        assert_eq!(res_a["badActor"]["cbCalls"], json!(0), "{mode}: {res_a}");
+        assert!(
+            res_a["badActor"]["errMsg"]
+                .as_str()
+                .unwrap_or("")
+                .contains("out of range"),
+            "{mode}: {res_a}"
+        );
+
+        let ar = &res_a["approvedReceipt"];
+        assert_eq!(ar["version"], json!(1), "{mode}: {ar}");
+        assert_eq!(ar["prefix"], json!(dom_prefix), "{mode}: {ar}");
+        assert_eq!(ar["pending"], json!(1), "{mode}: {ar}");
+        assert_eq!(ar["frozen"], json!(true), "{mode}: {ar}");
+        assert_eq!(ar["consumedFrozen"], json!(true), "{mode}: {ar}");
+        assert_eq!(
+            ar["consumed"],
+            Value::Array(expected_consumed.clone()),
+            "{mode}: Option A multi-batch receipt.consumed must match AsyncSsrOutput::replay_batch"
+        );
+        assert_eq!(res_a["okState"]["fastText"], json!(fast_val), "{mode}");
+        assert_eq!(res_a["okState"]["slowText"], json!(slow_val), "{mode}");
+        assert_eq!(
+            res_a["okState"]["defText"],
+            json!("Deferred-Live-1"),
+            "{mode}"
+        );
+        assert_eq!(res_a["okState"]["stats"]["hydrated"], json!(true), "{mode}");
+        assert_eq!(
+            res_a["okState"]["stats"]["hydrationFallback"],
+            json!(false),
+            "{mode}"
+        );
+
+        // Ordinary fallback succeeded via CSR without confirmReplay
+        assert_eq!(res_a["fbState"]["fastText"], json!("CSR-fast"), "{mode}");
+        assert_eq!(res_a["fbState"]["slowText"], json!("CSR-slow"), "{mode}");
+        assert_eq!(
+            res_a["fbState"]["stats"]["hydrationFallback"],
+            json!(true),
+            "{mode}"
+        );
+        // fast & slow were hit ONLY by CSR fallback (1 each), NEVER by strict-hydrated mount!
+        assert_eq!(fast_hits.load(Ordering::SeqCst), 1, "{mode}");
+        assert_eq!(slow_hits.load(Ordering::SeqCst), 1, "{mode}");
+        // deferred was hit once by strict-hydrated mount + once by CSR fallback = 2!
+        assert_eq!(def_hits.load(Ordering::SeqCst), 2, "{mode}");
+
+        // Sparse prerender acceptance in Option A
+        browser.navigate_and_wait(
+            &format!("{}/prerender", srv.origin()),
+            "Boolean(document.querySelector('#app[data-wodget-ssr=\"true\"]'))",
+        );
+        let pre_a = browser
+            .cdp
+            .eval_promise(
+                r#"(async () => {
+                    const mod = await import('/dom-shell.mjs');
+                    const root = document.getElementById('app');
+                    let rec = null;
+                    const h = await mod.mount(root, {
+                        config: './manifest.json',
+                        confirmReplay: (r) => {
+                            rec = { version: r.version, pending: r.pending, consumedLen: r.consumed.length };
+                            return true;
+                        },
+                    });
+                    const st = h.getStats();
+                    h.unmount();
+                    return { rec, st };
+                })()"#,
+            )
+            .expect("eval Option A sparse prerender");
+        assert_eq!(pre_a["rec"]["version"], json!(1), "{mode}: {pre_a}");
+        assert_eq!(pre_a["rec"]["consumedLen"], json!(0), "{mode}: {pre_a}");
+        assert_eq!(pre_a["rec"]["pending"], json!(3), "{mode}: {pre_a}");
+        assert_eq!(pre_a["st"]["hydrated"], json!(true), "{mode}: {pre_a}");
+    }
+
+    // ---- Part 2: Option B (per-actor) two-writer tx_id=1 + store updates + escaping + malformed + duplicate + schema + sibling + sparse prerender + fallback ----
+    for minify_js in [false, true] {
+        let mode = format!("per_actor-{}", if minify_js { "min" } else { "unmin" });
+        let tw_ssr = f6_build_two_writers_bundle(Some(&runtime_dir), minify_js);
+
+        let val_a = "a1</script><ok>";
+        let val_b = "b1&<tag>";
+        let dom_prefix = format!("patw-{}", if minify_js { "m" } else { "u" });
+        let mut rec_out = F6RecordingAsyncOutput::new();
+        let rep = block_on_std(stream_page_async(
+            &tw_ssr,
+            &AsyncSsrRequest::new("/", "")
+                .with_dom_prefix(&dom_prefix)
+                .with_autostart(false)
+                .with_deadline_ms(3_000),
+            Arc::new(SyncTransportAdapter::new(Arc::new(
+                F6TwoWritersSpecialTransport::new(val_a, val_b),
+            ))),
+            &mut rec_out,
+        ))
+        .expect("stream Option B two-writers");
+        assert_eq!(rep.queries_deferred, 0, "{mode}");
+        assert_eq!(rec_out.observed.len(), 3, "{mode}");
+        let html_str = String::from_utf8(rec_out.inner.bytes().to_vec()).unwrap();
+        for (p, j) in &rec_out.observed {
+            assert_eq!(p, &dom_prefix, "{mode}");
+            assert!(
+                !j.contains("</script>") && !j.contains("<ok>"),
+                "{mode}: {j}"
+            );
+            assert!(html_str.contains(j), "{mode}");
+        }
+        let expected_consumed = f6_expected_consumed_from_observed(&rec_out.observed, true);
+
+        // Sparse prerender HTML (zero completed queries -> sparse/empty per-actor envelopes)
+        let prerendered = prerender_route(
+            &tw_ssr,
+            &SsrRequest::new("/", "")
+                .with_dom_prefix(format!("papre-{}", if minify_js { "m" } else { "u" }))
+                .with_autostart(false),
+        )
+        .expect("prerender Option B");
+        let prerender_html = render_prerendered_page_html(&prerendered);
+
+        let w1_hits = Arc::new(AtomicUsize::new(0));
+        let w2_hits = Arc::new(AtomicUsize::new(0));
+        let obs_hits = Arc::new(AtomicUsize::new(0));
+        let w1_srv = Arc::clone(&w1_hits);
+        let w2_srv = Arc::clone(&w2_hits);
+        let obs_srv = Arc::clone(&obs_hits);
+
+        let mut routes = routes_from_ssr_bundle(&tw_ssr);
+        routes.insert(
+            "/".to_owned(),
+            ("text/html; charset=utf-8".to_owned(), html_str.into_bytes()),
+        );
+        routes.insert(
+            "/prerender".to_owned(),
+            (
+                "text/html; charset=utf-8".to_owned(),
+                prerender_html.into_bytes(),
+            ),
+        );
+        let srv = spawn_f6_http_server(routes, tw_ssr.csp.clone(), move |method, path, _body| {
+            if method == "POST" && path == "/api/w1" {
+                w1_srv.fetch_add(1, Ordering::SeqCst);
+                Some((
+                    "application/json",
+                    json!({ "val": "csr-a" }).to_string().into_bytes(),
+                ))
+            } else if method == "POST" && path == "/api/w2" {
+                w2_srv.fetch_add(1, Ordering::SeqCst);
+                Some((
+                    "application/json",
+                    json!({ "val": "csr-b" }).to_string().into_bytes(),
+                ))
+            } else if method == "POST" && path == "/api/obs" {
+                obs_srv.fetch_add(1, Ordering::SeqCst);
+                Some((
+                    "application/json",
+                    json!({ "tag": "csr-obs" }).to_string().into_bytes(),
+                ))
+            } else {
+                None
+            }
+        });
+
+        browser.navigate_and_wait(
+            &format!("{}/", srv.origin()),
+            "Boolean(document.querySelector('#app[data-wodget-ssr=\"true\"] .f2-obs'))",
+        );
+
+        let opt_b_script = format!(
+            r#"(async () => {{
+                const mod = await import('/dom-shell.mjs');
+                const root = document.getElementById('app');
+                const prefix = {prefix_json};
+                const expectedConsumed = {expected_json};
+
+                // Add unrelated sibling root + broken sibling envelope on same page -> MUST be ignored!
+                const sibRoot = document.createElement('div');
+                sibRoot.dataset.wodgetSsr = 'true';
+                sibRoot.dataset.wodgetDomPrefix = 'unrelated-pa-sibling';
+                document.body.appendChild(sibRoot);
+                const sibBad = document.createElement('script');
+                sibBad.type = 'application/json';
+                sibBad.setAttribute('data-wodget-replay', 'a0');
+                sibBad.setAttribute('data-wodget-prefix', 'unrelated-pa-sibling');
+                sibBad.textContent = '{{broken sibling envelope';
+                document.body.appendChild(sibBad);
+
+                const origEnvs = Array.from(
+                    document.querySelectorAll(`script[data-wodget-replay][data-wodget-prefix="${{prefix}}"]`)
+                ).map((s) => ({{ tag: s.getAttribute('data-wodget-replay'), text: s.textContent }}));
+
+                const setEnvs = (list) => {{
+                    for (const s of document.querySelectorAll(`script[data-wodget-replay][data-wodget-prefix="${{prefix}}"]`)) {{
+                        s.remove();
+                    }}
+                    for (const item of list) {{
+                        const el = document.createElement('script');
+                        el.type = 'application/json';
+                        el.setAttribute('data-wodget-replay', item.tag);
+                        el.setAttribute('data-wodget-prefix', prefix);
+                        el.textContent = item.text;
+                        document.body.appendChild(el);
+                    }}
+                }};
+
+                const testReject = async (label, mutate) => {{
+                    const copy = origEnvs.map((e) => ({{ ...e }}));
+                    mutate(copy);
+                    setEnvs(copy);
+                    let cbCalls = 0;
+                    let errMsg = null;
+                    try {{
+                        await mod.mount(root, {{
+                            config: './manifest.json',
+                            confirmReplay: () => {{ cbCalls += 1; return true; }},
+                        }});
+                    }} catch (e) {{
+                        errMsg = String(e && e.message || e);
+                    }}
+                    return {{ label, cbCalls, errMsg }};
+                }};
+
+                const badJson = await testReject('malformed_json', (c) => {{ c[0].text = '{{broken'; }});
+                const badActorIdx = await testReject('mismatched_actor_idx', (c) => {{
+                    const obj = JSON.parse(c[0].text);
+                    obj.actor_idx = 99;
+                    c[0].text = JSON.stringify(obj);
+                }});
+                const badActorName = await testReject('mismatched_actor_name', (c) => {{
+                    const obj = JSON.parse(c[0].text);
+                    obj.actor_name = 'imposter_actor';
+                    c[0].text = JSON.stringify(obj);
+                }});
+                const dupEnv = await testReject('duplicate_envelope', (c) => {{
+                    c.push({{ ...c[0] }});
+                }});
+                const badSchema = await testReject('unsupported_schema', (c) => {{
+                    const obj = JSON.parse(c[0].text);
+                    obj.schema_version = 2;
+                    c[0].text = JSON.stringify(obj);
+                }});
+                const badRow = await testReject('invalid_row', (c) => {{
+                    const obj = JSON.parse(c[2].text);
+                    obj.entries[0] = {{ ...obj.entries[0], unexpected_extra: true }};
+                    c[2].text = JSON.stringify(obj);
+                }});
+
+                // Restore valid per-actor envelopes (with broken sibling STILL present!) -> MUST SUCCEED!
+                const savedSsrNodes = Array.from(root.childNodes, (n) => n.cloneNode(true));
+                setEnvs(origEnvs);
+                let approvedReceipt = null;
+                const handle = await mod.mount(root, {{
+                    config: './manifest.json',
+                    confirmReplay: (r) => {{
+                        approvedReceipt = {{
+                            version: r.version,
+                            prefix: r.prefix,
+                            pending: r.pending,
+                            frozen: Object.isFrozen(r),
+                            consumedFrozen: Object.isFrozen(r.consumed),
+                            consumed: r.consumed.map((x) => ({{ ...x }})),
+                        }};
+                        return true;
+                    }},
+                }});
+                await new Promise((r) => setTimeout(r, 120));
+                const okState = {{
+                    a: root.querySelector('.f2-a')?.textContent,
+                    b: root.querySelector('.f2-b')?.textContent,
+                    obs: root.querySelector('.f2-obs')?.textContent,
+                    stats: handle.getStats(),
+                }};
+                handle.unmount();
+
+                // Ordinary fallback WITHOUT confirmReplay when a2 envelope is corrupted -> recovers cleanly!
+                root.replaceChildren(...savedSsrNodes);
+                delete root.dataset.wodgetHydrated;
+                const brokenForFb = origEnvs.map((e) => ({{ ...e }}));
+                brokenForFb[2].text = '{{corrupt-a2';
+                setEnvs(brokenForFb);
+                const fbHandle = await mod.mount(root, {{ config: './manifest.json' }});
+                const fbDeadline = Date.now() + 5000;
+                while (Date.now() < fbDeadline) {{
+                    if (root.querySelector('.f2-obs')?.textContent === 'csr-obs') break;
+                    await new Promise((r) => setTimeout(r, 25));
+                }}
+                const fbState = {{
+                    obs: root.querySelector('.f2-obs')?.textContent,
+                    stats: fbHandle.getStats(),
+                }};
+                fbHandle.unmount();
+
+                return {{ badJson, badActorIdx, badActorName, dupEnv, badSchema, badRow, approvedReceipt, okState, fbState }};
+            }})()"#,
+            prefix_json = serde_json::to_string(&dom_prefix).unwrap(),
+            expected_json = serde_json::to_string(&expected_consumed).unwrap(),
+        );
+
+        let res_b = browser
+            .cdp
+            .eval_promise(&opt_b_script)
+            .expect("eval Option B F5/F6");
+
+        for (key, substr) in [
+            ("badJson", "invalid per-actor replay JSON"),
+            ("badActorIdx", "actor_idx mismatch"),
+            ("badActorName", "actor_name mismatch"),
+            ("dupEnv", "duplicate per-actor replay envelope"),
+            ("badSchema", "unsupported per-actor replay schema_version"),
+            ("badRow", "unsupported field"),
+        ] {
+            assert_eq!(res_b[key]["cbCalls"], json!(0), "{mode} {key}: {res_b}");
+            assert!(
+                res_b[key]["errMsg"].as_str().unwrap_or("").contains(substr),
+                "{mode} {key}: expected `{substr}` in {}",
+                res_b[key]["errMsg"]
+            );
+        }
+
+        let ar = &res_b["approvedReceipt"];
+        assert_eq!(ar["version"], json!(1), "{mode}: {ar}");
+        assert_eq!(ar["prefix"], json!(dom_prefix), "{mode}: {ar}");
+        assert_eq!(ar["pending"], json!(0), "{mode}: {ar}");
+        assert_eq!(ar["frozen"], json!(true), "{mode}: {ar}");
+        assert_eq!(ar["consumedFrozen"], json!(true), "{mode}: {ar}");
+        assert_eq!(
+            ar["consumed"],
+            Value::Array(expected_consumed.clone()),
+            "{mode}: Option B two-writer receipt.consumed must match AsyncSsrOutput::replay_batch"
+        );
+        // Verify both writer_a and writer_b store updates share tx_id=1 with distinct relay_batch
+        let consumed_arr = ar["consumed"].as_array().unwrap();
+        let store_updates: Vec<&Value> = consumed_arr
+            .iter()
+            .filter(|e| e["kind"] == "store_update")
+            .collect();
+        assert_eq!(store_updates.len(), 2, "{mode}: {consumed_arr:?}");
+        assert_eq!(store_updates[0]["tx_id"], json!(1), "{mode}");
+        assert_eq!(store_updates[1]["tx_id"], json!(1), "{mode}");
+        assert_ne!(
+            store_updates[0]["relay_batch"], store_updates[1]["relay_batch"],
+            "{mode}"
+        );
+
+        assert_eq!(res_b["okState"]["a"], json!(val_a), "{mode}");
+        assert_eq!(res_b["okState"]["b"], json!(val_b), "{mode}");
+        assert_eq!(
+            res_b["okState"]["obs"],
+            json!(format!("obs-{val_a}-{val_b}")),
+            "{mode}"
+        );
+        assert_eq!(res_b["okState"]["stats"]["hydrated"], json!(true), "{mode}");
+        assert_eq!(
+            res_b["okState"]["stats"]["hydrationFallback"],
+            json!(false),
+            "{mode}"
+        );
+
+        // Ordinary fallback succeeded for corrupted a2 while writers a0/a1 stayed hydrated (zero refetch!)
+        assert_eq!(res_b["fbState"]["obs"], json!("csr-obs"), "{mode}");
+        assert_eq!(
+            res_b["fbState"]["stats"]["hydrationFallback"],
+            json!(true),
+            "{mode}"
+        );
+        assert_eq!(w1_hits.load(Ordering::SeqCst), 0, "{mode}");
+        assert_eq!(w2_hits.load(Ordering::SeqCst), 0, "{mode}");
+        assert!(
+            obs_hits.load(Ordering::SeqCst) >= 1,
+            "{mode}: fallback actor a2 must fetch /api/obs"
+        );
+
+        // Sparse prerender acceptance in Option B
+        browser.navigate_and_wait(
+            &format!("{}/prerender", srv.origin()),
+            "Boolean(document.querySelector('#app[data-wodget-ssr=\"true\"]'))",
+        );
+        let pre_b = browser
+            .cdp
+            .eval_promise(
+                r#"(async () => {
+                    const mod = await import('/dom-shell.mjs');
+                    const root = document.getElementById('app');
+                    let rec = null;
+                    const h = await mod.mount(root, {
+                        config: './manifest.json',
+                        confirmReplay: (r) => {
+                            rec = { version: r.version, pending: r.pending, consumedLen: r.consumed.length };
+                            return true;
+                        },
+                    });
+                    const st = h.getStats();
+                    h.unmount();
+                    return { rec, st };
+                })()"#,
+            )
+            .expect("eval Option B sparse prerender");
+        assert_eq!(pre_b["rec"]["version"], json!(1), "{mode}: {pre_b}");
+        assert_eq!(pre_b["rec"]["consumedLen"], json!(0), "{mode}: {pre_b}");
+        assert_eq!(pre_b["rec"]["pending"], json!(3), "{mode}: {pre_b}");
+        assert_eq!(pre_b["st"]["hydrated"], json!(true), "{mode}: {pre_b}");
+    }
+
+    let _ = fs::remove_dir_all(&runtime_dir);
 }

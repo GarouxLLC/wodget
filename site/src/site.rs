@@ -639,6 +639,18 @@ const GUIDE: &[Chapter] = &[
         summary: "What the compiler checks, what a flow contract states, and what stays with the host and the server.",
     },
     Chapter {
+        source: "docs/developers/ssr-and-aot.md",
+        output: "docs/ssr-and-aot.html",
+        nav: "SSR and AOT compilation",
+        summary: "Per-actor WASM linear-memory isolation, static layout slots, streaming HTML SSR, strict hydration receipts, and the AOT roadmap.",
+    },
+    Chapter {
+        source: "docs/developers/formal-verification.md",
+        output: "docs/formal-verification.html",
+        nav: "Formal models and proofs",
+        summary: "Verification goals, the four Verus formal models (854 obligations across FG, FM, AI, FL/FS), unproved premises, and Stage 6-7 plans.",
+    },
+    Chapter {
         source: "docs/developers/building.md",
         output: "docs/building.html",
         nav: "Build, test and integrate",
@@ -1671,7 +1683,7 @@ impl Builder<'_> {
         let markdown_of = |output: &str| output.replace(".html", ".md");
         let mut files = Vec::new();
         let mut index = format!(
-            "# Wodget\n\n> Wodget {} is a typed UI language that AI agents can write in while the security impact of their code stays bounded. The source requests capabilities; a separately approved policy grants them; an optional flow contract states where data must not go. The Rust compiler checks types and capability policy before emitting HTML, CSS and JavaScript, and checks flow contracts via `check --flow-contract=FILE`. The flow-contract graph checker (`FG-01..04`) and an actor-fetch reference model (`FM-01..03`) have scoped Verus proofs; the runtime corollary (`FM-JS`) applies only to confined SES embed profiles under unproved premises `F-A1..F-A6`, and graph lowering, emitted JavaScript, and the runtime are tested rather than proved.\n\n## Developer guide\n\nRead in order. Each link is the chapter's Markdown.\n\n",
+            "# Wodget\n\n> Wodget {} is a typed UI language that AI agents can write in while the security impact of their code stays bounded. The source requests capabilities; a separately approved policy grants them; an optional flow contract states where data must not go. The Rust compiler checks types, capabilities, and flow contracts (`--flow-contract=FILE`) before emitting per-actor isolated WebAssembly bundles (`compile-wasm`, with optional `--enable-ssr` streaming HTML SSR and strict `confirmReplay` hydration receipts) or legacy JS/SES bundles. Four scoped Verus formal families are verified in CI (854 obligations across `FG-01..07`, `FM-01..08`, `AI-02..06`, `FL-01..03`, and `FS-01`); guarantees remain conditional on explicit unproved premises (`W-A1..W-A5`, `F-A1..F-A6`, `L-A1..L-A3`), and the browser, WASM engine, Rust-to-WASM compiler, and thin DOM shell remain outside formal scope.\n\n## Developer guide\n\nRead in order. Each link is the chapter's Markdown.\n\n",
             self.catalog.version
         );
         let mut full = format!(

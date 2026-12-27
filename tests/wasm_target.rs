@@ -2482,11 +2482,11 @@ app "WIR v5 TypeSpec & AssetBase" {
     assert!(
         shell_code.contains("resolveResourceUrl(overrideWasm, assetBase, allowedAssetOrigins)")
     );
-    assert!(shell_code.contains("const actorWasmRef = hostEnv.actorWasm || runtimeRefs.actor_wasm || './actor_wasm_runtime.wasm';"));
+    assert!(shell_code.contains("const actorWasmRef = snapHostActorWasm || runtimeRefs.actor_wasm || './actor_wasm_runtime.wasm';"));
     assert!(shell_code.contains(
         "const actorSrc = resolveResourceUrl(actorWasmRef, assetBase, allowedAssetOrigins);"
     ));
-    assert!(shell_code.contains("resolveResourceUrl(hostEnv.brokerWasm || runtimeRefs.broker_wasm || './fetch_broker_wasm.wasm', assetBase, allowedAssetOrigins)"));
+    assert!(shell_code.contains("resolveResourceUrl(snapHostBrokerWasm || runtimeRefs.broker_wasm || './fetch_broker_wasm.wasm', assetBase, allowedAssetOrigins)"));
     assert!(shell_code.contains("resolveResourceUrl(capUrl, assetBase, allowedAssetOrigins)"));
 }
 
@@ -17680,7 +17680,7 @@ fn dom_shell_round4_audit_remediation_guards_path_smuggling_external_link_base_a
         .find("function clearSwapTemplates(domPrefix)")
         .expect("clearSwapTemplates");
     let clear_swap_end = shell[clear_swap_start..]
-        .find("function collectReplayEntries(domPrefix)")
+        .find("function collectReplayEntries(domPrefix, preIndexedScripts = null)")
         .expect("end of clearSwapTemplates");
     let clear_swap_fn = &shell[clear_swap_start..clear_swap_start + clear_swap_end];
     assert!(
@@ -17935,4 +17935,82 @@ fn dom_shell_delegates_neutral_response_evaluation_to_unified_broker_and_passes_
         minified.contains("broker_evaluate_neutral_response"),
         "minified dom-shell.mjs must retain broker_evaluate_neutral_response export call"
     );
+}
+
+#[test]
+fn non_ssr_cli_bundle_rejects_confirm_replay_at_mount_entry_before_load_or_csr() {
+    let source = r#"
+app "F1NonSsrCli" {
+  layout shell;
+  actor counter {
+    state count: number = 0;
+    action inc() { set count = count + 1; }
+    view {
+      <button on:click={inc}>"Count: " {count}</button>
+    }
+  }
+}
+"#;
+    let policy_json = r#"{
+  "schema_version": 3,
+  "data": {},
+  "capabilities": {},
+  "actors": {
+    "counter": { "reads": [], "uses": [] }
+  }
+}"#;
+    let policy: WodgetPolicy = serde_json::from_str(policy_json).expect("parse policy");
+
+    for (per_actor, minify) in [(true, false), (true, true), (false, false), (false, true)] {
+        let opts = WasmEmitOptions {
+            per_actor_isolation: per_actor,
+            minify_js: minify,
+            ..WasmEmitOptions::default()
+        };
+        let bundle = compile_wasm(source, &policy, Profile::Uix1, &opts)
+            .expect("compile ordinary non-SSR WASM bundle");
+        assert!(
+            !bundle.manifest.dom_shell_features.has_hydration,
+            "ordinary non-SSR CLI bundle must have has_hydration=false"
+        );
+        let shell = &bundle.dom_shell_mjs;
+        let allocator = oxc_allocator::Allocator::default();
+        let parsed =
+            oxc_parser::Parser::new(&allocator, shell, oxc_span::SourceType::mjs()).parse();
+        assert!(
+            parsed.errors.is_empty(),
+            "non-SSR CLI bundle dom-shell.mjs failed ES module parse (per_actor={per_actor}, minify={minify}): {:?}",
+            parsed.errors
+        );
+        assert!(
+            shell.contains("SSR confirmReplay must be a function")
+                && shell.contains("SSR hydration unavailable"),
+            "non-SSR CLI bundle must enforce F1 confirmReplay validation & rejection (per_actor={per_actor}, minify={minify})"
+        );
+        if !minify {
+            let cap_pos = shell
+                .find("const rawConfirmReplay = hostEnv ? hostEnv.confirmReplay : undefined;")
+                .expect("capture confirmReplay once");
+            let type_pos = shell
+                .find("throw new TypeError('SSR confirmReplay must be a function');")
+                .expect("reject malformed confirmReplay");
+            let reject_pos = shell
+                .find("if (confirmReplay) throw new Error('SSR hydration unavailable');")
+                .expect("reject non-SSR confirmReplay");
+            let config_pos = shell.find("await loadConfig(").expect("loadConfig");
+            let csr_pos = shell.find("mountCsrFresh();").expect("mountCsrFresh");
+            assert!(
+                cap_pos < type_pos
+                    && type_pos < reject_pos
+                    && reject_pos < config_pos
+                    && config_pos < csr_pos,
+                "F1 non-SSR rejection must happen before loadConfig, WASM fetch, and mountCsrFresh (per_actor={per_actor})"
+            );
+            assert_eq!(
+                shell.matches("hostEnv.confirmReplay").count(),
+                1,
+                "hostEnv.confirmReplay must be read exactly once at mount entry"
+            );
+        }
+    }
 }

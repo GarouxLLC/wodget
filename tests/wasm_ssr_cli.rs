@@ -9,6 +9,8 @@ use std::{
     process::Command,
     time::{SystemTime, UNIX_EPOCH},
 };
+#[cfg(windows)]
+use wodget::wasm::read_generation_state;
 use wodget::wasm::{ActorIsolationMode, RuntimeRefs, WasmManifest};
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -1084,4 +1086,232 @@ fn cli_compile_wasm_runtime_dir_rejects_malformed_wasm_without_touching_live_bun
 
     fs::remove_dir_all(out).unwrap();
     fs::remove_dir_all(bad_rt).unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn f4_cli_windows_contention_warns_persists_pending_cleanup_and_retries_safely() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let run_cli = |args: &[&str], out_dir: &PathBuf| {
+        Command::new(env!("CARGO_BIN_EXE_wodget"))
+            .args(args)
+            .arg(out_dir)
+            .output()
+            .unwrap()
+    };
+
+    // Case 1: Shared -> Isolated while `app.wir` is held with FILE_SHARE_READ only (no delete share)
+    // -> exit 0, visible stderr warning naming `app.wir` & recovery instructions, new isolated
+    // generation active, `state.json` records pending cleanup -> release lock -> identical unchanged
+    // rebuild in a fresh CLI process deletes root `app.wir` while preserving retained shared snapshot!
+    let out1 = unique_temp_dir("f4-win-retry");
+    let seed = run_cli(
+        &[
+            "--no-per-actor-isolation",
+            "compile-wasm",
+            "examples/hello-world/app.wodget",
+            "examples/hello-world/policy.json",
+        ],
+        &out1,
+    );
+    assert!(
+        seed.status.success(),
+        "initial shared compile-wasm failed: {}",
+        String::from_utf8_lossy(&seed.stderr)
+    );
+    let shared_state = read_generation_state(&out1).unwrap().unwrap();
+    let shared_gen_id = shared_state.active_generation.clone();
+    let app_wir_path = out1.join("app.wir");
+    let orig_app_wir = fs::read(&app_wir_path).unwrap();
+    let orig_app_wir_sha = sha256_hex(&orig_app_wir);
+
+    {
+        let _lock_app_wir = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1) // FILE_SHARE_READ only (forbids delete)
+            .open(&app_wir_path)
+            .unwrap();
+
+        let switch_iso = run_cli(
+            &[
+                "compile-wasm",
+                "examples/hello-world/app.wodget",
+                "examples/hello-world/policy.json",
+            ],
+            &out1,
+        );
+        assert!(
+            switch_iso.status.success(),
+            "post-commit cleanup contention must still exit 0: {}",
+            String::from_utf8_lossy(&switch_iso.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&switch_iso.stderr);
+        assert!(
+            stderr.contains("app.wir"),
+            "CLI stderr must warn about locked stale `app.wir`: {stderr}"
+        );
+        assert!(
+            stderr.contains("recovery:"),
+            "CLI stderr must include recovery instructions: {stderr}"
+        );
+        let live_manifest: WasmManifest =
+            serde_json::from_str(&fs::read_to_string(out1.join("manifest.json")).unwrap()).unwrap();
+        assert_eq!(
+            live_manifest.actor_isolation,
+            Some(ActorIsolationMode::PerActor)
+        );
+        assert!(out1.join("actor-0.wir").is_file());
+        assert!(app_wir_path.is_file());
+
+        let pending_state = read_generation_state(&out1).unwrap().unwrap();
+        assert_eq!(pending_state.pending_cleanup.len(), 1);
+        assert_eq!(pending_state.pending_cleanup[0].path, "app.wir");
+        assert_eq!(pending_state.pending_cleanup[0].sha256, orig_app_wir_sha);
+        assert_eq!(pending_state.pending_cleanup[0].bytes, orig_app_wir.len());
+    }
+
+    // Lock released: identical unchanged rebuild in a fresh CLI process must prune root `app.wir`!
+    let unchanged_retry = run_cli(
+        &[
+            "compile-wasm",
+            "examples/hello-world/app.wodget",
+            "examples/hello-world/policy.json",
+        ],
+        &out1,
+    );
+    assert!(unchanged_retry.status.success());
+    let retry_stderr = String::from_utf8_lossy(&unchanged_retry.stderr);
+    assert!(
+        !retry_stderr.contains("app.wir"),
+        "clean retry should emit zero app.wir cleanup warnings: {retry_stderr}"
+    );
+    assert!(
+        !app_wir_path.exists(),
+        "fresh unchanged CLI rebuild must finish pruning stale root app.wir"
+    );
+    let cleaned_state = read_generation_state(&out1).unwrap().unwrap();
+    assert!(cleaned_state.pending_cleanup.is_empty());
+    assert!(
+        wodget::wasm::read_generation_entry(&out1, &shared_gen_id, "app.wir", 4 * 1024 * 1024)
+            .unwrap()
+            .is_some(),
+        "older retained shared generation snapshot must keep its own immutable app.wir"
+    );
+
+    // Case 2: User replaces stale `app.wir` before retry -> fresh unchanged rebuild MUST preserve it!
+    let out2 = unique_temp_dir("f4-win-user-replace");
+    assert!(
+        run_cli(
+            &[
+                "--no-per-actor-isolation",
+                "compile-wasm-embed",
+                "examples/hello-world/app.wodget",
+                "examples/hello-world/policy.json",
+            ],
+            &out2,
+        )
+        .status
+        .success()
+    );
+    {
+        let _lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(out2.join("app.wir"))
+            .unwrap();
+        let res = run_cli(
+            &[
+                "compile-wasm-embed",
+                "examples/hello-world/app.wodget",
+                "examples/hello-world/policy.json",
+            ],
+            &out2,
+        );
+        assert!(res.status.success());
+        assert!(String::from_utf8_lossy(&res.stderr).contains("app.wir"));
+    }
+    fs::write(out2.join("app.wir"), b"USER_CUSTOM_REPLACEMENT_BYTES").unwrap();
+    let retry_user = run_cli(
+        &[
+            "compile-wasm-embed",
+            "examples/hello-world/app.wodget",
+            "examples/hello-world/policy.json",
+        ],
+        &out2,
+    );
+    assert!(retry_user.status.success());
+    assert_eq!(
+        fs::read(out2.join("app.wir")).unwrap(),
+        b"USER_CUSTOM_REPLACEMENT_BYTES",
+        "user-replaced app.wir must be preserved on unchanged CLI rebuild"
+    );
+    assert!(
+        read_generation_state(&out2)
+            .unwrap()
+            .unwrap()
+            .pending_cleanup
+            .is_empty()
+    );
+
+    // Case 3: Newly referenced `app.wir` (switching back to shared) MUST be preserved!
+    let out3 = unique_temp_dir("f4-win-re-ref");
+    assert!(
+        run_cli(
+            &[
+                "--target=wasm",
+                "--no-per-actor-isolation",
+                "compile",
+                "examples/hello-world/app.wodget",
+                "examples/hello-world/policy.json",
+            ],
+            &out3,
+        )
+        .status
+        .success()
+    );
+    {
+        let _lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(out3.join("app.wir"))
+            .unwrap();
+        let res = run_cli(
+            &[
+                "--target=wasm",
+                "compile",
+                "examples/hello-world/app.wodget",
+                "examples/hello-world/policy.json",
+            ],
+            &out3,
+        );
+        assert!(res.status.success());
+        assert!(String::from_utf8_lossy(&res.stderr).contains("app.wir"));
+    }
+    let back_shared = run_cli(
+        &[
+            "--target=wasm",
+            "--no-per-actor-isolation",
+            "compile",
+            "examples/hello-world/app.wodget",
+            "examples/hello-world/policy.json",
+        ],
+        &out3,
+    );
+    assert!(back_shared.status.success());
+    assert!(
+        out3.join("app.wir").is_file(),
+        "app.wir must be preserved when switching back to shared mode"
+    );
+    assert!(
+        read_generation_state(&out3)
+            .unwrap()
+            .unwrap()
+            .pending_cleanup
+            .is_empty()
+    );
+
+    let _ = fs::remove_dir_all(out1);
+    let _ = fs::remove_dir_all(out2);
+    let _ = fs::remove_dir_all(out3);
 }

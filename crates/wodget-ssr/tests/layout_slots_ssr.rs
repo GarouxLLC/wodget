@@ -1332,6 +1332,7 @@ fn p8_actor_modules_validation_and_http_allowlist() {
         needs_wir: true,
         wir: None,
         headless: false,
+        required_capabilities: None,
     }]);
     valid.manifest.artifacts.insert(
         "actors/chrome.wasm".to_owned(),
@@ -1853,6 +1854,7 @@ fn p1_4_actor_modules_zero_actor_count_wir_suffix_header_and_digest_checks() {
             needs_wir: true,
             wir: Some("./actors/chrome.wir".to_owned()),
             headless: false,
+            required_capabilities: None,
         }]);
         wasm.manifest.artifacts.insert(
             "actors/chrome.wasm".to_owned(),

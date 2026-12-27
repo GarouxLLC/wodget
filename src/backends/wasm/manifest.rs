@@ -37,6 +37,39 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 /// Schema version for `manifest.json` emitted by the first-class WASM backend.
 pub const MANIFEST_SCHEMA_VERSION: u32 = 1;
 
+/// Actor capability bitflags matching `actor-wasm-runtime/src/ir_bin.rs` and
+/// `dom_shell/core.rs`.
+pub const ACTOR_CAP_NEEDS_WIR: u32 = 1 << 0;
+pub const ACTOR_CAP_SSR_HTML: u32 = 1 << 1;
+pub const ACTOR_CAP_HYDRATE: u32 = 1 << 2;
+pub const ACTOR_CAP_DOC_ENGINE: u32 = 1 << 3;
+pub const ACTOR_CAP_ISOLATED_BIND: u32 = 1 << 4;
+
+/// Computes the exact runtime capability bitmask required for an actor or
+/// shared bundle, matching both compiler static validation and `dom-shell.mjs`
+/// runtime admission.
+pub const fn compute_required_capabilities(
+    needs_wir: bool,
+    enable_ssr: bool,
+    needs_doc_engine: bool,
+    per_actor_isolation: bool,
+) -> u32 {
+    let mut caps = 0u32;
+    if needs_wir {
+        caps |= ACTOR_CAP_NEEDS_WIR;
+    }
+    if enable_ssr {
+        caps |= ACTOR_CAP_HYDRATE;
+    }
+    if needs_doc_engine {
+        caps |= ACTOR_CAP_DOC_ENGINE;
+    }
+    if per_actor_isolation {
+        caps |= ACTOR_CAP_ISOLATED_BIND;
+    }
+    caps
+}
+
 pub const ORIGIN_NONE: usize = 0;
 pub const ORIGIN_SAME: usize = 1;
 pub const ACTOR_DEFAULT: usize = 1;
@@ -175,6 +208,8 @@ pub struct ActorModuleRef {
     pub wir: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub headless: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_capabilities: Option<u32>,
 }
 
 /// Named actor surface binding recorded in `manifest.json`.
@@ -557,11 +592,15 @@ pub struct WasmManifest {
     pub wir_version: u32,
     pub runtime_profile: String,
     pub needs_doc_engine: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_capabilities: Option<u32>,
     pub dom_shell_features: DomShellFeatures,
     pub ses_required: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_digest: Option<String>,
     pub artifacts: BTreeMap<String, ArtifactDigest>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub published_files: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub assets: BTreeMap<String, crate::assets::bundle::AssetEntry>,
     pub runtime: RuntimeRefs,
@@ -3981,10 +4020,28 @@ fn collect_fn_doc_edges<'a>(
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static DOC_ENGINE_INDEX_BUILD_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_doc_engine_index_build_count() {
+    DOC_ENGINE_INDEX_BUILD_COUNT.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn doc_engine_index_build_count() -> usize {
+    DOC_ENGINE_INDEX_BUILD_COUNT.with(std::cell::Cell::get)
+}
+
 impl<'a> DocEngineIndex<'a> {
     /// Pre-indexes global host operations, declared operations, and pure helper
     /// function call reachability once for a checked program.
     pub fn new(checked: &'a Checked<'_>, derived: &'a DerivedBroker) -> Self {
+        #[cfg(test)]
+        DOC_ENGINE_INDEX_BUILD_COUNT.with(|c| c.set(c.get() + 1));
+
         let mut doc_engine_host_ops = HashSet::new();
         let mut doc_engine_ops = HashSet::new();
         #[cfg(test)]
@@ -4461,10 +4518,13 @@ pub fn build_manifest(
             .ok()
             .and_then(|bytes| wir_version_from_bytes(&bytes)),
     };
+    let doc_index = DocEngineIndex::new(checked, derived);
     build_manifest_checked(
         None,
         checked,
         derived,
+        &doc_index,
+        None,
         dom_shell_features,
         artifacts,
         runtime,
@@ -4654,6 +4714,8 @@ pub(crate) fn build_manifest_checked(
     provider_checked: Option<&ProviderChecked<'_>>,
     checked: &Checked<'_>,
     derived: &DerivedBroker,
+    doc_index: &DocEngineIndex<'_>,
+    precomputed_any_actor_needs_doc: Option<bool>,
     dom_shell_features: DomShellFeatures,
     artifacts: BTreeMap<String, ArtifactDigest>,
     runtime: RuntimeRefs,
@@ -4720,6 +4782,45 @@ pub(crate) fn build_manifest_checked(
     let layout_tree = lower_layout_nodes(&checked.program.layout_nodes);
     let layout_html = (!layout_tree.is_empty()).then(|| render_layout_html(&layout_tree));
 
+    let any_actor_needs_doc = precomputed_any_actor_needs_doc.unwrap_or_else(|| {
+        (0..checked.ir.actors.len())
+            .any(|idx| doc_index.actor_needs_doc_engine(checked, derived, idx))
+    });
+    let needs_doc_engine = dom_shell_features.needs_doc_engine() || any_actor_needs_doc;
+    let enable_ssr = dom_shell_features.has_hydration || runtime.stream_swap.is_some();
+    let required_capabilities = match actor_isolation {
+        ActorIsolationMode::PerActor => {
+            let needs_wir = runtime
+                .actor_modules
+                .as_ref()
+                .map(|mods| mods.iter().any(|m| m.needs_wir))
+                .unwrap_or(true);
+            Some(compute_required_capabilities(
+                needs_wir,
+                enable_ssr,
+                needs_doc_engine,
+                true,
+            ))
+        }
+        ActorIsolationMode::Shared => Some(compute_required_capabilities(
+            runtime.wir.is_some(),
+            enable_ssr,
+            needs_doc_engine,
+            false,
+        )),
+        ActorIsolationMode::NotApplicable => Some(compute_required_capabilities(
+            true,
+            enable_ssr,
+            needs_doc_engine,
+            false,
+        )),
+    };
+    let runtime_profile = if needs_doc_engine {
+        "full".to_owned()
+    } else {
+        dom_shell_features.runtime_profile().to_owned()
+    };
+
     WasmManifest {
         schema_version: MANIFEST_SCHEMA_VERSION,
         target: if embed {
@@ -4740,12 +4841,14 @@ pub(crate) fn build_manifest_checked(
             super::ValueProfile::Bounded => WIR_VERSION,
             super::ValueProfile::Complete => super::ir_encode::WIR_PROFILE_VERSION,
         }),
-        runtime_profile: dom_shell_features.runtime_profile().to_owned(),
-        needs_doc_engine: dom_shell_features.needs_doc_engine(),
+        runtime_profile,
+        needs_doc_engine,
+        required_capabilities,
         dom_shell_features,
         ses_required: false,
         approval_digest: checked.neutral.as_ref().map(|n| n.approval_digest.clone()),
         artifacts,
+        published_files: Vec::new(),
         assets,
         runtime,
         fetch_profile,

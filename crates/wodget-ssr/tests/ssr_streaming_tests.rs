@@ -723,6 +723,7 @@ fn option_b_precaution_p1_streams_without_wir_or_load_program() {
     bundle.manifest.runtime.wir = None;
     bundle.manifest.runtime.actor_wasm = "./app.wasm".to_owned();
     bundle.manifest.artifacts.remove("app.wir");
+    bundle.manifest.published_files.retain(|f| f != "app.wir");
     bundle.manifest_json = serde_json::to_string_pretty(&bundle.manifest).unwrap();
     bundle.wir_bytes = None;
 

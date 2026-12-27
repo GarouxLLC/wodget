@@ -270,8 +270,15 @@ fn crm_fixture_requires_same_origin_bounded_json_posts() {
         write!(stream,"POST /demo-api/list_companies HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{headers}\r\n{body}").unwrap();
         let mut response = String::new();
         if let Err(error) = stream.read_to_string(&mut response) {
-            // Windows may reset a rejected connection with unread request bytes.
-            assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
+            // Windows may reset or abort a rejected connection with unread request bytes.
+            assert!(
+                matches!(
+                    error.kind(),
+                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+                ),
+                "unexpected read error kind: {:?}",
+                error.kind()
+            );
             assert!(
                 response.contains("\r\n\r\n"),
                 "reset before an HTTP response"

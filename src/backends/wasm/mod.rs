@@ -18,8 +18,19 @@ pub mod ir_encode;
 pub mod manifest;
 
 pub use bundle::{
-    WasmBundle, WasmEmitOptions, emit_bundle, emit_bundle_with_approval, emit_css, emit_index_html,
-    emit_stream_swap_mjs, emit_stream_swap_mjs_with_options, escape_json_for_html_script,
+    BundleReadLock, DEFAULT_PIN_LEASE_TTL_SECS, GENERATION_ARCHIVE_EXT, GENERATION_ARCHIVE_MAGIC,
+    GENERATION_PINS_DIR_NAME, GENERATION_PUBLISH_INTENT_FILE, GENERATION_STATE_FILE,
+    GENERATION_STATE_SCHEMA_VERSION, GENERATIONS_DIR_NAME, GenerationArchive,
+    GenerationArchiveEntry, GenerationArchiveIndex, GenerationState, MAX_PINNED_GENERATIONS,
+    MAX_RETAINED_GENERATIONS, PendingCleanupEntry, PublishOutcome, RecoveryOutcome, WasmBundle,
+    WasmEmitOptions, acquire_bundle_read_lock, active_bundle_root, emit_bundle,
+    emit_bundle_with_approval, emit_css, emit_index_html, emit_stream_swap_mjs,
+    emit_stream_swap_mjs_with_options, escape_json_for_html_script, generation_exists,
+    is_generation_accessible, is_valid_generation_id, list_active_pinned_generations,
+    needs_managed_recovery, open_generation_archive, pin_generation, pin_generation_ms,
+    read_generation_entry, read_generation_state, recover_flat_from_active_generation,
+    recover_managed_bundle, resolve_generation_archive_path, resolve_generation_dir,
+    unpin_generation, verify_generation_archive_integrity,
 };
 pub use dom_shell::DomShellFeatures;
 pub use ir_encode::{
@@ -27,16 +38,17 @@ pub use ir_encode::{
     encode_checked, encode_program, encode_wir,
 };
 pub use manifest::{
-    ActorGrantEntry, ActorIsolationMode, ActorModuleRef, ArtifactDigest, CapabilityBindingEntry,
-    CapabilityManifest, DEFAULT_MAX_RELAY_PASSES, DerivedBroker, FlowContractManifest,
-    HostOpConfig, LayoutManifestNode, MANIFEST_SCHEMA_VERSION, NeutralResponseCompletion,
-    NeutralResponseRule, NeutralStreamLimits, QueryParamSpec, RELAY_KIND_INVALIDATION,
-    RELAY_KIND_STORE, RUNTIME_ABI_VERSION, RUNTIME_CATALOG_SCHEMA_VERSION, RelayFlowEdge,
-    RelayInvalidationEdge, RelayManifest, RelayStoreReadGrant, RelayStoreWriteGrant, RouteRule,
-    RuntimeCatalog, RuntimeCatalogEntry, RuntimeRefs, SurfaceManifestEntry, WasmManifest,
-    WireBodyPlan, WireFieldRule, WireGrant, WireParamMapping, WirePlan, WireRequestPlan,
-    WireResponseRule, actor_needs_doc_engine, derive_broker, derive_broker_with_neutral,
-    derive_relay_manifest, render_layout_html,
+    ACTOR_CAP_DOC_ENGINE, ACTOR_CAP_HYDRATE, ACTOR_CAP_ISOLATED_BIND, ACTOR_CAP_NEEDS_WIR,
+    ACTOR_CAP_SSR_HTML, ActorGrantEntry, ActorIsolationMode, ActorModuleRef, ArtifactDigest,
+    CapabilityBindingEntry, CapabilityManifest, DEFAULT_MAX_RELAY_PASSES, DerivedBroker,
+    FlowContractManifest, HostOpConfig, LayoutManifestNode, MANIFEST_SCHEMA_VERSION,
+    NeutralResponseCompletion, NeutralResponseRule, NeutralStreamLimits, QueryParamSpec,
+    RELAY_KIND_INVALIDATION, RELAY_KIND_STORE, RUNTIME_ABI_VERSION, RUNTIME_CATALOG_SCHEMA_VERSION,
+    RelayFlowEdge, RelayInvalidationEdge, RelayManifest, RelayStoreReadGrant, RelayStoreWriteGrant,
+    RouteRule, RuntimeCatalog, RuntimeCatalogEntry, RuntimeRefs, SurfaceManifestEntry,
+    WasmManifest, WireBodyPlan, WireFieldRule, WireGrant, WireParamMapping, WirePlan,
+    WireRequestPlan, WireResponseRule, actor_needs_doc_engine, compute_required_capabilities,
+    derive_broker, derive_broker_with_neutral, derive_relay_manifest, render_layout_html,
 };
 
 use crate::{
@@ -293,6 +305,7 @@ pub fn compile_wasm_neutral_linked_with_contract(
     bundle
         .extra_text_files
         .insert("modules.json".to_owned(), modules_json);
+    bundle.refresh_published_files();
     bundle.manifest_json =
         serde_json::to_string_pretty(&bundle.manifest).map_err(|e| ContractFailure {
             diagnostic: Diagnostic::new("WASM_MANIFEST", e.to_string(), 0, 0),
@@ -368,6 +381,7 @@ pub fn compile_wasm_linked(
     bundle
         .extra_text_files
         .insert("modules.json".to_owned(), modules_json);
+    bundle.refresh_published_files();
     bundle.manifest_json =
         serde_json::to_string_pretty(&bundle.manifest).map_err(|e| ContractFailure {
             diagnostic: Diagnostic::new("WASM_MANIFEST", e.to_string(), 0, 0),
