@@ -1,0 +1,159 @@
+// Opinionated Local-SVG Charts Library — BarChart Component
+// Rounded gradient bars, optional comparison bars, dashed gridlines, reveal animation.
+module {
+  import {
+    BarItem
+  } from "./types.wodget";
+  import {
+    tone_hex,
+    tone_light,
+    bar_domain_max,
+    build_y_ticks,
+    build_bar_geoms
+  } from "./math.wodget";
+  fn has_comparison(items: list<BarItem>) -> bool = any(items, item => has_value(item.secondary));
+  export component BarChart {
+    prop title: text;
+    prop subtitle: text = "";
+    prop items: list<BarItem>;
+    prop selected_id: text = "";
+    prop unit: text = "";
+    prop primary_label: text = "Current";
+    prop secondary_label: text = "Prior";
+    prop show_values: bool = true;
+    event selected: text;
+    action choose(id: text) {
+      emit selected(id);
+    }
+    action on_key(id: text, key: KeyEvent) {
+      if (key.key == "Enter" || key.key == " ") {
+        emit selected(id);
+      }
+    }
+    view {
+      <article class="wc-card wc-bar-card">
+        <header class="wc-card-header">
+          <div class="wc-card-heading">
+            <h3 class="wc-card-title">{title}</h3>
+            {#if length(subtitle) > 0}
+              <p class="wc-card-subtitle">{subtitle}</p>
+            {/if}
+          </div>
+          {#if has_comparison(items)}
+            <div class="wc-legend-inline" role="group" aria-label="Bar series legend">
+              <span class="wc-legend-item">
+                <span class="wc-swatch wc-swatch-primary"></span>
+                <span>{primary_label}</span>
+              </span>
+              <span class="wc-legend-item">
+                <span class="wc-swatch wc-swatch-secondary"></span>
+                <span>{secondary_label}</span>
+              </span>
+            </div>
+          {/if}
+        </header>
+        <div class="wc-svg-frame">
+          <svg
+            class="wc-svg wc-bar-svg"
+            viewBox="0 0 600 280"
+            preserveAspectRatio="xMidYMid meet"
+            role="img"
+            aria-label={title}
+          >
+            <g class="wc-grid">
+              {#each build_y_ticks(bar_domain_max(items), 232, 26, unit) as tick key tick.id}
+                <line
+                  class="wc-grid-line"
+                  x1="54"
+                  y1={tick.y}
+                  x2="582"
+                  y2={tick.y}
+                  stroke-dasharray="3 4"
+                ></line>
+                <text
+                  class="wc-tick-label"
+                  x="46"
+                  y={tick.y}
+                  text-anchor="end"
+                  dominant-baseline="middle"
+                >{tick.label}</text>
+              {/each}
+              <line class="wc-axis-baseline" x1="54" y1="232" x2="582" y2="232"></line>
+            </g>
+            <g class="wc-bars">
+              {#each build_bar_geoms(items, 54, 526, 232, 26, bar_domain_max(items), unit) as bar key bar.id}
+                <g
+                  class={"wc-bar-group" + (if bar.id == selected_id then " is-selected" else if length(selected_id) > 0 then " is-dimmed" else "")}
+                  role="button"
+                  tabindex="0"
+                  aria-label={bar.label + ": " + bar.value_text}
+                  on:click={choose(bar.id)}
+                  on:keydown={on_key(bar.id, event)}
+                >
+                  <defs>
+                    <linearGradient
+                      id="barGrad"
+                      x1="0%"
+                      y1="0%"
+                      x2="0%"
+                      y2="100%"
+                      gradientUnits="objectBoundingBox"
+                    >
+                      <stop offset="0%" stop-color={tone_light(bar.tone)} stop-opacity="0.98"></stop>
+                      <stop offset="100%" stop-color={tone_hex(bar.tone)} stop-opacity="0.92"></stop>
+                    </linearGradient>
+                    <linearGradient
+                      id="barGradSec"
+                      x1="0%"
+                      y1="0%"
+                      x2="0%"
+                      y2="100%"
+                      gradientUnits="objectBoundingBox"
+                    >
+                      <stop offset="0%" stop-color={tone_hex(bar.tone)} stop-opacity="0.42"></stop>
+                      <stop offset="100%" stop-color={tone_hex(bar.tone)} stop-opacity="0.2"></stop>
+                    </linearGradient>
+                  </defs>
+                  <rect
+                    class="wc-bar-rect"
+                    x={bar.primary_x}
+                    y={bar.primary_y}
+                    width={bar.primary_w}
+                    height={bar.primary_h}
+                    rx="6"
+                    ry="6"
+                    fill="url(#barGrad)"
+                  ></rect>
+                  {#if bar.has_secondary}
+                    <rect
+                      class="wc-bar-rect-sec"
+                      x={bar.secondary_x}
+                      y={bar.secondary_y}
+                      width={bar.secondary_w}
+                      height={bar.secondary_h}
+                      rx="5"
+                      ry="5"
+                      fill="url(#barGradSec)"
+                    ></rect>
+                  {/if}
+                  {#if show_values}
+                    <text
+                      class="wc-bar-value"
+                      x={bar.primary_x + bar.primary_w / 2}
+                      y={bar.value_label_y}
+                      text-anchor="middle"
+                    >{bar.value_text}</text>
+                  {/if}
+                  <text class="wc-axis-label" x={bar.label_x} y="252" text-anchor="middle">{bar.label}</text>
+                  {#if length(bar.subtitle) > 0}
+                    <text class="wc-axis-sublabel" x={bar.label_x} y="267" text-anchor="middle">{bar.subtitle}</text>
+                  {/if}
+                </g>
+              {/each}
+            </g>
+          </svg>
+        </div>
+      </article>
+    }
+  }
+}

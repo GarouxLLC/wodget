@@ -1,0 +1,623 @@
+app "Sankey, Treemap, and Heatmap" {
+  import "../../libraries/themes/tokens.wodget";
+  import "../../libraries/themes/corollary.wodget";
+  layout stage;
+  record SankeyNode {
+    id: text;
+    label: text;
+    value_twh: number;
+    x: number;
+    y: number;
+    w: number;
+    h: number;
+    fill: text;
+  }
+  record SankeyLink {
+    id: text;
+    source: text;
+    target: text;
+    stroke_w: number;
+    path_d: text;
+    stroke: text;
+  }
+  record TreemapTile {
+    id: text;
+    name: text;
+    share_pct: number;
+    yoy_pct: number;
+    x: number;
+    y: number;
+    w: number;
+    h: number;
+    fill: text;
+  }
+  record HeatCell {
+    id: text;
+    row_label: text;
+    col_label: text;
+    value: number;
+    x: number;
+    y: number;
+    fill: text;
+    ink: text;
+  }
+  style {
+    body {
+      margin: 0;
+      background: var(--w-ground);
+      color: var(--w-ink);
+    }
+    .dl-root {
+      min-height: 100vh;
+      background: var(--w-ground);
+      color: var(--w-ink);
+      font-family: var(--w-font);
+      padding: 16px 20px 28px;
+    }
+    .dl-wrap {
+      max-width: 1140px;
+      margin: 0 auto;
+      display: grid;
+      gap: 16px;
+    }
+    .dl-grid-2 {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 16px;
+    }
+    .dl-card {
+      background: var(--w-surface);
+      border: 1px solid var(--w-line);
+      border-radius: var(--w-radius-lg);
+      box-shadow: var(--w-shadow);
+      padding: 16px 18px;
+      display: grid;
+      gap: 10px;
+    }
+    .dl-head {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .dl-title {
+      margin: 0;
+      font-family: var(--w-font-semibold);
+      font-size: 15px;
+      color: var(--w-ink);
+    }
+    .dl-sub {
+      margin: 2px 0 0;
+      font-size: 12.5px;
+      color: var(--w-ink-2);
+    }
+    .dl-badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 3px 9px;
+      border-radius: var(--w-radius-pill);
+      font-size: 11px;
+      font-family: var(--w-font-medium);
+      background: var(--w-accent-bg);
+      color: var(--w-accent-ink);
+      border: 1px solid var(--w-line);
+    }
+    .dl-svg {
+      display: block;
+      width: 100%;
+      height: auto;
+      border-radius: var(--w-radius);
+      background: var(--w-surface-2);
+      border: 1px solid var(--w-line);
+    }
+    .dl-node {
+      cursor: pointer;
+      transition: opacity 150ms ease;
+    }
+    .dl-link {
+      fill: none;
+      transition: opacity 150ms ease;
+    }
+    .dl-dim {
+      opacity: 0.18;
+    }
+    .dl-svg-label {
+      font-size: 11.5px;
+      font-weight: 600;
+      fill: currentColor;
+    }
+    .dl-tile-title {
+      font-size: 12px;
+      font-weight: 700;
+      fill: #ffffff;
+    }
+    .dl-tile-sub {
+      font-size: 11px;
+      fill: #edf0ed;
+    }
+    .dl-heat-axis {
+      font-size: 11px;
+      fill: currentColor;
+    }
+    .dl-heat-val {
+      font-size: 11px;
+      font-weight: 600;
+      text-anchor: middle;
+    }
+    @media (max-width: 860px) {
+      .dl-grid-2 {
+        grid-template-columns: 1fr;
+      }
+    }
+  }
+  fn sankey_link_connected(link: SankeyLink, selected: text) -> bool = selected == "" || link.source == selected || link.target == selected;
+  fn sankey_node_connected(links: list<SankeyLink>, selected: text, node_id: text) -> bool = selected == "" || selected == node_id || any(links, l => (l.source == selected && l.target == node_id) || (l.target == selected && l.source == node_id));
+  actor layouts {
+    state selected_sankey: text = "";
+    state selected_tile: text = "actor-vm";
+    state selected_heat: text = "NA / Q3 (88%)";
+    derive sankey_nodes: list<SankeyNode> = [SankeyNode {
+      id: "src-api",
+      label: "Brokered APIs",
+      value_twh: 120,
+      x: 24,
+      y: 28,
+      w: 18,
+      h: 96,
+      fill: "#12786a"
+    }, SankeyNode {
+      id: "src-local",
+      label: "Local State",
+      value_twh: 80,
+      x: 24,
+      y: 148,
+      w: 18,
+      h: 68,
+      fill: "#2563eb"
+    }, SankeyNode {
+      id: "mid-actor",
+      label: "Actor VM",
+      value_twh: 145,
+      x: 250,
+      y: 24,
+      w: 18,
+      h: 112,
+      fill: "#5a2fd0"
+    }, SankeyNode {
+      id: "mid-layout",
+      label: "Layout WASM",
+      value_twh: 55,
+      x: 250,
+      y: 160,
+      w: 18,
+      h: 58,
+      fill: "#9a7325"
+    }, SankeyNode {
+      id: "dst-svg",
+      label: "Local SVG",
+      value_twh: 110,
+      x: 478,
+      y: 20,
+      w: 18,
+      h: 88,
+      fill: "#12786a"
+    }, SankeyNode {
+      id: "dst-b19",
+      label: "Host Adapters",
+      value_twh: 55,
+      x: 478,
+      y: 126,
+      w: 18,
+      h: 48,
+      fill: "#2563eb"
+    }, SankeyNode {
+      id: "dst-ssr",
+      label: "SSR Stream",
+      value_twh: 35,
+      x: 478,
+      y: 192,
+      w: 18,
+      h: 34,
+      fill: "#3f7a55"
+    }];
+    derive sankey_links: list<SankeyLink> = [SankeyLink {
+      id: "sk1",
+      source: "src-api",
+      target: "mid-actor",
+      stroke_w: 32,
+      path_d: "M 42 62 C 146 62, 146 64, 250 64",
+      stroke: "#12786a"
+    }, SankeyLink {
+      id: "sk2",
+      source: "src-api",
+      target: "mid-layout",
+      stroke_w: 14,
+      path_d: "M 42 110 C 146 110, 146 176, 250 176",
+      stroke: "#12786a"
+    }, SankeyLink {
+      id: "sk3",
+      source: "src-local",
+      target: "mid-actor",
+      stroke_w: 22,
+      path_d: "M 42 172 C 146 172, 146 112, 250 112",
+      stroke: "#2563eb"
+    }, SankeyLink {
+      id: "sk4",
+      source: "src-local",
+      target: "mid-layout",
+      stroke_w: 12,
+      path_d: "M 42 204 C 146 204, 146 204, 250 204",
+      stroke: "#2563eb"
+    }, SankeyLink {
+      id: "sk5",
+      source: "mid-actor",
+      target: "dst-svg",
+      stroke_w: 26,
+      path_d: "M 268 54 C 372 54, 372 48, 478 48",
+      stroke: "#5a2fd0"
+    }, SankeyLink {
+      id: "sk6",
+      source: "mid-actor",
+      target: "dst-b19",
+      stroke_w: 18,
+      path_d: "M 268 92 C 372 92, 372 146, 478 146",
+      stroke: "#5a2fd0"
+    }, SankeyLink {
+      id: "sk7",
+      source: "mid-actor",
+      target: "dst-ssr",
+      stroke_w: 15,
+      path_d: "M 268 122 C 372 122, 372 208, 478 208",
+      stroke: "#5a2fd0"
+    }, SankeyLink {
+      id: "sk8",
+      source: "mid-layout",
+      target: "dst-svg",
+      stroke_w: 18,
+      path_d: "M 268 180 C 372 180, 372 88, 478 88",
+      stroke: "#9a7325"
+    }, SankeyLink {
+      id: "sk9",
+      source: "mid-layout",
+      target: "dst-b19",
+      stroke_w: 7,
+      path_d: "M 268 208 C 372 208, 372 166, 478 166",
+      stroke: "#9a7325"
+    }];
+    derive treemap_tiles: list<TreemapTile> = [TreemapTile {
+      id: "actor-vm",
+      name: "Actor WASM VM",
+      share_pct: 36,
+      yoy_pct: 28,
+      x: 10,
+      y: 10,
+      w: 210,
+      h: 130,
+      fill: "#12786a"
+    }, TreemapTile {
+      id: "svg-layer",
+      name: "Local SVG Charts",
+      share_pct: 24,
+      yoy_pct: 42,
+      x: 228,
+      y: 10,
+      w: 170,
+      h: 130,
+      fill: "#2563eb"
+    }, TreemapTile {
+      id: "fetch-broker",
+      name: "Fetch Broker",
+      share_pct: 16,
+      yoy_pct: 19,
+      x: 406,
+      y: 10,
+      w: 124,
+      h: 130,
+      fill: "#5a2fd0"
+    }, TreemapTile {
+      id: "sankey-cap",
+      name: "Layout WASM",
+      share_pct: 12,
+      yoy_pct: 51,
+      x: 10,
+      y: 148,
+      w: 230,
+      h: 82,
+      fill: "#9a7325"
+    }, TreemapTile {
+      id: "ssr-stream",
+      name: "SSR Streaming",
+      share_pct: 8,
+      yoy_pct: 64,
+      x: 248,
+      y: 148,
+      w: 162,
+      h: 82,
+      fill: "#3f7a55"
+    }, TreemapTile {
+      id: "b19-canvas",
+      name: "Host Adapters",
+      share_pct: 4,
+      yoy_pct: 22,
+      x: 418,
+      y: 148,
+      w: 112,
+      h: 82,
+      fill: "#475569"
+    }];
+    derive heat_cells: list<HeatCell> = [HeatCell {
+      id: "na-q1",
+      row_label: "NA",
+      col_label: "Q1",
+      value: 72,
+      x: 76,
+      y: 34,
+      fill: "#99d5cb",
+      ink: "#1b201b"
+    }, HeatCell {
+      id: "na-q2",
+      row_label: "NA",
+      col_label: "Q2",
+      value: 81,
+      x: 172,
+      y: 34,
+      fill: "#4fb4a4",
+      ink: "#ffffff"
+    }, HeatCell {
+      id: "na-q3",
+      row_label: "NA",
+      col_label: "Q3",
+      value: 88,
+      x: 268,
+      y: 34,
+      fill: "#12786a",
+      ink: "#ffffff"
+    }, HeatCell {
+      id: "na-q4",
+      row_label: "NA",
+      col_label: "Q4",
+      value: 94,
+      x: 364,
+      y: 34,
+      fill: "#0d594f",
+      ink: "#ffffff"
+    }, HeatCell {
+      id: "eu-q1",
+      row_label: "EU",
+      col_label: "Q1",
+      value: 64,
+      x: 76,
+      y: 82,
+      fill: "#bfe4de",
+      ink: "#1b201b"
+    }, HeatCell {
+      id: "eu-q2",
+      row_label: "EU",
+      col_label: "Q2",
+      value: 76,
+      x: 172,
+      y: 82,
+      fill: "#7ec8bc",
+      ink: "#1b201b"
+    }, HeatCell {
+      id: "eu-q3",
+      row_label: "EU",
+      col_label: "Q3",
+      value: 84,
+      x: 268,
+      y: 82,
+      fill: "#2c9384",
+      ink: "#ffffff"
+    }, HeatCell {
+      id: "eu-q4",
+      row_label: "EU",
+      col_label: "Q4",
+      value: 91,
+      x: 364,
+      y: 82,
+      fill: "#12786a",
+      ink: "#ffffff"
+    }, HeatCell {
+      id: "ap-q1",
+      row_label: "APAC",
+      col_label: "Q1",
+      value: 52,
+      x: 76,
+      y: 130,
+      fill: "#dff2ee",
+      ink: "#1b201b"
+    }, HeatCell {
+      id: "ap-q2",
+      row_label: "APAC",
+      col_label: "Q2",
+      value: 61,
+      x: 172,
+      y: 130,
+      fill: "#bfe4de",
+      ink: "#1b201b"
+    }, HeatCell {
+      id: "ap-q3",
+      row_label: "APAC",
+      col_label: "Q3",
+      value: 74,
+      x: 268,
+      y: 130,
+      fill: "#7ec8bc",
+      ink: "#1b201b"
+    }, HeatCell {
+      id: "ap-q4",
+      row_label: "APAC",
+      col_label: "Q4",
+      value: 83,
+      x: 364,
+      y: 130,
+      fill: "#2c9384",
+      ink: "#ffffff"
+    }, HeatCell {
+      id: "gv-q1",
+      row_label: "Gov",
+      col_label: "Q1",
+      value: 79,
+      x: 76,
+      y: 178,
+      fill: "#4fb4a4",
+      ink: "#ffffff"
+    }, HeatCell {
+      id: "gv-q2",
+      row_label: "Gov",
+      col_label: "Q2",
+      value: 85,
+      x: 172,
+      y: 178,
+      fill: "#2c9384",
+      ink: "#ffffff"
+    }, HeatCell {
+      id: "gv-q3",
+      row_label: "Gov",
+      col_label: "Q3",
+      value: 90,
+      x: 268,
+      y: 178,
+      fill: "#12786a",
+      ink: "#ffffff"
+    }, HeatCell {
+      id: "gv-q4",
+      row_label: "Gov",
+      col_label: "Q4",
+      value: 96,
+      x: 364,
+      y: 178,
+      fill: "#0d594f",
+      ink: "#ffffff"
+    }];
+    action pick_sankey(id: text) {
+      if (selected_sankey == id) {
+        set selected_sankey = "";
+      } else {
+        set selected_sankey = id;
+      }
+    }
+    action pick_tile(id: text) {
+      set selected_tile = id;
+    }
+    action pick_heat(cell: HeatCell) {
+      set selected_heat = cell.row_label + " / " + cell.col_label + " (" + text(cell.value) + "%)";
+    }
+    view {
+      <section class="dl-root theme-corollary">
+        <div class="dl-wrap">
+          <section class="dl-card">
+            <div class="dl-head">
+              <div>
+                <h1 class="dl-title">Multi-Stage Sankey Flow</h1>
+                <p class="dl-sub">Local-SVG cubic-Bezier ribbons matching the coordinate output of platform.layout.sankey.v1. Click any node to isolate its connected flows.</p>
+              </div>
+              <span class="dl-badge">{if selected_sankey == "" then "All flows visible" else "Isolating: " + selected_sankey}</span>
+            </div>
+            <svg
+              class="dl-svg"
+              viewBox="0 0 600 246"
+              role="img"
+              aria-label="Multi-stage Sankey diagram"
+            >
+              {#each sankey_links as link key link.id}
+                <path
+                  class={if sankey_link_connected(link, selected_sankey) then "dl-link" else "dl-link dl-dim"}
+                  d={link.path_d}
+                  stroke={link.stroke}
+                  stroke-width={link.stroke_w}
+                  stroke-opacity="0.34"
+                ></path>
+              {/each}
+              {#each sankey_nodes as node key node.id}
+                <g
+                  class={if sankey_node_connected(sankey_links, selected_sankey, node.id) then "dl-node" else "dl-node dl-dim"}
+                  on:click={pick_sankey(node.id)}
+                >
+                  <rect
+                    x={node.x}
+                    y={node.y}
+                    width={node.w}
+                    height={node.h}
+                    rx="4"
+                    fill={node.fill}
+                  ></rect>
+                  <text class="dl-svg-label" x={node.x + 24} y={node.y + node.h / 2 + 4}>{node.label} ({text(node.value_twh)})</text>
+                </g>
+              {/each}
+            </svg>
+          </section>
+          <div class="dl-grid-2">
+            <section class="dl-card">
+              <div class="dl-head">
+                <div>
+                  <h2 class="dl-title">Squarified Treemap</h2>
+                  <p class="dl-sub">SVG surface for platform.layout.treemap.v1; click any tile to select.</p>
+                </div>
+                <span class="dl-badge">selected: {selected_tile}</span>
+              </div>
+              <svg class="dl-svg" viewBox="0 0 540 240" role="img" aria-label="Squarified treemap">
+                {#each treemap_tiles as tile key tile.id}
+                  <g class="dl-node" on:click={pick_tile(tile.id)}>
+                    <rect
+                      x={tile.x}
+                      y={tile.y}
+                      width={tile.w}
+                      height={tile.h}
+                      rx="6"
+                      fill={tile.fill}
+                      stroke={if selected_tile == tile.id then "#1b201b" else "#ffffff"}
+                      stroke-width={if selected_tile == tile.id then 3 else 1.5}
+                    ></rect>
+                    <text class="dl-tile-title" x={tile.x + 10} y={tile.y + 24}>{tile.name}</text>
+                    <text class="dl-tile-sub" x={tile.x + 10} y={tile.y + 42}>{text(tile.share_pct)}% share · +{text(tile.yoy_pct)}% YoY</text>
+                  </g>
+                {/each}
+              </svg>
+            </section>
+            <section class="dl-card">
+              <div class="dl-head">
+                <div>
+                  <h2 class="dl-title">Regional Utilization Heatmap</h2>
+                  <p class="dl-sub">Local-SVG matrix with click-to-inspect cells.</p>
+                </div>
+                <span class="dl-badge">{selected_heat}</span>
+              </div>
+              <svg
+                class="dl-svg"
+                viewBox="0 0 470 236"
+                role="img"
+                aria-label="Regional utilization heatmap"
+              >
+                <text class="dl-heat-axis" x="112" y="22">Q1</text>
+                <text class="dl-heat-axis" x="208" y="22">Q2</text>
+                <text class="dl-heat-axis" x="304" y="22">Q3</text>
+                <text class="dl-heat-axis" x="400" y="22">Q4</text>
+                <text class="dl-heat-axis" x="20" y="58">NA</text>
+                <text class="dl-heat-axis" x="20" y="106">EU</text>
+                <text class="dl-heat-axis" x="20" y="154">APAC</text>
+                <text class="dl-heat-axis" x="20" y="202">Gov</text>
+                {#each heat_cells as cell key cell.id}
+                  <g class="dl-node" on:click={pick_heat(cell)}>
+                    <rect
+                      x={cell.x}
+                      y={cell.y}
+                      width="88"
+                      height="40"
+                      rx="5"
+                      fill={cell.fill}
+                      stroke="#ffffff"
+                      stroke-width="1.5"
+                    ></rect>
+                    <text class="dl-heat-val" x={cell.x + 44} y={cell.y + 24} fill={cell.ink}>{text(cell.value)}%</text>
+                  </g>
+                {/each}
+              </svg>
+            </section>
+          </div>
+        </div>
+      </section>
+    }
+  }
+}

@@ -1,0 +1,137 @@
+module {
+  style {
+    .theme-monolith {
+      color-scheme: light;
+      --w-canvas: #f1f1f3;
+      --w-ground: #fafafa;
+      --w-surface: #ffffff;
+      --w-surface-2: #f4f4f5;
+      --w-row: #ececef;
+      --w-line: #e4e4e7;
+      --w-line-2: #d4d4d8;
+      --w-ink: #09090b;
+      --w-ink-2: #52525b;
+      --w-ink-3: #71717a;
+      --w-accent: #18181b;
+      --w-accent-2: #3f3f46;
+      --w-accent-bg: #ececef;
+      --w-accent-ink: #09090b;
+      --w-link: #18181b;
+      --w-link-hover: #3f3f46;
+      --w-ring: #18181b2e;
+      --w-primary: #09090b;
+      --w-primary-ink: #ffffff;
+      --w-primary-hover: #27272a;
+      --w-rail: #09090b;
+      --w-rail-2: #18181b;
+      --w-rail-line: #27272a;
+      --w-rail-fg: #d4d4d8;
+      --w-code-bg: #111113;
+      --w-code-ink: #f4f4f5;
+      --w-code-line: #27272a;
+      --w-violet: #4338ca;
+      --w-violet-bg: #eef2ff;
+      --w-ok: #15803d;
+      --w-ok-bg: #f0fdf4;
+      --w-ok-ink: #166534;
+      --w-warn: #a16207;
+      --w-warn-bg: #fefce8;
+      --w-warn-ink: #854d0e;
+      --w-crit: #b91c1c;
+      --w-crit-bg: #fef2f2;
+      --w-crit-ink: #991b1b;
+      --w-crit-ring: #b91c1c2e;
+      --w-radius-sm: 6px;
+      --w-radius: 12px;
+      --w-radius-lg: 18px;
+      --w-radius-pill: 999px;
+      --w-border-width: 1px;
+      --w-shadow: 0 1px 2px #09090b0a;
+      --w-shadow-md: 0 8px 24px #09090b12, 0 1px 3px #09090b0a;
+      --w-pop-shadow: 0 14px 36px #09090b1f, 0 2px 6px #09090b0f;
+      --w-font: "Inter", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      --w-font-medium: "Inter", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      --w-font-semibold: "Inter", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      --w-font-display: "Inter", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      --w-font-mono: "JetBrains Mono", ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+    }
+    @media (prefers-color-scheme: dark) {
+      .theme-monolith {
+        color-scheme: dark;
+        --w-canvas: #09090b;
+        --w-ground: #0c0c0e;
+        --w-surface: #141417;
+        --w-surface-2: #1c1c20;
+        --w-row: #27272c;
+        --w-line: #27272a;
+        --w-line-2: #3f3f46;
+        --w-ink: #fafafa;
+        --w-ink-2: #a1a1aa;
+        --w-ink-3: #71717a;
+        --w-accent: #fafafa;
+        --w-accent-2: #d4d4d8;
+        --w-accent-bg: #27272a;
+        --w-accent-ink: #fafafa;
+        --w-link: #fafafa;
+        --w-link-hover: #d4d4d8;
+        --w-ring: #fafafa3d;
+        --w-primary: #fafafa;
+        --w-primary-ink: #09090b;
+        --w-primary-hover: #e4e4e7;
+        --w-rail: #09090b;
+        --w-rail-2: #141417;
+        --w-rail-line: #27272a;
+        --w-rail-fg: #d4d4d8;
+        --w-code-bg: #09090b;
+        --w-code-ink: #f4f4f5;
+        --w-code-line: #27272a;
+        --w-violet: #a5b4fc;
+        --w-violet-bg: #1e1b4b;
+        --w-ok: #4ade80;
+        --w-ok-bg: #142b1d;
+        --w-ok-ink: #86efac;
+        --w-warn: #facc15;
+        --w-warn-bg: #2b2410;
+        --w-warn-ink: #fde047;
+        --w-crit: #f87171;
+        --w-crit-bg: #2f1414;
+        --w-crit-ink: #fca5a5;
+        --w-crit-ring: #f8717140;
+        --w-shadow: 0 1px 2px #00000059;
+        --w-shadow-md: 0 10px 28px #00000073;
+        --w-pop-shadow: 0 16px 40px #0000008c;
+      }
+    }
+    .theme-monolith .w-btn, .theme-monolith .ui-disclosure-trigger, .theme-monolith .ui-menu-trigger {
+      border-radius: var(--w-radius-pill);
+      padding: 7px 16px;
+    }
+    .theme-monolith .ui-tabs-list {
+      gap: 4px;
+      padding: 4px;
+      border: 1px solid var(--w-line);
+      border-radius: var(--w-radius-pill);
+      background: var(--w-surface-2);
+    }
+    .theme-monolith .ui-tabs-tab {
+      margin-bottom: 0;
+      padding: 6px 14px;
+      border-bottom: 0;
+      border-radius: var(--w-radius-pill);
+    }
+    .theme-monolith .ui-tabs-selected {
+      background: var(--w-primary);
+      color: var(--w-primary-ink);
+    }
+    .theme-monolith .ui-tabs-selected:hover {
+      background: var(--w-primary-hover);
+      color: var(--w-primary-ink);
+    }
+    .theme-monolith .ui-field-input, .theme-monolith .ui-combobox-input {
+      border-radius: var(--w-radius);
+    }
+    .theme-monolith .w-card-title {
+      letter-spacing: -0.025em;
+    }
+  }
+}

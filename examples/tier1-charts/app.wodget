@@ -1,0 +1,1645 @@
+// Local-SVG chart examples using libraries/charts/*.wodget.
+app "Statistical SVG Charts" {
+  import "../../libraries/charts/styles.wodget";
+  import {
+    ChartTone,
+    BarItem,
+    SeriesPoint,
+    LineSeries,
+    RadarAxis,
+    DonutSegment,
+    SparkPoint
+  } from "../../libraries/charts/types.wodget";
+  import {
+    format_value,
+    format_percent,
+    donut_total,
+    tone_hex
+  } from "../../libraries/charts/math.wodget";
+  import {
+    BarChart
+  } from "../../libraries/charts/bar-chart.wodget";
+  import {
+    AreaLineChart
+  } from "../../libraries/charts/area-line-chart.wodget";
+  import {
+    RadarChart
+  } from "../../libraries/charts/radar-chart.wodget";
+  import {
+    DonutChart
+  } from "../../libraries/charts/donut-chart.wodget";
+  import {
+    SparklineCard
+  } from "../../libraries/charts/sparkline.wodget";
+  layout gallery-shell;
+  record QuarterDataset {
+    id: text;
+    label: text;
+    period: text;
+    summary: text;
+    kpi_rev_val: text;
+    kpi_rev_delta: text;
+    kpi_rev_pos: bool;
+    kpi_rev_points: list<SparkPoint>;
+    kpi_lat_val: text;
+    kpi_lat_delta: text;
+    kpi_lat_pos: bool;
+    kpi_lat_points: list<SparkPoint>;
+    kpi_eff_val: text;
+    kpi_eff_delta: text;
+    kpi_eff_pos: bool;
+    kpi_eff_points: list<SparkPoint>;
+    bars: list<BarItem>;
+    series: list<LineSeries>;
+    radar: list<RadarAxis>;
+    donut: list<DonutSegment>;
+  }
+  record InspectorReadout {
+    badge: text;
+    title: text;
+    subtitle: text;
+    primary_label: text;
+    primary_value: text;
+    secondary_label: text;
+    secondary_value: text;
+    delta_label: text;
+    delta_value: text;
+    note: text;
+  }
+  // --- Synthetic Local-Only Telemetry Datasets (Q1 - Q4) ---
+  fn quarter_q1() -> QuarterDataset = QuarterDataset {
+    id: "q1",
+    label: "Q1 FY26",
+    period: "Jan - Mar 2026",
+    summary: "Baseline fleet rollout with regional edge caching enabled across four zones.",
+    kpi_rev_val: "$4.8M",
+    kpi_rev_delta: "+8.4%",
+    kpi_rev_pos: true,
+    kpi_rev_points: [SparkPoint {
+      label: "W1",
+      value: 380
+    }, SparkPoint {
+      label: "W2",
+      value: 405
+    }, SparkPoint {
+      label: "W3",
+      value: 398
+    }, SparkPoint {
+      label: "W4",
+      value: 424
+    }, SparkPoint {
+      label: "W5",
+      value: 446
+    }, SparkPoint {
+      label: "W6",
+      value: 468
+    }, SparkPoint {
+      label: "W7",
+      value: 482
+    }],
+    kpi_lat_val: "21.4 ms",
+    kpi_lat_delta: "-11.2%",
+    kpi_lat_pos: true,
+    kpi_lat_points: [SparkPoint {
+      label: "W1",
+      value: 26.2
+    }, SparkPoint {
+      label: "W2",
+      value: 25.1
+    }, SparkPoint {
+      label: "W3",
+      value: 24.4
+    }, SparkPoint {
+      label: "W4",
+      value: 23.6
+    }, SparkPoint {
+      label: "W5",
+      value: 22.8
+    }, SparkPoint {
+      label: "W6",
+      value: 22.0
+    }, SparkPoint {
+      label: "W7",
+      value: 21.4
+    }],
+    kpi_eff_val: "84.2%",
+    kpi_eff_delta: "-1.3%",
+    kpi_eff_pos: false,
+    kpi_eff_points: [SparkPoint {
+      label: "W1",
+      value: 86.1
+    }, SparkPoint {
+      label: "W2",
+      value: 85.4
+    }, SparkPoint {
+      label: "W3",
+      value: 85.9
+    }, SparkPoint {
+      label: "W4",
+      value: 84.8
+    }, SparkPoint {
+      label: "W5",
+      value: 84.5
+    }, SparkPoint {
+      label: "W6",
+      value: 84.0
+    }, SparkPoint {
+      label: "W7",
+      value: 84.2
+    }],
+    bars: [BarItem {
+      id: "compute",
+      label: "Compute",
+      value: 1420,
+      secondary: 1210,
+      tone: ChartTone::literal("cobalt"),
+      subtitle: "WASM pool"
+    }, BarItem {
+      id: "storage",
+      label: "Storage",
+      value: 980,
+      secondary: 910,
+      tone: ChartTone::literal("teal"),
+      subtitle: "NVMe tier"
+    }, BarItem {
+      id: "network",
+      label: "Edge Net",
+      value: 760,
+      secondary: 640,
+      tone: ChartTone::literal("indigo"),
+      subtitle: "Anycast"
+    }, BarItem {
+      id: "analytics",
+      label: "Analytics",
+      value: 640,
+      secondary: 520,
+      tone: ChartTone::literal("plum"),
+      subtitle: "Stream SQL"
+    }, BarItem {
+      id: "security",
+      label: "Security",
+      value: 490,
+      secondary: 440,
+      tone: ChartTone::literal("amber"),
+      subtitle: "Policy gate"
+    }],
+    series: [LineSeries {
+      id: "throughput",
+      name: "Throughput",
+      tone: ChartTone::literal("cobalt"),
+      points: [SeriesPoint {
+        id: "p1",
+        label: "Wk 1",
+        value: 42
+      }, SeriesPoint {
+        id: "p2",
+        label: "Wk 3",
+        value: 48
+      }, SeriesPoint {
+        id: "p3",
+        label: "Wk 5",
+        value: 51
+      }, SeriesPoint {
+        id: "p4",
+        label: "Wk 7",
+        value: 55
+      }, SeriesPoint {
+        id: "p5",
+        label: "Wk 9",
+        value: 59
+      }, SeriesPoint {
+        id: "p6",
+        label: "Wk 11",
+        value: 63
+      }]
+    }, LineSeries {
+      id: "cache",
+      name: "Cache Hits",
+      tone: ChartTone::literal("teal"),
+      points: [SeriesPoint {
+        id: "p1",
+        label: "Wk 1",
+        value: 31
+      }, SeriesPoint {
+        id: "p2",
+        label: "Wk 3",
+        value: 34
+      }, SeriesPoint {
+        id: "p3",
+        label: "Wk 5",
+        value: 39
+      }, SeriesPoint {
+        id: "p4",
+        label: "Wk 7",
+        value: 42
+      }, SeriesPoint {
+        id: "p5",
+        label: "Wk 9",
+        value: 46
+      }, SeriesPoint {
+        id: "p6",
+        label: "Wk 11",
+        value: 49
+      }]
+    }, LineSeries {
+      id: "ingress",
+      name: "Ingress",
+      tone: ChartTone::literal("amber"),
+      points: [SeriesPoint {
+        id: "p1",
+        label: "Wk 1",
+        value: 19
+      }, SeriesPoint {
+        id: "p2",
+        label: "Wk 3",
+        value: 23
+      }, SeriesPoint {
+        id: "p3",
+        label: "Wk 5",
+        value: 24
+      }, SeriesPoint {
+        id: "p4",
+        label: "Wk 7",
+        value: 28
+      }, SeriesPoint {
+        id: "p5",
+        label: "Wk 9",
+        value: 30
+      }, SeriesPoint {
+        id: "p6",
+        label: "Wk 11",
+        value: 33
+      }]
+    }],
+    radar: [RadarAxis {
+      id: "reliability",
+      label: "Reliability",
+      value: 86,
+      benchmark: 82
+    }, RadarAxis {
+      id: "latency",
+      label: "Latency",
+      value: 78,
+      benchmark: 76
+    }, RadarAxis {
+      id: "isolation",
+      label: "Isolation",
+      value: 92,
+      benchmark: 85
+    }, RadarAxis {
+      id: "efficiency",
+      label: "Efficiency",
+      value: 74,
+      benchmark: 78
+    }, RadarAxis {
+      id: "throughput",
+      label: "Throughput",
+      value: 79,
+      benchmark: 74
+    }, RadarAxis {
+      id: "coverage",
+      label: "Coverage",
+      value: 83,
+      benchmark: 80
+    }],
+    donut: [DonutSegment {
+      id: "us-east",
+      label: "US East",
+      value: 1680,
+      tone: ChartTone::literal("cobalt")
+    }, DonutSegment {
+      id: "eu-west",
+      label: "EU West",
+      value: 1240,
+      tone: ChartTone::literal("teal")
+    }, DonutSegment {
+      id: "ap-north",
+      label: "AP North",
+      value: 890,
+      tone: ChartTone::literal("indigo")
+    }, DonutSegment {
+      id: "us-west",
+      label: "US West",
+      value: 620,
+      tone: ChartTone::literal("amber")
+    }, DonutSegment {
+      id: "sa-south",
+      label: "SA South",
+      value: 370,
+      tone: ChartTone::literal("plum")
+    }]
+  };
+  fn quarter_q2() -> QuarterDataset = QuarterDataset {
+    id: "q2",
+    label: "Q2 FY26",
+    period: "Apr - Jun 2026",
+    summary: "Zero-copy WASM actor pools reduced cold dispatch latency while expanding EU & AP traffic.",
+    kpi_rev_val: "$5.6M",
+    kpi_rev_delta: "+16.7%",
+    kpi_rev_pos: true,
+    kpi_rev_points: [SparkPoint {
+      label: "W1",
+      value: 485
+    }, SparkPoint {
+      label: "W2",
+      value: 502
+    }, SparkPoint {
+      label: "W3",
+      value: 518
+    }, SparkPoint {
+      label: "W4",
+      value: 530
+    }, SparkPoint {
+      label: "W5",
+      value: 541
+    }, SparkPoint {
+      label: "W6",
+      value: 554
+    }, SparkPoint {
+      label: "W7",
+      value: 562
+    }],
+    kpi_lat_val: "17.8 ms",
+    kpi_lat_delta: "-16.8%",
+    kpi_lat_pos: true,
+    kpi_lat_points: [SparkPoint {
+      label: "W1",
+      value: 21.1
+    }, SparkPoint {
+      label: "W2",
+      value: 20.3
+    }, SparkPoint {
+      label: "W3",
+      value: 19.6
+    }, SparkPoint {
+      label: "W4",
+      value: 19.1
+    }, SparkPoint {
+      label: "W5",
+      value: 18.7
+    }, SparkPoint {
+      label: "W6",
+      value: 18.2
+    }, SparkPoint {
+      label: "W7",
+      value: 17.8
+    }],
+    kpi_eff_val: "89.6%",
+    kpi_eff_delta: "+5.4%",
+    kpi_eff_pos: true,
+    kpi_eff_points: [SparkPoint {
+      label: "W1",
+      value: 84.8
+    }, SparkPoint {
+      label: "W2",
+      value: 85.9
+    }, SparkPoint {
+      label: "W3",
+      value: 86.7
+    }, SparkPoint {
+      label: "W4",
+      value: 87.5
+    }, SparkPoint {
+      label: "W5",
+      value: 88.2
+    }, SparkPoint {
+      label: "W6",
+      value: 89.1
+    }, SparkPoint {
+      label: "W7",
+      value: 89.6
+    }],
+    bars: [BarItem {
+      id: "compute",
+      label: "Compute",
+      value: 1690,
+      secondary: 1420,
+      tone: ChartTone::literal("cobalt"),
+      subtitle: "WASM pool"
+    }, BarItem {
+      id: "storage",
+      label: "Storage",
+      value: 1120,
+      secondary: 980,
+      tone: ChartTone::literal("teal"),
+      subtitle: "NVMe tier"
+    }, BarItem {
+      id: "network",
+      label: "Edge Net",
+      value: 890,
+      secondary: 760,
+      tone: ChartTone::literal("indigo"),
+      subtitle: "Anycast"
+    }, BarItem {
+      id: "analytics",
+      label: "Analytics",
+      value: 780,
+      secondary: 640,
+      tone: ChartTone::literal("plum"),
+      subtitle: "Stream SQL"
+    }, BarItem {
+      id: "security",
+      label: "Security",
+      value: 570,
+      secondary: 490,
+      tone: ChartTone::literal("amber"),
+      subtitle: "Policy gate"
+    }],
+    series: [LineSeries {
+      id: "throughput",
+      name: "Throughput",
+      tone: ChartTone::literal("cobalt"),
+      points: [SeriesPoint {
+        id: "p1",
+        label: "Wk 1",
+        value: 64
+      }, SeriesPoint {
+        id: "p2",
+        label: "Wk 3",
+        value: 68
+      }, SeriesPoint {
+        id: "p3",
+        label: "Wk 5",
+        value: 72
+      }, SeriesPoint {
+        id: "p4",
+        label: "Wk 7",
+        value: 77
+      }, SeriesPoint {
+        id: "p5",
+        label: "Wk 9",
+        value: 81
+      }, SeriesPoint {
+        id: "p6",
+        label: "Wk 11",
+        value: 86
+      }]
+    }, LineSeries {
+      id: "cache",
+      name: "Cache Hits",
+      tone: ChartTone::literal("teal"),
+      points: [SeriesPoint {
+        id: "p1",
+        label: "Wk 1",
+        value: 50
+      }, SeriesPoint {
+        id: "p2",
+        label: "Wk 3",
+        value: 53
+      }, SeriesPoint {
+        id: "p3",
+        label: "Wk 5",
+        value: 58
+      }, SeriesPoint {
+        id: "p4",
+        label: "Wk 7",
+        value: 62
+      }, SeriesPoint {
+        id: "p5",
+        label: "Wk 9",
+        value: 66
+      }, SeriesPoint {
+        id: "p6",
+        label: "Wk 11",
+        value: 71
+      }]
+    }, LineSeries {
+      id: "ingress",
+      name: "Ingress",
+      tone: ChartTone::literal("amber"),
+      points: [SeriesPoint {
+        id: "p1",
+        label: "Wk 1",
+        value: 34
+      }, SeriesPoint {
+        id: "p2",
+        label: "Wk 3",
+        value: 37
+      }, SeriesPoint {
+        id: "p3",
+        label: "Wk 5",
+        value: 40
+      }, SeriesPoint {
+        id: "p4",
+        label: "Wk 7",
+        value: 42
+      }, SeriesPoint {
+        id: "p5",
+        label: "Wk 9",
+        value: 46
+      }, SeriesPoint {
+        id: "p6",
+        label: "Wk 11",
+        value: 48
+      }]
+    }],
+    radar: [RadarAxis {
+      id: "reliability",
+      label: "Reliability",
+      value: 91,
+      benchmark: 84
+    }, RadarAxis {
+      id: "latency",
+      label: "Latency",
+      value: 85,
+      benchmark: 79
+    }, RadarAxis {
+      id: "isolation",
+      label: "Isolation",
+      value: 95,
+      benchmark: 86
+    }, RadarAxis {
+      id: "efficiency",
+      label: "Efficiency",
+      value: 84,
+      benchmark: 80
+    }, RadarAxis {
+      id: "throughput",
+      label: "Throughput",
+      value: 87,
+      benchmark: 77
+    }, RadarAxis {
+      id: "coverage",
+      label: "Coverage",
+      value: 88,
+      benchmark: 82
+    }],
+    donut: [DonutSegment {
+      id: "us-east",
+      label: "US East",
+      value: 1890,
+      tone: ChartTone::literal("cobalt")
+    }, DonutSegment {
+      id: "eu-west",
+      label: "EU West",
+      value: 1510,
+      tone: ChartTone::literal("teal")
+    }, DonutSegment {
+      id: "ap-north",
+      label: "AP North",
+      value: 1120,
+      tone: ChartTone::literal("indigo")
+    }, DonutSegment {
+      id: "us-west",
+      label: "US West",
+      value: 680,
+      tone: ChartTone::literal("amber")
+    }, DonutSegment {
+      id: "sa-south",
+      label: "SA South",
+      value: 410,
+      tone: ChartTone::literal("plum")
+    }]
+  };
+  fn quarter_q3() -> QuarterDataset = QuarterDataset {
+    id: "q3",
+    label: "Q3 FY26",
+    period: "Jul - Sep 2026",
+    summary: "Peak summer inference batching lifted analytics volume and drove regional load rebalancing.",
+    kpi_rev_val: "$6.4M",
+    kpi_rev_delta: "+14.3%",
+    kpi_rev_pos: true,
+    kpi_rev_points: [SparkPoint {
+      label: "W1",
+      value: 570
+    }, SparkPoint {
+      label: "W2",
+      value: 586
+    }, SparkPoint {
+      label: "W3",
+      value: 601
+    }, SparkPoint {
+      label: "W4",
+      value: 609
+    }, SparkPoint {
+      label: "W5",
+      value: 622
+    }, SparkPoint {
+      label: "W6",
+      value: 634
+    }, SparkPoint {
+      label: "W7",
+      value: 642
+    }],
+    kpi_lat_val: "15.2 ms",
+    kpi_lat_delta: "-14.6%",
+    kpi_lat_pos: true,
+    kpi_lat_points: [SparkPoint {
+      label: "W1",
+      value: 17.4
+    }, SparkPoint {
+      label: "W2",
+      value: 16.9
+    }, SparkPoint {
+      label: "W3",
+      value: 16.5
+    }, SparkPoint {
+      label: "W4",
+      value: 16.1
+    }, SparkPoint {
+      label: "W5",
+      value: 15.8
+    }, SparkPoint {
+      label: "W6",
+      value: 15.5
+    }, SparkPoint {
+      label: "W7",
+      value: 15.2
+    }],
+    kpi_eff_val: "92.1%",
+    kpi_eff_delta: "+2.5%",
+    kpi_eff_pos: true,
+    kpi_eff_points: [SparkPoint {
+      label: "W1",
+      value: 89.8
+    }, SparkPoint {
+      label: "W2",
+      value: 90.2
+    }, SparkPoint {
+      label: "W3",
+      value: 90.7
+    }, SparkPoint {
+      label: "W4",
+      value: 91.0
+    }, SparkPoint {
+      label: "W5",
+      value: 91.5
+    }, SparkPoint {
+      label: "W6",
+      value: 91.9
+    }, SparkPoint {
+      label: "W7",
+      value: 92.1
+    }],
+    bars: [BarItem {
+      id: "compute",
+      label: "Compute",
+      value: 1940,
+      secondary: 1690,
+      tone: ChartTone::literal("cobalt"),
+      subtitle: "WASM pool"
+    }, BarItem {
+      id: "storage",
+      label: "Storage",
+      value: 1290,
+      secondary: 1120,
+      tone: ChartTone::literal("teal"),
+      subtitle: "NVMe tier"
+    }, BarItem {
+      id: "network",
+      label: "Edge Net",
+      value: 1040,
+      secondary: 890,
+      tone: ChartTone::literal("indigo"),
+      subtitle: "Anycast"
+    }, BarItem {
+      id: "analytics",
+      label: "Analytics",
+      value: 980,
+      secondary: 780,
+      tone: ChartTone::literal("plum"),
+      subtitle: "Stream SQL"
+    }, BarItem {
+      id: "security",
+      label: "Security",
+      value: 650,
+      secondary: 570,
+      tone: ChartTone::literal("amber"),
+      subtitle: "Policy gate"
+    }],
+    series: [LineSeries {
+      id: "throughput",
+      name: "Throughput",
+      tone: ChartTone::literal("cobalt"),
+      points: [SeriesPoint {
+        id: "p1",
+        label: "Wk 1",
+        value: 84
+      }, SeriesPoint {
+        id: "p2",
+        label: "Wk 3",
+        value: 89
+      }, SeriesPoint {
+        id: "p3",
+        label: "Wk 5",
+        value: 94
+      }, SeriesPoint {
+        id: "p4",
+        label: "Wk 7",
+        value: 98
+      }, SeriesPoint {
+        id: "p5",
+        label: "Wk 9",
+        value: 103
+      }, SeriesPoint {
+        id: "p6",
+        label: "Wk 11",
+        value: 109
+      }]
+    }, LineSeries {
+      id: "cache",
+      name: "Cache Hits",
+      tone: ChartTone::literal("teal"),
+      points: [SeriesPoint {
+        id: "p1",
+        label: "Wk 1",
+        value: 70
+      }, SeriesPoint {
+        id: "p2",
+        label: "Wk 3",
+        value: 74
+      }, SeriesPoint {
+        id: "p3",
+        label: "Wk 5",
+        value: 78
+      }, SeriesPoint {
+        id: "p4",
+        label: "Wk 7",
+        value: 82
+      }, SeriesPoint {
+        id: "p5",
+        label: "Wk 9",
+        value: 86
+      }, SeriesPoint {
+        id: "p6",
+        label: "Wk 11",
+        value: 91
+      }]
+    }, LineSeries {
+      id: "ingress",
+      name: "Ingress",
+      tone: ChartTone::literal("amber"),
+      points: [SeriesPoint {
+        id: "p1",
+        label: "Wk 1",
+        value: 47
+      }, SeriesPoint {
+        id: "p2",
+        label: "Wk 3",
+        value: 50
+      }, SeriesPoint {
+        id: "p3",
+        label: "Wk 5",
+        value: 54
+      }, SeriesPoint {
+        id: "p4",
+        label: "Wk 7",
+        value: 57
+      }, SeriesPoint {
+        id: "p5",
+        label: "Wk 9",
+        value: 61
+      }, SeriesPoint {
+        id: "p6",
+        label: "Wk 11",
+        value: 65
+      }]
+    }],
+    radar: [RadarAxis {
+      id: "reliability",
+      label: "Reliability",
+      value: 94,
+      benchmark: 86
+    }, RadarAxis {
+      id: "latency",
+      label: "Latency",
+      value: 89,
+      benchmark: 81
+    }, RadarAxis {
+      id: "isolation",
+      label: "Isolation",
+      value: 97,
+      benchmark: 88
+    }, RadarAxis {
+      id: "efficiency",
+      label: "Efficiency",
+      value: 88,
+      benchmark: 82
+    }, RadarAxis {
+      id: "throughput",
+      label: "Throughput",
+      value: 92,
+      benchmark: 80
+    }, RadarAxis {
+      id: "coverage",
+      label: "Coverage",
+      value: 90,
+      benchmark: 84
+    }],
+    donut: [DonutSegment {
+      id: "us-east",
+      label: "US East",
+      value: 2120,
+      tone: ChartTone::literal("cobalt")
+    }, DonutSegment {
+      id: "eu-west",
+      label: "EU West",
+      value: 1740,
+      tone: ChartTone::literal("teal")
+    }, DonutSegment {
+      id: "ap-north",
+      label: "AP North",
+      value: 1360,
+      tone: ChartTone::literal("indigo")
+    }, DonutSegment {
+      id: "us-west",
+      label: "US West",
+      value: 740,
+      tone: ChartTone::literal("amber")
+    }, DonutSegment {
+      id: "sa-south",
+      label: "SA South",
+      value: 460,
+      tone: ChartTone::literal("plum")
+    }]
+  };
+  fn quarter_q4() -> QuarterDataset = QuarterDataset {
+    id: "q4",
+    label: "Q4 FY26",
+    period: "Oct - Dec 2026",
+    summary: "Year-end global traffic peak achieved 95.4% utilization with sub-13ms median response.",
+    kpi_rev_val: "$7.9M",
+    kpi_rev_delta: "+23.4%",
+    kpi_rev_pos: true,
+    kpi_rev_points: [SparkPoint {
+      label: "W1",
+      value: 650
+    }, SparkPoint {
+      label: "W2",
+      value: 678
+    }, SparkPoint {
+      label: "W3",
+      value: 702
+    }, SparkPoint {
+      label: "W4",
+      value: 724
+    }, SparkPoint {
+      label: "W5",
+      value: 751
+    }, SparkPoint {
+      label: "W6",
+      value: 774
+    }, SparkPoint {
+      label: "W7",
+      value: 792
+    }],
+    kpi_lat_val: "12.9 ms",
+    kpi_lat_delta: "-15.1%",
+    kpi_lat_pos: true,
+    kpi_lat_points: [SparkPoint {
+      label: "W1",
+      value: 15.0
+    }, SparkPoint {
+      label: "W2",
+      value: 14.6
+    }, SparkPoint {
+      label: "W3",
+      value: 14.1
+    }, SparkPoint {
+      label: "W4",
+      value: 13.8
+    }, SparkPoint {
+      label: "W5",
+      value: 13.4
+    }, SparkPoint {
+      label: "W6",
+      value: 13.1
+    }, SparkPoint {
+      label: "W7",
+      value: 12.9
+    }],
+    kpi_eff_val: "95.4%",
+    kpi_eff_delta: "+3.3%",
+    kpi_eff_pos: true,
+    kpi_eff_points: [SparkPoint {
+      label: "W1",
+      value: 92.4
+    }, SparkPoint {
+      label: "W2",
+      value: 93.0
+    }, SparkPoint {
+      label: "W3",
+      value: 93.6
+    }, SparkPoint {
+      label: "W4",
+      value: 94.1
+    }, SparkPoint {
+      label: "W5",
+      value: 94.7
+    }, SparkPoint {
+      label: "W6",
+      value: 95.1
+    }, SparkPoint {
+      label: "W7",
+      value: 95.4
+    }],
+    bars: [BarItem {
+      id: "compute",
+      label: "Compute",
+      value: 2380,
+      secondary: 1940,
+      tone: ChartTone::literal("cobalt"),
+      subtitle: "WASM pool"
+    }, BarItem {
+      id: "storage",
+      label: "Storage",
+      value: 1560,
+      secondary: 1290,
+      tone: ChartTone::literal("teal"),
+      subtitle: "NVMe tier"
+    }, BarItem {
+      id: "network",
+      label: "Edge Net",
+      value: 1280,
+      secondary: 1040,
+      tone: ChartTone::literal("indigo"),
+      subtitle: "Anycast"
+    }, BarItem {
+      id: "analytics",
+      label: "Analytics",
+      value: 1220,
+      secondary: 980,
+      tone: ChartTone::literal("plum"),
+      subtitle: "Stream SQL"
+    }, BarItem {
+      id: "security",
+      label: "Security",
+      value: 810,
+      secondary: 650,
+      tone: ChartTone::literal("amber"),
+      subtitle: "Policy gate"
+    }],
+    series: [LineSeries {
+      id: "throughput",
+      name: "Throughput",
+      tone: ChartTone::literal("cobalt"),
+      points: [SeriesPoint {
+        id: "p1",
+        label: "Wk 1",
+        value: 108
+      }, SeriesPoint {
+        id: "p2",
+        label: "Wk 3",
+        value: 115
+      }, SeriesPoint {
+        id: "p3",
+        label: "Wk 5",
+        value: 122
+      }, SeriesPoint {
+        id: "p4",
+        label: "Wk 7",
+        value: 129
+      }, SeriesPoint {
+        id: "p5",
+        label: "Wk 9",
+        value: 136
+      }, SeriesPoint {
+        id: "p6",
+        label: "Wk 11",
+        value: 144
+      }]
+    }, LineSeries {
+      id: "cache",
+      name: "Cache Hits",
+      tone: ChartTone::literal("teal"),
+      points: [SeriesPoint {
+        id: "p1",
+        label: "Wk 1",
+        value: 90
+      }, SeriesPoint {
+        id: "p2",
+        label: "Wk 3",
+        value: 96
+      }, SeriesPoint {
+        id: "p3",
+        label: "Wk 5",
+        value: 102
+      }, SeriesPoint {
+        id: "p4",
+        label: "Wk 7",
+        value: 109
+      }, SeriesPoint {
+        id: "p5",
+        label: "Wk 9",
+        value: 115
+      }, SeriesPoint {
+        id: "p6",
+        label: "Wk 11",
+        value: 121
+      }]
+    }, LineSeries {
+      id: "ingress",
+      name: "Ingress",
+      tone: ChartTone::literal("amber"),
+      points: [SeriesPoint {
+        id: "p1",
+        label: "Wk 1",
+        value: 64
+      }, SeriesPoint {
+        id: "p2",
+        label: "Wk 3",
+        value: 69
+      }, SeriesPoint {
+        id: "p3",
+        label: "Wk 5",
+        value: 73
+      }, SeriesPoint {
+        id: "p4",
+        label: "Wk 7",
+        value: 79
+      }, SeriesPoint {
+        id: "p5",
+        label: "Wk 9",
+        value: 84
+      }, SeriesPoint {
+        id: "p6",
+        label: "Wk 11",
+        value: 88
+      }]
+    }],
+    radar: [RadarAxis {
+      id: "reliability",
+      label: "Reliability",
+      value: 97,
+      benchmark: 88
+    }, RadarAxis {
+      id: "latency",
+      label: "Latency",
+      value: 93,
+      benchmark: 83
+    }, RadarAxis {
+      id: "isolation",
+      label: "Isolation",
+      value: 99,
+      benchmark: 90
+    }, RadarAxis {
+      id: "efficiency",
+      label: "Efficiency",
+      value: 94,
+      benchmark: 84
+    }, RadarAxis {
+      id: "throughput",
+      label: "Throughput",
+      value: 96,
+      benchmark: 82
+    }, RadarAxis {
+      id: "coverage",
+      label: "Coverage",
+      value: 94,
+      benchmark: 86
+    }],
+    donut: [DonutSegment {
+      id: "us-east",
+      label: "US East",
+      value: 2540,
+      tone: ChartTone::literal("cobalt")
+    }, DonutSegment {
+      id: "eu-west",
+      label: "EU West",
+      value: 2080,
+      tone: ChartTone::literal("teal")
+    }, DonutSegment {
+      id: "ap-north",
+      label: "AP North",
+      value: 1690,
+      tone: ChartTone::literal("indigo")
+    }, DonutSegment {
+      id: "us-west",
+      label: "US West",
+      value: 960,
+      tone: ChartTone::literal("amber")
+    }, DonutSegment {
+      id: "sa-south",
+      label: "SA South",
+      value: 630,
+      tone: ChartTone::literal("plum")
+    }]
+  };
+  fn dataset_for(quarter: text) -> QuarterDataset = if quarter == "q1" then quarter_q1() else if quarter == "q2" then quarter_q2() else if quarter == "q3" then quarter_q3() else quarter_q4();
+  fn series_val_at(series: list<LineSeries>, s_idx: number, pt_id: text) -> number = match (item_at(series, s_idx)) {
+    Some(s) => match (find(s.points, p => p.id == pt_id)) {
+      Some(pt) => pt.value;
+      None => 0;
+    };
+    None => 0;
+  };
+  fn series_label_at(series: list<LineSeries>, pt_id: text) -> text = match (item_at(series, 0)) {
+    Some(s) => match (find(s.points, p => p.id == pt_id)) {
+      Some(pt) => pt.label;
+      None => pt_id;
+    };
+    None => pt_id;
+  };
+  fn inspect_bar(ds: QuarterDataset, item_id: text) -> InspectorReadout = match (find(ds.bars, b => b.id == item_id)) {
+    Some(b) => InspectorReadout {
+      badge: "BarChart · " + ds.label,
+      title: b.label + " Workload",
+      subtitle: b.subtitle + " · " + ds.period,
+      primary_label: "Current Quarter",
+      primary_value: format_value(b.value, "k ops"),
+      secondary_label: "Prior Quarter",
+      secondary_value: format_value(value_or(b.secondary, 0), "k ops"),
+      delta_label: "QoQ Change",
+      delta_value: (if b.value >= value_or(b.secondary, 0) then "+" else "") + format_value(b.value - value_or(b.secondary, 0), "k ops"),
+      note: "Click any bar in the chart to compare current and prior quarter volume for that subsystem."
+    };
+    None => InspectorReadout {
+      badge: "BarChart",
+      title: "Select a workload bar",
+      subtitle: ds.period,
+      primary_label: "Quarter",
+      primary_value: ds.label,
+      secondary_label: "Subsystems",
+      secondary_value: text(length(ds.bars)),
+      delta_label: "Status",
+      delta_value: "Ready",
+      note: ds.summary
+    };
+  };
+  fn inspect_line(ds: QuarterDataset, pt_id: text) -> InspectorReadout = InspectorReadout {
+    badge: "AreaLineChart · " + ds.label,
+    title: series_label_at(ds.series, pt_id) + " Telemetry Slice",
+    subtitle: "Multi-series weekly checkpoint · " + ds.period,
+    primary_label: "Throughput",
+    primary_value: format_value(series_val_at(ds.series, 0, pt_id), "k rps"),
+    secondary_label: "Cache Hits",
+    secondary_value: format_value(series_val_at(ds.series, 1, pt_id), "k rps"),
+    delta_label: "Ingress",
+    delta_value: format_value(series_val_at(ds.series, 2, pt_id), "k rps"),
+    note: "Hover or click any series marker to move the vertical guide; click legend pills to isolate traces."
+  };
+  fn inspect_radar(ds: QuarterDataset, axis_id: text) -> InspectorReadout = match (find(ds.radar, a => a.id == axis_id)) {
+    Some(a) => InspectorReadout {
+      badge: "RadarChart · " + ds.label,
+      title: a.label + " Dimension",
+      subtitle: "Service scorecard vs target · " + ds.period,
+      primary_label: "Actual Score",
+      primary_value: text(round(a.value)) + " / 100",
+      secondary_label: "Target Benchmark",
+      secondary_value: text(round(a.benchmark)) + " / 100",
+      delta_label: "Spread",
+      delta_value: (if a.value >= a.benchmark then "+" else "") + text(round(a.value - a.benchmark)) + " pts",
+      note: "Six-axis concentric polygon computed purely via Wodget sin/cos builtins with zero JS dependencies."
+    };
+    None => InspectorReadout {
+      badge: "RadarChart",
+      title: "Select a radar vertex",
+      subtitle: ds.period,
+      primary_label: "Axes",
+      primary_value: text(length(ds.radar)),
+      secondary_label: "Scale",
+      secondary_value: "0 - 100",
+      delta_label: "Quarter",
+      delta_value: ds.label,
+      note: ds.summary
+    };
+  };
+  fn inspect_donut(ds: QuarterDataset, seg_id: text) -> InspectorReadout = match (find(ds.donut, s => s.id == seg_id)) {
+    Some(s) => InspectorReadout {
+      badge: "DonutChart · " + ds.label,
+      title: s.label + " Region",
+      subtitle: "Regional allocation breakdown · " + ds.period,
+      primary_label: "Regional Volume",
+      primary_value: format_value(s.value, "TB"),
+      secondary_label: "Fleet Total",
+      secondary_value: format_value(donut_total(ds.donut), "TB"),
+      delta_label: "Global Share",
+      delta_value: format_percent(s.value, donut_total(ds.donut)),
+      note: "Rendered via deterministic SVG circle stroke-dasharray & stroke-dashoffset geometry."
+    };
+    None => InspectorReadout {
+      badge: "DonutChart",
+      title: "Select a regional segment",
+      subtitle: ds.period,
+      primary_label: "Total",
+      primary_value: format_value(donut_total(ds.donut), "TB"),
+      secondary_label: "Regions",
+      secondary_value: text(length(ds.donut)),
+      delta_label: "Quarter",
+      delta_value: ds.label,
+      note: ds.summary
+    };
+  };
+  fn inspect_spark(ds: QuarterDataset, kpi_id: text) -> InspectorReadout = if kpi_id == "kpi-lat" then InspectorReadout {
+    badge: "SparklineCard · " + ds.label,
+    title: "Median Edge Latency",
+    subtitle: "7-week rolling p50 trend · " + ds.period,
+    primary_label: "Current p50",
+    primary_value: ds.kpi_lat_val,
+    secondary_label: "Quarter Delta",
+    secondary_value: ds.kpi_lat_delta,
+    delta_label: "Samples",
+    delta_value: text(length(ds.kpi_lat_points)) + " wks",
+    note: ds.summary
+  } else if kpi_id == "kpi-eff" then InspectorReadout {
+    badge: "SparklineCard · " + ds.label,
+    title: "Cluster Utilization",
+    subtitle: "7-week rolling compute efficiency · " + ds.period,
+    primary_label: "Utilization",
+    primary_value: ds.kpi_eff_val,
+    secondary_label: "Quarter Delta",
+    secondary_value: ds.kpi_eff_delta,
+    delta_label: "Samples",
+    delta_value: text(length(ds.kpi_eff_points)) + " wks",
+    note: ds.summary
+  } else InspectorReadout {
+    badge: "SparklineCard · " + ds.label,
+    title: "Quarterly Run-Rate",
+    subtitle: "7-week rolling telemetry index · " + ds.period,
+    primary_label: "Run-Rate",
+    primary_value: ds.kpi_rev_val,
+    secondary_label: "Quarter Delta",
+    secondary_value: ds.kpi_rev_delta,
+    delta_label: "Samples",
+    delta_value: text(length(ds.kpi_rev_points)) + " wks",
+    note: ds.summary
+  };
+  fn build_inspector(ds: QuarterDataset, chart_kind: text, item_id: text) -> InspectorReadout = if chart_kind == "bar" then inspect_bar(ds, item_id) else if chart_kind == "line" then inspect_line(ds, item_id) else if chart_kind == "radar" then inspect_radar(ds, item_id) else if chart_kind == "donut" then inspect_donut(ds, item_id) else inspect_spark(ds, item_id);
+  style {
+    :root {
+      --gal-canvas: #f1f5f9;
+      --gal-header-bg: #ffffff;
+      --gal-ink: #0f172a;
+      --gal-muted: #64748b;
+      --gal-border: #e2e8f0;
+      --gal-pill-bg: #f8fafc;
+      --gal-pill-active-bg: #0f172a;
+      --gal-pill-active-ink: #ffffff;
+      --gal-accent-bg: #eff6ff;
+      --gal-accent-ink: #1d4ed8;
+      --gal-accent-border: #bfdbfe;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --gal-canvas: #090e1a;
+        --gal-header-bg: #111827;
+        --gal-ink: #f8fafc;
+        --gal-muted: #94a3b8;
+        --gal-border: #243042;
+        --gal-pill-bg: #1e293b;
+        --gal-pill-active-bg: #3b82f6;
+        --gal-pill-active-ink: #ffffff;
+        --gal-accent-bg: #172554;
+        --gal-accent-ink: #93c5fd;
+        --gal-accent-border: #1e40af;
+      }
+    }
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      margin: 0;
+      background: var(--gal-canvas);
+      color: var(--gal-ink);
+      font-family: Inter, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      font-size: 14px;
+      line-height: 1.5;
+    }
+    .gallery-shell {
+      max-width: 1280px;
+      margin: 0 auto;
+      padding: 24px 20px 48px;
+    }
+    .gal-root {
+      display: flex;
+      flex-direction: column;
+      gap: 20px;
+    }
+    .gal-masthead {
+      background: var(--gal-header-bg);
+      border: 1px solid var(--gal-border);
+      border-radius: 16px;
+      padding: 20px 24px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+    .gal-brand {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .gal-kicker {
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.1em;
+      text-transform: uppercase;
+      color: var(--gal-accent-ink);
+    }
+    .gal-title {
+      margin: 0;
+      font-size: 22px;
+      font-weight: 800;
+      letter-spacing: -0.025em;
+      color: var(--gal-ink);
+    }
+    .gal-desc {
+      margin: 0;
+      font-size: 13px;
+      color: var(--gal-muted);
+    }
+    .gal-controls {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .gal-quarter-bar {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 4px;
+      border-radius: 12px;
+      background: var(--gal-pill-bg);
+      border: 1px solid var(--gal-border);
+    }
+    .gal-q-btn {
+      border: 0;
+      background: transparent;
+      color: var(--gal-muted);
+      font-size: 12.5px;
+      font-weight: 700;
+      padding: 6px 13px;
+      border-radius: 8px;
+      cursor: pointer;
+      transition: background-color 150ms ease, color 150ms ease;
+    }
+    .gal-q-btn:hover {
+      color: var(--gal-ink);
+    }
+    .gal-q-btn.is-active {
+      background: var(--gal-pill-active-bg);
+      color: var(--gal-pill-active-ink);
+    }
+    .gal-q-btn:focus-visible {
+      outline: 2px solid #2563eb;
+      outline-offset: 2px;
+    }
+    .gal-badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 5px 11px;
+      border-radius: 999px;
+      background: var(--gal-accent-bg);
+      border: 1px solid var(--gal-accent-border);
+      color: var(--gal-accent-ink);
+      font-size: 11.5px;
+      font-weight: 700;
+    }
+    .gal-kpi-row {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 16px;
+    }
+    .gal-inspector {
+      background: var(--gal-header-bg);
+      border: 1px solid var(--gal-border);
+      border-radius: 14px;
+      padding: 16px 20px;
+      display: grid;
+      grid-template-columns: minmax(0, 1.4fr) repeat(3, minmax(110px, 0.6fr));
+      gap: 16px;
+      align-items: center;
+    }
+    .gal-insp-main {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      min-width: 0;
+    }
+    .gal-insp-badge {
+      align-self: flex-start;
+      padding: 2px 9px;
+      border-radius: 999px;
+      background: var(--gal-accent-bg);
+      color: var(--gal-accent-ink);
+      font-size: 11px;
+      font-weight: 700;
+    }
+    .gal-insp-title {
+      margin: 0;
+      font-size: 16px;
+      font-weight: 700;
+      color: var(--gal-ink);
+    }
+    .gal-insp-sub {
+      margin: 0;
+      font-size: 12px;
+      color: var(--gal-muted);
+    }
+    .gal-insp-note {
+      margin: 2px 0 0;
+      font-size: 12px;
+      color: var(--gal-muted);
+    }
+    .gal-insp-stat {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      padding: 10px 12px;
+      border-radius: 10px;
+      background: var(--gal-pill-bg);
+      border: 1px solid var(--gal-border);
+    }
+    .gal-insp-stat-label {
+      font-size: 10.5px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--gal-muted);
+    }
+    .gal-insp-stat-val {
+      font-size: 16px;
+      font-weight: 800;
+      color: var(--gal-ink);
+      font-variant-numeric: tabular-nums;
+    }
+    .gal-chart-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 18px;
+    }
+    @media (max-width: 960px) {
+      .gal-kpi-row,
+      .gal-chart-grid,
+      .gal-inspector {
+        grid-template-columns: 1fr;
+      }
+    }
+  }
+  actor gallery {
+    state quarter: text = "q4";
+    state selected_chart: text = "bar";
+    state selected_id: text = "compute";
+    state selected_bar: text = "compute";
+    state selected_point: text = "p6";
+    state selected_axis: text = "isolation";
+    state selected_segment: text = "us-east";
+    derive current: QuarterDataset = dataset_for(quarter);
+    derive readout: InspectorReadout = build_inspector(current, selected_chart, selected_id);
+    action pick_quarter(q: text) {
+      set quarter = q;
+    }
+    action select_bar(id: text) {
+      set selected_bar = id;
+      set selected_chart = "bar";
+      set selected_id = id;
+    }
+    action select_point(id: text) {
+      set selected_point = id;
+      set selected_chart = "line";
+      set selected_id = id;
+    }
+    action select_axis(id: text) {
+      set selected_axis = id;
+      set selected_chart = "radar";
+      set selected_id = id;
+    }
+    action select_segment(id: text) {
+      set selected_segment = id;
+      set selected_chart = "donut";
+      set selected_id = id;
+    }
+    action select_spark(id: text) {
+      set selected_chart = "spark";
+      set selected_id = id;
+    }
+    view {
+      <main class="gal-root">
+        <header class="gal-masthead">
+          <div class="gal-brand">
+            <span class="gal-kicker">libraries/charts · Local SVG</span>
+            <h1 class="gal-title">Statistical SVG Charts</h1>
+            <p class="gal-desc">{current.period + " · " + current.summary}</p>
+          </div>
+          <div class="gal-controls">
+            <div class="gal-quarter-bar" role="group" aria-label="Select quarter dataset">
+              <button
+                type="button"
+                class={"gal-q-btn" + (if quarter == "q1" then " is-active" else "")}
+                on:click={pick_quarter("q1")}
+              >Q1</button>
+              <button
+                type="button"
+                class={"gal-q-btn" + (if quarter == "q2" then " is-active" else "")}
+                on:click={pick_quarter("q2")}
+              >Q2</button>
+              <button
+                type="button"
+                class={"gal-q-btn" + (if quarter == "q3" then " is-active" else "")}
+                on:click={pick_quarter("q3")}
+              >Q3</button>
+              <button
+                type="button"
+                class={"gal-q-btn" + (if quarter == "q4" then " is-active" else "")}
+                on:click={pick_quarter("q4")}
+              >Q4</button>
+            </div>
+            <span class="gal-badge">libraries/charts · local SVG</span>
+          </div>
+        </header>
+        <section class="gal-kpi-row" aria-label="Executive KPI sparklines">
+          <SparklineCard
+            id="kpi-rev"
+            title="Quarterly Run-Rate"
+            value={current.kpi_rev_val}
+            delta={current.kpi_rev_delta}
+            positive={current.kpi_rev_pos}
+            caption={current.period}
+            tone={ChartTone::literal("cobalt")}
+            points={current.kpi_rev_points}
+            active={selected_chart == "spark" && selected_id == "kpi-rev"}
+            on:selected={select_spark(event)}
+          ></SparklineCard>
+          <SparklineCard
+            id="kpi-lat"
+            title="Median Edge Latency"
+            value={current.kpi_lat_val}
+            delta={current.kpi_lat_delta}
+            positive={current.kpi_lat_pos}
+            caption="Global p50"
+            tone={ChartTone::literal("teal")}
+            points={current.kpi_lat_points}
+            active={selected_chart == "spark" && selected_id == "kpi-lat"}
+            on:selected={select_spark(event)}
+          ></SparklineCard>
+          <SparklineCard
+            id="kpi-eff"
+            title="Cluster Utilization"
+            value={current.kpi_eff_val}
+            delta={current.kpi_eff_delta}
+            positive={current.kpi_eff_pos}
+            caption="WASM pool efficiency"
+            tone={ChartTone::literal("indigo")}
+            points={current.kpi_eff_points}
+            active={selected_chart == "spark" && selected_id == "kpi-eff"}
+            on:selected={select_spark(event)}
+          ></SparklineCard>
+        </section>
+        <section class="gal-inspector" aria-label="Shared selection inspector">
+          <div class="gal-insp-main">
+            <span class="gal-insp-badge">{readout.badge}</span>
+            <h2 class="gal-insp-title">{readout.title}</h2>
+            <p class="gal-insp-sub">{readout.subtitle}</p>
+            <p class="gal-insp-note">{readout.note}</p>
+          </div>
+          <div class="gal-insp-stat">
+            <span class="gal-insp-stat-label">{readout.primary_label}</span>
+            <span class="gal-insp-stat-val">{readout.primary_value}</span>
+          </div>
+          <div class="gal-insp-stat">
+            <span class="gal-insp-stat-label">{readout.secondary_label}</span>
+            <span class="gal-insp-stat-val">{readout.secondary_value}</span>
+          </div>
+          <div class="gal-insp-stat">
+            <span class="gal-insp-stat-label">{readout.delta_label}</span>
+            <span class="gal-insp-stat-val">{readout.delta_value}</span>
+          </div>
+        </section>
+        <section class="gal-chart-grid" aria-label="Interactive chart suite">
+          <BarChart
+            title="Subsystem Throughput Comparison"
+            subtitle="Rounded gradient bars with prior-quarter comparison"
+            items={current.bars}
+            selected_id={selected_bar}
+            unit="k"
+            primary_label={current.label}
+            secondary_label="Prior Qtr"
+            on:selected={select_bar(event)}
+          ></BarChart>
+          <AreaLineChart
+            title="Weekly Multi-Series Telemetry"
+            subtitle="Gradient area curves, interactive legend toggles, and vertical focus guide"
+            series={current.series}
+            selected_id={selected_point}
+            unit="k"
+            on:selected={select_point(event)}
+          ></AreaLineChart>
+          <RadarChart
+            title="Service Posture Scorecard"
+            subtitle="Six-axis concentric polygon vs target benchmark"
+            axes={current.radar}
+            max_value={100}
+            tone={ChartTone::literal("indigo")}
+            benchmark_tone={ChartTone::literal("slate")}
+            primary_label={current.label}
+            benchmark_label="Target"
+            selected_id={selected_axis}
+            on:selected={select_axis(event)}
+          ></RadarChart>
+          <DonutChart
+            title="Regional Capacity Distribution"
+            subtitle="Deterministic SVG ring segments with share percentages"
+            segments={current.donut}
+            selected_id={selected_segment}
+            unit="TB"
+            center_label="Fleet Total"
+            on:selected={select_segment(event)}
+          ></DonutChart>
+        </section>
+      </main>
+    }
+  }
+}

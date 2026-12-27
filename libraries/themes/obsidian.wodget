@@ -1,0 +1,91 @@
+module {
+  style {
+    .theme-obsidian {
+      color-scheme: dark;
+      --w-canvas: #070a10;
+      --w-ground: #0b0f17;
+      --w-surface: #121826;
+      --w-surface-2: #182032;
+      --w-row: #1f2940;
+      --w-line: #25304a;
+      --w-line-2: #334266;
+      --w-ink: #edf2ff;
+      --w-ink-2: #9fb0cc;
+      --w-ink-3: #6c7f9e;
+      --w-accent: #2dd4bf;
+      --w-accent-2: #818cf8;
+      --w-accent-bg: #112c36;
+      --w-accent-ink: #5eead4;
+      --w-link: #5eead4;
+      --w-link-hover: #99f6e4;
+      --w-ring: #2dd4bf4d;
+      --w-primary: #2dd4bf;
+      --w-primary-ink: #071318;
+      --w-primary-hover: #5eead4;
+      --w-rail: #070a10;
+      --w-rail-2: #0f1522;
+      --w-rail-line: #25304a;
+      --w-rail-fg: #cbd5e1;
+      --w-code-bg: #070a10;
+      --w-code-ink: #dbeafe;
+      --w-code-line: #25304a;
+      --w-violet: #a5b4fc;
+      --w-violet-bg: #1e1f47;
+      --w-ok: #34d399;
+      --w-ok-bg: #0f2d26;
+      --w-ok-ink: #6ee7b7;
+      --w-warn: #fbbf24;
+      --w-warn-bg: #33250f;
+      --w-warn-ink: #fde68a;
+      --w-crit: #fb7185;
+      --w-crit-bg: #381523;
+      --w-crit-ink: #fda4af;
+      --w-crit-ring: #fb71854d;
+      --w-radius-sm: 5px;
+      --w-radius: 8px;
+      --w-radius-lg: 12px;
+      --w-radius-pill: 999px;
+      --w-border-width: 1px;
+      --w-shadow: 0 2px 8px #00000059, inset 0 1px 0 #ffffff0d;
+      --w-shadow-md: 0 10px 28px #00000073, inset 0 1px 0 #ffffff12;
+      --w-pop-shadow: 0 16px 42px #00000099, 0 0 0 1px #2dd4bf33;
+      --w-font: "Inter", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      --w-font-medium: "Inter", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      --w-font-semibold: "Inter", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      --w-font-display: "Inter", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      --w-font-mono: "JetBrains Mono", ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+    }
+    @media (prefers-color-scheme: dark) {
+      .theme-obsidian {
+        --w-ground: #080b12;
+        --w-surface: #0f1522;
+        --w-surface-2: #151d2e;
+        --w-line: #222d47;
+        --w-line-2: #314166;
+      }
+    }
+    .theme-obsidian .w-card-elevated {
+      background: linear-gradient(155deg, #161f34 0%, #101624 100%);
+      border-color: #364a73;
+    }
+    .theme-obsidian .w-card {
+      background: linear-gradient(180deg, #141b2b 0%, #101624 100%);
+    }
+    .theme-obsidian .ui-tabs-selected {
+      border-bottom-color: var(--w-accent);
+      color: var(--w-accent-ink);
+    }
+    .theme-obsidian .w-eyebrow {
+      color: var(--w-accent-2);
+    }
+    .theme-obsidian .w-btn-accent {
+      border-color: var(--w-accent-2);
+      background: #1d2244;
+      color: #c7d2fe;
+    }
+    .theme-obsidian .w-btn-accent:hover:not(:disabled) {
+      background: #312e81;
+      color: #eef2ff;
+    }
+  }
+}

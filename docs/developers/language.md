@@ -432,8 +432,11 @@ disposes owned work; remounting initializes fresh state. A component library
 does not introduce module singletons or shared actor state.
 
 Ordinary slot content uses the caller's lexical scope. Named fills select outlets.
-The experimental `web-uix-1` profile additionally supports reactive prop defaults,
-optional prop omission, typed slot parameters, required fills and fallback content:
+The modern `web-uix-1` profile (`--target-profile=web-uix-1`, used by
+`wodget.dev`, `libraries/{ui,themes,charts}`, and the gallery) additionally
+scopes CSS per actor and component (preventing global style leakage across
+actors) and supports reactive prop defaults, optional prop omission, typed slot
+parameters, required fills, fallback content, and explicit generics:
 
 ```wodget
 slot item(row: Row) required;
@@ -494,7 +497,12 @@ success interpretation is introduced.
 
 Local read/write and shared-read versions guard async continuations. Cancellation
 and disposal prevent stale publication but do not promise server rollback.
-Statements are sequential, not atomic as a group. Use `await settled` outcomes when effect ambiguity matters.
+Within one synchronous action segment (up to an `await` or action completion),
+shared-store writes are delivered to each peer actor as one atomic `tx_id` batch
+so recipients reconcile and render once without observing torn intermediate
+store states. Across an `await` or external provider calls, statements are
+sequential rather than a distributed transaction; use `await settled` outcomes
+when effect ambiguity matters.
 
 ### Bounded action loops
 
@@ -621,10 +629,11 @@ current module grammar deliberately keeps actors/data/capability declarations
 in the app. A module refactor alone does not split that authority boundary.
 
 See `examples/modules/` and `examples/crm/` for larger multi-module examples.
-For profile-specific admission, select `web-uix-1` explicitly; `web-legacy` remains
-the default. File/media handles, assets, generic composition, richer rendering
-and other UIX families still have pending work. A design spec is not evidence that
-its full API is implemented.
+Pass `--target-profile=web-uix-1` to enable actor/component-scoped CSS,
+generics, `libraries/{ui,themes,charts}`, and interactive host adapters;
+`web-legacy` remains the backwards-compatible default profile for older apps.
+Additional UIX capabilities (such as file/media handles) remain future work; a
+design spec is not evidence that its full API is implemented.
 
 ## Reusable collection and document helpers
 
@@ -690,7 +699,7 @@ latches that opening cycle until open becomes false then true. Clipping hides an
 resumes silently. Document revision changes, unmounts, hidden/inert owners, modal
 exclusion and removed/reused keys retire a binding. F6 within the owning host
 enters related controls; Shift+F6 returns. Range/key popovers do not steal focus
-when opened. `libraries/ui/anchored-popover.ifc` packages these rules. IR 50/51 and
+when opened. `libraries/ui/anchored-popover.wodget` packages these rules. IR 50/51 and
 UIX-02.refs.anchors are required. selection_anchor(editor_ref) follows the editor retained selection; UIX-07.editor.anchors is additionally required.
 
 Editor selection anchors use the retained committed model selection and same-actor

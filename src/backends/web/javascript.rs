@@ -1844,6 +1844,7 @@ fn emit_environment_scoped(
     };
     let host_adapters = super::host_adapters::emit(
         has_adapter("canvas_points"),
+        has_adapter("canvas_board"),
         has_adapter("force_graph"),
         has_adapter("tile_map"),
     );

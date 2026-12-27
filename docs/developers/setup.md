@@ -6,7 +6,7 @@ You need a repository checkout, Rust/Cargo and a browser to build your first
 Wodget app. The compiler, formatter, WebAssembly runtimes and local development
 server are Rust. Your `.wodget` source compiles primarily to WebAssembly
 bundles (`app.wir`, `app.css`, `dom-shell.mjs`, `index.html`, `manifest.json`,
-and `.wasm` runtime modules — emitting `0 B app.js` and `0 B ses.js`), with
+and `.wasm` runtime modules, without `app.js` or `ses.js`), with
 classic JavaScript + SES retained as a legacy compatibility target. You do not
 need to write JavaScript or install Node, npm, TypeScript, Python or Docker.
 

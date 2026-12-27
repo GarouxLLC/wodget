@@ -102,8 +102,8 @@ fn uix_controls_themes_unstyled_and_zoom_keep_native_focus_reachable() {
 #[ignore = "requires real Chromium and loopback IO"]
 fn uix_controls_pure_transition_matrix() {
     let source = r#"app "Pure control transitions" {
-      import {disclosure_next} from "../../libraries/ui/disclosure.ifc";
-      import {field_editable} from "../../libraries/ui/form-field.ifc";
+      import {disclosure_next} from "../../libraries/ui/disclosure.wodget";
+      import {field_editable} from "../../libraries/ui/form-field.wodget";
       layout workspace;
       actor main { view {
         <p class="toggle">{disclosure_next(false,false)} {disclosure_next(true,false)} {disclosure_next(false,true)} {disclosure_next(true,true)}</p>

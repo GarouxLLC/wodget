@@ -30,7 +30,7 @@
       "kind": "text",
       "max_utf8_bytes": 400000
     },
-    "M$libraries/ui/comment-composer.ifc::Invalid": {
+    "M$libraries/ui/comment-composer.wodget::Invalid": {
       "kind": "enum",
       "values": [
         "true",
@@ -318,12 +318,12 @@
       "reason": "text",
       "revision": "text"
     },
-    "M$libraries/ui/document-outline.ifc::OutlineItem": {
+    "M$libraries/ui/document-outline.wodget::OutlineItem": {
       "level": "number",
       "node": "text",
       "text": "text"
     },
-    "M$libraries/ui/selection-toolbar.ifc::SelectionAction": {
+    "M$libraries/ui/selection-toolbar.wodget::SelectionAction": {
       "disabled": "bool",
       "key": "text",
       "label": "text"

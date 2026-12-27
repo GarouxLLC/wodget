@@ -1,0 +1,685 @@
+app "Themes and CSS Transitions" {
+  import "../../libraries/themes/tokens.wodget";
+  import "../../libraries/themes/corollary.wodget";
+  import "../../libraries/themes/monolith.wodget";
+  import "../../libraries/themes/atelier.wodget";
+  import "../../libraries/themes/obsidian.wodget";
+  import "../../libraries/themes/uswds.wodget";
+  import "../../libraries/themes/motion.wodget";
+  import {
+    Tabs,
+    TabsOrientation,
+    TabsActivation
+  } from "../../libraries/ui/tabs.wodget";
+  import {
+    Combobox,
+    prefix_options
+  } from "../../libraries/ui/combobox.wodget";
+  import {
+    MenuButton,
+    MenuItem
+  } from "../../libraries/ui/menu-button.wodget";
+  import {
+    Notices,
+    Notice,
+    NoticeKind,
+    NoticeIdentity,
+    NoticeIntent,
+    NoticeAction,
+    same_notice
+  } from "../../libraries/ui/notices.wodget";
+  import {
+    Disclosure
+  } from "../../libraries/ui/disclosure.wodget";
+  import {
+    FormField
+  } from "../../libraries/ui/form-field.wodget";
+  import {
+    SelectionItem
+  } from "../../libraries/ui/selection.wodget";
+  import {
+    FocusInput,
+    FocusReply
+  } from "../../libraries/ui/focus.wodget";
+  layout stage;
+  type PressedState = enum {
+    values: ["true", "false"];
+  };
+  capability focus_input mutation(FocusInput) -> FocusReply;
+  fn make_notice(kind: NoticeKind, key: text, message: text, action: option<NoticeAction<text>>) -> Notice<text,
+  text> = Notice<text,
+  text> {
+    identity: NoticeIdentity<text> {
+      key: key,
+      token: key
+    },
+    kind: kind,
+    message: message,
+    action: action,
+    timeout: null
+  };
+  fn theme_label(key: text) -> text = if key == "corollary" then "Corollary" else if key == "uswds" then "USWDS" else if key == "monolith" then "Monolith" else if key == "atelier" then "Atelier" else "Obsidian";
+  fn theme_summary(key: text) -> text = if key == "corollary" then "Default light and dark theme using bundled SIL OFL Outfit fonts, #f4f6f4 ground, graphite primary actions, and teal, violet, and ochre status tokens." else if key == "uswds" then "Palette and sizing modeled on U.S. Web Design System 3.x: #005ea2 primary blue, #162e51 navy header, #1b1b1b text, 3px #2491ff focus rings, and 4px border radius." else if key == "monolith" then "Monochrome palette with rounded pill buttons, segmented tabs, and 1px borders." else if key == "atelier" then "Warm light surfaces paired with Georgia serif headings and green, amber, and red status colors." else "Dark surface palette with layered neutral backgrounds and teal and indigo accent states.";
+  style {
+    .stage {
+      width: 100%;
+    }
+    .showcase-wrap {
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 24px 20px 48px;
+      display: grid;
+      gap: 18px;
+    }
+    .showcase-hero {
+      padding: 22px 24px;
+      display: grid;
+      gap: 14px;
+    }
+    .showcase-hero-top {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 12px 20px;
+    }
+    .showcase-title {
+      margin: 0;
+      font-family: var(--w-font-display);
+      font-size: 24px;
+      font-weight: 600;
+      letter-spacing: -0.02em;
+      color: #ffffff;
+    }
+    .showcase-lead {
+      margin: 6px 0 0;
+      max-width: 660px;
+      font-size: 13.5px;
+      color: var(--w-rail-fg);
+    }
+    .showcase-switcher {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 12px 16px;
+      border: var(--w-border-width) solid var(--w-line);
+      border-radius: var(--w-radius-lg);
+      background: var(--w-surface);
+      box-shadow: var(--w-shadow);
+    }
+    .showcase-swatches {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+    .swatch {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 9px;
+      border: 1px solid var(--w-line);
+      border-radius: var(--w-radius-pill);
+      background: var(--w-surface-2);
+      font-size: 12px;
+      color: var(--w-ink-2);
+    }
+    .swatch-dot {
+      display: inline-block;
+      width: 11px;
+      height: 11px;
+      border-radius: 999px;
+      border: 1px solid var(--w-line-2);
+    }
+    .swatch-primary {
+      background: var(--w-primary);
+    }
+    .swatch-accent {
+      background: var(--w-accent);
+    }
+    .swatch-violet {
+      background: var(--w-violet);
+    }
+    .swatch-ok {
+      background: var(--w-ok);
+    }
+    .swatch-warn {
+      background: var(--w-warn);
+    }
+    .swatch-crit {
+      background: var(--w-crit);
+    }
+    .showcase-compact .w-card, .showcase-compact .w-card-elevated {
+      padding: 13px 15px;
+    }
+    .showcase-meta {
+      margin: 10px 0 0;
+      font-size: 12.5px;
+      color: var(--w-ink-2);
+    }
+    .motion-stage {
+      position: relative;
+      min-height: 82px;
+      padding: 14px;
+      border: 1px dashed var(--w-line-2);
+      border-radius: var(--w-radius);
+      background: var(--w-surface-2);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+    }
+    .motion-popover-anchor {
+      position: relative;
+      display: inline-block;
+    }
+    .motion-popover-card {
+      margin-top: 8px;
+      padding: 12px 14px;
+      max-width: 280px;
+      border: var(--w-border-width) solid var(--w-line);
+      border-radius: var(--w-radius-lg);
+      background: var(--w-surface);
+      box-shadow: var(--w-pop-shadow);
+    }
+    .motion-popover-card p {
+      margin: 0;
+      font-size: 13px;
+      color: var(--w-ink-2);
+    }
+    .skeleton-line {
+      height: 12px;
+      width: 100%;
+    }
+    .skeleton-short {
+      height: 12px;
+      width: 62%;
+    }
+    .skeleton-pill {
+      height: 24px;
+      width: 112px;
+      border-radius: 999px;
+    }
+  }
+  actor main {
+    uses focus_input;
+    state theme: text = "corollary";
+    state compact: bool = false;
+    state active_tab: option<text> = "tokens";
+    state tab_items: list<SelectionItem<text>> = [ {
+      key: "tokens",
+      label: "Token Contract",
+      disabled: false
+    }, {
+      key: "a11y",
+      label: "Focus & Reduced Motion",
+      disabled: false
+    }, {
+      key: "ownership",
+      label: "Ownership Semantics",
+      disabled: false
+    }, {
+      key: "legacy",
+      label: "Disabled Sample",
+      disabled: true
+    }];
+    state combo_items: list<SelectionItem<text>> = [ {
+      key: "corollary",
+      label: "Corollary (Outfit + Graphite/Teal)",
+      disabled: false
+    }, {
+      key: "uswds",
+      label: "USWDS (U.S. Web Design System 3.x)",
+      disabled: false
+    }, {
+      key: "monolith",
+      label: "Monolith (Monochrome)",
+      disabled: false
+    }, {
+      key: "atelier",
+      label: "Atelier (Light Serif)",
+      disabled: false
+    }, {
+      key: "obsidian",
+      label: "Obsidian (Dark Surfaces)",
+      disabled: false
+    }];
+    state combo_query: text = "";
+    state combo_selected: option<text> = "corollary";
+    state menu_open: bool = false;
+    state menu_items: list<MenuItem<text>> = [ {
+      key: "compact",
+      label: "Compact card density",
+      disabled: false,
+      checked: false
+    }, {
+      key: "preset_corollary",
+      label: "Switch to Corollary default",
+      disabled: false,
+      checked: null
+    }, {
+      key: "replay_all",
+      label: "Replay all motion samples",
+      disabled: false,
+      checked: null
+    }, {
+      key: "locked",
+      label: "Disabled menu item",
+      disabled: true,
+      checked: null
+    }];
+    state last_menu_action: text = "none yet";
+    state slug: text = "corollary-tokens";
+    state force_error: bool = false;
+    state disclosure_open: bool = false;
+    state notices: list<Notice<text,
+    text>> = [ {
+      identity: {
+        key: "welcome",
+        token: "welcome"
+      },
+      kind: "info",
+      message: "Corollary theme is active. Switch themes above to compare token overrides.",
+      action: null,
+      timeout: null
+    }];
+    state notice_seq: number = 1;
+    state notice_log: text = "ready";
+    state shake_seq: number = 0;
+    state pop_seq: number = 1;
+    state pulse_seq: number = 0;
+    state enter_seq: number = 1;
+    state popover_open: bool = false;
+    action focus(target: element_ref<focusable>) concurrency latest lifetime actor {
+      let reply = await focus_input(FocusInput {
+        target: target,
+        prevent_scroll: true
+      });
+    }
+    action select_theme(next: text) {
+      set theme = next;
+    }
+    action choose_tab(value: option<text>) {
+      set active_tab = value;
+    }
+    action combo_edit(value: text) {
+      set combo_query = value;
+    }
+    action combo_choose(key: text) {
+      set combo_selected = key;
+      set combo_query = value_or(find(map(filter(combo_items, item => item.key == key), item => item.label), label => true), combo_query);
+      if (key == "corollary" || key == "uswds" || key == "monolith" || key == "atelier" || key == "obsidian") {
+        set theme = key;
+      }
+    }
+    action combo_clear() {
+      set combo_selected = null;
+    }
+    action menu_changed(open: bool) {
+      set menu_open = open;
+    }
+    action menu_chosen(key: text) {
+      if (key == "compact") {
+        set compact = !compact;
+        set last_menu_action = if !compact then "compact density off" else "compact density on";
+      }
+      if (key == "preset_corollary") {
+        set theme = "corollary";
+        set last_menu_action = "restored Corollary default";
+      }
+      if (key == "replay_all") {
+        set shake_seq = shake_seq + 1;
+        set pop_seq = pop_seq + 1;
+        set pulse_seq = pulse_seq + 1;
+        set enter_seq = enter_seq + 1;
+        set popover_open = true;
+        set last_menu_action = "replayed motion playground";
+      }
+      set menu_items = map(menu_items, item => MenuItem<text> {
+        key: item.key,
+        label: item.label,
+        disabled: item.disabled,
+        checked: if item.key == key && has_value(item.checked) then !value_or(item.checked, false) else item.checked
+      });
+    }
+    action edit_slug(value: text) {
+      set slug = value;
+    }
+    action toggle_field_error() {
+      set force_error = !force_error;
+    }
+    action toggle_disclosure(open: bool) {
+      set disclosure_open = open;
+    }
+    action push_notice(kind: NoticeKind, message: text, action_label: option<text>) {
+      set notice_seq = notice_seq + 1;
+      match (action_label) {
+        Some(label) => {
+          set notices = append(notices, make_notice(kind, "n" + text(notice_seq), message, NoticeAction<text> {
+            label: label,
+            intent: label + " #" + text(notice_seq)
+          }));
+        }
+        None => {
+          set notices = append(notices, make_notice(kind, "n" + text(notice_seq), message, null));
+        }
+      }
+    }
+    action dismiss_notice(identity: NoticeIdentity<text>) {
+      set notices = filter(notices, item => !same_notice::<text>(item.identity, identity));
+      set notice_log = "dismissed " + identity.key;
+    }
+    action activate_notice(intent: NoticeIntent<text, text>) {
+      set notices = filter(notices, item => !same_notice::<text>(item.identity, intent.identity));
+      set notice_log = "invoked " + intent.value;
+    }
+    action drop_notices(identities: list<NoticeIdentity<text>>) {
+      set notices = filter(notices, item => !any(identities, identity => same_notice::<text>(item.identity, identity)));
+    }
+    action trigger_shake() {
+      set shake_seq = shake_seq + 1;
+    }
+    action trigger_pop() {
+      set pop_seq = pop_seq + 1;
+    }
+    action trigger_pulse() {
+      set pulse_seq = pulse_seq + 1;
+    }
+    action trigger_enter() {
+      set enter_seq = enter_seq + 1;
+    }
+    action toggle_popover() {
+      set popover_open = !popover_open;
+    }
+    view {
+      <div class={"w-theme theme-" + theme + (if compact then " showcase-compact" else "")}>
+        <div class="showcase-wrap">
+          <header class="w-surface-rail showcase-hero">
+            <div class="showcase-hero-top">
+              <div>
+                <p class="w-eyebrow">libraries/themes</p>
+                <h1 class="showcase-title">Themes and CSS Transitions</h1>
+                <p class="showcase-lead">{theme_summary(theme)}</p>
+              </div>
+              <div class="w-row">
+                <span class="w-badge w-badge-info">Active: {theme_label(theme)}</span>
+                <span class="w-badge w-badge-source">CSS custom properties</span>
+              </div>
+            </div>
+          </header>
+          <section class="showcase-switcher" aria-label="Theme switcher">
+            <div class="w-row">
+              <button
+                type="button"
+                class={"w-pill" + (if theme == "corollary" then " w-pill-active" else "")}
+                aria-pressed={if theme == "corollary" then PressedState::literal("true") else PressedState::literal("false")}
+                on:click={select_theme("corollary")}
+              >Corollary</button>
+              <button
+                type="button"
+                class={"w-pill" + (if theme == "uswds" then " w-pill-active" else "")}
+                aria-pressed={if theme == "uswds" then PressedState::literal("true") else PressedState::literal("false")}
+                on:click={select_theme("uswds")}
+              >USWDS</button>
+              <button
+                type="button"
+                class={"w-pill" + (if theme == "monolith" then " w-pill-active" else "")}
+                aria-pressed={if theme == "monolith" then PressedState::literal("true") else PressedState::literal("false")}
+                on:click={select_theme("monolith")}
+              >Monolith</button>
+              <button
+                type="button"
+                class={"w-pill" + (if theme == "atelier" then " w-pill-active" else "")}
+                aria-pressed={if theme == "atelier" then PressedState::literal("true") else PressedState::literal("false")}
+                on:click={select_theme("atelier")}
+              >Atelier</button>
+              <button
+                type="button"
+                class={"w-pill" + (if theme == "obsidian" then " w-pill-active" else "")}
+                aria-pressed={if theme == "obsidian" then PressedState::literal("true") else PressedState::literal("false")}
+                on:click={select_theme("obsidian")}
+              >Obsidian</button>
+            </div>
+            <div class="showcase-swatches">
+              <span class="swatch">
+                <span class="swatch-dot swatch-primary"></span>Primary</span>
+              <span class="swatch">
+                <span class="swatch-dot swatch-accent"></span>Accent</span>
+              <span class="swatch">
+                <span class="swatch-dot swatch-violet"></span>Source</span>
+              <span class="swatch">
+                <span class="swatch-dot swatch-ok"></span>Ok</span>
+              <span class="swatch">
+                <span class="swatch-dot swatch-warn"></span>Warn</span>
+              <span class="swatch">
+                <span class="swatch-dot swatch-crit"></span>Crit</span>
+            </div>
+          </section>
+          <div class="w-grid-2">
+            <section class="w-card-elevated">
+              <div class="w-card-header">
+                <div>
+                  <p class="w-eyebrow">libraries/ui/tabs.wodget</p>
+                  <h2 class="w-card-title">Themed Tabs &amp; Ownership Tokens</h2>
+                </div>
+                <span class="w-badge">Focus adapter</span>
+              </div>
+              <Tabs
+                types={text}
+                items={tab_items}
+                selected={active_tab}
+                label="Theme system details"
+                orientation={TabsOrientation::literal("horizontal")}
+                activation={TabsActivation::literal("manual")}
+                on:changed={choose_tab(event)}
+                on:focus_requested={focus(event)}
+              >
+                <fill name="panel" let:value="tab" let:active="active">
+                  {#if tab.key == "tokens"}
+                    <div class="w-stack">
+                      <p class="w-card-subtitle">Every <code>.ui-*</code> component reads semantic <code>--w-*</code> tokens defined in <code>libraries/themes/tokens.wodget</code> and overridden per root theme class.</p>
+                      <pre class="w-code-block">&lt;div class=&quot;w-theme theme-corollary&quot;&gt;...&lt;/div&gt;</pre>
+                    </div>
+                  {:else}
+                    {#if tab.key == "a11y"}
+                      <div class="w-stack">
+                        <p class="w-card-subtitle">Keyboard navigation uses the local <code>focus</code> host adapter, while every animation honors <code>prefers-reduced-motion: reduce</code>.</p>
+                        <div class="w-row">
+                          <span class="w-kbd">ArrowLeft</span>
+                          <span class="w-kbd">ArrowRight</span>
+                          <span class="w-kbd">Home</span>
+                          <span class="w-kbd">End</span>
+                        </div>
+                      </div>
+                    {:else}
+                      <div class="w-row">
+                        <span class="w-badge w-badge-source">Source (Violet)</span>
+                        <span class="w-badge w-badge-warn">Policy (Ochre)</span>
+                        <span class="w-badge w-badge-info">Admitted (Teal)</span>
+                        <span class="w-badge w-badge-ok">Verified (Ok)</span>
+                        <span class="w-badge w-badge-crit">Rejected (Crit)</span>
+                      </div>
+                    {/if}
+                  {/if}
+                </fill>
+              </Tabs>
+            </section>
+            <section class="w-card">
+              <div class="w-card-header">
+                <div>
+                  <p class="w-eyebrow">libraries/ui/combobox.wodget + menu-button.wodget</p>
+                  <h2 class="w-card-title">Combobox &amp; MenuButton</h2>
+                </div>
+                <MenuButton
+                  types={text}
+                  items={menu_items}
+                  open={menu_open}
+                  label="Theme Actions"
+                  on:changed={menu_changed(event)}
+                  on:chosen={menu_chosen(event)}
+                  on:focus_requested={focus(event)}
+                ></MenuButton>
+              </div>
+              <Combobox
+                types={text}
+                items={prefix_options::<text>(combo_items, combo_query)}
+                selected={combo_selected}
+                query={combo_query}
+                label="Filter or jump to a theme preset"
+                on:query_changed={combo_edit(event)}
+                on:chosen={combo_choose(event)}
+                on:cleared={combo_clear()}
+              ></Combobox>
+              <p class="showcase-meta">Selected preset: {value_or(combo_selected, "none")} — Last menu action: {last_menu_action}</p>
+            </section>
+          </div>
+          <div class="w-grid-2">
+            <section class="w-card">
+              <div class="w-card-header">
+                <div>
+                  <p class="w-eyebrow">libraries/ui/form-field.wodget + disclosure.wodget</p>
+                  <h2 class="w-card-title">FormField &amp; Disclosure</h2>
+                </div>
+                <button type="button" class="w-btn w-btn-ghost" on:click={toggle_field_error()}>{if force_error then "Clear forced error" else "Simulate error"}</button>
+              </div>
+              <div class="w-stack">
+                <FormField
+                  value={slug}
+                  label="Theme package slug"
+                  help="Lowercase identifier without spaces."
+                  error={if force_error || trim(slug) == "" then "Enter a non-empty theme slug." else null}
+                  required={true}
+                  on:changed={edit_slug(event)}
+                ></FormField>
+                <hr class="w-divider">
+                <Disclosure
+                  open={disclosure_open}
+                  label="Inspect CSS admission &amp; dark mode rules"
+                  on:changed={toggle_disclosure(event)}
+                >
+                  <fill name="content">
+                    <p>All stylesheets compile under <code>--target-profile=web-uix-1</code> with bounded literal transitions, author-anchored keyframes, and automatic <code>@media (prefers-color-scheme: dark)</code> palettes.</p>
+                  </fill>
+                </Disclosure>
+              </div>
+            </section>
+            <section class="w-card">
+              <div class="w-card-header">
+                <div>
+                  <p class="w-eyebrow">libraries/ui/notices.wodget</p>
+                  <h2 class="w-card-title">Semantic Notices</h2>
+                </div>
+                <span class="w-badge">{length(notices)} active</span>
+              </div>
+              <div class="w-stack">
+                <div class="w-row">
+                  <button
+                    type="button"
+                    class="w-btn w-btn-primary"
+                    on:click={push_notice(NoticeKind::literal("success"), "Theme tokens compiled cleanly to app.css.", null)}
+                  >Add Success</button>
+                  <button
+                    type="button"
+                    class="w-btn w-btn-accent"
+                    on:click={push_notice(NoticeKind::literal("info"), "Switched active theme root class.", "Undo")}
+                  >Add Info</button>
+                  <button
+                    type="button"
+                    class="w-btn"
+                    on:click={push_notice(NoticeKind::literal("warning"), "Reduced motion disables keyframe playback.", null)}
+                  >Add Warning</button>
+                  <button
+                    type="button"
+                    class="w-btn w-btn-danger"
+                    on:click={push_notice(NoticeKind::literal("error"), "Invalid custom token reference blocked.", "Retry")}
+                  >Add Error</button>
+                </div>
+                <Notices
+                  types={text, text}
+                  items={notices}
+                  max_visible={3}
+                  label="Theme showcase notices"
+                  on:dismissed={dismiss_notice(event)}
+                  on:expired={dismiss_notice(event)}
+                  on:action_requested={activate_notice(event)}
+                  on:dropped={drop_notices(event)}
+                >
+                  <fill name="timer" let:identity="identity" let:deadline="deadline"></fill>
+                </Notices>
+                <p class="showcase-meta">Notice status: {notice_log}</p>
+              </div>
+            </section>
+          </div>
+          <section class="w-card-elevated">
+            <div class="w-card-header">
+              <div>
+                <p class="w-eyebrow">libraries/themes/motion.wodget</p>
+                <h2 class="w-card-title">CSS Transitions and Keyframes</h2>
+                <p class="w-card-subtitle">Each button increments a keyed counter to replay a CSS keyframe or transition class. All classes disable animation under prefers-reduced-motion: reduce.</p>
+              </div>
+              <div class="w-row">
+                <button type="button" class="w-btn w-btn-danger" on:click={trigger_shake()}>Error Shake</button>
+                <button type="button" class="w-btn w-btn-accent" on:click={trigger_pop()}>Badge Pop</button>
+                <button type="button" class="w-btn w-btn-primary" on:click={trigger_pulse()}>Success Pulse</button>
+                <button type="button" class="w-btn" on:click={trigger_enter()}>Card Entrance</button>
+                <button type="button" class="w-btn" on:click={toggle_popover()}>{if popover_open then "Hide Popover" else "Popover Reveal"}</button>
+              </div>
+            </div>
+            <div class="w-grid-3">
+              <div class="w-stack">
+                <p class="w-eyebrow">Feedback Keyframes</p>
+                <div class="motion-stage">
+                  {#each [shake_seq] as seq key seq}
+                    <span
+                      class={"w-badge w-badge-crit" + (if seq > 0 then " w-shake-error" else "")}
+                    >Validation Error #{seq}</span>
+                  {/each}
+                  {#each [pop_seq] as seq key seq}
+                    <span class="w-badge w-badge-info w-badge-pop">Unread +{seq}</span>
+                  {/each}
+                  {#each [pulse_seq] as seq key seq}
+                    <span class={"w-badge w-badge-ok" + (if seq > 0 then " w-pulse-ok" else "")}>Saved OK #{seq}</span>
+                  {/each}
+                </div>
+              </div>
+              <div class="w-stack">
+                <p class="w-eyebrow">Entrance &amp; Popover Reveal</p>
+                {#each [enter_seq] as seq key seq}
+                  <div class="w-card-subtle w-enter-rise">
+                    <p class="w-card-title">Rise Entrance #{seq}</p>
+                    <p class="w-card-subtitle w-enter-fade">Fade + upward ease-out via keyed remount.</p>
+                  </div>
+                {/each}
+                <div class="motion-popover-anchor">
+                  {#if popover_open}
+                    <div
+                      class="motion-popover-card w-pop-reveal"
+                      role="group"
+                      aria-label="Popover reveal preview"
+                    >
+                      <p>Keyframe <code>w-pop-reveal</code> popover rendered with CSS transforms.</p>
+                    </div>
+                  {/if}
+                </div>
+              </div>
+              <div class="w-stack">
+                <p class="w-eyebrow">Hover Lift &amp; Skeleton Shimmer</p>
+                <div class="w-card-subtle w-lift-card" tabindex="0">
+                  <p class="w-card-title">Interactive Lift Card</p>
+                  <p class="w-card-subtitle">Hover or focus to lift smoothly via bounded transition.</p>
+                </div>
+                <div class="w-card-subtle w-stack" aria-label="Loading shimmer preview">
+                  <div class="w-shimmer skeleton-pill"></div>
+                  <div class="w-shimmer skeleton-line"></div>
+                  <div class="w-shimmer skeleton-short"></div>
+                </div>
+              </div>
+            </div>
+          </section>
+        </div>
+      </div>
+    }
+  }
+}

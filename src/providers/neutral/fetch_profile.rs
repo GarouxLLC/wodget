@@ -171,6 +171,7 @@ fn host_fetch_free(adapter: HostAdapter) -> bool {
         | HostAdapter::HistoryPush
         | HostAdapter::HistoryReplace
         | HostAdapter::CanvasPoints
+        | HostAdapter::CanvasBoard
         | HostAdapter::ForceGraph
         | HostAdapter::TileMap => true,
     }

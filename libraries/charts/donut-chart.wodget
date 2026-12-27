@@ -1,0 +1,111 @@
+// Opinionated Local-SVG Charts Library — DonutChart Component
+// Deterministic stroke-dasharray ring chart with center KPI slot and percentage legend.
+module {
+  import {
+    DonutSegment
+  } from "./types.wodget";
+  import {
+    tone_hex,
+    donut_total,
+    format_value,
+    format_percent,
+    build_donut_arcs
+  } from "./math.wodget";
+  fn find_segment(segments: list<DonutSegment>, selected_id: text) -> option<DonutSegment> = find(segments, s => s.id == selected_id);
+  fn center_value_text(segments: list<DonutSegment>, selected_id: text, unit: text) -> text = match (find_segment(segments, selected_id)) {
+    Some(seg) => format_value(seg.value, unit);
+    None => format_value(donut_total(segments), unit);
+  };
+  fn center_caption_text(segments: list<DonutSegment>, selected_id: text, center_label: text) -> text = match (find_segment(segments, selected_id)) {
+    Some(seg) => seg.label + " · " + format_percent(seg.value, donut_total(segments));
+    None => center_label;
+  };
+  export component DonutChart {
+    prop title: text;
+    prop subtitle: text = "";
+    prop segments: list<DonutSegment>;
+    prop selected_id: text = "";
+    prop unit: text = "";
+    prop center_label: text = "Total";
+    event selected: text;
+    slot center;
+    action choose(id: text) {
+      emit selected(id);
+    }
+    action on_key(id: text, key: KeyEvent) {
+      if (key.key == "Enter" || key.key == " ") {
+        emit selected(id);
+      }
+    }
+    view {
+      <article class="wc-card wc-donut-card">
+        <header class="wc-card-header">
+          <div class="wc-card-heading">
+            <h3 class="wc-card-title">{title}</h3>
+            {#if length(subtitle) > 0}
+              <p class="wc-card-subtitle">{subtitle}</p>
+            {/if}
+          </div>
+        </header>
+        <div class="wc-donut-body">
+          <div class="wc-donut-stage">
+            <svg
+              class="wc-svg wc-donut-svg"
+              viewBox="0 0 220 220"
+              preserveAspectRatio="xMidYMid meet"
+              role="img"
+              aria-label={title}
+            >
+              <circle class="wc-donut-track" cx="110" cy="110" r="78" fill="none" stroke-width="22"></circle>
+              <g class="wc-donut-arcs" transform="rotate(-90 110 110)">
+                {#each build_donut_arcs(segments, 78, 3.2, unit) as arc key arc.id}
+                  <circle
+                    class={"wc-donut-seg" + (if arc.id == selected_id then " is-selected" else if length(selected_id) > 0 then " is-dimmed" else "")}
+                    cx="110"
+                    cy="110"
+                    r="78"
+                    fill="none"
+                    stroke={tone_hex(arc.tone)}
+                    stroke-width={if arc.id == selected_id then 26 else 22}
+                    stroke-dasharray={arc.dasharray}
+                    stroke-dashoffset={arc.dashoffset}
+                    stroke-linecap="butt"
+                    role="button"
+                    tabindex="0"
+                    aria-label={arc.label + ": " + arc.value_text + " (" + arc.share_text + ")"}
+                    on:click={choose(arc.id)}
+                    on:keydown={on_key(arc.id, event)}
+                  ></circle>
+                {/each}
+              </g>
+            </svg>
+            <div class="wc-donut-center">
+              <slot name="center">
+                <span class="wc-donut-kpi-val">{center_value_text(segments, selected_id, unit)}</span>
+                <span class="wc-donut-kpi-label">{center_caption_text(segments, selected_id, center_label)}</span>
+              </slot>
+            </div>
+          </div>
+          <div class="wc-donut-legend" role="group" aria-label="Segment breakdown">
+            {#each build_donut_arcs(segments, 78, 3.2, unit) as row key row.id}
+              <button
+                type="button"
+                class={"wc-donut-row" + (if row.id == selected_id then " is-selected" else "")}
+                on:click={choose(row.id)}
+              >
+                <span class="wc-donut-row-left">
+                  <span class={"wc-dot wc-dot-" + text(row.tone)}></span>
+                  <span class="wc-donut-row-label">{row.label}</span>
+                </span>
+                <span class="wc-donut-row-metrics">
+                  <span class="wc-donut-row-val">{row.value_text}</span>
+                  <span class="wc-donut-row-pct">{row.share_text}</span>
+                </span>
+              </button>
+            {/each}
+          </div>
+        </div>
+      </article>
+    }
+  }
+}

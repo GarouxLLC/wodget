@@ -13,8 +13,33 @@
         "type": 302
       },
       {
+        "source": "/docs/streaming-ssr",
+        "destination": "/docs/ssr-and-aot.html",
+        "type": 302
+      },
+      {
+        "source": "/docs/ssr-and-aot",
+        "destination": "/docs/ssr-and-aot.html",
+        "type": 302
+      },
+      {
+        "source": "/docs/formal-verification",
+        "destination": "/docs/formal-verification.html",
+        "type": 302
+      },
+      {
         "source": "/why",
         "destination": "/why.html",
+        "type": 302
+      },
+      {
+        "source": "/components",
+        "destination": "/gallery.html#components",
+        "type": 302
+      },
+      {
+        "source": "/components.html",
+        "destination": "/gallery.html#components",
         "type": 302
       },
       {
@@ -25,12 +50,16 @@
     ],
     "rewrites": [
       {
-        "source": "/playground",
-        "destination": "/playground.html"
+        "source": "/api/document-editor/initial",
+        "destination": "/api/document-editor/initial.json"
       },
       {
-        "source": "/components",
-        "destination": "/components.html"
+        "source": "/gallery",
+        "destination": "/gallery.html"
+      },
+      {
+        "source": "/playground",
+        "destination": "/playground.html"
       },
       {
         "source": "/component/disclosure",
@@ -39,6 +68,14 @@
       {
         "source": "/component/form-field",
         "destination": "/component/form-field.html"
+      },
+      {
+        "source": "/component/date-picker",
+        "destination": "/component/date-picker.html"
+      },
+      {
+        "source": "/component/data-table",
+        "destination": "/component/data-table.html"
       },
       {
         "source": "/component/tabs",
@@ -82,7 +119,7 @@
       },
       {
         "source": "/component/**",
-        "destination": "/components.html"
+        "destination": "/gallery.html"
       }
     ],
     "headers": [

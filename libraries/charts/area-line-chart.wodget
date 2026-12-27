@@ -1,0 +1,192 @@
+// Opinionated Local-SVG Charts Library — AreaLineChart Component
+// Multi-series gradient area & crisp line chart with interactive legend toggles and guide line.
+module {
+  import {
+    LineSeries
+  } from "./types.wodget";
+  import {
+    tone_hex,
+    series_domain_max,
+    build_y_ticks,
+    build_line_path,
+    build_area_path,
+    build_series_point_geoms,
+    build_x_axis_labels,
+    selected_point_x
+  } from "./math.wodget";
+  fn is_hidden(hidden_ids: list<text>, id: text) -> bool = any(hidden_ids, item => item == id);
+  fn visible_series(series: list<LineSeries>, hidden_ids: list<text>) -> list<LineSeries> = filter(series, s => !is_hidden(hidden_ids, s.id));
+  fn active_point_id(selected_id: text, focused_id: text) -> text = if length(focused_id) > 0 then focused_id else selected_id;
+  export component AreaLineChart {
+    prop title: text;
+    prop subtitle: text = "";
+    prop series: list<LineSeries>;
+    prop selected_id: text = "";
+    prop unit: text = "";
+    state hidden_ids: list<text> = [];
+    state focused_id: text = "";
+    event selected: text;
+    action toggle_series(id: text) {
+      if (is_hidden(hidden_ids, id)) {
+        set hidden_ids = filter(hidden_ids, item => item != id);
+      } else {
+        if (length(visible_series(series, hidden_ids)) > 1) {
+          set hidden_ids = append(hidden_ids, id);
+        }
+      }
+    }
+    action choose_point(id: text) {
+      set focused_id = id;
+      emit selected(id);
+    }
+    action hover_point(id: text) {
+      set focused_id = id;
+    }
+    action on_key(id: text, key: KeyEvent) {
+      if (key.key == "Enter" || key.key == " ") {
+        set focused_id = id;
+        emit selected(id);
+      }
+    }
+    view {
+      <article class="wc-card wc-line-card">
+        <header class="wc-card-header">
+          <div class="wc-card-heading">
+            <h3 class="wc-card-title">{title}</h3>
+            {#if length(subtitle) > 0}
+              <p class="wc-card-subtitle">{subtitle}</p>
+            {/if}
+          </div>
+          <div class="wc-legend-toggles" role="group" aria-label="Toggle chart series">
+            {#each series as s key s.id}
+              <button
+                type="button"
+                class={"wc-legend-btn wc-tone-" + text(s.tone) + (if is_hidden(hidden_ids, s.id) then " is-muted" else " is-active")}
+                aria-label={"Toggle " + s.name}
+                on:click={toggle_series(s.id)}
+              >
+                <span class={"wc-dot wc-dot-" + text(s.tone)}></span>
+                <span>{s.name}</span>
+              </button>
+            {/each}
+          </div>
+        </header>
+        <div class="wc-svg-frame">
+          <svg
+            class="wc-svg wc-line-svg"
+            viewBox="0 0 600 280"
+            preserveAspectRatio="xMidYMid meet"
+            role="img"
+            aria-label={title}
+          >
+            <g class="wc-grid">
+              {#each build_y_ticks(series_domain_max(visible_series(series, hidden_ids)), 232, 26, unit) as tick key tick.id}
+                <line
+                  class="wc-grid-line"
+                  x1="54"
+                  y1={tick.y}
+                  x2="578"
+                  y2={tick.y}
+                  stroke-dasharray="3 4"
+                ></line>
+                <text
+                  class="wc-tick-label"
+                  x="46"
+                  y={tick.y}
+                  text-anchor="end"
+                  dominant-baseline="middle"
+                >{tick.label}</text>
+              {/each}
+              <line class="wc-axis-baseline" x1="54" y1="232" x2="578" y2="232"></line>
+            </g>
+            {#if has_value(selected_point_x(series, active_point_id(selected_id, focused_id), 64, 568))}
+              <line
+                class="wc-guide-line"
+                x1={value_or(selected_point_x(series, active_point_id(selected_id, focused_id), 64, 568), 64)}
+                y1="26"
+                x2={value_or(selected_point_x(series, active_point_id(selected_id, focused_id), 64, 568), 64)}
+                y2="232"
+                stroke-dasharray="4 4"
+              ></line>
+            {/if}
+            <g class="wc-series-layers">
+              {#each visible_series(series, hidden_ids) as s key s.id}
+                <g class="wc-series-layer">
+                  <defs>
+                    <linearGradient
+                      id="areaGrad"
+                      x1="0%"
+                      y1="0%"
+                      x2="0%"
+                      y2="100%"
+                      gradientUnits="objectBoundingBox"
+                    >
+                      <stop offset="0%" stop-color={tone_hex(s.tone)} stop-opacity="0.28"></stop>
+                      <stop offset="100%" stop-color={tone_hex(s.tone)} stop-opacity="0.01"></stop>
+                    </linearGradient>
+                  </defs>
+                  <path
+                    class="wc-area-fill"
+                    d={build_area_path(s.points, 64, 568, 232, 26, 0, series_domain_max(visible_series(series, hidden_ids)))}
+                    fill="url(#areaGrad)"
+                  ></path>
+                  <path
+                    class="wc-line-stroke"
+                    d={build_line_path(s.points, 64, 568, 232, 26, 0, series_domain_max(visible_series(series, hidden_ids)))}
+                    fill="none"
+                    stroke={tone_hex(s.tone)}
+                    stroke-width="2.6"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                  ></path>
+                  {#each build_series_point_geoms(s.points, 64, 568, 232, 26, 0, series_domain_max(visible_series(series, hidden_ids)), unit) as pt key pt.id}
+                    <g
+                      class={"wc-point-hit" + (if pt.id == active_point_id(selected_id, focused_id) then " is-selected" else "")}
+                      role="button"
+                      tabindex="0"
+                      aria-label={s.name + " " + pt.label + ": " + pt.value_text}
+                      on:click={choose_point(pt.id)}
+                      on:pointermove={hover_point(pt.id)}
+                      on:keydown={on_key(pt.id, event)}
+                    >
+                      {#if pt.id == active_point_id(selected_id, focused_id)}
+                        <circle
+                          class="wc-point-halo"
+                          cx={pt.x}
+                          cy={pt.y}
+                          r="9"
+                          fill={tone_hex(s.tone)}
+                          fill-opacity="0.18"
+                        ></circle>
+                      {/if}
+                      <circle
+                        class="wc-point-dot"
+                        cx={pt.x}
+                        cy={pt.y}
+                        r={if pt.id == active_point_id(selected_id, focused_id) then 5 else 3.4}
+                        fill="#ffffff"
+                        stroke={tone_hex(s.tone)}
+                        stroke-width="2.4"
+                      ></circle>
+                      <circle cx={pt.x} cy={pt.y} r="13" fill="transparent"></circle>
+                    </g>
+                  {/each}
+                </g>
+              {/each}
+            </g>
+            <g class="wc-x-axis">
+              {#each build_x_axis_labels(series, 64, 568) as tick key tick.id}
+                <text
+                  class={"wc-axis-label" + (if tick.id == active_point_id(selected_id, focused_id) then " is-active" else "")}
+                  x={tick.x}
+                  y="254"
+                  text-anchor="middle"
+                >{tick.label}</text>
+              {/each}
+            </g>
+          </svg>
+        </div>
+      </article>
+    }
+  }
+}

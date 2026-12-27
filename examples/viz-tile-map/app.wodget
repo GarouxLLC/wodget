@@ -1,0 +1,349 @@
+app "World Tile Map" {
+  import "../../libraries/themes/tokens.wodget";
+  import "../../libraries/themes/corollary.wodget";
+  layout stage;
+  record TileMapMarker {
+    id: text;
+    label: text;
+    lat: number;
+    lon: number;
+    color: text;
+    radius: number;
+    dimmed: bool;
+    tier: text;
+  }
+  record TileMapArc {
+    id: text;
+    from_lat: number;
+    from_lon: number;
+    to_lat: number;
+    to_lon: number;
+    color: text;
+    dashed: bool;
+  }
+  record TileMapScene {
+    center_lat: number;
+    center_lon: number;
+    zoom: number;
+    markers: list<TileMapMarker>;
+    arcs: list<TileMapArc>;
+    selected_id: text;
+    show_labels: bool;
+    command: text;
+    command_seq: number;
+  }
+  record TileMapEvent {
+    kind: text;
+    marker_id: text;
+    center_lat: number;
+    center_lon: number;
+    zoom: number;
+  }
+  record WorldHub {
+    id: text;
+    name: text;
+    region: text;
+    lat: number;
+    lon: number;
+    tier: text;
+  }
+  capability world_map view(TileMapScene) -> TileMapEvent;
+  style {
+    body {
+      margin: 0;
+      background: var(--w-ground);
+      color: var(--w-ink);
+    }
+    .tm-root {
+      min-height: 100vh;
+      background: var(--w-ground);
+      color: var(--w-ink);
+      font-family: var(--w-font);
+      padding: 16px 20px 24px;
+    }
+    .tm-wrap {
+      max-width: 1140px;
+      margin: 0 auto;
+    }
+    .tm-card {
+      background: var(--w-surface);
+      border: 1px solid var(--w-line);
+      border-radius: var(--w-radius-lg);
+      box-shadow: var(--w-shadow);
+      padding: 16px 18px;
+      display: grid;
+      gap: 12px;
+    }
+    .tm-head {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .tm-title {
+      margin: 0;
+      font-family: var(--w-font-semibold);
+      font-size: 15.5px;
+      color: var(--w-ink);
+    }
+    .tm-sub {
+      margin: 2px 0 0;
+      font-size: 12.5px;
+      color: var(--w-ink-2);
+    }
+    .tm-badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 3px 9px;
+      border-radius: var(--w-radius-pill);
+      font-size: 11px;
+      font-family: var(--w-font-medium);
+      background: var(--w-accent-bg);
+      color: var(--w-accent-ink);
+      border: 1px solid var(--w-line);
+    }
+    .tm-toolbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .tm-btn-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .tm-pill {
+      border: 1px solid var(--w-line);
+      background: var(--w-surface-2);
+      color: var(--w-ink-2);
+      border-radius: var(--w-radius-pill);
+      padding: 5px 12px;
+      font-family: var(--w-font-medium);
+      font-size: 12px;
+      cursor: pointer;
+    }
+    .tm-pill-active {
+      background: var(--w-accent);
+      border-color: var(--w-accent);
+      color: #ffffff;
+    }
+    .tm-stage {
+      width: 100%;
+      height: 430px;
+      border-radius: var(--w-radius);
+      border: 1px solid var(--w-line);
+      background: var(--w-surface-2);
+      overflow: hidden;
+    }
+    .tm-inspector {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      padding: 10px 14px;
+      border-radius: var(--w-radius);
+      background: var(--w-surface-2);
+      border: 1px solid var(--w-line);
+      border-left: 3px solid var(--w-accent);
+      font-size: 12.5px;
+    }
+    .tm-label {
+      font-family: var(--w-font-semibold);
+      color: var(--w-ink);
+    }
+    .tm-detail {
+      color: var(--w-ink-2);
+    }
+  }
+  actor map_view {
+    uses world_map;
+    state selected: text = "dc";
+    state lat: number = 32;
+    state lon: number = -18;
+    state zoom: number = 2;
+    state labels: bool = true;
+    state cmd: text = "";
+    state cmd_seq: number = 0;
+    derive hubs: list<WorldHub> = [WorldHub {
+      id: "sf",
+      name: "San Francisco",
+      region: "NA-West",
+      lat: 37.7749,
+      lon: -122.4194,
+      tier: "regional"
+    }, WorldHub {
+      id: "dc",
+      name: "Washington, DC",
+      region: "NA-East",
+      lat: 38.9072,
+      lon: -77.0369,
+      tier: "hq"
+    }, WorldHub {
+      id: "london",
+      name: "London",
+      region: "EU-West",
+      lat: 51.5074,
+      lon: -0.1278,
+      tier: "regional"
+    }, WorldHub {
+      id: "frankfurt",
+      name: "Frankfurt",
+      region: "EU-Central",
+      lat: 50.1109,
+      lon: 8.6821,
+      tier: "regional"
+    }, WorldHub {
+      id: "tokyo",
+      name: "Tokyo",
+      region: "AP-Northeast",
+      lat: 35.6762,
+      lon: 139.6503,
+      tier: "regional"
+    }, WorldHub {
+      id: "sao-paulo",
+      name: "Sao Paulo",
+      region: "SA-East",
+      lat: -23.5505,
+      lon: -46.6333,
+      tier: "edge"
+    }];
+    derive scene: TileMapScene = TileMapScene {
+      center_lat: lat,
+      center_lon: lon,
+      zoom: zoom,
+      markers: map(hubs, h => TileMapMarker {
+        id: h.id,
+        label: h.name,
+        lat: h.lat,
+        lon: h.lon,
+        color: if selected == h.id then "#f59e0b" else "#2dd4bf",
+        radius: if selected == h.id then 10 else 7,
+        dimmed: false,
+        tier: h.tier
+      }),
+      arcs: [TileMapArc {
+        id: "sf-dc",
+        from_lat: 37.7749,
+        from_lon: -122.4194,
+        to_lat: 38.9072,
+        to_lon: -77.0369,
+        color: "#2dd4bf",
+        dashed: false
+      }, TileMapArc {
+        id: "dc-lon",
+        from_lat: 38.9072,
+        from_lon: -77.0369,
+        to_lat: 51.5074,
+        to_lon: -0.1278,
+        color: "#38bdf8",
+        dashed: false
+      }, TileMapArc {
+        id: "lon-fra",
+        from_lat: 51.5074,
+        from_lon: -0.1278,
+        to_lat: 50.1109,
+        to_lon: 8.6821,
+        color: "#2dd4bf",
+        dashed: false
+      }, TileMapArc {
+        id: "fra-tok",
+        from_lat: 50.1109,
+        from_lon: 8.6821,
+        to_lat: 35.6762,
+        to_lon: 139.6503,
+        color: "#fbbf24",
+        dashed: true
+      }, TileMapArc {
+        id: "dc-sp",
+        from_lat: 38.9072,
+        from_lon: -77.0369,
+        to_lat: -23.5505,
+        to_lon: -46.6333,
+        color: "#fb923c",
+        dashed: true
+      }],
+      selected_id: selected,
+      show_labels: labels,
+      command: cmd,
+      command_seq: cmd_seq
+    };
+    action handle_event(ev: TileMapEvent) {
+      if (ev.kind == "select_marker" && ev.marker_id != "") {
+        set selected = ev.marker_id;
+      }
+      if (ev.kind == "viewport_change") {
+        set lat = ev.center_lat;
+        set lon = ev.center_lon;
+        set zoom = ev.zoom;
+      }
+    }
+    action camera(next: text) {
+      set cmd = next;
+      set cmd_seq = cmd_seq + 1;
+    }
+    action toggle_labels() {
+      set labels = !labels;
+    }
+    action focus_hub(hub: WorldHub) {
+      set selected = hub.id;
+      set lat = hub.lat;
+      set lon = hub.lon;
+      set zoom = 5;
+      set cmd = "pan_to";
+      set cmd_seq = cmd_seq + 1;
+    }
+    view {
+      <section class="tm-root theme-corollary">
+        <div class="tm-wrap">
+          <section class="tm-card">
+            <div class="tm-head">
+              <div>
+                <h1 class="tm-title">World Tile Map (NASA GIBS Blue Marble, Zoom 1-8)</h1>
+                <p class="tm-sub">Uses the tile_map host view adapter with tile URLs built from the policy-configured tile_origin (https://gibs.earthdata.nasa.gov) under a strict img-src CSP.</p>
+              </div>
+              <span class="tm-badge">adapter: tile_map · zoom {text(zoom)}/8</span>
+            </div>
+            <div class="tm-toolbar">
+              <div class="tm-btn-row">
+                <button type="button" class="tm-pill tm-pill-active" on:click={camera("fit_view")}>Fit All Hubs</button>
+                <button type="button" class="tm-pill" on:click={camera("zoom_in")}>Zoom +</button>
+                <button type="button" class="tm-pill" on:click={camera("zoom_out")}>Zoom -</button>
+                <button
+                  type="button"
+                  class={if labels then "tm-pill tm-pill-active" else "tm-pill"}
+                  on:click={toggle_labels()}
+                >Labels</button>
+              </div>
+              <div class="tm-btn-row">
+                {#each hubs as hub key hub.id}
+                  <button
+                    type="button"
+                    class={if selected == hub.id then "tm-pill tm-pill-active" else "tm-pill"}
+                    on:click={focus_hub(hub)}
+                  >{hub.name}</button>
+                {/each}
+              </div>
+            </div>
+            <div class="tm-stage">
+              <host
+                capability="world_map"
+                value={scene}
+                on:event={handle_event(event)}
+                aria-label="Global network map on NASA GIBS Blue Marble tiles"
+              ></host>
+            </div>
+            <div class="tm-inspector">
+              <span class="tm-label">Selected hub: {selected}</span>
+              <span class="tm-detail">Center: {text(lat)}, {text(lon)} · Zoom {text(zoom)}/8 · Imagery: NASA GIBS Blue Marble (Public Domain)</span>
+            </div>
+          </section>
+        </div>
+      </section>
+    }
+  }
+}

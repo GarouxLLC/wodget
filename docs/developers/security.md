@@ -21,30 +21,37 @@ A permissive policy can authorize an undesirable effect.
 A compiler or host bug can violate the intended contract. Server authorization,
 artifact integrity and operational controls remain necessary.
 
-The shared graph checker (`crates/flow-kernel-checked/`) has narrowly scoped
-Verus results (`FG-01..04`) for slice preservation, certificate coverage, graph
-exclusion and witness replay. Ordinary compiler analysis calls that same Rust
-implementation. This does not prove that lowering includes every browser
-dependency or that emitted WebAssembly bytecode or JavaScript refines the graph.
-Production-derived evidence, build/dependency identity gates and browser
-correspondence tests are tracked separately in
-[the formal-work ledger](../../verification/README.md) and
-[compiler evidence](../../verification/flow-kernel/compiler-evidence.md).
-The executable actor-fetch reference model (`crates/fetch-boundary-checked/`)
-has Verus results for authority preservation, dispatch authorization and trace
-mediation (`FM-01..03`). Its plan checker (`effect_plan::check_plan`) runs in
-the compiler, and its `O(1)` incremental `Machine::step` compiles unmodified
-into `fetch_broker_wasm.wasm` for the primary WebAssembly target. The actor VM
-(`crates/actor-wasm-runtime/`), declarative gateway capability runtime
-(`crates/gateway-capability-wasm/`), compiler backends, and `dom-shell.mjs` are
-C1 test evidence only — not formally proved. Runtime results remain conditional
-on explicit, unproved runtime and host premises: **`W-A1..W-A5`** for
-WebAssembly bundles (`pn3.embed.wasm.confined.v1`, see
-[the WebAssembly target reference](../wasm-target.md)) and **`F-A1..F-A6`** for
-legacy JavaScript + SES bundles. No whole-compiler, IR-lowering,
-JavaScript-refinement, noninterference or production-security claim follows from
-these proofs. Server-side authorization always remains required on any real
-backend.
+Four scoped Verus formal families (**854 verified obligations** in CI) cover
+the core decision and mediation kernels:
+
+- **Flow graph kernel (`crates/flow-kernel-checked/`, `FG-01..07`):** slice
+  preservation, certificate coverage, graph exclusion, witness replay, and
+  evidence tamper detection; ordinary compiler analysis calls this same Rust
+  implementation.
+- **Fetch boundary & SSR mediation (`crates/fetch-boundary-checked/`,
+  `FM-01..08`):** authority preservation, dispatch authorization, trace
+  mediation, wire-frame round-trip, neutral response evaluation, and SSR replay
+  mediation; `effect_plan::check_plan` runs in the compiler, and `Machine::step`
+  compiles unmodified into `fetch_broker_wasm.wasm`.
+- **Actor-broker isolation (`crates/actor-broker-checked/`, `AI-02..06`):**
+  per-actor store relay admission, `O(log G)` read-grant lookup, invalidation
+  scoping, and relay-graph coverage.
+- **Flow lowering reference model (`crates/flow-lower-checked/`, `FL-01..03`,
+  `FS-01`):** real-schema endpoint resolution (called in production analysis)
+  plus reference expression/statement lowering soundness.
+
+The actor VM (`crates/actor-wasm-runtime/`), declarative gateway capability
+runtime (`crates/gateway-capability-wasm/`), compiler backends, host adapters,
+and `dom-shell.mjs` are C1 test evidence only — not formally proved. Runtime
+guarantees remain conditional on explicit, unproved premises: **`W-A1..W-A5`**
+for WebAssembly bundles (`pn3.embed.wasm.confined.v1`, see
+[the WebAssembly target reference](../wasm-target.md)), **`F-A1..F-A6`** for
+legacy JavaScript + SES bundles, and **`L-A1..L-A3`** for flow lowering. See
+[Formal models and proofs](formal-verification.md) and
+[the formal-work ledger](../../verification/README.md) for full details. No
+whole-compiler, IR-lowering, JavaScript-refinement, noninterference or
+production-security claim follows from these proofs. Server-side authorization
+always remains required on any real backend.
 
 The proposed [actor/capability boundary specification](../actor-capability-boundary-spec.md)
 develops two stronger, unproved targets: every boundary operation must be mediated
@@ -54,27 +61,46 @@ activity. This is future specification work, not a claim that the current native
 UI and shared-read checks already form that unified model.
 Its [source inventory](../actor-capability-boundary-inventory.md) identifies the
 current gaps; the new profile is proposed, not available today.
-These targets mediate app-controlled transfers. They do not prevent a trusted
-browser owner from copying or printing data already presented to that audience;
-app-issued clipboard, print and navigation remain separately authorized effects.
+These targets mediate app-controlled transfers. Rendering an actor's own data in
+its own DOM slot is intentionally **not** a flow-contract sink: Wodget prevents
+untrusted UI code from exfiltrating data to capabilities, shared stores, or
+other actors, not from showing an authenticated user data they are already
+authorized to view on screen. At the same time, **cross-actor DOM isolation**
+prevents another actor in the same app from reading or mutating that actor's
+DOM nodes, layout slots, focus targets, or popovers, and app-issued
+`clipboard_write`, `print_page`, and `external_open` remain separately
+authorized capabilities.
 
 ## Four separate questions
 
 For each action or resource, distinguish:
 
-1. **Authority:** may this actor read this compartment or invoke this capability?
-2. **Shape:** do arguments and results match their closed types and value limits?
-3. **Information flow:** does a data/control dependency that the flow contract
-   forbids reach this effect sink?
-4. **Business authorization:** may this authenticated principal perform this
-   operation on these server-side records right now?
+1. **Authority (always on, default-deny):** may this actor read this store or
+   invoke this capability? Every actor starts with zero authority; `policy.json`
+   is an allow-list enforced at compile time and at runtime across isolated
+   per-actor WASM memories and `fetch_broker_wasm.wasm`.
+2. **Shape (always on):** do arguments and results match their closed types and
+   value limits?
+3. **Information flow (opt-in, deny-list rules today):** does a data/control
+   dependency that the flow contract forbids reach this effect sink? Checked
+   when `--flow-contract=FILE` is passed to `check`, `compile-wasm`, or
+   `compile-wasm-embed`, and only for the rules that contract states.
+4. **Business authorization (server-side):** may this authenticated principal
+   perform this operation on these server-side records right now?
 
-The language/compiler and host implement checks for the first two within their
-model. The compiler checks the third only against a flow contract passed to
-`check`, `compile-wasm`, or `compile-wasm-embed`, and only for the rules that
-contract states. Without a contract no flow rule is checked. The backend server
-must enforce the fourth. Hiding a button, assigning an actor name, or passing
-client-side validation does not answer it.
+### Trusted base and capability trust modes
+
+Keep the trusted computing base (TCB) small by preferring broker-mediated
+capabilities over host JavaScript escape hatches:
+
+| Capability trust mode | Runtime mediation | Impact on TCB |
+| --- | --- | --- |
+| Declarative `neutral` / `confined_wasm` | Runs through `fetch_broker_wasm.wasm` and/or an isolated WASM module with zero ambient JS authority | Smallest TCB; host shell enforces digest pins and broker admission |
+| `trusted_host` JavaScript capability | Host-supplied JS module invoked by `dom-shell.mjs` | Explicitly widens the TCB — treat as trusted host code and audit separately |
+
+Wodget is a young language whose automated CI currently runs on Linux
+(`ubuntu-24.04`) and Chromium; browser-side capability and flow checks work
+alongside server-side authorization and standard operational controls.
 
 ## Actors are authority principals inside the app
 

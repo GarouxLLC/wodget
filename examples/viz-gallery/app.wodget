@@ -1,0 +1,1963 @@
+app "Wodget Chart & Visualization Gallery" {
+  import "../../libraries/themes/tokens.wodget";
+  import "../../libraries/themes/corollary.wodget";
+  import "../../libraries/charts/styles.wodget";
+  import {
+    BarItem,
+    ChartTone,
+    DonutSegment,
+    LineSeries,
+    RadarAxis,
+    SeriesPoint,
+    SparkPoint
+  } from "../../libraries/charts/types.wodget";
+  import {
+    BarChart
+  } from "../../libraries/charts/bar-chart.wodget";
+  import {
+    AreaLineChart
+  } from "../../libraries/charts/area-line-chart.wodget";
+  import {
+    RadarChart
+  } from "../../libraries/charts/radar-chart.wodget";
+  import {
+    DonutChart
+  } from "../../libraries/charts/donut-chart.wodget";
+  import {
+    SparklineCard
+  } from "../../libraries/charts/sparkline.wodget";
+  layout stage;
+  record ForceNode {
+    id: text;
+    label: text;
+    group: text;
+    radius: number;
+    weight: number;
+    x: number;
+    y: number;
+    pinned: bool;
+    highlighted: bool;
+    dimmed: bool;
+  }
+  record ForceLink {
+    id: text;
+    source: text;
+    target: text;
+    weight: number;
+    label: text;
+    highlighted: bool;
+    dimmed: bool;
+  }
+  record ForceGraphScene {
+    nodes: list<ForceNode>;
+    links: list<ForceLink>;
+    selected_node: text;
+    selected_link: text;
+    charge: number;
+    link_distance: number;
+    gravity: number;
+    collision: number;
+    show_labels: bool;
+    show_arrows: bool;
+    paused: bool;
+    command: text;
+    command_seq: number;
+  }
+  record ForceGraphEvent {
+    kind: text;
+    node_id: text;
+    link_id: text;
+    x: number;
+    y: number;
+    pinned: bool;
+  }
+  record CanvasPoint {
+    id: text;
+    label: text;
+    x: number;
+    y: number;
+  }
+  record CanvasScene {
+    points: list<CanvasPoint>;
+    selected: text;
+  }
+  record CanvasPick {
+    id: text;
+  }
+  record RawNode {
+    id: text;
+    label: text;
+    group: text;
+    radius: number;
+    weight: number;
+    x: number;
+    y: number;
+    note: text;
+  }
+  record RawLink {
+    id: text;
+    source: text;
+    target: text;
+    weight: number;
+    label: text;
+  }
+  record ServicePoint {
+    id: text;
+    name: text;
+    region: text;
+    latency_ms: number;
+    reliability: number;
+    throughput_k: number;
+    efficiency: number;
+  }
+  record SankeyNode {
+    id: text;
+    label: text;
+    stage: number;
+    value_twh: number;
+    x: number;
+    y: number;
+    w: number;
+    h: number;
+    fill: text;
+  }
+  record SankeyLink {
+    id: text;
+    source: text;
+    target: text;
+    value_twh: number;
+    stroke_w: number;
+    path_d: text;
+    stroke: text;
+  }
+  record TreemapTile {
+    id: text;
+    name: text;
+    group: text;
+    share_pct: number;
+    yoy_pct: number;
+    x: number;
+    y: number;
+    w: number;
+    h: number;
+    fill: text;
+  }
+  record TileMapMarker {
+    id: text;
+    label: text;
+    lat: number;
+    lon: number;
+    color: text;
+    radius: number;
+    dimmed: bool;
+    tier: text;
+  }
+  record TileMapArc {
+    id: text;
+    from_lat: number;
+    from_lon: number;
+    to_lat: number;
+    to_lon: number;
+    color: text;
+    dashed: bool;
+  }
+  record TileMapScene {
+    center_lat: number;
+    center_lon: number;
+    zoom: number;
+    markers: list<TileMapMarker>;
+    arcs: list<TileMapArc>;
+    selected_id: text;
+    show_labels: bool;
+    command: text;
+    command_seq: number;
+  }
+  record TileMapEvent {
+    kind: text;
+    marker_id: text;
+    center_lat: number;
+    center_lon: number;
+    zoom: number;
+  }
+  record WorldHub {
+    id: text;
+    name: text;
+    region: text;
+    lat: number;
+    lon: number;
+    latency_ms: number;
+    tier: text;
+  }
+  capability render_graph view(ForceGraphScene) -> ForceGraphEvent;
+  capability render_scatter view(CanvasScene) -> CanvasPick;
+  capability world_map view(TileMapScene) -> TileMapEvent;
+  style {
+    body {
+      margin: 0;
+      background: var(--w-ground);
+      color: var(--w-ink);
+    }
+    .vg-root {
+      min-height: 100vh;
+      background: var(--w-ground);
+      color: var(--w-ink);
+      font-family: var(--w-font);
+      padding: 20px 20px 36px;
+    }
+    .vg-wrap {
+      max-width: 1180px;
+      margin: 0 auto;
+      display: grid;
+      gap: 16px;
+    }
+    .vg-header {
+      display: flex;
+      align-items: flex-end;
+      justify-content: space-between;
+      gap: 14px;
+      flex-wrap: wrap;
+    }
+    .vg-title {
+      margin: 2px 0 4px;
+      font-family: var(--w-font-display);
+      font-size: 24px;
+      letter-spacing: -0.02em;
+      color: var(--w-ink);
+    }
+    .vg-sub {
+      margin: 0;
+      font-size: 13.5px;
+      color: var(--w-ink-2);
+      max-width: 680px;
+    }
+    .vg-tabs {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      padding: 6px;
+      border-radius: var(--w-radius-lg);
+      background: var(--w-surface);
+      border: 1px solid var(--w-line);
+      box-shadow: var(--w-shadow);
+    }
+    .vg-tab {
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--w-ink-2);
+      border-radius: var(--w-radius);
+      padding: 8px 14px;
+      font-family: var(--w-font-medium);
+      font-size: 13px;
+      cursor: pointer;
+      transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+    }
+    .vg-tab:hover {
+      background: var(--w-row);
+      color: var(--w-ink);
+    }
+    .vg-tab-active {
+      background: var(--w-primary);
+      color: var(--w-primary-ink);
+      border-color: var(--w-primary);
+    }
+    .vg-tab-active:hover {
+      background: var(--w-primary-hover);
+      color: var(--w-primary-ink);
+    }
+    .vg-toolbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      padding: 10px 14px;
+      border-radius: var(--w-radius-lg);
+      background: var(--w-surface);
+      border: 1px solid var(--w-line);
+    }
+    .vg-btn-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .vg-pill {
+      border: 1px solid var(--w-line);
+      background: var(--w-surface-2);
+      color: var(--w-ink-2);
+      border-radius: var(--w-radius-pill);
+      padding: 5px 12px;
+      font-family: var(--w-font-medium);
+      font-size: 12px;
+      cursor: pointer;
+      transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+    }
+    .vg-pill:hover {
+      border-color: var(--w-accent);
+      color: var(--w-ink);
+    }
+    .vg-pill-active {
+      background: var(--w-accent);
+      border-color: var(--w-accent);
+      color: #ffffff;
+    }
+    .vg-kpi-row {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 14px;
+    }
+    .vg-grid-2 {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 14px;
+    }
+    .vg-card {
+      background: var(--w-surface);
+      border: 1px solid var(--w-line);
+      border-radius: var(--w-radius-lg);
+      box-shadow: var(--w-shadow);
+      padding: 16px 18px;
+      display: grid;
+      gap: 12px;
+    }
+    .vg-card-head {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .vg-card-title {
+      margin: 0;
+      font-family: var(--w-font-semibold);
+      font-size: 15px;
+      color: var(--w-ink);
+    }
+    .vg-card-sub {
+      margin: 2px 0 0;
+      font-size: 12.5px;
+      color: var(--w-ink-2);
+    }
+    .vg-badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 3px 9px;
+      border-radius: var(--w-radius-pill);
+      font-size: 11px;
+      font-family: var(--w-font-medium);
+      background: var(--w-accent-bg);
+      color: var(--w-accent-ink);
+      border: 1px solid var(--w-line);
+    }
+    .vg-host-stage {
+      width: 100%;
+      height: 410px;
+      border-radius: var(--w-radius);
+      border: 1px solid var(--w-line);
+      background: var(--w-surface-2);
+      overflow: hidden;
+    }
+    .vg-host-scatter {
+      width: 100%;
+      height: 360px;
+      border-radius: var(--w-radius);
+      border: 1px solid var(--w-line);
+      background: var(--w-surface-2);
+      overflow: hidden;
+    }
+    .vg-host-map {
+      width: 100%;
+      height: 440px;
+      border-radius: var(--w-radius);
+      border: 1px solid var(--w-line);
+      background: var(--w-surface-2);
+      overflow: hidden;
+    }
+    .vg-list-scroll {
+      max-height: 360px;
+      overflow-y: auto;
+      display: grid;
+      gap: 6px;
+      padding-right: 4px;
+    }
+    .vg-axis-bar {
+      display: flex;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      font-size: 11.5px;
+      color: var(--w-ink-2);
+    }
+    .vg-svg-panel {
+      display: block;
+      width: 100%;
+      height: auto;
+      border-radius: var(--w-radius);
+      background: var(--w-surface-2);
+      border: 1px solid var(--w-line);
+    }
+    .vg-sankey-node {
+      cursor: pointer;
+      transition: opacity 150ms ease;
+    }
+    .vg-sankey-link {
+      fill: none;
+      transition: opacity 150ms ease;
+    }
+    .vg-dim {
+      opacity: 0.18;
+    }
+    .vg-tile {
+      cursor: pointer;
+      transition: opacity 150ms ease;
+    }
+    .vg-tile:hover {
+      opacity: 0.88;
+    }
+    .vg-svg-label {
+      font-size: 11.5px;
+      font-weight: 600;
+      fill: currentColor;
+    }
+    .vg-svg-tile-title {
+      font-size: 12px;
+      font-weight: 700;
+      fill: #ffffff;
+    }
+    .vg-svg-tile-sub {
+      font-size: 11px;
+      fill: #edf0ed;
+    }
+    .vg-inspector {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      padding: 12px 16px;
+      border-radius: var(--w-radius-lg);
+      background: var(--w-surface);
+      border: 1px solid var(--w-line);
+      border-left: 3px solid var(--w-accent);
+      font-size: 13px;
+    }
+    .vg-inspector-label {
+      font-family: var(--w-font-semibold);
+      color: var(--w-ink);
+    }
+    .vg-inspector-detail {
+      color: var(--w-ink-2);
+    }
+    .vg-list {
+      display: grid;
+      gap: 6px;
+    }
+    .vg-list-btn {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 8px 10px;
+      border-radius: var(--w-radius);
+      border: 1px solid var(--w-line);
+      background: var(--w-surface-2);
+      color: var(--w-ink);
+      font-family: var(--w-font);
+      font-size: 12.5px;
+      cursor: pointer;
+      text-align: left;
+    }
+    .vg-list-btn-active {
+      border-color: var(--w-accent);
+      background: var(--w-accent-bg);
+    }
+    .vg-meta {
+      color: var(--w-ink-2);
+      font-variant-numeric: tabular-nums;
+    }
+    @media (max-width: 880px) {
+      .vg-kpi-row,
+      .vg-grid-2 {
+        grid-template-columns: 1fr;
+      }
+    }
+  }
+  fn link_touches_node(link: RawLink, node_id: text) -> bool = link.source == node_id || link.target == node_id;
+  fn is_neighbor(links: list<RawLink>, selected: text, candidate: text) -> bool = selected != "" && (selected == candidate || any(links, l => (l.source == selected && l.target == candidate) || (l.target == selected && l.source == candidate)));
+  fn sankey_link_connected(link: SankeyLink, selected: text) -> bool = selected == "" || link.source == selected || link.target == selected;
+  fn sankey_node_connected(links: list<SankeyLink>, selected: text, node_id: text) -> bool = selected == "" || selected == node_id || any(links, l => (l.source == selected && l.target == node_id) || (l.target == selected && l.source == node_id));
+  fn project_x(pt: ServicePoint, mode: text) -> number = if mode == "tput_lat" then pt.throughput_k * 1.6 else if mode == "eff_tput" then pt.efficiency else pt.latency_ms * 1.45;
+  fn project_y(pt: ServicePoint, mode: text) -> number = if mode == "tput_lat" then pt.latency_ms * 1.45 else if mode == "eff_tput" then 96 - pt.throughput_k * 1.55 else(100 - pt.reliability) * 260;
+  fn scatter_axis_x(mode: text) -> text = if mode == "tput_lat" then "X: Throughput (k req/s)" else if mode == "eff_tput" then "X: Cost Efficiency Score (0–100)" else "X: Median Latency (ms, lower is left)";
+  fn scatter_axis_y(mode: text) -> text = if mode == "tput_lat" then "Y: Median Latency (ms, lower is top)" else if mode == "eff_tput" then "Y: Throughput Rank (higher is top)" else "Y: Error Budget Burn (lower is top)";
+  fn bar_data(quarter: text) -> list<BarItem> = if quarter == "Q1" then[BarItem {
+    id: "api",
+    label: "API",
+    value: 74,
+    secondary: 62,
+    tone: ChartTone::literal("teal"),
+    subtitle: "74k req/s · +19% QoQ"
+  }, BarItem {
+    id: "wasm",
+    label: "WASM",
+    value: 92,
+    secondary: 68,
+    tone: ChartTone::literal("cobalt"),
+    subtitle: "92k mounts/hr · +35% QoQ"
+  }, BarItem {
+    id: "ssr",
+    label: "SSR",
+    value: 64,
+    secondary: 41,
+    tone: ChartTone::literal("indigo"),
+    subtitle: "64k streams/hr · +56% QoQ"
+  }, BarItem {
+    id: "broker",
+    label: "Broker",
+    value: 88,
+    secondary: 77,
+    tone: ChartTone::literal("amber"),
+    subtitle: "88k verified checks · +14% QoQ"
+  }, BarItem {
+    id: "layout",
+    label: "Layouts",
+    value: 51,
+    secondary: 34,
+    tone: ChartTone::literal("plum"),
+    subtitle: "51k spatial layouts · +50% QoQ"
+  }] else[BarItem {
+    id: "api",
+    label: "API",
+    value: 86,
+    secondary: 74,
+    tone: ChartTone::literal("teal"),
+    subtitle: "86k req/s · +16% QoQ"
+  }, BarItem {
+    id: "wasm",
+    label: "WASM",
+    value: 118,
+    secondary: 92,
+    tone: ChartTone::literal("cobalt"),
+    subtitle: "118k mounts/hr · +28% QoQ"
+  }, BarItem {
+    id: "ssr",
+    label: "SSR",
+    value: 97,
+    secondary: 64,
+    tone: ChartTone::literal("indigo"),
+    subtitle: "97k streams/hr · +52% QoQ"
+  }, BarItem {
+    id: "broker",
+    label: "Broker",
+    value: 109,
+    secondary: 88,
+    tone: ChartTone::literal("amber"),
+    subtitle: "109k verified checks · +24% QoQ"
+  }, BarItem {
+    id: "layout",
+    label: "Layouts",
+    value: 76,
+    secondary: 51,
+    tone: ChartTone::literal("plum"),
+    subtitle: "76k spatial layouts · +49% QoQ"
+  }];
+  fn area_data(quarter: text) -> list<LineSeries> = if quarter == "Q1" then[LineSeries {
+    id: "wasm-p50",
+    name: "WASM Hydration",
+    tone: ChartTone::literal("teal"),
+    points: [SeriesPoint {
+      id: "m1",
+      label: "Jan",
+      value: 44
+    }, SeriesPoint {
+      id: "m2",
+      label: "Feb",
+      value: 52
+    }, SeriesPoint {
+      id: "m3",
+      label: "Mar",
+      value: 63
+    }, SeriesPoint {
+      id: "m4",
+      label: "Apr",
+      value: 71
+    }, SeriesPoint {
+      id: "m5",
+      label: "May",
+      value: 84
+    }]
+  }, LineSeries {
+    id: "ssr-stream",
+    name: "SSR First Chunk",
+    tone: ChartTone::literal("indigo"),
+    points: [SeriesPoint {
+      id: "m1",
+      label: "Jan",
+      value: 28
+    }, SeriesPoint {
+      id: "m2",
+      label: "Feb",
+      value: 39
+    }, SeriesPoint {
+      id: "m3",
+      label: "Mar",
+      value: 47
+    }, SeriesPoint {
+      id: "m4",
+      label: "Apr",
+      value: 58
+    }, SeriesPoint {
+      id: "m5",
+      label: "May",
+      value: 69
+    }]
+  }] else[LineSeries {
+    id: "wasm-p50",
+    name: "WASM Hydration",
+    tone: ChartTone::literal("teal"),
+    points: [SeriesPoint {
+      id: "m1",
+      label: "Jun",
+      value: 82
+    }, SeriesPoint {
+      id: "m2",
+      label: "Jul",
+      value: 94
+    }, SeriesPoint {
+      id: "m3",
+      label: "Aug",
+      value: 102
+    }, SeriesPoint {
+      id: "m4",
+      label: "Sep",
+      value: 114
+    }, SeriesPoint {
+      id: "m5",
+      label: "Oct",
+      value: 128
+    }]
+  }, LineSeries {
+    id: "ssr-stream",
+    name: "SSR First Chunk",
+    tone: ChartTone::literal("indigo"),
+    points: [SeriesPoint {
+      id: "m1",
+      label: "Jun",
+      value: 64
+    }, SeriesPoint {
+      id: "m2",
+      label: "Jul",
+      value: 73
+    }, SeriesPoint {
+      id: "m3",
+      label: "Aug",
+      value: 85
+    }, SeriesPoint {
+      id: "m4",
+      label: "Sep",
+      value: 96
+    }, SeriesPoint {
+      id: "m5",
+      label: "Oct",
+      value: 109
+    }]
+  }];
+  fn radar_data(quarter: text) -> list<RadarAxis> = if quarter == "Q1" then[RadarAxis {
+    id: "isolation",
+    label: "Isolation",
+    value: 92,
+    benchmark: 70
+  }, RadarAxis {
+    id: "fcp",
+    label: "SSR FCP",
+    value: 84,
+    benchmark: 66
+  }, RadarAxis {
+    id: "bundle",
+    label: "Bundle Size",
+    value: 89,
+    benchmark: 60
+  }, RadarAxis {
+    id: "a11y",
+    label: "A11y",
+    value: 88,
+    benchmark: 72
+  }, RadarAxis {
+    id: "flow",
+    label: "Flow Checks",
+    value: 95,
+    benchmark: 50
+  }] else[RadarAxis {
+    id: "isolation",
+    label: "Isolation",
+    value: 96,
+    benchmark: 70
+  }, RadarAxis {
+    id: "fcp",
+    label: "SSR FCP",
+    value: 93,
+    benchmark: 66
+  }, RadarAxis {
+    id: "bundle",
+    label: "Bundle Size",
+    value: 94,
+    benchmark: 60
+  }, RadarAxis {
+    id: "a11y",
+    label: "A11y",
+    value: 91,
+    benchmark: 72
+  }, RadarAxis {
+    id: "flow",
+    label: "Flow Checks",
+    value: 97,
+    benchmark: 50
+  }];
+  fn donut_data(quarter: text) -> list<DonutSegment> = if quarter == "Q1" then[DonutSegment {
+    id: "svg",
+    label: "Pure Local SVG",
+    value: 46,
+    tone: ChartTone::literal("teal")
+  }, DonutSegment {
+    id: "wasm-layout",
+    label: "ConfinedWasm Layouts",
+    value: 28,
+    tone: ChartTone::literal("cobalt")
+  }, DonutSegment {
+    id: "force",
+    label: "Force Graph Adapter",
+    value: 16,
+    tone: ChartTone::literal("indigo")
+  }, DonutSegment {
+    id: "canvas",
+    label: "Canvas Points",
+    value: 10,
+    tone: ChartTone::literal("amber")
+  }] else[DonutSegment {
+    id: "svg",
+    label: "Pure Local SVG",
+    value: 42,
+    tone: ChartTone::literal("teal")
+  }, DonutSegment {
+    id: "wasm-layout",
+    label: "ConfinedWasm Layouts",
+    value: 34,
+    tone: ChartTone::literal("cobalt")
+  }, DonutSegment {
+    id: "force",
+    label: "Force Graph Adapter",
+    value: 15,
+    tone: ChartTone::literal("indigo")
+  }, DonutSegment {
+    id: "canvas",
+    label: "Canvas Points",
+    value: 9,
+    tone: ChartTone::literal("amber")
+  }];
+  actor gallery {
+    uses render_graph,
+    render_scatter,
+    world_map;
+    state active_tab: text = "charts";
+    state quarter: text = "Q2";
+    state selected_chart_id: text = "";
+    state selected_chart_item: text = "Click any bar, point, vertex, or slice to inspect its exact values.";
+    state selected_graph_node: text = "broker";
+    state selected_graph_link: text = "";
+    state graph_labels: bool = true;
+    state graph_arrows: bool = true;
+    state graph_paused: bool = false;
+    state graph_isolate: bool = false;
+    state graph_cmd: text = "";
+    state graph_cmd_seq: number = 0;
+    state selected_scatter_id: text = "us-east-edge";
+    state scatter_region: text = "ALL";
+    state scatter_mode: text = "latency_rel";
+    state selected_sankey_node: text = "";
+    state selected_tile_id: text = "actor-vm";
+    state tile_selected: text = "dc";
+    state tile_lat: number = 32;
+    state tile_lon: number = -18;
+    state tile_zoom: number = 2;
+    state tile_labels: bool = true;
+    state tile_cmd: text = "";
+    state tile_cmd_seq: number = 0;
+    derive spark_fcp: list<SparkPoint> = [SparkPoint {
+      label: "W1",
+      value: 62
+    }, SparkPoint {
+      label: "W2",
+      value: 54
+    }, SparkPoint {
+      label: "W3",
+      value: 48
+    }, SparkPoint {
+      label: "W4",
+      value: 39
+    }, SparkPoint {
+      label: "W5",
+      value: 31
+    }, SparkPoint {
+      label: "W6",
+      value: 26
+    }];
+    derive spark_checks: list<SparkPoint> = [SparkPoint {
+      label: "W1",
+      value: 42
+    }, SparkPoint {
+      label: "W2",
+      value: 55
+    }, SparkPoint {
+      label: "W3",
+      value: 61
+    }, SparkPoint {
+      label: "W4",
+      value: 74
+    }, SparkPoint {
+      label: "W5",
+      value: 89
+    }, SparkPoint {
+      label: "W6",
+      value: 109
+    }];
+    derive spark_svg: list<SparkPoint> = [SparkPoint {
+      label: "W1",
+      value: 14
+    }, SparkPoint {
+      label: "W2",
+      value: 19
+    }, SparkPoint {
+      label: "W3",
+      value: 23
+    }, SparkPoint {
+      label: "W4",
+      value: 28
+    }, SparkPoint {
+      label: "W5",
+      value: 33
+    }, SparkPoint {
+      label: "W6",
+      value: 40
+    }];
+    derive raw_nodes: list<RawNode> = [RawNode {
+      id: "compiler",
+      label: "Wodget Compiler",
+      group: "Security",
+      radius: 17,
+      weight: 9,
+      x: 140,
+      y: 120,
+      note: "Parses, typechecks, enforces policies & flow contracts, emits app.wir."
+    }, RawNode {
+      id: "flow-checker",
+      label: "Flow Checker (Verus)",
+      group: "Security",
+      radius: 15,
+      weight: 8,
+      x: 130,
+      y: 265,
+      note: "FG-01..04 verified graph checker for explicit flow contracts."
+    }, RawNode {
+      id: "actor-vm",
+      label: "Actor WASM VM",
+      group: "Runtime",
+      radius: 18,
+      weight: 10,
+      x: 340,
+      y: 165,
+      note: "Zero-dependency linear-memory VM interpreting app.wir bytecode."
+    }, RawNode {
+      id: "broker",
+      label: "Fetch Broker (Verus)",
+      group: "Security",
+      radius: 18,
+      weight: 10,
+      x: 520,
+      y: 160,
+      note: "FM-01..03 O(1) verified mediation machine in fetch_broker_wasm.wasm."
+    }, RawNode {
+      id: "ssr-host",
+      label: "SSR Streaming Host",
+      group: "Runtime",
+      radius: 15,
+      weight: 7,
+      x: 350,
+      y: 300,
+      note: "crates/wodget-ssr streams HTML chunks + boundary replay frames."
+    }, RawNode {
+      id: "dom-shell",
+      label: "DOM Shell (.mjs)",
+      group: "Views",
+      radius: 16,
+      weight: 8,
+      x: 530,
+      y: 295,
+      note: "Tree-shaken ES module applying WFRM patches & hydration bindings."
+    }, RawNode {
+      id: "svg-charts",
+      label: "Local SVG Charts",
+      group: "Views",
+      radius: 14,
+      weight: 6,
+      x: 710,
+      y: 265,
+      note: "libraries/charts/*.wodget: zero-capability B11/B13 SVG components."
+    }, RawNode {
+      id: "b19-adapters",
+      label: "B19 Canvas / Force",
+      group: "Views",
+      radius: 14,
+      weight: 6,
+      x: 700,
+      y: 350,
+      note: "Confined host view adapters for 60 fps force_graph & canvas_points."
+    }, RawNode {
+      id: "layout-wasm",
+      label: "Layout WASM Caps",
+      group: "Runtime",
+      radius: 15,
+      weight: 7,
+      x: 700,
+      y: 115,
+      note: "7 zero-import local_only spatial engines (sankey, treemap, chord, geo)."
+    }, RawNode {
+      id: "gateway",
+      label: "Approved APIs",
+      group: "Security",
+      radius: 14,
+      weight: 7,
+      x: 705,
+      y: 195,
+      note: "Policy-approved origins mediated strictly through fetch_broker_wasm."
+    }];
+    derive raw_links: list<RawLink> = [RawLink {
+      id: "l1",
+      source: "compiler",
+      target: "flow-checker",
+      weight: 3,
+      label: "checks FG-01..04"
+    }, RawLink {
+      id: "l2",
+      source: "compiler",
+      target: "actor-vm",
+      weight: 4,
+      label: "emits app.wir"
+    }, RawLink {
+      id: "l3",
+      source: "actor-vm",
+      target: "broker",
+      weight: 5,
+      label: "effect requests"
+    }, RawLink {
+      id: "l4",
+      source: "broker",
+      target: "gateway",
+      weight: 4,
+      label: "mediated fetch"
+    }, RawLink {
+      id: "l5",
+      source: "broker",
+      target: "layout-wasm",
+      weight: 3,
+      label: "local_only query"
+    }, RawLink {
+      id: "l6",
+      source: "actor-vm",
+      target: "dom-shell",
+      weight: 5,
+      label: "WFRM patches"
+    }, RawLink {
+      id: "l7",
+      source: "ssr-host",
+      target: "actor-vm",
+      weight: 3,
+      label: "SSR-HTML-v1"
+    }, RawLink {
+      id: "l8",
+      source: "ssr-host",
+      target: "dom-shell",
+      weight: 3,
+      label: "stream-swap + replay"
+    }, RawLink {
+      id: "l9",
+      source: "dom-shell",
+      target: "svg-charts",
+      weight: 3,
+      label: "B11/B13 SVG"
+    }, RawLink {
+      id: "l10",
+      source: "dom-shell",
+      target: "b19-adapters",
+      weight: 3,
+      label: "B19 view ports"
+    }, RawLink {
+      id: "l11",
+      source: "layout-wasm",
+      target: "svg-charts",
+      weight: 2,
+      label: "typed SVG paths"
+    }];
+    derive force_scene: ForceGraphScene = ForceGraphScene {
+      nodes: map(raw_nodes, n => ForceNode {
+        id: n.id,
+        label: n.label,
+        group: n.group,
+        radius: n.radius,
+        weight: n.weight,
+        x: n.x,
+        y: n.y,
+        pinned: false,
+        highlighted: selected_graph_node == n.id || (graph_isolate && is_neighbor(raw_links, selected_graph_node, n.id)),
+        dimmed: graph_isolate && selected_graph_node != "" && !is_neighbor(raw_links, selected_graph_node, n.id)
+      }),
+      links: map(raw_links, l => ForceLink {
+        id: l.id,
+        source: l.source,
+        target: l.target,
+        weight: l.weight,
+        label: l.label,
+        highlighted: selected_graph_link == l.id || (selected_graph_node != "" && link_touches_node(l, selected_graph_node)),
+        dimmed: graph_isolate && selected_graph_node != "" && !link_touches_node(l, selected_graph_node)
+      }),
+      selected_node: selected_graph_node,
+      selected_link: selected_graph_link,
+      charge: -340,
+      link_distance: 115,
+      gravity: 0.08,
+      collision: 26,
+      show_labels: graph_labels,
+      show_arrows: graph_arrows,
+      paused: graph_paused,
+      command: graph_cmd,
+      command_seq: graph_cmd_seq
+    };
+    derive all_scatter_points: list<ServicePoint> = [ServicePoint {
+      id: "us-east-edge",
+      name: "us-east-edge",
+      region: "NA",
+      latency_ms: 11,
+      reliability: 99.98,
+      throughput_k: 56,
+      efficiency: 92
+    }, ServicePoint {
+      id: "us-east-ssr",
+      name: "us-east-ssr",
+      region: "NA",
+      latency_ms: 15,
+      reliability: 99.96,
+      throughput_k: 49,
+      efficiency: 86
+    }, ServicePoint {
+      id: "us-central-api",
+      name: "us-central-api",
+      region: "NA",
+      latency_ms: 18,
+      reliability: 99.95,
+      throughput_k: 44,
+      efficiency: 81
+    }, ServicePoint {
+      id: "us-west-wasm",
+      name: "us-west-wasm",
+      region: "NA",
+      latency_ms: 21,
+      reliability: 99.94,
+      throughput_k: 41,
+      efficiency: 79
+    }, ServicePoint {
+      id: "eu-central-ssr",
+      name: "eu-central-ssr",
+      region: "EU",
+      latency_ms: 23,
+      reliability: 99.95,
+      throughput_k: 39,
+      efficiency: 84
+    }, ServicePoint {
+      id: "eu-west-broker",
+      name: "eu-west-broker",
+      region: "EU",
+      latency_ms: 27,
+      reliability: 99.92,
+      throughput_k: 35,
+      efficiency: 75
+    }, ServicePoint {
+      id: "eu-north-cache",
+      name: "eu-north-cache",
+      region: "EU",
+      latency_ms: 31,
+      reliability: 99.91,
+      throughput_k: 32,
+      efficiency: 78
+    }, ServicePoint {
+      id: "eu-south-relay",
+      name: "eu-south-relay",
+      region: "EU",
+      latency_ms: 37,
+      reliability: 99.87,
+      throughput_k: 26,
+      efficiency: 64
+    }, ServicePoint {
+      id: "ap-northeast",
+      name: "ap-northeast",
+      region: "APAC",
+      latency_ms: 34,
+      reliability: 99.9,
+      throughput_k: 36,
+      efficiency: 74
+    }, ServicePoint {
+      id: "ap-southeast",
+      name: "ap-southeast",
+      region: "APAC",
+      latency_ms: 42,
+      reliability: 99.86,
+      throughput_k: 28,
+      efficiency: 66
+    }, ServicePoint {
+      id: "ap-south-cap",
+      name: "ap-south-cap",
+      region: "APAC",
+      latency_ms: 48,
+      reliability: 99.82,
+      throughput_k: 22,
+      efficiency: 58
+    }, ServicePoint {
+      id: "ap-oceania-edge",
+      name: "ap-oceania-edge",
+      region: "APAC",
+      latency_ms: 56,
+      reliability: 99.78,
+      throughput_k: 17,
+      efficiency: 52
+    }, ServicePoint {
+      id: "gov-east-vault",
+      name: "gov-east-vault",
+      region: "GovCloud",
+      latency_ms: 17,
+      reliability: 99.99,
+      throughput_k: 31,
+      efficiency: 71
+    }, ServicePoint {
+      id: "gov-west-iso",
+      name: "gov-west-iso",
+      region: "GovCloud",
+      latency_ms: 22,
+      reliability: 99.99,
+      throughput_k: 27,
+      efficiency: 69
+    }, ServicePoint {
+      id: "gov-audit-gw",
+      name: "gov-audit-gw",
+      region: "GovCloud",
+      latency_ms: 29,
+      reliability: 99.97,
+      throughput_k: 21,
+      efficiency: 62
+    }, ServicePoint {
+      id: "gov-archive-node",
+      name: "gov-archive-node",
+      region: "GovCloud",
+      latency_ms: 41,
+      reliability: 99.96,
+      throughput_k: 14,
+      efficiency: 48
+    }];
+    derive scatter_points: list<ServicePoint> = filter(all_scatter_points, pt => scatter_region == "ALL" || pt.region == scatter_region);
+    derive scatter_scene: CanvasScene = CanvasScene {
+      points: map(scatter_points, pt => CanvasPoint {
+        id: pt.id,
+        label: pt.name,
+        x: project_x(pt, scatter_mode),
+        y: project_y(pt, scatter_mode)
+      }),
+      selected: selected_scatter_id
+    };
+    derive sankey_nodes: list<SankeyNode> = [SankeyNode {
+      id: "src-api",
+      label: "Brokered APIs",
+      stage: 0,
+      value_twh: 120,
+      x: 24,
+      y: 28,
+      w: 18,
+      h: 96,
+      fill: "#12786a"
+    }, SankeyNode {
+      id: "src-local",
+      label: "Local State",
+      stage: 0,
+      value_twh: 80,
+      x: 24,
+      y: 148,
+      w: 18,
+      h: 68,
+      fill: "#2563eb"
+    }, SankeyNode {
+      id: "mid-actor",
+      label: "Actor VM (WIR)",
+      stage: 1,
+      value_twh: 145,
+      x: 250,
+      y: 24,
+      w: 18,
+      h: 112,
+      fill: "#5a2fd0"
+    }, SankeyNode {
+      id: "mid-layout",
+      label: "Layout WASM",
+      stage: 1,
+      value_twh: 55,
+      x: 250,
+      y: 160,
+      w: 18,
+      h: 58,
+      fill: "#9a7325"
+    }, SankeyNode {
+      id: "dst-svg",
+      label: "Local SVG Charts",
+      stage: 2,
+      value_twh: 110,
+      x: 478,
+      y: 20,
+      w: 18,
+      h: 88,
+      fill: "#12786a"
+    }, SankeyNode {
+      id: "dst-b19",
+      label: "B19 Canvas / Force",
+      stage: 2,
+      value_twh: 55,
+      x: 478,
+      y: 126,
+      w: 18,
+      h: 48,
+      fill: "#2563eb"
+    }, SankeyNode {
+      id: "dst-ssr",
+      label: "SSR Stream HTML",
+      stage: 2,
+      value_twh: 35,
+      x: 478,
+      y: 192,
+      w: 18,
+      h: 34,
+      fill: "#3f7a55"
+    }];
+    derive sankey_links: list<SankeyLink> = [SankeyLink {
+      id: "sk1",
+      source: "src-api",
+      target: "mid-actor",
+      value_twh: 90,
+      stroke_w: 32,
+      path_d: "M 42 62 C 146 62, 146 64, 250 64",
+      stroke: "#12786a"
+    }, SankeyLink {
+      id: "sk2",
+      source: "src-api",
+      target: "mid-layout",
+      value_twh: 30,
+      stroke_w: 14,
+      path_d: "M 42 110 C 146 110, 146 176, 250 176",
+      stroke: "#12786a"
+    }, SankeyLink {
+      id: "sk3",
+      source: "src-local",
+      target: "mid-actor",
+      value_twh: 55,
+      stroke_w: 22,
+      path_d: "M 42 172 C 146 172, 146 112, 250 112",
+      stroke: "#2563eb"
+    }, SankeyLink {
+      id: "sk4",
+      source: "src-local",
+      target: "mid-layout",
+      value_twh: 25,
+      stroke_w: 12,
+      path_d: "M 42 204 C 146 204, 146 204, 250 204",
+      stroke: "#2563eb"
+    }, SankeyLink {
+      id: "sk5",
+      source: "mid-actor",
+      target: "dst-svg",
+      value_twh: 65,
+      stroke_w: 26,
+      path_d: "M 268 54 C 372 54, 372 48, 478 48",
+      stroke: "#5a2fd0"
+    }, SankeyLink {
+      id: "sk6",
+      source: "mid-actor",
+      target: "dst-b19",
+      value_twh: 45,
+      stroke_w: 18,
+      path_d: "M 268 92 C 372 92, 372 146, 478 146",
+      stroke: "#5a2fd0"
+    }, SankeyLink {
+      id: "sk7",
+      source: "mid-actor",
+      target: "dst-ssr",
+      value_twh: 35,
+      stroke_w: 15,
+      path_d: "M 268 122 C 372 122, 372 208, 478 208",
+      stroke: "#5a2fd0"
+    }, SankeyLink {
+      id: "sk8",
+      source: "mid-layout",
+      target: "dst-svg",
+      value_twh: 45,
+      stroke_w: 18,
+      path_d: "M 268 180 C 372 180, 372 88, 478 88",
+      stroke: "#9a7325"
+    }, SankeyLink {
+      id: "sk9",
+      source: "mid-layout",
+      target: "dst-b19",
+      value_twh: 10,
+      stroke_w: 7,
+      path_d: "M 268 208 C 372 208, 372 166, 478 166",
+      stroke: "#9a7325"
+    }];
+    derive treemap_tiles: list<TreemapTile> = [TreemapTile {
+      id: "actor-vm",
+      name: "Actor WASM VM",
+      group: "Runtime",
+      share_pct: 36,
+      yoy_pct: 28,
+      x: 10,
+      y: 10,
+      w: 210,
+      h: 130,
+      fill: "#12786a"
+    }, TreemapTile {
+      id: "svg-layer",
+      name: "Local SVG Charts",
+      group: "Views",
+      share_pct: 24,
+      yoy_pct: 42,
+      x: 228,
+      y: 10,
+      w: 170,
+      h: 130,
+      fill: "#2563eb"
+    }, TreemapTile {
+      id: "fetch-broker",
+      name: "Fetch Broker",
+      group: "Security",
+      share_pct: 16,
+      yoy_pct: 19,
+      x: 406,
+      y: 10,
+      w: 124,
+      h: 130,
+      fill: "#5a2fd0"
+    }, TreemapTile {
+      id: "sankey-cap",
+      name: "Layout WASM Caps",
+      group: "Layouts",
+      share_pct: 12,
+      yoy_pct: 51,
+      x: 10,
+      y: 148,
+      w: 230,
+      h: 82,
+      fill: "#9a7325"
+    }, TreemapTile {
+      id: "ssr-stream",
+      name: "SSR Streaming",
+      group: "Runtime",
+      share_pct: 8,
+      yoy_pct: 64,
+      x: 248,
+      y: 148,
+      w: 162,
+      h: 82,
+      fill: "#3f7a55"
+    }, TreemapTile {
+      id: "b19-canvas",
+      name: "B19 Canvas / Force",
+      group: "Views",
+      share_pct: 4,
+      yoy_pct: 22,
+      x: 418,
+      y: 148,
+      w: 112,
+      h: 82,
+      fill: "#475569"
+    }];
+    derive world_hubs: list<WorldHub> = [WorldHub {
+      id: "sf",
+      name: "San Francisco",
+      region: "NA-West",
+      lat: 37.7749,
+      lon: -122.4194,
+      latency_ms: 19,
+      tier: "regional"
+    }, WorldHub {
+      id: "dc",
+      name: "Washington, DC",
+      region: "NA-East HQ",
+      lat: 38.9072,
+      lon: -77.0369,
+      latency_ms: 14,
+      tier: "hq"
+    }, WorldHub {
+      id: "london",
+      name: "London",
+      region: "EU-West",
+      lat: 51.5074,
+      lon: -0.1278,
+      latency_ms: 29,
+      tier: "regional"
+    }, WorldHub {
+      id: "frankfurt",
+      name: "Frankfurt",
+      region: "EU-Central",
+      lat: 50.1109,
+      lon: 8.6821,
+      latency_ms: 23,
+      tier: "regional"
+    }, WorldHub {
+      id: "tokyo",
+      name: "Tokyo",
+      region: "AP-Northeast",
+      lat: 35.6762,
+      lon: 139.6503,
+      latency_ms: 34,
+      tier: "regional"
+    }, WorldHub {
+      id: "sao-paulo",
+      name: "Sao Paulo",
+      region: "SA-East",
+      lat: -23.5505,
+      lon: -46.6333,
+      latency_ms: 53,
+      tier: "edge"
+    }];
+    derive tile_scene: TileMapScene = TileMapScene {
+      center_lat: tile_lat,
+      center_lon: tile_lon,
+      zoom: tile_zoom,
+      markers: map(world_hubs, h => TileMapMarker {
+        id: h.id,
+        label: h.name,
+        lat: h.lat,
+        lon: h.lon,
+        color: if tile_selected == h.id then "#f59e0b" else "#2dd4bf",
+        radius: if tile_selected == h.id then 10 else 7,
+        dimmed: false,
+        tier: h.tier
+      }),
+      arcs: [TileMapArc {
+        id: "sf-dc",
+        from_lat: 37.7749,
+        from_lon: -122.4194,
+        to_lat: 38.9072,
+        to_lon: -77.0369,
+        color: "#2dd4bf",
+        dashed: false
+      }, TileMapArc {
+        id: "dc-lon",
+        from_lat: 38.9072,
+        from_lon: -77.0369,
+        to_lat: 51.5074,
+        to_lon: -0.1278,
+        color: "#38bdf8",
+        dashed: false
+      }, TileMapArc {
+        id: "lon-fra",
+        from_lat: 51.5074,
+        from_lon: -0.1278,
+        to_lat: 50.1109,
+        to_lon: 8.6821,
+        color: "#2dd4bf",
+        dashed: false
+      }, TileMapArc {
+        id: "fra-tok",
+        from_lat: 50.1109,
+        from_lon: 8.6821,
+        to_lat: 35.6762,
+        to_lon: 139.6503,
+        color: "#fbbf24",
+        dashed: true
+      }, TileMapArc {
+        id: "dc-sp",
+        from_lat: 38.9072,
+        from_lon: -77.0369,
+        to_lat: -23.5505,
+        to_lon: -46.6333,
+        color: "#fb923c",
+        dashed: true
+      }],
+      selected_id: tile_selected,
+      show_labels: tile_labels,
+      command: tile_cmd,
+      command_seq: tile_cmd_seq
+    };
+    action set_tab(next: text) {
+      set active_tab = next;
+    }
+    action set_quarter(next: text) {
+      set quarter = next;
+      set selected_chart_item = "Switched statistical charts to " + next + " dataset.";
+    }
+    action select_chart(kind: text, item_id: text) {
+      set selected_chart_id = item_id;
+      set selected_chart_item = kind + " selected: " + item_id + " (" + quarter + ")";
+    }
+    action handle_graph_event(ev: ForceGraphEvent) {
+      if (ev.node_id != "") {
+        set selected_graph_node = ev.node_id;
+        set selected_graph_link = "";
+      } else {
+        if (ev.link_id != "") {
+          set selected_graph_link = ev.link_id;
+        }
+      }
+    }
+    action toggle_graph_labels() {
+      set graph_labels = !graph_labels;
+    }
+    action toggle_graph_arrows() {
+      set graph_arrows = !graph_arrows;
+    }
+    action toggle_graph_pause() {
+      set graph_paused = !graph_paused;
+    }
+    action toggle_graph_isolate() {
+      set graph_isolate = !graph_isolate;
+    }
+    action reset_graph_camera() {
+      set graph_cmd = "reset";
+      set graph_cmd_seq = graph_cmd_seq + 1;
+      set selected_graph_node = "";
+      set selected_graph_link = "";
+      set graph_isolate = false;
+    }
+    action pick_scatter(id: text) {
+      if (id != "") {
+        set selected_scatter_id = id;
+      }
+    }
+    action set_scatter_region(reg: text) {
+      set scatter_region = reg;
+    }
+    action set_scatter_mode(mode: text) {
+      set scatter_mode = mode;
+    }
+    action pick_sankey(id: text) {
+      if (selected_sankey_node == id) {
+        set selected_sankey_node = "";
+      } else {
+        set selected_sankey_node = id;
+      }
+    }
+    action pick_tile(id: text) {
+      set selected_tile_id = id;
+    }
+    action handle_tile_event(ev: TileMapEvent) {
+      if (ev.kind == "select_marker" && ev.marker_id != "") {
+        set tile_selected = ev.marker_id;
+      }
+      if (ev.kind == "viewport_change") {
+        set tile_lat = ev.center_lat;
+        set tile_lon = ev.center_lon;
+        set tile_zoom = ev.zoom;
+      }
+    }
+    action tile_camera(cmd: text) {
+      set tile_cmd = cmd;
+      set tile_cmd_seq = tile_cmd_seq + 1;
+    }
+    action toggle_tile_labels() {
+      set tile_labels = !tile_labels;
+    }
+    action focus_hub(hub: WorldHub) {
+      set tile_selected = hub.id;
+      set tile_lat = hub.lat;
+      set tile_lon = hub.lon;
+      set tile_zoom = 5;
+      set tile_cmd = "pan_to";
+      set tile_cmd_seq = tile_cmd_seq + 1;
+    }
+    view {
+      <section class="vg-root theme-corollary">
+        <div class="vg-wrap">
+          <header class="vg-header">
+            <div>
+              <p class="w-eyebrow">Charts and Data Visualizations</p>
+              <h1 class="vg-title">Charts and Data Visualizations</h1>
+              <p class="vg-sub">Examples of local-SVG chart modules (libraries/charts), host view adapters (force_graph, canvas_points, tile_map), and SVG output for local_only WebAssembly layout modules.</p>
+            </div>
+            <span class="vg-badge">libraries/charts · host view adapters</span>
+          </header>
+          <nav class="vg-tabs" aria-label="Visualization categories">
+            <button
+              type="button"
+              class={if active_tab == "charts" then "vg-tab vg-tab-active" else "vg-tab"}
+              on:click={set_tab("charts")}
+            >1. SVG Charts</button>
+            <button
+              type="button"
+              class={if active_tab == "force" then "vg-tab vg-tab-active" else "vg-tab"}
+              on:click={set_tab("force")}
+            >2. Force-Directed Graph</button>
+            <button
+              type="button"
+              class={if active_tab == "canvas" then "vg-tab vg-tab-active" else "vg-tab"}
+              on:click={set_tab("canvas")}
+            >3. Canvas Scatter Plot</button>
+            <button
+              type="button"
+              class={if active_tab == "spatial" then "vg-tab vg-tab-active" else "vg-tab"}
+              on:click={set_tab("spatial")}
+            >4. Sankey &amp; Treemap</button>
+            <button
+              type="button"
+              class={if active_tab == "tilemap" then "vg-tab vg-tab-active" else "vg-tab"}
+              on:click={set_tab("tilemap")}
+            >5. World Tile Map</button>
+          </nav>
+          {#if active_tab == "charts"}
+            <div class="vg-toolbar">
+              <div class="vg-btn-row">
+                <button
+                  type="button"
+                  class={if quarter == "Q1" then "vg-pill vg-pill-active" else "vg-pill"}
+                  on:click={set_quarter("Q1")}
+                >Q1 Baseline</button>
+                <button
+                  type="button"
+                  class={if quarter == "Q2" then "vg-pill vg-pill-active" else "vg-pill"}
+                  on:click={set_quarter("Q2")}
+                >Q2 Streaming SSR</button>
+              </div>
+              <span class="vg-meta">Rendered with local SVG elements; no capabilities required</span>
+            </div>
+            <div class="vg-kpi-row">
+              <SparklineCard
+                title="Median SSR FCP"
+                value="26 ms"
+                delta="-58%"
+                positive={true}
+                tone={ChartTone::literal("teal")}
+                points={spark_fcp}
+                on:selected={select_chart("Sparkline", event)}
+              ></SparklineCard>
+              <SparklineCard
+                title="Brokered Checks / hr"
+                value="109k"
+                delta="+24%"
+                positive={true}
+                tone={ChartTone::literal("cobalt")}
+                points={spark_checks}
+                on:selected={select_chart("Sparkline", event)}
+              ></SparklineCard>
+              <SparklineCard
+                title="Cache Hit Rate"
+                value="96.4%"
+                delta="+3.2%"
+                positive={true}
+                tone={ChartTone::literal("indigo")}
+                points={spark_svg}
+                on:selected={select_chart("Sparkline", event)}
+              ></SparklineCard>
+            </div>
+            <div class="vg-grid-2">
+              <BarChart
+                title="Throughput by Subsystem"
+                subtitle="Current quarter compared against previous baseline"
+                items={bar_data(quarter)}
+                selected_id={selected_chart_id}
+                on:selected={select_chart("BarChart", event)}
+              ></BarChart>
+              <AreaLineChart
+                title="SSR First Chunk vs. Hydration"
+                subtitle="Toggle series in the legend or click any data point"
+                series={area_data(quarter)}
+                selected_id={selected_chart_id}
+                on:selected={select_chart("AreaLineChart", event)}
+              ></AreaLineChart>
+              <RadarChart
+                title="Profile Comparison"
+                subtitle="Current values compared against baseline polygon"
+                axes={radar_data(quarter)}
+                selected_id={selected_chart_id}
+                on:selected={select_chart("RadarChart", event)}
+              ></RadarChart>
+              <DonutChart
+                title="Chart Usage by Layer"
+                subtitle="Proportional segments computed with stroke-dasharray"
+                segments={donut_data(quarter)}
+                selected_id={selected_chart_id}
+                on:selected={select_chart("DonutChart", event)}
+              ></DonutChart>
+            </div>
+            <div class="vg-inspector">
+              <span class="vg-inspector-label">Selection Inspector</span>
+              <span class="vg-inspector-detail">{selected_chart_item}</span>
+            </div>
+          {/if}
+          {#if active_tab == "force"}
+            <section class="vg-card">
+              <div class="vg-card-head">
+                <div>
+                  <h2 class="vg-card-title">Force-Directed Network Graph</h2>
+                  <p class="vg-card-sub">Uses the force_graph host view adapter. Drag nodes to pin them, or click a node to inspect and isolate its immediate neighbors.</p>
+                </div>
+                <span class="vg-badge">adapter: force_graph</span>
+              </div>
+              <div class="vg-btn-row">
+                <button
+                  type="button"
+                  class={if graph_isolate then "vg-pill vg-pill-active" else "vg-pill"}
+                  on:click={toggle_graph_isolate()}
+                >{if graph_isolate then "1-Hop Isolation: ON" else "1-Hop Isolation: OFF"}</button>
+                <button
+                  type="button"
+                  class={if graph_labels then "vg-pill vg-pill-active" else "vg-pill"}
+                  on:click={toggle_graph_labels()}
+                >Labels</button>
+                <button
+                  type="button"
+                  class={if graph_arrows then "vg-pill vg-pill-active" else "vg-pill"}
+                  on:click={toggle_graph_arrows()}
+                >Arrows</button>
+                <button
+                  type="button"
+                  class={if graph_paused then "vg-pill vg-pill-active" else "vg-pill"}
+                  on:click={toggle_graph_pause()}
+                >{if graph_paused then "Resume Physics" else "Pause Physics"}</button>
+                <button type="button" class="vg-pill" on:click={reset_graph_camera()}>Reset Camera</button>
+              </div>
+              <div class="vg-host-stage">
+                <host
+                  capability="render_graph"
+                  value={force_scene}
+                  on:event={handle_graph_event(event)}
+                  aria-label="Wodget architecture force-directed network graph"
+                ></host>
+              </div>
+              <div class="vg-inspector">
+                <span class="vg-inspector-label">Selected node: {if selected_graph_node == "" then "none" else selected_graph_node}</span>
+                <span class="vg-inspector-detail">Selected link: {if selected_graph_link == "" then "none" else selected_graph_link} · Toggle 1-Hop Isolation to dim unrelated nodes.</span>
+              </div>
+            </section>
+          {/if}
+          {#if active_tab == "canvas"}
+            <div class="vg-toolbar">
+              <div class="vg-btn-row">
+                <button
+                  type="button"
+                  class={if scatter_mode == "latency_rel" then "vg-pill vg-pill-active" else "vg-pill"}
+                  on:click={set_scatter_mode("latency_rel")}
+                >Latency vs. Error Budget</button>
+                <button
+                  type="button"
+                  class={if scatter_mode == "tput_lat" then "vg-pill vg-pill-active" else "vg-pill"}
+                  on:click={set_scatter_mode("tput_lat")}
+                >Throughput vs. Latency</button>
+                <button
+                  type="button"
+                  class={if scatter_mode == "eff_tput" then "vg-pill vg-pill-active" else "vg-pill"}
+                  on:click={set_scatter_mode("eff_tput")}
+                >Efficiency vs. Throughput</button>
+              </div>
+              <div class="vg-btn-row">
+                <button
+                  type="button"
+                  class={if scatter_region == "ALL" then "vg-pill vg-pill-active" else "vg-pill"}
+                  on:click={set_scatter_region("ALL")}
+                >All (16)</button>
+                <button
+                  type="button"
+                  class={if scatter_region == "NA" then "vg-pill vg-pill-active" else "vg-pill"}
+                  on:click={set_scatter_region("NA")}
+                >NA</button>
+                <button
+                  type="button"
+                  class={if scatter_region == "EU" then "vg-pill vg-pill-active" else "vg-pill"}
+                  on:click={set_scatter_region("EU")}
+                >EU</button>
+                <button
+                  type="button"
+                  class={if scatter_region == "APAC" then "vg-pill vg-pill-active" else "vg-pill"}
+                  on:click={set_scatter_region("APAC")}
+                >APAC</button>
+                <button
+                  type="button"
+                  class={if scatter_region == "GovCloud" then "vg-pill vg-pill-active" else "vg-pill"}
+                  on:click={set_scatter_region("GovCloud")}
+                >GovCloud</button>
+              </div>
+            </div>
+            <div class="vg-grid-2">
+              <section class="vg-card">
+                <div class="vg-card-head">
+                  <div>
+                    <h2 class="vg-card-title">Canvas Scatter Plot</h2>
+                    <p class="vg-card-sub">Hover for crosshair and tooltip, pinch or scroll to zoom up to 8×, drag to pan, double-click or press 0 to reset.</p>
+                  </div>
+                  <span class="vg-badge">adapter: canvas_points</span>
+                </div>
+                <div class="vg-host-scatter">
+                  <host
+                    capability="render_scatter"
+                    value={scatter_scene}
+                    on:event={pick_scatter(event.id)}
+                    aria-label="Interactive regional telemetry scatter plot"
+                  ></host>
+                </div>
+                <div class="vg-axis-bar">
+                  <span>{scatter_axis_x(scatter_mode)}</span>
+                  <span>{scatter_axis_y(scatter_mode)}</span>
+                </div>
+              </section>
+              <section class="vg-card">
+                <div class="vg-card-head">
+                  <div>
+                    <h2 class="vg-card-title">Linked Endpoint Telemetry ({text(length(scatter_points))} shown)</h2>
+                    <p class="vg-card-sub">Selecting any endpoint here highlights the matching point inside the confined canvas adapter.</p>
+                  </div>
+                  <span class="vg-badge">selected: {selected_scatter_id}</span>
+                </div>
+                <div class="vg-list-scroll">
+                  {#each scatter_points as pt key pt.id}
+                    <button
+                      type="button"
+                      class={if selected_scatter_id == pt.id then "vg-list-btn vg-list-btn-active" else "vg-list-btn"}
+                      on:click={pick_scatter(pt.id)}
+                    >
+                      <span>
+                        <strong>{pt.name}</strong> ({pt.region})</span>
+                      <span class="vg-meta">{text(pt.latency_ms)} ms · {text(pt.reliability)}% · {text(pt.throughput_k)}k rps</span>
+                    </button>
+                  {/each}
+                </div>
+              </section>
+            </div>
+          {/if}
+          {#if active_tab == "spatial"}
+            <section class="vg-card">
+              <div class="vg-card-head">
+                <div>
+                  <h2 class="vg-card-title">Multi-Stage Sankey Flow</h2>
+                  <p class="vg-card-sub">Local-SVG cubic-Bezier ribbons matching the coordinate output of the platform.layout.sankey.v1 layout module. Click a node to isolate connected flows.</p>
+                </div>
+                <span class="vg-badge">{if selected_sankey_node == "" then "All flows visible" else "Isolating: " + selected_sankey_node}</span>
+              </div>
+              <svg
+                class="vg-svg-panel"
+                viewBox="0 0 600 246"
+                role="img"
+                aria-label="Multi-stage Wodget data flow Sankey diagram"
+              >
+                {#each sankey_links as link key link.id}
+                  <path
+                    class={if sankey_link_connected(link, selected_sankey_node) then "vg-sankey-link" else "vg-sankey-link vg-dim"}
+                    d={link.path_d}
+                    stroke={link.stroke}
+                    stroke-width={link.stroke_w}
+                    stroke-opacity="0.34"
+                  ></path>
+                {/each}
+                {#each sankey_nodes as node key node.id}
+                  <g
+                    class={if sankey_node_connected(sankey_links, selected_sankey_node, node.id) then "vg-sankey-node" else "vg-sankey-node vg-dim"}
+                    on:click={pick_sankey(node.id)}
+                  >
+                    <rect
+                      x={node.x}
+                      y={node.y}
+                      width={node.w}
+                      height={node.h}
+                      rx="4"
+                      fill={node.fill}
+                    ></rect>
+                    <text class="vg-svg-label" x={node.x + 24} y={node.y + node.h / 2 + 4}>{node.label} ({text(node.value_twh)})</text>
+                  </g>
+                {/each}
+              </svg>
+            </section>
+            <section class="vg-card">
+              <div class="vg-card-head">
+                <div>
+                  <h2 class="vg-card-title">Squarified Treemap</h2>
+                  <p class="vg-card-sub">Rendering surface for platform.layout.treemap.v1; click any tile to inspect.</p>
+                </div>
+                <span class="vg-badge">selected: {selected_tile_id}</span>
+              </div>
+              <svg
+                class="vg-svg-panel"
+                viewBox="0 0 540 240"
+                role="img"
+                aria-label="Squarified treemap of Wodget visualization layers"
+              >
+                {#each treemap_tiles as tile key tile.id}
+                  <g class="vg-tile" on:click={pick_tile(tile.id)}>
+                    <rect
+                      x={tile.x}
+                      y={tile.y}
+                      width={tile.w}
+                      height={tile.h}
+                      rx="6"
+                      fill={tile.fill}
+                      stroke={if selected_tile_id == tile.id then "#1b201b" else "#ffffff"}
+                      stroke-width={if selected_tile_id == tile.id then 3 else 1.5}
+                    ></rect>
+                    <text class="vg-svg-tile-title" x={tile.x + 10} y={tile.y + 24}>{tile.name}</text>
+                    <text class="vg-svg-tile-sub" x={tile.x + 10} y={tile.y + 42}>{text(tile.share_pct)}% share · +{text(tile.yoy_pct)}% YoY</text>
+                  </g>
+                {/each}
+              </svg>
+            </section>
+          {/if}
+          {#if active_tab == "tilemap"}
+            <section class="vg-card">
+              <div class="vg-card-head">
+                <div>
+                  <h2 class="vg-card-title">World Tile Map (NASA GIBS Blue Marble, Zoom 1–8)</h2>
+                  <p class="vg-card-sub">Uses the tile_map host view adapter. Tile URLs are built from the policy-configured tile_origin (https://gibs.earthdata.nasa.gov) under a strict img-src CSP.</p>
+                </div>
+                <span class="vg-badge">adapter: tile_map · zoom {text(tile_zoom)}/8</span>
+              </div>
+              <div class="vg-toolbar">
+                <div class="vg-btn-row">
+                  <button
+                    type="button"
+                    class="vg-pill vg-pill-active"
+                    on:click={tile_camera("fit_view")}
+                  >Fit All Hubs</button>
+                  <button type="button" class="vg-pill" on:click={tile_camera("zoom_in")}>Zoom +</button>
+                  <button type="button" class="vg-pill" on:click={tile_camera("zoom_out")}>Zoom -</button>
+                  <button
+                    type="button"
+                    class={if tile_labels then "vg-pill vg-pill-active" else "vg-pill"}
+                    on:click={toggle_tile_labels()}
+                  >Labels</button>
+                </div>
+                <div class="vg-btn-row">
+                  {#each world_hubs as hub key hub.id}
+                    <button
+                      type="button"
+                      class={if tile_selected == hub.id then "vg-pill vg-pill-active" else "vg-pill"}
+                      on:click={focus_hub(hub)}
+                    >{hub.name}</button>
+                  {/each}
+                </div>
+              </div>
+              <div class="vg-host-map">
+                <host
+                  capability="world_map"
+                  value={tile_scene}
+                  on:event={handle_tile_event(event)}
+                  aria-label="Interactive global network map on NASA GIBS Blue Marble tiles"
+                ></host>
+              </div>
+              <div class="vg-inspector">
+                <span class="vg-inspector-label">Selected hub: {tile_selected}</span>
+                <span class="vg-inspector-detail">Center: {text(tile_lat)}, {text(tile_lon)} · Zoom {text(tile_zoom)} (capped at 8) · Imagery: NASA GIBS Blue Marble (Public Domain)</span>
+              </div>
+            </section>
+          {/if}
+        </div>
+      </section>
+    }
+  }
+}

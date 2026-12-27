@@ -1,7 +1,7 @@
 module {
   import {
     Countdown
-  } from "./countdown.ifc";
+  } from "./countdown.wodget";
   export type NoticeKind = enum {
     values: ["info", "success", "warning", "error"];
   };

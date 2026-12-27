@@ -7,12 +7,12 @@ pub fn compile(source: &str, static_mode: bool) -> Result<Artifacts, Diagnostic>
     let files = BTreeMap::from([
         ("examples/ui-listbox/app.wodget".into(), source.into()),
         (
-            "libraries/ui/listbox.ifc".into(),
-            include_str!("../../libraries/ui/listbox.ifc").into(),
+            "libraries/ui/listbox.wodget".into(),
+            include_str!("../../libraries/ui/listbox.wodget").into(),
         ),
         (
-            "libraries/ui/selection.ifc".into(),
-            include_str!("../../libraries/ui/selection.ifc").into(),
+            "libraries/ui/selection.wodget".into(),
+            include_str!("../../libraries/ui/selection.wodget").into(),
         ),
     ]);
     let linked = modules::link("examples/ui-listbox/app.wodget", &files)?;

@@ -6,7 +6,7 @@ module {
     last_key,
     next_key,
     previous_key
-  } from "./selection.ifc";
+  } from "./selection.wodget";
   export record MenuItem<K: Key> {
     key: K;
     label: text;

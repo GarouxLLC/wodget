@@ -1,7 +1,7 @@
 app "Document interaction showcase" {
   import {
     AnchoredPopover
-  } from "../libraries/ui/anchored-popover.ifc";
+  } from "../libraries/ui/anchored-popover.wodget";
   layout workspace;
   style {
     .anchor-panel {

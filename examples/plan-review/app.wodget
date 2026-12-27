@@ -2,18 +2,18 @@ app "Plan review" {
   layout workspace;
   import {
     SplitPane
-  } from "../../libraries/ui/split-pane.ifc";
+  } from "../../libraries/ui/split-pane.wodget";
   import {
     SelectionAction,
     SelectionToolbar
-  } from "../../libraries/ui/selection-toolbar.ifc";
+  } from "../../libraries/ui/selection-toolbar.wodget";
   import {
     CommentComposer
-  } from "../../libraries/ui/comment-composer.ifc";
+  } from "../../libraries/ui/comment-composer.wodget";
   import {
     OutlineItem,
     DocumentOutline
-  } from "../../libraries/ui/document-outline.ifc";
+  } from "../../libraries/ui/document-outline.wodget";
   import {
     DocumentStyle,
     DocumentPosition,
@@ -26,7 +26,7 @@ app "Plan review" {
   import "./theme.wodget";
   import {
     AnchoredPopover
-  } from "../../libraries/ui/anchored-popover.ifc";
+  } from "../../libraries/ui/anchored-popover.wodget";
   type Feedback = text {
     max_utf8_bytes: 400000;
   };

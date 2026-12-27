@@ -2,7 +2,7 @@ module {
   import "./theme.wodget";
   import {
     FormField
-  } from "../../libraries/ui/form-field.ifc";
+  } from "../../libraries/ui/form-field.wodget";
   fn name_error(touched: bool, name: text) -> option<text> = if touched && length(trim(name)) == 0 then "Enter a name" else null;
   export component FormFieldDemo {
     state name: text = "";

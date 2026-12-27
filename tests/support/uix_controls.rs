@@ -7,12 +7,12 @@ pub fn compile(source: &str, static_mode: bool) -> Result<Artifacts, Diagnostic>
     let sources = BTreeMap::from([
         ("examples/ui-controls/app.wodget".into(), source.into()),
         (
-            "libraries/ui/disclosure.ifc".into(),
-            include_str!("../../libraries/ui/disclosure.ifc").into(),
+            "libraries/ui/disclosure.wodget".into(),
+            include_str!("../../libraries/ui/disclosure.wodget").into(),
         ),
         (
-            "libraries/ui/form-field.ifc".into(),
-            include_str!("../../libraries/ui/form-field.ifc").into(),
+            "libraries/ui/form-field.wodget".into(),
+            include_str!("../../libraries/ui/form-field.wodget").into(),
         ),
     ]);
     let linked = modules::link("examples/ui-controls/app.wodget", &sources)?;

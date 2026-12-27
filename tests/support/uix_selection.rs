@@ -51,7 +51,7 @@ pub fn compile(source: &str, static_mode: bool) -> Result<Artifacts, Diagnostic>
         ("app.ifc".into(), source.into()),
         (
             "selection.ifc".into(),
-            include_str!("../../libraries/ui/selection.ifc").into(),
+            include_str!("../../libraries/ui/selection.wodget").into(),
         ),
     ]);
     let linked = modules::link("app.ifc", &sources)?;

@@ -1,6 +1,6 @@
 {
   "scalars": {
-    "M$libraries/intents.ifc::Revision": {
+    "M$libraries/intents.wodget::Revision": {
       "kind": "integer",
       "bits": 64,
       "signed": false
@@ -22,13 +22,13 @@
   },
   "operations": {},
   "records": {
-    "M$libraries/intents.ifc::Intent": {
+    "M$libraries/intents.wodget::Intent": {
       "base": {
-        "record": "M$libraries/intents.ifc::Revision"
+        "record": "M$libraries/intents.wodget::Revision"
       },
       "key": "text",
       "receipt": {
-        "record": "M$libraries/intents.ifc::Revision"
+        "record": "M$libraries/intents.wodget::Revision"
       },
       "sequence": "number",
       "status": "text"

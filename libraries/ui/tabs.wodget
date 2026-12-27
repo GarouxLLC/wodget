@@ -8,7 +8,7 @@ module {
     next_key,
     previous_key,
     last_key
-  } from "./selection.ifc";
+  } from "./selection.wodget";
   export type TabsOrientation = enum {
     values: ["horizontal", "vertical"];
   };

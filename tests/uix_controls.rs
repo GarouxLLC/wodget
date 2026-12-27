@@ -48,7 +48,7 @@ fn library_outputs_and_slots_remain_checked_at_the_call_site() {
 #[test]
 fn form_field_compiles_with_state_dependent_value_and_availability() {
     let source = r#"app "Field controls" {
-      import {FormField} from "../../libraries/ui/form-field.ifc";
+      import {FormField} from "../../libraries/ui/form-field.wodget";
       layout workspace;
       actor main {
         state value:text="Synthetic";
@@ -69,7 +69,7 @@ fn form_field_compiles_with_state_dependent_value_and_availability() {
 #[test]
 fn a_disclosure_listener_compiles_under_state_dependent_visibility_and_availability() {
     let source = r#"app "Disclosure listener" {
-      import {Disclosure} from "../../libraries/ui/disclosure.ifc";
+      import {Disclosure} from "../../libraries/ui/disclosure.wodget";
       layout workspace;
       actor main {
         state visible:bool=true;
@@ -90,8 +90,8 @@ fn a_disclosure_listener_compiles_under_state_dependent_visibility_and_availabil
 fn library_formatting_is_idempotent_and_retains_module_contracts() {
     for source in [
         fixture::SOURCE,
-        include_str!("../libraries/ui/disclosure.ifc"),
-        include_str!("../libraries/ui/form-field.ifc"),
+        include_str!("../libraries/ui/disclosure.wodget"),
+        include_str!("../libraries/ui/form-field.wodget"),
     ] {
         let formatted = wodget::language::formatter::format(source).unwrap();
         assert_eq!(

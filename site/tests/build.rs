@@ -106,7 +106,6 @@ fn guide_examples_and_notices_build_with_checked_links() {
     for page in [
         "index.html",
         "playground.html",
-        "components.html",
         "overview.html",
         "host.js",
         "preview.html",
@@ -127,7 +126,10 @@ fn guide_examples_and_notices_build_with_checked_links() {
         "docs/tutorial.html",
         "docs/language.html",
         "docs/security.html",
+        "docs/ssr-and-aot.html",
+        "docs/formal-verification.html",
         "docs/building.html",
+        "gallery.html",
         "examples/index.html",
         "examples/hello-world/index.html",
         "examples/hello-world/app.wodget.html",
@@ -148,7 +150,7 @@ fn guide_examples_and_notices_build_with_checked_links() {
             "unexpected {forbidden}"
         );
     }
-    for page in ["index.html", "playground.html", "components.html"] {
+    for page in ["index.html", "playground.html"] {
         let html = text(&site, page);
         assert!(
             html.contains("script-src 'self' 'wasm-unsafe-eval'"),
@@ -175,6 +177,57 @@ fn guide_examples_and_notices_build_with_checked_links() {
     let preview_js = text(&site, "host/preview.js");
     assert!(!preview_js.contains("eval("));
     assert!(preview_js.contains("assetBase: 'https://preview.invalid/'"));
+    let gallery = text(&site, "gallery.html");
+    for needle in [
+        "play/themes/index.html",
+        "play/components/tabs/index.html",
+        "play/components/date-picker/index.html",
+        "play/components/data-table/index.html",
+        "component/tabs",
+        "component/date-picker",
+        "component/data-table",
+        "play/charts-svg/index.html",
+        "play/force-graph/index.html",
+        "play/d3-layouts/index.html",
+        "play/scatter/index.html",
+        "play/tile-map/index.html",
+        "play/canvas-board/index.html",
+        "play/document-editor/index.html",
+        "gallery-component-card-wide",
+        "platform.layout.sankey.v1",
+        "force_graph",
+        "canvas_points",
+        "canvas_board",
+        "document_editor",
+        "tile_map",
+    ] {
+        assert!(gallery.contains(needle), "gallery.html missing {needle}");
+    }
+    for forbidden in [
+        "play/agent-ui/index.html",
+        "flagship",
+        "Flagship",
+        "opinionated",
+        "Opinionated",
+        "0 B app.js",
+        "0 B <code>app.js</code>",
+        "href=\"components\"",
+    ] {
+        assert!(
+            !gallery.contains(forbidden),
+            "gallery.html must not contain `{forbidden}`"
+        );
+    }
+    assert!(
+        !site.files.contains_key("components.html"),
+        "components.html should be replaced by gallery.html#components"
+    );
+    let ssr_doc = text(&site, "docs/ssr-and-aot.html");
+    assert!(ssr_doc.contains("--enable-ssr"));
+    assert!(ssr_doc.contains("confirmReplay"));
+    let fv_doc = text(&site, "docs/formal-verification.html");
+    assert!(fv_doc.contains("FG-01..07"));
+    assert!(fv_doc.contains("854"));
     assert!(preview_js.contains("disableAmbientFetch: true"));
     assert!(preview_js.contains("mountOptions.actorWir = actorWir"));
     let provider_js = text(&site, "host/provider.mjs");
@@ -302,7 +355,6 @@ fn a_subpath_base_only_changes_absolute_host_pages() {
         .collect();
     let mut expected = vec![
         "404.html".to_owned(),
-        "components.html".to_owned(),
         "host.js".to_owned(),
         "index.html".to_owned(),
         "playground.html".to_owned(),
@@ -627,7 +679,6 @@ fn real_site_app_compiles_and_prerenders_in_default_per_actor_mode() {
     let mut routes: Vec<(String, String)> = vec![
         ("index.html".to_owned(), "/".to_owned()),
         ("playground.html".to_owned(), "/playground".to_owned()),
-        ("components.html".to_owned(), "/components".to_owned()),
     ];
     for entry in wodget_site::components::ENTRIES {
         routes.push((

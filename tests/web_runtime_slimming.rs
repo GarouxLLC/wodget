@@ -137,8 +137,8 @@ fn combined_reader_v2_and_editor_bundle_retains_both_surfaces_and_shared_offsets
     let files = [
         ("examples/document-interaction.wodget".into(), source),
         (
-            "libraries/ui/anchored-popover.ifc".into(),
-            include_str!("../libraries/ui/anchored-popover.ifc").into(),
+            "libraries/ui/anchored-popover.wodget".into(),
+            include_str!("../libraries/ui/anchored-popover.wodget").into(),
         ),
     ]
     .into_iter()

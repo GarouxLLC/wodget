@@ -1,0 +1,83 @@
+{
+  "schema_version": 3,
+  "data": {},
+  "records": {
+    "BoardNode": {
+      "id": "text",
+      "kind": "text",
+      "title": "text",
+      "body": "text",
+      "x": "number",
+      "y": "number",
+      "w": "number",
+      "h": "number",
+      "color": "text"
+    },
+    "BoardEdge": {
+      "id": "text",
+      "from_id": "text",
+      "to_id": "text",
+      "label": "text",
+      "dashed": "bool"
+    },
+    "BoardScene": {
+      "nodes": {
+        "list": {
+          "record": "BoardNode"
+        }
+      },
+      "edges": {
+        "list": {
+          "record": "BoardEdge"
+        }
+      },
+      "selected_id": "text",
+      "selected_edge_id": "text",
+      "tool": "text",
+      "snap_grid": "bool",
+      "show_grid": "bool",
+      "command": "text",
+      "command_seq": "number"
+    },
+    "BoardEvent": {
+      "kind": "text",
+      "node_id": "text",
+      "target_id": "text",
+      "edge_id": "text",
+      "text_val": "text",
+      "x": "number",
+      "y": "number",
+      "w": "number",
+      "h": "number",
+      "zoom": "number"
+    }
+  },
+  "capabilities": {},
+  "actors": {
+    "board": {
+      "reads": [],
+      "uses": [
+        "render_board"
+      ]
+    }
+  },
+  "operations": {
+    "render_board": {
+      "binding": "render_board",
+      "kind": "view",
+      "input": {
+        "record": "BoardScene"
+      },
+      "output": {
+        "record": "BoardEvent"
+      },
+      "invalidates": []
+    }
+  },
+  "providers": {
+    "render_board": {
+      "transport": "host",
+      "adapter": "canvas_board"
+    }
+  }
+}

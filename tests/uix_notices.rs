@@ -36,7 +36,10 @@ fn notice_inputs_and_receipts_remain_typed() {
 }
 #[test]
 fn notice_module_formatting_preserves_contracts() {
-    for source in [fixture::SOURCE, include_str!("../libraries/ui/notices.ifc")] {
+    for source in [
+        fixture::SOURCE,
+        include_str!("../libraries/ui/notices.wodget"),
+    ] {
         let formatted = wodget::language::formatter::format(source).unwrap();
         assert_eq!(
             formatted,

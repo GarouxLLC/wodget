@@ -170,20 +170,20 @@ fn nested_applications_and_structured_policy_types_are_exact() {
 #[test]
 fn source_aliases_preserve_actor_local_host_signature_admission() {
     let sources = BTreeMap::from([
-        ("app.ifc".into(), r#"app "Focus aliases"{import {FocusInput,FocusReply} from "./focus.ifc";layout workspace;
+        ("app.wodget".into(), r#"app "Focus aliases"{import {FocusInput,FocusReply} from "./focus.wodget";layout workspace;
         capability focus_input mutation(FocusInput)->FocusReply;
         actor main{uses focus_input;ref target:element_ref<focusable>;action move(){let result=await focus_input(FocusInput{target:target,prevent_scroll:true});}view{<button ref={target} on:click={move()}>Focus</button>}}}"#.into()),
-        ("focus.ifc".into(), include_str!("../libraries/ui/focus.ifc").into()),
+        ("focus.wodget".into(), include_str!("../libraries/ui/focus.wodget").into()),
     ]);
-    let linked = modules::link("app.ifc", &sources).unwrap();
+    let linked = modules::link("app.wodget", &sources).unwrap();
     let mut raw: serde_json::Value = serde_json::from_str(
         &include_str!("../examples/ui-tabs/policy.json").replace("M$libraries/ui/", ""),
     )
     .unwrap();
     raw["operations"]["focus_input"]["input"] =
-        serde_json::json!({"record":"focus.ifc::FocusInput"});
+        serde_json::json!({"record":"focus.wodget::FocusInput"});
     raw["operations"]["focus_input"]["output"] =
-        serde_json::json!({"record":"focus.ifc::FocusReply"});
+        serde_json::json!({"record":"focus.wodget::FocusReply"});
     let approved: check::Policy = serde_json::from_value(raw).unwrap();
     linked.check_profile(&approved, Profile::Uix1).unwrap();
 }

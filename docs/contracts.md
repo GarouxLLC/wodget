@@ -374,13 +374,15 @@ admission, including denying `print_page`):
   a strict path allowlist and validated HTTP `Content-Security-Policy`
   (`script-src 'self' 'wasm-unsafe-eval'`, validated `manifest.origins` in
   `connect-src`, and validated `manifest.img_origins` in `img-src`).
-- **28/28 host-adapter, asset, and NDJSON streaming parity:** `dom-shell.mjs`
-  implements all 28 `HostAdapter` surfaces (including activation-gated
+- **29/29 host-adapter, asset, and NDJSON streaming parity:** `dom-shell.mjs`
+  implements all 29 `HostAdapter` surfaces (including activation-gated
   `clipboard_write` and `print_page`, actor-scoped `external_open` and
   `preference_read`/`preference_write` with `max_bytes`, `visibility`, `range`
   snapping, actor-scoped document reader/editor DOM bridges, Kanban
-  drag-and-drop, and confined `canvas_points`/`force_graph`/`tile_map` `B19`
-  view adapters, where `tile_map` constructs slippy-tile URLs exclusively from
+  drag-and-drop, and confined `canvas_points`/`canvas_board`/`force_graph`/`tile_map` `B19`
+  view adapters, where `canvas_board` provides a zero-network interactive
+  spatial whiteboard with typed `BoardScene -> BoardEvent` commits and `tile_map`
+  constructs slippy-tile URLs exclusively from
   policy-owned `tile_origin` and `tile_path_template` with integer-clamped
   `{z}`/`{x}`/`{y}` coordinates and tight CSP `img-src` scoping across Classic
   Web and WASM), resolves bundled binary image and `@font-face` assets
@@ -390,8 +392,8 @@ admission, including denying `print_page`):
   native chunk splitting counted against `max_chunks`, plus optional `max_items`
   and `max_bytes`), browser-EOF (`readerDone === true`) + stream EOF
   `body_sha256`/`end` verification, and actor stream EOF signaling (C1 test
-  evidence in `tests/wasm_parity.rs`, `tests/wasm_target.rs`, and
-  `tests/tile_map.rs` under `LAB-048`).
+  evidence in `tests/wasm_parity.rs`, `tests/wasm_target.rs`,
+  `tests/tile_map.rs`, and `tests/canvas_board.rs` under `LAB-048`).
 - WASM application value policy is selected at compilation and carried by WIR and the
   approved manifest. Bounded programs and historical WIR retain their original VM limits.
   Complete actors accept whole application JSON values through ordinary and tagged response

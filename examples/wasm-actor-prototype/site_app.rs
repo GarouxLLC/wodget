@@ -37,73 +37,73 @@ const COMPONENT_CATALOG: &[ComponentCatalogEntry] = &[
     ComponentCatalogEntry {
         key: "disclosure",
         name: "Disclosure",
-        module: "libraries/ui/disclosure.ifc",
+        module: "libraries/ui/disclosure.wodget",
         summary: "Shows and hides a panel behind a button. The caller owns the open flag.",
     },
     ComponentCatalogEntry {
         key: "form-field",
         name: "FormField",
-        module: "libraries/ui/form-field.ifc",
+        module: "libraries/ui/form-field.wodget",
         summary: "A labelled text input with help text, a validation message, and disabled, read-only and required states.",
     },
     ComponentCatalogEntry {
         key: "tabs",
         name: "Tabs",
-        module: "libraries/ui/tabs.ifc",
+        module: "libraries/ui/tabs.wodget",
         summary: "Keyboard-navigable tabs over keyed items, with manual or automatic activation, vertical orientation and right-to-left support.",
     },
     ComponentCatalogEntry {
         key: "listbox",
         name: "Listbox",
-        module: "libraries/ui/listbox.ifc",
+        module: "libraries/ui/listbox.wodget",
         summary: "A keyed list for single or multiple selection, with range selection and a revision guard for stale range requests.",
     },
     ComponentCatalogEntry {
         key: "menu-button",
         name: "MenuButton",
-        module: "libraries/ui/menu-button.ifc",
+        module: "libraries/ui/menu-button.wodget",
         summary: "A button that opens a menu of keyed actions, including checkable items, with keyboard navigation.",
     },
     ComponentCatalogEntry {
         key: "combobox",
         name: "Combobox",
-        module: "libraries/ui/combobox.ifc",
+        module: "libraries/ui/combobox.wodget",
         summary: "A text input with a filtered option list. Typing never selects; choosing an option does. Supports loading, error and free-text states.",
     },
     ComponentCatalogEntry {
         key: "notices",
         name: "Notices",
-        module: "libraries/ui/notices.ifc",
+        module: "libraries/ui/notices.wodget",
         summary: "A bounded stack of keyed notices with optional actions and timeouts. Notices beyond the visible limit are reported, not silently dropped.",
     },
     ComponentCatalogEntry {
         key: "selection-toolbar",
         name: "SelectionToolbar",
-        module: "libraries/ui/selection-toolbar.ifc",
+        module: "libraries/ui/selection-toolbar.wodget",
         summary: "A toolbar of keyed actions for the current selection that keeps the selection while it is clicked.",
     },
     ComponentCatalogEntry {
         key: "document-outline",
         name: "DocumentOutline",
-        module: "libraries/ui/document-outline.ifc",
+        module: "libraries/ui/document-outline.wodget",
         summary: "A navigable outline of document headings, indented by level, that marks the current heading and reports the chosen node.",
     },
     ComponentCatalogEntry {
         key: "split-pane",
         name: "SplitPane",
-        module: "libraries/ui/split-pane.ifc",
+        module: "libraries/ui/split-pane.wodget",
         summary: "Two panes with a divider that resizes by pointer or keyboard. The caller owns the width.",
     },
     ComponentCatalogEntry {
         key: "comment-composer",
         name: "CommentComposer",
-        module: "libraries/ui/comment-composer.ifc",
+        module: "libraries/ui/comment-composer.wodget",
         summary: "A comment entry with validation and an explicit reset generation for discarding drafts.",
     },
     ComponentCatalogEntry {
         key: "anchored-popover",
         name: "AnchoredPopover",
-        module: "libraries/ui/anchored-popover.ifc",
+        module: "libraries/ui/anchored-popover.wodget",
         summary: "A non-modal popover positioned beside an element or document range. It reports why it closed.",
     },
 ];
@@ -397,7 +397,7 @@ fn generate_content_wodget(
 
 fn build_site_policy() -> Result<WodgetPolicy, String> {
     let record = |name: &str| json!({ "record": format!("M$types.wodget::{name}") });
-    let focus = |name: &str| json!({ "record": format!("M$libraries/ui/focus.ifc::{name}") });
+    let focus = |name: &str| json!({ "record": format!("M$libraries/ui/focus.wodget::{name}") });
     let routes = json!({
         "Home": { "path": "/" },
         "Playground": { "path": "/playground", "query": { "example": "example" } },
@@ -405,6 +405,7 @@ fn build_site_policy() -> Result<WodgetPolicy, String> {
         "Component": { "path": "/component/:name" },
         "Guide": { "path": "/docs" },
         "GetStarted": { "path": "/docs/setup" },
+        "Gallery": { "path": "/gallery" },
         "Why": { "path": "/why" },
         "Errors": { "path": "/errors" },
         "ErrorCode": { "path": "/errors/:code" }
@@ -414,10 +415,10 @@ fn build_site_policy() -> Result<WodgetPolicy, String> {
         "data": {},
         "capabilities": {},
         "scalars": {
-            "M$libraries/ui/focus.ifc::FocusStatus": { "kind": "enum", "values": ["focused", "not_mounted", "not_focusable", "blocked_by_modal"] },
-            "M$libraries/ui/focus.ifc::FocusError": { "kind": "enum", "values": ["denied", "unsupported", "invalid_input", "stale_owner", "stale_handle", "limit_exceeded", "busy", "io_failure", "activation_required", "unknown_completion"] },
-            "M$libraries/ui/focus.ifc::FocusRetry": { "kind": "enum", "values": ["never", "explicit", "reconcile"] },
-            "M$libraries/ui/focus.ifc::FocusMessage": { "kind": "text", "max_utf8_bytes": 512 }
+            "M$libraries/ui/focus.wodget::FocusStatus": { "kind": "enum", "values": ["focused", "not_mounted", "not_focusable", "blocked_by_modal"] },
+            "M$libraries/ui/focus.wodget::FocusError": { "kind": "enum", "values": ["denied", "unsupported", "invalid_input", "stale_owner", "stale_handle", "limit_exceeded", "busy", "io_failure", "activation_required", "unknown_completion"] },
+            "M$libraries/ui/focus.wodget::FocusRetry": { "kind": "enum", "values": ["never", "explicit", "reconcile"] },
+            "M$libraries/ui/focus.wodget::FocusMessage": { "kind": "text", "max_utf8_bytes": 512 }
         },
         "records": {
             "M$types.wodget::Empty": {},
@@ -434,8 +435,8 @@ fn build_site_policy() -> Result<WodgetPolicy, String> {
             "M$types.wodget::ComponentName": { "name": "text" },
             "M$types.wodget::PlaygroundQuery": { "example": { "option": "text" } },
             "M$types.wodget::ErrorName": { "code": "text" },
-            "M$libraries/ui/focus.ifc::FocusProblem": { "code": focus("FocusError"), "retry": focus("FocusRetry"), "message": focus("FocusMessage") },
-            "M$libraries/ui/focus.ifc::FocusInput": { "target": { "elementref": "focusable" }, "prevent_scroll": "bool" }
+            "M$libraries/ui/focus.wodget::FocusProblem": { "code": focus("FocusError"), "retry": focus("FocusRetry"), "message": focus("FocusMessage") },
+            "M$libraries/ui/focus.wodget::FocusInput": { "target": { "elementref": "focusable" }, "prevent_scroll": "bool" }
         },
         "unions": {
             "M$types.wodget::Route": {
@@ -445,11 +446,12 @@ fn build_site_policy() -> Result<WodgetPolicy, String> {
                 "Component": record("ComponentName"),
                 "Guide": null,
                 "GetStarted": null,
+                "Gallery": null,
                 "Why": null,
                 "Errors": null,
                 "ErrorCode": record("ErrorName")
             },
-            "M$libraries/ui/focus.ifc::FocusReply": { "Ok": focus("FocusStatus"), "Error": focus("FocusProblem") }
+            "M$libraries/ui/focus.wodget::FocusReply": { "Ok": focus("FocusStatus"), "Error": focus("FocusProblem") }
         },
         "actors": {
             "site": {

@@ -25,14 +25,18 @@ reviewable effect surface. Changing a table layout, extracting a component, addi
 a derived value or composing a chart should not silently give application code a
 new network destination, a database credential, or access to another actor's state. [Why Wodget](why.md) compares this with component frameworks.
 
-The compiler checks every program's types and capabilities and, for a supplied
-flow contract, the data- and control-flow rules that contract states. Without a
-flow contract no flow rule is checked. Four scoped Verus formal families are
-verified in CI (**854 obligations** across `FG-01..07`, `FM-01..08`, `AI-02..06`,
-`FL-01..03`, and `FS-01`); the rest of the compiler, actor VM, DOM shell and
-browser runtime are covered by tests and remain conditional on explicit unproved
-premises (`W-A1..W-A5`, `F-A1..F-A6`, `L-A1..L-A3`). See
-[Authority and information flow](security.md) and
+The compiler enforces **two distinct security layers**:
+
+| Layer | Mode | What it enforces |
+| --- | --- | --- |
+| Operator policy + per-actor WASM | **Always on (default-deny)** | Every actor starts with zero network, storage, store-read, or DOM-escape authority. Only capabilities and shared stores explicitly granted in `policy.json` exist, enforced at compile time and at runtime across isolated per-actor WASM linear memories and the Verus-verified `fetch_broker_wasm.wasm`. |
+| Flow contract (`--flow-contract=FILE`) | **Opt-in (deny-list rules)** | Adds intra-actor value and control-flow rules (`forbid source -> sink`) for actors that hold both sensitive data and an outbound capability. Without a supplied flow contract, no flow rule is checked. |
+
+Four scoped Verus formal families are verified in CI (**854 obligations** across
+`FG-01..07`, `FM-01..08`, `AI-02..06`, `FL-01..03`, and `FS-01`); the rest of the
+compiler, actor VM, DOM shell and browser runtime are covered by tests and
+remain conditional on explicit unproved premises (`W-A1..W-A5`, `F-A1..F-A6`,
+`L-A1..L-A3`). See [Authority and information flow](security.md) and
 [Formal models and proofs](formal-verification.md).
 
 ## Read this guide in order

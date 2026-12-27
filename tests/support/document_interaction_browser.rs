@@ -11,8 +11,8 @@ fn output_source(source: &str) -> wodget::artifacts::Artifacts {
     let files = [
         ("examples/document-interaction.wodget".into(), source.into()),
         (
-            "libraries/ui/anchored-popover.ifc".into(),
-            include_str!("../../libraries/ui/anchored-popover.ifc").into(),
+            "libraries/ui/anchored-popover.wodget".into(),
+            include_str!("../../libraries/ui/anchored-popover.wodget").into(),
         ),
     ]
     .into_iter()

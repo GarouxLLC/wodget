@@ -1,0 +1,108 @@
+// Opinionated Local-SVG Charts Library — SparklineCard Component
+// Compact executive KPI header pairing metric readout, delta pill, and gradient SVG sparkline.
+module {
+  import {
+    ChartTone,
+    SparkPoint
+  } from "./types.wodget";
+  import {
+    tone_hex,
+    spark_line_path,
+    spark_area_path,
+    spark_last_x,
+    spark_last_y
+  } from "./math.wodget";
+  export component SparklineCard {
+    prop id: text = "";
+    prop title: text;
+    prop value: text;
+    prop delta: text;
+    prop positive: bool = true;
+    prop caption: text = "";
+    prop tone: ChartTone = ChartTone::literal("cobalt");
+    prop points: list<SparkPoint>;
+    prop active: bool = false;
+    event selected ? : text;
+    action choose() {
+      emit selected(if length(id) > 0 then id else title);
+    }
+    action on_key(key: KeyEvent) {
+      if (key.key == "Enter" || key.key == " ") {
+        emit selected(if length(id) > 0 then id else title);
+      }
+    }
+    view {
+      <article
+        class={"wc-card wc-spark-card" + (if active then " is-selected" else "")}
+        role="button"
+        tabindex="0"
+        aria-label={title + " " + value + " " + delta}
+        on:click={choose()}
+        on:keydown={on_key(event)}
+      >
+        <div class="wc-spark-top">
+          <span class="wc-spark-title">{title}</span>
+          <span class={"wc-delta-pill" + (if positive then " is-positive" else " is-negative")}>{delta}</span>
+        </div>
+        <div class="wc-spark-bottom">
+          <div class="wc-spark-metrics">
+            <span class="wc-spark-value">{value}</span>
+            {#if length(caption) > 0}
+              <span class="wc-spark-caption">{caption}</span>
+            {/if}
+          </div>
+          <svg
+            class="wc-spark-svg"
+            viewBox="0 0 156 48"
+            preserveAspectRatio="none"
+            role="img"
+            aria-label={title + " trend"}
+          >
+            <defs>
+              <linearGradient
+                id="sparkGrad"
+                x1="0%"
+                y1="0%"
+                x2="0%"
+                y2="100%"
+                gradientUnits="objectBoundingBox"
+              >
+                <stop offset="0%" stop-color={tone_hex(tone)} stop-opacity="0.32"></stop>
+                <stop offset="100%" stop-color={tone_hex(tone)} stop-opacity="0.01"></stop>
+              </linearGradient>
+            </defs>
+            <path
+              class="wc-spark-area"
+              d={spark_area_path(points, 156, 48, 5)}
+              fill="url(#sparkGrad)"
+            ></path>
+            <path
+              class="wc-spark-line"
+              d={spark_line_path(points, 156, 48, 5)}
+              fill="none"
+              stroke={tone_hex(tone)}
+              stroke-width="2.2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            ></path>
+            {#if length(points) > 0}
+              <circle
+                cx={spark_last_x(points, 156, 5)}
+                cy={spark_last_y(points, 48, 5)}
+                r="5.5"
+                fill={tone_hex(tone)}
+                fill-opacity="0.2"
+              ></circle>
+              <circle
+                cx={spark_last_x(points, 156, 5)}
+                cy={spark_last_y(points, 48, 5)}
+                r="3"
+                fill={tone_hex(tone)}
+              ></circle>
+            {/if}
+          </svg>
+        </div>
+      </article>
+    }
+  }
+}

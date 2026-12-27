@@ -2,11 +2,11 @@ app "Headless menu buttons" {
   import {
     MenuButton,
     MenuItem
-  } from "../../libraries/ui/menu-button.ifc";
+  } from "../../libraries/ui/menu-button.wodget";
   import {
     FocusInput,
     FocusReply
-  } from "../../libraries/ui/focus.ifc";
+  } from "../../libraries/ui/focus.wodget";
   layout workspace;
   capability focus_input mutation(FocusInput) -> FocusReply;
   style {

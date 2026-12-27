@@ -8,8 +8,8 @@ pub fn refused_query_source() -> String {
         .replace("<h1>", "<button class=\"external-query\" on:click={external_query()}>Parent query</button><p class=\"observed\">{observed}</p><h1>")
 }
 pub const SEARCH_SOURCE: &str = r#"app "Async combobox"{
- import {Combobox,Search,SearchDeadline} from "../../libraries/ui/combobox.ifc";
- import {SelectionItem} from "../../libraries/ui/selection.ifc";
+ import {Combobox,Search,SearchDeadline} from "../../libraries/ui/combobox.wodget";
+ import {SelectionItem} from "../../libraries/ui/selection.wodget";
  layout workspace;
  record Row{id:text;name:text;}record Tick{}
  capability search query(text)->list<Row>;capability alarm view(SearchDeadline)->Tick;
@@ -23,9 +23,9 @@ pub const SEARCH_SOURCE: &str = r#"app "Async combobox"{
 }"#;
 pub fn search_policy() -> Policy {
     serde_json::from_value(serde_json::json!({"schema_version":3,"data":{},"capabilities":{},
- "records":{"Row":{"id":"text","name":"text"},"Tick":{},"M$libraries/ui/combobox.ifc::SearchDeadline":{"milliseconds":"number","token":"text"}},
+ "records":{"Row":{"id":"text","name":"text"},"Tick":{},"M$libraries/ui/combobox.wodget::SearchDeadline":{"milliseconds":"number","token":"text"}},
  "actors":{"main":{"reads":[],"uses":["search","alarm"]}},
- "operations":{"search":{"kind":"query","input":"text","output":{"list":{"record":"Row"}},"binding":"search"},"alarm":{"kind":"view","input":{"record":"M$libraries/ui/combobox.ifc::SearchDeadline"},"output":{"record":"Tick"},"binding":"alarm"}},
+ "operations":{"search":{"kind":"query","input":"text","output":{"list":{"record":"Row"}},"binding":"search"},"alarm":{"kind":"view","input":{"record":"M$libraries/ui/combobox.wodget::SearchDeadline"},"output":{"record":"Tick"},"binding":"alarm"}},
  "providers":{"search":{"transport":"json","path":"/demo-api/search"},"alarm":{"transport":"host","adapter":"timer_once"}}
  })).unwrap()
 }
@@ -52,12 +52,12 @@ pub fn compile_policy(
     let sources = BTreeMap::from([
         ("examples/ui-combobox/app.wodget".into(), source.into()),
         (
-            "libraries/ui/combobox.ifc".into(),
-            include_str!("../../libraries/ui/combobox.ifc").into(),
+            "libraries/ui/combobox.wodget".into(),
+            include_str!("../../libraries/ui/combobox.wodget").into(),
         ),
         (
-            "libraries/ui/selection.ifc".into(),
-            include_str!("../../libraries/ui/selection.ifc").into(),
+            "libraries/ui/selection.wodget".into(),
+            include_str!("../../libraries/ui/selection.wodget").into(),
         ),
     ]);
     let linked = modules::link("examples/ui-combobox/app.wodget", &sources)?;

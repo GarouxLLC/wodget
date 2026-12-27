@@ -16,6 +16,7 @@ module {
     Component(ComponentName);
     Guide;
     GetStarted;
+    Gallery;
     Why;
     Errors;
     ErrorCode(ErrorName);
@@ -117,6 +118,7 @@ module {
     Component(target) => "component:" + target.name;
     Guide => "guide";
     GetStarted => "get-started";
+    Gallery => "gallery";
     Why => "why";
     Errors => "errors";
     ErrorCode(target) => "error:" + target.code;

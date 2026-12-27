@@ -1,0 +1,150 @@
+module {
+  style {
+    @keyframes w-kf-enter-fade {
+      from {
+        opacity: 0;
+      }
+      to {
+        opacity: 1;
+      }
+    }
+    @keyframes w-kf-enter-rise {
+      from {
+        opacity: 0;
+        transform: translateY(10px);
+      }
+      to {
+        opacity: 1;
+        transform: translateY(0);
+      }
+    }
+    @keyframes w-kf-pop-reveal {
+      from {
+        opacity: 0;
+        transform: scale(0.92) translateY(-4px);
+      }
+      to {
+        opacity: 1;
+        transform: scale(1) translateY(0);
+      }
+    }
+    @keyframes w-kf-badge-pop {
+      0% {
+        opacity: 0;
+        transform: scale(0.72);
+      }
+      65% {
+        opacity: 1;
+        transform: scale(1.1);
+      }
+      100% {
+        opacity: 1;
+        transform: scale(1);
+      }
+    }
+    @keyframes w-kf-shake-error {
+      0%, 100% {
+        transform: translateX(0);
+      }
+      18% {
+        transform: translateX(-6px);
+      }
+      36% {
+        transform: translateX(6px);
+      }
+      54% {
+        transform: translateX(-4px);
+      }
+      72% {
+        transform: translateX(4px);
+      }
+      86% {
+        transform: translateX(-2px);
+      }
+    }
+    @keyframes w-kf-pulse-ok {
+      0% {
+        opacity: 1;
+        transform: scale(1);
+      }
+      35% {
+        opacity: 0.9;
+        transform: scale(1.05);
+      }
+      70% {
+        opacity: 1;
+        transform: scale(0.99);
+      }
+      100% {
+        opacity: 1;
+        transform: scale(1);
+      }
+    }
+    @keyframes w-kf-shimmer {
+      from {
+        transform: translateX(-100%);
+      }
+      to {
+        transform: translateX(100%);
+      }
+    }
+    .w-enter-fade {
+      animation: w-kf-enter-fade 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
+    }
+    .w-enter-rise {
+      animation: w-kf-enter-rise 280ms cubic-bezier(0.22, 1, 0.36, 1) both;
+    }
+    .w-pop-reveal {
+      transform-origin: top center;
+      animation: w-kf-pop-reveal 240ms cubic-bezier(0.34, 1.56, 0.64, 1) both;
+    }
+    .w-badge-pop {
+      animation: w-kf-badge-pop 320ms cubic-bezier(0.34, 1.56, 0.64, 1) both;
+    }
+    .w-shake-error {
+      animation: w-kf-shake-error 380ms cubic-bezier(0.36, 0.07, 0.19, 0.97) both;
+    }
+    .w-pulse-ok {
+      animation: w-kf-pulse-ok 440ms cubic-bezier(0.22, 1, 0.36, 1) both;
+    }
+    .w-lift-card {
+      transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 200ms ease, border-color 180ms ease;
+    }
+    .w-lift-card:hover, .w-lift-card:focus-within {
+      transform: translateY(-2px);
+      border-color: var(--w-line-2);
+      box-shadow: var(--w-shadow-md);
+    }
+    .w-shimmer {
+      position: relative;
+      overflow: hidden;
+      border-radius: var(--w-radius);
+      background: var(--w-row);
+    }
+    .w-shimmer::after {
+      content: "";
+      position: absolute;
+      inset: 0;
+      background-image: linear-gradient(90deg, transparent 0%, #ffffff4d 50%, transparent 100%);
+      animation: w-kf-shimmer 1600ms cubic-bezier(0.4, 0, 0.2, 1) infinite;
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .w-enter-fade, .w-enter-rise, .w-pop-reveal, .w-badge-pop, .w-shake-error, .w-pulse-ok {
+        animation: none;
+      }
+      .w-shimmer::after {
+        animation: none;
+        opacity: 0;
+      }
+      .w-lift-card {
+        transition: none;
+      }
+      .w-lift-card:hover, .w-lift-card:focus-within {
+        transform: none;
+      }
+      .w-btn, .ui-disclosure-trigger, .ui-menu-trigger, .ui-disclosure-trigger::before, .ui-menu-trigger::after, .ui-tabs-tab, .ui-field-input, .ui-combobox-input {
+        transition: none;
+      }
+    }
+  }
+}

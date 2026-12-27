@@ -115,6 +115,12 @@ module {
       background: var(--demo-surface);
       overflow: hidden;
     }
+    .demo-pane {
+      padding: 12px 14px;
+    }
+    .demo-pane p {
+      margin: 0 0 6px;
+    }
     .demo-comment {
       max-width: 520px;
       margin: 8px 0 0;
@@ -711,6 +717,112 @@ module {
     }
     .demo .ui-anchored-popover p {
       margin: 0 0 10px;
+    }
+    .demo-search {
+      flex: 1 1 180px;
+      min-width: 140px;
+      padding: 6px 10px;
+      border: 1px solid var(--demo-line-2);
+      border-radius: 6px;
+      background: var(--demo-surface);
+      color: var(--demo-ink);
+      font-family: var(--demo-font);
+      font-size: 13px;
+    }
+    .demo-button-active {
+      border-color: var(--demo-accent);
+      background: var(--demo-accent-bg);
+      color: var(--demo-accent);
+      font-weight: 600;
+    }
+    .demo .ui-datepicker-help {
+      color: var(--demo-ink-2);
+    }
+    .demo .ui-datepicker-input {
+      border-color: var(--demo-line-2);
+      background: var(--demo-surface);
+      color: var(--demo-ink);
+      font-family: var(--demo-font);
+    }
+    .demo .ui-datepicker-input:focus-visible {
+      outline: none;
+      border-color: var(--demo-accent);
+      box-shadow: 0 0 0 3px var(--demo-ring);
+    }
+    .demo .ui-datepicker-toggle,
+    .demo .ui-datepicker-nav-btn,
+    .demo .ui-datepicker-action {
+      border-color: var(--demo-line-2);
+      background: var(--demo-surface);
+      color: var(--demo-ink);
+      font-family: var(--demo-font-medium);
+    }
+    .demo .ui-datepicker-toggle:hover:not(:disabled),
+    .demo .ui-datepicker-nav-btn:hover,
+    .demo .ui-datepicker-action:hover {
+      background: var(--demo-row);
+    }
+    .demo .ui-datepicker-error {
+      color: var(--demo-crit);
+    }
+    .demo .ui-datepicker-calendar {
+      border-color: var(--demo-line);
+      background: var(--demo-surface);
+      color: var(--demo-ink);
+      box-shadow: var(--demo-shadow);
+    }
+    .demo .ui-datepicker-weekdays span {
+      color: var(--demo-ink-2);
+    }
+    .demo .ui-datepicker-day {
+      color: var(--demo-ink);
+    }
+    .demo .ui-datepicker-day:hover:not(:disabled) {
+      background: var(--demo-row);
+    }
+    .demo .ui-datepicker-day-today {
+      border-color: var(--demo-accent);
+    }
+    .demo .ui-datepicker-day-selected {
+      background: var(--demo-accent);
+      color: #ffffff;
+    }
+    .demo .ui-datepicker-footer {
+      border-top-color: var(--demo-line);
+    }
+    .demo .ui-table-wrap {
+      border-color: var(--demo-line);
+      background: var(--demo-surface);
+      box-shadow: var(--demo-shadow);
+    }
+    .demo .ui-table-caption {
+      border-bottom-color: var(--demo-line);
+      background: var(--demo-surface-2);
+      color: var(--demo-ink);
+      font-size: 13px;
+    }
+    .demo .ui-table thead th {
+      background: var(--demo-surface-2);
+      color: var(--demo-ink-2);
+      font-size: 12.5px;
+      border-bottom-color: var(--demo-line);
+    }
+    .demo .ui-table td {
+      border-bottom-color: var(--demo-line);
+      color: var(--demo-ink);
+    }
+    .demo .ui-table-row:hover {
+      background: var(--demo-row);
+    }
+    .demo .ui-table-row-selected,
+    .demo .ui-table-row-selected:hover {
+      background: var(--demo-accent-bg);
+    }
+    .demo .ui-table-sort:hover {
+      color: var(--demo-accent);
+    }
+    .demo .ui-table-empty {
+      color: var(--demo-ink-2);
     }
   }
 }

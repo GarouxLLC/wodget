@@ -19,9 +19,11 @@ flow contracts alongside a rename. The structural flow-contract parser and its
 published schema patterns accept both suffixes; schema version 1 is retained
 because existing documents keep their meaning.
 
-All maintained files under `examples/` use `.wodget`, including local modules.
-Shared libraries under `libraries/` retain their existing `.ifc` names and
-demonstrate mixed-extension imports. Example policies, source generators, CLI rehearsals, links and test-source maps follow the migrated paths. Frozen historical fixtures, external snapshots and compatibility tests retain their original names.
+All maintained files under `examples/` and `libraries/` use `.wodget`, including
+local and shared library modules. Example policies, source generators, CLI
+rehearsals, links and test-source maps follow the `.wodget` paths. Frozen
+historical fixtures, external snapshots and compatibility tests retain their
+original names.
 
 Implementation: `src/language/source.rs` centralizes suffix admission;
 `src/language/modules/mod.rs` applies it to entry/import paths;

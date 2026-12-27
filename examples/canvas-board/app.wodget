@@ -1,0 +1,924 @@
+app "Spatial Whiteboard" {
+  import "../../libraries/themes/tokens.wodget";
+  import "../../libraries/themes/corollary.wodget";
+  layout stage;
+  record BoardNode {
+    id: text;
+    kind: text;
+    title: text;
+    body: text;
+    x: number;
+    y: number;
+    w: number;
+    h: number;
+    color: text;
+  }
+  record BoardEdge {
+    id: text;
+    from_id: text;
+    to_id: text;
+    label: text;
+    dashed: bool;
+  }
+  record BoardScene {
+    nodes: list<BoardNode>;
+    edges: list<BoardEdge>;
+    selected_id: text;
+    selected_edge_id: text;
+    tool: text;
+    snap_grid: bool;
+    show_grid: bool;
+    command: text;
+    command_seq: number;
+  }
+  record BoardEvent {
+    kind: text;
+    node_id: text;
+    target_id: text;
+    edge_id: text;
+    text_val: text;
+    x: number;
+    y: number;
+    w: number;
+    h: number;
+    zoom: number;
+  }
+  capability render_board view(BoardScene) -> BoardEvent;
+  style {
+    body {
+      margin: 0;
+      background: var(--w-ground);
+      color: var(--w-ink);
+    }
+    .cb-root {
+      min-height: 100vh;
+      background: var(--w-ground);
+      color: var(--w-ink);
+      font-family: var(--w-font);
+      padding: 18px 20px 28px;
+    }
+    .cb-wrap {
+      max-width: 1180px;
+      margin: 0 auto;
+      display: grid;
+      gap: 14px;
+    }
+    .cb-card {
+      background: var(--w-surface);
+      border: 1px solid var(--w-line);
+      border-radius: var(--w-radius-lg);
+      box-shadow: var(--w-shadow);
+      padding: 16px 18px;
+      display: grid;
+      gap: 12px;
+    }
+    .cb-card-head {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .cb-card-title {
+      margin: 0;
+      font-family: var(--w-font-semibold);
+      font-size: 16px;
+      color: var(--w-ink);
+    }
+    .cb-card-sub {
+      margin: 3px 0 0;
+      font-size: 13px;
+      color: var(--w-ink-2);
+      max-width: 720px;
+    }
+    .cb-badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 3px 9px;
+      border-radius: var(--w-radius-pill);
+      font-size: 11.5px;
+      font-family: var(--w-font-medium);
+      background: var(--w-accent-bg);
+      color: var(--w-accent-ink);
+      border: 1px solid var(--w-line);
+    }
+    .cb-toolbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      padding: 10px 14px;
+      border-radius: var(--w-radius);
+      background: var(--w-surface-2);
+      border: 1px solid var(--w-line);
+    }
+    .cb-btn-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .cb-pill {
+      border: 1px solid var(--w-line);
+      background: var(--w-surface);
+      color: var(--w-ink-2);
+      border-radius: var(--w-radius-pill);
+      padding: 5px 12px;
+      font-family: var(--w-font-medium);
+      font-size: 12px;
+      cursor: pointer;
+      transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+    }
+    .cb-pill:hover {
+      border-color: var(--w-accent);
+      color: var(--w-ink);
+    }
+    .cb-pill-active {
+      background: var(--w-accent);
+      border-color: var(--w-accent);
+      color: #ffffff;
+    }
+    .cb-layout {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 290px;
+      gap: 14px;
+      align-items: start;
+    }
+    .cb-host {
+      width: 100%;
+      height: 500px;
+      border-radius: var(--w-radius);
+      border: 1px solid var(--w-line);
+      background: var(--w-surface-2);
+      overflow: hidden;
+    }
+    .cb-panel {
+      background: var(--w-surface-2);
+      border: 1px solid var(--w-line);
+      border-radius: var(--w-radius);
+      padding: 14px;
+      display: grid;
+      gap: 10px;
+    }
+    .cb-field {
+      display: grid;
+      gap: 4px;
+      font-size: 12px;
+      color: var(--w-ink-2);
+    }
+    .cb-input,
+    .cb-textarea {
+      width: 100%;
+      box-sizing: border-box;
+      border: 1px solid var(--w-line);
+      border-radius: var(--w-radius);
+      background: var(--w-surface);
+      color: var(--w-ink);
+      font-family: var(--w-font);
+      font-size: 13px;
+      padding: 7px 9px;
+    }
+    .cb-textarea {
+      min-height: 76px;
+      resize: vertical;
+    }
+    .cb-swatch-row {
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .cb-swatch-btn {
+      width: 26px;
+      height: 26px;
+      border-radius: 999px;
+      border: 2px solid var(--w-line);
+      cursor: pointer;
+      padding: 0;
+    }
+    .cb-swatch-btn-active {
+      border-color: #2563eb;
+      box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.28);
+    }
+    .cb-sw-yellow {
+      background: #fef08a;
+    }
+    .cb-sw-mint {
+      background: #bbf7d0;
+    }
+    .cb-sw-sky {
+      background: #bfdbfe;
+    }
+    .cb-sw-rose {
+      background: #fbcfe8;
+    }
+    .cb-sw-teal {
+      background: #12786a;
+    }
+    .cb-btn-danger {
+      border: 1px solid #dc2626;
+      background: transparent;
+      color: #dc2626;
+      border-radius: var(--w-radius);
+      padding: 7px 10px;
+      font-family: var(--w-font-medium);
+      font-size: 12px;
+      cursor: pointer;
+    }
+    .cb-list {
+      display: grid;
+      gap: 6px;
+    }
+    .cb-list-btn {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 8px 10px;
+      border-radius: var(--w-radius);
+      border: 1px solid var(--w-line);
+      background: var(--w-surface);
+      color: var(--w-ink);
+      font-family: var(--w-font);
+      font-size: 12.5px;
+      cursor: pointer;
+      text-align: left;
+    }
+    .cb-meta {
+      color: var(--w-ink-2);
+      font-variant-numeric: tabular-nums;
+    }
+    .cb-inspector {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      padding: 10px 14px;
+      border-radius: var(--w-radius);
+      background: var(--w-surface-2);
+      border: 1px solid var(--w-line);
+      border-left: 3px solid var(--w-accent);
+      font-size: 12.5px;
+    }
+    .cb-inspector-label {
+      font-family: var(--w-font-semibold);
+      color: var(--w-ink);
+    }
+    .cb-inspector-detail {
+      color: var(--w-ink-2);
+    }
+    @media (max-width: 880px) {
+      .cb-layout {
+        grid-template-columns: 1fr;
+      }
+    }
+  }
+  fn initial_board_nodes() -> list<BoardNode> = [BoardNode {
+    id: "frame-core",
+    kind: "frame",
+    title: "Actor State & Policy",
+    body: "",
+    x: 40,
+    y: 40,
+    w: 440,
+    h: 320,
+    color: "#12786a"
+  }, BoardNode {
+    id: "frame-ui",
+    kind: "frame",
+    title: "Host View Adapter (canvas_board)",
+    body: "",
+    x: 520,
+    y: 40,
+    w: 420,
+    h: 320,
+    color: "#2563eb"
+  }, BoardNode {
+    id: "card-vm",
+    kind: "card",
+    title: "Actor State",
+    body: "Owns nodes, edges, selection, and tool mode. Derives BoardScene on every change.",
+    x: 60,
+    y: 80,
+    w: 190,
+    h: 110,
+    color: "#12786a"
+  }, BoardNode {
+    id: "card-broker",
+    kind: "card",
+    title: "Policy Binding",
+    body: "Binds render_board to the canvas_board host adapter with typed input and output records.",
+    x: 270,
+    y: 210,
+    w: 190,
+    h: 110,
+    color: "#2563eb"
+  }, BoardNode {
+    id: "sticky-drag",
+    kind: "sticky",
+    title: "Drag & Corner Resize",
+    body: "Drag items to move or pull any corner handle to resize. Commits typed events on drop.",
+    x: 540,
+    y: 80,
+    w: 185,
+    h: 115,
+    color: "#fef08a"
+  }, BoardNode {
+    id: "sticky-inspect",
+    kind: "sticky",
+    title: "Inline Text Editing",
+    body: "Double-click any title, body, frame header, or arrow label to edit in place.",
+    x: 745,
+    y: 120,
+    w: 180,
+    h: 115,
+    color: "#bbf7d0"
+  }, BoardNode {
+    id: "sticky-try",
+    kind: "sticky",
+    title: "Canvas Controls",
+    body: "Pinch or scroll to zoom, drag to pan, double-click empty space to add a note.",
+    x: 580,
+    y: 230,
+    w: 225,
+    h: 110,
+    color: "#fbcfe8"
+  }];
+  fn initial_board_edges() -> list<BoardEdge> = [BoardEdge {
+    id: "be-1",
+    from_id: "card-vm",
+    to_id: "card-broker",
+    label: "checked",
+    dashed: false
+  }, BoardEdge {
+    id: "be-2",
+    from_id: "card-vm",
+    to_id: "sticky-drag",
+    label: "BoardScene",
+    dashed: false
+  }, BoardEdge {
+    id: "be-3",
+    from_id: "sticky-drag",
+    to_id: "sticky-inspect",
+    label: "BoardEvent",
+    dashed: true
+  }, BoardEdge {
+    id: "be-4",
+    from_id: "card-broker",
+    to_id: "sticky-try",
+    label: "host view",
+    dashed: true
+  }];
+  fn next_sticky_color(seq: number) -> text = if seq == 1 then "#fef08a" else if seq == 2 then "#bbf7d0" else if seq == 3 then "#bfdbfe" else if seq == 4 then "#fbcfe8" else "#fef08a";
+  fn board_edge_exists(edges: list<BoardEdge>, from_id: text, to_id: text) -> bool = any(edges, e => e.from_id == from_id && e.to_id == to_id);
+  actor board {
+    uses render_board;
+    state board_nodes_state: list<BoardNode> = [];
+    state board_edges_state: list<BoardEdge> = [];
+    state board_dirty: bool = false;
+    state board_selected: text = "sticky-drag";
+    state board_selected_edge: text = "";
+    state board_tool: text = "select";
+    state board_snap: bool = true;
+    state board_grid: bool = true;
+    state board_cmd: text = "";
+    state board_cmd_seq: number = 0;
+    state board_seq: number = 0;
+    state board_status: text = "Double-click any box, title, or arrow to edit text in place; drag boxes to move or resize from any corner.";
+    derive board_nodes: list<BoardNode> = if board_dirty then board_nodes_state else initial_board_nodes();
+    derive board_edges: list<BoardEdge> = if board_dirty then board_edges_state else initial_board_edges();
+    derive board_scene: BoardScene = BoardScene {
+      nodes: board_nodes,
+      edges: board_edges,
+      selected_id: board_selected,
+      selected_edge_id: board_selected_edge,
+      tool: board_tool,
+      snap_grid: board_snap,
+      show_grid: board_grid,
+      command: board_cmd,
+      command_seq: board_cmd_seq
+    };
+    derive selected_board_items: list<BoardNode> = filter(board_nodes, n => n.id == board_selected);
+    derive selected_board_edges: list<BoardEdge> = filter(board_edges, e => e.id == board_selected_edge);
+    action handle_board_event(ev: BoardEvent) {
+      if (ev.kind == "select" && ev.node_id != "") {
+        set board_selected = ev.node_id;
+        set board_selected_edge = "";
+        set board_status = "Selected " + ev.node_id + ".";
+      } else {
+        if (ev.kind == "select_edge" && ev.edge_id != "") {
+          set board_selected = "";
+          set board_selected_edge = ev.edge_id;
+          set board_status = "Selected arrow " + ev.edge_id + ".";
+        } else {
+          if (ev.kind == "move_node" && ev.node_id != "") {
+            set board_nodes_state = map(board_nodes, n => if n.id == ev.node_id then BoardNode {
+              id: n.id,
+              kind: n.kind,
+              title: n.title,
+              body: n.body,
+              x: ev.x,
+              y: ev.y,
+              w: n.w,
+              h: n.h,
+              color: n.color
+            } else n);
+            set board_edges_state = board_edges;
+            set board_dirty = true;
+            set board_selected = ev.node_id;
+            set board_selected_edge = "";
+            set board_status = "Moved " + ev.node_id + " to (" + text(ev.x) + ", " + text(ev.y) + ").";
+          } else {
+            if (ev.kind == "resize_node" && ev.node_id != "" && ev.w > 0 && ev.h > 0) {
+              set board_nodes_state = map(board_nodes, n => if n.id == ev.node_id then BoardNode {
+                id: n.id,
+                kind: n.kind,
+                title: n.title,
+                body: n.body,
+                x: ev.x,
+                y: ev.y,
+                w: ev.w,
+                h: ev.h,
+                color: n.color
+              } else n);
+              set board_edges_state = board_edges;
+              set board_dirty = true;
+              set board_selected = ev.node_id;
+              set board_selected_edge = "";
+              set board_status = "Resized " + ev.node_id + " to " + text(ev.w) + "×" + text(ev.h) + ".";
+            } else {
+              if (ev.kind == "edit_node_title" && ev.node_id != "") {
+                set board_nodes_state = map(board_nodes, n => if n.id == ev.node_id then BoardNode {
+                  id: n.id,
+                  kind: n.kind,
+                  title: ev.text_val,
+                  body: n.body,
+                  x: n.x,
+                  y: n.y,
+                  w: n.w,
+                  h: n.h,
+                  color: n.color
+                } else n);
+                set board_edges_state = board_edges;
+                set board_dirty = true;
+                set board_selected = ev.node_id;
+                set board_selected_edge = "";
+                set board_status = "Updated title for " + ev.node_id + ".";
+              } else {
+                if (ev.kind == "edit_node_body" && ev.node_id != "") {
+                  set board_nodes_state = map(board_nodes, n => if n.id == ev.node_id then BoardNode {
+                    id: n.id,
+                    kind: n.kind,
+                    title: n.title,
+                    body: ev.text_val,
+                    x: n.x,
+                    y: n.y,
+                    w: n.w,
+                    h: n.h,
+                    color: n.color
+                  } else n);
+                  set board_edges_state = board_edges;
+                  set board_dirty = true;
+                  set board_selected = ev.node_id;
+                  set board_selected_edge = "";
+                  set board_status = "Updated body for " + ev.node_id + ".";
+                } else {
+                  if (ev.kind == "edit_edge_label" && ev.edge_id != "") {
+                    set board_nodes_state = board_nodes;
+                    set board_edges_state = map(board_edges, e => if e.id == ev.edge_id then BoardEdge {
+                      id: e.id,
+                      from_id: e.from_id,
+                      to_id: e.to_id,
+                      label: ev.text_val,
+                      dashed: e.dashed
+                    } else e);
+                    set board_dirty = true;
+                    set board_selected = "";
+                    set board_selected_edge = ev.edge_id;
+                    set board_status = "Updated arrow label for " + ev.edge_id + ".";
+                  } else {
+                    if (ev.kind == "delete_node" && ev.node_id != "") {
+                      set board_nodes_state = filter(board_nodes, n => n.id != ev.node_id);
+                      set board_edges_state = filter(board_edges, e => e.from_id != ev.node_id && e.to_id != ev.node_id);
+                      set board_dirty = true;
+                      set board_selected = "";
+                      set board_selected_edge = "";
+                      set board_status = "Deleted " + ev.node_id + " and its attached arrows.";
+                    } else {
+                      if (ev.kind == "delete_edge" && ev.edge_id != "") {
+                        set board_nodes_state = board_nodes;
+                        set board_edges_state = filter(board_edges, e => e.id != ev.edge_id);
+                        set board_dirty = true;
+                        set board_selected = "";
+                        set board_selected_edge = "";
+                        set board_status = "Deleted arrow " + ev.edge_id + ".";
+                      } else {
+                        if (ev.kind == "add_node") {
+                          set board_seq = board_seq + 1;
+                          set board_nodes_state = append(board_nodes, BoardNode {
+                            id: "sticky-" + text(board_seq),
+                            kind: "sticky",
+                            title: "Note #" + text(board_seq),
+                            body: "Double-click to edit this note in place.",
+                            x: ev.x,
+                            y: ev.y,
+                            w: 180,
+                            h: 115,
+                            color: next_sticky_color(board_seq)
+                          });
+                          set board_edges_state = board_edges;
+                          set board_dirty = true;
+                          set board_selected = "sticky-" + text(board_seq);
+                          set board_selected_edge = "";
+                          set board_tool = "select";
+                          set board_status = "Added sticky-" + text(board_seq) + " at (" + text(ev.x) + ", " + text(ev.y) + ").";
+                        } else {
+                          if (ev.kind == "connect" && ev.node_id != "" && ev.target_id != "") {
+                            if ( !board_edge_exists(board_edges, ev.node_id, ev.target_id)) {
+                              set board_seq = board_seq + 1;
+                              set board_nodes_state = board_nodes;
+                              set board_edges_state = append(board_edges, BoardEdge {
+                                id: "edge-" + text(board_seq),
+                                from_id: ev.node_id,
+                                to_id: ev.target_id,
+                                label: "link",
+                                dashed: false
+                              });
+                              set board_dirty = true;
+                              set board_selected = "";
+                              set board_selected_edge = "edge-" + text(board_seq);
+                              set board_tool = "select";
+                              set board_status = "Connected " + ev.node_id + " -> " + ev.target_id + ".";
+                            } else {
+                              set board_status = "Link already exists between " + ev.node_id + " and " + ev.target_id + ".";
+                            }
+                          } else {
+                            if (ev.kind == "clear_selection") {
+                              set board_selected = "";
+                              set board_selected_edge = "";
+                              set board_status = "Selection cleared.";
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    action set_board_tool(t: text) {
+      set board_tool = t;
+      set board_status = "Active tool: " + t + ".";
+    }
+    action toggle_board_snap() {
+      set board_snap = !board_snap;
+    }
+    action toggle_board_grid() {
+      set board_grid = !board_grid;
+    }
+    action board_camera(cmd: text) {
+      set board_cmd = cmd;
+      set board_cmd_seq = board_cmd_seq + 1;
+    }
+    action add_center_sticky() {
+      set board_seq = board_seq + 1;
+      set board_nodes_state = append(board_nodes, BoardNode {
+        id: "sticky-" + text(board_seq),
+        kind: "sticky",
+        title: "Note #" + text(board_seq),
+        body: "Double-click to edit, drag to move, or pull a corner to resize.",
+        x: 340 + board_seq * 20,
+        y: 140 + board_seq * 20,
+        w: 180,
+        h: 115,
+        color: next_sticky_color(board_seq)
+      });
+      set board_edges_state = board_edges;
+      set board_dirty = true;
+      set board_selected = "sticky-" + text(board_seq);
+      set board_selected_edge = "";
+      set board_tool = "select";
+      set board_status = "Added Note #" + text(board_seq) + ".";
+    }
+    action edit_board_title(val: text) {
+      set board_nodes_state = map(board_nodes, n => if n.id == board_selected then BoardNode {
+        id: n.id,
+        kind: n.kind,
+        title: val,
+        body: n.body,
+        x: n.x,
+        y: n.y,
+        w: n.w,
+        h: n.h,
+        color: n.color
+      } else n);
+      set board_edges_state = board_edges;
+      set board_dirty = true;
+    }
+    action edit_board_body(val: text) {
+      set board_nodes_state = map(board_nodes, n => if n.id == board_selected then BoardNode {
+        id: n.id,
+        kind: n.kind,
+        title: n.title,
+        body: val,
+        x: n.x,
+        y: n.y,
+        w: n.w,
+        h: n.h,
+        color: n.color
+      } else n);
+      set board_edges_state = board_edges;
+      set board_dirty = true;
+    }
+    action set_board_color(hex: text) {
+      set board_nodes_state = map(board_nodes, n => if n.id == board_selected then BoardNode {
+        id: n.id,
+        kind: n.kind,
+        title: n.title,
+        body: n.body,
+        x: n.x,
+        y: n.y,
+        w: n.w,
+        h: n.h,
+        color: hex
+      } else n);
+      set board_edges_state = board_edges;
+      set board_dirty = true;
+    }
+    action set_board_kind(kind_val: text) {
+      set board_nodes_state = map(board_nodes, n => if n.id == board_selected then BoardNode {
+        id: n.id,
+        kind: kind_val,
+        title: n.title,
+        body: n.body,
+        x: n.x,
+        y: n.y,
+        w: n.w,
+        h: n.h,
+        color: n.color
+      } else n);
+      set board_edges_state = board_edges;
+      set board_dirty = true;
+    }
+    action edit_edge_label_input(val: text) {
+      set board_nodes_state = board_nodes;
+      set board_edges_state = map(board_edges, e => if e.id == board_selected_edge then BoardEdge {
+        id: e.id,
+        from_id: e.from_id,
+        to_id: e.to_id,
+        label: val,
+        dashed: e.dashed
+      } else e);
+      set board_dirty = true;
+    }
+    action toggle_selected_edge_dashed() {
+      set board_nodes_state = board_nodes;
+      set board_edges_state = map(board_edges, e => if e.id == board_selected_edge then BoardEdge {
+        id: e.id,
+        from_id: e.from_id,
+        to_id: e.to_id,
+        label: e.label,
+        dashed: !e.dashed
+      } else e);
+      set board_dirty = true;
+    }
+    action reverse_selected_edge() {
+      set board_nodes_state = board_nodes;
+      set board_edges_state = map(board_edges, e => if e.id == board_selected_edge then BoardEdge {
+        id: e.id,
+        from_id: e.to_id,
+        to_id: e.from_id,
+        label: e.label,
+        dashed: e.dashed
+      } else e);
+      set board_dirty = true;
+      set board_status = "Reversed arrow direction for " + board_selected_edge + ".";
+    }
+    action delete_selected_edge() {
+      if (board_selected_edge != "") {
+        set board_nodes_state = board_nodes;
+        set board_edges_state = filter(board_edges, e => e.id != board_selected_edge);
+        set board_dirty = true;
+        set board_status = "Deleted arrow " + board_selected_edge + ".";
+        set board_selected_edge = "";
+      }
+    }
+    action select_board_edge_direct(edge_id: text) {
+      set board_selected = "";
+      set board_selected_edge = edge_id;
+      set board_status = "Selected arrow " + edge_id + ".";
+    }
+    action delete_selected_node() {
+      if (board_selected != "") {
+        set board_nodes_state = filter(board_nodes, n => n.id != board_selected);
+        set board_edges_state = filter(board_edges, e => e.from_id != board_selected && e.to_id != board_selected);
+        set board_dirty = true;
+        set board_status = "Removed " + board_selected + " and its attached links.";
+        set board_selected = "";
+      }
+    }
+    action reset_board() {
+      set board_nodes_state = [];
+      set board_edges_state = [];
+      set board_dirty = false;
+      set board_selected = "sticky-drag";
+      set board_selected_edge = "";
+      set board_tool = "select";
+      set board_cmd = "fit_view";
+      set board_cmd_seq = board_cmd_seq + 1;
+      set board_status = "Board reset to initial layout.";
+    }
+    view {
+      <section class="cb-root theme-corollary">
+        <div class="cb-wrap">
+          <section class="cb-card">
+            <div class="cb-card-head">
+              <div>
+                <h1 class="cb-card-title">Spatial Whiteboard</h1>
+                <p class="cb-card-sub">Uses the <code>canvas_board</code> host view adapter. Double-click any title, body, frame header, or arrow label to edit in place; drag boxes to move or resize from any corner; pinch or scroll to zoom.</p>
+              </div>
+              <span class="cb-badge">adapter: canvas_board · {text(length(board_nodes))} items · {text(length(board_edges))} links</span>
+            </div>
+            <div class="cb-toolbar">
+              <div class="cb-btn-row">
+                <button
+                  type="button"
+                  class={if board_tool == "select" then "cb-pill cb-pill-active" else "cb-pill"}
+                  on:click={set_board_tool("select")}
+                >Select &amp; Move</button>
+                <button
+                  type="button"
+                  class={if board_tool == "pan" then "cb-pill cb-pill-active" else "cb-pill"}
+                  on:click={set_board_tool("pan")}
+                >Pan</button>
+                <button
+                  type="button"
+                  class={if board_tool == "sticky" then "cb-pill cb-pill-active" else "cb-pill"}
+                  on:click={set_board_tool("sticky")}
+                >+ Add Sticky</button>
+                <button
+                  type="button"
+                  class={if board_tool == "connect" then "cb-pill cb-pill-active" else "cb-pill"}
+                  on:click={set_board_tool("connect")}
+                >Connect</button>
+                <button type="button" class="cb-pill" on:click={add_center_sticky()}>Insert Note</button>
+              </div>
+              <div class="cb-btn-row">
+                <button
+                  type="button"
+                  class={if board_snap then "cb-pill cb-pill-active" else "cb-pill"}
+                  on:click={toggle_board_snap()}
+                >Snap 20px</button>
+                <button
+                  type="button"
+                  class={if board_grid then "cb-pill cb-pill-active" else "cb-pill"}
+                  on:click={toggle_board_grid()}
+                >Grid</button>
+                <button type="button" class="cb-pill" on:click={board_camera("fit_view")}>Fit</button>
+                <button type="button" class="cb-pill" on:click={board_camera("zoom_in")}>Zoom +</button>
+                <button type="button" class="cb-pill" on:click={board_camera("zoom_out")}>Zoom −</button>
+                <button type="button" class="cb-pill" on:click={reset_board()}>Reset</button>
+              </div>
+            </div>
+            <div class="cb-layout">
+              <div class="cb-host">
+                <host
+                  capability="render_board"
+                  value={board_scene}
+                  on:event={handle_board_event(event)}
+                  aria-label="Spatial whiteboard canvas"
+                ></host>
+              </div>
+              <aside class="cb-panel" aria-label="Selected board item inspector">
+                <h2 class="cb-card-title">Inspector</h2>
+                {#if length(selected_board_items) == 0 && length(selected_board_edges) == 0}
+                  <p class="cb-card-sub">Select a box or arrow on the canvas, or pick an arrow below:</p>
+                  <div class="cb-list">
+                    {#each board_edges as edge key edge.id}
+                      <button
+                        type="button"
+                        class="cb-list-btn"
+                        on:click={select_board_edge_direct(edge.id)}
+                      >
+                        <span>
+                          <strong>{if edge.label == "" then "(unlabeled)" else edge.label}</strong>
+                        </span>
+                        <span class="cb-meta">{edge.from_id} → {edge.to_id}</span>
+                      </button>
+                    {/each}
+                  </div>
+                {/if}
+                {#each selected_board_items as item key item.id}
+                  <span class="cb-badge">{item.kind} · {text(item.w)}×{text(item.h)} · ({text(item.x)}, {text(item.y)})</span>
+                  <div class="cb-field">
+                    <span>Style</span>
+                    <div class="cb-btn-row">
+                      <button
+                        type="button"
+                        class={if item.kind == "sticky" then "cb-pill cb-pill-active" else "cb-pill"}
+                        on:click={set_board_kind("sticky")}
+                      >Sticky</button>
+                      <button
+                        type="button"
+                        class={if item.kind == "card" then "cb-pill cb-pill-active" else "cb-pill"}
+                        on:click={set_board_kind("card")}
+                      >Card</button>
+                      <button
+                        type="button"
+                        class={if item.kind == "frame" then "cb-pill cb-pill-active" else "cb-pill"}
+                        on:click={set_board_kind("frame")}
+                      >Frame</button>
+                    </div>
+                  </div>
+                  <label class="cb-field">
+                    <span>Title</span>
+                    <input
+                      type="text"
+                      class="cb-input"
+                      value={item.title}
+                      on:input={edit_board_title(event.value)}
+                    >
+                  </label>
+                  <label class="cb-field">
+                    <span>Body</span>
+                    <textarea
+                      class="cb-textarea"
+                      value={item.body}
+                      on:input={edit_board_body(event.value)}
+                    ></textarea>
+                  </label>
+                  <div class="cb-field">
+                    <span>Color</span>
+                    <div class="cb-swatch-row">
+                      <button
+                        type="button"
+                        aria-label="Yellow"
+                        class={if item.color == "#fef08a" then "cb-swatch-btn cb-sw-yellow cb-swatch-btn-active" else "cb-swatch-btn cb-sw-yellow"}
+                        on:click={set_board_color("#fef08a")}
+                      ></button>
+                      <button
+                        type="button"
+                        aria-label="Mint"
+                        class={if item.color == "#bbf7d0" then "cb-swatch-btn cb-sw-mint cb-swatch-btn-active" else "cb-swatch-btn cb-sw-mint"}
+                        on:click={set_board_color("#bbf7d0")}
+                      ></button>
+                      <button
+                        type="button"
+                        aria-label="Sky"
+                        class={if item.color == "#bfdbfe" then "cb-swatch-btn cb-sw-sky cb-swatch-btn-active" else "cb-swatch-btn cb-sw-sky"}
+                        on:click={set_board_color("#bfdbfe")}
+                      ></button>
+                      <button
+                        type="button"
+                        aria-label="Rose"
+                        class={if item.color == "#fbcfe8" then "cb-swatch-btn cb-sw-rose cb-swatch-btn-active" else "cb-swatch-btn cb-sw-rose"}
+                        on:click={set_board_color("#fbcfe8")}
+                      ></button>
+                      <button
+                        type="button"
+                        aria-label="Teal"
+                        class={if item.color == "#12786a" then "cb-swatch-btn cb-sw-teal cb-swatch-btn-active" else "cb-swatch-btn cb-sw-teal"}
+                        on:click={set_board_color("#12786a")}
+                      ></button>
+                    </div>
+                  </div>
+                  <button type="button" class="cb-btn-danger" on:click={delete_selected_node()}>Delete Item</button>
+                {/each}
+                {#each selected_board_edges as edge key edge.id}
+                  <span class="cb-badge">arrow · {edge.from_id} → {edge.to_id}</span>
+                  <label class="cb-field">
+                    <span>Label</span>
+                    <input
+                      type="text"
+                      class="cb-input"
+                      value={edge.label}
+                      on:input={edit_edge_label_input(event.value)}
+                    >
+                  </label>
+                  <div class="cb-btn-row">
+                    <button
+                      type="button"
+                      class={if edge.dashed then "cb-pill cb-pill-active" else "cb-pill"}
+                      on:click={toggle_selected_edge_dashed()}
+                    >{if edge.dashed then "Dashed" else "Solid"}</button>
+                    <button type="button" class="cb-pill" on:click={reverse_selected_edge()}>Reverse</button>
+                  </div>
+                  <button type="button" class="cb-btn-danger" on:click={delete_selected_edge()}>Delete Arrow</button>
+                {/each}
+              </aside>
+            </div>
+            <div class="cb-inspector">
+              <span class="cb-inspector-label">Event Log</span>
+              <span class="cb-inspector-detail">{board_status}</span>
+            </div>
+          </section>
+        </div>
+      </section>
+    }
+  }
+}

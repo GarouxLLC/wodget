@@ -176,9 +176,10 @@ pub const ROUTES: [(&str, &str, Option<Query>); 4] = [
 /// Routes to the site's static pages. The app links to them like its own
 /// routes; the host page serves none of these paths, so when the app moves to
 /// one, the host loads that page (see `site.rs`).
-pub const PAGE_ROUTES: [(&str, &str); 5] = [
+pub const PAGE_ROUTES: [(&str, &str); 6] = [
     ("Guide", "/docs"),
     ("GetStarted", "/docs/setup"),
+    ("Gallery", "/gallery"),
     ("Why", "/why"),
     ("Errors", "/errors"),
     ("ErrorCode", "/errors/:code"),
@@ -396,7 +397,7 @@ fn standalone_app(
         "app {title} {{\n{imports}{focus_import}  layout workspace;\n{focus_capability}  style {{\n    body {{\n      margin: 0;\n      background: var(--demo-surface);\n    }}\n    .workspace {{\n      padding: 16px;\n    }}\n  }}\n  actor demo {{\n{focus_actor}    view {{\n      <{component}{props}{handler}></{component}>\n    }}\n  }}\n}}\n",
         title = json_text(title),
         focus_import = pick(
-            "  import {\n    FocusInput,\n    FocusReply\n  } from \"./libraries/ui/focus.ifc\";\n"
+            "  import {\n    FocusInput,\n    FocusReply\n  } from \"./libraries/ui/focus.wodget\";\n"
         ),
         focus_capability = pick("  capability focus_input mutation(FocusInput) -> FocusReply;\n"),
         focus_actor = pick(
@@ -404,21 +405,22 @@ fn standalone_app(
         ),
         handler = pick(" on:focus_requested={focus(event)}"),
     );
-    let focus_record = |name: &str| json!({"record":format!("M$libraries/ui/focus.ifc::{name}")});
+    let focus_record =
+        |name: &str| json!({"record":format!("M$libraries/ui/focus.wodget::{name}")});
     let policy = if focus {
         json!({
             "schema_version":3,"data":{},"capabilities":{},
             "scalars":{
-                "M$libraries/ui/focus.ifc::FocusStatus":{"kind":"enum","values":["focused","not_mounted","not_focusable","blocked_by_modal"]},
-                "M$libraries/ui/focus.ifc::FocusError":{"kind":"enum","values":["denied","unsupported","invalid_input","stale_owner","stale_handle","limit_exceeded","busy","io_failure","activation_required","unknown_completion"]},
-                "M$libraries/ui/focus.ifc::FocusRetry":{"kind":"enum","values":["never","explicit","reconcile"]},
-                "M$libraries/ui/focus.ifc::FocusMessage":{"kind":"text","max_utf8_bytes":512}
+                "M$libraries/ui/focus.wodget::FocusStatus":{"kind":"enum","values":["focused","not_mounted","not_focusable","blocked_by_modal"]},
+                "M$libraries/ui/focus.wodget::FocusError":{"kind":"enum","values":["denied","unsupported","invalid_input","stale_owner","stale_handle","limit_exceeded","busy","io_failure","activation_required","unknown_completion"]},
+                "M$libraries/ui/focus.wodget::FocusRetry":{"kind":"enum","values":["never","explicit","reconcile"]},
+                "M$libraries/ui/focus.wodget::FocusMessage":{"kind":"text","max_utf8_bytes":512}
             },
             "records":{
-                "M$libraries/ui/focus.ifc::FocusProblem":{"code":focus_record("FocusError"),"retry":focus_record("FocusRetry"),"message":focus_record("FocusMessage")},
-                "M$libraries/ui/focus.ifc::FocusInput":{"target":{"elementref":"focusable"},"prevent_scroll":"bool"}
+                "M$libraries/ui/focus.wodget::FocusProblem":{"code":focus_record("FocusError"),"retry":focus_record("FocusRetry"),"message":focus_record("FocusMessage")},
+                "M$libraries/ui/focus.wodget::FocusInput":{"target":{"elementref":"focusable"},"prevent_scroll":"bool"}
             },
-            "unions":{"M$libraries/ui/focus.ifc::FocusReply":{"Ok":focus_record("FocusStatus"),"Error":focus_record("FocusProblem")}},
+            "unions":{"M$libraries/ui/focus.wodget::FocusReply":{"Ok":focus_record("FocusStatus"),"Error":focus_record("FocusProblem")}},
             "actors":{"demo":{"reads":[],"uses":["focus_input"]}},
             "operations":{"focus_input":{"binding":"focus_input","kind":"mutation","input":focus_record("FocusInput"),"output":focus_record("FocusReply")}},
             "providers":{"focus_input":{"transport":"host","adapter":"focus"}}
@@ -568,8 +570,8 @@ pub fn inputs(
         json!({"transport":"host","adapter":"external_open","configuration":{"hosts":[external_host]}}),
     );
     // The browser focus service, which Tabs and MenuButton request when the
-    // active item changes. Its types come from libraries/ui/focus.ifc.
-    let focus = |name: &str| json!({"record":format!("M$libraries/ui/focus.ifc::{name}")});
+    // active item changes. Its types come from libraries/ui/focus.wodget.
+    let focus = |name: &str| json!({"record":format!("M$libraries/ui/focus.wodget::{name}")});
     policy_operations.insert("focus_input".into(), json!({"binding":"focus_input","kind":"mutation","input":focus("FocusInput"),"output":focus("FocusReply")}));
     policy_providers.insert(
         "focus_input".into(),
@@ -578,10 +580,10 @@ pub fn inputs(
     let policy: Policy = serde_json::from_value(json!({
         "schema_version":3,"data":{},"capabilities":{},
         "scalars":{
-            "M$libraries/ui/focus.ifc::FocusStatus":{"kind":"enum","values":["focused","not_mounted","not_focusable","blocked_by_modal"]},
-            "M$libraries/ui/focus.ifc::FocusError":{"kind":"enum","values":["denied","unsupported","invalid_input","stale_owner","stale_handle","limit_exceeded","busy","io_failure","activation_required","unknown_completion"]},
-            "M$libraries/ui/focus.ifc::FocusRetry":{"kind":"enum","values":["never","explicit","reconcile"]},
-            "M$libraries/ui/focus.ifc::FocusMessage":{"kind":"text","max_utf8_bytes":512}
+            "M$libraries/ui/focus.wodget::FocusStatus":{"kind":"enum","values":["focused","not_mounted","not_focusable","blocked_by_modal"]},
+            "M$libraries/ui/focus.wodget::FocusError":{"kind":"enum","values":["denied","unsupported","invalid_input","stale_owner","stale_handle","limit_exceeded","busy","io_failure","activation_required","unknown_completion"]},
+            "M$libraries/ui/focus.wodget::FocusRetry":{"kind":"enum","values":["never","explicit","reconcile"]},
+            "M$libraries/ui/focus.wodget::FocusMessage":{"kind":"text","max_utf8_bytes":512}
         },
         "records":{
             "types.wodget::Empty":{},
@@ -598,12 +600,12 @@ pub fn inputs(
             "types.wodget::ComponentName":{"name":"text"},
             "types.wodget::PlaygroundQuery":{"example":{"option":"text"}},
             "types.wodget::ErrorName":{"code":"text"},
-            "M$libraries/ui/focus.ifc::FocusProblem":{"code":focus("FocusError"),"retry":focus("FocusRetry"),"message":focus("FocusMessage")},
-            "M$libraries/ui/focus.ifc::FocusInput":{"target":{"elementref":"focusable"},"prevent_scroll":"bool"}
+            "M$libraries/ui/focus.wodget::FocusProblem":{"code":focus("FocusError"),"retry":focus("FocusRetry"),"message":focus("FocusMessage")},
+            "M$libraries/ui/focus.wodget::FocusInput":{"target":{"elementref":"focusable"},"prevent_scroll":"bool"}
         },
         "unions":{
-            "types.wodget::Route":{"Home":null,"Playground":record("PlaygroundQuery"),"Components":null,"Component":record("ComponentName"),"Guide":null,"GetStarted":null,"Why":null,"Errors":null,"ErrorCode":record("ErrorName")},
-            "M$libraries/ui/focus.ifc::FocusReply":{"Ok":focus("FocusStatus"),"Error":focus("FocusProblem")}
+            "types.wodget::Route":{"Home":null,"Playground":record("PlaygroundQuery"),"Components":null,"Component":record("ComponentName"),"Guide":null,"GetStarted":null,"Gallery":null,"Why":null,"Errors":null,"ErrorCode":record("ErrorName")},
+            "M$libraries/ui/focus.wodget::FocusReply":{"Ok":focus("FocusStatus"),"Error":focus("FocusProblem")}
         },
         "actors":{ACTOR:{"reads":[],"uses":["location","navigate","compile_program","run_program","describe_contract","open_repository","focus_input"]}},
         "operations":policy_operations,
@@ -798,7 +800,7 @@ mod tests {
             hash(PROVIDER.as_bytes())
         );
         assert!(first.files.contains_key("examples/components/tabs.wodget"));
-        assert!(first.files.contains_key("libraries/ui/tabs.ifc"));
+        assert!(first.files.contains_key("libraries/ui/tabs.wodget"));
     }
 
     #[test]
@@ -820,7 +822,11 @@ mod tests {
         assert!(module.contains(r#"demo_file: "examples/components/tabs.wodget""#));
         assert!(module.contains("export component TabsDemo"));
         let missing = content(&samples("app"), &BTreeMap::new(), None);
-        assert!(missing.unwrap_err().contains("libraries/ui/disclosure.ifc"));
+        assert!(
+            missing
+                .unwrap_err()
+                .contains("libraries/ui/disclosure.wodget")
+        );
     }
 
     #[test]
@@ -853,7 +859,7 @@ mod tests {
             module.contains(r#""https://github.com/example/wodget/tree/main/crates/wodget-wasm""#)
         );
         assert!(module.contains(
-            r#"source_url: "https://github.com/example/wodget/blob/main/libraries/ui/tabs.ifc""#
+            r#"source_url: "https://github.com/example/wodget/blob/main/libraries/ui/tabs.wodget""#
         ));
         let policy = &inputs(module, &libraries(), "/", repository.host()).files["policy.json"];
         let policy: Value = serde_json::from_str(policy).unwrap();

@@ -1079,8 +1079,8 @@ app "MultiSurfaceBudgets" {
     let files = [
         ("examples/document-interaction.wodget".into(), v2_src),
         (
-            "libraries/ui/anchored-popover.ifc".into(),
-            include_str!("../libraries/ui/anchored-popover.ifc").into(),
+            "libraries/ui/anchored-popover.wodget".into(),
+            include_str!("../libraries/ui/anchored-popover.wodget").into(),
         ),
     ]
     .into_iter()

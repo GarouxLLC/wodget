@@ -7,12 +7,12 @@ use wodget::{Diagnostic, artifacts::Artifacts, check::Policy, language::modules,
 pub fn workload(actors: usize, types_per_actor: usize) -> (BTreeMap<String, String>, Policy) {
     let mut source = String::from(
         r#"app "Synthetic control workload" {
- import {Listbox} from "../../libraries/ui/listbox.ifc";
- import {Combobox} from "../../libraries/ui/combobox.ifc";
- import {Tabs} from "../../libraries/ui/tabs.ifc";
- import {MenuButton,MenuItem} from "../../libraries/ui/menu-button.ifc";
- import {SelectionItem} from "../../libraries/ui/selection.ifc";
- import {FocusInput,FocusReply} from "../../libraries/ui/focus.ifc";
+ import {Listbox} from "../../libraries/ui/listbox.wodget";
+ import {Combobox} from "../../libraries/ui/combobox.wodget";
+ import {Tabs} from "../../libraries/ui/tabs.wodget";
+ import {MenuButton,MenuItem} from "../../libraries/ui/menu-button.wodget";
+ import {SelectionItem} from "../../libraries/ui/selection.wodget";
+ import {FocusInput,FocusReply} from "../../libraries/ui/focus.wodget";
  layout workspace;capability focus_input mutation(FocusInput)->FocusReply;
 "#,
     );
@@ -56,18 +56,21 @@ pub fn workload(actors: usize, types_per_actor: usize) -> (BTreeMap<String, Stri
     for (name, content) in [
         (
             "selection",
-            include_str!("../../libraries/ui/selection.ifc"),
+            include_str!("../../libraries/ui/selection.wodget"),
         ),
-        ("listbox", include_str!("../../libraries/ui/listbox.ifc")),
-        ("combobox", include_str!("../../libraries/ui/combobox.ifc")),
-        ("tabs", include_str!("../../libraries/ui/tabs.ifc")),
+        ("listbox", include_str!("../../libraries/ui/listbox.wodget")),
+        (
+            "combobox",
+            include_str!("../../libraries/ui/combobox.wodget"),
+        ),
+        ("tabs", include_str!("../../libraries/ui/tabs.wodget")),
         (
             "menu-button",
-            include_str!("../../libraries/ui/menu-button.ifc"),
+            include_str!("../../libraries/ui/menu-button.wodget"),
         ),
-        ("focus", include_str!("../../libraries/ui/focus.ifc")),
+        ("focus", include_str!("../../libraries/ui/focus.wodget")),
     ] {
-        sources.insert(format!("libraries/ui/{name}.ifc"), content.into());
+        sources.insert(format!("libraries/ui/{name}.wodget"), content.into());
     }
     (sources, serde_json::from_value(raw).unwrap())
 }

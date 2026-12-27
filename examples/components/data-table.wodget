@@ -1,0 +1,83 @@
+module {
+  import "./theme.wodget";
+  import {
+    DataTable,
+    TableColumn,
+    TableRow,
+    TableSort,
+    sort_table_rows,
+    table_cell,
+    table_column
+  } from "../../libraries/ui/data-table.wodget";
+  fn row(id: text, name: text, region: text, latency: text, status: text, sel: list<text>) -> TableRow = TableRow {
+    id: id,
+    selected: any(sel, x => x == id),
+    cells: [table_cell("name", name), table_cell("region", region), table_cell("latency", latency), table_cell("status", status)]
+  };
+  fn all_rows(sel: list<text>) -> list<TableRow> = [row("gateway", "Edge Gateway", "US-East", "14 ms", "Healthy", sel), row("broker", "Fetch Broker", "US-East", "09 ms", "Healthy", sel), row("ssr", "SSR Streamer", "US-West", "23 ms", "Healthy", sel), row("indexer", "Search Indexer", "EU-Central", "48 ms", "Degraded", sel), row("ledger", "Audit Ledger", "US-West", "19 ms", "Healthy", sel), row("archive", "Snapshot Store", "EU-Central", "62 ms", "Maintenance", sel)];
+  fn cols() -> list<TableColumn> = [table_column("name", "Service", true, false), table_column("region", "Region", true, false), table_column("latency", "Latency", true, true), table_column("status", "Status", true, false)];
+  fn row_matches(r: TableRow, q: text, reg: text) -> bool = (reg == "All" || any(r.cells, c => c.column == "region" && c.display == reg)) && (trim(q) == "" || any(r.cells, c => contains(lower_ascii(c.display), lower_ascii(trim(q)))));
+  fn visible_rows(q: text, reg: text, sort: TableSort, sel: list<text>) -> list<TableRow> = sort_table_rows(filter(all_rows(sel), r => row_matches(r, q, reg)), sort);
+  export component DataTableDemo {
+    state query: text = "";
+    state region: text = "All";
+    state sort: TableSort = {
+      column: "latency",
+      descending: false
+    };
+    state selected: list<text> = ["broker"];
+    state active: text = "broker";
+    action edit_query(next: text) {
+      set query = next;
+    }
+    action set_region(next: text) {
+      set region = next;
+    }
+    action change_sort(next: TableSort) {
+      set sort = next;
+    }
+    action toggle_row(id: text) {
+      set selected = if any(selected, x => x == id) then filter(selected, x => x != id) else append(selected, id);
+    }
+    action toggle_all(checked: bool) {
+      set selected = if checked then map(visible_rows(query, region, sort, selected), r => r.id) else[];
+    }
+    action activate(id: text) {
+      set active = id;
+    }
+    view {
+      <div class="demo">
+        <div class="demo-controls">
+          <input
+            type="text"
+            class="demo-search"
+            placeholder="Filter services..."
+            aria-label="Filter services"
+            value={query}
+            on:input={edit_query(event.value)}
+          >
+          {#each ["All", "US-East", "US-West", "EU-Central"] as reg key reg}
+            <button
+              type="button"
+              class={if region == reg then "demo-button demo-button-active" else "demo-button"}
+              on:click={set_region(reg)}
+            >{reg}</button>
+          {/each}
+        </div>
+        <DataTable
+          columns={cols()}
+          rows={visible_rows(query, region, sort, selected)}
+          sort={sort}
+          selectable={true}
+          caption="Services"
+          empty_message="No matching services."
+          on:sort_changed={change_sort(event)}
+          on:row_toggled={toggle_row(event)}
+          on:all_toggled={toggle_all(event)}
+          on:row_activated={activate(event)}
+        ></DataTable>
+        <p class="demo-state">Sorted by {sort.column} ({if sort.descending then "desc" else "asc"}) · Selected: {text(length(selected))} · Active: {active}</p>
+      </div>
+    }
+  }
+}

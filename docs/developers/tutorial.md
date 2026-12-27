@@ -210,7 +210,7 @@ here for teaching; real approval must come from the environment owner.
 cargo run --locked -- fmt --write examples/developer-guide/app.wodget examples/developer-guide/ui/panel.wodget
 cargo run --locked -- fmt --check examples/developer-guide/app.wodget examples/developer-guide/ui/panel.wodget
 
-# Emit the standalone WebAssembly application (0 B app.js, 0 B ses.js).
+# Emit the standalone WebAssembly application.
 cargo run --locked -- --runtime-dir=dist-runtime compile-wasm examples/developer-guide/app.wodget examples/developer-guide/policy.json dist-first-app
 
 # Keep this process running and open http://127.0.0.1:4400/.
@@ -244,8 +244,8 @@ The standalone WebAssembly output directory contains `index.html`, `app.css`,
 `app.wir` (deterministic binary IR), `dom-shell.mjs`, `manifest.json`,
 `flow-contract.evidence.json`, `modules.json`, and the runtime `.wasm` modules
 copied from `--runtime-dir` (`actor_wasm_runtime_core.wasm` or
-`actor_wasm_runtime.wasm`, plus `fetch_broker_wasm.wasm`), with **0 B `app.js`**
-and **0 B `ses.js`**. The evidence file and `manifest.json` record the flow
+`actor_wasm_runtime.wasm`, plus `fetch_broker_wasm.wasm`), without `app.js`
+or `ses.js`. The evidence file and `manifest.json` record the flow
 contract's identity and status. Because section 5 ran `compile-wasm` without
 `--flow-contract`, the status there is `not_requested`. The AST/IR commands
 print source literals; do not treat inspection output as redacted data exports.

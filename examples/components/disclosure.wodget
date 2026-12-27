@@ -2,14 +2,16 @@ module {
   import "./theme.wodget";
   import {
     Disclosure
-  } from "../../libraries/ui/disclosure.ifc";
+  } from "../../libraries/ui/disclosure.wodget";
   export component DisclosureDemo {
-    state open: bool = false;
+    state open: bool = true;
+    state second_open: bool = false;
     state locked: bool = false;
-    state toggles: number = 0;
-    action toggled(next: bool) {
+    action toggle_first(next: bool) {
       set open = next;
-      set toggles = toggles + 1;
+    }
+    action toggle_second(next: bool) {
+      set second_open = next;
     }
     action lock(value: bool) {
       set locked = value;
@@ -19,19 +21,28 @@ module {
         <div class="demo-controls">
           <label class="demo-control">
             <input type="checkbox" checked={locked} on:change={lock(event.checked)}>Disabled</label>
-          <button class="demo-button" on:click={toggled( !open)}>Toggle from outside</button>
+          <button class="demo-button" on:click={toggle_first( !open)}>Toggle first panel</button>
         </div>
         <Disclosure
           open={open}
-          label="What does a disclosure own?"
+          label="How does a controlled accordion panel work?"
           disabled={locked}
-          on:changed={toggled(event)}
+          on:changed={toggle_first(event)}
         >
           <fill name="content">
-            <p>Only its keyboard behavior and accessible wiring. The caller keeps the open flag, so any other control can open it too.</p>
+            <p>Disclosure manages aria-expanded, aria-controls, and keyboard activation, while the parent actor owns the open state and can synchronize multiple panels.</p>
           </fill>
         </Disclosure>
-        <p class="demo-state">open is {if open then "true" else "false"}; changed {text(toggles)} {if toggles == 1 then "time" else "times"}</p>
+        <Disclosure
+          open={second_open}
+          label="Can a disclosure hold any capabilities?"
+          disabled={locked}
+          on:changed={toggle_second(event)}
+        >
+          <fill name="content">
+            <p>No. Reusable components in libraries/ui hold no capabilities and only emit typed events to the calling actor.</p>
+          </fill>
+        </Disclosure>
       </div>
     }
   }

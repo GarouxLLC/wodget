@@ -30,7 +30,7 @@ pub const ENTRIES: &[Entry] = &[
     Entry {
         key: "disclosure",
         name: "Disclosure",
-        module: "libraries/ui/disclosure.ifc",
+        module: "libraries/ui/disclosure.wodget",
         summary: "Shows and hides a panel behind a button. The caller owns the open flag.",
         demo: "DisclosureDemo",
         focus: false,
@@ -39,16 +39,34 @@ pub const ENTRIES: &[Entry] = &[
     Entry {
         key: "form-field",
         name: "FormField",
-        module: "libraries/ui/form-field.ifc",
+        module: "libraries/ui/form-field.wodget",
         summary: "A labelled text input with help text, a validation message, and disabled, read-only and required states.",
         demo: "FormFieldDemo",
         focus: false,
         height: 300,
     },
     Entry {
+        key: "date-picker",
+        name: "DatePicker",
+        module: "libraries/ui/date-picker.wodget",
+        summary: "A controlled ISO date input paired with an interactive monthly calendar grid, month/year navigation, and min/max date bounds.",
+        demo: "DatePickerDemo",
+        focus: false,
+        height: 440,
+    },
+    Entry {
+        key: "data-table",
+        name: "DataTable",
+        module: "libraries/ui/data-table.wodget",
+        summary: "A controlled interactive table with sortable column headers, row multi-selection, keyboard-accessible checkboxes, and empty states.",
+        demo: "DataTableDemo",
+        focus: false,
+        height: 460,
+    },
+    Entry {
         key: "tabs",
         name: "Tabs",
-        module: "libraries/ui/tabs.ifc",
+        module: "libraries/ui/tabs.wodget",
         summary: "Keyboard-navigable tabs over keyed items, with manual or automatic activation, vertical orientation and right-to-left support.",
         demo: "TabsDemo",
         focus: true,
@@ -57,7 +75,7 @@ pub const ENTRIES: &[Entry] = &[
     Entry {
         key: "listbox",
         name: "Listbox",
-        module: "libraries/ui/listbox.ifc",
+        module: "libraries/ui/listbox.wodget",
         summary: "A keyed list for single or multiple selection, with range selection and a revision guard for stale range requests.",
         demo: "ListboxDemo",
         focus: false,
@@ -66,7 +84,7 @@ pub const ENTRIES: &[Entry] = &[
     Entry {
         key: "menu-button",
         name: "MenuButton",
-        module: "libraries/ui/menu-button.ifc",
+        module: "libraries/ui/menu-button.wodget",
         summary: "A button that opens a menu of keyed actions, including checkable items, with keyboard navigation.",
         demo: "MenuDemo",
         focus: true,
@@ -75,7 +93,7 @@ pub const ENTRIES: &[Entry] = &[
     Entry {
         key: "combobox",
         name: "Combobox",
-        module: "libraries/ui/combobox.ifc",
+        module: "libraries/ui/combobox.wodget",
         summary: "A text input with a filtered option list. Typing never selects; choosing an option does. Supports loading, error and free-text states.",
         demo: "ComboboxDemo",
         focus: false,
@@ -84,7 +102,7 @@ pub const ENTRIES: &[Entry] = &[
     Entry {
         key: "notices",
         name: "Notices",
-        module: "libraries/ui/notices.ifc",
+        module: "libraries/ui/notices.wodget",
         summary: "A bounded stack of keyed notices with optional actions and timeouts. Notices beyond the visible limit are reported, not silently dropped.",
         demo: "NoticesDemo",
         focus: false,
@@ -93,7 +111,7 @@ pub const ENTRIES: &[Entry] = &[
     Entry {
         key: "selection-toolbar",
         name: "SelectionToolbar",
-        module: "libraries/ui/selection-toolbar.ifc",
+        module: "libraries/ui/selection-toolbar.wodget",
         summary: "A toolbar of keyed actions for the current selection that keeps the selection while it is clicked.",
         demo: "SelectionToolbarDemo",
         focus: false,
@@ -102,7 +120,7 @@ pub const ENTRIES: &[Entry] = &[
     Entry {
         key: "document-outline",
         name: "DocumentOutline",
-        module: "libraries/ui/document-outline.ifc",
+        module: "libraries/ui/document-outline.wodget",
         summary: "A navigable outline of document headings, indented by level, that marks the current heading and reports the chosen node.",
         demo: "DocumentOutlineDemo",
         focus: false,
@@ -111,7 +129,7 @@ pub const ENTRIES: &[Entry] = &[
     Entry {
         key: "split-pane",
         name: "SplitPane",
-        module: "libraries/ui/split-pane.ifc",
+        module: "libraries/ui/split-pane.wodget",
         summary: "Two panes with a divider that resizes by pointer or keyboard. The caller owns the width.",
         demo: "SplitPaneDemo",
         focus: false,
@@ -120,7 +138,7 @@ pub const ENTRIES: &[Entry] = &[
     Entry {
         key: "comment-composer",
         name: "CommentComposer",
-        module: "libraries/ui/comment-composer.ifc",
+        module: "libraries/ui/comment-composer.wodget",
         summary: "A comment entry with validation and an explicit reset generation for discarding drafts.",
         demo: "CommentComposerDemo",
         focus: false,
@@ -129,7 +147,7 @@ pub const ENTRIES: &[Entry] = &[
     Entry {
         key: "anchored-popover",
         name: "AnchoredPopover",
-        module: "libraries/ui/anchored-popover.ifc",
+        module: "libraries/ui/anchored-popover.wodget",
         summary: "A non-modal popover positioned beside an element or document range. It reports why it closed.",
         demo: "AnchoredPopoverDemo",
         focus: false,
@@ -272,7 +290,7 @@ mod tests {
 
     #[test]
     fn disclosure_api_matches_its_declarations() {
-        let api = api(&library("libraries/ui/disclosure.ifc"), "Disclosure").unwrap();
+        let api = api(&library("libraries/ui/disclosure.wodget"), "Disclosure").unwrap();
         assert_eq!(api.generics, "");
         let members: Vec<_> = api
             .members
@@ -294,7 +312,7 @@ mod tests {
 
     #[test]
     fn wrapped_generics_and_types_are_joined() {
-        let api = api(&library("libraries/ui/notices.ifc"), "Notices").unwrap();
+        let api = api(&library("libraries/ui/notices.wodget"), "Notices").unwrap();
         assert_eq!(api.generics, "K: Key, T: Wire");
         assert!(api.members.contains(&Member {
             kind: "prop",
@@ -320,7 +338,7 @@ mod tests {
         // Private helpers in the same module are not listed.
         assert!(
             api(
-                &library("libraries/ui/comment-composer.ifc"),
+                &library("libraries/ui/comment-composer.wodget"),
                 "ComposerBody"
             )
             .is_err()
