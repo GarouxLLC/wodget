@@ -554,6 +554,8 @@ fn compile_app(
                 "--root",
                 &path(&input_dir),
                 "--target-profile=web-uix-1",
+                "--limit=text_bytes=65536",
+                "--value-profile=complete",
                 &base_flag,
                 "--target=wasm",
                 "--embed",
