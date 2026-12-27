@@ -405,6 +405,7 @@ fn build_site_policy() -> Result<WodgetPolicy, String> {
         "Component": { "path": "/component/:name" },
         "Guide": { "path": "/docs" },
         "GetStarted": { "path": "/docs/setup" },
+        "Gallery": { "path": "/gallery" },
         "Why": { "path": "/why" },
         "Errors": { "path": "/errors" },
         "ErrorCode": { "path": "/errors/:code" }
@@ -445,6 +446,7 @@ fn build_site_policy() -> Result<WodgetPolicy, String> {
                 "Component": record("ComponentName"),
                 "Guide": null,
                 "GetStarted": null,
+                "Gallery": null,
                 "Why": null,
                 "Errors": null,
                 "ErrorCode": record("ErrorName")
