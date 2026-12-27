@@ -2,9 +2,10 @@
 // and `describe_contract` capabilities (binding `wodget.compiler`). The app
 // sees only plain JSON values matching `types.wodget` records. Compilation runs
 // in this page through the WebAssembly compiler; running a program hands its
-// emitted WASM bundle (`manifest.json`, `dom-shell.mjs`, `app.wir`, CSS, HTML)
-// and preloaded shared WASM runtime binaries to a fresh sandboxed,
-// opaque-origin frame with zero JS `eval()` and no network access.
+// emitted WASM bundle (`manifest.json`, `dom-shell.mjs`, manifest-declared
+// `.wir` slices, CSS, HTML) and preloaded shared WASM runtime binaries to a
+// fresh sandboxed, opaque-origin frame with zero JS `eval()` and no network
+// access.
 //
 // `describe_contract` serves the playground's visual contract editor: it asks
 // the compiler which input sites and capabilities the program has, reads the
@@ -23,7 +24,7 @@ const runtimeCache = new Map();
 function loadRuntime(filename) {
   if (!runtimeCache.has(filename)) {
     const url = new URL('../runtime/' + filename, import.meta.url);
-    const pending = fetch(url, { credentials: 'omit' })
+    const pending = fetch(url, { credentials: 'same-origin' })
       .then(async (response) => {
         if (!response.ok) {
           throw new Error('Cannot load runtime ' + filename + ' (' + response.status + ')');
@@ -107,6 +108,26 @@ function decodeBase64(encoded) {
   return bytes;
 }
 
+function runtimeFilename(ref, fallbackFull) {
+  if (typeof ref === 'string') {
+    const file = ref.replace(/^\.\//, '').split('/').pop();
+    if (file === 'actor_wasm_runtime_core.wasm' || file === 'actor_wasm_runtime.wasm') {
+      return file;
+    }
+  }
+  return fallbackFull ? 'actor_wasm_runtime.wasm' : 'actor_wasm_runtime_core.wasm';
+}
+
+function brokerRuntimeFilename(ref) {
+  if (typeof ref === 'string') {
+    const file = ref.replace(/^\.\//, '').split('/').pop();
+    if (file === 'fetch_broker_wasm.wasm') {
+      return file;
+    }
+  }
+  return 'fetch_broker_wasm.wasm';
+}
+
 // Each run gets a new frame, so no state, timers or listeners survive from an
 // earlier program. The frame is sandboxed without allow-same-origin.
 async function preview(response) {
@@ -118,12 +139,10 @@ async function preview(response) {
   const binaryContents = response.binary_contents || {};
   const manifestText = files['manifest.json'];
   const domShellMjs = files['dom-shell.mjs'];
-  const wirBase64 = binaryContents['app.wir'];
   if (
     typeof files['index.html'] !== 'string' ||
     typeof manifestText !== 'string' ||
-    typeof domShellMjs !== 'string' ||
-    typeof wirBase64 !== 'string'
+    typeof domShellMjs !== 'string'
   ) {
     throw new Error('protocol');
   }
@@ -134,20 +153,17 @@ async function preview(response) {
   } catch {
     throw new Error('protocol');
   }
-  const actorFile =
-    manifest && (manifest.runtime_profile === 'full' || manifest.needs_doc_engine)
-      ? 'actor_wasm_runtime.wasm'
-      : 'actor_wasm_runtime_core.wasm';
-  const [actorWasmBytes, brokerWasmBytes] = await Promise.all([
-    loadRuntime(actorFile),
-    loadRuntime('fetch_broker_wasm.wasm'),
-  ]);
-  const wirBytes = decodeBase64(wirBase64);
+  if (!manifest || typeof manifest !== 'object') {
+    throw new Error('protocol');
+  }
+  const runtimeRefs = manifest.runtime && typeof manifest.runtime === 'object' ? manifest.runtime : {};
+  const actorModules = Array.isArray(runtimeRefs.actor_modules) ? runtimeRefs.actor_modules : null;
+  const fallbackFull = Boolean(manifest.runtime_profile === 'full' || manifest.needs_doc_engine);
+  const isPerActor =
+    manifest.actor_isolation === 'per_actor' ||
+    (manifest.actor_isolation == null && actorModules !== null && actorModules.length > 0);
+  const isNotApplicable = manifest.actor_isolation === 'not_applicable';
 
-  const frame = document.createElement('iframe');
-  frame.setAttribute('sandbox', 'allow-scripts');
-  frame.setAttribute('title', 'Preview of the compiled program');
-  frame.className = 'preview-frame';
   const program = {
     kind: 'wodget-program',
     target: 'wasm',
@@ -155,10 +171,75 @@ async function preview(response) {
     css: files['app.css'] || '',
     manifest,
     domShellMjs,
-    wirBytes,
-    actorWasmBytes,
-    brokerWasmBytes,
   };
+
+  if (isPerActor) {
+    if (!actorModules || actorModules.length === 0) {
+      throw new Error('protocol');
+    }
+    const actorWirBytes = {};
+    const neededRuntimes = new Set();
+    for (const modRef of actorModules) {
+      if (!modRef || typeof modRef !== 'object') {
+        throw new Error('protocol');
+      }
+      neededRuntimes.add(runtimeFilename(modRef.wasm, fallbackFull));
+      if (modRef.needs_wir) {
+        if (typeof modRef.wir !== 'string' || !modRef.wir) {
+          throw new Error('protocol');
+        }
+        const wirKey = modRef.wir.replace(/^\.\//, '');
+        const wirBase64 = binaryContents[wirKey];
+        if (typeof wirBase64 !== 'string') {
+          throw new Error('protocol');
+        }
+        actorWirBytes[wirKey] = decodeBase64(wirBase64);
+      }
+    }
+    const runtimeFiles = Array.from(neededRuntimes);
+    const brokerFile = brokerRuntimeFilename(runtimeRefs.broker_wasm);
+    const [brokerWasmBytes, loadedActorRuntimes] = await Promise.all([
+      loadRuntime(brokerFile),
+      Promise.all(runtimeFiles.map(async (file) => [file, await loadRuntime(file)])),
+    ]);
+    const actorWasmBytesByFile = {};
+    for (const [file, bytes] of loadedActorRuntimes) {
+      actorWasmBytesByFile[file] = bytes;
+    }
+    program.actorWirBytes = actorWirBytes;
+    program.actorWasmBytesByFile = actorWasmBytesByFile;
+    program.brokerWasmBytes = brokerWasmBytes;
+  } else if (isNotApplicable) {
+    const actorFile = runtimeFilename(runtimeRefs.actor_wasm, fallbackFull);
+    const brokerFile = brokerRuntimeFilename(runtimeRefs.broker_wasm);
+    const [actorWasmBytes, brokerWasmBytes] = await Promise.all([
+      loadRuntime(actorFile),
+      loadRuntime(brokerFile),
+    ]);
+    program.actorWasmBytes = actorWasmBytes;
+    program.brokerWasmBytes = brokerWasmBytes;
+  } else {
+    const wirRef = typeof runtimeRefs.wir === 'string' && runtimeRefs.wir ? runtimeRefs.wir : 'app.wir';
+    const wirKey = wirRef.replace(/^\.\//, '');
+    const wirBase64 = binaryContents[wirKey];
+    if (typeof wirBase64 !== 'string') {
+      throw new Error('protocol');
+    }
+    const actorFile = runtimeFilename(runtimeRefs.actor_wasm, fallbackFull);
+    const brokerFile = brokerRuntimeFilename(runtimeRefs.broker_wasm);
+    const [actorWasmBytes, brokerWasmBytes] = await Promise.all([
+      loadRuntime(actorFile),
+      loadRuntime(brokerFile),
+    ]);
+    program.wirBytes = decodeBase64(wirBase64);
+    program.actorWasmBytes = actorWasmBytes;
+    program.brokerWasmBytes = brokerWasmBytes;
+  }
+
+  const frame = document.createElement('iframe');
+  frame.setAttribute('sandbox', 'allow-scripts');
+  frame.setAttribute('title', 'Preview of the compiled program');
+  frame.className = 'preview-frame';
   const ready = (event) => {
     if (event.source !== frame.contentWindow || !event.data || event.data.kind !== 'wodget-preview-ready') return;
     window.removeEventListener('message', ready);

@@ -16,6 +16,20 @@ pub mod unified;
 pub mod wire;
 
 pub use broker::Broker;
+pub use unified::{
+    RouteStoreWriteBatchInput, RouteStoreWriteBatchItem, RouteStoreWriteBatchOutput,
+    RoutedStoreWriteEntry, decode_route_store_write_batch_output,
+    try_encode_route_store_write_batch,
+};
+
+/// In-process Rust helper calling the exact same Verus-verified atomic
+/// store-write batch admission and wire codec as `broker_route_store_write_batch`.
+pub fn broker_route_store_write_batch_in_process(
+    broker: &mut Broker,
+    input: &RouteStoreWriteBatchInput,
+) -> Result<RouteStoreWriteBatchOutput, i32> {
+    broker.route_store_write_batch(input)
+}
 
 static GLOBAL_BROKER: Mutex<Broker> = Mutex::new(Broker::new());
 
@@ -316,6 +330,22 @@ pub extern "C" fn broker_route_store_write(len: u32) -> i32 {
     };
     with_broker(wire::ERR_REENTRANT, |broker| {
         broker.route_store_write_from_input(len)
+    })
+}
+
+/// Atomically routes a B06 store-write transaction batch through the active
+/// `CheckedRelayRouter` (`AI-05` + `AI-06`).
+/// Writes `[1, tx_id: u32, count: u32, (relay_seq: u32, recipient_count: u32, recipients: u32...)...]`
+/// and returns `1` when admitted, writes `[0, tx_id: u32, 0: u32]` and returns
+/// `0` when denied (with zero broker state consumed), or returns `< 0` on
+/// uninitialized/ABI/wire error (with zero broker state consumed).
+#[unsafe(no_mangle)]
+pub extern "C" fn broker_route_store_write_batch(len: u32) -> i32 {
+    let Ok(len) = usize::try_from(len) else {
+        return wire::ERR_BAD_INPUT_LEN;
+    };
+    with_broker(wire::ERR_REENTRANT, |broker| {
+        broker.route_store_write_batch_from_input(len)
     })
 }
 

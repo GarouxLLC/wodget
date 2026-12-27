@@ -3,13 +3,12 @@
 
 use crate::{
     ir_bin::{
-        BIND_ELEMENT, BIND_EMPTY_TEXT, BIND_SVG, BIND_TEXT, ERR_RUNTIME, EventBinding, EventInput,
-        EventPayload, Expr, FieldBinding, Node, POLICY_ACTIVATION, POLICY_INPUT_BINDING,
-        POLICY_PREVENT_DEFAULT, POLICY_SUBMIT, POLICY_TEXTKEYDOWN, PatchOp, Program, PropValue,
-        SsrChunk, SsrContext,
+        BIND_ELEMENT, BIND_EMPTY_TEXT, BIND_SVG, BIND_TEXT, EventBinding, EventInput, EventPayload,
+        Expr, FieldBinding, Node, POLICY_ACTIVATION, POLICY_INPUT_BINDING, POLICY_PREVENT_DEFAULT,
+        POLICY_SUBMIT, POLICY_TEXTKEYDOWN, PatchOp, Program, PropValue, SsrChunk, SsrContext,
     },
     value::{FlatMap, FlatSet, IndexedMap, IndexedSet, Value, format_js_number, push_u64},
-    vm::{EvalBudget, Vm, event_value},
+    vm::{ActorScopeSnapshot, EvalBudget, Vm, event_value, runtime_error_code},
 };
 use std::sync::Arc;
 
@@ -221,6 +220,96 @@ struct StagedActorRender {
     derived_evals: u64,
 }
 
+pub(crate) struct StagedBatch {
+    items: Vec<StagedActorRender>,
+    scope_snapshots: Vec<ActorScopeSnapshot>,
+    mark_hydrate_prepared: bool,
+}
+
+impl StagedBatch {
+    pub(crate) fn take_scope_snapshots(&mut self) -> Vec<ActorScopeSnapshot> {
+        std::mem::take(&mut self.scope_snapshots)
+    }
+
+    pub(crate) fn rollback_scopes(self, vm: &mut Vm) {
+        for snap in self.scope_snapshots.into_iter().rev() {
+            vm.restore_actor_scopes(snap);
+        }
+    }
+}
+
+pub(crate) enum CommitPrecheck {
+    Infallible,
+    FailImmediate(String),
+    NeedsSnapshot,
+}
+
+fn desired_commit_bounds(
+    nodes: &[DesiredNode],
+    max_nodes: &mut u32,
+    max_listeners: &mut u32,
+    has_observe: &mut bool,
+) {
+    for node in nodes {
+        match node {
+            DesiredNode::Text { .. } => {
+                *max_nodes = max_nodes.saturating_add(1);
+            }
+            DesiredNode::Element(el) => {
+                *max_nodes = max_nodes.saturating_add(1);
+                let lcount = u32::try_from(el.listeners.len()).unwrap_or(u32::MAX);
+                *max_listeners = max_listeners.saturating_add(lcount);
+                if el.host.is_some() {
+                    *max_listeners = max_listeners.saturating_add(1);
+                }
+                if el.observe.is_some() {
+                    *has_observe = true;
+                }
+                desired_commit_bounds(&el.children, max_nodes, max_listeners, has_observe);
+            }
+            DesiredNode::If { children, .. } | DesiredNode::Group { children } => {
+                desired_commit_bounds(children, max_nodes, max_listeners, has_observe);
+            }
+            DesiredNode::Each { rows } => {
+                for (_, row_nodes) in rows {
+                    desired_commit_bounds(row_nodes, max_nodes, max_listeners, has_observe);
+                }
+            }
+        }
+    }
+}
+
+fn validate_desired_ssr(nodes: &[DesiredNode]) -> Result<(), String> {
+    for node in nodes {
+        match node {
+            DesiredNode::Text { .. } => {}
+            DesiredNode::Element(el) => {
+                if !crate::ssr::is_valid_ssr_tag(&el.tag) {
+                    return Err("SSR_INVALID_TAG".to_owned());
+                }
+                for (name, _) in &el.attrs {
+                    if name.eq_ignore_ascii_case("style") {
+                        continue;
+                    }
+                    if !crate::ssr::is_valid_ssr_attr_name(name) {
+                        return Err("SSR_INVALID_ATTR".to_owned());
+                    }
+                }
+                validate_desired_ssr(&el.children)?;
+            }
+            DesiredNode::If { children, .. } | DesiredNode::Group { children } => {
+                validate_desired_ssr(children)?;
+            }
+            DesiredNode::Each { rows } => {
+                for (_, row_nodes) in rows {
+                    validate_desired_ssr(row_nodes)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 impl VdomEngine {
     pub fn new(actor_count: usize) -> Self {
         let actor_trees = (0..actor_count)
@@ -328,6 +417,14 @@ impl VdomEngine {
         self.emit_control_ids_remaining = budget;
     }
 
+    pub(crate) fn tick_emit_control_ids_budget(&mut self) {
+        self.emit_control_ids_remaining = self.emit_control_ids_remaining.saturating_sub(1);
+    }
+
+    pub(crate) fn is_hydrate_prepared(&self) -> bool {
+        self.hydrate_prepared
+    }
+
     pub fn dom_prefix(&self) -> &str {
         &self.dom_prefix
     }
@@ -370,33 +467,35 @@ impl VdomEngine {
     }
 
     pub fn try_mount_all(&mut self, vm: &mut Vm) -> Result<Vec<PatchOp>, String> {
-        self.last_error = None;
-        self.hydrate_prepared = false;
-        let all_actors: Vec<usize> = (0..vm.actors.len()).collect();
-        let staged = match self.stage_actors_batch(vm, &all_actors) {
-            Ok(s) => s,
-            Err(err) => {
+        vm.with_tx_turn(|vm| {
+            self.last_error = None;
+            self.hydrate_prepared = false;
+            let all_actors: Vec<usize> = (0..vm.actors.len()).collect();
+            let staged = match self.stage_actors_batch(vm, &all_actors) {
+                Ok(s) => s,
+                Err(err) => {
+                    self.last_error = Some(err.clone());
+                    return Err(err);
+                }
+            };
+            let mut patches = Vec::new();
+            for item in staged {
+                if let Err(err) = self.commit_staged_actor_inner(vm, item, true, &mut patches) {
+                    self.last_error = Some(err.clone());
+                    return Err(err);
+                }
+                if let Some(err) = vm.take_last_error() {
+                    self.last_error = Some(err.clone());
+                    return Err(err);
+                }
+            }
+            if let Err(err) = self.drain_observations(vm, &mut patches) {
                 self.last_error = Some(err.clone());
                 return Err(err);
             }
-        };
-        let mut patches = Vec::new();
-        for item in staged {
-            if let Err(err) = self.commit_staged_actor_inner(vm, item, true, &mut patches) {
-                self.last_error = Some(err.clone());
-                return Err(err);
-            }
-            if let Some(err) = vm.take_last_error() {
-                self.last_error = Some(err.clone());
-                return Err(err);
-            }
-        }
-        if let Err(err) = self.drain_observations(vm, &mut patches) {
-            self.last_error = Some(err.clone());
-            return Err(err);
-        }
-        self.emit_control_ids_remaining = self.emit_control_ids_remaining.saturating_sub(1);
-        Ok(patches)
+            self.emit_control_ids_remaining = self.emit_control_ids_remaining.saturating_sub(1);
+            Ok(patches)
+        })
     }
 
     pub fn try_mount_ssr(
@@ -404,58 +503,61 @@ impl VdomEngine {
         vm: &mut Vm,
         ctx: &SsrContext,
     ) -> Result<Vec<SsrChunk>, String> {
-        self.last_error = None;
-        self.hydrate_prepared = false;
-        let all_actors: Vec<usize> = (0..vm.actors.len()).collect();
-        let staged = match self.stage_actors_batch(vm, &all_actors) {
-            Ok(s) => s,
-            Err(err) => {
+        vm.with_tx_turn(|vm| {
+            self.last_error = None;
+            self.hydrate_prepared = false;
+            let all_actors: Vec<usize> = (0..vm.actors.len()).collect();
+            let staged = match self.stage_actors_batch(vm, &all_actors) {
+                Ok(s) => s,
+                Err(err) => {
+                    self.last_error = Some(err.clone());
+                    return Err(err);
+                }
+            };
+            let mut discard_patches = Vec::new();
+            for item in staged {
+                if let Err(err) = self.commit_staged_actor(vm, item, &mut discard_patches) {
+                    self.last_error = Some(err.clone());
+                    return Err(err);
+                }
+                discard_patches.clear();
+                if let Some(err) = vm.take_last_error() {
+                    self.last_error = Some(err.clone());
+                    return Err(err);
+                }
+            }
+            let mut updated = vec![true; vm.actors.len()];
+            if let Err(err) = self.drain_observations_ssr(vm, &mut updated) {
                 self.last_error = Some(err.clone());
                 return Err(err);
             }
-        };
-        let mut discard_patches = Vec::new();
-        for item in staged {
-            if let Err(err) = self.commit_staged_actor(vm, item, &mut discard_patches) {
-                self.last_error = Some(err.clone());
-                return Err(err);
+            let mut chunks = Vec::new();
+            for actor_idx in 0..vm.actors.len() {
+                let emitted_idx = self.emitted_actor_idx(actor_idx);
+                for surf in &self.actor_trees[actor_idx] {
+                    let html =
+                        match crate::ssr::render_live_nodes(&surf.nodes, emitted_idx as usize, ctx)
+                        {
+                            Ok(h) => h,
+                            Err(err) => {
+                                self.last_error = Some(err.clone());
+                                return Err(err);
+                            }
+                        };
+                    let slot_id = surf
+                        .slot_id
+                        .clone()
+                        .unwrap_or_else(|| format!("a{emitted_idx}"));
+                    chunks.push(SsrChunk {
+                        actor_idx: emitted_idx,
+                        slot_id,
+                        actor_name: vm.program.actors[actor_idx].name.clone(),
+                        html,
+                    });
+                }
             }
-            discard_patches.clear();
-            if let Some(err) = vm.take_last_error() {
-                self.last_error = Some(err.clone());
-                return Err(err);
-            }
-        }
-        let mut updated = vec![true; vm.actors.len()];
-        if let Err(err) = self.drain_observations_ssr(vm, &mut updated) {
-            self.last_error = Some(err.clone());
-            return Err(err);
-        }
-        let mut chunks = Vec::new();
-        for actor_idx in 0..vm.actors.len() {
-            let emitted_idx = self.emitted_actor_idx(actor_idx);
-            for surf in &self.actor_trees[actor_idx] {
-                let html =
-                    match crate::ssr::render_live_nodes(&surf.nodes, emitted_idx as usize, ctx) {
-                        Ok(h) => h,
-                        Err(err) => {
-                            self.last_error = Some(err.clone());
-                            return Err(err);
-                        }
-                    };
-                let slot_id = surf
-                    .slot_id
-                    .clone()
-                    .unwrap_or_else(|| format!("a{emitted_idx}"));
-                chunks.push(SsrChunk {
-                    actor_idx: emitted_idx,
-                    slot_id,
-                    actor_name: vm.program.actors[actor_idx].name.clone(),
-                    html,
-                });
-            }
-        }
-        Ok(chunks)
+            Ok(chunks)
+        })
     }
 
     pub fn try_render_ssr_dirty(
@@ -463,26 +565,87 @@ impl VdomEngine {
         vm: &mut Vm,
         ctx: &SsrContext,
     ) -> Result<Vec<SsrChunk>, String> {
-        self.last_error = None;
-        let mut updated = vec![false; vm.actors.len()];
-        let mut discard_patches = Vec::new();
-        for _ in 0..4 {
-            let dirty_actors: Vec<usize> = (0..vm.actors.len())
-                .filter(|&actor_idx| vm.actors[actor_idx].dirty)
-                .collect();
-            if dirty_actors.is_empty() {
-                break;
+        vm.with_tx_turn(|vm| {
+            self.last_error = None;
+            let mut updated = vec![false; vm.actors.len()];
+            let mut discard_patches = Vec::new();
+            for _ in 0..4 {
+                let dirty_actors: Vec<usize> = (0..vm.actors.len())
+                    .filter(|&actor_idx| vm.actors[actor_idx].dirty)
+                    .collect();
+                if dirty_actors.is_empty() {
+                    break;
+                }
+                let staged = match self.stage_actors_batch(vm, &dirty_actors) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        self.last_error = Some(err.clone());
+                        return Err(err);
+                    }
+                };
+                for item in staged {
+                    let actor_idx = item.actor_idx;
+                    updated[actor_idx] = true;
+                    if let Err(err) = self.commit_staged_actor(vm, item, &mut discard_patches) {
+                        self.last_error = Some(err.clone());
+                        return Err(err);
+                    }
+                    discard_patches.clear();
+                    if let Some(err) = vm.take_last_error() {
+                        self.last_error = Some(err.clone());
+                        return Err(err);
+                    }
+                }
             }
-            let staged = match self.stage_actors_batch(vm, &dirty_actors) {
+            if let Err(err) = self.drain_observations_ssr(vm, &mut updated) {
+                self.last_error = Some(err.clone());
+                return Err(err);
+            }
+            let mut chunks = Vec::new();
+            for (actor_idx, was_updated) in updated.into_iter().enumerate() {
+                if !was_updated {
+                    continue;
+                }
+                let emitted_idx = self.emitted_actor_idx(actor_idx);
+                for surf in &self.actor_trees[actor_idx] {
+                    let html =
+                        match crate::ssr::render_live_nodes(&surf.nodes, emitted_idx as usize, ctx)
+                        {
+                            Ok(h) => h,
+                            Err(err) => {
+                                self.last_error = Some(err.clone());
+                                return Err(err);
+                            }
+                        };
+                    let slot_id = surf
+                        .slot_id
+                        .clone()
+                        .unwrap_or_else(|| format!("a{emitted_idx}"));
+                    chunks.push(SsrChunk {
+                        actor_idx: emitted_idx,
+                        slot_id,
+                        actor_name: vm.program.actors[actor_idx].name.clone(),
+                        html,
+                    });
+                }
+            }
+            Ok(chunks)
+        })
+    }
+
+    pub fn try_hydrate_prepare(&mut self, vm: &mut Vm) -> Result<(), String> {
+        vm.with_tx_turn(|vm| {
+            self.last_error = None;
+            let all_actors: Vec<usize> = (0..vm.actors.len()).collect();
+            let staged = match self.stage_actors_batch(vm, &all_actors) {
                 Ok(s) => s,
                 Err(err) => {
                     self.last_error = Some(err.clone());
                     return Err(err);
                 }
             };
+            let mut discard_patches = Vec::new();
             for item in staged {
-                let actor_idx = item.actor_idx;
-                updated[actor_idx] = true;
                 if let Err(err) = self.commit_staged_actor(vm, item, &mut discard_patches) {
                     self.last_error = Some(err.clone());
                     return Err(err);
@@ -493,111 +656,61 @@ impl VdomEngine {
                     return Err(err);
                 }
             }
-        }
-        if let Err(err) = self.drain_observations_ssr(vm, &mut updated) {
-            self.last_error = Some(err.clone());
-            return Err(err);
-        }
-        let mut chunks = Vec::new();
-        for (actor_idx, was_updated) in updated.into_iter().enumerate() {
-            if !was_updated {
-                continue;
-            }
-            let emitted_idx = self.emitted_actor_idx(actor_idx);
-            for surf in &self.actor_trees[actor_idx] {
-                let html =
-                    match crate::ssr::render_live_nodes(&surf.nodes, emitted_idx as usize, ctx) {
-                        Ok(h) => h,
-                        Err(err) => {
-                            self.last_error = Some(err.clone());
-                            return Err(err);
-                        }
-                    };
-                let slot_id = surf
-                    .slot_id
-                    .clone()
-                    .unwrap_or_else(|| format!("a{emitted_idx}"));
-                chunks.push(SsrChunk {
-                    actor_idx: emitted_idx,
-                    slot_id,
-                    actor_name: vm.program.actors[actor_idx].name.clone(),
-                    html,
-                });
-            }
-        }
-        Ok(chunks)
-    }
-
-    pub fn try_hydrate_prepare(&mut self, vm: &mut Vm) -> Result<(), String> {
-        self.last_error = None;
-        let all_actors: Vec<usize> = (0..vm.actors.len()).collect();
-        let staged = match self.stage_actors_batch(vm, &all_actors) {
-            Ok(s) => s,
-            Err(err) => {
+            if let Err(err) = self.drain_observations_ssr(vm, &mut []) {
                 self.last_error = Some(err.clone());
                 return Err(err);
             }
-        };
-        let mut discard_patches = Vec::new();
-        for item in staged {
-            if let Err(err) = self.commit_staged_actor(vm, item, &mut discard_patches) {
-                self.last_error = Some(err.clone());
-                return Err(err);
-            }
-            discard_patches.clear();
-            if let Some(err) = vm.take_last_error() {
-                self.last_error = Some(err.clone());
-                return Err(err);
-            }
-        }
-        if let Err(err) = self.drain_observations_ssr(vm, &mut []) {
-            self.last_error = Some(err.clone());
-            return Err(err);
-        }
-        self.hydrate_prepared = true;
-        Ok(())
+            self.hydrate_prepared = true;
+            Ok(())
+        })
     }
 
     pub fn try_hydrate_prepare_dirty(&mut self, vm: &mut Vm) -> Result<(), String> {
         if !self.hydrate_prepared {
             return self.try_hydrate_prepare(vm);
         }
-        self.last_error = None;
-        let mut discard_patches = Vec::new();
-        for _ in 0..4 {
-            let dirty_actors: Vec<usize> = (0..vm.actors.len())
-                .filter(|&actor_idx| vm.actors[actor_idx].dirty)
-                .collect();
-            if dirty_actors.is_empty() {
-                break;
+        vm.with_tx_turn(|vm| {
+            self.last_error = None;
+            let mut discard_patches = Vec::new();
+            for _ in 0..4 {
+                let dirty_actors: Vec<usize> = (0..vm.actors.len())
+                    .filter(|&actor_idx| vm.actors[actor_idx].dirty)
+                    .collect();
+                if dirty_actors.is_empty() {
+                    break;
+                }
+                let staged = match self.stage_actors_batch(vm, &dirty_actors) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        self.last_error = Some(err.clone());
+                        return Err(err);
+                    }
+                };
+                for item in staged {
+                    if let Err(err) = self.commit_staged_actor(vm, item, &mut discard_patches) {
+                        self.last_error = Some(err.clone());
+                        return Err(err);
+                    }
+                    discard_patches.clear();
+                    if let Some(err) = vm.take_last_error() {
+                        self.last_error = Some(err.clone());
+                        return Err(err);
+                    }
+                }
             }
-            let staged = match self.stage_actors_batch(vm, &dirty_actors) {
-                Ok(s) => s,
-                Err(err) => {
-                    self.last_error = Some(err.clone());
-                    return Err(err);
-                }
-            };
-            for item in staged {
-                if let Err(err) = self.commit_staged_actor(vm, item, &mut discard_patches) {
-                    self.last_error = Some(err.clone());
-                    return Err(err);
-                }
-                discard_patches.clear();
-                if let Some(err) = vm.take_last_error() {
-                    self.last_error = Some(err.clone());
-                    return Err(err);
-                }
+            if let Err(err) = self.drain_observations_ssr(vm, &mut []) {
+                self.last_error = Some(err.clone());
+                return Err(err);
             }
-        }
-        if let Err(err) = self.drain_observations_ssr(vm, &mut []) {
-            self.last_error = Some(err.clone());
-            return Err(err);
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     pub fn try_hydrate_all(&mut self, vm: &mut Vm) -> Result<Vec<PatchOp>, String> {
+        vm.with_tx_turn(|vm| self.try_hydrate_all_inner(vm))
+    }
+
+    fn try_hydrate_all_inner(&mut self, vm: &mut Vm) -> Result<Vec<PatchOp>, String> {
         self.last_error = None;
         if self.hydrate_prepared {
             self.try_hydrate_prepare_dirty(vm)?;
@@ -764,39 +877,325 @@ impl VdomEngine {
     }
 
     pub fn try_render_dirty(&mut self, vm: &mut Vm) -> Result<Vec<PatchOp>, String> {
-        self.last_error = None;
-        let mut patches = Vec::new();
-        for _ in 0..4 {
-            let dirty_actors: Vec<usize> = (0..vm.actors.len())
-                .filter(|&actor_idx| vm.actors[actor_idx].dirty)
-                .collect();
-            if dirty_actors.is_empty() {
-                break;
+        vm.with_tx_turn(|vm| {
+            self.last_error = None;
+            let mut patches = Vec::new();
+            for _ in 0..4 {
+                let dirty_actors: Vec<usize> = (0..vm.actors.len())
+                    .filter(|&actor_idx| vm.actors[actor_idx].dirty)
+                    .collect();
+                if dirty_actors.is_empty() {
+                    break;
+                }
+                let staged = match self.stage_actors_batch(vm, &dirty_actors) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        self.last_error = Some(err.clone());
+                        return Err(err);
+                    }
+                };
+                for item in staged {
+                    if let Err(err) = self.commit_staged_actor(vm, item, &mut patches) {
+                        self.last_error = Some(err.clone());
+                        return Err(err);
+                    }
+                    if let Some(err) = vm.take_last_error() {
+                        self.last_error = Some(err.clone());
+                        return Err(err);
+                    }
+                }
             }
-            let staged = match self.stage_actors_batch(vm, &dirty_actors) {
-                Ok(s) => s,
+            if let Err(err) = self.drain_observations(vm, &mut patches) {
+                self.last_error = Some(err.clone());
+                return Err(err);
+            }
+            self.emit_control_ids_remaining = self.emit_control_ids_remaining.saturating_sub(1);
+            Ok(patches)
+        })
+    }
+
+    /// B2 Phase 2 staging: evaluates dirty actor views WITHOUT mutating any
+    /// `VdomEngine` state (`actor_trees`, `listeners`, `drag_*`, counters).
+    pub(crate) fn stage_dirty_for_store_update(
+        &mut self,
+        vm: &mut Vm,
+        hydrating_unmounted: bool,
+    ) -> Result<Option<StagedBatch>, String> {
+        self.last_error = None;
+        let mark_hydrate_prepared = hydrating_unmounted && !self.hydrate_prepared;
+        let dirty_actors: Vec<usize> = if mark_hydrate_prepared {
+            (0..vm.actors.len()).collect()
+        } else {
+            (0..vm.actors.len())
+                .filter(|&actor_idx| vm.actors[actor_idx].dirty)
+                .collect()
+        };
+        if dirty_actors.is_empty() && !mark_hydrate_prepared {
+            return Ok(None);
+        }
+        let mut scope_snapshots = Vec::with_capacity(dirty_actors.len());
+        let mut items = Vec::with_capacity(dirty_actors.len());
+        for &actor_idx in &dirty_actors {
+            scope_snapshots.push(vm.snapshot_actor_scopes(actor_idx));
+            match self.stage_actor_render(vm, actor_idx) {
+                Ok(item) => items.push(item),
                 Err(err) => {
-                    self.last_error = Some(err.clone());
-                    return Err(err);
-                }
-            };
-            for item in staged {
-                if let Err(err) = self.commit_staged_actor(vm, item, &mut patches) {
-                    self.last_error = Some(err.clone());
-                    return Err(err);
-                }
-                if let Some(err) = vm.take_last_error() {
+                    for snap in scope_snapshots.into_iter().rev() {
+                        vm.restore_actor_scopes(snap);
+                    }
                     self.last_error = Some(err.clone());
                     return Err(err);
                 }
             }
         }
-        if let Err(err) = self.drain_observations(vm, &mut patches) {
-            self.last_error = Some(err.clone());
-            return Err(err);
+        Ok(Some(StagedBatch {
+            items,
+            scope_snapshots,
+            mark_hydrate_prepared,
+        }))
+    }
+
+    /// B2 pre-commit infallibility check: determines whether committing `batch`
+    /// is guaranteed infallible without cloning `VdomEngine` or `Vm`.
+    pub(crate) fn precheck_staged_commit(
+        &self,
+        vm: &Vm,
+        batch: &StagedBatch,
+        ssr_mode: bool,
+    ) -> CommitPrecheck {
+        let mut max_nodes: u32 = 0;
+        let mut max_listeners: u32 = 0;
+        let mut has_observe = !self.pending_observations.is_empty();
+        let mut has_dead_scopes = false;
+
+        for item in &batch.items {
+            if self
+                .actor_trees
+                .get(item.actor_idx)
+                .is_none_or(|trees| trees.len() != item.surfaces.len())
+            {
+                return CommitPrecheck::FailImmediate("LAYOUT_MISMATCH".to_owned());
+            }
+            if ssr_mode {
+                for surf in &item.surfaces {
+                    if let Err(err) = validate_desired_ssr(surf) {
+                        return CommitPrecheck::FailImmediate(err);
+                    }
+                }
+            }
+            if vm.has_dead_scopes(item.actor_idx, &item.live_scopes) {
+                has_dead_scopes = true;
+            }
+            for surf in &item.surfaces {
+                desired_commit_bounds(surf, &mut max_nodes, &mut max_listeners, &mut has_observe);
+            }
+        }
+
+        if has_observe
+            || has_dead_scopes
+            || self.next_node_id.checked_add(max_nodes).is_none()
+            || self.next_listener_id.checked_add(max_listeners).is_none()
+        {
+            return CommitPrecheck::NeedsSnapshot;
+        }
+        CommitPrecheck::Infallible
+    }
+
+    pub(crate) fn commit_staged_dom(
+        &mut self,
+        vm: &mut Vm,
+        batch: StagedBatch,
+        infallible: bool,
+    ) -> Result<Vec<PatchOp>, String> {
+        let mut patches = Vec::new();
+        for item in batch.items {
+            if let Err(err) = self.commit_staged_actor(vm, item, &mut patches) {
+                self.last_error = Some(err.clone());
+                return Err(err);
+            }
+            if let Some(err) = vm.take_last_error() {
+                self.last_error = Some(err.clone());
+                return Err(err);
+            }
+        }
+        if !infallible {
+            for _ in 0..3 {
+                let dirty_actors: Vec<usize> = (0..vm.actors.len())
+                    .filter(|&actor_idx| vm.actors[actor_idx].dirty)
+                    .collect();
+                if dirty_actors.is_empty() {
+                    break;
+                }
+                let staged = match self.stage_actors_batch(vm, &dirty_actors) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        self.last_error = Some(err.clone());
+                        return Err(err);
+                    }
+                };
+                for item in staged {
+                    if let Err(err) = self.commit_staged_actor(vm, item, &mut patches) {
+                        self.last_error = Some(err.clone());
+                        return Err(err);
+                    }
+                    if let Some(err) = vm.take_last_error() {
+                        self.last_error = Some(err.clone());
+                        return Err(err);
+                    }
+                }
+            }
+            if let Err(err) = self.drain_observations(vm, &mut patches) {
+                self.last_error = Some(err.clone());
+                return Err(err);
+            }
         }
         self.emit_control_ids_remaining = self.emit_control_ids_remaining.saturating_sub(1);
         Ok(patches)
+    }
+
+    pub(crate) fn commit_staged_ssr(
+        &mut self,
+        vm: &mut Vm,
+        batch: StagedBatch,
+        ctx: &SsrContext,
+        infallible: bool,
+    ) -> Result<Vec<SsrChunk>, String> {
+        let mut updated = vec![false; vm.actors.len()];
+        let mut discard_patches = Vec::new();
+        for item in batch.items {
+            let actor_idx = item.actor_idx;
+            updated[actor_idx] = true;
+            if let Err(err) = self.commit_staged_actor(vm, item, &mut discard_patches) {
+                self.last_error = Some(err.clone());
+                return Err(err);
+            }
+            discard_patches.clear();
+            if let Some(err) = vm.take_last_error() {
+                self.last_error = Some(err.clone());
+                return Err(err);
+            }
+        }
+        if !infallible {
+            for _ in 0..3 {
+                let dirty_actors: Vec<usize> = (0..vm.actors.len())
+                    .filter(|&actor_idx| vm.actors[actor_idx].dirty)
+                    .collect();
+                if dirty_actors.is_empty() {
+                    break;
+                }
+                let staged = match self.stage_actors_batch(vm, &dirty_actors) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        self.last_error = Some(err.clone());
+                        return Err(err);
+                    }
+                };
+                for item in staged {
+                    let actor_idx = item.actor_idx;
+                    updated[actor_idx] = true;
+                    if let Err(err) = self.commit_staged_actor(vm, item, &mut discard_patches) {
+                        self.last_error = Some(err.clone());
+                        return Err(err);
+                    }
+                    discard_patches.clear();
+                    if let Some(err) = vm.take_last_error() {
+                        self.last_error = Some(err.clone());
+                        return Err(err);
+                    }
+                }
+            }
+            if let Err(err) = self.drain_observations_ssr(vm, &mut updated) {
+                self.last_error = Some(err.clone());
+                return Err(err);
+            }
+        }
+        let mut chunks = Vec::new();
+        for (actor_idx, was_updated) in updated.into_iter().enumerate() {
+            if !was_updated {
+                continue;
+            }
+            let emitted_idx = self.emitted_actor_idx(actor_idx);
+            for surf in &self.actor_trees[actor_idx] {
+                let html =
+                    match crate::ssr::render_live_nodes(&surf.nodes, emitted_idx as usize, ctx) {
+                        Ok(h) => h,
+                        Err(err) => {
+                            self.last_error = Some(err.clone());
+                            return Err(err);
+                        }
+                    };
+                let slot_id = surf
+                    .slot_id
+                    .clone()
+                    .unwrap_or_else(|| format!("a{emitted_idx}"));
+                chunks.push(SsrChunk {
+                    actor_idx: emitted_idx,
+                    slot_id,
+                    actor_name: vm.program.actors[actor_idx].name.clone(),
+                    html,
+                });
+            }
+        }
+        Ok(chunks)
+    }
+
+    pub(crate) fn commit_staged_hydrate_prepare(
+        &mut self,
+        vm: &mut Vm,
+        batch: StagedBatch,
+        infallible: bool,
+    ) -> Result<(), String> {
+        let mut discard_patches = Vec::new();
+        let mark_prepared = batch.mark_hydrate_prepared;
+        for item in batch.items {
+            if let Err(err) = self.commit_staged_actor(vm, item, &mut discard_patches) {
+                self.last_error = Some(err.clone());
+                return Err(err);
+            }
+            discard_patches.clear();
+            if let Some(err) = vm.take_last_error() {
+                self.last_error = Some(err.clone());
+                return Err(err);
+            }
+        }
+        if !infallible {
+            if !mark_prepared {
+                for _ in 0..3 {
+                    let dirty_actors: Vec<usize> = (0..vm.actors.len())
+                        .filter(|&actor_idx| vm.actors[actor_idx].dirty)
+                        .collect();
+                    if dirty_actors.is_empty() {
+                        break;
+                    }
+                    let staged = match self.stage_actors_batch(vm, &dirty_actors) {
+                        Ok(s) => s,
+                        Err(err) => {
+                            self.last_error = Some(err.clone());
+                            return Err(err);
+                        }
+                    };
+                    for item in staged {
+                        if let Err(err) = self.commit_staged_actor(vm, item, &mut discard_patches) {
+                            self.last_error = Some(err.clone());
+                            return Err(err);
+                        }
+                        discard_patches.clear();
+                        if let Some(err) = vm.take_last_error() {
+                            self.last_error = Some(err.clone());
+                            return Err(err);
+                        }
+                    }
+                }
+            }
+            if let Err(err) = self.drain_observations_ssr(vm, &mut []) {
+                self.last_error = Some(err.clone());
+                return Err(err);
+            }
+        }
+        if mark_prepared {
+            self.hydrate_prepared = true;
+        }
+        Ok(())
     }
 
     fn drain_observations(
@@ -1039,6 +1438,14 @@ impl VdomEngine {
         vm: &mut Vm,
         input: EventInput,
     ) -> Result<(u8, Vec<PatchOp>), i32> {
+        vm.with_tx_turn(|vm| self.dispatch_event_inner(vm, input))
+    }
+
+    fn dispatch_event_inner(
+        &mut self,
+        vm: &mut Vm,
+        input: EventInput,
+    ) -> Result<(u8, Vec<PatchOp>), i32> {
         self.last_error = None;
         vm.clear_last_error();
         let mut policy_flags = 0u8;
@@ -1071,8 +1478,9 @@ impl VdomEngine {
                         vm.assign_state_path(actor_idx, scope, &locals, &path, new_val);
                         vm.flush_all_resources();
                         if let Some(err) = vm.take_last_error() {
+                            let code = runtime_error_code(&err);
                             self.last_error = Some(err);
-                            return Err(ERR_RUNTIME);
+                            return Err(code);
                         }
                     }
                     ListenerKind::Action {
@@ -1093,8 +1501,9 @@ impl VdomEngine {
                                 &scope_tag,
                             );
                             if let Some(err) = vm.take_last_error() {
+                                let code = runtime_error_code(&err);
                                 self.last_error = Some(err);
-                                return Err(ERR_RUNTIME);
+                                return Err(code);
                             }
                         } else {
                             let composing = matches!(
@@ -1117,8 +1526,9 @@ impl VdomEngine {
                                 ) {
                                     Ok(flags) => flags,
                                     Err(e) => {
+                                        let code = runtime_error_code(&e);
                                         self.last_error = Some(e);
-                                        return Err(ERR_RUNTIME);
+                                        return Err(code);
                                     }
                                 };
                             }
@@ -1133,8 +1543,9 @@ impl VdomEngine {
                                 ) {
                                     Ok(v) => v,
                                     Err(e) if is_fatal_view_error(&e) => {
+                                        let code = runtime_error_code(&e);
                                         self.last_error = Some(e);
-                                        return Err(ERR_RUNTIME);
+                                        return Err(code);
                                     }
                                     Err(_) => Value::Null,
                                 };
@@ -1147,13 +1558,15 @@ impl VdomEngine {
                                 (!scope_tag.is_empty()).then_some(scope_tag.as_str()),
                             );
                             if let Some(err) = vm.take_last_error() {
+                                let code = runtime_error_code(&err);
                                 self.last_error = Some(err);
-                                return Err(ERR_RUNTIME);
+                                return Err(code);
                             }
                             vm.flush_all_resources();
                             if let Some(err) = vm.take_last_error() {
+                                let code = runtime_error_code(&err);
                                 self.last_error = Some(err);
-                                return Err(ERR_RUNTIME);
+                                return Err(code);
                             }
                         }
                     }
@@ -1178,12 +1591,15 @@ impl VdomEngine {
                 }
                 vm.dispatch_drag_drop(src.actor_idx, &src.interaction, src.value, dst.value);
                 if let Some(err) = vm.take_last_error() {
+                    let code = runtime_error_code(&err);
                     self.last_error = Some(err);
-                    return Err(ERR_RUNTIME);
+                    return Err(code);
                 }
             }
         }
-        let patches = self.try_render_dirty(vm).map_err(|_| ERR_RUNTIME)?;
+        let patches = self
+            .try_render_dirty(vm)
+            .map_err(|e| runtime_error_code(&e))?;
         Ok((policy_flags, patches))
     }
 

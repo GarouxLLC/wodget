@@ -31,9 +31,11 @@
     "retire_actor_preserves_other_actors",
     "cancel_is_one_shot_and_blocks_delivery",
     "route_store_write",
+    "route_store_write_batch",
     "route_invalidation",
     "reset_drain_passes",
     "store_write_zero_reverse_channel",
+    "store_write_batch_zero_reverse_channel",
     "check_relay_table_covered",
     "admitted_broker_relays_subset_of_flow_graph",
     "check_store_grants_covered",
@@ -146,6 +148,30 @@
       "file": "relay.rs",
       "needle": "|| !live_actors[write.writer_actor]",
       "replacement": "|| false"
+    },
+    {
+      "name": "relay-batch-mutate-before-preflight",
+      "file": "relay.rs",
+      "needle": "        // Zero-mutation preflight over every write in the batch.\n        let mut k: usize = 0;",
+      "replacement": "        // Zero-mutation preflight over every write in the batch.\n        if self.relay_passes < self.max_relay_passes {\n            self.relay_passes += 1;\n        }\n        let mut k: usize = 0;"
+    },
+    {
+      "name": "relay-batch-budget-check",
+      "file": "relay.rs",
+      "needle": "        if batch_len == 0\n            || batch_len > self.max_relay_passes - self.relay_passes\n            || batch_len > usize::MAX - self.relay_seq",
+      "replacement": "        if batch_len == 0\n            || false\n            || batch_len > usize::MAX - self.relay_seq"
+    },
+    {
+      "name": "relay-batch-seq-overflow",
+      "file": "relay.rs",
+      "needle": "        if batch_len == 0\n            || batch_len > self.max_relay_passes - self.relay_passes\n            || batch_len > usize::MAX - self.relay_seq",
+      "replacement": "        if batch_len == 0\n            || batch_len > self.max_relay_passes - self.relay_passes\n            || false"
+    },
+    {
+      "name": "relay-batch-mixed-writer",
+      "file": "relay.rs",
+      "needle": "            if w.writer_actor != writer_actor\n                || declared_slot >= declared_writes.len()",
+      "replacement": "            if false\n                || declared_slot >= declared_writes.len()"
     },
     {
       "name": "relay-invalidation-late-allowed",

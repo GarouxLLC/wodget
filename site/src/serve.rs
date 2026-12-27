@@ -183,6 +183,10 @@ mod tests {
     #[test]
     fn content_types_cover_wasm_bundle_assets() {
         assert_eq!(
+            content_type(Path::new("actor-0.wir")),
+            "application/octet-stream"
+        );
+        assert_eq!(
             content_type(Path::new("app.wir")),
             "application/octet-stream"
         );

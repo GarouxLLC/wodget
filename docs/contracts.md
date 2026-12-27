@@ -547,7 +547,23 @@ admission, including denying `print_page`):
     `actor_hydrate_prepare()` → `actor_deliver_response` /
     `actor_deliver_tagged_response` / `actor_deliver_error` → `actor_hydrate()`,
     and falls back cleanly to fresh CSR `actor_mount()` on any
-    `HydrationMismatchError` (`stats.hydrated` / `stats.hydrationFallback`).
+    `HydrationMismatchError` (`stats.hydrated` / `stats.hydrationFallback`)
+    in the default profile.
+    A host opting into `mount(root, {confirmReplay})` requires hydration
+    (across both single-actor Option A and per-actor Option B bundles).
+    On successful actor delivery and DOM binding the runtime synchronously
+    calls this function once with a frozen v1 receipt containing `prefix`,
+    ordered `consumed` rows (including actor-delivered `store_update` rows
+    in Option B) and the number of `pending` effects. Only an explicit
+    return value of `true` permits dispatch. Any mismatch, stale context,
+    missing SSR document, or unavailable hydration fails the mount without
+    CSR fallback. The trusted host checks every row and must keep providers
+    inactive until the mount succeeds. Receipts contain request data and
+    must stay local to the document. An async SSR host can observe exact
+    escaped replay script text via `AsyncSsrOutput::replay_batch` (invoked
+    before chunk writes for both Option A replay chunks and Option B
+    per-actor replay scripts). Discard observations on cancellation or
+    error.
   - *Embedded streaming host (`crates/wodget-ssr/`), server-side credential
     injection, contract-keyed trusted capabilities, async streaming,
     `PreparedBundle`, resource admission, and portable WASM providers:*
@@ -1077,14 +1093,41 @@ Wasmtime, or production-security claim follows:
 
 ## STAGE-4-OPTION-B-RUNTIME
 
-Stage 4 implements the Option B per-actor isolated WebAssembly runtime rollout,
-bounded cross-actor `B06`/`B07` relay routing through the Verus-verified
-`CheckedRelayRouter` (`AI-05`/`AI-06`), per-actor SSR streaming + boundary
-replay (`data-wodget-replay="a{r}"`), and the differential oracle suite (with
-`WasmEmitOptions::per_actor_isolation = false` as the backwards-compatible
-default during rollout; all guarantees remain conditional on `W-A1..W-A5`):
+Stage 4 / 4.5 implements and enables by default the Option B per-actor isolated
+WebAssembly runtime, bounded cross-actor `B06`/`B07` relay routing through the
+Verus-verified `CheckedRelayRouter` (`AI-05`/`AI-06`), per-actor SSR streaming +
+prerendering + boundary replay (`data-wodget-replay="a{r}"`), and the
+differential oracle suite (`WasmEmitOptions::per_actor_isolation = true` is the
+Stage 4.5 default across API and CLI, with explicit `--no-per-actor-isolation` /
+`per_actor_isolation: false` opt-out retaining backwards-compatible shared-VM
+emission; all guarantees remain conditional on `W-A1..W-A5`):
 
-- **Per-actor WIR slicing & isolated actor ABI (`src/backends/wasm/{ir_encode,manifest,bundle,mod}.rs`, `crates/actor-wasm-runtime/`):**
+- **Per-actor WIR slicing, runtime catalog & isolated actor ABI (`src/backends/wasm/{ir_encode,manifest,bundle,mod}.rs`, `crates/actor-wasm-runtime/`, `crates/wodget-wasm/`, `src/server.rs`, `site/`):**
+  - `WasmManifest.actor_isolation` records the explicit mode (`per_actor`,
+    `shared`, or `not_applicable` for zero-actor bundles; kept independent of
+    `fetch_profile`, `runtime_profile`, and `flow_contract`). In `per_actor`
+    mode (the Stage 4.5 default across API, CLI, and browser compiler
+    `crates/wodget-wasm/`), aggregate `app.wir` encoding is skipped completely
+    (`WasmBundle.app_wir = None`, `manifest.runtime.wir = None`, no `app.wir`
+    artifact or preload), WIR version and value profile are derived and
+    cross-checked across actual `actor-{0..N-1}.wir` slice headers
+    (`WASM_SLICE_HEADER` on mismatch), and `WasmBundle::write_to` cleans stale
+    compiler-owned `app.wir` / `actor-*.wir` files while preserving unrelated
+    files. Explicit opt-out (`per_actor_isolation = false` /
+    `--no-per-actor-isolation`) emits `app.wir` plus one structured
+    `WASM_SHARED_ACTOR_VM` warning; value-bearing or conflicting flags and
+    non-WASM/discover uses are rejected fail-closed.
+  - Runtime provisioning (`--runtime-dir` or versioned `RuntimeCatalog` /
+    `RuntimeCatalog::builtin()`) binds every `actor_modules[i].sha256` and
+    distinct runtime artifact entry to a real 64-hex SHA-256 digest (supporting
+    compatible full-over-core fallback with consistent URL + digest updates,
+    failing closed with `WASM_RUNTIME_MISSING` / `WASM_RUNTIME_INVALID` /
+    `WASM_RUNTIME_PIN_CONFLICT`, and never emitting empty hashes or implicitly
+    downgrading to shared mode). Local serving (`src/server.rs`), `wodget-ssr`
+    (`http.rs`, `stream.rs`, `async_stream.rs`, `prerender_route`), and the
+    `site/` builder + playground enumerate manifest-declared portable `.wir`
+    slices and actor-indexed prerendered replay envelopes without requiring
+    `app.wir`.
   - `encode_actor_slice` / `slice_program_for_actor` emit single-actor `WIR1`
     v12 slices (`actor-{i}.wir`) containing only Actor `i`'s state, views,
     resources, actions, reachable functions/scalars, and read stores/operations
@@ -1100,15 +1143,28 @@ default during rollout; all guarantees remain conditional on `W-A1..W-A5`):
   - `actor-wasm-runtime` preserves `ABI_VERSION = 1` and adds additive C-ABI
     exports (`actor_set_isolated_actor`, `actor_load_program_for_actor`,
     `actor_deliver_store_update`, `actor_deliver_store_update_batch`,
-    `actor_deliver_invalidation`) plus outbound relay intent tags
-    (`EFFECT_RELAY_STORE = 0x04` carrying `capability`,
-    `EFFECT_RELAY_INVALIDATE = 0x05`). Inbound batch and single deliveries
+    `actor_deliver_invalidation`), explicit monotonic non-wrapping transaction
+    identities (`tx_counter: u32`, fail-closed `ERR_LIMIT_EXCEEDED` at
+    `u32::MAX`) with deterministic boundaries at synchronous turn completion,
+    `Stmt::Await` suspension, continuation resumption, rollback, and nested
+    synchronous actions, and versioned outbound relay intent tags
+    (`EFFECT_RELAY_STORE_TX = 0x06` carrying `(actor_idx, tx_id, capability,
+    store, field, value_json)` for `tx_id > 0`, preserving backwards-compatible
+    `EFFECT_RELAY_STORE = 0x04` for legacy `tx_id = 0`, plus
+    `EFFECT_RELAY_INVALIDATE = 0x05`). Repeated writes to one `(store, field)`
+    within one transaction preserve ordered last-write-wins semantics before a
+    single recipient reconciliation. Inbound batch and single deliveries
     validate store read grants, monotonic `relay_seq` (with hydration-to-live
     epoch reset), exact per-field `TypeSpec` schemas via
     `parse_and_validate_json_with_profile`, and isolated `actor_idx` ownership
-    on `actor_doc_call`, committing multi-field batches atomically in one
-    transaction and reconciling resources/rendering once per recipient with zero
-    echo loop.
+    on `actor_doc_call`, using delta journals (`run_store_update_transactional`
+    with `StoreBatchJournal`, `ResourceFlushJournal`, and `precheck_staged_commit`,
+    falling back to a bounded commit snapshot only for `on:observe`, dead-scope
+    pruning, or near-`u32::MAX` ID headroom) to commit multi-field batches
+    atomically within each recipient with zero echo loop. Note that atomicity
+    applies per recipient actor instance; simultaneous cross-instance
+    visibility across independent WASM linear memories is not claimed without a
+    distributed commit protocol.
 - **Stateful `CheckedRelayRouter` Broker ABI (`crates/fetch-broker-wasm/`):**
   - Preserves `ABI_VERSION = 1` and adds additive C-ABI exports backed by
     unmodified `actor_broker_checked::relay::CheckedRelayRouter`
@@ -1116,35 +1172,56 @@ default during rollout; all guarantees remain conditional on `W-A1..W-A5`):
     clearing any prior relay session on entry, `broker_begin_relay_drain`
     resetting only the per-drain `relay_passes` counter while preserving
     monotonic `relay_seq` and retired actors, `broker_retire_actor`,
-    `broker_route_store_write`, `broker_route_invalidation`), clearing
+    `broker_route_store_write`, `broker_route_store_write_batch` performing
+    zero-mutation preflight admission over single-writer transactions so
+    insufficient allowance or invalid grants consume zero broker state and
+    publish zero partial prefixes, and `broker_route_invalidation`), clearing
     `relay_session` on `broker_reset`, `broker_init`, and `Observation::Disposed`.
 - **Multi-instance browser shell & Option B SSR (`src/backends/wasm/dom_shell/`, `crates/wodget-ssr/`):**
-  - Compile-time admission enforces `MAX_RELAY_TABLE_LEN = 4096` and
-    `MAX_RELAY_INIT_WIRE_BYTES = 1 MiB` (`WASM_RELAY_BUDGET`) plus `O(E log E)`
-    `AI-06` coverage (`WASM_RELAY_AI06`), and tree-shakes Option B shell
-    machinery out of legacy single-VM bundles (`has_per_actor_isolation: false`).
+  - Compile-time admission pre-indexes readers by store and invalidations by
+    `(operation, when_tag)`, enforces `MAX_RELAY_TABLE_LEN = 4096` and
+    `MAX_RELAY_INIT_WIRE_BYTES = 1 MiB` (`WASM_RELAY_BUDGET`) incrementally
+    during construction BEFORE Cartesian expansion and BEFORE per-actor WIR
+    slice encoding, enforces `O(E log E)` `AI-06` coverage (`WASM_RELAY_AI06`),
+    exposes compatible lowered-graph reuse hooks, and tree-shakes Option B
+    shell machinery out of legacy single-VM bundles
+    (`has_per_actor_isolation: false`).
   - `dom-shell.mjs` compiles each distinct actor `.wasm` once (with strict
     64-hex SHA-256 digest checks on both `.wasm` and `.wir`), instantiates
     disjoint `aInst[0..N-1]` linear memories, partitions DOM state into
     per-actor `nodes`/`listeners`/`hostViews` Maps (`P7`), stamps physical
     `actorId = i + 1` on broker calls, suppresses replay-phase outbound relays
-    during `actor_hydrate_prepare()` (`P9`), releases completed one-shot
-    hydration effect metadata and post-hydration `.wir` buffers, isolates
-    single-actor `HydrationMismatchError` fallback (syncing live `B06` snapshots
-    in causal order with monotonic `storeRelaySeqOffset` before dispatching
-    deferred fallback effects), and runs a bounded FIFO live relay pump calling
-    `broker_begin_relay_drain` per drain and delivering contiguous store writes
-    atomically via `actor_deliver_store_update_batch` with exact `cap_ids` and
-    per-recipient fault retirement (`broker_retire_actor`, disposing host views
-    and active drags).
+    (`ek === 4` and `ek === 6`) during `actor_hydrate_prepare()` (`P9`),
+    enforces unified `MAX_ACTOR_REPLAY_STEPS = 1024` accounting across both
+    `store_updates` and `entries` while grouping atomic `relay_batch`/`tx_id`
+    batches, releases completed one-shot hydration effect metadata and
+    post-hydration `.wir` buffers, fails closed on isolated fallback snapshot
+    synchronization errors (`hydration_snapshot_sync` retiring only the failing
+    actor without advancing `storeRelaySeqOffset` or dispatching stale
+    effects), and runs a bounded FIFO live relay pump calling
+    `broker_begin_relay_drain` per drain, grouping outbound writes strictly by
+    `(actor, tx_id)`, admitting each transaction atomically through
+    `broker_route_store_write_batch`, retiring the writer (`relay_tx_denied`)
+    if propagation is denied so local state never silently diverges from peers,
+    and delivering admitted updates atomically per recipient via
+    `actor_deliver_store_update_batch` with per-recipient fault retirement.
   - `wodget-ssr` instantiates fresh per-request per-actor engines (`aInst[0..N-1]`)
-    for Option B bundles in both `stream_page` and `stream_page_async` (while
-    `prerender_route` fails closed with `Unsupported`), routes SSR `B06` writes
-    by exact `cap_id` through `CheckedRelayRouter` + `FM-08`
-    `admit_ssr_replay_store_entry`, enforces `max_ssr_replay_bytes` before
-    fan-out recording, and emits prefix-scoped per-actor replay scripts
-    (`data-wodget-replay="a{r}"`) containing only Actor `r`'s own external
-    deliveries and chronologically interleaved `kind: "store_update"` entries.
+    for Option B bundles across `stream_page`, `stream_page_async`,
+    `stream_page_prepared_async`, and `prerender_route` (which populates
+    isolated `PrerenderedPage::per_actor_replay_json` per actor with
+    `replay_json: None` and supports `history_watch` + atomic `B06` relays),
+    groups SSR `B06` writes strictly by `(writer_idx, tx_id)`, admits each
+    transaction atomically through `CheckedRelayRouter::route_store_write_batch`
+    (retiring the writer on denial with zero partial delivery or broker
+    consumption) + `FM-08` `admit_ssr_replay_store_entry`, shares `Arc<str>`
+    payloads and encodes borrowed `StoreUpdateRef` slices into a bounded
+    reusable `wire_scratch` buffer, enforces unified per-actor
+    (`MAX_ACTOR_REPLAY_STEPS = 1024`), aggregate (`MAX_SSR_REPLAY_STEPS =
+    16_384`), and exact HTML-script-escaped serialized byte limits (including
+    envelope framing, commas, and `store_revisions` deltas) BEFORE fan-out
+    delivery, and emits prefix-scoped per-actor replay scripts
+    (`data-wodget-replay="a{r}"`) with optional `tx_id` and `relay_batch`
+    grouping.
   - Differential parity and live Chromium E2E tests live in
     `crates/wodget-ssr/tests/option_b_differential.rs`.
 
@@ -1175,14 +1252,20 @@ only; no whole-compiler, whole-browser, or noninterference claim follows):
     `crates/flow-kernel-checked/`.
   - `src/flow_contract/analysis.rs` pre-indexes declarations and unions once in
     `Resolver::new`, interns the real admitted schema graph (`Record`, `List`,
-    `Option`, `Union`, primitives, with cycle-safe named-type memoization and
-    bijective segment-name interning reserving `OPTION_SOME_VARIANT = 1` for
-    `"some"`) into `flow_lower_checked::resolve::TypeTable`, stores real
-    `root_ty` IDs on every `PortEntry` and `RequestEntry` of the full
-    un-prefiltered `PlaceTable`, passes real encoded segment paths through
-    `resolve_source_endpoint` / `resolve_sink_endpoint` (and `walk_type_path`
-    for unseen endpoints), and consumes the returned `Seed.path` /
-    `SinkProbe.path` directly while preserving exact compiler diagnostics.
+    `Option`, `Union`, primitives, with cycle-safe named-type memoization,
+    `List`/`Option` slot deduplication, and bijective segment-name interning
+    reserving `OPTION_SOME_VARIANT = 1` for `"some"`) into
+    `flow_lower_checked::resolve::TypeTable` (with `max_depth =
+    crate::limits::flow_contract_path()`), stores real `root_ty` IDs on every
+    `PortEntry` and `RequestEntry` of the full un-prefiltered `PlaceTable`,
+    passes real encoded segment paths directly through `resolve_source_endpoint`
+    / `resolve_sink_endpoint` / `walk_type_path` (which traverse finite bounded
+    paths directly over recursive schemas using remaining path length with zero
+    per-walk heap allocations, exact actor seed/probe bijection, and justified
+    rejection witnesses), caches validated `(root_ty, path)` and node
+    resolutions within bounded per-analysis `BTreeMap`s, and consumes returned
+    paths directly while preserving distinct rejected, unseen, and unsupported
+    endpoint semantics.
   - **Confinement-inventory scope decision:** `crates/flow-lower-checked/` and
     `src/flow_contract/` are governed by `verification/flow-lower/gate.json`
     (immutable source snapshot + `verification/flow-lower/function-inventory.json`)

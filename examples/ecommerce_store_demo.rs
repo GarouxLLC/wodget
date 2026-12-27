@@ -1265,13 +1265,26 @@ fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
             state.bundle.app_css.as_bytes(),
             &[],
         ),
-        ("GET", "/app.wir") => write_response(
+        ("GET", "/app.wir") if state.bundle.app_wir.is_some() => write_response(
             &mut stream,
             "200 OK",
             "application/octet-stream",
-            &state.bundle.app_wir,
+            state.bundle.app_wir.as_deref().unwrap_or_default(),
             &[],
         ),
+        ("GET", p)
+            if p.starts_with("/actor-")
+                && p.ends_with(".wir")
+                && state.bundle.binary_files.contains_key(&p[1..]) =>
+        {
+            write_response(
+                &mut stream,
+                "200 OK",
+                "application/octet-stream",
+                &state.bundle.binary_files[&p[1..]],
+                &[],
+            )
+        }
         ("GET", "/actor_wasm_runtime.wasm") | ("GET", "/actor_wasm_runtime_core.wasm") => {
             write_response(
                 &mut stream,
@@ -1504,8 +1517,8 @@ fn main() -> io::Result<()> {
 
     println!("Northridge Field & Studio — Content-Heavy Wodget E-Commerce Store (WASM Target)");
     println!(
-        "  WASM compile:    {wasm_ms:.1} ms | app.wir={} B | app.css={} B | dom-shell.mjs={} B | app.js=0 B | ses.js=0 B",
-        bundle.app_wir.len(),
+        "  WASM compile:    {wasm_ms:.1} ms | wir={} B | app.css={} B | dom-shell.mjs={} B | app.js=0 B | ses.js=0 B",
+        bundle.total_wir_bytes(),
         bundle.app_css.len(),
         bundle.dom_shell_mjs.len()
     );

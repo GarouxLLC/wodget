@@ -36,7 +36,8 @@ use std::{
     time::Duration,
 };
 use wodget::{
-    fixture::Fixture, providers::wire_fixture::Store as WireFixtureStore, web::ApplicationBase,
+    fixture::Fixture, providers::wire_fixture::Store as WireFixtureStore, wasm::ActorIsolationMode,
+    web::ApplicationBase,
 };
 
 /// HTTP/1.1 `Transfer-Encoding: chunked` framing writer.
@@ -476,6 +477,7 @@ struct ServerState {
     page_options: SsrPageOptions,
     credential_mode: SsrCredentialMode,
     resource_admission: SsrResourceAdmission,
+    requested_paths: Option<Arc<Mutex<Vec<String>>>>,
 }
 
 /// Handle to a background loopback SSR server started via [`spawn_ssr_server`].
@@ -483,6 +485,7 @@ pub struct RunningSsrServer {
     port: u16,
     stop: Arc<AtomicBool>,
     accept_thread: Option<JoinHandle<()>>,
+    requested_paths: Arc<Mutex<Vec<String>>>,
 }
 
 impl RunningSsrServer {
@@ -494,6 +497,15 @@ impl RunningSsrServer {
     /// Returns the canonical loopback origin (`http://127.0.0.1:{port}`).
     pub fn origin(&self) -> String {
         format!("http://127.0.0.1:{}", self.port)
+    }
+
+    /// Returns a snapshot of every HTTP request path received by this server
+    /// (ordered chronologically, e.g. `["/", "/manifest.json", "/actor-0.wir"]`).
+    pub fn requested_paths(&self) -> Vec<String> {
+        match self.requested_paths.lock() {
+            Ok(g) => g.clone(),
+            Err(e) => e.into_inner().clone(),
+        }
     }
 
     /// Signals the accept loop to stop and joins its thread.
@@ -516,6 +528,7 @@ fn build_server_state(
     bundle: Arc<SsrBundle>,
     port: u16,
     config: SsrHttpServerConfig,
+    requested_paths: Option<Arc<Mutex<Vec<String>>>>,
 ) -> io::Result<Arc<ServerState>> {
     bundle.validate_http_runnable()?;
     validate_manifest_portable_paths(&bundle.manifest)?;
@@ -548,6 +561,7 @@ fn build_server_state(
         page_options: config.page_options,
         credential_mode: config.credential_mode,
         resource_admission: config.resource_admission,
+        requested_paths,
     }))
 }
 
@@ -559,7 +573,7 @@ pub fn serve_blocking(
     options: impl Into<SsrHttpServerConfig>,
 ) -> io::Result<()> {
     let port = listener.local_addr()?.port();
-    let state = build_server_state(bundle, port, options.into())?;
+    let state = build_server_state(bundle, port, options.into(), None)?;
     let (tx, rx) = mpsc::sync_channel::<TcpStream>(32);
     let rx = Arc::new(Mutex::new(rx));
     for _ in 0..8 {
@@ -605,7 +619,13 @@ pub fn spawn_ssr_server(
 ) -> io::Result<RunningSsrServer> {
     let port = listener.local_addr()?.port();
     listener.set_nonblocking(true)?;
-    let state = build_server_state(bundle, port, options.into())?;
+    let requested_paths = Arc::new(Mutex::new(Vec::new()));
+    let state = build_server_state(
+        bundle,
+        port,
+        options.into(),
+        Some(Arc::clone(&requested_paths)),
+    )?;
     let stop = Arc::new(AtomicBool::new(false));
     let stop_accept = Arc::clone(&stop);
 
@@ -658,6 +678,7 @@ pub fn spawn_ssr_server(
         port,
         stop,
         accept_thread: Some(accept_thread),
+        requested_paths,
     })
 }
 
@@ -671,7 +692,7 @@ pub fn handle_http_bytes<R: Read, W: Write>(
     reader: &mut R,
     writer: &mut W,
 ) -> io::Result<()> {
-    let state = build_server_state(bundle, port, options.into())?;
+    let state = build_server_state(bundle, port, options.into(), None)?;
     handle_http_io(reader, writer, &state)
 }
 
@@ -750,6 +771,12 @@ fn handle_http_io<R: Read, W: Write>(
     let is_head = method == "HEAD";
     let target = parts.next().unwrap_or_default();
     let (raw_path, raw_query) = target.split_once('?').unwrap_or((target, ""));
+    if let Some(log) = &state.requested_paths
+        && let Ok(mut guard) = log.lock()
+        && guard.len() < 4096
+    {
+        guard.push(raw_path.to_owned());
+    }
 
     let headers: Vec<(String, &str)> = lines
         .filter_map(|line| line.split_once(':'))
@@ -933,14 +960,19 @@ fn handle_http_io<R: Read, W: Write>(
                         .get(wir_rel)
                         .map(|a| a.bytes.as_slice())
                         .or_else(|| {
-                            state
-                                .bundle
-                                .manifest
-                                .runtime
-                                .wir
-                                .as_deref()
-                                .filter(|w| clean_rel_ref(w) == wir_rel)
-                                .and_then(|_| state.bundle.wir_bytes.as_deref())
+                            (state.bundle.manifest.actor_isolation
+                                != Some(ActorIsolationMode::PerActor))
+                            .then(|| {
+                                state
+                                    .bundle
+                                    .manifest
+                                    .runtime
+                                    .wir
+                                    .as_deref()
+                                    .filter(|w| clean_rel_ref(w) == wir_rel)
+                                    .and_then(|_| state.bundle.wir_bytes.as_deref())
+                            })
+                            .flatten()
                         });
                     if let Some(bytes) = bytes_opt {
                         send_response(
@@ -968,9 +1000,12 @@ fn handle_http_io<R: Read, W: Write>(
             }
         }
 
-        // Static manifest-declared assets
+        // Static manifest-declared assets (never serve undeclared `.wir` files here;
+        // `.wir` paths are strictly allowlisted via `manifest.runtime.actor_modules`
+        // or `manifest.runtime.wir`).
         if let Some(asset) = rel_path
             .strip_prefix('/')
+            .filter(|p| !p.ends_with(".wir"))
             .and_then(|p| state.bundle.assets.get(p))
         {
             send_response(
@@ -1025,12 +1060,16 @@ fn handle_http_io<R: Read, W: Write>(
             .map(clean_rel_ref)
             .filter(|s| !s.is_empty())
             .unwrap_or("stream-swap.mjs");
-        let wir_rel = runtime
-            .wir
-            .as_deref()
-            .map(clean_rel_ref)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("app.wir");
+        let wir_rel = (state.bundle.manifest.actor_isolation != Some(ActorIsolationMode::PerActor)
+            && state.bundle.manifest.actor_isolation != Some(ActorIsolationMode::NotApplicable))
+        .then(|| {
+            runtime
+                .wir
+                .as_deref()
+                .map(clean_rel_ref)
+                .filter(|s| !s.is_empty())
+        })
+        .flatten();
         let css_rel = clean_rel_ref(if runtime.css.is_empty() {
             "app.css"
         } else {
@@ -1073,7 +1112,9 @@ fn handle_http_io<R: Read, W: Write>(
             }
             return Ok(true);
         }
-        if rel_no_slash == wir_rel {
+        if let Some(wir_rel) = wir_rel
+            && rel_no_slash == wir_rel
+        {
             if let Some(wir) = &state.bundle.wir_bytes {
                 send_response(
                     writer,

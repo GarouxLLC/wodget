@@ -137,3 +137,28 @@ mutations):
      `r.body_sha256`, and `r.headers` values across broker and fallback paths,
      skipping unmatchable malformed headers and returning canonical broker-derived
      `verdict`/`evalTag`/`settledOutcome` consumed consistently by all callers.
+
+## Round 5 Atomic B06 Store-Write Transaction Admission (2026-12-26)
+
+Added Verus-verified atomic B06 store-write batch admission (`A1 & A4 Broker Plane`)
+to `crates/actor-broker-checked/src/relay.rs` and wired the versioned WASM C-ABI
+export `broker_route_store_write_batch` plus shared Rust wire/in-process helpers in
+`crates/fetch-broker-wasm/`:
+
+- **`RelayRouter::route_store_write_batch` (`AI-05`)**: Enforces full zero-mutation
+  preflight (non-empty batch, checked `writes.len() <= max_relay_passes - relay_passes`,
+  checked `writes.len() <= usize::MAX - relay_seq`, `live_actors.len() == actor_count`,
+  live uniform `writer_actor` across all entries, and per-entry dual-grant match)
+  before atomically advancing `relay_seq` and `relay_passes` by `writes.len()` and
+  routing every write to sorted live approved recipients. Proves zero broker state
+  consumption on `None` and zero reverse-channel dependence via
+  `store_write_batch_zero_reverse_channel`.
+- **`CheckedRelayRouter::route_store_write_batch` (`AI-06`)**: Proves
+  `flow_graph_relays` coverage for every `(write, recipient)` edge across the entire
+  admitted batch while preserving existing `route_store_write` and
+  `reset_drain_passes` untouched.
+- **Negative controls & gate**: Added 4 executable negative-control mutations in
+  `verification/actor-isolation/gate.json` (`relay-batch-mutate-before-preflight`,
+  `relay-batch-budget-check`, `relay-batch-seq-overflow`,
+  `relay-batch-mixed-writer`) and verified the full `--target actor-isolation` gate
+  (224 verified Verus obligations, 30 negative mutations).

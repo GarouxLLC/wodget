@@ -245,7 +245,7 @@ fn read_wir_header(wir: &[u8]) -> (u32, Option<u8>, Vec<String>) {
     assert_eq!(&wir[..4], WIR_MAGIC, "bad WIR magic");
     let version = u32::from_le_bytes(wir[4..8].try_into().unwrap());
     let mut pos = 8;
-    let profile_byte = if version == WIR_PROFILE_VERSION || version == WIR_CONV_VERSION {
+    let profile_byte = if version >= WIR_PROFILE_VERSION {
         let b = wir[pos];
         pos += 1;
         Some(b)
@@ -1276,8 +1276,12 @@ fn module_linking_generic_specialization_and_formatter_roundtrip() {
         assert!(scalars.contains_key("Rounding"));
 
         let wasm_bundle = wodget::wasm::emit(&checked).expect("WASM emit for linked module");
-        let (ver, _, strings) = read_wir_header(&wasm_bundle.app_wir);
-        assert_eq!(ver, WIR_CONV_VERSION);
+        let slice0 = wasm_bundle
+            .binary_files
+            .get("actor-0.wir")
+            .expect("per-actor slice actor-0.wir");
+        let (ver, _, strings) = read_wir_header(slice0);
+        assert_eq!(ver, wodget::wasm::ir_encode::WIR_STORE_SCHEMA_VERSION);
         assert!(strings.iter().any(|s| s.starts_with("$decode_json:")));
         assert!(strings.iter().any(|s| s.starts_with("$encode_json:")));
     }
@@ -1292,8 +1296,12 @@ fn module_linking_generic_specialization_and_formatter_roundtrip() {
     let app_js = js_artifacts.files.get("app.js").unwrap();
     parse_js_clean(app_js);
     let wasm_bundle = wodget::wasm::emit(&checked).expect("WASM emit for generic module");
-    let (ver, _, strings) = read_wir_header(&wasm_bundle.app_wir);
-    assert_eq!(ver, WIR_CONV_VERSION);
+    let slice0 = wasm_bundle
+        .binary_files
+        .get("actor-0.wir")
+        .expect("per-actor slice actor-0.wir");
+    let (ver, _, strings) = read_wir_header(slice0);
+    assert_eq!(ver, wodget::wasm::ir_encode::WIR_STORE_SCHEMA_VERSION);
     assert!(strings.iter().any(|s| s.starts_with("$decode_json:")));
     assert!(strings.iter().any(|s| s.starts_with("$encode_json:")));
 
@@ -1346,14 +1354,12 @@ fn backwards_compat_ir_schema_and_wir_version_gating() {
     let plain_schema = ir_schema_version(&web::emit(&checked_plain));
     assert_eq!(plain_schema, SCHEMA_VERSION);
     assert!(plain_schema < CONVERSION_SCHEMA_VERSION);
-    let bundle_plain = compile_wasm(
-        plain_app,
-        &pol_plain,
-        Profile::Legacy,
-        &WasmEmitOptions::default(),
-    )
-    .unwrap();
-    let (ver_plain, _, _) = read_wir_header(&bundle_plain.app_wir);
+    let shared_opts = WasmEmitOptions {
+        per_actor_isolation: false,
+        ..WasmEmitOptions::default()
+    };
+    let bundle_plain = compile_wasm(plain_app, &pol_plain, Profile::Legacy, &shared_opts).unwrap();
+    let (ver_plain, _, _) = read_wir_header(bundle_plain.app_wir.as_deref().unwrap());
     assert_eq!(ver_plain, WIR_VERSION, "plain app must stay WIR v7");
 
     // B. App using Tier 1-2 conversions WITHOUT JSON or TZ zone tables bumps IR to 58,
@@ -1380,14 +1386,8 @@ fn backwards_compat_ir_schema_and_wir_version_gating() {
         ir_schema_version(&web::emit(&checked_t12)),
         CONVERSION_SCHEMA_VERSION
     );
-    let bundle_t12 = compile_wasm(
-        tier12_no_v9,
-        &pol_t12,
-        Profile::Legacy,
-        &WasmEmitOptions::default(),
-    )
-    .unwrap();
-    let (ver_t12, _, _) = read_wir_header(&bundle_t12.app_wir);
+    let bundle_t12 = compile_wasm(tier12_no_v9, &pol_t12, Profile::Legacy, &shared_opts).unwrap();
+    let (ver_t12, _, _) = read_wir_header(bundle_t12.app_wir.as_deref().unwrap());
     assert_eq!(
         ver_t12, WIR_VERSION,
         "conversions without type_table or zone_tables must stay WIR v7"
@@ -1411,14 +1411,8 @@ fn backwards_compat_ir_schema_and_wir_version_gating() {
         ir_schema_version(&web::emit(&checked_jv9)),
         CONVERSION_SCHEMA_VERSION
     );
-    let bundle_jv9 = compile_wasm(
-        json_v9,
-        &pol_jv9,
-        Profile::Legacy,
-        &WasmEmitOptions::default(),
-    )
-    .unwrap();
-    let (ver_jv9, _, _) = read_wir_header(&bundle_jv9.app_wir);
+    let bundle_jv9 = compile_wasm(json_v9, &pol_jv9, Profile::Legacy, &shared_opts).unwrap();
+    let (ver_jv9, _, _) = read_wir_header(bundle_jv9.app_wir.as_deref().unwrap());
     assert_eq!(ver_jv9, WIR_CONV_VERSION, "decode_json must emit WIR v9");
 
     // D. App using Day::from_instant with configured IANA zone bumps IR to 58 AND WIR to v9!
@@ -1439,9 +1433,8 @@ fn backwards_compat_ir_schema_and_wir_version_gating() {
         ir_schema_version(&web::emit(&checked_tz)),
         CONVERSION_SCHEMA_VERSION
     );
-    let bundle_tz =
-        compile_wasm(tz_v9, &pol_tz, Profile::Uix1, &WasmEmitOptions::default()).unwrap();
-    let (ver_tz, _, strings_tz) = read_wir_header(&bundle_tz.app_wir);
+    let bundle_tz = compile_wasm(tz_v9, &pol_tz, Profile::Uix1, &shared_opts).unwrap();
+    let (ver_tz, _, strings_tz) = read_wir_header(bundle_tz.app_wir.as_deref().unwrap());
     assert_eq!(
         ver_tz, WIR_CONV_VERSION,
         "zone-aware date/instant conversion with zone tables must emit WIR v9"
@@ -1934,10 +1927,18 @@ fn cross_runtime_comprehensive_app_js_and_wasm_parity() {
     );
 
     // 2. WASM bundle emission + WIR v9 binary header & string table verification
-    let wasm_bundle = compile_wasm(&source, &policy, Profile::Uix1, &WasmEmitOptions::default())
-        .expect("compile_wasm parity app");
+    let wasm_bundle = compile_wasm(
+        &source,
+        &policy,
+        Profile::Uix1,
+        &WasmEmitOptions {
+            per_actor_isolation: false,
+            ..WasmEmitOptions::default()
+        },
+    )
+    .expect("compile_wasm parity app");
     assert!(wasm_bundle.dom_shell_mjs.len() > 100);
-    let (wir_ver, _, strings) = read_wir_header(&wasm_bundle.app_wir);
+    let (wir_ver, _, strings) = read_wir_header(wasm_bundle.app_wir.as_deref().unwrap());
     assert_eq!(wir_ver, WIR_CONV_VERSION, "expected WIR v9");
     for expected_op in [
         "$parse_number",
@@ -2231,10 +2232,13 @@ fn wir_encodes_date_parts_canonical_field_order_and_builtin_rounding_scalar() {
         source,
         &policy,
         Profile::Legacy,
-        &WasmEmitOptions::default(),
+        &WasmEmitOptions {
+            per_actor_isolation: false,
+            ..WasmEmitOptions::default()
+        },
     )
     .expect("compile_wasm with DateParts + Rounding in web-legacy");
-    let (ver, _, strings) = read_wir_header(&bundle.app_wir);
+    let (ver, _, strings) = read_wir_header(bundle.app_wir.as_deref().unwrap());
     assert_eq!(ver, WIR_CONV_VERSION);
     assert!(
         strings.iter().any(|s| s == "Rounding"),
@@ -2352,9 +2356,18 @@ fn wir_section1_retains_fallback_rounding_scalar_on_parse_call() {
     let program = parser::parse(source).expect("parse Rounding(\"bogus\") app");
     let policy = empty_policy(&program);
     for profile in [Profile::Legacy, Profile::Uix1] {
-        let bundle = compile_wasm(source, &policy, profile, &WasmEmitOptions::default())
-            .unwrap_or_else(|e| panic!("compile_wasm Rounding(\"bogus\") in {profile:?}: {e}"));
-        let (_, _, section1_scalars) = read_wir_section1_scalars(&bundle.app_wir);
+        let bundle = compile_wasm(
+            source,
+            &policy,
+            profile,
+            &WasmEmitOptions {
+                per_actor_isolation: false,
+                ..WasmEmitOptions::default()
+            },
+        )
+        .unwrap_or_else(|e| panic!("compile_wasm Rounding(\"bogus\") in {profile:?}: {e}"));
+        let (_, _, section1_scalars) =
+            read_wir_section1_scalars(bundle.app_wir.as_deref().unwrap());
         assert!(
             section1_scalars.iter().any(|s| s == "Rounding"),
             "WIR section 1 scalars must include Rounding for Rounding(\"bogus\") in {profile:?}; got {section1_scalars:?}"
@@ -2719,9 +2732,9 @@ fn wasm_schema_traversal_is_linear_and_shared_dags_encode_by_reference() {
     )
     .expect("6-level shared-DAG query must compile cleanly via TypeSpec::Ref");
     assert!(
-        bundle_q6.app_wir.len() < 4096,
+        bundle_q6.total_wir_bytes() < 4096,
         "shared-DAG query should encode compactly via TypeSpec::Ref, got {} bytes",
-        bundle_q6.app_wir.len()
+        bundle_q6.total_wir_bytes()
     );
 
     // 2) 15-level x 5-ref app with no conversions referencing L15 must encode WIR swiftly.
@@ -2745,7 +2758,7 @@ fn wasm_schema_traversal_is_linear_and_shared_dags_encode_by_reference() {
         &WasmEmitOptions::default(),
     )
     .expect("SharedDagNoConv WIR encode must succeed linearly");
-    assert!(!bundle1.app_wir.is_empty());
+    assert!(bundle1.total_wir_bytes() > 0);
 
     // 3) 15-level x 5-ref app calling decode_json::<L15> must also compile compactly via
     //    WIR v9 TypeSpec::Ref rather than expanding 5^15 nodes or hitting an arbitrary cap.
@@ -2771,9 +2784,9 @@ fn wasm_schema_traversal_is_linear_and_shared_dags_encode_by_reference() {
     )
     .expect("15-level shared-DAG decode_json must compile compactly via TypeSpec::Ref");
     assert!(
-        bundle2.app_wir.len() < 4096,
+        bundle2.total_wir_bytes() < 4096,
         "15-level shared-DAG decode_json should encode compactly via TypeSpec::Ref, got {} bytes",
-        bundle2.app_wir.len()
+        bundle2.total_wir_bytes()
     );
 }
 
@@ -2795,10 +2808,14 @@ fn legacy_query_unsorted_record_preserves_wir_v7_declaration_field_order() {
         source,
         &policy,
         Profile::Legacy,
-        &WasmEmitOptions::default(),
+        &WasmEmitOptions {
+            per_actor_isolation: false,
+            ..WasmEmitOptions::default()
+        },
     )
     .expect("compile_wasm LegacyQueryFieldOrder");
-    let (ver, _, strings) = read_wir_header(&bundle.app_wir);
+    let wir = bundle.app_wir.as_deref().unwrap();
+    let (ver, _, strings) = read_wir_header(wir);
     assert_eq!(ver, 7, "legacy query without conversions must stay WIR v7");
     let idx_z = strings.iter().position(|s| s == "z").expect("z in WIR") as u32;
     let idx_a = strings.iter().position(|s| s == "a").expect("a in WIR") as u32;
@@ -2811,9 +2828,7 @@ fn legacy_query_unsorted_record_preserves_wir_v7_declaration_field_order() {
     legacy_rec_bytes.extend_from_slice(&idx_a.to_le_bytes());
     legacy_rec_bytes.push(5u8);
     assert!(
-        bundle
-            .app_wir
-            .windows(legacy_rec_bytes.len())
+        wir.windows(legacy_rec_bytes.len())
             .any(|w| w == legacy_rec_bytes.as_slice()),
         "legacy WIR v7 query output_type must preserve declaration field order (z before a)"
     );
@@ -2850,9 +2865,9 @@ fn shared_unit_variant_unions_switch_to_type_refs_and_stay_compact() {
     )
     .expect("compile_wasm SharedUnitUnion1100");
     assert!(
-        bundle_1100.app_wir.len() < 65_536,
+        bundle_1100.total_wir_bytes() < 65_536,
         "shared 1100-variant union must encode via TypeSpec::Ref (< 64 KiB), got {} bytes",
-        bundle_1100.app_wir.len()
+        bundle_1100.total_wir_bytes()
     );
 
     // Also verify smaller 8-variant union across a deeper shared DAG encodes compactly (< 4 KiB).
@@ -2876,9 +2891,9 @@ fn shared_unit_variant_unions_switch_to_type_refs_and_stay_compact() {
     let bundle_8 = compile_wasm(src_8, &pol_8, Profile::Legacy, &WasmEmitOptions::default())
         .expect("compile_wasm SharedUnitUnion8");
     assert!(
-        bundle_8.app_wir.len() < 4096,
+        bundle_8.total_wir_bytes() < 4096,
         "shared 8-variant union must encode via TypeSpec::Ref (< 4 KiB), got {} bytes",
-        bundle_8.app_wir.len()
+        bundle_8.total_wir_bytes()
     );
 }
 
@@ -2900,7 +2915,10 @@ fn wir_record_fields_are_sorted_to_match_classic_js_json_order() {
         source,
         &policy,
         Profile::Legacy,
-        &WasmEmitOptions::default(),
+        &WasmEmitOptions {
+            per_actor_isolation: false,
+            ..WasmEmitOptions::default()
+        },
     )
     .expect("compile_wasm RecordFieldOrder");
     let app_js = web::emit(&checked).files.remove("app.js").unwrap();
@@ -2909,7 +2927,8 @@ fn wir_record_fields_are_sorted_to_match_classic_js_json_order() {
         app_js.contains(r#""ZFirst":{"a":"text","z":"text"}"#),
         "Classic JS runtime schema emits sorted ZFirst fields"
     );
-    let (ver, _, strings) = read_wir_header(&bundle.app_wir);
+    let wir = bundle.app_wir.as_deref().unwrap();
+    let (ver, _, strings) = read_wir_header(wir);
     assert_eq!(ver, WIR_CONV_VERSION);
     let idx_a = strings.iter().position(|s| s == "a").expect("a in WIR") as u32;
     let idx_z = strings.iter().position(|s| s == "z").expect("z in WIR") as u32;
@@ -2922,9 +2941,7 @@ fn wir_record_fields_are_sorted_to_match_classic_js_json_order() {
     expected_rec_bytes.extend_from_slice(&idx_z.to_le_bytes());
     expected_rec_bytes.push(5u8);
     assert!(
-        bundle
-            .app_wir
-            .windows(expected_rec_bytes.len())
+        wir.windows(expected_rec_bytes.len())
             .any(|w| w == expected_rec_bytes.as_slice()),
         "WIR TypeSpec for ZFirst must emit fields in sorted order (a before z)"
     );
@@ -2973,57 +2990,48 @@ fn repeated_operation_schemas_deduplicate_across_program() {
         src
     };
 
+    let shared_opts = WasmEmitOptions {
+        per_actor_isolation: false,
+        ..WasmEmitOptions::default()
+    };
     // 11 levels × 600 queries (10 actors × 60 queries): triggers aggregate deduplication.
     let src_11 = build_source(11, 10, 60);
     let prog_11 = parser::parse(&src_11).expect("parse 11-level 600-query app");
     let pol_11 = empty_policy(&prog_11);
-    let bundle_11 = compile_wasm(
-        &src_11,
-        &pol_11,
-        Profile::Legacy,
-        &WasmEmitOptions::default(),
-    )
-    .expect("compile_wasm 11-level 600-query app");
-    let (ver_11, _, _) = read_wir_header(&bundle_11.app_wir);
+    let bundle_11 = compile_wasm(&src_11, &pol_11, Profile::Legacy, &shared_opts)
+        .expect("compile_wasm 11-level 600-query app");
+    let wir_11 = bundle_11.app_wir.as_deref().unwrap();
+    let (ver_11, _, _) = read_wir_header(wir_11);
     assert_eq!(
         ver_11, WIR_CONV_VERSION,
         "aggregate-deduplicated operations must emit WIR v9"
     );
     assert!(
-        bundle_11.app_wir.len() < 262_144,
+        wir_11.len() < 262_144,
         "600 queries sharing 11-level schema must stay compact (< 256 KiB), got {} bytes",
-        bundle_11.app_wir.len()
+        wir_11.len()
     );
 
     // 12 levels × 600 queries: comparable compact size (no size cliff between 11 and 12).
     let src_12 = build_source(12, 10, 60);
     let prog_12 = parser::parse(&src_12).expect("parse 12-level 600-query app");
     let pol_12 = empty_policy(&prog_12);
-    let bundle_12 = compile_wasm(
-        &src_12,
-        &pol_12,
-        Profile::Legacy,
-        &WasmEmitOptions::default(),
-    )
-    .expect("compile_wasm 12-level 600-query app");
+    let bundle_12 = compile_wasm(&src_12, &pol_12, Profile::Legacy, &shared_opts)
+        .expect("compile_wasm 12-level 600-query app");
+    let wir_12 = bundle_12.app_wir.as_deref().unwrap();
     assert!(
-        bundle_12.app_wir.len() < 262_144,
+        wir_12.len() < 262_144,
         "600 queries sharing 12-level schema must stay compact (< 256 KiB), got {} bytes",
-        bundle_12.app_wir.len()
+        wir_12.len()
     );
 
     // Small app with 4 queries sharing a 3-level schema fits inline -> stays legacy WIR v7.
     let src_small = build_source(3, 1, 4);
     let prog_small = parser::parse(&src_small).expect("parse small shared-schema app");
     let pol_small = empty_policy(&prog_small);
-    let bundle_small = compile_wasm(
-        &src_small,
-        &pol_small,
-        Profile::Legacy,
-        &WasmEmitOptions::default(),
-    )
-    .expect("compile_wasm small shared-schema app");
-    let (ver_small, _, _) = read_wir_header(&bundle_small.app_wir);
+    let bundle_small = compile_wasm(&src_small, &pol_small, Profile::Legacy, &shared_opts)
+        .expect("compile_wasm small shared-schema app");
+    let (ver_small, _, _) = read_wir_header(bundle_small.app_wir.as_deref().unwrap());
     assert_eq!(
         ver_small, WIR_VERSION,
         "small app fitting within aggregate inline budget must preserve legacy WIR v7"

@@ -2,13 +2,13 @@ use actor_wasm_runtime::{
     actor_capabilities_flags, actor_dispose, actor_hydrate, actor_hydrate_prepare, actor_input_ptr,
     actor_load_program, actor_mount_ssr, actor_output_len, actor_output_ptr, actor_set_ssr_context,
     ir_bin::{
-        Action, Actor, BIND_ELEMENT, BIND_EMPTY_TEXT, BIND_SVG, BIND_TEXT, BinaryOp, CAP_HYDRATE,
-        CAP_NEEDS_WIR, CAP_SSR_HTML, CONC_DROP, ERR_BAD_MAGIC, ERR_INVALID_TAG, ERR_TRAILING_BYTES,
-        ERR_TRUNCATED, ERR_UNINITIALIZED, EffectIntent, EventBinding, EventInput, EventPayload,
-        Expr, FieldBinding, LIFE_ACTOR, Node, OP_QUERY, OperationSpec, PatchOp, Program, PropValue,
-        Resource, SsrActorExternalOp, SsrChunk, SsrContext, SsrRouteOp, Stmt, StyleParam,
-        TelemetryStats, TypeSpec, decode_response_frame, decode_ssr_context, decode_ssr_frame,
-        decode_ssr_frame_with_profile,
+        Action, Actor, BIND_ELEMENT, BIND_EMPTY_TEXT, BIND_SVG, BIND_TEXT, BinaryOp,
+        CAP_DOC_ENGINE, CAP_HYDRATE, CAP_ISOLATED_BIND, CAP_NEEDS_WIR, CAP_SSR_HTML, CONC_DROP,
+        ERR_BAD_MAGIC, ERR_INVALID_TAG, ERR_TRAILING_BYTES, ERR_TRUNCATED, ERR_UNINITIALIZED,
+        EffectIntent, EventBinding, EventInput, EventPayload, Expr, FieldBinding, LIFE_ACTOR, Node,
+        OP_QUERY, OperationSpec, PatchOp, Program, PropValue, Resource, SsrActorExternalOp,
+        SsrChunk, SsrContext, SsrRouteOp, Stmt, StyleParam, TelemetryStats, TypeSpec,
+        decode_response_frame, decode_ssr_context, decode_ssr_frame, decode_ssr_frame_with_profile,
         encode::{
             encode_deliver_error, encode_deliver_response, encode_deliver_tagged_response,
             encode_event_input, encode_program, encode_response_frame, encode_ssr_context,
@@ -361,11 +361,18 @@ fn verify_hydration_binds_against_html(actor_htmls: &[(u32, &str, &str)], patche
 
 #[test]
 fn capabilities_and_wire_codecs_roundtrip_and_reject_malformed() {
-    assert_eq!(
-        actor_capabilities_flags(),
-        CAP_NEEDS_WIR | CAP_SSR_HTML | CAP_HYDRATE
-    );
-    assert_eq!(actor_capabilities_flags(), 0b111);
+    let base_caps = CAP_NEEDS_WIR | CAP_SSR_HTML | CAP_HYDRATE | CAP_ISOLATED_BIND;
+    #[cfg(feature = "doc-engine")]
+    {
+        assert_eq!(actor_capabilities_flags(), base_caps | CAP_DOC_ENGINE);
+        assert_eq!(actor_capabilities_flags(), 0b11111);
+    }
+    #[cfg(not(feature = "doc-engine"))]
+    {
+        let _ = CAP_DOC_ENGINE;
+        assert_eq!(actor_capabilities_flags(), base_caps);
+        assert_eq!(actor_capabilities_flags(), 0b10111);
+    }
 
     // SsrContext roundtrip.
     let ctx = SsrContext {
@@ -1536,10 +1543,8 @@ fn ssr_optgroup_comma_multiselect_and_legacy_form() {
 
 #[test]
 fn c_abi_ssr_and_hydrate_exports_smoke() {
-    assert_eq!(
-        actor_capabilities_flags(),
-        CAP_NEEDS_WIR | CAP_SSR_HTML | CAP_HYDRATE
-    );
+    let required_caps = CAP_NEEDS_WIR | CAP_SSR_HTML | CAP_HYDRATE | CAP_ISOLATED_BIND;
+    assert_eq!(actor_capabilities_flags() & required_caps, required_caps);
     let mut actor = empty_actor("cabi");
     actor.view = vec![elem(
         "div",

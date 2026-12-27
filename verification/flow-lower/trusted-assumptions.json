@@ -15,15 +15,21 @@
       "limitation": "A frontend type-checking or IR construction bug could misrepresent program structure prior to lowering."
     },
     "L-A2": {
-      "statement": "The Rust adapter connecting compiler typed IR and flow-contract sites to flow-lower-checked preserves node, expression, source, and sink identities without omission.",
+      "statement": "The Rust adapter connecting compiler typed IR and flow-contract sites to flow-lower-checked preserves node, expression, source, and sink identities without omission, and the FL-03 resolution adapter in src/flow_contract/analysis.rs maintains cache-key correctness, per-analysis immutable table lifetime, bijective path conversion (encode_path/decode_path), and cached/empty-path-probe seed and probe reconstruction equivalence with fresh uncached direct FL-03 calls.",
       "implementation": [
         "src/flow_contract/lower.rs",
         "src/flow_contract/analysis.rs",
         "src/flow_contract/sites.rs",
         "src/flow_contract/verified_bridge.rs"
       ],
-      "identity": "FL-03 runs as verified_shared_core over the real interned admitted schema TypeTable and full PlaceTable in src/flow_contract/analysis.rs; FL-01, FL-02, and FS-01 remain verified_reference_model pending production lowering correspondence with src/flow_contract/lower.rs and graph-model unification with crates/flow-kernel-checked/.",
-      "limitation": "Production lowering in src/flow_contract/lower.rs and schema/segment interning and conversion adapters in src/flow_contract/analysis.rs remain C1 Rust, not formally verified."
+      "identity": "FL-03 runs as verified_shared_core in src/flow_contract/analysis.rs via direct port_role calls and cache-miss calls to resolve_source_endpoint, resolve_sink_endpoint, and walk_type_path over the per-analysis immutable interned admitted schema TypeTable and full un-prefiltered PlaceTable, paired with bounded per-analysis BTreeMap caches (validated_paths keyed by (root_ty, encoded_path) and resolved_{source,sink,site,effect}_nodes capped at crate::limits::flow_contract_nodes()), empty-path PlaceTable probes on already-validated paths, unseen-endpoint walk_type_path checks, and Rust adapter Seed/(NodeId, Vec<Seg>) reconstruction; FL-01, FL-02, and FS-01 remain verified_reference_model pending production lowering correspondence with src/flow_contract/lower.rs and graph-model unification with crates/flow-kernel-checked/.",
+      "fl03_adapter_assumptions": {
+        "cache_key_correctness": "validated_paths is keyed by (root_ty, encoded_path) preserving each segment discriminant and interned ID; resolved_source_nodes is keyed by (cap_id, port_key), resolved_sink_nodes by cap_id, resolved_site_nodes by site_id, and resolved_effect_nodes by effect_id. Each per-analysis BTreeMap is capped at crate::limits::flow_contract_nodes().max(1) and bypasses caching via direct FL-03 calls once full.",
+        "table_lifetime": "TypeTable (with max_depth = crate::limits::flow_contract_path()) and the un-prefiltered PlaceTable are constructed once in Resolver::new and remain immutable for the sole lifetime of that per-analysis Resolver instance and its memo maps.",
+        "path_conversion": "SchemaInterner, Resolver::encode_path, and Resolver::decode_path maintain a bijective segment-name mapping (seg_name_to_id / id_to_seg_name) with OPTION_SOME_VARIANT == 1 reserved for \"some\" and UNKNOWN_SEG_ID == usize::MAX reserved for uninterned names that cannot match any interned field or variant; classify_walk_error maps WalkError to UnresolvedReason.",
+        "reconstruction_equivalence": "On memo hits (resolved_{source,sink,site,effect}_nodes), on cache-miss empty-path PlaceTable probes (probe_path = Vec::new() when validated_paths already holds Ok(()) for (root_ty, encoded_path)), and on unseen-endpoint or rejected-endpoint walk_type_path checks, Rust adapter reconstruction of Seed { node, path }, (NodeId, Vec<Seg>), and UnresolvedReason agrees identically with fresh uncached direct resolve_source_endpoint, resolve_sink_endpoint, and walk_type_path calls over the same TypeTable and PlaceTable."
+      },
+      "limitation": "Production lowering in src/flow_contract/lower.rs and the FL-03 adapter in src/flow_contract/analysis.rs — including schema/segment interning, encode_path/decode_path conversion, WalkError-to-UnresolvedReason classification, cache-key correctness across validated_paths and resolved_{source,sink,site,effect}_nodes, per-analysis immutable TypeTable/PlaceTable lifetime, empty-path PlaceTable probes, unseen-endpoint walk_type_path checks, and Seed/(NodeId, Vec<Seg>) reconstruction equivalence — remain unproved C1 Rust. The #[cfg(test)] cached-vs-uncached differential suite supplies C1 test evidence only and does not formally prove adapter equivalence."
     },
     "L-A3": {
       "statement": "Emitted WASM or JS runtime execution refines the abstract typed-IR operational semantics under W-A1..W-A5 or F-A1..F-A6.",
@@ -48,7 +54,7 @@
   "obligation_scope": {
     "FL-03": {
       "status": "verified_shared_core",
-      "statement": "Production src/flow_contract/analysis.rs delegates port_role, walk_type_path, resolve_source_endpoint, and resolve_sink_endpoint over the real interned admitted schema graph TypeTable and full un-prefiltered PlaceTable, consuming returned Seed.path and SinkProbe.path directly."
+      "statement": "Production src/flow_contract/analysis.rs calls verified port_role directly for capability endpoints and calls resolve_source_endpoint, resolve_sink_endpoint, and walk_type_path on cache misses over the single per-analysis immutable interned admitted schema graph TypeTable (including recursive and mutually recursive types, with no synthetic unrolling) and full un-prefiltered PlaceTable (with no PlaceTable cloning). Bounded per-analysis BTreeMap caches (validated_paths keyed by (root_ty, encoded_path) and resolved_{source,sink,site,effect}_nodes capped at crate::limits::flow_contract_nodes()), empty-path PlaceTable probes when a path is already validated, unseen-endpoint walk_type_path validation, encode_path/decode_path conversion, and Rust adapter Seed/(NodeId, Vec<Seg>) reconstruction are explicitly tracked as unproved adapter assumptions under L-A2."
     },
     "FL-01": {
       "status": "verified_reference_model",

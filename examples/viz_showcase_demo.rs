@@ -303,7 +303,7 @@ fn render_site_card(site: &CompiledSite) -> String {
         kicker = site.kicker,
         title = site.title,
         description = site.description,
-        wir = format_bytes(site.bundle.app_wir.len()),
+        wir = format_bytes(site.bundle.total_wir_bytes()),
         css = format_bytes(site.bundle.app_css.len()),
         classic_total = format_bytes(classic_total),
         classic_app = format_bytes(site.classic_app_js),
@@ -346,10 +346,10 @@ fn build_hub_html(
     actor_wasm_len: usize,
     broker_wasm_len: usize,
 ) -> String {
-    let total_wir = d3.bundle.app_wir.len()
-        + plotly.bundle.app_wir.len()
-        + sankey.bundle.app_wir.len()
-        + force.bundle.app_wir.len();
+    let total_wir = d3.bundle.total_wir_bytes()
+        + plotly.bundle.total_wir_bytes()
+        + sankey.bundle.total_wir_bytes()
+        + force.bundle.total_wir_bytes();
     let total_classic = d3.classic_app_js
         + d3.classic_ses_js
         + plotly.classic_app_js
@@ -557,13 +557,25 @@ fn serve_site_asset(
             site.bundle.app_css.as_bytes(),
             &[],
         ),
-        "app.wir" => write_response(
+        "app.wir" if site.bundle.app_wir.is_some() => write_response(
             stream,
             "200 OK",
             "application/octet-stream",
-            &site.bundle.app_wir,
+            site.bundle.app_wir.as_deref().unwrap_or_default(),
             &[],
         ),
+        p if p.starts_with("actor-")
+            && p.ends_with(".wir")
+            && site.bundle.binary_files.contains_key(p) =>
+        {
+            write_response(
+                stream,
+                "200 OK",
+                "application/octet-stream",
+                &site.bundle.binary_files[p],
+                &[],
+            )
+        }
         "actor_wasm_runtime.wasm" | "actor_wasm_runtime_core.wasm" => {
             write_response(stream, "200 OK", "application/wasm", actor_wasm, &[])
         }
@@ -732,10 +744,10 @@ fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
 
 fn print_site_summary(site: &CompiledSite) {
     println!(
-        "  /{:<7} | WASM {:>5.1} ms | app.wir={:>6} B | app.css={:>6} B | app.js=0 B | ses.js=0 B | classic app.js={:>6} B + ses.js={:>6} B ({:>5.1} ms) | actors={} | routes={}",
+        "  /{:<7} | WASM {:>5.1} ms | wir={:>6} B | app.css={:>6} B | app.js=0 B | ses.js=0 B | classic app.js={:>6} B + ses.js={:>6} B ({:>5.1} ms) | actors={} | routes={}",
         format!("{}/", site.slug),
         site.wasm_ms,
-        site.bundle.app_wir.len(),
+        site.bundle.total_wir_bytes(),
         site.bundle.app_css.len(),
         site.classic_app_js,
         site.classic_ses_js,

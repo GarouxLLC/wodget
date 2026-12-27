@@ -228,7 +228,8 @@ fn parse_html_children(html: &str, pos: &mut usize, stop_tag: Option<&str>) -> V
 }
 
 /// Extracts all `<script type="application/json" data-wodget-replay="...">` entries
-/// from streamed HTML in document order.
+/// from streamed HTML in document order (supporting both legacy Option A arrays and
+/// Option B per-actor replay envelopes).
 fn extract_replay_entries(html: &str) -> Vec<Value> {
     let mut entries = Vec::new();
     let needle = "<script type=\"application/json\" data-wodget-replay=\"";
@@ -241,6 +242,8 @@ fn extract_replay_entries(html: &str) -> Vec<Value> {
         let json_str = &after_gt[..end];
         let val: Value = serde_json::from_str(json_str).expect("valid replay JSON");
         if let Some(arr) = val.as_array() {
+            entries.extend(arr.iter().cloned());
+        } else if let Some(arr) = val.get("entries").and_then(Value::as_array) {
             entries.extend(arr.iter().cloned());
         } else {
             entries.push(val);
@@ -508,6 +511,7 @@ fn compile_multi_surface_bundle() -> SsrBundle {
         Profile::Uix1,
         &WasmEmitOptions {
             enable_ssr: true,
+            per_actor_isolation: false,
             ..WasmEmitOptions::default()
         },
     )
@@ -745,8 +749,16 @@ app "SurfacesOnlySSR" {
         ),
         "unexpected html: {html}"
     );
+    assert!(
+        bundle.wir_bytes.is_none(),
+        "default per_actor bundle must not carry aggregate app.wir"
+    );
     verify_hydration_bind_slot_roots(
-        bundle.wir_bytes.as_deref().expect("app.wir"),
+        bundle
+            .assets
+            .get("actor-0.wir")
+            .map(|a| a.bytes.as_slice())
+            .expect("actor-0.wir"),
         "wm-surf-only",
         &html,
         &[(0, "host_top", "panel"), (0, "host_side", "panel")],
@@ -849,6 +861,7 @@ fn headless_actor_ssr_query_updates_shared_store_for_visible_peer_sync_and_async
         Profile::Uix1,
         &WasmEmitOptions {
             enable_ssr: true,
+            per_actor_isolation: false,
             ..WasmEmitOptions::default()
         },
     )
@@ -1308,8 +1321,9 @@ fn p8_actor_modules_validation_and_http_allowlist() {
     let fake_actor_sha = sha256_hex(&fake_actor_wasm);
     let fake_broker_wasm = b"\0asm\x01\0\0\0broker-module".to_vec();
 
-    // 1. Valid `actor_modules` with matching digest, `manifest.artifacts`, and binary bytes.
+    // 1. Valid legacy (pre-4.5 `actor_isolation: None`) `actor_modules` with matching digest, `manifest.artifacts`, and binary bytes.
     let mut valid = base.clone();
+    valid.manifest.actor_isolation = None;
     valid.manifest.runtime.actor_modules = Some(vec![ActorModuleRef {
         actor_idx: 0,
         actor_name: "chrome".to_owned(),
@@ -1740,6 +1754,7 @@ app "LegacyTwoActorSSR" {
         Profile::Legacy,
         &WasmEmitOptions {
             enable_ssr: true,
+            per_actor_isolation: false,
             ..WasmEmitOptions::default()
         },
     )
@@ -1822,12 +1837,14 @@ fn p1_4_actor_modules_zero_actor_count_wir_suffix_header_and_digest_checks() {
             Profile::Uix1,
             &WasmEmitOptions {
                 enable_ssr: true,
+                per_actor_isolation: false,
                 ..WasmEmitOptions::default()
             },
         )
         .expect("compile multi-surface Stage 1 app");
-        let valid_wir = wasm.app_wir.clone();
+        let valid_wir = wasm.app_wir.clone().expect("shared app.wir");
         let valid_wir_sha = sha256_hex(&valid_wir);
+        wasm.manifest.actor_isolation = None;
         wasm.manifest.runtime.actor_modules = Some(vec![ActorModuleRef {
             actor_idx: 0,
             actor_name: "chrome".to_owned(),
@@ -1863,7 +1880,7 @@ fn p1_4_actor_modules_zero_actor_count_wir_suffix_header_and_digest_checks() {
     };
 
     let valid_wasm = make_valid_wasm();
-    let valid_wir = valid_wasm.app_wir.clone();
+    let valid_wir = valid_wasm.app_wir.clone().expect("shared app.wir");
 
     // 1. Valid per-actor `.wir` succeeds in `from_wasm_bundle` and HTTP allowlist serves it.
     let ssr_valid = SsrBundle::from_wasm_bundle(&valid_wasm)
@@ -2050,6 +2067,7 @@ fn p2_5_ssr_allows_65_surfaces_across_two_actors_and_enforces_per_actor_total_an
         &WasmEmitOptions {
             embed: true,
             enable_ssr: true,
+            per_actor_isolation: false,
             ..WasmEmitOptions::default()
         },
     )
@@ -2285,4 +2303,67 @@ app "AttrLen64SSR" {{
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert!(err.to_string().contains("unsafe or invalid attribute"));
     }
+}
+
+#[test]
+fn option_b_multi_surface_static_layout_streams_and_prerenders_natively() {
+    let policy = WodgetPolicy::from_json(MULTI_SURFACE_APP_POLICY).expect("parse policy");
+    let wasm = compile_wasm(
+        MULTI_SURFACE_APP_SOURCE,
+        &policy,
+        Profile::Uix1,
+        &WasmEmitOptions {
+            enable_ssr: true,
+            per_actor_isolation: true,
+            ..WasmEmitOptions::default()
+        },
+    )
+    .expect("compile Option B multi-surface Stage 1 app");
+    let bundle = SsrBundle::from_wasm_bundle(&wasm).expect("SsrBundle");
+    assert!(bundle.manifest.runtime.actor_modules.is_some());
+
+    // 1. Static `prerender_route` preserves layout skeleton & both named slots on Option B.
+    let pre = prerender_route(
+        &bundle,
+        &SsrRequest::new("/", "").with_dom_prefix("wm-optb-pre"),
+    )
+    .expect("Option B prerender_route multi-surface");
+    assert!(pre.replay_json.is_none());
+    assert!(
+        pre.root_html
+            .contains("<div class=\"app-shell\" data-layout=\"stage1\">")
+    );
+    assert!(
+        pre.root_html
+            .contains("<div data-wodget-slot=\"topbar\" data-compartment=\"chrome\">")
+    );
+    assert!(
+        pre.root_html
+            .contains("<div data-wodget-slot=\"sidebar\" data-compartment=\"chrome\">")
+    );
+
+    // 2. Sync `stream_page` streams both slots and emits per-actor replay `a0`.
+    let transport = Arc::new(GateSummaryTransport {
+        first_flush_rx: None,
+        calls: AtomicUsize::new(0),
+    });
+    let mut actor = InProcessActorEngine::new();
+    let mut broker = InProcessBrokerEngine::new();
+    let mut rec = ChunkRecorder::new(None);
+    let report = stream_page(
+        &bundle,
+        &SsrRequest::new("/", "")
+            .with_dom_prefix("wm-optb-sync")
+            .with_deadline_ms(2_000),
+        &mut actor,
+        &mut broker,
+        transport,
+        &mut rec,
+    )
+    .expect("Option B stream_page multi-surface");
+    assert_eq!(report.queries_completed, 1);
+    let html = rec.full_html();
+    assert!(html.contains("data-wodget-replay=\"a0\""));
+    assert!(html.contains("Ops Live"));
+    assert!(html.contains("42"));
 }

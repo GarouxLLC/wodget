@@ -78,6 +78,26 @@ fn safe_root_wasm_filename(path: &str) -> Option<&str> {
     Some(name)
 }
 
+/// Validates a compiler-owned root-level `.wir` filename: `/app.wir` or
+/// `/actor-<u32>.wir` (canonical base-10 index without leading zeros) without
+/// path separators, backslashes, null bytes, leading dots, or `..`.
+fn safe_root_wir_filename(path: &str) -> Option<&str> {
+    let name = path.strip_prefix('/')?;
+    if name == "app.wir" {
+        return Some(name);
+    }
+    let rest = name.strip_prefix("actor-")?;
+    let digits = rest.strip_suffix(".wir")?;
+    if digits.is_empty()
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+        || (digits.len() > 1 && digits.starts_with('0'))
+        || digits.parse::<u32>().is_err()
+    {
+        return None;
+    }
+    Some(name)
+}
+
 pub fn serve(directory: PathBuf, port: u16) -> std::io::Result<()> {
     let listener = TcpListener::bind(("127.0.0.1", port))?;
     serve_mode(directory, listener, false, Some("Wodget"))
@@ -100,6 +120,7 @@ struct ServeState {
     assets: std::collections::BTreeMap<String, crate::assets::delivery::ServedAsset>,
     base: crate::web::ApplicationBase,
     wasm_csp: Option<String>,
+    wir_files: Option<std::collections::BTreeSet<String>>,
 }
 
 fn serve_mode(
@@ -120,6 +141,18 @@ fn serve_mode(
         || is_regular_non_symlink(&wasm_manifest_file))
         && !directory.join("app.js").is_file();
     #[derive(serde::Deserialize)]
+    struct WasmServeActorModule {
+        #[serde(default)]
+        wir: Option<String>,
+    }
+    #[derive(serde::Deserialize)]
+    struct WasmServeRuntime {
+        #[serde(default)]
+        wir: Option<String>,
+        #[serde(default)]
+        actor_modules: Option<Vec<WasmServeActorModule>>,
+    }
+    #[derive(serde::Deserialize)]
     struct WasmServeManifest {
         #[serde(default)]
         base_path: Option<String>,
@@ -129,6 +162,10 @@ fn serve_mode(
         origins: std::collections::BTreeMap<String, usize>,
         #[serde(default)]
         img_origins: Vec<String>,
+        #[serde(default)]
+        artifacts: std::collections::BTreeMap<String, serde_json::Value>,
+        #[serde(default)]
+        runtime: Option<WasmServeRuntime>,
     }
     let wasm_manifest = if wasm_bundle && is_regular_non_symlink(&wasm_manifest_file) {
         let mut bytes = Vec::new();
@@ -203,6 +240,35 @@ fn serve_mode(
     }
     // Only compiler-emitted route shapes receive the document fallback. Never
     // reinterpret an arbitrary URL as a local filesystem path.
+    let wir_files = wasm_manifest.as_ref().map(|manifest| {
+        let mut declared = std::collections::BTreeSet::new();
+        let mut record = |raw: &str| {
+            let cleaned = raw.trim_start_matches("./");
+            if crate::artifacts::portable_path(cleaned)
+                && safe_root_wir_filename(&format!("/{cleaned}")).is_some()
+            {
+                declared.insert(cleaned.to_owned());
+            }
+        };
+        for key in manifest.artifacts.keys() {
+            if key.ends_with(".wir") {
+                record(key);
+            }
+        }
+        if let Some(rt) = &manifest.runtime {
+            if let Some(wir) = rt.wir.as_deref() {
+                record(wir);
+            }
+            if let Some(mods) = &rt.actor_modules {
+                for m in mods {
+                    if let Some(wir) = m.wir.as_deref() {
+                        record(wir);
+                    }
+                }
+            }
+        }
+        declared
+    });
     let route_file = directory.join("routes.json");
     let routes: Vec<crate::web::navigation::Plan> = if route_file.is_file() {
         if fs::metadata(&route_file)?.len() > 2_000_000 {
@@ -230,6 +296,7 @@ fn serve_mode(
         assets,
         base,
         wasm_csp,
+        wir_files,
     });
     let (tx, rx) = std::sync::mpsc::sync_channel::<TcpStream>(8);
     let rx = Arc::new(std::sync::Mutex::new(rx));
@@ -503,6 +570,33 @@ fn handle(mut stream: TcpStream, state: Arc<ServeState>) -> std::io::Result<()> 
             method == "HEAD",
         );
     }
+    if let Some(wir_file) = safe_root_wir_filename(path) {
+        let allowed = state
+            .wir_files
+            .as_ref()
+            .is_none_or(|declared| declared.contains(wir_file));
+        let full = directory.join(wir_file);
+        if allowed
+            && is_regular_non_symlink(&full)
+            && let Ok(body) = fs::read(full)
+        {
+            return response_with_csp(
+                &mut stream,
+                "200 OK",
+                "application/octet-stream",
+                &body,
+                method == "HEAD",
+                wasm_csp,
+            );
+        }
+        return response(
+            &mut stream,
+            "404 Not Found",
+            "text/plain",
+            b"Not found",
+            method == "HEAD",
+        );
+    }
     let (file, mime, reject_symlink) = match path {
         "/" | "/index.html" => ("index.html", "text/html; charset=utf-8", false),
         "/app.js" => ("app.js", "text/javascript; charset=utf-8", false),
@@ -512,7 +606,6 @@ fn handle(mut stream: TcpStream, state: Arc<ServeState>) -> std::io::Result<()> 
         "/dom-shell.mjs" => ("dom-shell.mjs", "text/javascript; charset=utf-8", true),
         "/stream-swap.mjs" => ("stream-swap.mjs", "text/javascript; charset=utf-8", true),
         "/manifest.json" => ("manifest.json", "application/json; charset=utf-8", true),
-        "/app.wir" => ("app.wir", "application/octet-stream", true),
         "/ir.json" => ("ir.json", "application/json; charset=utf-8", false),
         "/modules.json" => ("modules.json", "application/json; charset=utf-8", false),
         "/ses.js" => ("ses.js", "text/javascript; charset=utf-8", false),
@@ -597,8 +690,45 @@ fn response_with_csp(
 
 #[cfg(test)]
 mod tests {
-    use super::{build_wasm_csp, is_valid_csp_origin, safe_root_wasm_filename};
+    use super::{
+        build_wasm_csp, is_valid_csp_origin, safe_root_wasm_filename, safe_root_wir_filename,
+    };
     use std::collections::BTreeMap;
+
+    #[test]
+    fn root_wir_filename_validation_accepts_canonical_names_and_rejects_traversal() {
+        for valid in [
+            "/app.wir",
+            "/actor-0.wir",
+            "/actor-1.wir",
+            "/actor-42.wir",
+            "/actor-4095.wir",
+        ] {
+            assert_eq!(safe_root_wir_filename(valid), Some(&valid[1..]), "{valid}");
+        }
+        for rejected in [
+            "",
+            "app.wir",
+            "actor-0.wir",
+            "/.wir",
+            "/secret.wir",
+            "/actor-.wir",
+            "/actor-00.wir",
+            "/actor-01.wir",
+            "/actor-abc.wir",
+            "/actor-999999999999999999999.wir",
+            "/nested/actor-0.wir",
+            "/../app.wir",
+            "/../actor-0.wir",
+            "/..\\app.wir",
+            "//app.wir",
+            "/app.WIR",
+            "/actor-0.wir.js",
+            "/actor-0\0.wir",
+        ] {
+            assert_eq!(safe_root_wir_filename(rejected), None, "{rejected:?}");
+        }
+    }
 
     #[test]
     fn root_wasm_filename_validation_accepts_safe_ascii_and_rejects_traversal() {

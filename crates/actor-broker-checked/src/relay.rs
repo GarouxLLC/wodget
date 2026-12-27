@@ -151,6 +151,74 @@ pub open spec fn route_store_write_seq_spec(
     }
 }
 
+/// Exact admission predicate for an atomic B06 store-write batch:
+/// non-empty, fits within remaining per-drain pass budget and monotonic
+/// `relay_seq` ceiling without wrapping, valid `live_actors` length, live
+/// writer actor, uniform `writer_actor` across all writes in the batch, and
+/// dual-grant match (`declared_writes` and `approved_writes`) for every write.
+pub open spec fn store_write_batch_admitted(
+    actor_count: usize,
+    live_actors: Seq<bool>,
+    declared_writes: Seq<StoreWriteGrant>,
+    approved_writes: Seq<StoreWriteGrant>,
+    writes: Seq<(StoreWriteGrant, usize, usize)>,
+    old_seq: usize,
+    old_passes: usize,
+    max_passes: usize,
+) -> bool {
+    writes.len() > 0
+        && old_passes <= max_passes
+        && writes.len() <= max_passes - old_passes
+        && writes.len() <= usize::MAX - old_seq
+        && live_actors.len() == actor_count
+        && writes[0].0.writer_actor < actor_count
+        && live_actors[writes[0].0.writer_actor as int]
+        && (forall|k: int|
+            0 <= k < writes.len() ==> ((#[trigger] writes[k]).0.writer_actor
+                == writes[0].0.writer_actor
+                && writes[k].1 < declared_writes.len()
+                && declared_writes[writes[k].1 as int] == writes[k].0
+                && writes[k].2 < approved_writes.len()
+                && approved_writes[writes[k].2 as int] == writes[k].0))
+}
+
+/// Pure specification of the writer-visible sequence-number outcome of
+/// `RelayRouter::route_store_write_batch`: returns
+/// `Some([old_seq + 1, ..., old_seq + writes.len()])` iff the entire batch is
+/// admitted and `None` otherwise. Accepts `approved_reads` and
+/// `reader_private` explicitly so non-dependence on reader grants, reader
+/// liveness (`r != writes[0].0.writer_actor`), and reader private state can be
+/// stated and proved directly.
+pub open spec fn route_store_write_batch_seqs_spec(
+    actor_count: usize,
+    live_actors: Seq<bool>,
+    declared_writes: Seq<StoreWriteGrant>,
+    approved_writes: Seq<StoreWriteGrant>,
+    approved_reads: Seq<StoreReadGrant>,
+    writes: Seq<(StoreWriteGrant, usize, usize)>,
+    old_seq: usize,
+    old_passes: usize,
+    max_passes: usize,
+    reader_private: Seq<u8>,
+) -> Option<Seq<usize>> {
+    let _ = approved_reads;
+    let _ = reader_private;
+    if store_write_batch_admitted(
+        actor_count,
+        live_actors,
+        declared_writes,
+        approved_writes,
+        writes,
+        old_seq,
+        old_passes,
+        max_passes,
+    ) {
+        Some(Seq::new(writes.len(), |k: int| (old_seq + k + 1) as usize))
+    } else {
+        None
+    }
+}
+
 pub open spec fn invalidation_edge_admitted(
     actor_count: usize,
     live_actors: Seq<bool>,
@@ -261,6 +329,85 @@ fn has_approved_read(
         k += 1;
     }
     false
+}
+
+fn collect_store_write_recipients(
+    actor_count: usize,
+    live_actors: &Vec<bool>,
+    approved_reads: &Vec<StoreReadGrant>,
+    store_id: usize,
+) -> (recipients: Vec<usize>)
+    requires
+        live_actors@.len() == actor_count,
+    ensures
+        recipients@ == expected_recipients(actor_count, live_actors@, approved_reads@, store_id),
+        strictly_increasing(recipients@),
+        forall|r: usize|
+            #![trigger recipients@.contains(r)]
+            #![trigger live_actors@[r as int]]
+            recipients@.contains(r) <==> (r < actor_count
+                && live_actors@[r as int]
+                && exists_approved_read(approved_reads@, r, store_id)),
+{
+    let mut recipients: Vec<usize> = Vec::new();
+    let mut r: usize = 0;
+    while r < actor_count
+        invariant
+            r <= actor_count,
+            live_actors@.len() == actor_count,
+            recipients@
+                == expected_recipients_prefix(
+                    r as nat,
+                    live_actors@,
+                    approved_reads@,
+                    store_id,
+                ),
+            strictly_increasing(recipients@),
+            forall|idx: int| 0 <= idx < recipients@.len() ==> recipients@[idx] < r,
+            forall|a: usize|
+                #![trigger recipients@.contains(a)]
+                #![trigger live_actors@[a as int]]
+                recipients@.contains(a) <==> (a < r
+                    && live_actors@[a as int]
+                    && exists_approved_read(approved_reads@, a, store_id)),
+        decreases actor_count - r,
+    {
+        let ghost prev = recipients@;
+        if live_actors[r] && has_approved_read(approved_reads, r, store_id) {
+            recipients.push(r);
+            proof {
+                assert(recipients@ =~= prev.push(r));
+                assert forall|a: usize|
+                    #![trigger recipients@.contains(a)]
+                    #![trigger live_actors@[a as int]]
+                    recipients@.contains(a) <==> (a < r + 1
+                        && live_actors@[a as int]
+                        && exists_approved_read(approved_reads@, a, store_id)) by {
+                    if a == r {
+                        assert(recipients@[prev.len() as int] == r);
+                    } else if recipients@.contains(a) {
+                        let idx = choose|idx: int|
+                            0 <= idx < recipients@.len() && recipients@[idx] == a;
+                        assert(idx < prev.len());
+                        assert(prev[idx] == a);
+                    } else if a < r
+                        && live_actors@[a as int]
+                        && exists_approved_read(approved_reads@, a, store_id)
+                    {
+                        assert(prev.contains(a));
+                        let idx = choose|idx: int| 0 <= idx < prev.len() && prev[idx] == a;
+                        assert(recipients@[idx] == a);
+                    }
+                }
+            }
+        } else {
+            proof {
+                assert(recipients@ == prev);
+            }
+        }
+        r += 1;
+    }
+    recipients
 }
 
 fn invalidation_edge_equal(a: &InvalidationEdge, b: &InvalidationEdge) -> (equal: bool)
@@ -522,6 +669,231 @@ impl RelayRouter {
             r += 1;
         }
         Some((seq_num, recipients))
+    }
+
+    /// B06 Atomic Batch: Routes a non-empty transaction of dual-approved store
+    /// writes from a single live writer to every live actor with an approved
+    /// read grant on each write's `store_id`, in strictly increasing
+    /// actor-index order.
+    ///
+    /// Performs full zero-mutation preflight before advancing `relay_seq` or
+    /// `relay_passes`, so any rejection consumes zero broker state.
+    #[allow(clippy::too_many_arguments)]
+    pub fn route_store_write_batch(
+        &mut self,
+        actor_count: usize,
+        live_actors: &Vec<bool>,
+        declared_writes: &Vec<StoreWriteGrant>,
+        approved_writes: &Vec<StoreWriteGrant>,
+        approved_reads: &Vec<StoreReadGrant>,
+        writes: &Vec<(StoreWriteGrant, usize, usize)>,
+    ) -> (out: Option<Vec<(usize, Vec<usize>)>>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).max_relay_passes_view() == old(self).max_relay_passes_view(),
+            match out {
+                Some(routed) => store_write_batch_admitted(
+                    actor_count,
+                    live_actors@,
+                    declared_writes@,
+                    approved_writes@,
+                    writes@,
+                    old(self).relay_seq_view(),
+                    old(self).relay_passes_view(),
+                    old(self).max_relay_passes_view(),
+                )
+                    && final(self).relay_seq_view() == old(self).relay_seq_view() + writes@.len()
+                    && final(self).relay_passes_view()
+                        == old(self).relay_passes_view() + writes@.len()
+                    && routed@.len() == writes@.len()
+                    && (forall|k: int|
+                        0 <= k < routed@.len() ==> ((#[trigger] routed@[k]).0
+                            == old(self).relay_seq_view() + k + 1
+                            && routed@[k].1@ == expected_recipients(
+                                actor_count,
+                                live_actors@,
+                                approved_reads@,
+                                writes@[k].0.store_id,
+                            )
+                            && strictly_increasing(routed@[k].1@)
+                            && (forall|r: usize|
+                                #![trigger routed@[k].1@.contains(r)]
+                                #![trigger live_actors@[r as int]]
+                                routed@[k].1@.contains(r) <==> (r < actor_count
+                                    && live_actors@[r as int]
+                                    && exists_approved_read(
+                                        approved_reads@,
+                                        r,
+                                        writes@[k].0.store_id,
+                                    )))))
+                    && (forall|i: int, j: int|
+                        0 <= i < j < routed@.len() ==> (#[trigger] routed@[i]).0
+                            < (#[trigger] routed@[j]).0),
+                None => !store_write_batch_admitted(
+                    actor_count,
+                    live_actors@,
+                    declared_writes@,
+                    approved_writes@,
+                    writes@,
+                    old(self).relay_seq_view(),
+                    old(self).relay_passes_view(),
+                    old(self).max_relay_passes_view(),
+                )
+                    && final(self).relay_seq_view() == old(self).relay_seq_view()
+                    && final(self).relay_passes_view() == old(self).relay_passes_view(),
+            },
+            forall|reader_private: Seq<u8>|
+                match out {
+                    Some(routed) => Some(Seq::new(routed@.len(), |k: int| routed@[k].0)),
+                    None => None,
+                } == #[trigger] route_store_write_batch_seqs_spec(
+                    actor_count,
+                    live_actors@,
+                    declared_writes@,
+                    approved_writes@,
+                    approved_reads@,
+                    writes@,
+                    old(self).relay_seq_view(),
+                    old(self).relay_passes_view(),
+                    old(self).max_relay_passes_view(),
+                    reader_private,
+                ),
+    {
+        let batch_len = writes.len();
+        if batch_len == 0
+            || batch_len > self.max_relay_passes - self.relay_passes
+            || batch_len > usize::MAX - self.relay_seq
+            || live_actors.len() != actor_count
+        {
+            return None;
+        }
+        let writer_actor = writes[0].0.writer_actor;
+        if writer_actor >= actor_count || !live_actors[writer_actor] {
+            return None;
+        }
+
+        // Zero-mutation preflight over every write in the batch.
+        let mut k: usize = 0;
+        while k < batch_len
+            invariant
+                batch_len == writes.len(),
+                batch_len > 0,
+                k <= batch_len,
+                self.relay_seq == old(self).relay_seq,
+                self.relay_passes == old(self).relay_passes,
+                self.max_relay_passes == old(self).max_relay_passes,
+                self.inv(),
+                writer_actor == writes@[0].0.writer_actor,
+                forall|m: int|
+                    0 <= m < k ==> ((#[trigger] writes@[m]).0.writer_actor == writer_actor
+                        && writes@[m].1 < declared_writes@.len()
+                        && declared_writes@[writes@[m].1 as int] == writes@[m].0
+                        && writes@[m].2 < approved_writes@.len()
+                        && approved_writes@[writes@[m].2 as int] == writes@[m].0),
+            decreases batch_len - k,
+        {
+            let (w, declared_slot, approved_slot) = writes[k];
+            if w.writer_actor != writer_actor
+                || declared_slot >= declared_writes.len()
+                || approved_slot >= approved_writes.len()
+                || !store_write_grant_equal(&declared_writes[declared_slot], &w)
+                || !store_write_grant_equal(&approved_writes[approved_slot], &w)
+            {
+                proof {
+                    assert(writes@[k as int] == (w, declared_slot, approved_slot));
+                }
+                return None;
+            }
+            k += 1;
+        }
+
+        // Atomic commit: preflight succeeded, advance monotonic counters once.
+        let base_seq = self.relay_seq;
+        self.relay_seq += batch_len;
+        self.relay_passes += batch_len;
+
+        let mut routed: Vec<(usize, Vec<usize>)> = Vec::new();
+        let mut i: usize = 0;
+        while i < batch_len
+            invariant
+                batch_len == writes.len(),
+                i <= batch_len,
+                live_actors@.len() == actor_count,
+                batch_len <= usize::MAX - base_seq,
+                routed@.len() == i,
+                forall|m: int|
+                    0 <= m < i ==> ((#[trigger] routed@[m]).0 == base_seq + m + 1
+                        && routed@[m].1@ == expected_recipients(
+                            actor_count,
+                            live_actors@,
+                            approved_reads@,
+                            writes@[m].0.store_id,
+                        )
+                        && strictly_increasing(routed@[m].1@)
+                        && (forall|r: usize|
+                            #![trigger routed@[m].1@.contains(r)]
+                            #![trigger live_actors@[r as int]]
+                            routed@[m].1@.contains(r) <==> (r < actor_count
+                                && live_actors@[r as int]
+                                && exists_approved_read(
+                                    approved_reads@,
+                                    r,
+                                    writes@[m].0.store_id,
+                                )))),
+            decreases batch_len - i,
+        {
+            let ghost prev = routed@;
+            let w = writes[i].0;
+            let seq_num = base_seq + i + 1;
+            let recipients = collect_store_write_recipients(
+                actor_count,
+                live_actors,
+                approved_reads,
+                w.store_id,
+            );
+            routed.push((seq_num, recipients));
+            proof {
+                assert(routed@[i as int].0 == seq_num);
+                assert(routed@[i as int].1@ == expected_recipients(
+                    actor_count,
+                    live_actors@,
+                    approved_reads@,
+                    writes@[i as int].0.store_id,
+                ));
+                assert forall|m: int|
+                    0 <= m < i + 1 implies ((#[trigger] routed@[m]).0 == base_seq + m + 1
+                        && routed@[m].1@ == expected_recipients(
+                            actor_count,
+                            live_actors@,
+                            approved_reads@,
+                            writes@[m].0.store_id,
+                        )
+                        && strictly_increasing(routed@[m].1@)
+                        && (forall|r: usize|
+                            #![trigger routed@[m].1@.contains(r)]
+                            #![trigger live_actors@[r as int]]
+                            routed@[m].1@.contains(r) <==> (r < actor_count
+                                && live_actors@[r as int]
+                                && exists_approved_read(
+                                    approved_reads@,
+                                    r,
+                                    writes@[m].0.store_id,
+                                )))) by {
+                    if m < i as int {
+                        assert(routed@[m] == prev[m]);
+                    }
+                }
+            }
+            i += 1;
+        }
+        proof {
+            let s1 = Seq::new(routed@.len(), |m: int| routed@[m].0);
+            let s2 = Seq::new(writes@.len(), |m: int| (base_seq + m + 1) as usize);
+            assert(s1 =~= s2);
+        }
+        Some(routed)
     }
 
     /// B07: Routes a query invalidation from a live writer to every
@@ -862,6 +1234,122 @@ pub proof fn store_write_zero_reverse_channel(
                     max_passes,
                     reader_private_b,
                 ) == Some((old_seq + 1) as usize)),
+{
+}
+
+/// Zero reverse-channel proof for atomic B06 store-write batches:
+/// (a) Signature-based non-dependence of recipient routing for every write in
+///     the batch: `expected_recipients` is completely determined by
+///     `(actor_count, live_actors, approved_reads, writes[k].0.store_id)` and
+///     is invariant under arbitrary changes to reader private state.
+/// (b) Writer-visible outcome non-interference: `route_store_write_batch_seqs_spec`
+///     (which equals the `Option<Seq<usize>>` sequence-number outcome of
+///     `RelayRouter::route_store_write_batch`) is invariant under arbitrary
+///     changes to `approved_reads`, reader liveness for all
+///     `r != writes[0].0.writer_actor`, and reader private state.
+#[allow(clippy::too_many_arguments)]
+pub proof fn store_write_batch_zero_reverse_channel(
+    actor_count: usize,
+    live_actors_a: Seq<bool>,
+    live_actors_b: Seq<bool>,
+    declared_writes: Seq<StoreWriteGrant>,
+    approved_writes: Seq<StoreWriteGrant>,
+    approved_reads_a: Seq<StoreReadGrant>,
+    approved_reads_b: Seq<StoreReadGrant>,
+    writes: Seq<(StoreWriteGrant, usize, usize)>,
+    old_seq: usize,
+    old_passes: usize,
+    max_passes: usize,
+    reader_private_a: Seq<u8>,
+    reader_private_b: Seq<u8>,
+)
+    requires
+        live_actors_a.len() == live_actors_b.len(),
+        writes.len() > 0 && writes[0].0.writer_actor < live_actors_a.len()
+            ==> live_actors_a[writes[0].0.writer_actor as int]
+                == live_actors_b[writes[0].0.writer_actor as int],
+    ensures
+        forall|k: int|
+            0 <= k < writes.len() ==> (route_store_write_recipients_spec(
+                actor_count,
+                live_actors_a,
+                approved_reads_a,
+                (#[trigger] writes[k]).0.store_id,
+                reader_private_a,
+            ) == expected_recipients(
+                actor_count,
+                live_actors_a,
+                approved_reads_a,
+                writes[k].0.store_id,
+            ) && route_store_write_recipients_spec(
+                actor_count,
+                live_actors_a,
+                approved_reads_a,
+                writes[k].0.store_id,
+                reader_private_a,
+            ) == route_store_write_recipients_spec(
+                actor_count,
+                live_actors_a,
+                approved_reads_a,
+                writes[k].0.store_id,
+                reader_private_b,
+            )),
+        route_store_write_batch_seqs_spec(
+            actor_count,
+            live_actors_a,
+            declared_writes,
+            approved_writes,
+            approved_reads_a,
+            writes,
+            old_seq,
+            old_passes,
+            max_passes,
+            reader_private_a,
+        ) == route_store_write_batch_seqs_spec(
+            actor_count,
+            live_actors_b,
+            declared_writes,
+            approved_writes,
+            approved_reads_b,
+            writes,
+            old_seq,
+            old_passes,
+            max_passes,
+            reader_private_b,
+        ),
+        store_write_batch_admitted(
+            actor_count,
+            live_actors_a,
+            declared_writes,
+            approved_writes,
+            writes,
+            old_seq,
+            old_passes,
+            max_passes,
+        ) ==> (route_store_write_batch_seqs_spec(
+            actor_count,
+            live_actors_a,
+            declared_writes,
+            approved_writes,
+            approved_reads_a,
+            writes,
+            old_seq,
+            old_passes,
+            max_passes,
+            reader_private_a,
+        ) == Some(Seq::new(writes.len(), |k: int| (old_seq + k + 1) as usize))
+            && route_store_write_batch_seqs_spec(
+                actor_count,
+                live_actors_b,
+                declared_writes,
+                approved_writes,
+                approved_reads_b,
+                writes,
+                old_seq,
+                old_passes,
+                max_passes,
+                reader_private_b,
+            ) == Some(Seq::new(writes.len(), |k: int| (old_seq + k + 1) as usize))),
 {
 }
 
@@ -1711,6 +2199,149 @@ impl CheckedRelayRouter {
                     ) by {
                     let r = recipients@[k];
                     assert(recipients@.contains(r));
+                }
+            }
+        }
+        out
+    }
+
+    /// B06 Atomic Batch + AI-06: Routes a non-empty transaction of dual-approved
+    /// store writes from a single live writer using this router's private
+    /// flow-graph-checked grant tables, guaranteeing zero state consumption on
+    /// rejection and proving AI-06 `flow_graph_relays` coverage for EVERY
+    /// `(write, recipient)` edge across the entire batch.
+    pub fn route_store_write_batch(
+        &mut self,
+        actor_count: usize,
+        live_actors: &Vec<bool>,
+        writes: &Vec<(StoreWriteGrant, usize, usize)>,
+    ) -> (out: Option<Vec<(usize, Vec<usize>)>>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).max_relay_passes_view() == old(self).max_relay_passes_view(),
+            final(self).declared_writes_view() == old(self).declared_writes_view(),
+            final(self).approved_writes_view() == old(self).approved_writes_view(),
+            final(self).approved_reads_view() == old(self).approved_reads_view(),
+            final(self).declared_invalidations_view() == old(self).declared_invalidations_view(),
+            final(self).approved_invalidations_view() == old(self).approved_invalidations_view(),
+            final(self).flow_graph_relays_view() == old(self).flow_graph_relays_view(),
+            match out {
+                Some(routed) => store_write_batch_admitted(
+                    actor_count,
+                    live_actors@,
+                    old(self).declared_writes_view(),
+                    old(self).approved_writes_view(),
+                    writes@,
+                    old(self).relay_seq_view(),
+                    old(self).relay_passes_view(),
+                    old(self).max_relay_passes_view(),
+                )
+                    && final(self).relay_seq_view() == old(self).relay_seq_view() + writes@.len()
+                    && final(self).relay_passes_view()
+                        == old(self).relay_passes_view() + writes@.len()
+                    && routed@.len() == writes@.len()
+                    && (forall|k: int|
+                        0 <= k < routed@.len() ==> ((#[trigger] routed@[k]).0
+                            == old(self).relay_seq_view() + k + 1
+                            && routed@[k].1@ == expected_recipients(
+                                actor_count,
+                                live_actors@,
+                                old(self).approved_reads_view(),
+                                writes@[k].0.store_id,
+                            )
+                            && strictly_increasing(routed@[k].1@)))
+                    && (forall|i: int, j: int|
+                        0 <= i < j < routed@.len() ==> (#[trigger] routed@[i]).0
+                            < (#[trigger] routed@[j]).0)
+                    && (forall|k: int, r: usize|
+                        0 <= k < routed@.len() && #[trigger] routed@[k].1@.contains(r)
+                            ==> relay_edge_in_flow_graph(
+                                final(self).flow_graph_relays_view(),
+                                RelayEdge {
+                                    kind: RELAY_KIND_STORE,
+                                    writer_actor: writes@[k].0.writer_actor,
+                                    reader_actor: r,
+                                    channel_id: writes@[k].0.store_id,
+                                    sub_id: writes@[k].0.field_id,
+                                },
+                            ))
+                    && (forall|k: int, m: int|
+                        0 <= k < routed@.len() && 0 <= m < routed@[k].1@.len()
+                            ==> relay_edge_in_flow_graph(
+                                final(self).flow_graph_relays_view(),
+                                RelayEdge {
+                                    kind: RELAY_KIND_STORE,
+                                    writer_actor: writes@[k].0.writer_actor,
+                                    reader_actor: #[trigger] routed@[k].1@[m],
+                                    channel_id: writes@[k].0.store_id,
+                                    sub_id: writes@[k].0.field_id,
+                                },
+                            )),
+                None => !store_write_batch_admitted(
+                    actor_count,
+                    live_actors@,
+                    old(self).declared_writes_view(),
+                    old(self).approved_writes_view(),
+                    writes@,
+                    old(self).relay_seq_view(),
+                    old(self).relay_passes_view(),
+                    old(self).max_relay_passes_view(),
+                )
+                    && final(self).relay_seq_view() == old(self).relay_seq_view()
+                    && final(self).relay_passes_view() == old(self).relay_passes_view(),
+            },
+    {
+        let out = self.router.route_store_write_batch(
+            actor_count,
+            live_actors,
+            &self.declared_writes,
+            &self.approved_writes,
+            &self.approved_reads,
+            writes,
+        );
+        proof {
+            if let Some(routed) = &out {
+                assert forall|k: int, r: usize|
+                    0 <= k < routed@.len() && #[trigger] routed@[k].1@.contains(r)
+                    implies relay_edge_in_flow_graph(
+                        self.flow_graph_relays@,
+                        RelayEdge {
+                            kind: RELAY_KIND_STORE,
+                            writer_actor: writes@[k].0.writer_actor,
+                            reader_actor: r,
+                            channel_id: writes@[k].0.store_id,
+                            sub_id: writes@[k].0.field_id,
+                        },
+                    ) by {
+                    assert(routed@[k].1@.contains(r));
+                    assert(exists_approved_read(self.approved_reads@, r, writes@[k].0.store_id));
+                    routed_store_write_covered_by_flow_graph(
+                        self.declared_writes@,
+                        self.approved_writes@,
+                        self.approved_reads@,
+                        self.flow_graph_relays@,
+                        writes@[k].0,
+                        writes@[k].1,
+                        writes@[k].2,
+                        r,
+                    );
+                }
+                assert forall|k: int, m: int|
+                    0 <= k < routed@.len() && 0 <= m < routed@[k].1@.len()
+                    implies relay_edge_in_flow_graph(
+                        self.flow_graph_relays@,
+                        RelayEdge {
+                            kind: RELAY_KIND_STORE,
+                            writer_actor: writes@[k].0.writer_actor,
+                            reader_actor: #[trigger] routed@[k].1@[m],
+                            channel_id: writes@[k].0.store_id,
+                            sub_id: writes@[k].0.field_id,
+                        },
+                    ) by {
+                    let r = routed@[k].1@[m];
+                    assert(routed@[k].1@.contains(r));
                 }
             }
         }

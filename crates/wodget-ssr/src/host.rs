@@ -1338,13 +1338,16 @@ impl SsrResourceAdmission {
     }
 
     /// Returns `true` when adding `additional_bytes` to `current_replay_bytes`
-    /// would exceed the host replay ceiling.
+    /// would overflow or exceed the host replay ceiling.
     pub(crate) fn replay_would_exceed_limit(
         &self,
         current_replay_bytes: usize,
         additional_bytes: usize,
     ) -> bool {
-        self.max_ssr_replay_bytes
-            .is_some_and(|limit| current_replay_bytes.saturating_add(additional_bytes) > limit)
+        self.max_ssr_replay_bytes.is_some_and(|limit| {
+            current_replay_bytes
+                .checked_add(additional_bytes)
+                .is_none_or(|total| total > limit)
+        })
     }
 }

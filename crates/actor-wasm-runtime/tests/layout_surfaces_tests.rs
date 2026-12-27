@@ -3,10 +3,10 @@ use actor_wasm_runtime::{
     actor_load_program, actor_mount, actor_mount_ssr, actor_output_len, actor_output_ptr,
     ir_bin::{
         Action, Actor, BIND_ELEMENT, BIND_EMPTY_TEXT, BIND_SVG, BIND_TEXT, BinaryOp, CAP_HYDRATE,
-        CAP_NEEDS_WIR, CAP_SSR_HTML, CONC_DROP, DataStore, ERR_BAD_MAGIC, ERR_INVALID_TAG,
-        ERR_LIMIT_EXCEEDED, ERR_TRAILING_BYTES, ERR_TRUNCATED, EffectIntent, EventBinding,
-        EventInput, EventPayload, Expr, Interaction, LIFE_ACTOR, MAX_ACTOR_SURFACES, Node,
-        OP_BIND_ROOT, OP_BIND_SLOT_ROOT, OP_MOUNT_ROOT, OP_MOUNT_SLOT_ROOT, OP_QUERY,
+        CAP_ISOLATED_BIND, CAP_NEEDS_WIR, CAP_SSR_HTML, CONC_DROP, DataStore, ERR_BAD_MAGIC,
+        ERR_INVALID_TAG, ERR_LIMIT_EXCEEDED, ERR_TRAILING_BYTES, ERR_TRUNCATED, EffectIntent,
+        EventBinding, EventInput, EventPayload, Expr, Interaction, LIFE_ACTOR, MAX_ACTOR_SURFACES,
+        Node, OP_BIND_ROOT, OP_BIND_SLOT_ROOT, OP_MOUNT_ROOT, OP_MOUNT_SLOT_ROOT, OP_QUERY,
         OperationSpec, PatchOp, Program, Resource, ResponseFrame, SsrContext, Stmt, TelemetryStats,
         WIR_CAP_TABLE_VERSION, WIR_LAYOUT_VERSION, WIR_MAGIC, WIR_VERSION, decode_program,
         decode_response_frame, decode_ssr_frame,
@@ -1178,10 +1178,8 @@ fn headless_only_program_emits_zero_patches_and_zero_ssr_chunks() {
 
 #[test]
 fn c_abi_exports_work_with_v11_multi_surface_and_headless_program() {
-    assert_eq!(
-        actor_capabilities_flags(),
-        CAP_NEEDS_WIR | CAP_SSR_HTML | CAP_HYDRATE
-    );
+    let required_caps = CAP_NEEDS_WIR | CAP_SSR_HTML | CAP_HYDRATE | CAP_ISOLATED_BIND;
+    assert_eq!(actor_capabilities_flags() & required_caps, required_caps);
 
     let mut bg = empty_actor("bg");
     bg.headless = true;

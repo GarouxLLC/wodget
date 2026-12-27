@@ -4,7 +4,7 @@
 request on standard input and writes one JSON response on standard output:
 
 ```json
-{"target": "wasm", "entry": "app.wodget", "sources": {"app.wodget": "app \"Hi\" { ... }"}, "policy": "{...}", "flow_contract": "{...}", "profile": "web-legacy", "application_base": "/"}
+{"target": "wasm", "per_actor_isolation": true, "entry": "app.wodget", "sources": {"app.wodget": "app \"Hi\" { ... }"}, "policy": "{...}", "flow_contract": "{...}", "profile": "web-legacy", "application_base": "/"}
 ```
 
 `target` is optional and defaults to `"wasm"`:
@@ -12,13 +12,19 @@ request on standard input and writes one JSON response on standard output:
 - `"wasm"` (default): compiles with the WebAssembly target (`compile-wasm`),
   emitting text artifacts (`index.html`, `app.css`, `dom-shell.mjs`,
   `manifest.json`, `flow-contract.evidence.json`, `modules.json`) into `files`
-  and binary `app.wir` (base64-encoded) into `binary_contents` and
+  and base64-encoded binary WIR slices (`actor-0.wir` .. `actor-{N-1}.wir` in
+  default per-actor isolation mode, or `app.wir` with a `WASM_SHARED_ACTOR_VM`
+  warning when `"per_actor_isolation": false`) into `binary_contents` and
   `binary_files`, with zero `app.js`, zero `ses.js`, and a strict
   `'wasm-unsafe-eval'` CSP.
 - `"web"`: compiles with the legacy JavaScript + SES web target
   (`compile-web`), emitting `index.html`, `app.css`, `app.js`, `ses.js`,
   `ir.json`, etc.
 - Any other value is rejected with `REQUEST_FORMAT`.
+
+`per_actor_isolation` is an optional boolean on `wasm` compile requests
+(defaulting to `true`). Non-boolean values, or passing `per_actor_isolation` on
+`discover` or `web` requests, are rejected with `REQUEST_FORMAT`.
 
 The response is:
 
@@ -27,8 +33,8 @@ The response is:
   "status": "compiled",
   "target": "wasm",
   "files": {"index.html": "...", "app.css": "...", "dom-shell.mjs": "...", "manifest.json": "...", "flow-contract.evidence.json": "...", "modules.json": "..."},
-  "binary_files": ["app.wir"],
-  "binary_contents": {"app.wir": "<base64>"},
+  "binary_files": ["actor-0.wir", "actor-1.wir"],
+  "binary_contents": {"actor-0.wir": "<base64>", "actor-1.wir": "<base64>"},
   "warnings": [],
   "flow": {"identity": "...", "status": "not_requested", "rules": []}
 }

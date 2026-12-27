@@ -1,15 +1,17 @@
 //! In-memory compilation for browser hosts.
 //!
 //! A request carries an entry file, a map of module sources and a language
-//! policy, and optionally a flow contract and compilation target (`wasm` by
-//! default, or `web` for legacy JS+SES compatibility). The response carries
-//! either the emitted files (plus base64-encoded binary contents such as
-//! `app.wir`) or diagnostics, and the contract's rule statuses. This uses the
-//! same linker, checker, flow-contract analysis, WASM backend and web backend
-//! as `check --flow-contract`, `compile-wasm` and `compile-web`; only the
-//! acquisition differs: sources come from the request instead of the file
-//! system, and programs that declare assets are rejected because no asset bytes
-//! are supplied.
+//! policy, and optionally a flow contract, compilation target (`wasm` by
+//! default, or `web` for legacy JS+SES compatibility), and
+//! `per_actor_isolation` boolean (`true` by default for `wasm`). The response
+//! carries either the emitted files (plus base64-encoded binary contents such
+//! as `actor-0.wir`..`actor-{N-1}.wir` in default per-actor mode, or `app.wir`
+//! when `per_actor_isolation` is `false`) or diagnostics, and the contract's
+//! rule statuses. This uses the same linker, checker, flow-contract analysis,
+//! WASM backend and web backend as `check --flow-contract`, `compile-wasm` and
+//! `compile-web`; only the acquisition differs: sources come from the request
+//! instead of the file system, and programs that declare assets are rejected
+//! because no asset bytes are supplied.
 //!
 //! A `discover` request lists what a flow contract may name in the program:
 //! its named input sites and its capabilities. It reads no policy.
@@ -30,6 +32,13 @@ use wodget::{
 /// Upper bound on a request: the module graph budget plus room for the policy
 /// and JSON escaping.
 pub const MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
+
+fn deserialize_present_value<'de, D>(deserializer: D) -> Result<Option<serde_json::Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    serde_json::Value::deserialize(deserializer).map(Some)
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -59,6 +68,10 @@ pub struct Request {
     /// Deployment path such as `/` (default).
     #[serde(default)]
     pub application_base: Option<String>,
+    /// Per-actor isolation for `wasm` compile requests (`true` by default).
+    /// Must be a JSON boolean when supplied; rejected on `discover` or `web`.
+    #[serde(default, deserialize_with = "deserialize_present_value")]
+    pub per_actor_isolation: Option<serde_json::Value>,
 }
 
 #[derive(Serialize)]
@@ -240,8 +253,30 @@ fn encode_base64(input: &[u8]) -> String {
     out
 }
 
+fn parse_per_actor_isolation(raw: Option<&serde_json::Value>) -> Result<Option<bool>, Diagnostic> {
+    match raw {
+        None => Ok(None),
+        Some(serde_json::Value::Bool(enabled)) => Ok(Some(*enabled)),
+        Some(_) => Err(Diagnostic::new(
+            "REQUEST_FORMAT",
+            "per_actor_isolation must be a boolean",
+            1,
+            1,
+        )),
+    }
+}
+
 fn compile_checked(request: &Request) -> Result<Response, Diagnostic> {
     let target = Target::parse(request.target.as_deref())?;
+    let per_actor_isolation = parse_per_actor_isolation(request.per_actor_isolation.as_ref())?;
+    if target == Target::Web && per_actor_isolation.is_some() {
+        return Err(Diagnostic::new(
+            "REQUEST_FORMAT",
+            "per_actor_isolation is only supported for the wasm target",
+            1,
+            1,
+        ));
+    }
     let policy = Policy::from_json(request.policy.as_deref().ok_or_else(|| {
         Diagnostic::new("REQUEST_FORMAT", "a compile request needs a policy", 1, 1)
     })?)?;
@@ -299,6 +334,7 @@ fn compile_checked(request: &Request) -> Result<Response, Diagnostic> {
         Target::Wasm => {
             let options = WasmEmitOptions {
                 base,
+                per_actor_isolation: per_actor_isolation.unwrap_or(true),
                 ..WasmEmitOptions::default()
             };
             let bundle = wasm::compile_wasm_linked(
@@ -319,7 +355,9 @@ fn compile_checked(request: &Request) -> Result<Response, Diagnostic> {
             }
 
             let mut binary_contents = BTreeMap::new();
-            binary_contents.insert("app.wir".to_owned(), encode_base64(&bundle.app_wir));
+            if let Some(app_wir) = bundle.app_wir {
+                binary_contents.insert("app.wir".to_owned(), encode_base64(&app_wir));
+            }
             for (name, bytes) in bundle.binary_files {
                 binary_contents.insert(name, encode_base64(&bytes));
             }
@@ -357,6 +395,14 @@ fn compile_checked(request: &Request) -> Result<Response, Diagnostic> {
 /// compiler's own input-site pass records them. Nothing is checked against a
 /// policy, and no edge is proposed.
 fn discover(request: &Request) -> Result<Response, Diagnostic> {
+    if parse_per_actor_isolation(request.per_actor_isolation.as_ref())?.is_some() {
+        return Err(Diagnostic::new(
+            "REQUEST_FORMAT",
+            "per_actor_isolation is only supported for wasm compile requests",
+            1,
+            1,
+        ));
+    }
     let mut program = link(request)?.program;
     let declared = sites::collect(&mut program)?;
     let input_sites = declared.declared().keys().cloned().collect();

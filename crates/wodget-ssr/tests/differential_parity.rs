@@ -120,6 +120,8 @@ fn extract_replay_entries(html: &str) -> Vec<Value> {
         if let Ok(val) = serde_json::from_str::<Value>(raw) {
             if let Some(arr) = val.as_array() {
                 entries.extend(arr.iter().cloned());
+            } else if let Some(arr) = val.get("entries").and_then(Value::as_array) {
+                entries.extend(arr.iter().cloned());
             } else {
                 entries.push(val);
             }

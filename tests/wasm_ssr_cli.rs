@@ -9,7 +9,7 @@ use std::{
     process::Command,
     time::{SystemTime, UNIX_EPOCH},
 };
-use wodget::wasm::{RuntimeRefs, WasmManifest};
+use wodget::wasm::{ActorIsolationMode, RuntimeRefs, WasmManifest};
 
 fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
@@ -99,7 +99,10 @@ fn enable_ssr_cli_compile_wasm_emits_stream_swap_manifest_preloads_and_strict_cs
         manifest.runtime.stream_swap.as_deref(),
         Some("./stream-swap.mjs")
     );
-    assert_eq!(manifest.runtime.wir.as_deref(), Some("./app.wir"));
+    assert_eq!(manifest.actor_isolation, Some(ActorIsolationMode::PerActor));
+    assert_eq!(manifest.runtime.wir, None);
+    assert!(!out.join("app.wir").exists());
+    assert!(!manifest.artifacts.contains_key("app.wir"));
     assert!(
         manifest.dom_shell_features.has_hydration,
         "dom_shell_features.has_hydration must be enabled"
@@ -116,8 +119,20 @@ fn enable_ssr_cli_compile_wasm_emits_stream_swap_manifest_preloads_and_strict_cs
         "index.html missing dom-shell.mjs modulepreload"
     );
     assert!(
-        index_html.contains("<link rel=\"preload\" as=\"fetch\" crossorigin href=\"/app.wir\">"),
-        "index.html missing app.wir fetch preload"
+        !index_html.contains("href=\"/app.wir\""),
+        "default per-actor isolated index.html must omit unused /app.wir preload"
+    );
+    assert!(
+        manifest.dom_shell_features.has_per_actor_isolation,
+        "default compile-wasm must enable per-actor isolation"
+    );
+    assert!(
+        manifest.runtime.actor_modules.is_some(),
+        "default compile-wasm must emit manifest.runtime.actor_modules"
+    );
+    assert!(
+        manifest.relays.is_some(),
+        "default compile-wasm must emit manifest.relays"
     );
     assert!(
         index_html.contains("script-src 'self' 'wasm-unsafe-eval'; style-src 'self'"),
@@ -353,6 +368,7 @@ fn wasm_manifest_option_b_deserializes_cleanly_when_runtime_wir_is_omitted() {
     let res = Command::new(env!("CARGO_BIN_EXE_wodget"))
         .args([
             "--enable-ssr",
+            "--no-per-actor-isolation",
             "compile-wasm",
             "examples/hello-world/app.wodget",
             "examples/hello-world/policy.json",
@@ -599,4 +615,473 @@ fn minify_js_cli_defaults_on_and_supports_explicit_flags_and_rejection() {
     let _ = fs::remove_dir_all(explicit_out);
     fs::remove_dir_all(unmin_out).unwrap();
     let _ = fs::remove_dir_all(bad_out);
+}
+
+#[test]
+fn per_actor_isolation_cli_defaults_on_and_supports_explicit_flags_and_rejection() {
+    let default_out = unique_temp_dir("isolation-default");
+    let explicit_out = unique_temp_dir("isolation-explicit");
+    let legacy_out = unique_temp_dir("isolation-legacy");
+    let embed_legacy_out = unique_temp_dir("isolation-embed-legacy");
+    let target_wasm_legacy_out = unique_temp_dir("isolation-target-wasm-legacy");
+
+    let mut outputs: Vec<(Vec<&str>, String)> = Vec::new();
+    for (args, out_dir) in [
+        (
+            vec![
+                "--no-minify-js",
+                "compile-wasm",
+                "examples/layout-slots/app.wodget",
+                "examples/layout-slots/policy.json",
+            ],
+            &default_out,
+        ),
+        (
+            vec![
+                "--no-minify-js",
+                "--per-actor-isolation",
+                "compile-wasm",
+                "examples/layout-slots/app.wodget",
+                "examples/layout-slots/policy.json",
+            ],
+            &explicit_out,
+        ),
+        (
+            vec![
+                "--no-minify-js",
+                "--no-per-actor-isolation",
+                "compile-wasm",
+                "examples/layout-slots/app.wodget",
+                "examples/layout-slots/policy.json",
+            ],
+            &legacy_out,
+        ),
+        (
+            vec![
+                "--no-per-actor-isolation",
+                "compile-wasm-embed",
+                "examples/hello-world/app.wodget",
+                "examples/hello-world/policy.json",
+            ],
+            &embed_legacy_out,
+        ),
+        (
+            vec![
+                "--target=wasm",
+                "--no-per-actor-isolation",
+                "compile",
+                "examples/hello-world/app.wodget",
+                "examples/hello-world/policy.json",
+            ],
+            &target_wasm_legacy_out,
+        ),
+    ] {
+        let res = Command::new(env!("CARGO_BIN_EXE_wodget"))
+            .args(&args)
+            .arg(out_dir)
+            .output()
+            .unwrap();
+        assert!(
+            res.status.success(),
+            "wodget {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&res.stderr)
+        );
+        outputs.push((args, String::from_utf8_lossy(&res.stdout).into_owned()));
+    }
+    assert!(
+        outputs[0].1.contains("actor_isolation=per_actor"),
+        "default compile-wasm summary must report actor_isolation=per_actor: {}",
+        outputs[0].1
+    );
+    assert!(
+        !outputs[0].1.contains("WASM_SHARED_ACTOR_VM"),
+        "default per-actor compile-wasm must not emit WASM_SHARED_ACTOR_VM warning: {}",
+        outputs[0].1
+    );
+    assert!(
+        outputs[2].1.contains("actor_isolation=shared")
+            && outputs[2].1.contains("0 slices")
+            && outputs[2].1.contains("WASM_SHARED_ACTOR_VM"),
+        "--no-per-actor-isolation summary must report shared mode, 0 slices, and WASM_SHARED_ACTOR_VM warning: {}",
+        outputs[2].1
+    );
+
+    // 1. Default compile-wasm emits per-actor slices, actor_modules, relays, real sha256 pins, and NO app.wir.
+    let default_manifest_raw = fs::read_to_string(default_out.join("manifest.json")).unwrap();
+    let explicit_manifest_raw = fs::read_to_string(explicit_out.join("manifest.json")).unwrap();
+    assert_eq!(
+        default_manifest_raw, explicit_manifest_raw,
+        "--per-actor-isolation must produce identical manifest.json to default compile-wasm"
+    );
+    assert!(
+        !default_out.join("app.wir").exists(),
+        "default per-actor compile-wasm must not write app.wir"
+    );
+    let default_manifest: WasmManifest = serde_json::from_str(&default_manifest_raw).unwrap();
+    assert_eq!(
+        default_manifest.actor_isolation,
+        Some(ActorIsolationMode::PerActor)
+    );
+    assert_eq!(default_manifest.runtime.wir, None);
+    assert!(!default_manifest.artifacts.contains_key("app.wir"));
+    assert!(default_manifest.dom_shell_features.has_per_actor_isolation);
+    let actor_modules = default_manifest
+        .runtime
+        .actor_modules
+        .as_ref()
+        .expect("default compile-wasm must emit runtime.actor_modules");
+    assert_eq!(actor_modules.len(), default_manifest.actor_count);
+    assert!(
+        actor_modules.len() >= 2,
+        "layout-slots example should exercise multiple isolated actors"
+    );
+    for (idx, m) in actor_modules.iter().enumerate() {
+        assert_eq!(
+            m.sha256.len(),
+            64,
+            "actor_modules[{idx}].sha256 must be a valid 64-hex catalog digest, never empty"
+        );
+        let wir_name = format!("actor-{idx}.wir");
+        let wir_path = default_out.join(&wir_name);
+        assert!(
+            wir_path.is_file(),
+            "missing emitted per-actor slice {wir_name}"
+        );
+        assert_eq!(m.wir.as_deref(), Some(format!("./{wir_name}").as_str()));
+        let bytes = fs::read(&wir_path).unwrap();
+        let digest_entry = default_manifest
+            .artifacts
+            .get(&wir_name)
+            .expect("per-actor slice digest in manifest.artifacts");
+        assert_eq!(digest_entry.bytes, bytes.len());
+        assert_eq!(digest_entry.sha256, sha256_hex(&bytes));
+    }
+    assert!(
+        default_manifest.relays.is_some(),
+        "default compile-wasm must emit manifest.relays"
+    );
+    let default_shell = fs::read_to_string(default_out.join("dom-shell.mjs")).unwrap();
+    let explicit_shell = fs::read_to_string(explicit_out.join("dom-shell.mjs")).unwrap();
+    assert_eq!(default_shell, explicit_shell);
+    assert!(default_shell.contains("broker_begin_relay_drain"));
+    let default_html = fs::read_to_string(default_out.join("index.html")).unwrap();
+    assert!(!default_html.contains("href=\"/app.wir\""));
+
+    // 2. `--no-per-actor-isolation` emits legacy shared-VM bundle without actor_modules/relays/slices.
+    assert!(legacy_out.join("app.wir").is_file());
+    let legacy_manifest_raw = fs::read_to_string(legacy_out.join("manifest.json")).unwrap();
+    let legacy_manifest: WasmManifest = serde_json::from_str(&legacy_manifest_raw).unwrap();
+    assert_eq!(
+        legacy_manifest.actor_isolation,
+        Some(ActorIsolationMode::Shared)
+    );
+    assert_eq!(legacy_manifest.runtime.wir.as_deref(), Some("./app.wir"));
+    assert!(!legacy_manifest.dom_shell_features.has_per_actor_isolation);
+    assert_eq!(legacy_manifest.runtime.actor_modules, None);
+    assert_eq!(legacy_manifest.relays, None);
+    assert!(!legacy_manifest_raw.contains("\"actor_modules\""));
+    assert!(!legacy_manifest_raw.contains("\"relays\""));
+    assert!(!legacy_out.join("actor-0.wir").exists());
+    let legacy_shell = fs::read_to_string(legacy_out.join("dom-shell.mjs")).unwrap();
+    assert!(!legacy_shell.contains("drainRelayQueue"));
+    assert!(!legacy_shell.contains("broker_begin_relay_drain"));
+    let legacy_html = fs::read_to_string(legacy_out.join("index.html")).unwrap();
+    assert!(
+        legacy_html.contains("<link rel=\"preload\" as=\"fetch\" crossorigin href=\"/app.wir\">")
+    );
+
+    for dir in [&embed_legacy_out, &target_wasm_legacy_out] {
+        let m: WasmManifest =
+            serde_json::from_str(&fs::read_to_string(dir.join("manifest.json")).unwrap()).unwrap();
+        assert!(!m.dom_shell_features.has_per_actor_isolation);
+        assert_eq!(m.runtime.actor_modules, None);
+        assert_eq!(m.relays, None);
+        assert!(!dir.join("actor-0.wir").exists());
+    }
+
+    // 3. Fail-closed CLI rejections: conflicts, duplicates, and non-WASM targets.
+    let bad_out = unique_temp_dir("isolation-bad");
+    for (args, expected) in [
+        (
+            vec![
+                "--per-actor-isolation",
+                "--no-per-actor-isolation",
+                "compile-wasm",
+                "examples/hello-world/app.wodget",
+                "examples/hello-world/policy.json",
+                bad_out.to_str().unwrap(),
+            ],
+            "--per-actor-isolation and --no-per-actor-isolation cannot be combined",
+        ),
+        (
+            vec![
+                "--per-actor-isolation",
+                "--per-actor-isolation",
+                "compile-wasm",
+                "examples/hello-world/app.wodget",
+                "examples/hello-world/policy.json",
+                bad_out.to_str().unwrap(),
+            ],
+            "--per-actor-isolation must be supplied at most once",
+        ),
+        (
+            vec![
+                "--no-per-actor-isolation",
+                "--no-per-actor-isolation",
+                "compile-wasm",
+                "examples/hello-world/app.wodget",
+                "examples/hello-world/policy.json",
+                bad_out.to_str().unwrap(),
+            ],
+            "--no-per-actor-isolation must be supplied at most once",
+        ),
+        (
+            vec![
+                "--per-actor-isolation",
+                "compile",
+                "examples/hello-world/app.wodget",
+                "examples/hello-world/policy.json",
+                bad_out.to_str().unwrap(),
+            ],
+            "--per-actor-isolation and --no-per-actor-isolation require a WASM compile target",
+        ),
+        (
+            vec![
+                "--no-per-actor-isolation",
+                "check",
+                "examples/hello-world/app.wodget",
+                "examples/hello-world/policy.json",
+            ],
+            "--per-actor-isolation and --no-per-actor-isolation require a WASM compile target",
+        ),
+        (
+            vec![
+                "--per-actor-isolation=true",
+                "compile-wasm",
+                "examples/hello-world/app.wodget",
+                "examples/hello-world/policy.json",
+                bad_out.to_str().unwrap(),
+            ],
+            "--per-actor-isolation does not accept a value",
+        ),
+        (
+            vec![
+                "--no-per-actor-isolation=false",
+                "compile-wasm",
+                "examples/hello-world/app.wodget",
+                "examples/hello-world/policy.json",
+                bad_out.to_str().unwrap(),
+            ],
+            "--no-per-actor-isolation does not accept a value",
+        ),
+        (
+            vec![
+                "--per-actor-isolation",
+                "serve",
+                bad_out.to_str().unwrap(),
+                "0",
+            ],
+            "--per-actor-isolation and --no-per-actor-isolation require a WASM compile target",
+        ),
+        (
+            vec![
+                "--no-per-actor-isolation",
+                "serve",
+                bad_out.to_str().unwrap(),
+                "0",
+            ],
+            "--per-actor-isolation and --no-per-actor-isolation require a WASM compile target",
+        ),
+        (
+            vec![
+                "--per-actor-isolation",
+                "providers-compile",
+                "--experimental",
+                "examples/hello-world/app.wodget",
+                "examples/hello-world/policy.json",
+                "missing-pkg.json",
+                "missing-approval.json",
+                "missing-build.json",
+                ".",
+                bad_out.to_str().unwrap(),
+            ],
+            "--per-actor-isolation and --no-per-actor-isolation require a WASM compile target",
+        ),
+    ] {
+        let res = Command::new(env!("CARGO_BIN_EXE_wodget"))
+            .args(&args)
+            .output()
+            .unwrap();
+        assert!(!res.status.success(), "expected failure for {args:?}");
+        let stderr = String::from_utf8_lossy(&res.stderr);
+        assert!(
+            stderr.contains(expected),
+            "unexpected stderr for {args:?}: {stderr}"
+        );
+    }
+
+    fs::remove_dir_all(default_out).unwrap();
+    fs::remove_dir_all(explicit_out).unwrap();
+    fs::remove_dir_all(legacy_out).unwrap();
+    fs::remove_dir_all(embed_legacy_out).unwrap();
+    fs::remove_dir_all(target_wasm_legacy_out).unwrap();
+    let _ = fs::remove_dir_all(bad_out);
+}
+
+#[test]
+fn cli_compile_wasm_preserves_user_actor_01_wir_and_prunes_only_manifest_owned_wir() {
+    let out = unique_temp_dir("finding3-cli-publish");
+    let user_actor_01 = out.join("actor-01.wir");
+    fs::write(&user_actor_01, b"USER_OWNED_ACTOR_01_WIR").unwrap();
+
+    // 1. Multi-actor isolated build (layout-slots) writes actor-0.wir, actor-1.wir, ...
+    let res_multi = Command::new(env!("CARGO_BIN_EXE_wodget"))
+        .args([
+            "compile-wasm",
+            "examples/layout-slots/app.wodget",
+            "examples/layout-slots/policy.json",
+        ])
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert!(
+        res_multi.status.success(),
+        "layout-slots compile-wasm failed: {}",
+        String::from_utf8_lossy(&res_multi.stderr)
+    );
+    assert!(out.join("actor-0.wir").is_file());
+    assert!(out.join("actor-1.wir").is_file());
+    assert!(out.join("actor-2.wir").is_file());
+    assert_eq!(
+        fs::read(&user_actor_01).unwrap(),
+        b"USER_OWNED_ACTOR_01_WIR"
+    );
+
+    // 2. Shrinking rebuild (hello-world, 2 actors) prunes compiler-owned actor-2.wir
+    //    while preserving unrelated user file actor-01.wir.
+    let res_two = Command::new(env!("CARGO_BIN_EXE_wodget"))
+        .args([
+            "compile-wasm",
+            "examples/hello-world/app.wodget",
+            "examples/hello-world/policy.json",
+        ])
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert!(
+        res_two.status.success(),
+        "hello-world compile-wasm failed: {}",
+        String::from_utf8_lossy(&res_two.stderr)
+    );
+    assert!(out.join("actor-0.wir").is_file());
+    assert!(out.join("actor-1.wir").is_file());
+    assert!(
+        !out.join("actor-2.wir").exists(),
+        "stale compiler-owned actor-2.wir must be pruned"
+    );
+    assert_eq!(
+        fs::read(&user_actor_01).unwrap(),
+        b"USER_OWNED_ACTOR_01_WIR",
+        "unrelated user file actor-01.wir must never be pruned by filename pattern"
+    );
+
+    // 3. Switching to shared mode prunes compiler-owned actor-0.wir and actor-1.wir,
+    //    writes app.wir, and preserves actor-01.wir.
+    let res_shared = Command::new(env!("CARGO_BIN_EXE_wodget"))
+        .args([
+            "--no-per-actor-isolation",
+            "compile-wasm",
+            "examples/hello-world/app.wodget",
+            "examples/hello-world/policy.json",
+        ])
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert!(
+        res_shared.status.success(),
+        "shared compile-wasm failed: {}",
+        String::from_utf8_lossy(&res_shared.stderr)
+    );
+    assert!(out.join("app.wir").is_file());
+    assert!(!out.join("actor-0.wir").exists());
+    assert!(!out.join("actor-1.wir").exists());
+    assert_eq!(
+        fs::read(&user_actor_01).unwrap(),
+        b"USER_OWNED_ACTOR_01_WIR"
+    );
+
+    fs::remove_dir_all(out).unwrap();
+}
+
+#[test]
+fn cli_compile_wasm_runtime_dir_rejects_malformed_wasm_without_touching_live_bundle() {
+    let out = unique_temp_dir("finding4-cli-rt");
+    let bad_rt = unique_temp_dir("finding4-cli-bad-rt");
+
+    // Seed a valid live bundle first.
+    let seed = Command::new(env!("CARGO_BIN_EXE_wodget"))
+        .args([
+            "compile-wasm",
+            "examples/hello-world/app.wodget",
+            "examples/hello-world/policy.json",
+        ])
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert!(seed.status.success());
+    let prior_manifest = fs::read(out.join("manifest.json")).unwrap();
+    let prior_wir = fs::read(out.join("actor-0.wir")).unwrap();
+
+    // Provide malformed (header-only) WASM binaries in --runtime-dir.
+    fs::write(
+        bad_rt.join("actor_wasm_runtime_core.wasm"),
+        b"\0asm\x01\0\0\0",
+    )
+    .unwrap();
+    fs::write(bad_rt.join("fetch_broker_wasm.wasm"), b"\0asm\x01\0\0\0").unwrap();
+
+    let bad_res = Command::new(env!("CARGO_BIN_EXE_wodget"))
+        .args([
+            &format!("--runtime-dir={}", bad_rt.display()),
+            "compile-wasm",
+            "examples/hello-world/app.wodget",
+            "examples/hello-world/policy.json",
+        ])
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert!(
+        !bad_res.status.success(),
+        "header-only WASM without required exports must fail closed"
+    );
+    let stderr = String::from_utf8_lossy(&bad_res.stderr);
+    assert!(
+        stderr.contains("WASM_RUNTIME_INVALID"),
+        "expected WASM_RUNTIME_INVALID in stderr, got: {stderr}"
+    );
+    // Live bundle must remain bit-for-bit intact!
+    assert_eq!(fs::read(out.join("manifest.json")).unwrap(), prior_manifest);
+    assert_eq!(fs::read(out.join("actor-0.wir")).unwrap(), prior_wir);
+
+    // First build into a non-existent destination must leave zero partial files.
+    let fresh_out = out.join("never-created");
+    let fresh_res = Command::new(env!("CARGO_BIN_EXE_wodget"))
+        .args([
+            &format!("--runtime-dir={}", bad_rt.display()),
+            "compile-wasm",
+            "examples/hello-world/app.wodget",
+            "examples/hello-world/policy.json",
+        ])
+        .arg(&fresh_out)
+        .output()
+        .unwrap();
+    assert!(!fresh_res.status.success());
+    assert!(
+        !fresh_out.exists(),
+        "failed compile-wasm with invalid --runtime-dir must leave zero partial output"
+    );
+
+    fs::remove_dir_all(out).unwrap();
+    fs::remove_dir_all(bad_rt).unwrap();
 }

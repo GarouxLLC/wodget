@@ -814,13 +814,25 @@ fn handle_client(mut stream: TcpStream, state: &ServerState) {
             &state.csp,
             state.bundle.app_css.as_bytes(),
         ),
-        "/app.wir" => write_response(
+        "/app.wir" if state.bundle.app_wir.is_some() => write_response(
             &mut stream,
             "200 OK",
             "application/octet-stream",
             &state.csp,
-            &state.bundle.app_wir,
+            state.bundle.app_wir.as_deref().unwrap_or_default(),
         ),
+        p if p.starts_with("/actor-")
+            && p.ends_with(".wir")
+            && state.bundle.binary_files.contains_key(&p[1..]) =>
+        {
+            write_response(
+                &mut stream,
+                "200 OK",
+                "application/octet-stream",
+                &state.csp,
+                &state.bundle.binary_files[&p[1..]],
+            )
+        }
         "/manifest.json" => write_response(
             &mut stream,
             "200 OK",
@@ -991,8 +1003,8 @@ fn main() -> io::Result<()> {
         fp.scope, fp.status, fp.ses_required
     );
     println!(
-        "  Bundle Artifacts:     app.wir={} B (WIR v{}, profile={:?}) | app.css={} B | app.js=0 B | ses.js=0 B",
-        bundle.app_wir.len(),
+        "  Bundle Artifacts:     wir={} B (WIR v{}, profile={:?}) | app.css={} B | app.js=0 B | ses.js=0 B",
+        bundle.total_wir_bytes(),
         bundle.manifest.wir_version,
         bundle.manifest.value_profile,
         bundle.app_css.len(),

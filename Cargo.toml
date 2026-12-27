@@ -10,19 +10,21 @@ homepage = "https://wodget.dev"
 description = "Rust compiler for the Wodget language"
 
 [features]
-default = ["minify-js"]
+default = ["minify-js", "wasm-validate"]
 # Development evidence export only. The verified checker is unconditional.
 release-evidence = []
 # Minifies emitted WASM DOM shell JavaScript (`dom-shell.mjs` and `stream-swap.mjs`) with Oxc.
 minify-js = ["dep:oxc_codegen", "dep:oxc_minifier"]
+# Standards-compliant WebAssembly binary module validation via `wasmparser` for packaged runtimes.
+wasm-validate = ["dep:wasmparser"]
 
 [dependencies]
 num-bigint = "=0.4.8"
 flow-kernel-checked = { path = "crates/flow-kernel-checked" }
 flow-lower-checked = { path = "crates/flow-lower-checked" }
 fetch-boundary-checked = { path = "crates/fetch-boundary-checked" }
-serde = { version = "=1.0.228", features = ["derive"] }
-serde_json = { version = "=1.0.149", features = ["arbitrary_precision"] }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = { version = "=1.0.151", features = ["arbitrary_precision"] }
 sha2 = "=0.10.9"
 toml = "=0.8.23"
 jiff = { version = "=0.2.38", default-features = false, features = ["std"] }
@@ -35,6 +37,7 @@ oxc_minifier = { version = "=0.75.0", optional = true }
 oxc_parser = "=0.75.0"
 oxc_span = "=0.75.0"
 oxc_semantic = "=0.75.0"
+wasmparser = { version = "=0.264.0", default-features = false, features = ["std", "validate", "features", "prefer-btree-collections"], optional = true }
 
 [lints.rust]
 unsafe_code = "forbid"

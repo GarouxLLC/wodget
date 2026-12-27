@@ -421,7 +421,10 @@ fn resolve_port_role_and_type_path_walking_and_multi_actor_completeness() {
     // 2: Option(1)
     // 3: List(2)
     // 4: Record([(1, 3), (2, 0)])
-    // 5: Record([(9, 5)]) (self-cycle)
+    // 5: Record([(9, 5), (10, 0)]) (direct self-recursion)
+    // 6: Record([(11, 7), (12, 0)]) (mutual recursion A -> B)
+    // 7: Option(8)
+    // 8: List(6) (mutual recursion B -> A via Option<List<A>>)
     let types = TypeTable {
         types: vec![
             CoreType::Prim,
@@ -429,7 +432,10 @@ fn resolve_port_role_and_type_path_walking_and_multi_actor_completeness() {
             CoreType::Option(1),
             CoreType::List(2),
             CoreType::Record(vec![(1, 3), (2, 0)]),
-            CoreType::Record(vec![(9, 5)]),
+            CoreType::Record(vec![(9, 5), (10, 0)]),
+            CoreType::Record(vec![(11, 7), (12, 0)]),
+            CoreType::Option(8),
+            CoreType::List(6),
         ],
         max_depth: 8,
     };
@@ -449,9 +455,39 @@ fn resolve_port_role_and_type_path_walking_and_multi_actor_completeness() {
         walk_type_path(&types, 0, &vec![Segment::Field(1)]),
         WalkResult::Err(WalkError::PathNotTraversable)
     );
+    // Direct self-recursion traverses finite paths within max_depth without CycleDetected.
     assert_eq!(
         walk_type_path(&types, 5, &vec![Segment::Field(9), Segment::Field(9)]),
-        WalkResult::Err(WalkError::CycleDetected)
+        WalkResult::Ok(5)
+    );
+    assert_eq!(
+        walk_type_path(
+            &types,
+            5,
+            &vec![Segment::Field(9), Segment::Field(9), Segment::Field(10)],
+        ),
+        WalkResult::Ok(0)
+    );
+    // Mutual recursion through Option<List<A>> traverses multiple cycles cleanly.
+    let mutual_path = vec![
+        Segment::Field(11),
+        Segment::Variant(OPTION_SOME_VARIANT),
+        Segment::Each,
+        Segment::Field(11),
+        Segment::Variant(OPTION_SOME_VARIANT),
+        Segment::Each,
+        Segment::Field(12),
+    ];
+    assert_eq!(walk_type_path(&types, 6, &mutual_path), WalkResult::Ok(0));
+    // Exceeding max_depth fails cleanly with DepthExceeded.
+    assert_eq!(
+        walk_type_path(&types, 5, &vec![Segment::Field(9); 9]),
+        WalkResult::Err(WalkError::DepthExceeded)
+    );
+    // Out-of-bounds root or target type fails cleanly with OutOfBoundsType.
+    assert_eq!(
+        walk_type_path(&types, 99, &vec![]),
+        WalkResult::Err(WalkError::OutOfBoundsType)
     );
 
     let places = PlaceTable {
@@ -727,4 +763,117 @@ fn compose_verify_lowered_exclusion_accepts_disjoint_field_and_rejects_leaks_and
         2,
         &vec![Segment::Field(1)],
     ));
+}
+
+#[test]
+fn walk_type_path_scales_independently_of_large_recursive_schema_size() {
+    // Build a 4,096-entry TypeTable containing direct and mutual recursive cycles.
+    let mut types = Vec::with_capacity(4096);
+    types.push(CoreType::Prim); // 0
+    types.push(CoreType::Record(vec![(1, 2), (2, 0)])); // 1: Node { next: Option<Node>, val: Prim }
+    types.push(CoreType::Option(1)); // 2: Option<Node>
+    types.push(CoreType::Record(vec![(3, 4), (4, 0)])); // 3: A { b: List<B>, leaf: Prim }
+    types.push(CoreType::List(5)); // 4: List<B>
+    types.push(CoreType::Record(vec![(5, 3)])); // 5: B { a: A }
+    for i in 6..4096 {
+        types.push(CoreType::Record(vec![(100 + i, 0)]));
+    }
+    let table = TypeTable {
+        types,
+        max_depth: 32,
+    };
+
+    let direct_path = vec![
+        Segment::Field(1),
+        Segment::Variant(OPTION_SOME_VARIANT),
+        Segment::Field(1),
+        Segment::Variant(OPTION_SOME_VARIANT),
+        Segment::Field(1),
+        Segment::Variant(OPTION_SOME_VARIANT),
+        Segment::Field(2),
+    ];
+    let mutual_path = vec![
+        Segment::Field(3),
+        Segment::Each,
+        Segment::Field(5),
+        Segment::Field(3),
+        Segment::Each,
+        Segment::Field(5),
+        Segment::Field(4),
+    ];
+    let invalid_path = vec![
+        Segment::Field(1),
+        Segment::Variant(OPTION_SOME_VARIANT),
+        Segment::Field(999),
+    ];
+
+    // 2,000 walks over the 4,096-node schema complete without per-walk schema allocations
+    // (previously O(|TypeTable|) = 4,096-byte Vec<bool> per walk).
+    for _ in 0..2000 {
+        assert_eq!(walk_type_path(&table, 1, &direct_path), WalkResult::Ok(0));
+        assert_eq!(walk_type_path(&table, 3, &mutual_path), WalkResult::Ok(0));
+        assert_eq!(
+            walk_type_path(&table, 1, &invalid_path),
+            WalkResult::Err(WalkError::UnknownField)
+        );
+    }
+
+    // Multi-actor resolution over 64 actors sharing a recursive capability preserves exact bijection.
+    let mut ports = Vec::with_capacity(64);
+    let mut requests = Vec::with_capacity(64);
+    for actor_id in 0..64 {
+        ports.push(PortEntry {
+            actor_id,
+            cap_id: 7,
+            kind: OperationKind::Query,
+            port: LifecyclePort::Result,
+            node: 100 + actor_id,
+            root_ty: 1,
+        });
+        requests.push(RequestEntry {
+            actor_id,
+            cap_id: 7,
+            kind: OperationKind::Query,
+            node: 200 + actor_id,
+            root_ty: 3,
+        });
+    }
+    let places = PlaceTable {
+        sites: vec![],
+        ports,
+        requests,
+        effects: vec![],
+    };
+    let SourceResolution::Resolved(seeds) = resolve_source_endpoint(
+        &places,
+        &table,
+        &SourceEndpoint::CapabilityResult {
+            cap_id: 7,
+            port: LifecyclePort::Result,
+            path: direct_path.clone(),
+        },
+    ) else {
+        panic!("recursive multi-actor source must resolve");
+    };
+    assert_eq!(seeds.len(), 64);
+    for (idx, seed) in seeds.iter().enumerate() {
+        assert_eq!(seed.node, 100 + idx);
+        assert_eq!(seed.path, direct_path);
+    }
+
+    let SinkResolution::Resolved(probes) = resolve_sink_endpoint(
+        &places,
+        &table,
+        &SinkEndpoint::CapabilityArgument {
+            cap_id: 7,
+            path: mutual_path.clone(),
+        },
+    ) else {
+        panic!("recursive multi-actor sink must resolve");
+    };
+    assert_eq!(probes.len(), 64);
+    for (idx, probe) in probes.iter().enumerate() {
+        assert_eq!(probe.node, 200 + idx);
+        assert_eq!(probe.path, mutual_path);
+    }
 }

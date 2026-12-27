@@ -44,7 +44,7 @@ use wodget::{
     source_files,
     wasm::{
         ValueProfile, WIR_MAGIC, WasmBundle, WasmEmitOptions, compile_wasm_neutral_linked,
-        ir_encode::WIR_PROFILE_VERSION,
+        ir_encode::WIR_STORE_SCHEMA_VERSION,
     },
     web::profile::Profile,
 };
@@ -676,18 +676,24 @@ fn sankey_wasm_layout_compiles_confined_local_only_zero_app_js_and_zero_ses() {
 
     let bundle = compile_sankey_sample(&repo_root, origin, &sankey_digest, &gateway_digest);
 
-    // 1. ZERO app.js, ZERO ses.js, and Complete ValueProfile (WIR1 v8 / WIR_PROFILE_VERSION).
+    // 1. ZERO app.js, ZERO ses.js, and Complete ValueProfile in per-actor WIR v12 slices.
     assert!(bundle.index_html.is_none());
+    assert!(bundle.app_wir.is_none());
     assert!(!bundle.manifest.artifacts.contains_key("app.js"));
     assert!(!bundle.manifest.artifacts.contains_key("ses.js"));
-    assert_eq!(&bundle.app_wir[..4], WIR_MAGIC);
+    assert!(!bundle.manifest.artifacts.contains_key("app.wir"));
+    let slice0 = bundle
+        .binary_files
+        .get("actor-0.wir")
+        .expect("per-actor slice actor-0.wir");
+    assert_eq!(&slice0[..4], WIR_MAGIC);
     assert_eq!(
-        u32::from_le_bytes(bundle.app_wir[4..8].try_into().unwrap()),
-        WIR_PROFILE_VERSION
+        u32::from_le_bytes(slice0[4..8].try_into().unwrap()),
+        WIR_STORE_SCHEMA_VERSION
     );
-    assert_eq!(bundle.app_wir[8], 1, "WIR1 complete value profile byte");
+    assert_eq!(slice0[8], 1, "WIR1 complete value profile byte");
     assert_eq!(bundle.manifest.value_profile, ValueProfile::Complete);
-    assert_eq!(bundle.manifest.wir_version, WIR_PROFILE_VERSION);
+    assert_eq!(bundle.manifest.wir_version, WIR_STORE_SCHEMA_VERSION);
     assert!(!bundle.manifest.ses_required);
     assert!(!bundle.manifest.needs_doc_engine);
     assert_eq!(bundle.manifest.runtime_profile, "core");
@@ -864,12 +870,13 @@ fn sankey_wasm_layout_compiles_confined_local_only_zero_app_js_and_zero_ses() {
         Observation::Returned { .. }
     ));
 
-    // 6. Verify writing bundle to disk emits zero app.js / ses.js and matching artifact digests.
+    // 6. Verify writing bundle to disk emits zero app.js / ses.js / app.wir and matching slice digests.
     let out_dir = unique_temp_dir("sankey-bundle");
     bundle.write_to(&out_dir).unwrap();
     assert!(!out_dir.join("app.js").exists());
     assert!(!out_dir.join("ses.js").exists());
-    assert!(out_dir.join("app.wir").is_file());
+    assert!(!out_dir.join("app.wir").exists());
+    assert!(out_dir.join("actor-0.wir").is_file());
     assert!(out_dir.join("app.css").is_file());
     assert!(out_dir.join("dom-shell.mjs").is_file());
     assert!(out_dir.join("manifest.json").is_file());
@@ -1715,10 +1722,20 @@ document.documentElement.dataset.ready = 'true';
         ("/forbidden", &forbidden_bundle),
         ("/schema", &schema_bundle),
     ] {
-        static_files.insert(
-            format!("{prefix}/app.wir"),
-            ("application/octet-stream", b.app_wir.clone()),
-        );
+        if let Some(app_wir) = &b.app_wir {
+            static_files.insert(
+                format!("{prefix}/app.wir"),
+                ("application/octet-stream", app_wir.clone()),
+            );
+        }
+        for (name, bytes) in &b.binary_files {
+            if name.ends_with(".wir") {
+                static_files.insert(
+                    format!("{prefix}/{name}"),
+                    ("application/octet-stream", bytes.clone()),
+                );
+            }
+        }
         static_files.insert(
             format!("{prefix}/app.css"),
             ("text/css; charset=utf-8", b.app_css.as_bytes().to_vec()),

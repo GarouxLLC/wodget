@@ -210,6 +210,32 @@ pub struct RouteStoreWriteOutput {
 }
 
 #[derive(PartialEq, Eq, Clone, Copy, Debug)]
+pub struct RouteStoreWriteBatchItem {
+    pub write: StoreWriteGrant,
+    pub declared_slot: usize,
+    pub approved_slot: usize,
+}
+
+#[derive(PartialEq, Eq, Clone, Debug)]
+pub struct RouteStoreWriteBatchInput {
+    pub tx_id: u32,
+    pub writes: Vec<RouteStoreWriteBatchItem>,
+}
+
+#[derive(PartialEq, Eq, Clone, Debug)]
+pub struct RoutedStoreWriteEntry {
+    pub relay_seq: u32,
+    pub recipients: Vec<u32>,
+}
+
+#[derive(PartialEq, Eq, Clone, Debug)]
+pub struct RouteStoreWriteBatchOutput {
+    pub admitted: bool,
+    pub tx_id: u32,
+    pub entries: Vec<RoutedStoreWriteEntry>,
+}
+
+#[derive(PartialEq, Eq, Clone, Copy, Debug)]
 pub struct RouteInvalidationInput {
     pub writer_actor: usize,
     pub op_id: usize,
@@ -1682,6 +1708,119 @@ pub fn decode_route_store_write_output(bytes: &[u8]) -> Result<RouteStoreWriteOu
         admitted: true,
         relay_seq,
         recipients,
+    })
+}
+
+pub fn decode_route_store_write_batch(bytes: &[u8]) -> Result<RouteStoreWriteBatchInput, i32> {
+    check_input_budget(bytes)?;
+    let mut dec = Decoder::new(bytes);
+
+    let tx_id = dec.read_u32()?;
+    let count = dec.read_count(MAX_VEC_LEN)?;
+    let mut writes = Vec::with_capacity(count.min(dec.remaining() / 24));
+    for _ in 0..count {
+        let write = read_store_write_grant(&mut dec)?;
+        let declared_slot = dec.read_usize()?;
+        let approved_slot = dec.read_usize()?;
+        writes.push(RouteStoreWriteBatchItem {
+            write,
+            declared_slot,
+            approved_slot,
+        });
+    }
+    dec.finish()?;
+
+    Ok(RouteStoreWriteBatchInput { tx_id, writes })
+}
+
+pub fn try_encode_route_store_write_batch(
+    input: &RouteStoreWriteBatchInput,
+) -> Result<Vec<u8>, i32> {
+    let mut out = Vec::new();
+    push_u32_val(&mut out, input.tx_id)?;
+    push_count(&mut out, input.writes.len())?;
+    for item in &input.writes {
+        push_store_write_grant(&mut out, &item.write)?;
+        push_usize(&mut out, item.declared_slot)?;
+        push_usize(&mut out, item.approved_slot)?;
+    }
+    Ok(out)
+}
+
+pub fn encode_route_store_write_batch(input: &RouteStoreWriteBatchInput) -> Vec<u8> {
+    try_encode_route_store_write_batch(input).expect("unified wire encode overflow")
+}
+
+pub(crate) fn encode_route_store_write_batch_denied_into(
+    out: &mut Vec<u8>,
+    tx_id: u32,
+) -> Result<(), i32> {
+    push_u8(out, 0)?;
+    push_u32_val(out, tx_id)?;
+    push_u32_val(out, 0)
+}
+
+pub(crate) fn encode_route_store_write_batch_output_into(
+    out: &mut Vec<u8>,
+    tx_id: u32,
+    routed: &[(usize, Vec<usize>)],
+) -> Result<(), i32> {
+    push_u8(out, 1)?;
+    push_u32_val(out, tx_id)?;
+    push_count(out, routed.len())?;
+    for (relay_seq, recipients) in routed {
+        push_usize(out, *relay_seq)?;
+        push_count(out, recipients.len())?;
+        for &r in recipients {
+            push_usize(out, r)?;
+        }
+    }
+    Ok(())
+}
+
+pub fn decode_route_store_write_batch_output(
+    bytes: &[u8],
+) -> Result<RouteStoreWriteBatchOutput, i32> {
+    check_input_budget(bytes)?;
+    let mut dec = Decoder::new(bytes);
+
+    let admitted = dec.read_bool()?;
+    let tx_id = dec.read_u32()?;
+    let count = dec.read_count(MAX_VEC_LEN)?;
+    if !admitted {
+        if count != 0 {
+            return Err(ERR_INVALID_TAG);
+        }
+        dec.finish()?;
+        return Ok(RouteStoreWriteBatchOutput {
+            admitted: false,
+            tx_id,
+            entries: Vec::new(),
+        });
+    }
+    if count == 0 {
+        return Err(ERR_INVALID_TAG);
+    }
+
+    let mut entries = Vec::with_capacity(count.min(dec.remaining() / 8));
+    for _ in 0..count {
+        let relay_seq = dec.read_u32()?;
+        let recipient_count = dec.read_count(MAX_VEC_LEN)?;
+        let mut recipients = Vec::with_capacity(recipient_count.min(dec.remaining() / 4));
+        for _ in 0..recipient_count {
+            recipients.push(dec.read_u32()?);
+        }
+        entries.push(RoutedStoreWriteEntry {
+            relay_seq,
+            recipients,
+        });
+    }
+    dec.finish()?;
+
+    Ok(RouteStoreWriteBatchOutput {
+        admitted: true,
+        tx_id,
+        entries,
     })
 }
 

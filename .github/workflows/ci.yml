@@ -172,7 +172,7 @@ jobs:
             cargo run --locked --manifest-path harnesses/release-hardening/Cargo.toml -- $suite . "target/ci-$suite"
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }
-          rustup target add wasm32-unknown-unknown --toolchain 1.99.1
+          rustup target add wasm32-wasip1 wasm32-unknown-unknown --toolchain 1.99.1
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo test --locked --manifest-path crates/wodget-ssr/Cargo.toml --test ssr_browser real_chromium_ssr_ -- --ignored --test-threads=1
           if ($LASTEXITCODE) { exit $LASTEXITCODE }

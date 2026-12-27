@@ -704,8 +704,54 @@ fn cli_target_wasm_providers_compile_enforces_flow_contract_and_rejects_non_wasm
     assert_eq!(manifest.flow_contract.status, "checked");
     assert_eq!(manifest.flow_contract.contract_identity, expected_identity);
     assert_eq!(manifest.flow_contract.rule_count, 1);
+    assert!(manifest.dom_shell_features.has_per_actor_isolation);
+    assert_eq!(
+        manifest
+            .runtime
+            .actor_modules
+            .as_ref()
+            .expect("default --target=wasm providers-compile emits actor_modules")
+            .len(),
+        2
+    );
+    assert!(
+        manifest.relays.is_some(),
+        "default --target=wasm providers-compile emits relays"
+    );
+    assert!(out_pass.join("actor-0.wir").is_file());
+    assert!(out_pass.join("actor-1.wir").is_file());
     assert!(!out_pass.join("app.js").exists());
     assert!(!out_pass.join("ses.js").exists());
+
+    // 1b. `--no-per-actor-isolation` also applies to `--target=wasm providers-compile`.
+    let out_pass_legacy = temp.join("out-pass-legacy");
+    let pass_legacy_out = ProcessCommand::new(&wodget_bin)
+        .arg("--target=wasm")
+        .arg("--no-minify-js")
+        .arg("--no-per-actor-isolation")
+        .arg(format!("--flow-contract={}", fc_path.display()))
+        .arg("providers-compile")
+        .arg(&pass_src)
+        .arg(&pol_path)
+        .arg(&pkg_path)
+        .arg(&app_path)
+        .arg(&out_pass_legacy)
+        .output()
+        .expect("run wodget --target=wasm --no-per-actor-isolation providers-compile");
+    assert!(
+        pass_legacy_out.status.success(),
+        "expected --no-per-actor-isolation --target=wasm providers-compile to succeed; stderr:\n{}",
+        String::from_utf8_lossy(&pass_legacy_out.stderr)
+    );
+    let legacy_manifest: WasmManifest = serde_json::from_str(
+        &fs::read_to_string(out_pass_legacy.join("manifest.json"))
+            .expect("read legacy manifest.json"),
+    )
+    .expect("parse legacy manifest.json");
+    assert!(!legacy_manifest.dom_shell_features.has_per_actor_isolation);
+    assert_eq!(legacy_manifest.runtime.actor_modules, None);
+    assert_eq!(legacy_manifest.relays, None);
+    assert!(!out_pass_legacy.join("actor-0.wir").exists());
 
     // 2. Violated flow contract fails closed on `--target=wasm providers-compile` and emits zero bundle.
     let fail_out = ProcessCommand::new(&wodget_bin)

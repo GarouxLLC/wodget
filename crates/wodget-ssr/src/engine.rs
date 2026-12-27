@@ -33,8 +33,8 @@
 //!   fresh per-request `fetch_broker_wasm::Broker::new()`.
 
 use actor_wasm_runtime::{
-    Runtime,
-    ir_bin::{CAP_HYDRATE, CAP_NEEDS_WIR, CAP_SSR_HTML, ERR_BAD_INPUT_LEN},
+    Runtime, actor_capabilities_flags,
+    ir_bin::{ERR_BAD_INPUT_LEN, ERR_INVALID_TAG},
 };
 use fetch_broker_wasm::Broker;
 
@@ -81,6 +81,17 @@ pub trait ActorEngine {
     /// (`actor_set_isolated_actor`).
     fn set_isolated_actor(&mut self, _actor_idx: u32) -> i32 {
         0
+    }
+
+    /// Verifies that the loaded, unmounted single-actor WIR slice contains
+    /// exactly one actor whose name matches `expected_actor_name` (without
+    /// double-decoding) and binds it to global `actor_idx`
+    /// (`actor_bind_isolated_actor`).
+    ///
+    /// Fails closed by default (`ERR_INVALID_TAG`) so engines that do not
+    /// implement slice-identity binding cannot silently bypass verification.
+    fn bind_isolated_actor(&mut self, _actor_idx: u32, _expected_actor_name: &str) -> i32 {
+        ERR_INVALID_TAG
     }
 
     /// Loads `WIR1` program bytes scoped to a single isolated actor `actor_idx`
@@ -153,6 +164,13 @@ pub trait BrokerEngine {
         (0, vec![0])
     }
 
+    /// Atomically routes a B06 shared-store write transaction batch
+    /// (`broker_route_store_write_batch`), returning
+    /// `(rc, encoded_route_store_write_batch_output)`.
+    fn route_store_write_batch(&mut self, _payload: &[u8]) -> (i32, Vec<u8>) {
+        (0, vec![0; 9])
+    }
+
     /// Routes a B07 query invalidation (`broker_route_invalidation`), returning
     /// `(rc, encoded_route_invalidation_output)`.
     fn route_invalidation(&mut self, _payload: &[u8]) -> (i32, Vec<u8>) {
@@ -188,7 +206,7 @@ impl InProcessActorEngine {
 
 impl ActorEngine for InProcessActorEngine {
     fn capabilities_flags(&self) -> u32 {
-        CAP_NEEDS_WIR | CAP_SSR_HTML | CAP_HYDRATE
+        actor_capabilities_flags()
     }
 
     fn load_program(&mut self, wir_bytes: &[u8]) -> i32 {
@@ -259,6 +277,11 @@ impl ActorEngine for InProcessActorEngine {
 
     fn set_isolated_actor(&mut self, actor_idx: u32) -> i32 {
         self.runtime.set_isolated_actor(actor_idx)
+    }
+
+    fn bind_isolated_actor(&mut self, actor_idx: u32, expected_actor_name: &str) -> i32 {
+        self.runtime
+            .bind_isolated_actor(actor_idx, expected_actor_name)
     }
 
     fn load_program_for_actor(&mut self, wir_bytes: &[u8], actor_idx: u32) -> i32 {
@@ -365,6 +388,14 @@ impl BrokerEngine for InProcessBrokerEngine {
             return (ERR_BAD_INPUT_LEN, Vec::new());
         }
         let rc = self.broker.route_store_write_bytes(payload);
+        (rc, self.broker.output().to_vec())
+    }
+
+    fn route_store_write_batch(&mut self, payload: &[u8]) -> (i32, Vec<u8>) {
+        if payload.len() > fetch_broker_wasm::wire::MAX_INPUT_BYTES {
+            return (ERR_BAD_INPUT_LEN, Vec::new());
+        }
+        let rc = self.broker.route_store_write_batch_bytes(payload);
         (rc, self.broker.output().to_vec())
     }
 

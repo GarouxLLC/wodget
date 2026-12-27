@@ -146,6 +146,35 @@ fn run_with_args(
         return Err("--minify-js and --no-minify-js cannot be combined".into());
     }
     let minify_js = wodget::wasm::dom_shell::JS_MINIFICATION_AVAILABLE && !no_minify_js_flag;
+    if args.iter().any(|a| a.starts_with("--per-actor-isolation=")) {
+        return Err("--per-actor-isolation does not accept a value".into());
+    }
+    if args
+        .iter()
+        .any(|a| a.starts_with("--no-per-actor-isolation="))
+    {
+        return Err("--no-per-actor-isolation does not accept a value".into());
+    }
+    let mut per_actor_isolation_flag = false;
+    while let Some(index) = args.iter().position(|a| a == "--per-actor-isolation") {
+        if per_actor_isolation_flag {
+            return Err("--per-actor-isolation must be supplied at most once".into());
+        }
+        args.remove(index);
+        per_actor_isolation_flag = true;
+    }
+    let mut no_per_actor_isolation_flag = false;
+    while let Some(index) = args.iter().position(|a| a == "--no-per-actor-isolation") {
+        if no_per_actor_isolation_flag {
+            return Err("--no-per-actor-isolation must be supplied at most once".into());
+        }
+        args.remove(index);
+        no_per_actor_isolation_flag = true;
+    }
+    if per_actor_isolation_flag && no_per_actor_isolation_flag {
+        return Err("--per-actor-isolation and --no-per-actor-isolation cannot be combined".into());
+    }
+    let per_actor_isolation = !no_per_actor_isolation_flag;
     let runtime_dir = if let Some(index) = args.iter().position(|a| a.starts_with("--runtime-dir="))
     {
         let option = args.remove(index);
@@ -224,6 +253,12 @@ fn run_with_args(
     }
     if (minify_js_flag || no_minify_js_flag) && !is_wasm_command {
         return Err("--minify-js and --no-minify-js require a WASM compile target".into());
+    }
+    if (per_actor_isolation_flag || no_per_actor_isolation_flag) && !is_wasm_command {
+        return Err(
+            "--per-actor-isolation and --no-per-actor-isolation require a WASM compile target"
+                .into(),
+        );
     }
     if minify_js_flag && !wodget::wasm::dom_shell::JS_MINIFICATION_AVAILABLE {
         return Err(
@@ -336,6 +371,7 @@ fn run_with_args(
                 neutral_plans,
                 enable_ssr,
                 minify_js,
+                per_actor_isolation,
                 ..wodget::wasm::WasmEmitOptions::default()
             };
             let bundle = wodget::wasm::compile_wasm_neutral_linked_with_contract(
@@ -354,9 +390,16 @@ fn run_with_args(
             }
             let fc = &bundle.manifest.flow_contract;
             let mode = if wasm_embed { "embed" } else { "standalone" };
+            let isolation = bundle
+                .manifest
+                .actor_isolation
+                .map(wodget::wasm::ActorIsolationMode::as_str)
+                .unwrap_or("shared");
             println!(
-                "Compiled provider-neutral WASM ({mode}) bundle into {out} ({} B app.wir, 0 B app.js, 0 B ses.js); flow contract {}: {} ({} rules).",
-                bundle.app_wir.len(),
+                "Compiled provider-neutral WASM ({mode}, actor_isolation={isolation}, {} actors, {} slices, {} B WIR, 0 B app.js, 0 B ses.js) bundle into {out}; flow contract {}: {} ({} rules).",
+                bundle.manifest.actor_count,
+                bundle.wir_slice_count(),
+                bundle.total_wir_bytes(),
                 fc.contract_identity,
                 fc.status,
                 fc.rule_count
@@ -493,6 +536,7 @@ fn run_with_args(
                 runtime_dir,
                 enable_ssr,
                 minify_js,
+                per_actor_isolation,
                 ..wodget::wasm::WasmEmitOptions::default()
             };
             let bundle = if let (Some(pkg_path), Some(app_path)) =
@@ -549,9 +593,16 @@ fn run_with_args(
             }
             let fc = &bundle.manifest.flow_contract;
             let mode = if embed { "embed" } else { "standalone" };
+            let isolation = bundle
+                .manifest
+                .actor_isolation
+                .map(wodget::wasm::ActorIsolationMode::as_str)
+                .unwrap_or("shared");
             println!(
-                "Compiled WASM ({mode}) bundle into {out} ({} B app.wir, 0 B app.js, 0 B ses.js); flow contract {}: {} ({} rules).",
-                bundle.app_wir.len(),
+                "Compiled WASM ({mode}, actor_isolation={isolation}, {} actors, {} slices, {} B WIR, 0 B app.js, 0 B ses.js) bundle into {out}; flow contract {}: {} ({} rules).",
+                bundle.manifest.actor_count,
+                bundle.wir_slice_count(),
+                bundle.total_wir_bytes(),
                 fc.contract_identity,
                 fc.status,
                 fc.rule_count
@@ -590,7 +641,7 @@ fn run_with_args(
                 coverage_summary.flow_paths
             );
         }
-        _ => return Err("Usage: wodget [--root DIRECTORY] [--limit=NAME=VALUE] [--target-profile=web-legacy|web-uix-1] [--target=web|wasm] [--embed] [--enable-ssr] [--minify-js|--no-minify-js] [--runtime-dir=DIR] [--value-profile=bounded|complete] [--provider-package=FILE --provider-approval=FILE] [--provider-plan=FILE] [--flow-contract=FILE] [--application-base=/apps/name/] fmt [--check|--write] FILE... | check SOURCE POLICY | migrate-labels [--check|--write] FILE... | ir SOURCE POLICY | ast SOURCE | schema-policy SOURCE | providers-compile --experimental SOURCE POLICY PACKAGE APPROVAL BUILD MATERIAL_ROOT OUT | providers-check SOURCE POLICY PACKAGE APPROVAL OUT | providers-report REQUIREMENTS APPROVAL | compile SOURCE POLICY OUT | compile-wasm SOURCE POLICY OUT | compile-wasm-embed SOURCE POLICY OUT | compile-web-static SOURCE POLICY ADAPTER_OR_DASH OUT | serve OUT PORT | limits | registry-check | format-data OUT [ZONE...]".into()),
+        _ => return Err("Usage: wodget [--root DIRECTORY] [--limit=NAME=VALUE] [--target-profile=web-legacy|web-uix-1] [--target=web|wasm] [--embed] [--enable-ssr] [--minify-js|--no-minify-js] [--per-actor-isolation|--no-per-actor-isolation] [--runtime-dir=DIR] [--value-profile=bounded|complete] [--provider-package=FILE --provider-approval=FILE] [--provider-plan=FILE] [--flow-contract=FILE] [--application-base=/apps/name/] fmt [--check|--write] FILE... | check SOURCE POLICY | migrate-labels [--check|--write] FILE... | ir SOURCE POLICY | ast SOURCE | schema-policy SOURCE | providers-compile --experimental SOURCE POLICY PACKAGE APPROVAL BUILD MATERIAL_ROOT OUT | providers-check SOURCE POLICY PACKAGE APPROVAL OUT | providers-report REQUIREMENTS APPROVAL | compile SOURCE POLICY OUT | compile-wasm SOURCE POLICY OUT | compile-wasm-embed SOURCE POLICY OUT | compile-web-static SOURCE POLICY ADAPTER_OR_DASH OUT | serve OUT PORT | limits | registry-check | format-data OUT [ZONE...]".into()),
     }
     Ok(())
 }
