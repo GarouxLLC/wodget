@@ -542,7 +542,7 @@ mod tests {
         assert_eq!(graph.crate_name, "flow_kernel_checked");
         assert_eq!(graph.package_name, "flow-kernel-checked");
         assert_eq!(graph.correspondence_suite.as_deref(), Some("flow-evidence"));
-        assert_eq!(graph.negative_mutations.len(), 1);
+        assert_eq!(graph.negative_mutations.len(), 7);
         assert!(
             !graph
                 .limitations
@@ -554,7 +554,7 @@ mod tests {
         let fetch = GateConfig::load(&root, "actor-fetch").unwrap();
         assert_eq!(fetch.crate_name, "fetch_boundary_checked");
         assert_eq!(fetch.package_name, "fetch-boundary-checked");
-        assert_eq!(fetch.negative_mutations.len(), 10);
+        assert_eq!(fetch.negative_mutations.len(), 23);
         assert!(fetch
             .limitations
             .iter()

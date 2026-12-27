@@ -50,7 +50,8 @@ fn parallel_edge_lookup_tables_exhaust_capture_before_any_run_is_retained() {
     )
     .unwrap();
     assert_eq!(solution.facts.iter().map(|row| row.len()).sum::<usize>(), 2);
-    let verified = verified_bridge::certify(&graph, &seeds, &[true, true], &solution).unwrap();
+    let verified =
+        verified_bridge::certify(&graph, &[1], &seeds, &[true, true], &solution).unwrap();
     assert!(
         verified
             .capture(&capture, &[1], &seeds, &solution)
@@ -126,4 +127,121 @@ fn reentrant_and_abandoned_recorders_cannot_export_an_observation() {
     )
     .unwrap();
     assert_eq!(capture.snapshot().unwrap().status, Status::Checked);
+}
+
+#[test]
+fn replay_rejects_missing_or_stripped_sink_roots_and_duplicate_symbols() {
+    let (program, policy, contract) = inputs();
+    let build_id = "a".repeat(64);
+    let capture = Capture::new(build_id.clone());
+    check::check_profile_with_evidence(
+        &program,
+        &policy,
+        Profile::Uix1,
+        check::ContractOptions::new(&contract),
+        &capture,
+    )
+    .unwrap();
+    let base = capture.snapshot().unwrap();
+    assert_eq!(base.status, Status::Checked);
+    let valid = replay(&encode(&base).unwrap(), &build_id).unwrap();
+    assert_eq!(valid.status, Status::Checked);
+    assert!(valid.certificates > 0);
+    assert!(valid.negative_queries > 0);
+
+    // Stripping every root from a passing evidence artifact must fail closed.
+    let mut stripped = base.clone();
+    assert!(!stripped.runs.is_empty());
+    for run in &mut stripped.runs {
+        run.roots.clear();
+    }
+    let err = replay(&encode(&stripped).unwrap(), &build_id)
+        .expect_err("passing artifact with stripped roots must not replay as Checked");
+    assert!(err.contains("root"), "unexpected error: {err}");
+
+    // Removing a single queried sink probe node from run.roots (while keeping a
+    // valid slice node as a decoy root so certificate::check alone would accept)
+    // must also be rejected.
+    let mut partial = base.clone();
+    let run = partial
+        .runs
+        .iter_mut()
+        .find(|r| r.queries.iter().any(|q| !q.probes.is_empty()))
+        .expect("run with probed query");
+    let probed_node = run
+        .queries
+        .iter()
+        .flat_map(|q| q.probes.iter())
+        .next()
+        .unwrap()
+        .node;
+    run.roots.retain(|&n| n != probed_node);
+    if run.roots.is_empty()
+        && let Some((decoy, _)) = run
+            .slice
+            .iter()
+            .enumerate()
+            .find(|&(n, &in_slice)| in_slice && n != probed_node)
+    {
+        run.roots.push(decoy);
+    }
+    let err = replay(&encode(&partial).unwrap(), &build_id)
+        .expect_err("removing queried sink root must fail replay");
+    assert!(err.contains("root"), "unexpected error: {err}");
+
+    // Non-injective symbol table (duplicate name) must be rejected via FG-07.
+    let mut dup_names = base;
+    dup_names.runs[0].names.push("dup_symbol".into());
+    dup_names.runs[0].names.push("dup_symbol".into());
+    assert!(replay(&encode(&dup_names).unwrap(), &build_id).is_err());
+}
+
+#[test]
+fn replay_accepts_valid_passing_and_violating_artifacts_and_rejects_violating_missing_roots() {
+    let build_id = "b".repeat(64);
+    let (pass_program, policy, contract) = inputs();
+    let pass_capture = Capture::new(build_id.clone());
+    check::check_profile_with_evidence(
+        &pass_program,
+        &policy,
+        Profile::Uix1,
+        check::ContractOptions::new(&contract),
+        &pass_capture,
+    )
+    .unwrap();
+    let pass_ev = pass_capture.snapshot().unwrap();
+    let pass_replay = replay(&encode(&pass_ev).unwrap(), &build_id).unwrap();
+    assert_eq!(pass_replay.status, Status::Checked);
+    assert!(pass_replay.certificates > 0);
+    assert!(pass_replay.negative_queries > 0);
+    assert_eq!(pass_replay.witnesses, 0);
+
+    let fail_program = crate::parser::parse(
+        r#"app "Violating capture" {layout workspace;
+data out{value:text="";} capability send writes out.value;
+actor A{uses send;state x:text="";action post(){invoke send(x);}
+view{<input type="text" input="source" bind:value={x}><button on:click={post()}>Send</button>}}}"#,
+    )
+    .unwrap();
+    let fail_capture = Capture::new(build_id.clone());
+    let fail_res = check::check_profile_with_evidence(
+        &fail_program,
+        &policy,
+        Profile::Uix1,
+        check::ContractOptions::new(&contract),
+        &fail_capture,
+    );
+    assert!(fail_res.is_err());
+    let fail_ev = fail_capture.snapshot().unwrap();
+    assert_eq!(fail_ev.status, Status::RuleFailure);
+    let fail_replay = replay(&encode(&fail_ev).unwrap(), &build_id).unwrap();
+    assert_eq!(fail_replay.status, Status::RuleFailure);
+    assert!(fail_replay.certificates > 0);
+    assert!(fail_replay.witnesses > 0);
+
+    let mut stripped_fail = fail_ev;
+    for run in &mut stripped_fail.runs {
+        run.roots.clear();
+    }
+    assert!(replay(&encode(&stripped_fail).unwrap(), &build_id).is_err());
 }

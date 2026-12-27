@@ -20,11 +20,23 @@
     "compatible",
     "slice_preserves_path",
     "certificate_coverage",
-    "graph_exclusion"
+    "graph_exclusion",
+    "decide",
+    "decide_rules",
+    "push_step",
+    "compact",
+    "control_is_sticky",
+    "transfer_compose",
+    "wrap_widening_subsumes",
+    "check_byte_table_injective",
+    "admits"
   ],
   "limitations": [
     "Not a release acceptance report",
     "Source-to-graph lowering and endpoint selection remain unproved (C1)",
+    "FG-06 proves the post-interning transfer laws and the push_step/compact builder, which the compiler bridge applies to every interned edge step list; the pre-interning string-step compaction in src/flow_contract/lower.rs, string interning and decoding remain unproved (C1)",
+    "FG-07 work bounds apply to each check/admits invocation separately; aggregate work across the several checks of one decision, and the exclusion scans of accepted certificates, are not bounded by FG-07",
+    "An empty sink-probe list decides vacuously as Passed, matching the existing C1 treatment of a HostEffect sink without place semantics",
     "JavaScript and WebAssembly runtime refinement and noninterference are not proved",
     "Browser correspondence and remaining release gates are separate requirements"
   ],
@@ -34,6 +46,42 @@
       "file": "transfer.rs",
       "needle": "control: true",
       "replacement": "control: false"
+    },
+    {
+      "name": "decide-skip-compatible",
+      "file": "decide.rs",
+      "needle": "if !compatible(&claim.witness.fact.path, &q.probe) { return false; }",
+      "replacement": "if false && !compatible(&claim.witness.fact.path, &q.probe) { return false; }"
+    },
+    {
+      "name": "decide-skip-root-check",
+      "file": "decide.rs",
+      "needle": "|| !contains_node(&run.roots, q.node)",
+      "replacement": "|| false"
+    },
+    {
+      "name": "compact-drop-whole",
+      "file": "transfer.rs",
+      "needle": "matches!(last, Step::Flatten | Step::Wrap(_))",
+      "replacement": "matches!(last, Step::Flatten | Step::Wrap(_) | Step::Whole)"
+    },
+    {
+      "name": "overrides-total-whole",
+      "file": "soundness.rs",
+      "needle": "let total = match last { Step::Flatten => true, Step::Wrap(_) => true, _ => false };",
+      "replacement": "let total = match last { Step::Flatten => true, Step::Wrap(_) => true, Step::Whole => true, _ => false };"
+    },
+    {
+      "name": "interning-allow-equal-bytes",
+      "file": "interning.rs",
+      "needle": "if !bytes_less(a, b) { return Check::Rejected; }",
+      "replacement": "if bytes_less(b, a) { return Check::Rejected; }"
+    },
+    {
+      "name": "budget-skip-seed-charge",
+      "file": "budget.rs",
+      "needle": "if !charge_seeds(&mut left, seeds)",
+      "replacement": "if false"
     }
   ]
 }

@@ -117,6 +117,131 @@ pub proof fn certificate_coverage(g: GraphView, seeds: Seq<SeedView>, source: in
     certificate_covers_path(g, seeds, source, nodes, facts, edges, roots, slice, held, nodes.len() as int - 1);
 }
 
+/// FG-05 helper: a derivation can only start at an actual seed.
+pub proof fn reachable_source_bound(g: GraphView, seeds: Seq<SeedView>, source: int,
+    node: int, fact: FactView)
+    requires reachable(g, seeds, source, node, fact),
+    ensures 0 <= source < seeds.len(),
+{
+    let (nodes, facts, edges) = choose|nodes: Seq<int>, facts: Seq<FactView>, edges: Seq<int>|
+        derivation(g, seeds, source, nodes, facts, edges) && nodes.last() == node && facts.last() == fact;
+}
+
+/// FG-06: optional composition with one further step.
+pub open spec fn then_step(r: Option<FactView>, s: Step) -> Option<FactView> {
+    match r { None => None, Some(g) => step_spec(g, s) }
+}
+
+pub open spec fn then_transfer(r: Option<FactView>, steps: Seq<Step>) -> Option<FactView> {
+    match r { None => None, Some(g) => transfer_spec(g, steps) }
+}
+
+/// FG-06: appending one step applies it to the earlier result.
+pub proof fn transfer_push(f: FactView, a: Seq<Step>, s: Step)
+    ensures transfer_spec(f, a.push(s)) == then_step(transfer_spec(f, a), s),
+{
+    assert(a.push(s).drop_last() =~= a);
+}
+
+/// FG-06: step-list composition law.
+pub proof fn transfer_compose(f: FactView, a: Seq<Step>, b: Seq<Step>)
+    ensures transfer_spec(f, a + b) == then_transfer(transfer_spec(f, a), b),
+    decreases b.len(),
+{
+    if b.len() == 0 {
+        assert(a + b =~= a);
+    } else {
+        assert((a + b).drop_last() =~= a + b.drop_last());
+        assert((a + b).last() == b.last());
+        transfer_compose(f, a, b.drop_last());
+    }
+}
+
+/// FG-06: no step clears an established control dependency.
+pub proof fn step_keeps_control(f: FactView, s: Step)
+    requires f.2, step_spec(f, s).is_some(),
+    ensures step_spec(f, s).unwrap().2,
+{
+}
+
+pub proof fn transfer_keeps_control(f: FactView, steps: Seq<Step>)
+    requires f.2, transfer_spec(f, steps).is_some(),
+    ensures transfer_spec(f, steps).unwrap().2,
+    decreases steps.len(),
+{
+    if steps.len() > 0 {
+        transfer_keeps_control(f, steps.drop_last());
+        step_keeps_control(transfer_spec(f, steps.drop_last()).unwrap(), steps.last());
+    }
+}
+
+/// FG-06: once a `Control` step is crossed, every later fact is a control fact.
+pub proof fn control_is_sticky(f: FactView, a: Seq<Step>, b: Seq<Step>)
+    requires transfer_spec(f, a.push(Step::Control) + b).is_some(),
+    ensures transfer_spec(f, a.push(Step::Control) + b).unwrap().2,
+{
+    transfer_compose(f, a.push(Step::Control), b);
+    transfer_push(f, a, Step::Control);
+    transfer_keeps_control(transfer_spec(f, a.push(Step::Control)).unwrap(), b);
+}
+
+/// FG-06: `s` overwrites everything the never-failing step `last` changed.
+pub open spec fn overrides(last: Step, s: Step) -> bool {
+    let total = match last { Step::Flatten => true, Step::Wrap(_) => true, _ => false };
+    let rewrites = match s { Step::Flatten => true, Step::Control => true, _ => false };
+    total && rewrites
+}
+
+/// FG-06: `s` is the identity on every result of `last`.
+pub open spec fn absorbs(last: Step, s: Step) -> bool {
+    match last {
+        Step::Flatten => match s { Step::Select(_) => true, Step::Whole => true, Step::Flatten => true, _ => false },
+        Step::Control => match s { Step::Wrap(_) => false, _ => true },
+        _ => false,
+    }
+}
+
+pub proof fn override_push(f: FactView, prefix: Seq<Step>, last: Step, s: Step)
+    requires overrides(last, s),
+    ensures transfer_spec(f, prefix.push(last).push(s)) == transfer_spec(f, prefix.push(s)),
+{
+    transfer_push(f, prefix.push(last), s);
+    transfer_push(f, prefix, last);
+    transfer_push(f, prefix, s);
+}
+
+pub proof fn absorb_push(f: FactView, prefix: Seq<Step>, last: Step, s: Step)
+    requires absorbs(last, s),
+    ensures transfer_spec(f, prefix.push(last).push(s)) == transfer_spec(f, prefix.push(last)),
+{
+    transfer_push(f, prefix.push(last), s);
+    transfer_push(f, prefix, last);
+}
+
+/// FG-06: truncating a path only widens what it is compatible with.
+pub proof fn take_preserves_compatibility(a: Seq<Segment>, q: Seq<Segment>, n: int)
+    requires 0 <= n <= a.len(), compatible_spec(a, q),
+    ensures compatible_spec(a.take(n), q),
+    decreases n,
+{
+    if n > 0 && q.len() > 0 {
+        assert(a.take(n)[0] == a[0]);
+        if a[0] == q[0] {
+            assert(a.take(n).drop_first() =~= a.drop_first().take(n - 1));
+            take_preserves_compatibility(a.drop_first(), q.drop_first(), n - 1);
+        }
+    }
+}
+
+/// FG-06: 12-segment `Wrap` widening subsumes the unwidened path.
+pub proof fn wrap_widening_subsumes(f: FactView, seg: Segment, q: Seq<Segment>)
+    requires compatible_spec(seq![seg] + f.1, q),
+    ensures compatible_spec(step_spec(f, Step::Wrap(seg)).unwrap().1, q),
+{
+    let path = seq![seg] + f.1;
+    take_preserves_compatibility(path, q, if path.len() > 12 { 12 } else { path.len() } as int);
+}
+
 /// FG-03. Exclusion uses the proved coverage lemma, not candidate minimality.
 pub proof fn graph_exclusion(g: GraphView, seeds: Seq<SeedView>, source: int,
     node: int, probe: Seq<Segment>, roots: Seq<int>, slice: Seq<bool>, held: Seq<Set<FactView>>)

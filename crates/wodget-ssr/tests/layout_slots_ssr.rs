@@ -2019,3 +2019,270 @@ fn p3_1_stage1_ssr_slots_emit_escaped_data_compartment() {
         "expected data-compartment on sidebar slot, got: {chunk1}"
     );
 }
+
+#[test]
+fn p2_5_ssr_allows_65_surfaces_across_two_actors_and_enforces_per_actor_total_and_depth_bounds() {
+    let mut source = String::from(
+        "app \"SixtyFiveSurfacesSSR\" {\n  layout workspace;\n\n  actor alpha {\n    state tag: text = \"A\";\n",
+    );
+    for i in 0..33 {
+        source.push_str(&format!(
+            "    view in alpha_{i} {{<span>{{tag}}</span><em>{i}</em>}}\n"
+        ));
+    }
+    source.push_str("  }\n\n  actor beta {\n    state tag: text = \"B\";\n");
+    for i in 0..32 {
+        source.push_str(&format!(
+            "    view in beta_{i} {{<span>{{tag}}</span><em>{i}</em>}}\n"
+        ));
+    }
+    source.push_str("  }\n}\n");
+
+    let policy = WodgetPolicy::from_json(
+        r#"{"schema_version":3,"data":{},"capabilities":{},"actors":{"alpha":{"reads":[],"uses":[]},"beta":{"reads":[],"uses":[]}}}"#,
+    )
+    .expect("parse policy");
+
+    let wasm = compile_wasm(
+        &source,
+        &policy,
+        Profile::Legacy,
+        &WasmEmitOptions {
+            embed: true,
+            enable_ssr: true,
+            ..WasmEmitOptions::default()
+        },
+    )
+    .expect("compile 65-surface 2-actor app");
+    assert!(wasm.manifest.layout_tree.is_empty());
+    assert!(wasm.manifest.layout_html.is_none());
+    assert_eq!(wasm.manifest.surfaces.len(), 65);
+
+    let bundle = SsrBundle::from_wasm_bundle(&wasm).expect("SsrBundle must accept 65 surfaces");
+    let prepared = PreparedBundle::from_bundle(bundle.clone())
+        .expect("PreparedBundle must accept 65 surfaces across 2 actors");
+    let mut actor = InProcessActorEngine::new();
+    let mut broker = InProcessBrokerEngine::new();
+    let mut rec = ChunkRecorder::new(None);
+    stream_page_prepared(
+        &prepared,
+        &SsrRequest::new("/", "").with_dom_prefix("wm-s65"),
+        &mut actor,
+        &mut broker,
+        Arc::new(wodget_ssr::DeferringSsrTransport),
+        &mut rec,
+    )
+    .expect("stream_page_prepared must succeed for 65 surfaces across 2 actors");
+
+    let html = rec.full_html();
+    assert_eq!(
+        html.matches("data-wodget-slot=\"").count(),
+        65,
+        "expected all 65 declared slots in streamed HTML"
+    );
+    assert!(
+        html.contains(
+            "<div data-wodget-slot=\"alpha_0\" data-compartment=\"alpha\"><span>A</span><em>0</em></div>"
+        ),
+        "missing alpha_0 in streamed HTML"
+    );
+    assert!(
+        html.contains(
+            "<div data-wodget-slot=\"alpha_32\" data-compartment=\"alpha\"><span>A</span><em>32</em></div>"
+        ),
+        "missing alpha_32 in streamed HTML"
+    );
+    assert!(
+        html.contains(
+            "<div data-wodget-slot=\"beta_31\" data-compartment=\"beta\"><span>B</span><em>31</em></div>"
+        ),
+        "missing beta_31 in streamed HTML"
+    );
+
+    // 1. 65 surfaces on a SINGLE actor (even with empty layout_tree) must fail closed!
+    let mut single_actor_over = bundle.clone();
+    single_actor_over.manifest.surfaces = (0..65)
+        .map(|i| wodget::wasm::SurfaceManifestEntry {
+            slot_id: format!("solo_{i}"),
+            actor_idx: 0,
+            actor_name: "alpha".to_owned(),
+        })
+        .collect();
+    let err = PreparedBundle::from_bundle(single_actor_over)
+        .expect_err("65 surfaces on a single actor must fail closed");
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(err.to_string().contains("maximum slot count (64)"));
+
+    // 2. 1023 total surfaces across 16 actors (<= 64 per actor) passes manifest validation;
+    //    1024 total surfaces fails closed!
+    let mut max_ok = bundle.clone();
+    max_ok.manifest.actor_count = 16;
+    max_ok.manifest.surfaces = (0..1023)
+        .map(|i| wodget::wasm::SurfaceManifestEntry {
+            slot_id: format!("tot_{i}"),
+            actor_idx: i / 64,
+            actor_name: format!("a{}", i / 64),
+        })
+        .collect();
+    PreparedBundle::from_bundle(max_ok)
+        .expect("1023 total surfaces (<= 64 per actor, empty layout_tree) must pass");
+
+    let mut total_over = bundle.clone();
+    total_over.manifest.actor_count = 16;
+    total_over.manifest.surfaces = (0..1024)
+        .map(|i| wodget::wasm::SurfaceManifestEntry {
+            slot_id: format!("tot_{i}"),
+            actor_idx: i / 64,
+            actor_name: format!("a{}", i / 64),
+        })
+        .collect();
+    let err =
+        PreparedBundle::from_bundle(total_over).expect_err("1024 total surfaces must fail closed");
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(
+        err.to_string()
+            .contains("maximum total surface count (1023)")
+    );
+
+    // 3. 65 surfaces across 2 actors WITH 65 slots in static layout_tree still fails closed at 64.
+    let mut layout_slots_over = bundle.clone();
+    layout_slots_over.manifest.layout_tree = bundle
+        .manifest
+        .surfaces
+        .iter()
+        .map(|s| LayoutManifestNode::Slot {
+            slot_id: s.slot_id.clone(),
+        })
+        .collect();
+    let err = PreparedBundle::from_bundle(layout_slots_over)
+        .expect_err("65 slots in layout_tree must fail closed");
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(
+        err.to_string()
+            .contains("manifest.layout_tree exceeds maximum slot count (64)")
+    );
+
+    // 4. Exact depth-32 parity on empty-children Element:
+    //    32 nested <div>s (leaf empty <div>) passes, 33 nested <div>s (leaf empty <div>) fails closed!
+    let base = compile_multi_surface_bundle();
+    let make_nested_empty_divs = |levels: usize| {
+        let mut node = LayoutManifestNode::Element {
+            tag: "div".to_owned(),
+            attrs: vec![],
+            children: vec![],
+        };
+        for _ in 1..levels {
+            node = LayoutManifestNode::Element {
+                tag: "div".to_owned(),
+                attrs: vec![],
+                children: vec![node],
+            };
+        }
+        vec![
+            node,
+            LayoutManifestNode::Slot {
+                slot_id: "topbar".to_owned(),
+            },
+            LayoutManifestNode::Slot {
+                slot_id: "sidebar".to_owned(),
+            },
+        ]
+    };
+
+    let mut depth_32 = base.clone();
+    depth_32.manifest.layout_tree = make_nested_empty_divs(32);
+    depth_32.manifest.layout_html = None;
+    PreparedBundle::from_bundle(depth_32).expect("32 nested empty divs must pass depth limit");
+
+    let mut depth_33 = base;
+    depth_33.manifest.layout_tree = make_nested_empty_divs(33);
+    depth_33.manifest.layout_html = None;
+    let err = PreparedBundle::from_bundle(depth_33)
+        .expect_err("33 nested empty divs must fail closed at depth 32");
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(err.to_string().contains("maximum nesting depth (32)"));
+}
+
+#[test]
+fn p2_6_layout_attr_64_byte_limit_and_lowercase_parity_in_ssr() {
+    let ok_data_64 = format!("data-{}", "a".repeat(59));
+    let ok_aria_64 = format!("aria-{}", "a".repeat(59));
+    let bad_data_65 = format!("data-{}", "a".repeat(60));
+    let bad_aria_65 = format!("aria-{}", "a".repeat(60));
+    assert_eq!(ok_data_64.len(), 64);
+    assert_eq!(ok_aria_64.len(), 64);
+    assert_eq!(bad_data_65.len(), 65);
+    assert_eq!(bad_aria_65.len(), 65);
+
+    // 1. 64-byte `data-*` and `aria-*` layout attributes compile cleanly and stream via SSR.
+    let ok_src = format!(
+        r#"
+app "AttrLen64SSR" {{
+  layout workspace {{
+    <div {ok_data_64}="ok" {ok_aria_64}="ok">
+      <actor-slot name="main" />
+    </div>
+  }}
+  actor panel {{
+    view in main {{ <p>ok</p> }}
+  }}
+}}
+"#
+    );
+    let policy = WodgetPolicy::from_json(
+        r#"{"schema_version":3,"data":{},"capabilities":{},"actors":{"panel":{"reads":[],"uses":[]}}}"#,
+    )
+    .expect("parse policy");
+    let wasm = compile_wasm(
+        &ok_src,
+        &policy,
+        Profile::Legacy,
+        &WasmEmitOptions {
+            enable_ssr: true,
+            ..WasmEmitOptions::default()
+        },
+    )
+    .expect("64-byte layout attr names must compile");
+    let bundle = SsrBundle::from_wasm_bundle(&wasm).expect("SsrBundle must accept 64-byte attrs");
+    let prepared = PreparedBundle::from_bundle(bundle.clone())
+        .expect("PreparedBundle must accept 64-byte attrs");
+    let mut actor = InProcessActorEngine::new();
+    let mut broker = InProcessBrokerEngine::new();
+    let mut rec = ChunkRecorder::new(None);
+    stream_page_prepared(
+        &prepared,
+        &SsrRequest::new("/", "").with_dom_prefix("wm-a64"),
+        &mut actor,
+        &mut broker,
+        Arc::new(wodget_ssr::DeferringSsrTransport),
+        &mut rec,
+    )
+    .expect("stream_page_prepared with 64-byte layout attrs");
+    let html = rec.full_html();
+    assert!(html.contains(&format!("{ok_data_64}=\"ok\"")));
+    assert!(html.contains(&format!("{ok_aria_64}=\"ok\"")));
+
+    // 2. 65-byte `data-*`/`aria-*` and uppercase attribute names fail closed in SSR validation.
+    for bad_attr in [
+        bad_data_65.as_str(),
+        bad_aria_65.as_str(),
+        "CLASS",
+        "Data-Theme",
+        "Aria-Label",
+    ] {
+        let mut bad = bundle.clone();
+        bad.manifest.layout_tree = vec![LayoutManifestNode::Element {
+            tag: "div".to_owned(),
+            attrs: vec![(bad_attr.to_owned(), "x".to_owned())],
+            children: vec![LayoutManifestNode::Slot {
+                slot_id: "main".to_owned(),
+            }],
+        }];
+        bad.manifest.layout_html = None;
+        let err = PreparedBundle::from_bundle(bad).expect_err(&format!(
+            "SSR must reject invalid/overlong layout attr `{bad_attr}`"
+        ));
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("unsafe or invalid attribute"));
+    }
+}

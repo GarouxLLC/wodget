@@ -338,3 +338,105 @@ expect(document.querySelector('.count').textContent==='3','the three bodies that
 "#,
     );
 }
+
+#[test]
+#[ignore = "requires real Chromium; run explicitly"]
+fn regression_standalone_classic_web_implicit_slots_and_shared_render_budget() {
+    let policy: Policy = serde_json::from_str(
+        r#"{"schema_version":3,"data":{},"capabilities":{},"actors":{"panel":{"reads":[],"uses":[]}}}"#,
+    )
+    .unwrap();
+    let source = r#"app "ImplicitSlots" {
+  layout workspace;
+  actor panel {
+    state label: text = "Ready";
+    state items: list<number> = [1, 2];
+    action bump() { set label = "Updated"; }
+    action grow() { set items = [1, 2, 3, 4]; }
+    view in slot_a {
+      <button class="bump" on:click={bump()}>{label}</button>
+      <button class="grow" on:click={grow()}>Grow</button>
+      {#each items as n key n}<span class="a-item">{n}</span>{/each}
+    }
+    view in slot_b {
+      <p class="mirror">{label}</p>
+      {#each items as n key n}<span class="b-item">{n}</span>{/each}
+    }
+  }
+}"#;
+    let mut limits = wodget::limits::CompilerLimits::default();
+    // Each surface with 4 items uses ~10 values individually (<= 15), but across
+    // both surfaces combined exceeds 15 and must trip the shared actor budget.
+    limits.set("render_values", 15).unwrap();
+    let program = limits.run(|| wodget::parser::parse(source)).unwrap();
+    let checked = limits
+        .run(|| wodget::check::check(&program, &policy))
+        .unwrap();
+    let out = wodget::web::emit(&checked);
+    run_browser(
+        out,
+        r#"
+expect(!document.querySelector('[data-runtime-error]'),'standalone named views without static layout mount without SURFACE_MISSING');
+expect(document.querySelector('[data-wodget-slot="slot_a"] .bump')?.textContent==='Ready','implicit slot_a mounted');
+expect(document.querySelector('[data-wodget-slot="slot_b"] .mirror')?.textContent==='Ready','implicit slot_b mounted');
+document.querySelector('[data-wodget-slot="slot_a"] .bump').click();
+expect(document.querySelector('[data-wodget-slot="slot_a"] .bump').textContent==='Updated','slot_a updated');
+expect(document.querySelector('[data-wodget-slot="slot_b"] .mirror').textContent==='Updated','slot_b updated');
+document.querySelector('[data-wodget-slot="slot_a"] .grow').click();
+expect(!!document.querySelector('[data-runtime-error]'),'shared render_values budget rejects combined multi-surface overflow');
+"#,
+    );
+}
+
+#[test]
+#[ignore = "requires real Chromium; run explicitly"]
+fn regression_multi_surface_document_retention_preserves_first_surface() {
+    let policy: Policy = serde_json::from_str(
+        r#"{"schema_version":3,"data":{},"capabilities":{},"actors":{"panel":{"reads":[],"uses":[]}}}"#,
+    )
+    .unwrap();
+    let source = r#"app "MultiSurfaceRetention" {
+  layout workspace {
+    <main>
+      <actor-slot name="first" />
+      <actor-slot name="second" />
+    </main>
+  }
+  actor panel {
+    state doc: option<doc_text> = null;
+    view in first { <textarea class="first-slot" bind:value={doc}></textarea> }
+    view in second { <p class="second-slot">plain</p> }
+  }
+}"#;
+    let program = wodget::parser::parse(source).unwrap();
+    let checked =
+        wodget::check::check_profile(&program, &policy, wodget::web::profile::Profile::Uix1)
+            .unwrap();
+    let mut out = wodget::web::emit(&checked);
+    let js = out.files.get_mut("app.js").unwrap();
+    let marker = "try{\n for(const d of Object.values(program.data))";
+    assert!(js.contains(marker));
+    *js = js.replacen(
+        marker,
+        "globalThis.retainTest={actors,contentFromText,contentRelease,contentRoots,contentCheck,refreshSurfaces};\ntry{\n for(const d of Object.values(program.data))",
+        1,
+    );
+    run_browser(
+        out,
+        r#"
+const a=retainTest.actors.get('panel');
+const temp={};
+const branded=retainTest.contentFromText(a,temp,'hello from first surface');
+// Place branded doc_text in surface 0 while surface 1 has only plain text.
+a.config.state.doc.value=branded;
+retainTest.refreshSurfaces(a);
+expect(document.querySelector('.first-slot')?.value==='hello from first surface','first surface rendered branded doc_text');
+// Clear state and release temp so ONLY the actor view holder (transferred from preparation) retains `branded`.
+a.config.state.doc.value=null;
+retainTest.contentRelease(a,temp);
+const retainedEntry=retainTest.contentRoots.get(a);
+expect(!!retainedEntry,'actor view holder retains document root across surfaces');
+expect(retainTest.contentCheck(a,branded,'doc_text')===branded,'document from first surface remains retained after second surface renders');
+"#,
+    );
+}

@@ -6,7 +6,7 @@ use crate::flow_contract::{
     kernel,
     vocabulary::*,
 };
-use flow_kernel_checked::{certificate, model as m, transfer, witness};
+use flow_kernel_checked::{certificate, decide, interning, model as m, transfer, witness};
 use std::collections::{BTreeMap, BTreeSet};
 
 // Aggregate replay accounting, independent of per-certificate admission. Large
@@ -84,29 +84,69 @@ fn decoded(path: &[Atom], names: &[String]) -> Result<Vec<kernel::Seg>> {
         })
         .collect()
 }
-fn decoded_step(s: &Transfer, names: &[String]) -> Result<kernel::Step> {
-    Ok(match s {
-        Transfer::Select(a) => {
-            kernel::Step::Select(decoded(std::slice::from_ref(a), names)?.remove(0))
-        }
-        Transfer::Wrap(a) => kernel::Step::Wrap(decoded(std::slice::from_ref(a), names)?.remove(0)),
-        Transfer::Flatten => kernel::Step::Flatten,
-        Transfer::Whole => kernel::Step::Whole,
-        Transfer::Control => kernel::Step::Control,
-    })
-}
-fn encoded(path: &[kernel::Seg], names: &mut BTreeMap<String, usize>) -> Vec<m::Segment> {
+fn encoded(
+    path: &[kernel::Seg],
+    names: &mut BTreeMap<String, usize>,
+    table: &mut Vec<String>,
+) -> Vec<m::Segment> {
     path.iter()
         .map(|s| match s {
             kernel::Seg::Each => m::Segment::Each,
             kernel::Seg::Field(name) | kernel::Seg::Variant(name) => {
-                let next = names.len();
-                let i = *names.entry(name.clone()).or_insert(next);
+                let i = match names.get(name) {
+                    Some(&i) => i,
+                    None => {
+                        let next = table.len();
+                        table.push(name.clone());
+                        names.insert(name.clone(), next);
+                        next
+                    }
+                };
                 match s {
                     kernel::Seg::Field(_) => m::Segment::Field(i),
                     _ => m::Segment::Variant(i),
                 }
             }
+        })
+        .collect()
+}
+fn check_names_injective(names: &[String], budget: &mut Budget) -> Result<()> {
+    budget.charge(names.len(), 1)?;
+    let mut table = Vec::with_capacity(names.len());
+    for name in names {
+        budget.charge(name.len().saturating_add(1), 1)?;
+        table.push(name.as_bytes().to_vec());
+    }
+    let mut order: Vec<usize> = (0..table.len()).collect();
+    order.sort_by(|a, b| table[*a].cmp(&table[*b]));
+    ensure(
+        interning::check_byte_table_injective(&table, &order, crate::limits::flow_replay_work())
+            == certificate::Check::Accepted,
+        "symbol table not injective",
+    )
+}
+fn interned(s: &kernel::Seg, symbols: &BTreeMap<&str, usize>) -> Result<m::Segment> {
+    Ok(match s {
+        kernel::Seg::Each => m::Segment::Each,
+        kernel::Seg::Field(n) => {
+            m::Segment::Field(*symbols.get(n.as_str()).ok_or("unknown field symbol")?)
+        }
+        kernel::Seg::Variant(n) => {
+            m::Segment::Variant(*symbols.get(n.as_str()).ok_or("unknown variant symbol")?)
+        }
+    })
+}
+fn interned_steps(steps: &[kernel::Step], symbols: &BTreeMap<&str, usize>) -> Result<Vec<m::Step>> {
+    steps
+        .iter()
+        .map(|s| {
+            Ok(match s {
+                kernel::Step::Select(a) => m::Step::Select(interned(a, symbols)?),
+                kernel::Step::Wrap(a) => m::Step::Wrap(interned(a, symbols)?),
+                kernel::Step::Flatten => m::Step::Flatten,
+                kernel::Step::Whole => m::Step::Whole,
+                kernel::Step::Control => m::Step::Control,
+            })
         })
         .collect()
 }
@@ -156,25 +196,30 @@ fn check_run(
             }
         }
     }
-    ensure(
-        run.names.iter().collect::<BTreeSet<_>>().len() == run.names.len(),
-        "duplicate symbol",
-    )?;
+    budget.charge(run.roots.len(), 1)?;
+    check_names_injective(&run.names, budget)?;
     ensure(
         numeric.nodes == g.nodes && numeric.edges.len() == g.edges.len(),
         "graph conversion shape",
     )?;
+    let symbols: BTreeMap<&str, usize> = run
+        .names
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.as_str(), i))
+        .collect();
     for (a, b) in numeric.edges.iter().zip(&g.edges) {
         ensure(
-            a.from == b.from && a.to == b.to && a.steps.len() == b.steps.len(),
+            a.from == b.from && a.to == b.to && a.steps.len() <= b.steps.len(),
             "graph conversion edge",
         )?;
-        for (s, t) in a.steps.iter().zip(&b.steps) {
-            ensure(
-                decoded_step(s, &run.names)? == *t,
-                "graph conversion transfer",
-            )?;
-        }
+        // The exporter interns each edge and rebuilds it with the verified
+        // FG-06 compactor; recompute that conversion from the lowered graph.
+        let expected = transfer::compact(&interned_steps(&b.steps, &symbols)?);
+        ensure(
+            a.steps.iter().map(step).eq(expected),
+            "graph conversion transfer",
+        )?;
     }
     ensure(
         run.numeric_seeds.len() == run.seeds.len(),
@@ -240,24 +285,23 @@ fn check_run(
         seed_slots: run.seed_slots.clone(),
         edge_slots: run.edge_slots.clone(),
     };
-    ensure(
-        certificate::check(
-            &graph,
-            &run.roots,
-            &seeds,
-            &run.slice,
-            &cert,
-            crate::limits::flow_replay_work(),
-        ) == certificate::Check::Accepted,
-        "certificate rejected or exhausted",
-    )?;
-    out.certificates += 1;
+    let checked_run = decide::Run {
+        roots: run.roots.clone(),
+        seeds,
+        slice: run.slice.clone(),
+        cert,
+    };
+    let roots: BTreeSet<usize> = run.roots.iter().copied().collect();
+    let mut name_table = run.names.clone();
     let mut names: BTreeMap<_, _> = run
         .names
         .iter()
         .enumerate()
         .map(|(i, n)| (n.clone(), i))
         .collect();
+    let mut rule_queries = Vec::with_capacity(run.queries.len());
+    let mut witnesses_in_run = 0usize;
+    let mut negative_in_run = 0usize;
     for query in &run.queries {
         ensure(!query.incomplete, "incomplete query")?;
         ensure(
@@ -267,35 +311,46 @@ fn check_run(
                 .all(|p| run.slice.get(p.node) == Some(&true)),
             "probe outside checked slice",
         )?;
-        if let Some(w) = &query.witness {
+        ensure(
+            query.probes.iter().all(|p| roots.contains(&p.node)),
+            "probe missing from run roots",
+        )?;
+        budget.charge(query.probes.len(), run.roots.len().saturating_add(1))?;
+        let sinks: Vec<decide::Query> = query
+            .probes
+            .iter()
+            .map(|p| decide::Query {
+                node: p.node,
+                probe: encoded(&p.path, &mut names, &mut name_table),
+            })
+            .collect();
+        let sink_claim = if let Some(w) = &query.witness {
             witness_work(g, &run.seeds, w, budget)?;
             let value = m::Fact {
                 seed: w.fact.seed,
-                path: encoded(&w.fact.path, &mut names),
+                path: encoded(&w.fact.path, &mut names, &mut name_table),
                 control: w.fact.control,
             };
-            ensure(
-                query.probes.iter().any(|p| {
-                    p.node == w.node
-                        && transfer::compatible(&value.path, &encoded(&p.path, &mut names))
-                }),
-                "witness not at requested probe",
-            )?;
-            let w = witness::Witness {
-                source: w.fact.seed,
-                node: w.node,
-                fact: value,
-                edges: w.edges.clone(),
-            };
-            ensure(
-                witness::check_witness(&graph, &seeds, &w, crate::limits::flow_replay_work())
-                    == certificate::Check::Accepted,
-                "witness rejected or exhausted",
-            )?;
-            out.witnesses += 1;
+            for q in &sinks {
+                budget.charge(q.probe.len().max(value.path.len()).saturating_add(1), 1)?;
+            }
+            let probe_index = sinks
+                .iter()
+                .position(|q| q.node == w.node && transfer::compatible(&value.path, &q.probe))
+                .ok_or("witness not at requested probe")?;
+            witnesses_in_run += 1;
+            Some(decide::Claim {
+                query: probe_index,
+                witness: witness::Witness {
+                    source: w.fact.seed,
+                    node: w.node,
+                    fact: value,
+                    edges: w.edges.clone(),
+                },
+            })
         } else {
             for p in &query.probes {
-                let width = cert.facts[p.node]
+                let width = checked_run.cert.facts[p.node]
                     .iter()
                     .map(|f| f.path.len())
                     .max()
@@ -304,70 +359,98 @@ fn check_run(
                     .saturating_add(1);
                 budget.charge(
                     run.seeds.len(),
-                    cert.facts[p.node]
+                    checked_run.cert.facts[p.node]
                         .len()
                         .saturating_mul(width)
                         .saturating_add(1),
                 )?;
-                let path = encoded(&p.path, &mut names);
-                for source in 0..run.seeds.len() {
-                    ensure(
-                        certificate::excludes(&cert, p.node, source, &path),
-                        "negative query contains compatible candidate",
-                    )?;
-                }
             }
-            out.negative_queries += 1;
+            negative_in_run += 1;
+            None
+        };
+        rule_queries.push(decide::RuleQuery {
+            sinks,
+            unseen: false,
+            sink_claim,
+            lost_claim: None,
+            unknown_claim: None,
+        });
+    }
+    if name_table.len() > run.names.len() {
+        ensure(
+            names.len() == name_table.len()
+                && names
+                    .iter()
+                    .all(|(name, id)| name_table.get(*id) == Some(name)),
+            "symbol table mismatch",
+        )?;
+        check_names_injective(&name_table, budget)?;
+    }
+    let work_limit = crate::limits::flow_replay_work();
+    match rule_queries.as_slice() {
+        [] => {
+            ensure(
+                decide::decide(&graph, &checked_run, &Vec::new(), &None, work_limit)
+                    == decide::Decision::Passed,
+                "certificate rejected or exhausted",
+            )?;
+        }
+        [single] => {
+            let expected = if single.sink_claim.is_some() {
+                decide::Decision::Violated
+            } else {
+                decide::Decision::Passed
+            };
+            let actual = decide::decide(
+                &graph,
+                &checked_run,
+                &single.sinks,
+                &single.sink_claim,
+                work_limit,
+            );
+            ensure(
+                actual == expected,
+                if single.sink_claim.is_some() {
+                    "witness or certificate rejected or exhausted"
+                } else {
+                    "negative query or certificate rejected or exhausted"
+                },
+            )?;
+        }
+        _ => {
+            let verdicts = decide::decide_rules(
+                &graph,
+                &checked_run,
+                &Vec::new(),
+                None,
+                &rule_queries,
+                work_limit,
+            );
+            ensure(
+                verdicts.len() == rule_queries.len(),
+                "decision count mismatch",
+            )?;
+            for (rq, verdict) in rule_queries.iter().zip(verdicts) {
+                let expected = if rq.sink_claim.is_some() {
+                    decide::Verdict::Violated
+                } else {
+                    decide::Verdict::Passed
+                };
+                ensure(
+                    verdict == expected,
+                    if rq.sink_claim.is_some() {
+                        "witness or certificate rejected or exhausted"
+                    } else {
+                        "negative query or certificate rejected or exhausted"
+                    },
+                )?;
+            }
         }
     }
+    out.certificates += 1;
+    out.witnesses += witnesses_in_run;
+    out.negative_queries += negative_in_run;
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn repeated_short_witnesses_pay_for_the_complete_graph_and_seed_scan() {
-        let graph = kernel::Graph {
-            nodes: 3,
-            edges: std::iter::once(kernel::Edge {
-                from: 0,
-                to: 1,
-                steps: vec![],
-                site: 0,
-            })
-            .chain((0..2047).map(|_| kernel::Edge {
-                from: 2,
-                to: 2,
-                steps: vec![],
-                site: 0,
-            }))
-            .collect(),
-        };
-        let seeds = vec![kernel::Seed {
-            node: 0,
-            path: vec![],
-        }];
-        let w = Witness {
-            node: 1,
-            fact: kernel::Fact {
-                seed: 0,
-                path: vec![],
-                control: false,
-            },
-            edges: vec![0],
-        };
-        let mut budget = Budget(4096);
-        witness_work(&graph, &seeds, &w, &mut budget).unwrap();
-        assert!(witness_work(&graph, &seeds, &w, &mut budget).is_err());
-        let mut zero = w;
-        zero.node = 0;
-        zero.edges.clear();
-        assert!(
-            witness_work(&graph, &seeds, &zero, &mut Budget(2048)).is_err(),
-            "zero-edge replay still validates every seed"
-        );
-    }
 }
 
 type Queries<'a> = BTreeMap<&'a [kernel::Seed], BTreeMap<&'a [Probe], Option<bool>>>;
@@ -756,4 +839,51 @@ pub fn replay(bytes: &[u8], expected_build: &str) -> Result<Replay> {
     complete_observation(&e, graph)?;
     rules(&e, &contract, &mut out)?;
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn repeated_short_witnesses_pay_for_the_complete_graph_and_seed_scan() {
+        let graph = kernel::Graph {
+            nodes: 3,
+            edges: std::iter::once(kernel::Edge {
+                from: 0,
+                to: 1,
+                steps: vec![],
+                site: 0,
+            })
+            .chain((0..2047).map(|_| kernel::Edge {
+                from: 2,
+                to: 2,
+                steps: vec![],
+                site: 0,
+            }))
+            .collect(),
+        };
+        let seeds = vec![kernel::Seed {
+            node: 0,
+            path: vec![],
+        }];
+        let w = Witness {
+            node: 1,
+            fact: kernel::Fact {
+                seed: 0,
+                path: vec![],
+                control: false,
+            },
+            edges: vec![0],
+        };
+        let mut budget = Budget(4096);
+        witness_work(&graph, &seeds, &w, &mut budget).unwrap();
+        assert!(witness_work(&graph, &seeds, &w, &mut budget).is_err());
+        let mut zero = w;
+        zero.node = 0;
+        zero.edges.clear();
+        assert!(
+            witness_work(&graph, &seeds, &zero, &mut Budget(2048)).is_err(),
+            "zero-edge replay still validates every seed"
+        );
+    }
 }

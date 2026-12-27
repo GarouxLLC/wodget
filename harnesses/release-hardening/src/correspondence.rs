@@ -270,6 +270,7 @@ pub fn run(
                 if evidence["build_id"] != report["executable_sha256"] {
                     return Err("evidence build identity mismatch".into());
                 }
+                let mut attested = BTreeSet::new();
                 for file in evidence["implementation"]
                     .as_array()
                     .ok_or("evidence source inventory")?
@@ -277,6 +278,18 @@ pub fn run(
                     let path = file["path"].as_str().ok_or("source identity path")?;
                     if sources.get(path).map(String::as_str) != file["sha256"].as_str() {
                         return Err("evidence not from verified source snapshot".into());
+                    }
+                    attested.insert(path);
+                }
+                for path in sources.keys() {
+                    if path.starts_with("crates/flow-kernel-checked/src/")
+                        && path.ends_with(".rs")
+                        && !attested.contains(path.as_str())
+                    {
+                        return Err(format!(
+                            "evidence source inventory omitted checked source `{path}`"
+                        )
+                        .into());
                     }
                 }
             }

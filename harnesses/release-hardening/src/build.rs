@@ -509,7 +509,7 @@ pub fn attest(
             "--target-dir",
         ])
         .arg(out.join("cargo-build"));
-    if !process::run(&mut command, out, "cargo-build", Duration::from_secs(900))?.success() {
+    if !process::run(&mut command, out, "cargo-build", Duration::from_secs(1800))?.success() {
         return Err("ordinary production build failed".into());
     }
     let output = fs::read_to_string(out.join("cargo-build.stdout"))?;

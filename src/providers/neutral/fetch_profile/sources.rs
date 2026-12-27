@@ -146,6 +146,30 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
+        "crates/fetch-boundary-checked/src/stream.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "crates/fetch-boundary-checked/src/stream.rs"
+        )),
+    ),
+    (
+        "crates/fetch-boundary-checked/src/wire_core.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "crates/fetch-boundary-checked/src/wire_core.rs"
+        )),
+    ),
+    (
+        "crates/fetch-boundary-checked/src/wire_frame.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "crates/fetch-boundary-checked/src/wire_frame.rs"
+        )),
+    ),
+    (
         "crates/fetch-broker-wasm/Cargo.lock",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -215,6 +239,22 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
             env!("CARGO_MANIFEST_DIR"),
             "/",
             "crates/flow-kernel-checked/src/certificate.rs"
+        )),
+    ),
+    (
+        "crates/flow-kernel-checked/src/decide.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "crates/flow-kernel-checked/src/decide.rs"
+        )),
+    ),
+    (
+        "crates/flow-kernel-checked/src/interning.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "crates/flow-kernel-checked/src/interning.rs"
         )),
     ),
     (

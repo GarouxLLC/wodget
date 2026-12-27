@@ -782,4 +782,103 @@ fn stage1_remediation_hardens_shell_slots_skeleton_actor_modules_and_surfaces() 
     assert!(shell.contains("const swapTokenRe = /^[A-Za-z0-9_-]{1,64}$/;"));
     assert!(shell.contains("if (!slotId || !swapTokenRe.test(slotId)) continue;"));
     assert!(shell.contains("if (tplPrefix && !swapTokenRe.test(tplPrefix)) continue;"));
+
+    // P2-5: dom-shell enforces per-actor (64) and total (1023) surface limits while keeping layout_tree at 64.
+    assert!(shell.contains("const MAX_SURFACES_PER_ACTOR = 64;"));
+    assert!(shell.contains("const MAX_TOTAL_SURFACES = 1023;"));
+    assert!(shell.contains("exceeds maximum total surface count"));
+    assert!(shell.contains("exceeds maximum surface count"));
+
+    // P2-6: dom-shell layout attribute validation enforces <= 64 bytes and strict lowercase ASCII.
+    assert!(
+        shell.contains("if (typeof name !== 'string' || !name || name.length > 64) return false;")
+    );
+    assert!(shell.contains("const k = pair[0];"));
+    assert!(!shell.contains("const k = pair[0].toLowerCase();"));
+}
+
+#[test]
+fn p2_6_layout_attr_64_byte_limit_and_lowercase_parity_across_parser_manifest_and_shell() {
+    let ok_data_64 = format!("data-{}", "a".repeat(59));
+    let ok_aria_64 = format!("aria-{}", "a".repeat(59));
+    let bad_data_65 = format!("data-{}", "a".repeat(60));
+    let bad_aria_65 = format!("aria-{}", "a".repeat(60));
+    assert_eq!(ok_data_64.len(), 64);
+    assert_eq!(ok_aria_64.len(), 64);
+    assert_eq!(bad_data_65.len(), 65);
+    assert_eq!(bad_aria_65.len(), 65);
+
+    // 1. 64-byte lowercase `data-*` and `aria-*` succeed at parse, compile, and render_layout_html.
+    let ok_src = format!(
+        r#"
+app "AttrLen64" {{
+  layout workspace {{
+    <div {ok_data_64}="ok" {ok_aria_64}="ok">
+      <actor-slot name="main" />
+    </div>
+  }}
+  actor panel {{
+    view in main {{ <p>ok</p> }}
+  }}
+}}
+"#
+    );
+    wodget::parser::parse(&ok_src).expect("64-byte layout attr names must parse");
+    let policy = minimal_policy(&["panel"]);
+    let bundle = compile_wasm(
+        &ok_src,
+        &policy,
+        Profile::Legacy,
+        &WasmEmitOptions::default(),
+    )
+    .expect("64-byte layout attr names must compile to WASM");
+    let layout_html = bundle
+        .manifest
+        .layout_html
+        .as_deref()
+        .expect("layout_html emitted");
+    assert!(layout_html.contains(&format!("{ok_data_64}=\"ok\"")));
+    assert!(layout_html.contains(&format!("{ok_aria_64}=\"ok\"")));
+
+    // 2. 65-byte `data-*`/`aria-*` and uppercase attrs fail at parser::parse AND are rejected by render_layout_html.
+    for bad_attr in [
+        bad_data_65.as_str(),
+        bad_aria_65.as_str(),
+        "CLASS",
+        "Data-Theme",
+        "Aria-Label",
+    ] {
+        let bad_src = format!(
+            r#"
+app "BadAttr" {{
+  layout workspace {{
+    <div {bad_attr}="x"><actor-slot name="main" /></div>
+  }}
+  actor panel {{
+    view in main {{ <p>ok</p> }}
+  }}
+}}
+"#
+        );
+        let err = wodget::parser::parse(&bad_src)
+            .expect_err(&format!("parser must reject layout attr `{bad_attr}`"));
+        assert!(
+            err.message.contains("disallowed attribute"),
+            "unexpected parse error for `{bad_attr}`: {err:?}"
+        );
+
+        let rendered = render_layout_html(&[LayoutManifestNode::Element {
+            tag: "div".to_owned(),
+            attrs: vec![
+                (ok_data_64.clone(), "keep".to_owned()),
+                (bad_attr.to_owned(), "drop".to_owned()),
+            ],
+            children: Vec::new(),
+        }]);
+        assert!(rendered.contains(&format!("{ok_data_64}=\"keep\"")));
+        assert!(
+            !rendered.contains(bad_attr) && !rendered.contains("=\"drop\""),
+            "render_layout_html must reject `{bad_attr}`, got: {rendered}"
+        );
+    }
 }

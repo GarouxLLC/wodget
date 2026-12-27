@@ -135,6 +135,8 @@ pub(super) fn implementation() -> Vec<Source> {
         "crates/flow-kernel-checked/src/transfer.rs",
         "crates/flow-kernel-checked/src/soundness.rs",
         "crates/flow-kernel-checked/src/certificate.rs",
+        "crates/flow-kernel-checked/src/decide.rs",
+        "crates/flow-kernel-checked/src/interning.rs",
         "crates/flow-kernel-checked/src/budget.rs",
         "crates/flow-kernel-checked/src/witness.rs",
         "src/flow_contract/kernel.rs",
