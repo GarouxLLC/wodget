@@ -170,7 +170,7 @@ fn build_side(
         sha256: sha256_file(&cli_dst)?,
     });
 
-    // 2. Browser compiler `wodget-wasm.wasm` (CWD = crates/wodget-wasm)
+    // 2. Browser compiler `wodget-wasm.wasm` (CWD = crates/wodget-wasm, WASI binary target)
     let ww_cwd = worktree.join("crates/wodget-wasm");
     let ww_td = target_root.join(format!("{label}-wodget-wasm"));
     let ww_args = [
@@ -178,10 +178,10 @@ fn build_side(
         "--locked",
         "--release",
         "--target",
-        "wasm32-unknown-unknown",
+        "wasm32-wasip1",
     ];
     let t = run_cmd("cargo", &ww_args, &ww_cwd, Some(&ww_td))?;
-    let ww_src = ww_td.join("wasm32-unknown-unknown/release/wodget_wasm.wasm");
+    let ww_src = ww_td.join("wasm32-wasip1/release/wodget-wasm.wasm");
     let ww_dst = out_dir.join("wodget-wasm.wasm");
     fs::copy(&ww_src, &ww_dst).map_err(|e| format!("copy wodget-wasm.wasm: {e}"))?;
     let sz = measure_file(&ww_dst)?;
