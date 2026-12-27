@@ -9817,13 +9817,6 @@ fn synthetic_no_hydrate_actor_wasm(per_actor: bool) -> Vec<u8> {
 /// two-writer `tx_id = 1`), and discard observations on cancellation/error.
 #[test]
 fn f6_receipt_fixtures_compile_stream_and_observer_parity() {
-    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .to_path_buf();
-    let runtime_dir = locate_wasm_runtime_dir(&repo_root);
     let f1_policy = WodgetPolicy::from_json(F6_F1_APP_POLICY).expect("f1 policy");
     let f2_policy = WodgetPolicy::from_json(F6_F2_FOCUS_APP_POLICY).expect("f2 policy");
     let mb_policy = WodgetPolicy::from_json(F6_OPT_A_MULTIBATCH_POLICY).expect("mb policy");
@@ -9839,7 +9832,6 @@ fn f6_receipt_fixtures_compile_stream_and_observer_parity() {
                     enable_ssr: false,
                     per_actor_isolation: per_actor,
                     minify_js,
-                    runtime_dir: Some(runtime_dir.clone()),
                     ..WasmEmitOptions::default()
                 },
             )
@@ -9860,7 +9852,6 @@ fn f6_receipt_fixtures_compile_stream_and_observer_parity() {
                     enable_ssr: true,
                     per_actor_isolation: per_actor,
                     minify_js,
-                    runtime_dir: Some(runtime_dir.clone()),
                     ..WasmEmitOptions::default()
                 },
             )
@@ -9906,7 +9897,6 @@ fn f6_receipt_fixtures_compile_stream_and_observer_parity() {
             enable_ssr: true,
             per_actor_isolation: false,
             minify_js: true,
-            runtime_dir: Some(runtime_dir.clone()),
             ..WasmEmitOptions::default()
         },
     )
@@ -9986,7 +9976,7 @@ fn f6_receipt_fixtures_compile_stream_and_observer_parity() {
     assert!(cancel_a.observed.is_empty());
 
     // Option B two writers (both tx_id=1) observer parity with special HTML chars
-    let tw_ssr = f6_build_two_writers_bundle(Some(&runtime_dir), true);
+    let tw_ssr = f6_build_two_writers_bundle(None, true);
     let mut rec_b = F6RecordingAsyncOutput::new();
     let rep_b = block_on_std(stream_page_async(
         &tw_ssr,
@@ -10017,8 +10007,6 @@ fn f6_receipt_fixtures_compile_stream_and_observer_parity() {
     assert_eq!(store_rows[0]["tx_id"], 1);
     assert_eq!(store_rows[1]["tx_id"], 1);
     assert_ne!(store_rows[0]["relay_batch"], store_rows[1]["relay_batch"]);
-
-    let _ = fs::remove_dir_all(&runtime_dir);
 }
 
 #[test]
