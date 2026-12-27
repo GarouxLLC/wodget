@@ -9,10 +9,11 @@
 use crate::doc_engine::DocEngine;
 use crate::{
     ir_bin::{
-        Action, BinaryOp, CONC_DROP, CONC_LATEST, CONC_QUEUE, CursorOptions, EffectIntent,
-        EventPayload, Expr, LIFE_SCOPE, MatchArm, MatchPattern, OP_MUTATION, OP_QUERY, OP_STREAM,
-        POLICY_PREVENT_DEFAULT, POLICY_STOP_PROPAGATION, Program, Resource, Stmt, StyleParam,
-        TypeSpec, UnaryOp, ZoneTable,
+        Action, BinaryOp, CONC_DROP, CONC_LATEST, CONC_QUEUE, CursorOptions, ERR_INVALID_TAG,
+        ERR_JSON_PARSE, ERR_RUNTIME, EffectIntent, EventPayload, Expr, LIFE_SCOPE, MatchArm,
+        MatchPattern, OP_MUTATION, OP_QUERY, OP_STREAM, POLICY_PREVENT_DEFAULT,
+        POLICY_STOP_PROPAGATION, Program, Resource, Stmt, StoreUpdateInput, StyleParam, TypeSpec,
+        UnaryOp, ZoneTable,
     },
     value::{
         CivilDateTime, FlatMap, FlatSet, IndexedMap, IndexedSet, MAX_LIST_ITEMS, MAX_SAFE_INT_F64,
@@ -345,6 +346,9 @@ pub struct Vm {
     pub state_commits_total: u32,
     pub effects_emitted_total: u32,
     pub global_revision: u64,
+    pub isolated_actor_idx: Option<u32>,
+    pub last_store_relay_seq: FlatMap<(String, String), u32>,
+    pub last_inv_relay_seq: FlatMap<String, u32>,
     pub last_error: Option<String>,
     #[cfg(feature = "doc-engine")]
     pub docs: Arc<DocEngine>,
@@ -424,10 +428,25 @@ impl Vm {
             state_commits_total: 0,
             effects_emitted_total: 0,
             global_revision: 1,
+            isolated_actor_idx: None,
+            last_store_relay_seq: FlatMap::new(),
+            last_inv_relay_seq: FlatMap::new(),
             last_error: init_error,
             #[cfg(feature = "doc-engine")]
             docs: Arc::new(DocEngine::new()),
         }
+    }
+
+    pub fn set_isolated_actor(&mut self, actor_idx: Option<u32>) {
+        self.isolated_actor_idx = actor_idx;
+    }
+
+    pub fn isolated_actor(&self) -> Option<u32> {
+        self.isolated_actor_idx
+    }
+
+    pub fn emitted_actor_idx(&self, local_actor_idx: usize) -> u32 {
+        self.isolated_actor_idx.unwrap_or(local_actor_idx as u32)
     }
 
     pub fn last_error(&self) -> Option<&str> {
@@ -1926,7 +1945,7 @@ impl Vm {
                 };
                 let mut out = String::with_capacity(24);
                 out.push_str("wref-");
-                push_u64(&mut out, actor_idx as u64);
+                push_u64(&mut out, u64::from(self.emitted_actor_idx(actor_idx)));
                 out.push('-');
                 for c in owner_part.chars() {
                     out.push(if c.is_ascii_alphanumeric() { c } else { '_' });
@@ -2502,7 +2521,8 @@ impl Vm {
                 #[cfg(feature = "doc-engine")]
                 {
                     let doc = vals.first().unwrap_or(&Value::Null);
-                    Ok(self.docs.eval_outline(actor_idx, doc))
+                    let doc_owner = self.emitted_actor_idx(actor_idx) as usize;
+                    Ok(self.docs.eval_outline(doc_owner, doc))
                 }
                 #[cfg(not(feature = "doc-engine"))]
                 {
@@ -2519,8 +2539,9 @@ impl Vm {
                     let doc = vals.first().unwrap_or(&Value::Null);
                     let revision = vals.get(1).and_then(Value::as_str).unwrap_or("");
                     let range = vals.get(2).unwrap_or(&Value::Null);
+                    let doc_owner = self.emitted_actor_idx(actor_idx) as usize;
                     Ok(Value::Bool(
-                        self.docs.eval_range_valid(actor_idx, doc, revision, range),
+                        self.docs.eval_range_valid(doc_owner, doc, revision, range),
                     ))
                 }
                 #[cfg(not(feature = "doc-engine"))]
@@ -3458,9 +3479,10 @@ impl Vm {
                 scope_gen: 0,
             },
         );
+        let emitted_actor = self.emitted_actor_idx(actor_idx);
         self.push_effect(EffectIntent::Fetch {
             effect_id,
-            actor_idx: actor_idx as u32,
+            actor_idx: emitted_actor,
             op_kind: res_def.op_kind,
             operation: res_def.operation.clone(),
             body_json,
@@ -3584,9 +3606,10 @@ impl Vm {
                 scope_gen: 0,
             },
         );
+        let emitted_actor = self.emitted_actor_idx(actor_idx);
         self.push_effect(EffectIntent::Fetch {
             effect_id,
-            actor_idx: actor_idx as u32,
+            actor_idx: emitted_actor,
             op_kind: res_def.op_kind,
             operation: res_def.operation.clone(),
             body_json,
@@ -4215,9 +4238,10 @@ impl Vm {
                         scope_gen,
                     },
                 );
+                let emitted_actor = self.emitted_actor_idx(actor_idx);
                 self.push_effect(EffectIntent::Fetch {
                     effect_id,
-                    actor_idx: actor_idx as u32,
+                    actor_idx: emitted_actor,
                     op_kind: effect,
                     operation,
                     body_json,
@@ -4426,7 +4450,7 @@ impl Vm {
                 }
                 match self.eval_expr_fresh(actor_idx, &argument, &exec.locals, None, "") {
                     Ok(val) => {
-                        self.write_data_store(&store, &field, val)?;
+                        self.write_data_store(&capability, &store, &field, val)?;
                     }
                     Err(e) if is_fatal_runtime_error(&e) => return Err(e),
                     Err(_) => {}
@@ -4462,7 +4486,7 @@ impl Vm {
                         exec.locals.truncate(saved);
                         match next_val {
                             Ok(val) => {
-                                self.write_data_store(&store, &field, val)?;
+                                self.write_data_store(&capability, &store, &field, val)?;
                             }
                             Err(e) if is_fatal_runtime_error(&e) => return Err(e),
                             Err(_) => {}
@@ -4555,20 +4579,305 @@ impl Vm {
         self.mark_actor_mutated(actor_idx);
     }
 
-    fn write_data_store(&mut self, store: &str, field: &str, val: Value) -> Result<(), String> {
+    /// Resets per-channel relay sequence watermarks when transitioning from
+    /// SSR hydration replay (server broker epoch) to live client execution
+    /// (fresh client broker epoch starting at `relay_seq = 1`).
+    pub fn reset_relay_seq_epoch(&mut self) {
+        self.last_store_relay_seq.clear();
+        self.last_inv_relay_seq.clear();
+    }
+
+    fn write_data_store(
+        &mut self,
+        capability: &str,
+        store: &str,
+        field: &str,
+        val: Value,
+    ) -> Result<(), String> {
         let next_rev = self
             .global_revision
             .checked_add(1)
             .ok_or_else(|| self.fail_counter_overflow())?;
-        self.data_stores
-            .get_or_insert_default(store.to_owned())
-            .insert(field.to_owned(), val);
+        let relay_json = self.isolated_actor_idx.map(|_| val.to_json_string());
+        if self.isolated_actor_idx.is_some() {
+            if let Some(fields) = self.data_stores.get_mut(store) {
+                fields.insert(field.to_owned(), val);
+            }
+        } else {
+            self.data_stores
+                .get_or_insert_default(store.to_owned())
+                .insert(field.to_owned(), val);
+        }
         self.state_commits_total = self.state_commits_total.saturating_add(1);
         self.global_revision = next_rev;
         for (idx, actor) in self.actors.iter_mut().enumerate() {
             if self.program.actors[idx].reads.iter().any(|r| r == store) {
                 actor.dirty = true;
             }
+        }
+        if let (Some(global_idx), Some(value_json)) = (self.isolated_actor_idx, relay_json) {
+            self.push_effect(EffectIntent::RelayStoreWrite {
+                actor_idx: global_idx,
+                capability: capability.to_owned(),
+                store: store.to_owned(),
+                field: field.to_owned(),
+                value_json,
+            });
+        }
+        Ok(())
+    }
+
+    /// Validates and applies one broker-routed B06 store update directly to
+    /// `self.data_stores` without emitting `RelayStoreWrite` (zero echo) and
+    /// without flushing resources yet.
+    ///
+    /// Returns `Ok(Some((prev_val, prev_seq)))` when applied, `Ok(None)` when
+    /// skipped as an idempotent stale `relay_seq`, or `Err(code)` on failure.
+    fn apply_store_update_no_flush(
+        &mut self,
+        store: &str,
+        field: &str,
+        relay_seq: u32,
+        value_json: &str,
+    ) -> Result<Option<(Value, Option<u32>)>, i32> {
+        if relay_seq == 0 {
+            return Err(ERR_INVALID_TAG);
+        }
+        let reads_store = self
+            .program
+            .actors
+            .iter()
+            .any(|a| a.reads.iter().any(|r| r == store));
+        if !reads_store {
+            return Err(ERR_INVALID_TAG);
+        }
+        let existing = self
+            .data_stores
+            .get(store)
+            .and_then(|fields| fields.get(field))
+            .ok_or(ERR_INVALID_TAG)?;
+        let seq_key = (store.to_owned(), field.to_owned());
+        let prev_seq = self.last_store_relay_seq.get(&seq_key).copied();
+        if prev_seq.is_some_and(|prev| relay_seq <= prev) {
+            return Ok(None);
+        }
+        let field_schema = self
+            .program
+            .data_stores
+            .iter()
+            .enumerate()
+            .find(|(_, ds)| ds.name == store)
+            .and_then(|(store_idx, ds)| {
+                let field_idx = ds.fields.iter().position(|(k, _)| k == field)?;
+                self.program
+                    .store_field_types
+                    .get(store_idx)
+                    .and_then(|ft| ft.get(field_idx))
+            });
+        let parsed = if let Some(schema) = field_schema {
+            parse_and_validate_json_with_profile(
+                self.program.value_profile,
+                value_json,
+                schema,
+                &self.program.scalars,
+                &self.program.type_table,
+            )
+            .map_err(|_| ERR_JSON_PARSE)?
+        } else {
+            let initial = self
+                .program
+                .data_stores
+                .iter()
+                .find(|ds| ds.name == store)
+                .and_then(|ds| ds.fields.iter().find(|(k, _)| k == field).map(|(_, v)| v))
+                .unwrap_or(existing);
+            let parsed = parse_json_with_profile(self.program.value_profile, value_json)
+                .map_err(|_| ERR_JSON_PARSE)?;
+            if !is_store_value_kind_compatible(initial, existing, &parsed) {
+                return Err(ERR_JSON_PARSE);
+            }
+            parsed
+        };
+        let Some(next_rev) = self.global_revision.checked_add(1) else {
+            let _ = self.fail_counter_overflow();
+            return Err(ERR_RUNTIME);
+        };
+        let prev_val = self
+            .data_stores
+            .get_mut(store)
+            .and_then(|fields| fields.insert(field.to_owned(), parsed))
+            .expect("validated existing store field");
+        self.last_store_relay_seq.insert(seq_key, relay_seq);
+        self.state_commits_total = self.state_commits_total.saturating_add(1);
+        self.global_revision = next_rev;
+        for (idx, actor) in self.actors.iter_mut().enumerate() {
+            if self.program.actors[idx].reads.iter().any(|r| r == store) {
+                actor.dirty = true;
+            }
+        }
+        Ok(Some((prev_val, prev_seq)))
+    }
+
+    /// Delivers a broker-routed B06 data-store update into this VM without
+    /// emitting an outbound `RelayStoreWrite` (preventing echo loops).
+    pub fn deliver_store_update(
+        &mut self,
+        store: &str,
+        field: &str,
+        relay_seq: u32,
+        value_json: &str,
+    ) -> Result<(), i32> {
+        if self.last_error.is_some() {
+            return Err(ERR_RUNTIME);
+        }
+        if self.isolated_actor_idx.is_none() {
+            return Err(ERR_INVALID_TAG);
+        }
+        if self
+            .apply_store_update_no_flush(store, field, relay_seq, value_json)?
+            .is_some()
+        {
+            self.flush_all_resources();
+            if self.last_error.is_some() {
+                return Err(ERR_RUNTIME);
+            }
+        }
+        Ok(())
+    }
+
+    /// Atomically delivers a batch of broker-routed B06 data-store updates
+    /// into this isolated actor VM without emitting outbound `RelayStoreWrite`
+    /// effects. Reconciles dependent resources ONCE after all updates commit,
+    /// and rolls back every prior update in the batch if any update fails.
+    ///
+    /// Returns `Ok(any_applied)` or `Err(code)`.
+    pub fn deliver_store_update_batch(
+        &mut self,
+        updates: &[StoreUpdateInput],
+    ) -> Result<bool, i32> {
+        if self.last_error.is_some() {
+            return Err(ERR_RUNTIME);
+        }
+        if self.isolated_actor_idx.is_none() {
+            return Err(ERR_INVALID_TAG);
+        }
+        let orig_commits = self.state_commits_total;
+        let orig_global_rev = self.global_revision;
+        let orig_dirty: Vec<bool> = self.actors.iter().map(|a| a.dirty).collect();
+        let mut undo: Vec<(String, String, Value, Option<u32>)> = Vec::new();
+        let mut any_applied = false;
+
+        for upd in updates {
+            match self.apply_store_update_no_flush(
+                &upd.store,
+                &upd.field,
+                upd.relay_seq,
+                &upd.value_json,
+            ) {
+                Ok(Some((prev_val, prev_seq))) => {
+                    undo.push((upd.store.clone(), upd.field.clone(), prev_val, prev_seq));
+                    any_applied = true;
+                }
+                Ok(None) => {}
+                Err(code) => {
+                    for (store, field, prev_val, prev_seq) in undo.into_iter().rev() {
+                        if let Some(fields) = self.data_stores.get_mut(store.as_str()) {
+                            fields.insert(field.clone(), prev_val);
+                        }
+                        let seq_key = (store, field);
+                        match prev_seq {
+                            Some(s) => {
+                                self.last_store_relay_seq.insert(seq_key, s);
+                            }
+                            None => {
+                                self.last_store_relay_seq.remove(&seq_key);
+                            }
+                        }
+                    }
+                    self.state_commits_total = orig_commits;
+                    self.global_revision = orig_global_rev;
+                    for (actor, dirty) in self.actors.iter_mut().zip(orig_dirty) {
+                        actor.dirty = dirty;
+                    }
+                    return Err(code);
+                }
+            }
+        }
+
+        if any_applied {
+            self.flush_all_resources();
+            if self.last_error.is_some() {
+                return Err(ERR_RUNTIME);
+            }
+        }
+        Ok(any_applied)
+    }
+
+    /// Delivers a broker-routed B07 invalidation for `operation` to matching
+    /// local resources without emitting an outbound `RelayInvalidate`.
+    pub fn deliver_invalidation(
+        &mut self,
+        operation: &str,
+        relay_seq: u32,
+        is_late: bool,
+    ) -> Result<(), i32> {
+        let _ = is_late;
+        if self.last_error.is_some() {
+            return Err(ERR_RUNTIME);
+        }
+        if relay_seq == 0 {
+            return Err(ERR_INVALID_TAG);
+        }
+        if self
+            .last_inv_relay_seq
+            .get(operation)
+            .is_some_and(|&prev| relay_seq <= prev)
+        {
+            return Ok(());
+        }
+        let program = Arc::clone(&self.program);
+        for actor_idx in 0..self.actors.len() {
+            let mut actor_matched = false;
+            for r in &program.actors[actor_idx].resources {
+                if r.operation == operation {
+                    if let Some(rt) = self.actors[actor_idx].resources.get(&r.name)
+                        && rt.invalidation.checked_add(1).is_none()
+                    {
+                        let _ = self.fail_counter_overflow();
+                        return Err(ERR_RUNTIME);
+                    }
+                    actor_matched = true;
+                }
+            }
+            if actor_matched && self.actors[actor_idx].revision.checked_add(1).is_none() {
+                let _ = self.fail_counter_overflow();
+                return Err(ERR_RUNTIME);
+            }
+        }
+        let mut any_mutated = false;
+        for actor_idx in 0..self.actors.len() {
+            let mut mutated = false;
+            for r in &program.actors[actor_idx].resources {
+                if r.operation == operation {
+                    if let Some(rt) = self.actors[actor_idx].resources.get_mut(&r.name) {
+                        rt.invalidation = rt.invalidation.checked_add(1).expect("pre-checked");
+                        rt.force = true;
+                    }
+                    mutated = true;
+                }
+            }
+            if mutated {
+                self.mark_actor_mutated(actor_idx);
+                any_mutated = true;
+            }
+        }
+        self.last_inv_relay_seq
+            .insert(operation.to_owned(), relay_seq);
+        if any_mutated && self.last_error.is_none() {
+            self.flush_all_resources();
+        }
+        if self.last_error.is_some() {
+            return Err(ERR_RUNTIME);
         }
         Ok(())
     }
@@ -4860,9 +5169,10 @@ impl Vm {
                 operation: operation.to_owned(),
             },
         );
+        let emitted_actor = self.emitted_actor_idx(actor_idx);
         self.push_effect(EffectIntent::Fetch {
             effect_id,
-            actor_idx: actor_idx as u32,
+            actor_idx: emitted_actor,
             op_kind: OP_MUTATION,
             operation: operation.to_owned(),
             body_json,
@@ -5209,6 +5519,7 @@ impl Vm {
         };
         let resp_tag = response.get_field("tag").and_then(Value::as_str);
         let mut invalidated_ops: FlatSet<String> = FlatSet::new();
+        let mut matched_when_tags: Vec<Option<String>> = Vec::new();
         for (targets, when_tag) in &op_spec.invalidates {
             let matches = match when_tag {
                 Some(expected) => resp_tag == Some(expected.as_str()),
@@ -5216,11 +5527,19 @@ impl Vm {
             };
             if matches {
                 for t in targets {
-                    invalidated_ops.insert(t.clone());
+                    if !t.is_empty() {
+                        invalidated_ops.insert(t.clone());
+                    }
+                }
+                if self.isolated_actor_idx.is_some()
+                    && !targets.is_empty()
+                    && !matched_when_tags.contains(when_tag)
+                {
+                    matched_when_tags.push(when_tag.clone());
                 }
             }
         }
-        if invalidated_ops.is_empty() {
+        if invalidated_ops.is_empty() && matched_when_tags.is_empty() {
             return;
         }
         // Pre-check EVERY matching resource `invalidation` counter and actor `revision`
@@ -5256,6 +5575,15 @@ impl Vm {
             }
             if mutated {
                 self.mark_actor_mutated(actor_idx);
+            }
+        }
+        if let Some(global_idx) = self.isolated_actor_idx {
+            for when_tag in matched_when_tags {
+                self.push_effect(EffectIntent::RelayInvalidate {
+                    actor_idx: global_idx,
+                    operation: operation.to_owned(),
+                    when_tag,
+                });
             }
         }
     }
@@ -5305,6 +5633,15 @@ impl Vm {
         for id in ids {
             self.push_effect(EffectIntent::Cancel { effect_id: id });
         }
+    }
+}
+
+fn is_store_value_kind_compatible(initial: &Value, existing: &Value, incoming: &Value) -> bool {
+    match (initial, existing, incoming) {
+        (Value::Null, Value::Null, _) => true,
+        (Value::Null, _, Value::Null) => true,
+        (Value::Null, cur, next) => std::mem::discriminant(cur) == std::mem::discriminant(next),
+        (init, _, next) => std::mem::discriminant(init) == std::mem::discriminant(next),
     }
 }
 

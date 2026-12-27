@@ -233,8 +233,9 @@ function ensurePreHydrateJournal() {
 
   function dispatchReplayedEntry(el, entry, listeners) {
     const wid = el._wid;
-    const hasInput = wid !== undefined && listeners && listeners.has(`${wid}:input`);
-    const hasChange = wid !== undefined && listeners && listeners.has(`${wid}:change`);
+    const hasListener = (ev) => wid !== undefined && (typeof listeners === 'function' ? Boolean(listeners(el, ev)) : Boolean(listeners && listeners.has(`${wid}:${ev}`)));
+    const hasInput = hasListener('input');
+    const hasChange = hasListener('change');
     if (entry.kind === 'select') {
       if (hasInput) el.dispatchEvent(new Event('input', { bubbles: true }));
       if (hasChange || !hasInput) el.dispatchEvent(new Event('change', { bubbles: true }));

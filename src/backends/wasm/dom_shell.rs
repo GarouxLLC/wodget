@@ -56,6 +56,8 @@ pub struct DomShellFeatures {
     pub has_js_caps: bool,
     #[serde(default)]
     pub has_hydration: bool,
+    #[serde(default)]
+    pub has_per_actor_isolation: bool,
 }
 
 impl DomShellFeatures {
@@ -74,6 +76,7 @@ impl DomShellFeatures {
             has_wasm_caps: true,
             has_js_caps: true,
             has_hydration: true,
+            has_per_actor_isolation: true,
         }
     }
 
@@ -275,6 +278,9 @@ pub fn emit_for_unminified(features: DomShellFeatures) -> String {
 
     // 1. Top-level helpers
     out.push_str(core::TOP_LEVEL_CORE);
+    if features.has_per_actor_isolation {
+        out.push_str(core::TOP_LEVEL_PER_ACTOR_HELPERS);
+    }
     if features.has_hydration {
         out.push_str(stream_swap::SHARED_PREHYDRATE_JOURNAL_JS);
         out.push_str(hydrate::TOP_LEVEL_HYDRATE);
@@ -294,7 +300,29 @@ pub fn emit_for_unminified(features: DomShellFeatures) -> String {
     }
 
     // 2. mount() preamble & broker initialization
-    out.push_str(core::MOUNT_OPEN);
+    out.push_str(core::MOUNT_OPEN_PREAMBLE);
+    if features.has_per_actor_isolation {
+        out.push_str(core::MOUNT_OPEN_ACTORS_PER_ACTOR);
+    } else {
+        out.push_str(core::MOUNT_OPEN_ACTORS_LEGACY);
+    }
+    out.push_str(core::MOUNT_OPEN_STATS_PREFIX);
+    if features.has_per_actor_isolation {
+        out.push_str(core::MOUNT_OPEN_STATS_PER_ACTOR_FIELDS);
+    } else {
+        out.push_str(core::MOUNT_OPEN_STATS_LEGACY_FIELDS);
+    }
+    out.push_str(core::MOUNT_OPEN_STATS_SUFFIX);
+    if features.has_per_actor_isolation {
+        out.push_str(core::MOUNT_PER_ACTOR_STATE_AND_HELPERS);
+    } else {
+        out.push_str(core::MOUNT_LEGACY_ACTOR_SHIMS);
+    }
+    out.push_str(core::MOUNT_BROKER_HELPERS_AND_INIT_OPEN);
+    if features.has_per_actor_isolation {
+        out.push_str(core::MOUNT_BROKER_INIT_RELAYS);
+    }
+    out.push_str(core::MOUNT_BROKER_INIT_CLOSE_AND_DELIVER);
 
     // 3. Optional feature helpers inside mount()
     if features.has_documents {
@@ -302,6 +330,9 @@ pub fn emit_for_unminified(features: DomShellFeatures) -> String {
     }
     if features.has_history {
         out.push_str(history::MOUNT_HISTORY_HELPERS);
+        if features.has_per_actor_isolation {
+            out.push_str(history::MOUNT_HISTORY_PER_ACTOR_HELPERS);
+        }
     } else if features.has_clipboard_print || features.has_documents {
         out.push_str(history::ALLOW_NAV_STUB);
     }
@@ -339,6 +370,12 @@ pub fn emit_for_unminified(features: DomShellFeatures) -> String {
 
     // 5. Event encoder & frame patcher
     out.push_str(core::MOUNT_EVENT_AND_APPLY_PREFIX);
+    if features.has_per_actor_isolation {
+        out.push_str(core::MOUNT_DISPATCH_AND_RELAYS_PER_ACTOR);
+    } else {
+        out.push_str(core::MOUNT_DISPATCH_LEGACY);
+    }
+    out.push_str(core::MOUNT_APPLY_FRAME_OPEN);
     if features.has_clipboard_print {
         out.push_str(
             "          } else if (k === 'href' && el.hasAttribute('data-external-op')) {\n            el._rawExternalHref = v;\n            syncExternalLink(el);\n",
@@ -378,7 +415,13 @@ pub fn emit_for_unminified(features: DomShellFeatures) -> String {
     if features.has_hydration {
         out.push_str(hydrate::APPLY_BIND_OPS);
     }
-    out.push_str(core::MOUNT_APPLY_AFTER_BIND_OPS_AND_WIRE);
+    out.push_str(core::MOUNT_APPLY_AFTER_BIND_OPS_PREFIX);
+    if features.has_per_actor_isolation {
+        out.push_str(core::MOUNT_APPLY_EFFECTS_PER_ACTOR);
+    } else {
+        out.push_str(core::MOUNT_APPLY_EFFECTS_LEGACY);
+    }
+    out.push_str(core::MOUNT_APPLY_TELEMETRY_AND_DISPATCH);
     if features.has_hydration {
         out.push_str("    if (!deferEffects && fallbackRecovery) advanceFallbackRecovery();\n");
     }
@@ -419,6 +462,10 @@ pub fn emit_for_unminified(features: DomShellFeatures) -> String {
         out.push_str("      historyWatchers.delete(ef.id);\n");
     }
     out.push_str(core::MOUNT_RUN_EFFECT_MID);
+    if features.has_per_actor_isolation {
+        out.push_str(core::MOUNT_RUN_EFFECT_RELAY_DISPATCH);
+    }
+    out.push_str(core::MOUNT_RUN_EFFECT_HOST_OP);
     if has_network_caps {
         out.push_str(
             r#"
@@ -539,9 +586,19 @@ pub fn emit_for_unminified(features: DomShellFeatures) -> String {
     if features.has_wasm_caps {
         out.push_str("\n  await preloadWasmCapabilities();\n");
     }
-    out.push_str(core::MOUNT_BOOT_HELPERS);
+    if features.has_per_actor_isolation {
+        out.push_str(core::MOUNT_BOOT_HELPERS_PER_ACTOR);
+    } else {
+        out.push_str(core::MOUNT_BOOT_HELPERS_LEGACY);
+    }
     if features.has_hydration {
         out.push_str(hydrate::MOUNT_HYDRATE_OPEN);
+        if features.has_per_actor_isolation {
+            out.push_str(hydrate::MOUNT_HYDRATE_PER_ACTOR);
+        } else {
+            out.push_str(hydrate::MOUNT_HYDRATE_LEGACY_DECODE_AND_OPEN);
+        }
+        out.push_str(hydrate::MOUNT_HYDRATE_SSR_BODY);
         if features.has_history {
             out.push_str(hydrate::MOUNT_HYDRATE_REPLAY_HISTORY_HOOK);
         }
@@ -550,10 +607,20 @@ pub fn emit_for_unminified(features: DomShellFeatures) -> String {
             out.push_str(hydrate::MOUNT_HYDRATE_FALLBACK_HISTORY_CLEANUP);
         }
         out.push_str(hydrate::MOUNT_HYDRATE_CLOSE);
+        if features.has_per_actor_isolation {
+            out.push_str(hydrate::MOUNT_HYDRATE_FALLBACK_MOUNT_PER_ACTOR);
+        } else {
+            out.push_str(hydrate::MOUNT_HYDRATE_FALLBACK_MOUNT_LEGACY);
+        }
+        out.push_str(hydrate::MOUNT_HYDRATE_TAIL);
     } else {
         out.push_str("  mountCsrFresh();\n");
     }
-    out.push_str(core::MOUNT_READY_AND_UNMOUNT_OPEN);
+    if features.has_per_actor_isolation {
+        out.push_str(core::MOUNT_READY_AND_UNMOUNT_OPEN_PER_ACTOR);
+    } else {
+        out.push_str(core::MOUNT_READY_AND_UNMOUNT_OPEN_LEGACY);
+    }
     if features.has_hydration {
         out.push_str("    try { endFallbackRecovery(); } catch {}\n");
     }
@@ -565,7 +632,13 @@ pub fn emit_for_unminified(features: DomShellFeatures) -> String {
             "    try { window.removeEventListener('popstate', onPopState); } catch {}\n    try { historyWatchers.clear(); } catch {}\n    try { navGuards.clear(); } catch {}\n",
         );
     }
-    out.push_str(core::MOUNT_UNMOUNT_CLOSE_AND_AUTO_BOOT);
+    out.push_str(core::MOUNT_UNMOUNT_CLOSE_PREFIX);
+    if features.has_per_actor_isolation {
+        out.push_str(core::MOUNT_GET_STATS_ACTOR_MEM_PER_ACTOR);
+    } else {
+        out.push_str(core::MOUNT_GET_STATS_ACTOR_MEM_LEGACY);
+    }
+    out.push_str(core::MOUNT_UNMOUNT_CLOSE_SUFFIX);
 
     out
 }
@@ -814,5 +887,214 @@ mod tests {
                 "stream-swap.mjs must not contain `{forbidden}`"
             );
         }
+    }
+
+    #[test]
+    fn option_b_per_actor_isolation_shell_parses_and_enforces_relays_p9_and_isolated_recovery() {
+        let matrix = [
+            DomShellFeatures {
+                has_per_actor_isolation: true,
+                ..DomShellFeatures::default()
+            },
+            DomShellFeatures::all(),
+            DomShellFeatures {
+                has_hydration: true,
+                has_per_actor_isolation: true,
+                ..DomShellFeatures::default()
+            },
+            DomShellFeatures {
+                has_hydration: true,
+                has_history: true,
+                has_drag: true,
+                has_documents: true,
+                has_wasm_caps: true,
+                has_js_caps: true,
+                has_per_actor_isolation: true,
+                ..DomShellFeatures::default()
+            },
+            DomShellFeatures {
+                has_clipboard_print: true,
+                has_preferences_session: true,
+                has_timers_shortcuts: true,
+                has_canvas: true,
+                has_force_graph: true,
+                has_tile_map: true,
+                has_per_actor_isolation: true,
+                ..DomShellFeatures::default()
+            },
+        ];
+
+        for features in matrix {
+            let src = emit_for_unminified(features);
+            let min_src = emit_for(features);
+
+            for (label, code) in [("unminified", src.as_str()), ("minified", min_src.as_str())] {
+                let allocator = oxc_allocator::Allocator::default();
+                let parsed =
+                    oxc_parser::Parser::new(&allocator, code, oxc_span::SourceType::mjs()).parse();
+                assert!(
+                    parsed.errors.is_empty(),
+                    "{label} Option B dom-shell.mjs failed ES module parse for {features:?}: {:?}",
+                    parsed.errors
+                );
+            }
+
+            // 1. Option B multi-instance detection, module sharing, disjoint memories, and stats.
+            for required in [
+                "const isPerActor = Boolean(actorModuleRefs && actorModuleRefs.length > 0);",
+                "const compiledModuleByUrl = new Map();",
+                "const actorSlots = [];",
+                "loadVerifiedWasmModule(",
+                "loadVerifiedBinaryResource(",
+                "actor_set_isolated_actor",
+                "actor_load_program_for_actor",
+                "perActorIsolation: isPerActor",
+                "actorInstanceCount: isPerActor ? actorSlots.length : 1",
+                "relayStoreWrites: 0",
+                "relayInvalidations: 0",
+                "isolatedActorFaults: 0",
+                // 2. Broker relay session init (AI-06 fail-closed) and actor retirement.
+                "function initBrokerRelays()",
+                "broker_init_relays",
+                "AI_06_RELAY_INIT_FAILED",
+                "broker_retire_actor",
+                "broker_begin_relay_drain",
+                "broker_route_store_write",
+                "broker_route_invalidation",
+                // 3. Per-actor P7 partitioning, physical actor stamping, and bounded FIFO relay pump.
+                "function actorNodesMap(actorIdx)",
+                "function applyFrameForActor(",
+                "function drainRelayQueue()",
+                "function isolateActorFault(",
+                "actor_deliver_store_update_batch",
+                "actor_deliver_store_update",
+                "actor_deliver_invalidation",
+                "if (recipientIdx === writerIdx) continue;",
+                "liveStoreSnapshots.set(",
+                "slot.wirBytes = null;",
+                "} else if (ek === 4) {",
+                "} else if (ek === 5) {",
+            ] {
+                assert!(
+                    src.contains(required),
+                    "Option B dom-shell.mjs missing `{required}` for {features:?}"
+                );
+            }
+
+            // Minified output retains required WASM/broker ABI export names.
+            for abi_symbol in [
+                "broker_init_relays",
+                "broker_retire_actor",
+                "broker_begin_relay_drain",
+                "broker_route_store_write",
+                "broker_route_invalidation",
+                "actor_set_isolated_actor",
+                "actor_load_program_for_actor",
+                "actor_deliver_store_update_batch",
+                "actor_deliver_store_update",
+                "actor_deliver_invalidation",
+            ] {
+                assert!(
+                    min_src.contains(abi_symbol),
+                    "minified Option B dom-shell.mjs missing ABI symbol `{abi_symbol}` for {features:?}"
+                );
+            }
+
+            // 4. Phase B: per-actor hydration, P9 replay suppression, and isolated mismatch fallback.
+            if features.has_hydration {
+                for required_hydrate in [
+                    "async function hydrateSsrPerActor()",
+                    "function collectActorReplayBlock(actorIdx, domPrefix)",
+                    "function resetActorSlot(slot)",
+                    "function resetActorDomSlots(actorIdx)",
+                    "data-wodget-replay=\"${expectedTag}\"",
+                    "/^a\\d+$/.test(tag)",
+                    "store_updates",
+                    "store_revisions",
+                    "kind === 'store_update'",
+                    "Suppress/discard outbound EFFECT_RELAY_STORE",
+                    "Suppress/discard outbound EFFECT_RELAY_INVALIDATE",
+                    "applyFrameForActor(r, hydrateRes.out, null, true, true)",
+                    "ingestFallbackEffects(applyFrameForActor(r, mountRes.out, null, true, true))",
+                    "for (const snap of orderedSnaps)",
+                    "isStoreApprovedForActor(r, snap.store)",
+                    "releaseShellEffect(ef.id);",
+                ] {
+                    assert!(
+                        src.contains(required_hydrate),
+                        "Option B hydration dom-shell.mjs missing `{required_hydrate}` for {features:?}"
+                    );
+                }
+            } else {
+                assert!(
+                    !src.contains("hydrateSsrPerActor"),
+                    "CSR-only dom-shell.mjs must tree-shake Option B hydration code"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_dom_shell_tree_shakes_option_b_and_isolated_shell_includes_batch_and_cleanup() {
+        let legacy_csr = emit_for_unminified(DomShellFeatures::default());
+        let legacy_ssr = emit_for_unminified(DomShellFeatures {
+            has_hydration: true,
+            has_history: true,
+            has_per_actor_isolation: false,
+            ..DomShellFeatures::default()
+        });
+        for (label, src) in [("legacy_csr", &legacy_csr), ("legacy_ssr", &legacy_ssr)] {
+            let allocator = oxc_allocator::Allocator::default();
+            let parsed =
+                oxc_parser::Parser::new(&allocator, src, oxc_span::SourceType::mjs()).parse();
+            assert!(
+                parsed.errors.is_empty(),
+                "{label} failed ES module parse: {:?}",
+                parsed.errors
+            );
+            for omitted in [
+                "drainRelayQueue",
+                "enqueueRelayIntent",
+                "initBrokerRelays",
+                "findStoreWriteSlots",
+                "hydrateSsrPerActor",
+                "collectActorReplayBlock",
+                "resetActorSlot",
+                "resetActorDomSlots",
+                "deliverStoreUpdateToSlot",
+                "broker_init_relays",
+                "broker_begin_relay_drain",
+                "actor_deliver_store_update_batch",
+            ] {
+                assert!(
+                    !src.contains(omitted),
+                    "{label} dom-shell.mjs must tree-shake Option B symbol `{omitted}`"
+                );
+            }
+        }
+
+        let isolated_ssr = emit_for_unminified(DomShellFeatures {
+            has_hydration: true,
+            has_history: true,
+            has_per_actor_isolation: true,
+            ..DomShellFeatures::default()
+        });
+        assert!(isolated_ssr.contains("broker_begin_relay_drain"));
+        assert!(isolated_ssr.contains("actor_deliver_store_update_batch"));
+        let hyd_start = isolated_ssr
+            .find("async function hydrateSsrPerActor()")
+            .expect("hydrateSsrPerActor present");
+        let hyd_end = isolated_ssr[hyd_start..]
+            .find("async function hydrateSsr()")
+            .expect("hydrateSsr follows hydrateSsrPerActor");
+        let hyd_body = &isolated_ssr[hyd_start..hyd_start + hyd_end];
+        assert!(
+            hyd_body.contains("releaseShellEffect(ef.id)"),
+            "hydrateSsrPerActor must release completed/cancelled hydration effect metadata"
+        );
+        assert!(
+            hyd_body.contains("slot.wirBytes = null;"),
+            "hydrateSsrPerActor must release actor .wir byte buffers after hydration"
+        );
     }
 }

@@ -177,6 +177,7 @@ fn wir_roundtrip_and_malformed_rejection() {
         type_table: vec![],
         zone_tables: vec![],
         capabilities: vec![],
+        store_field_types: vec![],
     };
 
     let encoded = encode_program(&program);
@@ -368,6 +369,7 @@ fn expressions_functions_transforms_fold_and_changes() {
         type_table: vec![],
         zone_tables: vec![],
         capabilities: vec![],
+        store_field_types: vec![],
     };
 
     let (_rt, frame) = load_and_mount(&program);
@@ -526,6 +528,7 @@ fn resumable_await_continuation_and_concurrency_drop() {
         type_table: vec![],
         zone_tables: vec![],
         capabilities: vec![],
+        store_field_types: vec![],
     };
 
     let (mut rt, mount_frame) = load_and_mount(&program);
@@ -813,6 +816,7 @@ fn resource_family_cursor_append_parent_when_and_invalidate() {
         type_table: vec![],
         zone_tables: vec![],
         capabilities: vec![],
+        store_field_types: vec![],
     };
 
     let (mut rt, mount_frame) = load_and_mount(&program);
@@ -1067,6 +1071,7 @@ fn keyed_each_reorder_bind_value_scope_emit_and_drag_drop() {
         type_table: vec![],
         zone_tables: vec![],
         capabilities: vec![],
+        store_field_types: vec![],
     };
 
     let (mut rt, mount_frame) = load_and_mount(&program);
@@ -1303,6 +1308,7 @@ fn for_loop_with_await_and_scoped_component_references() {
         type_table: vec![],
         zone_tables: vec![],
         capabilities: vec![],
+        store_field_types: vec![],
     };
 
     let (mut rt, mount_frame) = load_and_mount(&program);
@@ -1410,6 +1416,7 @@ fn c_abi_exports_smoke() {
         type_table: vec![],
         zone_tables: vec![],
         capabilities: vec![],
+        store_field_types: vec![],
     };
     let bytes = encode_program(&program);
     let ptr = actor_wasm_runtime::actor_input_ptr(bytes.len() as u32);
@@ -1553,6 +1560,7 @@ fn multi_actor_shared_store_cross_actor_invalidation_and_persistent_streams() {
         type_table: vec![],
         zone_tables: vec![],
         capabilities: vec![("set_theme".into(), "workspace".into(), "theme".into())],
+        store_field_types: vec![],
     };
 
     let (mut rt, mount_frame) = load_and_mount(&program);
@@ -1703,6 +1711,7 @@ fn host_view_canvas_points_sync_diff_and_json_event_dispatch() {
         type_table: vec![],
         zone_tables: vec![],
         capabilities: vec![],
+        store_field_types: vec![],
     };
 
     let (mut rt, mount_frame) = load_and_mount(&program);
@@ -1951,6 +1960,7 @@ fn dynamic_textkeydown_policy_observe_loop_and_ref_alias_resolution() {
         type_table: vec![],
         zone_tables: vec![],
         capabilities: vec![],
+        store_field_types: vec![],
     };
 
     let (mut rt, mount_frame) = load_and_mount(&program);
@@ -2208,6 +2218,7 @@ fn form_transitions_substring_count_pair_transform_and_formatting() {
         type_table: vec![],
         zone_tables: vec![],
         capabilities: vec![],
+        store_field_types: vec![],
     };
 
     let (mut rt, mount_frame) = load_and_mount(&program);
@@ -2538,6 +2549,7 @@ fn doc_text_handle_views_builtins_and_anchors_without_text_copy() {
         type_table: vec![],
         zone_tables: vec![],
         capabilities: vec![],
+        store_field_types: vec![],
     };
 
     let (mut rt, mount) = load_and_mount(&program);
@@ -2738,6 +2750,7 @@ fn visibility_host_view_and_sync_clipboard_activation() {
         type_table: vec![],
         zone_tables: vec![],
         capabilities: vec![],
+        store_field_types: vec![],
     };
 
     let (mut rt, mount) = load_and_mount(&program);
@@ -2931,6 +2944,7 @@ fn drag_drop_supports_dual_source_target_nodes_for_pointer_and_keyboard() {
         type_table: vec![],
         zone_tables: vec![],
         capabilities: vec![],
+        store_field_types: vec![],
     };
 
     let (mut rt, mount) = load_and_mount(&program);
@@ -3128,6 +3142,7 @@ fn keyed_each_1000_row_reorder_and_update_scales_linearly() {
         type_table: vec![],
         zone_tables: vec![],
         capabilities: vec![],
+        store_field_types: vec![],
     };
 
     let t_mount = Instant::now();
@@ -3270,6 +3285,7 @@ fn wir_v4_string_table_roundtrip_shrinks_and_rejects_oob_index() {
         type_table: vec![],
         zone_tables: vec![],
         capabilities: vec![],
+        store_field_types: vec![],
     };
 
     let v3_bytes = encode_program_v3(&program);
@@ -3416,6 +3432,7 @@ fn cross_commit_derived_memoization_and_revision_invalidation() {
         type_table: vec![],
         zone_tables: vec![],
         capabilities: vec![("cap".to_owned(), "shared".to_owned(), "bonus".to_owned())],
+        store_field_types: vec![],
     };
 
     let mut vm = Vm::new(program);
@@ -3512,6 +3529,7 @@ fn core_profile_doc_call_returns_clean_disabled_error() {
         type_table: vec![],
         zone_tables: vec![],
         capabilities: vec![],
+        store_field_types: vec![],
     };
     let (mut rt, _mount) = load_and_mount(&program);
     let req = br#"{"op":"document_parse","text":"hi","format":"plain"}"#;
@@ -3583,6 +3601,7 @@ fn wir_v5_typespec_roundtrip_and_v4_backwards_compatibility() {
         type_table: vec![],
         zone_tables: vec![],
         capabilities: vec![],
+        store_field_types: vec![],
     };
 
     // WIR1 v5 round-trip preserves both output_type and item_type identically.
@@ -3770,6 +3789,7 @@ fn malformed_json_and_schema_mismatch_settle_cleanly_without_stranding() {
         type_table: vec![],
         zone_tables: vec![],
         capabilities: vec![],
+        store_field_types: vec![],
     };
 
     let (mut rt, mount) = load_and_mount(&program);
@@ -4029,6 +4049,7 @@ fn dispatched_mutation_unknown_completion_settles_unknown_not_safe_retry() {
         type_table: vec![],
         zone_tables: vec![],
         capabilities: vec![],
+        store_field_types: vec![],
     };
 
     let (mut rt, mount) = load_and_mount(&program);
@@ -4287,6 +4308,7 @@ fn scope_unmount_and_remount_cancels_pending_effects_and_blocks_late_responses()
         type_table: vec![],
         zone_tables: vec![],
         capabilities: vec![],
+        store_field_types: vec![],
     };
 
     let (mut rt, mount) = load_and_mount(&program);
@@ -4836,6 +4858,7 @@ fn mutation_malformed_or_wrong_schema_response_settles_unknown_while_query_settl
         type_table: vec![],
         zone_tables: vec![],
         capabilities: vec![],
+        store_field_types: vec![],
     };
 
     let (mut rt, mount) = load_and_mount(&program);
@@ -5226,6 +5249,7 @@ fn deliver_tagged_response_preserves_exact_int64_and_rejects_dup_keys_trailing_g
         type_table: vec![],
         zone_tables: vec![],
         capabilities: vec![],
+        store_field_types: vec![],
     };
 
     let (mut rt, mount) = load_and_mount(&program);
@@ -5359,6 +5383,7 @@ fn wir_profile_is_validated_and_scoped_to_each_loaded_program() {
         type_table: vec![],
         zone_tables: vec![],
         capabilities: vec![],
+        store_field_types: vec![],
     };
     let mut runtime = Runtime::new();
     let mut encoded = encode_program(&p);
@@ -5415,6 +5440,7 @@ fn b06_unauthorized_src_data_and_invoke_fail_closed_and_dirtying_is_scoped() {
         type_table: vec![],
         zone_tables: vec![],
         capabilities: vec![],
+        store_field_types: vec![],
     };
     let bytes = encode_program(&prog_view);
     let mut rt = Runtime::new();
@@ -5514,6 +5540,7 @@ fn b06_unauthorized_src_data_and_invoke_fail_closed_and_dirtying_is_scoped() {
         type_table: vec![],
         zone_tables: vec![],
         capabilities: vec![("write_secret".into(), "secret".into(), "token".into())],
+        store_field_types: vec![],
     };
 
     let mut vm = Vm::new(prog);
@@ -5685,6 +5712,7 @@ fn b07_stmt_invalidate_is_actor_scoped_and_never_reads_other_actors_queries() {
         type_table: vec![],
         zone_tables: vec![],
         capabilities: vec![],
+        store_field_types: vec![],
     };
 
     let mut vm = Vm::new(prog);
@@ -5839,6 +5867,7 @@ fn monotonic_counters_fail_closed_on_overflow_without_wrapping() {
         type_table: vec![],
         zone_tables: vec![],
         capabilities: vec![("set_store".into(), "shared".into(), "v".into())],
+        store_field_types: vec![],
     };
 
     // 1. next_effect_id overflow on Stmt::Await fails closed without wrapping or emitting Fetch.
@@ -5931,6 +5960,7 @@ fn expr_let_uses_parallel_outer_env_semantics_and_preserves_letlazy() {
         type_table: vec![],
         zone_tables: vec![],
         capabilities: vec![],
+        store_field_types: vec![],
     };
     let mut vm = Vm::new(prog);
 
@@ -6104,6 +6134,7 @@ fn capability_binding_enforces_exact_store_and_field_on_invoke_and_invoke_update
         ],
         actors: vec![actor],
         capabilities: vec![("write_a".into(), "store_a".into(), "f1".into())],
+        store_field_types: vec![],
         ..Program::default()
     };
 

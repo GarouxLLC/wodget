@@ -61,6 +61,88 @@ pub const KIND_QUERY: u8 = 0;
 pub const KIND_MUTATION: u8 = 1;
 pub const KIND_STREAM: u8 = 2;
 
+/// Relay edge kind constants matching `actor_broker_checked::relay` (`AI-06`).
+pub const RELAY_KIND_STORE: u8 = 0;
+pub const RELAY_KIND_INVALIDATION: u8 = 1;
+
+/// Default monotonic relay-pass bound per unified broker session (`AI-05`).
+pub const DEFAULT_MAX_RELAY_PASSES: usize = 65_536;
+
+/// Maximum number of entries in any single relay table passed to
+/// `broker_init_relays`, matching `fetch_broker_wasm::unified::MAX_VEC_LEN`.
+pub const MAX_RELAY_TABLE_LEN: usize = 4096;
+
+/// Maximum wire-encoded byte length of a `broker_init_relays` payload (1 MiB),
+/// matching `fetch_broker_wasm::unified::MAX_INPUT_BYTES`.
+pub const MAX_RELAY_INIT_WIRE_BYTES: usize = 1024 * 1024;
+
+const DOC_ENGINE_HOST_ADAPTERS: &[&str] = &[
+    "document_editor",
+    "editor_command",
+    "editor_state",
+    "document_reader",
+    "document_reader_v2",
+    "document_parse",
+    "document_export",
+];
+
+/// Store-write grant matching `actor_broker_checked::relay::StoreWriteGrant` (`AI-05`/`AI-06`).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct RelayStoreWriteGrant {
+    pub writer_actor: usize,
+    pub cap_id: usize,
+    pub store_id: usize,
+    pub field_id: usize,
+}
+
+/// Store-read grant matching `actor_broker_checked::relay::StoreReadGrant` (`AI-05`/`AI-06`).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct RelayStoreReadGrant {
+    pub reader_actor: usize,
+    pub store_id: usize,
+}
+
+/// Query invalidation edge matching `actor_broker_checked::relay::InvalidationEdge` (`AI-05`/`AI-06`).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct RelayInvalidationEdge {
+    pub writer_actor: usize,
+    pub op_id: usize,
+    pub when_tag: usize,
+    pub reader_actor: usize,
+    pub query_id: usize,
+    pub late_allowed: bool,
+}
+
+/// Flow-graph relay edge matching `actor_broker_checked::relay::RelayEdge` (`AI-06`).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct RelayFlowEdge {
+    pub kind: u8,
+    pub writer_actor: usize,
+    pub reader_actor: usize,
+    pub channel_id: usize,
+    pub sub_id: usize,
+}
+
+/// Deterministic cross-actor relay tables emitted in `manifest.json` for the
+/// unified broker (`AI-05`/`AI-06`) under per-actor isolation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayManifest {
+    pub max_relay_passes: usize,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub cap_ids: BTreeMap<String, usize>,
+    pub store_ids: BTreeMap<String, usize>,
+    pub field_ids: BTreeMap<String, BTreeMap<String, usize>>,
+    pub op_ids: BTreeMap<String, usize>,
+    pub when_tag_ids: BTreeMap<String, usize>,
+    pub query_ids: BTreeMap<String, usize>,
+    pub declared_writes: Vec<RelayStoreWriteGrant>,
+    pub approved_writes: Vec<RelayStoreWriteGrant>,
+    pub approved_reads: Vec<RelayStoreReadGrant>,
+    pub declared_invalidations: Vec<RelayInvalidationEdge>,
+    pub approved_invalidations: Vec<RelayInvalidationEdge>,
+    pub flow_graph_relays: Vec<RelayFlowEdge>,
+}
+
 /// Byte length and lowercase hex SHA-256 digest of a single emitted artifact.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArtifactDigest {
@@ -413,6 +495,8 @@ pub struct WasmManifest {
     pub layout_tree: Vec<LayoutManifestNode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layout_html: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relays: Option<RelayManifest>,
 }
 
 /// Derived broker configuration and verified effect plans for a checked program.
@@ -2097,6 +2181,1358 @@ pub(crate) fn wir_version_from_bytes(app_wir: &[u8]) -> Option<u32> {
         .map(u32::from_le_bytes)
 }
 
+fn collect_stmt_store_writes(
+    stmts: &[crate::ir::Statement],
+    out: &mut BTreeSet<(String, String, String)>,
+) {
+    for stmt in stmts {
+        match stmt {
+            crate::ir::Statement::Invoke { capability, .. }
+            | crate::ir::Statement::InvokeUpdate { capability, .. } => {
+                out.insert((
+                    capability.name.clone(),
+                    capability.store.clone(),
+                    capability.field.clone(),
+                ));
+            }
+            crate::ir::Statement::If { yes, no, .. } => {
+                collect_stmt_store_writes(yes, out);
+                collect_stmt_store_writes(no, out);
+            }
+            crate::ir::Statement::Match { arms, .. } => {
+                for arm in arms {
+                    collect_stmt_store_writes(&arm.body, out);
+                }
+            }
+            crate::ir::Statement::For { body, .. } => {
+                collect_stmt_store_writes(body, out);
+            }
+            crate::ir::Statement::Emit { .. }
+            | crate::ir::Statement::ResourceCommand { .. }
+            | crate::ir::Statement::Invalidate { .. }
+            | crate::ir::Statement::Update { .. }
+            | crate::ir::Statement::Set { .. }
+            | crate::ir::Statement::Await { .. }
+            | crate::ir::Statement::Refresh(_, _)
+            | crate::ir::Statement::Cancel(_, _)
+            | crate::ir::Statement::CancelAction(_, _) => {}
+        }
+    }
+}
+
+fn place_actor_name(place: &crate::flow_contract::lower::Place) -> Option<&str> {
+    use crate::flow_contract::lower::Place;
+    match place {
+        Place::State { actor, .. }
+        | Place::Member { actor, .. }
+        | Place::Request { actor, .. }
+        | Place::Port { actor, .. }
+        | Place::Called { actor, .. }
+        | Place::Parameter { actor, .. }
+        | Place::Derived { actor, .. } => Some(actor.as_str()),
+        _ => None,
+    }
+}
+
+/// Collects direct `SourceRef::Data` store reads from an IR expression.
+/// Used to supplement `flow_contract::lower::lower` for pure view-only store
+/// reads (`Node::Text`, dynamic attributes, etc.), which `flow_contract::lower`
+/// intentionally omits because rendering is not a dataflow sink.
+fn collect_expr_store_reads(expr: &crate::ir::Expr, out: &mut BTreeSet<String>) {
+    match &expr.kind {
+        crate::ir::ExprKind::Source(crate::ir::SourceRef::Data { store, .. }) => {
+            out.insert(store.clone());
+        }
+        crate::ir::ExprKind::Call(_, arguments)
+        | crate::ir::ExprKind::UserCall { arguments, .. } => {
+            for arg in arguments {
+                collect_expr_store_reads(arg, out);
+            }
+        }
+        crate::ir::ExprKind::Binary(_, l, r) => {
+            collect_expr_store_reads(l, out);
+            collect_expr_store_reads(r, out);
+        }
+        crate::ir::ExprKind::Unary(_, a)
+        | crate::ir::ExprKind::Length(a)
+        | crate::ir::ExprKind::Field(a, _) => collect_expr_store_reads(a, out),
+        crate::ir::ExprKind::If(c, y, n) => {
+            collect_expr_store_reads(c, out);
+            collect_expr_store_reads(y, out);
+            collect_expr_store_reads(n, out);
+        }
+        crate::ir::ExprKind::Record(fields) => {
+            for (_, v) in fields {
+                collect_expr_store_reads(v, out);
+            }
+        }
+        crate::ir::ExprKind::List(items) => {
+            for v in items {
+                collect_expr_store_reads(v, out);
+            }
+        }
+        crate::ir::ExprKind::Let { bindings, body } => {
+            for (_, v) in bindings {
+                collect_expr_store_reads(v, out);
+            }
+            collect_expr_store_reads(body, out);
+        }
+        crate::ir::ExprKind::Match { value, arms } => {
+            collect_expr_store_reads(value, out);
+            for arm in arms {
+                collect_expr_store_reads(&arm.body, out);
+            }
+        }
+        crate::ir::ExprKind::Transform { items, body, .. } => {
+            collect_expr_store_reads(items, out);
+            collect_expr_store_reads(body, out);
+        }
+        crate::ir::ExprKind::PairTransform {
+            items, other, body, ..
+        } => {
+            collect_expr_store_reads(items, out);
+            if let Some(o) = other.as_deref() {
+                collect_expr_store_reads(o, out);
+            }
+            collect_expr_store_reads(body, out);
+        }
+        crate::ir::ExprKind::Fold {
+            items,
+            initial,
+            body,
+            ..
+        } => {
+            collect_expr_store_reads(items, out);
+            collect_expr_store_reads(initial, out);
+            collect_expr_store_reads(body, out);
+        }
+        crate::ir::ExprKind::Reference { owner, key, .. } => {
+            if let Some(o) = owner.as_deref() {
+                collect_expr_store_reads(o, out);
+            }
+            if let Some(k) = key.as_deref() {
+                collect_expr_store_reads(k, out);
+            }
+        }
+        crate::ir::ExprKind::Literal(_)
+        | crate::ir::ExprKind::Source(_)
+        | crate::ir::ExprKind::Derived { .. } => {}
+    }
+}
+
+fn collect_nodes_store_reads(nodes: &[crate::ir::Node], out: &mut BTreeSet<String>) {
+    for node in nodes {
+        match node {
+            crate::ir::Node::Element {
+                binding,
+                events,
+                dynamic,
+                children,
+                ..
+            } => {
+                if let Some(b) = binding {
+                    collect_expr_store_reads(&b.value, out);
+                }
+                for e in dynamic.values() {
+                    collect_expr_store_reads(e, out);
+                }
+                for ev in events.values() {
+                    for a in &ev.arguments {
+                        collect_expr_store_reads(a, out);
+                    }
+                    if let Some(policy) = &ev.policy {
+                        for expr in policy.iter() {
+                            collect_expr_store_reads(expr, out);
+                        }
+                    }
+                    if let Some(act) = &ev.activation {
+                        collect_expr_store_reads(&act.argument, out);
+                    }
+                }
+                collect_nodes_store_reads(children, out);
+            }
+            crate::ir::Node::Host {
+                argument,
+                event,
+                reference,
+                ..
+            } => {
+                collect_expr_store_reads(argument, out);
+                for a in &event.arguments {
+                    collect_expr_store_reads(a, out);
+                }
+                if let Some(policy) = &event.policy {
+                    for expr in policy.iter() {
+                        collect_expr_store_reads(expr, out);
+                    }
+                }
+                if let Some(act) = &event.activation {
+                    collect_expr_store_reads(&act.argument, out);
+                }
+                if let Some(r) = reference {
+                    collect_expr_store_reads(r, out);
+                }
+            }
+            crate::ir::Node::If {
+                condition, yes, no, ..
+            } => {
+                collect_expr_store_reads(condition, out);
+                collect_nodes_store_reads(yes, out);
+                collect_nodes_store_reads(no, out);
+            }
+            crate::ir::Node::Each {
+                items,
+                key,
+                children,
+                ..
+            } => {
+                collect_expr_store_reads(items, out);
+                collect_expr_store_reads(key, out);
+                collect_nodes_store_reads(children, out);
+            }
+            crate::ir::Node::Fragment { children, .. } => {
+                collect_nodes_store_reads(children, out);
+            }
+            crate::ir::Node::Scope {
+                props,
+                children,
+                reference_aliases,
+                ..
+            } => {
+                for e in props.values() {
+                    collect_expr_store_reads(e, out);
+                }
+                for alias in reference_aliases {
+                    collect_expr_store_reads(&alias.consumer, out);
+                }
+                collect_nodes_store_reads(children, out);
+            }
+            crate::ir::Node::Slot {
+                arguments,
+                fallback,
+                ..
+            } => {
+                for e in arguments.values() {
+                    collect_expr_store_reads(e, out);
+                }
+                collect_nodes_store_reads(fallback, out);
+            }
+            crate::ir::Node::Text { value } => {
+                collect_expr_store_reads(value, out);
+            }
+        }
+    }
+}
+
+fn collect_stmt_invoked_ops(stmts: &[crate::ir::Statement], out: &mut BTreeSet<String>) {
+    for stmt in stmts {
+        match stmt {
+            crate::ir::Statement::Await { operation, .. } => {
+                out.insert(operation.clone());
+            }
+            crate::ir::Statement::If { yes, no, .. } => {
+                collect_stmt_invoked_ops(yes, out);
+                collect_stmt_invoked_ops(no, out);
+            }
+            crate::ir::Statement::Match { arms, .. } => {
+                for arm in arms {
+                    collect_stmt_invoked_ops(&arm.body, out);
+                }
+            }
+            crate::ir::Statement::For { body, .. } => {
+                collect_stmt_invoked_ops(body, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_nodes_invoked_ops(nodes: &[crate::ir::Node], out: &mut BTreeSet<String>) {
+    for node in nodes {
+        match node {
+            crate::ir::Node::Element {
+                events, children, ..
+            } => {
+                for ev in events.values() {
+                    if let Some(act) = &ev.activation {
+                        out.insert(act.operation.clone());
+                    }
+                }
+                collect_nodes_invoked_ops(children, out);
+            }
+            crate::ir::Node::Host {
+                operation, event, ..
+            } => {
+                out.insert(operation.clone());
+                if let Some(act) = &event.activation {
+                    out.insert(act.operation.clone());
+                }
+            }
+            crate::ir::Node::If { yes, no, .. } => {
+                collect_nodes_invoked_ops(yes, out);
+                collect_nodes_invoked_ops(no, out);
+            }
+            crate::ir::Node::Each { children, .. }
+            | crate::ir::Node::Fragment { children, .. }
+            | crate::ir::Node::Scope { children, .. } => {
+                collect_nodes_invoked_ops(children, out);
+            }
+            crate::ir::Node::Slot { fallback, .. } => {
+                collect_nodes_invoked_ops(fallback, out);
+            }
+            crate::ir::Node::Text { .. } => {}
+        }
+    }
+}
+
+fn collect_actor_invoked_ops(actor: &crate::ir::Actor) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for res in &actor.resources {
+        out.insert(res.operation.clone());
+        if let Some(q) = &res.query {
+            out.insert(q.clone());
+        }
+    }
+    for act in &actor.actions {
+        collect_stmt_invoked_ops(&act.body, &mut out);
+    }
+    collect_nodes_invoked_ops(&actor.view, &mut out);
+    for surface in &actor.surfaces {
+        collect_nodes_invoked_ops(&surface.view, &mut out);
+    }
+    out
+}
+
+/// Deterministically derives the unified-broker relay tables (`AI-05`/`AI-06`)
+/// for a checked program. `cap_ids` assigns a unique deterministic ID to every
+/// store-write capability (preventing cross-capability collisions),
+/// `late_allowed` defaults fail-closed to `false`, and `flow_graph_relays` is
+/// derived independently from the lowered static flow graph
+/// (`flow_contract::lower::lower`) rather than tautologically from the grant tables.
+pub fn derive_relay_manifest(checked: &Checked<'_>, policy: Option<&Policy>) -> RelayManifest {
+    let max_relay_passes = checked
+        .ir
+        .runtime_limits
+        .get("max_relay_passes")
+        .copied()
+        .unwrap_or(DEFAULT_MAX_RELAY_PASSES);
+
+    let mut store_fields: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut cap_names: BTreeSet<String> = BTreeSet::new();
+    for store in &checked.program.data {
+        let fields = store_fields.entry(store.name.clone()).or_default();
+        for f in &store.fields {
+            fields.insert(f.name.clone());
+        }
+    }
+    for cap in &checked.program.capabilities {
+        cap_names.insert(cap.name.clone());
+        store_fields
+            .entry(cap.store.clone())
+            .or_default()
+            .insert(cap.field.clone());
+    }
+    for (store_name, dp) in checked.authority.data.as_ref() {
+        let fields = store_fields.entry(store_name.clone()).or_default();
+        for field_name in dp.fields.keys() {
+            fields.insert(field_name.clone());
+        }
+    }
+    for (cap_name, cap) in checked.authority.capabilities {
+        cap_names.insert(cap_name.clone());
+        store_fields
+            .entry(cap.store.clone())
+            .or_default()
+            .insert(cap.field.clone());
+    }
+    if let Some(pol) = policy {
+        for (store_name, dp) in &pol.data {
+            let fields = store_fields.entry(store_name.clone()).or_default();
+            for field_name in dp.fields.keys() {
+                fields.insert(field_name.clone());
+            }
+        }
+        for (cap_name, cap) in &pol.capabilities {
+            cap_names.insert(cap_name.clone());
+            store_fields
+                .entry(cap.store.clone())
+                .or_default()
+                .insert(cap.field.clone());
+        }
+    }
+
+    let mut actor_action_writes: Vec<BTreeSet<(String, String, String)>> =
+        Vec::with_capacity(checked.ir.actors.len());
+    for actor in &checked.ir.actors {
+        for store in &actor.reads {
+            store_fields.entry(store.clone()).or_default();
+        }
+        let mut writes = BTreeSet::new();
+        for act in &actor.actions {
+            collect_stmt_store_writes(&act.body, &mut writes);
+        }
+        for (cap_name, store, field) in &writes {
+            cap_names.insert(cap_name.clone());
+            store_fields
+                .entry(store.clone())
+                .or_default()
+                .insert(field.clone());
+        }
+        actor_action_writes.push(writes);
+    }
+
+    let cap_ids: BTreeMap<String, usize> = cap_names
+        .into_iter()
+        .enumerate()
+        .map(|(idx, name)| (name, idx))
+        .collect();
+    let store_ids: BTreeMap<String, usize> = store_fields
+        .keys()
+        .enumerate()
+        .map(|(idx, name)| (name.clone(), idx))
+        .collect();
+    let field_ids: BTreeMap<String, BTreeMap<String, usize>> = store_fields
+        .into_iter()
+        .map(|(store_name, fields)| {
+            let fmap = fields
+                .into_iter()
+                .enumerate()
+                .map(|(idx, field_name)| (field_name, idx))
+                .collect();
+            (store_name, fmap)
+        })
+        .collect();
+
+    let mut op_names: BTreeSet<String> = BTreeSet::new();
+    let mut when_tags: BTreeSet<String> = BTreeSet::new();
+    let mut query_names: BTreeSet<String> = BTreeSet::new();
+    let mut collect_invs = |invs: &[crate::ast::Invalidation]| {
+        for inv in invs {
+            if let Some(tag) = &inv.when
+                && !tag.is_empty()
+            {
+                when_tags.insert(tag.clone());
+            }
+            for q in &inv.queries {
+                query_names.insert(q.clone());
+            }
+        }
+    };
+    for op in &checked.program.operations {
+        op_names.insert(op.name.clone());
+        collect_invs(&op.invalidates);
+    }
+    for (op_name, op) in &checked.authority.operations {
+        op_names.insert(op_name.clone());
+        collect_invs(&op.invalidates);
+    }
+    if let Some(pol) = policy {
+        for (op_name, op) in &pol.operations {
+            op_names.insert(op_name.clone());
+            collect_invs(&op.invalidates);
+        }
+    }
+
+    let op_ids: BTreeMap<String, usize> = op_names
+        .into_iter()
+        .enumerate()
+        .map(|(idx, name)| (name, idx))
+        .collect();
+    let mut when_tag_ids: BTreeMap<String, usize> = BTreeMap::new();
+    when_tag_ids.insert(String::new(), 0);
+    for (idx, tag) in when_tags.into_iter().enumerate() {
+        when_tag_ids.insert(tag, idx + 1);
+    }
+    let query_ids: BTreeMap<String, usize> = query_names
+        .into_iter()
+        .enumerate()
+        .map(|(idx, name)| (name, idx))
+        .collect();
+
+    // Lower the independent static flow graph to derive `flow_graph_relays` (`AI-06`)
+    // and determine which actors actually observe each shared store in the flow graph.
+    let actor_idx_by_name: BTreeMap<&str, usize> = checked
+        .ir
+        .actors
+        .iter()
+        .enumerate()
+        .map(|(idx, a)| (a.name.as_str(), idx))
+        .collect();
+    let mut fg_store_writes: BTreeSet<(usize, usize, usize)> = BTreeSet::new();
+    let mut fg_store_readers: BTreeSet<(usize, usize)> = BTreeSet::new();
+    let mut fg_invalidations: BTreeSet<(usize, usize, usize, usize)> = BTreeSet::new();
+    let mut flow_graph_valid = false;
+    if let Some(pol) = policy {
+        let empty_contract = crate::flow_contract::Contract::empty();
+        let empty_sites = crate::flow_contract::sites::Sites::default();
+        let reader = |_binding: &crate::providers::Binding, _kind: OperationKind| {
+            crate::flow_contract::lower::DocumentUse::default()
+        };
+        let inputs = crate::flow_contract::analysis::Inputs {
+            contract: &empty_contract,
+            source: &checked.program,
+            ir: &checked.ir,
+            policy: pol,
+            bindings: &checked.deployment.operations,
+            schemas: &checked.schemas,
+            sites: &empty_sites,
+            reader: &reader,
+            asset_files: false,
+            #[cfg(feature = "release-evidence")]
+            capture: None,
+        };
+        let limits = crate::flow_contract::analysis::Limits::default();
+        let lowered = crate::flow_contract::lower::lower(&inputs, limits.graph_edges);
+        if !lowered.overflow && lowered.ungranted.is_empty() {
+            flow_graph_valid = true;
+            let mut id_to_place: Vec<Option<&crate::flow_contract::lower::Place>> =
+                vec![None; lowered.graph.nodes];
+            for (place, node_id) in &lowered.places {
+                if let Some(slot) = id_to_place.get_mut(*node_id) {
+                    *slot = Some(place);
+                }
+            }
+            use crate::flow_contract::lower::Place;
+            let mut out_edges: Vec<Vec<usize>> = vec![Vec::new(); lowered.graph.nodes];
+            for edge in &lowered.graph.edges {
+                if let Some(adj) = out_edges.get_mut(edge.from) {
+                    adj.push(edge.to);
+                }
+            }
+            let mut visited_gen: Vec<u32> = vec![0; lowered.graph.nodes];
+            let mut current_gen: u32 = 0;
+            let mut dfs_stack: Vec<usize> = Vec::new();
+            for edge in &lowered.graph.edges {
+                let Some(from_place) = id_to_place.get(edge.from).and_then(|p| *p) else {
+                    continue;
+                };
+                let Some(to_place) = id_to_place.get(edge.to).and_then(|p| *p) else {
+                    continue;
+                };
+                match (from_place, to_place) {
+                    (
+                        Place::Request {
+                            actor: writer_name, ..
+                        },
+                        Place::Store(sf),
+                    ) => {
+                        if let Some((store, field)) = sf.split_once('.')
+                            && let Some(&writer_idx) = actor_idx_by_name.get(writer_name.as_str())
+                            && let Some(&store_id) = store_ids.get(store)
+                            && let Some(&field_id) = field_ids.get(store).and_then(|m| m.get(field))
+                        {
+                            fg_store_writes.insert((writer_idx, store_id, field_id));
+                        }
+                    }
+                    (Place::Store(sf), target) => {
+                        let store = sf.split_once('.').map_or(sf.as_str(), |(s, _)| s);
+                        if let Some(&store_id) = store_ids.get(store) {
+                            if let Some(reader_name) = place_actor_name(target)
+                                && let Some(&reader_idx) = actor_idx_by_name.get(reader_name)
+                            {
+                                fg_store_readers.insert((reader_idx, store_id));
+                            } else if matches!(target, Place::Temp(_)) {
+                                // Traverse `Place::Temp` compaction hops inserted by
+                                // `flow_contract::lower::compact()` until reaching
+                                // concrete actor-owned target places, reusing a
+                                // generation-stamped scratch buffer across edges.
+                                current_gen = current_gen.wrapping_add(1);
+                                if current_gen == 0 {
+                                    visited_gen.fill(0);
+                                    current_gen = 1;
+                                }
+                                dfs_stack.clear();
+                                dfs_stack.push(edge.to);
+                                visited_gen[edge.to] = current_gen;
+                                while let Some(curr) = dfs_stack.pop() {
+                                    for &next in &out_edges[curr] {
+                                        if visited_gen[next] == current_gen {
+                                            continue;
+                                        }
+                                        visited_gen[next] = current_gen;
+                                        let Some(next_place) =
+                                            id_to_place.get(next).and_then(|p| *p)
+                                        else {
+                                            continue;
+                                        };
+                                        if matches!(next_place, Place::Temp(_)) {
+                                            dfs_stack.push(next);
+                                        } else if let Some(reader_name) =
+                                            place_actor_name(next_place)
+                                            && let Some(&reader_idx) =
+                                                actor_idx_by_name.get(reader_name)
+                                        {
+                                            fg_store_readers.insert((reader_idx, store_id));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    (
+                        Place::Port {
+                            actor: writer_name,
+                            capability: op_name,
+                            ..
+                        },
+                        Place::Request {
+                            actor: reader_name,
+                            capability: query_name,
+                        },
+                    ) => {
+                        if let Some(&writer_idx) = actor_idx_by_name.get(writer_name.as_str())
+                            && let Some(&reader_idx) = actor_idx_by_name.get(reader_name.as_str())
+                            && let Some(&op_id) = op_ids.get(op_name.as_str())
+                            && let Some(&query_id) = query_ids.get(query_name.as_str())
+                        {
+                            fg_invalidations.insert((writer_idx, reader_idx, op_id, query_id));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            // Supplement flow-contract graph readers with pure view-only store
+            // reads (`Node::Text`, dynamic attributes, etc.), which
+            // `flow_contract::lower::lower` intentionally omits because
+            // rendering is not a dataflow sink.
+            for (actor_idx, actor) in checked.ir.actors.iter().enumerate() {
+                let mut view_reads = BTreeSet::new();
+                collect_nodes_store_reads(&actor.view, &mut view_reads);
+                for surface in &actor.surfaces {
+                    collect_nodes_store_reads(&surface.view, &mut view_reads);
+                }
+                for store in view_reads {
+                    if let Some(&store_id) = store_ids.get(&store) {
+                        fg_store_readers.insert((actor_idx, store_id));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut declared_writes_set: BTreeSet<RelayStoreWriteGrant> = BTreeSet::new();
+    let mut approved_writes_set: BTreeSet<RelayStoreWriteGrant> = BTreeSet::new();
+    let mut approved_reads_set: BTreeSet<RelayStoreReadGrant> = BTreeSet::new();
+
+    let approved_caps = policy
+        .map(|p| &p.capabilities)
+        .unwrap_or(checked.authority.capabilities);
+
+    for (actor_idx, actor) in checked.ir.actors.iter().enumerate() {
+        for (cap_name, store, field) in &actor_action_writes[actor_idx] {
+            if let Some(&cap_id) = cap_ids.get(cap_name)
+                && let Some(&store_id) = store_ids.get(store)
+                && let Some(&field_id) = field_ids.get(store).and_then(|m| m.get(field))
+            {
+                declared_writes_set.insert(RelayStoreWriteGrant {
+                    writer_actor: actor_idx,
+                    cap_id,
+                    store_id,
+                    field_id,
+                });
+            }
+        }
+
+        let actor_pol = policy
+            .and_then(|p| p.actors.get(&actor.name))
+            .or_else(|| checked.authority.actors.get(&actor.name));
+
+        if let Some(pol) = actor_pol {
+            for used in &pol.uses {
+                if let Some(cap) = approved_caps.get(used)
+                    && let Some(&cap_id) = cap_ids.get(used)
+                    && let Some(&store_id) = store_ids.get(&cap.store)
+                    && let Some(&field_id) =
+                        field_ids.get(&cap.store).and_then(|m| m.get(&cap.field))
+                {
+                    approved_writes_set.insert(RelayStoreWriteGrant {
+                        writer_actor: actor_idx,
+                        cap_id,
+                        store_id,
+                        field_id,
+                    });
+                }
+            }
+            let approved_actor_reads: BTreeSet<&str> =
+                pol.reads.iter().map(String::as_str).collect();
+            for store in &actor.reads {
+                if approved_actor_reads.contains(store.as_str())
+                    && let Some(&store_id) = store_ids.get(store)
+                    && (!flow_graph_valid || fg_store_readers.contains(&(actor_idx, store_id)))
+                {
+                    approved_reads_set.insert(RelayStoreReadGrant {
+                        reader_actor: actor_idx,
+                        store_id,
+                    });
+                }
+            }
+        }
+    }
+
+    let mut query_readers: BTreeMap<&str, BTreeSet<usize>> = BTreeMap::new();
+    for (reader_idx, actor) in checked.ir.actors.iter().enumerate() {
+        for res in &actor.resources {
+            query_readers
+                .entry(res.operation.as_str())
+                .or_default()
+                .insert(reader_idx);
+        }
+    }
+
+    let prog_op_invs: BTreeMap<&str, &[crate::ast::Invalidation]> = checked
+        .program
+        .operations
+        .iter()
+        .map(|op| (op.name.as_str(), op.invalidates.as_slice()))
+        .collect();
+
+    let mut declared_invalidations_set: BTreeSet<RelayInvalidationEdge> = BTreeSet::new();
+    let mut approved_invalidations_set: BTreeSet<RelayInvalidationEdge> = BTreeSet::new();
+
+    for (writer_idx, actor) in checked.ir.actors.iter().enumerate() {
+        let invoked_ops = collect_actor_invoked_ops(actor);
+        for op_name in &invoked_ops {
+            let Some(&invs) = prog_op_invs.get(op_name.as_str()) else {
+                continue;
+            };
+            let Some(&op_id) = op_ids.get(op_name) else {
+                continue;
+            };
+            for inv in invs {
+                let when_key = inv.when.as_deref().unwrap_or("");
+                let when_tag = when_tag_ids.get(when_key).copied().unwrap_or(0);
+                for q in &inv.queries {
+                    let Some(&query_id) = query_ids.get(q) else {
+                        continue;
+                    };
+                    if let Some(readers) = query_readers.get(q.as_str()) {
+                        for &reader_actor in readers {
+                            declared_invalidations_set.insert(RelayInvalidationEdge {
+                                writer_actor: writer_idx,
+                                op_id,
+                                when_tag,
+                                reader_actor,
+                                query_id,
+                                late_allowed: false,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        let actor_pol = policy
+            .and_then(|p| p.actors.get(&actor.name))
+            .or_else(|| checked.authority.actors.get(&actor.name));
+        if let Some(pol) = actor_pol {
+            for op_name in &pol.uses {
+                let invs = policy
+                    .and_then(|p| p.operations.get(op_name))
+                    .map(|o| o.invalidates.as_slice())
+                    .or_else(|| {
+                        checked
+                            .authority
+                            .operations
+                            .get(op_name)
+                            .map(|o| o.invalidates.as_slice())
+                    });
+                let Some(invs) = invs else {
+                    continue;
+                };
+                let Some(&op_id) = op_ids.get(op_name) else {
+                    continue;
+                };
+                for inv in invs {
+                    let when_key = inv.when.as_deref().unwrap_or("");
+                    let when_tag = when_tag_ids.get(when_key).copied().unwrap_or(0);
+                    for q in &inv.queries {
+                        let Some(&query_id) = query_ids.get(q) else {
+                            continue;
+                        };
+                        if let Some(readers) = query_readers.get(q.as_str()) {
+                            for &reader_actor in readers {
+                                let reader_name = &checked.ir.actors[reader_actor].name;
+                                let reader_approved = policy
+                                    .and_then(|p| p.actors.get(reader_name))
+                                    .or_else(|| checked.authority.actors.get(reader_name))
+                                    .is_some_and(|rp| rp.uses.iter().any(|u| u == q));
+                                if reader_approved {
+                                    approved_invalidations_set.insert(RelayInvalidationEdge {
+                                        writer_actor: writer_idx,
+                                        op_id,
+                                        when_tag,
+                                        reader_actor,
+                                        query_id,
+                                        late_allowed: false,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut flow_graph_relays_set: BTreeSet<RelayFlowEdge> = BTreeSet::new();
+    if flow_graph_valid {
+        for &(writer_actor, store_id, field_id) in &fg_store_writes {
+            for &(reader_actor, read_store_id) in &fg_store_readers {
+                if read_store_id == store_id {
+                    flow_graph_relays_set.insert(RelayFlowEdge {
+                        kind: RELAY_KIND_STORE,
+                        writer_actor,
+                        reader_actor,
+                        channel_id: store_id,
+                        sub_id: field_id,
+                    });
+                }
+            }
+        }
+        for &(writer_actor, reader_actor, op_id, query_id) in &fg_invalidations {
+            flow_graph_relays_set.insert(RelayFlowEdge {
+                kind: RELAY_KIND_INVALIDATION,
+                writer_actor,
+                reader_actor,
+                channel_id: op_id,
+                sub_id: query_id,
+            });
+        }
+    }
+
+    RelayManifest {
+        max_relay_passes,
+        cap_ids,
+        store_ids,
+        field_ids,
+        op_ids,
+        when_tag_ids,
+        query_ids,
+        declared_writes: declared_writes_set.into_iter().collect(),
+        approved_writes: approved_writes_set.into_iter().collect(),
+        approved_reads: approved_reads_set.into_iter().collect(),
+        declared_invalidations: declared_invalidations_set.into_iter().collect(),
+        approved_invalidations: approved_invalidations_set.into_iter().collect(),
+        flow_graph_relays: flow_graph_relays_set.into_iter().collect(),
+    }
+}
+
+/// Computes the exact `broker_init_relays` binary wire payload size (in bytes)
+/// emitted by `dom-shell.mjs` and decoded by `fetch_broker_wasm::unified::decode_init_relays`:
+/// `actor_count (u32) + max_relay_passes (u32) + 6 length-prefixed tables`.
+pub fn relay_init_wire_bytes(relays: &RelayManifest) -> usize {
+    let header_and_counts = 8usize + 6 * 4;
+    header_and_counts
+        .saturating_add(relays.declared_writes.len().saturating_mul(16))
+        .saturating_add(relays.approved_writes.len().saturating_mul(16))
+        .saturating_add(relays.approved_reads.len().saturating_mul(8))
+        .saturating_add(relays.declared_invalidations.len().saturating_mul(21))
+        .saturating_add(relays.approved_invalidations.len().saturating_mul(21))
+        .saturating_add(relays.flow_graph_relays.len().saturating_mul(17))
+}
+
+/// Fail-closed compile-time admission check ensuring every relay table fits
+/// within `MAX_RELAY_TABLE_LEN` (4096) and the exact `broker_init_relays` wire
+/// frame fits within `MAX_RELAY_INIT_WIRE_BYTES` (1 MiB).
+pub fn validate_relay_manifest_budget(relays: &RelayManifest) -> Result<(), Diagnostic> {
+    let tables = [
+        ("declared_writes", relays.declared_writes.len()),
+        ("approved_writes", relays.approved_writes.len()),
+        ("approved_reads", relays.approved_reads.len()),
+        (
+            "declared_invalidations",
+            relays.declared_invalidations.len(),
+        ),
+        (
+            "approved_invalidations",
+            relays.approved_invalidations.len(),
+        ),
+        ("flow_graph_relays", relays.flow_graph_relays.len()),
+    ];
+    for (name, len) in tables {
+        if len > MAX_RELAY_TABLE_LEN {
+            return Err(Diagnostic::new(
+                "WASM_RELAY_BUDGET",
+                format!(
+                    "relay manifest table `{name}` has {len} entries, exceeding MAX_RELAY_TABLE_LEN ({MAX_RELAY_TABLE_LEN})"
+                ),
+                0,
+                0,
+            ));
+        }
+    }
+    let wire_bytes = relay_init_wire_bytes(relays);
+    if wire_bytes > MAX_RELAY_INIT_WIRE_BYTES {
+        return Err(Diagnostic::new(
+            "WASM_RELAY_BUDGET",
+            format!(
+                "relay manifest wire payload is {wire_bytes} bytes, exceeding MAX_RELAY_INIT_WIRE_BYTES ({MAX_RELAY_INIT_WIRE_BYTES})"
+            ),
+            0,
+            0,
+        ));
+    }
+    Ok(())
+}
+
+/// Compile-time `O(E log E)` `AI-06` coverage check verifying that every
+/// dual-approved store relay and invalidation relay edge in `relays` is
+/// explicitly covered by `relays.flow_graph_relays`.
+pub fn verify_relay_ai06_coverage(relays: &RelayManifest) -> Result<(), Diagnostic> {
+    let approved_writes: BTreeSet<&RelayStoreWriteGrant> = relays.approved_writes.iter().collect();
+    let approved_invalidations: BTreeSet<&RelayInvalidationEdge> =
+        relays.approved_invalidations.iter().collect();
+    let flow_edges: BTreeSet<&RelayFlowEdge> = relays.flow_graph_relays.iter().collect();
+
+    let mut reads_by_store: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for r in &relays.approved_reads {
+        reads_by_store
+            .entry(r.store_id)
+            .or_default()
+            .push(r.reader_actor);
+    }
+
+    for w in &relays.declared_writes {
+        if !approved_writes.contains(w) {
+            continue;
+        }
+        if let Some(readers) = reads_by_store.get(&w.store_id) {
+            for &reader_actor in readers {
+                let edge = RelayFlowEdge {
+                    kind: RELAY_KIND_STORE,
+                    writer_actor: w.writer_actor,
+                    reader_actor,
+                    channel_id: w.store_id,
+                    sub_id: w.field_id,
+                };
+                if !flow_edges.contains(&edge) {
+                    return Err(Diagnostic::new(
+                        "WASM_RELAY_AI06",
+                        format!(
+                            "AI-06 coverage violation: dual-approved store relay ({} -> {} on store {} field {}) missing from flow_graph_relays",
+                            w.writer_actor, reader_actor, w.store_id, w.field_id
+                        ),
+                        0,
+                        0,
+                    ));
+                }
+            }
+        }
+    }
+
+    for e in &relays.declared_invalidations {
+        if !approved_invalidations.contains(e) {
+            continue;
+        }
+        let edge = RelayFlowEdge {
+            kind: RELAY_KIND_INVALIDATION,
+            writer_actor: e.writer_actor,
+            reader_actor: e.reader_actor,
+            channel_id: e.op_id,
+            sub_id: e.query_id,
+        };
+        if !flow_edges.contains(&edge) {
+            return Err(Diagnostic::new(
+                "WASM_RELAY_AI06",
+                format!(
+                    "AI-06 coverage violation: dual-approved invalidation relay ({} -> {} on op {} query {}) missing from flow_graph_relays",
+                    e.writer_actor, e.reader_actor, e.op_id, e.query_id
+                ),
+                0,
+                0,
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+const DOC_ENGINE_BUILTINS: &[&str] = &["document_outline", "document_range_valid"];
+
+fn expr_needs_doc_engine(
+    expr: &crate::ir::Expr,
+    functions: &[crate::ir::Function],
+    visited_fns: &mut BTreeSet<String>,
+) -> bool {
+    match &expr.kind {
+        crate::ir::ExprKind::Call(name, args) => {
+            if DOC_ENGINE_BUILTINS.contains(&name.as_str()) {
+                return true;
+            }
+            args.iter()
+                .any(|a| expr_needs_doc_engine(a, functions, visited_fns))
+        }
+        crate::ir::ExprKind::UserCall { name, arguments } => {
+            if arguments
+                .iter()
+                .any(|a| expr_needs_doc_engine(a, functions, visited_fns))
+            {
+                return true;
+            }
+            if visited_fns.insert(name.clone())
+                && let Some(func) = functions.iter().find(|f| f.name == *name)
+            {
+                return expr_needs_doc_engine(&func.body, functions, visited_fns);
+            }
+            false
+        }
+        crate::ir::ExprKind::Binary(_, l, r) => {
+            expr_needs_doc_engine(l, functions, visited_fns)
+                || expr_needs_doc_engine(r, functions, visited_fns)
+        }
+        crate::ir::ExprKind::Unary(_, a)
+        | crate::ir::ExprKind::Length(a)
+        | crate::ir::ExprKind::Field(a, _) => expr_needs_doc_engine(a, functions, visited_fns),
+        crate::ir::ExprKind::If(c, y, n) => {
+            expr_needs_doc_engine(c, functions, visited_fns)
+                || expr_needs_doc_engine(y, functions, visited_fns)
+                || expr_needs_doc_engine(n, functions, visited_fns)
+        }
+        crate::ir::ExprKind::Record(fields) => fields
+            .iter()
+            .any(|(_, v)| expr_needs_doc_engine(v, functions, visited_fns)),
+        crate::ir::ExprKind::List(items) => items
+            .iter()
+            .any(|v| expr_needs_doc_engine(v, functions, visited_fns)),
+        crate::ir::ExprKind::Let { bindings, body } => {
+            bindings
+                .iter()
+                .any(|(_, v)| expr_needs_doc_engine(v, functions, visited_fns))
+                || expr_needs_doc_engine(body, functions, visited_fns)
+        }
+        crate::ir::ExprKind::Match { value, arms } => {
+            expr_needs_doc_engine(value, functions, visited_fns)
+                || arms
+                    .iter()
+                    .any(|arm| expr_needs_doc_engine(&arm.body, functions, visited_fns))
+        }
+        crate::ir::ExprKind::Transform { items, body, .. } => {
+            expr_needs_doc_engine(items, functions, visited_fns)
+                || expr_needs_doc_engine(body, functions, visited_fns)
+        }
+        crate::ir::ExprKind::PairTransform {
+            items, other, body, ..
+        } => {
+            expr_needs_doc_engine(items, functions, visited_fns)
+                || other
+                    .as_deref()
+                    .is_some_and(|o| expr_needs_doc_engine(o, functions, visited_fns))
+                || expr_needs_doc_engine(body, functions, visited_fns)
+        }
+        crate::ir::ExprKind::Fold {
+            items,
+            initial,
+            body,
+            ..
+        } => {
+            expr_needs_doc_engine(items, functions, visited_fns)
+                || expr_needs_doc_engine(initial, functions, visited_fns)
+                || expr_needs_doc_engine(body, functions, visited_fns)
+        }
+        crate::ir::ExprKind::Reference { owner, key, .. } => {
+            owner
+                .as_deref()
+                .is_some_and(|o| expr_needs_doc_engine(o, functions, visited_fns))
+                || key
+                    .as_deref()
+                    .is_some_and(|k| expr_needs_doc_engine(k, functions, visited_fns))
+        }
+        crate::ir::ExprKind::Literal(_)
+        | crate::ir::ExprKind::Source(_)
+        | crate::ir::ExprKind::Derived { .. } => false,
+    }
+}
+
+fn stmts_need_doc_engine(
+    stmts: &[crate::ir::Statement],
+    functions: &[crate::ir::Function],
+    visited_fns: &mut BTreeSet<String>,
+) -> bool {
+    for stmt in stmts {
+        let hit = match stmt {
+            crate::ir::Statement::Set { value, .. } => {
+                expr_needs_doc_engine(value, functions, visited_fns)
+            }
+            crate::ir::Statement::Update { current, value, .. } => {
+                expr_needs_doc_engine(current, functions, visited_fns)
+                    || expr_needs_doc_engine(value, functions, visited_fns)
+            }
+            crate::ir::Statement::If {
+                condition, yes, no, ..
+            } => {
+                expr_needs_doc_engine(condition, functions, visited_fns)
+                    || stmts_need_doc_engine(yes, functions, visited_fns)
+                    || stmts_need_doc_engine(no, functions, visited_fns)
+            }
+            crate::ir::Statement::Match { value, arms, .. } => {
+                expr_needs_doc_engine(value, functions, visited_fns)
+                    || arms
+                        .iter()
+                        .any(|arm| stmts_need_doc_engine(&arm.body, functions, visited_fns))
+            }
+            crate::ir::Statement::For { items, body, .. } => {
+                expr_needs_doc_engine(items, functions, visited_fns)
+                    || stmts_need_doc_engine(body, functions, visited_fns)
+            }
+            crate::ir::Statement::Await { argument, .. }
+            | crate::ir::Statement::Invoke { argument, .. } => {
+                expr_needs_doc_engine(argument, functions, visited_fns)
+            }
+            crate::ir::Statement::InvokeUpdate { current, value, .. } => {
+                expr_needs_doc_engine(current, functions, visited_fns)
+                    || expr_needs_doc_engine(value, functions, visited_fns)
+            }
+            crate::ir::Statement::Invalidate { predicate, .. } => {
+                expr_needs_doc_engine(predicate, functions, visited_fns)
+            }
+            crate::ir::Statement::ResourceCommand { key: Some(k), .. } => {
+                expr_needs_doc_engine(k, functions, visited_fns)
+            }
+            crate::ir::Statement::Emit {
+                argument,
+                arguments,
+                ..
+            } => {
+                expr_needs_doc_engine(argument, functions, visited_fns)
+                    || arguments
+                        .iter()
+                        .any(|a| expr_needs_doc_engine(a, functions, visited_fns))
+            }
+            crate::ir::Statement::ResourceCommand { key: None, .. }
+            | crate::ir::Statement::Refresh(_, _)
+            | crate::ir::Statement::Cancel(_, _)
+            | crate::ir::Statement::CancelAction(_, _) => false,
+        };
+        if hit {
+            return true;
+        }
+    }
+    false
+}
+
+fn nodes_need_doc_engine(
+    nodes: &[crate::ir::Node],
+    host_ops: &BTreeMap<String, HostOpConfig>,
+    functions: &[crate::ir::Function],
+    visited_fns: &mut BTreeSet<String>,
+) -> bool {
+    for node in nodes {
+        match node {
+            crate::ir::Node::Element {
+                tag,
+                binding,
+                events,
+                dynamic,
+                children,
+                ..
+            } => {
+                if tag.eq_ignore_ascii_case("document")
+                    || binding
+                        .as_ref()
+                        .is_some_and(|b| expr_needs_doc_engine(&b.value, functions, visited_fns))
+                    || dynamic
+                        .values()
+                        .any(|e| expr_needs_doc_engine(e, functions, visited_fns))
+                    || events.values().any(|ev| {
+                        ev.arguments
+                            .iter()
+                            .any(|a| expr_needs_doc_engine(a, functions, visited_fns))
+                            || ev.policy.as_ref().is_some_and(|p| {
+                                p.iter()
+                                    .any(|e| expr_needs_doc_engine(e, functions, visited_fns))
+                            })
+                            || ev.activation.as_ref().is_some_and(|a| {
+                                expr_needs_doc_engine(&a.argument, functions, visited_fns)
+                            })
+                    })
+                    || nodes_need_doc_engine(children, host_ops, functions, visited_fns)
+                {
+                    return true;
+                }
+            }
+            crate::ir::Node::Host {
+                operation,
+                argument,
+                event,
+                reference,
+                ..
+            } => {
+                if host_ops
+                    .get(operation)
+                    .is_some_and(|cfg| DOC_ENGINE_HOST_ADAPTERS.contains(&cfg.adapter.as_str()))
+                    || expr_needs_doc_engine(argument, functions, visited_fns)
+                    || event
+                        .arguments
+                        .iter()
+                        .any(|a| expr_needs_doc_engine(a, functions, visited_fns))
+                    || event.policy.as_ref().is_some_and(|p| {
+                        p.iter()
+                            .any(|e| expr_needs_doc_engine(e, functions, visited_fns))
+                    })
+                    || event
+                        .activation
+                        .as_ref()
+                        .is_some_and(|a| expr_needs_doc_engine(&a.argument, functions, visited_fns))
+                    || reference
+                        .as_ref()
+                        .is_some_and(|r| expr_needs_doc_engine(r, functions, visited_fns))
+                {
+                    return true;
+                }
+            }
+            crate::ir::Node::If {
+                condition, yes, no, ..
+            } => {
+                if expr_needs_doc_engine(condition, functions, visited_fns)
+                    || nodes_need_doc_engine(yes, host_ops, functions, visited_fns)
+                    || nodes_need_doc_engine(no, host_ops, functions, visited_fns)
+                {
+                    return true;
+                }
+            }
+            crate::ir::Node::Each {
+                items,
+                key,
+                children,
+                ..
+            } => {
+                if expr_needs_doc_engine(items, functions, visited_fns)
+                    || expr_needs_doc_engine(key, functions, visited_fns)
+                    || nodes_need_doc_engine(children, host_ops, functions, visited_fns)
+                {
+                    return true;
+                }
+            }
+            crate::ir::Node::Fragment { children, .. } => {
+                if nodes_need_doc_engine(children, host_ops, functions, visited_fns) {
+                    return true;
+                }
+            }
+            crate::ir::Node::Scope {
+                props, children, ..
+            } => {
+                if props
+                    .values()
+                    .any(|e| expr_needs_doc_engine(e, functions, visited_fns))
+                    || nodes_need_doc_engine(children, host_ops, functions, visited_fns)
+                {
+                    return true;
+                }
+            }
+            crate::ir::Node::Slot {
+                arguments,
+                fallback,
+                ..
+            } => {
+                if arguments
+                    .values()
+                    .any(|e| expr_needs_doc_engine(e, functions, visited_fns))
+                    || nodes_need_doc_engine(fallback, host_ops, functions, visited_fns)
+                {
+                    return true;
+                }
+            }
+            crate::ir::Node::Text { value } => {
+                if expr_needs_doc_engine(value, functions, visited_fns) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` when Actor `actor_idx` requires the full in-WASM document
+/// engine (`actor_wasm_runtime.wasm`), checking whether it uses any document
+/// host op (`document_editor`, `editor_command`, `editor_state`,
+/// `document_reader`, `document_reader_v2`, `document_parse`,
+/// `document_export`), renders a `<document>` node, or calls
+/// `document_outline` / `document_range_valid` (directly or via helper functions).
+/// Non-document actors can run on `actor_wasm_runtime_core.wasm`.
+pub fn actor_needs_doc_engine(
+    checked: &Checked<'_>,
+    derived: &DerivedBroker,
+    actor_idx: usize,
+) -> bool {
+    let Some(actor) = checked.ir.actors.get(actor_idx) else {
+        return false;
+    };
+    if let Some(host_op_names) = derived.actor_host_ops.get(actor_idx)
+        && host_op_names.iter().any(|op_name| {
+            derived
+                .host_ops
+                .get(op_name)
+                .is_some_and(|cfg| DOC_ENGINE_HOST_ADAPTERS.contains(&cfg.adapter.as_str()))
+        })
+    {
+        return true;
+    }
+    for op_name in &actor.uses {
+        if derived
+            .host_ops
+            .get(op_name)
+            .is_some_and(|cfg| DOC_ENGINE_HOST_ADAPTERS.contains(&cfg.adapter.as_str()))
+        {
+            return true;
+        }
+        if checked.program.operations.iter().any(|op| {
+            op.name == *op_name
+                && op
+                    .host
+                    .as_ref()
+                    .is_some_and(|h| DOC_ENGINE_HOST_ADAPTERS.contains(&h.adapter.name()))
+        }) {
+            return true;
+        }
+    }
+    let functions = &checked.ir.functions;
+    let mut visited_fns = BTreeSet::new();
+    if actor
+        .derived
+        .iter()
+        .any(|d| expr_needs_doc_engine(&d.value, functions, &mut visited_fns))
+    {
+        return true;
+    }
+    if actor.resources.iter().any(|r| {
+        expr_needs_doc_engine(&r.argument, functions, &mut visited_fns)
+            || r.when
+                .as_ref()
+                .is_some_and(|w| expr_needs_doc_engine(w, functions, &mut visited_fns))
+            || r.watch
+                .as_ref()
+                .is_some_and(|w| expr_needs_doc_engine(w, functions, &mut visited_fns))
+    }) {
+        return true;
+    }
+    if actor.interactions.iter().any(|i| {
+        expr_needs_doc_engine(&i.accept, functions, &mut visited_fns)
+            || i.arguments
+                .iter()
+                .any(|a| expr_needs_doc_engine(a, functions, &mut visited_fns))
+    }) {
+        return true;
+    }
+    if actor
+        .actions
+        .iter()
+        .any(|a| stmts_need_doc_engine(&a.body, functions, &mut visited_fns))
+    {
+        return true;
+    }
+    if nodes_need_doc_engine(&actor.view, &derived.host_ops, functions, &mut visited_fns) {
+        return true;
+    }
+    actor.surfaces.iter().any(|surface| {
+        nodes_need_doc_engine(
+            &surface.view,
+            &derived.host_ops,
+            functions,
+            &mut visited_fns,
+        )
+    })
+}
+
 /// Builds a complete [`WasmManifest`] from a checked program, derived broker
 /// configuration, artifact digests, and target options.
 pub fn build_manifest(
@@ -2127,6 +3563,7 @@ pub fn build_manifest(
         embed,
         value_profile,
         wir_version,
+        None,
         None,
     )
 }
@@ -2315,6 +3752,7 @@ pub(crate) fn build_manifest_checked(
     value_profile: super::ValueProfile,
     wir_version: Option<u32>,
     source_pins: Option<&str>,
+    relays: Option<RelayManifest>,
 ) -> WasmManifest {
     let report = checked.flow_contract();
     let status = report
@@ -2414,5 +3852,382 @@ pub(crate) fn build_manifest_checked(
         surfaces,
         layout_tree,
         layout_html,
+        relays,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{backends::web::profile::Profile, check::check_profile, parser};
+
+    #[test]
+    fn derive_relay_manifest_produces_deterministic_store_and_invalidation_tables() {
+        let source = r#"
+app "RelayDerivationTest" {
+  layout workspace;
+  union SaveOutcome {
+    Saved(text);
+    Skipped(text);
+  }
+  data Shared {
+    status: text = "idle";
+    counter: number = 0;
+  }
+  capability set_status writes Shared.status;
+  capability save_all mutation(text) -> text invalidates list_items;
+  capability save_cond mutation(text) -> SaveOutcome invalidates list_items when Saved;
+  capability list_items query(text) -> text;
+
+  actor writer {
+    uses set_status;
+    uses save_all;
+    uses save_cond;
+    action run() {
+      invoke set_status("busy");
+      let _a = await save_all("x");
+      let _b = await save_cond("y");
+    }
+    view { <button on:click={run()}>Run</button> }
+  }
+
+  actor reader {
+    reads Shared;
+    uses list_items;
+    resource items: text = list_items(Shared.status);
+    view { <p>{Shared.status}</p> }
+  }
+}
+"#;
+        let policy = Policy::from_json(
+            r#"{
+  "schema_version": 3,
+  "unions": {
+    "SaveOutcome": { "Saved": "text", "Skipped": "text" }
+  },
+  "data": {
+    "Shared": { "fields": { "status": "text", "counter": "number" } }
+  },
+  "capabilities": {
+    "set_status": { "store": "Shared", "field": "status" }
+  },
+  "operations": {
+    "save_all": {
+      "kind": "mutation",
+      "input": "text",
+      "output": "text",
+      "binding": "api",
+      "invalidates": [{ "queries": ["list_items"] }]
+    },
+    "save_cond": {
+      "kind": "mutation",
+      "input": "text",
+      "output": { "record": "SaveOutcome" },
+      "binding": "api",
+      "invalidates": [{ "queries": ["list_items"], "when": "Saved" }]
+    },
+    "list_items": {
+      "kind": "query",
+      "input": "text",
+      "output": "text",
+      "binding": "api"
+    }
+  },
+  "providers": {
+    "api": { "transport": "json", "path": "/api/relay" }
+  },
+  "actors": {
+    "writer": { "reads": [], "uses": ["set_status", "save_all", "save_cond"] },
+    "reader": { "reads": ["Shared"], "uses": ["list_items"] }
+  }
+}"#,
+        )
+        .expect("parse policy");
+        let program = parser::parse(source).expect("parse program");
+        let checked = check_profile(&program, &policy, Profile::Legacy).expect("check program");
+
+        let relays = derive_relay_manifest(&checked, Some(&policy));
+        assert_eq!(relays.max_relay_passes, DEFAULT_MAX_RELAY_PASSES);
+        assert_eq!(relays.store_ids.get("Shared"), Some(&0));
+        assert_eq!(relays.field_ids["Shared"].get("counter"), Some(&0));
+        assert_eq!(relays.field_ids["Shared"].get("status"), Some(&1));
+        assert_eq!(relays.op_ids.get("list_items"), Some(&0));
+        assert_eq!(relays.op_ids.get("save_all"), Some(&1));
+        assert_eq!(relays.op_ids.get("save_cond"), Some(&2));
+        assert_eq!(relays.when_tag_ids.get(""), Some(&0));
+        assert_eq!(relays.when_tag_ids.get("Saved"), Some(&1));
+        assert_eq!(relays.query_ids.get("list_items"), Some(&0));
+
+        let expected_write = RelayStoreWriteGrant {
+            writer_actor: 0,
+            cap_id: 0,
+            store_id: 0,
+            field_id: 1,
+        };
+        assert_eq!(relays.declared_writes, vec![expected_write.clone()]);
+        assert_eq!(relays.approved_writes, vec![expected_write]);
+        assert_eq!(
+            relays.approved_reads,
+            vec![RelayStoreReadGrant {
+                reader_actor: 1,
+                store_id: 0,
+            }]
+        );
+
+        let expected_invs = vec![
+            RelayInvalidationEdge {
+                writer_actor: 0,
+                op_id: 1,
+                when_tag: 0,
+                reader_actor: 1,
+                query_id: 0,
+                late_allowed: false,
+            },
+            RelayInvalidationEdge {
+                writer_actor: 0,
+                op_id: 2,
+                when_tag: 1,
+                reader_actor: 1,
+                query_id: 0,
+                late_allowed: false,
+            },
+        ];
+        assert_eq!(relays.declared_invalidations, expected_invs);
+        assert_eq!(relays.approved_invalidations, expected_invs);
+
+        assert_eq!(
+            relays.flow_graph_relays,
+            vec![
+                RelayFlowEdge {
+                    kind: RELAY_KIND_STORE,
+                    writer_actor: 0,
+                    reader_actor: 1,
+                    channel_id: 0,
+                    sub_id: 1,
+                },
+                RelayFlowEdge {
+                    kind: RELAY_KIND_INVALIDATION,
+                    writer_actor: 0,
+                    reader_actor: 1,
+                    channel_id: 1,
+                    sub_id: 0,
+                },
+                RelayFlowEdge {
+                    kind: RELAY_KIND_INVALIDATION,
+                    writer_actor: 0,
+                    reader_actor: 1,
+                    channel_id: 2,
+                    sub_id: 0,
+                },
+            ]
+        );
+
+        // Serde round-trip stability.
+        let json = serde_json::to_string(&relays).expect("serialize RelayManifest");
+        let decoded: RelayManifest =
+            serde_json::from_str(&json).expect("deserialize RelayManifest");
+        assert_eq!(decoded, relays);
+    }
+
+    #[test]
+    fn actor_needs_doc_engine_distinguishes_document_and_core_actors() {
+        let source = r#"
+app "DocVsCoreActors" {
+  layout workspace;
+  type Format = enum { values: ["markdown", "plain"]; };
+  type ErrorCode = enum {
+    values: ["denied", "unsupported", "invalid_input", "stale_owner", "stale_handle", "limit_exceeded", "busy", "io_failure", "activation_required", "unknown_completion"];
+  };
+  type Retry = enum { values: ["never", "explicit", "reconcile"]; };
+  type Message = text { max_utf8_bytes: 512; };
+  record Problem { code: ErrorCode; retry: Retry; message: Message; }
+  record ExportInput { document: document; format: Format; }
+  record Exported { text: doc_text; }
+  union ExportReply { Ok(Exported); Error(Problem); }
+  capability export_doc query(ExportInput) -> ExportReply host document_export;
+
+  actor doc_actor {
+    uses export_doc;
+    view { <p>{"doc"}</p> }
+  }
+
+  actor core_actor {
+    view { <p>{"core"}</p> }
+  }
+}
+"#;
+        let policy = Policy::from_json(
+            r#"{
+  "schema_version": 3,
+  "scalars": {
+    "Format": { "kind": "enum", "values": ["markdown", "plain"] },
+    "ErrorCode": { "kind": "enum", "values": ["denied", "unsupported", "invalid_input", "stale_owner", "stale_handle", "limit_exceeded", "busy", "io_failure", "activation_required", "unknown_completion"] },
+    "Retry": { "kind": "enum", "values": ["never", "explicit", "reconcile"] },
+    "Message": { "kind": "text", "max_utf8_bytes": 512 }
+  },
+  "records": {
+    "Problem": { "code": { "record": "ErrorCode" }, "retry": { "record": "Retry" }, "message": { "record": "Message" } },
+    "ExportInput": { "document": "document", "format": { "record": "Format" } },
+    "Exported": { "text": "doc_text" }
+  },
+  "unions": {
+    "ExportReply": { "Ok": { "record": "Exported" }, "Error": { "record": "Problem" } }
+  },
+  "data": {},
+  "capabilities": {},
+  "operations": {
+    "export_doc": {
+      "kind": "query",
+      "input": { "record": "ExportInput" },
+      "output": { "record": "ExportReply" },
+      "binding": "export"
+    }
+  },
+  "providers": {
+    "export": { "transport": "host", "adapter": "document_export" }
+  },
+  "actors": {
+    "doc_actor": { "reads": [], "uses": ["export_doc"] },
+    "core_actor": { "reads": [], "uses": [] }
+  }
+}"#,
+        )
+        .expect("parse policy");
+        let program = parser::parse(source).expect("parse program");
+        let checked = check_profile(&program, &policy, Profile::Uix1).expect("check program");
+        let derived = derive_broker(&checked, Some(&policy)).expect("derive broker");
+
+        assert!(actor_needs_doc_engine(&checked, &derived, 0));
+        assert!(!actor_needs_doc_engine(&checked, &derived, 1));
+        assert!(!actor_needs_doc_engine(&checked, &derived, 99));
+    }
+
+    #[test]
+    fn derive_relay_manifest_omits_uninvoked_uses_invalidations_preserving_ai06_coverage() {
+        let source = r#"
+app "UnusedOpAI06" {
+  layout workspace;
+  capability save_unused mutation(text) -> text invalidates list_items;
+  capability list_items query(text) -> text;
+
+  actor writer {
+    uses save_unused;
+    view { <p>{"idle"}</p> }
+  }
+
+  actor reader {
+    uses list_items;
+    resource items: text = list_items("q");
+    view { <p>{"items"}</p> }
+  }
+}
+"#;
+        let policy = Policy::from_json(
+            r#"{
+  "schema_version": 3,
+  "data": {},
+  "capabilities": {},
+  "operations": {
+    "save_unused": {
+      "kind": "mutation",
+      "input": "text",
+      "output": "text",
+      "binding": "api",
+      "invalidates": [{ "queries": ["list_items"] }]
+    },
+    "list_items": {
+      "kind": "query",
+      "input": "text",
+      "output": "text",
+      "binding": "api"
+    }
+  },
+  "providers": {
+    "api": { "transport": "json", "path": "/api/test" }
+  },
+  "actors": {
+    "writer": { "reads": [], "uses": ["save_unused"] },
+    "reader": { "reads": [], "uses": ["list_items"] }
+  }
+}"#,
+        )
+        .expect("parse policy");
+        let program = parser::parse(source).expect("parse program");
+        let checked = check_profile(&program, &policy, Profile::Legacy).expect("check program");
+        let relays = derive_relay_manifest(&checked, Some(&policy));
+
+        // `writer` never invokes `save_unused`, so `declared_invalidations` must stay empty
+        // and every `declared ∩ approved` edge remains covered by `flow_graph_relays`.
+        assert!(relays.declared_invalidations.is_empty());
+        assert!(relays.flow_graph_relays.is_empty());
+        validate_relay_manifest_budget(&relays).expect("empty relay manifest fits budget");
+        verify_relay_ai06_coverage(&relays).expect("empty relay manifest satisfies AI-06");
+    }
+
+    #[test]
+    fn relay_manifest_budget_rejects_oversized_flow_graph_relays_and_checks_ai06() {
+        let mut relays = RelayManifest {
+            max_relay_passes: DEFAULT_MAX_RELAY_PASSES,
+            cap_ids: BTreeMap::new(),
+            store_ids: BTreeMap::new(),
+            field_ids: BTreeMap::new(),
+            op_ids: BTreeMap::new(),
+            when_tag_ids: BTreeMap::new(),
+            query_ids: BTreeMap::new(),
+            declared_writes: Vec::new(),
+            approved_writes: Vec::new(),
+            approved_reads: Vec::new(),
+            declared_invalidations: Vec::new(),
+            approved_invalidations: Vec::new(),
+            flow_graph_relays: (0..=MAX_RELAY_TABLE_LEN)
+                .map(|i| RelayFlowEdge {
+                    kind: RELAY_KIND_STORE,
+                    writer_actor: 0,
+                    reader_actor: 1,
+                    channel_id: 0,
+                    sub_id: i,
+                })
+                .collect(),
+        };
+
+        let err = validate_relay_manifest_budget(&relays)
+            .expect_err("flow_graph_relays exceeding MAX_RELAY_TABLE_LEN must fail closed");
+        assert_eq!(err.code, "WASM_RELAY_BUDGET");
+        assert!(err.message.contains("flow_graph_relays"));
+
+        // Exact boundary (4096 entries) succeeds and reports exact wire byte count.
+        relays.flow_graph_relays.pop();
+        assert_eq!(relays.flow_graph_relays.len(), MAX_RELAY_TABLE_LEN);
+        assert_eq!(
+            relay_init_wire_bytes(&relays),
+            8 + 6 * 4 + MAX_RELAY_TABLE_LEN * 17
+        );
+        validate_relay_manifest_budget(&relays).expect("boundary table len must pass");
+
+        // AI-06 coverage rejects an uncovered dual-approved store write and accepts when covered.
+        let write = RelayStoreWriteGrant {
+            writer_actor: 0,
+            cap_id: 0,
+            store_id: 2,
+            field_id: 7,
+        };
+        relays.declared_writes.push(write.clone());
+        relays.approved_writes.push(write);
+        relays.approved_reads.push(RelayStoreReadGrant {
+            reader_actor: 1,
+            store_id: 2,
+        });
+        let cov_err = verify_relay_ai06_coverage(&relays)
+            .expect_err("uncovered store write must fail AI-06 coverage");
+        assert_eq!(cov_err.code, "WASM_RELAY_AI06");
+
+        relays.flow_graph_relays[0] = RelayFlowEdge {
+            kind: RELAY_KIND_STORE,
+            writer_actor: 0,
+            reader_actor: 1,
+            channel_id: 2,
+            sub_id: 7,
+        };
+        verify_relay_ai06_coverage(&relays).expect("covered store write must satisfy AI-06");
     }
 }

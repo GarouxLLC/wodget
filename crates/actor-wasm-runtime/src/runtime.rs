@@ -8,10 +8,12 @@ use crate::{
     ir_bin::{
         ERR_BAD_INPUT_LEN, ERR_INVALID_TAG, ERR_JSON_PARSE, ERR_LIMIT_EXCEEDED, ERR_RUNTIME,
         ERR_UNINITIALIZED, MAX_INPUT_BYTES, PatchOp, SsrChunk, SsrContext, TelemetryStats,
-        decode_deliver_error, decode_deliver_response_with_profile,
+        decode_deliver_error, decode_deliver_invalidation, decode_deliver_response_with_profile,
+        decode_deliver_store_update_batch_with_profile, decode_deliver_store_update_with_profile,
         decode_deliver_tagged_response_with_profile, decode_event_input_with_profile,
         decode_program, decode_ssr_context,
         encode::{encode_response_frame, encode_ssr_frame},
+        slice_program_for_actor,
     },
     vdom::{VdomEngine, is_svg_id_ident},
     vm::Vm,
@@ -197,6 +199,70 @@ impl Runtime {
             hydrating: false,
         });
         i32::try_from(actor_count).unwrap_or(i32::MAX)
+    }
+
+    /// Configures this runtime for isolated single-actor execution stamped with
+    /// global `actor_idx`. Fails closed unless a single-actor program is loaded
+    /// and neither mounted nor hydrating.
+    pub fn set_isolated_actor(&mut self, actor_idx: u32) -> i32 {
+        self.output.clear();
+        let Some(session) = self.session.as_mut() else {
+            return ERR_UNINITIALIZED;
+        };
+        if session.mounted || session.hydrating {
+            return ERR_INVALID_TAG;
+        }
+        if session.vm.program.actors.len() != 1 {
+            return ERR_INVALID_TAG;
+        }
+        session.vm.set_isolated_actor(Some(actor_idx));
+        session.vdom.set_isolated_actor(Some(actor_idx));
+        0
+    }
+
+    /// Loads a compiled `WIR1` program from the input buffer, slices it down to
+    /// `actor_idx`, and configures isolated execution stamped with `actor_idx`.
+    /// Returns `1` on success or a negative error code on failure.
+    pub fn load_program_for_actor_from_input(&mut self, len: usize, actor_idx: u32) -> i32 {
+        self.output.clear();
+        self.load_error = None;
+        if len > self.input.len() {
+            return ERR_BAD_INPUT_LEN;
+        }
+        let program = match decode_program(&self.input[..len]) {
+            Ok(p) => p,
+            Err(code) => {
+                self.release_oversized_input();
+                return code;
+            }
+        };
+        self.release_oversized_input();
+        let Ok(idx_usize) = usize::try_from(actor_idx) else {
+            return ERR_INVALID_TAG;
+        };
+        let Some(sliced) = slice_program_for_actor(&program, idx_usize) else {
+            return ERR_INVALID_TAG;
+        };
+        let mut vm = Vm::new(sliced);
+        if let Some(err) = vm.take_last_error() {
+            self.session = None;
+            self.load_error = Some(err);
+            return ERR_RUNTIME;
+        }
+        vm.set_isolated_actor(Some(actor_idx));
+        let mut vdom = VdomEngine::new_for_program(&vm.program);
+        vdom.set_isolated_actor(Some(actor_idx));
+        if !self.dom_prefix.is_empty() {
+            vdom.set_dom_prefix(self.dom_prefix.clone());
+        }
+        self.session = Some(LoadedSession {
+            vm,
+            vdom,
+            mounted: false,
+            ssr_mode: false,
+            hydrating: false,
+        });
+        1
     }
 
     fn run_transactional<F>(&mut self, require_mounted: bool, f: F) -> i32
@@ -404,6 +470,7 @@ impl Runtime {
                 .vdom
                 .try_hydrate_all(&mut session.vm)
                 .map_err(|_| ERR_RUNTIME)?;
+            session.vm.reset_relay_seq_epoch();
             session.hydrating = false;
             session.ssr_mode = false;
             session.mounted = true;
@@ -495,6 +562,82 @@ impl Runtime {
         })
     }
 
+    pub fn deliver_store_update_from_input(&mut self, len: usize) -> i32 {
+        self.output.clear();
+        if len > self.input.len() {
+            return ERR_BAD_INPUT_LEN;
+        }
+        let input = match decode_deliver_store_update_with_profile(
+            &self.input[..len],
+            self.value_profile(),
+        ) {
+            Ok(v) => v,
+            Err(code) => {
+                self.release_oversized_input();
+                return code;
+            }
+        };
+        self.release_oversized_input();
+        self.run_delivery_transactional(|vm| {
+            vm.deliver_store_update(
+                &input.store,
+                &input.field,
+                input.relay_seq,
+                &input.value_json,
+            )
+        })
+    }
+
+    pub fn deliver_store_update_batch_from_input(&mut self, len: usize) -> i32 {
+        self.output.clear();
+        if len > self.input.len() {
+            return ERR_BAD_INPUT_LEN;
+        }
+        let updates = match decode_deliver_store_update_batch_with_profile(
+            &self.input[..len],
+            self.value_profile(),
+        ) {
+            Ok(v) => v,
+            Err(code) => {
+                self.release_oversized_input();
+                return code;
+            }
+        };
+        self.release_oversized_input();
+        self.run_delivery_transactional(|vm| {
+            vm.deliver_store_update_batch(&updates)?;
+            Ok(())
+        })
+    }
+
+    pub fn deliver_store_update_batch(&mut self, input: &[u8]) -> (i32, Vec<u8>) {
+        self.output.clear();
+        let len = match self.set_input_bytes(input) {
+            Ok(len) => len,
+            Err(code) => return (code, Vec::new()),
+        };
+        let rc = self.deliver_store_update_batch_from_input(len);
+        (rc, self.output.clone())
+    }
+
+    pub fn deliver_invalidation_from_input(&mut self, len: usize) -> i32 {
+        self.output.clear();
+        if len > self.input.len() {
+            return ERR_BAD_INPUT_LEN;
+        }
+        let input = match decode_deliver_invalidation(&self.input[..len]) {
+            Ok(v) => v,
+            Err(code) => {
+                self.release_oversized_input();
+                return code;
+            }
+        };
+        self.release_oversized_input();
+        self.run_delivery_transactional(|vm| {
+            vm.deliver_invalidation(&input.operation, input.relay_seq, input.is_late)
+        })
+    }
+
     pub fn cancel_effect(&mut self, effect_id: u32) -> i32 {
         self.output.clear();
         self.run_delivery_transactional(|vm| {
@@ -528,7 +671,10 @@ impl Runtime {
                 session.vdom.set_last_error("COUNTER_OVERFLOW".to_owned());
                 return ERR_RUNTIME;
             }
-            match Arc::make_mut(&mut session.vm.docs).handle_call_json(_raw_json) {
+            let expected_actor = session.vm.isolated_actor().map(|a| a as usize);
+            match Arc::make_mut(&mut session.vm.docs)
+                .handle_call_json_for_actor(_raw_json, expected_actor)
+            {
                 Ok(resp) => {
                     session.vm.bump_global_revision();
                     if let Some(err) = session.vm.take_last_error() {

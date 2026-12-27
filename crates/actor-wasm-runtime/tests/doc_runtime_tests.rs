@@ -178,6 +178,7 @@ fn doc_call_parse_export_and_handle_roundtrip() {
         type_table: vec![],
         zone_tables: vec![],
         capabilities: vec![],
+        store_field_types: vec![],
     };
     let (mut rt, _) = load_and_mount(&prog);
 
@@ -267,6 +268,7 @@ fn editor_full_lifecycle_commands_undo_session_ack_dedup_and_export() {
         type_table: vec![],
         zone_tables: vec![],
         capabilities: vec![],
+        store_field_types: vec![],
     };
     let (mut rt, _) = load_and_mount(&prog);
 
@@ -826,6 +828,7 @@ fn reader_v2_outline_range_valid_decorations_and_events_on_real_wire_doc() {
         type_table: vec![],
         zone_tables: vec![],
         capabilities: vec![],
+        store_field_types: vec![],
     };
     let (mut rt, mount) = load_and_mount(&prog);
 
@@ -1049,6 +1052,7 @@ fn wir_v3_activation_effect_and_v2_backwards_compat() {
         type_table: vec![],
         zone_tables: vec![],
         capabilities: vec![],
+        store_field_types: vec![],
     };
     let encoded = encode_program(&prog);
     assert_eq!(decode_program(&encoded).expect("decode v3"), prog);
@@ -1254,6 +1258,7 @@ fn ndjson_stream_incremental_items_and_clean_eof() {
         type_table: vec![],
         zone_tables: vec![],
         capabilities: vec![],
+        store_field_types: vec![],
     };
     let (mut rt, mount) = load_and_mount(&prog);
     let stream_eff = mount
@@ -1320,6 +1325,7 @@ fn editor_tables_containers_pending_marks_links_conflicts_and_readonly() {
         type_table: vec![],
         zone_tables: vec![],
         capabilities: vec![],
+        store_field_types: vec![],
     };
     let (mut rt, _) = load_and_mount(&prog);
 
@@ -1613,6 +1619,7 @@ fn doc_engine_enforces_actor_ownership_fail_closed_across_all_paths() {
         type_table: vec![],
         zone_tables: vec![],
         capabilities: vec![],
+        store_field_types: vec![],
     };
     let (mut rt, _) = load_and_mount(&prog);
 

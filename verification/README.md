@@ -38,7 +38,7 @@ identity.
 | --- | --- | --- | --- | --- |
 | `flow-kernel` | `crates/flow-kernel-checked` | 106 | `verification/flow-kernel/gate.json` | `G-A1..G-A3`, `W-A1..W-A5` |
 | `actor-fetch` | `crates/fetch-boundary-checked`, `crates/actor-broker-checked` | 270 | `verification/actor-fetch/gate.json` | `F-A1..F-A6`, `W-A1..W-A5` |
-| `actor-isolation` | `crates/actor-broker-checked` | 215 | `verification/actor-isolation/gate.json` | `W-A1..W-A5` |
+| `actor-isolation` | `crates/actor-broker-checked` | 217 | `verification/actor-isolation/gate.json` | `W-A1..W-A5` |
 | `flow-lower` | `crates/flow-lower-checked` | 0 | Pending (crate not yet added) | `L-A1..L-A3`, `W-A1..W-A5`, `F-A1..F-A6` |
 
 ## Registered obligation ledger

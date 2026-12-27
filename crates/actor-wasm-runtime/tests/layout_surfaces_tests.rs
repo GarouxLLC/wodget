@@ -251,10 +251,10 @@ fn wir_v11_roundtrip_and_v1_to_v10_backwards_compatibility() {
     let decoded_v11 = decode_program(&v11_bytes).expect("decode v11");
     assert_eq!(decoded_v11, v11_prog);
 
-    // Unsupported future version 12 is rejected fail-closed.
-    let mut v12_bytes = v11_bytes.clone();
-    v12_bytes[4..8].copy_from_slice(&12u32.to_le_bytes());
-    assert_eq!(decode_program(&v12_bytes), Err(ERR_BAD_MAGIC));
+    // Unsupported future version 13 is rejected fail-closed.
+    let mut v13_bytes = v11_bytes.clone();
+    v13_bytes[4..8].copy_from_slice(&13u32.to_le_bytes());
+    assert_eq!(decode_program(&v13_bytes), Err(ERR_BAD_MAGIC));
 
     // Truncated and trailing bytes on v11 fail closed.
     assert_eq!(

@@ -5913,7 +5913,22 @@ impl DocEngine {
 
     /// Dispatches a JSON request from `actor_doc_call(len)` and returns a JSON response string.
     pub fn handle_call_json(&mut self, raw_json: &str) -> Result<String, i32> {
+        self.handle_call_json_for_actor(raw_json, None)
+    }
+
+    /// Dispatches a doc-engine JSON call while enforcing that `actor_idx`
+    /// matches `expected_actor` when running in isolated per-actor mode.
+    pub fn handle_call_json_for_actor(
+        &mut self,
+        raw_json: &str,
+        expected_actor: Option<usize>,
+    ) -> Result<String, i32> {
         let req = parse_json(raw_json).map_err(|_| crate::ir_bin::ERR_JSON_PARSE)?;
+        if let Some(expected) = expected_actor
+            && parse_actor_idx(&req) != Some(expected)
+        {
+            return Err(crate::ir_bin::ERR_INVALID_TAG);
+        }
         let op = req.get_field("op").and_then(Value::as_str).unwrap_or("");
         let resp = match op {
             "document_parse" => self.op_document_parse(&req),

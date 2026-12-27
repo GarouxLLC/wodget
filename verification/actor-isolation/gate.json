@@ -32,6 +32,7 @@
     "cancel_is_one_shot_and_blocks_delivery",
     "route_store_write",
     "route_invalidation",
+    "reset_drain_passes",
     "store_write_zero_reverse_channel",
     "check_relay_table_covered",
     "admitted_broker_relays_subset_of_flow_graph",
@@ -151,6 +152,12 @@
       "file": "relay.rs",
       "needle": "&& (!is_late || edge.late_allowed)\n                && edge.reader_actor < actor_count",
       "replacement": "&& true\n                && edge.reader_actor < actor_count"
+    },
+    {
+      "name": "relay-reset-drain-preserves-seq",
+      "file": "relay.rs",
+      "needle": "self.relay_passes = 0;",
+      "replacement": "self.relay_passes = 0;\n        self.relay_seq = 0;"
     },
     {
       "name": "relay-flow-graph-coverage",

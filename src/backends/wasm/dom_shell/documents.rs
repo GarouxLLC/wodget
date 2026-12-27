@@ -4,10 +4,11 @@
 
 pub(super) const MOUNT_DOC_HELPERS: &str = r#"
   function callDocEngine(req) {
-    if (typeof actorEx.actor_doc_call !== 'function') {
+    const ex = getActorExports(req && typeof req.actor_idx === 'number' ? req.actor_idx : null);
+    if (!ex || typeof ex.actor_doc_call !== 'function') {
       throw new Error('actor_doc_call export unavailable');
     }
-    const res = callWasm(actorEx, 'actor', 'actor_doc_call', enc.encode(JSON.stringify(req)));
+    const res = callWasm(ex, 'actor', 'actor_doc_call', enc.encode(JSON.stringify(req)));
     if (res.rc !== 0) throw new Error(`actor_doc_call rc=${res.rc}`);
     return JSON.parse(dec.decode(res.out));
   }
@@ -1070,8 +1071,9 @@ pub(super) const HOST_OP_DOCUMENTS: &str = r#"
           arg,
           link_policy: buildLinkPolicy(ef.actor),
         });
-        if (resp.node_id !== undefined && hostViews.has(resp.node_id)) {
-          const hv = hostViews.get(resp.node_id);
+        const actorHvs = actorHostViewsMap(ef.actor);
+        if (resp.node_id !== undefined && actorHvs.has(resp.node_id)) {
+          const hv = actorHvs.get(resp.node_id);
           if (hv && hv.inst && typeof hv.inst.applyEngineResult === 'function') {
             hv.inst.applyEngineResult(resp);
           }
@@ -1089,8 +1091,9 @@ pub(super) const HOST_OP_DOCUMENTS: &str = r#"
           actor_idx: ef.actor,
           arg,
         });
-        if (resp.node_id !== undefined && hostViews.has(resp.node_id)) {
-          const hv = hostViews.get(resp.node_id);
+        const actorHvs = actorHostViewsMap(ef.actor);
+        if (resp.node_id !== undefined && actorHvs.has(resp.node_id)) {
+          const hv = actorHvs.get(resp.node_id);
           if (hv && hv.inst && typeof hv.inst.emitEngineEvents === 'function' && Array.isArray(resp.events)) {
             hv.inst.emitEngineEvents(resp.events);
           }

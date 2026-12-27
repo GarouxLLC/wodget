@@ -355,6 +355,20 @@ impl RelayRouter {
         self.max_relay_passes
     }
 
+    /// Resets the per-drain pass counter to zero while preserving the lifetime
+    /// monotonic `relay_seq` counter and `max_relay_passes` bound.
+    pub fn reset_drain_passes(&mut self)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).relay_passes_view() == 0,
+            final(self).relay_seq_view() == old(self).relay_seq_view(),
+            final(self).max_relay_passes_view() == old(self).max_relay_passes_view(),
+    {
+        self.relay_passes = 0;
+    }
+
     /// B06: Routes a dual-approved store write from a live writer to every live
     /// actor with an approved read grant on `write.store_id`, in strictly
     /// increasing actor-index order.
@@ -1549,6 +1563,27 @@ impl CheckedRelayRouter {
             limit == self.max_relay_passes_view(),
     {
         self.router.max_relay_passes()
+    }
+
+    /// Resets the per-drain pass counter to zero while preserving the lifetime
+    /// monotonic `relay_seq` counter, `max_relay_passes` bound, and all private
+    /// flow-graph-checked routing tables.
+    pub fn reset_drain_passes(&mut self)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).relay_passes_view() == 0,
+            final(self).relay_seq_view() == old(self).relay_seq_view(),
+            final(self).max_relay_passes_view() == old(self).max_relay_passes_view(),
+            final(self).declared_writes_view() == old(self).declared_writes_view(),
+            final(self).approved_writes_view() == old(self).approved_writes_view(),
+            final(self).approved_reads_view() == old(self).approved_reads_view(),
+            final(self).declared_invalidations_view() == old(self).declared_invalidations_view(),
+            final(self).approved_invalidations_view() == old(self).approved_invalidations_view(),
+            final(self).flow_graph_relays_view() == old(self).flow_graph_relays_view(),
+    {
+        self.router.reset_drain_passes();
     }
 
     /// B06 + AI-06: Routes a dual-approved store write using this router's
