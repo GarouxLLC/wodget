@@ -70,7 +70,7 @@ pub fn workload(actors: usize, types_per_actor: usize) -> (BTreeMap<String, Stri
         ),
         ("focus", include_str!("../../libraries/ui/focus.wodget")),
     ] {
-        sources.insert(format!("libraries/ui/{name}.ifc"), content.into());
+        sources.insert(format!("libraries/ui/{name}.wodget"), content.into());
     }
     (sources, serde_json::from_value(raw).unwrap())
 }
