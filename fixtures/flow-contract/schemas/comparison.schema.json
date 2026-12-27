@@ -207,6 +207,7 @@
                 "history_push",
                 "history_replace",
                 "canvas_points",
+                "canvas_board",
                 "force_graph",
                 "tile_map"
               ]

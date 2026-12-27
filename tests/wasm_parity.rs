@@ -2415,7 +2415,7 @@ fn chromium_wodget_site_runs_on_wasm_with_interactive_playground() {
             cdp.call("Page.navigate", json!({ "url": format!("{origin}/") }))?;
             wait_until(
                 cdp,
-                "document.querySelector('#app') && document.querySelector('#app').textContent.includes('Playground')",
+                "Boolean(document.querySelector('#app') && document.querySelector('#app').textContent.includes('Playground') && performance.getEntriesByType('resource').some(e => e.name.endsWith('/app/dom-shell.mjs')) && performance.getEntriesByType('resource').some(e => e.name.endsWith('/runtime/fetch_broker_wasm.wasm')))",
                 "site home page mounts in WASM",
             )?;
             let csp = cdp
@@ -2438,8 +2438,8 @@ fn chromium_wodget_site_runs_on_wasm_with_interactive_playground() {
                 "expected dom-shell.mjs in {urls:?}"
             );
             assert!(
-                urls.iter().any(|u| u.ends_with("/app/app.wir")),
-                "expected app.wir in {urls:?}"
+                urls.iter().any(|u| u.ends_with("/app/actor-0.wir")),
+                "expected actor-0.wir in {urls:?}"
             );
             assert!(
                 urls.iter()
@@ -2466,9 +2466,10 @@ fn chromium_wodget_site_runs_on_wasm_with_interactive_playground() {
             )?;
             wait_until(
                 cdp,
-                "document.querySelector('.playground-title')?.textContent?.trim() === 'Playground' && !!document.querySelector('button.button-primary')",
+                "document.querySelector('.playground-title')?.textContent?.trim() === 'Playground' && !!document.querySelector('button.button-primary') && performance.getEntriesByType('resource').some(e => e.name.endsWith('/runtime/fetch_broker_wasm.wasm'))",
                 "playground mounts in WASM",
             )?;
+            thread::sleep(Duration::from_millis(500));
             cdp.click_selector("button.button-primary")?;
             wait_until(
                 cdp,
@@ -2478,7 +2479,7 @@ fn chromium_wodget_site_runs_on_wasm_with_interactive_playground() {
             let app_text = cdp.eval_json("document.getElementById('app').textContent")?;
             let app_text_str = app_text.as_str().unwrap_or("");
             assert!(
-                app_text_str.contains("app.wir") && app_text_str.contains("dom-shell.mjs"),
+                app_text_str.contains("actor-0.wir") && app_text_str.contains("dom-shell.mjs"),
                 "expected WASM output files in playground status: {app_text_str}"
             );
             assert!(

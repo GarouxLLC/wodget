@@ -41,6 +41,9 @@
     "host_effect"
   ],
   "host_adapters": {
+    "canvas_board": {
+      "position": "no_outward_effect"
+    },
     "canvas_points": {
       "position": "no_outward_effect"
     },
