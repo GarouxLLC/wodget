@@ -103,22 +103,6 @@ fn block_on_std<F: Future>(fut: F) -> F::Output {
     }
 }
 
-fn make_stub_runtime_dir(tag: &str) -> std::path::PathBuf {
-    static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "wodget-ssr-diff-parity-rt-{tag}-{}-{n}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("mkdir stub runtime dir");
-    let stub = b"\0asm\x01\0\0\0";
-    std::fs::write(dir.join("actor_wasm_runtime.wasm"), stub).expect("write actor_wasm");
-    std::fs::write(dir.join("actor_wasm_runtime_core.wasm"), stub).expect("write actor_core");
-    std::fs::write(dir.join("fetch_broker_wasm.wasm"), stub).expect("write broker_wasm");
-    dir
-}
-
 fn extract_replay_entries(html: &str) -> Vec<Value> {
     let mut entries = Vec::new();
     let needle = "data-wodget-replay=";
@@ -499,7 +483,6 @@ fn compile_lookup_parity_app(
     }))
     .unwrap();
 
-    let rt_dir = make_stub_runtime_dir("lookup");
     let wasm_bundle = compile_wasm_neutral(
         LOOKUP_APP_SOURCE,
         &policy,
@@ -510,12 +493,10 @@ fn compile_lookup_parity_app(
             enable_ssr: true,
             value_profile: Some(value_profile),
             neutral_plans: checked_plans,
-            runtime_dir: Some(rt_dir.clone()),
             ..WasmEmitOptions::default()
         },
     )
     .expect("compile lookup parity app");
-    let _ = std::fs::remove_dir_all(&rt_dir);
     let bundle = SsrBundle::from_wasm_bundle(&wasm_bundle).expect("SsrBundle");
     CompiledParityApp {
         bundle,
@@ -2461,7 +2442,6 @@ app "Numeric Lexeme Parity" {
     }))
     .unwrap();
 
-    let rt_dir = make_stub_runtime_dir("lexeme");
     let wasm_bundle = compile_wasm_neutral(
         source,
         &policy,
@@ -2472,12 +2452,10 @@ app "Numeric Lexeme Parity" {
             enable_ssr: true,
             value_profile: Some(ValueProfile::Complete),
             neutral_plans: checked_plans,
-            runtime_dir: Some(rt_dir.clone()),
             ..WasmEmitOptions::default()
         },
     )
     .unwrap();
-    let _ = std::fs::remove_dir_all(&rt_dir);
     let bundle = SsrBundle::from_wasm_bundle(&wasm_bundle).unwrap();
     let origin_id = *bundle.manifest.origins.get(PARITY_ORIGIN).unwrap();
     let route = bundle.manifest.routes[0].clone();

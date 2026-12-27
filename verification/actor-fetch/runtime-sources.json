@@ -59,7 +59,7 @@
     "crates/gateway-capability-wasm/src/plan.rs": "74dc6d93a3a8104174c4599786f3235c6c6b5fb60a2c354060a80e1881bd38d8",
     "crates/wodget-ssr/Cargo.lock": "75978e76af168e54a0025a2c739cca3c1118818ca3fd4d33f44a183eef5243b6",
     "crates/wodget-ssr/Cargo.toml": "9d6261018b89c12e042d4a4748a0cef2e8f87cf6ddaed804266a6268c0455d6a",
-    "crates/wodget-ssr/src/async_stream.rs": "3fcd956053ded96829954cdaad0f096d8cf6a6cce876169c1d930a9eaef80fba",
+    "crates/wodget-ssr/src/async_stream.rs": "b65494ce600766e88f7213cde67d664c11995f89a45989481330158ce2ddac25",
     "crates/wodget-ssr/src/capabilities.rs": "e922ab60606c7973e7adafe1f9cafd0e2ee213c04e01416b429ab00caca59d89",
     "crates/wodget-ssr/src/engine.rs": "e19dc0cbf82fc6a9a4d023bf213cd7d2eb01a5afc1961d3d4e418b3340f6f808",
     "crates/wodget-ssr/src/host.rs": "ae0f34b8f9b3646e5cddfa22ae4b660c55ac984c53e6dcdc4570112e432fec17",

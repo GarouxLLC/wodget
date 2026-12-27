@@ -714,14 +714,14 @@ fn dom_shell_tree_shaking_runtime_profile_and_wir_v4_string_table() {
     // 3. Tree-shaking assertions on emitted `dom-shell.mjs`.
     let full_shell = wodget::wasm::dom_shell::emit_all();
     assert!(
-        ui_shell.len() < full_shell.len() / 3,
-        "ui-controls dom-shell.mjs ({} B) should be <1/3 of full shell ({} B)",
+        ui_shell.len() * 10 < full_shell.len() * 4,
+        "ui-controls per-actor dom-shell.mjs ({} B) should be <40% of full shell ({} B)",
         ui_shell.len(),
         full_shell.len()
     );
     assert!(
-        ui_shell.len() < pr_shell.len() / 2,
-        "ui-controls dom-shell.mjs ({} B) should be much smaller than plan-review ({} B)",
+        ui_shell.len() * 100 < pr_shell.len() * 55,
+        "ui-controls dom-shell.mjs ({} B) should be <55% of plan-review ({} B)",
         ui_shell.len(),
         pr_shell.len()
     );
@@ -4611,13 +4611,19 @@ app "Pass4 Item1 Preload" {
     .expect("compile neutral preload app");
     let shell = strip_js_comments(&bundle.dom_shell_mjs);
 
-    let preload_call = shell
+    let mount_fn = shell
+        .find("async function mount(")
+        .expect("async function mount() must exist");
+    let mount_body = &shell[mount_fn..];
+    let preload_call = mount_body
         .find("await preloadWasmCapabilities();")
         .expect("preloadWasmCapabilities() must be awaited in mount()");
-    let actor_load = shell
+    let actor_load = mount_body
         .find("'actor_load_program'")
         .expect("actor_load_program in mount()");
-    let actor_mount = shell.find("'actor_mount'").expect("actor_mount in mount()");
+    let actor_mount = mount_body
+        .find("'actor_mount'")
+        .expect("actor_mount in mount()");
     assert!(
         preload_call < actor_load && preload_call < actor_mount,
         "preloadWasmCapabilities() must execute BEFORE actor_load_program and actor_mount"

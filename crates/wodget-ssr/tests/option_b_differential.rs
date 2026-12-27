@@ -19,6 +19,8 @@
 
 #![forbid(unsafe_code)]
 
+mod common;
+
 use actor_broker_checked::relay::{InvalidationEdge, RelayEdge, StoreReadGrant, StoreWriteGrant};
 use actor_wasm_runtime::{
     Runtime,
@@ -448,23 +450,6 @@ fn collect_text_updates(frame_bytes: &[u8]) -> Vec<String> {
 
 #[test]
 fn option_b_differential_multi_actor_b06_b07_ssr_and_runtime_parity() {
-    let stub_rt = env::temp_dir().join(format!(
-        "wodget-stage4-diff-stub-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    fs::create_dir_all(&stub_rt).unwrap();
-    fs::write(stub_rt.join("actor_wasm_runtime.wasm"), b"\0asm\x01\0\0\0").unwrap();
-    fs::write(
-        stub_rt.join("actor_wasm_runtime_core.wasm"),
-        b"\0asm\x01\0\0\0",
-    )
-    .unwrap();
-    fs::write(stub_rt.join("fetch_broker_wasm.wasm"), b"\0asm\x01\0\0\0").unwrap();
-
     let policy = WodgetPolicy::from_json(MULTI_ACTOR_OPTION_B_POLICY).expect("valid policy");
     let legacy_bundle = compile_wasm(
         MULTI_ACTOR_OPTION_B_SOURCE,
@@ -473,7 +458,6 @@ fn option_b_differential_multi_actor_b06_b07_ssr_and_runtime_parity() {
         &WasmEmitOptions {
             enable_ssr: true,
             per_actor_isolation: false,
-            runtime_dir: Some(stub_rt.clone()),
             ..WasmEmitOptions::default()
         },
     )
@@ -485,12 +469,10 @@ fn option_b_differential_multi_actor_b06_b07_ssr_and_runtime_parity() {
         &WasmEmitOptions {
             enable_ssr: true,
             per_actor_isolation: true,
-            runtime_dir: Some(stub_rt.clone()),
             ..WasmEmitOptions::default()
         },
     )
     .expect("compile Option B bundle");
-    let _ = fs::remove_dir_all(&stub_rt);
 
     // 1. Verify Option B manifest & per-actor WIR slice isolation.
     assert!(legacy_bundle.manifest.runtime.actor_modules.is_none());
@@ -1409,23 +1391,6 @@ app "SSR Atomic Batch B06 Test" {
         }
     }
 
-    let stub_rt = env::temp_dir().join(format!(
-        "wodget-stage4-atomic-stub-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    fs::create_dir_all(&stub_rt).unwrap();
-    fs::write(stub_rt.join("actor_wasm_runtime.wasm"), b"\0asm\x01\0\0\0").unwrap();
-    fs::write(
-        stub_rt.join("actor_wasm_runtime_core.wasm"),
-        b"\0asm\x01\0\0\0",
-    )
-    .unwrap();
-    fs::write(stub_rt.join("fetch_broker_wasm.wasm"), b"\0asm\x01\0\0\0").unwrap();
-
     let atomic_policy =
         WodgetPolicy::from_json(SSR_ATOMIC_BATCH_POLICY).expect("valid atomic SSR policy");
     let atomic_wasm = compile_wasm(
@@ -1435,12 +1400,10 @@ app "SSR Atomic Batch B06 Test" {
         &WasmEmitOptions {
             enable_ssr: true,
             per_actor_isolation: true,
-            runtime_dir: Some(stub_rt.clone()),
             ..WasmEmitOptions::default()
         },
     )
     .expect("compile atomic SSR Option B bundle");
-    let _ = fs::remove_dir_all(&stub_rt);
     let mut atomic_ssr = SsrBundle::from_wasm_bundle(&atomic_wasm).expect("atomic SsrBundle");
     // Override `actor-0.wir` so `apply_boot` invokes BOTH `set_theme(boot.data.theme)` AND
     // `set_count(boot.data.count)` atomically upon SSR `load_boot` completion.
@@ -2892,23 +2855,6 @@ app "SSR Atomic Batch Hydration Test" {
 // ===========================================================================
 
 fn compile_option_b_ssr_bundle(source: &str, policy_json: &str, tag: &str) -> SsrBundle {
-    let stub_rt = env::temp_dir().join(format!(
-        "wodget-wave2-{tag}-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    fs::create_dir_all(&stub_rt).unwrap();
-    fs::write(stub_rt.join("actor_wasm_runtime.wasm"), b"\0asm\x01\0\0\0").unwrap();
-    fs::write(
-        stub_rt.join("actor_wasm_runtime_core.wasm"),
-        b"\0asm\x01\0\0\0",
-    )
-    .unwrap();
-    fs::write(stub_rt.join("fetch_broker_wasm.wasm"), b"\0asm\x01\0\0\0").unwrap();
-
     let policy = WodgetPolicy::from_json(policy_json)
         .unwrap_or_else(|e| panic!("{tag} policy invalid: {e}"));
     let wasm_bundle = compile_wasm(
@@ -2918,12 +2864,10 @@ fn compile_option_b_ssr_bundle(source: &str, policy_json: &str, tag: &str) -> Ss
         &WasmEmitOptions {
             enable_ssr: true,
             per_actor_isolation: true,
-            runtime_dir: Some(stub_rt.clone()),
             ..WasmEmitOptions::default()
         },
     )
     .unwrap_or_else(|e| panic!("compile {tag} bundle: {e:?}"));
-    let _ = fs::remove_dir_all(&stub_rt);
     SsrBundle::from_wasm_bundle(&wasm_bundle).unwrap_or_else(|e| panic!("{tag} SsrBundle: {e:?}"))
 }
 
@@ -5795,14 +5739,7 @@ fn phase45_actor_isolation_mode_shape_validation_and_legacy_compat() {
 #[test]
 fn phase45_per_actor_zero_app_wir_dependency_across_all_ssr_apis_and_http() {
     let policy = WodgetPolicy::from_json(MULTI_ACTOR_OPTION_B_POLICY).expect("parse policy");
-    let stub_rt = env::temp_dir().join(format!(
-        "wodget-p45-stub-rt-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let synth_rt = common::SyntheticRuntimeDir::new("p45-http");
     let out_dir = env::temp_dir().join(format!(
         "wodget-p45-out-dir-{}-{}",
         std::process::id(),
@@ -5811,20 +5748,16 @@ fn phase45_per_actor_zero_app_wir_dependency_across_all_ssr_apis_and_http() {
             .unwrap()
             .as_nanos()
     ));
-    fs::create_dir_all(&stub_rt).unwrap();
-    let stub_wasm = b"\0asm\x01\0\0\0";
-    fs::write(stub_rt.join("actor_wasm_runtime.wasm"), stub_wasm).unwrap();
-    fs::write(stub_rt.join("actor_wasm_runtime_core.wasm"), stub_wasm).unwrap();
-    fs::write(stub_rt.join("fetch_broker_wasm.wasm"), stub_wasm).unwrap();
 
-    // Compile with default `WasmEmitOptions` (`per_actor_isolation` omitted -> true!).
+    // Compile with default `WasmEmitOptions` (`per_actor_isolation` omitted -> true!)
+    // and spec-compliant synthetic WASM runtimes validated by Finding 4 static validator.
     let wasm = compile_wasm(
         MULTI_ACTOR_OPTION_B_SOURCE,
         &policy,
         Profile::Legacy,
         &WasmEmitOptions {
             enable_ssr: true,
-            runtime_dir: Some(stub_rt.clone()),
+            runtime_dir: Some(synth_rt.path().to_path_buf()),
             ..WasmEmitOptions::default()
         },
     )
@@ -5981,7 +5914,7 @@ fn phase45_per_actor_zero_app_wir_dependency_across_all_ssr_apis_and_http() {
     }
 
     let _ = fs::remove_dir_all(&out_dir);
-    let _ = fs::remove_dir_all(&stub_rt);
+    drop(synth_rt);
 }
 
 #[test]
@@ -6850,37 +6783,6 @@ const F2_TWO_WRITERS_POLICY: &str = r#"{
 
 fn build_f2_two_writers_bundle(runtime_dir: Option<&Path>) -> SsrBundle {
     let policy = WodgetPolicy::from_json(F2_TWO_WRITERS_POLICY).expect("f2 policy");
-    let owned_stub;
-    let rt_dir = match runtime_dir {
-        Some(dir) => dir.to_path_buf(),
-        None => {
-            owned_stub = env::temp_dir().join(format!(
-                "wodget-f2-stub-{}-{}",
-                std::process::id(),
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            ));
-            fs::create_dir_all(&owned_stub).unwrap();
-            fs::write(
-                owned_stub.join("actor_wasm_runtime.wasm"),
-                b"\0asm\x01\0\0\0",
-            )
-            .unwrap();
-            fs::write(
-                owned_stub.join("actor_wasm_runtime_core.wasm"),
-                b"\0asm\x01\0\0\0",
-            )
-            .unwrap();
-            fs::write(
-                owned_stub.join("fetch_broker_wasm.wasm"),
-                b"\0asm\x01\0\0\0",
-            )
-            .unwrap();
-            owned_stub.clone()
-        }
-    };
     let wasm = compile_wasm(
         F2_TWO_WRITERS_SOURCE,
         &policy,
@@ -6888,14 +6790,11 @@ fn build_f2_two_writers_bundle(runtime_dir: Option<&Path>) -> SsrBundle {
         &WasmEmitOptions {
             enable_ssr: true,
             per_actor_isolation: true,
-            runtime_dir: Some(rt_dir.clone()),
+            runtime_dir: runtime_dir.map(Path::to_path_buf),
             ..WasmEmitOptions::default()
         },
     )
     .expect("compile f2 bundle");
-    if runtime_dir.is_none() {
-        let _ = fs::remove_dir_all(&rt_dir);
-    }
     let mut bundle = SsrBundle::from_wasm_bundle(&wasm).expect("f2 SsrBundle");
 
     // Patch writer_a (`actor-0.wir`) and writer_b (`actor-1.wir`) so each invokes ONE store write

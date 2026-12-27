@@ -67,10 +67,7 @@ use fetch_broker_wasm::{
 use serde_json::json;
 use std::{
     collections::{BTreeMap, VecDeque},
-    env, fs,
-    path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::{SystemTime, UNIX_EPOCH},
 };
 use wodget::{
     ast,
@@ -1300,41 +1297,8 @@ fn execute_option_b_run(
     }
 }
 
-struct StubRuntimeDir {
-    dir: PathBuf,
-}
-
-impl StubRuntimeDir {
-    fn new(tag: &str) -> Self {
-        let dir = env::temp_dir().join(format!(
-            "wodget-layer4-{tag}-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&dir).expect("create stub runtime dir");
-        fs::write(dir.join("actor_wasm_runtime.wasm"), b"\0asm\x01\0\0\0").unwrap();
-        fs::write(dir.join("actor_wasm_runtime_core.wasm"), b"\0asm\x01\0\0\0").unwrap();
-        fs::write(dir.join("fetch_broker_wasm.wasm"), b"\0asm\x01\0\0\0").unwrap();
-        Self { dir }
-    }
-
-    fn path(&self) -> &Path {
-        &self.dir
-    }
-}
-
-impl Drop for StubRuntimeDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.dir);
-    }
-}
-
 #[test]
 fn paired_execution_differential_noninterference_fuzzer_option_b() {
-    let stub_rt = StubRuntimeDir::new("fuzz");
     let mut rng = SplitMix64::new(FUZZ_SEED);
     let mut passed_executed = 0usize;
     let mut violated_caught = 0usize;
@@ -1369,7 +1333,6 @@ fn paired_execution_differential_noninterference_fuzzer_option_b() {
             &WasmEmitOptions {
                 enable_ssr: true,
                 per_actor_isolation: true,
-                runtime_dir: Some(stub_rt.path().to_path_buf()),
                 ..WasmEmitOptions::default()
             },
         )
@@ -1676,7 +1639,6 @@ fn negative_control_leaks_are_caught_by_flow_contract_and_oracle_is_non_vacuous(
     // Anti-vacuity self-test: execute two leaking programs (direct + B06 cross-actor)
     // through the Option B paired runner and assert the differential oracle DETECTS
     // the divergence at `emit_public`!
-    let stub_rt = StubRuntimeDir::new("neg");
     for idx in [0usize, 5usize] {
         let leaky = &cases[idx];
         let program = parser::parse(&leaky.source).expect("parse leaky control");
@@ -1688,7 +1650,6 @@ fn negative_control_leaks_are_caught_by_flow_contract_and_oracle_is_non_vacuous(
             &WasmEmitOptions {
                 enable_ssr: true,
                 per_actor_isolation: true,
-                runtime_dir: Some(stub_rt.path().to_path_buf()),
                 ..WasmEmitOptions::default()
             },
         )
