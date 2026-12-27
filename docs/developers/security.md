@@ -229,21 +229,27 @@ Wodget's primary compilation target (`compile-wasm` / `compile-wasm-embed` /
 `--target=wasm`) separates actor execution, network mediation, and DOM rendering
 into three distinct planes with **0 B `app.js`** and **0 B `ses.js`**:
 
-1. **WebAssembly Actor VM (`actor_wasm_runtime_core.wasm` / `actor_wasm_runtime.wasm` + `app.wir`)**:
+1. **Per-Actor WebAssembly Actor VMs (`actor_wasm_runtime_core.wasm` / `actor_wasm_runtime.wasm` + `actor-0.wir`..`actor-N.wir`)**:
    Actors execute from deterministic `WIR1` bytecode inside isolated WASM linear
    memory with zero `fetch`, DOM, `window`, or `eval` imports (only four no-op
-   WASI preview1 shims). Within a single mount, actors currently run inside one
-   shared actor VM instance with per-actor state/scope tables and per-actor
-   broker grants (`actor_id = actor_idx + 1`), while WebAssembly linear-memory
-   isolation separates the **Actor VM**, the **Fetch Broker WASM**, and each
-   **Confined Capability WASM** invocation.
-2. **Verus-Verified WASM Fetch Broker (`fetch_broker_wasm.wasm`)**:
-   A separate WASM linear-memory instance compiling the unmodified `O(1)`
-   `Machine::step` from `crates/fetch-boundary-checked/` (`FM-01..03`). It
-   enforces independent declared vs. operator-approved per-actor grants,
-   one-shot invocation custody, lifetime/generation cancellation and disposal,
-   distinct approved origin IDs, request shape/method/query/header/byte budgets,
-   and `broker_check_data` data-only return verification.
+   WASI preview1 shims). By default, multi-actor builds instantiate **one
+   dedicated WASM linear memory per actor** loaded only with its own WIR slice
+   (no aggregate `app.wir`), with cross-actor shared-store writes and
+   invalidations routed atomically through the broker (`AI-05` / `AI-06`).
+   Passing `--shared-actor-runtime` explicitly opts out to the legacy single-VM
+   `app.wir` mode. Separate WebAssembly linear memories also isolate the
+   **Unified Broker WASM** and each **Confined Capability WASM** invocation.
+2. **Verus-Verified Unified WASM Broker (`fetch_broker_wasm.wasm`)**:
+   A separate WASM linear-memory instance compiling the unmodified Verus-verified
+   kernels from `crates/fetch-boundary-checked/` (`FM-01..05`) and
+   `crates/actor-broker-checked/` (`FM-06..08`, `AI-02..06`). It enforces
+   independent declared vs. operator-approved per-actor grants, one-shot
+   invocation custody, generational lifetime cancellation and disposal, distinct
+   approved origin IDs, request/stream/header budgets, neutral response
+   evaluation, atomic batched `B06`/`B07` relays, static slot ownership, and
+   `broker_check_data` data-only return verification. See
+   [Formal models and proofs](formal-verification.md) and
+   [SSR, per-actor isolation, and AOT](ssr-and-aot.md) for details.
 3. **Thin Tree-Shaken DOM Shell (`dom-shell.mjs`) and Dual Injected Capabilities**:
    Emits only the host adapters the program uses, with zero compiled actor JS,
    zero `ses.js`, zero `eval`/`Function`/`innerHTML`, and a strict standalone

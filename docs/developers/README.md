@@ -7,15 +7,18 @@ authored policy defines which actors may read data and exercise capabilities. An
 optional flow contract states which sources must not reach which sinks.
 
 Wodget's primary target compiles checked programs directly to **WebAssembly**
-(`compile-wasm` / `--target=wasm`): actors lower to deterministic binary IR
-(`app.wir`) executed inside a zero-dependency WebAssembly actor VM mediated by
-the Verus-verified `O(1)` WebAssembly fetch broker (`fetch_broker_wasm.wasm`),
-paired with a thin, tree-shaken ES module DOM shell (`dom-shell.mjs`). The
-bundle emits **0 B `app.js`**, **0 B `ses.js`**, and a strict
-`'wasm-unsafe-eval'` Content Security Policy with zero JavaScript
-`'unsafe-eval'`. Both `check` and `compile-wasm` / `compile-wasm-embed` check a
-flow contract when you pass `--flow-contract=FILE`. Classic JavaScript + SES
-output (`compile-web`) remains available as a legacy compatibility target.
+(`compile-wasm` / `--target=wasm`): by default, multi-actor programs emit
+per-actor deterministic binary IR slices (`actor-0.wir`..`actor-N.wir`) executed
+inside **isolated per-actor WebAssembly linear memories**, mediated by the
+Verus-verified `O(1)` WebAssembly broker (`fetch_broker_wasm.wasm`) and paired
+with a thin, tree-shaken ES module DOM shell (`dom-shell.mjs`). The bundle emits
+**0 B `app.js`**, **0 B `ses.js`**, optional streaming HTML SSR (`--enable-ssr`
+with strict `confirmReplay` hydration receipts), static layout skeletons and
+headless actors, and a strict `'wasm-unsafe-eval'` Content Security Policy with
+zero JavaScript `'unsafe-eval'`. Both `check` and `compile-wasm` /
+`compile-wasm-embed` check a flow contract when you pass `--flow-contract=FILE`.
+Explicit `--shared-actor-runtime` opt-out and classic JavaScript + SES output
+(`compile-web`) remain available for compatibility.
 
 The aim is to make rapid agent-driven development compatible with a small,
 reviewable effect surface. Changing a table layout, extracting a component, adding
@@ -24,12 +27,13 @@ new network destination, a database credential, or access to another actor's sta
 
 The compiler checks every program's types and capabilities and, for a supplied
 flow contract, the data- and control-flow rules that contract states. Without a
-flow contract no flow rule is checked. Two narrow components have Verus proofs:
-the flow-contract graph checker (`FG-01..04`) and the fetch-boundary reference
-machine (`FM-01..03`, compiled unmodified into `fetch_broker_wasm.wasm`); the
-rest of the compiler, actor VM, DOM shell and browser runtime are covered by
-tests and remain conditional on explicit unproved runtime/host premises.
-[Authority and information flow](security.md) describes what each check covers.
+flow contract no flow rule is checked. Four scoped Verus formal families are
+verified in CI (**854 obligations** across `FG-01..07`, `FM-01..08`, `AI-02..06`,
+`FL-01..03`, and `FS-01`); the rest of the compiler, actor VM, DOM shell and
+browser runtime are covered by tests and remain conditional on explicit unproved
+premises (`W-A1..W-A5`, `F-A1..F-A6`, `L-A1..L-A3`). See
+[Authority and information flow](security.md) and
+[Formal models and proofs](formal-verification.md).
 
 ## Read this guide in order
 
@@ -46,7 +50,13 @@ tests and remain conditional on explicit unproved runtime/host premises.
 6. [Authority, information flow and agent development](security.md): what the
    compiler checks, what a flow contract states, how to keep policy independent,
    and what stays with the host and the server.
-7. [Build, test and integrate](building.md): CLI reference, artifacts,
+7. [SSR, per-actor isolation, and AOT compilation](ssr-and-aot.md): per-actor
+   WASM linear-memory isolation, static layout slots, streaming HTML SSR, strict
+   hydration confirmation receipts, and the roadmap to full AOT compilation.
+8. [Formal models and proof progress](formal-verification.md): verification goals,
+   the four Verus formal models (`FG`, `FM`, `AI`, `FL`/`FS`), obligation progress,
+   unproved premises, and Stage 6–7 verification plans.
+9. [Build, test and integrate](building.md): CLI reference, artifacts,
    provider integration, deployment modes, diagnostics and compiler
    contribution workflow.
 

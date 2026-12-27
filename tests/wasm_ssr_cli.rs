@@ -9,7 +9,9 @@ use std::{
     process::Command,
     time::{SystemTime, UNIX_EPOCH},
 };
-use wodget::wasm::{ActorIsolationMode, RuntimeRefs, WasmManifest, read_generation_state};
+#[cfg(windows)]
+use wodget::wasm::read_generation_state;
+use wodget::wasm::{ActorIsolationMode, RuntimeRefs, WasmManifest};
 
 fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))

@@ -124,15 +124,21 @@ jobs:
           $rustupHome = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $HOME '.rustup' }
           $needles = @(
             $repo, $cargoHome, $rustupHome,
-            'C:\Users\', 'C:/Users/', '/Users/', '/home/runner/',
+            'C:\Users\', 'C:/Users/',
             '.cargo/registry', '.cargo\registry', '.rustup/toolchains', '.rustup\toolchains'
           ) | Where-Object { $_ } | Select-Object -Unique
+          $caseSensitiveNeedles = @('/Users/', '/home/runner/')
           $enc = [System.Text.Encoding]::GetEncoding('iso-8859-1')
           $leaks = @()
           foreach ($file in Get-ChildItem -Path target/ci-site -Recurse -File) {
             $text = $enc.GetString([System.IO.File]::ReadAllBytes($file.FullName))
             foreach ($needle in $needles) {
               if ($text.IndexOf($needle, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                $leaks += "$($file.FullName): matched '$needle'"
+              }
+            }
+            foreach ($needle in $caseSensitiveNeedles) {
+              if ($text.IndexOf($needle, [System.StringComparison]::Ordinal) -ge 0) {
                 $leaks += "$($file.FullName): matched '$needle'"
               }
             }
