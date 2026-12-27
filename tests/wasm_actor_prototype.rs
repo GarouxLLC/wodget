@@ -90,6 +90,7 @@ fn real_wodget_apps_compile_to_wir_binary_ir_with_zero_actor_js() {
                 wodget::wasm::WIR_VERSION
                     | wodget::wasm::ir_encode::WIR_CAP_TABLE_VERSION
                     | wodget::wasm::ir_encode::WIR_LAYOUT_VERSION
+                    | wodget::wasm::ir_encode::WIR_STORE_SCHEMA_VERSION
             ),
             "{}: unexpected WIR version {version}",
             app.spec.id
