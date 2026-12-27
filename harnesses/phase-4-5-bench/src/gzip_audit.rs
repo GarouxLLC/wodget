@@ -1,18 +1,18 @@
 use flate2::{Compression, write::GzEncoder};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::Path;
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileSizeEntry {
     pub raw_bytes: u64,
     pub gzip_bytes: u64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BundleSizeAudit {
     pub runtime_profile: String,
     pub needs_doc_engine: bool,
@@ -67,6 +67,73 @@ pub fn measure_file(path: &Path) -> Result<FileSizeEntry, String> {
         raw_bytes: bytes.len() as u64,
         gzip_bytes: gzip_size(&bytes),
     })
+}
+
+/// Parses the WebAssembly binary memory section (section id 5) and returns
+/// `(declared_min_pages, declared_max_pages)`.
+pub fn wasm_declared_memory_pages(path: &Path) -> Result<(u32, Option<u32>), String> {
+    let bytes = fs::read(path).map_err(|e| format!("read wasm {}: {e}", path.display()))?;
+    if bytes.len() < 8 || &bytes[..4] != b"\0asm" {
+        return Err(format!("invalid wasm magic in {}", path.display()));
+    }
+    let read_uleb = |pos: &mut usize| -> Result<u32, String> {
+        let mut out = 0u32;
+        let mut shift = 0u32;
+        loop {
+            if *pos >= bytes.len() {
+                return Err(format!("truncated uleb128 in {}", path.display()));
+            }
+            let b = bytes[*pos];
+            *pos += 1;
+            out |= ((b & 0x7f) as u32) << shift;
+            if (b & 0x80) == 0 {
+                return Ok(out);
+            }
+            shift += 7;
+            if shift >= 35 {
+                return Err(format!("overflow uleb128 in {}", path.display()));
+            }
+        }
+    };
+    let mut pos = 8usize;
+    while pos < bytes.len() {
+        let sec_id = bytes[pos];
+        pos += 1;
+        let sec_len = read_uleb(&mut pos)? as usize;
+        let sec_end = pos.saturating_add(sec_len);
+        if sec_end > bytes.len() {
+            return Err(format!("truncated section {sec_id} in {}", path.display()));
+        }
+        if sec_id == 5 {
+            let mut p = pos;
+            let count = read_uleb(&mut p)?;
+            if count == 0 {
+                return Err(format!("empty memory section in {}", path.display()));
+            }
+            let flags = bytes[p];
+            p += 1;
+            let min_pages = read_uleb(&mut p)?;
+            let max_pages = if (flags & 0x01) != 0 {
+                Some(read_uleb(&mut p)?)
+            } else {
+                None
+            };
+            return Ok((min_pages, max_pages));
+        }
+        pos = sec_end;
+    }
+    Err(format!("no memory section found in {}", path.display()))
+}
+
+/// Reads effective `-zstack-size=...` from `<crate_dir>/.cargo/config.toml` if present.
+pub fn read_crate_stack_size(crate_dir: &Path) -> Option<String> {
+    let raw = fs::read_to_string(crate_dir.join(".cargo/config.toml")).ok()?;
+    for token in raw.split(['"', '\'', ' ', '\n', '\r', ',', '[', ']']) {
+        if let Some(rest) = token.strip_prefix("-zstack-size=") {
+            return Some(format!("-zstack-size={rest}"));
+        }
+    }
+    None
 }
 
 fn dir_bytes(dir: &Path) -> u64 {

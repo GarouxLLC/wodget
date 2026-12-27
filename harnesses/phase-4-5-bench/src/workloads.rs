@@ -549,6 +549,70 @@ pub fn generate_browser_interactive_app(dest_dir: &Path) -> Result<StagedWorkloa
     })
 }
 
+/// Parametric list workload (N rendered list items + all-row tick + unrelated-field tick)
+/// for Recovery Plan §3.4 (20 / 200 / 1,000 rows).
+pub fn generate_list_scaling_app(
+    dest_dir: &Path,
+    row_count: usize,
+) -> Result<StagedWorkload, String> {
+    fs::create_dir_all(dest_dir).map_err(|e| e.to_string())?;
+    let mut rows = Vec::with_capacity(row_count);
+    for i in 0..row_count {
+        rows.push(format!("\"row_{i}\""));
+    }
+    let src = format!(
+        r#"app "List Scaling {row_count}" {{
+  layout workspace;
+  actor list_actor {{
+    state tick: number = 0;
+    state unrelated: number = 0;
+    state rows: list<text> = [{items}];
+    action bump() {{ set tick = tick + 1; }}
+    action bump_unrelated() {{ set unrelated = unrelated + 1; }}
+    view {{
+      <div id="list-root">
+        <span id="list-tick">{{tick}}</span>
+        <span id="unrelated-tick">{{unrelated}}</span>
+        <button id="btn-list-tick" on:click={{bump()}}>Tick</button>
+        <button id="btn-unrelated-tick" on:click={{bump_unrelated()}}>Unrelated</button>
+        <ul>
+          {{#each rows as item key item}}
+            <li><span>{{item}}</span><span>{{tick}}</span></li>
+          {{/each}}
+        </ul>
+      </div>
+    }}
+  }}
+}}
+"#,
+        items = rows.join(", ")
+    );
+    let policy = json!({
+        "schema_version": 3,
+        "data": {},
+        "capabilities": {},
+        "records": {},
+        "providers": {},
+        "operations": {},
+        "actors": { "list_actor": { "reads": [], "uses": [] } }
+    });
+    fs::write(dest_dir.join("app.wodget"), src).map_err(|e| e.to_string())?;
+    fs::write(
+        dest_dir.join("policy.json"),
+        serde_json::to_string_pretty(&policy).unwrap(),
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(StagedWorkload {
+        id: format!("list_scale_{row_count}"),
+        source: dest_dir.join("app.wodget"),
+        policy: dest_dir.join("policy.json"),
+        contract: None,
+        root: None,
+        profile: None,
+        expect_failure_code: None,
+    })
+}
+
 /// Long list workload (200 rendered list items + interactive toggle) for Chromium & compiler benchmarks.
 pub fn generate_long_list_app(dest_dir: &Path) -> Result<StagedWorkload, String> {
     fs::create_dir_all(dest_dir).map_err(|e| e.to_string())?;

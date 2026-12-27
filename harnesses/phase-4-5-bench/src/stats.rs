@@ -1,6 +1,6 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TimeStats {
     pub samples: usize,
     pub min_ms: f64,
@@ -11,9 +11,13 @@ pub struct TimeStats {
     pub max_ms: f64,
     pub stdev_ms: f64,
     pub iqr_ms: f64,
+    #[serde(default)]
+    pub raw_samples: Vec<f64>,
+    #[serde(default)]
+    pub pair_ids: Vec<usize>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MemoryStats {
     pub samples: usize,
     pub peak_working_set_median_bytes: u64,
@@ -24,6 +28,10 @@ pub struct MemoryStats {
     pub peak_pagefile_max_bytes: u64,
     pub peak_pagefile_median_mib: f64,
     pub peak_pagefile_max_mib: f64,
+    #[serde(default)]
+    pub raw_working_set_bytes: Vec<u64>,
+    #[serde(default)]
+    pub raw_pagefile_bytes: Vec<u64>,
 }
 
 pub fn round3(v: f64) -> f64 {
@@ -45,6 +53,11 @@ fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
 }
 
 pub fn summarize_times(values: &[f64]) -> TimeStats {
+    let pair_ids: Vec<usize> = (0..values.len()).collect();
+    summarize_times_paired(values, &pair_ids)
+}
+
+pub fn summarize_times_paired(values: &[f64], pair_ids: &[usize]) -> TimeStats {
     if values.is_empty() {
         return TimeStats {
             samples: 0,
@@ -56,6 +69,8 @@ pub fn summarize_times(values: &[f64]) -> TimeStats {
             max_ms: 0.0,
             stdev_ms: 0.0,
             iqr_ms: 0.0,
+            raw_samples: Vec::new(),
+            pair_ids: Vec::new(),
         };
     }
     let mut sorted = values.to_vec();
@@ -79,6 +94,8 @@ pub fn summarize_times(values: &[f64]) -> TimeStats {
         max_ms: round3(*sorted.last().unwrap()),
         stdev_ms: round3(var.sqrt()),
         iqr_ms: round3(q75 - q25),
+        raw_samples: values.iter().map(|&v| round3(v)).collect(),
+        pair_ids: pair_ids.to_vec(),
     }
 }
 
@@ -111,6 +128,8 @@ pub fn summarize_memory(ws: &[u64], pf: &[u64]) -> MemoryStats {
         peak_pagefile_max_bytes: pf_max,
         peak_pagefile_median_mib: to_mib(pf_med),
         peak_pagefile_max_mib: to_mib(pf_max),
+        raw_working_set_bytes: ws.to_vec(),
+        raw_pagefile_bytes: pf.to_vec(),
     }
 }
 

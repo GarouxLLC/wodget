@@ -1,35 +1,44 @@
 mod cdp;
 mod gzip_audit;
+mod report;
+mod reproduce;
 mod stats;
 mod win_proc;
 mod workloads;
 
 use cdp::{
     BrowserCancelStormReport, BrowserHydrationReport, BrowserInteractionReport,
-    BrowserStartupReport, BrowserStrictReceiptReport, bench_browser_cancellation_storm,
-    bench_browser_ssr_and_strict, bench_browser_startup_and_interaction, chromium_version,
-    find_chromium,
+    BrowserStartupReport, BrowserStrictReceiptReport, ListScalingReport, ProductionServerReport,
+    StartupDiagnosticBreakdown, bench_browser_cancellation_storm, bench_browser_ssr_and_strict,
+    bench_browser_startup_and_interaction, bench_list_scaling, bench_production_server_asset_heavy,
+    bench_startup_diagnostic_breakdown, chromium_version, find_chromium,
 };
-use gzip_audit::{BundleSizeAudit, FileSizeEntry, audit_bundle, measure_file, sha256_file};
+use gzip_audit::{
+    BundleSizeAudit, FileSizeEntry, audit_bundle, measure_file, sha256_file,
+    wasm_declared_memory_pages,
+};
 use serde::Serialize;
 use serde_json::{Value, json};
 use stats::{MemoryStats, TimeStats, pct_delta, round3, summarize_memory, summarize_times};
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::process::Command;
 use std::sync::Arc;
+use std::task::{Context, Poll, Waker};
 use win_proc::run_measured;
 use wodget_ssr::{
-    ClosureSsrTransport, InProcessActorEngine, InProcessBrokerEngine, PreparedBundle,
-    SsrQueryOutcome, SsrRequest, stream_page_prepared,
+    AsyncSsrOutput, AsyncSsrRequest, ClosureSsrTransport, PreparedBundle, SsrQueryOutcome,
+    SyncTransportAdapter, stream_page_prepared_async,
 };
 use workloads::{
     StagedWorkload, generate_actor_sweep_dense, generate_actor_sweep_sparse,
     generate_b3_dense_65x64, generate_b3_dense_4096, generate_browser_interactive_app,
     generate_c1_large_schema, generate_c2_many_endpoints, generate_cancellation_storm_app,
-    generate_long_list_app, generate_mixed_doc_core, stage_wodget_site,
+    generate_list_scaling_app, generate_long_list_app, generate_mixed_doc_core, stage_wodget_site,
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -37,6 +46,7 @@ struct ArtifactInfo {
     file: String,
     raw_bytes: u64,
     gzip_bytes: u64,
+    declared_min_pages: Option<u32>,
     sha256: String,
 }
 
@@ -206,6 +216,9 @@ struct FullCampaignReport {
     browser_hydration: Vec<BrowserHydrationReport>,
     browser_strict_receipt: Vec<BrowserStrictReceiptReport>,
     browser_cancel_storms: Vec<BrowserCancelStormReport>,
+    startup_diagnostics: Vec<StartupDiagnosticBreakdown>,
+    list_scaling: Vec<ListScalingReport>,
+    production_server: Option<ProductionServerReport>,
     failures_and_exclusions: Vec<String>,
 }
 
@@ -252,10 +265,16 @@ fn collect_artifacts(dir: &Path) -> Result<Vec<ArtifactInfo>, String> {
         if p.is_file() {
             let sz: FileSizeEntry = measure_file(&p)?;
             let sha = sha256_file(&p)?;
+            let declared_min_pages = if name.ends_with(".wasm") {
+                wasm_declared_memory_pages(&p).ok().map(|(m, _)| m)
+            } else {
+                None
+            };
             out.push(ArtifactInfo {
                 file: name.to_owned(),
                 raw_bytes: sz.raw_bytes,
                 gzip_bytes: sz.gzip_bytes,
+                declared_min_pages,
                 sha256: sha,
             });
         }
@@ -496,36 +515,190 @@ fn parse_samples_ms(v: &Value, field: &str) -> Vec<f64> {
         .unwrap_or_default()
 }
 
-fn render_ssr_html_for_bundle(bundle_dir: &Path) -> Result<String, String> {
+struct CapturingAsyncOut {
+    html: Vec<u8>,
+    observed_batches: Vec<String>,
+}
+
+impl AsyncSsrOutput for CapturingAsyncOut {
+    fn replay_batch(&mut self, _dom_prefix: &str, escaped_json: &str) -> std::io::Result<()> {
+        self.observed_batches.push(escaped_json.to_owned());
+        Ok(())
+    }
+
+    fn write_chunk<'a>(
+        &'a mut self,
+        chunk: Vec<u8>,
+    ) -> Pin<Box<dyn Future<Output = std::io::Result<()>> + Send + 'a>> {
+        self.html.extend_from_slice(&chunk);
+        Box::pin(async { Ok(()) })
+    }
+
+    fn flush<'a>(&'a mut self) -> Pin<Box<dyn Future<Output = std::io::Result<()>> + Send + 'a>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+fn block_on_ready<F: Future>(fut: F) -> F::Output {
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    let mut fut = std::pin::pin!(fut);
+    loop {
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(v) => return v,
+            Poll::Pending => std::thread::yield_now(),
+        }
+    }
+}
+
+fn render_ssr_html_and_observer_rows(bundle_dir: &Path) -> Result<(String, Vec<Value>), String> {
     let prepared = PreparedBundle::from_dir(bundle_dir).map_err(|e| format!("prepare ssr: {e}"))?;
-    let transport = Arc::new(ClosureSsrTransport::new(|req| {
-        let json_body = if req.path.contains("load_boot") {
-            r#"{"theme":"dark","count":7}"#.to_owned()
-        } else if req.path.contains("list_notes") {
-            r#"{"items":["n1","n2"],"version":1}"#.to_owned()
-        } else {
-            r#"{"ok":true}"#.to_owned()
-        };
-        SsrQueryOutcome::OkJson(json_body)
-    }));
-    let req = SsrRequest::new("/", "");
-    let mut actor = InProcessActorEngine::new();
-    let mut broker = InProcessBrokerEngine::new();
-    let mut out = Vec::new();
-    stream_page_prepared(
-        &prepared,
-        &req,
-        &mut actor,
-        &mut broker,
-        transport,
-        &mut out,
-    )
-    .map_err(|e| format!("stream_page_prepared: {e}"))?;
-    String::from_utf8(out).map_err(|e| format!("utf8: {e}"))
+    let transport = Arc::new(SyncTransportAdapter::new(Arc::new(
+        ClosureSsrTransport::new(|req| {
+            let json_body = if req.path.contains("load_boot") {
+                r#"{"theme":"dark","count":7}"#.to_owned()
+            } else if req.path.contains("list_notes") {
+                r#"{"items":["n1","n2"],"version":1}"#.to_owned()
+            } else {
+                r#"{"ok":true}"#.to_owned()
+            };
+            SsrQueryOutcome::OkJson(json_body)
+        }),
+    )));
+    let req = AsyncSsrRequest::new("/", "");
+    let mut out = CapturingAsyncOut {
+        html: Vec::new(),
+        observed_batches: Vec::new(),
+    };
+    block_on_ready(stream_page_prepared_async(
+        &prepared, &req, transport, &mut out,
+    ))
+    .map_err(|e| format!("stream_page_prepared_async: {e}"))?;
+
+    let mut expected_rows = Vec::new();
+    for raw_batch in &out.observed_batches {
+        if let Ok(v) = serde_json::from_str::<Value>(raw_batch) {
+            if let Some(arr) = v.as_array() {
+                expected_rows.extend(arr.iter().cloned());
+            } else if let Some(obj) = v.as_object() {
+                if let Some(su) = obj.get("store_updates").and_then(|x| x.as_array()) {
+                    for row in su {
+                        let mut r = row.clone();
+                        if let Some(m) = r.as_object_mut() {
+                            m.entry("kind".to_owned())
+                                .or_insert_with(|| json!("store_update"));
+                        }
+                        expected_rows.push(r);
+                    }
+                }
+                if let Some(entries) = obj.get("entries").and_then(|x| x.as_array()) {
+                    expected_rows.extend(entries.iter().cloned());
+                }
+            }
+        }
+    }
+    let html = String::from_utf8(out.html).map_err(|e| format!("utf8: {e}"))?;
+    Ok((html, expected_rows))
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let args: Vec<String> = env::args().skip(1).collect();
+    let mut args: Vec<String> = env::args().skip(1).collect();
+
+    if args.first().map(String::as_str) == Some("build-artifacts") {
+        let mut repo = PathBuf::from(".");
+        let mut base_rev = "d014ef1".to_owned();
+        let mut existing_base: Option<PathBuf> = None;
+        let mut out_root = PathBuf::from("target/phase-4-5-repro");
+        let mut i = 1;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--repo" => {
+                    i += 1;
+                    repo = PathBuf::from(&args[i]);
+                }
+                "--base-rev" => {
+                    i += 1;
+                    base_rev = args[i].clone();
+                }
+                "--base-worktree" => {
+                    i += 1;
+                    existing_base = Some(PathBuf::from(&args[i]));
+                }
+                "--out" => {
+                    i += 1;
+                    out_root = PathBuf::from(&args[i]);
+                }
+                other => return Err(format!("unknown build-artifacts arg: {other}").into()),
+            }
+            i += 1;
+        }
+        let manifest =
+            reproduce::cmd_build_artifacts(&repo, &base_rev, existing_base.as_deref(), &out_root)?;
+        println!(
+            "Built baseline ({}) and candidate ({}) artifacts cleanly -> {}",
+            manifest.baseline.git_rev,
+            manifest.candidate.git_rev,
+            out_root.join("build-manifest.json").display()
+        );
+        return Ok(());
+    }
+
+    if args.first().map(String::as_str) == Some("report") {
+        let mut input = PathBuf::new();
+        let mut out_summary: Option<PathBuf> = None;
+        let mut out_tables: Option<PathBuf> = None;
+        let mut strict_complete = false;
+        let mut i = 1;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--input" => {
+                    i += 1;
+                    input = PathBuf::from(&args[i]);
+                }
+                "--out-summary" => {
+                    i += 1;
+                    out_summary = Some(PathBuf::from(&args[i]));
+                }
+                "--out-tables" => {
+                    i += 1;
+                    out_tables = Some(PathBuf::from(&args[i]));
+                }
+                "--strict-complete" => {
+                    strict_complete = true;
+                }
+                other => return Err(format!("unknown report arg: {other}").into()),
+            }
+            i += 1;
+        }
+        let raw_txt = fs::read_to_string(&input)?;
+        let root: Value = serde_json::from_str(&raw_txt)?;
+        let rep = report::evaluate_campaign_json(&root);
+        let md = report::render_breach_markdown(&rep);
+        if let Some(p) = out_summary {
+            fs::write(p, serde_json::to_string_pretty(&rep)?)?;
+        }
+        if let Some(p) = out_tables {
+            fs::write(p, &md)?;
+        } else {
+            println!("{md}");
+        }
+        eprintln!(
+            "[report] total={} passed={} breaches={} pending={}",
+            rep.total_checks, rep.passed, rep.breaches, rep.pending
+        );
+        if strict_complete && rep.pending > 0 {
+            return Err(format!(
+                "{} checks pending due to missing/undersized samples",
+                rep.pending
+            )
+            .into());
+        }
+        return Ok(());
+    }
+
+    if args.first().map(String::as_str) == Some("run") {
+        args.remove(0);
+    }
     let mut repo_root = PathBuf::from(".");
     let mut base_dir = PathBuf::new();
     let mut cand_dir = PathBuf::new();
@@ -684,14 +857,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ("cand_iso", &b3a_ci, &cand_dir, true),
         ] {
             eprintln!("[p45-bench] [chromium-only] hydration {mode_label} (strict={do_strict})...");
-            match render_ssr_html_for_bundle(bdir) {
-                Ok(ssr_html) => match bench_browser_ssr_and_strict(
+            match render_ssr_html_and_observer_rows(bdir) {
+                Ok((ssr_html, expected_rows)) => match bench_browser_ssr_and_strict(
                     &chrome_bin,
                     "browser_interactive_3a",
                     mode_label,
                     bdir,
                     rdir,
                     &ssr_html,
+                    &expected_rows,
                     do_strict,
                     p95_runs,
                 ) {
@@ -1487,16 +1661,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    // 11b. Actor-count browser startup & WASM memory sweep (1, 8, 32, 64 actors)
-    for (wid, actors, cold_cap, warm_cap) in [
-        ("sweep_sparse_1a", 1usize, 30usize, 100usize),
-        ("sweep_sparse_8a", 8, 30, 100),
-        ("sweep_sparse_32a", 32, 30, 100),
-        ("sweep_sparse_64a", 64, 30, 100),
-        ("long_list_200", 1, 30, 100),
+    // 11b. Actor-count browser startup & WASM memory sweep (1, 8, 32, 64 actors + long_list_200)
+    // Finding 6: NO cold or warm sample caps — full `p95_runs` (100) per side for BOTH cold and warm!
+    for (wid, actors) in [
+        ("sweep_sparse_1a", 1usize),
+        ("sweep_sparse_8a", 8),
+        ("sweep_sparse_32a", 32),
+        ("sweep_sparse_64a", 64),
+        ("long_list_200", 1),
     ] {
-        let cold_n = median_runs.min(cold_cap);
-        let warm_n = p95_runs.min(warm_cap);
         for (mode_label, suffix, rdir) in [
             ("base_shared", "base_shared_c0_e0", &base_dir),
             ("base_iso", "base_iso_c0_e0", &base_dir),
@@ -1505,7 +1678,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ] {
             let bdir = bundles_dir.join(format!("{wid}_{suffix}"));
             eprintln!(
-                "[p45-bench] Chromium startup sweep: {wid} ({mode_label}, actors={actors})..."
+                "[p45-bench] Chromium startup sweep: {wid} ({mode_label}, actors={actors}, n={p95_runs})..."
             );
             match bench_browser_startup_and_interaction(
                 &chrome_bin,
@@ -1514,8 +1687,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &bdir,
                 rdir,
                 actors,
-                cold_n,
-                warm_n,
+                p95_runs,
+                p95_runs,
                 0,
                 false,
             ) {
@@ -1533,10 +1706,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("cand_iso", &b3a_ci, &cand_dir, true),
     ] {
         eprintln!(
-            "[p45-bench] Chromium SSR hydration + recovery (strict={do_strict}): {mode_label}..."
+            "[p45-bench] Chromium SSR hydration + recovery (strict={do_strict}, n={p95_runs}): {mode_label}..."
         );
-        match render_ssr_html_for_bundle(bdir) {
-            Ok(ssr_html) => {
+        match render_ssr_html_and_observer_rows(bdir) {
+            Ok((ssr_html, expected_rows)) => {
                 match bench_browser_ssr_and_strict(
                     &chrome_bin,
                     "browser_interactive_3a",
@@ -1544,6 +1717,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     bdir,
                     rdir,
                     &ssr_html,
+                    &expected_rows,
                     do_strict,
                     p95_runs,
                 ) {
@@ -1575,12 +1749,104 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             mode_label,
             &bdir,
             rdir,
-            median_runs.min(30),
+            median_runs,
         ) {
             Ok(cs) => browser_cancel_storms.push(cs),
             Err(e) => failures.push(format!("chromium cancel storm {mode_label}: {e}")),
         }
     }
+
+    // 11e. Separate diagnostic startup breakdown (loopback HTTP vs in-memory resources, never mixed into primary timing!)
+    let mut startup_diagnostics = Vec::new();
+    for (wid, mode_label, suffix, rdir) in [
+        (
+            "browser_interactive_3a",
+            "cand_iso",
+            "cand_iso_c0_e0",
+            &cand_dir,
+        ),
+        ("sweep_sparse_64a", "base_iso", "base_iso_c0_e0", &base_dir),
+        ("sweep_sparse_64a", "cand_iso", "cand_iso_c0_e0", &cand_dir),
+    ] {
+        let bdir = bundles_dir.join(format!("{wid}_{suffix}"));
+        for in_mem in [false, true] {
+            eprintln!(
+                "[p45-bench] Startup diagnostic breakdown {wid} {mode_label} (in_memory={in_mem})..."
+            );
+            match bench_startup_diagnostic_breakdown(
+                &chrome_bin,
+                wid,
+                mode_label,
+                &bdir,
+                rdir,
+                in_mem,
+                median_runs.min(15),
+            ) {
+                Ok(d) => startup_diagnostics.push(d),
+                Err(e) => failures.push(format!("diag {wid} {mode_label} mem={in_mem}: {e}")),
+            }
+        }
+    }
+
+    // 11f. List scaling (20 / 200 / 1,000 rows: cold/warm mount + all-row tick + unrelated-field tick)
+    let mut list_scaling = Vec::new();
+    for rows in [20usize, 200, 1000] {
+        let lw_dir = workloads_dir.join(format!("list_scale_{rows}"));
+        if let Ok(lw) = generate_list_scaling_app(&lw_dir, rows) {
+            for (mode_label, runner, rdir, iso) in [
+                ("base_iso", &base_runner, &base_dir, true),
+                ("cand_iso", &cand_runner, &cand_dir, true),
+                ("cand_shared", &cand_runner, &cand_dir, false),
+            ] {
+                let bdir = bundles_dir.join(format!("list_scale_{rows}_{mode_label}"));
+                let _ = fs::remove_dir_all(&bdir);
+                let mut cargs = vec![
+                    "compile".to_owned(),
+                    lw.source.to_string_lossy().into_owned(),
+                    lw.policy.to_string_lossy().into_owned(),
+                    bdir.to_string_lossy().into_owned(),
+                    rdir.to_string_lossy().into_owned(),
+                    if iso {
+                        "--per-actor-isolation".to_owned()
+                    } else {
+                        "--shared-instance".to_owned()
+                    },
+                ];
+                if let Some(p) = &lw.profile {
+                    cargs.push("--profile".to_owned());
+                    cargs.push(p.clone());
+                }
+                if let Ok(r) = run_measured(runner, &cargs, Some(&repo_root))
+                    && r.exit_code == 0
+                {
+                    eprintln!("[p45-bench] List scaling rows={rows} ({mode_label})...");
+                    match bench_list_scaling(
+                        &chrome_bin,
+                        rows,
+                        mode_label,
+                        &bdir,
+                        rdir,
+                        median_runs.min(15),
+                        median_runs.min(30),
+                    ) {
+                        Ok(rep) => list_scaling.push(rep),
+                        Err(e) => failures.push(format!("list_scaling {rows} {mode_label}: {e}")),
+                    }
+                }
+            }
+        }
+    }
+
+    // 11g. Production server (`wodget::server`, Finding 8) asset-heavy concurrent navigation + rebuilds
+    eprintln!("[p45-bench] Production server asset-heavy concurrent benchmark (Finding 8)...");
+    let production_server =
+        match bench_production_server_asset_heavy(&repo_root, &out_dir, p95_runs.min(50)) {
+            Ok(rep) => Some(rep),
+            Err(e) => {
+                failures.push(format!("production_server_asset_heavy: {e}"));
+                None
+            }
+        };
 
     let full_report = FullCampaignReport {
         environment: env_meta,
@@ -1600,6 +1866,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         browser_hydration,
         browser_strict_receipt,
         browser_cancel_storms,
+        startup_diagnostics,
+        list_scaling,
+        production_server,
         failures_and_exclusions: failures,
     };
 
@@ -1608,18 +1877,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     fs::write(&json_path, &json_bytes)?;
     let json_sha = sha256_file(&json_path)?;
 
+    // Generate automated breach & sample-minimum audit directly from the persisted raw JSON!
+    let parsed_root: Value = serde_json::from_str(&json_bytes)?;
+    let breach_rep = report::evaluate_campaign_json(&parsed_root);
+    let breach_path = out_dir.join("breach-summary.json");
+    fs::write(&breach_path, serde_json::to_string_pretty(&breach_rep)?)?;
+    let tables_path = out_dir.join("generated-tables.md");
+    fs::write(&tables_path, report::render_breach_markdown(&breach_rep))?;
+
     let mut checksums = BTreeMap::new();
     checksums.insert("phase-4-5-raw-samples.json".to_owned(), json_sha.clone());
+    checksums.insert("breach-summary.json".to_owned(), sha256_file(&breach_path)?);
     fs::write(
         out_dir.join("checksums.json"),
         serde_json::to_string_pretty(&checksums)?,
     )?;
 
     eprintln!(
-        "[p45-bench] DONE! Raw samples: {} (sha256: {}, failures: {})",
+        "[p45-bench] DONE! Raw samples: {} (sha256: {}, failures: {}, breaches: {}, pending: {})",
         json_path.display(),
         json_sha,
-        full_report.failures_and_exclusions.len()
+        full_report.failures_and_exclusions.len(),
+        breach_rep.breaches,
+        breach_rep.pending
     );
     Ok(())
 }
