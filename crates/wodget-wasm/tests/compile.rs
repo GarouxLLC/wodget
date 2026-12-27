@@ -713,3 +713,307 @@ fn schema_version_2_allow_only_and_require_flow_contract_work_in_browser_compile
     );
     assert_eq!(bad["diagnostics"][0]["code"], "FLOW_CONTRACT_VIOLATION");
 }
+
+#[test]
+fn web_and_wasm_targets_propagate_flow_contracts_consistently_across_all_modes() {
+    use wodget::{check::ContractOptions, flow_contract::Contract, web::ApplicationBase};
+
+    let source = read("examples/pii-flow/app.wodget");
+    let leak = source.replace(
+        "invoke post_status(status);",
+        "invoke post_status(\"Case received for \" + ssn);",
+    );
+    assert_ne!(leak, source);
+    let policy = read("examples/pii-flow/policy.json");
+
+    let empty_v1 = r#"{"schema_version":1,"nodes":[],"edges":[]}"#;
+    let empty_v2 = r#"{"schema_version":2,"nodes":[],"edges":[],"restrictions":[]}"#;
+    let v1_forbid = read("examples/pii-flow/flow.contract.json");
+    let v2_allow_only = json!({
+        "schema_version": 2,
+        "nodes": [
+            {"id": "ssn", "kind": "source", "endpoint": {"kind": "user_input", "input": "actor:intake/ssn", "field_path": []}},
+            {"id": "store", "kind": "sink", "endpoint": {"kind": "capability_argument", "capability": "store_ssn", "field_path": []}}
+        ],
+        "edges": [],
+        "restrictions": [
+            {"id": "ssn_only_store", "from": "ssn", "allow": ["store"], "label": "allow_only"}
+        ]
+    })
+    .to_string();
+    let v2_mixed = json!({
+        "schema_version": 2,
+        "nodes": [
+            {"id": "ssn", "kind": "source", "endpoint": {"kind": "user_input", "input": "actor:intake/ssn", "field_path": []}},
+            {"id": "lobby", "kind": "sink", "endpoint": {"kind": "capability_argument", "capability": "post_status", "field_path": []}},
+            {"id": "store", "kind": "sink", "endpoint": {"kind": "capability_argument", "capability": "store_ssn", "field_path": []}}
+        ],
+        "edges": [
+            {"id": "forbid_lobby", "from": "ssn", "to": "lobby", "label": "forbid"}
+        ],
+        "restrictions": [
+            {"id": "allow_store", "from": "ssn", "allow": ["store"], "label": "allow_only"}
+        ]
+    })
+    .to_string();
+    let v2_unresolved = json!({
+        "schema_version": 2,
+        "nodes": [
+            {"id": "ssn", "kind": "source", "endpoint": {"kind": "user_input", "input": "actor:intake/ssn", "field_path": []}},
+            {"id": "missing", "kind": "sink", "endpoint": {"kind": "capability_argument", "capability": "does_not_exist", "field_path": []}}
+        ],
+        "edges": [],
+        "restrictions": [
+            {"id": "allow_missing", "from": "ssn", "allow": ["missing"], "label": "allow_only"}
+        ]
+    })
+    .to_string();
+
+    let assert_compiled_agreement = |target: &str,
+                                     response: &Value,
+                                     expected_identity: &str,
+                                     expected_status: &str,
+                                     expected_rules: Value| {
+        assert_eq!(
+            response["status"], "compiled",
+            "target={target}: {response}"
+        );
+        assert_eq!(response["target"], target, "{response}");
+        assert_eq!(
+            response["flow"]["identity"], expected_identity,
+            "target={target}: {response}"
+        );
+        assert_eq!(
+            response["flow"]["status"], expected_status,
+            "target={target}: {response}"
+        );
+        assert_eq!(
+            response["flow"]["rules"], expected_rules,
+            "target={target}: {response}"
+        );
+
+        let evidence: Value = serde_json::from_str(
+            response["files"]["flow-contract.evidence.json"]
+                .as_str()
+                .expect("flow-contract.evidence.json present"),
+        )
+        .expect("parse flow-contract.evidence.json");
+        assert_eq!(evidence["schema_version"], 2, "target={target}: {evidence}");
+        assert_eq!(
+            evidence["contract_identity"], response["flow"]["identity"],
+            "target={target}: evidence identity must match response flow.identity"
+        );
+        assert_eq!(
+            evidence["status"], response["flow"]["status"],
+            "target={target}: evidence status must match response flow.status"
+        );
+
+        if target == "wasm" {
+            let manifest: Value = serde_json::from_str(
+                response["files"]["manifest.json"]
+                    .as_str()
+                    .expect("manifest.json present"),
+            )
+            .expect("parse manifest.json");
+            let fc = &manifest["flow_contract"];
+            assert_eq!(fc["schema_version"], 2, "{manifest}");
+            assert_eq!(fc["contract_identity"], response["flow"]["identity"]);
+            assert_eq!(fc["status"], response["flow"]["status"]);
+            assert_eq!(
+                fc["rule_count"].as_u64(),
+                Some(expected_rules.as_array().unwrap().len() as u64)
+            );
+        }
+    };
+
+    for target in ["web", "wasm"] {
+        // 1. Absent optional contract
+        let absent = run(json!({
+            "target": target,
+            "entry": "app.wodget",
+            "sources": {"app.wodget": source},
+            "policy": policy,
+        }));
+        assert_compiled_agreement(
+            target,
+            &absent,
+            &Contract::empty().identity(),
+            "not_requested",
+            json!([]),
+        );
+
+        // 2. Empty optional contracts (v1 and v2)
+        for empty_raw in [empty_v1, empty_v2] {
+            let parsed = Contract::from_boundary(Some(empty_raw)).unwrap();
+            let resp = run(json!({
+                "target": target,
+                "entry": "app.wodget",
+                "sources": {"app.wodget": source},
+                "policy": policy,
+                "flow_contract": empty_raw,
+            }));
+            assert_compiled_agreement(
+                target,
+                &resp,
+                &parsed.identity(),
+                "not_requested",
+                json!([]),
+            );
+        }
+
+        // 3. Required missing -> FLOW_CONTRACT_REQUIRED, no artifacts emitted
+        let req_missing = run(json!({
+            "target": target,
+            "entry": "app.wodget",
+            "sources": {"app.wodget": source},
+            "policy": policy,
+            "require_flow_contract": true,
+        }));
+        assert_eq!(
+            req_missing["status"], "rejected",
+            "target={target}: {req_missing}"
+        );
+        assert_eq!(
+            req_missing["diagnostics"][0]["code"],
+            "FLOW_CONTRACT_REQUIRED"
+        );
+        assert!(req_missing.get("files").is_none());
+
+        // 4. Required empty (v1 and v2) -> FLOW_CONTRACT_REQUIRED, no artifacts emitted
+        for empty_raw in [empty_v1, empty_v2] {
+            let req_empty = run(json!({
+                "target": target,
+                "entry": "app.wodget",
+                "sources": {"app.wodget": source},
+                "policy": policy,
+                "flow_contract": empty_raw,
+                "require_flow_contract": true,
+            }));
+            assert_eq!(
+                req_empty["status"], "rejected",
+                "target={target}: {req_empty}"
+            );
+            assert_eq!(
+                req_empty["diagnostics"][0]["code"],
+                "FLOW_CONTRACT_REQUIRED"
+            );
+            assert!(req_empty.get("files").is_none());
+        }
+
+        // 5. Passing v1 forbid, v2 restriction-only, and v2 mixed forbid+allow_only
+        for (raw, expected_rules) in [
+            (
+                v1_forbid.as_str(),
+                json!([{"id": "ssn_stays_off_the_lobby_screen", "status": "passed"}]),
+            ),
+            (
+                v2_allow_only.as_str(),
+                json!([{"id": "ssn_only_store", "status": "passed"}]),
+            ),
+            (
+                v2_mixed.as_str(),
+                json!([
+                    {"id": "allow_store", "status": "passed"},
+                    {"id": "forbid_lobby", "status": "passed"}
+                ]),
+            ),
+        ] {
+            let parsed = Contract::from_boundary(Some(raw)).unwrap();
+            let resp = run(json!({
+                "target": target,
+                "entry": "app.wodget",
+                "sources": {"app.wodget": source},
+                "policy": policy,
+                "flow_contract": raw,
+                "require_flow_contract": true,
+            }));
+            assert_compiled_agreement(target, &resp, &parsed.identity(), "checked", expected_rules);
+
+            // Exact artifact parity with CLI/library compilation for Target::Web
+            if target == "web" {
+                let mut src_map = BTreeMap::new();
+                src_map.insert("app.wodget".to_owned(), source.clone());
+                let linked = modules::link("app.wodget", &src_map)
+                    .unwrap()
+                    .with_asset_snapshots(&BTreeMap::new())
+                    .unwrap();
+                let pol = Policy::from_json(&policy).unwrap();
+                let cli_artifacts = linked
+                    .compile_profile_at_with_contract(
+                        &pol,
+                        false,
+                        Profile::default(),
+                        &ApplicationBase::default(),
+                        ContractOptions::new(&parsed),
+                    )
+                    .unwrap();
+                let actual_files = resp["files"].as_object().unwrap();
+                assert_eq!(actual_files.len(), cli_artifacts.files.len());
+                for (name, expected_text) in &cli_artifacts.files {
+                    assert_eq!(
+                        actual_files[name].as_str(),
+                        Some(expected_text.as_str()),
+                        "web artifact `{name}` diverged from compile_profile_at_with_contract"
+                    );
+                }
+            }
+        }
+
+        // 6. Failed contracts (violated v1, violated v2 allow_only, violated mixed, unresolved)
+        for (src, raw, expected_code, expected_rules) in [
+            (
+                &leak,
+                v1_forbid.as_str(),
+                "FLOW_CONTRACT_VIOLATION",
+                json!([{"id": "ssn_stays_off_the_lobby_screen", "status": "violated"}]),
+            ),
+            (
+                &leak,
+                v2_allow_only.as_str(),
+                "FLOW_CONTRACT_VIOLATION",
+                json!([{"id": "ssn_only_store", "status": "violated"}]),
+            ),
+            (
+                &leak,
+                v2_mixed.as_str(),
+                "FLOW_CONTRACT_VIOLATION",
+                json!([
+                    {"id": "allow_store", "status": "violated"},
+                    {"id": "forbid_lobby", "status": "violated"}
+                ]),
+            ),
+            (
+                &source,
+                v2_unresolved.as_str(),
+                "FLOW_CONTRACT_UNRESOLVED",
+                json!([{"id": "allow_missing", "status": "unresolved"}]),
+            ),
+        ] {
+            let parsed = Contract::from_boundary(Some(raw)).unwrap();
+            let resp = run(json!({
+                "target": target,
+                "entry": "app.wodget",
+                "sources": {"app.wodget": src},
+                "policy": policy,
+                "flow_contract": raw,
+                "require_flow_contract": true,
+            }));
+            assert_eq!(resp["status"], "rejected", "target={target}: {resp}");
+            assert!(
+                resp.get("files").is_none(),
+                "failed contract must not publish files"
+            );
+            assert_eq!(resp["flow"]["identity"], parsed.identity());
+            assert_eq!(resp["flow"]["status"], "failed");
+            assert_eq!(resp["flow"]["rules"], expected_rules);
+            assert!(
+                resp["diagnostics"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|d| d["code"] == expected_code),
+                "target={target}: expected {expected_code}, got {resp}"
+            );
+        }
+    }
+}

@@ -311,21 +311,14 @@ fn compile_checked(request: &Request) -> Result<Response, Diagnostic> {
         })?;
     }
     let linked = link(request)?.with_asset_snapshots(&BTreeMap::new())?;
-    let flow = match &contract {
-        None => Flow {
-            identity: Contract::empty().identity(),
-            status: "not_requested".into(),
-            rules: vec![],
-        },
+    let checked = match &contract {
+        None => linked.check_profile(&policy, profile)?,
         Some(contract) => match linked.check_profile_with_contract(
             &policy,
             profile,
             ContractOptions::new(contract),
         ) {
-            Ok(checked) => Flow::of(
-                checked.flow_contract_identity().to_owned(),
-                checked.flow_contract(),
-            ),
+            Ok(checked) => checked,
             Err(failure) => {
                 return Ok(match failure.report {
                     Some(report) => Response::Rejected {
@@ -340,6 +333,10 @@ fn compile_checked(request: &Request) -> Result<Response, Diagnostic> {
             }
         },
     };
+    let flow = Flow::of(
+        checked.flow_contract_identity().to_owned(),
+        checked.flow_contract(),
+    );
 
     match target {
         Target::Wasm => {
@@ -348,14 +345,8 @@ fn compile_checked(request: &Request) -> Result<Response, Diagnostic> {
                 per_actor_isolation: per_actor_isolation.unwrap_or(true),
                 ..WasmEmitOptions::default()
             };
-            let bundle = wasm::compile_wasm_linked(
-                &linked,
-                &policy,
-                profile,
-                contract.as_ref().map(ContractOptions::new),
-                &options,
-            )
-            .map_err(|failure| failure.diagnostic)?;
+            let bundle =
+                wasm::emit_wasm_linked_checked(&linked, &checked, Some(&policy), &options)?;
 
             let mut files = bundle.extra_text_files;
             files.insert("app.css".to_owned(), bundle.app_css);
@@ -384,7 +375,7 @@ fn compile_checked(request: &Request) -> Result<Response, Diagnostic> {
             })
         }
         Target::Web => {
-            let artifacts = linked.compile_profile_at(&policy, false, profile, &base)?;
+            let artifacts = linked.emit_checked_at(&checked, false, &base);
             let mut binary_contents = BTreeMap::new();
             for (name, bin) in &artifacts.binary_files {
                 binary_contents.insert(name.clone(), encode_base64(bin.bytes()));

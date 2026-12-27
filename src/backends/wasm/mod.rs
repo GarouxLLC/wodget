@@ -343,6 +343,34 @@ fn locate_linked_diagnostic(mut diagnostic: Diagnostic, linked: &LinkedProgram) 
     diagnostic
 }
 
+/// Emits a multi-file [`LinkedProgram`] WASM bundle (attaching `modules.json`)
+/// from an already-checked [`Checked`] program without re-running type-checking
+/// or flow-contract analysis.
+pub fn emit_wasm_linked_checked(
+    linked: &LinkedProgram,
+    checked: &Checked<'_>,
+    policy: Option<&Policy>,
+    options: &WasmEmitOptions,
+) -> Result<WasmBundle, Diagnostic> {
+    let mut bundle = emit_bundle(checked, policy, options)?;
+    let modules_json = serde_json::to_string_pretty(&linked.manifest)
+        .map_err(|e| Diagnostic::new("WASM_MODULES", e.to_string(), 0, 0))?;
+    bundle.manifest.artifacts.insert(
+        "modules.json".to_owned(),
+        ArtifactDigest {
+            bytes: modules_json.len(),
+            sha256: crate::artifacts::digest(modules_json.as_bytes()),
+        },
+    );
+    bundle
+        .extra_text_files
+        .insert("modules.json".to_owned(), modules_json);
+    bundle.refresh_published_files();
+    bundle.manifest_json = serde_json::to_string_pretty(&bundle.manifest)
+        .map_err(|e| Diagnostic::new("WASM_MANIFEST", e.to_string(), 0, 0))?;
+    Ok(bundle)
+}
+
 /// Checks (with optional flow contract enforcement) and compiles a multi-file
 /// [`LinkedProgram`] into a WASM bundle, attaching `modules.json`.
 pub fn compile_wasm_linked(
@@ -361,31 +389,10 @@ pub fn compile_wasm_linked(
                 report: None,
             })?,
     };
-    let mut bundle =
-        emit_bundle(&checked, Some(policy), options).map_err(|diagnostic| ContractFailure {
+    emit_wasm_linked_checked(linked, &checked, Some(policy), options).map_err(|diagnostic| {
+        ContractFailure {
             diagnostic,
             report: None,
-        })?;
-    let modules_json =
-        serde_json::to_string_pretty(&linked.manifest).map_err(|e| ContractFailure {
-            diagnostic: Diagnostic::new("WASM_MODULES", e.to_string(), 0, 0),
-            report: None,
-        })?;
-    bundle.manifest.artifacts.insert(
-        "modules.json".to_owned(),
-        ArtifactDigest {
-            bytes: modules_json.len(),
-            sha256: crate::artifacts::digest(modules_json.as_bytes()),
-        },
-    );
-    bundle
-        .extra_text_files
-        .insert("modules.json".to_owned(), modules_json);
-    bundle.refresh_published_files();
-    bundle.manifest_json =
-        serde_json::to_string_pretty(&bundle.manifest).map_err(|e| ContractFailure {
-            diagnostic: Diagnostic::new("WASM_MANIFEST", e.to_string(), 0, 0),
-            report: None,
-        })?;
-    Ok(bundle)
+        }
+    })
 }

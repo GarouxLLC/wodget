@@ -637,36 +637,24 @@ fn run_with_args(
         [command, source, policy, out] if command == "compile" || command == "compile-web" => {
             let policy=Policy::from_json(&fs::read_to_string(policy)?)?;
             let linked=source_files::load(std::path::Path::new(source),project_root.as_deref())?;
-            if let Some(contract) = load_flow_contract(flow_contract, require_flow_contract)? {
-                let artifacts = linked
-                    .compile_profile_at_with_contract(
+            let checked = if let Some(contract) = load_flow_contract(flow_contract, require_flow_contract)? {
+                linked
+                    .check_profile_with_contract(
                         &policy,
-                        command == "compile",
                         profile,
-                        &application_base,
                         wodget::check::ContractOptions::new(&contract),
                     )
-                    .map_err(report_contract_failure)?;
-                let status = if contract.requests_analysis() {
-                    wodget::flow_contract::ContractStatus::Checked.name()
-                } else {
-                    wodget::flow_contract::ContractStatus::NotRequested.name()
-                };
-                artifacts.write_to(&PathBuf::from(out))?;
-                for warning in artifacts.warnings { println!("warning: {warning}"); }
-                println!(
-                    "Compiled HTML/CSS/JS + SES + AST + typed IR into {out}; flow contract {}: {} ({} rules)",
-                    contract.identity(),
-                    status,
-                    contract.edges().len() + contract.restrictions().len()
-                );
+                    .map_err(report_contract_failure)?
             } else {
-                let artifacts=linked.compile_profile_at(&policy,command=="compile",profile, &application_base)?;
-                artifacts.write_to(&PathBuf::from(out))?;
-                for warning in artifacts.warnings { println!("warning: {warning}"); }
-                // These commands read no flow contract, so they check the empty one.
-                println!("Compiled HTML/CSS/JS + SES + AST + typed IR into {out}; flow contract {}: {}. No flow rule was checked",wodget::flow_contract::Contract::empty().identity(),wodget::flow_contract::ContractStatus::NotRequested.name());
-            }
+                linked.check_profile(&policy, profile)?
+            };
+            let artifacts = linked.emit_checked_at(&checked, command == "compile", &application_base);
+            artifacts.write_to(&PathBuf::from(out))?;
+            for warning in artifacts.warnings { println!("warning: {warning}"); }
+            println!(
+                "Compiled HTML/CSS/JS + SES + AST + typed IR into {out}; {}.",
+                contract_status(checked.flow_contract_identity(), checked.flow_contract())
+            );
         }
         [command, out, port] if command == "serve-crm" || command == "serve-fixtures" => server::serve_crm(PathBuf::from(out),port.parse()?)?,
         [command, out, port] if command == "serve" => server::serve(PathBuf::from(out),port.parse()?)?,
