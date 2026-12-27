@@ -87,7 +87,9 @@ fn real_wodget_apps_compile_to_wir_binary_ir_with_zero_actor_js() {
         assert!(
             matches!(
                 version,
-                wodget::wasm::WIR_VERSION | wodget::wasm::ir_encode::WIR_CAP_TABLE_VERSION
+                wodget::wasm::WIR_VERSION
+                    | wodget::wasm::ir_encode::WIR_CAP_TABLE_VERSION
+                    | wodget::wasm::ir_encode::WIR_LAYOUT_VERSION
             ),
             "{}: unexpected WIR version {version}",
             app.spec.id
