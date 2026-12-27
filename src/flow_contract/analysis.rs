@@ -377,7 +377,210 @@ type PathValidationKey = (usize, Vec<(u8, usize)>);
 /// validated, unseen-endpoint `walk_type_path` checks, `encode_path` /
 /// `decode_path` conversion, and `Seed` / `(NodeId, Vec<Seg>)` reconstruction
 /// are unproved C1 adapter logic tracked under `L-A2`.
-type ExpandedAllowOnly = (Vec<(NodeId, Vec<Seg>)>, Vec<Endpoint>);
+#[derive(Clone, Copy, Debug)]
+struct ExpansionBudget {
+    work_remaining: usize,
+    retained_probes_remaining: usize,
+}
+
+impl ExpansionBudget {
+    fn from_limits(limits: Limits) -> Self {
+        let work_cap = limits.solve_steps.min(crate::limits::flow_check_work());
+        let probe_cap = if limits.solve_steps == 0 {
+            0
+        } else {
+            (limits.solve_steps / 4).clamp(1, 262_144)
+        };
+        Self {
+            work_remaining: work_cap,
+            retained_probes_remaining: probe_cap,
+        }
+    }
+
+    fn charge_work(&mut self, units: usize) -> Result<(), Diagnostic> {
+        if units > self.work_remaining {
+            return Err(incomplete(
+                "allow_only restriction expansion exceeds its work budget",
+            ));
+        }
+        self.work_remaining -= units;
+        Ok(())
+    }
+
+    fn charge_probes(&mut self, count: usize) -> Result<(), Diagnostic> {
+        if count > self.retained_probes_remaining {
+            return Err(incomplete(
+                "allow_only restriction expansion exceeds its probe budget",
+            ));
+        }
+        self.retained_probes_remaining -= count;
+        Ok(())
+    }
+}
+
+/// Canonical hierarchical prefix trie over permitted capability field paths.
+/// A node with `allowed == true` subsumes all descendants (`children` is empty).
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct FieldTrie {
+    allowed: bool,
+    children: BTreeMap<Segment, FieldTrie>,
+}
+
+impl FieldTrie {
+    fn insert(&mut self, path: &[Segment]) {
+        if self.allowed {
+            return;
+        }
+        let Some((head, tail)) = path.split_first() else {
+            self.allowed = true;
+            self.children.clear();
+            return;
+        };
+        self.children.entry(head.clone()).or_default().insert(tail);
+    }
+
+    fn is_empty(&self) -> bool {
+        !self.allowed && self.children.is_empty()
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct CanonicalCapSelection {
+    whole: bool,
+    occurrence: bool,
+    fields: FieldTrie,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct CanonicalSelection {
+    allowed_effects: BTreeSet<HostEffect>,
+    allowed_caps: BTreeMap<usize, CanonicalCapSelection>,
+    explicit_effect_caps: BTreeSet<HostEffect>,
+}
+
+struct OutwardCapEntry {
+    name: String,
+    input_ty: usize,
+    selectable_effect: Option<HostEffect>,
+    request_nodes: Vec<NodeId>,
+    payload_nodes: Vec<NodeId>,
+    list_structure_nodes: Vec<NodeId>,
+    occurrence_nodes: Vec<NodeId>,
+}
+
+/// Immutable per-analysis outward-sink inventory, constructed lazily only when
+/// at least one `allow_only` restriction is present.
+struct OutwardSinkInventory {
+    caps: Vec<OutwardCapEntry>,
+    cap_index: BTreeMap<String, usize>,
+    effect_nodes: [Option<NodeId>; 5],
+    direct_effect_nodes: [Option<NodeId>; 5],
+}
+
+impl OutwardSinkInventory {
+    fn build(resolver: &Resolver<'_>, budget: &mut ExpansionBudget) -> Result<Self, Diagnostic> {
+        budget.charge_work(
+            resolver
+                .decl_index
+                .len()
+                .saturating_add(resolver.lowered.places.len())
+                .saturating_add(1),
+        )?;
+        let mut caps = Vec::new();
+        let mut cap_index = BTreeMap::new();
+        for (&name, &decl) in &resolver.decl_index {
+            if !resolver.is_outward_capability(name, decl) {
+                continue;
+            }
+            let selectable_effect = resolver.host_adapter(name).and_then(|adapter| {
+                match host_adapter_effect(adapter) {
+                    AdapterEffect::Selectable(effect) => Some(effect),
+                    _ => None,
+                }
+            });
+            let idx = caps.len();
+            cap_index.insert(name.to_owned(), idx);
+            caps.push(OutwardCapEntry {
+                name: name.to_owned(),
+                input_ty: decl.input_ty,
+                selectable_effect,
+                request_nodes: Vec::new(),
+                payload_nodes: Vec::new(),
+                list_structure_nodes: Vec::new(),
+                occurrence_nodes: Vec::new(),
+            });
+        }
+        let mut effect_nodes = [None; 5];
+        let mut direct_effect_nodes = [None; 5];
+        for (place, &node) in &resolver.lowered.places {
+            match place {
+                Place::Request { capability, .. } => {
+                    if let Some(&idx) = cap_index.get(capability.as_str()) {
+                        caps[idx].request_nodes.push(node);
+                    }
+                }
+                Place::RequestPayload { capability, .. } => {
+                    if let Some(&idx) = cap_index.get(capability.as_str()) {
+                        caps[idx].payload_nodes.push(node);
+                    }
+                }
+                Place::RequestListStructure { capability, .. } => {
+                    if let Some(&idx) = cap_index.get(capability.as_str()) {
+                        caps[idx].list_structure_nodes.push(node);
+                    }
+                }
+                Place::RequestOccurrence { capability, .. } => {
+                    if let Some(&idx) = cap_index.get(capability.as_str()) {
+                        caps[idx].occurrence_nodes.push(node);
+                    }
+                }
+                Place::Effect(effect) => {
+                    effect_nodes[Resolver::checked_effect_id(*effect)] = Some(node);
+                }
+                Place::DirectEffect(effect) => {
+                    direct_effect_nodes[Resolver::checked_effect_id(*effect)] = Some(node);
+                }
+                _ => {}
+            }
+        }
+        Ok(Self {
+            caps,
+            cap_index,
+            effect_nodes,
+            direct_effect_nodes,
+        })
+    }
+
+    fn describe_origin(&self, origin: &ProbeOrigin) -> String {
+        match origin {
+            ProbeOrigin::WholeCap(idx) => describe(&Endpoint::CapabilityArgument {
+                capability: self.caps[*idx].name.clone(),
+                field_path: Vec::new(),
+            }),
+            ProbeOrigin::CapOccurrence(idx) => describe(&Endpoint::CapabilityOccurrence {
+                capability: self.caps[*idx].name.clone(),
+            }),
+            ProbeOrigin::CapField(idx, field_path) => describe(&Endpoint::CapabilityArgument {
+                capability: self.caps[*idx].name.clone(),
+                field_path: field_path.clone(),
+            }),
+            ProbeOrigin::HostEffect(effect) => describe(&Endpoint::HostEffect { effect: *effect }),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum ProbeOrigin {
+    WholeCap(usize),
+    CapOccurrence(usize),
+    CapField(usize, Vec<Segment>),
+    HostEffect(HostEffect),
+}
+
+struct ExpansionPlan {
+    probes: Vec<(NodeId, Vec<Seg>)>,
+    origins: Vec<ProbeOrigin>,
+}
 
 struct Resolver<'a> {
     inputs: &'a Inputs<'a>,
@@ -828,25 +1031,23 @@ impl<'a> Resolver<'a> {
         }
     }
 
-    /// Computes the deterministic complement of `allowed` field paths within
-    /// `root_ty`, failing closed on any untraversable or unknown schema node.
+    /// Trie-guided deterministic complement traversal within `root_ty`.
+    /// Stops immediately when a subtree is permitted (`trie.allowed`), and
+    /// emits the broadest probe when an entire subtree is forbidden
+    /// (`trie.children.is_empty()`) without enumerating forbidden leaves.
     ///
-    /// Returns `(is_list_structure, path_segs, diagnostic_endpoint)`:
-    /// - At `Option` and `Union` containers whose container path is not itself
-    ///   allowed, emits a disjoint same-kind structural probe (`Variant("none")`
-    ///   or `Variant("$union_tag")`) on `RequestPayload` so option presence and
-    ///   union discriminant choice remain forbidden even when every inner
-    ///   payload/variant is allowed.
-    /// - At `List` containers whose container path is not itself allowed, emits
-    ///   a `RequestListStructure` probe (`is_list_structure = true`) at `prefix`
-    ///   so list cardinality / conditional filtering remains forbidden while
-    ///   fixed-length element flows (`[Each]`) are dropped by `Step::Whole`.
-    fn complement_paths(
+    /// At `Option`, `Union`, and `List` containers whose container path is not
+    /// itself allowed, emits disjoint structural guards (`Variant("none")`,
+    /// `Variant("$union_tag")`, `RequestListStructure`) so option presence,
+    /// union discriminant choice, and list cardinality/filtering remain
+    /// forbidden even when every inner payload/variant is allowed.
+    fn complement_trie(
         &self,
-        capability: &str,
+        cap_idx: usize,
         root_ty: usize,
-        allowed: &[&[Segment]],
-    ) -> Vec<(bool, Vec<Seg>, Endpoint)> {
+        trie: &FieldTrie,
+        budget: &mut ExpansionBudget,
+    ) -> Result<Vec<(bool, Vec<Seg>, ProbeOrigin)>, Diagnostic> {
         fn to_segs(path: &[Segment]) -> Vec<Seg> {
             path.iter()
                 .map(|seg| match seg {
@@ -858,68 +1059,58 @@ impl<'a> Resolver<'a> {
         }
         fn rec(
             resolver: &Resolver<'_>,
-            capability: &str,
+            cap_idx: usize,
             ty_id: usize,
+            trie: &FieldTrie,
             prefix: &mut Vec<Segment>,
-            allowed: &[&[Segment]],
-            out: &mut Vec<(bool, Vec<Seg>, Endpoint)>,
-        ) {
+            budget: &mut ExpansionBudget,
+            out: &mut Vec<(bool, Vec<Seg>, ProbeOrigin)>,
+        ) -> Result<(), Diagnostic> {
             use flow_lower_checked::resolve::CoreType;
-            if allowed.iter().any(|p| prefix.starts_with(p)) {
-                return;
+            budget.charge_work(1)?;
+            if trie.allowed {
+                return Ok(());
             }
-            let has_deeper = allowed
-                .iter()
-                .any(|p| p.len() > prefix.len() && p.starts_with(prefix));
-            if !has_deeper {
+            if trie.children.is_empty() {
                 out.push((
                     false,
                     to_segs(prefix),
-                    Endpoint::CapabilityArgument {
-                        capability: capability.to_owned(),
-                        field_path: prefix.clone(),
-                    },
+                    ProbeOrigin::CapField(cap_idx, prefix.clone()),
                 ));
-                return;
+                return Ok(());
             }
             let Some(ty) = resolver.type_table.types.get(ty_id) else {
                 out.push((
                     false,
                     to_segs(prefix),
-                    Endpoint::CapabilityArgument {
-                        capability: capability.to_owned(),
-                        field_path: prefix.clone(),
-                    },
+                    ProbeOrigin::CapField(cap_idx, prefix.clone()),
                 ));
-                return;
+                return Ok(());
             };
+            let empty_trie = FieldTrie::default();
             match ty {
                 CoreType::Record(fields) => {
                     if fields.is_empty() {
                         out.push((
                             false,
                             to_segs(prefix),
-                            Endpoint::CapabilityArgument {
-                                capability: capability.to_owned(),
-                                field_path: prefix.clone(),
-                            },
+                            ProbeOrigin::CapField(cap_idx, prefix.clone()),
                         ));
-                        return;
+                        return Ok(());
                     }
                     for &(fid, field_ty) in fields {
                         let Some(name) = resolver.id_to_seg_name.get(fid) else {
                             out.push((
                                 false,
                                 to_segs(prefix),
-                                Endpoint::CapabilityArgument {
-                                    capability: capability.to_owned(),
-                                    field_path: prefix.clone(),
-                                },
+                                ProbeOrigin::CapField(cap_idx, prefix.clone()),
                             ));
-                            return;
+                            return Ok(());
                         };
-                        prefix.push(Segment::Field(name.clone()));
-                        rec(resolver, capability, field_ty, prefix, allowed, out);
+                        let seg = Segment::Field(name.clone());
+                        let child_trie = trie.children.get(&seg).unwrap_or(&empty_trie);
+                        prefix.push(seg);
+                        rec(resolver, cap_idx, field_ty, child_trie, prefix, budget, out)?;
                         prefix.pop();
                     }
                 }
@@ -928,118 +1119,79 @@ impl<'a> Resolver<'a> {
                         out.push((
                             false,
                             to_segs(prefix),
-                            Endpoint::CapabilityArgument {
-                                capability: capability.to_owned(),
-                                field_path: prefix.clone(),
-                            },
+                            ProbeOrigin::CapField(cap_idx, prefix.clone()),
                         ));
-                        return;
+                        return Ok(());
                     }
-                    // Guard union discriminant choice whenever the union itself
-                    // is not allowed, even if every variant payload is allowed.
-                    // Uses `Seg::Variant("$union_tag")` (same kind as real
-                    // variants, distinct name) so `flow-kernel-checked`'s
-                    // `compatible` treats it as disjoint from every concrete
-                    // variant payload while matching whole-union facts at `prefix`.
                     let mut tag_probe = to_segs(prefix);
                     tag_probe.push(Seg::Variant("$union_tag".to_owned()));
                     out.push((
                         false,
                         tag_probe,
-                        Endpoint::CapabilityArgument {
-                            capability: capability.to_owned(),
-                            field_path: prefix.clone(),
-                        },
+                        ProbeOrigin::CapField(cap_idx, prefix.clone()),
                     ));
                     for &(vid, payload_ty) in variants {
                         let Some(name) = resolver.id_to_seg_name.get(vid) else {
                             out.push((
                                 false,
                                 to_segs(prefix),
-                                Endpoint::CapabilityArgument {
-                                    capability: capability.to_owned(),
-                                    field_path: prefix.clone(),
-                                },
+                                ProbeOrigin::CapField(cap_idx, prefix.clone()),
                             ));
-                            return;
+                            return Ok(());
                         };
-                        prefix.push(Segment::Variant(name.clone()));
-                        rec(resolver, capability, payload_ty, prefix, allowed, out);
+                        let seg = Segment::Variant(name.clone());
+                        let child_trie = trie.children.get(&seg).unwrap_or(&empty_trie);
+                        prefix.push(seg);
+                        rec(
+                            resolver, cap_idx, payload_ty, child_trie, prefix, budget, out,
+                        )?;
                         prefix.pop();
                     }
                 }
                 CoreType::Option(inner_ty) => {
-                    // Guard option presence (`some` vs `null`) whenever the
-                    // option itself is not allowed.
                     let mut none_probe = to_segs(prefix);
                     none_probe.push(Seg::Variant("none".to_owned()));
                     out.push((
                         false,
                         none_probe,
-                        Endpoint::CapabilityArgument {
-                            capability: capability.to_owned(),
-                            field_path: prefix.clone(),
-                        },
+                        ProbeOrigin::CapField(cap_idx, prefix.clone()),
                     ));
-                    prefix.push(Segment::Variant("some".to_owned()));
-                    rec(resolver, capability, *inner_ty, prefix, allowed, out);
+                    let seg = Segment::Variant("some".to_owned());
+                    let child_trie = trie.children.get(&seg).unwrap_or(&empty_trie);
+                    prefix.push(seg);
+                    rec(
+                        resolver, cap_idx, *inner_ty, child_trie, prefix, budget, out,
+                    )?;
                     prefix.pop();
                 }
                 CoreType::List(elem_ty) => {
-                    // Guard list cardinality / conditional filtering via the
-                    // `Step::Whole`-projected `RequestListStructure` place.
                     out.push((
                         true,
                         to_segs(prefix),
-                        Endpoint::CapabilityArgument {
-                            capability: capability.to_owned(),
-                            field_path: prefix.clone(),
-                        },
+                        ProbeOrigin::CapField(cap_idx, prefix.clone()),
                     ));
-                    prefix.push(Segment::Each);
-                    rec(resolver, capability, *elem_ty, prefix, allowed, out);
+                    let seg = Segment::Each;
+                    let child_trie = trie.children.get(&seg).unwrap_or(&empty_trie);
+                    prefix.push(seg);
+                    rec(resolver, cap_idx, *elem_ty, child_trie, prefix, budget, out)?;
                     prefix.pop();
                 }
                 CoreType::Prim => {
                     out.push((
                         false,
                         to_segs(prefix),
-                        Endpoint::CapabilityArgument {
-                            capability: capability.to_owned(),
-                            field_path: prefix.clone(),
-                        },
+                        ProbeOrigin::CapField(cap_idx, prefix.clone()),
                     ));
                 }
             }
+            Ok(())
         }
         let mut out = Vec::new();
         let mut prefix = Vec::new();
-        rec(self, capability, root_ty, &mut prefix, allowed, &mut out);
+        rec(self, cap_idx, root_ty, trie, &mut prefix, budget, &mut out)?;
         out.sort_by(|left, right| left.0.cmp(&right.0).then(left.1.cmp(&right.1)));
         out.dedup_by(|left, right| left.0 == right.0 && left.1 == right.1);
-        out
-    }
-
-    fn payload_nodes(&self, capability: &str) -> Vec<NodeId> {
-        self.lowered
-            .places
-            .iter()
-            .filter_map(|(place, &node)| match place {
-                Place::RequestPayload { capability: c, .. } if c == capability => Some(node),
-                _ => None,
-            })
-            .collect()
-    }
-
-    fn list_structure_nodes(&self, capability: &str) -> Vec<NodeId> {
-        self.lowered
-            .places
-            .iter()
-            .filter_map(|(place, &node)| match place {
-                Place::RequestListStructure { capability: c, .. } if c == capability => Some(node),
-                _ => None,
-            })
-            .collect()
+        Ok(out)
     }
 
     fn occurrence_nodes(&self, capability: &str) -> Vec<NodeId> {
@@ -1053,27 +1205,18 @@ impl<'a> Resolver<'a> {
             .collect()
     }
 
-    /// Lowers one resolved `allow_only` restriction into the complement set of
-    /// forbidden sink probes `(NodeId, Vec<Seg>)` and parallel sink endpoint
-    /// descriptions over the program's closed outward-sink universe.
-    ///
-    /// Monotonicity invariant: for any well-formed allow sets `A ⊆ B`,
-    /// `Permitted(A) ⊆ Permitted(B)` (equivalently `Forbidden(B) ⊆ Forbidden(A)`).
-    fn expand_allow_only(
-        &mut self,
+    /// Normalizes a resolved allow list into a canonical semantic selection
+    /// independent of ordering, node aliases, repeated refs, covered descendant
+    /// fields, and `Selectable(E)` capabilities already covered by `HostEffect(E)`.
+    fn canonicalize_allow_selection(
+        &self,
         contract: &Contract,
+        inventory: &OutwardSinkInventory,
         allow: &[String],
-    ) -> Result<ExpandedAllowOnly, Diagnostic> {
-        #[derive(Default)]
-        struct CapAllowance<'a> {
-            whole: bool,
-            occurrence: bool,
-            field_paths: Vec<&'a [Segment]>,
-        }
-
-        let mut allowed_effects: BTreeSet<HostEffect> = BTreeSet::new();
-        let mut allowed_caps: BTreeMap<&str, CapAllowance<'_>> = BTreeMap::new();
-        let mut explicit_effect_caps: BTreeSet<HostEffect> = BTreeSet::new();
+        budget: &mut ExpansionBudget,
+    ) -> Result<CanonicalSelection, Diagnostic> {
+        budget.charge_work(allow.len().saturating_add(1))?;
+        let mut selection = CanonicalSelection::default();
         for sink_id in allow {
             let Some(node) = contract.node(sink_id) else {
                 return Err(incomplete(
@@ -1082,34 +1225,34 @@ impl<'a> Resolver<'a> {
             };
             match &node.endpoint {
                 Endpoint::HostEffect { effect } => {
-                    allowed_effects.insert(*effect);
+                    selection.allowed_effects.insert(*effect);
                 }
                 Endpoint::CapabilityArgument {
                     capability,
                     field_path,
                 } => {
-                    let entry = allowed_caps.entry(capability.as_str()).or_default();
-                    if field_path.is_empty() {
-                        entry.whole = true;
-                        entry.occurrence = true;
-                    } else {
-                        entry.field_paths.push(field_path.as_slice());
-                    }
-                    if let Some(adapter) = self.host_adapter(capability)
-                        && let AdapterEffect::Selectable(effect) = host_adapter_effect(adapter)
-                    {
-                        explicit_effect_caps.insert(effect);
+                    budget.charge_work(field_path.len())?;
+                    if let Some(&idx) = inventory.cap_index.get(capability.as_str()) {
+                        let entry = selection.allowed_caps.entry(idx).or_default();
+                        if field_path.is_empty() {
+                            entry.whole = true;
+                            entry.occurrence = true;
+                            entry.fields = FieldTrie::default();
+                        } else if !entry.whole {
+                            entry.fields.insert(field_path);
+                        }
+                        if let Some(effect) = inventory.caps[idx].selectable_effect {
+                            selection.explicit_effect_caps.insert(effect);
+                        }
                     }
                 }
                 Endpoint::CapabilityOccurrence { capability } => {
-                    allowed_caps
-                        .entry(capability.as_str())
-                        .or_default()
-                        .occurrence = true;
-                    if let Some(adapter) = self.host_adapter(capability)
-                        && let AdapterEffect::Selectable(effect) = host_adapter_effect(adapter)
-                    {
-                        explicit_effect_caps.insert(effect);
+                    if let Some(&idx) = inventory.cap_index.get(capability.as_str()) {
+                        let entry = selection.allowed_caps.entry(idx).or_default();
+                        entry.occurrence = true;
+                        if let Some(effect) = inventory.caps[idx].selectable_effect {
+                            selection.explicit_effect_caps.insert(effect);
+                        }
                     }
                 }
                 _ => {
@@ -1119,76 +1262,84 @@ impl<'a> Resolver<'a> {
                 }
             }
         }
+        // Canonical pruning: drop capabilities and explicit-effect markers
+        // already subsumed by an allowed whole HostEffect so `[HostEffect(E)]`
+        // and `[HostEffect(E), cap_of_E]` share the exact same canonical plan.
+        selection
+            .explicit_effect_caps
+            .retain(|effect| !selection.allowed_effects.contains(effect));
+        selection.allowed_caps.retain(|&idx, _| {
+            inventory.caps[idx]
+                .selectable_effect
+                .is_none_or(|effect| !selection.allowed_effects.contains(&effect))
+        });
+        Ok(selection)
+    }
 
-        let outward_caps: Vec<(String, DeclInfo)> = self
-            .decl_index
-            .iter()
-            .filter(|&(&name, &decl)| self.is_outward_capability(name, decl))
-            .map(|(&name, &decl)| (name.to_owned(), decl))
-            .collect();
-
+    /// Lowers one canonical `allow_only` selection into an immutable shared
+    /// [`ExpansionPlan`] over `inventory`, enforcing checked work and probe
+    /// budgets before allocations.
+    fn build_expansion_plan(
+        &self,
+        inventory: &OutwardSinkInventory,
+        selection: &CanonicalSelection,
+        budget: &mut ExpansionBudget,
+    ) -> Result<ExpansionPlan, Diagnostic> {
+        budget.charge_work(inventory.caps.len().saturating_add(HostEffect::ALL.len()))?;
         let mut seen: BTreeSet<(NodeId, Vec<Seg>)> = BTreeSet::new();
         let mut probes: Vec<(NodeId, Vec<Seg>)> = Vec::new();
-        let mut endpoints: Vec<Endpoint> = Vec::new();
-        let mut push_probe = |probe: (NodeId, Vec<Seg>), endpoint: Endpoint| {
+        let mut origins: Vec<ProbeOrigin> = Vec::new();
+        let mut push_probe = |probe: (NodeId, Vec<Seg>),
+                              origin: ProbeOrigin,
+                              budget: &mut ExpansionBudget|
+         -> Result<(), Diagnostic> {
             if seen.insert(probe.clone()) {
+                budget.charge_probes(1)?;
                 probes.push(probe);
-                endpoints.push(endpoint);
+                origins.push(origin);
             }
+            Ok(())
         };
 
-        let mut forbidden_endpoints: Vec<Endpoint> = Vec::new();
-        for (cap_name, decl) in outward_caps {
-            if let Some(adapter) = self.host_adapter(&cap_name)
-                && let AdapterEffect::Selectable(effect) = host_adapter_effect(adapter)
-                && allowed_effects.contains(&effect)
+        for (cap_idx, cap) in inventory.caps.iter().enumerate() {
+            if cap
+                .selectable_effect
+                .is_some_and(|effect| selection.allowed_effects.contains(&effect))
             {
                 continue;
             }
-            match allowed_caps.get(cap_name.as_str()) {
+            match selection.allowed_caps.get(&cap_idx) {
                 None => {
-                    forbidden_endpoints.push(Endpoint::CapabilityArgument {
-                        capability: cap_name,
-                        field_path: Vec::new(),
-                    });
+                    for &node in &cap.request_nodes {
+                        push_probe((node, Vec::new()), ProbeOrigin::WholeCap(cap_idx), budget)?;
+                    }
                 }
                 Some(allowance) if allowance.whole => {}
                 Some(allowance) => {
-                    // Occurrence remains forbidden unless explicitly authorized
-                    // by whole-capability or `capability_occurrence`.
                     if !allowance.occurrence {
-                        let occ_endpoint = Endpoint::CapabilityOccurrence {
-                            capability: cap_name.clone(),
-                        };
-                        for node in self.occurrence_nodes(&cap_name) {
-                            push_probe((node, Vec::new()), occ_endpoint.clone());
+                        for &node in &cap.occurrence_nodes {
+                            push_probe(
+                                (node, Vec::new()),
+                                ProbeOrigin::CapOccurrence(cap_idx),
+                                budget,
+                            )?;
                         }
                     }
-                    // Payload complement probes target `RequestPayload` directly
-                    // so authorized occurrence control never falsely triggers
-                    // payload violations, and unconditional conditional payload
-                    // computation on an allowed field never triggers occurrence.
-                    let payload_nodes = self.payload_nodes(&cap_name);
-                    if allowance.field_paths.is_empty() {
-                        let payload_endpoint = Endpoint::CapabilityArgument {
-                            capability: cap_name.clone(),
-                            field_path: Vec::new(),
-                        };
-                        for node in payload_nodes {
-                            push_probe((node, Vec::new()), payload_endpoint.clone());
+                    if allowance.fields.is_empty() {
+                        for &node in &cap.payload_nodes {
+                            push_probe((node, Vec::new()), ProbeOrigin::WholeCap(cap_idx), budget)?;
                         }
                     } else {
-                        let list_nodes = self.list_structure_nodes(&cap_name);
-                        for (is_list_structure, comp_segs, comp_endpoint) in
-                            self.complement_paths(&cap_name, decl.input_ty, &allowance.field_paths)
+                        for (is_list_structure, comp_segs, origin) in
+                            self.complement_trie(cap_idx, cap.input_ty, &allowance.fields, budget)?
                         {
                             let target_nodes = if is_list_structure {
-                                &list_nodes
+                                &cap.list_structure_nodes
                             } else {
-                                &payload_nodes
+                                &cap.payload_nodes
                             };
                             for &node in target_nodes {
-                                push_probe((node, comp_segs.clone()), comp_endpoint.clone());
+                                push_probe((node, comp_segs.clone()), origin.clone(), budget)?;
                             }
                         }
                     }
@@ -1196,39 +1347,22 @@ impl<'a> Resolver<'a> {
             }
         }
 
-        let mut direct_effect_probes: Vec<HostEffect> = Vec::new();
         for &effect in HostEffect::ALL {
-            if !allowed_effects.contains(&effect) {
-                if explicit_effect_caps.contains(&effect) {
-                    direct_effect_probes.push(effect);
-                } else {
-                    forbidden_endpoints.push(Endpoint::HostEffect { effect });
-                }
+            if selection.allowed_effects.contains(&effect) {
+                continue;
+            }
+            let effect_id = Self::checked_effect_id(effect);
+            let node = if selection.explicit_effect_caps.contains(&effect) {
+                inventory.direct_effect_nodes[effect_id]
+            } else {
+                inventory.effect_nodes[effect_id]
+            };
+            if let Some(node) = node {
+                push_probe((node, Vec::new()), ProbeOrigin::HostEffect(effect), budget)?;
             }
         }
 
-        for endpoint in forbidden_endpoints {
-            match self.resolve(&endpoint) {
-                Ok(Target::Sink {
-                    probes: resolved_probes,
-                }) => {
-                    for probe in resolved_probes {
-                        push_probe(probe, endpoint.clone());
-                    }
-                }
-                _ => {
-                    return Err(incomplete(
-                        "an expanded allow_only sink failed to resolve against the program",
-                    ));
-                }
-            }
-        }
-        for effect in direct_effect_probes {
-            if let Some(&node) = self.lowered.places.get(&Place::DirectEffect(effect)) {
-                push_probe((node, Vec::new()), Endpoint::HostEffect { effect });
-            }
-        }
-        Ok((probes, endpoints))
+        Ok(ExpansionPlan { probes, origins })
     }
 
     fn resolve(&mut self, endpoint: &Endpoint) -> Result<Target, UnresolvedReason> {
@@ -1859,13 +1993,32 @@ fn decide_recorded(
     let mut verdicts = vec![Verdict::Passed; asked.len()];
     // One source at a time: its solution is dropped before the next is
     // computed, so the facts held at once are those of one source and of
-    // the untraced values.
+    // the untraced values. Within one source, rules that share an identical
+    // probe slice and unseen state share one verified query batch.
     for (seeds, (roots, uses)) in &sources {
         let mut source = engine.solved(seeds, &roots.iter().copied().collect::<Vec<_>>())?;
-        // The untrusted arrivals behind each verdict, rechecked below.
-        let mut claims: Vec<[Option<Arrival>; 3]> = Vec::with_capacity(uses.len());
-        for index in uses {
-            let rule = &asked[*index];
+        let mut unique_groups: Vec<(usize, Vec<usize>)> = Vec::new();
+        let mut group_by_key: BTreeMap<(usize, usize, bool), usize> = BTreeMap::new();
+        for &index in uses {
+            let rule = &asked[index];
+            let key = (
+                rule.probes.as_ptr() as usize,
+                rule.probes.len(),
+                rule.unseen.is_some(),
+            );
+            if let Some(&slot) = group_by_key.get(&key) {
+                unique_groups[slot].1.push(index);
+            } else {
+                let slot = unique_groups.len();
+                group_by_key.insert(key, slot);
+                unique_groups.push((index, vec![index]));
+            }
+        }
+        // The untrusted arrivals behind each unique query group, rechecked below.
+        let mut claims: Vec<[Option<Arrival>; 3]> = Vec::with_capacity(unique_groups.len());
+        let mut group_verdicts: Vec<Verdict> = Vec::with_capacity(unique_groups.len());
+        for (rep, members) in &unique_groups {
+            let rule = &asked[*rep];
             let sink = arrival(
                 lowered,
                 &mut source,
@@ -1915,17 +2068,25 @@ fn decide_recorded(
             } else {
                 (Verdict::Passed, [None, None, None])
             };
-            verdicts[*index] = verdict;
+            for &member in members {
+                verdicts[member] = match &verdict {
+                    Verdict::Unseen(fallback) => {
+                        Verdict::Unseen(asked[member].unseen.unwrap_or(*fallback))
+                    }
+                    other => other.clone(),
+                };
+            }
+            group_verdicts.push(verdict);
             claims.push(found);
         }
         // FG-05: every verdict must be the verified composed decision over
         // the real sink roots, with each claimed arrival rechecked.
-        let asks: Vec<RuleAsk<'_>> = uses
+        let asks: Vec<RuleAsk<'_>> = unique_groups
             .iter()
             .zip(&claims)
-            .map(|(index, [sink, lost, unknown])| RuleAsk {
-                probes: asked[*index].probes,
-                unseen: asked[*index].unseen.is_some(),
+            .map(|((rep, _), [sink, lost, unknown])| RuleAsk {
+                probes: asked[*rep].probes,
+                unseen: asked[*rep].unseen.is_some(),
                 sink: sink.as_ref(),
                 lost: lost.as_ref(),
                 unknown: unknown.as_ref(),
@@ -1938,11 +2099,11 @@ fn decide_recorded(
             &asks,
         )
         .ok_or_else(|| incomplete("the rule decision did not check"))?;
-        if checked.len() != uses.len()
-            || uses
+        if checked.len() != unique_groups.len()
+            || group_verdicts
                 .iter()
                 .zip(checked)
-                .any(|(index, decided)| !verdicts[*index].agrees(decided))
+                .any(|(verdict, decided)| !verdict.agrees(decided))
         {
             return Err(incomplete("the rule decision did not check"));
         }
@@ -2191,18 +2352,7 @@ pub fn analyse(inputs: &Inputs<'_>, limits: Limits) -> Result<Report, Diagnostic
 
     enum PreparedProbes<'a> {
         Borrowed(&'a [(NodeId, Vec<Seg>)]),
-        Expanded {
-            probes: Vec<(NodeId, Vec<Seg>)>,
-            endpoints: Vec<Endpoint>,
-        },
-    }
-    impl<'a> PreparedProbes<'a> {
-        fn as_slice(&self) -> &[(NodeId, Vec<Seg>)] {
-            match self {
-                Self::Borrowed(probes) => probes,
-                Self::Expanded { probes, .. } => probes,
-            }
-        }
+        Plan(usize),
     }
 
     struct PreparedRule<'a> {
@@ -2211,6 +2361,13 @@ pub fn analyse(inputs: &Inputs<'_>, limits: Limits) -> Result<Report, Diagnostic
         unseen: Option<Span>,
         probes: PreparedProbes<'a>,
     }
+
+    // Lazily build the immutable outward-sink inventory and canonical plan
+    // cache ONLY when at least one `allow_only` restriction is present.
+    let mut expansion_budget = ExpansionBudget::from_limits(limits);
+    let mut outward_inventory: Option<OutwardSinkInventory> = None;
+    let mut plan_cache: BTreeMap<CanonicalSelection, usize> = BTreeMap::new();
+    let mut plans: Vec<ExpansionPlan> = Vec::new();
 
     // The rules that can be decided, each with its place in the sorted rule list.
     let mut prepared: Vec<PreparedRule<'_>> = Vec::new();
@@ -2288,15 +2445,41 @@ pub fn analyse(inputs: &Inputs<'_>, limits: Limits) -> Result<Report, Diagnostic
                     rules[index].status = RuleStatus::Unresolved;
                     continue;
                 }
-                let (probes, endpoints) =
-                    resolver.expand_allow_only(contract, restriction.allow)?;
+                let inventory = match outward_inventory.as_ref() {
+                    Some(inv) => inv,
+                    None => {
+                        let inv = OutwardSinkInventory::build(&resolver, &mut expansion_budget)?;
+                        outward_inventory.insert(inv)
+                    }
+                };
+                let selection = resolver.canonicalize_allow_selection(
+                    contract,
+                    inventory,
+                    restriction.allow,
+                    &mut expansion_budget,
+                )?;
+                let plan_id = if let Some(&existing) = plan_cache.get(&selection) {
+                    existing
+                } else {
+                    let plan = resolver.build_expansion_plan(
+                        inventory,
+                        &selection,
+                        &mut expansion_budget,
+                    )?;
+                    let id = plans.len();
+                    plans.push(plan);
+                    plan_cache.insert(selection, id);
+                    id
+                };
                 #[cfg(feature = "release-evidence")]
                 if inputs.capture.is_some() {
+                    let plan = &plans[plan_id];
                     restriction_expansions.push(super::evidence::RestrictionExpansion {
                         id: restriction.id.to_owned(),
                         from: restriction.from.to_owned(),
                         allow: restriction.allow.to_vec(),
-                        forbidden_probes: probes
+                        forbidden_probes: plan
+                            .probes
                             .iter()
                             .map(|(node, path)| super::evidence::Probe {
                                 node: *node,
@@ -2309,7 +2492,7 @@ pub fn analyse(inputs: &Inputs<'_>, limits: Limits) -> Result<Report, Diagnostic
                     index,
                     seeds,
                     unseen: *unseen,
-                    probes: PreparedProbes::Expanded { probes, endpoints },
+                    probes: PreparedProbes::Plan(plan_id),
                 });
             }
         }
@@ -2330,7 +2513,10 @@ pub fn analyse(inputs: &Inputs<'_>, limits: Limits) -> Result<Report, Diagnostic
         .map(|item| Asked {
             seeds: item.seeds,
             unseen: item.unseen,
-            probes: item.probes.as_slice(),
+            probes: match item.probes {
+                PreparedProbes::Borrowed(probes) => probes,
+                PreparedProbes::Plan(plan_id) => plans[plan_id].probes.as_slice(),
+            },
         })
         .collect();
 
@@ -2383,12 +2569,13 @@ pub fn analyse(inputs: &Inputs<'_>, limits: Limits) -> Result<Report, Diagnostic
                         )
                     }
                     RuleRef::AllowOnly(restriction) => {
-                        let sink_desc = match &item.probes {
-                            PreparedProbes::Expanded { endpoints, .. } => endpoints
+                        let sink_desc = match (&item.probes, outward_inventory.as_ref()) {
+                            (PreparedProbes::Plan(plan_id), Some(inv)) => plans[*plan_id]
+                                .origins
                                 .get(*probe)
-                                .map(describe)
+                                .map(|origin| inv.describe_origin(origin))
                                 .unwrap_or_else(|| "outward sink".to_owned()),
-                            PreparedProbes::Borrowed(_) => "outward sink".to_owned(),
+                            _ => "outward sink".to_owned(),
                         };
                         format!(
                             "flow contract rule {} is violated: {} ({}) reaches disallowed sink {} through a {} dependency",

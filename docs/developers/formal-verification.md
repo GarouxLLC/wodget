@@ -86,7 +86,7 @@ assumption ledgers under [`verification/`](../../verification/README.md):
 
 | Milestone | Planned verification work |
 | --- | --- |
-| **Stage 6** | Close the production correspondence gap for `FL-01`, `FL-02`, and `FS-01` (either executing verified lowering directly in production or checking explicit graph correspondence), and verify transactional actor-VM state/relay semantics across action/await boundaries. |
+| **Stage 6** | Close the production correspondence gap for `FL-01`, `FL-02`, and `FS-01` (either executing verified lowering directly in production or checking explicit graph correspondence), verify transactional actor-VM state/relay semantics across action/await boundaries, and discharge prospective `allow_only` formal obligations (monotonicity `A ⊆ B => Forbidden(B) ⊆ Forbidden(A)`, closed outward-sink complement soundness including `DirectEffect` and `RequestOccurrence`/`RequestPayload`/`RequestListStructure` separation, and canonical selection equivalence). |
 | **Stage 7** | Extend flow and isolation assurance to full AOT-compiled per-actor WebAssembly modules and end-to-end SSR/hydration boundary correspondence (still keeping browser, WASM engine, Rust-to-WASM compiler, and thin host shell as explicit premises `W-A1..W-A5`). |
 
 ---

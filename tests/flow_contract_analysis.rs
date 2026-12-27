@@ -6212,3 +6212,183 @@ fn allow_only_occurrence_control_separation_structural_guards_and_grouped_source
         err.diagnostic.message
     );
 }
+
+#[test]
+fn allow_only_exhaustive_monotonicity_permutation_parity_and_budget_exhaustion() {
+    let pol: Policy = serde_json::from_value(json!({
+        "schema_version": 3,
+        "data": {
+            "vault": {"fields": {"v": "text"}}
+        },
+        "capabilities": {
+            "save_vault": {"store": "vault", "field": "v"}
+        },
+        "records": {
+            "Empty": {},
+            "Opened": {},
+            "Claim": {"ssn": "text", "notes": "text"}
+        },
+        "actors": {
+            "Portal": {"reads": [], "uses": ["open_ext", "open_other", "submit_claim", "save_vault"]}
+        },
+        "operations": {
+            "open_ext": {"kind": "mutation", "input": "text", "output": {"record": "Opened"}, "binding": "open_ext"},
+            "open_other": {"kind": "mutation", "input": "text", "output": {"record": "Opened"}, "binding": "open_other"},
+            "submit_claim": {"kind": "mutation", "input": {"record": "Claim"}, "output": {"record": "Empty"}, "binding": "submit_claim"}
+        },
+        "providers": {
+            "open_ext": {"transport": "host", "adapter": "external_open", "configuration": {"hosts": ["a.test"]}},
+            "open_other": {"transport": "host", "adapter": "external_open", "configuration": {"hosts": ["b.test"]}},
+            "submit_claim": {"transport": "json", "path": "/api/claim"}
+        }
+    }))
+    .unwrap();
+
+    // 5 distinct probe programs covering each axis of the 5-sink universe:
+    let make_prog = |body: &str, extra_view: &str| {
+        parser::parse(&format!(
+            r#"app "Mono" {{
+                layout workspace;
+                record Empty {{}}
+                record Opened {{}}
+                record Claim {{ ssn: text; notes: text; }}
+                data vault {{ v: text = ""; }}
+                capability save_vault writes vault.v;
+                capability open_ext mutation(text) -> Opened;
+                capability open_other mutation(text) -> Opened;
+                capability submit_claim mutation(Claim) -> Empty;
+                actor Portal {{
+                    uses open_ext, open_other, submit_claim, save_vault;
+                    state ssn: text = "";
+                    action run() {{ {body} }}
+                    view {{
+                        <input type="text" input="ssn" bind:value={{ssn}}>
+                        {extra_view}
+                        <button on:click={{run()}}>Run</button>
+                    }}
+                }}
+            }}"#
+        ))
+        .unwrap()
+    };
+    let progs = [
+        make_prog(r#"let _r = await open_ext(ssn);"#, ""),
+        make_prog(r#"let _r = await open_other(ssn);"#, ""),
+        make_prog("", r#"<a external:open_ext={ssn}>Link</a>"#),
+        make_prog(
+            r#"let _r = await submit_claim(Claim { ssn: ssn, notes: "c" });"#,
+            "",
+        ),
+        make_prog(
+            r#"if (ssn == "1") { let _r = await submit_claim(Claim { ssn: "c", notes: "c" }); }"#,
+            "",
+        ),
+    ];
+
+    let sink_ids = ["s_ext", "s_other", "s_eff", "s_ssn", "s_occ"];
+    let nodes = json!([
+        {"id": "src", "kind": "source", "endpoint": {"kind": "user_input", "input": "actor:Portal/ssn", "field_path": []}},
+        {"id": "s_ext", "kind": "sink", "endpoint": {"kind": "capability_argument", "capability": "open_ext", "field_path": []}},
+        {"id": "s_ext_alias", "kind": "sink", "endpoint": {"kind": "capability_argument", "capability": "open_ext", "field_path": []}},
+        {"id": "s_other", "kind": "sink", "endpoint": {"kind": "capability_argument", "capability": "open_other", "field_path": []}},
+        {"id": "s_eff", "kind": "sink", "endpoint": {"kind": "host_effect", "effect": "external_open", "field_path": []}},
+        {"id": "s_ssn", "kind": "sink", "endpoint": {"kind": "capability_argument", "capability": "submit_claim", "field_path": ["ssn"]}},
+        {"id": "s_occ", "kind": "sink", "endpoint": {"kind": "capability_occurrence", "capability": "submit_claim"}},
+        {"id": "s_claim_all", "kind": "sink", "endpoint": {"kind": "capability_argument", "capability": "submit_claim", "field_path": []}}
+    ]);
+
+    // Exhaustively evaluate all 2^5 = 32 subsets over all 5 programs and assert
+    // monotonicity: for every A ⊆ B, Permitted(A) ⊆ Permitted(B).
+    let mut outcomes = [[false; 5]; 32];
+    for (mask, outcome_row) in outcomes.iter_mut().enumerate() {
+        let allow: Vec<&str> = (0..5)
+            .filter(|b| (mask & (1 << b)) != 0)
+            .map(|b| sink_ids[b])
+            .collect();
+        let c = Contract::from_boundary(Some(
+            &json!({
+                "schema_version": 2,
+                "nodes": nodes,
+                "edges": [],
+                "restrictions": [{"id": "r", "from": "src", "allow": allow, "label": "allow_only"}]
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        for (slot, prog) in outcome_row.iter_mut().zip(&progs) {
+            *slot = check::check_profile_with_contract(
+                prog,
+                &pol,
+                Profile::Uix1,
+                ContractOptions::new(&c),
+            )
+            .is_ok();
+        }
+    }
+    for (a, row_a) in outcomes.iter().enumerate() {
+        for (b, row_b) in outcomes.iter().enumerate() {
+            if (a & b) == a {
+                for (p_idx, (&perm_a, &perm_b)) in row_a.iter().zip(row_b).enumerate() {
+                    assert!(
+                        !perm_a || perm_b,
+                        "monotonicity violated: mask {a:#07b} permitted prog {p_idx}, but superset {b:#07b} rejected it"
+                    );
+                }
+            }
+        }
+    }
+
+    // Permutation, alias, and subsumption parity: [s_eff, s_ext_alias, s_claim_all, s_ssn, s_occ]
+    // must behave identically to [s_claim_all, s_eff] (and deduplicate into one canonical plan).
+    let c_min = Contract::from_boundary(Some(
+        &json!({
+            "schema_version": 2,
+            "nodes": nodes,
+            "edges": [],
+            "restrictions": [{"id": "r", "from": "src", "allow": ["s_claim_all", "s_eff"], "label": "allow_only"}]
+        })
+        .to_string(),
+    ))
+    .unwrap();
+    let c_redundant = Contract::from_boundary(Some(
+        &json!({
+            "schema_version": 2,
+            "nodes": nodes,
+            "edges": [],
+            "restrictions": [
+                {"id": "r1", "from": "src", "allow": ["s_occ", "s_ssn", "s_ext_alias", "s_eff", "s_claim_all"], "label": "allow_only"},
+                {"id": "r2", "from": "src", "allow": ["s_eff", "s_claim_all"], "label": "allow_only"}
+            ]
+        })
+        .to_string(),
+    ))
+    .unwrap();
+    for prog in &progs {
+        let r_min = check::check_profile_with_contract(
+            prog,
+            &pol,
+            Profile::Uix1,
+            ContractOptions::new(&c_min),
+        );
+        let r_red = check::check_profile_with_contract(
+            prog,
+            &pol,
+            Profile::Uix1,
+            ContractOptions::new(&c_redundant),
+        );
+        assert_eq!(r_min.is_ok(), r_red.is_ok());
+    }
+
+    // Tight solve_steps budget must fail closed with FLOW_CONTRACT_INCOMPLETE during expansion.
+    let tight = ContractOptions {
+        contract: &c_min,
+        limits: Limits {
+            graph_edges: 4096,
+            solve_steps: 2,
+        },
+    };
+    let err = check::check_profile_with_contract(&progs[0], &pol, Profile::Uix1, tight)
+        .err()
+        .expect("tiny expansion budget must fail closed");
+    assert_eq!(err.diagnostic.code, "FLOW_CONTRACT_INCOMPLETE");
+}

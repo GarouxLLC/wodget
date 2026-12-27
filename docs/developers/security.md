@@ -183,24 +183,35 @@ In `schema_version: 1`, `edges` each join one source to one sink with the label
 
 In `schema_version: 2`, a contract may combine `edges` (`forbid`) with positive
 confinement rules in `restrictions` (`label: "allow_only"`): each restriction
-names one `from` source node and a list `allow` of `0..N` permitted sink node
-IDs (including `allow: []` to block every outward sink while still permitting
-local state and rendering). The compiler lowers each `allow_only` restriction
-deterministically against the program's closed outward-sink universe—every
-`store_write` port, every non-host and outward-effect capability request port
-per `vocabulary::host_adapter_effect` (excluding `NoOutwardEffect` host adapters
-such as `focus`, `scroll_to`, `canvas_*`, `force_graph`, `tile_map`, `timer_*`,
-`shortcut`, `visibility`, `session_info`, `relative_clock`, `preference_read`,
-`history_watch`, `document_*`, and `editor_*`), field-level complements within
-structured capability input types (so allowing `submit_claim.request.ssn` still
-forbids `submit_claim.request.notes` and every other capability), and every
-compiler-owned `HostEffect`—and feeds the complement forbidden-sink probes
-directly through the same Verus-verified `flow-kernel-checked` (`FG-01..07`)
-checker and `FG-05` witness/exclusion replay. Adding a new outbound capability or
-store write to a policy therefore fails closed under `allow_only` without
-editing the contract. Any unresolved source or allowed sink fails closed as
-`unresolved`. The frozen v1 names and shapes are in
-[flow-contract-v1](../flow-contract-v1.md).
+names one `from` source node (or a non-empty array of distinct source node IDs,
+evaluated independently without merging taint provenance) and either an inline
+`allow` list or an `allow_ref` referencing a declared top-level `allow_lists`
+entry of `0..N` permitted sink node IDs (including `allow: []` to block every
+outward sink while still permitting local state and rendering). Whole-capability
+allowances (`capability_argument` with `field_path: []`) authorize both payload
+and occurrence; field-level allowances authorize only that payload subtree and
+keep invocation occurrence (`capability_occurrence`), option presence, union
+discriminant, and list cardinality forbidden unless explicitly authorized.
+Allow-list semantics are strictly monotonic (`A ⊆ B` implies `Permitted(A) ⊆
+Permitted(B)`): allowing a specific `Selectable` host adapter permits that
+capability while still forbidding sibling adapters and direct DOM host effects
+(e.g. `<a external:...>`), whereas allowing the broader `host_effect` permits
+all deliveries of that effect. The compiler normalizes and caches each
+`allow_only` selection over a lazy outward-sink inventory with checked work and
+probe budgets, lowering it deterministically against the program's closed
+outward-sink universe—every `store_write` port, every non-host and
+outward-effect capability request port per `vocabulary::host_adapter_effect`
+(excluding `NoOutwardEffect` host adapters such as `focus`, `scroll_to`,
+`canvas_*`, `force_graph`, `tile_map`, `timer_*`, `shortcut`, `visibility`,
+`session_info`, `relative_clock`, `preference_read`, `history_watch`,
+`document_*`, and `editor_*`), field-level complements within structured
+capability input types, and every compiler-owned `HostEffect`—and feeds the
+complement forbidden-sink probes directly through the same Verus-verified
+`flow-kernel-checked` (`FG-01..07`) checker and `FG-05` witness/exclusion
+replay. Adding a new outbound capability or store write to a policy therefore
+fails closed under `allow_only` without editing the contract. Any unresolved
+source or allowed sink fails closed as `unresolved`. The frozen v1 names and
+shapes are in [flow-contract-v1](../flow-contract-v1.md).
 
 Selecting a value as a source does not encrypt it or hide it from the trusted
 page host or from the person looking at a view that shows it. Rendering is not a
