@@ -15,12 +15,12 @@ pub fn compile_policy(
     let sources = BTreeMap::from([
         ("examples/ui-notices/app.wodget".into(), source.into()),
         (
-            "libraries/ui/notices.ifc".into(),
-            include_str!("../../libraries/ui/notices.ifc").into(),
+            "libraries/ui/notices.wodget".into(),
+            include_str!("../../libraries/ui/notices.wodget").into(),
         ),
         (
-            "libraries/ui/countdown.ifc".into(),
-            include_str!("../../libraries/ui/countdown.ifc").into(),
+            "libraries/ui/countdown.wodget".into(),
+            include_str!("../../libraries/ui/countdown.wodget").into(),
         ),
     ]);
     let linked = modules::link("examples/ui-notices/app.wodget", &sources)?;

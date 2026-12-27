@@ -1,0 +1,339 @@
+module {
+  type Pressed = enum {
+    values: ["true", "false"];
+  };
+  record CalendarCell {
+    key: text;
+    iso: text;
+    day_label: text;
+    in_month: bool;
+    is_today: bool;
+    is_selected: bool;
+    is_disabled: bool;
+  }
+  fn imod(a: number, b: number) -> number = a - floor(a / b) * b;
+  fn is_leap(y: number) -> bool = imod(y, 4) == 0 && (imod(y, 100) != 0 || imod(y, 400) == 0);
+  fn days_in_month(y: number, m: number) -> number = if m == 2 then(if is_leap(y) then 29 else 28) else if m == 4 || m == 6 || m == 9 || m == 11 then 30 else 31;
+  fn month_name(m: number) -> text = if m == 1 then "January" else if m == 2 then "February" else if m == 3 then "March" else if m == 4 then "April" else if m == 5 then "May" else if m == 6 then "June" else if m == 7 then "July" else if m == 8 then "August" else if m == 9 then "September" else if m == 10 then "October" else if m == 11 then "November" else "December";
+  fn month_offset(m: number) -> number = if m == 1 then 0 else if m == 2 then 3 else if m == 3 then 2 else if m == 4 then 5 else if m == 5 then 0 else if m == 6 then 3 else if m == 7 then 5 else if m == 8 then 1 else if m == 9 then 4 else if m == 10 then 6 else if m == 11 then 2 else 4;
+  fn first_weekday(y: number, m: number) -> number = imod((if m < 3 then y - 1 else y) + floor((if m < 3 then y - 1 else y) / 4) - floor((if m < 3 then y - 1 else y) / 100) + floor((if m < 3 then y - 1 else y) / 400) + month_offset(m) + 1, 7);
+  fn pad2(n: number) -> text = if n < 10 then "0" + text(n) else text(n);
+  fn format_iso(y: number, m: number, d: number) -> text = text(y) + "-" + pad2(m) + "-" + pad2(d);
+  fn prev_year(y: number, m: number) -> number = if m == 1 then y - 1 else y;
+  fn prev_month(m: number) -> number = if m == 1 then 12 else m - 1;
+  fn next_year(y: number, m: number) -> number = if m == 12 then y + 1 else y;
+  fn next_month(m: number) -> number = if m == 12 then 1 else m + 1;
+  fn date_num(y: number, m: number, d: number) -> number = y * 10000 + m * 100 + d;
+  fn day_out_of_bounds(code: number, min_code: option<number>, max_code: option<number>) -> bool = (has_value(min_code) && code < value_or(min_code, 0)) || (has_value(max_code) && code > value_or(max_code, 99999999));
+  fn build_cell(slot: number, y: number, m: number, lead: number, dim: number, prev_dim: number, selected: text, today: text, min_code: option<number>, max_code: option<number>, disabled: bool) -> CalendarCell = if slot < lead then CalendarCell {
+    key: "s" + text(slot),
+    iso: format_iso(prev_year(y, m), prev_month(m), prev_dim - lead + slot + 1),
+    day_label: text(prev_dim - lead + slot + 1),
+    in_month: false,
+    is_today: format_iso(prev_year(y, m), prev_month(m), prev_dim - lead + slot + 1) == today,
+    is_selected: format_iso(prev_year(y, m), prev_month(m), prev_dim - lead + slot + 1) == selected,
+    is_disabled: disabled || day_out_of_bounds(date_num(prev_year(y, m), prev_month(m), prev_dim - lead + slot + 1), min_code, max_code)
+  } else if slot < lead + dim then CalendarCell {
+    key: "s" + text(slot),
+    iso: format_iso(y, m, slot - lead + 1),
+    day_label: text(slot - lead + 1),
+    in_month: true,
+    is_today: format_iso(y, m, slot - lead + 1) == today,
+    is_selected: format_iso(y, m, slot - lead + 1) == selected,
+    is_disabled: disabled || day_out_of_bounds(date_num(y, m, slot - lead + 1), min_code, max_code)
+  } else CalendarCell {
+    key: "s" + text(slot),
+    iso: format_iso(next_year(y, m), next_month(m), slot - lead - dim + 1),
+    day_label: text(slot - lead - dim + 1),
+    in_month: false,
+    is_today: format_iso(next_year(y, m), next_month(m), slot - lead - dim + 1) == today,
+    is_selected: format_iso(next_year(y, m), next_month(m), slot - lead - dim + 1) == selected,
+    is_disabled: disabled || day_out_of_bounds(date_num(next_year(y, m), next_month(m), slot - lead - dim + 1), min_code, max_code)
+  };
+  fn calendar_slots() -> list<number> = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41];
+  fn cur_index(view_index: number, initial_year: number, initial_month: number) -> number = if view_index > 0 then view_index else initial_year * 12 + initial_month - 1;
+  fn idx_year(idx: number) -> number = floor(idx / 12);
+  fn idx_month(idx: number) -> number = imod(idx, 12) + 1;
+  fn month_cells(y: number, m: number, selected: text, today: text, min_code: option<number>, max_code: option<number>, disabled: bool) -> list<CalendarCell> = map(calendar_slots(), slot => build_cell(slot, y, m, first_weekday(y, m), days_in_month(y, m), days_in_month(prev_year(y, m), prev_month(m)), selected, today, min_code, max_code, disabled));
+  export component DatePicker {
+    prop value: text;
+    prop label: text = "Date";
+    prop help: option<text> = null;
+    prop error: option<text> = null;
+    prop min_code: option<number> = null;
+    prop max_code: option<number> = null;
+    prop today: text = "2026-12-25";
+    prop initial_year: number = 2026;
+    prop initial_month: number = 12;
+    prop disabled: bool = false;
+    prop required: bool = false;
+    ref entry: element_ref<text_input>;
+    ref description: element_ref<element>;
+    ref problem: element_ref<element>;
+    state open: bool = false;
+    state view_index: number = 0;
+    event changed: text;
+    action edit_text(next: text) {
+      if ( !disabled) {
+        emit changed(next);
+      }
+    }
+    action toggle_calendar() {
+      if ( !disabled) {
+        set open = !open;
+      }
+    }
+    action close_calendar() {
+      set open = false;
+    }
+    action step_month(delta: number) {
+      set view_index = cur_index(view_index, initial_year, initial_month) + delta;
+    }
+    action step_year(delta: number) {
+      set view_index = cur_index(view_index, initial_year, initial_month) + delta * 12;
+    }
+    action pick_day(cell: CalendarCell) {
+      if ( !cell.is_disabled) {
+        emit changed(cell.iso);
+        set open = false;
+      }
+    }
+    action pick_today() {
+      if ( !disabled) {
+        set view_index = 0;
+        emit changed(today);
+        set open = false;
+      }
+    }
+    action clear_value() {
+      if ( !disabled) {
+        emit changed("");
+        set open = false;
+      }
+    }
+    action on_key(event: KeyEvent) {
+      if (event.key == "Escape" && open) {
+        set open = false;
+      }
+    }
+    view {
+      <div class="ui-datepicker" on:keydown={on_key(event)}>
+        <label class="ui-datepicker-label" for={entry}>{label}</label>
+        <p class="ui-datepicker-help" ref={description} hidden={!has_value(help)}>{value_or(help, "")}</p>
+        <div class="ui-datepicker-row">
+          <input
+            ref={entry}
+            type="text"
+            class="ui-datepicker-input"
+            placeholder="YYYY-MM-DD"
+            value={value}
+            disabled={disabled}
+            required={required}
+            aria-invalid={if has_value(error) then Pressed::literal("true") else Pressed::literal("false")}
+            aria-describedby={if has_value(help) then(if has_value(error) then[description, problem] else[description]) else(if has_value(error) then[problem] else[])}
+            on:input={edit_text(event.value)}
+          >
+          <button
+            type="button"
+            class="ui-datepicker-toggle"
+            disabled={disabled}
+            aria-expanded={open}
+            aria-label={if open then "Close calendar" else "Choose date from calendar"}
+            on:click={toggle_calendar()}
+          >{if open then "Hide calendar" else "Calendar"}</button>
+        </div>
+        <p class="ui-datepicker-error" ref={problem} hidden={!has_value(error)}>{value_or(error, "")}</p>
+        {#if open && !disabled}
+          <div
+            class="ui-datepicker-calendar"
+            role="group"
+            aria-label={"Calendar for " + month_name(idx_month(cur_index(view_index, initial_year, initial_month))) + " " + text(idx_year(cur_index(view_index, initial_year, initial_month)))}
+          >
+            <div class="ui-datepicker-nav">
+              <div class="ui-datepicker-nav-group">
+                <button
+                  type="button"
+                  class="ui-datepicker-nav-btn"
+                  aria-label="Previous year"
+                  on:click={step_year( -1)}
+                >«</button>
+                <button
+                  type="button"
+                  class="ui-datepicker-nav-btn"
+                  aria-label="Previous month"
+                  on:click={step_month( -1)}
+                >‹</button>
+              </div>
+              <span class="ui-datepicker-month">{month_name(idx_month(cur_index(view_index, initial_year, initial_month)))} {text(idx_year(cur_index(view_index, initial_year, initial_month)))}</span>
+              <div class="ui-datepicker-nav-group">
+                <button
+                  type="button"
+                  class="ui-datepicker-nav-btn"
+                  aria-label="Next month"
+                  on:click={step_month(1)}
+                >›</button>
+                <button
+                  type="button"
+                  class="ui-datepicker-nav-btn"
+                  aria-label="Next year"
+                  on:click={step_year(1)}
+                >»</button>
+              </div>
+            </div>
+            <div class="ui-datepicker-weekdays">
+              <span>Su</span>
+              <span>Mo</span>
+              <span>Tu</span>
+              <span>We</span>
+              <span>Th</span>
+              <span>Fr</span>
+              <span>Sa</span>
+            </div>
+            <div class="ui-datepicker-grid">
+              {#each month_cells(idx_year(cur_index(view_index, initial_year, initial_month)), idx_month(cur_index(view_index, initial_year, initial_month)), value, today, min_code, max_code, disabled) as cell key cell.key}
+                <button
+                  type="button"
+                  class={"ui-datepicker-day" + (if !cell.in_month then " ui-datepicker-day-outside" else "") + (if cell.is_today then " ui-datepicker-day-today" else "") + (if cell.is_selected then " ui-datepicker-day-selected" else "")}
+                  disabled={cell.is_disabled}
+                  aria-label={cell.iso}
+                  aria-pressed={if cell.is_selected then Pressed::literal("true") else Pressed::literal("false")}
+                  on:click={pick_day(cell)}
+                >{cell.day_label}</button>
+              {/each}
+            </div>
+            <div class="ui-datepicker-footer">
+              <button type="button" class="ui-datepicker-action" on:click={pick_today()}>Today</button>
+              <button type="button" class="ui-datepicker-action" on:click={clear_value()}>Clear</button>
+              <button type="button" class="ui-datepicker-action" on:click={close_calendar()}>Close</button>
+            </div>
+          </div>
+        {/if}
+      </div>
+    }
+  }
+  style {
+    .ui-datepicker {
+      display: grid;
+      gap: 6px;
+      max-width: 340px;
+    }
+    .ui-datepicker-label {
+      font-weight: 600;
+      font-size: 13.5px;
+    }
+    .ui-datepicker-help {
+      margin: 0;
+      font-size: 12.5px;
+      color: #5e6b57;
+    }
+    .ui-datepicker-row {
+      display: flex;
+      gap: 6px;
+      align-items: stretch;
+    }
+    .ui-datepicker-input {
+      flex: 1 1 auto;
+      min-width: 0;
+      padding: 7px 10px;
+      border: 1px solid #c8d1c6;
+      border-radius: 6px;
+      font-size: 14px;
+      font-variant-numeric: tabular-nums;
+    }
+    .ui-datepicker-toggle {
+      padding: 7px 12px;
+      border: 1px solid #c8d1c6;
+      border-radius: 6px;
+      background: #f4f6f4;
+      font-size: 13px;
+      cursor: pointer;
+    }
+    .ui-datepicker-error {
+      margin: 0;
+      font-size: 12.5px;
+      color: #a8443a;
+    }
+    .ui-datepicker-calendar {
+      display: grid;
+      gap: 8px;
+      padding: 12px;
+      border: 1px solid #c8d1c6;
+      border-radius: 8px;
+      background: #ffffff;
+    }
+    .ui-datepicker-nav {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+    .ui-datepicker-nav-group {
+      display: flex;
+      gap: 4px;
+    }
+    .ui-datepicker-nav-btn {
+      width: 28px;
+      height: 28px;
+      border: 1px solid #dde3dc;
+      border-radius: 6px;
+      background: #fafbfa;
+      cursor: pointer;
+      font-size: 14px;
+    }
+    .ui-datepicker-month {
+      font-weight: 600;
+      font-size: 13.5px;
+    }
+    .ui-datepicker-weekdays,
+    .ui-datepicker-grid {
+      display: grid;
+      grid-template-columns: repeat(7, minmax(0, 1fr));
+      gap: 3px;
+    }
+    .ui-datepicker-weekdays span {
+      text-align: center;
+      font-size: 11.5px;
+      font-weight: 600;
+      padding: 2px 0;
+    }
+    .ui-datepicker-day {
+      height: 30px;
+      border: 1px solid transparent;
+      border-radius: 6px;
+      background: transparent;
+      cursor: pointer;
+      font-size: 12.5px;
+      font-variant-numeric: tabular-nums;
+    }
+    .ui-datepicker-day-outside {
+      opacity: 0.45;
+    }
+    .ui-datepicker-day-today {
+      border-color: #12786a;
+    }
+    .ui-datepicker-day-selected {
+      background: #12786a;
+      color: #ffffff;
+      font-weight: 600;
+    }
+    .ui-datepicker-day:disabled {
+      opacity: 0.28;
+      cursor: not-allowed;
+    }
+    .ui-datepicker-footer {
+      display: flex;
+      justify-content: space-between;
+      gap: 6px;
+      padding-top: 6px;
+      border-top: 1px solid #dde3dc;
+    }
+    .ui-datepicker-action {
+      padding: 4px 10px;
+      border: 1px solid #dde3dc;
+      border-radius: 6px;
+      background: #fafbfa;
+      font-size: 12px;
+      cursor: pointer;
+    }
+  }
+}

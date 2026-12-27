@@ -3,10 +3,10 @@ module {
   import {
     Tabs,
     TabsActivation
-  } from "./libraries/ui/tabs.ifc";
+  } from "./libraries/ui/tabs.wodget";
   import {
     SelectionItem
-  } from "./libraries/ui/selection.ifc";
+  } from "./libraries/ui/selection.wodget";
   import {
     FlowChecks
   } from "./types.wodget";

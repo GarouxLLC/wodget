@@ -1,0 +1,86 @@
+{
+  "schema_version": 3,
+  "data": {},
+  "records": {
+    "TileMapMarker": {
+      "id": "text",
+      "label": "text",
+      "lat": "number",
+      "lon": "number",
+      "color": "text",
+      "radius": "number",
+      "dimmed": "bool",
+      "tier": "text"
+    },
+    "TileMapArc": {
+      "id": "text",
+      "from_lat": "number",
+      "from_lon": "number",
+      "to_lat": "number",
+      "to_lon": "number",
+      "color": "text",
+      "dashed": "bool"
+    },
+    "TileMapScene": {
+      "center_lat": "number",
+      "center_lon": "number",
+      "zoom": "number",
+      "markers": {
+        "list": {
+          "record": "TileMapMarker"
+        }
+      },
+      "arcs": {
+        "list": {
+          "record": "TileMapArc"
+        }
+      },
+      "selected_id": "text",
+      "show_labels": "bool",
+      "command": "text",
+      "command_seq": "number"
+    },
+    "TileMapEvent": {
+      "kind": "text",
+      "marker_id": "text",
+      "center_lat": "number",
+      "center_lon": "number",
+      "zoom": "number"
+    }
+  },
+  "capabilities": {},
+  "actors": {
+    "map_view": {
+      "reads": [],
+      "uses": [
+        "world_map"
+      ]
+    }
+  },
+  "operations": {
+    "world_map": {
+      "binding": "world_map",
+      "kind": "view",
+      "input": {
+        "record": "TileMapScene"
+      },
+      "output": {
+        "record": "TileMapEvent"
+      },
+      "invalidates": []
+    }
+  },
+  "providers": {
+    "world_map": {
+      "transport": "host",
+      "adapter": "tile_map",
+      "configuration": {
+        "tile_origin": "https://gibs.earthdata.nasa.gov",
+        "tile_path_template": "/wmts/epsg3857/best/BlueMarble_ShadedRelief_Bathymetry/default/default/GoogleMapsCompatible_Level8/{z}/{y}/{x}.jpg",
+        "min_zoom": 1,
+        "max_zoom": 8,
+        "attribution": "Imagery: NASA GIBS Blue Marble (Public Domain)"
+      }
+    }
+  }
+}

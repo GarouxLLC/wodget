@@ -3,7 +3,7 @@ module {
   import {
     SelectionToolbar,
     SelectionAction
-  } from "../../libraries/ui/selection-toolbar.ifc";
+  } from "../../libraries/ui/selection-toolbar.wodget";
   fn toolbar_actions(suggest: bool) -> list<SelectionAction> = [SelectionAction {
     key: "comment",
     label: "Comment",

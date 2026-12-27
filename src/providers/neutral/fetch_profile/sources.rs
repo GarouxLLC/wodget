@@ -554,6 +554,14 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
+        "src/backends/wasm/dom_shell/canvas_board.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/wasm/dom_shell/canvas_board.rs"
+        )),
+    ),
+    (
         "src/backends/wasm/dom_shell/caps.rs",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),

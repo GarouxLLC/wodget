@@ -87,7 +87,7 @@ const original=all('.paper [role=tab]');await click('.duplicate');expect(q('[dat
 #[test]
 #[ignore = "requires real Chromium and loopback IO"]
 fn uix_tabs_nearest_key_transition_matrix() {
-    let source = r#"app "Nearest tabs"{import {nearest_tab} from "../../libraries/ui/tabs.ifc";layout workspace;actor main{view{
+    let source = r#"app "Nearest tabs"{import {nearest_tab} from "../../libraries/ui/tabs.wodget";layout workspace;actor main{view{
 <p class="next">{value_or(nearest_tab::<text>(["a","d"],["a","b","c","d"],"c"),"none")}</p>
 <p class="previous">{value_or(nearest_tab::<text>(["a"],["a","b","c","d"],"c"),"none")}</p>
 <p class="new">{value_or(nearest_tab::<text>(["x"],["a","b"],"b"),"none")}</p>

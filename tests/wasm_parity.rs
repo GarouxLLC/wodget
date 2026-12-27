@@ -502,21 +502,21 @@ const SERVICES_CONTROLS_STREAM_POLICY: &str = r#"{
 // ============================================================================
 
 #[test]
-fn all_28_host_adapters_compile_cleanly_through_compile_wasm_without_app_js_or_ses_js() {
+fn all_29_host_adapters_compile_cleanly_through_compile_wasm_without_app_js_or_ses_js() {
     assert_eq!(
         HostAdapter::ALL.len(),
-        28,
-        "expected exactly 28 closed HostAdapter variants"
+        29,
+        "expected exactly 29 closed HostAdapter variants"
     );
 
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let wodget_bin = PathBuf::from(env!("CARGO_BIN_EXE_wodget"));
-    let out_base = unique_temp_dir("all27");
+    let out_base = unique_temp_dir("all29");
 
     let mut covered: BTreeSet<String> = BTreeSet::new();
 
-    // 1. Real repository apps covering 23 of 27 HostAdapters via `wodget compile-wasm`.
-    let cli_apps: [(&str, &str, &str, Option<&str>, bool); 8] = [
+    // 1. Real repository apps covering 24 of 29 HostAdapters via `wodget compile-wasm`.
+    let cli_apps: [(&str, &str, &str, Option<&str>, bool); 9] = [
         (
             "uix-document-editor",
             "examples/uix-document-editor.wodget",
@@ -572,6 +572,13 @@ fn all_28_host_adapters_compile_cleanly_through_compile_wasm_without_app_js_or_s
             "examples/viz-force-graph/policy.json",
             Some("web-uix-1"),
             false,
+        ),
+        (
+            "canvas-board",
+            "examples/canvas-board/app.wodget",
+            "examples/canvas-board/policy.json",
+            Some("web-uix-1"),
+            true,
         ),
     ];
 
@@ -764,7 +771,7 @@ app "Tile Map Parity" {
         covered.insert(host_op.adapter.clone());
     }
 
-    // 3. Exhaustively verify ALL 28 HostAdapter variants are covered in `compile-wasm` AND handled in `dom-shell.mjs`!
+    // 3. Exhaustively verify ALL 29 HostAdapter variants are covered in `compile-wasm` AND handled in `dom-shell.mjs`!
     let expected: BTreeSet<String> = HostAdapter::ALL
         .iter()
         .map(|a| a.name().to_owned())
@@ -774,7 +781,7 @@ app "Tile Map Parity" {
         missing.is_empty(),
         "missing HostAdapter variants in compile-wasm parity check: {missing:?}"
     );
-    assert_eq!(covered.len(), 28);
+    assert_eq!(covered.len(), 29);
 
     // Verify the services bundle contains every adapter it declares while tree-shaking unused ones.
     let svc_shell = &svc_bundle.dom_shell_mjs;
@@ -787,10 +794,11 @@ app "Tile Map Parity" {
     }
     assert!(!contains_js_string(svc_shell, "document_editor"));
     assert!(!contains_js_string(svc_shell, "canvas_points"));
+    assert!(!contains_js_string(svc_shell, "canvas_board"));
     assert!(!contains_js_string(svc_shell, "force_graph"));
     assert!(!contains_js_string(svc_shell, "tile_map"));
 
-    // Verify full `dom_shell::emit_all()` contains all 28 HostAdapter handlers.
+    // Verify full `dom_shell::emit_all()` contains all 29 HostAdapter handlers.
     let full_shell = wodget::wasm::dom_shell::emit_all();
     for adapter in HostAdapter::ALL {
         assert!(

@@ -43,16 +43,22 @@ app "Wodget" {
   import {
     Tabs,
     TabsActivation
-  } from "./libraries/ui/tabs.ifc";
+  } from "./libraries/ui/tabs.wodget";
   import {
     SelectionItem
-  } from "./libraries/ui/selection.ifc";
+  } from "./libraries/ui/selection.wodget";
   import {
     DisclosureDemo
   } from "./examples/components/disclosure.wodget";
   import {
     FormFieldDemo
   } from "./examples/components/form-field.wodget";
+  import {
+    DatePickerDemo
+  } from "./examples/components/date-picker.wodget";
+  import {
+    DataTableDemo
+  } from "./examples/components/data-table.wodget";
   import {
     TabsDemo
   } from "./examples/components/tabs.wodget";
@@ -85,11 +91,11 @@ app "Wodget" {
   } from "./examples/components/anchored-popover.wodget";
   import {
     Disclosure
-  } from "./libraries/ui/disclosure.ifc";
+  } from "./libraries/ui/disclosure.wodget";
   import {
     FocusInput,
     FocusReply
-  } from "./libraries/ui/focus.ifc";
+  } from "./libraries/ui/focus.wodget";
   import {
     Outfit,
     OutfitMedium
@@ -1261,7 +1267,7 @@ app "Wodget" {
             <section class="start-card" aria-label="Start building with Wodget">
               <div class="start-copy">
                 <h2 class="start-title">Start building with Wodget</h2>
-                <p class="start-body">Edit and compile programs directly in your browser in the Playground, walk through Hello World in the Guide, or explore the headless component library.</p>
+                <p class="start-body">Edit and compile programs in your browser in the Playground, walk through Hello World in the Guide, or browse themes, components, charts, and interactive adapters in the Gallery.</p>
                 {#if has_repository()}
                   <a class="cta-dark-link" external:open_repository={hello_source_url()}>View Hello World in the repository</a>
                 {/if}
@@ -1269,7 +1275,7 @@ app "Wodget" {
               <div class="start-actions">
                 <a class="cta-accent" route:navigate={playground("hello-world")}>Open Playground</a>
                 <a class="cta-ghost" route:navigate={Route::GetStarted()}>Get started</a>
-                <a class="cta-ghost" route:navigate={Route::Components()}>Components</a>
+                <a class="cta-ghost" route:navigate={Route::Gallery()}>Gallery</a>
               </div>
             </section>
           {:else}
@@ -1413,7 +1419,7 @@ app "Wodget" {
                 </div>
               {:else}
                 {#if component_name(page) != ""}
-                  <a class="back-link" route:navigate={Route::Components()}>All components</a>
+                  <a class="back-link" route:navigate={Route::Gallery()}>Back to Gallery</a>
                   {#each filter(component_docs(), doc => doc.key == component_name(page)) as doc key doc.key}
                     <h1 class="playground-title">{doc.name}</h1>
                     <p class="component-summary">{doc.summary}</p>
@@ -1423,6 +1429,12 @@ app "Wodget" {
                       {/if}
                       {#if doc.key == "form-field"}
                         <FormFieldDemo></FormFieldDemo>
+                      {/if}
+                      {#if doc.key == "date-picker"}
+                        <DatePickerDemo></DatePickerDemo>
+                      {/if}
+                      {#if doc.key == "data-table"}
+                        <DataTableDemo></DataTableDemo>
                       {/if}
                       {#if doc.key == "tabs"}
                         <TabsDemo on:focus_requested={focus(event)}></TabsDemo>

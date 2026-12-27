@@ -103,7 +103,7 @@ fn uix_notices_pure_queue_matrix_and_factory_defaults() {
         }
     }
     let source = format!(
-        r#"app "Queue matrix"{{import {{Notice,NoticeIdentity,NoticeKind,notice,visible_notices,dropped_notices,pending_errors}} from "../../libraries/ui/notices.ifc";layout workspace;
+        r#"app "Queue matrix"{{import {{Notice,NoticeIdentity,NoticeKind,notice,visible_notices,dropped_notices,pending_errors}} from "../../libraries/ui/notices.wodget";layout workspace;
 record Case{{id:number;maximum:number;items:list<Notice<number,text>>;}}
 actor main{{state cases:list<Case>=[{}];view{{
 <p class="defaults">{{has_value(notice::<number,text>(NoticeIdentity<number>{{key:0,token:"v"}},NoticeKind::literal("error"),"Error",null).timeout)}}|{{value_or(notice::<number,text>(NoticeIdentity<number>{{key:1,token:"v"}},NoticeKind::literal("info"),"Info",null).timeout,0)}}</p>

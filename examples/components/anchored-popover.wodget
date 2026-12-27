@@ -2,7 +2,7 @@ module {
   import "./theme.wodget";
   import {
     AnchoredPopover
-  } from "../../libraries/ui/anchored-popover.ifc";
+  } from "../../libraries/ui/anchored-popover.wodget";
   export component AnchoredPopoverDemo {
     ref trigger: element_ref<element>;
     state open: bool = false;

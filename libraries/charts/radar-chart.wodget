@@ -1,0 +1,185 @@
+// Opinionated Local-SVG Charts Library — RadarChart Component
+// Concentric multi-axis radar web with primary + benchmark comparison polygons.
+module {
+  import {
+    ChartTone,
+    RadarAxis
+  } from "./types.wodget";
+  import {
+    tone_hex,
+    tone_light,
+    radar_ring_points,
+    radar_value_points,
+    radar_benchmark_points,
+    build_radar_vertices
+  } from "./math.wodget";
+  export component RadarChart {
+    prop title: text;
+    prop subtitle: text = "";
+    prop axes: list<RadarAxis>;
+    prop max_value: number = 100;
+    prop tone: ChartTone = ChartTone::literal("indigo");
+    prop benchmark_tone: ChartTone = ChartTone::literal("slate");
+    prop primary_label: text = "Current";
+    prop benchmark_label: text = "Target";
+    prop selected_id: text = "";
+    event selected: text;
+    action choose(id: text) {
+      emit selected(id);
+    }
+    action on_key(id: text, key: KeyEvent) {
+      if (key.key == "Enter" || key.key == " ") {
+        emit selected(id);
+      }
+    }
+    view {
+      <article class="wc-card wc-radar-card">
+        <header class="wc-card-header">
+          <div class="wc-card-heading">
+            <h3 class="wc-card-title">{title}</h3>
+            {#if length(subtitle) > 0}
+              <p class="wc-card-subtitle">{subtitle}</p>
+            {/if}
+          </div>
+          <div class="wc-legend-inline" role="group" aria-label="Radar series legend">
+            <span class="wc-legend-item">
+              <span class={"wc-dot wc-dot-" + text(tone)}></span>
+              <span>{primary_label}</span>
+            </span>
+            <span class="wc-legend-item">
+              <span class={"wc-dot wc-dot-dashed wc-dot-" + text(benchmark_tone)}></span>
+              <span>{benchmark_label}</span>
+            </span>
+          </div>
+        </header>
+        <div class="wc-svg-frame">
+          <svg
+            class="wc-svg wc-radar-svg"
+            viewBox="0 0 380 300"
+            preserveAspectRatio="xMidYMid meet"
+            role="img"
+            aria-label={title}
+          >
+            <defs>
+              <radialGradient
+                id="radarPrimaryGrad"
+                cx="50%"
+                cy="50%"
+                r="60%"
+                gradientUnits="objectBoundingBox"
+              >
+                <stop offset="0%" stop-color={tone_light(tone)} stop-opacity="0.46"></stop>
+                <stop offset="100%" stop-color={tone_hex(tone)} stop-opacity="0.18"></stop>
+              </radialGradient>
+              <radialGradient
+                id="radarBenchGrad"
+                cx="50%"
+                cy="50%"
+                r="60%"
+                gradientUnits="objectBoundingBox"
+              >
+                <stop offset="0%" stop-color={tone_light(benchmark_tone)} stop-opacity="0.22"></stop>
+                <stop offset="100%" stop-color={tone_hex(benchmark_tone)} stop-opacity="0.06"></stop>
+              </radialGradient>
+            </defs>
+            <g class="wc-radar-web">
+              <polygon
+                class="wc-radar-ring"
+                points={radar_ring_points(axes, 190, 150, 96, 1)}
+                fill="none"
+              ></polygon>
+              <polygon
+                class="wc-radar-ring"
+                points={radar_ring_points(axes, 190, 150, 96, 0.75)}
+                fill="none"
+              ></polygon>
+              <polygon
+                class="wc-radar-ring"
+                points={radar_ring_points(axes, 190, 150, 96, 0.5)}
+                fill="none"
+              ></polygon>
+              <polygon
+                class="wc-radar-ring"
+                points={radar_ring_points(axes, 190, 150, 96, 0.25)}
+                fill="none"
+              ></polygon>
+              {#each build_radar_vertices(axes, 190, 150, 96, 118, max_value) as spoke key spoke.id}
+                <line
+                  class="wc-radar-spoke"
+                  x1="190"
+                  y1="150"
+                  x2={spoke.outer_x}
+                  y2={spoke.outer_y}
+                ></line>
+              {/each}
+            </g>
+            <polygon
+              class="wc-radar-benchmark"
+              points={radar_benchmark_points(axes, 190, 150, 96, max_value)}
+              fill="url(#radarBenchGrad)"
+              stroke={tone_hex(benchmark_tone)}
+              stroke-width="1.6"
+              stroke-dasharray="4 3"
+              stroke-linejoin="round"
+            ></polygon>
+            <polygon
+              class="wc-radar-primary"
+              points={radar_value_points(axes, 190, 150, 96, max_value)}
+              fill="url(#radarPrimaryGrad)"
+              stroke={tone_hex(tone)}
+              stroke-width="2.4"
+              stroke-linejoin="round"
+            ></polygon>
+            <g class="wc-radar-vertices">
+              {#each build_radar_vertices(axes, 190, 150, 96, 118, max_value) as v key v.id}
+                <g
+                  class={"wc-radar-vertex" + (if v.id == selected_id then " is-selected" else "")}
+                  role="button"
+                  tabindex="0"
+                  aria-label={v.label + ": " + v.value_text}
+                  on:click={choose(v.id)}
+                  on:keydown={on_key(v.id, event)}
+                >
+                  <circle
+                    class="wc-radar-bench-dot"
+                    cx={v.bx}
+                    cy={v.by}
+                    r="2.8"
+                    fill={tone_hex(benchmark_tone)}
+                  ></circle>
+                  {#if v.id == selected_id}
+                    <circle
+                      class="wc-point-halo"
+                      cx={v.vx}
+                      cy={v.vy}
+                      r="9.5"
+                      fill={tone_hex(tone)}
+                      fill-opacity="0.2"
+                    ></circle>
+                  {/if}
+                  <circle
+                    class="wc-radar-dot"
+                    cx={v.vx}
+                    cy={v.vy}
+                    r={if v.id == selected_id then 5.2 else 3.8}
+                    fill="#ffffff"
+                    stroke={tone_hex(tone)}
+                    stroke-width="2.4"
+                  ></circle>
+                  <circle cx={v.vx} cy={v.vy} r="13" fill="transparent"></circle>
+                  <text
+                    class={"wc-radar-label" + (if v.id == selected_id then " is-active" else "")}
+                    x={v.label_x}
+                    y={v.label_y}
+                    text-anchor={v.anchor}
+                    dominant-baseline="middle"
+                  >{v.label}</text>
+                </g>
+              {/each}
+            </g>
+          </svg>
+        </div>
+      </article>
+    }
+  }
+}

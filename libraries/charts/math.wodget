@@ -1,0 +1,205 @@
+// Opinionated Local-SVG Charts Library — Pure Geometry, Scaling & Formatting
+// Deterministic math & SVG path/coordinate builders with zero external runtimes.
+module {
+  import {
+    ChartTone,
+    BarItem,
+    SeriesPoint,
+    LineSeries,
+    RadarAxis,
+    DonutSegment,
+    SparkPoint
+  } from "./types.wodget";
+  export record GridTick {
+    id: text;
+    value: number;
+    y: number;
+    label: text;
+  }
+  export record BarGeom {
+    id: text;
+    label: text;
+    subtitle: text;
+    value: number;
+    has_secondary: bool;
+    secondary_val: number;
+    tone: ChartTone;
+    primary_x: number;
+    primary_y: number;
+    primary_w: number;
+    primary_h: number;
+    secondary_x: number;
+    secondary_y: number;
+    secondary_w: number;
+    secondary_h: number;
+    label_x: number;
+    value_label_y: number;
+    value_text: text;
+    secondary_text: text;
+  }
+  export record PointGeom {
+    id: text;
+    label: text;
+    value: number;
+    x: number;
+    y: number;
+    value_text: text;
+  }
+  export record AxisLabelGeom {
+    id: text;
+    label: text;
+    x: number;
+  }
+  export record RadarVertexGeom {
+    id: text;
+    label: text;
+    value: number;
+    benchmark: number;
+    vx: number;
+    vy: number;
+    bx: number;
+    by: number;
+    outer_x: number;
+    outer_y: number;
+    label_x: number;
+    label_y: number;
+    anchor: text;
+    value_text: text;
+  }
+  export record DonutArcGeom {
+    id: text;
+    label: text;
+    value: number;
+    tone: ChartTone;
+    dasharray: text;
+    dashoffset: number;
+    share_pct: number;
+    share_text: text;
+    value_text: text;
+  }
+  // --- Curated Publication-Grade Palette ---
+  export fn tone_hex(tone: ChartTone) -> text = if text(tone) == "cobalt" then "#2563eb" else if text(tone) == "teal" then "#0d9488" else if text(tone) == "amber" then "#d97706" else if text(tone) == "crimson" then "#e11d48" else if text(tone) == "indigo" then "#4f46e5" else if text(tone) == "plum" then "#9333ea" else "#475569";
+  export fn tone_light(tone: ChartTone) -> text = if text(tone) == "cobalt" then "#60a5fa" else if text(tone) == "teal" then "#2dd4bf" else if text(tone) == "amber" then "#fbbf24" else if text(tone) == "crimson" then "#fb7185" else if text(tone) == "indigo" then "#818cf8" else if text(tone) == "plum" then "#c084fc" else "#94a3b8";
+  export fn tone_dark(tone: ChartTone) -> text = if text(tone) == "cobalt" then "#1d4ed8" else if text(tone) == "teal" then "#0f766e" else if text(tone) == "amber" then "#b45309" else if text(tone) == "crimson" then "#be123c" else if text(tone) == "indigo" then "#3730a3" else if text(tone) == "plum" then "#7e22ce" else "#334155";
+  // --- Basic Numeric & Formatting Helpers ---
+  export fn fmt_coord(v: number) -> text = value_or(to_fixed(v, 2), "0");
+  export fn fmt_one_dec(v: number) -> text = value_or(to_fixed(v, 1), "0.0");
+  export fn safe_max(values: list<number>) -> number = fold(values, 0, (acc, v) => if v > acc then v else acc);
+  export fn safe_min(values: list<number>) -> number = if length(values) == 0 then 0 else fold(values, value_or(item_at(values, 0), 0), (acc, v) => if v < acc then v else acc);
+  export fn sum_numbers(values: list<number>) -> number = fold(values, 0, (acc, v) => acc + max(v, 0));
+  export fn nice_ceiling(raw_max: number) -> number = if raw_max <= 0 then 10 else nice_ceiling_scaled(raw_max, pow(10, floor(log10(raw_max))));
+  fn nice_ceiling_scaled(raw_max: number, mag: number) -> number = if raw_max / mag <= 1 then 1 * mag else if raw_max / mag <= 1.2 then 1.2 * mag else if raw_max / mag <= 1.5 then 1.5 * mag else if raw_max / mag <= 2 then 2 * mag else if raw_max / mag <= 2.5 then 2.5 * mag else if raw_max / mag <= 3 then 3 * mag else if raw_max / mag <= 4 then 4 * mag else if raw_max / mag <= 5 then 5 * mag else if raw_max / mag <= 6 then 6 * mag else if raw_max / mag <= 8 then 8 * mag else 10 * mag;
+  export fn linear_map(value: number, d_min: number, d_max: number, r_min: number, r_max: number) -> number = if d_max == d_min then(r_min + r_max) / 2 else r_min + (value - d_min) / (d_max - d_min) * (r_max - r_min);
+  export fn format_compact(v: number) -> text = if abs(v) >= 1000000 then fmt_one_dec(v / 1000000) + "M" else if abs(v) >= 1000 then fmt_one_dec(v / 1000) + "k" else if abs(v - round(v)) < 0.05 then text(round(v)) else fmt_one_dec(v);
+  export fn format_value(v: number, unit: text) -> text = if length(unit) == 0 then format_compact(v) else if unit == "$" then "$" + format_compact(v) else if unit == "%" then fmt_one_dec(v) + "%" else format_compact(v) + " " + unit;
+  export fn format_percent(part: number, total: number) -> text = if total <= 0 then "0.0%" else fmt_one_dec(max(part, 0) / total * 100) + "%";
+  // --- Gridline Helpers ---
+  export fn build_y_ticks(y_max: number, y_bottom: number, y_top: number, unit: text) -> list<GridTick> = map_indexed([0, 0.25, 0.5, 0.75, 1], (frac, idx) => GridTick {
+    id: "t" + text(idx),
+    value: y_max * frac,
+    y: linear_map(y_max * frac, 0, y_max, y_bottom, y_top),
+    label: format_value(y_max * frac, unit)
+  });
+  // --- Bar Chart Geometry ---
+  export fn bar_domain_max(items: list<BarItem>) -> number = nice_ceiling(fold(items, 0, (acc, item) => max(acc, max(item.value, value_or(item.secondary, 0)))));
+  export fn build_bar_geoms(items: list<BarItem>, x_start: number, plot_w: number, y_bottom: number, y_top: number, y_max: number, unit: text) -> list<BarGeom> = map_indexed(items, (item, idx) => make_bar_geom(item, idx, max(length(items), 1), x_start, plot_w, y_bottom, y_top, y_max, unit));
+  fn make_bar_geom(item: BarItem, idx: number, count: number, x_start: number, plot_w: number, y_bottom: number, y_top: number, y_max: number, unit: text) -> BarGeom = build_single_bar_geom(item, x_start + idx * (plot_w / count), plot_w / count, y_bottom, y_top, y_max, unit);
+  fn build_single_bar_geom(item: BarItem, slot_x: number, slot_w: number, y_bottom: number, y_top: number, y_max: number, unit: text) -> BarGeom = BarGeom {
+    id: item.id,
+    label: item.label,
+    subtitle: item.subtitle,
+    value: item.value,
+    has_secondary: has_value(item.secondary),
+    secondary_val: value_or(item.secondary, 0),
+    tone: item.tone,
+    primary_x: if has_value(item.secondary) then slot_x + slot_w * 0.14 else slot_x + slot_w * 0.22,
+    primary_y: linear_map(max(item.value, 0), 0, y_max, y_bottom, y_top),
+    primary_w: if has_value(item.secondary) then max(slot_w * 0.34, 8) else max(slot_w * 0.56, 12),
+    primary_h: max(y_bottom - linear_map(max(item.value, 0), 0, y_max, y_bottom, y_top), 2),
+    secondary_x: slot_x + slot_w * 0.52,
+    secondary_y: linear_map(max(value_or(item.secondary, 0), 0), 0, y_max, y_bottom, y_top),
+    secondary_w: max(slot_w * 0.34, 8),
+    secondary_h: if has_value(item.secondary) then max(y_bottom - linear_map(max(value_or(item.secondary, 0), 0), 0, y_max, y_bottom, y_top), 2) else 0,
+    label_x: slot_x + slot_w * 0.5,
+    value_label_y: linear_map(max(item.value, 0), 0, y_max, y_bottom, y_top) - 7,
+    value_text: format_value(item.value, unit),
+    secondary_text: format_value(value_or(item.secondary, 0), unit)
+  };
+  // --- Area / Line Chart Geometry ---
+  export fn series_domain_max(series: list<LineSeries>) -> number = nice_ceiling(fold(series, 0, (acc, s) => max(acc, safe_max(map(s.points, p => p.value)))));
+  export fn series_point_x(idx: number, count: number, x_start: number, x_end: number) -> number = if count <= 1 then(x_start + x_end) / 2 else x_start + idx / (count - 1) * (x_end - x_start);
+  export fn series_point_y(value: number, y_bottom: number, y_top: number, y_min: number, y_max: number) -> number = linear_map(value, y_min, y_max, y_bottom, y_top);
+  export fn build_line_path(points: list<SeriesPoint>, x_start: number, x_end: number, y_bottom: number, y_top: number, y_min: number, y_max: number) -> text = if length(points) == 0 then "" else join(map_indexed(points, (pt, idx) => (if idx == 0 then "M " else "L ") + fmt_coord(series_point_x(idx, length(points), x_start, x_end)) + " " + fmt_coord(series_point_y(pt.value, y_bottom, y_top, y_min, y_max))), " ");
+  export fn build_area_path(points: list<SeriesPoint>, x_start: number, x_end: number, y_bottom: number, y_top: number, y_min: number, y_max: number) -> text = if length(points) < 2 then "" else "M " + fmt_coord(series_point_x(0, length(points), x_start, x_end)) + " " + fmt_coord(y_bottom) + " " + join(map_indexed(points, (pt, idx) => "L " + fmt_coord(series_point_x(idx, length(points), x_start, x_end)) + " " + fmt_coord(series_point_y(pt.value, y_bottom, y_top, y_min, y_max))), " ") + " L " + fmt_coord(series_point_x(length(points) - 1, length(points), x_start, x_end)) + " " + fmt_coord(y_bottom) + " Z";
+  export fn build_series_point_geoms(points: list<SeriesPoint>, x_start: number, x_end: number, y_bottom: number, y_top: number, y_min: number, y_max: number, unit: text) -> list<PointGeom> = map_indexed(points, (pt, idx) => PointGeom {
+    id: pt.id,
+    label: pt.label,
+    value: pt.value,
+    x: series_point_x(idx, length(points), x_start, x_end),
+    y: series_point_y(pt.value, y_bottom, y_top, y_min, y_max),
+    value_text: format_value(pt.value, unit)
+  });
+  fn empty_axis_labels() -> list<AxisLabelGeom> = [];
+  export fn build_x_axis_labels(series: list<LineSeries>, x_start: number, x_end: number) -> list<AxisLabelGeom> = match (item_at(series, 0)) {
+    Some(first) => map_indexed(first.points, (pt, idx) => AxisLabelGeom {
+      id: pt.id,
+      label: pt.label,
+      x: series_point_x(idx, length(first.points), x_start, x_end)
+    });
+    None => empty_axis_labels();
+  };
+  export fn selected_point_x(series: list<LineSeries>, selected_id: text, x_start: number, x_end: number) -> option<number> = find(map(filter(build_x_axis_labels(series, x_start, x_end), item => item.id == selected_id), item => item.x), x => true);
+  // --- Radar Chart Geometry ---
+  export fn radar_angle(idx: number, count: number) -> number = 0 - pi() / 2 + 2 * pi() * idx / max(count, 1);
+  export fn radar_x(cx: number, radius: number, ratio: number, idx: number, count: number) -> number = cx + radius * clamp(ratio, 0, 1) * cos(radar_angle(idx, count));
+  export fn radar_y(cy: number, radius: number, ratio: number, idx: number, count: number) -> number = cy + radius * clamp(ratio, 0, 1) * sin(radar_angle(idx, count));
+  export fn radar_label_anchor(idx: number, count: number) -> text = if cos(radar_angle(idx, count)) > 0.2 then "start" else if cos(radar_angle(idx, count)) < 0 - 0.2 then "end" else "middle";
+  export fn radar_ring_points(axes: list<RadarAxis>, cx: number, cy: number, radius: number, scale: number) -> text = join(map_indexed(axes, (axis, idx) => fmt_coord(radar_x(cx, radius, scale, idx, length(axes))) + "," + fmt_coord(radar_y(cy, radius, scale, idx, length(axes)))), " ");
+  export fn radar_value_points(axes: list<RadarAxis>, cx: number, cy: number, radius: number, max_val: number) -> text = join(map_indexed(axes, (axis, idx) => fmt_coord(radar_x(cx, radius, axis.value / max(max_val, 1), idx, length(axes))) + "," + fmt_coord(radar_y(cy, radius, axis.value / max(max_val, 1), idx, length(axes)))), " ");
+  export fn radar_benchmark_points(axes: list<RadarAxis>, cx: number, cy: number, radius: number, max_val: number) -> text = join(map_indexed(axes, (axis, idx) => fmt_coord(radar_x(cx, radius, axis.benchmark / max(max_val, 1), idx, length(axes))) + "," + fmt_coord(radar_y(cy, radius, axis.benchmark / max(max_val, 1), idx, length(axes)))), " ");
+  export fn build_radar_vertices(axes: list<RadarAxis>, cx: number, cy: number, radius: number, label_radius: number, max_val: number) -> list<RadarVertexGeom> = map_indexed(axes, (axis, idx) => RadarVertexGeom {
+    id: axis.id,
+    label: axis.label,
+    value: axis.value,
+    benchmark: axis.benchmark,
+    vx: radar_x(cx, radius, axis.value / max(max_val, 1), idx, length(axes)),
+    vy: radar_y(cy, radius, axis.value / max(max_val, 1), idx, length(axes)),
+    bx: radar_x(cx, radius, axis.benchmark / max(max_val, 1), idx, length(axes)),
+    by: radar_y(cy, radius, axis.benchmark / max(max_val, 1), idx, length(axes)),
+    outer_x: radar_x(cx, radius, 1, idx, length(axes)),
+    outer_y: radar_y(cy, radius, 1, idx, length(axes)),
+    label_x: radar_x(cx, label_radius, 1, idx, length(axes)),
+    label_y: radar_y(cy, label_radius, 1, idx, length(axes)),
+    anchor: radar_label_anchor(idx, length(axes)),
+    value_text: text(round(axis.value))
+  });
+  // --- Donut Chart Geometry ---
+  export fn donut_total(segments: list<DonutSegment>) -> number = sum_numbers(map(segments, s => s.value));
+  export fn donut_circumference(radius: number) -> number = 2 * pi() * radius;
+  export fn donut_share(value: number, total: number) -> number = if total <= 0 then 0 else max(value, 0) / total;
+  export fn donut_arc_length(value: number, total: number, radius: number, gap: number) -> number = max(donut_share(value, total) * donut_circumference(radius) - gap, 0);
+  export fn donut_dasharray(value: number, total: number, radius: number, gap: number) -> text = fmt_coord(donut_arc_length(value, total, radius, gap)) + " " + fmt_coord(max(donut_circumference(radius) - donut_arc_length(value, total, radius, gap), 0));
+  export fn donut_preceding_sum(segments: list<DonutSegment>, target_id: text) -> number = sum_numbers(map(take_while(segments, s => s.id != target_id), s => s.value));
+  export fn donut_dashoffset(segments: list<DonutSegment>, target_id: text, total: number, radius: number) -> number = 0 - donut_share(donut_preceding_sum(segments, target_id), total) * donut_circumference(radius);
+  export fn build_donut_arcs(segments: list<DonutSegment>, radius: number, gap: number, unit: text) -> list<DonutArcGeom> = map(segments, seg => DonutArcGeom {
+    id: seg.id,
+    label: seg.label,
+    value: seg.value,
+    tone: seg.tone,
+    dasharray: donut_dasharray(seg.value, donut_total(segments), radius, gap),
+    dashoffset: donut_dashoffset(segments, seg.id, donut_total(segments), radius),
+    share_pct: donut_share(seg.value, donut_total(segments)) * 100,
+    share_text: format_percent(seg.value, donut_total(segments)),
+    value_text: format_value(seg.value, unit)
+  });
+  // --- Sparkline Geometry ---
+  export fn spark_min(points: list<SparkPoint>) -> number = safe_min(map(points, p => p.value));
+  export fn spark_max(points: list<SparkPoint>) -> number = safe_max(map(points, p => p.value));
+  export fn spark_line_path(points: list<SparkPoint>, width: number, height: number, pad: number) -> text = if length(points) == 0 then "" else join(map_indexed(points, (pt, idx) => (if idx == 0 then "M " else "L ") + fmt_coord(series_point_x(idx, length(points), pad, width - pad)) + " " + fmt_coord(linear_map(pt.value, spark_min(points), spark_max(points), height - pad, pad))), " ");
+  export fn spark_area_path(points: list<SparkPoint>, width: number, height: number, pad: number) -> text = if length(points) < 2 then "" else "M " + fmt_coord(pad) + " " + fmt_coord(height - pad) + " " + join(map_indexed(points, (pt, idx) => "L " + fmt_coord(series_point_x(idx, length(points), pad, width - pad)) + " " + fmt_coord(linear_map(pt.value, spark_min(points), spark_max(points), height - pad, pad))), " ") + " L " + fmt_coord(width - pad) + " " + fmt_coord(height - pad) + " Z";
+  export fn spark_last_x(points: list<SparkPoint>, width: number, pad: number) -> number = if length(points) <= 1 then width / 2 else width - pad;
+  export fn spark_last_y(points: list<SparkPoint>, height: number, pad: number) -> number = match (item_at(points, max(length(points) - 1, 0))) {
+    Some(last) => linear_map(last.value, spark_min(points), spark_max(points), height - pad, pad);
+    None => height / 2;
+  };
+}

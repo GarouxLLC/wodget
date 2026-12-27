@@ -1,0 +1,430 @@
+app "Canvas Scatter Plot" {
+  import "../../libraries/themes/tokens.wodget";
+  import "../../libraries/themes/corollary.wodget";
+  layout stage;
+  record CanvasPoint {
+    id: text;
+    label: text;
+    x: number;
+    y: number;
+  }
+  record CanvasScene {
+    points: list<CanvasPoint>;
+    selected: text;
+  }
+  record CanvasPick {
+    id: text;
+  }
+  record ServicePoint {
+    id: text;
+    name: text;
+    region: text;
+    latency_ms: number;
+    reliability: number;
+    throughput_k: number;
+    efficiency: number;
+  }
+  capability render_scatter view(CanvasScene) -> CanvasPick;
+  style {
+    body {
+      margin: 0;
+      background: var(--w-ground);
+      color: var(--w-ink);
+    }
+    .sc-root {
+      min-height: 100vh;
+      background: var(--w-ground);
+      color: var(--w-ink);
+      font-family: var(--w-font);
+      padding: 16px 20px 24px;
+    }
+    .sc-wrap {
+      max-width: 1140px;
+      margin: 0 auto;
+      display: grid;
+      gap: 12px;
+    }
+    .sc-toolbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      padding: 10px 14px;
+      border-radius: var(--w-radius-lg);
+      background: var(--w-surface);
+      border: 1px solid var(--w-line);
+    }
+    .sc-btn-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .sc-pill {
+      border: 1px solid var(--w-line);
+      background: var(--w-surface-2);
+      color: var(--w-ink-2);
+      border-radius: var(--w-radius-pill);
+      padding: 5px 12px;
+      font-family: var(--w-font-medium);
+      font-size: 12px;
+      cursor: pointer;
+    }
+    .sc-pill-active {
+      background: var(--w-accent);
+      border-color: var(--w-accent);
+      color: #ffffff;
+    }
+    .sc-grid-2 {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 14px;
+    }
+    .sc-card {
+      background: var(--w-surface);
+      border: 1px solid var(--w-line);
+      border-radius: var(--w-radius-lg);
+      box-shadow: var(--w-shadow);
+      padding: 16px 18px;
+      display: grid;
+      gap: 10px;
+    }
+    .sc-head {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .sc-title {
+      margin: 0;
+      font-family: var(--w-font-semibold);
+      font-size: 15px;
+      color: var(--w-ink);
+    }
+    .sc-sub {
+      margin: 2px 0 0;
+      font-size: 12.5px;
+      color: var(--w-ink-2);
+    }
+    .sc-badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 3px 9px;
+      border-radius: var(--w-radius-pill);
+      font-size: 11px;
+      font-family: var(--w-font-medium);
+      background: var(--w-accent-bg);
+      color: var(--w-accent-ink);
+      border: 1px solid var(--w-line);
+    }
+    .sc-host {
+      width: 100%;
+      height: 360px;
+      border-radius: var(--w-radius);
+      border: 1px solid var(--w-line);
+      background: var(--w-surface-2);
+      overflow: hidden;
+    }
+    .sc-axis {
+      display: flex;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      font-size: 11.5px;
+      color: var(--w-ink-2);
+    }
+    .sc-list {
+      max-height: 360px;
+      overflow-y: auto;
+      display: grid;
+      gap: 6px;
+      padding-right: 4px;
+    }
+    .sc-list-btn {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 8px 10px;
+      border-radius: var(--w-radius);
+      border: 1px solid var(--w-line);
+      background: var(--w-surface-2);
+      color: var(--w-ink);
+      font-family: var(--w-font);
+      font-size: 12.5px;
+      cursor: pointer;
+      text-align: left;
+    }
+    .sc-list-btn-active {
+      border-color: var(--w-accent);
+      background: var(--w-accent-bg);
+    }
+    .sc-meta {
+      color: var(--w-ink-2);
+      font-variant-numeric: tabular-nums;
+    }
+    @media (max-width: 860px) {
+      .sc-grid-2 {
+        grid-template-columns: 1fr;
+      }
+    }
+  }
+  fn project_x(pt: ServicePoint, mode: text) -> number = if mode == "tput_lat" then pt.throughput_k * 1.6 else if mode == "eff_tput" then pt.efficiency else pt.latency_ms * 1.45;
+  fn project_y(pt: ServicePoint, mode: text) -> number = if mode == "tput_lat" then pt.latency_ms * 1.45 else if mode == "eff_tput" then 96 - pt.throughput_k * 1.55 else(100 - pt.reliability) * 260;
+  fn scatter_axis_x(mode: text) -> text = if mode == "tput_lat" then "X: Throughput (k req/s)" else if mode == "eff_tput" then "X: Efficiency Score (0-100)" else "X: Median Latency (ms)";
+  fn scatter_axis_y(mode: text) -> text = if mode == "tput_lat" then "Y: Median Latency (ms)" else if mode == "eff_tput" then "Y: Throughput Rank" else "Y: Error Budget Burn";
+  actor scatter {
+    uses render_scatter;
+    state selected_id: text = "us-east-edge";
+    state region: text = "ALL";
+    state mode: text = "latency_rel";
+    derive all_points: list<ServicePoint> = [ServicePoint {
+      id: "us-east-edge",
+      name: "us-east-edge",
+      region: "NA",
+      latency_ms: 11,
+      reliability: 99.98,
+      throughput_k: 56,
+      efficiency: 92
+    }, ServicePoint {
+      id: "us-east-ssr",
+      name: "us-east-ssr",
+      region: "NA",
+      latency_ms: 15,
+      reliability: 99.96,
+      throughput_k: 49,
+      efficiency: 86
+    }, ServicePoint {
+      id: "us-central-api",
+      name: "us-central-api",
+      region: "NA",
+      latency_ms: 18,
+      reliability: 99.95,
+      throughput_k: 44,
+      efficiency: 81
+    }, ServicePoint {
+      id: "us-west-wasm",
+      name: "us-west-wasm",
+      region: "NA",
+      latency_ms: 21,
+      reliability: 99.94,
+      throughput_k: 41,
+      efficiency: 79
+    }, ServicePoint {
+      id: "eu-central-ssr",
+      name: "eu-central-ssr",
+      region: "EU",
+      latency_ms: 23,
+      reliability: 99.95,
+      throughput_k: 39,
+      efficiency: 84
+    }, ServicePoint {
+      id: "eu-west-broker",
+      name: "eu-west-broker",
+      region: "EU",
+      latency_ms: 27,
+      reliability: 99.92,
+      throughput_k: 35,
+      efficiency: 75
+    }, ServicePoint {
+      id: "eu-north-cache",
+      name: "eu-north-cache",
+      region: "EU",
+      latency_ms: 31,
+      reliability: 99.91,
+      throughput_k: 32,
+      efficiency: 78
+    }, ServicePoint {
+      id: "eu-south-relay",
+      name: "eu-south-relay",
+      region: "EU",
+      latency_ms: 37,
+      reliability: 99.87,
+      throughput_k: 26,
+      efficiency: 64
+    }, ServicePoint {
+      id: "ap-northeast",
+      name: "ap-northeast",
+      region: "APAC",
+      latency_ms: 34,
+      reliability: 99.9,
+      throughput_k: 36,
+      efficiency: 74
+    }, ServicePoint {
+      id: "ap-southeast",
+      name: "ap-southeast",
+      region: "APAC",
+      latency_ms: 42,
+      reliability: 99.86,
+      throughput_k: 28,
+      efficiency: 66
+    }, ServicePoint {
+      id: "ap-south-cap",
+      name: "ap-south-cap",
+      region: "APAC",
+      latency_ms: 48,
+      reliability: 99.82,
+      throughput_k: 22,
+      efficiency: 58
+    }, ServicePoint {
+      id: "ap-oceania-edge",
+      name: "ap-oceania-edge",
+      region: "APAC",
+      latency_ms: 56,
+      reliability: 99.78,
+      throughput_k: 17,
+      efficiency: 52
+    }, ServicePoint {
+      id: "gov-east-vault",
+      name: "gov-east-vault",
+      region: "GovCloud",
+      latency_ms: 17,
+      reliability: 99.99,
+      throughput_k: 31,
+      efficiency: 71
+    }, ServicePoint {
+      id: "gov-west-iso",
+      name: "gov-west-iso",
+      region: "GovCloud",
+      latency_ms: 22,
+      reliability: 99.99,
+      throughput_k: 27,
+      efficiency: 69
+    }, ServicePoint {
+      id: "gov-audit-gw",
+      name: "gov-audit-gw",
+      region: "GovCloud",
+      latency_ms: 29,
+      reliability: 99.97,
+      throughput_k: 21,
+      efficiency: 62
+    }, ServicePoint {
+      id: "gov-archive-node",
+      name: "gov-archive-node",
+      region: "GovCloud",
+      latency_ms: 41,
+      reliability: 99.96,
+      throughput_k: 14,
+      efficiency: 48
+    }];
+    derive visible_points: list<ServicePoint> = filter(all_points, pt => region == "ALL" || pt.region == region);
+    derive scene: CanvasScene = CanvasScene {
+      points: map(visible_points, pt => CanvasPoint {
+        id: pt.id,
+        label: pt.name,
+        x: project_x(pt, mode),
+        y: project_y(pt, mode)
+      }),
+      selected: selected_id
+    };
+    action pick(id: text) {
+      if (id != "") {
+        set selected_id = id;
+      }
+    }
+    action set_region(next: text) {
+      set region = next;
+    }
+    action set_mode(next: text) {
+      set mode = next;
+    }
+    view {
+      <section class="sc-root theme-corollary">
+        <div class="sc-wrap">
+          <div class="sc-toolbar">
+            <div class="sc-btn-row">
+              <button
+                type="button"
+                class={if mode == "latency_rel" then "sc-pill sc-pill-active" else "sc-pill"}
+                on:click={set_mode("latency_rel")}
+              >Latency vs. Error Budget</button>
+              <button
+                type="button"
+                class={if mode == "tput_lat" then "sc-pill sc-pill-active" else "sc-pill"}
+                on:click={set_mode("tput_lat")}
+              >Throughput vs. Latency</button>
+              <button
+                type="button"
+                class={if mode == "eff_tput" then "sc-pill sc-pill-active" else "sc-pill"}
+                on:click={set_mode("eff_tput")}
+              >Efficiency vs. Throughput</button>
+            </div>
+            <div class="sc-btn-row">
+              <button
+                type="button"
+                class={if region == "ALL" then "sc-pill sc-pill-active" else "sc-pill"}
+                on:click={set_region("ALL")}
+              >All (16)</button>
+              <button
+                type="button"
+                class={if region == "NA" then "sc-pill sc-pill-active" else "sc-pill"}
+                on:click={set_region("NA")}
+              >NA</button>
+              <button
+                type="button"
+                class={if region == "EU" then "sc-pill sc-pill-active" else "sc-pill"}
+                on:click={set_region("EU")}
+              >EU</button>
+              <button
+                type="button"
+                class={if region == "APAC" then "sc-pill sc-pill-active" else "sc-pill"}
+                on:click={set_region("APAC")}
+              >APAC</button>
+              <button
+                type="button"
+                class={if region == "GovCloud" then "sc-pill sc-pill-active" else "sc-pill"}
+                on:click={set_region("GovCloud")}
+              >GovCloud</button>
+            </div>
+          </div>
+          <div class="sc-grid-2">
+            <section class="sc-card">
+              <div class="sc-head">
+                <div>
+                  <h1 class="sc-title">Canvas Scatter Plot</h1>
+                  <p class="sc-sub">Hover for crosshair and tooltip, pinch or scroll to zoom up to 8×, drag to pan, double-click or press 0 to reset.</p>
+                </div>
+                <span class="sc-badge">adapter: canvas_points</span>
+              </div>
+              <div class="sc-host">
+                <host
+                  capability="render_scatter"
+                  value={scene}
+                  on:event={pick(event.id)}
+                  aria-label="Regional telemetry scatter plot"
+                ></host>
+              </div>
+              <div class="sc-axis">
+                <span>{scatter_axis_x(mode)}</span>
+                <span>{scatter_axis_y(mode)}</span>
+              </div>
+            </section>
+            <section class="sc-card">
+              <div class="sc-head">
+                <div>
+                  <h2 class="sc-title">Linked Endpoints ({text(length(visible_points))})</h2>
+                  <p class="sc-sub">Selecting a row highlights the matching point inside the canvas.</p>
+                </div>
+                <span class="sc-badge">selected: {selected_id}</span>
+              </div>
+              <div class="sc-list">
+                {#each visible_points as pt key pt.id}
+                  <button
+                    type="button"
+                    class={if selected_id == pt.id then "sc-list-btn sc-list-btn-active" else "sc-list-btn"}
+                    on:click={pick(pt.id)}
+                  >
+                    <span><strong>{pt.name}</strong> ({pt.region})</span>
+                    <span class="sc-meta">{text(pt.latency_ms)} ms · {text(pt.reliability)}% · {text(pt.throughput_k)}k rps</span>
+                  </button>
+                {/each}
+              </div>
+            </section>
+          </div>
+        </div>
+      </section>
+    }
+  }
+}

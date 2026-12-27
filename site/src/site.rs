@@ -104,8 +104,7 @@ fn package_version(manifest: &str) -> Option<&str> {
 }
 
 /// Build-time SSR prerendered HTML and hydration replay payload for a single
-/// static app route (`index.html`, `playground.html`, `components.html`,
-/// `component/<key>.html`).
+/// static app route (`index.html`, `playground.html`, `component/<key>.html`).
 #[derive(Clone, Debug, Default)]
 pub struct PrerenderedRoute {
     /// Deterministic DOM prefix shared between prerendered IDs and hydration replay.
@@ -536,17 +535,15 @@ impl AppRuntimeLayout {
 
 /// Paths of the site app. Both serve the same host page; the app reads the
 /// location and shows the matching route, so reloads and shared links work.
-pub const APP_PAGES: [&str; 3] = ["index.html", "playground.html", "components.html"];
+pub const APP_PAGES: [&str; 2] = ["index.html", "playground.html"];
 /// The paths, relative to the base, at which the host page is served: the
 /// app's own routes. A trailing `/` marks a prefix. Every other path is a
 /// static page, which the host loads when the app routes to it.
-const APP_PATHS: [&str; 7] = [
+const APP_PATHS: [&str; 5] = [
     "",
     "index.html",
     "playground",
     "playground.html",
-    "components",
-    "components.html",
     "component/",
 ];
 const OVERVIEW_OUTPUT: &str = "overview.html";
@@ -580,6 +577,118 @@ pub const DEMOS: &[DemoSpec] = &[DemoSpec {
     policy: "examples/hello-world/policy.json",
     contract: "examples/hello-world/flow.contract.json",
 }];
+
+/// Which Gallery section a live demo belongs to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum GalleryCategory {
+    Themes,
+    Charts,
+    Interactive,
+}
+
+/// A live `web-uix-1` example compiled into `play/NAME/` for `gallery.html`.
+pub struct GalleryDemo {
+    pub name: &'static str,
+    pub category: GalleryCategory,
+    pub anchor: &'static str,
+    pub title: &'static str,
+    pub summary: &'static str,
+    pub source: &'static str,
+    pub policy: &'static str,
+    pub contract: Option<&'static str>,
+    pub height: u32,
+}
+
+pub const GALLERY_DEMOS: &[GalleryDemo] = &[
+    GalleryDemo {
+        name: "themes",
+        category: GalleryCategory::Themes,
+        anchor: "themes",
+        title: "Themes",
+        summary: "Five scoped themes (Corollary with bundled SIL OFL Outfit fonts, U.S. Web Design System 3.x, Monolith, Atelier, and Obsidian) applied to libraries/ui components alongside CSS transition and keyframe utilities.",
+        source: "examples/tier1-themes/app.wodget",
+        policy: "examples/tier1-themes/policy.json",
+        contract: None,
+        height: 820,
+    },
+    GalleryDemo {
+        name: "charts-svg",
+        category: GalleryCategory::Charts,
+        anchor: "charts-svg",
+        title: "Statistical SVG Charts (libraries/charts)",
+        summary: "Capability-free local-SVG chart components (SparklineCard, BarChart, AreaLineChart, RadarChart, and DonutChart) with quarterly dataset switching and a shared selection inspector.",
+        source: "examples/tier1-charts/app.wodget",
+        policy: "examples/tier1-charts/policy.json",
+        contract: None,
+        height: 920,
+    },
+    GalleryDemo {
+        name: "force-graph",
+        category: GalleryCategory::Charts,
+        anchor: "force-graph",
+        title: "Force-Directed Network Graph (force_graph)",
+        summary: "Interactive physics network graph rendered by the force_graph host view adapter. Drag nodes to pin them, click nodes to inspect links, and toggle 1-hop neighborhood isolation.",
+        source: "examples/viz-force-network/app.wodget",
+        policy: "examples/viz-force-network/policy.json",
+        contract: None,
+        height: 610,
+    },
+    GalleryDemo {
+        name: "d3-layouts",
+        category: GalleryCategory::Charts,
+        anchor: "d3-layouts",
+        title: "Sankey Flow, Squarified Treemap, and Heatmap",
+        summary: "Interactive local-SVG spatial diagrams matching the coordinate surfaces of platform.layout.sankey.v1 and platform.layout.treemap.v1 alongside a clickable regional heatmap.",
+        source: "examples/viz-d3-layouts/app.wodget",
+        policy: "examples/viz-d3-layouts/policy.json",
+        contract: None,
+        height: 760,
+    },
+    GalleryDemo {
+        name: "scatter",
+        category: GalleryCategory::Charts,
+        anchor: "scatter",
+        title: "Canvas Scatter Plot (canvas_points)",
+        summary: "Interactive scatter plot with hover crosshair and tooltip, pinch or scroll zoom up to 8x, drag pan, region filters, and switchable X/Y metric projections linked to actor state.",
+        source: "examples/viz-scatter/app.wodget",
+        policy: "examples/viz-scatter/policy.json",
+        contract: None,
+        height: 580,
+    },
+    GalleryDemo {
+        name: "tile-map",
+        category: GalleryCategory::Charts,
+        anchor: "tile-map",
+        title: "World Tile Map (tile_map)",
+        summary: "Slippy-tile world basemap using public-domain NASA GIBS Blue Marble imagery (zoom 1-8) configured through policy tile_origin with clickable hubs, curved routes, and camera controls.",
+        source: "examples/viz-tile-map/app.wodget",
+        policy: "examples/viz-tile-map/policy.json",
+        contract: None,
+        height: 640,
+    },
+    GalleryDemo {
+        name: "canvas-board",
+        category: GalleryCategory::Interactive,
+        anchor: "canvas-board",
+        title: "Spatial Whiteboard (canvas_board)",
+        summary: "Infinite 2D canvas with sticky notes, cards, frames, and directed arrows. Supports dragging, 4-corner resizing, double-click inline text editing, pinch-to-zoom, and a controlled inspector panel bound to actor state.",
+        source: "examples/canvas-board/app.wodget",
+        policy: "examples/canvas-board/policy.json",
+        contract: None,
+        height: 700,
+    },
+    GalleryDemo {
+        name: "document-editor",
+        category: GalleryCategory::Interactive,
+        anchor: "document-editor",
+        title: "Document Editor (document_editor)",
+        summary: "Structured rich-text editor backed by Wodget's actor-owned document engine, initialized locally with document_parse and exported to Markdown via document_export.",
+        source: "examples/document-editor/app.wodget",
+        policy: "examples/document-editor/policy.json",
+        contract: None,
+        height: 680,
+    },
+];
 
 pub struct Site {
     pub files: BTreeMap<String, Vec<u8>>,
@@ -667,6 +776,8 @@ const EXAMPLES_OUTPUT: &str = "examples/index.html";
 /// The page that compares Wodget with component frameworks.
 const WHY_SOURCE: &str = "docs/developers/why.md";
 const WHY_OUTPUT: &str = "why.html";
+/// The live showcase gallery: themes and charts/visualizations.
+const GALLERY_OUTPUT: &str = "gallery.html";
 /// The diagnostic-code reference: an index and one page per code.
 const ERRORS_OUTPUT: &str = "errors/index.html";
 const SEARCH_INDEX: &str = "search-index.json";
@@ -688,10 +799,10 @@ const MARK: &str = "<svg class=\"mark\" viewBox=\"0 0 32 32\" aria-hidden=\"true
 enum Section {
     Home,
     Guide,
+    Gallery,
     Examples,
-    /// The app's playground and component routes, served by its host page.
+    /// The app's playground route, served by its host page.
     Playground,
-    Components,
     Other,
 }
 
@@ -724,6 +835,14 @@ pub fn build(repo: &Repo, options: &Options, demo: &Demo) -> Result<Site, String
     };
     for demo in DEMOS {
         builder.route(repo::parent(demo.source))?;
+    }
+    for demo in GALLERY_DEMOS {
+        let parent = repo::parent(demo.source);
+        if parent == EXAMPLES {
+            builder.route(demo.source)?;
+        } else {
+            builder.route(parent)?;
+        }
     }
     let mut chapters = Vec::new();
     for (index, chapter) in GUIDE.iter().enumerate() {
@@ -811,12 +930,12 @@ pub fn build(repo: &Repo, options: &Options, demo: &Demo) -> Result<Site, String
         }
     }
     files.html(EXAMPLES_OUTPUT, builder.examples_page(&routes, &titles))?;
+    files.html(GALLERY_OUTPUT, builder.gallery_page())?;
     files.html(OVERVIEW_OUTPUT, builder.home_page(demo)?)?;
     files.html("404.html", builder.not_found_page())?;
     for page in APP_PAGES {
         let section = match page {
             "playground.html" => Section::Playground,
-            "components.html" => Section::Components,
             _ => Section::Home,
         };
         files.html(page, builder.app_host_page(section, page, &demo.app)?)?;
@@ -825,7 +944,7 @@ pub fn build(repo: &Repo, options: &Options, demo: &Demo) -> Result<Site, String
         let page = format!("component/{}.html", entry.key);
         files.html(
             &page,
-            builder.app_host_page(Section::Components, &page, &demo.app)?,
+            builder.app_host_page(Section::Gallery, &page, &demo.app)?,
         )?;
     }
     files.add("host.js", builder.app_host_script(&demo.app)?.into_bytes())?;
@@ -1097,7 +1216,7 @@ impl Resolver for PageResolver<'_, '_> {
             .or_default()
             .insert(self.output.clone());
         Ok(format!(
-            "<div class=\"live-demo-frame\"><iframe src=\"{}\" title=\"Live {} demo\" loading=\"lazy\" height=\"{}\"></iframe></div>\n<figcaption class=\"live-demo-caption\">Running above: <a href=\"{}\">{}</a>, compiled by the site build. <a href=\"{}\">Open {} in the component library</a>.</figcaption>\n",
+            "<div class=\"live-demo-frame\"><iframe src=\"{}\" title=\"Live {} demo\" loading=\"lazy\" height=\"{}\"></iframe></div>\n<figcaption class=\"live-demo-caption\">Running above: <a href=\"{}\">{}</a>, compiled by the site build. <a href=\"{}\">Open {} API and source</a>.</figcaption>\n",
             relative(&self.output, &format!("play/components/{name}/index.html")),
             escape_text(entry.name),
             entry.height,
@@ -1310,18 +1429,13 @@ impl Builder<'_> {
         };
         let mut nav = vec![
             link("docs/index.html", "Guide", Section::Guide, ""),
+            link(GALLERY_OUTPUT, "Gallery", Section::Gallery, "component/"),
             link("examples/index.html", "Examples", Section::Examples, ""),
             link(
                 "playground",
                 "Playground",
                 Section::Playground,
                 "playground playground.html",
-            ),
-            link(
-                "components",
-                "Components",
-                Section::Components,
-                "components components.html component/",
             ),
         ];
         if let Some(url) = &self.options.repository {
@@ -1668,11 +1782,16 @@ impl Builder<'_> {
             entries.push(json!({"k":"code","t":code.code,"s":format!("Diagnostic code, {}", code.area()),"u":format!("errors/{}.html", code.code),"x":clip(&messages.join("; "), 600)}));
         }
         for entry in crate::components::ENTRIES {
-            entries.push(json!({"k":"component","t":entry.name,"s":"Component library","u":format!("component/{}", entry.key),"x":entry.summary}));
+            entries.push(json!({"k":"component","t":entry.name,"s":"Gallery component","u":format!("component/{}", entry.key),"x":entry.summary}));
         }
         for example in crate::playground::EXAMPLES {
             entries.push(json!({"k":"example","t":example.name,"s":"Playground example","u":format!("playground?example={}", example.key),"x":example.summary}));
         }
+        for demo in GALLERY_DEMOS {
+            entries.push(json!({"k":"page","t":demo.title,"s":"Gallery","u":format!("{GALLERY_OUTPUT}#{}", demo.anchor),"x":demo.summary}));
+        }
+        entries.push(json!({"k":"page","t":"Components","s":"Gallery","u":format!("{GALLERY_OUTPUT}#components"),"x":"Reusable headless UI components from libraries/ui with live interactive demos and API documentation."}));
+        entries.push(json!({"k":"page","t":"Interactive Components","s":"Gallery","u":format!("{GALLERY_OUTPUT}#interactive"),"x":"Complex interactive host view adapters including Spatial Whiteboard (canvas_board) and Document Editor (document_editor)."}));
         serde_json::to_string(&json!({"version":self.catalog.version,"entries":entries}))
             .expect("json")
     }
@@ -2160,6 +2279,200 @@ impl Builder<'_> {
         }))
     }
 
+    /// Gallery page covering themes, individual headless components from
+    /// `libraries/ui`, charts and data visualizations, and complex interactive
+    /// host adapters (`canvas_board`, `document_editor`).
+    fn gallery_page(&self) -> String {
+        let source_link = |demo: &GalleryDemo| {
+            let parent = repo::parent(demo.source);
+            if parent == EXAMPLES {
+                format!("{}.html", demo.source)
+            } else {
+                format!("{parent}/index.html")
+            }
+        };
+
+        let render_demo_block = |demo: &GalleryDemo, heading_tag: &str| {
+            let source_href = source_link(demo);
+            format!(
+                "<div class=\"gallery-demo-block\" id=\"{anchor}\">\n\
+<div class=\"gallery-head\">\n\
+<div>\n\
+<{heading_tag}>{title}</{heading_tag}>\n\
+<p class=\"gallery-summary\">{summary}</p>\n\
+</div>\n\
+<div class=\"gallery-actions\">\n\
+<a class=\"button button-primary\" href=\"play/{name}/index.html\">Open full screen</a>\n\
+<a class=\"button\" href=\"{source_href}\">Browse source</a>\n\
+</div>\n\
+</div>\n\
+<div class=\"gallery-frame-wrap\">\n\
+<iframe class=\"gallery-frame\" src=\"play/{name}/index.html\" title=\"{title}\" height=\"{height}\" loading=\"lazy\"></iframe>\n\
+</div>\n\
+</div>\n",
+                anchor = demo.anchor,
+                heading_tag = heading_tag,
+                title = escape_text(demo.title),
+                summary = escape_text(demo.summary),
+                name = demo.name,
+                source_href = source_href,
+                height = demo.height,
+            )
+        };
+
+        let mut themes_html = String::new();
+        let mut charts_html = String::new();
+        let mut interactive_html = String::new();
+        for demo in GALLERY_DEMOS {
+            match demo.category {
+                GalleryCategory::Themes => themes_html.push_str(&render_demo_block(demo, "h2")),
+                GalleryCategory::Charts => charts_html.push_str(&render_demo_block(demo, "h3")),
+                GalleryCategory::Interactive => {
+                    interactive_html.push_str(&render_demo_block(demo, "h3"))
+                }
+            }
+        }
+
+        let render_component_card = |entry: &crate::components::Entry, wide: bool| {
+            let height = entry.height.clamp(240, 480);
+            let card_class = if wide {
+                "gallery-component-card gallery-component-card-wide"
+            } else {
+                "gallery-component-card"
+            };
+            format!(
+                "<article class=\"{card_class}\">\n\
+<div class=\"gallery-component-head\">\n\
+<div>\n\
+<h4><a href=\"component/{key}\">{name}</a></h4>\n\
+<p class=\"gallery-component-module\"><code>{module}</code></p>\n\
+</div>\n\
+<div class=\"gallery-component-links\">\n\
+<a class=\"gallery-component-link\" href=\"component/{key}\">API &amp; source</a>\n\
+<a class=\"gallery-component-link\" href=\"play/components/{key}/index.html\">Full screen</a>\n\
+</div>\n\
+</div>\n\
+<p class=\"gallery-component-summary\">{summary}</p>\n\
+<div class=\"gallery-component-stage\">\n\
+<iframe class=\"gallery-frame\" src=\"play/components/{key}/index.html\" title=\"{name} example\" height=\"{height}\" loading=\"lazy\"></iframe>\n\
+</div>\n\
+</article>\n",
+                card_class = card_class,
+                key = entry.key,
+                name = escape_text(entry.name),
+                module = escape_text(entry.module),
+                summary = escape_text(entry.summary),
+                height = height,
+            )
+        };
+
+        const STANDARD_KEYS: &[&str] = &[
+            "disclosure",
+            "notices",
+            "form-field",
+            "date-picker",
+            "data-table",
+            "tabs",
+            "combobox",
+            "menu-button",
+            "listbox",
+        ];
+        let mut standard_cards = String::new();
+        let mut primitive_cards = String::new();
+        for entry in crate::components::ENTRIES {
+            if STANDARD_KEYS.contains(&entry.key) {
+                let wide = entry.key == "data-table";
+                standard_cards.push_str(&render_component_card(entry, wide));
+            } else {
+                let wide = entry.key == "split-pane";
+                primitive_cards.push_str(&render_component_card(entry, wide));
+            }
+        }
+
+        let jump_links = "\
+<a class=\"gallery-jump-link\" href=\"#themes\">Themes</a>\
+<a class=\"gallery-jump-link\" href=\"#components\">Components</a>\
+<a class=\"gallery-jump-link\" href=\"#charts\">Charts and Data Visualizations</a>\
+<a class=\"gallery-jump-link\" href=\"#interactive\">Interactive Components</a>";
+
+        let body = format!(
+            "<main id=\"main\" class=\"doc gallery-page\" tabindex=\"-1\">\n\
+<header class=\"gallery-hero\">\n\
+<p class=\"eyebrow\">Gallery</p>\n\
+<h1>Themes, Components, and Visualizations</h1>\n\
+<p class=\"lede\">Interactive examples compiled from Wodget source to WebAssembly. Explore built-in themes, individual headless components from <code>libraries/ui</code>, charts and data visualizations, and complex interactive host view adapters.</p>\n\
+<nav class=\"gallery-jump\" aria-label=\"Gallery sections\">{jump_links}</nav>\n\
+</header>\n\
+<section class=\"gallery-section\">\n\
+{themes_html}\
+</section>\n\
+<section class=\"gallery-section\" id=\"components\">\n\
+<div class=\"gallery-head\">\n\
+<div>\n\
+<h2>Components</h2>\n\
+<p class=\"gallery-summary\">Reusable, headless components in <code>libraries/ui</code>. Each component is controlled: the parent actor passes state in, handles typed events back, and holds any capability grants. The Themes example above shows standard controls styled together; each card below runs its standalone example.</p>\n\
+</div>\n\
+</div>\n\
+<h3 class=\"gallery-subhead\">Standard UI Controls</h3>\n\
+<p class=\"gallery-summary\">Common form, navigation, accordion, and alert patterns comparable to standard design systems such as USWDS.</p>\n\
+<div class=\"gallery-components-grid\">\n\
+{standard_cards}\
+</div>\n\
+<h3 class=\"gallery-subhead\">Positioned and Layout Primitives</h3>\n\
+<p class=\"gallery-summary\">Controls that demonstrate browser-coordinated positioning, pointer-drag resizing, and document-adjacent interaction in Wodget.</p>\n\
+<div class=\"gallery-components-grid\">\n\
+{primitive_cards}\
+</div>\n\
+</section>\n\
+<section class=\"gallery-section\" id=\"charts\">\n\
+<div class=\"gallery-head\">\n\
+<div>\n\
+<h2>Charts and Data Visualizations</h2>\n\
+<p class=\"gallery-summary\">Statistical charts in <code>libraries/charts</code> render directly to local SVG without capabilities. Force-directed networks (<code>force_graph</code>), scatter plots (<code>canvas_points</code>), and slippy tile maps (<code>tile_map</code>) use typed host view adapters. Iterative spatial layouts such as Sankey diagrams and squarified treemaps run in <code>local_only</code> WebAssembly modules and return coordinates for SVG rendering.</p>\n\
+</div>\n\
+</div>\n\
+<div class=\"gallery-interactive-stack\">\n\
+{charts_html}\
+</div>\n\
+<div class=\"gallery-viz-table prose\" id=\"viz-layers\">\n\
+<h3>Visualization Layers</h3>\n\
+<p>Wodget separates statistical chart rendering from iterative layout algorithms and interactive viewports:</p>\n\
+<div class=\"table-wrap\"><table>\n\
+<thead><tr><th>Layer</th><th>Module or Capability</th><th>Execution Model</th><th>Examples</th></tr></thead>\n\
+<tbody>\n\
+<tr><td>Local SVG Charts</td><td><code>libraries/charts/*.wodget</code></td><td>Pure Wodget expressions and local SVG elements; no capabilities</td><td><code>BarChart</code>, <code>AreaLineChart</code>, <code>RadarChart</code>, <code>DonutChart</code>, <code>SparklineCard</code></td></tr>\n\
+<tr><td>Host View Adapters</td><td><code>force_graph</code>, <code>canvas_points</code>, <code>tile_map</code></td><td>Typed <code>&lt;host capability=&quot;...&quot;&gt;</code> viewports</td><td>Force-directed networks, scatter plots, policy-scoped slippy tile maps</td></tr>\n\
+<tr><td>Local-only WASM Layouts</td><td><code>platform.layout.sankey.v1</code>, <code>treemap.v1</code>, <code>hierarchy.v1</code>, <code>chord.v1</code>, <code>contour.v1</code>, <code>force.v1</code>, <code>geo_project.v1</code></td><td>Digest-pinned <code>local_only</code> WebAssembly modules returning coordinates for SVG rendering</td><td>Multi-stage Sankey diagrams, squarified treemaps, trees, dendrograms, chord ribbons, contours</td></tr>\n\
+</tbody></table></div>\n\
+</div>\n\
+</section>\n\
+<section class=\"gallery-section\" id=\"interactive\">\n\
+<div class=\"gallery-head\">\n\
+<div>\n\
+<h2>Interactive Components</h2>\n\
+<p class=\"gallery-summary\">Complex interactive surfaces use typed host view adapters. The actor passes a structured scene or document state into a <code>&lt;host&gt;</code> element, and user interactions return as typed events.</p>\n\
+</div>\n\
+</div>\n\
+<div class=\"gallery-interactive-stack\">\n\
+{interactive_html}\
+</div>\n\
+</section>\n\
+<section class=\"gallery-section prose\">\n\
+<p>Gallery examples and layout capabilities are covered by C1 test evidence; scoped Verus proofs cover <code>FG-01..07</code>, <code>FM-01..08</code>, <code>AI-02..06</code>, <code>FL-01..03</code>, and <code>FS-01</code> under explicit unproved premises. Read <a href=\"docs/ssr-and-aot.html\">SSR and AOT compilation</a>, <a href=\"docs/formal-verification.html\">Formal models and proofs</a>, or browse all <a href=\"examples/index.html\">Examples</a>.</p>\n\
+</section>\n\
+</main>",
+        );
+        self.page(Page {
+            output: GALLERY_OUTPUT,
+            root: None,
+            title: "Gallery",
+            description: "Interactive WebAssembly examples for Wodget themes, reusable libraries/ui components, charts and data visualizations, spatial whiteboard, and rich-text document editor.",
+            section: Section::Gallery,
+            class: "page-gallery",
+            body,
+        })
+    }
+
     /// The host page of the site app. It is trusted HTML: it mounts the
     /// WebAssembly-compiled site app (`dom-shell.mjs` + manifest-declared WIR
     /// slices) against the shared WASM runtime modules and the compiler
@@ -2384,7 +2697,7 @@ impl Builder<'_> {
   markCurrent();
   window.addEventListener('popstate', markCurrent);
   new MutationObserver(markCurrent).observe(root, {{ childList: true, subtree: true }});
-  // Keep in-app header navigation (Home, Playground, Components) client-side
+  // Keep in-app header navigation (Home, Playground) client-side
   // so switching tabs reuses the live WASM runtime instead of reloading.
   const spaLinks = appLinks.concat(Array.from(document.querySelectorAll('.site-header a.brand')));
   spaLinks.forEach(function (link) {{
@@ -2619,6 +2932,11 @@ fn manifest(options: &Options, files: &BTreeMap<String, Vec<u8>>) -> String {
     let demos: Vec<String> = DEMOS
         .iter()
         .map(|d| format!("    {}", json_string(&format!("play/{}/", d.name))))
+        .chain(
+            GALLERY_DEMOS
+                .iter()
+                .map(|d| format!("    {}", json_string(&format!("play/{}/", d.name)))),
+        )
         .collect();
     format!(
         "{{\n  \"generator\": \"wodget-site\",\n  \"version\": {},\n  \"base\": {},\n  \"repository\": {},\n  \"revision\": {},\n  \"demos\": [\n{}\n  ],\n  \"files\": [\n{}\n  ]\n}}\n",
@@ -2679,6 +2997,9 @@ fn check_links(files: &BTreeMap<String, Vec<u8>>, base: &str) -> Result<(), Stri
     // The driver writes these after assembly with the compiler's own output.
     let mut demo_prefixes: Vec<String> =
         DEMOS.iter().map(|d| format!("play/{}/", d.name)).collect();
+    for demo in GALLERY_DEMOS {
+        demo_prefixes.push(format!("play/{}/", demo.name));
+    }
     demo_prefixes.push("play/components/".into());
     demo_prefixes.push("play/flow/".into());
     let mut ids: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();

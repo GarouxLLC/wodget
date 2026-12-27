@@ -1,0 +1,72 @@
+{
+  "schema_version": 3,
+  "data": {},
+  "capabilities": {},
+  "actors": {
+    "main": {
+      "reads": [],
+      "uses": ["focus_input"]
+    }
+  },
+  "scalars": {
+    "M$libraries/ui/focus.wodget::FocusStatus": {
+      "kind": "enum",
+      "values": ["focused", "not_mounted", "not_focusable", "blocked_by_modal"]
+    },
+    "M$libraries/ui/focus.wodget::FocusError": {
+      "kind": "enum",
+      "values": [
+        "denied",
+        "unsupported",
+        "invalid_input",
+        "stale_owner",
+        "stale_handle",
+        "limit_exceeded",
+        "busy",
+        "io_failure",
+        "activation_required",
+        "unknown_completion"
+      ]
+    },
+    "M$libraries/ui/focus.wodget::FocusRetry": {
+      "kind": "enum",
+      "values": ["never", "explicit", "reconcile"]
+    },
+    "M$libraries/ui/focus.wodget::FocusMessage": {
+      "kind": "text",
+      "max_utf8_bytes": 512
+    }
+  },
+  "records": {
+    "M$libraries/ui/focus.wodget::FocusProblem": {
+      "code": { "record": "M$libraries/ui/focus.wodget::FocusError" },
+      "retry": { "record": "M$libraries/ui/focus.wodget::FocusRetry" },
+      "message": { "record": "M$libraries/ui/focus.wodget::FocusMessage" }
+    },
+    "M$libraries/ui/focus.wodget::FocusInput": {
+      "target": { "elementref": "focusable" },
+      "prevent_scroll": "bool"
+    }
+  },
+  "unions": {
+    "M$libraries/ui/focus.wodget::FocusReply": {
+      "Ok": { "record": "M$libraries/ui/focus.wodget::FocusStatus" },
+      "Error": { "record": "M$libraries/ui/focus.wodget::FocusProblem" }
+    }
+  },
+  "operations": {
+    "focus_input": {
+      "kind": "mutation",
+      "input": { "record": "M$libraries/ui/focus.wodget::FocusInput" },
+      "output": { "record": "M$libraries/ui/focus.wodget::FocusReply" },
+      "binding": "focus"
+    }
+  },
+  "providers": {
+    "focus": {
+      "transport": "host",
+      "adapter": "focus",
+      "path": ""
+    }
+  }
+}

@@ -10,6 +10,7 @@
 //! Contains ZERO `app.js`, ZERO `ses.js`, ZERO `eval`/`Function`/`innerHTML`.
 
 mod canvas;
+mod canvas_board;
 mod caps;
 mod core;
 mod documents;
@@ -46,6 +47,8 @@ pub struct DomShellFeatures {
     pub has_drag: bool,
     pub has_canvas: bool,
     #[serde(default)]
+    pub has_canvas_board: bool,
+    #[serde(default)]
     pub has_force_graph: bool,
     #[serde(default)]
     pub has_tile_map: bool,
@@ -68,6 +71,7 @@ impl DomShellFeatures {
         Self {
             has_drag: true,
             has_canvas: true,
+            has_canvas_board: true,
             has_force_graph: true,
             has_tile_map: true,
             has_documents: true,
@@ -82,7 +86,7 @@ impl DomShellFeatures {
         }
     }
 
-    /// Compact deterministic bitmask across all 13 feature flags.
+    /// Compact deterministic bitmask across all 14 feature flags.
     pub const fn bitmask(self) -> u16 {
         (if self.has_drag { 1 << 0 } else { 0 })
             | (if self.has_canvas { 1 << 1 } else { 0 })
@@ -105,13 +109,15 @@ impl DomShellFeatures {
             } else {
                 0
             })
+            | (if self.has_canvas_board { 1 << 13 } else { 0 })
     }
 
-    /// Reconstructs [`DomShellFeatures`] from a 13-bit mask produced by [`Self::bitmask`].
+    /// Reconstructs [`DomShellFeatures`] from a 14-bit mask produced by [`Self::bitmask`].
     pub const fn from_bitmask(mask: u16) -> Self {
         Self {
             has_drag: (mask & (1 << 0)) != 0,
             has_canvas: (mask & (1 << 1)) != 0,
+            has_canvas_board: (mask & (1 << 13)) != 0,
             has_force_graph: (mask & (1 << 2)) != 0,
             has_tile_map: (mask & (1 << 3)) != 0,
             has_documents: (mask & (1 << 4)) != 0,
@@ -150,6 +156,7 @@ impl DomShellFeatures {
                     features.has_documents = true
                 }
                 "canvas_points" => features.has_canvas = true,
+                "canvas_board" => features.has_canvas_board = true,
                 "force_graph" => features.has_force_graph = true,
                 "tile_map" => features.has_tile_map = true,
                 "history_watch" | "history_push" | "history_replace" | "navigation_guard" => {
@@ -423,6 +430,9 @@ pub fn emit_for_unminified(features: DomShellFeatures) -> String {
     out.push_str(core::MOUNT_HOST_VIEW_OPEN);
     if features.has_canvas {
         out.push_str(canvas::HOST_VIEW_CANVAS);
+    }
+    if features.has_canvas_board {
+        out.push_str(canvas_board::HOST_VIEW_CANVAS_BOARD);
     }
     if features.has_force_graph {
         out.push_str(force_graph::HOST_VIEW_FORCE_GRAPH);

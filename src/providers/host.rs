@@ -92,6 +92,7 @@ adapters! {
     HistoryPush => "history_push", ["B25","B26"];
     HistoryReplace => "history_replace", ["B25","B26"];
     CanvasPoints => "canvas_points", ["B19"];
+    CanvasBoard => "canvas_board", ["B19"];
     ForceGraph => "force_graph", ["B19"];
     TileMap => "tile_map", ["B19"];
 }

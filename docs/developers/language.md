@@ -690,7 +690,7 @@ latches that opening cycle until open becomes false then true. Clipping hides an
 resumes silently. Document revision changes, unmounts, hidden/inert owners, modal
 exclusion and removed/reused keys retire a binding. F6 within the owning host
 enters related controls; Shift+F6 returns. Range/key popovers do not steal focus
-when opened. `libraries/ui/anchored-popover.ifc` packages these rules. IR 50/51 and
+when opened. `libraries/ui/anchored-popover.wodget` packages these rules. IR 50/51 and
 UIX-02.refs.anchors are required. selection_anchor(editor_ref) follows the editor retained selection; UIX-07.editor.anchors is additionally required.
 
 Editor selection anchors use the retained committed model selection and same-actor

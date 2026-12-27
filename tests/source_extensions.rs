@@ -151,7 +151,7 @@ fn cli_loading_formatting_and_migration_accept_both_source_suffixes() {
 #[test]
 fn every_example_uses_canonical_sources_and_all_import_targets_exist() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut pending = vec![root.join("examples")];
+    let mut pending = vec![root.join("examples"), root.join("libraries")];
     let mut count = 0;
     while let Some(dir) = pending.pop() {
         for entry in fs::read_dir(dir).unwrap() {

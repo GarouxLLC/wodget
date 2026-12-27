@@ -1,0 +1,42 @@
+// Opinionated Local-SVG Charts Library — Core Data Schemas
+// 100% pure capability-free Wodget types (B11/B13 compliant).
+module {
+  export type ChartTone = enum {
+    values: ["cobalt", "teal", "amber", "crimson", "indigo", "plum", "slate"];
+  };
+  export record BarItem {
+    id: text;
+    label: text;
+    value: number;
+    secondary: option<number>;
+    tone: ChartTone;
+    subtitle: text;
+  }
+  export record SeriesPoint {
+    id: text;
+    label: text;
+    value: number;
+  }
+  export record LineSeries {
+    id: text;
+    name: text;
+    tone: ChartTone;
+    points: list<SeriesPoint>;
+  }
+  export record RadarAxis {
+    id: text;
+    label: text;
+    value: number;
+    benchmark: number;
+  }
+  export record DonutSegment {
+    id: text;
+    label: text;
+    value: number;
+    tone: ChartTone;
+  }
+  export record SparkPoint {
+    label: text;
+    value: number;
+  }
+}

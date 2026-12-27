@@ -3847,11 +3847,44 @@ pub(super) const MOUNT_EVENT_AND_APPLY_PREFIX: &str = r#"
       const open = e.newState ? e.newState === 'open' : Boolean(t && (t.open || (t.matches && t.matches(':popover-open'))));
       w.u8(4); w.u8(open ? 1 : 0);
     } else if (ev === 'cancel') {
-      w.u8(5); w.str('escape');
+      w.u8(5); w.str(e && e.detail && e.detail.reason ? String(e.detail.reason) : 'escape');
     } else {
       w.u8(0); w.u8(mods);
     }
     return w.out();
+  }
+
+  const openPopovers = new Set();
+  let popoverDismissCtrl = null;
+
+  function syncPopoverDismissListeners() {
+    if (openPopovers.size > 0 && !popoverDismissCtrl) {
+      popoverDismissCtrl = new AbortController();
+      const sig = { signal: popoverDismissCtrl.signal };
+      document.addEventListener('keydown', (e) => {
+        if (e.key !== 'Escape' || e.defaultPrevented || e.isComposing) return;
+        const top = Array.from(openPopovers).at(-1);
+        if (!top || !top.isConnected || !top.matches(':popover-open')) return;
+        e.preventDefault();
+        e.stopPropagation();
+        top.dispatchEvent(new CustomEvent('cancel', { detail: { reason: 'escape' } }));
+      }, { capture: true, signal: popoverDismissCtrl.signal });
+      document.addEventListener('pointerdown', (e) => {
+        const top = Array.from(openPopovers).at(-1);
+        if (!top || !top.isConnected || !top.matches(':popover-open')) return;
+        if (top.contains(e.target)) return;
+        const ownerActor = nodeActorIdx(top);
+        const aid = top.dataset.anchor;
+        if (aid && ownerActor >= 0) {
+          const anchor = findActorElementById(ownerActor, aid);
+          if (anchor && nodeActorIdx(anchor) === ownerActor && anchor.contains(e.target)) return;
+        }
+        top.dispatchEvent(new CustomEvent('cancel', { detail: { reason: 'backdrop' } }));
+      }, sig);
+    } else if (openPopovers.size === 0 && popoverDismissCtrl) {
+      popoverDismissCtrl.abort();
+      popoverDismissCtrl = null;
+    }
   }
 
   function positionAnchoredPopover(el) {
@@ -4755,6 +4788,7 @@ pub(super) const MOUNT_APPLY_BEFORE_BIND_OPS: &str = r#"          else el.remove
           } else {
             const hv = hostViews.get(id);
             if (hv) { try { hv.inst.dispose(); } catch {} hostViews.delete(id); }
+            if (openPopovers.delete(n)) syncPopoverDismissListeners();
             if (n.parentNode) n.parentNode.removeChild(n);
             nodes.delete(id);
           }
@@ -4793,8 +4827,13 @@ pub(super) const MOUNT_APPLY_BEFORE_BIND_OPS: &str = r#"          else el.remove
                 el.style.removeProperty('display');
                 if (!el.matches(':popover-open')) el.showPopover();
                 positionAnchoredPopover(el);
+                openPopovers.delete(el);
+                openPopovers.add(el);
+                syncPopoverDismissListeners();
               } else {
                 const hadFocus = el.contains(document.activeElement);
+                openPopovers.delete(el);
+                syncPopoverDismissListeners();
                 if (el.matches(':popover-open')) el.hidePopover();
                 el.style.display = 'none';
                 if (hadFocus && el.dataset.focusFallback) {
@@ -5557,6 +5596,8 @@ pub(super) const MOUNT_UNMOUNT_CLOSE_PREFIX: &str = r#"    for (const c of inFli
     stats.inFlight = 0;
     for (const t of timers.values()) { try { clearTimeout(t); } catch {} }
     timers.clear();
+    openPopovers.clear();
+    syncPopoverDismissListeners();
     try { removeAllDomListeners(nodes, listeners); } catch {}
     if (preserveDomOnUnmount) {
       try { clearNodeShellProps(nodes); } catch {}

@@ -8,7 +8,7 @@ module {
     last_key,
     next_key,
     previous_key
-  } from "./selection.ifc";
+  } from "./selection.wodget";
   export type Orientation = enum {
     values: ["vertical", "horizontal"];
   };

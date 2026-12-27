@@ -4,10 +4,10 @@ module {
     Tabs,
     TabsOrientation,
     TabsActivation
-  } from "../../libraries/ui/tabs.ifc";
+  } from "../../libraries/ui/tabs.wodget";
   import {
     SelectionItem
-  } from "../../libraries/ui/selection.ifc";
+  } from "../../libraries/ui/selection.wodget";
   export component TabsDemo {
     event focus_requested: element_ref<focusable>;
     state items: list<SelectionItem<text>> = [ {

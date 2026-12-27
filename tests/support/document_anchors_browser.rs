@@ -400,8 +400,8 @@ fn document_anchors_reusable_reader_sample_independent_close() {
             include_str!("../../examples/document-interaction.wodget").into(),
         ),
         (
-            "libraries/ui/anchored-popover.ifc".into(),
-            include_str!("../../libraries/ui/anchored-popover.ifc").into(),
+            "libraries/ui/anchored-popover.wodget".into(),
+            include_str!("../../libraries/ui/anchored-popover.wodget").into(),
         ),
     ]
     .into_iter()

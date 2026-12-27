@@ -3,13 +3,13 @@ module {
   import {
     Listbox,
     RangeRequest
-  } from "../../libraries/ui/listbox.ifc";
+  } from "../../libraries/ui/listbox.wodget";
   import {
     SelectionItem,
     has_key,
     enabled_keys,
     selection_range
-  } from "../../libraries/ui/selection.ifc";
+  } from "../../libraries/ui/selection.wodget";
   export component ListboxDemo {
     state rows: list<SelectionItem<text>> = [ {
       key: "apple",

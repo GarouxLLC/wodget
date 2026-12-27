@@ -94,8 +94,8 @@ fn document_anchor_example_compiles() {
             include_str!("../examples/document-interaction.wodget").into(),
         ),
         (
-            "libraries/ui/anchored-popover.ifc".into(),
-            include_str!("../libraries/ui/anchored-popover.ifc").into(),
+            "libraries/ui/anchored-popover.wodget".into(),
+            include_str!("../libraries/ui/anchored-popover.wodget").into(),
         ),
     ]
     .into_iter()

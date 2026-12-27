@@ -8,10 +8,10 @@ network request, and nothing marks it.
 
 Wodget is a typed UI language that agents can write in while the security impact
 of their code stays bounded. Its primary WebAssembly target (`compile-wasm` /
-`--target=wasm`) compiles actors into deterministic binary IR (`app.wir`)
-executed in a zero-dependency WebAssembly actor VM mediated by the
+`--target=wasm`) compiles actors into binary IR (`actor-*.wir`)
+executed in per-actor WebAssembly actor VMs mediated by the
 Verus-verified `O(1)` WebAssembly fetch broker (`fetch_broker_wasm.wasm`),
-emitting **0 B `app.js`**, **0 B `ses.js`**, and a strict `'wasm-unsafe-eval'`
+without emitting `app.js` or `ses.js`, under a `'wasm-unsafe-eval'`
 CSP without JavaScript `'unsafe-eval'` (with classic `compile-web` JavaScript +
 SES retained as a legacy compatibility target). It bounds agent-written code in
 three ways.
@@ -139,10 +139,10 @@ edits are admitted; the policy grants `post_status`, and its argument is text.
 | Effects | Any code can call `fetch`, storage and browser APIs | Only the capabilities an actor declares and the policy grants; views perform no effects |
 | What an agent's edit can reach | Anything the code can call | Only what is already granted; more needs a policy change |
 | Where data may go | Not checked | Checked against a flow contract's rules when one is given, through values and decisions |
-| Execution model | Application JS with ambient browser authority | Primary WebAssembly target: actors run from `app.wir` in a zero-dependency WASM VM mediated by `fetch_broker_wasm.wasm`, with `0 B app.js`, `0 B ses.js`, and `'wasm-unsafe-eval'` CSP (no JS `'unsafe-eval'`); legacy JS + SES compatibility target available |
+| Execution model | Application JS with ambient browser authority | Primary WebAssembly target: per-actor isolated WASM VMs (`actor-*.wir`) mediated by `fetch_broker_wasm.wasm`, without `app.js` or `ses.js`, under a `'wasm-unsafe-eval'` CSP (no JS `'unsafe-eval'`); legacy JS + SES compatibility target available |
 | Reviewing a change | Read the code | Read the source diff; authority changes only when the policy changes |
 | Reusable components | Can do anything their code does | Hold no capabilities; they report typed events to the actor that uses them |
-| Evidence behind the checks | The framework's tests | Verus proofs for the flow-contract graph checker (`FG-01..04`) and the fetch-boundary reference machine (`FM-01..03`, compiled unmodified into `fetch_broker_wasm.wasm`); C1 tests and explicit premises for the rest |
+| Evidence behind the checks | The framework's tests | Verus proofs across four checked Rust crates (854 obligations covering `FG-01..07`, `FM-01..08`, `AI-02..06`, `FL-01..03`, `FS-01`); C1 tests and explicit unproved premises (`W-A1..W-A5`, `F-A1..F-A6`, `L-A1..L-A3`) for the rest |
 
 ## Scope
 

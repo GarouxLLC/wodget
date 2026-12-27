@@ -27,8 +27,8 @@ fn uix_listbox_active_resolution_has_quadratic_comparison_bound() {
                 .join(",");
             let source = format!(
                 r#"app "Listbox scaling" {{
-              import {{Listbox, RangeRequest}} from "../../libraries/ui/listbox.ifc";
-              import {{SelectionItem}} from "../../libraries/ui/selection.ifc";
+              import {{Listbox, RangeRequest}} from "../../libraries/ui/listbox.wodget";
+              import {{SelectionItem}} from "../../libraries/ui/selection.wodget";
               layout workspace;
               actor main {{
                 state rows: list<SelectionItem<text>> = [{rows}];
@@ -219,8 +219,8 @@ fn uix_option_match_preserves_false_zero_and_record_payloads() {
 #[ignore = "requires real Chromium and loopback IO"]
 fn uix_listbox_wires_directly_to_the_shared_selection_controller() {
     let source = r#"app "Controller composition" {
-  import {Listbox} from "../../libraries/ui/listbox.ifc";
-  import {Selection,SelectionItem,SelectionMode,Retention} from "../../libraries/ui/selection.ifc";
+  import {Listbox} from "../../libraries/ui/listbox.wodget";
+  import {Selection,SelectionItem,SelectionMode,Retention} from "../../libraries/ui/selection.wodget";
   layout workspace;
   actor main{
    state rows:list<SelectionItem<text>>=[{key:"a",label:"Apple",disabled:false},{key:"b",label:"Banana",disabled:true},{key:"c",label:"Cherry",disabled:false}];

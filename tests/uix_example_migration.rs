@@ -102,7 +102,16 @@ fn expected_profiles(entry: &str) -> [&'static str; 2] {
         | "examples/uix-document-reader.wodget"
         | "examples/document-interaction.wodget"
         | "examples/plan-review/app.wodget"
-        | "examples/uix-document-values.wodget" => ["UIX_PROFILE", "ok"],
+        | "examples/uix-document-values.wodget"
+        | "examples/canvas-board/app.wodget"
+        | "examples/document-editor/app.wodget"
+        | "examples/tier1-charts/app.wodget"
+        | "examples/tier1-themes/app.wodget"
+        | "examples/viz-d3-layouts/app.wodget"
+        | "examples/viz-force-network/app.wodget"
+        | "examples/viz-gallery/app.wodget"
+        | "examples/viz-scatter/app.wodget"
+        | "examples/viz-tile-map/app.wodget" => ["UIX_PROFILE", "ok"],
         "examples/message-workspace.wodget" => ["UIX_PROFILE", "ok"],
         "examples/uix-events.wodget" => ["UIX_EVENT_POLICY", "ok"],
         // Neutral bindings are admitted only with provider inputs and an
@@ -206,6 +215,17 @@ fn every_example_has_profile_and_stylesheet_migration_evidence() {
                 | "examples/plan-review/app.wodget"
                 | "examples/message-workspace.wodget"
                 | "examples/document-interaction.wodget"
+                | "examples/canvas-board/app.wodget"
+                | "examples/document-editor/app.wodget"
+                | "examples/tier1-agent-ui/app.wodget"
+                | "examples/tier1-agent-ui/invalid-exfil.wodget"
+                | "examples/tier1-charts/app.wodget"
+                | "examples/tier1-themes/app.wodget"
+                | "examples/viz-d3-layouts/app.wodget"
+                | "examples/viz-force-network/app.wodget"
+                | "examples/viz-gallery/app.wodget"
+                | "examples/viz-scatter/app.wodget"
+                | "examples/viz-tile-map/app.wodget"
         )
         .then(|| Path::new("."));
         let linked = source_files::load(Path::new(&entry), root).unwrap();
@@ -245,12 +265,36 @@ fn every_example_has_profile_and_stylesheet_migration_evidence() {
             entry.as_str(),
             "examples/plan-review/app.wodget" | "examples/message-workspace.wodget"
         );
+        let uix_only_style_example = matches!(
+            entry.as_str(),
+            "examples/canvas-board/app.wodget"
+                | "examples/document-editor/app.wodget"
+                | "examples/tier1-agent-ui/app.wodget"
+                | "examples/tier1-agent-ui/invalid-exfil.wodget"
+                | "examples/tier1-charts/app.wodget"
+                | "examples/tier1-themes/app.wodget"
+                | "examples/viz-d3-layouts/app.wodget"
+                | "examples/viz-force-network/app.wodget"
+                | "examples/viz-gallery/app.wodget"
+                | "examples/viz-scatter/app.wodget"
+                | "examples/viz-tile-map/app.wodget"
+        );
         if typed_style_example {
             assert!(
                 styles[0]
                     .as_ref()
                     .unwrap_err()
                     .starts_with("STYLE_PARAMETER"),
+                "{entry}: {:?}",
+                styles[0]
+            );
+            assert!(styles[1].is_ok(), "{entry}: {:?}", styles[1]);
+        } else if uix_only_style_example {
+            assert!(
+                styles[0]
+                    .as_ref()
+                    .unwrap_err()
+                    .starts_with("UIX_STYLE_PROFILE"),
                 "{entry}: {:?}",
                 styles[0]
             );

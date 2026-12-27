@@ -34,7 +34,7 @@ fn prefix_predicates_are_typed_and_module_formatting_roundtrips() {
     fixture::compile(&formatted, false).unwrap();
     // The formatter writes LF. The library is stored with LF and may be
     // checked out with CRLF (`core.autocrlf`), so it is compared as stored.
-    let library = include_str!("../libraries/ui/selection.ifc").replace("\r\n", "\n");
+    let library = include_str!("../libraries/ui/selection.wodget").replace("\r\n", "\n");
     assert_eq!(
         library,
         wodget::language::formatter::format(&library).unwrap()

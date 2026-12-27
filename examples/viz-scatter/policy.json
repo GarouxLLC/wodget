@@ -1,0 +1,51 @@
+{
+  "schema_version": 3,
+  "data": {},
+  "records": {
+    "CanvasPoint": {
+      "id": "text",
+      "label": "text",
+      "x": "number",
+      "y": "number"
+    },
+    "CanvasScene": {
+      "points": {
+        "list": {
+          "record": "CanvasPoint"
+        }
+      },
+      "selected": "text"
+    },
+    "CanvasPick": {
+      "id": "text"
+    }
+  },
+  "capabilities": {},
+  "actors": {
+    "scatter": {
+      "reads": [],
+      "uses": [
+        "render_scatter"
+      ]
+    }
+  },
+  "operations": {
+    "render_scatter": {
+      "binding": "render_scatter",
+      "kind": "view",
+      "input": {
+        "record": "CanvasScene"
+      },
+      "output": {
+        "record": "CanvasPick"
+      },
+      "invalidates": []
+    }
+  },
+  "providers": {
+    "render_scatter": {
+      "transport": "host",
+      "adapter": "canvas_points"
+    }
+  }
+}

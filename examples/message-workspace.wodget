@@ -8,18 +8,18 @@ app "Message workspace" {
   }
   import {
     SplitPane
-  } from "../libraries/ui/split-pane.ifc";
+  } from "../libraries/ui/split-pane.wodget";
   import {
     CommentComposer
-  } from "../libraries/ui/comment-composer.ifc";
+  } from "../libraries/ui/comment-composer.wodget";
   import {
     OutlineItem,
     DocumentOutline
-  } from "../libraries/ui/document-outline.ifc";
+  } from "../libraries/ui/document-outline.wodget";
   import {
     SelectionAction,
     SelectionToolbar
-  } from "../libraries/ui/selection-toolbar.ifc";
+  } from "../libraries/ui/selection-toolbar.wodget";
   actor main {
     state width: number = 420;
     state accept_resize: bool = true;

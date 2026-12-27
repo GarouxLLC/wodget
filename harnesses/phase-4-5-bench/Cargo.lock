@@ -1356,7 +1356,7 @@ dependencies = [
 
 [[package]]
 name = "wodget"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "fetch-boundary-checked",
  "flow-kernel-checked",
@@ -1381,7 +1381,7 @@ dependencies = [
 
 [[package]]
 name = "wodget-ssr"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "actor-broker-checked",
  "actor-wasm-runtime",

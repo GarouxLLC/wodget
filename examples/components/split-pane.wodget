@@ -2,7 +2,7 @@ module {
   import "./theme.wodget";
   import {
     SplitPane
-  } from "../../libraries/ui/split-pane.ifc";
+  } from "../../libraries/ui/split-pane.wodget";
   export component SplitPaneDemo {
     state width: number = 240;
     state locked: bool = false;
@@ -16,21 +16,33 @@ module {
       <div class="demo">
         <div class="demo-controls">
           <label class="demo-control">
-            <input type="checkbox" checked={locked} on:change={lock(event.checked)}>Disabled</label>
-          <button class="demo-button" on:click={resized(240)}>Reset width</button>
+            <input type="checkbox" checked={locked} on:change={lock(event.checked)}>Lock divider</label>
+          <button class="demo-button" on:click={resized(240)}>Reset width (240px)</button>
         </div>
         <div class="demo-split">
           <SplitPane
             width={width}
-            label="Resize the outline"
+            label="Resize the navigation pane"
             disabled={locked}
             on:resized={resized(event)}
           >
             <fill name="first">
-              <p>Outline, {text(width)} pixels wide.</p>
+              <div class="demo-pane">
+                <p>
+                  <strong>Navigation ({text(width)}px)</strong>
+                </p>
+                <p>Overview</p>
+                <p>Capabilities</p>
+                <p>Flow contracts</p>
+              </div>
             </fill>
             <fill name="second">
-              <p>Drag the divider, or focus it and use the arrow keys.</p>
+              <div class="demo-pane">
+                <p>
+                  <strong>Document pane</strong>
+                </p>
+                <p>Drag the center divider handle horizontally to resize the left pane, or focus the divider and press Left, Right, Home, or End.</p>
+              </div>
             </fill>
           </SplitPane>
         </div>

@@ -1,0 +1,445 @@
+app "Force-Directed Network Graph" {
+  import "../../libraries/themes/tokens.wodget";
+  import "../../libraries/themes/corollary.wodget";
+  layout stage;
+  record ForceNode {
+    id: text;
+    label: text;
+    group: text;
+    radius: number;
+    weight: number;
+    x: number;
+    y: number;
+    pinned: bool;
+    highlighted: bool;
+    dimmed: bool;
+  }
+  record ForceLink {
+    id: text;
+    source: text;
+    target: text;
+    weight: number;
+    label: text;
+    highlighted: bool;
+    dimmed: bool;
+  }
+  record ForceGraphScene {
+    nodes: list<ForceNode>;
+    links: list<ForceLink>;
+    selected_node: text;
+    selected_link: text;
+    charge: number;
+    link_distance: number;
+    gravity: number;
+    collision: number;
+    show_labels: bool;
+    show_arrows: bool;
+    paused: bool;
+    command: text;
+    command_seq: number;
+  }
+  record ForceGraphEvent {
+    kind: text;
+    node_id: text;
+    link_id: text;
+    x: number;
+    y: number;
+    pinned: bool;
+  }
+  record RawNode {
+    id: text;
+    label: text;
+    group: text;
+    radius: number;
+    weight: number;
+    x: number;
+    y: number;
+  }
+  record RawLink {
+    id: text;
+    source: text;
+    target: text;
+    weight: number;
+    label: text;
+  }
+  capability render_graph view(ForceGraphScene) -> ForceGraphEvent;
+  style {
+    body {
+      margin: 0;
+      background: var(--w-ground);
+      color: var(--w-ink);
+    }
+    .fg-root {
+      min-height: 100vh;
+      background: var(--w-ground);
+      color: var(--w-ink);
+      font-family: var(--w-font);
+      padding: 16px 20px 24px;
+    }
+    .fg-wrap {
+      max-width: 1140px;
+      margin: 0 auto;
+    }
+    .fg-card {
+      background: var(--w-surface);
+      border: 1px solid var(--w-line);
+      border-radius: var(--w-radius-lg);
+      box-shadow: var(--w-shadow);
+      padding: 16px 18px;
+      display: grid;
+      gap: 12px;
+    }
+    .fg-head {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .fg-title {
+      margin: 0;
+      font-family: var(--w-font-semibold);
+      font-size: 15.5px;
+      color: var(--w-ink);
+    }
+    .fg-sub {
+      margin: 2px 0 0;
+      font-size: 12.5px;
+      color: var(--w-ink-2);
+    }
+    .fg-badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 3px 9px;
+      border-radius: var(--w-radius-pill);
+      font-size: 11px;
+      font-family: var(--w-font-medium);
+      background: var(--w-accent-bg);
+      color: var(--w-accent-ink);
+      border: 1px solid var(--w-line);
+    }
+    .fg-btn-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .fg-pill {
+      border: 1px solid var(--w-line);
+      background: var(--w-surface-2);
+      color: var(--w-ink-2);
+      border-radius: var(--w-radius-pill);
+      padding: 5px 12px;
+      font-family: var(--w-font-medium);
+      font-size: 12px;
+      cursor: pointer;
+    }
+    .fg-pill-active {
+      background: var(--w-accent);
+      border-color: var(--w-accent);
+      color: #ffffff;
+    }
+    .fg-stage {
+      width: 100%;
+      height: 410px;
+      border-radius: var(--w-radius);
+      border: 1px solid var(--w-line);
+      background: var(--w-surface-2);
+      overflow: hidden;
+    }
+    .fg-inspector {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      padding: 10px 14px;
+      border-radius: var(--w-radius);
+      background: var(--w-surface-2);
+      border: 1px solid var(--w-line);
+      border-left: 3px solid var(--w-accent);
+      font-size: 12.5px;
+    }
+    .fg-label {
+      font-family: var(--w-font-semibold);
+      color: var(--w-ink);
+    }
+    .fg-detail {
+      color: var(--w-ink-2);
+    }
+  }
+  fn link_touches_node(link: RawLink, node_id: text) -> bool = link.source == node_id || link.target == node_id;
+  fn is_neighbor(links: list<RawLink>, selected: text, candidate: text) -> bool = selected != "" && (selected == candidate || any(links, l => (l.source == selected && l.target == candidate) || (l.target == selected && l.source == candidate)));
+  actor graph {
+    uses render_graph;
+    state selected_node: text = "broker";
+    state selected_link: text = "";
+    state show_labels: bool = true;
+    state show_arrows: bool = true;
+    state paused: bool = false;
+    state isolate: bool = false;
+    state cmd: text = "";
+    state cmd_seq: number = 0;
+    derive raw_nodes: list<RawNode> = [RawNode {
+      id: "compiler",
+      label: "Wodget Compiler",
+      group: "Security",
+      radius: 17,
+      weight: 9,
+      x: 140,
+      y: 120
+    }, RawNode {
+      id: "flow-checker",
+      label: "Flow Checker",
+      group: "Security",
+      radius: 15,
+      weight: 8,
+      x: 130,
+      y: 265
+    }, RawNode {
+      id: "actor-vm",
+      label: "Actor WASM VM",
+      group: "Runtime",
+      radius: 18,
+      weight: 10,
+      x: 340,
+      y: 165
+    }, RawNode {
+      id: "broker",
+      label: "Fetch Broker",
+      group: "Security",
+      radius: 18,
+      weight: 10,
+      x: 520,
+      y: 160
+    }, RawNode {
+      id: "ssr-host",
+      label: "SSR Host",
+      group: "Runtime",
+      radius: 15,
+      weight: 7,
+      x: 350,
+      y: 300
+    }, RawNode {
+      id: "dom-shell",
+      label: "DOM Shell",
+      group: "Views",
+      radius: 16,
+      weight: 8,
+      x: 530,
+      y: 295
+    }, RawNode {
+      id: "svg-charts",
+      label: "Local SVG Charts",
+      group: "Views",
+      radius: 14,
+      weight: 6,
+      x: 710,
+      y: 265
+    }, RawNode {
+      id: "adapters",
+      label: "Host Adapters",
+      group: "Views",
+      radius: 14,
+      weight: 6,
+      x: 700,
+      y: 350
+    }, RawNode {
+      id: "layout-wasm",
+      label: "Layout WASM",
+      group: "Runtime",
+      radius: 15,
+      weight: 7,
+      x: 700,
+      y: 115
+    }, RawNode {
+      id: "gateway",
+      label: "Approved APIs",
+      group: "Security",
+      radius: 14,
+      weight: 7,
+      x: 705,
+      y: 195
+    }];
+    derive raw_links: list<RawLink> = [RawLink {
+      id: "l1",
+      source: "compiler",
+      target: "flow-checker",
+      weight: 3,
+      label: "flow rules"
+    }, RawLink {
+      id: "l2",
+      source: "compiler",
+      target: "actor-vm",
+      weight: 4,
+      label: "emits IR"
+    }, RawLink {
+      id: "l3",
+      source: "actor-vm",
+      target: "broker",
+      weight: 5,
+      label: "effects"
+    }, RawLink {
+      id: "l4",
+      source: "broker",
+      target: "gateway",
+      weight: 4,
+      label: "mediated fetch"
+    }, RawLink {
+      id: "l5",
+      source: "broker",
+      target: "layout-wasm",
+      weight: 3,
+      label: "local_only"
+    }, RawLink {
+      id: "l6",
+      source: "actor-vm",
+      target: "dom-shell",
+      weight: 5,
+      label: "DOM patches"
+    }, RawLink {
+      id: "l7",
+      source: "ssr-host",
+      target: "actor-vm",
+      weight: 3,
+      label: "SSR HTML"
+    }, RawLink {
+      id: "l8",
+      source: "ssr-host",
+      target: "dom-shell",
+      weight: 3,
+      label: "replay"
+    }, RawLink {
+      id: "l9",
+      source: "dom-shell",
+      target: "svg-charts",
+      weight: 3,
+      label: "local SVG"
+    }, RawLink {
+      id: "l10",
+      source: "dom-shell",
+      target: "adapters",
+      weight: 3,
+      label: "host ports"
+    }, RawLink {
+      id: "l11",
+      source: "layout-wasm",
+      target: "svg-charts",
+      weight: 2,
+      label: "coordinates"
+    }];
+    derive scene: ForceGraphScene = ForceGraphScene {
+      nodes: map(raw_nodes, n => ForceNode {
+        id: n.id,
+        label: n.label,
+        group: n.group,
+        radius: n.radius,
+        weight: n.weight,
+        x: n.x,
+        y: n.y,
+        pinned: false,
+        highlighted: selected_node == n.id || (isolate && is_neighbor(raw_links, selected_node, n.id)),
+        dimmed: isolate && selected_node != "" && !is_neighbor(raw_links, selected_node, n.id)
+      }),
+      links: map(raw_links, l => ForceLink {
+        id: l.id,
+        source: l.source,
+        target: l.target,
+        weight: l.weight,
+        label: l.label,
+        highlighted: selected_link == l.id || (selected_node != "" && link_touches_node(l, selected_node)),
+        dimmed: isolate && selected_node != "" && !link_touches_node(l, selected_node)
+      }),
+      selected_node: selected_node,
+      selected_link: selected_link,
+      charge: -340,
+      link_distance: 115,
+      gravity: 0.08,
+      collision: 26,
+      show_labels: show_labels,
+      show_arrows: show_arrows,
+      paused: paused,
+      command: cmd,
+      command_seq: cmd_seq
+    };
+    action handle_event(ev: ForceGraphEvent) {
+      if (ev.node_id != "") {
+        set selected_node = ev.node_id;
+        set selected_link = "";
+      } else {
+        if (ev.link_id != "") {
+          set selected_link = ev.link_id;
+        }
+      }
+    }
+    action toggle_labels() {
+      set show_labels = !show_labels;
+    }
+    action toggle_arrows() {
+      set show_arrows = !show_arrows;
+    }
+    action toggle_pause() {
+      set paused = !paused;
+    }
+    action toggle_isolate() {
+      set isolate = !isolate;
+    }
+    action reset_camera() {
+      set cmd = "reset";
+      set cmd_seq = cmd_seq + 1;
+      set selected_node = "";
+      set selected_link = "";
+      set isolate = false;
+    }
+    view {
+      <section class="fg-root theme-corollary">
+        <div class="fg-wrap">
+          <section class="fg-card">
+            <div class="fg-head">
+              <div>
+                <h1 class="fg-title">Force-Directed Network Graph</h1>
+                <p class="fg-sub">Uses the force_graph host view adapter. Drag nodes to pin them, or click a node and toggle 1-Hop Isolation to inspect its neighbors.</p>
+              </div>
+              <span class="fg-badge">adapter: force_graph</span>
+            </div>
+            <div class="fg-btn-row">
+              <button
+                type="button"
+                class={if isolate then "fg-pill fg-pill-active" else "fg-pill"}
+                on:click={toggle_isolate()}
+              >{if isolate then "1-Hop Isolation: ON" else "1-Hop Isolation: OFF"}</button>
+              <button
+                type="button"
+                class={if show_labels then "fg-pill fg-pill-active" else "fg-pill"}
+                on:click={toggle_labels()}
+              >Labels</button>
+              <button
+                type="button"
+                class={if show_arrows then "fg-pill fg-pill-active" else "fg-pill"}
+                on:click={toggle_arrows()}
+              >Arrows</button>
+              <button
+                type="button"
+                class={if paused then "fg-pill fg-pill-active" else "fg-pill"}
+                on:click={toggle_pause()}
+              >{if paused then "Resume Physics" else "Pause Physics"}</button>
+              <button type="button" class="fg-pill" on:click={reset_camera()}>Reset Camera</button>
+            </div>
+            <div class="fg-stage">
+              <host
+                capability="render_graph"
+                value={scene}
+                on:event={handle_event(event)}
+                aria-label="Force-directed network graph"
+              ></host>
+            </div>
+            <div class="fg-inspector">
+              <span class="fg-label">Selected node: {if selected_node == "" then "none" else selected_node}</span>
+              <span class="fg-detail">Selected link: {if selected_link == "" then "none" else selected_link}</span>
+            </div>
+          </section>
+        </div>
+      </section>
+    }
+  }
+}

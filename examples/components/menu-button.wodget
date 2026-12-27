@@ -3,7 +3,7 @@ module {
   import {
     MenuButton,
     MenuItem
-  } from "../../libraries/ui/menu-button.ifc";
+  } from "../../libraries/ui/menu-button.wodget";
   export component MenuDemo {
     event focus_requested: element_ref<focusable>;
     state items: list<MenuItem<text>> = [ {

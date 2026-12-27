@@ -68,8 +68,17 @@ fn resolve(root: &Path, target: &str) -> Option<PathBuf> {
     if file.is_dir() {
         file.push("index.html");
     } else if !file.is_file() && file.extension().is_none() {
-        // Like common static hosts, serve `/playground` from `playground.html`.
-        file.set_extension("html");
+        // Like common static hosts, serve `/playground` from `playground.html`
+        // and extensionless static JSON fixtures from `<name>.json`.
+        let html = file.with_extension("html");
+        if html.is_file() {
+            file = html;
+        } else {
+            let json = file.with_extension("json");
+            if json.is_file() {
+                file = json;
+            }
+        }
     }
     file.is_file().then_some(file)
 }

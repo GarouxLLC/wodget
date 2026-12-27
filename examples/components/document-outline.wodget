@@ -3,7 +3,7 @@ module {
   import {
     DocumentOutline,
     OutlineItem
-  } from "../../libraries/ui/document-outline.ifc";
+  } from "../../libraries/ui/document-outline.wodget";
   export component DocumentOutlineDemo {
     state items: list<OutlineItem> = [ {
       node: "intro",

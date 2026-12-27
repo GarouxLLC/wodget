@@ -3,14 +3,14 @@ app "Headless listboxes" {
     Listbox,
     RangeRequest,
     Orientation
-  } from "../../libraries/ui/listbox.ifc";
+  } from "../../libraries/ui/listbox.wodget";
   import {
     SelectionItem,
     enabled_keys,
     has_key,
     selection_range,
     hidden_selection_count
-  } from "../../libraries/ui/selection.ifc";
+  } from "../../libraries/ui/selection.wodget";
   layout workspace;
   style {
     .gallery {

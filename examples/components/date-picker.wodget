@@ -1,0 +1,45 @@
+module {
+  import "./theme.wodget";
+  import {
+    DatePicker
+  } from "../../libraries/ui/date-picker.wodget";
+  fn validate_date(raw: text) -> option<text> = if trim(raw) == "" then null else if length(trim(raw)) != 10 then "Use YYYY-MM-DD format." else null;
+  export component DatePickerDemo {
+    state selected: text = "2026-12-25";
+    state locked: bool = false;
+    state constrain: bool = true;
+    action pick(next: text) {
+      set selected = next;
+    }
+    action toggle_lock(value: bool) {
+      set locked = value;
+    }
+    action toggle_bounds(value: bool) {
+      set constrain = value;
+    }
+    view {
+      <div class="demo">
+        <div class="demo-controls">
+          <label class="demo-control">
+            <input type="checkbox" checked={constrain} on:change={toggle_bounds(event.checked)}>Limit to Dec 2026 - Mar 2027</label>
+          <label class="demo-control">
+            <input type="checkbox" checked={locked} on:change={toggle_lock(event.checked)}>Disabled</label>
+        </div>
+        <DatePicker
+          value={selected}
+          label="Appointment date"
+          help="Enter YYYY-MM-DD or open the calendar."
+          error={validate_date(selected)}
+          min_code={if constrain then 20261201 else null}
+          max_code={if constrain then 20270331 else null}
+          today="2026-12-25"
+          initial_year={2026}
+          initial_month={12}
+          disabled={locked}
+          on:changed={pick(event)}
+        ></DatePicker>
+        <p class="demo-state">Selected value: {if trim(selected) == "" then "none" else selected}</p>
+      </div>
+    }
+  }
+}

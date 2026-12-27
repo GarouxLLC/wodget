@@ -26,16 +26,16 @@ pub fn compile_policy(
     let sources = BTreeMap::from([
         ("examples/ui-menu/app.wodget".into(), source.into()),
         (
-            "libraries/ui/menu-button.ifc".into(),
-            include_str!("../../libraries/ui/menu-button.ifc").into(),
+            "libraries/ui/menu-button.wodget".into(),
+            include_str!("../../libraries/ui/menu-button.wodget").into(),
         ),
         (
-            "libraries/ui/focus.ifc".into(),
-            include_str!("../../libraries/ui/focus.ifc").into(),
+            "libraries/ui/focus.wodget".into(),
+            include_str!("../../libraries/ui/focus.wodget").into(),
         ),
         (
-            "libraries/ui/selection.ifc".into(),
-            include_str!("../../libraries/ui/selection.ifc").into(),
+            "libraries/ui/selection.wodget".into(),
+            include_str!("../../libraries/ui/selection.wodget").into(),
         ),
     ]);
     let linked = modules::link("examples/ui-menu/app.wodget", &sources)?;

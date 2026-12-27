@@ -1,0 +1,11 @@
+{
+  "schema_version": 3,
+  "data": {},
+  "capabilities": {},
+  "actors": {
+    "gallery": {
+      "reads": [],
+      "uses": []
+    }
+  }
+}

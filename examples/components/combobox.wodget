@@ -3,10 +3,10 @@ module {
   import {
     Combobox,
     prefix_options
-  } from "../../libraries/ui/combobox.ifc";
+  } from "../../libraries/ui/combobox.wodget";
   import {
     SelectionItem
-  } from "../../libraries/ui/selection.ifc";
+  } from "../../libraries/ui/selection.wodget";
   export component ComboboxDemo {
     state items: list<SelectionItem<text>> = [ {
       key: "apple",

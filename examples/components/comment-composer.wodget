@@ -2,7 +2,7 @@ module {
   import "./theme.wodget";
   import {
     CommentComposer
-  } from "../../libraries/ui/comment-composer.ifc";
+  } from "../../libraries/ui/comment-composer.wodget";
   record Posted {
     id: number;
     body: text;

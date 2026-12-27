@@ -8,7 +8,7 @@ module {
     NoticeIntent,
     NoticeAction,
     same_notice
-  } from "../../libraries/ui/notices.ifc";
+  } from "../../libraries/ui/notices.wodget";
   fn entry(kind: NoticeKind, key: text, message: text, action: option<NoticeAction<text>>) -> Notice<text,
   text> = Notice<text,
   text> {

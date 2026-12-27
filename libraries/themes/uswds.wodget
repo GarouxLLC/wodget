@@ -1,0 +1,139 @@
+module {
+  style {
+    .theme-uswds {
+      color-scheme: light;
+      --w-canvas: #dfe1e2;
+      --w-ground: #f0f0f0;
+      --w-surface: #ffffff;
+      --w-surface-2: #f9f9f9;
+      --w-row: #eff6fb;
+      --w-line: #dfe1e2;
+      --w-line-2: #a9aeb1;
+      --w-ink: #1b1b1b;
+      --w-ink-2: #565c65;
+      --w-ink-3: #71767a;
+      --w-accent: #005ea2;
+      --w-accent-2: #2491ff;
+      --w-accent-bg: #e7f6f8;
+      --w-accent-ink: #005ea2;
+      --w-link: #005ea2;
+      --w-link-hover: #1a4480;
+      --w-ring: #2491ff66;
+      --w-primary: #005ea2;
+      --w-primary-ink: #ffffff;
+      --w-primary-hover: #1a4480;
+      --w-rail: #162e51;
+      --w-rail-2: #1a4480;
+      --w-rail-line: #2d5a99;
+      --w-rail-fg: #d9e8f6;
+      --w-code-bg: #1b1b1b;
+      --w-code-ink: #f0f0f0;
+      --w-code-line: #3d4551;
+      --w-violet: #54278f;
+      --w-violet-bg: #f5f0fa;
+      --w-ok: #00a91c;
+      --w-ok-bg: #ecf3ec;
+      --w-ok-ink: #1e5631;
+      --w-warn: #ffbe2e;
+      --w-warn-bg: #faf3d1;
+      --w-warn-ink: #5c410a;
+      --w-crit: #e52207;
+      --w-crit-bg: #f4e3db;
+      --w-crit-ink: #b50909;
+      --w-crit-ring: #e5220740;
+      --w-radius-sm: 2px;
+      --w-radius: 4px;
+      --w-radius-lg: 4px;
+      --w-radius-pill: 4px;
+      --w-border-width: 1px;
+      --w-shadow: 0 1px 2px #1b1b1b14;
+      --w-shadow-md: 0 4px 12px #1b1b1b1f;
+      --w-pop-shadow: 0 8px 24px #1b1b1b29;
+      --w-font: "Public Sans", "Source Sans 3", "Source Sans Pro", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      --w-font-medium: "Public Sans", "Source Sans 3", "Source Sans Pro", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      --w-font-semibold: "Public Sans", "Source Sans 3", "Source Sans Pro", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      --w-font-display: "Public Sans", "Source Sans 3", "Source Sans Pro", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      --w-font-mono: "Roboto Mono", ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+    }
+    @media (prefers-color-scheme: dark) {
+      .theme-uswds {
+        color-scheme: dark;
+        --w-canvas: #0c131d;
+        --w-ground: #111821;
+        --w-surface: #182230;
+        --w-surface-2: #1f2b3d;
+        --w-row: #25364d;
+        --w-line: #2f4159;
+        --w-line-2: #4c627d;
+        --w-ink: #f0f0f0;
+        --w-ink-2: #c6cdd5;
+        --w-ink-3: #8d97a4;
+        --w-accent: #73b3e7;
+        --w-accent-2: #58b4ff;
+        --w-accent-bg: #132c3d;
+        --w-accent-ink: #97d4ea;
+        --w-link: #73b3e7;
+        --w-link-hover: #aacdec;
+        --w-ring: #58b4ff66;
+        --w-primary: #2672de;
+        --w-primary-ink: #ffffff;
+        --w-primary-hover: #5893e8;
+        --w-rail: #0b192c;
+        --w-rail-2: #162e51;
+        --w-rail-line: #2d5a99;
+        --w-rail-fg: #d9e8f6;
+        --w-code-bg: #0c131d;
+        --w-code-ink: #f0f0f0;
+        --w-code-line: #2f4159;
+        --w-violet: #c5a8f0;
+        --w-violet-bg: #2a1d3f;
+        --w-ok: #70e17b;
+        --w-ok-bg: #16301b;
+        --w-ok-ink: #b7f5bd;
+        --w-warn: #ffbe2e;
+        --w-warn-bg: #3b2d0a;
+        --w-warn-ink: #fee685;
+        --w-crit: #f2938c;
+        --w-crit-bg: #3f1814;
+        --w-crit-ink: #f8dfe2;
+        --w-crit-ring: #f2938c55;
+        --w-shadow: 0 1px 3px #00000059;
+        --w-shadow-md: 0 6px 18px #00000073;
+        --w-pop-shadow: 0 10px 28px #0000008c;
+      }
+    }
+    .theme-uswds :focus-visible {
+      outline: 3px solid var(--w-accent-2);
+      outline-offset: 2px;
+    }
+    .theme-uswds .w-surface-rail {
+      border-top: 4px solid var(--w-crit);
+      border-radius: 0;
+    }
+    .theme-uswds .w-card-elevated {
+      border-top: 4px solid var(--w-primary);
+    }
+    .theme-uswds .w-btn,
+    .theme-uswds .w-pill {
+      font-weight: 700;
+    }
+    .theme-uswds .w-eyebrow {
+      color: var(--w-accent-ink);
+      font-weight: 700;
+      letter-spacing: 0.08em;
+    }
+    .theme-uswds .ui-field-input,
+    .theme-uswds .ui-combobox-input {
+      border-color: var(--w-ink-2);
+      border-radius: 0;
+    }
+    .theme-uswds .ui-tabs-selected {
+      border-bottom: 4px solid var(--w-primary);
+      font-weight: 700;
+    }
+    .theme-uswds .ui-notice {
+      border-radius: 0;
+      border-width: 0 0 0 6px;
+    }
+  }
+}

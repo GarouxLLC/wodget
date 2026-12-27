@@ -12,8 +12,8 @@ use wodget::{
 pub fn files() -> BTreeMap<String, String> {
     [
         (
-            "libraries/ui/anchored-popover.ifc",
-            include_str!("../../libraries/ui/anchored-popover.ifc"),
+            "libraries/ui/anchored-popover.wodget",
+            include_str!("../../libraries/ui/anchored-popover.wodget"),
         ),
         (
             "examples/plan-review/app.wodget",
@@ -28,20 +28,20 @@ pub fn files() -> BTreeMap<String, String> {
             include_str!("../../examples/plan-review/theme.wodget"),
         ),
         (
-            "libraries/ui/split-pane.ifc",
-            include_str!("../../libraries/ui/split-pane.ifc"),
+            "libraries/ui/split-pane.wodget",
+            include_str!("../../libraries/ui/split-pane.wodget"),
         ),
         (
-            "libraries/ui/selection-toolbar.ifc",
-            include_str!("../../libraries/ui/selection-toolbar.ifc"),
+            "libraries/ui/selection-toolbar.wodget",
+            include_str!("../../libraries/ui/selection-toolbar.wodget"),
         ),
         (
-            "libraries/ui/comment-composer.ifc",
-            include_str!("../../libraries/ui/comment-composer.ifc"),
+            "libraries/ui/comment-composer.wodget",
+            include_str!("../../libraries/ui/comment-composer.wodget"),
         ),
         (
-            "libraries/ui/document-outline.ifc",
-            include_str!("../../libraries/ui/document-outline.ifc"),
+            "libraries/ui/document-outline.wodget",
+            include_str!("../../libraries/ui/document-outline.wodget"),
         ),
     ]
     .into_iter()

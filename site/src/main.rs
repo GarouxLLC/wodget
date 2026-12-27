@@ -12,7 +12,9 @@ use wodget::wasm::{ActorIsolationMode, WasmManifest};
 use wodget_site::flow;
 use wodget_site::playground;
 use wodget_site::repo::Repo;
-use wodget_site::site::{self, AppBundle, DEMOS, Demo, Options, PrerenderedRoute, WasmRuntimes};
+use wodget_site::site::{
+    self, AppBundle, DEMOS, Demo, GALLERY_DEMOS, Options, PrerenderedRoute, WasmRuntimes,
+};
 
 const USAGE: &str = "Usage:
   wodget-site build REPOSITORY_ROOT OUTPUT_DIRECTORY --compiler=PATH --wasm=PATH [--runtime-dir=PATH] [--repository=https://HOST/OWNER/REPO] [--revision=main] [--base=/]
@@ -198,7 +200,7 @@ fn read_bundle(directory: &Path, base: &str) -> Result<AppBundle, String> {
 }
 
 /// Build-time SSR prerendering for every static app host route of wodget.dev
-/// (`index.html`, `playground.html`, `components.html`, `component/<key>.html`).
+/// (`index.html`, `playground.html`, `component/<key>.html`).
 fn prerender_app_routes(
     directory: &Path,
     base: &str,
@@ -208,7 +210,6 @@ fn prerender_app_routes(
     let mut routes: Vec<(String, String)> = vec![
         ("index.html".to_owned(), base.to_owned()),
         ("playground.html".to_owned(), format!("{base}playground")),
-        ("components.html".to_owned(), format!("{base}components")),
     ];
     for entry in wodget_site::components::ENTRIES {
         let output = format!("component/{}.html", entry.key);
@@ -827,10 +828,66 @@ fn build(arguments: &Arguments) -> Result<(), String> {
             &assets,
             &flow_outputs,
         )?;
+        for demo in GALLERY_DEMOS {
+            let destination = arguments.out.join("play").join(demo.name);
+            let base = format!(
+                "--application-base={}play/{}/",
+                arguments.options.base, demo.name
+            );
+            let destination_arg = destination.to_string_lossy().into_owned();
+            let root_arg = root.to_string_lossy().into_owned();
+            let mut args: Vec<String> = vec![
+                "--root".into(),
+                root_arg,
+                "--target-profile=web-uix-1".into(),
+                runtime_dir_flag.clone(),
+                base,
+            ];
+            if let Some(contract) = demo.contract {
+                args.push(format!("--flow-contract={contract}"));
+            }
+            args.extend([
+                "compile-wasm".into(),
+                demo.source.into(),
+                demo.policy.into(),
+                destination_arg,
+            ]);
+            let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            run_compiler(&arguments.compiler, root, &refs)?;
+            point_demo_to_shared_runtime(&destination, &arguments.options.base, demo.name)?;
+            let demo_dir = root.join(wodget_site::repo::parent(demo.source));
+            let initial_md_path = demo_dir.join("initial.md");
+            if initial_md_path.is_file() {
+                let md = fs::read_to_string(&initial_md_path)
+                    .map_err(|e| format!("{}: {e}", initial_md_path.display()))?
+                    .replace("\r\n", "\n");
+                let parsed = wodget::values::documents::parse(
+                    &md,
+                    wodget::values::documents::Format::Markdown,
+                    wodget::values::documents::ParseOptions { references: true },
+                    &wodget::values::documents::NoLinks,
+                )
+                .map_err(|e| format!("failed to parse {}: {e:?}", initial_md_path.display()))?;
+                let doc_json: serde_json::Value = serde_json::from_str(parsed.document.canonical())
+                    .map_err(|e| format!("invalid canonical document json: {e}"))?;
+                let payload = serde_json::json!({
+                    "document": doc_json,
+                    "source": md,
+                });
+                let out_json = serde_json::to_string_pretty(&payload)
+                    .map_err(|e| format!("failed to serialize initial.json: {e}"))?
+                    + "\n";
+                let api_dir = arguments.out.join("api").join(demo.name);
+                fs::create_dir_all(&api_dir)
+                    .map_err(|e| format!("create {}: {e}", api_dir.display()))?;
+                fs::write(api_dir.join("initial.json"), out_json)
+                    .map_err(|e| format!("write api/{}/initial.json: {e}", demo.name))?;
+            }
+        }
         println!(
             "Wrote {} site files and {} compiled example(s) to {}.",
             site.files.len(),
-            DEMOS.len() + wodget_site::components::ENTRIES.len() + 1,
+            DEMOS.len() + GALLERY_DEMOS.len() + wodget_site::components::ENTRIES.len() + 1,
             arguments.out.display()
         );
         if !site.unlinked.is_empty() {
