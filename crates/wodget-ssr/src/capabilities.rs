@@ -24,6 +24,22 @@ use crate::{
     stream::is_valid_csp_origin,
     transport::{SsrHttpResponse, SsrQueryOutcome, SsrQueryRequest, http_refusal_code},
 };
+use actor_broker_checked::{
+    credentials::is_hex64_lower,
+    neutral_response::{
+        CompletionSpec as VerifiedCompletionSpec, CompletionTag as VerifiedCompletionTag,
+        EvalResult as VerifiedEvalResult, HeaderMatch as VerifiedHeaderMatch,
+        NeutralRule as VerifiedNeutralRule, ObservedCompletion as VerifiedObservedCompletion,
+        ObservedResponse as VerifiedObservedResponse, Verdict as VerifiedVerdict,
+        deduct_header_budget as verified_deduct_header_budget,
+        evaluate_response as verified_evaluate_response,
+        matches_completion as verified_matches_completion,
+    },
+    ssr_mediation::{
+        admit_capability_pin as verified_admit_capability_pin,
+        admit_forward_header as verified_admit_forward_header,
+    },
+};
 use fetch_boundary_checked::dispatch::{Field, Request as BrokerRequest};
 use fetch_broker_wasm::wire::{
     CHANNEL_PATH, METHOD_DELETE, METHOD_GET, METHOD_PATCH, METHOD_POST, METHOD_PUT, ORIGIN_NONE,
@@ -190,7 +206,7 @@ pub fn measure_response_headers(
                 .saturating_add(trimmed_v.len());
         }
         if let Some(limit) = max_response_bytes
-            && header_bytes > limit
+            && verified_deduct_header_budget(limit, header_bytes).is_none()
         {
             return Err(format!(
                 "RESPONSE_BUDGET_EXCEEDED: response headers ({header_bytes} bytes) exceeded {limit} bytes"
@@ -198,7 +214,15 @@ pub fn measure_response_headers(
         }
     }
 
-    Ok(max_response_bytes.map(|limit| limit - header_bytes))
+    match max_response_bytes {
+        Some(limit) => match verified_deduct_header_budget(limit, header_bytes) {
+            Some(rem) => Ok(Some(rem)),
+            None => Err(format!(
+                "RESPONSE_BUDGET_EXCEEDED: response headers ({header_bytes} bytes) exceeded {limit} bytes"
+            )),
+        },
+        None => Ok(None),
+    }
 }
 
 /// Looks up a header value from raw response headers with WHATWG Fetch
@@ -245,11 +269,117 @@ pub fn neutral_headers_match(
     true
 }
 
+fn normalize_observed_headers(resp_headers: &[(String, String)]) -> Vec<VerifiedHeaderMatch> {
+    let mut coalesced: BTreeMap<String, String> = BTreeMap::new();
+    for (k, v) in resp_headers {
+        if k.eq_ignore_ascii_case("set-cookie") {
+            continue;
+        }
+        let lower = k.to_ascii_lowercase();
+        let trimmed = trim_http_whitespace(v);
+        match coalesced.get_mut(&lower) {
+            Some(existing) => {
+                existing.push_str(", ");
+                existing.push_str(trimmed);
+            }
+            None => {
+                coalesced.insert(lower, trimmed.to_owned());
+            }
+        }
+    }
+    coalesced
+        .into_iter()
+        .map(|(name, value)| VerifiedHeaderMatch {
+            name: name.into_bytes(),
+            value: value.into_bytes(),
+        })
+        .collect()
+}
+
+fn extract_json_ok_variant(payload: Option<&str>) -> Option<Vec<u8>> {
+    let raw = payload?;
+    let parsed = serde_json::from_str::<JsonValue>(raw).ok()?;
+    parsed
+        .as_object()
+        .and_then(|o| o.get("tag"))
+        .and_then(JsonValue::as_str)
+        .map(|s| s.as_bytes().to_vec())
+}
+
+fn parse_verified_verdict(verdict: &str) -> Option<VerifiedVerdict> {
+    match verdict {
+        "applied" => Some(VerifiedVerdict::Applied),
+        "not_applied" => Some(VerifiedVerdict::NotApplied),
+        "indeterminate" => Some(VerifiedVerdict::Indeterminate),
+        _ => None,
+    }
+}
+
+fn build_verified_completion_spec(rule: &NeutralResponseRule) -> Option<VerifiedCompletionSpec> {
+    let c = &rule.completion;
+    let tag = match c.tag.as_str() {
+        "ok" => VerifiedCompletionTag::Ok,
+        "failed" => VerifiedCompletionTag::Failed,
+        "end" => VerifiedCompletionTag::End,
+        _ => return None,
+    };
+    let variant = c
+        .variant
+        .as_deref()
+        .filter(|v| !v.is_empty())
+        .map(|v| v.as_bytes().to_vec())
+        .unwrap_or_default();
+    let has_variant = !variant.is_empty();
+    let code = c
+        .code
+        .as_deref()
+        .map(|s| s.as_bytes().to_vec())
+        .unwrap_or_default();
+    Some(VerifiedCompletionSpec {
+        tag,
+        has_variant,
+        variant,
+        code,
+    })
+}
+
+fn build_verified_observed_completion(
+    completion_kind: Option<&str>,
+    completion_payload: Option<&str>,
+) -> Option<VerifiedObservedCompletion> {
+    match completion_kind {
+        None => Some(VerifiedObservedCompletion {
+            present: false,
+            tag: VerifiedCompletionTag::End,
+            variant_or_code: Vec::new(),
+        }),
+        Some("end") => Some(VerifiedObservedCompletion {
+            present: true,
+            tag: VerifiedCompletionTag::End,
+            variant_or_code: Vec::new(),
+        }),
+        Some("failed") => Some(VerifiedObservedCompletion {
+            present: true,
+            tag: VerifiedCompletionTag::Failed,
+            variant_or_code: completion_payload
+                .map(|s| s.as_bytes().to_vec())
+                .unwrap_or_default(),
+        }),
+        Some("ok") => Some(VerifiedObservedCompletion {
+            present: true,
+            tag: VerifiedCompletionTag::Ok,
+            variant_or_code: extract_json_ok_variant(completion_payload).unwrap_or_default(),
+        }),
+        Some(_) => None,
+    }
+}
+
 /// Checks whether a capability completion `(kind, payload_or_code)` satisfies
-/// `rule.completion` with exact parity against `dom_shell/caps.rs::matchesNeutralCompletion`.
+/// `rule.completion` via the verified `actor_broker_checked::neutral_response::matches_completion`
+/// kernel with exact parity against `dom_shell/caps.rs::matchesNeutralCompletion`.
 ///
 /// - `kind == "end"` matches `completion.tag == "end"`.
-/// - `kind == "failed"` matches `completion.tag == "failed"` and exact `completion.code`.
+/// - `kind == "failed"` matches `completion.tag == "failed"` and exact non-empty `completion.code`.
 /// - `kind == "ok"` matches `completion.tag == "ok"`, and when `completion.variant`
 ///   is present and non-empty, requires `payload_or_code` to parse as a JSON object
 ///   whose `"tag"` string equals `completion.variant`.
@@ -258,34 +388,13 @@ pub fn matches_neutral_completion(
     kind: &str,
     payload_or_code: Option<&str>,
 ) -> bool {
-    let c = &rule.completion;
-    if c.tag != kind {
+    let Some(spec) = build_verified_completion_spec(rule) else {
         return false;
-    }
-    match kind {
-        "end" => true,
-        "failed" => match (c.code.as_deref(), payload_or_code) {
-            (Some(expected), Some(actual)) => expected == actual,
-            _ => false,
-        },
-        "ok" => {
-            let Some(expected_variant) = c.variant.as_deref().filter(|v| !v.is_empty()) else {
-                return true;
-            };
-            let Some(raw) = payload_or_code else {
-                return false;
-            };
-            let Ok(parsed) = serde_json::from_str::<JsonValue>(raw) else {
-                return false;
-            };
-            parsed
-                .as_object()
-                .and_then(|o| o.get("tag"))
-                .and_then(JsonValue::as_str)
-                == Some(expected_variant)
-        }
-        _ => false,
-    }
+    };
+    let Some(obs) = build_verified_observed_completion(Some(kind), payload_or_code) else {
+        return false;
+    };
+    verified_matches_completion(&spec, &obs)
 }
 
 /// Outcome of evaluating an HTTP response against `route.neutral_responses`.
@@ -312,12 +421,14 @@ pub enum NeutralEvalResult {
 
 /// Evaluates `resp` (status, optional `body_sha256`, headers) and optional
 /// capability completion `(completion_kind, completion_payload)` against
-/// `route.neutral_responses`.
+/// `route.neutral_responses` via the verified
+/// `actor_broker_checked::neutral_response::evaluate_response` kernel (`FM-06`).
 ///
 /// Exact parity with `dom_shell/caps.rs::evaluateNeutralResponse`:
 /// - Requires exact status, lowercase hex SHA-256 of raw `resp.body` when
-///   `rule.body_sha256` is present, and [`neutral_headers_match`].
+///   `rule.body_sha256` is present, and WHATWG Fetch-normalized [`neutral_headers_match`].
 /// - 0 matches or >1 ambiguous matches -> [`NeutralEvalResult::ProtocolError`].
+/// - Rejects `Applied` verdicts paired with `Failed` completions -> [`NeutralEvalResult::ProtocolError`].
 /// - If `completion_kind` is `Some(kind)` and [`matches_neutral_completion`]
 ///   returns `false` -> [`NeutralEvalResult::ProtocolError`].
 /// - If `rule.verdict == "indeterminate"` -> [`NeutralEvalResult::Indeterminate`].
@@ -332,64 +443,154 @@ pub fn evaluate_neutral_response(
     let needs_body_hash = rules.iter().any(|r| r.body_sha256.is_some());
     let body_hash = needs_body_hash.then(|| sha256_hex(&resp.body));
 
-    let mut matches: Vec<&NeutralResponseRule> = Vec::new();
+    let observed_resp = VerifiedObservedResponse {
+        status: resp.status,
+        has_body_hash: body_hash.is_some(),
+        body_hash: body_hash.map(String::into_bytes).unwrap_or_default(),
+        headers: normalize_observed_headers(&resp.headers),
+    };
+
+    let mut verified_rules = Vec::with_capacity(rules.len());
+    let mut rule_metadata_valid = Vec::with_capacity(rules.len());
     for rule in rules {
-        if rule.status != resp.status {
-            continue;
-        }
-        if let Some(expected_hash) = &rule.body_sha256 {
-            let actual = body_hash.as_deref().unwrap_or("");
-            if actual != expected_hash.to_ascii_lowercase() {
-                continue;
-            }
-        }
-        if !neutral_headers_match(&rule.headers, &resp.headers) {
-            continue;
-        }
-        matches.push(rule);
+        let verdict_opt = parse_verified_verdict(&rule.verdict);
+        let completion_opt = build_verified_completion_spec(rule);
+        rule_metadata_valid.push(verdict_opt.is_some() && completion_opt.is_some());
+        verified_rules.push(VerifiedNeutralRule {
+            status: rule.status,
+            has_body_hash: rule.body_sha256.is_some(),
+            body_hash: rule
+                .body_sha256
+                .as_deref()
+                .map(|h| h.to_ascii_lowercase().into_bytes())
+                .unwrap_or_default(),
+            headers: rule
+                .headers
+                .iter()
+                .map(|(hk, hv)| VerifiedHeaderMatch {
+                    name: hk.to_ascii_lowercase().into_bytes(),
+                    value: hv.as_bytes().to_vec(),
+                })
+                .collect(),
+            verdict: verdict_opt.unwrap_or(VerifiedVerdict::NotApplied),
+            completion: completion_opt.unwrap_or(VerifiedCompletionSpec {
+                tag: VerifiedCompletionTag::End,
+                has_variant: false,
+                variant: Vec::new(),
+                code: Vec::new(),
+            }),
+        });
     }
 
-    if matches.len() != 1 {
-        let count = matches.len();
-        let reason = if count == 0 {
-            format!(
-                "neutral response (HTTP {}) matched 0 approved evaluator rules",
-                resp.status
-            )
-        } else {
-            format!(
-                "neutral response (HTTP {}) matched {count} ambiguous evaluator rules",
-                resp.status
-            )
-        };
-        return NeutralEvalResult::ProtocolError {
-            matched_count: count,
-            rule: None,
-            reason,
-        };
-    }
-
-    let rule = matches[0].clone();
-    if let Some(kind) = completion_kind
-        && !matches_neutral_completion(&rule, kind, completion_payload)
-    {
-        return NeutralEvalResult::ProtocolError {
-            matched_count: 1,
-            rule: Some(rule),
-            reason: format!(
-                "capability completion ({kind}) violates approved neutral evaluator rule"
+    let (observed_completion, completion_kind_valid) =
+        match build_verified_observed_completion(completion_kind, completion_payload) {
+            Some(obs) => (obs, true),
+            None => (
+                VerifiedObservedCompletion {
+                    present: false,
+                    tag: VerifiedCompletionTag::End,
+                    variant_or_code: Vec::new(),
+                },
+                false,
             ),
         };
-    }
 
-    if rule.verdict == "indeterminate" {
-        return NeutralEvalResult::Indeterminate {
-            rule,
-            reason: "neutral evaluator verdict indeterminate".to_owned(),
-        };
+    match verified_evaluate_response(&verified_rules, &observed_resp, &observed_completion) {
+        VerifiedEvalResult::ProtocolError { matched_count } => {
+            if matched_count == 0 {
+                return NeutralEvalResult::ProtocolError {
+                    matched_count: 0,
+                    rule: None,
+                    reason: format!(
+                        "neutral response (HTTP {}) matched 0 approved evaluator rules",
+                        resp.status
+                    ),
+                };
+            }
+            if matched_count > 1 {
+                return NeutralEvalResult::ProtocolError {
+                    matched_count,
+                    rule: None,
+                    reason: format!(
+                        "neutral response (HTTP {}) matched {matched_count} ambiguous evaluator rules",
+                        resp.status
+                    ),
+                };
+            }
+            let no_completion = VerifiedObservedCompletion {
+                present: false,
+                tag: VerifiedCompletionTag::End,
+                variant_or_code: Vec::new(),
+            };
+            let matched_rule = rules
+                .iter()
+                .zip(verified_rules.iter())
+                .find(|(_, vr)| {
+                    !matches!(
+                        verified_evaluate_response(
+                            &vec![(*vr).clone()],
+                            &observed_resp,
+                            &no_completion,
+                        ),
+                        VerifiedEvalResult::ProtocolError { matched_count: 0 }
+                    )
+                })
+                .map(|(r, _)| r.clone());
+            let is_applied_failed = matched_rule.as_ref().is_some_and(|r| {
+                r.verdict == "applied"
+                    && (r.completion.tag == "failed" || completion_kind == Some("failed"))
+            });
+            let reason = if is_applied_failed {
+                "neutral failed completion cannot use applied verdict".to_owned()
+            } else if let Some(kind) = completion_kind {
+                format!("capability completion ({kind}) violates approved neutral evaluator rule")
+            } else {
+                "neutral response violates approved neutral evaluator rule".to_owned()
+            };
+            NeutralEvalResult::ProtocolError {
+                matched_count: 1,
+                rule: matched_rule,
+                reason,
+            }
+        }
+        VerifiedEvalResult::Indeterminate { rule_index } => {
+            let rule = rules[rule_index].clone();
+            if !completion_kind_valid || !rule_metadata_valid[rule_index] {
+                return NeutralEvalResult::ProtocolError {
+                    matched_count: 1,
+                    rule: Some(rule),
+                    reason: match completion_kind {
+                        Some(kind) => format!(
+                            "capability completion ({kind}) violates approved neutral evaluator rule"
+                        ),
+                        None => "neutral evaluator rule has invalid verdict or completion tag"
+                            .to_owned(),
+                    },
+                };
+            }
+            NeutralEvalResult::Indeterminate {
+                rule,
+                reason: "neutral evaluator verdict indeterminate".to_owned(),
+            }
+        }
+        VerifiedEvalResult::Matched { rule_index, .. } => {
+            let rule = rules[rule_index].clone();
+            if !completion_kind_valid || !rule_metadata_valid[rule_index] {
+                return NeutralEvalResult::ProtocolError {
+                    matched_count: 1,
+                    rule: Some(rule),
+                    reason: match completion_kind {
+                        Some(kind) => format!(
+                            "capability completion ({kind}) violates approved neutral evaluator rule"
+                        ),
+                        None => "neutral evaluator rule has invalid verdict or completion tag"
+                            .to_owned(),
+                    },
+                };
+            }
+            NeutralEvalResult::Matched(rule)
+        }
     }
-
-    NeutralEvalResult::Matched(rule)
 }
 
 /// Evaluates a direct-broker HTTP response for a read-only SSR query against
@@ -1025,12 +1226,15 @@ fn merge_query_headers(
     route_headers: BTreeMap<String, String>,
 ) -> BTreeMap<String, String> {
     let mut headers = BTreeMap::new();
-    // Forward host headers ONLY on same-origin routes, NEVER to third-party origins.
-    if route.origin.is_none()
-        && let Some(ctx) = host
-    {
+    // Forward host headers ONLY on same-origin routes, NEVER to third-party origins,
+    // gated by the verified `actor_broker_checked::ssr_mediation::admit_forward_header` kernel.
+    let is_same_origin = route.origin.is_none();
+    if let Some(ctx) = host {
         for (k, v) in &ctx.forward_headers {
-            if is_valid_http_header_name(k) && is_valid_http_header_value(v) {
+            let name_bytes = k.as_bytes().to_vec();
+            if verified_admit_forward_header(is_same_origin, &name_bytes)
+                && is_valid_http_header_value(v)
+            {
                 headers.insert(k.to_ascii_lowercase(), v.clone());
             }
         }
@@ -1830,7 +2034,7 @@ fn normalize_allowed_import_set(imports: &[String]) -> BTreeSet<String> {
 }
 
 fn is_valid_sha256_hex(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    is_hex64_lower(&s.as_bytes().to_vec())
 }
 
 /// Validates authoritative operator-approved manifest pins (`source_digest` and
@@ -1918,6 +2122,38 @@ pub fn validate_wasm_cap_pins(
                     ));
                 }
             }
+        }
+    }
+
+    if approved.trust == "confined_wasm" {
+        let pinned_bytes = manifest_digest
+            .map(|s| s.to_ascii_lowercase().into_bytes())
+            .unwrap_or_default();
+        let actual_bytes = factory
+            .source_digest()
+            .map(|s| s.trim().to_ascii_lowercase().into_bytes())
+            .unwrap_or_default();
+        let allowed_vec: Vec<Vec<u8>> = normalize_allowed_import_set(&approved.allowed_imports)
+            .into_iter()
+            .map(String::into_bytes)
+            .collect();
+        let imports_vec: Vec<Vec<u8>> = factory
+            .allowed_imports()
+            .unwrap_or(&[])
+            .iter()
+            .map(|imp| imp.as_bytes().to_vec())
+            .collect();
+        if !verified_admit_capability_pin(
+            &pinned_bytes,
+            &actual_bytes,
+            true,
+            &imports_vec,
+            &allowed_vec,
+        ) {
+            return Err(
+                "CAP_DIGEST_MISMATCH: confined_wasm capability pin rejected by verified kernel"
+                    .to_owned(),
+            );
         }
     }
 

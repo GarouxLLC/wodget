@@ -536,7 +536,10 @@ mod tests {
         let root = repo_root();
         let all = GateConfig::discover_all(&root).unwrap();
         let families: Vec<&str> = all.iter().map(|g| g.family.as_str()).collect();
-        assert_eq!(families, vec!["actor-fetch", "flow-kernel"]);
+        assert_eq!(
+            families,
+            vec!["actor-fetch", "actor-isolation", "flow-kernel"]
+        );
 
         let graph = GateConfig::load(&root, "flow-kernel").unwrap();
         assert_eq!(graph.crate_name, "flow_kernel_checked");
@@ -559,6 +562,13 @@ mod tests {
             .limitations
             .iter()
             .any(|l| l.contains("effect_plan::check_plan")));
+
+        let isolation = GateConfig::load(&root, "actor-isolation").unwrap();
+        assert_eq!(isolation.crate_name, "actor_broker_checked");
+        assert_eq!(isolation.package_name, "actor-broker-checked");
+        assert!(!isolation.root_dependency);
+        assert_eq!(isolation.correspondence_suite, None);
+        assert_eq!(isolation.negative_mutations.len(), 25);
     }
 
     #[test]

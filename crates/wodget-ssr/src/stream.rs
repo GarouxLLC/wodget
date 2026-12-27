@@ -27,14 +27,21 @@ use crate::{
     host::{
         ResolvedPageOptions, SsrCredentialMode, SsrCredentialProvider, SsrCredentialRequest,
         SsrHostContext, SsrPageOptions, SsrResourceAdmission, SsrResourceAdmissionRequest,
-        is_valid_html_data_attr_name, is_valid_html_data_attr_value, is_valid_http_header_name,
-        is_valid_http_header_value, prevalidate_credential_route,
-        validate_and_prepare_credential_headers,
+        is_valid_html_data_attr_name, is_valid_html_data_attr_value, is_valid_http_header_value,
+        prevalidate_credential_route, validate_and_prepare_credential_headers,
     },
     transport::{
         SsrHttpOutcome, SsrHttpResponse, SsrQueryOutcome, SsrQueryRequest, SsrTransport,
         http_refusal_code,
     },
+};
+use actor_broker_checked::ssr_mediation::{
+    EffectDisposition as VerifiedEffectDisposition, ReplayErrorAction, ReplayErrorClass,
+    SsrEffectDecision, SsrOpKind, admit_forward_header as verified_admit_forward_header,
+    can_transition_disposition as verified_can_transition_disposition,
+    classify_replay_error as verified_classify_replay_error,
+    classify_ssr_effect as verified_classify_ssr_effect,
+    is_terminal_disposition as verified_is_terminal_disposition,
 };
 use actor_wasm_runtime::{
     ir_bin::{
@@ -3226,13 +3233,16 @@ pub(crate) fn build_canonical_query_request(
         body: body_bytes.clone(),
     };
 
-    // Copy host `forward_headers` ONLY for same-origin routes, NEVER to third-party origins!
+    // Copy host `forward_headers` ONLY for same-origin routes, NEVER to third-party origins,
+    // gated by the verified `actor_broker_checked::ssr_mediation::admit_forward_header` kernel.
     let mut headers = BTreeMap::new();
-    if route.origin.is_none()
-        && let Some(ctx) = host
-    {
+    let is_same_origin = route.origin.is_none();
+    if let Some(ctx) = host {
         for (k, v) in &ctx.forward_headers {
-            if is_valid_http_header_name(k) && is_valid_http_header_value(v) {
+            let name_bytes = k.as_bytes().to_vec();
+            if verified_admit_forward_header(is_same_origin, &name_bytes)
+                && is_valid_http_header_value(v)
+            {
                 headers.insert(k.to_ascii_lowercase(), v.clone());
             }
         }
@@ -5136,30 +5146,47 @@ fn execute_query_work<T: SsrTransport + ?Sized>(
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum EffectDisposition {
-    Queued,
-    InFlight,
-    Completed,
-    Failed,
-    Deferred,
-    TimedOut,
-    Cancelled,
-    Denied,
+pub(crate) type EffectDisposition = VerifiedEffectDisposition;
+
+/// Fail-closed monotonic effect disposition transition helper backed by the
+/// verified `actor_broker_checked::ssr_mediation::{is_terminal_disposition, can_transition_disposition}`
+/// kernel (`FM-08`).
+///
+/// Rejects any transition out of a terminal disposition, any non-monotonic
+/// rank regression, and invalid initial transitions (`InFlight` / `Completed`
+/// without first passing through `Queued`).
+pub(crate) fn transition_effect_disposition(
+    dispositions: &mut BTreeMap<u32, EffectDisposition>,
+    effect_id: u32,
+    next: EffectDisposition,
+) -> bool {
+    let allowed = match dispositions.get(&effect_id).copied() {
+        None => !matches!(
+            next,
+            EffectDisposition::InFlight | EffectDisposition::Completed
+        ),
+        Some(prev) => {
+            !verified_is_terminal_disposition(prev)
+                && verified_can_transition_disposition(prev, next)
+        }
+    };
+    if !allowed {
+        return false;
+    }
+    dispositions.insert(effect_id, next);
+    true
 }
 
-impl EffectDisposition {
-    fn is_terminal(self) -> bool {
-        matches!(
-            self,
-            Self::Completed
-                | Self::Failed
-                | Self::Deferred
-                | Self::TimedOut
-                | Self::Cancelled
-                | Self::Denied
-        )
-    }
+/// Classifies a wire `EffectIntent::Fetch` `op_kind` via the verified
+/// `actor_broker_checked::ssr_mediation::classify_ssr_effect` kernel (`FM-08`).
+pub(crate) fn classify_wire_op_kind(op_kind: u8) -> Option<(SsrOpKind, SsrEffectDecision)> {
+    let kind = match op_kind {
+        OP_QUERY => SsrOpKind::Query,
+        OP_MUTATION => SsrOpKind::Mutation,
+        OP_STREAM => SsrOpKind::Stream,
+        _ => return None,
+    };
+    Some((kind, verified_classify_ssr_effect(kind)))
 }
 
 struct InFlightQuery {
@@ -5245,27 +5272,10 @@ impl<A: ActorEngine, B: BrokerEngine> SsrSessionGuard<'_, A, B> {
     }
 
     /// Enforces monotonic single-terminal-state lifecycle transitions for every
-    /// `effect_id`. Returns `false` if the transition is illegal (e.g., trying
-    /// to transition out of an already terminal state).
+    /// `effect_id` via [`transition_effect_disposition`]. Returns `false` if the
+    /// transition is illegal (e.g., trying to transition out of an already terminal state).
     fn transition(&mut self, effect_id: u32, next: EffectDisposition) -> bool {
-        let allowed = match self.dispositions.get(&effect_id).copied() {
-            None => !matches!(
-                next,
-                EffectDisposition::InFlight | EffectDisposition::Completed
-            ),
-            Some(prev) if prev.is_terminal() => false,
-            Some(EffectDisposition::Queued) => !matches!(
-                next,
-                EffectDisposition::Queued | EffectDisposition::Completed
-            ),
-            Some(EffectDisposition::InFlight) => next.is_terminal(),
-            Some(_) => false,
-        };
-        if !allowed {
-            return false;
-        }
-        self.dispositions.insert(effect_id, next);
-        true
+        transition_effect_disposition(&mut self.dispositions, effect_id, next)
     }
 
     fn queue_query(&mut self, q: QueuedQuery) -> bool {
@@ -5330,10 +5340,16 @@ impl<A: ActorEngine, B: BrokerEngine> Drop for SsrSessionGuard<'_, A, B> {
 }
 
 pub(crate) fn is_non_deferrable_error_code(code: &str) -> bool {
-    matches!(
-        code,
-        "denied" | "auth_required" | "forbidden" | "budget" | "protocol"
-    )
+    let class = match code {
+        "denied" | "forbidden" => ReplayErrorClass::Security,
+        "auth_required" => ReplayErrorClass::Credential,
+        "budget" => ReplayErrorClass::Budget,
+        "protocol" => ReplayErrorClass::Protocol,
+        "trust" | "untrusted" => ReplayErrorClass::Trust,
+        "timeout" | "timed_out" | "unavailable" | "cancelled" => ReplayErrorClass::TransientTimeout,
+        _ => ReplayErrorClass::TransportDeferred,
+    };
+    verified_classify_replay_error(class) == ReplayErrorAction::DenyFailClosed
 }
 
 /// Prepares an error [`ReplayEntry`] under `resource_admission.max_ssr_replay_bytes`.
@@ -5701,7 +5717,9 @@ where
                     report.queries_cancelled += guard.cancel_effect(effect_id);
                 }
                 EffectIntent::Timer { .. } => {
-                    report.timers_deferred += 1;
+                    if verified_classify_ssr_effect(SsrOpKind::Timer) == SsrEffectDecision::Defer {
+                        report.timers_deferred += 1;
+                    }
                 }
                 EffectIntent::Fetch {
                     effect_id,
@@ -5775,7 +5793,8 @@ where
                             continue;
                         }
                         if host_op.adapter == "session_info" {
-                            if op_kind != OP_QUERY
+                            if classify_wire_op_kind(op_kind)
+                                != Some((SsrOpKind::Query, SsrEffectDecision::AllowQuery))
                                 || !is_actor_host_op_authorized(bundle, actor_idx, &operation)
                             {
                                 let _ = guard.transition(effect_id, EffectDisposition::Denied);
@@ -5834,7 +5853,10 @@ where
                             }
                             continue;
                         }
-                        if is_ssr_deferred_host_adapter(&host_op.adapter) {
+                        if is_ssr_deferred_host_adapter(&host_op.adapter)
+                            && verified_classify_ssr_effect(SsrOpKind::BrowserHostOp)
+                                == SsrEffectDecision::Defer
+                        {
                             report.host_ops_deferred += 1;
                             continue;
                         }
@@ -5845,7 +5867,10 @@ where
                         .host
                         .as_ref()
                         .is_some_and(|h| h.viewer_operations.contains(&operation));
-                    if is_host_viewer_op && op_kind == OP_QUERY {
+                    if is_host_viewer_op
+                        && classify_wire_op_kind(op_kind)
+                            == Some((SsrOpKind::Query, SsrEffectDecision::AllowQuery))
+                    {
                         let actor_id = (actor_idx as usize).saturating_add(1);
                         let authorized_query_route = find_actor_grant(bundle, actor_id, &operation)
                             .and_then(|(grant, _declared_slot, _approved_slot, route_slot)| {
@@ -5910,32 +5935,36 @@ where
                         }
                     }
 
-                    // Strict SSR effect classification: NEVER execute mutations, streams, or views!
-                    if op_kind == OP_MUTATION {
-                        report.mutations_deferred += 1;
-                        continue;
-                    }
-                    if op_kind == OP_STREAM {
-                        report.streams_deferred += 1;
-                        continue;
-                    }
-                    if op_kind != OP_QUERY {
-                        let _ = guard.transition(effect_id, EffectDisposition::Denied);
-                        report.queries_denied += 1;
-                        deliver_denied_effect(
-                            guard.actor,
-                            runtime_profile,
-                            effect_id,
-                            actor_idx,
-                            operation,
-                            body_json,
-                            "unsupported effect op_kind denied during SSR",
-                            &mut replay_steps,
-                            &mut sync_chunks,
-                            &mut sync_replays,
-                            &mut pending_effects,
-                        )?;
-                        continue;
+                    // Strict SSR effect classification via verified actor_broker_checked::ssr_mediation:
+                    // NEVER execute mutations, streams, or unknown op kinds during SSR!
+                    match classify_wire_op_kind(op_kind) {
+                        Some((SsrOpKind::Query, SsrEffectDecision::AllowQuery)) => {}
+                        Some((SsrOpKind::Mutation, SsrEffectDecision::Defer)) => {
+                            report.mutations_deferred += 1;
+                            continue;
+                        }
+                        Some((SsrOpKind::Stream, SsrEffectDecision::Defer)) => {
+                            report.streams_deferred += 1;
+                            continue;
+                        }
+                        _ => {
+                            let _ = guard.transition(effect_id, EffectDisposition::Denied);
+                            report.queries_denied += 1;
+                            deliver_denied_effect(
+                                guard.actor,
+                                runtime_profile,
+                                effect_id,
+                                actor_idx,
+                                operation,
+                                body_json,
+                                "unsupported effect op_kind denied during SSR",
+                                &mut replay_steps,
+                                &mut sync_chunks,
+                                &mut sync_replays,
+                                &mut pending_effects,
+                            )?;
+                            continue;
+                        }
                     }
 
                     // Reject duplicate `effect_id` (active or already terminal) instead of overwriting.
@@ -7346,5 +7375,139 @@ trait DrainAll<K, V> {
 impl<K: Ord, V> DrainAll<K, V> for BTreeMap<K, V> {
     fn drain_first_all(&mut self) -> Vec<(K, V)> {
         std::mem::take(self).into_iter().collect()
+    }
+}
+
+#[cfg(test)]
+mod fm08_unit_tests {
+    use super::*;
+
+    #[test]
+    fn effect_disposition_transitions_are_strictly_monotonic() {
+        let all = [
+            EffectDisposition::Queued,
+            EffectDisposition::InFlight,
+            EffectDisposition::Completed,
+            EffectDisposition::Failed,
+            EffectDisposition::Deferred,
+            EffectDisposition::TimedOut,
+            EffectDisposition::Cancelled,
+            EffectDisposition::Denied,
+        ];
+        // Cannot start directly in InFlight or Completed without Queued.
+        for illegal_init in [EffectDisposition::InFlight, EffectDisposition::Completed] {
+            let mut m = BTreeMap::new();
+            assert!(!transition_effect_disposition(&mut m, 1, illegal_init));
+            assert!(m.is_empty());
+        }
+        // Valid lifecycle: None -> Queued -> InFlight -> Completed, then terminal blocks everything.
+        let mut m = BTreeMap::new();
+        assert!(transition_effect_disposition(
+            &mut m,
+            7,
+            EffectDisposition::Queued
+        ));
+        assert!(!transition_effect_disposition(
+            &mut m,
+            7,
+            EffectDisposition::Queued
+        ));
+        assert!(!transition_effect_disposition(
+            &mut m,
+            7,
+            EffectDisposition::Completed
+        ));
+        assert!(!transition_effect_disposition(
+            &mut m,
+            7,
+            EffectDisposition::Failed
+        ));
+        assert!(transition_effect_disposition(
+            &mut m,
+            7,
+            EffectDisposition::InFlight
+        ));
+        assert!(!transition_effect_disposition(
+            &mut m,
+            7,
+            EffectDisposition::Queued
+        ));
+        assert!(!transition_effect_disposition(
+            &mut m,
+            7,
+            EffectDisposition::InFlight
+        ));
+        assert!(transition_effect_disposition(
+            &mut m,
+            7,
+            EffectDisposition::Completed
+        ));
+        for next in all {
+            assert!(
+                !transition_effect_disposition(&mut m, 7, next),
+                "terminal Completed must reject transition to {next:?}"
+            );
+        }
+        // Every terminal disposition rejects every subsequent transition.
+        for terminal in [
+            EffectDisposition::Completed,
+            EffectDisposition::Failed,
+            EffectDisposition::Deferred,
+            EffectDisposition::TimedOut,
+            EffectDisposition::Cancelled,
+            EffectDisposition::Denied,
+        ] {
+            let mut tm = BTreeMap::from([(1u32, terminal)]);
+            for next in all {
+                assert!(
+                    !transition_effect_disposition(&mut tm, 1, next),
+                    "terminal {terminal:?} must reject {next:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wire_op_kind_and_replay_error_classification_delegate_to_verified_kernel() {
+        assert_eq!(
+            classify_wire_op_kind(OP_QUERY),
+            Some((SsrOpKind::Query, SsrEffectDecision::AllowQuery))
+        );
+        assert_eq!(
+            classify_wire_op_kind(OP_MUTATION),
+            Some((SsrOpKind::Mutation, SsrEffectDecision::Defer))
+        );
+        assert_eq!(
+            classify_wire_op_kind(OP_STREAM),
+            Some((SsrOpKind::Stream, SsrEffectDecision::Defer))
+        );
+        assert_eq!(classify_wire_op_kind(99), None);
+
+        for code in [
+            "denied",
+            "forbidden",
+            "auth_required",
+            "budget",
+            "protocol",
+            "trust",
+            "untrusted",
+        ] {
+            assert!(
+                is_non_deferrable_error_code(code),
+                "{code} must fail closed and never defer"
+            );
+        }
+        for code in [
+            "timeout",
+            "timed_out",
+            "unavailable",
+            "cancelled",
+            "not_found",
+        ] {
+            assert!(
+                !is_non_deferrable_error_code(code),
+                "{code} must remain deferrable under replay budget pressure"
+            );
+        }
     }
 }

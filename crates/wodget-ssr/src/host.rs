@@ -13,6 +13,11 @@
 //! credential values are never serialized into HTML, DOM attributes, manifests,
 //! hydration replay, actor state, diagnostic messages, or `Debug` formatting.
 
+use actor_broker_checked::credentials::{
+    CredError, DeclaredCredHeader, SuppliedCredHeader,
+    prevalidate_credential_policy as verified_prevalidate_credential_policy,
+    validate_credential_injection as verified_validate_credential_injection,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
@@ -54,12 +59,6 @@ pub(crate) fn is_valid_http_header_name(name: &str) -> bool {
 /// Validates an HTTP header value (rejects CR, LF, NUL, and ASCII control characters).
 pub(crate) fn is_valid_http_header_value(value: &str) -> bool {
     !value.bytes().any(|b| b < 0x20 || b == 0x7f)
-}
-
-/// Validates an injected credential header value (strict printable ASCII `0x20..=0x7e`,
-/// rejecting CR, LF, NUL, control characters, and non-ASCII bytes).
-pub(crate) fn is_valid_credential_header_value(value: &str) -> bool {
-    value.bytes().all(|b| (0x20..=0x7e).contains(&b))
 }
 
 /// Returns `true` when `name` is a standard sensitive HTTP header whose value
@@ -641,87 +640,92 @@ pub(crate) fn prevalidate_credential_route(
     request_url: &str,
     existing_headers: &[(String, String)],
 ) -> Result<(), SsrCredentialError> {
-    let Some(route_origin) = route
+    let route_origin = route
         .origin
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty() && crate::stream::is_valid_csp_origin(s))
-    else {
-        return Err(SsrCredentialError::Denied(
-            "credential injection rejected: route is missing a valid approved origin".to_owned(),
-        ));
-    };
-    let Some(route_destination) = route
+        .filter(|s| !s.is_empty());
+    let route_destination = route
         .destination
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
-        return Err(SsrCredentialError::Denied(
-            "credential injection rejected: route is missing an approved destination".to_owned(),
-        ));
-    };
-    if route_origin != route_destination {
-        return Err(SsrCredentialError::Denied(
-            "credential injection rejected: approved origin and destination do not match"
-                .to_owned(),
-        ));
-    }
-    let has_plan_digest = route
+        .filter(|s| !s.is_empty());
+    let is_canonical_https_or_loopback =
+        route_origin.is_some_and(crate::stream::is_valid_csp_origin);
+    let origin_matches_dest = route_origin.is_some()
+        && route_destination.is_some()
+        && route_origin == route_destination
+        && extract_url_origin(request_url) == route_origin;
+    let plan_digest_bytes = route
         .plan_digest
         .as_deref()
-        .is_some_and(|d| !d.trim().is_empty());
-    if !has_plan_digest {
-        return Err(SsrCredentialError::Denied(
-            "credential injection rejected: route is missing an approved plan digest".to_owned(),
-        ));
-    }
-    if extract_url_origin(request_url) != Some(route_origin) {
-        return Err(SsrCredentialError::Denied(
-            "credential injection rejected: outbound request URL origin does not match approved origin/destination"
+        .map(|d| d.trim().to_ascii_lowercase().into_bytes())
+        .unwrap_or_default();
+    let declared: Vec<DeclaredCredHeader> = route
+        .credential_headers
+        .iter()
+        .map(|(name, &max_bytes)| DeclaredCredHeader {
+            name: name.as_bytes().to_vec(),
+            max_bytes,
+        })
+        .collect();
+    let existing_names: Vec<Vec<u8>> = existing_headers
+        .iter()
+        .map(|(existing, _)| existing.as_bytes().to_vec())
+        .collect();
+
+    verified_prevalidate_credential_policy(
+        origin_matches_dest,
+        is_canonical_https_or_loopback,
+        &plan_digest_bytes,
+        &declared,
+        &existing_names,
+    )
+    .map_err(|err| match err {
+        CredError::OriginMismatch => SsrCredentialError::Denied(
+            "credential injection rejected: approved origin, destination, or outbound URL origin mismatch"
                 .to_owned(),
-        ));
-    }
-
-    let mut declared_names: BTreeSet<String> = BTreeSet::new();
-    for (raw_name, &max_bytes) in &route.credential_headers {
-        if !is_valid_http_header_name(raw_name) || raw_name.bytes().any(|b| b.is_ascii_uppercase())
-        {
-            return Err(SsrCredentialError::Denied(format!(
-                "credential injection rejected: invalid or non-lowercase declared header name {raw_name:?}"
-            )));
-        }
-        if max_bytes == 0 {
-            return Err(SsrCredentialError::Denied(format!(
-                "credential injection rejected: declared header {raw_name:?} has zero max_bytes"
-            )));
-        }
-        if !declared_names.insert(raw_name.clone()) {
-            return Err(SsrCredentialError::Denied(format!(
-                "credential injection rejected: duplicate declared header {raw_name:?}"
-            )));
-        }
-        if existing_headers
-            .iter()
-            .any(|(existing, _)| existing.eq_ignore_ascii_case(raw_name))
-        {
-            return Err(SsrCredentialError::Denied(format!(
-                "credential injection rejected: header {raw_name:?} conflicts with fixed/provider header"
-            )));
-        }
-    }
-
-    Ok(())
+        ),
+        CredError::NonCanonicalTransport => SsrCredentialError::Denied(
+            "credential injection rejected: route is missing a valid canonical HTTPS or loopback origin"
+                .to_owned(),
+        ),
+        CredError::InvalidPlanDigest => SsrCredentialError::Denied(
+            "credential injection rejected: route is missing a valid approved plan digest"
+                .to_owned(),
+        ),
+        CredError::InvalidHeaderName => SsrCredentialError::Denied(
+            "credential injection rejected: invalid or non-lowercase declared header name"
+                .to_owned(),
+        ),
+        CredError::HeaderBudgetExceeded => SsrCredentialError::Denied(
+            "credential injection rejected: declared header has zero max_bytes".to_owned(),
+        ),
+        CredError::DuplicateHeader => SsrCredentialError::Denied(
+            "credential injection rejected: duplicate declared header".to_owned(),
+        ),
+        CredError::HeaderConflict => SsrCredentialError::Denied(
+            "credential injection rejected: declared header conflicts with fixed/provider header"
+                .to_owned(),
+        ),
+        CredError::UndeclaredHeader
+        | CredError::InvalidHeaderValue
+        | CredError::MissingRequired
+        | CredError::RequestBudgetExceeded => SsrCredentialError::Denied(
+            "credential injection rejected: credential policy check failed".to_owned(),
+        ),
+    })
 }
 
 /// Validates host-supplied credential headers against `route.credential_headers`,
 /// approved `origin` / `destination` / `plan_digest`, outbound `request_url`
 /// origin, existing headers, printable-ASCII value rules, declared `max_bytes > 0`,
-/// and bounded `route.request_bytes`.
+/// and bounded `route.request_bytes` via the verified
+/// `actor_broker_checked::credentials::validate_credential_injection` kernel (`FM-07`).
 ///
 /// Returns lowercase `(header_name, header_value)` pairs ready to inject into
 /// outbound `SsrHttpRequest.headers` ONLY *after* broker `Issue` authorization.
-/// Error strings NEVER contain any credential value.
+/// Error strings are strictly value-oblivious and NEVER contain any credential value.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn validate_and_prepare_credential_headers(
     route: &RouteRule,
@@ -746,72 +750,27 @@ pub(crate) fn validate_and_prepare_credential_headers(
         ));
     }
 
-    let declared: &BTreeMap<String, usize> = &route.credential_headers;
-
-    let mut seen: BTreeSet<String> = BTreeSet::new();
-    let mut validated: Vec<(String, String)> = Vec::with_capacity(declared.len());
-    let mut injected_bytes: usize = 0;
-
+    let declared: Vec<DeclaredCredHeader> = route
+        .credential_headers
+        .iter()
+        .map(|(name, &max_bytes)| DeclaredCredHeader {
+            name: name.as_bytes().to_vec(),
+            max_bytes,
+        })
+        .collect();
+    let existing_names: Vec<Vec<u8>> = existing_headers
+        .keys()
+        .map(|k| k.as_bytes().to_vec())
+        .collect();
+    let mut validated: Vec<(String, String)> = Vec::with_capacity(creds.entries().len());
+    let mut supplied: Vec<SuppliedCredHeader> = Vec::with_capacity(creds.entries().len());
     for (raw_name, value) in creds.entries() {
         let lower = raw_name.to_ascii_lowercase();
-        if !is_valid_http_header_name(&lower) {
-            return Err((
-                "denied",
-                "credential injection rejected: invalid credential header name".to_owned(),
-            ));
-        }
-        if !seen.insert(lower.clone()) {
-            return Err((
-                "denied",
-                format!(
-                    "credential injection rejected: duplicate or case-conflicting header {lower:?}"
-                ),
-            ));
-        }
-        let Some(&max_bytes) = declared.get(&lower) else {
-            return Err((
-                "denied",
-                format!("credential injection rejected: undeclared credential header {lower:?}"),
-            ));
-        };
-        if existing_headers
-            .keys()
-            .any(|existing| existing.eq_ignore_ascii_case(&lower))
-        {
-            return Err((
-                "denied",
-                format!(
-                    "credential injection rejected: header {lower:?} conflicts with fixed/provider header"
-                ),
-            ));
-        }
-        if !is_valid_credential_header_value(value) {
-            return Err((
-                "denied",
-                format!(
-                    "credential injection rejected: non-printable-ASCII value for header {lower:?}"
-                ),
-            ));
-        }
-        if value.len() > max_bytes {
-            let err = SsrCredentialError::BudgetExceeded(format!(
-                "REQUEST_BUDGET_EXCEEDED: credential header {lower:?} exceeded declared {max_bytes} byte limit"
-            ));
-            return Err((err.code(), err.to_string()));
-        }
-        injected_bytes = injected_bytes
-            .saturating_add(lower.len())
-            .saturating_add(value.len());
+        supplied.push(SuppliedCredHeader {
+            name: lower.as_bytes().to_vec(),
+            value: value.as_bytes().to_vec(),
+        });
         validated.push((lower, value.clone()));
-    }
-
-    for required_name in declared.keys() {
-        if !seen.contains(required_name) {
-            return Err((
-                "auth_required",
-                format!("missing required credential header {required_name:?}"),
-            ));
-        }
     }
 
     // Charge injected credential header bytes against `route.request_bytes` whenever
@@ -820,25 +779,69 @@ pub(crate) fn validate_and_prepare_credential_headers(
         && !route.local_only
         && route.stream_limits.is_none()
         && route.request_bytes == 0;
-    if !is_unbounded_complete_neutral {
-        let existing_hdr_bytes: usize = existing_headers.iter().fold(0usize, |acc, (k, v)| {
-            acc.saturating_add(k.len()).saturating_add(v.len())
-        });
-        let total = request_url
-            .len()
-            .saturating_add(existing_hdr_bytes)
-            .saturating_add(injected_bytes)
-            .saturating_add(request_body_len);
-        if total > route.request_bytes {
-            return Err((
-                "budget",
-                format!(
-                    "REQUEST_BUDGET_EXCEEDED: credential-injected request ({total} bytes) exceeded {} bytes",
-                    route.request_bytes
-                ),
-            ));
+    let existing_hdr_bytes: usize = existing_headers.iter().fold(0usize, |acc, (k, v)| {
+        acc.saturating_add(k.len()).saturating_add(v.len())
+    });
+    let base_request_bytes = request_url
+        .len()
+        .saturating_add(existing_hdr_bytes)
+        .saturating_add(request_body_len);
+
+    verified_validate_credential_injection(
+        &declared,
+        &existing_names,
+        &supplied,
+        base_request_bytes,
+        route.request_bytes,
+        is_unbounded_complete_neutral,
+    )
+    .map_err(|err| match err {
+        CredError::MissingRequired => (
+            "auth_required",
+            "missing required credential header".to_owned(),
+        ),
+        CredError::HeaderBudgetExceeded => {
+            let err = SsrCredentialError::BudgetExceeded(
+                "REQUEST_BUDGET_EXCEEDED: credential header exceeded declared byte limit"
+                    .to_owned(),
+            );
+            (err.code(), err.to_string())
         }
-    }
+        CredError::RequestBudgetExceeded => (
+            "budget",
+            format!(
+                "REQUEST_BUDGET_EXCEEDED: credential-injected request exceeded {} bytes",
+                route.request_bytes
+            ),
+        ),
+        CredError::InvalidHeaderName => (
+            "denied",
+            "credential injection rejected: invalid credential header name".to_owned(),
+        ),
+        CredError::DuplicateHeader => (
+            "denied",
+            "credential injection rejected: duplicate or case-conflicting credential header"
+                .to_owned(),
+        ),
+        CredError::UndeclaredHeader => (
+            "denied",
+            "credential injection rejected: undeclared credential header".to_owned(),
+        ),
+        CredError::HeaderConflict => (
+            "denied",
+            "credential injection rejected: header conflicts with fixed/provider header".to_owned(),
+        ),
+        CredError::InvalidHeaderValue => (
+            "denied",
+            "credential injection rejected: non-printable-ASCII credential header value".to_owned(),
+        ),
+        CredError::OriginMismatch
+        | CredError::NonCanonicalTransport
+        | CredError::InvalidPlanDigest => (
+            "denied",
+            "credential injection rejected: credential policy check failed".to_owned(),
+        ),
+    })?;
 
     Ok(validated)
 }

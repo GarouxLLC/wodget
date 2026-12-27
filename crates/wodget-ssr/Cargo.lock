@@ -3,6 +3,13 @@
 version = 4
 
 [[package]]
+name = "actor-broker-checked"
+version = "0.1.0"
+dependencies = [
+ "vstd",
+]
+
+[[package]]
 name = "actor-wasm-runtime"
 version = "0.1.0"
 
@@ -199,6 +206,7 @@ dependencies = [
 name = "fetch-broker-wasm"
 version = "0.1.0"
 dependencies = [
+ "actor-broker-checked",
  "fetch-boundary-checked",
 ]
 
@@ -1300,6 +1308,7 @@ dependencies = [
 name = "wodget-ssr"
 version = "0.1.0"
 dependencies = [
+ "actor-broker-checked",
  "actor-wasm-runtime",
  "fetch-boundary-checked",
  "fetch-broker-wasm",

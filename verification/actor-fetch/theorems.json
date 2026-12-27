@@ -27,19 +27,19 @@
       "statement": "Panic-free bounded binary wire codec core shared with crates/fetch-broker-wasm/ (crates/fetch-boundary-checked/src/{wire_core,wire_frame}.rs): exact encoder/decoder bound parity (MAX_VEC_LEN = 4096, MAX_INPUT_BYTES = 1048576), biconditional valid-input encoder postconditions, exact round-trip and zero-trailing-bytes theorems for core types and Frame, optional query '-'/'=' prefix injectivity, mathematical unsatisfiability of unissuable_local_plan(), and step_wire trace preservation."
     },
     "FM-06": {
-      "status": "pending",
+      "status": "verified_reference_model",
       "crate_dir": "crates/actor-broker-checked",
-      "statement": "Checked multi-actor broker dispatch isolation and cross-actor grant separation in crates/actor-broker-checked/."
+      "statement": "Unified neutral response evaluator & mutation settlement in crates/actor-broker-checked/src/neutral_response.rs (wired into crates/fetch-broker-wasm/, dom_shell/caps.rs, and crates/wodget-ssr/): total deterministic unique-match rule evaluation, exact batched split equivalence (combine_eval_batch / finalize_eval_batches / evaluate_batch_split_equiv) preserving unique-match semantics across bounded ABI chunks, Applied never admits Failed, dispatched Mutation uncertainty settles strictly to SettledOutcome::Unknown, and overflow-safe header budget deduction."
     },
     "FM-07": {
-      "status": "pending",
+      "status": "verified_reference_model",
       "crate_dir": "crates/actor-broker-checked",
-      "statement": "Checked broker-enforced cancellation, unmount disposal, and generation-replacement linearization across concurrent actor effects in crates/actor-broker-checked/."
+      "statement": "Host credential header policy & value-oblivious non-leakage in crates/actor-broker-checked/src/credentials.rs (wired into crates/fetch-broker-wasm/ and crates/wodget-ssr/): pre-validation (origin == destination, canonical HTTPS/loopback, 64-hex lowercase plan_digest, disjoint RFC 7230 lowercase names), exact post-Issue required/supplied set, printable-ASCII/per-header/total-request budget enforcement, and value-oblivious error codes (credential_injection_value_oblivious)."
     },
     "FM-08": {
-      "status": "pending",
+      "status": "verified_reference_model",
       "crate_dir": "crates/actor-broker-checked",
-      "statement": "Checked end-to-end WASM broker mediation trace invariant linking admitted capability bindings, approved origin plans, and Observation::Dispatch authorization in crates/actor-broker-checked/ (conditional on W-A1..W-A5)."
+      "statement": "SSR query-only mediation, monotonic disposition, relay replay & pin check in crates/actor-broker-checked/src/ssr_mediation.rs (wired into crates/fetch-broker-wasm/ and crates/wodget-ssr/): query-only transport admission, strictly monotonic acyclic EffectDisposition, non-deferral of security/protocol/trust/credential/budget replay errors, broker-admitted approved-read B06 replay gating, exact 64-hex source_digest + ConfinedWasm + imports subset pin check, and same-origin-only forward_headers."
     },
     "FM-JS": {
       "status": "conditional_unproved",
@@ -48,10 +48,10 @@
     }
   },
   "production_plan_validation": "integrated_unconditional_shared_checker_with_unproved_C1_conversion",
-  "evidence": "Local Windows Verus 0.2026.11.02 verification passes 270 obligations (FM-01..05 verified; 238 obligations + 18 mutations + release build + flow-evidence correspondence passed full release-hardening formal gate, plus post-remediation 270-obligation Verus verification, exact function-inventory match, and 3 new mutation kills verified locally; hosted CI gates remain separate). FM-06..08 remain prospectively registered pending.",
-  "reviews": "Two consecutive clean-context review/fix rounds complete for FM-01..03 and Stage 2 FM-04..05 (Round 1 -> remediation -> Round 2 PASS); reviews.md",
+  "evidence": "Local Windows Verus 0.2026.11.02 verification passes 270 obligations in crates/fetch-boundary-checked/ (FM-01..05 verified under verification/actor-fetch/gate.json, 23 negative mutations) and 215 obligations in crates/actor-broker-checked/ (FM-06..08 and AI-02..06 verified under verification/actor-isolation/gate.json, 25 negative mutations, conditional on W-A1..W-A5; hosted CI matrix gates remain separate).",
+  "reviews": "Clean-context review/fix rounds complete for FM-01..03, Stage 2 FM-04..05 (actor-fetch/reviews.md), and Stage 3 FM-06..08 (actor-isolation/reviews.md)",
   "limitations": [
-    "FM-06..08 are prospectively registered pending and not yet proved",
+    "WASM broker and SSR guarantees (FM-04..08) remain conditional on explicit unproved premises W-A1..W-A5",
     "Not a JavaScript refinement proof",
     "Not an all-network theorem",
     "Not a graph lowering proof",

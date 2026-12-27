@@ -17,6 +17,7 @@ path = "src/main.rs"
 
 [dependencies]
 wodget = { path = "../.." }
+actor-broker-checked = { path = "../actor-broker-checked" }
 actor-wasm-runtime = { path = "../actor-wasm-runtime" }
 fetch-broker-wasm = { path = "../fetch-broker-wasm" }
 fetch-boundary-checked = { path = "../fetch-boundary-checked" }

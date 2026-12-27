@@ -5,12 +5,13 @@ edition = "2024"
 publish = false
 license = "Apache-2.0"
 rust-version = "1.99.1"
-description = "Zero-dependency WebAssembly C-ABI broker wrapping fetch-boundary-checked"
+description = "Zero-dependency WebAssembly C-ABI unified broker wrapping fetch-boundary-checked and actor-broker-checked"
 
 [lib]
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+actor-broker-checked = { path = "../actor-broker-checked" }
 fetch-boundary-checked = { path = "../fetch-boundary-checked" }
 
 [profile.dev]
