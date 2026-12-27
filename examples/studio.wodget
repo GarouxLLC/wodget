@@ -15,7 +15,7 @@ app "Small interfaces, explicit boundaries." {
     .settings { display: flex; align-items: center; gap: 8px; margin: 12px 0; }
     .visits { width: 6rem; }
     button { background: #174f4b; color: #ffffff; padding: 12px; border-radius: 8px; border-style: none; font-weight: 600; margin-bottom: 12px; }
-    button:hover { background: #102c38; }
+    .panel button:hover { background: #102c38; }
     .status { background: #edf0f7; color: #273b50; padding: 12px; border-radius: 8px; font-size: 14px; }
     .footer { padding: 32px; color: #4b6273; font-size: 14px; }
   }

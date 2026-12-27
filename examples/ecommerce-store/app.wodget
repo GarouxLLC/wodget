@@ -314,7 +314,7 @@ app "Northridge Field & Studio · Synthetic E-Commerce Store" {
     }
 
     view {
-      <div>
+      <div class="store-surface">
         <div class="promo-ribbon">
           Complimentary Express Ground over $150 · Use code <strong>NORTH15</strong> for 15% off or <strong>FIELD25</strong> for $25 off $200+ · Synthetic Local WASM Store
         </div>
@@ -581,7 +581,7 @@ app "Northridge Field & Studio · Synthetic E-Commerce Store" {
     }
 
     view {
-      <main class="container">
+      <main class="container store-surface">
         {#if show_catalog}
           {#if store_state.section == "all" && !has_active_filters}
             <section class="hero-band" aria-label="Featured seasonal collection">
@@ -1051,7 +1051,7 @@ app "Northridge Field & Studio · Synthetic E-Commerce Store" {
     }
 
     view {
-      <div>
+      <div class="store-surface">
         <div class="container">
           {#if show_guides}
             <section class="editorial-section" aria-label="In-depth buying guides">
@@ -1600,7 +1600,7 @@ app "Northridge Field & Studio · Synthetic E-Commerce Store" {
     }
 
     view {
-      <div>
+      <div class="store-surface">
         {#if store_state.cart_open}
           <div class="drawer-backdrop">
             <aside class="cart-drawer" role="region" aria-label="Shopping bag and checkout">

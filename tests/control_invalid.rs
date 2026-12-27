@@ -27,7 +27,7 @@ fn refusal_event_remains_native_profile_and_control_only() {
     use wodget::{check, parser, web::profile::Profile};
     let source = fixture::source("input", false);
     let parsed = parser::parse(&source).unwrap();
-    assert!(check::check(&parsed, &compile::policy(&source)).is_err());
+    assert!(check::check_profile(&parsed, &compile::policy(&source), Profile::Legacy).is_err());
     let source = source
         .replace("<input class=", "<select class=")
         .replace("value={draft}", "")

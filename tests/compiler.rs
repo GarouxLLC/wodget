@@ -475,8 +475,9 @@ fn attributes_ids_and_references_are_checked() {
             "<h2 style=\"color:red\">Your notebook</h2>",
             "DOM_ATTRIBUTE",
         ),
-        // img is now parsed as a void element, but remains unavailable in legacy.
-        ("<h2>Your notebook</h2>", "<img src=\"x\">", "DOM_TAG"),
+        // img is parsed as a void element: in web-uix-1 it requires a declared asset src
+        // (DOM_ATTRIBUTE), while web-legacy rejects the tag itself (DOM_TAG, checked below).
+        ("<h2>Your notebook</h2>", "<img src=\"x\">", "DOM_ATTRIBUTE"),
         (
             "on:submit={save}",
             "on:submit={save} action=\"https://evil.invalid\"",
@@ -490,6 +491,17 @@ fn attributes_ids_and_references_are_checked() {
     ] {
         rejects(&SOURCE.replace(from, to), code);
     }
+    assert_eq!(
+        wodget::check::check_profile(
+            &parsed(&SOURCE.replace("<h2>Your notebook</h2>", "<img src=\"x\">")),
+            &policy(),
+            Profile::Legacy,
+        )
+        .err()
+        .unwrap()
+        .code,
+        "DOM_TAG"
+    );
 }
 
 #[test]

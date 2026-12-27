@@ -242,12 +242,15 @@ fn native_builtins_do_not_reserve_legacy_user_type_names() {
         );
         let program = parser::parse(&source).unwrap();
         let policy = fixture::policy();
-        check::check(&program, &policy).unwrap();
+        check::check_profile(&program, &policy, Profile::Legacy).unwrap();
         assert!(check::check_profile(&program, &policy, Profile::Uix1).is_err());
         let source = source.replace("v.value", "v.open");
         let program = parser::parse(&source).unwrap();
         assert_eq!(
-            check::check(&program, &policy).err().unwrap().code,
+            check::check_profile(&program, &policy, Profile::Legacy)
+                .err()
+                .unwrap()
+                .code,
             "UNKNOWN_FIELD"
         );
     }
@@ -257,12 +260,12 @@ fn native_builtins_do_not_reserve_legacy_user_type_names() {
     ]);
     modules::link("app.ifc", &files)
         .unwrap()
-        .check(&fixture::policy())
+        .check_profile(&fixture::policy(), Profile::Legacy)
         .unwrap();
     let source = r#"app "Unselected builtin" {layout workspace;actor main{state v:ToggleEvent={open:false};view{<p>{v.open}</p>}}}"#;
     let program = parser::parse(source).unwrap();
     let policy = fixture::policy();
-    assert!(check::check(&program, &policy).is_err());
+    assert!(check::check_profile(&program, &policy, Profile::Legacy).is_err());
     check::check_profile(&program, &policy, Profile::Uix1).unwrap();
 }
 

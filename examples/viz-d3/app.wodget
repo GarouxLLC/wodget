@@ -3,7 +3,17 @@
 app "Meridian Observatory · D3.js Data Visualization Atlas" {
   import "./theme.wodget";
 
-  layout atlas-shell;
+  layout atlas-shell {
+    <div class="atlas-header-slot">
+      <actor-slot name="nav" />
+    </div>
+    <div class="atlas-canvas-slot">
+      <actor-slot name="canvas" />
+    </div>
+    <div class="atlas-inspector-slot">
+      <actor-slot name="inspector" />
+    </div>
+  }
 
   // =========================================================================
   // Shared Domain & Dataset Records (exact 1:1 match with policy.json & dataset.json)
@@ -407,7 +417,7 @@ app "Meridian Observatory · D3.js Data Visualization Atlas" {
       invoke set_highlight_division(d);
     }
 
-    view {
+    view in nav {
       <header class="masthead">
         <div class="masthead-top">
           <div class="brand-lockup">
@@ -868,7 +878,7 @@ app "Meridian Observatory · D3.js Data Visualization Atlas" {
       });
     }
 
-    view {
+    view in canvas {
       <main class="atlas-main">
         {#if dataset.pending}
           <div class="loading-banner">
@@ -1577,7 +1587,7 @@ app "Meridian Observatory · D3.js Data Visualization Atlas" {
       });
     }
 
-    view {
+    view in inspector {
       <aside class="inspector-aside" aria-label="Live Datum Inspector">
         <section class="inspector-card">
           <span class="inspector-tag">

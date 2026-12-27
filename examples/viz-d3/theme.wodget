@@ -63,20 +63,20 @@ module {
       align-items: start;
     }
 
-    .atlas-shell > div:first-child {
+    .atlas-header-slot {
       grid-column: 1 / -1;
       position: sticky;
       top: 0;
       z-index: 30;
     }
 
-    .atlas-shell > div:nth-child(2) {
+    .atlas-canvas-slot {
       grid-column: 1;
       min-width: 0;
       padding: 20px 10px 44px 24px;
     }
 
-    .atlas-shell > div:nth-child(3) {
+    .atlas-inspector-slot {
       grid-column: 2;
       min-width: 0;
       padding: 20px 24px 44px 10px;
@@ -1056,11 +1056,11 @@ module {
       .atlas-shell {
         grid-template-columns: minmax(0, 1fr);
       }
-      .atlas-shell > div:nth-child(2) {
+      .atlas-canvas-slot {
         grid-column: 1;
         padding: 16px 20px 12px;
       }
-      .atlas-shell > div:nth-child(3) {
+      .atlas-inspector-slot {
         grid-column: 1;
         padding: 0 20px 32px;
         position: static;

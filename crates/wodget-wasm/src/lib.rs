@@ -67,7 +67,7 @@ pub struct Request {
     /// contract with zero rules (`FLOW_CONTRACT_REQUIRED`).
     #[serde(default)]
     pub require_flow_contract: Option<bool>,
-    /// `web-legacy` (default) or `web-uix-1`.
+    /// `web-uix-1` (default) or `web-legacy`.
     #[serde(default)]
     pub profile: Option<String>,
     /// Deployment path such as `/` (default).

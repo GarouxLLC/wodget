@@ -525,7 +525,6 @@ fn compile_standalone(
             &[
                 "--root",
                 &path(&work),
-                "--target-profile=web-uix-1",
                 &runtime_dir_flag,
                 &format!("--application-base={}play/{name}/", arguments.options.base),
                 "compile-wasm",
@@ -656,7 +655,6 @@ fn compile_app(
             &[
                 "--root",
                 &path(&input_dir),
-                "--target-profile=web-uix-1",
                 "--limit=text_bytes=65536",
                 "--value-profile=complete",
                 &runtime_dir_flag,
@@ -836,13 +834,8 @@ fn build(arguments: &Arguments) -> Result<(), String> {
             );
             let destination_arg = destination.to_string_lossy().into_owned();
             let root_arg = root.to_string_lossy().into_owned();
-            let mut args: Vec<String> = vec![
-                "--root".into(),
-                root_arg,
-                "--target-profile=web-uix-1".into(),
-                runtime_dir_flag.clone(),
-                base,
-            ];
+            let mut args: Vec<String> =
+                vec!["--root".into(), root_arg, runtime_dir_flag.clone(), base];
             if let Some(contract) = demo.contract {
                 args.push(format!("--flow-contract={contract}"));
             }

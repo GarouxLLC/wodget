@@ -24,10 +24,10 @@ fn policy() -> Policy {
 
 #[test]
 fn dialog_admission_requires_controlled_boolean_and_named_accessible_surface() {
-    let source = r#"app "Dialog" {layout workspace; style {dialog::backdrop {background:rgba(0,0,0,0.25);} } actor main {state open:bool=false;action cancel(reason:text){set open=false;}view{<dialog open={open} aria-label="Edit" closedby="any" on:cancel={cancel(event.reason)}><button>Done</button></dialog>}}}"#;
+    let source = r#"app "Dialog" {layout workspace; style {.modal::backdrop {background:rgba(0,0,0,0.25);} } actor main {state open:bool=false;action cancel(reason:text){set open=false;}view{<dialog class="modal" open={open} aria-label="Edit" closedby="any" on:cancel={cancel(event.reason)}><button>Done</button></dialog>}}}"#;
     compile(source, &policy()).unwrap();
     for (from, to, code) in [
-        ("open={open}", "open={1}", "TYPE"),
+        ("open={open}", "open={1}", "UIX_ATTRIBUTE_TYPE"),
         ("open={open}", "", "DOM_DIALOG"),
         ("aria-label=\"Edit\"", "", "DOM_DIALOG"),
         (
@@ -35,7 +35,7 @@ fn dialog_admission_requires_controlled_boolean_and_named_accessible_surface() {
             "closedby=\"sometimes\"",
             "DOM_ATTRIBUTE",
         ),
-        ("closedby=\"any\"", "tabindex=\"0\"", "DOM_ATTRIBUTE"),
+        ("closedby=\"any\"", "tabindex=\"bad\"", "DOM_ATTRIBUTE"),
         ("event.reason", "event.target", "UNKNOWN_FIELD"),
         (
             "<button>Done",
@@ -47,11 +47,32 @@ fn dialog_admission_requires_controlled_boolean_and_named_accessible_surface() {
         assert_eq!(error.code, code, "{from}: {error}");
     }
     for selector in [
-        "dialog::backdrop p",
+        ".modal::backdrop p",
         "dialog::before",
-        "dialog::backdrop::backdrop",
+        ".modal::backdrop::backdrop",
     ] {
-        assert!(compile(&source.replace("dialog::backdrop", selector), &policy()).is_err());
+        assert!(compile(&source.replace(".modal::backdrop", selector), &policy()).is_err());
+    }
+    // Legacy compatibility: unscoped dialog::backdrop, TYPE on open={1}, and tabindex rejection.
+    let legacy_source = r#"app "Dialog" {layout workspace; style {dialog::backdrop {background:rgba(0,0,0,0.25);} } actor main {state open:bool=false;action cancel(reason:text){set open=false;}view{<dialog open={open} aria-label="Edit" closedby="any" on:cancel={cancel(event.reason)}><button>Done</button></dialog>}}}"#;
+    wodget::check::check_profile(
+        &parser::parse(legacy_source).unwrap(),
+        &policy(),
+        Profile::Legacy,
+    )
+    .unwrap();
+    for (from, to, code) in [
+        ("open={open}", "open={1}", "TYPE"),
+        ("closedby=\"any\"", "tabindex=\"0\"", "DOM_ATTRIBUTE"),
+    ] {
+        let err = wodget::check::check_profile(
+            &parser::parse(&legacy_source.replace(from, to)).unwrap(),
+            &policy(),
+            Profile::Legacy,
+        )
+        .err()
+        .unwrap();
+        assert_eq!(err.code, code, "legacy {from}: {err}");
     }
 }
 

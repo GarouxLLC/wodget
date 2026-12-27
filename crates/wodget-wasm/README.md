@@ -4,7 +4,7 @@
 request on standard input and writes one JSON response on standard output:
 
 ```json
-{"target": "wasm", "per_actor_isolation": true, "entry": "app.wodget", "sources": {"app.wodget": "app \"Hi\" { ... }"}, "policy": "{...}", "flow_contract": "{...}", "profile": "web-legacy", "application_base": "/"}
+{"target": "wasm", "per_actor_isolation": true, "entry": "app.wodget", "sources": {"app.wodget": "app \"Hi\" { ... }"}, "policy": "{...}", "flow_contract": "{...}", "profile": "web-uix-1", "application_base": "/"}
 ```
 
 `target` is optional and defaults to `"wasm"`:

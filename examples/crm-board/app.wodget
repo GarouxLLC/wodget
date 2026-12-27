@@ -22,7 +22,7 @@ record Company{id:Id;name:SmallText;domain_name:option<SmallText>;employees:opti
   body{margin:0;background:#f7f7f7;color:#333;font-family:Inter,system-ui,sans-serif;font-size:14px;}
   .workspace{padding:24px;max-width:1600px;margin:auto;}h1{font-size:26px;margin:8px 0;}h2{font-size:18px;}h3{font-size:14px;text-transform:capitalize;}
   .toolbar{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin:20px 0;}.muted{color:#777;font-size:12px;}.notice{color:#805b15;}
-  input,button{border:1px solid #ddd;border-radius:6px;padding:9px;background:white;color:inherit;}button{cursor:pointer;}button:disabled{opacity:0.45;cursor:default;}
+  input,button{border:1px solid #ddd;border-radius:6px;padding:9px;background:white;color:inherit;}button{cursor:pointer;}.pipeline-shell button:disabled{opacity:0.45;cursor:default;}
   .board{display:grid;grid-template-columns:repeat(6,minmax(220px,1fr));gap:16px;overflow:auto;align-items:start;}
   .column{background:#f1f1f1;border-radius:8px;padding:12px;min-height:200px;}.column-cards{min-height:50px;}
   .card{background:white;border:1px solid #e5e5e5;border-radius:8px;padding:14px;margin:10px 0;box-shadow:0 1px 2px #00000008;}.card-title{font-weight:600;}.handle{font-size:12px;padding:4px 7px;}.amount{font-weight:600;}.editor{background:white;border:1px solid #eee;border-radius:8px;padding:20px;margin:24px;}
@@ -67,7 +67,7 @@ record Company{id:Id;name:SmallText;domain_name:option<SmallText>;employees:opti
     set epoch=epoch+1;
    }
   }
-  view{<main class="workspace"><p class="muted">CRM / Opportunities · local synthetic data</p><h1>Pipeline</h1>
+  view{<main class="workspace pipeline-shell"><p class="muted">CRM / Opportunities · local synthetic data</p><h1>Pipeline</h1>
    <div class="toolbar"><input class="search" aria-label="Filter opportunities by name prefix" value={text(search)} disabled={busy || length(active)>0} on:input={filter_by(event.value)}><button class="refresh" disabled={busy} on:click={refresh_all()}>Refresh</button></div>
    <p class="notice" role="status">{message}</p><p class="muted">Drop onto a column to change stage. Cards are sorted by name, then ID; positions cannot be rearranged. Concurrent updates may overwrite one another.</p>
    <p class="muted">Columns load independently and may reflect different moments. Counts show loaded cards, not complete pipeline totals.</p>

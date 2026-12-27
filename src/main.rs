@@ -99,7 +99,7 @@ fn run_with_args(
     } else {
         wodget::web::ApplicationBase::default()
     };
-    let mut profile = wodget::web::profile::Profile::Legacy;
+    let mut profile = wodget::web::profile::Profile::Uix1;
     let requested_profile = args
         .iter()
         .any(|a| a.starts_with("--target-profile=") || a.starts_with("--profile="));

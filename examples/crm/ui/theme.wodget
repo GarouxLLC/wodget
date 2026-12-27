@@ -32,7 +32,7 @@ module {
       padding: 6px;
       border-radius: 5px;
     }
-    a:hover {
+    .sidebar a:hover, .entity a:hover, .pipeline-workspace a:hover {
       background: #eee;
     }
     h1 {
@@ -49,7 +49,7 @@ module {
       gap: 10px;
       flex-wrap: wrap;
     }
-    header h1,header h2 {
+    .entity header h1, .entity header h2, .pipeline-workspace header h1, .pipeline-workspace header h2 {
       margin-right: auto;
     }
     button {
@@ -60,7 +60,7 @@ module {
       padding: 7px 11px;
       cursor: pointer;
     }
-    button:disabled {
+    .sidebar button:disabled, .entity button:disabled, .pipeline-workspace button:disabled, .saved button:disabled, .search button:disabled, .guard button:disabled {
       opacity: 0.4;
       cursor: default;
     }
@@ -144,7 +144,7 @@ module {
       max-height: 85vh;
       padding: 24px;
     }
-    dialog::backdrop {
+    .guard::backdrop, .record-dialog::backdrop, .search-dialog::backdrop {
       background: rgba(0,0,0,0.2);
     }
     .form-grid {
@@ -277,7 +277,7 @@ module {
       border-radius: 4px;
       background: var(--panel);
     }
-    button:hover {
+    .sidebar button:hover, .entity button:hover, .pipeline-workspace button:hover, .saved button:hover, .search button:hover, .guard button:hover {
       background: var(--hover);
     }
     button.new,button.save,button.inline-save {
@@ -285,7 +285,7 @@ module {
       color: white;
       border-color: var(--accent);
     }
-    :focus-visible {
+    .sidebar :focus-visible, .entity :focus-visible, .pipeline-workspace :focus-visible, .saved :focus-visible, .search :focus-visible, .guard :focus-visible {
       outline: 2px solid var(--accent);
       outline-offset: 1px;
     }
@@ -378,7 +378,7 @@ module {
       background: var(--panel);
       color: var(--text-2);
     }
-    td button.inline-cell {
+    .entity td button.inline-cell {
       color: var(--text);
       border: 0;
       background: transparent;
@@ -387,7 +387,7 @@ module {
       overflow: hidden;
       text-overflow: ellipsis;
     }
-    td .inline-input {
+    .entity td .inline-input {
       width: 150px;
     }
     tr.selected {
@@ -580,11 +580,11 @@ module {
         min-height: 60vh;
       }
     }
-    tbody input {
+    .entity tbody input {
       height: 16px;
       width: 16px;
     }
-    td input.inline-input {
+    .entity td input.inline-input {
       height: 30px;
       width: 150px;
     }
@@ -1068,9 +1068,8 @@ module {
     }
 
     /* SES (Secure ECMAScript) runtime: Apache-2.0.
-       Its complete third-party license remains embedded in the preview payload.
-       This visual draft suppresses the host footer; it does not license CRM. */
-    body > details { display: none; }
+       Its complete third-party license remains embedded in the preview payload;
+       web-uix-1 styles remain scoped to author surfaces rather than host chrome. */
     html,body { height: 100%; overflow: hidden; }
     .workspace { padding: 0; height: 100vh; overflow: auto; background: var(--panel); }
     .entity,.pipeline-workspace {

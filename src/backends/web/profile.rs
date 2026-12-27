@@ -4,9 +4,9 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Profile {
-    #[default]
     #[serde(rename = "web-legacy")]
     Legacy,
+    #[default]
     #[serde(rename = "web-uix-1")]
     Uix1,
 }

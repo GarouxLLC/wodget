@@ -309,11 +309,13 @@ Imported nominal types retain their defining identity across aliases/re-exports.
 
 ## 7. Choose the profile and provider path deliberately
 
-The default `web-legacy` profile supports Hello World and the shared-data tutorial.
-`--target-profile=web-uix-1` enables the implemented UIX feature family, including
-explicit generic composition and richer controls/content. Profile selection is
-explicit; consult [the release ledger](../releases/README.md) before using a
-particular advanced feature. Neither profile is the proposed strict AM/CB profile.
+The default `web-uix-1` profile enables the implemented UIX feature family,
+including actor/component-scoped CSS, typed ARIA attributes, explicit generic
+composition, and richer controls/content, as well as Hello World and the
+shared-data tutorial. Pass `--target-profile=web-legacy` as an explicit
+backwards-compatibility opt-out for legacy sources. Consult
+[the release ledger](../releases/README.md) before using a particular advanced
+feature. Neither profile is the proposed strict AM/CB profile.
 
 For independently supplied services, the primary WebAssembly target
 (`--target=wasm providers-compile`) supports dual injected capabilities without

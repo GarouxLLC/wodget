@@ -70,18 +70,26 @@ fn policy_path(entry: &str) -> String {
 }
 
 fn expected_profiles(entry: &str) -> [&'static str; 2] {
-    if needs_author_selector_migration(entry) {
-        return ["ok", "UIX_STYLE_HOST_SELECTOR"];
-    }
     match entry {
         "examples/map.wodget"
         | "examples/modules/app.wodget"
         | "examples/hello-world/app.wodget"
-        | "examples/layout-slots/app.wodget" => ["ok", "ok"],
+        | "examples/layout-slots/app.wodget"
+        | "examples/crm-app/app.wodget"
+        | "examples/crm-board/app.wodget"
+        | "examples/crm/app.wodget"
+        | "examples/ecommerce-store/app.wodget"
+        | "examples/p4-company.wodget"
+        | "examples/p5-company.wodget"
+        | "examples/p6-workspace.wodget"
+        | "examples/studio.wodget"
+        | "examples/viz-d3/app.wodget" => ["ok", "ok"],
         // The website's SSN example: like Hello World, it compiles with no flow
         // contract under both profiles; its contract is checked in site/src.
         "examples/pii-flow/app.wodget" => ["ok", "ok"],
-        "examples/chat.wodget" | "examples/crm.wodget" => ["ok", "UIX_ATTRIBUTE_TYPE"],
+        // Migrated to idiomatic web-uix-1 typed boolean aria-expanded={expanded};
+        // web-legacy expects string-typed aria-expanded and rejects with TYPE.
+        "examples/chat.wodget" | "examples/crm.wodget" => ["TYPE", "ok"],
         // LAB-043: these two compile with no flow contract. Each is rejected
         // only with the contract file beside it (tests/compiler.rs).
         "examples/invalid-control-flow.wodget" | "examples/invalid-private-flow.wodget" => ["ok", "ok"],
@@ -141,35 +149,21 @@ fn expected_profiles(entry: &str) -> [&'static str; 2] {
     }
 }
 
-fn needs_author_selector_migration(entry: &str) -> bool {
-    matches!(
-        entry,
-        "examples/crm-app/app.wodget"
-            | "examples/crm-board/app.wodget"
-            | "examples/crm.wodget"
-            | "examples/crm/app.wodget"
-            | "examples/ecommerce-store/app.wodget"
-            | "examples/p4-company.wodget"
-            | "examples/p5-company.wodget"
-            | "examples/p6-workspace.wodget"
-            | "examples/studio.wodget"
-            | "examples/viz-d3/app.wodget"
-    )
-}
-
 #[test]
 fn legacy_css_matches_recorded_foundation_digests() {
     let pins: std::collections::BTreeMap<String, String> =
         serde_json::from_str(include_str!("../fixtures/legacy-css-sha256.json")).unwrap();
     assert_eq!(pins.len(), 15);
     for (entry, digest) in pins {
-        // The pinned CSS is unchanged; only maintained example filenames moved.
+        // Maintained examples migrated to idiomatic web-uix-1; check the pinned
+        // CSS under web-uix-1 and verify identical emitted CSS under web-legacy
+        // for every example that remains legacy-compatible.
         let entry = entry.replace(".ifc", ".wodget");
         let linked = source_files::load(Path::new(&entry), None).unwrap();
         let policy: Policy =
             serde_json::from_str(&fs::read_to_string(policy_path(&entry)).unwrap()).unwrap();
         let checked = linked
-            .check_profile(&policy, web::profile::Profile::Legacy)
+            .check_profile(&policy, web::profile::Profile::Uix1)
             .unwrap();
         // Stylesheet text is copied from the source, so a CRLF checkout
         // (`core.autocrlf`) puts CR into the emitted CSS. The pins are of the
@@ -180,6 +174,13 @@ fn legacy_css_matches_recorded_foundation_digests() {
             digest,
             "{entry}"
         );
+        if expected_profiles(&entry)[0] == "ok" {
+            let legacy = linked
+                .check_profile(&policy, web::profile::Profile::Legacy)
+                .unwrap();
+            let legacy_css = web::emit(&legacy).files["app.css"].replace("\r\n", "\n");
+            assert_eq!(legacy_css, css, "legacy CSS diverged for {entry}");
+        }
     }
 }
 
@@ -299,19 +300,11 @@ fn every_example_has_profile_and_stylesheet_migration_evidence() {
                 styles[0]
             );
             assert!(styles[1].is_ok(), "{entry}: {:?}", styles[1]);
-        } else if !needs_author_selector_migration(&entry) {
+        } else {
             assert!(styles[0].is_ok(), "{entry}: {:?}", styles[0]);
             assert_eq!(
                 styles[0], styles[1],
                 "CSS bytes differ between profiles: {entry}"
-            );
-        } else {
-            assert!(styles[0].is_ok(), "{entry}: {:?}", styles[0]);
-            assert!(
-                styles[1]
-                    .as_ref()
-                    .unwrap_err()
-                    .starts_with("UIX_STYLE_HOST_SELECTOR")
             );
         }
         println!(
@@ -399,4 +392,86 @@ fn legacy_rendered_bytes_match_foundation_with_recorded_correctness_overlays() {
         "claim":"Rendered-byte comparison after applying the same separately recorded correctness changes to both compilers; not whole-commit byte identity.",
         "examples":evidence
     })).unwrap()).unwrap();
+}
+
+#[test]
+fn cli_defaults_to_web_uix_1_and_honors_web_legacy_opt_out() {
+    use std::process::Command;
+    assert_eq!(
+        web::profile::Profile::default(),
+        web::profile::Profile::Uix1
+    );
+    let bin = env!("CARGO_BIN_EXE_wodget");
+
+    // Without any profile flag, UIX-1 examples pass `check`.
+    let uix_default = Command::new(bin)
+        .args([
+            "check",
+            "examples/uix-slots.wodget",
+            "examples/uix-native-policy.json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        uix_default.status.success(),
+        "default profile must admit web-uix-1: {}",
+        String::from_utf8_lossy(&uix_default.stderr)
+    );
+
+    // Explicit `--target-profile=web-legacy` and `--profile=web-legacy` both
+    // still select legacy mode: reject UIX-1 syntax and admit legacy chat.ifc.
+    for flag in ["--target-profile=web-legacy", "--profile=web-legacy"] {
+        let legacy_rejects_uix = Command::new(bin)
+            .args([
+                flag,
+                "check",
+                "examples/uix-slots.wodget",
+                "examples/uix-native-policy.json",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !legacy_rejects_uix.status.success(),
+            "{flag} must reject web-uix-1 syntax"
+        );
+        assert!(
+            String::from_utf8_lossy(&legacy_rejects_uix.stderr).contains("UIX_PROFILE"),
+            "{flag}: {}",
+            String::from_utf8_lossy(&legacy_rejects_uix.stderr)
+        );
+
+        let legacy_admits_archived_chat = Command::new(bin)
+            .args([
+                flag,
+                "check",
+                "fixtures/provider-neutral/legacy-sources/chat.ifc",
+                "fixtures/provider-neutral/legacy-sources/chat-policy.json",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            legacy_admits_archived_chat.status.success(),
+            "{flag} must admit legacy chat.ifc: {}",
+            String::from_utf8_lossy(&legacy_admits_archived_chat.stderr)
+        );
+    }
+
+    // Default web-uix-1 rejects legacy string-typed aria-expanded in archived chat.ifc.
+    let default_rejects_legacy_chat = Command::new(bin)
+        .args([
+            "check",
+            "fixtures/provider-neutral/legacy-sources/chat.ifc",
+            "fixtures/provider-neutral/legacy-sources/chat-policy.json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !default_rejects_legacy_chat.status.success(),
+        "default web-uix-1 must reject legacy string-typed aria-expanded"
+    );
+    assert!(
+        String::from_utf8_lossy(&default_rejects_legacy_chat.stderr).contains("UIX_ATTRIBUTE_TYPE"),
+        "{}",
+        String::from_utf8_lossy(&default_rejects_legacy_chat.stderr)
+    );
 }

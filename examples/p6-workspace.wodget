@@ -66,12 +66,12 @@ app "CRM · Reusable workspace" {
   header,nav,.toolbar {display:flex;align-items:center;gap:16px;flex-wrap:wrap;}
   header {justify-content:space-between;}
   h1 {font-size:26px;} h2 {font-size:18px;}
-  a {color:#1961ed;text-decoration:none;} a:hover {text-decoration:underline;}
+  a {color:#1961ed;text-decoration:none;} .crm-shell a:hover {text-decoration:underline;}
   .panels {display:grid;grid-template-columns:1fr 1fr;gap:20px;margin-top:24px;}
   .panel {padding:22px;background:white;border:1px solid #ebebeb;border-radius:9px;}
   input {padding:10px;border:1px solid #ddd;border-radius:6px;max-width:100%;box-sizing:border-box;}
   button {padding:9px 14px;border:1px solid #ddd;border-radius:6px;background:white;cursor:pointer;}
-  button:disabled {opacity:0.5;} .primary {color:white;background:#1961ed;border-color:#1961ed;}
+  .crm-shell button:disabled {opacity:0.5;} .primary {color:white;background:#1961ed;border-color:#1961ed;}
   li {padding:12px 0;border-bottom:1px solid #eee;} ul {padding:0;}
   .muted {color:#777;font-size:12px;} .popover {border:1px solid #ddd;border-radius:8px;padding:16px;background:white;}
   dialog {border:1px solid #ddd;border-radius:10px;padding:24px;max-width:420px;}
@@ -105,6 +105,7 @@ app "CRM · Reusable workspace" {
   action cancel(){set allow=false;set answer=prompt;set prompt=0;}
   action density(){set compact=!compact;await write_preference(if compact then "compact" else "comfortable");}
   view {
+   <div class="crm-shell">
    <header><h1>Companies</h1><nav><a class="companies-link" route:navigate={Route::Companies()}>Companies</a><a class="people-link" route:navigate={Route::People()}>People</a><a external:website={"https://example.com/"}>Website</a></nav><button id="settings" class="settings" on:click={configure()}>View options</button></header>
    <aside class="popover" anchor="settings" popover={menu} on:cancel={close_menu()}><button class="density" on:click={density()}>Toggle density</button><button on:click={close_menu()}>Close</button></aside>
    <host capability="shortcut" value={Enabled {enabled:true}} on:event={configure()}></host>
@@ -122,6 +123,7 @@ app "CRM · Reusable workspace" {
    </div>
    <host class="sentinel" capability="visible" value={Sentinel {enabled:true,threshold:0}} on:event={visibility(event)}></host>
    <p class="muted">{if compact then "Compact" else "Comfortable"} view · clock {clock_value}</p>
+   </div>
   }
  }
 }

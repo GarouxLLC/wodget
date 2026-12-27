@@ -41,10 +41,14 @@ fn optional_outputs_and_emission_are_typed_profile_gated_and_versioned() {
         vec!["UIX-01.core", "UIX-05.outputs", "UIX-14.v1"]
     );
     assert_eq!(
-        check::check(&parser::parse(source).unwrap(), &fixture::policy())
-            .err()
-            .unwrap()
-            .code,
+        check::check_profile(
+            &parser::parse(source).unwrap(),
+            &fixture::policy(),
+            web::profile::Profile::Legacy,
+        )
+        .err()
+        .unwrap()
+        .code,
         "UIX_PROFILE"
     );
     let formatted = wodget::language::formatter::format(source).unwrap();
