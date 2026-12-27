@@ -296,6 +296,31 @@ fn build_wasm_artifact(crate_rel: &str, artifact_name: &str, extra_args: &[&str]
     }
 
     let root = repo_root();
+    let is_actor_core =
+        crate_rel == "crates/actor-wasm-runtime" && extra_args.contains(&"--no-default-features");
+    let prebuilt_name = if is_actor_core {
+        "actor_wasm_runtime_core.wasm"
+    } else {
+        artifact_name
+    };
+    let wasm_target = if crate_rel.contains("gateway-capability-wasm") {
+        "wasm32-unknown-unknown"
+    } else {
+        "wasm32-wasip1"
+    };
+    let prebuilt_path = root
+        .join(crate_rel)
+        .join("target")
+        .join(wasm_target)
+        .join("release")
+        .join(prebuilt_name);
+    if prebuilt_path.is_file() {
+        let bytes = fs::read(&prebuilt_path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", prebuilt_path.display()));
+        cache.lock().unwrap().insert(key, bytes.clone());
+        return bytes;
+    }
+
     let manifest_path = root.join(crate_rel).join("Cargo.toml");
     let mut cmd = ProcessCommand::new("cargo");
     cmd.current_dir(&root)
@@ -304,12 +329,12 @@ fn build_wasm_artifact(crate_rel: &str, artifact_name: &str, extra_args: &[&str]
             "--offline",
             "--release",
             "--target",
-            "wasm32-unknown-unknown",
+            wasm_target,
             "--manifest-path",
         ])
         .arg(&manifest_path)
         .args(extra_args);
-    let output = cmd.output().expect("invoke cargo build for wasm32");
+    let output = cmd.output().expect("invoke cargo build for wasm target");
     assert!(
         output.status.success(),
         "failed to build {crate_rel} ({artifact_name}):\nstdout: {}\nstderr: {}",
@@ -319,7 +344,7 @@ fn build_wasm_artifact(crate_rel: &str, artifact_name: &str, extra_args: &[&str]
     let wasm_path = env::var_os("CARGO_TARGET_DIR")
         .map(|path| root.join(path))
         .unwrap_or_else(|| root.join(crate_rel).join("target"))
-        .join("wasm32-unknown-unknown")
+        .join(wasm_target)
         .join("release")
         .join(artifact_name);
     let bytes =
