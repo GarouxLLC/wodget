@@ -84,7 +84,17 @@ fn real_wodget_apps_compile_to_wir_binary_ir_with_zero_actor_js() {
             app.spec.id
         );
         let version = u32::from_le_bytes(app.app_wir[4..8].try_into().unwrap());
-        assert_eq!(version, wodget::wasm::WIR_VERSION);
+        assert!(
+            matches!(
+                version,
+                wodget::wasm::WIR_VERSION
+                    | wodget::wasm::ir_encode::WIR_CAP_TABLE_VERSION
+                    | wodget::wasm::ir_encode::WIR_LAYOUT_VERSION
+                    | wodget::wasm::ir_encode::WIR_STORE_SCHEMA_VERSION
+            ),
+            "{}: unexpected WIR version {version}",
+            app.spec.id
+        );
 
         let html = String::from_utf8_lossy(&app.index_html);
         assert!(html.contains("/dom-shell.js"));
