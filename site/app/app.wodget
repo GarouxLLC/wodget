@@ -1207,7 +1207,7 @@ app "Wodget" {
                   <span class="line">Let agents build the UI.</span>
                   <span class="line">Focus your review on the code that counts.</span>
                 </h1>
-                <p class="lede">Wodget lets your agents build user interfaces with verifiable security properties. Security-sensitive effects like API connections and loading third-party assets are separated from presentation and display logic, so your agent can develop the visual design freely while you focus your review on the capability code.</p>
+                <p class="lede">Wodget lets your agents build user interfaces inside default-deny capability boundaries and per-actor isolated WebAssembly runtimes. Security-sensitive effects like API connections and third-party assets live in an owner-reviewed policy, while optional flow contracts block specified data leaks before build.</p>
                 <div class="cta-row">
                   <a class="cta" route:navigate={playground("benefits-intake")}>Try the Playground</a>
                   <a class="cta-secondary" route:navigate={Route::Guide()}>Read the Guide</a>
@@ -1217,46 +1217,46 @@ app "Wodget" {
               <aside class="stack-card" aria-label="Separated ownership layers">
                 <div class="stack-head">
                   <span class="stack-kicker">Separated by design</span>
-                  <span class="stack-badge">Verified at compile time</span>
+                  <span class="stack-badge">Default-deny policy + WASM</span>
                 </div>
                 <div class="stack-layer stack-source">
                   <div class="stack-layer-top">
                     <span class="stack-file owner-source">app.wodget</span>
                     <span class="stack-role">Agent-authored</span>
                   </div>
-                  <p class="stack-desc">Layout, state, styling, animation, and display logic. Cannot call arbitrary APIs or load unlisted third-party assets.</p>
+                  <p class="stack-desc">Layout, state, actor-scoped styling, and display logic. Runs in per-actor isolated WASM with zero ambient fetch or DOM escape.</p>
                 </div>
                 <div class="stack-layer stack-policy">
                   <div class="stack-layer-top">
                     <span class="stack-file owner-policy">policy.json</span>
-                    <span class="stack-role">Owner-reviewed</span>
+                    <span class="stack-role">Always on · Default-deny</span>
                   </div>
-                  <p class="stack-desc">Declares approved API capabilities, endpoints, and third-party asset grants in one auditable file.</p>
+                  <p class="stack-desc">Allow-list of approved API capabilities, shared-store reads, and third-party asset origins in one auditable file.</p>
                 </div>
                 <div class="stack-layer stack-admit">
                   <div class="stack-layer-top">
                     <span class="stack-file owner-admit">flow.contract.json</span>
-                    <span class="stack-role">Compiler-checked</span>
+                    <span class="stack-role">Opt-in · Compiler-checked</span>
                   </div>
-                  <p class="stack-desc">PII and PHI allowed on screen, rejected before build if routed to an unapproved external API integration.</p>
+                  <p class="stack-desc">Optional value and control-flow rules: allow PII/PHI on screen for the user, reject builds that route it to forbidden APIs.</p>
                 </div>
               </aside>
             </div>
             <div class="feature-grid">
               <article class="feature-card">
                 <span class="feature-bar bar-source"></span>
-                <h2 class="feature-title">Capability-based separation</h2>
-                <p class="feature-body">Security-sensitive effects like API connections and loading third-party assets live behind explicit capabilities, separate from presentation, animation, and display logic.</p>
+                <h2 class="feature-title">Default-deny capability isolation</h2>
+                <p class="feature-body">Every actor starts with zero network or storage authority and runs in its own WASM linear memory mediated by a Verus-verified fetch broker. Expanding authority always requires a visible policy diff.</p>
               </article>
               <article class="feature-card">
                 <span class="feature-bar bar-admit"></span>
-                <h2 class="feature-title">Compiler-verified flow contracts</h2>
-                <p class="feature-body">Control the flow of information through your application with a contract verified by the Wodget compiler. Allow sensitive data like PII or PHI on screen while blocking it from unapproved APIs; violations fail to compile.</p>
+                <h2 class="feature-title">Opt-in flow contracts</h2>
+                <p class="feature-body">Add explicit value and control-flow rules via <code>--flow-contract</code> when one actor holds both sensitive data and outbound APIs. Forbidden flows fail to compile; server-side auth remains authoritative.</p>
               </article>
               <article class="feature-card">
                 <span class="feature-bar bar-policy"></span>
-                <h2 class="feature-title">Review the code that counts</h2>
-                <p class="feature-body">By isolating the security-sensitive parts of frontend development, developers focus their review on the capability boundary while benefiting from the speed of agentic coding for display and visuals.</p>
+                <h2 class="feature-title">Scoped proofs, honest TCB</h2>
+                <p class="feature-body">854 Verus obligations verify the flow-graph, fetch-broker, actor-isolation, and lowering kernels in CI under explicit runtime premises, while keeping agent UI review focused on the capability boundary.</p>
               </article>
             </div>
             <h2 class="section-title">See a flow contract stop a leak at compile time</h2>

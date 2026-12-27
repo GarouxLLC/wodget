@@ -148,12 +148,20 @@ edits are admitted; the policy grants `post_status`, and its argument is text.
 
 - The language is deliberately bounded: views, state, pure functions, actions
   and declared capabilities, with no arbitrary JavaScript.
-- A flow rule is checked when a contract states it. Without a contract, the
-  compiler checks types and capabilities.
-- The next boundary, in which native input, rendering and style resources also
-  pass through granted capabilities, is specified.
-- Authentication and server-side authorization stay with the host and the
-  server. A capability grant in the browser works alongside them.
+- **Two layers:** capability isolation via `policy.json` and per-actor WASM
+  linear memories is **always on and default-deny** (an actor has zero network,
+  storage, or cross-actor access unless granted). Flow contracts
+  (`--flow-contract=FILE`) are **opt-in deny-list rules** that additionally
+  check intra-actor value and control flows for the rules you declare.
+- **Scoped TCB:** prefer declarative `neutral` and `confined_wasm` capabilities
+  mediated by `fetch_broker_wasm.wasm`; opt-in `trusted_host` JavaScript
+  capabilities widen the TCB and must be audited as host code.
+- **Current test matrix:** Wodget is a young language; automated CI currently
+  runs on Linux (`ubuntu-24.04`) and Chromium. Authentication and server-side
+  authorization stay with the host and the server, and a browser capability
+  grant works alongside them. See
+  [Formal models and proofs](formal-verification.md) for the exact verified
+  obligations and runtime premises.
 
 ## Where to go next
 
