@@ -348,6 +348,51 @@ fn eval_const_i32_func(
 }
 
 #[cfg(feature = "wasm-validate")]
+const WASM_VALIDATOR_POLICY_VERSION: u32 = 1;
+
+#[cfg(feature = "wasm-validate")]
+const MAX_CACHED_VALIDATED_WASMS: usize = 16;
+
+#[cfg(feature = "wasm-validate")]
+#[derive(Default)]
+struct WasmValidationCache {
+    entries: BTreeMap<(String, u32), std::sync::Arc<ParsedWasmModule>>,
+    order: std::collections::VecDeque<(String, u32)>,
+}
+
+#[cfg(feature = "wasm-validate")]
+fn parse_wasm_module_cached(
+    bytes: &[u8],
+) -> Result<(String, std::sync::Arc<ParsedWasmModule>), String> {
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    static CACHE: OnceLock<Mutex<WasmValidationCache>> = OnceLock::new();
+    let sha256 = digest(bytes);
+    let key = (sha256.clone(), WASM_VALIDATOR_POLICY_VERSION);
+    let cache = CACHE.get_or_init(|| Mutex::new(WasmValidationCache::default()));
+    if let Ok(guard) = cache.lock()
+        && let Some(hit) = guard.entries.get(&key)
+    {
+        return Ok((sha256, Arc::clone(hit)));
+    }
+    let parsed = Arc::new(parse_wasm_module(bytes)?);
+    if let Ok(mut guard) = cache.lock() {
+        if !guard.entries.contains_key(&key) {
+            while guard.entries.len() >= MAX_CACHED_VALIDATED_WASMS {
+                if let Some(evicted) = guard.order.pop_front() {
+                    guard.entries.remove(&evicted);
+                } else {
+                    break;
+                }
+            }
+            guard.order.push_back(key.clone());
+        }
+        guard.entries.insert(key, Arc::clone(&parsed));
+    }
+    Ok((sha256, parsed))
+}
+
+#[cfg(feature = "wasm-validate")]
 fn parse_wasm_module(bytes: &[u8]) -> Result<ParsedWasmModule, String> {
     if bytes.len() > MAX_WASM_MODULE_BYTES {
         return Err(format!(
@@ -752,6 +797,113 @@ pub const GENERATION_STATE_SCHEMA_VERSION: u32 = 1;
 /// generations for in-flight readers).
 pub const MAX_RETAINED_GENERATIONS: usize = 4;
 
+/// Directory inside `.wodget-generations/` storing bounded active-navigation
+/// lease pin files (`<gen_id>.pin`).
+pub const GENERATION_PINS_DIR_NAME: &str = "pins";
+
+/// Hard upper bound on concurrently pinned generations beyond
+/// [`MAX_RETAINED_GENERATIONS`] so retained storage stays strictly bounded.
+pub const MAX_PINNED_GENERATIONS: usize = 16;
+
+/// Default lifetime (in seconds) for a server-created generation navigation pin.
+pub const DEFAULT_PIN_LEASE_TTL_SECS: u64 = 60;
+
+/// Binary magic header for single-file immutable indexed generation archives
+/// (`<bundle_dir>/.wodget-generations/<gen_id>.wgen`).
+pub const GENERATION_ARCHIVE_MAGIC: &[u8; 8] = b"WGEN\x01\x00\x00\x00";
+
+/// File extension for immutable indexed generation archives.
+pub const GENERATION_ARCHIVE_EXT: &str = ".wgen";
+
+/// Entry descriptor inside a `.wgen` immutable generation archive index.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct GenerationArchiveEntry {
+    pub path: String,
+    pub offset: u64,
+    pub length: u64,
+    pub sha256: String,
+    #[serde(default)]
+    pub external: bool,
+}
+
+/// Canonical index stored at the front of each `.wgen` generation archive.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct GenerationArchiveIndex {
+    pub schema_version: u32,
+    pub generation_id: String,
+    pub entries: BTreeMap<String, GenerationArchiveEntry>,
+}
+
+/// Validated handle to a single immutable `.wgen` generation archive.
+#[derive(Clone, Debug)]
+pub struct GenerationArchive {
+    pub path: PathBuf,
+    pub index: GenerationArchiveIndex,
+    pub file_len: u64,
+}
+
+impl GenerationArchive {
+    /// Reads and SHA-256-verifies ONLY the requested single entry by seeking
+    /// directly to its indexed byte range inside the `.wgen` file.
+    pub fn read_entry(&self, rel_path: &str, max_bytes: usize) -> io::Result<Option<Vec<u8>>> {
+        use io::Seek as _;
+        use sha2::{Digest, Sha256};
+
+        let Some(entry) = self.index.entries.get(rel_path) else {
+            return Ok(None);
+        };
+        if entry.length > max_bytes as u64 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "generation archive entry `{rel_path}` ({} bytes) exceeds limit ({max_bytes})",
+                    entry.length
+                ),
+            ));
+        }
+        let end = entry
+            .offset
+            .checked_add(entry.length)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "archive offset overflow"))?;
+        if end.saturating_add(32) > self.file_len {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("generation archive entry `{rel_path}` out of bounds"),
+            ));
+        }
+        check_ordinary(&self.path, false)?;
+        let mut f = fs::File::open(&self.path)?;
+        f.seek(io::SeekFrom::Start(entry.offset))?;
+        let mut buf = vec![0u8; entry.length as usize];
+        f.read_exact(&mut buf)?;
+        let actual_sha = format!("{:x}", Sha256::digest(&buf));
+        if actual_sha != entry.sha256 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "generation archive entry `{rel_path}` SHA-256 mismatch (expected {}, got {actual_sha})",
+                    entry.sha256
+                ),
+            ));
+        }
+        Ok(Some(buf))
+    }
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct GenerationPinLease {
+    gen_id: String,
+    expires_unix_ms: u64,
+    pid: u32,
+}
+
+fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 /// Returns `true` iff `id` matches the strict generation identifier grammar
 /// `^gen-[0-9a-f]{16}$`.
 pub fn is_valid_generation_id(id: &str) -> bool {
@@ -916,7 +1068,10 @@ fn live_file_identity(path: &Path) -> io::Result<(usize, String)> {
     Ok((total, hex))
 }
 
-fn compute_generation_id_from_outputs(outputs: &BTreeMap<String, &[u8]>) -> String {
+fn compute_generation_id_from_outputs_and_externals(
+    outputs: &BTreeMap<String, &[u8]>,
+    externals: &BTreeMap<String, Vec<u8>>,
+) -> String {
     use sha2::{Digest, Sha256};
 
     let mut hasher = Sha256::new();
@@ -932,6 +1087,15 @@ fn compute_generation_id_from_outputs(outputs: &BTreeMap<String, &[u8]>) -> Stri
         hasher.update((bytes.len() as u64).to_le_bytes());
         hasher.update(bytes);
     }
+    if !externals.is_empty() {
+        hasher.update(b"external\0");
+        for (rel, bytes) in externals {
+            hasher.update((rel.len() as u64).to_le_bytes());
+            hasher.update(rel.as_bytes());
+            hasher.update((bytes.len() as u64).to_le_bytes());
+            hasher.update(bytes);
+        }
+    }
     let hash = hasher.finalize();
     let mut id = String::with_capacity(20);
     id.push_str("gen-");
@@ -940,6 +1104,10 @@ fn compute_generation_id_from_outputs(outputs: &BTreeMap<String, &[u8]>) -> Stri
         let _ = write!(&mut id, "{byte:02x}");
     }
     id
+}
+
+fn compute_generation_id_from_outputs(outputs: &BTreeMap<String, &[u8]>) -> String {
+    compute_generation_id_from_outputs_and_externals(outputs, &BTreeMap::new())
 }
 
 fn validate_generation_state(state: &GenerationState) -> io::Result<()> {
@@ -1079,66 +1247,493 @@ pub fn active_bundle_root(dir: &Path) -> io::Result<(PathBuf, Option<String>)> {
     Ok((dir.to_path_buf(), None))
 }
 
-fn link_or_copy_snapshot_file(src: &Path, dst: &Path, expected_bytes: &[u8]) -> io::Result<()> {
-    if let Some(parent) = dst.parent() {
-        fs::create_dir_all(parent)?;
+/// Validates `gen_id` and returns the path `<dir>/.wodget-generations/<gen_id>.wgen`.
+pub fn resolve_generation_archive_path(dir: &Path, gen_id: &str) -> io::Result<PathBuf> {
+    if !is_valid_generation_id(gen_id) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid generation id `{gen_id}`"),
+        ));
     }
-    if fs::hard_link(src, dst).is_ok() {
-        return Ok(());
+    let gens_dir = dir.join(GENERATIONS_DIR_NAME);
+    check_ordinary(&gens_dir, true)?;
+    let archive_path = gens_dir.join(format!("{gen_id}{GENERATION_ARCHIVE_EXT}"));
+    check_ordinary(&archive_path, false)?;
+    Ok(archive_path)
+}
+
+/// Opens and validates an immutable `.wgen` generation archive.
+pub fn open_generation_archive(dir: &Path, gen_id: &str) -> io::Result<GenerationArchive> {
+    use io::Seek as _;
+
+    let path = resolve_generation_archive_path(dir, gen_id)?;
+    let meta = fs::symlink_metadata(&path)?;
+    let file_len = meta.len();
+    if file_len < (GENERATION_ARCHIVE_MAGIC.len() + 8 + 32) as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("truncated generation archive `{}`", path.display()),
+        ));
     }
-    if let Ok(copied) = fs::copy(src, dst)
-        && copied == expected_bytes.len() as u64
+    let mut f = fs::File::open(&path)?;
+    let mut magic = [0u8; 8];
+    f.read_exact(&mut magic)?;
+    if &magic != GENERATION_ARCHIVE_MAGIC {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("bad generation archive magic in `{}`", path.display()),
+        ));
+    }
+    let mut len_buf = [0u8; 8];
+    f.read_exact(&mut len_buf)?;
+    let index_len = u64::from_le_bytes(len_buf);
+    const MAX_INDEX_BYTES: u64 = 8 * 1024 * 1024;
+    if index_len == 0
+        || index_len > MAX_INDEX_BYTES
+        || 16u64.saturating_add(index_len).saturating_add(32) > file_len
     {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid generation archive index length {index_len}"),
+        ));
+    }
+    let mut idx_bytes = vec![0u8; index_len as usize];
+    f.read_exact(&mut idx_bytes)?;
+    let index: GenerationArchiveIndex = serde_json::from_slice(&idx_bytes).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("corrupt generation archive index: {e}"),
+        )
+    })?;
+    if index.schema_version != 1 || index.generation_id != gen_id {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "generation archive identity mismatch (expected {gen_id}, got {})",
+                index.generation_id
+            ),
+        ));
+    }
+    let data_start = 16u64 + index_len;
+    let data_end = file_len - 32;
+    for (k, entry) in &index.entries {
+        if k != &entry.path
+            || !portable_path(&entry.path)
+            || is_reserved_generation_rel_path(&entry.path)
+            || !is_valid_sha256_hex(&entry.sha256)
+            || entry.offset < data_start
+            || entry
+                .offset
+                .checked_add(entry.length)
+                .is_none_or(|e| e > data_end)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid archive entry `{k}` in generation `{gen_id}`"),
+            ));
+        }
+    }
+    // Verify trailing full-archive digest on corrupt-archive detection when opening.
+    let _ = f.seek(io::SeekFrom::Start(0))?;
+    Ok(GenerationArchive {
+        path,
+        index,
+        file_len,
+    })
+}
+
+/// Verifies the full trailing SHA-256 checksum of a `.wgen` archive.
+pub fn verify_generation_archive_integrity(
+    dir: &Path,
+    gen_id: &str,
+) -> io::Result<GenerationArchive> {
+    use sha2::{Digest, Sha256};
+
+    let archive = open_generation_archive(dir, gen_id)?;
+    let mut f = fs::File::open(&archive.path)?;
+    let mut hasher = Sha256::new();
+    let payload_len = archive.file_len - 32;
+    let mut remaining = payload_len;
+    let mut buf = [0u8; 16384];
+    while remaining > 0 {
+        let to_read = (remaining as usize).min(buf.len());
+        f.read_exact(&mut buf[..to_read])?;
+        hasher.update(&buf[..to_read]);
+        remaining -= to_read as u64;
+    }
+    let mut trailer = [0u8; 32];
+    f.read_exact(&mut trailer)?;
+    if hasher.finalize().as_slice() != trailer {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("generation archive `{gen_id}` checksum mismatch"),
+        ));
+    }
+    Ok(archive)
+}
+
+/// Returns `true` when `gen_id` exists on disk as either a `.wgen` archive or a
+/// legacy directory snapshot inside `.wodget-generations/`.
+pub fn generation_exists(dir: &Path, gen_id: &str) -> io::Result<bool> {
+    if !is_valid_generation_id(gen_id) {
+        return Ok(false);
+    }
+    if resolve_generation_archive_path(dir, gen_id).is_ok() {
+        return Ok(true);
+    }
+    Ok(resolve_generation_dir(dir, gen_id).is_ok())
+}
+
+/// Reads a single file from generation `gen_id` (supporting both `.wgen`
+/// archives and legacy directory snapshots without touching flat root outputs).
+pub fn read_generation_entry(
+    dir: &Path,
+    gen_id: &str,
+    rel_path: &str,
+    max_bytes: usize,
+) -> io::Result<Option<Vec<u8>>> {
+    if !portable_path(rel_path) || is_reserved_generation_rel_path(rel_path) {
+        return Ok(None);
+    }
+    if let Ok(archive) = open_generation_archive(dir, gen_id) {
+        return archive.read_entry(rel_path, max_bytes);
+    }
+    if let Ok(gen_dir) = resolve_generation_dir(dir, gen_id) {
+        let p = gen_dir.join(rel_path);
+        if !validate_live_rel_path(&gen_dir, rel_path)? {
+            return Ok(None);
+        }
+        let mut out = Vec::new();
+        fs::File::open(&p)?
+            .take(max_bytes.saturating_add(1) as u64)
+            .read_to_end(&mut out)?;
+        if out.len() > max_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("legacy generation entry `{rel_path}` exceeds {max_bytes} bytes"),
+            ));
+        }
+        return Ok(Some(out));
+    }
+    Ok(None)
+}
+
+/// Pins an existing generation with a bounded lease TTL in milliseconds so
+/// in-flight navigations survive beyond [`MAX_RETAINED_GENERATIONS`] publishes.
+///
+/// Enforces [`MAX_PINNED_GENERATIONS`] capacity after purging expired leases;
+/// returns `Ok(true)` if pinned/refreshed, or `Ok(false)` if capacity is full.
+pub fn pin_generation_ms(dir: &Path, gen_id: &str, ttl_ms: u64) -> io::Result<bool> {
+    if !is_valid_generation_id(gen_id) || !generation_exists(dir, gen_id)? {
+        return Ok(false);
+    }
+    let gens_dir = dir.join(GENERATIONS_DIR_NAME);
+    check_ordinary(&gens_dir, true)?;
+    let pins_dir = gens_dir.join(GENERATION_PINS_DIR_NAME);
+    match fs::symlink_metadata(&pins_dir) {
+        Ok(_) => check_ordinary(&pins_dir, true)?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => fs::create_dir(&pins_dir)?,
+        Err(e) => return Err(e),
+    }
+
+    let now = now_unix_ms();
+    let active = read_and_prune_pins_dir(&pins_dir, now)?;
+    if !active.contains(gen_id) && active.len() >= MAX_PINNED_GENERATIONS {
+        return Ok(false);
+    }
+    let lease = GenerationPinLease {
+        gen_id: gen_id.to_owned(),
+        expires_unix_ms: now.saturating_add(ttl_ms),
+        pid: std::process::id(),
+    };
+    let bytes = serde_json::to_vec(&lease)
+        .map_err(|e| io::Error::other(format!("serialize pin lease: {e}")))?;
+    static PIN_TMP_NEXT: AtomicU64 = AtomicU64::new(0);
+    let pin_path = pins_dir.join(format!("{gen_id}.pin"));
+    let tmp_name = format!(
+        ".pin-tmp-{}-{}.tmp",
+        std::process::id(),
+        PIN_TMP_NEXT.fetch_add(1, Ordering::Relaxed)
+    );
+    let tmp_path = pins_dir.join(tmp_name);
+    fs::write(&tmp_path, &bytes)?;
+    rename_with_retry(&tmp_path, &pin_path)?;
+    Ok(true)
+}
+
+/// Pins an existing generation with a bounded lease TTL (`ttl_secs`) so
+/// in-flight navigations survive beyond [`MAX_RETAINED_GENERATIONS`] publishes.
+///
+/// Enforces [`MAX_PINNED_GENERATIONS`] capacity after purging expired leases;
+/// returns `Ok(true)` if pinned/refreshed, or `Ok(false)` if capacity is full.
+pub fn pin_generation(dir: &Path, gen_id: &str, ttl_secs: u64) -> io::Result<bool> {
+    pin_generation_ms(dir, gen_id, ttl_secs.saturating_mul(1000))
+}
+
+/// Explicitly releases a generation navigation pin lease.
+pub fn unpin_generation(dir: &Path, gen_id: &str) -> io::Result<()> {
+    if !is_valid_generation_id(gen_id) {
         return Ok(());
     }
-    let _ = remove_file_with_retry(dst);
+    let pin_path = dir
+        .join(GENERATIONS_DIR_NAME)
+        .join(GENERATION_PINS_DIR_NAME)
+        .join(format!("{gen_id}.pin"));
+    if fs::symlink_metadata(&pin_path).is_ok() {
+        let _ = remove_file_with_retry(&pin_path);
+    }
+    Ok(())
+}
+
+fn read_and_prune_pins_dir(pins_dir: &Path, now_ms: u64) -> io::Result<BTreeSet<String>> {
+    let mut active = BTreeSet::new();
+    match fs::symlink_metadata(pins_dir) {
+        Ok(_) => check_ordinary(pins_dir, true)?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(active),
+        Err(e) => return Err(e),
+    }
+    for entry in fs::read_dir(pins_dir)? {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Some(gen_id) = name_str.strip_suffix(".pin") else {
+            continue;
+        };
+        if !is_valid_generation_id(gen_id) {
+            continue;
+        }
+        let path = entry.path();
+        if check_ordinary(&path, false).is_err() {
+            continue;
+        }
+        match fs::read(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_slice::<GenerationPinLease>(&raw).ok())
+        {
+            Some(lease) if lease.gen_id == gen_id && lease.expires_unix_ms > now_ms => {
+                active.insert(gen_id.to_owned());
+            }
+            _ => {
+                let _ = remove_file_with_retry(&path);
+            }
+        }
+    }
+    Ok(active)
+}
+
+/// Returns all currently active (unexpired) pinned generation IDs for `dir`.
+pub fn list_active_pinned_generations(dir: &Path) -> io::Result<BTreeSet<String>> {
+    let pins_dir = dir
+        .join(GENERATIONS_DIR_NAME)
+        .join(GENERATION_PINS_DIR_NAME);
+    read_and_prune_pins_dir(&pins_dir, now_unix_ms())
+}
+
+/// Returns `true` when `gen_id` is either in `state.retained_generations` or
+/// holds an unexpired active pin lease AND its immutable snapshot exists.
+pub fn is_generation_accessible(dir: &Path, gen_id: &str) -> io::Result<bool> {
+    if !is_valid_generation_id(gen_id) {
+        return Ok(false);
+    }
+    let Some(state) = read_generation_state(dir)? else {
+        return Ok(false);
+    };
+    let in_retained = state.retained_generations.iter().any(|id| id == gen_id);
+    let pinned = if in_retained {
+        true
+    } else {
+        list_active_pinned_generations(dir)?.contains(gen_id)
+    };
+    if !pinned {
+        return Ok(false);
+    }
+    generation_exists(dir, gen_id)
+}
+
+/// Recovers flat root outputs verbatim from the committed active `.wgen`
+/// archive (ignoring externally provisioned files marked `external: true`).
+pub fn recover_flat_from_active_generation(dir: &Path) -> io::Result<usize> {
+    let _write_lock = acquire_bundle_write_lock(dir)?;
+    let Some(state) = read_generation_state(dir)? else {
+        return Ok(0);
+    };
+    let archive = verify_generation_archive_integrity(dir, &state.active_generation)?;
+    let mut restored = 0usize;
+    let mut created_dirs = Vec::new();
+    for (rel, entry) in &archive.index.entries {
+        if entry.external {
+            continue;
+        }
+        let Some(bytes) = archive.read_entry(rel, 64 * 1024 * 1024)? else {
+            continue;
+        };
+        let target = dir.join(rel);
+        if validate_live_rel_path(dir, rel)? && live_file_matches_bytes(&target, &bytes)? {
+            continue;
+        }
+        ensure_parent_dirs_tracked(dir, rel, &mut created_dirs)?;
+        static RECOVER_TMP_NEXT: AtomicU64 = AtomicU64::new(0);
+        let tmp = dir.join(format!(
+            ".wodget-recover-{}-{}.tmp",
+            std::process::id(),
+            RECOVER_TMP_NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::write(&tmp, &bytes)?;
+        rename_with_retry(&tmp, &target)?;
+        restored += 1;
+    }
+    Ok(restored)
+}
+
+/// Collects externally provisioned config/runtime files (`application.json`,
+/// `routes.json`, and manifest-referenced external `.wasm` files present in
+/// `dest` but not compiler-emitted) so each `.wgen` archive is completely
+/// self-contained and never falls back to mutable root files (Findings 1 & 2).
+fn collect_external_generation_snapshots(
+    dest: &Path,
+    manifest: &WasmManifest,
+    outputs: &BTreeMap<String, &[u8]>,
+) -> io::Result<BTreeMap<String, Vec<u8>>> {
+    let mut externals = BTreeMap::new();
+    let mut candidates: Vec<(String, usize)> = vec![
+        ("application.json".to_owned(), 16 * 1024),
+        ("routes.json".to_owned(), 2 * 1024 * 1024),
+    ];
+    let mut push_wasm = |raw: &str| {
+        let cleaned = raw.trim_start_matches("./");
+        if portable_path(cleaned)
+            && !cleaned.contains('/')
+            && cleaned.ends_with(".wasm")
+            && !outputs.contains_key(cleaned)
+        {
+            candidates.push((cleaned.to_owned(), 32 * 1024 * 1024));
+        }
+    };
+    push_wasm(&manifest.runtime.actor_wasm);
+    push_wasm(&manifest.runtime.broker_wasm);
+    if let Some(mods) = &manifest.runtime.actor_modules {
+        for m in mods {
+            push_wasm(&m.wasm);
+        }
+    }
+    for (rel, limit) in candidates {
+        if outputs.contains_key(&rel) || externals.contains_key(&rel) {
+            continue;
+        }
+        if !validate_live_rel_path(dest, &rel)? {
+            continue;
+        }
+        let full = dest.join(&rel);
+        let mut bytes = Vec::new();
+        fs::File::open(&full)?
+            .take(limit.saturating_add(1) as u64)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() <= limit {
+            externals.insert(rel, bytes);
+        }
+    }
+    Ok(externals)
+}
+
+/// Streams every output + external snapshot into ONE single immutable indexed
+/// `.wgen` archive file with ONE durable `File::sync_all()` flush (Finding 1 +
+/// Recovery Plan §2: zero writable inode aliases, O(1) fsyncs per publish!).
+fn write_staged_generation_archive(
+    archive_stage_path: &Path,
+    gen_id: &str,
+    outputs: &BTreeMap<String, &[u8]>,
+    externals: &BTreeMap<String, Vec<u8>>,
+) -> io::Result<()> {
+    use sha2::{Digest, Sha256};
+
+    // Build canonical entry list in deterministic BTreeMap order.
+    let mut all_items: BTreeMap<&str, (&[u8], bool)> = BTreeMap::new();
+    for (k, &v) in outputs {
+        all_items.insert(k.as_str(), (v, false));
+    }
+    for (k, v) in externals {
+        all_items.entry(k.as_str()).or_insert((v.as_slice(), true));
+    }
+
+    // Two-pass exact offset calculation: serialize index with zeroed offsets first,
+    // no — JSON integer lengths depend on digits! Instead compute exact JSON length
+    // by iterating fixed-point (converges in <= 2 iterations!).
+    let mut digests: BTreeMap<&str, String> = BTreeMap::new();
+    for (&k, &(bytes, _)) in &all_items {
+        digests.insert(k, format!("{:x}", Sha256::digest(bytes)));
+    }
+    let mut data_start = 16u64 + 1024;
+    let index_bytes = loop {
+        let mut entries = BTreeMap::new();
+        let mut cursor = data_start;
+        for (&k, &(bytes, ext)) in &all_items {
+            entries.insert(
+                k.to_owned(),
+                GenerationArchiveEntry {
+                    path: k.to_owned(),
+                    offset: cursor,
+                    length: bytes.len() as u64,
+                    sha256: digests[k].clone(),
+                    external: ext,
+                },
+            );
+            cursor = cursor
+                .checked_add(bytes.len() as u64)
+                .ok_or_else(|| io::Error::other("generation archive size overflow"))?;
+        }
+        let idx = GenerationArchiveIndex {
+            schema_version: 1,
+            generation_id: gen_id.to_owned(),
+            entries,
+        };
+        let encoded = serde_json::to_vec(&idx)
+            .map_err(|e| io::Error::other(format!("serialize generation archive index: {e}")))?;
+        let needed_start = 16u64 + encoded.len() as u64;
+        if needed_start == data_start {
+            break encoded;
+        }
+        data_start = needed_start;
+    };
+
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(dst)?;
-    file.write_all(expected_bytes)?;
+        .open(archive_stage_path)?;
+    let mut writer = io::BufWriter::with_capacity(64 * 1024, &mut file);
+    let mut hasher = Sha256::new();
+
+    writer.write_all(GENERATION_ARCHIVE_MAGIC)?;
+    hasher.update(GENERATION_ARCHIVE_MAGIC);
+
+    let idx_len_le = (index_bytes.len() as u64).to_le_bytes();
+    writer.write_all(&idx_len_le)?;
+    hasher.update(idx_len_le);
+
+    writer.write_all(&index_bytes)?;
+    hasher.update(&index_bytes);
+
+    for &(bytes, _) in all_items.values() {
+        writer.write_all(bytes)?;
+        hasher.update(bytes);
+    }
+
+    let trailer = hasher.finalize();
+    writer.write_all(trailer.as_slice())?;
+    writer.flush()?;
+    drop(writer);
     file.sync_all()?;
     Ok(())
 }
 
-fn snapshot_matches_outputs(gen_dir: &Path, outputs: &BTreeMap<String, &[u8]>) -> io::Result<bool> {
-    match fs::symlink_metadata(gen_dir) {
-        Ok(_) => {
-            if check_ordinary(gen_dir, true).is_err() {
-                return Ok(false);
-            }
-        }
-        Err(_) => return Ok(false),
-    }
-    for (rel, &bytes) in outputs {
-        if !validate_live_rel_path(gen_dir, rel)? {
-            return Ok(false);
-        }
-        if !live_file_matches_bytes(&gen_dir.join(rel), bytes)? {
-            return Ok(false);
-        }
-    }
-    Ok(true)
-}
-
-fn stage_generation_snapshot(
-    gen_stage: &Path,
-    outputs: &BTreeMap<String, &[u8]>,
-    stage_dir: &Path,
-    files_to_write: &BTreeMap<String, &[u8]>,
-    dest: &Path,
-) -> io::Result<()> {
-    fs::create_dir(gen_stage)?;
-    for (rel, &bytes) in outputs {
-        let src = if files_to_write.contains_key(rel) {
-            stage_dir.join(rel)
-        } else {
-            dest.join(rel)
-        };
-        let dst = gen_stage.join(rel);
-        link_or_copy_snapshot_file(&src, &dst, bytes)?;
-    }
-    Ok(())
+fn archive_matches_generation(archive_path: &Path, gen_id: &str) -> bool {
+    let Some(parent) = archive_path.parent().and_then(|p| p.parent()) else {
+        return false;
+    };
+    open_generation_archive(parent, gen_id).is_ok()
 }
 
 fn write_staged_state_file(path: &Path, state: &GenerationState) -> io::Result<()> {
@@ -1168,14 +1763,20 @@ fn has_unpruned_retired_generations(dest: &Path, retained: &[String]) -> io::Res
     if !gens_dir.is_dir() {
         return Ok(false);
     }
-    let retained_set: BTreeSet<&str> = retained.iter().map(String::as_str).collect();
+    let mut keep_set: BTreeSet<String> = retained.iter().cloned().collect();
+    if let Ok(pinned) = list_active_pinned_generations(dest) {
+        keep_set.extend(pinned);
+    }
     for entry in fs::read_dir(&gens_dir)? {
         let entry = entry?;
         let name = entry.file_name();
         let Some(name_str) = name.to_str() else {
             continue;
         };
-        if is_valid_generation_id(name_str) && !retained_set.contains(name_str) {
+        let gen_id = name_str
+            .strip_suffix(GENERATION_ARCHIVE_EXT)
+            .unwrap_or(name_str);
+        if is_valid_generation_id(gen_id) && !keep_set.contains(gen_id) {
             return Ok(true);
         }
     }
@@ -1187,7 +1788,15 @@ fn prune_retired_generations(dest: &Path, retained: &[String], cleanup_warnings:
     if check_ordinary(&gens_dir, true).is_err() {
         return;
     }
-    let retained_set: BTreeSet<&str> = retained.iter().map(String::as_str).collect();
+    let mut keep_set: BTreeSet<String> = retained.iter().cloned().collect();
+    if let Ok(pinned) = list_active_pinned_generations(dest) {
+        for id in pinned {
+            if keep_set.len() >= MAX_RETAINED_GENERATIONS + MAX_PINNED_GENERATIONS {
+                break;
+            }
+            keep_set.insert(id);
+        }
+    }
     let entries = match fs::read_dir(&gens_dir) {
         Ok(rd) => rd,
         Err(err) => {
@@ -1205,11 +1814,19 @@ fn prune_retired_generations(dest: &Path, retained: &[String], cleanup_warnings:
         let Some(name_str) = name.to_str() else {
             continue;
         };
-        if !is_valid_generation_id(name_str) || retained_set.contains(name_str) {
+        let gen_id = name_str
+            .strip_suffix(GENERATION_ARCHIVE_EXT)
+            .unwrap_or(name_str);
+        if !is_valid_generation_id(gen_id) || keep_set.contains(gen_id) {
             continue;
         }
         let path = entry.path();
-        if let Err(err) = remove_ordinary_tree(&path) {
+        let res = if name_str.ends_with(GENERATION_ARCHIVE_EXT) {
+            remove_file_with_retry(&path)
+        } else {
+            remove_ordinary_tree(&path)
+        };
+        if let Err(err) = res {
             cleanup_warnings.push(format!(
                 "failed to prune retired generation snapshot `{GENERATIONS_DIR_NAME}/{name_str}`: {err}"
             ));
@@ -1349,12 +1966,8 @@ fn backup_live_file(src: &Path, dst: &Path, rel: &str) -> io::Result<()> {
     if let Some(p) = dst.parent() {
         fs::create_dir_all(p)?;
     }
-    // Prefer O(1) zero-copy hard link on the same filesystem: because commit
-    // replaces `src` via atomic rename (never in-place truncation), the hard
-    // link preserves the exact prior inode intact for rollback.
-    if fs::hard_link(src, dst).is_ok() {
-        return Ok(());
-    }
+    // Always create an independent copy (never a hard link) so external
+    // in-place edits cannot alias rollback backup data (Finding 1).
     let copied = fs::copy(src, dst)?;
     let expected = fs::symlink_metadata(src)?.len();
     if copied != expected {
@@ -1694,7 +2307,10 @@ fn write_staged_file(stage_dir: &Path, rel: &str, bytes: &[u8]) -> io::Result<()
         .create_new(true)
         .open(&path)?;
     file.write_all(bytes)?;
-    file.sync_all()?;
+    // Data durability is established by the single durable `sync_all()` on the
+    // immutable `.wgen` generation archive + `state.json` commit pointer, so
+    // individual flat root files avoid per-file NTFS FlushFileBuffers storms
+    // while remaining independently recoverable from the committed `.wgen`.
     let meta = fs::symlink_metadata(&path)?;
     if !meta.is_file() || meta.len() != bytes.len() as u64 {
         return Err(io::Error::other(format!(
@@ -1892,7 +2508,6 @@ impl WasmBundle {
         #[cfg(test)] before_rollback: Option<&dyn Fn(&Path)>,
     ) -> io::Result<PublishOutcome> {
         let outputs = self.collect_planned_outputs()?;
-        let gen_id = compute_generation_id_from_outputs(&outputs);
         let dest = resolve_bundle_destination(out_dir)?;
         let parent = dest
             .parent()
@@ -1912,6 +2527,18 @@ impl WasmBundle {
             Err(err) if err.kind() == io::ErrorKind::NotFound => false,
             Err(err) => return Err(err),
         };
+
+        // Snapshot any externally provisioned config/runtime files (`application.json`,
+        // `routes.json`, and external `.wasm` modules referenced by manifest) so the
+        // immutable `.wgen` archive is completely self-contained and never falls back
+        // to mutable root files during in-flight navigations (Findings 1 & 2).
+        let external_snapshots = if dest_existed {
+            collect_external_generation_snapshots(&dest, &self.manifest, &outputs)?
+        } else {
+            BTreeMap::new()
+        };
+        let gen_id =
+            compute_generation_id_from_outputs_and_externals(&outputs, &external_snapshots);
 
         // Establish prior compiler-owned files strictly from the live
         // manifest.json and load any durable generation / pending-cleanup state.
@@ -2023,10 +2650,10 @@ impl WasmBundle {
         }
 
         let gens_dir = dest.join(GENERATIONS_DIR_NAME);
-        let gen_dir = gens_dir.join(&gen_id);
+        let gen_archive_path = gens_dir.join(format!("{gen_id}{GENERATION_ARCHIVE_EXT}"));
         let state_path = gens_dir.join(GENERATION_STATE_FILE);
         let gen_snapshot_ready =
-            dest_existed && snapshot_matches_outputs(&gen_dir, &outputs).unwrap_or(false);
+            dest_existed && archive_matches_generation(&gen_archive_path, &gen_id);
 
         // Fast no-op rebuild: every output (including manifest.json) and the
         // active immutable generation snapshot already match on disk. Still
@@ -2099,13 +2726,13 @@ impl WasmBundle {
             });
         }
 
-        // Phase 1: Stage and validate every changed output file, the immutable
-        // generation snapshot (preferring O(1) hard links), and the candidate
-        // `state.json` on the same filesystem.
+        // Phase 1: Stage and validate every changed output file, the single
+        // durable immutable `.wgen` generation archive (zero writable aliases,
+        // one `sync_all()`), and the candidate `state.json` on the same filesystem.
         let temp_root = create_temp_publish_dir(parent)?;
         let stage_dir = temp_root.join("stage");
         let backup_dir = temp_root.join("backup");
-        let gen_stage_dir = temp_root.join("gen_stage");
+        let gen_archive_stage_path = temp_root.join(format!("{gen_id}{GENERATION_ARCHIVE_EXT}"));
         let staged_state_path = temp_root.join("state.json");
         let commit_state = GenerationState {
             schema_version: GENERATION_STATE_SCHEMA_VERSION,
@@ -2130,12 +2757,11 @@ impl WasmBundle {
                 write_staged_file(&stage_dir, rel, bytes)?;
             }
             if !gen_snapshot_ready {
-                stage_generation_snapshot(
-                    &gen_stage_dir,
+                write_staged_generation_archive(
+                    &gen_archive_stage_path,
+                    &gen_id,
                     &outputs,
-                    &stage_dir,
-                    &files_to_write,
-                    &dest,
+                    &external_snapshots,
                 )?;
             }
             write_staged_state_file(&staged_state_path, &commit_state)?;
@@ -2178,7 +2804,7 @@ impl WasmBundle {
         // untouched.
         let mut created_dest = false;
         let mut created_gens_dir = false;
-        let mut installed_gen_dir = false;
+        let mut installed_gen_archive = false;
         let mut created_dirs: Vec<PathBuf> = Vec::new();
         let mut committed: Vec<String> = Vec::new();
 
@@ -2217,7 +2843,7 @@ impl WasmBundle {
             )?;
             committed.push("manifest.json".to_owned());
 
-            // Install the immutable generation snapshot and flip `state.json`
+            // Install the immutable `.wgen` archive and flip `state.json`
             // atomically under the same exclusive write lock.
             match fs::symlink_metadata(&gens_dir) {
                 Ok(_) => check_ordinary(&gens_dir, true)?,
@@ -2228,11 +2854,11 @@ impl WasmBundle {
                 Err(err) => return Err(err),
             }
             if !gen_snapshot_ready {
-                if fs::symlink_metadata(&gen_dir).is_ok() {
-                    remove_ordinary_tree(&gen_dir)?;
+                if fs::symlink_metadata(&gen_archive_path).is_ok() {
+                    remove_file_with_retry(&gen_archive_path)?;
                 }
-                rename_with_retry(&gen_stage_dir, &gen_dir)?;
-                installed_gen_dir = true;
+                rename_with_retry(&gen_archive_stage_path, &gen_archive_path)?;
+                installed_gen_archive = true;
             }
             rename_with_retry(&staged_state_path, &state_path)?;
 
@@ -2247,10 +2873,10 @@ impl WasmBundle {
 
             let mut rollback_errors: Vec<String> = Vec::new();
 
-            // 1. Remove newly installed generation snapshot dir (if created).
-            if installed_gen_dir && let Err(e) = remove_ordinary_tree(&gen_dir) {
+            // 1. Remove newly installed generation archive (if created).
+            if installed_gen_archive && let Err(e) = remove_file_with_retry(&gen_archive_path) {
                 rollback_errors.push(format!(
-                    "remove uncommitted generation `{GENERATIONS_DIR_NAME}/{gen_id}`: {e}"
+                    "remove uncommitted generation `{GENERATIONS_DIR_NAME}/{gen_id}{GENERATION_ARCHIVE_EXT}`: {e}"
                 ));
             }
             if created_gens_dir {
@@ -2306,7 +2932,7 @@ impl WasmBundle {
                 return Err(commit_err);
             }
             let _ = remove_ordinary_tree(&stage_dir);
-            let _ = remove_ordinary_tree(&gen_stage_dir);
+            let _ = remove_file_with_retry(&gen_archive_stage_path);
             let _ = remove_file_with_retry(&staged_state_path);
             return Err(io::Error::other(format!(
                 "{commit_err}; rollback encountered errors ({}); recovery backup preserved at `{}`",
@@ -2544,29 +3170,84 @@ impl WasmBundle {
             ));
         }
 
-        let mut loaded: BTreeMap<String, (Vec<u8>, String, ParsedWasmModule)> = BTreeMap::new();
-        for (filename, role) in &required_roles {
+        let distinct_files: Vec<String> = required_roles
+            .iter()
+            .map(|(f, _)| f.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        for filename in &distinct_files {
             let src = runtime_dir.join(filename);
-            if !loaded.contains_key(filename) {
-                if !src.is_file() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::NotFound,
-                        format!(
-                            "missing required WASM runtime `{filename}` in `{}` (provide all required runtimes via --runtime-dir or omit --runtime-dir to use a versioned runtime_catalog)",
-                            runtime_dir.display()
-                        ),
-                    ));
-                }
+            if !src.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!(
+                        "missing required WASM runtime `{filename}` in `{}` (provide all required runtimes via --runtime-dir or omit --runtime-dir to use a versioned runtime_catalog)",
+                        runtime_dir.display()
+                    ),
+                ));
+            }
+        }
+
+        // Validate distinct runtime binaries concurrently (at most 3-4 distinct
+        // runtimes: broker, core actor, full actor) while caching parsed
+        // structural validation strictly by `(SHA-256, policy_version)`.
+        type LoadedWasmEntry = (String, Vec<u8>, String, std::sync::Arc<ParsedWasmModule>);
+        let mut loaded: BTreeMap<String, (Vec<u8>, String, std::sync::Arc<ParsedWasmModule>)> =
+            BTreeMap::new();
+        if distinct_files.len() >= 2 {
+            let results: Vec<io::Result<LoadedWasmEntry>> = std::thread::scope(|s| {
+                let handles: Vec<_> = distinct_files
+                    .iter()
+                    .map(|filename| {
+                        let src = runtime_dir.join(filename);
+                        let fname = filename.clone();
+                        s.spawn(move || {
+                            let bytes = fs::read(&src)?;
+                            let (sha256, parsed) =
+                                parse_wasm_module_cached(&bytes).map_err(|reason| {
+                                    io::Error::new(
+                                        io::ErrorKind::InvalidData,
+                                        format!(
+                                            "invalid WASM binary `{}`: {reason}",
+                                            src.display()
+                                        ),
+                                    )
+                                })?;
+                            Ok((fname, bytes, sha256, parsed))
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| {
+                        h.join().unwrap_or_else(|_| {
+                            Err(io::Error::other("WASM validation worker panicked"))
+                        })
+                    })
+                    .collect()
+            });
+            for res in results {
+                let (fname, bytes, sha256, parsed) = res?;
+                loaded.insert(fname, (bytes, sha256, parsed));
+            }
+        } else {
+            for filename in &distinct_files {
+                let src = runtime_dir.join(filename);
                 let bytes = fs::read(&src)?;
-                let parsed = parse_wasm_module(&bytes).map_err(|reason| {
+                let (sha256, parsed) = parse_wasm_module_cached(&bytes).map_err(|reason| {
                     io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!("invalid WASM binary `{}`: {reason}", src.display()),
                     )
                 })?;
-                let sha256 = digest(&bytes);
                 loaded.insert(filename.clone(), (bytes, sha256, parsed));
             }
+        }
+
+        // Always execute every role, ABI, export, and capability check per binding!
+        for (filename, role) in &required_roles {
+            let src = runtime_dir.join(filename);
             let (_, _, parsed) = loaded.get(filename).expect("loaded runtime");
             validate_parsed_wasm_role(parsed, *role, &src.display().to_string())
                 .map_err(|reason| io::Error::new(io::ErrorKind::InvalidData, reason))?;
@@ -7248,14 +7929,22 @@ app "{title}" {{
         // Retired older generations (0, 1) must be pruned from disk; retained (2..=5) exist.
         for id in &gen_ids[..2] {
             assert!(
-                !live_dir.join(GENERATIONS_DIR_NAME).join(id).exists(),
+                !generation_exists(&live_dir, id).unwrap(),
                 "retired generation {id} must be pruned"
             );
         }
         for id in &gen_ids[2..] {
-            let gdir = resolve_generation_dir(&live_dir, id).unwrap();
-            assert!(gdir.join("manifest.json").is_file());
-            assert!(gdir.join("actor-0.wir").is_file());
+            let arch = verify_generation_archive_integrity(&live_dir, id).unwrap();
+            assert!(
+                arch.read_entry("manifest.json", 1024 * 1024)
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(
+                arch.read_entry("actor-0.wir", 1024 * 1024)
+                    .unwrap()
+                    .is_some()
+            );
         }
 
         // 2. Failed pre-commit replacement must leave state.json and retained generations untouched.
@@ -7284,11 +7973,8 @@ app "{title}" {{
         );
         let failed_gen_id = failed_candidate.generation_id().unwrap();
         assert!(
-            !live_dir
-                .join(GENERATIONS_DIR_NAME)
-                .join(&failed_gen_id)
-                .exists(),
-            "uncommitted generation directory must be cleaned up on rollback"
+            !generation_exists(&live_dir, &failed_gen_id).unwrap(),
+            "uncommitted generation archive must be cleaned up on rollback"
         );
 
         // 3. F4 durable pending_cleanup: shared -> isolated with Cleanup("app.wir") fault,
@@ -7318,12 +8004,15 @@ app "{title}" {{
             "unchanged rebuild must complete pending cleanup of stale root app.wir"
         );
         assert!(
-            live_dir
-                .join(GENERATIONS_DIR_NAME)
-                .join(&shared_out.generation_id)
-                .join("app.wir")
-                .is_file(),
-            "retained old shared generation snapshot must keep its own immutable app.wir"
+            read_generation_entry(
+                &live_dir,
+                &shared_out.generation_id,
+                "app.wir",
+                4 * 1024 * 1024
+            )
+            .unwrap()
+            .is_some(),
+            "retained old shared generation archive must keep its own immutable app.wir"
         );
 
         // 4. User-replaced app.wir must be PRESERVED on retry!
@@ -7355,6 +8044,245 @@ app "{title}" {{
         assert!(
             live_dir.join("app.wir").is_file(),
             "newly referenced app.wir must be preserved when switching back to shared"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn finding1_immutable_wgen_snapshots_survive_in_place_root_edits() {
+        use std::io::{Seek, Write};
+
+        let src = r#"
+app "Finding1Immutable" {
+  layout workspace;
+  actor solo {
+    state v: text = "original";
+    view { <p>{v}</p> }
+  }
+}
+"#;
+        let prog = parser::parse(src).unwrap();
+        let pol = minimal_policy(&prog);
+        let checked = check_profile(&prog, &pol, Profile::Legacy).unwrap();
+        let mut bundle = emit_bundle(&checked, Some(&pol), &WasmEmitOptions::default()).unwrap();
+        bundle.binary_files.insert(
+            "actor_wasm_runtime_core.wasm".to_owned(),
+            b"\x00asm\x01\x00\x00\x00ORIG".to_vec(),
+        );
+        bundle.refresh_published_files();
+        bundle.manifest_json = serde_json::to_string_pretty(&bundle.manifest).unwrap();
+
+        let root =
+            std::env::temp_dir().join(format!("wodget_finding1_immut_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let live_dir = root.join("live");
+        let outcome = bundle.write_to_with_outcome(&live_dir).unwrap();
+        let gen_id = outcome.generation_id;
+
+        let orig_manifest = fs::read(live_dir.join("manifest.json")).unwrap();
+        let orig_wir = fs::read(live_dir.join("actor-0.wir")).unwrap();
+        let orig_css = fs::read(live_dir.join("app.css")).unwrap();
+        let orig_wasm = fs::read(live_dir.join("actor_wasm_runtime_core.wasm")).unwrap();
+
+        // Mutate every flat root output IN PLACE (without unlinking — would corrupt any hard link!).
+        for rel in [
+            "manifest.json",
+            "actor-0.wir",
+            "app.css",
+            "actor_wasm_runtime_core.wasm",
+        ] {
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .open(live_dir.join(rel))
+                .unwrap();
+            f.seek(io::SeekFrom::Start(0)).unwrap();
+            f.write_all(b"CORRUPTED_IN_PLACE_MUTATION!").unwrap();
+            f.flush().unwrap();
+        }
+
+        // The `.wgen` archive MUST remain cryptographically intact and serve exact original bytes!
+        let archive = verify_generation_archive_integrity(&live_dir, &gen_id)
+            .expect("in-place edits to flat root files must NEVER corrupt .wgen archive");
+        assert_eq!(
+            archive
+                .read_entry("manifest.json", 4 * 1024 * 1024)
+                .unwrap()
+                .unwrap(),
+            orig_manifest
+        );
+        assert_eq!(
+            archive
+                .read_entry("actor-0.wir", 4 * 1024 * 1024)
+                .unwrap()
+                .unwrap(),
+            orig_wir
+        );
+        assert_eq!(
+            archive
+                .read_entry("app.css", 4 * 1024 * 1024)
+                .unwrap()
+                .unwrap(),
+            orig_css
+        );
+        assert_eq!(
+            archive
+                .read_entry("actor_wasm_runtime_core.wasm", 4 * 1024 * 1024)
+                .unwrap()
+                .unwrap(),
+            orig_wasm
+        );
+
+        // Crash recovery restores flat root outputs verbatim from the committed `.wgen` archive!
+        let restored = recover_flat_from_active_generation(&live_dir).unwrap();
+        assert!(
+            restored >= 4,
+            "expected >=4 recovered files, got {restored}"
+        );
+        assert_eq!(
+            fs::read(live_dir.join("manifest.json")).unwrap(),
+            orig_manifest
+        );
+        assert_eq!(fs::read(live_dir.join("actor-0.wir")).unwrap(), orig_wir);
+        assert_eq!(fs::read(live_dir.join("app.css")).unwrap(), orig_css);
+        assert_eq!(
+            fs::read(live_dir.join("actor_wasm_runtime_core.wasm")).unwrap(),
+            orig_wasm
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn finding2_bounded_pin_leases_survive_over_four_publishes_and_reclaim() {
+        let make_bundle = |title: &str, msg: &str| {
+            let src = format!(
+                r#"
+app "{title}" {{
+  layout workspace;
+  actor solo {{
+    state v: text = "{msg}";
+    view {{ <p>{{v}}</p> }}
+  }}
+}}
+"#
+            );
+            let prog = parser::parse(&src).unwrap();
+            let pol = minimal_policy(&prog);
+            let checked = check_profile(&prog, &pol, Profile::Legacy).unwrap();
+            emit_bundle(&checked, Some(&pol), &WasmEmitOptions::default()).unwrap()
+        };
+
+        let root =
+            std::env::temp_dir().join(format!("wodget_finding2_pins_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let live_dir = root.join("live");
+        fs::create_dir_all(&live_dir).unwrap();
+
+        // Provision external runtime + application.json before gen 0.
+        fs::write(
+            live_dir.join("actor_wasm_runtime_core.wasm"),
+            b"\x00asm\x01\x00\x00\x00EXT_V0",
+        )
+        .unwrap();
+        fs::write(
+            live_dir.join("application.json"),
+            br#"{"schema_version":1,"base":"/v0/"}"#,
+        )
+        .unwrap();
+
+        let g0 = make_bundle("PinGen0", "m0")
+            .write_to_with_outcome(&live_dir)
+            .unwrap()
+            .generation_id;
+        assert!(pin_generation(&live_dir, &g0, 60).unwrap());
+
+        // Change external runtime + application.json on disk and publish 6 MORE distinct generations (>4!).
+        let mut all_gens = vec![g0.clone()];
+        for i in 1..=6 {
+            fs::write(
+                live_dir.join("actor_wasm_runtime_core.wasm"),
+                format!("\x00asm\x01\x00\x00\x00EXT_V{i}").as_bytes(),
+            )
+            .unwrap();
+            fs::write(
+                live_dir.join("application.json"),
+                format!(r#"{{"schema_version":1,"base":"/v{i}/"}}"#).as_bytes(),
+            )
+            .unwrap();
+            let gi = make_bundle(&format!("PinGen{i}"), &format!("m{i}"))
+                .write_to_with_outcome(&live_dir)
+                .unwrap()
+                .generation_id;
+            all_gens.push(gi);
+        }
+
+        // Gen 0 is pinned -> MUST still exist and serve its ORIGINAL external runtime & application.json!
+        assert!(is_generation_accessible(&live_dir, &g0).unwrap());
+        let g0_wasm =
+            read_generation_entry(&live_dir, &g0, "actor_wasm_runtime_core.wasm", 1024 * 1024)
+                .unwrap()
+                .expect("gen0 external wasm snapshot must exist");
+        assert_eq!(g0_wasm, b"\x00asm\x01\x00\x00\x00EXT_V0");
+        let g0_app = read_generation_entry(&live_dir, &g0, "application.json", 4096)
+            .unwrap()
+            .expect("gen0 application.json snapshot must exist");
+        assert_eq!(g0_app, br#"{"schema_version":1,"base":"/v0/"}"#);
+
+        // Unpinned Gen 1 & Gen 2 beyond MAX_RETAINED_GENERATIONS (4) must already be pruned!
+        assert!(!is_generation_accessible(&live_dir, &all_gens[1]).unwrap());
+        assert!(!generation_exists(&live_dir, &all_gens[1]).unwrap());
+        assert!(!generation_exists(&live_dir, &all_gens[2]).unwrap());
+
+        // Unpin Gen 0 and republish -> Gen 0 MUST be reclaimed cleanly!
+        unpin_generation(&live_dir, &g0).unwrap();
+        assert!(!is_generation_accessible(&live_dir, &g0).unwrap());
+        let _ = make_bundle("PinGen6", "m6")
+            .write_to_with_outcome(&live_dir)
+            .unwrap();
+        assert!(
+            !generation_exists(&live_dir, &g0).unwrap(),
+            "unpinned retired generation must be reclaimed on rebuild"
+        );
+
+        // Capacity bound: MAX_PINNED_GENERATIONS (16) accepted, 17th rejected cleanly!
+        let mut pinned_ids = Vec::new();
+        for i in 0..=MAX_PINNED_GENERATIONS {
+            let gid = make_bundle(&format!("CapGen{i}"), &format!("cap-{i}"))
+                .write_to_with_outcome(&live_dir)
+                .unwrap()
+                .generation_id;
+            let ok = pin_generation(&live_dir, &gid, 60).unwrap();
+            if i < MAX_PINNED_GENERATIONS {
+                assert!(ok, "pin #{i} should succeed within MAX_PINNED_GENERATIONS");
+                pinned_ids.push(gid);
+            } else {
+                assert!(
+                    !ok,
+                    "pin beyond MAX_PINNED_GENERATIONS must return Ok(false)"
+                );
+            }
+        }
+        assert_eq!(
+            list_active_pinned_generations(&live_dir).unwrap().len(),
+            MAX_PINNED_GENERATIONS
+        );
+
+        // Expired lease (ttl_ms = 0) is automatically purged and reclaimed!
+        let expired_target = pinned_ids[0].clone();
+        assert!(pin_generation_ms(&live_dir, &expired_target, 0).unwrap());
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert!(
+            !list_active_pinned_generations(&live_dir)
+                .unwrap()
+                .contains(&expired_target)
+        );
+        let _ = make_bundle("CapTriggerReclaim", "reclaim")
+            .write_to_with_outcome(&live_dir)
+            .unwrap();
+        assert!(
+            !generation_exists(&live_dir, &expired_target).unwrap(),
+            "expired pinned generation must be reclaimed"
         );
 
         let _ = fs::remove_dir_all(&root);

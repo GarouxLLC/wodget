@@ -144,24 +144,26 @@ fn f2_strict_hydration_hold_defers_activations_gates_ingress_and_cleans_up() {
 
     for required in [
         "let strictHydrationHold = false;",
-        "const MAX_PENDING_STRICT_EVENTS = 64;",
-        "const deferredDomActivations = [];",
+        "const MAX_PENDING_STRICT_EVENTS = 256;",
+        "const MAX_PENDING_STRICT_BYTES = 65536;",
         "const deferredHostViewSyncs = [];",
         "const pendingStrictEvents = [];",
         "const shellDomAbort = new AbortController();",
         "const strictHydrateCommentSwaps = [];",
-        "function queueStrictEvent(item)",
+        "function measureStrictEventBytes(item)",
+        "function queueStrictEvent(item, prepend = false)",
+        "function assertStrictQueueWithinBounds()",
+        "function ingestPreHydrateJournalIntoStrictQueue()",
         "function discardStrictHydrationHold()",
         "function flushDeferredHostViews()",
-        "function flushDeferredDomActivations()",
-        "function flushPendingStrictEvents()",
+        "function flushPendingStrictEvents(savedFocus = undefined)",
         "function removeAllDomListeners(nodeMap, listenerMap)",
         "function clearNodeShellProps(nodeMap)",
         "if (stats.disposed || strictHydrationHold) return false;",
         "if (stats.disposed || strictHydrationHold) return;",
-        "if (strictHydrationHold) {\n            if (deferredDomActivations.length < MAX_PENDING_STRICT_EVENTS) deferredDomActivations.push(applyDialog);",
-        "if (strictHydrationHold) {\n            if (deferredDomActivations.length < MAX_PENDING_STRICT_EVENTS) deferredDomActivations.push(applyPopover);",
-        "if (strictHydrationHold) {\n            if (deferredDomActivations.length < MAX_PENDING_STRICT_EVENTS) deferredDomActivations.push(applyFocus);",
+        "queueStrictEvent({ kind: 'dom_activation', run: applyDialog });",
+        "queueStrictEvent({ kind: 'dom_activation', run: applyPopover });",
+        "queueStrictEvent({ kind: 'dom_activation', run: applyFocus });",
         "deferredHostViewSyncs.push([hid, hop, hlid, harg, hActor >= 0 ? hActor : expectedActorIdx]);",
         "if (confirmReplay) strictHydrationHold = true;",
         "flushSwaps(!confirmReplay);",
@@ -171,6 +173,7 @@ fn f2_strict_hydration_hold_defers_activations_gates_ingress_and_cleans_up() {
         "removeAllDomListeners(slot.nodes, slot.listeners);",
         "removeAllDomListeners(nodes, listeners);",
         "try { preHydrateJournal.clearRoot(rootEl); } catch {}",
+        "STRICT_HYDRATION_QUEUE_OVERFLOW",
     ] {
         assert!(
             src.contains(required),
@@ -191,11 +194,13 @@ fn f5_strict_replay_validation_and_o1_deferred_cancellation_lookup() {
     let src = emit_for_unminified(features);
     let min_src = emit_for(features);
 
-    // F5 strict Option A + Option B validation guards
+    // F5 / Finding 4 strict Option A + Option B single-scan replay validation guards
     for required in [
         "const STRICT_EFFECT_KEYS = new Set(",
         "const STRICT_STORE_UPDATE_KEYS = new Set(",
         "const STRICT_ENVELOPE_KEYS = new Set(",
+        "const CANONICAL_ACTOR_TAG_RE = /^a(0|[1-9]\\d*)$/;",
+        "function indexReplayScripts(domPrefix, isPerActorMode, actorCount = 0)",
         "function isPlainReplayObject(v)",
         "function isValidU32(v)",
         "function isValidPosU32(v)",
@@ -207,6 +212,9 @@ fn f5_strict_replay_validation_and_o1_deferred_cancellation_lookup() {
         "unsupported per-actor replay schema_version",
         "per-actor replay actor_name mismatch",
         "non-contiguous relay_batch",
+        "inconsistent tx_id within relay_batch",
+        "non-canonical per-actor replay tag",
+        "unknown replay tag",
         "out-of-range per-actor replay script",
         "unexpected non-per-actor replay script",
     ] {

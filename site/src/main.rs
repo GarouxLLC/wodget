@@ -350,7 +350,18 @@ fn point_demo_to_shared_runtime(destination: &Path, base: &str, name: &str) -> R
     let updated = serde_json::to_string_pretty(&manifest)
         .map_err(|e| format!("failed to serialize {}: {e}", manifest_path.display()))?
         + "\n";
-    fs::write(&manifest_path, updated).map_err(|e| format!("{}: {e}", manifest_path.display()))
+    // Finding 1: never mutate an existing manifest inode in place or leave a
+    // divergent `.wodget-generations/` directory behind in flat static demos.
+    let tmp_manifest = destination.join(format!(".manifest-site-{}.tmp", std::process::id()));
+    fs::write(&tmp_manifest, updated).map_err(|e| format!("{}: {e}", tmp_manifest.display()))?;
+    fs::rename(&tmp_manifest, &manifest_path)
+        .map_err(|e| format!("{}: {e}", manifest_path.display()))?;
+    let gens_dir = destination.join(wodget::wasm::GENERATIONS_DIR_NAME);
+    if gens_dir.exists() {
+        fs::remove_dir_all(&gens_dir)
+            .map_err(|e| format!("cannot remove stale {}: {e}", gens_dir.display()))?;
+    }
+    Ok(())
 }
 
 /// Stage the loaded shared runtime `.wasm` binaries into a single directory so

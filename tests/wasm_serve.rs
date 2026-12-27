@@ -31,8 +31,8 @@ use wodget::{
     server, source_files,
     wasm::{
         GENERATIONS_DIR_NAME, MAX_RETAINED_GENERATIONS, WIR_MAGIC, WasmEmitOptions, WasmManifest,
-        compile_wasm, compile_wasm_linked, compile_wasm_neutral, is_valid_generation_id,
-        read_generation_state,
+        compile_wasm, compile_wasm_linked, compile_wasm_neutral, generation_exists,
+        is_valid_generation_id, read_generation_state, unpin_generation,
     },
     web::{ApplicationBase, profile::Profile},
 };
@@ -1331,17 +1331,15 @@ app "F3BarrierTwoActor" {
 }
 "#;
 
-    let one_actor_policy = Policy::from_json(
-        r#"{
+    let one_actor_policy_json = r#"{
   "schema_version": 3,
   "data": {},
   "capabilities": {},
   "operations": {},
   "providers": {},
   "actors": { "solo": { "reads": [], "uses": [] } }
-}"#,
-    )
-    .unwrap();
+}"#;
+    let one_actor_policy = Policy::from_json(one_actor_policy_json).unwrap();
 
     // Gen 1: 2-actor isolated at base "/" with core runtime, font-src 'none'.
     let gen1 = compile_wasm(
@@ -1592,7 +1590,10 @@ app "F3BarrierTwoActor" {
         );
     }
 
-    // Step 4: Publish two more generations so Gen 1 is evicted beyond MAX_RETAINED_GENERATIONS (4).
+    // Step 4: Publish two more generations so Gen 1 leaves MAX_RETAINED_GENERATIONS (4).
+    // Finding 2: because Gen 1 acquired a bounded navigation pin lease during Step 1, it MUST
+    // still be servable across >4 publishes until its lease is released or expires!
+    let mut last_extra_bundle = None;
     for extra in 5..=6 {
         let extra_bundle = compile_wasm(
             &format!(
@@ -1604,6 +1605,7 @@ app "F3BarrierTwoActor" {
         )
         .unwrap();
         extra_bundle.write_to_with_outcome(&bundle_dir).unwrap();
+        last_extra_bundle = Some(extra_bundle);
     }
     let final_state = read_generation_state(&bundle_dir).unwrap().unwrap();
     assert!(final_state.retained_generations.len() <= MAX_RETAINED_GENERATIONS);
@@ -1611,9 +1613,30 @@ app "F3BarrierTwoActor" {
         !final_state
             .retained_generations
             .contains(&g1_out.generation_id),
-        "gen1 should be evicted after 6 distinct generations"
+        "gen1 should leave retained_generations after 6 distinct generations"
     );
-    // Evicted gen1 and malformed `_wodget_gen` paths must return 404!
+    // While pinned, in-flight Gen 1 remains servable (Finding 2)!
+    let (pinned_g1_h, pinned_g1_b) = http_request(
+        port,
+        "GET",
+        &format!("/_wodget_gen/{}/manifest.json", g1_out.generation_id),
+    );
+    assert!(
+        pinned_g1_h.starts_with("HTTP/1.1 200 OK\r\n"),
+        "pinned gen1 must survive >4 publishes while lease is active: {pinned_g1_h}"
+    );
+    assert_eq!(pinned_g1_b, m1_body);
+
+    // Once unpinned and a publish triggers reclamation, evicted gen1 is removed and returns 404!
+    unpin_generation(&bundle_dir, &g1_out.generation_id).unwrap();
+    last_extra_bundle
+        .unwrap()
+        .write_to_with_outcome(&bundle_dir)
+        .unwrap();
+    assert!(
+        !generation_exists(&bundle_dir, &g1_out.generation_id).unwrap(),
+        "unpinned retired gen1 archive must be reclaimed from disk"
+    );
     for rejected in [
         format!("/_wodget_gen/{}/manifest.json", g1_out.generation_id),
         "/_wodget_gen/gen-zzzzzzzzzzzzzzzz/manifest.json".to_owned(),
@@ -1629,5 +1652,294 @@ app "F3BarrierTwoActor" {
 
     let _ = fs::remove_dir_all(&runtime_dir);
     let _ = fs::remove_dir_all(&runtime_dir_v2);
+    let _ = fs::remove_dir_all(&bundle_dir);
+}
+
+#[test]
+fn finding2_in_flight_navigation_survives_six_publishes_with_external_runtime_and_reclaims_on_ttl()
+{
+    use std::sync::{Arc, Barrier};
+
+    let bundle_dir = unique_temp_dir("f2-six-publishes");
+    let one_actor_policy_json = r#"{
+  "schema_version": 3,
+  "data": {},
+  "capabilities": {},
+  "operations": {},
+  "providers": {},
+  "actors": { "solo": { "reads": [], "uses": [] } }
+}"#;
+    let one_actor_policy = Policy::from_json(one_actor_policy_json).unwrap();
+    let two_actor_policy = Policy::from_json(
+        r#"{
+  "schema_version": 3,
+  "data": {},
+  "capabilities": {},
+  "operations": {},
+  "providers": {},
+  "actors": {
+    "a": { "reads": [], "uses": [] },
+    "b": { "reads": [], "uses": [] }
+  }
+}"#,
+    )
+    .unwrap();
+
+    // Provision EXTERNAL (non-packaged) runtime files in `bundle_dir` before publishing Gen 0.
+    let ext_actor_v0 = synthetic_actor_runtime_wasm(false, b"f2_ext_actor_v0");
+    let ext_broker_v0 = synthetic_broker_runtime_wasm(b"f2_ext_broker_v0");
+    fs::write(
+        bundle_dir.join("actor_wasm_runtime_core.wasm"),
+        &ext_actor_v0,
+    )
+    .unwrap();
+    fs::write(bundle_dir.join("fetch_broker_wasm.wasm"), &ext_broker_v0).unwrap();
+
+    let gen0 = compile_wasm(
+        r#"app "F2Gen0" { layout workspace; actor a { view { <p>{"a0"}</p> } } actor b { view { <p>{"b0"}</p> } } }"#,
+        &two_actor_policy,
+        Profile::Legacy,
+        &WasmEmitOptions::default(),
+    )
+    .unwrap();
+    let g0_out = gen0.write_to_with_outcome(&bundle_dir).unwrap();
+
+    // Pre-compile all 6 subsequent generations BEFORE opening the short-TTL pin lease so
+    // the 6 publishes between HTTP barriers run purely as disk publishes (~30ms << 1500ms TTL).
+    let ext_actor_v6 = synthetic_actor_runtime_wasm(false, b"f2_ext_actor_v6_mutated");
+    let mut precompiled_publishes = Vec::new();
+    for i in 1..=6 {
+        let ext_bytes = if i == 6 {
+            ext_actor_v6.clone()
+        } else {
+            synthetic_actor_runtime_wasm(false, format!("f2_ext_actor_v{i}").as_bytes())
+        };
+        let b = compile_wasm(
+            &format!(
+                r#"app "F2Gen{i}" {{ layout workspace; actor solo {{ state s: text = "v{i}"; view {{ <p>{{s}}</p> }} }} }}"#
+            ),
+            &one_actor_policy,
+            Profile::Legacy,
+            &WasmEmitOptions {
+                per_actor_isolation: i % 2 == 1,
+                base: if i == 6 {
+                    ApplicationBase::parse("/final/").unwrap()
+                } else {
+                    ApplicationBase::default()
+                },
+                ..WasmEmitOptions::default()
+            },
+        )
+        .unwrap();
+        precompiled_publishes.push((ext_bytes, b));
+    }
+
+    // Serve with a 1500ms pin TTL so we test both >4-publish survival AND real TTL reclamation!
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let served_dir = bundle_dir.clone();
+    thread::spawn(move || {
+        let _ = server::serve_listener_with_pin_ttl_ms(served_dir, listener, 1500);
+    });
+
+    let before_rebuilds = Arc::new(Barrier::new(2));
+    let after_rebuilds = Arc::new(Barrier::new(2));
+    let b1 = Arc::clone(&before_rebuilds);
+    let b2 = Arc::clone(&after_rebuilds);
+    let w_dir = bundle_dir.clone();
+
+    let writer = thread::spawn(move || {
+        b1.wait();
+        // Publish 6 MORE distinct generations (>4!) switching modes, actor counts, bases,
+        // and mutating the external runtime `.wasm` bytes on disk!
+        for (ext_bytes, b) in precompiled_publishes {
+            fs::write(w_dir.join("actor_wasm_runtime_core.wasm"), &ext_bytes).unwrap();
+            b.write_to_with_outcome(&w_dir).unwrap();
+        }
+        b2.wait();
+    });
+
+    // Old client starts navigation on Gen 0 (pins Gen 0 with 250ms lease).
+    let (h0, body0) = http_request(port, "GET", "/");
+    assert!(h0.starts_with("HTTP/1.1 200 OK\r\n"), "{h0}");
+    let html0 = String::from_utf8(body0).unwrap();
+    let manifest_href = extract_html_attr(&html0, "data-wodget-manifest").unwrap();
+    assert_eq!(
+        manifest_href,
+        format!("/_wodget_gen/{}/manifest.json", g0_out.generation_id)
+    );
+
+    // Wait while 6 distinct publishes execute (>4)!
+    before_rebuilds.wait();
+    after_rebuilds.wait();
+    writer.join().expect("writer panicked");
+
+    // Old client finishes fetching Gen 0's external `.wasm` and slices:
+    // MUST receive exact ORIGINAL `ext_actor_v0` bytes (NEVER root's mutated `ext_actor_v6`!).
+    let (rt0_h, rt0_b) = http_request(
+        port,
+        "GET",
+        &format!(
+            "/_wodget_gen/{}/actor_wasm_runtime_core.wasm",
+            g0_out.generation_id
+        ),
+    );
+    assert!(
+        rt0_h.starts_with("HTTP/1.1 200 OK\r\n"),
+        "pinned gen0 external wasm must remain servable after 6 publishes: {rt0_h}"
+    );
+    assert_eq!(
+        rt0_b, ext_actor_v0,
+        "server MUST NEVER substitute current root external wasm for an older pinned generation"
+    );
+
+    // Fresh navigation sees Gen 6 at `/final/` with `ext_actor_v6`.
+    let (h6, body6) = http_request(port, "GET", "/final/");
+    assert!(h6.starts_with("HTTP/1.1 200 OK\r\n"), "{h6}");
+    let html6 = String::from_utf8(body6).unwrap();
+    let m6_href = extract_html_attr(&html6, "data-wodget-manifest").unwrap();
+    let g6_prefix = m6_href.strip_suffix("/manifest.json").unwrap();
+    let (rt6_h, rt6_b) = http_request(
+        port,
+        "GET",
+        &format!("{g6_prefix}/actor_wasm_runtime_core.wasm"),
+    );
+    assert!(rt6_h.starts_with("HTTP/1.1 200 OK\r\n"), "{rt6_h}");
+    assert_eq!(rt6_b, ext_actor_v6);
+
+    // Wait past the 1500ms TTL, trigger a rebuild, and verify Gen 0 is reclaimed from disk and 404s!
+    thread::sleep(Duration::from_millis(1650));
+    let trigger = compile_wasm(
+        r#"app "F2Gen6" { layout workspace; actor solo { state s: text = "v6"; view { <p>{s}</p> } } }"#,
+        &one_actor_policy,
+        Profile::Legacy,
+        &WasmEmitOptions {
+            per_actor_isolation: false,
+            base: ApplicationBase::parse("/final/").unwrap(),
+            ..WasmEmitOptions::default()
+        },
+    )
+    .unwrap();
+    trigger.write_to_with_outcome(&bundle_dir).unwrap();
+    assert!(
+        !generation_exists(&bundle_dir, &g0_out.generation_id).unwrap(),
+        "expired gen0 archive must be reclaimed from disk"
+    );
+    let (expired_h, _) = http_request(
+        port,
+        "GET",
+        &format!("/_wodget_gen/{}/manifest.json", g0_out.generation_id),
+    );
+    assert!(
+        expired_h.starts_with("HTTP/1.1 404 Not Found\r\n"),
+        "expired gen0 must return 404: {expired_h}"
+    );
+
+    let _ = fs::remove_dir_all(&bundle_dir);
+}
+
+#[test]
+fn finding8_cached_generation_serving_reads_only_requested_asset_and_supports_keepalive() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let bundle_dir = unique_temp_dir("f8-cached-assets");
+
+    let pres_policy: Policy = serde_json::from_str(
+        &fs::read_to_string(repo_root.join("examples/uix-presentation/policy.json")).unwrap(),
+    )
+    .unwrap();
+    let pres_linked = source_files::load(
+        &repo_root.join("examples/uix-presentation/app.wodget"),
+        Some(&repo_root.join("examples/uix-presentation")),
+    )
+    .unwrap();
+    let bundle = compile_wasm_linked(
+        &pres_linked,
+        &pres_policy,
+        Profile::Uix1,
+        None,
+        &WasmEmitOptions::default(),
+    )
+    .unwrap();
+    let out = bundle.write_to_with_outcome(&bundle_dir).unwrap();
+    assert!(
+        bundle.manifest.assets.len() >= 2,
+        "uix-presentation fixture must have >= 2 bundled assets"
+    );
+    let first_asset = bundle.manifest.assets.values().next().unwrap().clone();
+    let total_all_asset_bytes: usize = bundle.manifest.assets.values().map(|a| a.bytes).sum();
+    assert!(
+        total_all_asset_bytes > first_asset.bytes,
+        "bundle must have multiple assets so single-asset read is distinguishable"
+    );
+
+    let diag = std::sync::Arc::new(server::ServeDiagnostics::default());
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let served_dir = bundle_dir.clone();
+    let diag_srv = std::sync::Arc::clone(&diag);
+    thread::spawn(move || {
+        let _ = server::serve_listener_with_diagnostics(served_dir, listener, 60_000, diag_srv);
+    });
+
+    // Warm up the generation cache once via `/`.
+    let (h0, _) = http_request(port, "GET", "/");
+    assert!(h0.starts_with("HTTP/1.1 200 OK\r\n"), "{h0}");
+
+    // Reset per-server diagnostics and issue 8 requests for ONLY `first_asset` over persistent HTTP/1.1 keep-alive!
+    diag.reset();
+    let req_path = format!("/_wodget_gen/{}/{}", out.generation_id, first_asset.path);
+    let mut socket = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    for i in 0..8 {
+        let conn = if i == 7 { "close" } else { "keep-alive" };
+        write!(
+            socket,
+            "GET {req_path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: {conn}\r\n\r\n"
+        )
+        .unwrap();
+        let mut hdr = Vec::new();
+        let mut byte = [0u8; 1];
+        while !hdr.windows(4).any(|w| w == b"\r\n\r\n") {
+            socket.read_exact(&mut byte).unwrap();
+            hdr.push(byte[0]);
+        }
+        let hdr_str = String::from_utf8(hdr).unwrap();
+        assert!(hdr_str.starts_with("HTTP/1.1 200 OK\r\n"), "{hdr_str}");
+        if i < 7 {
+            assert!(
+                hdr_str.contains("Connection: keep-alive\r\n"),
+                "expected keep-alive on req {i}: {hdr_str}"
+            );
+        }
+        let cl: usize = hdr_str
+            .lines()
+            .find_map(|l| l.strip_prefix("Content-Length: "))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(cl, first_asset.bytes);
+        let mut body = vec![0u8; cl];
+        socket.read_exact(&mut body).unwrap();
+    }
+
+    let snap = diag.snapshot();
+    assert_eq!(
+        snap.gen_cache_hits, 8,
+        "all 8 pinned asset requests must hit the cached generation index"
+    );
+    assert_eq!(snap.gen_cache_misses, 0);
+    assert_eq!(
+        snap.resource_reads, 8,
+        "must read ONLY the single requested asset per request (never rescanning all assets)"
+    );
+    assert_eq!(
+        snap.asset_bytes_hashed,
+        (first_asset.bytes as u64) * 8,
+        "must hash ONLY the requested asset bytes, not the entire asset directory"
+    );
+
     let _ = fs::remove_dir_all(&bundle_dir);
 }

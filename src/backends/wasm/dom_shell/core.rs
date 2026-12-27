@@ -461,6 +461,9 @@ async function loadWasmModule(src, fetcher, artifactBytesHint = 0) {
   return { mod, bytesLen: bytes.length };
 }
 
+const compiledWasmModuleCache = new Map();
+const MAX_COMPILED_WASM_CACHE = 8;
+
 async function loadVerifiedWasmModule(src, fetcher, expectedSha256, artifactSha256 = null, expectedBytes = null, role = 'actor') {
   const errCode = role === 'broker' ? 'BROKER_MODULE_DIGEST_MISMATCH' : 'ACTOR_MODULE_DIGEST_MISMATCH';
   if (typeof expectedSha256 !== 'string' || !SHA256_HEX_RE.test(expectedSha256)) {
@@ -480,8 +483,9 @@ async function loadVerifiedWasmModule(src, fetcher, expectedSha256, artifactSha2
   }
   const cacheMode = fetcher === snapshottedFetch ? 'default' : 'no-store';
   const rawBytes = await loadBinaryResource(src, fetcher, cacheMode);
-  const snapshot = new Uint8Array(rawBytes.byteLength);
-  snapshot.set(rawBytes);
+  // URL fetches already return a freshly allocated private Uint8Array; copy
+  // caller-owned inline buffers for TOCTOU isolation before SHA-256 & compile.
+  const snapshot = typeof src === 'string' ? rawBytes : rawBytes.slice();
   if (expectedBytes !== null && expectedBytes !== undefined) {
     if (!Number.isInteger(expectedBytes) || expectedBytes <= 0 || snapshot.byteLength !== expectedBytes) {
       const err = new Error(`${errCode}: byte length mismatch for ${typeof src === 'string' ? src : role} (expected ${expectedBytes}, got ${snapshot.byteLength})`);
@@ -496,7 +500,16 @@ async function loadVerifiedWasmModule(src, fetcher, expectedSha256, artifactSha2
     err.code = mismatchCode;
     throw err;
   }
-  const mod = await WebAssembly.compile(snapshot);
+  const cacheKey = `${expectedSha256}:${snapshot.byteLength}`;
+  let mod = compiledWasmModuleCache.get(cacheKey);
+  if (!mod) {
+    mod = await WebAssembly.compile(snapshot);
+    if (compiledWasmModuleCache.size >= MAX_COMPILED_WASM_CACHE) {
+      const oldest = compiledWasmModuleCache.keys().next().value;
+      if (oldest !== undefined) compiledWasmModuleCache.delete(oldest);
+    }
+    compiledWasmModuleCache.set(cacheKey, mod);
+  }
   return { mod, bytesLen: snapshot.length };
 }
 
@@ -679,6 +692,36 @@ async function loadConfig(src, fetcher, baseHref = undefined) {
 "#;
 
 pub(super) const TOP_LEVEL_PER_ACTOR_HELPERS: &str = r#"
+async function runBoundedWork(items, limit, worker) {
+  const n = items.length;
+  if (n === 0) return [];
+  if (n === 1) return [await worker(items[0], 0)];
+  const concurrency = Math.max(1, Math.min(limit, n));
+  const out = new Array(n);
+  let nextIdx = 0;
+  let firstErr = null;
+  const runWorker = async () => {
+    while (firstErr === null) {
+      const idx = nextIdx++;
+      if (idx >= n) break;
+      try {
+        out[idx] = await worker(items[idx], idx);
+      } catch (err) {
+        if (firstErr === null) firstErr = err;
+        break;
+      }
+    }
+  };
+  const workers = new Array(concurrency);
+  for (let w = 0; w < concurrency; w++) workers[w] = runWorker();
+  await Promise.all(workers);
+  if (firstErr !== null) {
+    out.length = 0;
+    throw firstErr;
+  }
+  return out;
+}
+
 function callWasmWithArg(ex, pre, fn, payload, extraArg) {
   const t0 = performance.now();
   const len = payload ? payload.length : 0;
@@ -1519,7 +1562,6 @@ pub(super) const MOUNT_OPEN_ACTORS_PER_ACTOR: &str = r#"  const declaredIsolatio
       ? resolveResourceUrl(hostEnv.wir || runtimeRefs.wir || './app.wir', assetBase, allowedAssetOrigins)
       : null;
     const compiledModuleByUrl = new Map();
-    const wirPromiseByKey = new Map();
     const hostActorWasmIsMap = Boolean(
       hostEnv.actorWasm
       && typeof hostEnv.actorWasm === 'object'
@@ -1573,6 +1615,13 @@ pub(super) const MOUNT_OPEN_ACTORS_PER_ACTOR: &str = r#"  const declaredIsolatio
       }
       resolvedWasmPlans.set(spec, { wasmSrc, wasmKey });
     }
+    const sliceFetchConcurrency = (
+      Number.isInteger(hostEnv.sliceFetchConcurrency)
+      && hostEnv.sliceFetchConcurrency >= 1
+      && hostEnv.sliceFetchConcurrency <= 32
+    ) ? hostEnv.sliceFetchConcurrency : 8;
+    const wirWorkItems = [];
+    const seenWirKeys = new Set();
     for (const spec of validatedActorSpecs) {
       const plan = resolvedWasmPlans.get(spec);
       if (!compiledModuleByUrl.has(plan.wasmKey)) {
@@ -1581,11 +1630,9 @@ pub(super) const MOUNT_OPEN_ACTORS_PER_ACTOR: &str = r#"  const declaredIsolatio
           loadVerifiedWasmModule(plan.wasmSrc, baseFetch, spec.modRef.sha256, spec.artSha, spec.artBytes, 'actor'),
         );
       }
-      if (spec.modWirSrc != null && spec.modWirKey && !wirPromiseByKey.has(spec.modWirKey)) {
-        wirPromiseByKey.set(
-          spec.modWirKey,
-          loadVerifiedBinaryResource(spec.modWirSrc, baseFetch, spec.modWirSha, wirCacheMode, spec.modWirBytes),
-        );
+      if (spec.modWirSrc != null && spec.modWirKey && !seenWirKeys.has(spec.modWirKey)) {
+        seenWirKeys.add(spec.modWirKey);
+        wirWorkItems.push([spec.modWirKey, spec.modWirSrc, spec.modWirSha, spec.modWirBytes]);
       }
     }
     const brokerLoadPromise = brokerPin.sha256
@@ -1595,7 +1642,10 @@ pub(super) const MOUNT_OPEN_ACTORS_PER_ACTOR: &str = r#"  const declaredIsolatio
       sharedWirSrc != null ? loadBinaryResource(sharedWirSrc, baseFetch, wirCacheMode) : Promise.resolve(null),
       brokerLoadPromise,
       Promise.all(Array.from(compiledModuleByUrl.entries()).map(async ([k, p]) => [k, await p])),
-      Promise.all(Array.from(wirPromiseByKey.entries()).map(async ([k, p]) => [k, await p])),
+      runBoundedWork(wirWorkItems, sliceFetchConcurrency, async ([k, src, sha, expBytes]) => [
+        k,
+        await loadVerifiedBinaryResource(src, baseFetch, sha, wirCacheMode, expBytes),
+      ]),
     ]);
     brokerLoaded = brokerRes;
     wirBytes = sharedWirLoaded;
@@ -1694,8 +1744,15 @@ pub(super) const MOUNT_OPEN_ACTORS_PER_ACTOR: &str = r#"  const declaredIsolatio
   let brokerEx = null;
   let capFlags = 1;
   if (isPerActor) {
+    const instConcurrency = (
+      Number.isInteger(hostEnv.instantiateConcurrency)
+      && hostEnv.instantiateConcurrency >= 1
+      && hostEnv.instantiateConcurrency <= 64
+    ) ? hostEnv.instantiateConcurrency : 8;
     const [instList, bInst] = await Promise.all([
-      Promise.all(actorSlots.map((slot) => WebAssembly.instantiate(slot.mod, makeWasiImports(() => slot.mem, null)))),
+      runBoundedWork(actorSlots, instConcurrency, (slot) =>
+        WebAssembly.instantiate(slot.mod, makeWasiImports(() => slot.mem, null))
+      ),
       WebAssembly.instantiate(brokerLoaded.mod, makeWasiImports(() => bMem, null)),
     ]);
     brokerEx = bInst.exports;
@@ -1835,11 +1892,12 @@ pub(super) const MOUNT_OPEN_STATS_SUFFIX: &str = r#"    error: null,
   const hostViews = new Map();
   const shellDomAbort = new AbortController();
   let strictHydrationHold = false;
-  const MAX_PENDING_STRICT_EVENTS = 64;
-  const deferredDomActivations = [];
+  const MAX_PENDING_STRICT_EVENTS = 256;
+  const MAX_PENDING_STRICT_BYTES = 65536;
   const deferredHostViewSyncs = [];
   const pendingStrictEvents = [];
-  let pendingStrictEventsOverflowed = false;
+  let pendingStrictBytes = 0;
+  let pendingStrictOverflowReason = null;
   let pendingStrictHistoryNotify = false;
   const strictHydrateCommentSwaps = [];
   let preserveDomOnUnmount = false;
@@ -2360,25 +2418,88 @@ pub(super) const MOUNT_BROKER_INIT_CLOSE_AND_DELIVER: &str = r#"    disposeOnMou
     };
   }
 
-  function queueStrictEvent(item) {
-    if (stats.disposed || !strictHydrationHold) return;
-    if (pendingStrictEvents.length >= MAX_PENDING_STRICT_EVENTS) {
-      if (!pendingStrictEventsOverflowed) {
-        pendingStrictEventsOverflowed = true;
-        recordError('strict_hydration_queue_overflow', `strict hydration event queue exceeded ${MAX_PENDING_STRICT_EVENTS} entries`);
-      }
-      return;
+  function measureStrictEventBytes(item) {
+    if (!item || typeof item !== 'object') return 16;
+    if (item.kind === 'encoded') {
+      return item.payload && typeof item.payload.byteLength === 'number'
+        ? Math.max(16, item.payload.byteLength)
+        : 16;
     }
-    pendingStrictEvents.push(item);
+    if (item.kind === 'json') {
+      try {
+        return Math.max(16, enc.encode(JSON.stringify(item.json ?? null)).byteLength);
+      } catch {
+        return 64;
+      }
+    }
+    if (item.kind === 'journal_edit') {
+      const e = item.entry;
+      if (!e || typeof e !== 'object') return 16;
+      if (e.kind === 'text' && typeof e.value === 'string') {
+        return Math.max(16, enc.encode(e.value).byteLength);
+      }
+      if (e.kind === 'select' && Array.isArray(e.values)) {
+        let total = 16;
+        for (const v of e.values) total += enc.encode(String(v)).byteLength;
+        return total;
+      }
+      return 32;
+    }
+    return 16;
+  }
+
+  function queueStrictEvent(item, prepend = false) {
+    if (stats.disposed || !strictHydrationHold) return false;
+    const itemBytes = measureStrictEventBytes(item);
+    if (pendingStrictEvents.length >= MAX_PENDING_STRICT_EVENTS) {
+      if (!pendingStrictOverflowReason) {
+        pendingStrictOverflowReason = `STRICT_HYDRATION_QUEUE_OVERFLOW: strict hydration event queue exceeded ${MAX_PENDING_STRICT_EVENTS} entries`;
+        recordError('strict_hydration_queue_overflow', pendingStrictOverflowReason);
+      }
+      return false;
+    }
+    if (pendingStrictBytes + itemBytes > MAX_PENDING_STRICT_BYTES) {
+      if (!pendingStrictOverflowReason) {
+        pendingStrictOverflowReason = `STRICT_HYDRATION_QUEUE_OVERFLOW: strict hydration event queue exceeded ${MAX_PENDING_STRICT_BYTES} bytes`;
+        recordError('strict_hydration_queue_overflow', pendingStrictOverflowReason);
+      }
+      return false;
+    }
+    pendingStrictBytes += itemBytes;
+    if (prepend) pendingStrictEvents.unshift(item);
+    else pendingStrictEvents.push(item);
+    return true;
+  }
+
+  function assertStrictQueueWithinBounds() {
+    if (pendingStrictOverflowReason) {
+      const err = new Error(pendingStrictOverflowReason);
+      err.code = 'STRICT_HYDRATION_QUEUE_OVERFLOW';
+      throw err;
+    }
+  }
+
+  function ingestPreHydrateJournalIntoStrictQueue() {
+    if (!strictHydrationHold) return;
+    const preEdits = typeof preHydrateJournal !== 'undefined' && typeof preHydrateJournal.takeEdits === 'function'
+      ? preHydrateJournal.takeEdits(rootEl)
+      : [];
+    for (let i = preEdits.length - 1; i >= 0; i--) {
+      queueStrictEvent({ kind: 'journal_edit', entry: preEdits[i] }, true);
+    }
+    if (rootEl) rootEl._wodgetStrictBound = true;
   }
 
   function discardStrictHydrationHold() {
     strictHydrationHold = false;
-    deferredDomActivations.length = 0;
     deferredHostViewSyncs.length = 0;
     pendingStrictEvents.length = 0;
-    pendingStrictEventsOverflowed = false;
+    pendingStrictBytes = 0;
+    pendingStrictOverflowReason = null;
     pendingStrictHistoryNotify = false;
+    if (rootEl) {
+      try { delete rootEl._wodgetStrictBound; } catch {}
+    }
   }
 
   function flushDeferredHostViews() {
@@ -2390,22 +2511,24 @@ pub(super) const MOUNT_BROKER_INIT_CLOSE_AND_DELIVER: &str = r#"    disposeOnMou
     }
   }
 
-  function flushDeferredDomActivations() {
-    if (stats.disposed || strictHydrationHold || deferredDomActivations.length === 0) return;
-    const list = deferredDomActivations.splice(0, deferredDomActivations.length);
-    for (const runOp of list) {
-      if (stats.disposed) break;
-      runOp();
-    }
-  }
-
-  function flushPendingStrictEvents() {
+  function flushPendingStrictEvents(savedFocus = undefined) {
     if (stats.disposed || strictHydrationHold) return;
     if (pendingStrictEvents.length > 0) {
       const queued = pendingStrictEvents.splice(0, pendingStrictEvents.length);
-      pendingStrictEventsOverflowed = false;
+      pendingStrictBytes = 0;
+      pendingStrictOverflowReason = null;
       for (const item of queued) {
         if (stats.disposed) break;
+        if (item.kind === 'journal_edit') {
+          if (typeof preHydrateJournal !== 'undefined' && typeof preHydrateJournal.replaySingleEdit === 'function') {
+            preHydrateJournal.replaySingleEdit(rootEl, item.entry, getAllListeners());
+          }
+          continue;
+        }
+        if (item.kind === 'dom_activation') {
+          item.run();
+          continue;
+        }
         if (isActorFaulted(item.actorIdx)) continue;
         if (item.kind === 'json') {
           dispatchJsonEventForActor(item.actorIdx, item.lid, item.json, true);
@@ -2437,6 +2560,14 @@ pub(super) const MOUNT_BROKER_INIT_CLOSE_AND_DELIVER: &str = r#"    disposeOnMou
           }
         }
       }
+    }
+    if (
+      savedFocus !== undefined
+      && !stats.disposed
+      && typeof preHydrateJournal !== 'undefined'
+      && typeof preHydrateJournal.finishStrictReplay === 'function'
+    ) {
+      preHydrateJournal.finishStrictReplay(rootEl, savedFocus);
     }
     if (pendingStrictHistoryNotify && !stats.disposed) {
       pendingStrictHistoryNotify = false;
@@ -2477,6 +2608,7 @@ pub(super) const MOUNT_BROKER_INIT_CLOSE_AND_DELIVER: &str = r#"    disposeOnMou
         delete n._dragBound;
         delete n._routeClickBound;
         delete n._externalClickBound;
+        delete n._pureActor;
       } catch {}
     }
   }
@@ -2967,26 +3099,46 @@ pub(super) const MOUNT_DOM_HELPERS: &str = r#"
     }
   }
 
+  function clearPureAncestors(node) {
+    let cur = node;
+    while (cur && cur._pureActor !== undefined) {
+      delete cur._pureActor;
+      cur = cur.parentNode;
+    }
+  }
+
   function canMutateActorNode(el, expectedActor = null) {
     if (!el) return false;
     const ownerActor = nodeActorIdx(el);
     if (ownerActor < 0) return false;
     if (expectedActor !== null && ownerActor !== expectedActor) return false;
-    const ownerRoot = findContainingActorRoot(ownerActor, el);
-    if (!ownerRoot) return false;
     if (typeof el._actorIdx === 'number' && el._actorIdx !== ownerActor) return false;
-    if (el !== ownerRoot) {
-      let cur = el.parentNode;
-      while (cur && cur !== ownerRoot) {
-        if (typeof cur._actorIdx === 'number' && cur._actorIdx !== ownerActor) return false;
-        cur = cur.parentNode;
+    const roots = actorRoots.get(ownerActor);
+    if (!roots || roots.size === 0) return false;
+    // Single upward walk from `el` to an active actor root, verifying no
+    // foreign `_actorIdx` sits along the ancestor chain.
+    let cur = el;
+    while (cur) {
+      if (roots.has(cur)) {
+        return isActiveActorRoot(cur);
       }
+      if (cur !== el && typeof cur._actorIdx === 'number' && cur._actorIdx !== ownerActor) {
+        return false;
+      }
+      cur = cur.parentNode;
     }
-    return true;
+    return false;
   }
 
   function canMutatePatchNode(el, expectedActor = null) {
     if (!el || el._isActorRoot) return false;
+    // Fast path for private newly constructed detached subtrees (Recovery Plan §3.4):
+    // avoids redundant `rootEl.contains` + `subtreeHasForeignActor` walks on
+    // freshly created nodes while preserving full checks on connected, moved,
+    // hydrated, or externally accessible nodes.
+    if (rootEl.isConnected && !el.isConnected && el._pureActor !== undefined) {
+      return expectedActor !== null ? el._pureActor === expectedActor : el._pureActor === -2;
+    }
     if (isWithinAnyMountedRoot(el)) {
       return canMutateActorNode(el, expectedActor);
     }
@@ -3871,7 +4023,12 @@ pub(super) const MOUNT_APPLY_FRAME_OPEN: &str = r#"
           if (!svg && tag === 'button') el.type = 'button';
           if (!svg && tag === 'form' && config.profile === 'web-uix-1') el.noValidate = true;
           el._wid = id;
-          if (expectedActorIdx !== null) el._actorIdx = expectedActorIdx;
+          if (expectedActorIdx !== null) {
+            el._actorIdx = expectedActorIdx;
+            el._pureActor = expectedActorIdx;
+          } else {
+            el._pureActor = -2;
+          }
           if (!svg && (tag === 'input' || tag === 'textarea')) {
             el.addEventListener('compositionstart', () => { el._comp = true; }, { signal: shellDomAbort.signal });
             el.addEventListener('compositionend', () => { el._comp = false; }, { signal: shellDomAbort.signal });
@@ -3885,7 +4042,12 @@ pub(super) const MOUNT_APPLY_FRAME_OPEN: &str = r#"
           recordError('denied', 'duplicate node id in CreateText');
         } else {
           const tn = document.createTextNode(txt);
-          if (expectedActorIdx !== null) tn._actorIdx = expectedActorIdx;
+          if (expectedActorIdx !== null) {
+            tn._actorIdx = expectedActorIdx;
+            tn._pureActor = expectedActorIdx;
+          } else {
+            tn._pureActor = -2;
+          }
           nodes.set(id, tn);
         }
       } else if (op === 3) {
@@ -4060,6 +4222,7 @@ pub(super) const MOUNT_APPLY_BEFORE_BIND_OPS: &str = r#"          else el.remove
                 if (
                   (ev === 'input' || ev === 'change')
                   && el && el.hasAttribute && el.hasAttribute('data-wodget-cid')
+                  && !rootEl._wodgetStrictBound
                   && (!rootEl.dataset || rootEl.dataset.wodgetHydrated !== 'true')
                 ) {
                   return;
@@ -4133,7 +4296,9 @@ pub(super) const MOUNT_APPLY_BEFORE_BIND_OPS: &str = r#"          else el.remove
           const cActor = nodeActorIdx(c);
           const beforeNode = b ? (nodes.get(b) || null) : null;
           const bActor = beforeNode ? nodeActorIdx(beforeNode) : -1;
+          const isPureFreshChild = !c._isActorRoot && c.parentNode === null && c._pureActor !== undefined;
           let crossActor = false;
+          let skipStamp = false;
           if (c._isActorRoot) {
             crossActor = true;
           } else if (expectedActorIdx !== null && (pActor !== expectedActorIdx || cActor !== expectedActorIdx || (beforeNode && bActor !== expectedActorIdx))) {
@@ -4141,9 +4306,22 @@ pub(super) const MOUNT_APPLY_BEFORE_BIND_OPS: &str = r#"          else el.remove
           } else if (p.isConnected && !canMutateActorNode(p, expectedActorIdx)) {
             crossActor = true;
           } else if (pActor >= 0) {
-            if ((cActor >= 0 && cActor !== pActor) || subtreeHasForeignActor(c, pActor)) {
+            if (isPureFreshChild && c._pureActor === pActor) {
+              skipStamp = true;
+              if (beforeNode && (bActor !== pActor || beforeNode.parentNode !== p)) {
+                crossActor = true;
+              }
+            } else if (isPureFreshChild && c._pureActor === -2) {
+              if (beforeNode && (bActor !== pActor || beforeNode.parentNode !== p)) {
+                crossActor = true;
+              }
+            } else if ((cActor >= 0 && cActor !== pActor) || subtreeHasForeignActor(c, pActor)) {
               crossActor = true;
             } else if (beforeNode && (bActor !== pActor || beforeNode.parentNode !== p)) {
+              crossActor = true;
+            }
+          } else if (isPureFreshChild && c._pureActor === -2) {
+            if (beforeNode && (bActor >= 0 || beforeNode.parentNode !== p)) {
               crossActor = true;
             }
           } else if (cActor >= 0 || subtreeHasAnyActor(c)) {
@@ -4156,7 +4334,17 @@ pub(super) const MOUNT_APPLY_BEFORE_BIND_OPS: &str = r#"          else el.remove
             recordError('denied', 'cross-actor InsertChild denied');
           } else {
             p.insertBefore(c, beforeNode);
-            if (pActor >= 0) stampSubtreeActor(c, pActor);
+            if (pActor >= 0) {
+              if (!skipStamp) {
+                stampSubtreeActor(c, pActor);
+                if (isPureFreshChild && !p.isConnected) c._pureActor = pActor;
+              }
+            }
+            if (!isPureFreshChild) {
+              clearPureAncestors(p);
+            } else if (p.isConnected || p._pureActor === undefined || p._pureActor !== c._pureActor) {
+              delete c._pureActor;
+            }
             if (p.tagName === 'SELECT' && p._pv !== undefined) syncSelectValue(p, p._pv);
           }
         }
@@ -4195,7 +4383,7 @@ pub(super) const MOUNT_APPLY_BEFORE_BIND_OPS: &str = r#"          else el.remove
             }
           };
           if (strictHydrationHold) {
-            if (deferredDomActivations.length < MAX_PENDING_STRICT_EVENTS) deferredDomActivations.push(applyDialog);
+            queueStrictEvent({ kind: 'dom_activation', run: applyDialog });
           } else if (!isWithinAnyMountedRoot(el) && !el.isConnected && (expectedActorIdx === null || nodeActorIdx(el) === expectedActorIdx)) pendingActorOps.push(applyDialog);
           else applyDialog();
         }
@@ -4227,7 +4415,7 @@ pub(super) const MOUNT_APPLY_BEFORE_BIND_OPS: &str = r#"          else el.remove
             } catch {}
           };
           if (strictHydrationHold) {
-            if (deferredDomActivations.length < MAX_PENDING_STRICT_EVENTS) deferredDomActivations.push(applyPopover);
+            queueStrictEvent({ kind: 'dom_activation', run: applyPopover });
           } else if (!isWithinAnyMountedRoot(el) && !el.isConnected && (expectedActorIdx === null || nodeActorIdx(el) === expectedActorIdx)) pendingActorOps.push(applyPopover);
           else applyPopover();
         }
@@ -4243,7 +4431,7 @@ pub(super) const MOUNT_APPLY_BEFORE_BIND_OPS: &str = r#"          else el.remove
             el.focus({ preventScroll: ps });
           };
           if (strictHydrationHold) {
-            if (deferredDomActivations.length < MAX_PENDING_STRICT_EVENTS) deferredDomActivations.push(applyFocus);
+            queueStrictEvent({ kind: 'dom_activation', run: applyFocus });
           } else if (!isWithinAnyMountedRoot(el) && !el.isConnected && (expectedActorIdx === null || nodeActorIdx(el) === expectedActorIdx)) pendingActorOps.push(applyFocus);
           else applyFocus();
         }
@@ -4948,6 +5136,13 @@ pub(super) const MOUNT_UNMOUNT_CLOSE_SUFFIX: &str = r#"      brokerMemoryBytes: 
       actionsTotal: stats.telemetry[4],
       rendersTotal: stats.telemetry[5],
       stateCommitsTotal: stats.telemetry[6],
+      activeEffectMappings: typeof shellEffectMeta !== 'undefined' ? shellEffectMeta.size : 0,
+      localToShellMappings: typeof localToShellEffect !== 'undefined' ? localToShellEffect.size : 0,
+      liveBrokerCalls: liveBrokerCalls.size,
+      inFlightRequests: inFlightCtrl.size,
+      activeTimers: timers.size,
+      strictPendingEvents: pendingStrictEvents.length,
+      strictPendingBytes: pendingStrictBytes,
     }),
     testUnauthorizedFetch,
     testCrossActorCall,

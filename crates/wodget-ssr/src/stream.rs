@@ -2430,7 +2430,9 @@ impl SsrBundle {
         let _bundle_lock = wodget::wasm::acquire_bundle_read_lock(&root)?;
         let pending_cleanup_paths: BTreeSet<String> =
             if let Some(state) = wodget::wasm::read_generation_state(&root)? {
-                let _ = wodget::wasm::resolve_generation_dir(&root, &state.active_generation)?;
+                if wodget::wasm::open_generation_archive(&root, &state.active_generation).is_err() {
+                    let _ = wodget::wasm::resolve_generation_dir(&root, &state.active_generation)?;
+                }
                 state
                     .pending_cleanup
                     .into_iter()

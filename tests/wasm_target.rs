@@ -17680,7 +17680,7 @@ fn dom_shell_round4_audit_remediation_guards_path_smuggling_external_link_base_a
         .find("function clearSwapTemplates(domPrefix)")
         .expect("clearSwapTemplates");
     let clear_swap_end = shell[clear_swap_start..]
-        .find("function collectReplayEntries(domPrefix)")
+        .find("function collectReplayEntries(domPrefix, preIndexedScripts = null)")
         .expect("end of clearSwapTemplates");
     let clear_swap_fn = &shell[clear_swap_start..clear_swap_start + clear_swap_end];
     assert!(

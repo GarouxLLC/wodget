@@ -390,18 +390,18 @@ fn wfrm_patcher_enforces_per_actor_node_ownership() {
         "} else if (op === 2) {",
     );
     assert!(op_create_el.contains("if (nodes.has(id))"));
-    assert!(
-        op_create_el.contains("if (expectedActorIdx !== null) el._actorIdx = expectedActorIdx;")
-    );
+    assert!(op_create_el.contains("if (expectedActorIdx !== null) {"));
+    assert!(op_create_el.contains("el._actorIdx = expectedActorIdx;"));
+    assert!(op_create_el.contains("el._pureActor = expectedActorIdx;"));
     let op_create_txt = slice_between(
         apply_frame,
         "} else if (op === 2) {",
         "} else if (op === 3) {",
     );
     assert!(op_create_txt.contains("if (nodes.has(id))"));
-    assert!(
-        op_create_txt.contains("if (expectedActorIdx !== null) tn._actorIdx = expectedActorIdx;")
-    );
+    assert!(op_create_txt.contains("if (expectedActorIdx !== null) {"));
+    assert!(op_create_txt.contains("tn._actorIdx = expectedActorIdx;"));
+    assert!(op_create_txt.contains("tn._pureActor = expectedActorIdx;"));
 
     // SetText, SetAttr, RemoveAttr, SetProp, SetEventListener enforce canMutatePatchNode.
     let patch_guard = slice_between(
@@ -472,7 +472,7 @@ fn wfrm_patcher_enforces_per_actor_node_ownership() {
     assert!(op_insert.contains("subtreeHasForeignActor(c, pActor)"));
     assert!(op_insert.contains("subtreeHasAnyActor(c)"));
     assert!(op_insert.contains("cross-actor InsertChild denied"));
-    assert!(op_insert.contains("if (pActor >= 0) stampSubtreeActor(c, pActor);"));
+    assert!(op_insert.contains("stampSubtreeActor(c, pActor);"));
 
     // RemoveNode protects actor roots and blocks cross-actor / out-of-root removals.
     let op_remove = slice_between(

@@ -1,13 +1,63 @@
 //! Loopback-only static development server, not a production HTTP stack.
 use crate::backends::web::host_adapters::is_valid_csp_origin;
 use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fs,
     io::{Read, Write},
     net::{TcpListener, TcpStream},
-    path::PathBuf,
-    sync::Arc,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
+
+/// Maximum number of immutable generation metadata/archive indexes retained in
+/// `ServeState`'s bounded in-memory cache (Finding 8).
+const MAX_CACHED_GENERATIONS: usize = 16;
+
+/// Maximum number of requests served on one persistent HTTP/1.1 keep-alive
+/// connection before closing cleanly.
+const MAX_KEEPALIVE_REQUESTS: usize = 128;
+
+#[derive(Debug, Default)]
+pub struct ServeDiagnostics {
+    pub gen_cache_hits: AtomicU64,
+    pub gen_cache_misses: AtomicU64,
+    pub resource_reads: AtomicU64,
+    pub resource_bytes_read: AtomicU64,
+    pub asset_bytes_hashed: AtomicU64,
+}
+
+impl ServeDiagnostics {
+    pub fn snapshot(&self) -> ServeDiagnosticsSnapshot {
+        ServeDiagnosticsSnapshot {
+            gen_cache_hits: self.gen_cache_hits.load(Ordering::Relaxed),
+            gen_cache_misses: self.gen_cache_misses.load(Ordering::Relaxed),
+            resource_reads: self.resource_reads.load(Ordering::Relaxed),
+            resource_bytes_read: self.resource_bytes_read.load(Ordering::Relaxed),
+            asset_bytes_hashed: self.asset_bytes_hashed.load(Ordering::Relaxed),
+        }
+    }
+
+    pub fn reset(&self) {
+        self.gen_cache_hits.store(0, Ordering::Relaxed);
+        self.gen_cache_misses.store(0, Ordering::Relaxed);
+        self.resource_reads.store(0, Ordering::Relaxed);
+        self.resource_bytes_read.store(0, Ordering::Relaxed);
+        self.asset_bytes_hashed.store(0, Ordering::Relaxed);
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ServeDiagnosticsSnapshot {
+    pub gen_cache_hits: u64,
+    pub gen_cache_misses: u64,
+    pub resource_reads: u64,
+    pub resource_bytes_read: u64,
+    pub asset_bytes_hashed: u64,
+}
 
 /// Builds the HTTP `Content-Security-Policy` header for a WASM bundle,
 /// matching `crate::backends::wasm::bundle`'s `<meta>` CSP byte-for-byte.
@@ -100,26 +150,156 @@ fn safe_root_wir_filename(path: &str) -> Option<&str> {
 
 pub fn serve(directory: PathBuf, port: u16) -> std::io::Result<()> {
     let listener = TcpListener::bind(("127.0.0.1", port))?;
-    serve_mode(directory, listener, false, Some("Wodget"))
+    serve_mode(
+        directory,
+        listener,
+        false,
+        Some("Wodget"),
+        crate::backends::wasm::DEFAULT_PIN_LEASE_TTL_SECS.saturating_mul(1000),
+        Arc::new(ServeDiagnostics::default()),
+    )
 }
 pub fn serve_listener(directory: PathBuf, listener: TcpListener) -> std::io::Result<()> {
-    serve_mode(directory, listener, false, None)
+    serve_mode(
+        directory,
+        listener,
+        false,
+        None,
+        crate::backends::wasm::DEFAULT_PIN_LEASE_TTL_SECS.saturating_mul(1000),
+        Arc::new(ServeDiagnostics::default()),
+    )
+}
+pub fn serve_listener_with_pin_ttl_ms(
+    directory: PathBuf,
+    listener: TcpListener,
+    pin_ttl_ms: u64,
+) -> std::io::Result<()> {
+    serve_mode(
+        directory,
+        listener,
+        false,
+        None,
+        pin_ttl_ms,
+        Arc::new(ServeDiagnostics::default()),
+    )
+}
+pub fn serve_listener_with_diagnostics(
+    directory: PathBuf,
+    listener: TcpListener,
+    pin_ttl_ms: u64,
+    diagnostics: Arc<ServeDiagnostics>,
+) -> std::io::Result<()> {
+    serve_mode(directory, listener, false, None, pin_ttl_ms, diagnostics)
 }
 pub fn serve_fixture_listener(directory: PathBuf, listener: TcpListener) -> std::io::Result<()> {
-    serve_mode(directory, listener, true, None)
+    serve_mode(
+        directory,
+        listener,
+        true,
+        None,
+        crate::backends::wasm::DEFAULT_PIN_LEASE_TTL_SECS.saturating_mul(1000),
+        Arc::new(ServeDiagnostics::default()),
+    )
 }
 pub fn serve_crm(directory: PathBuf, port: u16) -> std::io::Result<()> {
     let listener = TcpListener::bind(("127.0.0.1", port))?;
-    serve_mode(directory, listener, true, Some("Synthetic CRM"))
+    serve_mode(
+        directory,
+        listener,
+        true,
+        Some("Synthetic CRM"),
+        crate::backends::wasm::DEFAULT_PIN_LEASE_TTL_SECS.saturating_mul(1000),
+        Arc::new(ServeDiagnostics::default()),
+    )
 }
 struct ServeState {
     directory: PathBuf,
     port: u16,
-    fixture: Option<std::sync::Mutex<crate::fixture::Fixture>>,
+    fixture: Option<Mutex<crate::fixture::Fixture>>,
     is_wasm: bool,
     routes: Vec<crate::web::navigation::Plan>,
-    assets: std::collections::BTreeMap<String, crate::assets::delivery::ServedAsset>,
+    assets: BTreeMap<String, crate::assets::delivery::ServedAsset>,
     base: crate::web::ApplicationBase,
+    pin_ttl_ms: u64,
+    wasm_cache: Mutex<WasmGenCache>,
+    diagnostics: Arc<ServeDiagnostics>,
+}
+
+#[derive(Default)]
+struct WasmGenCache {
+    entries: BTreeMap<String, Arc<CachedWasmGeneration>>,
+    order: VecDeque<String>,
+}
+
+impl WasmGenCache {
+    fn get(&self, gen_id: &str) -> Option<Arc<CachedWasmGeneration>> {
+        self.entries.get(gen_id).cloned()
+    }
+
+    fn insert(&mut self, gen_id: String, value: Arc<CachedWasmGeneration>) {
+        if let std::collections::btree_map::Entry::Occupied(mut e) =
+            self.entries.entry(gen_id.clone())
+        {
+            e.insert(value);
+            return;
+        }
+        while self.entries.len() >= MAX_CACHED_GENERATIONS {
+            if let Some(evicted) = self.order.pop_front() {
+                self.entries.remove(&evicted);
+            } else {
+                break;
+            }
+        }
+        self.order.push_back(gen_id.clone());
+        self.entries.insert(gen_id, value);
+    }
+}
+
+enum GenerationReadSource {
+    Archive(Arc<crate::backends::wasm::GenerationArchive>),
+    Directory(PathBuf),
+}
+
+impl GenerationReadSource {
+    fn read_entry(
+        &self,
+        rel_path: &str,
+        max_bytes: usize,
+        diag: Option<&ServeDiagnostics>,
+    ) -> std::io::Result<Option<Vec<u8>>> {
+        let clean = rel_path.trim_start_matches("./");
+        if !crate::artifacts::portable_path(clean) {
+            return Ok(None);
+        }
+        let res = match self {
+            GenerationReadSource::Archive(archive) => archive.read_entry(clean, max_bytes),
+            GenerationReadSource::Directory(dir) => {
+                let full = dir.join(clean);
+                if !is_regular_non_symlink(&full) {
+                    return Ok(None);
+                }
+                read_bounded_regular_file(&full, max_bytes).map(Some)
+            }
+        };
+        if let (Some(d), Ok(Some(bytes))) = (diag, &res) {
+            d.resource_reads.fetch_add(1, Ordering::Relaxed);
+            d.resource_bytes_read
+                .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        }
+        res
+    }
+}
+
+enum IndexedAssetEntry {
+    ManifestJson,
+    Asset(crate::assets::bundle::AssetEntry),
+    License,
+}
+
+struct CachedWasmGeneration {
+    meta: WasmGenerationMeta,
+    source: GenerationReadSource,
+    manifest_bytes: Option<Vec<u8>>,
 }
 
 #[derive(serde::Deserialize)]
@@ -166,16 +346,30 @@ struct WasmServeManifest {
 
 struct WasmGenerationMeta {
     gen_id: Option<String>,
-    snapshot_dir: PathBuf,
     base: crate::web::ApplicationBase,
     routes: Vec<crate::web::navigation::Plan>,
     wasm_csp: String,
-    wir_files: Option<std::collections::BTreeSet<String>>,
-    published_files: std::collections::BTreeSet<String>,
+    wir_files: Option<BTreeSet<String>>,
+    published_files: BTreeSet<String>,
     asset_paths: Vec<String>,
+    asset_index: BTreeMap<String, IndexedAssetEntry>,
 }
 
-fn read_bounded_regular_file(path: &std::path::Path, limit: usize) -> std::io::Result<Vec<u8>> {
+fn parse_application_base_bytes(bytes: &[u8]) -> std::io::Result<crate::web::ApplicationBase> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Application {
+        schema_version: u32,
+        base: String,
+    }
+    let application: Application = serde_json::from_slice(bytes).map_err(std::io::Error::other)?;
+    if application.schema_version != 1 {
+        return Err(std::io::Error::other("unsupported application manifest"));
+    }
+    crate::web::ApplicationBase::parse(&application.base).map_err(std::io::Error::other)
+}
+
+fn read_bounded_regular_file(path: &Path, limit: usize) -> std::io::Result<Vec<u8>> {
     if !is_regular_non_symlink(path) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::NotFound,
@@ -196,26 +390,48 @@ fn read_bounded_regular_file(path: &std::path::Path, limit: usize) -> std::io::R
 }
 
 fn read_optional_application_base(
-    directory: &std::path::Path,
+    directory: &Path,
 ) -> std::io::Result<Option<crate::web::ApplicationBase>> {
     let application = directory.join("application.json");
     if !application.exists() {
         return Ok(None);
     }
-    #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Application {
-        schema_version: u32,
-        base: String,
-    }
     let bytes = read_bounded_regular_file(&application, 2048)?;
-    let application: Application = serde_json::from_slice(&bytes).map_err(std::io::Error::other)?;
-    if application.schema_version != 1 {
-        return Err(std::io::Error::other("unsupported application manifest"));
+    parse_application_base_bytes(&bytes).map(Some)
+}
+
+fn build_asset_index_from_source(
+    source: &GenerationReadSource,
+    diag: &ServeDiagnostics,
+) -> std::io::Result<(BTreeMap<String, IndexedAssetEntry>, bool)> {
+    let mut index = BTreeMap::new();
+    let Some(bytes) = source.read_entry(
+        "assets.json",
+        crate::limits::asset_manifest_bytes(),
+        Some(diag),
+    )?
+    else {
+        return Ok((index, false));
+    };
+    let manifest: crate::assets::bundle::AssetManifest =
+        serde_json::from_slice(&bytes).map_err(std::io::Error::other)?;
+    manifest.validate().map_err(std::io::Error::other)?;
+    let mut has_fonts = false;
+    for entry in manifest.assets {
+        if entry.mime.starts_with("font/") {
+            has_fonts = true;
+        }
+        for lic in &entry.licenses {
+            index
+                .entry(lic.clone())
+                .or_insert(IndexedAssetEntry::License);
+        }
+        index
+            .entry(entry.path.clone())
+            .or_insert(IndexedAssetEntry::Asset(entry));
     }
-    crate::web::ApplicationBase::parse(&application.base)
-        .map(Some)
-        .map_err(std::io::Error::other)
+    index.insert("assets.json".to_owned(), IndexedAssetEntry::ManifestJson);
+    Ok((index, has_fonts))
 }
 
 fn extract_manifest_wir_files(manifest: &WasmServeManifest) -> std::collections::BTreeSet<String> {
@@ -249,10 +465,10 @@ fn extract_manifest_wir_files(manifest: &WasmServeManifest) -> std::collections:
 }
 
 fn build_wasm_generation_meta(
-    bundle_dir: &std::path::Path,
-    snapshot_dir: &std::path::Path,
+    source: &GenerationReadSource,
     gen_id: Option<String>,
     manifest_bytes: Option<&[u8]>,
+    diag: &ServeDiagnostics,
 ) -> std::io::Result<WasmGenerationMeta> {
     let parsed_manifest = match manifest_bytes {
         Some(bytes) => Some(
@@ -261,31 +477,15 @@ fn build_wasm_generation_meta(
         None => None,
     };
 
-    let has_fonts = if let Some(manifest) = parsed_manifest.as_ref() {
-        if manifest
-            .assets
-            .values()
-            .any(|asset| asset.mime.starts_with("font/"))
-        {
-            true
-        } else if manifest.assets.is_empty()
-            && is_regular_non_symlink(&snapshot_dir.join("assets.json"))
-        {
-            crate::assets::delivery::capture(snapshot_dir)?
-                .values()
-                .any(|asset| asset.mime.starts_with("font/"))
-        } else {
-            false
-        }
-    } else if is_regular_non_symlink(&snapshot_dir.join("assets.json")) {
-        crate::assets::delivery::capture(snapshot_dir)?
-            .values()
-            .any(|asset| asset.mime.starts_with("font/"))
-    } else {
-        false
-    };
+    // Parse ONLY the small `assets.json` metadata index once per generation
+    // (never reading or hashing all asset payloads on startup or per request).
+    let (asset_index, index_has_fonts) = build_asset_index_from_source(source, diag)?;
+    let has_fonts = parsed_manifest
+        .as_ref()
+        .is_some_and(|m| m.assets.values().any(|a| a.mime.starts_with("font/")))
+        || index_has_fonts;
 
-    let empty_origins = std::collections::BTreeMap::new();
+    let empty_origins = BTreeMap::new();
     let origins = parsed_manifest
         .as_ref()
         .map(|manifest| &manifest.origins)
@@ -296,8 +496,10 @@ fn build_wasm_generation_meta(
         .unwrap_or(&[]);
     let wasm_csp = build_wasm_csp(has_fonts, origins, img_origins)?;
 
-    let base = if let Some(base) = read_optional_application_base(bundle_dir)? {
-        base
+    // Read `application.json` and `routes.json` strictly from this generation's
+    // immutable snapshot (never substituting mutable root files for an older pin!).
+    let base = if let Some(app_bytes) = source.read_entry("application.json", 2048, Some(diag))? {
+        parse_application_base_bytes(&app_bytes)?
     } else if let Some(base_path) = parsed_manifest
         .as_ref()
         .and_then(|manifest| manifest.base_path.as_deref())
@@ -307,20 +509,17 @@ fn build_wasm_generation_meta(
         crate::web::ApplicationBase::default()
     };
 
-    let route_file = bundle_dir.join("routes.json");
-    let routes: Vec<crate::web::navigation::Plan> = if route_file.is_file() {
-        if fs::metadata(&route_file)?.len() > 2_000_000 {
-            return Err(std::io::Error::other("route manifest too large"));
-        }
-        serde_json::from_slice(&fs::read(route_file)?).map_err(std::io::Error::other)?
-    } else if let Some(manifest) = parsed_manifest.as_ref() {
-        manifest.navigation_routes.clone()
-    } else {
-        vec![]
-    };
+    let routes: Vec<crate::web::navigation::Plan> =
+        if let Some(route_bytes) = source.read_entry("routes.json", 2_000_000, Some(diag))? {
+            serde_json::from_slice(&route_bytes).map_err(std::io::Error::other)?
+        } else if let Some(manifest) = parsed_manifest.as_ref() {
+            manifest.navigation_routes.clone()
+        } else {
+            vec![]
+        };
 
     let wir_files = parsed_manifest.as_ref().map(extract_manifest_wir_files);
-    let published_files: std::collections::BTreeSet<String> = parsed_manifest
+    let published_files: BTreeSet<String> = parsed_manifest
         .as_ref()
         .map(|m| m.published_files.iter().cloned().collect())
         .unwrap_or_default();
@@ -337,51 +536,105 @@ fn build_wasm_generation_meta(
 
     Ok(WasmGenerationMeta {
         gen_id,
-        snapshot_dir: snapshot_dir.to_path_buf(),
         base,
         routes,
         wasm_csp,
         wir_files,
         published_files,
         asset_paths,
+        asset_index,
     })
 }
 
+fn load_or_cache_generation(
+    directory: &Path,
+    gen_id: &str,
+    cache: &Mutex<WasmGenCache>,
+    diag: &ServeDiagnostics,
+) -> std::io::Result<Arc<CachedWasmGeneration>> {
+    if let Some(hit) = cache.lock().expect("wasm_cache lock").get(gen_id) {
+        diag.gen_cache_hits.fetch_add(1, Ordering::Relaxed);
+        return Ok(hit);
+    }
+    diag.gen_cache_misses.fetch_add(1, Ordering::Relaxed);
+    let source =
+        if let Ok(archive) = crate::backends::wasm::open_generation_archive(directory, gen_id) {
+            GenerationReadSource::Archive(Arc::new(archive))
+        } else {
+            let gen_dir = crate::backends::wasm::resolve_generation_dir(directory, gen_id)?;
+            GenerationReadSource::Directory(gen_dir)
+        };
+    let manifest_bytes = source
+        .read_entry("manifest.json", 2_000_000, Some(diag))?
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("generation `{gen_id}` missing manifest.json"),
+            )
+        })?;
+    let meta = build_wasm_generation_meta(
+        &source,
+        Some(gen_id.to_owned()),
+        Some(&manifest_bytes),
+        diag,
+    )?;
+    let entry = Arc::new(CachedWasmGeneration {
+        meta,
+        source,
+        manifest_bytes: Some(manifest_bytes),
+    });
+    cache
+        .lock()
+        .expect("wasm_cache lock")
+        .insert(gen_id.to_owned(), Arc::clone(&entry));
+    Ok(entry)
+}
+
 /// Loads metadata for the currently active WASM generation under a caller-held
-/// `BundleReadLock`.
-fn load_active_wasm_meta(directory: &std::path::Path) -> std::io::Result<WasmGenerationMeta> {
+/// `BundleReadLock`, reusing the bounded in-memory generation cache when root
+/// `manifest.json` matches the active immutable generation.
+fn load_active_wasm_generation(
+    directory: &Path,
+    cache: &Mutex<WasmGenCache>,
+    diag: &ServeDiagnostics,
+) -> std::io::Result<Arc<CachedWasmGeneration>> {
     let root_manifest_path = directory.join("manifest.json");
     if let Some(state) = crate::backends::wasm::read_generation_state(directory)? {
-        let gen_dir =
-            crate::backends::wasm::resolve_generation_dir(directory, &state.active_generation)?;
-        let gen_manifest_bytes =
-            read_bounded_regular_file(&gen_dir.join("manifest.json"), 2_000_000)?;
+        let cached = load_or_cache_generation(directory, &state.active_generation, cache, diag)?;
         if is_regular_non_symlink(&root_manifest_path) {
             let root_manifest_bytes = read_bounded_regular_file(&root_manifest_path, 2_000_000)?;
-            if root_manifest_bytes != gen_manifest_bytes {
-                // Root manifest was modified out-of-band; validate and use it
+            if cached.manifest_bytes.as_deref() != Some(root_manifest_bytes.as_slice()) {
+                // Root manifest was modified out-of-band; validate and serve from root
                 // (fails closed on tampered origins, invalid base_path, or bad JSON).
-                return build_wasm_generation_meta(
-                    directory,
-                    directory,
-                    None,
-                    Some(&root_manifest_bytes),
-                );
+                let source = GenerationReadSource::Directory(directory.to_path_buf());
+                let meta =
+                    build_wasm_generation_meta(&source, None, Some(&root_manifest_bytes), diag)?;
+                return Ok(Arc::new(CachedWasmGeneration {
+                    meta,
+                    source,
+                    manifest_bytes: Some(root_manifest_bytes),
+                }));
             }
         }
-        return build_wasm_generation_meta(
-            directory,
-            &gen_dir,
-            Some(state.active_generation),
-            Some(&gen_manifest_bytes),
-        );
+        return Ok(cached);
     }
 
+    let source = GenerationReadSource::Directory(directory.to_path_buf());
     if is_regular_non_symlink(&root_manifest_path) {
         let root_manifest_bytes = read_bounded_regular_file(&root_manifest_path, 2_000_000)?;
-        build_wasm_generation_meta(directory, directory, None, Some(&root_manifest_bytes))
+        let meta = build_wasm_generation_meta(&source, None, Some(&root_manifest_bytes), diag)?;
+        Ok(Arc::new(CachedWasmGeneration {
+            meta,
+            source,
+            manifest_bytes: Some(root_manifest_bytes),
+        }))
     } else {
-        build_wasm_generation_meta(directory, directory, None, None)
+        let meta = build_wasm_generation_meta(&source, None, None, diag)?;
+        Ok(Arc::new(CachedWasmGeneration {
+            meta,
+            source,
+            manifest_bytes: None,
+        }))
     }
 }
 
@@ -502,13 +755,16 @@ fn serve_mode(
     listener: TcpListener,
     crm: bool,
     announce: Option<&str>,
+    pin_ttl_ms: u64,
+    diagnostics: Arc<ServeDiagnostics>,
 ) -> std::io::Result<()> {
     let fixture = if crm {
-        Some(std::sync::Mutex::new(crate::fixture::Fixture::default()))
+        Some(Mutex::new(crate::fixture::Fixture::default()))
     } else {
         None
     };
     let directory = directory.canonicalize()?;
+    let wasm_cache = Mutex::new(WasmGenCache::default());
     let (is_wasm, assets, base, routes) = {
         let _bundle_lock = crate::backends::wasm::acquire_bundle_read_lock(&directory)?;
         let has_gen_state = crate::backends::wasm::read_generation_state(&directory)?.is_some();
@@ -519,15 +775,9 @@ fn serve_mode(
             && !directory.join("app.js").is_file();
         if is_wasm {
             // Fail closed before dispatch if manifest.json, state.json, origins,
-            // base_path, or bundled assets are malformed/tampered at startup.
-            let initial_meta = load_active_wasm_meta(&directory)?;
-            let _ = crate::assets::delivery::capture(&initial_meta.snapshot_dir)?;
-            (
-                true,
-                std::collections::BTreeMap::new(),
-                initial_meta.base,
-                vec![],
-            )
+            // base_path, or assets.json are malformed/tampered at startup.
+            let initial = load_active_wasm_generation(&directory, &wasm_cache, &diagnostics)?;
+            (true, BTreeMap::new(), initial.meta.base.clone(), vec![])
         } else {
             let assets = crate::assets::delivery::capture(&directory)?;
             let base = read_optional_application_base(&directory)?.unwrap_or_default();
@@ -568,10 +818,13 @@ fn serve_mode(
         routes,
         assets,
         base,
+        pin_ttl_ms,
+        wasm_cache,
+        diagnostics,
     });
-    let (tx, rx) = std::sync::mpsc::sync_channel::<TcpStream>(8);
-    let rx = Arc::new(std::sync::Mutex::new(rx));
-    for _ in 0..4 {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<TcpStream>(32);
+    let rx = Arc::new(Mutex::new(rx));
+    for _ in 0..8 {
         let rx = rx.clone();
         let state = state.clone();
         std::thread::spawn(move || {
@@ -591,36 +844,31 @@ fn serve_mode(
     }
     Ok(())
 }
+
+/// Resolves a single resource from `source` using validated generation metadata.
+///
+/// For pinned generations (`.wgen` archive or generation dir), NEVER falls back
+/// to mutable root bundle bytes (Finding 2), and reads/verifies ONLY the
+/// requested asset rather than rescanning the full asset directory (Finding 8).
 fn resolve_wasm_resource_locked(
-    bundle_dir: &std::path::Path,
-    read_dir: &std::path::Path,
+    source: &GenerationReadSource,
     meta: &WasmGenerationMeta,
     rel_path: &str,
-    allow_external_wasm_fallback: bool,
+    diag: &ServeDiagnostics,
 ) -> Option<(String, Vec<u8>)> {
+    const MAX_WASM_BYTES: usize = 32 * 1024 * 1024;
+    const MAX_TEXT_BYTES: usize = 8 * 1024 * 1024;
+    const MAX_WIR_BYTES: usize = 16 * 1024 * 1024;
+
     if !crate::artifacts::portable_path(rel_path) {
         return None;
     }
     let slash_path = format!("/{rel_path}");
 
-    // 1. Safe root `.wasm` modules.
+    // 1. Safe root `.wasm` modules — strictly from this generation's source.
     if let Some(wasm_file) = safe_root_wasm_filename(&slash_path) {
-        let direct = read_dir.join(wasm_file);
-        if is_regular_non_symlink(&direct)
-            && let Ok(body) = fs::read(&direct)
-        {
+        if let Ok(Some(body)) = source.read_entry(wasm_file, MAX_WASM_BYTES, Some(diag)) {
             return Some(("application/wasm".to_owned(), body));
-        }
-        if allow_external_wasm_fallback
-            && read_dir != bundle_dir
-            && !meta.published_files.contains(wasm_file)
-        {
-            let root_fallback = bundle_dir.join(wasm_file);
-            if is_regular_non_symlink(&root_fallback)
-                && let Ok(body) = fs::read(&root_fallback)
-            {
-                return Some(("application/wasm".to_owned(), body));
-            }
         }
         return None;
     }
@@ -634,10 +882,7 @@ fn resolve_wasm_resource_locked(
         if !allowed {
             return None;
         }
-        let full = read_dir.join(wir_file);
-        if is_regular_non_symlink(&full)
-            && let Ok(body) = fs::read(&full)
-        {
+        if let Ok(Some(body)) = source.read_entry(wir_file, MAX_WIR_BYTES, Some(diag)) {
             return Some(("application/octet-stream".to_owned(), body));
         }
         return None;
@@ -646,11 +891,10 @@ fn resolve_wasm_resource_locked(
     // 3. Explicit compiler-emitted text/JSON/HTML artifacts.
     match rel_path {
         "index.html" => {
-            let full = read_dir.join("index.html");
-            if !is_regular_non_symlink(&full) {
-                return None;
-            }
-            let raw = fs::read_to_string(&full).ok()?;
+            let raw_bytes = source
+                .read_entry("index.html", MAX_TEXT_BYTES, Some(diag))
+                .ok()??;
+            let raw = String::from_utf8(raw_bytes).ok()?;
             let body = if let Some(gen_id) = meta.gen_id.as_deref() {
                 pin_html_to_generation(&raw, meta, gen_id).into_bytes()
             } else {
@@ -659,130 +903,197 @@ fn resolve_wasm_resource_locked(
             return Some(("text/html; charset=utf-8".to_owned(), body));
         }
         "dom-shell.mjs" => {
-            let full = read_dir.join("dom-shell.mjs");
-            if is_regular_non_symlink(&full)
-                && let Ok(body) = fs::read(&full)
-            {
-                return Some(("text/javascript; charset=utf-8".to_owned(), body));
-            }
-            return None;
+            let body = source
+                .read_entry("dom-shell.mjs", MAX_TEXT_BYTES, Some(diag))
+                .ok()??;
+            return Some(("text/javascript; charset=utf-8".to_owned(), body));
         }
         "stream-swap.mjs" => {
             if !meta.published_files.is_empty() && !meta.published_files.contains("stream-swap.mjs")
             {
                 return None;
             }
-            let full = read_dir.join("stream-swap.mjs");
-            if is_regular_non_symlink(&full)
-                && let Ok(body) = fs::read(&full)
-            {
-                return Some(("text/javascript; charset=utf-8".to_owned(), body));
-            }
-            return None;
+            let body = source
+                .read_entry("stream-swap.mjs", MAX_TEXT_BYTES, Some(diag))
+                .ok()??;
+            return Some(("text/javascript; charset=utf-8".to_owned(), body));
         }
         "manifest.json" => {
-            let full = read_dir.join("manifest.json");
-            if is_regular_non_symlink(&full)
-                && let Ok(body) = fs::read(&full)
-            {
-                return Some(("application/json; charset=utf-8".to_owned(), body));
-            }
-            return None;
+            let body = source
+                .read_entry("manifest.json", MAX_TEXT_BYTES, Some(diag))
+                .ok()??;
+            return Some(("application/json; charset=utf-8".to_owned(), body));
         }
         "app.css" => {
-            let full = read_dir.join("app.css");
-            if is_regular_non_symlink(&full)
-                && let Ok(body) = fs::read(&full)
-            {
-                return Some(("text/css; charset=utf-8".to_owned(), body));
-            }
-            return None;
+            let body = source
+                .read_entry("app.css", MAX_TEXT_BYTES, Some(diag))
+                .ok()??;
+            return Some(("text/css; charset=utf-8".to_owned(), body));
         }
         "modules.json" => {
-            let full = read_dir.join("modules.json");
-            if is_regular_non_symlink(&full)
-                && let Ok(body) = fs::read(&full)
-            {
-                return Some(("application/json; charset=utf-8".to_owned(), body));
-            }
-            return None;
+            let body = source
+                .read_entry("modules.json", MAX_TEXT_BYTES, Some(diag))
+                .ok()??;
+            return Some(("application/json; charset=utf-8".to_owned(), body));
         }
         _ => {}
     }
 
-    // 4. Manifest-validated immutable bundled assets (`assets.json`, `assets/*`, `licenses/*`).
-    if (rel_path == "assets.json"
-        || rel_path.starts_with("assets/")
-        || rel_path.starts_with("licenses/"))
-        && let Ok(assets) = crate::assets::delivery::capture(read_dir)
-        && let Some(asset) = assets.get(rel_path)
-    {
-        return Some((asset.mime.clone(), asset.bytes.clone()));
+    // 4. Cached-index single-asset read + single-asset integrity verification (Finding 8):
+    //    never calls `assets::delivery::capture` to scan or hash unrelated assets.
+    if let Some(indexed) = meta.asset_index.get(rel_path) {
+        match indexed {
+            IndexedAssetEntry::ManifestJson => {
+                let body = source
+                    .read_entry(
+                        "assets.json",
+                        crate::limits::asset_manifest_bytes(),
+                        Some(diag),
+                    )
+                    .ok()??;
+                return Some(("application/json; charset=utf-8".to_owned(), body));
+            }
+            IndexedAssetEntry::Asset(record) => {
+                let body = source
+                    .read_entry(&record.path, record.bytes, Some(diag))
+                    .ok()??;
+                diag.asset_bytes_hashed
+                    .fetch_add(body.len() as u64, Ordering::Relaxed);
+                if record.verify_payload(&body).is_err() {
+                    return None;
+                }
+                return Some((record.mime.clone(), body));
+            }
+            IndexedAssetEntry::License => {
+                let body = source
+                    .read_entry(rel_path, crate::limits::asset_license_bytes(), Some(diag))
+                    .ok()??;
+                diag.asset_bytes_hashed
+                    .fetch_add(body.len() as u64, Ordering::Relaxed);
+                if body.is_empty()
+                    || std::str::from_utf8(&body).is_err()
+                    || body.contains(&0)
+                    || !crate::assets::bundle::content_path(rel_path, "licenses", "txt")
+                    || rel_path != format!("licenses/{}.txt", crate::artifacts::digest(&body))
+                {
+                    return None;
+                }
+                return Some(("text/plain; charset=utf-8".to_owned(), body));
+            }
+        }
     }
 
     None
 }
 
 fn handle(mut stream: TcpStream, state: Arc<ServeState>) -> std::io::Result<()> {
+    stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(3)))?;
+    let mut leftover: Vec<u8> = Vec::new();
+    for req_idx in 0..MAX_KEEPALIVE_REQUESTS {
+        let keep_alive = handle_one(
+            &mut stream,
+            &state,
+            &mut leftover,
+            req_idx + 1 < MAX_KEEPALIVE_REQUESTS,
+        )?;
+        if !keep_alive {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn handle_one(
+    stream: &mut TcpStream,
+    state: &Arc<ServeState>,
+    leftover: &mut Vec<u8>,
+    allow_keepalive: bool,
+) -> std::io::Result<bool> {
     let directory = &state.directory;
     let port = state.port;
     let fixture = state.fixture.as_ref();
     let routes = &state.routes;
     let assets = &state.assets;
     let base = &state.base;
-    stream.set_read_timeout(Some(Duration::from_secs(3)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(3)))?;
-    let mut header = Vec::new();
-    let mut buffer = [0_u8; 1024];
+    let mut header = std::mem::take(leftover);
+    let mut buffer = [0_u8; 4096];
     while !header.windows(4).any(|w| w == b"\r\n\r\n") {
-        let n = stream.read(&mut buffer)?;
-        if n == 0 {
-            return Ok(());
-        }
+        let n = match stream.read(&mut buffer) {
+            Ok(0) => return Ok(false),
+            Ok(n) => n,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::ConnectionReset
+                ) =>
+            {
+                return Ok(false);
+            }
+            Err(e) => return Err(e),
+        };
         header.extend_from_slice(&buffer[..n]);
         if header.len() > 8192 {
-            return response(
-                &mut stream,
+            response(
+                stream,
                 "431 Request Header Fields Too Large",
                 "text/plain",
                 b"Header too large",
                 false,
-            );
+            )?;
+            return Ok(false);
         }
     }
     // The terminator is a byte offset. Isolate the header before decoding: a
     // lossy replacement can change lengths and the buffered body is not headers.
     let end = header.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
     let Ok(request) = std::str::from_utf8(&header[..end]) else {
-        return response(
-            &mut stream,
+        response(
+            stream,
             "400 Bad Request",
             "text/plain",
             b"Invalid header encoding",
             false,
-        );
+        )?;
+        return Ok(false);
     };
     let mut lines = request.lines();
     let mut parts = lines.next().unwrap_or_default().split_whitespace();
     let method = parts.next().unwrap_or_default();
     let target = parts.next().unwrap_or_default();
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
-    let hosts: Vec<_> = lines
-        .filter_map(|line| line.split_once(':'))
-        .filter(|(name, _)| name.eq_ignore_ascii_case("host"))
-        .map(|(_, v)| v.trim())
-        .collect();
+    let mut hosts: Vec<&str> = Vec::new();
+    let mut client_requested_keepalive = false;
+    for line in lines {
+        if let Some((name, val)) = line.split_once(':') {
+            if name.eq_ignore_ascii_case("host") {
+                hosts.push(val.trim());
+            } else if name.eq_ignore_ascii_case("connection")
+                && val.to_ascii_lowercase().contains("keep-alive")
+            {
+                client_requested_keepalive = true;
+            }
+        }
+    }
+    // Keep persistent HTTP/1.1 connections only when the client explicitly
+    // requests `Connection: keep-alive` (browsers send it; one-shot test
+    // sockets that call `read_to_end()` without it close immediately).
+    let keep_alive =
+        allow_keepalive && client_requested_keepalive && (method == "GET" || method == "HEAD");
     if hosts.len() != 1
         || ![format!("127.0.0.1:{port}"), format!("localhost:{port}")]
             .contains(&hosts[0].to_owned())
     {
-        return response(
-            &mut stream,
+        response(
+            stream,
             "403 Forbidden",
             "text/plain",
             b"Loopback host required",
             false,
-        );
+        )?;
+        return Ok(false);
     }
     if path.starts_with("/api/")
         && !(method == "PATCH"
@@ -791,30 +1102,26 @@ fn handle(mut stream: TcpStream, state: Arc<ServeState>) -> std::io::Result<()> 
         && let Some(fixture) = fixture
     {
         if method != "GET" {
-            return response(
-                &mut stream,
+            response(
+                stream,
                 "405 Method Not Allowed",
                 "application/json",
                 b"{}",
                 false,
-            );
+            )?;
+            return Ok(false);
         }
-        return match fixture.lock().unwrap().wire.get(path, query) {
-            Ok(body) => response(
-                &mut stream,
-                "200 OK",
-                "application/json",
-                body.as_bytes(),
-                false,
-            ),
+        match fixture.lock().unwrap().wire.get(path, query) {
+            Ok(body) => response(stream, "200 OK", "application/json", body.as_bytes(), false)?,
             Err(code) => response(
-                &mut stream,
+                stream,
                 &format!("{code} Fixture Error"),
                 "application/json",
                 b"{}",
                 false,
-            ),
+            )?,
         };
+        return Ok(false);
     }
     if (method == "POST" && path.starts_with("/demo-api/")
         || ["PATCH", "DELETE", "POST"].contains(&method)
@@ -841,13 +1148,14 @@ fn handle(mut stream: TcpStream, state: Arc<ServeState>) -> std::io::Result<()> 
                 .any(|(k, v)| k == "content-type" && *v == "application/json")
             || lengths.len() != 1
         {
-            return response(
-                &mut stream,
+            response(
+                stream,
                 "403 Forbidden",
                 "text/plain",
                 b"Same-origin JSON required",
                 false,
-            );
+            )?;
+            return Ok(false);
         }
         let length: usize = lengths[0].1.parse().unwrap_or(usize::MAX);
         // Body-bearing P7 operations use the bounded language JSON budget.
@@ -857,28 +1165,29 @@ fn handle(mut stream: TcpStream, state: Arc<ServeState>) -> std::io::Result<()> 
             65_536
         };
         if length > max_body {
-            return response(
-                &mut stream,
+            response(
+                stream,
                 "413 Payload Too Large",
                 "text/plain",
                 b"Body too large",
                 false,
-            );
+            )?;
+            return Ok(false);
         }
         let path = path.to_owned();
         let mut body = header[end..].to_vec();
         while body.len() < length {
             let n = stream.read(&mut buffer)?;
             if n == 0 {
-                return Ok(());
+                return Ok(false);
             }
             body.extend_from_slice(&buffer[..n]);
         }
         body.truncate(length);
         if path.starts_with("/api/") {
-            return match fixture.lock().unwrap().wire.invoke(method, &path, &body) {
+            match fixture.lock().unwrap().wire.invoke(method, &path, &body) {
                 Ok(body) => response(
-                    &mut stream,
+                    stream,
                     if method == "DELETE" {
                         "204 No Content"
                     } else {
@@ -887,186 +1196,251 @@ fn handle(mut stream: TcpStream, state: Arc<ServeState>) -> std::io::Result<()> 
                     "application/json",
                     body.as_bytes(),
                     false,
-                ),
+                )?,
                 Err(code) => response(
-                    &mut stream,
+                    stream,
                     &format!("{code} Fixture Error"),
                     "application/json",
                     b"",
                     false,
-                ),
+                )?,
             };
+            return Ok(false);
         }
         if path == "/demo-api/chat" {
-            return crate::providers::stream_fixture::respond(&mut stream, &body);
+            crate::providers::stream_fixture::respond(stream, &body)?;
+            return Ok(false);
         }
         // Explicit synthetic failure/race fixtures, never enabled by the static server.
         if body.windows(8).any(|w| w == b"__slow__") {
             std::thread::sleep(Duration::from_millis(250));
         }
         let result = fixture.lock().unwrap().call(&path, &body);
-        return match result {
+        match result {
             Ok(value) => response(
-                &mut stream,
+                stream,
                 "200 OK",
                 "application/json",
                 &serde_json::to_vec(&value)?,
                 false,
-            ),
+            )?,
             Err(code) => response(
-                &mut stream,
+                stream,
                 &format!("{code} Fixture Error"),
                 "application/json",
                 b"{}",
                 false,
-            ),
+            )?,
         };
+        return Ok(false);
     }
     if method != "GET" && method != "HEAD" {
-        return response(
-            &mut stream,
+        response(
+            stream,
             "405 Method Not Allowed",
             "text/plain",
             b"Read only",
             false,
-        );
+        )?;
+        return Ok(false);
+    }
+    // Preserve any pipelined bytes for subsequent keep-alive iteration.
+    if keep_alive && end < header.len() {
+        leftover.extend_from_slice(&header[end..]);
     }
     if state.is_wasm {
         let head = method == "HEAD";
         // 1. Generation-pinned immutable resource path: `<base>_wodget_gen/<gen_id>/<rel_path>`.
         match parse_generation_request(path) {
             Err(()) => {
-                return response(
-                    &mut stream,
+                response_with_options(
+                    stream,
                     "404 Not Found",
                     "text/plain",
                     b"Not found",
                     head,
-                );
+                    None,
+                    keep_alive,
+                )?;
+                return Ok(keep_alive);
             }
             Ok(Some((prefix_base, gen_id, rel_path))) => {
                 // Hold the shared bundle read lock ONLY across local disk reads,
                 // NEVER across TCP network writes!
                 let resolved: Option<(String, Vec<u8>, String)> = {
                     let _lock = crate::backends::wasm::acquire_bundle_read_lock(directory)?;
-                    let state_opt = crate::backends::wasm::read_generation_state(directory)
-                        .ok()
-                        .flatten();
-                    let retained = state_opt
-                        .as_ref()
-                        .is_some_and(|st| st.retained_generations.iter().any(|id| id == gen_id));
-                    if !retained {
+                    let accessible =
+                        crate::backends::wasm::is_generation_accessible(directory, gen_id)
+                            .unwrap_or(false);
+                    if !accessible {
                         None
-                    } else if let Ok(gen_dir) =
-                        crate::backends::wasm::resolve_generation_dir(directory, gen_id)
+                    } else if let Ok(cached) = load_or_cache_generation(
+                        directory,
+                        gen_id,
+                        &state.wasm_cache,
+                        &state.diagnostics,
+                    ) && cached.meta.base.as_str() == prefix_base
                     {
-                        if let Ok(manifest_bytes) =
-                            read_bounded_regular_file(&gen_dir.join("manifest.json"), 2_000_000)
-                            && let Ok(gen_meta) = build_wasm_generation_meta(
-                                directory,
-                                &gen_dir,
-                                Some(gen_id.to_owned()),
-                                Some(&manifest_bytes),
-                            )
-                            && gen_meta.base.as_str() == prefix_base
-                        {
-                            resolve_wasm_resource_locked(
-                                directory, &gen_dir, &gen_meta, rel_path, true,
-                            )
-                            .map(|(mime, body)| (mime, body, gen_meta.wasm_csp))
-                        } else {
-                            None
-                        }
+                        let _ = crate::backends::wasm::pin_generation_ms(
+                            directory,
+                            gen_id,
+                            state.pin_ttl_ms,
+                        );
+                        resolve_wasm_resource_locked(
+                            &cached.source,
+                            &cached.meta,
+                            rel_path,
+                            &state.diagnostics,
+                        )
+                        .map(|(mime, body)| (mime, body, cached.meta.wasm_csp.clone()))
                     } else {
                         None
                     }
                 };
-                return match resolved {
+                match resolved {
                     Some((mime, body, csp)) => {
-                        response_with_csp(&mut stream, "200 OK", &mime, &body, head, Some(&csp))
+                        response_with_options(
+                            stream,
+                            "200 OK",
+                            &mime,
+                            &body,
+                            head,
+                            Some(&csp),
+                            keep_alive,
+                        )?;
                     }
-                    None => response(
-                        &mut stream,
-                        "404 Not Found",
-                        "text/plain",
-                        b"Not found",
-                        head,
-                    ),
-                };
+                    None => {
+                        response_with_options(
+                            stream,
+                            "404 Not Found",
+                            "text/plain",
+                            b"Not found",
+                            head,
+                            None,
+                            keep_alive,
+                        )?;
+                    }
+                }
+                return Ok(keep_alive);
             }
             Ok(None) => {}
         }
 
         // 2. Active-generation navigation and unpinned root resource requests.
-        //    Briefly acquire the shared read lock to inspect active metadata and
-        //    read the exact file bytes; release BEFORE writing to the TCP stream.
+        //    Briefly acquire the shared read lock to inspect active metadata,
+        //    acquire a bounded pin lease on document navigations (Finding 2),
+        //    and read ONLY the requested file; release BEFORE writing to TCP.
         let active_resolved: Result<Option<(String, Vec<u8>, String)>, ()> = {
             let _lock = crate::backends::wasm::acquire_bundle_read_lock(directory)?;
-            match load_active_wasm_meta(directory) {
+            match load_active_wasm_generation(directory, &state.wasm_cache, &state.diagnostics) {
                 Err(_) => Err(()),
-                Ok(meta) => {
-                    if let Some(rel_with_slash) = meta.base.strip(path) {
+                Ok(cached) => {
+                    if let Some(rel_with_slash) = cached.meta.base.strip(path) {
                         let is_document = rel_with_slash == "/"
                             || rel_with_slash == "/index.html"
-                            || meta.routes.iter().any(|r| r.matches_path(rel_with_slash));
+                            || cached
+                                .meta
+                                .routes
+                                .iter()
+                                .any(|r| r.matches_path(rel_with_slash));
                         let resolved = if is_document {
+                            if let Some(gen_id) = cached.meta.gen_id.as_deref() {
+                                let _ = crate::backends::wasm::pin_generation_ms(
+                                    directory,
+                                    gen_id,
+                                    state.pin_ttl_ms,
+                                );
+                            }
                             resolve_wasm_resource_locked(
-                                directory,
-                                &meta.snapshot_dir,
-                                &meta,
+                                &cached.source,
+                                &cached.meta,
                                 "index.html",
-                                false,
+                                &state.diagnostics,
                             )
                         } else {
                             let rel = rel_with_slash.trim_start_matches('/');
-                            resolve_wasm_resource_locked(directory, directory, &meta, rel, false)
+                            // Unpinned direct root requests read from the live root
+                            // (so explicit root symlink/file checks still apply) while
+                            // gated by the active generation's validated allowlists.
+                            let root_source =
+                                GenerationReadSource::Directory(directory.to_path_buf());
+                            resolve_wasm_resource_locked(
+                                &root_source,
+                                &cached.meta,
+                                rel,
+                                &state.diagnostics,
+                            )
                         };
-                        Ok(resolved.map(|(mime, body)| (mime, body, meta.wasm_csp)))
+                        Ok(resolved.map(|(mime, body)| (mime, body, cached.meta.wasm_csp.clone())))
                     } else {
                         Ok(None)
                     }
                 }
             }
         };
-        return match active_resolved {
+        match active_resolved {
             Ok(Some((mime, body, csp))) => {
-                response_with_csp(&mut stream, "200 OK", &mime, &body, head, Some(&csp))
+                response_with_options(
+                    stream,
+                    "200 OK",
+                    &mime,
+                    &body,
+                    head,
+                    Some(&csp),
+                    keep_alive,
+                )?;
             }
-            Ok(None) => response(
-                &mut stream,
-                "404 Not Found",
-                "text/plain",
-                b"Not found",
-                head,
-            ),
-            Err(()) => response(
-                &mut stream,
-                "500 Internal Server Error",
-                "text/plain",
-                b"Invalid bundle metadata",
-                head,
-            ),
-        };
+            Ok(None) => {
+                response_with_options(
+                    stream,
+                    "404 Not Found",
+                    "text/plain",
+                    b"Not found",
+                    head,
+                    None,
+                    keep_alive,
+                )?;
+            }
+            Err(()) => {
+                response_with_options(
+                    stream,
+                    "500 Internal Server Error",
+                    "text/plain",
+                    b"Invalid bundle metadata",
+                    head,
+                    None,
+                    false,
+                )?;
+                return Ok(false);
+            }
+        }
+        return Ok(keep_alive);
     }
 
     // Classic (non-WASM) bundle serving path remains unchanged.
     let Some(path) = base.strip(path) else {
-        return response(
-            &mut stream,
+        response_with_options(
+            stream,
             "404 Not Found",
             "text/plain",
             b"Not found",
             method == "HEAD",
-        );
+            None,
+            keep_alive,
+        )?;
+        return Ok(keep_alive);
     };
     if let Some(asset) = path.strip_prefix('/').and_then(|path| assets.get(path)) {
-        return response(
-            &mut stream,
+        response_with_options(
+            stream,
             "200 OK",
             &asset.mime,
             &asset.bytes,
             method == "HEAD",
-        );
+            None,
+            keep_alive,
+        )?;
+        return Ok(keep_alive);
     }
     let (file, mime) = match path {
         "/" | "/index.html" => ("index.html", "text/html; charset=utf-8"),
@@ -1087,26 +1461,40 @@ fn handle(mut stream: TcpStream, state: Arc<ServeState>) -> std::io::Result<()> 
             ("index.html", "text/html; charset=utf-8")
         }
         _ => {
-            return response(
-                &mut stream,
+            response_with_options(
+                stream,
                 "404 Not Found",
                 "text/plain",
                 b"Not found",
                 method == "HEAD",
-            );
+                None,
+                keep_alive,
+            )?;
+            return Ok(keep_alive);
         }
     };
     let full = directory.join(file);
     match fs::read(full) {
-        Ok(body) => response(&mut stream, "200 OK", mime, &body, method == "HEAD"),
-        Err(_) => response(
-            &mut stream,
+        Ok(body) => response_with_options(
+            stream,
+            "200 OK",
+            mime,
+            &body,
+            method == "HEAD",
+            None,
+            keep_alive,
+        )?,
+        Err(_) => response_with_options(
+            stream,
             "404 Not Found",
             "text/plain",
             b"Not found",
             method == "HEAD",
-        ),
+            None,
+            keep_alive,
+        )?,
     }
+    Ok(keep_alive)
 }
 fn response(
     stream: &mut TcpStream,
@@ -1115,15 +1503,16 @@ fn response(
     body: &[u8],
     head: bool,
 ) -> std::io::Result<()> {
-    response_with_csp(stream, status, mime, body, head, None)
+    response_with_options(stream, status, mime, body, head, None, false)
 }
-fn response_with_csp(
+fn response_with_options(
     stream: &mut TcpStream,
     status: &str,
     mime: &str,
     body: &[u8],
     head: bool,
     csp: Option<&str>,
+    keep_alive: bool,
 ) -> std::io::Result<()> {
     write!(
         stream,
@@ -1133,10 +1522,18 @@ fn response_with_csp(
     if let Some(policy) = csp {
         write!(stream, "Content-Security-Policy: {policy}\r\n")?;
     }
-    write!(stream, "Connection: close\r\n\r\n")?;
+    if keep_alive {
+        write!(
+            stream,
+            "Connection: keep-alive\r\nKeep-Alive: timeout=3, max={MAX_KEEPALIVE_REQUESTS}\r\n\r\n"
+        )?;
+    } else {
+        write!(stream, "Connection: close\r\n\r\n")?;
+    }
     if !head {
         stream.write_all(body)?;
     }
+    stream.flush()?;
     Ok(())
 }
 

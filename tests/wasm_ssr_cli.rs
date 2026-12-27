@@ -9,9 +9,7 @@ use std::{
     process::Command,
     time::{SystemTime, UNIX_EPOCH},
 };
-use wodget::wasm::{
-    ActorIsolationMode, GENERATIONS_DIR_NAME, RuntimeRefs, WasmManifest, read_generation_state,
-};
+use wodget::wasm::{ActorIsolationMode, RuntimeRefs, WasmManifest, read_generation_state};
 
 fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
@@ -1193,10 +1191,9 @@ fn f4_cli_windows_contention_warns_persists_pending_cleanup_and_retries_safely()
     let cleaned_state = read_generation_state(&out1).unwrap().unwrap();
     assert!(cleaned_state.pending_cleanup.is_empty());
     assert!(
-        out1.join(GENERATIONS_DIR_NAME)
-            .join(&shared_gen_id)
-            .join("app.wir")
-            .is_file(),
+        wodget::wasm::read_generation_entry(&out1, &shared_gen_id, "app.wir", 4 * 1024 * 1024)
+            .unwrap()
+            .is_some(),
         "older retained shared generation snapshot must keep its own immutable app.wir"
     );
 

@@ -18,12 +18,17 @@ pub mod ir_encode;
 pub mod manifest;
 
 pub use bundle::{
-    BundleReadLock, GENERATION_STATE_FILE, GENERATION_STATE_SCHEMA_VERSION, GENERATIONS_DIR_NAME,
-    GenerationState, MAX_RETAINED_GENERATIONS, PendingCleanupEntry, PublishOutcome, WasmBundle,
-    WasmEmitOptions, acquire_bundle_read_lock, active_bundle_root, emit_bundle,
-    emit_bundle_with_approval, emit_css, emit_index_html, emit_stream_swap_mjs,
-    emit_stream_swap_mjs_with_options, escape_json_for_html_script, is_valid_generation_id,
-    read_generation_state, resolve_generation_dir,
+    BundleReadLock, DEFAULT_PIN_LEASE_TTL_SECS, GENERATION_ARCHIVE_EXT, GENERATION_ARCHIVE_MAGIC,
+    GENERATION_PINS_DIR_NAME, GENERATION_STATE_FILE, GENERATION_STATE_SCHEMA_VERSION,
+    GENERATIONS_DIR_NAME, GenerationArchive, GenerationArchiveEntry, GenerationArchiveIndex,
+    GenerationState, MAX_PINNED_GENERATIONS, MAX_RETAINED_GENERATIONS, PendingCleanupEntry,
+    PublishOutcome, WasmBundle, WasmEmitOptions, acquire_bundle_read_lock, active_bundle_root,
+    emit_bundle, emit_bundle_with_approval, emit_css, emit_index_html, emit_stream_swap_mjs,
+    emit_stream_swap_mjs_with_options, escape_json_for_html_script, generation_exists,
+    is_generation_accessible, is_valid_generation_id, list_active_pinned_generations,
+    open_generation_archive, pin_generation, pin_generation_ms, read_generation_entry,
+    read_generation_state, recover_flat_from_active_generation, resolve_generation_archive_path,
+    resolve_generation_dir, unpin_generation, verify_generation_archive_integrity,
 };
 pub use dom_shell::DomShellFeatures;
 pub use ir_encode::{

@@ -8581,3 +8581,730 @@ fn real_chromium_ssr_async_observer_strict_receipt_and_remount() {
         panic!("strict receipt observer Chromium test failed: {err}");
     }
 }
+
+#[test]
+#[ignore = "requires real Chromium and built actor_wasm_runtime + fetch_broker_wasm"]
+fn real_chromium_finding3_and_finding4_strict_queue_and_replay_completeness() {
+    let app_source = r#"
+app "Finding3And4Strict" {
+  layout workspace;
+
+  record PingReq { tag: text; }
+  record PingRes { ok: bool; }
+  capability ping query(PingReq) -> PingRes;
+
+  actor main_actor {
+    uses ping;
+    state draft: text = "";
+    state clicks: number = 0;
+    state log: text = "";
+    resource boot: PingRes = ping(PingReq { tag: "boot" });
+
+    action snap() {
+      set clicks = clicks + 1;
+      set log = log + "|" + draft;
+    }
+
+    view {
+      <section class="f34-root">
+        <input class="draft-in" type="text" bind:value={draft}>
+        <button class="snap-btn" on:click={snap()}>{"Snap"}</button>
+        <span class="out-clicks">{clicks}</span>
+        <span class="out-log">{log}</span>
+        <span class="out-draft">{draft}</span>
+      </section>
+    }
+  }
+}
+"#;
+    let app_policy = WodgetPolicy::from_json(
+        r#"{
+  "schema_version": 3,
+  "data": {},
+  "capabilities": {},
+  "records": {
+    "PingReq": { "tag": "text" },
+    "PingRes": { "ok": "bool" }
+  },
+  "providers": {
+    "ping_api": { "transport": "json", "path": "/api/f34/ping" }
+  },
+  "operations": {
+    "ping": {
+      "kind": "query",
+      "input": { "record": "PingReq" },
+      "output": { "record": "PingRes" },
+      "binding": "ping_api"
+    }
+  },
+  "actors": {
+    "main_actor": { "reads": [], "uses": ["ping"] }
+  }
+}"#,
+    )
+    .unwrap();
+
+    let two_writer_source = r#"
+app "Finding4TwoWriters" {
+  layout workspace;
+
+  data Shared { a: text = "init-a"; b: text = "init-b"; }
+  capability set_a writes Shared.a;
+  capability set_b writes Shared.b;
+
+  actor writer_a {
+    uses set_a;
+    view { <p class="wa">{"wa"}</p> }
+  }
+  actor writer_b {
+    uses set_b;
+    view { <p class="wb">{"wb"}</p> }
+  }
+  actor reader {
+    reads Shared;
+    view { <p class="rd">{Shared.a + ":" + Shared.b}</p> }
+  }
+}
+"#;
+    let two_writer_policy = WodgetPolicy::from_json(
+        r#"{
+  "schema_version": 3,
+  "data": { "Shared": { "fields": { "a": "text", "b": "text" } } },
+  "capabilities": {
+    "set_a": { "store": "Shared", "field": "a" },
+    "set_b": { "store": "Shared", "field": "b" }
+  },
+  "operations": {},
+  "providers": {},
+  "records": {},
+  "actors": {
+    "writer_a": { "reads": [], "uses": ["set_a"] },
+    "writer_b": { "reads": [], "uses": ["set_b"] },
+    "reader": { "reads": ["Shared"], "uses": [] }
+  }
+}"#,
+    )
+    .unwrap();
+
+    struct OkPingTransport;
+    impl SsrTransport for OkPingTransport {
+        fn execute_query(&self, _req: &SsrQueryRequest) -> SsrQueryOutcome {
+            SsrQueryOutcome::OkJson(json!({ "ok": true }).to_string())
+        }
+    }
+
+    let browser_bin = find_browser();
+    let work_dir = unique_temp_dir("finding3-4-chromium");
+    let profile_dir = work_dir.join("profile");
+    fs::create_dir_all(&profile_dir).unwrap();
+
+    let mut child = ProcessCommand::new(&browser_bin)
+        .args([
+            "--headless=new",
+            "--disable-gpu",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-background-networking",
+            "--disable-background-mode",
+            "--disable-component-update",
+            "--disable-sync",
+            "--disable-extensions",
+            "--disable-breakpad",
+            "--window-size=1280,860",
+            "--remote-debugging-port=0",
+        ])
+        .arg(format!("--user-data-dir={}", profile_dir.display()))
+        .arg("about:blank")
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(
+            fs::File::create(work_dir.join("browser.stderr.log")).unwrap(),
+        ))
+        .spawn()
+        .expect("launch Chromium");
+
+    let active_port_file = profile_dir.join("DevToolsActivePort");
+    let res: Result<(), Box<dyn std::error::Error>> = (|| {
+        let mut cdp = CdpClient::connect_when_ready(&active_port_file, Duration::from_secs(15))?;
+        cdp.call("Runtime.enable", json!({}))?;
+        cdp.call("Log.enable", json!({}))?;
+        cdp.call("Page.enable", json!({}))?;
+
+        // Test BOTH per-actor and shared modes for Finding 3 + Finding 4!
+        for per_actor in [true, false] {
+            let mode = if per_actor { "per-actor" } else { "shared" };
+            let mut wb = compile_wasm(
+                app_source,
+                &app_policy,
+                Profile::Uix1,
+                &WasmEmitOptions {
+                    enable_ssr: true,
+                    per_actor_isolation: per_actor,
+                    ..WasmEmitOptions::default()
+                },
+            )
+            .unwrap();
+            attach_validated_wasm_runtimes(&mut wb);
+            let ssr_bundle = Arc::new(SsrBundle::from_wasm_bundle(&wb).unwrap());
+
+            let req = SsrRequest::new("/", "")
+                .with_page_options(SsrPageOptions {
+                    autostart: false,
+                    ..SsrPageOptions::default()
+                })
+                .with_deadline_ms(8_000);
+            let mut html_bytes = Vec::new();
+            let mut actor = InProcessActorEngine::new();
+            let mut broker = InProcessBrokerEngine::new();
+            let _ = stream_page(
+                &ssr_bundle,
+                &req,
+                &mut actor,
+                &mut broker,
+                Arc::new(OkPingTransport),
+                &mut html_bytes,
+            )?;
+
+            let listener = TcpListener::bind(("127.0.0.1", 0))?;
+            let port = listener.local_addr()?.port();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_bg = Arc::clone(&stop);
+            let bundle_bg = Arc::clone(&ssr_bundle);
+            let html_bg = Arc::new(html_bytes);
+            let api_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let api_hits_bg = Arc::clone(&api_hits);
+            thread::spawn(move || {
+                for stream in listener.incoming() {
+                    if stop_bg.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let Ok(mut stream) = stream else { break };
+                    let b = Arc::clone(&bundle_bg);
+                    let h = Arc::clone(&html_bg);
+                    let hits = Arc::clone(&api_hits_bg);
+                    thread::spawn(move || {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                        let mut head = Vec::new();
+                        let mut buf = [0u8; 1024];
+                        while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                            let Ok(n) = stream.read(&mut buf) else { return };
+                            if n == 0 {
+                                return;
+                            }
+                            head.extend_from_slice(&buf[..n]);
+                        }
+                        let req_str = String::from_utf8_lossy(&head);
+                        let path = req_str
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("/");
+                        let path = path.split_once('?').map_or(path, |(p, _)| p);
+                        let (status, mime, body): (&str, &str, Vec<u8>) = if path == "/api/f34/ping"
+                        {
+                            hits.fetch_add(1, Ordering::SeqCst);
+                            ("200 OK", "application/json", br#"{"ok":true}"#.to_vec())
+                        } else if path == "/" {
+                            ("200 OK", "text/html; charset=utf-8", (*h).clone())
+                        } else if path == "/dom-shell.mjs" {
+                            (
+                                "200 OK",
+                                "text/javascript; charset=utf-8",
+                                b.dom_shell_mjs.as_bytes().to_vec(),
+                            )
+                        } else if path == "/stream-swap.mjs" {
+                            (
+                                "200 OK",
+                                "text/javascript; charset=utf-8",
+                                b.stream_swap_mjs
+                                    .as_deref()
+                                    .unwrap_or("")
+                                    .as_bytes()
+                                    .to_vec(),
+                            )
+                        } else if path == "/app.css" {
+                            (
+                                "200 OK",
+                                "text/css; charset=utf-8",
+                                b.app_css.as_bytes().to_vec(),
+                            )
+                        } else if path == "/manifest.json" {
+                            (
+                                "200 OK",
+                                "application/json; charset=utf-8",
+                                b.manifest_json.as_bytes().to_vec(),
+                            )
+                        } else if path == "/app.wir" {
+                            if let Some(wir) = &b.wir_bytes {
+                                ("200 OK", "application/octet-stream", wir.clone())
+                            } else {
+                                ("404 Not Found", "text/plain", b"Not found".to_vec())
+                            }
+                        } else if let Some(name) = path.strip_prefix('/')
+                            && let Some(bytes) = b.wasm_files.get(name)
+                        {
+                            ("200 OK", "application/wasm", bytes.clone())
+                        } else if let Some(name) = path.strip_prefix('/')
+                            && let Some(asset) = b.assets.get(name)
+                        {
+                            ("200 OK", asset.mime.as_str(), asset.bytes.clone())
+                        } else {
+                            ("404 Not Found", "text/plain", b"Not found".to_vec())
+                        };
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nContent-Security-Policy: {}\r\nConnection: close\r\n\r\n",
+                            body.len(),
+                            b.csp
+                        );
+                        let _ = stream.write_all(&body);
+                    });
+                }
+            });
+
+            cdp.console_errors.clear();
+            cdp.call(
+                "Page.navigate",
+                json!({ "url": format!("http://127.0.0.1:{port}/") }),
+            )?;
+            wait_until(
+                &mut cdp,
+                "document.readyState === 'complete' && Boolean(document.querySelector('#app .draft-in'))",
+                &format!("{mode}: page load"),
+            )?;
+
+            let out = cdp.eval_promise(
+                r#"(async () => {
+                    const mod = await import('/dom-shell.mjs');
+                    const root = document.getElementById('app');
+                    const snapBtn = () => root.querySelector('.snap-btn');
+                    const draftIn = () => root.querySelector('.draft-in');
+
+                    // 1. Finding 3 COUNT OVERFLOW (257 reentrant clicks inside confirmReplay -> fail closed, 0 dispatches!)
+                    let countOverflowErr = null;
+                    try {
+                        await mod.mount(root, {
+                            config: './manifest.json',
+                            confirmReplay: () => {
+                                const btn = snapBtn();
+                                for (let i = 0; i < 257; i++) btn.click();
+                                return true;
+                            },
+                        });
+                    } catch (e) {
+                        countOverflowErr = { code: e && e.code || null, msg: String(e && e.message || e) };
+                    }
+                    const clicksAfterCountOverflow = root.querySelector('.out-clicks')?.textContent;
+
+                    // 2. Finding 3 BYTE OVERFLOW (>65,536 bytes input inside confirmReplay -> fail closed, 0 dispatches!)
+                    let byteOverflowErr = null;
+                    try {
+                        await mod.mount(root, {
+                            config: './manifest.json',
+                            confirmReplay: () => {
+                                const inp = draftIn();
+                                inp.value = 'X'.repeat(70000);
+                                inp.dispatchEvent(new Event('input', { bubbles: true }));
+                                snapBtn().click();
+                                return true;
+                            },
+                        });
+                    } catch (e) {
+                        byteOverflowErr = { code: e && e.code || null, msg: String(e && e.message || e) };
+                    }
+                    const clicksAfterByteOverflow = root.querySelector('.out-clicks')?.textContent;
+                    draftIn().value = '';
+
+                    // 3. Finding 3 EXACT BOUND (256 clicks) + CAUSAL INTERLEAVED EDITS & CLICKS!
+                    // Reset root dataset hydrated if any, mount cleanly with causal mixed edit/click sequence inside confirmReplay:
+                    const handle = await mod.mount(root, {
+                        config: './manifest.json',
+                        confirmReplay: () => {
+                            const inp = draftIn();
+                            const btn = snapBtn();
+                            inp.value = 'first';
+                            inp.dispatchEvent(new Event('input', { bubbles: true }));
+                            btn.click();
+                            inp.value = 'second';
+                            inp.dispatchEvent(new Event('input', { bubbles: true }));
+                            btn.click();
+                            // Plus 252 more clicks = 256 total queued entries (exact MAX_PENDING_STRICT_EVENTS bound!)
+                            for (let i = 0; i < 252; i++) btn.click();
+                            return true;
+                        },
+                    });
+                    await new Promise((r) => setTimeout(r, 40));
+                    const exactClicks = root.querySelector('.out-clicks')?.textContent;
+                    const exactLog = root.querySelector('.out-log')?.textContent || '';
+                    const exactStats = handle.getStats();
+                    handle.unmount();
+
+                    return {
+                        countOverflowErr,
+                        clicksAfterCountOverflow,
+                        byteOverflowErr,
+                        clicksAfterByteOverflow,
+                        exactClicks,
+                        exactLogPrefix: exactLog.slice(0, 20),
+                        exactStats,
+                    };
+                })()"#,
+            )?;
+
+            // 4. Finding 4 negative controls: non-canonical `a00` tag and unknown tag with matching prefix!
+            cdp.call(
+                "Page.navigate",
+                json!({ "url": format!("http://127.0.0.1:{port}/") }),
+            )?;
+            wait_until(
+                &mut cdp,
+                "document.readyState === 'complete' && Boolean(document.querySelector('#app .draft-in'))",
+                &format!("{mode}: reload for f4"),
+            )?;
+            let f4_out = cdp.eval_promise(
+                r#"(async () => {
+                    const mod = await import('/dom-shell.mjs');
+                    const root = document.getElementById('app');
+
+                    // Inject a non-canonical `a00` replay script -> MUST fail BEFORE confirmReplay!
+                    const dp = (root.dataset && root.dataset.wodgetDomPrefix) || '';
+                    const s1 = document.createElement('script');
+                    s1.type = 'application/wodget-replay+json';
+                    s1.setAttribute('data-wodget-replay', 'a00');
+                    if (dp) s1.setAttribute('data-wodget-prefix', dp);
+                    s1.textContent = '[]';
+                    document.body.appendChild(s1);
+                    let cbCalledA00 = 0;
+                    let a00Err = null;
+                    try {
+                        const hBad1 = await mod.mount(root, {
+                            config: './manifest.json',
+                            confirmReplay: () => { cbCalledA00 += 1; return true; },
+                        });
+                        hBad1.unmount();
+                    } catch (e) {
+                        a00Err = String(e && e.message || e);
+                    }
+                    s1.remove();
+
+                    // Inject an unknown tag with matching prefix -> MUST fail BEFORE confirmReplay!
+                    const s2 = document.createElement('script');
+                    s2.type = 'application/wodget-replay+json';
+                    s2.setAttribute('data-wodget-replay', 'bogus_tag');
+                    s2.setAttribute('data-wodget-prefix', dp);
+                    s2.textContent = '[]';
+                    document.body.appendChild(s2);
+                    let cbCalledBogus = 0;
+                    let bogusErr = null;
+                    try {
+                        const hBad2 = await mod.mount(root, {
+                            config: './manifest.json',
+                            confirmReplay: () => { cbCalledBogus += 1; return true; },
+                        });
+                        hBad2.unmount();
+                    } catch (e) {
+                        bogusErr = String(e && e.message || e);
+                    }
+                    s2.remove();
+
+                    // Inject an UNRELATED root + its replay script -> MUST be ignored cleanly!
+                    const otherRoot = document.createElement('div');
+                    otherRoot.setAttribute('data-wodget-ssr', 'true');
+                    otherRoot.setAttribute('data-wodget-dom-prefix', 'other_root_p');
+                    document.body.appendChild(otherRoot);
+                    const sOther = document.createElement('script');
+                    sOther.type = 'application/wodget-replay+json';
+                    sOther.setAttribute('data-wodget-replay', 'other_root_p');
+                    sOther.setAttribute('data-wodget-prefix', 'other_root_p');
+                    sOther.textContent = 'NOT_VALID_JSON_FOR_UNRELATED_ROOT';
+                    document.body.appendChild(sOther);
+                    let unrelatedOk = false;
+                    const h = await mod.mount(root, {
+                        config: './manifest.json',
+                        confirmReplay: () => true,
+                    });
+                    unrelatedOk = h.getStats().hydrated === true;
+                    h.unmount();
+                    sOther.remove();
+                    otherRoot.remove();
+
+                    return { cbCalledA00, a00Err, cbCalledBogus, bogusErr, unrelatedOk };
+                })()"#,
+            )?;
+
+            stop.store(true, Ordering::SeqCst);
+            let _ = TcpStream::connect(("127.0.0.1", port));
+
+            assert_eq!(
+                out["countOverflowErr"]["code"],
+                json!("STRICT_HYDRATION_QUEUE_OVERFLOW"),
+                "{mode}: 257 queued events must fail closed: {out}"
+            );
+            assert_eq!(
+                out["clicksAfterCountOverflow"],
+                json!("0"),
+                "{mode}: count overflow must perform zero partial dispatch: {out}"
+            );
+            assert_eq!(
+                out["byteOverflowErr"]["code"],
+                json!("STRICT_HYDRATION_QUEUE_OVERFLOW"),
+                "{mode}: >65536 bytes must fail closed: {out}"
+            );
+            assert_eq!(
+                out["clicksAfterByteOverflow"],
+                json!("0"),
+                "{mode}: byte overflow must perform zero partial dispatch: {out}"
+            );
+            assert_eq!(
+                out["exactClicks"],
+                json!("254"),
+                "{mode}: exact 256-entry queue (2 inputs + 254 clicks) must all replay in order: {out}"
+            );
+            assert_eq!(
+                out["exactLogPrefix"],
+                json!("|first|second|second"),
+                "{mode}: causal order MUST preserve click#1 seeing 'first' before input 'second': {out}"
+            );
+            assert_eq!(out["exactStats"]["hydrated"], json!(true), "{mode}");
+            assert_eq!(
+                api_hits.load(Ordering::SeqCst),
+                0,
+                "{mode}: replayed query must never refetch on overflow or approval"
+            );
+
+            assert_eq!(f4_out["cbCalledA00"], json!(0), "{mode}: {f4_out}");
+            assert!(
+                f4_out["a00Err"].as_str().unwrap_or("").contains("a00"),
+                "{mode}: non-canonical a00 must be rejected: {f4_out}"
+            );
+            assert_eq!(f4_out["cbCalledBogus"], json!(0), "{mode}: {f4_out}");
+            assert!(
+                f4_out["bogusErr"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("bogus_tag"),
+                "{mode}: unknown tag with matching prefix must be rejected: {f4_out}"
+            );
+            assert_eq!(
+                f4_out["unrelatedOk"],
+                json!(true),
+                "{mode}: unrelated root's scripts must be ignored: {f4_out}"
+            );
+        }
+
+        // 5. Finding 4 per-actor tx_id consistency check:
+        //    - Reject inconsistent tx_id within one relay_batch
+        //    - Accept two independent writers with equal local tx_id: 1 across relay_batch 1 and 2!
+        let mut tw_bundle = compile_wasm(
+            two_writer_source,
+            &two_writer_policy,
+            Profile::Legacy,
+            &WasmEmitOptions {
+                enable_ssr: true,
+                per_actor_isolation: true,
+                ..WasmEmitOptions::default()
+            },
+        )
+        .unwrap();
+        attach_validated_wasm_runtimes(&mut tw_bundle);
+        let tw_ssr = Arc::new(SsrBundle::from_wasm_bundle(&tw_bundle).unwrap());
+        let mut tw_html = Vec::new();
+        let mut tw_actor = InProcessActorEngine::new();
+        let mut tw_broker = InProcessBrokerEngine::new();
+        let _ = stream_page(
+            &tw_ssr,
+            &SsrRequest::new("/", "").with_page_options(SsrPageOptions {
+                autostart: false,
+                ..SsrPageOptions::default()
+            }),
+            &mut tw_actor,
+            &mut tw_broker,
+            Arc::new(OkPingTransport),
+            &mut tw_html,
+        )?;
+        let tw_listener = TcpListener::bind(("127.0.0.1", 0))?;
+        let tw_port = tw_listener.local_addr()?.port();
+        let tw_stop = Arc::new(AtomicBool::new(false));
+        let tw_stop_bg = Arc::clone(&tw_stop);
+        let tw_bundle_bg = Arc::clone(&tw_ssr);
+        let tw_html_bg = Arc::new(tw_html);
+        thread::spawn(move || {
+            for stream in tw_listener.incoming() {
+                if tw_stop_bg.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Ok(mut stream) = stream else { break };
+                let b = Arc::clone(&tw_bundle_bg);
+                let h = Arc::clone(&tw_html_bg);
+                thread::spawn(move || {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    let mut head = Vec::new();
+                    let mut buf = [0u8; 1024];
+                    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                        let Ok(n) = stream.read(&mut buf) else { return };
+                        if n == 0 {
+                            return;
+                        }
+                        head.extend_from_slice(&buf[..n]);
+                    }
+                    let req_str = String::from_utf8_lossy(&head);
+                    let path = req_str
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let (status, mime, body): (&str, &str, Vec<u8>) = if path == "/" {
+                        ("200 OK", "text/html; charset=utf-8", (*h).clone())
+                    } else if path == "/dom-shell.mjs" {
+                        (
+                            "200 OK",
+                            "text/javascript; charset=utf-8",
+                            b.dom_shell_mjs.as_bytes().to_vec(),
+                        )
+                    } else if path == "/stream-swap.mjs" {
+                        (
+                            "200 OK",
+                            "text/javascript; charset=utf-8",
+                            b.stream_swap_mjs
+                                .as_deref()
+                                .unwrap_or("")
+                                .as_bytes()
+                                .to_vec(),
+                        )
+                    } else if path == "/app.css" {
+                        (
+                            "200 OK",
+                            "text/css; charset=utf-8",
+                            b.app_css.as_bytes().to_vec(),
+                        )
+                    } else if path == "/manifest.json" {
+                        (
+                            "200 OK",
+                            "application/json; charset=utf-8",
+                            b.manifest_json.as_bytes().to_vec(),
+                        )
+                    } else if let Some(name) = path.strip_prefix('/')
+                        && let Some(bytes) = b.wasm_files.get(name)
+                    {
+                        ("200 OK", "application/wasm", bytes.clone())
+                    } else if let Some(name) = path.strip_prefix('/')
+                        && let Some(asset) = b.assets.get(name)
+                    {
+                        ("200 OK", asset.mime.as_str(), asset.bytes.clone())
+                    } else {
+                        ("404 Not Found", "text/plain", b"Not found".to_vec())
+                    };
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nContent-Security-Policy: {}\r\nConnection: close\r\n\r\n",
+                        body.len(),
+                        b.csp
+                    );
+                    let _ = stream.write_all(&body);
+                });
+            }
+        });
+
+        cdp.call(
+            "Page.navigate",
+            json!({ "url": format!("http://127.0.0.1:{tw_port}/") }),
+        )?;
+        wait_until(
+            &mut cdp,
+            "document.readyState === 'complete' && Boolean(document.querySelector('#app .rd'))",
+            "two-writer page load",
+        )?;
+        let tx_out = cdp.eval_promise(
+            r#"(async () => {
+                const mod = await import('/dom-shell.mjs');
+                const root = document.getElementById('app');
+                const dp = (root.dataset && root.dataset.wodgetDomPrefix) || '';
+                // Clear SSR-emitted replay scripts so a0 & a1 are omitted (sparse history) and a2 is controlled by this test.
+                for (const el of document.querySelectorAll('script[data-wodget-replay]')) el.remove();
+
+                // A. Inconsistent tx_id within ONE relay_batch -> MUST reject BEFORE confirmReplay!
+                const bad = document.createElement('script');
+                bad.type = 'application/wodget-replay+json';
+                bad.setAttribute('data-wodget-replay', 'a2');
+                if (dp) bad.setAttribute('data-wodget-prefix', dp);
+                bad.textContent = JSON.stringify({
+                    schema_version: 1,
+                    actor_idx: 2,
+                    actor_name: 'reader',
+                    store_updates: [
+                        { kind: 'store_update', store: 'Shared', field: 'a', relay_seq: 1, value_json: '"x"', tx_id: 1, relay_batch: 1 },
+                        { kind: 'store_update', store: 'Shared', field: 'b', relay_seq: 2, value_json: '"y"', tx_id: 2, relay_batch: 1 },
+                    ],
+                    store_revisions: { 'Shared.a': 1, 'Shared.b': 2 },
+                    entries: [],
+                });
+                document.body.appendChild(bad);
+                let badCb = 0;
+                let badErr = null;
+                try {
+                    const hBad = await mod.mount(root, {
+                        config: './manifest.json',
+                        confirmReplay: () => { badCb += 1; return true; },
+                    });
+                    hBad.unmount();
+                } catch (e) {
+                    badErr = String(e && e.message || e);
+                }
+                bad.remove();
+
+                // B. Two independent writers with equal local tx_id=1 across distinct relay_batch=1 and relay_batch=2
+                //    + sparse actor histories (a0 and a1 omitted!) -> MUST SUCCEED!
+                root.querySelector('.rd').textContent = 'w1:w2';
+                const good = document.createElement('script');
+                good.type = 'application/wodget-replay+json';
+                good.setAttribute('data-wodget-replay', 'a2');
+                if (dp) good.setAttribute('data-wodget-prefix', dp);
+                good.textContent = JSON.stringify({
+                    schema_version: 1,
+                    actor_idx: 2,
+                    actor_name: 'reader',
+                    store_updates: [
+                        { kind: 'store_update', store: 'Shared', field: 'a', relay_seq: 1, value_json: '"w1"', tx_id: 1, relay_batch: 1 },
+                        { kind: 'store_update', store: 'Shared', field: 'b', relay_seq: 2, value_json: '"w2"', tx_id: 1, relay_batch: 2 },
+                    ],
+                    store_revisions: { 'Shared.a': 1, 'Shared.b': 2 },
+                    entries: [],
+                });
+                document.body.appendChild(good);
+                let goodReceiptLen = 0;
+                const h = await mod.mount(root, {
+                    config: './manifest.json',
+                    confirmReplay: (r) => { goodReceiptLen = r.consumed.length; return true; },
+                });
+                const rdText = root.querySelector('.rd')?.textContent;
+                const hydrated = h.getStats().hydrated;
+                h.unmount();
+                good.remove();
+                return { badCb, badErr, goodReceiptLen, rdText, hydrated };
+            })()"#,
+        )?;
+        tw_stop.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(("127.0.0.1", tw_port));
+
+        assert_eq!(tx_out["badCb"], json!(0), "{tx_out}");
+        assert!(
+            tx_out["badErr"]
+                .as_str()
+                .unwrap_or("")
+                .contains("inconsistent tx_id within relay_batch"),
+            "inconsistent tx_id inside one relay_batch must fail closed: {tx_out}"
+        );
+        assert_eq!(tx_out["goodReceiptLen"], json!(2), "{tx_out}");
+        assert_eq!(tx_out["rdText"], json!("w1:w2"), "{tx_out}");
+        assert_eq!(tx_out["hydrated"], json!(true), "{tx_out}");
+
+        Ok(())
+    })();
+
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = fs::remove_dir_all(&work_dir);
+
+    if let Err(err) = res {
+        panic!("Finding 3 & 4 Chromium test failed: {err}");
+    }
+}
