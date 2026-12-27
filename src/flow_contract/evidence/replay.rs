@@ -632,6 +632,25 @@ fn rules(e: &Evidence, contract: &Contract, out: &mut Replay) -> Result<()> {
                     "capability sink mapping",
                 )?;
             }
+            Endpoint::CapabilityOccurrence { capability } => {
+                let expected: Vec<_> = e
+                    .places
+                    .iter()
+                    .filter_map(|p| match &p.location {
+                        Location::RequestOccurrence { capability: c, .. } if c == capability => {
+                            Some(Probe {
+                                node: p.node,
+                                path: vec![],
+                            })
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                ensure(
+                    r.probes == expected && r.seeds.is_empty() && !r.unseen,
+                    "capability occurrence sink mapping",
+                )?;
+            }
             _ => {} // outside initial formal application scope, still replay queries
         }
     }
@@ -757,10 +776,16 @@ fn rules(e: &Evidence, contract: &Contract, out: &mut Replay) -> Result<()> {
                         && rule.allow.as_deref() == Some(expected.allow),
                     "restriction rule identity",
                 )?;
+                #[derive(Default)]
+                struct ReplayCapAllowance {
+                    whole: bool,
+                    occurrence: bool,
+                    has_fields: bool,
+                }
                 let from = selected(&rule.from)?;
                 let mut sink_unresolved = false;
                 let mut allowed_effects = BTreeSet::new();
-                let mut allowed_caps: BTreeSet<&str> = BTreeSet::new();
+                let mut allowed_caps: BTreeMap<&str, ReplayCapAllowance> = BTreeMap::new();
                 let mut explicit_effect_caps = BTreeSet::new();
                 for sink_id in expected.allow {
                     if selected(sink_id)?.unresolved.is_some() {
@@ -770,11 +795,29 @@ fn rules(e: &Evidence, contract: &Contract, out: &mut Replay) -> Result<()> {
                         Some(Endpoint::HostEffect { effect }) => {
                             allowed_effects.insert(*effect);
                         }
-                        Some(
-                            Endpoint::CapabilityArgument { capability, .. }
-                            | Endpoint::CapabilityOccurrence { capability },
-                        ) => {
-                            allowed_caps.insert(capability.as_str());
+                        Some(Endpoint::CapabilityArgument {
+                            capability,
+                            field_path,
+                        }) => {
+                            let entry = allowed_caps.entry(capability.as_str()).or_default();
+                            if field_path.is_empty() {
+                                entry.whole = true;
+                                entry.occurrence = true;
+                            } else {
+                                entry.has_fields = true;
+                            }
+                            if let Some(CapabilityEffect::Selectable { effect, .. }) =
+                                cap_map.get(capability.as_str())
+                                && let Some(parsed) = HostEffect::parse(effect)
+                            {
+                                explicit_effect_caps.insert(parsed);
+                            }
+                        }
+                        Some(Endpoint::CapabilityOccurrence { capability }) => {
+                            allowed_caps
+                                .entry(capability.as_str())
+                                .or_default()
+                                .occurrence = true;
                             if let Some(CapabilityEffect::Selectable { effect, .. }) =
                                 cap_map.get(capability.as_str())
                                 && let Some(parsed) = HostEffect::parse(effect)
@@ -802,8 +845,8 @@ fn rules(e: &Evidence, contract: &Contract, out: &mut Replay) -> Result<()> {
                     )?;
                     checked_expansions += 1;
                     // Independently confirm every disallowed outward capability request,
-                    // host effect, and direct host effect place in the lowered graph is
-                    // covered by the recorded forbidden probes without duplicates.
+                    // occurrence, payload, host effect, and direct host effect place in
+                    // the lowered graph is covered by the recorded forbidden probes.
                     let mut probe_set: BTreeSet<&Probe> = BTreeSet::new();
                     for probe in &exp.forbidden_probes {
                         ensure(
@@ -811,29 +854,64 @@ fn rules(e: &Evidence, contract: &Contract, out: &mut Replay) -> Result<()> {
                             "duplicate probe in restriction expansion",
                         )?;
                     }
+                    let is_outward = |capability: &str| -> Result<bool> {
+                        let cls = cap_map
+                            .get(capability)
+                            .ok_or("missing capability classification for request place")?;
+                        Ok(match cls {
+                            CapabilityEffect::NoOutwardEffect { .. } => false,
+                            CapabilityEffect::Selectable { effect, .. }
+                                if HostEffect::parse(effect)
+                                    .is_some_and(|eff| allowed_effects.contains(&eff)) =>
+                            {
+                                false
+                            }
+                            CapabilityEffect::Outward | CapabilityEffect::Selectable { .. } => true,
+                        })
+                    };
                     for place in &e.places {
                         match &place.location {
                             Location::Request { capability, .. } => {
-                                let cls = cap_map
-                                    .get(capability.as_str())
-                                    .ok_or("missing capability classification for request place")?;
-                                match cls {
-                                    CapabilityEffect::NoOutwardEffect { .. } => {}
-                                    CapabilityEffect::Selectable { effect, .. }
-                                        if HostEffect::parse(effect)
-                                            .is_some_and(|eff| allowed_effects.contains(&eff)) => {}
-                                    CapabilityEffect::Outward
-                                    | CapabilityEffect::Selectable { .. } => {
-                                        if !allowed_caps.contains(capability.as_str()) {
-                                            ensure(
-                                                probe_set.contains(&Probe {
-                                                    node: place.node,
-                                                    path: vec![],
-                                                }),
-                                                "restriction expansion omitted a disallowed outward capability",
-                                            )?;
-                                        }
-                                    }
+                                if is_outward(capability)?
+                                    && !allowed_caps.contains_key(capability.as_str())
+                                {
+                                    ensure(
+                                        probe_set.contains(&Probe {
+                                            node: place.node,
+                                            path: vec![],
+                                        }),
+                                        "restriction expansion omitted a disallowed outward capability",
+                                    )?;
+                                }
+                            }
+                            Location::RequestOccurrence { capability, .. } => {
+                                if is_outward(capability)?
+                                    && let Some(allowance) = allowed_caps.get(capability.as_str())
+                                    && !allowance.whole
+                                    && !allowance.occurrence
+                                {
+                                    ensure(
+                                        probe_set.contains(&Probe {
+                                            node: place.node,
+                                            path: vec![],
+                                        }),
+                                        "restriction expansion omitted a disallowed capability occurrence",
+                                    )?;
+                                }
+                            }
+                            Location::RequestPayload { capability, .. } => {
+                                if is_outward(capability)?
+                                    && let Some(allowance) = allowed_caps.get(capability.as_str())
+                                    && !allowance.whole
+                                    && !allowance.has_fields
+                                {
+                                    ensure(
+                                        probe_set.contains(&Probe {
+                                            node: place.node,
+                                            path: vec![],
+                                        }),
+                                        "restriction expansion omitted a disallowed capability payload",
+                                    )?;
                                 }
                             }
                             Location::Effect { effect } => {
@@ -1060,19 +1138,46 @@ pub fn replay(bytes: &[u8], expected_build: &str) -> Result<Replay> {
             _ => None,
         })
         .collect();
+    let request_nodes: BTreeMap<(&str, &str), usize> = e
+        .places
+        .iter()
+        .filter_map(|p| match &p.location {
+            Location::Request { actor, capability } => {
+                Some(((actor.as_str(), capability.as_str()), p.node))
+            }
+            _ => None,
+        })
+        .collect();
     for p in &e.places {
-        if let Location::DirectEffect { effect } = &p.location {
-            let total = effect_nodes
-                .get(effect.as_str())
-                .copied()
-                .ok_or("direct effect place missing matching host effect place")?;
-            ensure(
-                graph
-                    .edges
-                    .iter()
-                    .any(|edge| edge.from == p.node && edge.to == total),
-                "direct effect place missing edge to host effect",
-            )?;
+        match &p.location {
+            Location::DirectEffect { effect } => {
+                let total = effect_nodes
+                    .get(effect.as_str())
+                    .copied()
+                    .ok_or("direct effect place missing matching host effect place")?;
+                ensure(
+                    graph
+                        .edges
+                        .iter()
+                        .any(|edge| edge.from == p.node && edge.to == total),
+                    "direct effect place missing edge to host effect",
+                )?;
+            }
+            Location::RequestPayload { actor, capability }
+            | Location::RequestOccurrence { actor, capability } => {
+                let total = request_nodes
+                    .get(&(actor.as_str(), capability.as_str()))
+                    .copied()
+                    .ok_or("request sub-place missing matching request place")?;
+                ensure(
+                    graph
+                        .edges
+                        .iter()
+                        .any(|edge| edge.from == p.node && edge.to == total),
+                    "request sub-place missing edge to request place",
+                )?;
+            }
+            _ => {}
         }
     }
     let mut cap_names = BTreeSet::new();

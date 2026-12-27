@@ -33,7 +33,7 @@ use super::sites::Sites;
 use super::verified_bridge::{Arrival, CheckedVerdict, RuleAsk};
 use super::vocabulary::{
     AdapterEffect, Code, ContractStatus, DependencyKind, HostEffect, LifecyclePort, OperationKind,
-    PortRole, RuleStatus, UnresolvedReason, host_adapter_effect, operation_kind,
+    PortRole, RuleStatus, UnresolvedReason, host_adapter_effect, operation_kind, port_role,
 };
 use crate::ast::{self, Span, Type};
 use crate::check::Policy;
@@ -830,13 +830,39 @@ impl<'a> Resolver<'a> {
 
     /// Computes the deterministic complement of `allowed` field paths within
     /// `root_ty`, failing closed on any untraversable or unknown schema node.
-    fn complement_paths(&self, root_ty: usize, allowed: &[&[Segment]]) -> Vec<Vec<Segment>> {
+    ///
+    /// Returns `(is_list_structure, path_segs, diagnostic_endpoint)`:
+    /// - At `Option` and `Union` containers whose container path is not itself
+    ///   allowed, emits a disjoint same-kind structural probe (`Variant("none")`
+    ///   or `Variant("$union_tag")`) on `RequestPayload` so option presence and
+    ///   union discriminant choice remain forbidden even when every inner
+    ///   payload/variant is allowed.
+    /// - At `List` containers whose container path is not itself allowed, emits
+    ///   a `RequestListStructure` probe (`is_list_structure = true`) at `prefix`
+    ///   so list cardinality / conditional filtering remains forbidden while
+    ///   fixed-length element flows (`[Each]`) are dropped by `Step::Whole`.
+    fn complement_paths(
+        &self,
+        capability: &str,
+        root_ty: usize,
+        allowed: &[&[Segment]],
+    ) -> Vec<(bool, Vec<Seg>, Endpoint)> {
+        fn to_segs(path: &[Segment]) -> Vec<Seg> {
+            path.iter()
+                .map(|seg| match seg {
+                    Segment::Field(name) => Seg::Field(name.clone()),
+                    Segment::Each => Seg::Each,
+                    Segment::Variant(name) => Seg::Variant(name.clone()),
+                })
+                .collect()
+        }
         fn rec(
             resolver: &Resolver<'_>,
+            capability: &str,
             ty_id: usize,
             prefix: &mut Vec<Segment>,
             allowed: &[&[Segment]],
-            out: &mut Vec<Vec<Segment>>,
+            out: &mut Vec<(bool, Vec<Seg>, Endpoint)>,
         ) {
             use flow_lower_checked::resolve::CoreType;
             if allowed.iter().any(|p| prefix.starts_with(p)) {
@@ -846,77 +872,207 @@ impl<'a> Resolver<'a> {
                 .iter()
                 .any(|p| p.len() > prefix.len() && p.starts_with(prefix));
             if !has_deeper {
-                out.push(prefix.clone());
+                out.push((
+                    false,
+                    to_segs(prefix),
+                    Endpoint::CapabilityArgument {
+                        capability: capability.to_owned(),
+                        field_path: prefix.clone(),
+                    },
+                ));
                 return;
             }
             let Some(ty) = resolver.type_table.types.get(ty_id) else {
-                out.push(prefix.clone());
+                out.push((
+                    false,
+                    to_segs(prefix),
+                    Endpoint::CapabilityArgument {
+                        capability: capability.to_owned(),
+                        field_path: prefix.clone(),
+                    },
+                ));
                 return;
             };
             match ty {
                 CoreType::Record(fields) => {
                     if fields.is_empty() {
-                        out.push(prefix.clone());
+                        out.push((
+                            false,
+                            to_segs(prefix),
+                            Endpoint::CapabilityArgument {
+                                capability: capability.to_owned(),
+                                field_path: prefix.clone(),
+                            },
+                        ));
                         return;
                     }
                     for &(fid, field_ty) in fields {
                         let Some(name) = resolver.id_to_seg_name.get(fid) else {
-                            out.push(prefix.clone());
+                            out.push((
+                                false,
+                                to_segs(prefix),
+                                Endpoint::CapabilityArgument {
+                                    capability: capability.to_owned(),
+                                    field_path: prefix.clone(),
+                                },
+                            ));
                             return;
                         };
                         prefix.push(Segment::Field(name.clone()));
-                        rec(resolver, field_ty, prefix, allowed, out);
+                        rec(resolver, capability, field_ty, prefix, allowed, out);
                         prefix.pop();
                     }
                 }
                 CoreType::Union(variants) => {
                     if variants.is_empty() {
-                        out.push(prefix.clone());
+                        out.push((
+                            false,
+                            to_segs(prefix),
+                            Endpoint::CapabilityArgument {
+                                capability: capability.to_owned(),
+                                field_path: prefix.clone(),
+                            },
+                        ));
                         return;
                     }
+                    // Guard union discriminant choice whenever the union itself
+                    // is not allowed, even if every variant payload is allowed.
+                    // Uses `Seg::Variant("$union_tag")` (same kind as real
+                    // variants, distinct name) so `flow-kernel-checked`'s
+                    // `compatible` treats it as disjoint from every concrete
+                    // variant payload while matching whole-union facts at `prefix`.
+                    let mut tag_probe = to_segs(prefix);
+                    tag_probe.push(Seg::Variant("$union_tag".to_owned()));
+                    out.push((
+                        false,
+                        tag_probe,
+                        Endpoint::CapabilityArgument {
+                            capability: capability.to_owned(),
+                            field_path: prefix.clone(),
+                        },
+                    ));
                     for &(vid, payload_ty) in variants {
                         let Some(name) = resolver.id_to_seg_name.get(vid) else {
-                            out.push(prefix.clone());
+                            out.push((
+                                false,
+                                to_segs(prefix),
+                                Endpoint::CapabilityArgument {
+                                    capability: capability.to_owned(),
+                                    field_path: prefix.clone(),
+                                },
+                            ));
                             return;
                         };
                         prefix.push(Segment::Variant(name.clone()));
-                        rec(resolver, payload_ty, prefix, allowed, out);
+                        rec(resolver, capability, payload_ty, prefix, allowed, out);
                         prefix.pop();
                     }
                 }
                 CoreType::Option(inner_ty) => {
+                    // Guard option presence (`some` vs `null`) whenever the
+                    // option itself is not allowed.
+                    let mut none_probe = to_segs(prefix);
+                    none_probe.push(Seg::Variant("none".to_owned()));
+                    out.push((
+                        false,
+                        none_probe,
+                        Endpoint::CapabilityArgument {
+                            capability: capability.to_owned(),
+                            field_path: prefix.clone(),
+                        },
+                    ));
                     prefix.push(Segment::Variant("some".to_owned()));
-                    rec(resolver, *inner_ty, prefix, allowed, out);
+                    rec(resolver, capability, *inner_ty, prefix, allowed, out);
                     prefix.pop();
                 }
                 CoreType::List(elem_ty) => {
+                    // Guard list cardinality / conditional filtering via the
+                    // `Step::Whole`-projected `RequestListStructure` place.
+                    out.push((
+                        true,
+                        to_segs(prefix),
+                        Endpoint::CapabilityArgument {
+                            capability: capability.to_owned(),
+                            field_path: prefix.clone(),
+                        },
+                    ));
                     prefix.push(Segment::Each);
-                    rec(resolver, *elem_ty, prefix, allowed, out);
+                    rec(resolver, capability, *elem_ty, prefix, allowed, out);
                     prefix.pop();
                 }
                 CoreType::Prim => {
-                    out.push(prefix.clone());
+                    out.push((
+                        false,
+                        to_segs(prefix),
+                        Endpoint::CapabilityArgument {
+                            capability: capability.to_owned(),
+                            field_path: prefix.clone(),
+                        },
+                    ));
                 }
             }
         }
         let mut out = Vec::new();
         let mut prefix = Vec::new();
-        rec(self, root_ty, &mut prefix, allowed, &mut out);
-        out.sort();
-        out.dedup();
+        rec(self, capability, root_ty, &mut prefix, allowed, &mut out);
+        out.sort_by(|left, right| left.0.cmp(&right.0).then(left.1.cmp(&right.1)));
+        out.dedup_by(|left, right| left.0 == right.0 && left.1 == right.1);
         out
+    }
+
+    fn payload_nodes(&self, capability: &str) -> Vec<NodeId> {
+        self.lowered
+            .places
+            .iter()
+            .filter_map(|(place, &node)| match place {
+                Place::RequestPayload { capability: c, .. } if c == capability => Some(node),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn list_structure_nodes(&self, capability: &str) -> Vec<NodeId> {
+        self.lowered
+            .places
+            .iter()
+            .filter_map(|(place, &node)| match place {
+                Place::RequestListStructure { capability: c, .. } if c == capability => Some(node),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn occurrence_nodes(&self, capability: &str) -> Vec<NodeId> {
+        self.lowered
+            .places
+            .iter()
+            .filter_map(|(place, &node)| match place {
+                Place::RequestOccurrence { capability: c, .. } if c == capability => Some(node),
+                _ => None,
+            })
+            .collect()
     }
 
     /// Lowers one resolved `allow_only` restriction into the complement set of
     /// forbidden sink probes `(NodeId, Vec<Seg>)` and parallel sink endpoint
     /// descriptions over the program's closed outward-sink universe.
+    ///
+    /// Monotonicity invariant: for any well-formed allow sets `A ⊆ B`,
+    /// `Permitted(A) ⊆ Permitted(B)` (equivalently `Forbidden(B) ⊆ Forbidden(A)`).
     fn expand_allow_only(
         &mut self,
         contract: &Contract,
         allow: &[String],
     ) -> Result<ExpandedAllowOnly, Diagnostic> {
+        #[derive(Default)]
+        struct CapAllowance<'a> {
+            whole: bool,
+            occurrence: bool,
+            field_paths: Vec<&'a [Segment]>,
+        }
+
         let mut allowed_effects: BTreeSet<HostEffect> = BTreeSet::new();
-        let mut allowed_caps: BTreeMap<&str, Vec<&[Segment]>> = BTreeMap::new();
+        let mut allowed_caps: BTreeMap<&str, CapAllowance<'_>> = BTreeMap::new();
         let mut explicit_effect_caps: BTreeSet<HostEffect> = BTreeSet::new();
         for sink_id in allow {
             let Some(node) = contract.node(sink_id) else {
@@ -932,10 +1088,13 @@ impl<'a> Resolver<'a> {
                     capability,
                     field_path,
                 } => {
-                    allowed_caps
-                        .entry(capability.as_str())
-                        .or_default()
-                        .push(field_path.as_slice());
+                    let entry = allowed_caps.entry(capability.as_str()).or_default();
+                    if field_path.is_empty() {
+                        entry.whole = true;
+                        entry.occurrence = true;
+                    } else {
+                        entry.field_paths.push(field_path.as_slice());
+                    }
                     if let Some(adapter) = self.host_adapter(capability)
                         && let AdapterEffect::Selectable(effect) = host_adapter_effect(adapter)
                     {
@@ -946,7 +1105,7 @@ impl<'a> Resolver<'a> {
                     allowed_caps
                         .entry(capability.as_str())
                         .or_default()
-                        .push(&[]);
+                        .occurrence = true;
                     if let Some(adapter) = self.host_adapter(capability)
                         && let AdapterEffect::Selectable(effect) = host_adapter_effect(adapter)
                     {
@@ -968,6 +1127,16 @@ impl<'a> Resolver<'a> {
             .map(|(&name, &decl)| (name.to_owned(), decl))
             .collect();
 
+        let mut seen: BTreeSet<(NodeId, Vec<Seg>)> = BTreeSet::new();
+        let mut probes: Vec<(NodeId, Vec<Seg>)> = Vec::new();
+        let mut endpoints: Vec<Endpoint> = Vec::new();
+        let mut push_probe = |probe: (NodeId, Vec<Seg>), endpoint: Endpoint| {
+            if seen.insert(probe.clone()) {
+                probes.push(probe);
+                endpoints.push(endpoint);
+            }
+        };
+
         let mut forbidden_endpoints: Vec<Endpoint> = Vec::new();
         for (cap_name, decl) in outward_caps {
             if let Some(adapter) = self.host_adapter(&cap_name)
@@ -983,15 +1152,45 @@ impl<'a> Resolver<'a> {
                         field_path: Vec::new(),
                     });
                 }
-                Some(paths) => {
-                    if paths.iter().any(|p| p.is_empty()) {
-                        continue;
-                    }
-                    for comp_path in self.complement_paths(decl.input_ty, paths) {
-                        forbidden_endpoints.push(Endpoint::CapabilityArgument {
+                Some(allowance) if allowance.whole => {}
+                Some(allowance) => {
+                    // Occurrence remains forbidden unless explicitly authorized
+                    // by whole-capability or `capability_occurrence`.
+                    if !allowance.occurrence {
+                        let occ_endpoint = Endpoint::CapabilityOccurrence {
                             capability: cap_name.clone(),
-                            field_path: comp_path,
-                        });
+                        };
+                        for node in self.occurrence_nodes(&cap_name) {
+                            push_probe((node, Vec::new()), occ_endpoint.clone());
+                        }
+                    }
+                    // Payload complement probes target `RequestPayload` directly
+                    // so authorized occurrence control never falsely triggers
+                    // payload violations, and unconditional conditional payload
+                    // computation on an allowed field never triggers occurrence.
+                    let payload_nodes = self.payload_nodes(&cap_name);
+                    if allowance.field_paths.is_empty() {
+                        let payload_endpoint = Endpoint::CapabilityArgument {
+                            capability: cap_name.clone(),
+                            field_path: Vec::new(),
+                        };
+                        for node in payload_nodes {
+                            push_probe((node, Vec::new()), payload_endpoint.clone());
+                        }
+                    } else {
+                        let list_nodes = self.list_structure_nodes(&cap_name);
+                        for (is_list_structure, comp_segs, comp_endpoint) in
+                            self.complement_paths(&cap_name, decl.input_ty, &allowance.field_paths)
+                        {
+                            let target_nodes = if is_list_structure {
+                                &list_nodes
+                            } else {
+                                &payload_nodes
+                            };
+                            for &node in target_nodes {
+                                push_probe((node, comp_segs.clone()), comp_endpoint.clone());
+                            }
+                        }
                     }
                 }
             }
@@ -1008,19 +1207,13 @@ impl<'a> Resolver<'a> {
             }
         }
 
-        let mut seen: BTreeSet<(NodeId, Vec<Seg>)> = BTreeSet::new();
-        let mut probes: Vec<(NodeId, Vec<Seg>)> = Vec::new();
-        let mut endpoints: Vec<Endpoint> = Vec::new();
         for endpoint in forbidden_endpoints {
             match self.resolve(&endpoint) {
                 Ok(Target::Sink {
                     probes: resolved_probes,
                 }) => {
                     for probe in resolved_probes {
-                        if seen.insert(probe.clone()) {
-                            probes.push(probe);
-                            endpoints.push(endpoint.clone());
-                        }
+                        push_probe(probe, endpoint.clone());
                     }
                 }
                 _ => {
@@ -1032,11 +1225,7 @@ impl<'a> Resolver<'a> {
         }
         for effect in direct_effect_probes {
             if let Some(&node) = self.lowered.places.get(&Place::DirectEffect(effect)) {
-                let probe = (node, Vec::new());
-                if seen.insert(probe.clone()) {
-                    probes.push(probe);
-                    endpoints.push(Endpoint::HostEffect { effect });
-                }
+                push_probe((node, Vec::new()), Endpoint::HostEffect { effect });
             }
         }
         Ok((probes, endpoints))
@@ -1366,10 +1555,20 @@ impl<'a> Resolver<'a> {
                 Ok(Target::Sink { probes })
             }
             Endpoint::CapabilityOccurrence { capability } => {
-                self.resolve(&Endpoint::CapabilityArgument {
-                    capability: capability.clone(),
-                    field_path: Vec::new(),
-                })
+                let decl = self
+                    .decl_index
+                    .get(capability.as_str())
+                    .copied()
+                    .ok_or(UnresolvedReason::UnknownCapability)?;
+                if port_role(decl.kind, LifecyclePort::Request) != PortRole::Sink {
+                    return Err(UnresolvedReason::PortNotOnOperationKind);
+                }
+                let probes = self
+                    .occurrence_nodes(capability)
+                    .into_iter()
+                    .map(|node| (node, Vec::new()))
+                    .collect();
+                Ok(Target::Sink { probes })
             }
             Endpoint::HostEffect { effect } => {
                 let effect_id = Self::checked_effect_id(*effect);
@@ -3758,13 +3957,23 @@ app "RecursiveSchemaFL03" {
                     }
                 }
             }
-            Endpoint::CapabilityOccurrence { capability } => resolve_uncached_direct(
-                resolver,
-                &Endpoint::CapabilityArgument {
-                    capability: capability.clone(),
-                    field_path: Vec::new(),
-                },
-            ),
+            Endpoint::CapabilityOccurrence { capability } => {
+                let decl = resolver
+                    .decl_index
+                    .get(capability.as_str())
+                    .copied()
+                    .ok_or(UnresolvedReason::UnknownCapability)?;
+                if port_role(decl.kind, LifecyclePort::Request) != PortRole::Sink {
+                    return Err(UnresolvedReason::PortNotOnOperationKind);
+                }
+                Ok(Target::Sink {
+                    probes: resolver
+                        .occurrence_nodes(capability)
+                        .into_iter()
+                        .map(|node| (node, Vec::new()))
+                        .collect(),
+                })
+            }
             Endpoint::HostEffect { effect } => {
                 let effect_id = Resolver::checked_effect_id(*effect);
                 match resolve_sink_endpoint(

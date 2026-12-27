@@ -104,6 +104,18 @@ enum InternedPlace {
         actor: Sym,
         capability: Sym,
     },
+    RequestPayload {
+        actor: Sym,
+        capability: Sym,
+    },
+    RequestListStructure {
+        actor: Sym,
+        capability: Sym,
+    },
+    RequestOccurrence {
+        actor: Sym,
+        capability: Sym,
+    },
     Port {
         actor: Sym,
         capability: Sym,
@@ -165,6 +177,18 @@ impl InternedPlace {
                 member,
             },
             Self::Request { actor, capability } => Place::Request {
+                actor: interner.resolve(actor).to_owned(),
+                capability: interner.resolve(capability).to_owned(),
+            },
+            Self::RequestPayload { actor, capability } => Place::RequestPayload {
+                actor: interner.resolve(actor).to_owned(),
+                capability: interner.resolve(capability).to_owned(),
+            },
+            Self::RequestListStructure { actor, capability } => Place::RequestListStructure {
+                actor: interner.resolve(actor).to_owned(),
+                capability: interner.resolve(capability).to_owned(),
+            },
+            Self::RequestOccurrence { actor, capability } => Place::RequestOccurrence {
                 actor: interner.resolve(actor).to_owned(),
                 capability: interner.resolve(capability).to_owned(),
             },
@@ -242,8 +266,29 @@ pub enum Place {
         owner: String,
         member: &'static str,
     },
-    /// Everything one actor delivers to one capability's request port.
+    /// Everything one actor delivers to one capability's request port (both
+    /// payload data and occurrence control).
     Request {
+        actor: String,
+        capability: String,
+    },
+    /// Payload data delivered by one actor to one capability's request port,
+    /// separate from invocation occurrence control (`RequestOccurrence`).
+    RequestPayload {
+        actor: String,
+        capability: String,
+    },
+    /// Whole-list structural facts (cardinality, filtering, conditional list
+    /// choice) projected via `Step::Whole` from `RequestPayload` at each list
+    /// path in the capability's input schema, separate from element payloads.
+    RequestListStructure {
+        actor: String,
+        capability: String,
+    },
+    /// Whether, when, and how many times one actor invokes one capability
+    /// (`pc`, branching, loops, cancellation, refresh/invalidation), separate
+    /// from payload values (`RequestPayload`).
+    RequestOccurrence {
         actor: String,
         capability: String,
     },
@@ -1227,6 +1272,146 @@ impl Lower<'_> {
         self.place(InternedPlace::Request { actor, capability })
     }
 
+    fn request_payload(&mut self, actor: &ir::Actor, capability: &str) -> NodeId {
+        let actor_sym = self.sym(&actor.name);
+        let cap_sym = self.sym(capability);
+        let key = InternedPlace::RequestPayload {
+            actor: actor_sym,
+            capability: cap_sym,
+        };
+        if let Some(&existing) = self.places.get(&key) {
+            return existing;
+        }
+        let payload = self.place(key);
+        let request = self.request(actor, capability);
+        self.edge(payload, request, Vec::new());
+        self.wire_list_structure_projections(actor_sym, cap_sym, capability, payload);
+        payload
+    }
+
+    fn wire_list_structure_projections(
+        &mut self,
+        actor_sym: Sym,
+        cap_sym: Sym,
+        capability: &str,
+        payload: NodeId,
+    ) {
+        let input_ty = if let Some(op) = self.policy.operations.get(capability) {
+            Some(&op.input)
+        } else if let Some(cap) = self.policy.capabilities.get(capability) {
+            self.policy
+                .data
+                .get(&cap.store)
+                .and_then(|s| s.fields.get(&cap.field))
+        } else {
+            None
+        };
+        let Some(input_ty) = input_ty else {
+            return;
+        };
+        let max_depth = crate::limits::flow_contract_path().min(11);
+        let mut paths: Vec<Vec<Seg>> = Vec::new();
+        let mut prefix: Vec<Seg> = Vec::new();
+        let mut visiting: BTreeSet<String> = BTreeSet::new();
+        fn collect_lists(
+            policy: &Policy,
+            ty: &Type,
+            prefix: &mut Vec<Seg>,
+            visiting: &mut BTreeSet<String>,
+            max_depth: usize,
+            out: &mut Vec<Vec<Seg>>,
+        ) {
+            if prefix.len() > max_depth || out.len() >= 256 {
+                return;
+            }
+            match ty {
+                Type::List(elem) => {
+                    out.push(prefix.clone());
+                    if prefix.len() < max_depth {
+                        prefix.push(Seg::Each);
+                        collect_lists(policy, elem, prefix, visiting, max_depth, out);
+                        prefix.pop();
+                    }
+                }
+                Type::Option(inner) => {
+                    if prefix.len() < max_depth {
+                        prefix.push(variant("some"));
+                        collect_lists(policy, inner, prefix, visiting, max_depth, out);
+                        prefix.pop();
+                    }
+                }
+                Type::Record(name) => {
+                    if !visiting.insert(name.clone()) {
+                        return;
+                    }
+                    if let Some(variants) = policy.unions.get(name) {
+                        if prefix.len() < max_depth {
+                            for (vname, payload_ty) in variants {
+                                if let Some(pty) = payload_ty {
+                                    prefix.push(variant(vname));
+                                    collect_lists(policy, pty, prefix, visiting, max_depth, out);
+                                    prefix.pop();
+                                }
+                            }
+                        }
+                    } else if let Some(fields) = policy.records.get(name)
+                        && prefix.len() < max_depth
+                    {
+                        for (fname, fty) in fields {
+                            prefix.push(field(fname));
+                            collect_lists(policy, fty, prefix, visiting, max_depth, out);
+                            prefix.pop();
+                        }
+                    }
+                    visiting.remove(name);
+                }
+                _ => {}
+            }
+        }
+        collect_lists(
+            self.policy,
+            input_ty,
+            &mut prefix,
+            &mut visiting,
+            max_depth,
+            &mut paths,
+        );
+        if paths.is_empty() {
+            return;
+        }
+        let structure = self.place(InternedPlace::RequestListStructure {
+            actor: actor_sym,
+            capability: cap_sym,
+        });
+        for path in paths {
+            let mut steps = Vec::with_capacity(path.len() * 2 + 1);
+            for seg in &path {
+                steps.push(Step::Select(seg.clone()));
+            }
+            steps.push(Step::Whole);
+            for seg in path.iter().rev() {
+                steps.push(Step::Wrap(seg.clone()));
+            }
+            self.edge(payload, structure, steps);
+        }
+    }
+
+    fn request_occurrence(&mut self, actor: &ir::Actor, capability: &str) -> NodeId {
+        let actor_sym = self.sym(&actor.name);
+        let cap_sym = self.sym(capability);
+        let key = InternedPlace::RequestOccurrence {
+            actor: actor_sym,
+            capability: cap_sym,
+        };
+        if let Some(&existing) = self.places.get(&key) {
+            return existing;
+        }
+        let occ = self.place(key);
+        let request = self.request(actor, capability);
+        self.edge(occ, request, Vec::new());
+        occ
+    }
+
     fn kind(&self, capability: &str) -> Option<OperationKind> {
         if let Some(operation) = self.policy.operations.get(capability) {
             Some(operation_kind(operation.kind))
@@ -1439,12 +1624,23 @@ impl Lower<'_> {
                 with(&value, &[step])
             }
             ExprKind::Record(fields) => {
-                let mut out = Val::new();
-                for (name, value) in fields {
-                    let value = self.eval(actor, env, value);
-                    out = join(out, with(&value, &[Step::Wrap(field(name))]));
+                if let Type::Record(type_name) = &expr.ty
+                    && self.policy.unions.contains_key(type_name)
+                    && fields.len() == 2
+                    && fields[0].0 == "tag"
+                    && fields[1].0 == "value"
+                    && let ExprKind::Literal(ast::Value::Text(variant_name)) = &fields[0].1.kind
+                {
+                    let value = self.eval(actor, env, &fields[1].1);
+                    with(&value, &[Step::Wrap(variant(variant_name))])
+                } else {
+                    let mut out = Val::new();
+                    for (name, value) in fields {
+                        let value = self.eval(actor, env, value);
+                        out = join(out, with(&value, &[Step::Wrap(field(name))]));
+                    }
+                    out
                 }
-                out
             }
             ExprKind::List(items) => {
                 let mut out = Val::new();
@@ -1760,9 +1956,11 @@ impl Lower<'_> {
             let cap_sym = self.sym(capability);
             self.loose.insert((actor_sym, cap_sym));
         }
+        let payload = self.request_payload(actor, capability);
+        let occurrence = self.request_occurrence(actor, capability);
         let request = self.request(actor, capability);
-        self.write(value, request, &[]);
-        self.write(pc, request, &[]);
+        self.write(value, payload, &[]);
+        self.write(pc, occurrence, &[]);
         request
     }
 
@@ -2037,8 +2235,9 @@ impl Lower<'_> {
                     inner.locals.insert(input_sym, held.clone());
                     inner.locals.insert(result_sym, held);
                     let decides = self.control(actor, &inner, predicate);
+                    let inv_pc = self.compact(join(pc.clone(), decides));
                     for target in targets {
-                        self.resource_request(actor, target, &decides, pc);
+                        self.resource_request(actor, target, &Val::new(), &inv_pc);
                     }
                     self.flushed(actor, action, pc);
                     awaited = true;
@@ -3703,10 +3902,12 @@ impl Lower<'_> {
                         HostEffect::ExternalOpen | HostEffect::RoutePublish
                     ))
                 ) {
-                    let to = self.request(actor, granted);
-                    self.edge(node, to, vec![Step::Flatten]);
+                    let payload = self.request_payload(actor, granted);
+                    let occ = self.request_occurrence(actor, granted);
+                    self.edge(node, payload, vec![Step::Flatten]);
+                    self.edge(node, occ, vec![Step::Flatten, Step::Control]);
                     for from in [covered, keys].into_iter().flatten() {
-                        self.edge(from, to, Vec::new());
+                        self.edge(from, occ, Vec::new());
                     }
                 }
             }
@@ -3756,9 +3957,9 @@ impl Lower<'_> {
                             return;
                         }
                         if invalidated.contains(&resource.operation) {
-                            let to = self.request(reader, &resource.operation);
+                            let occ = self.request_occurrence(reader, &resource.operation);
                             for from in &arrivals {
-                                self.edge(*from, to, vec![Step::Whole, Step::Control]);
+                                self.edge(*from, occ, vec![Step::Whole, Step::Control]);
                             }
                         }
                     }

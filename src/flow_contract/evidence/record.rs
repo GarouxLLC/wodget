@@ -69,6 +69,18 @@ fn location(p: &lower::Place) -> Location {
             actor: actor.clone(),
             capability: capability.clone(),
         },
+        P::RequestPayload { actor, capability } => Location::RequestPayload {
+            actor: actor.clone(),
+            capability: capability.clone(),
+        },
+        P::RequestListStructure { actor, capability } => Location::RequestListStructure {
+            actor: actor.clone(),
+            capability: capability.clone(),
+        },
+        P::RequestOccurrence { actor, capability } => Location::RequestOccurrence {
+            actor: actor.clone(),
+            capability: capability.clone(),
+        },
         P::Port {
             actor,
             capability,
@@ -169,6 +181,9 @@ impl Capture {
                     .saturating_add(owner.len())
                     .saturating_add(member.len()),
                 P::Request { actor, capability }
+                | P::RequestPayload { actor, capability }
+                | P::RequestListStructure { actor, capability }
+                | P::RequestOccurrence { actor, capability }
                 | P::Port {
                     actor, capability, ..
                 } => actor.len().saturating_add(capability.len()),

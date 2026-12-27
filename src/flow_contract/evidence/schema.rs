@@ -89,6 +89,18 @@ pub enum Location {
         actor: String,
         capability: String,
     },
+    RequestPayload {
+        actor: String,
+        capability: String,
+    },
+    RequestListStructure {
+        actor: String,
+        capability: String,
+    },
+    RequestOccurrence {
+        actor: String,
+        capability: String,
+    },
     Port {
         actor: String,
         capability: String,
