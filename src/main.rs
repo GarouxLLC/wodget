@@ -57,6 +57,20 @@ fn run_with_args(
     let flow_contract = contract_flags
         .first()
         .map(|flag| PathBuf::from(flag.trim_start_matches("--flow-contract=")));
+    if args
+        .iter()
+        .any(|a| a.starts_with("--require-flow-contract="))
+    {
+        return Err("--require-flow-contract does not accept a value".into());
+    }
+    let mut require_flow_contract = false;
+    while let Some(index) = args.iter().position(|a| a == "--require-flow-contract") {
+        if require_flow_contract {
+            return Err("--require-flow-contract must be supplied at most once".into());
+        }
+        args.remove(index);
+        require_flow_contract = true;
+    }
     let mut value_profile = None;
     while let Some(index) = args.iter().position(|s| s.starts_with("--value-profile=")) {
         if value_profile.is_some() {
@@ -340,13 +354,24 @@ fn run_with_args(
         return Err("--limit applies to compiler commands and limits".into());
     }
     // A contract is never accepted and then left unchecked.
-    if flow_contract.is_some()
-        && !args.first().is_some_and(|command| command == "check")
-        && !is_wasm_command
-    {
+    let supports_flow_contract = args
+        .first()
+        .is_some_and(|command| matches!(command.as_str(), "check" | "compile" | "compile-web"))
+        || is_wasm_command;
+    if flow_contract.is_some() && !supports_flow_contract {
         return Err(
-            "--flow-contract applies only to check, compile-wasm, compile-wasm-embed, and --target=wasm providers-compile".into(),
+            "--flow-contract applies only to check, compile, compile-web, compile-wasm, compile-wasm-embed, and --target=wasm providers-compile".into(),
         );
+    }
+    if require_flow_contract && !supports_flow_contract {
+        return Err(
+            "--require-flow-contract applies only to check, compile, compile-web, compile-wasm, compile-wasm-embed, and --target=wasm providers-compile".into(),
+        );
+    }
+    if require_flow_contract && flow_contract.is_none() {
+        let diagnostic = wodget::flow_contract::require_contract(None)
+            .expect_err("missing required flow contract");
+        return Err(diagnostic.to_string().into());
     }
     match args.as_slice() {
         [command, source, policy, package, approval, out]
@@ -359,7 +384,7 @@ fn run_with_args(
             let approval = admission::parse_policy(&files::read(std::path::Path::new(approval))?).map_err(error)?;
             let neutral_plans = load_neutral_plans(&provider_plans)?;
             let linked = source_files::load(std::path::Path::new(source), project_root.as_deref())?;
-            let parsed_contract = load_flow_contract(flow_contract)?;
+            let parsed_contract = load_flow_contract(flow_contract, require_flow_contract)?;
             let contract_opts = parsed_contract
                 .as_ref()
                 .map(wodget::check::ContractOptions::new);
@@ -484,8 +509,7 @@ fn run_with_args(
                 println!("Admitted program; {}.",contract_status(checked.flow_contract_identity(),checked.flow_contract()));
                 return Ok(());
             };
-            use wodget::flow_contract::Contract;
-            let contract=Contract::from_boundary(Some(&fs::read_to_string(path)?)).map_err(|error| error.to_string())?;
+            let contract=load_flow_contract(Some(path), require_flow_contract)?.expect("contract loaded");
             let checked=match linked.check_profile_with_contract(&policy,profile,wodget::check::ContractOptions::new(&contract)) {
                 Ok(checked) => checked,
                 Err(failure) => {
@@ -553,7 +577,7 @@ fn run_with_args(
                 let neutral_plans = load_neutral_plans(&provider_plans)?;
                 let linked =
                     source_files::load(std::path::Path::new(source), project_root.as_deref())?;
-                let parsed_contract = load_flow_contract(flow_contract)?;
+                let parsed_contract = load_flow_contract(flow_contract, require_flow_contract)?;
                 let contract_opts = parsed_contract
                     .as_ref()
                     .map(wodget::check::ContractOptions::new);
@@ -575,7 +599,7 @@ fn run_with_args(
                 let policy = Policy::from_json(&fs::read_to_string(policy)?)?;
                 let linked =
                     source_files::load(std::path::Path::new(source), project_root.as_deref())?;
-                let parsed_contract = load_flow_contract(flow_contract)?;
+                let parsed_contract = load_flow_contract(flow_contract, require_flow_contract)?;
                 let contract_opts = parsed_contract
                     .as_ref()
                     .map(wodget::check::ContractOptions::new);
@@ -612,11 +636,37 @@ fn run_with_args(
         }
         [command, source, policy, out] if command == "compile" || command == "compile-web" => {
             let policy=Policy::from_json(&fs::read_to_string(policy)?)?;
-            let linked=source_files::load(std::path::Path::new(source),project_root.as_deref())?;let artifacts=linked.compile_profile_at(&policy,command=="compile",profile, &application_base)?;
-            artifacts.write_to(&PathBuf::from(out))?;
-            for warning in artifacts.warnings { println!("warning: {warning}"); }
-            // These commands read no flow contract, so they check the empty one.
-            println!("Compiled HTML/CSS/JS + SES + AST + typed IR into {out}; flow contract {}: {}. No flow rule was checked",wodget::flow_contract::Contract::empty().identity(),wodget::flow_contract::ContractStatus::NotRequested.name());
+            let linked=source_files::load(std::path::Path::new(source),project_root.as_deref())?;
+            if let Some(contract) = load_flow_contract(flow_contract, require_flow_contract)? {
+                let artifacts = linked
+                    .compile_profile_at_with_contract(
+                        &policy,
+                        command == "compile",
+                        profile,
+                        &application_base,
+                        wodget::check::ContractOptions::new(&contract),
+                    )
+                    .map_err(report_contract_failure)?;
+                let status = if contract.requests_analysis() {
+                    wodget::flow_contract::ContractStatus::Checked.name()
+                } else {
+                    wodget::flow_contract::ContractStatus::NotRequested.name()
+                };
+                artifacts.write_to(&PathBuf::from(out))?;
+                for warning in artifacts.warnings { println!("warning: {warning}"); }
+                println!(
+                    "Compiled HTML/CSS/JS + SES + AST + typed IR into {out}; flow contract {}: {} ({} rules)",
+                    contract.identity(),
+                    status,
+                    contract.edges().len() + contract.restrictions().len()
+                );
+            } else {
+                let artifacts=linked.compile_profile_at(&policy,command=="compile",profile, &application_base)?;
+                artifacts.write_to(&PathBuf::from(out))?;
+                for warning in artifacts.warnings { println!("warning: {warning}"); }
+                // These commands read no flow contract, so they check the empty one.
+                println!("Compiled HTML/CSS/JS + SES + AST + typed IR into {out}; flow contract {}: {}. No flow rule was checked",wodget::flow_contract::Contract::empty().identity(),wodget::flow_contract::ContractStatus::NotRequested.name());
+            }
         }
         [command, out, port] if command == "serve-crm" || command == "serve-fixtures" => server::serve_crm(PathBuf::from(out),port.parse()?)?,
         [command, out, port] if command == "serve" => server::serve(PathBuf::from(out),port.parse()?)?,
@@ -643,7 +693,7 @@ fn run_with_args(
                 coverage_summary.flow_paths
             );
         }
-        _ => return Err("Usage: wodget [--root DIRECTORY] [--limit=NAME=VALUE] [--target-profile=web-legacy|web-uix-1] [--target=web|wasm] [--embed] [--enable-ssr] [--minify-js|--no-minify-js] [--per-actor-isolation|--no-per-actor-isolation] [--runtime-dir=DIR] [--value-profile=bounded|complete] [--provider-package=FILE --provider-approval=FILE] [--provider-plan=FILE] [--flow-contract=FILE] [--application-base=/apps/name/] fmt [--check|--write] FILE... | check SOURCE POLICY | migrate-labels [--check|--write] FILE... | ir SOURCE POLICY | ast SOURCE | schema-policy SOURCE | providers-compile --experimental SOURCE POLICY PACKAGE APPROVAL BUILD MATERIAL_ROOT OUT | providers-check SOURCE POLICY PACKAGE APPROVAL OUT | providers-report REQUIREMENTS APPROVAL | compile SOURCE POLICY OUT | compile-wasm SOURCE POLICY OUT | compile-wasm-embed SOURCE POLICY OUT | compile-web-static SOURCE POLICY ADAPTER_OR_DASH OUT | serve OUT PORT | limits | registry-check | format-data OUT [ZONE...]".into()),
+        _ => return Err("Usage: wodget [--root DIRECTORY] [--limit=NAME=VALUE] [--target-profile=web-legacy|web-uix-1] [--target=web|wasm] [--embed] [--enable-ssr] [--minify-js|--no-minify-js] [--per-actor-isolation|--no-per-actor-isolation] [--runtime-dir=DIR] [--value-profile=bounded|complete] [--provider-package=FILE --provider-approval=FILE] [--provider-plan=FILE] [--flow-contract=FILE] [--require-flow-contract] [--application-base=/apps/name/] fmt [--check|--write] FILE... | check SOURCE POLICY | migrate-labels [--check|--write] FILE... | ir SOURCE POLICY | ast SOURCE | schema-policy SOURCE | providers-compile --experimental SOURCE POLICY PACKAGE APPROVAL BUILD MATERIAL_ROOT OUT | providers-check SOURCE POLICY PACKAGE APPROVAL OUT | providers-report REQUIREMENTS APPROVAL | compile SOURCE POLICY OUT | compile-wasm SOURCE POLICY OUT | compile-wasm-embed SOURCE POLICY OUT | compile-web-static SOURCE POLICY ADAPTER_OR_DASH OUT | serve OUT PORT | limits | registry-check | format-data OUT [ZONE...]".into()),
     }
     Ok(())
 }
@@ -677,13 +727,27 @@ fn report_wasm_publish_outcome(out: &str, outcome: &wodget::wasm::PublishOutcome
 
 fn load_flow_contract(
     path: Option<PathBuf>,
+    require_flow_contract: bool,
 ) -> Result<Option<wodget::flow_contract::Contract>, Box<dyn std::error::Error>> {
     match path {
-        Some(path) => Ok(Some(
-            wodget::flow_contract::Contract::from_boundary(Some(&fs::read_to_string(path)?))
-                .map_err(|error| error.to_string())?,
-        )),
-        None => Ok(None),
+        Some(path) => {
+            let contract =
+                wodget::flow_contract::Contract::from_boundary(Some(&fs::read_to_string(path)?))
+                    .map_err(|error| error.to_string())?;
+            if require_flow_contract {
+                wodget::flow_contract::require_contract(Some(&contract))
+                    .map_err(|diagnostic| diagnostic.to_string())?;
+            }
+            Ok(Some(contract))
+        }
+        None => {
+            if require_flow_contract {
+                let diagnostic = wodget::flow_contract::require_contract(None)
+                    .expect_err("missing required flow contract");
+                return Err(diagnostic.to_string().into());
+            }
+            Ok(None)
+        }
     }
 }
 

@@ -1,4 +1,4 @@
-//! Flow contract v1: types, strict structural parser and canonical identity.
+//! Flow contract (v1 and v2): types, strict structural parser and canonical identity.
 //!
 //! Structural only. Whether an endpoint names a declaration that exists in a
 //! program is decided by resolution, in `analysis.rs`.
@@ -6,6 +6,7 @@ use super::vocabulary::{Code, HostEffect, InvalidReason, names};
 use serde_json::{Map, Value, json};
 
 pub const SCHEMA_VERSION: u64 = 1;
+pub const SCHEMA_VERSION_V2: u64 = 2;
 /// Parse budgets for one contract document. They bound the input, not the
 /// later analysis.
 pub const MAX_BYTES: usize = crate::limits::DEFAULT.flow_contract_bytes;
@@ -19,9 +20,13 @@ pub const MAX_INPUT_NAME_BYTES: usize = crate::limits::DEFAULT.flow_contract_inp
 /// Segments in the module path of a library component's identity; the module
 /// linker's own bound.
 pub const MAX_MODULE_SEGMENTS: usize = crate::limits::DEFAULT.flow_contract_module_segments;
-/// The only edge label contract v1 admits.
+/// The only edge label contract v1 and v2 admit for prohibition edges.
 pub const FORBID: &str = "forbid";
+/// The only restriction label contract v2 admits for positive confinement rules.
+pub const ALLOW_ONLY: &str = "allow_only";
 pub const EMPTY_CANONICAL: &str = r#"{"edges":[],"nodes":[],"schema_version":1}"#;
+pub const EMPTY_V2_CANONICAL: &str =
+    r#"{"edges":[],"nodes":[],"restrictions":[],"schema_version":2}"#;
 
 names! {
     NodeKind { Source => "source", Sink => "sink" }
@@ -97,11 +102,26 @@ pub struct Edge {
     pub to: String,
 }
 
-/// A structurally valid contract; nodes and edges are held sorted by ID.
+/// One positive confinement rule (`allow_only`, `schema_version: 2`).
+///
+/// `id` is the rule ID (unique across both `edges` and `restrictions`), `from`
+/// names a declared source node, and `allow` lists 0..N distinct declared sink
+/// node IDs (held sorted ascending). An empty `allow` list prohibits `from`
+/// from reaching any outward sink of the program.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Restriction {
+    pub id: String,
+    pub from: String,
+    pub allow: Vec<String>,
+}
+
+/// A structurally valid contract; nodes, edges and restrictions are held sorted by ID.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Contract {
+    schema_version: u64,
     nodes: Vec<Node>,
     edges: Vec<Edge>,
+    restrictions: Vec<Restriction>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -131,8 +151,10 @@ impl Contract {
     /// The canonical empty contract: no prohibition is requested.
     pub const fn empty() -> Self {
         Self {
+            schema_version: SCHEMA_VERSION,
             nodes: vec![],
             edges: vec![],
+            restrictions: vec![],
         }
     }
     /// The compiler-boundary rule: an omitted contract is the empty contract.
@@ -140,9 +162,22 @@ impl Contract {
     pub fn from_boundary(raw: Option<&str>) -> Parsed<Self> {
         raw.map_or_else(|| Ok(Self::empty()), super::parse::parse)
     }
-    /// Parser-only constructor; both lists are already sorted by ID.
-    pub(super) const fn from_sorted(nodes: Vec<Node>, edges: Vec<Edge>) -> Self {
-        Self { nodes, edges }
+    /// Parser-only constructor; all lists are already sorted by ID.
+    pub(super) const fn from_sorted(
+        schema_version: u64,
+        nodes: Vec<Node>,
+        edges: Vec<Edge>,
+        restrictions: Vec<Restriction>,
+    ) -> Self {
+        Self {
+            schema_version,
+            nodes,
+            edges,
+            restrictions,
+        }
+    }
+    pub const fn schema_version(&self) -> u64 {
+        self.schema_version
     }
     pub fn nodes(&self) -> &[Node] {
         &self.nodes
@@ -150,18 +185,22 @@ impl Contract {
     pub fn edges(&self) -> &[Edge] {
         &self.edges
     }
+    pub fn restrictions(&self) -> &[Restriction] {
+        &self.restrictions
+    }
     pub fn node(&self, id: &str) -> Option<&Node> {
         self.nodes
             .binary_search_by(|node| node.id.as_str().cmp(id))
             .ok()
             .map(|at| &self.nodes[at])
     }
-    /// Analysis is requested exactly when the contract has an edge. Nodes
-    /// without edges prohibit nothing.
+    /// Analysis is requested exactly when the contract has at least one edge or
+    /// restriction. Nodes without rules prohibit nothing.
     pub fn requests_analysis(&self) -> bool {
-        !self.edges.is_empty()
+        !self.edges.is_empty() || !self.restrictions.is_empty()
     }
-    /// Compact JSON, members in ascending key order, nodes and edges by ID.
+    /// Compact JSON, members in ascending key order, nodes, edges, restrictions
+    /// and allow-lists sorted by ID.
     pub fn canonical_bytes(&self) -> Vec<u8> {
         let nodes: Vec<Value> = self.nodes.iter().map(node_json).collect();
         let edges: Vec<Value> = self
@@ -169,7 +208,21 @@ impl Contract {
             .iter()
             .map(|e| json!({"from":e.from,"id":e.id,"label":FORBID,"to":e.to}))
             .collect();
-        let mut value = json!({"edges":edges,"nodes":nodes,"schema_version":SCHEMA_VERSION});
+        let mut value = if self.schema_version == SCHEMA_VERSION_V2 {
+            let restrictions: Vec<Value> = self
+                .restrictions
+                .iter()
+                .map(|r| json!({"allow":r.allow,"from":r.from,"id":r.id,"label":ALLOW_ONLY}))
+                .collect();
+            json!({
+                "edges": edges,
+                "nodes": nodes,
+                "restrictions": restrictions,
+                "schema_version": SCHEMA_VERSION_V2
+            })
+        } else {
+            json!({"edges":edges,"nodes":nodes,"schema_version":SCHEMA_VERSION})
+        };
         // The canonical member order is the bytewise key order, and it must
         // not depend on how serde_json was built. A consuming application
         // that enables `serde_json/preserve_order` switches every object in

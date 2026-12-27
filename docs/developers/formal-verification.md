@@ -50,7 +50,12 @@ verified Verus obligations**:
 ### Distinction between `verified_shared_core` and `verified_reference_model`
 
 - **`verified_shared_core` (`FG-01..07`, `FL-03`):** The verified Rust crate is called
-  directly by the production compiler's flow-contract checker on every checked run.
+  directly by the production compiler's flow-contract checker on every checked run,
+  including `schema_version: 2` `allow_only` restrictions (which lower against the
+  closed outward-sink universe into complement forbidden-sink probes verified by
+  `FG-01..07` and recorded for independent `FG-05` evidence replay; the complement
+  expander itself remains unproved C1 adapter logic alongside lowering under `L-A2`
+  and `G-A1..G-A3`).
 - **`verified_reference_model` (`FM-01..08`, `AI-02..06`, `FL-01..02`, `FS-01`):**
   The executable Rust model is verified in Verus and compiled directly into
   `fetch_broker_wasm.wasm` / `wodget-ssr` (for `FM`/`AI`) or verified against an

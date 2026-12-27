@@ -345,6 +345,14 @@ function describe(discovered, contractText) {
     if (!contract || !Array.isArray(contract.nodes) || !Array.isArray(contract.edges)) {
       return contractView(false, [hostProblem('FLOW_CONTRACT_INVALID', 'The contract needs a nodes list and an edges list. Fix it in the Text view.')], [], [], []);
     }
+    if (contract.schema_version === 2) {
+      if (!Array.isArray(contract.restrictions)) {
+        return contractView(false, [hostProblem('FLOW_CONTRACT_INVALID', 'A schema_version 2 contract needs nodes, edges, and restrictions lists. Fix it in the Text view.')], [], [], []);
+      }
+      if (contract.restrictions.length > 0) {
+        return contractView(false, [hostProblem('FLOW_CONTRACT_V2', 'Visual editing supports schema_version 1 forbid edges. This schema_version 2 contract uses allow_only restrictions — edit it in the Text view; Check and Run enforce all forbid and allow_only rules.')], [], [], []);
+      }
+    }
   }
 
   const taken = new Set();

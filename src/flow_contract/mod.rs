@@ -30,10 +30,31 @@ mod verified_bridge;
 pub mod vocabulary;
 
 pub use contract::{
-    Contract, ContractError, Edge, Endpoint, Node, NodeKind, OwnerKind, ResultPort, Segment,
+    Contract, ContractError, Edge, Endpoint, Node, NodeKind, OwnerKind, Restriction, ResultPort,
+    Segment,
 };
 pub use parse::parse;
 pub use vocabulary::{
     AdapterEffect, Code, ContractStatus, HostEffect, InvalidReason, LifecyclePort, OperationKind,
     PortRole, RuleStatus, UnresolvedReason, host_adapter_effect, port_role,
 };
+
+/// Fail-closed check used by `--require-flow-contract` and programmatic callers
+/// that require a non-empty flow contract before admission/compilation.
+pub fn require_contract(contract: Option<&Contract>) -> Result<&Contract, crate::Diagnostic> {
+    match contract {
+        None => Err(crate::Diagnostic::new(
+            Code::Required.name(),
+            "a flow contract is required (--require-flow-contract), but no --flow-contract=FILE was supplied",
+            0,
+            0,
+        )),
+        Some(c) if !c.requests_analysis() => Err(crate::Diagnostic::new(
+            Code::Required.name(),
+            "a flow contract is required (--require-flow-contract), but the supplied contract declares no rules",
+            0,
+            0,
+        )),
+        Some(c) => Ok(c),
+    }
+}

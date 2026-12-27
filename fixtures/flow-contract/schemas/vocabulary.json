@@ -15,6 +15,7 @@
     "FLOW_CONTRACT_VIOLATION",
     "FLOW_CONTRACT_UNSUPPORTED",
     "FLOW_CONTRACT_INCOMPLETE",
+    "FLOW_CONTRACT_REQUIRED",
     "INPUT_SITE",
     "LABEL_REMOVED"
   ],
@@ -282,6 +283,9 @@
     "source",
     "sink"
   ],
+  "restriction_labels": [
+    "allow_only"
+  ],
   "result_ports": [
     "error",
     "item",
@@ -294,6 +298,10 @@
     "unresolved"
   ],
   "schema_version": 1,
+  "supported_schema_versions": [
+    1,
+    2
+  ],
   "unresolved_reasons": [
     "unknown_input",
     "unknown_capability",

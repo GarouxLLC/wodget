@@ -625,7 +625,7 @@
     "code": "FLOW_CONTRACT_VERSION",
     "pointer": "/schema_version"
   },
-  "version-2-new-members.json": {
+  "version-3-new-members.json": {
     "code": "FLOW_CONTRACT_VERSION",
     "pointer": "/schema_version"
   },

@@ -123,6 +123,7 @@ impl Capture {
                 places: vec![],
                 lowering: None,
                 resolutions: vec![],
+                restriction_expansions: vec![],
                 runs: vec![],
                 status: Status::Incomplete,
                 diagnostic: None,
@@ -247,6 +248,7 @@ impl Observation<'_> {
                             id: r.id.clone(),
                             from: r.from.clone(),
                             to: r.to.clone(),
+                            allow: r.allow.clone(),
                             status: r.status.name().into(),
                             dependency: r.dependency.map(|d| d.name().into()),
                         })

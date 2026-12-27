@@ -93,10 +93,13 @@ cargo run --locked -- --flow-contract=examples/invalid-private-flow.contract.jso
 cargo run --locked -- --flow-contract=examples/invalid-control-flow.contract.json check examples/invalid-control-flow.wodget examples/policy.json
 ```
 
-`check`, `compile-wasm`, and `compile-wasm-embed` enforce `--flow-contract=FILE`
-when provided; legacy JS targets (`compile`, `compile-web`, `compile-web-static`)
-and `providers-compile` do not read a flow contract, and without `--flow-contract`,
-**no flow rule is checked**.
+`check`, `compile`, `compile-web`, `compile-wasm`, `compile-wasm-embed`, and
+`--target=wasm providers-compile` enforce `--flow-contract=FILE` when provided
+(supporting `schema_version: 1` `forbid` edges and `schema_version: 2` positive
+`allow_only` confinement rules over all outward sinks); add
+`--require-flow-contract` to fail closed (`FLOW_CONTRACT_REQUIRED`) whenever no
+non-empty contract is supplied. Without `--flow-contract`, **no flow rule is
+checked**.
 
 ### WebAssembly per-actor isolation and streaming SSR
 
@@ -207,7 +210,7 @@ pinned Verus/Z3 tool identities and packaging commands.
 ## Versioning, security, and licensing
 
 - **Versions:** Package/compiler release version (`0.1.0`), `.wodget`/`.ifc`
-  source compatibility, checked IR schema versions, flow-contract schema (`v1`),
+  source compatibility, checked IR schema versions, flow-contract schema (`v1`/`v2`),
   and provider ABI (`pn2`) are tracked separately.
 - **Security:** See [`SECURITY.md`](SECURITY.md) for private vulnerability
   reporting (`wodget-security@garoux.com` or GitHub Private Vulnerability Reporting).

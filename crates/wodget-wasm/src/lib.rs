@@ -59,9 +59,14 @@ pub struct Request {
     pub policy: Option<String>,
     /// A flow contract as JSON text. When present, the program is checked
     /// against its rules before it is compiled, as `check --flow-contract`
-    /// does. When absent, no flow rule is checked.
+    /// does. When absent, no flow rule is checked unless `require_flow_contract`
+    /// is true.
     #[serde(default)]
     pub flow_contract: Option<String>,
+    /// When true, reject compile requests that omit `flow_contract` or supply a
+    /// contract with zero rules (`FLOW_CONTRACT_REQUIRED`).
+    #[serde(default)]
+    pub require_flow_contract: Option<bool>,
     /// `web-legacy` (default) or `web-uix-1`.
     #[serde(default)]
     pub profile: Option<String>,
@@ -299,6 +304,12 @@ fn compile_checked(request: &Request) -> Result<Response, Diagnostic> {
             })
         })
         .transpose()?;
+    if request.require_flow_contract.unwrap_or(false) {
+        wodget::flow_contract::require_contract(contract.as_ref()).map_err(|mut diagnostic| {
+            diagnostic.source = Some(CONTRACT_FILE.into());
+            diagnostic
+        })?;
+    }
     let linked = link(request)?.with_asset_snapshots(&BTreeMap::new())?;
     let flow = match &contract {
         None => Flow {
@@ -399,6 +410,14 @@ fn discover(request: &Request) -> Result<Response, Diagnostic> {
         return Err(Diagnostic::new(
             "REQUEST_FORMAT",
             "per_actor_isolation is only supported for wasm compile requests",
+            1,
+            1,
+        ));
+    }
+    if request.require_flow_contract.is_some() {
+        return Err(Diagnostic::new(
+            "REQUEST_FORMAT",
+            "require_flow_contract is only supported for compile requests",
             1,
             1,
         ));

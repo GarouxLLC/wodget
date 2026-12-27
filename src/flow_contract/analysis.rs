@@ -26,17 +26,18 @@
 //! lowering, this orchestration, and the bounded per-analysis resolution
 //! caches, empty-path probes, path-conversion helpers, and seed/probe
 //! reconstruction adapters remain unproved (`L-A2`). Tests are test evidence.
-use super::contract::{Contract, Endpoint, NodeKind, ResultPort, Segment};
+use super::contract::{Contract, Edge, Endpoint, NodeKind, Restriction, ResultPort, Segment};
 use super::kernel::{self, Fact, NodeId, Seed, Seg, Solution};
 use super::lower::{self, Lowered, Place, ReaderLinks};
 use super::sites::Sites;
 use super::verified_bridge::{Arrival, CheckedVerdict, RuleAsk};
 use super::vocabulary::{
-    Code, ContractStatus, DependencyKind, HostEffect, LifecyclePort, OperationKind, PortRole,
-    RuleStatus, UnresolvedReason, operation_kind,
+    AdapterEffect, Code, ContractStatus, DependencyKind, HostEffect, LifecyclePort, OperationKind,
+    PortRole, RuleStatus, UnresolvedReason, host_adapter_effect, operation_kind,
 };
 use crate::ast::{self, Span, Type};
 use crate::check::Policy;
+use crate::providers::host::HostAdapter;
 use crate::{Diagnostic, RelatedDiagnostic, ir};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -115,7 +116,11 @@ pub struct NodeReport {
 pub struct RuleReport {
     pub id: String,
     pub from: String,
+    /// Target sink node ID for a `forbid` edge; empty string for an `allow_only` restriction.
     pub to: String,
+    /// Declared allowed sink node IDs (sorted) for an `allow_only` restriction;
+    /// `None` for a `forbid` edge.
+    pub allow: Option<Vec<String>>,
     pub status: RuleStatus,
     /// Present exactly for a violated rule.
     pub dependency: Option<DependencyKind>,
@@ -369,6 +374,8 @@ type PathValidationKey = (usize, Vec<(u8, usize)>);
 /// validated, unseen-endpoint `walk_type_path` checks, `encode_path` /
 /// `decode_path` conversion, and `Seed` / `(NodeId, Vec<Seg>)` reconstruction
 /// are unproved C1 adapter logic tracked under `L-A2`.
+type ExpandedAllowOnly = (Vec<(NodeId, Vec<Seg>)>, Vec<Endpoint>);
+
 struct Resolver<'a> {
     inputs: &'a Inputs<'a>,
     lowered: &'a Lowered,
@@ -793,6 +800,219 @@ impl<'a> Resolver<'a> {
             LifecyclePort::Terminal => CheckedPort::Terminal,
             LifecyclePort::Cleanup => CheckedPort::Cleanup,
         }
+    }
+
+    fn host_adapter(&self, capability: &str) -> Option<HostAdapter> {
+        HostAdapter::parse(self.inputs.bindings.get(capability)?.adapter.as_deref()?)
+    }
+
+    /// Whether `capability` is an outward sink in the program's closed
+    /// outward-sink universe. Every `store_write` capability, every non-host
+    /// operation (neutral/wire/json/ndjson), and every host adapter whose
+    /// `vocabulary::host_adapter_effect` is `Selectable(_)` or
+    /// `OutsideContract(_)` is outward. `NoOutwardEffect` host adapters are
+    /// excluded so local UI presentation/focus/canvas/reader operations remain
+    /// permitted under `allow_only`.
+    fn is_outward_capability(&self, capability: &str, decl: DeclInfo) -> bool {
+        if decl.kind == OperationKind::StoreWrite {
+            return true;
+        }
+        match self.host_adapter(capability) {
+            Some(adapter) => {
+                !matches!(host_adapter_effect(adapter), AdapterEffect::NoOutwardEffect)
+            }
+            None => true,
+        }
+    }
+
+    /// Computes the deterministic complement of `allowed` field paths within
+    /// `root_ty`, failing closed on any untraversable or unknown schema node.
+    fn complement_paths(&self, root_ty: usize, allowed: &[&[Segment]]) -> Vec<Vec<Segment>> {
+        fn rec(
+            resolver: &Resolver<'_>,
+            ty_id: usize,
+            prefix: &mut Vec<Segment>,
+            allowed: &[&[Segment]],
+            out: &mut Vec<Vec<Segment>>,
+        ) {
+            use flow_lower_checked::resolve::CoreType;
+            if allowed.iter().any(|p| prefix.starts_with(p)) {
+                return;
+            }
+            let has_deeper = allowed
+                .iter()
+                .any(|p| p.len() > prefix.len() && p.starts_with(prefix));
+            if !has_deeper {
+                out.push(prefix.clone());
+                return;
+            }
+            let Some(ty) = resolver.type_table.types.get(ty_id) else {
+                out.push(prefix.clone());
+                return;
+            };
+            match ty {
+                CoreType::Record(fields) => {
+                    if fields.is_empty() {
+                        out.push(prefix.clone());
+                        return;
+                    }
+                    for &(fid, field_ty) in fields {
+                        let Some(name) = resolver.id_to_seg_name.get(fid) else {
+                            out.push(prefix.clone());
+                            return;
+                        };
+                        prefix.push(Segment::Field(name.clone()));
+                        rec(resolver, field_ty, prefix, allowed, out);
+                        prefix.pop();
+                    }
+                }
+                CoreType::Union(variants) => {
+                    if variants.is_empty() {
+                        out.push(prefix.clone());
+                        return;
+                    }
+                    for &(vid, payload_ty) in variants {
+                        let Some(name) = resolver.id_to_seg_name.get(vid) else {
+                            out.push(prefix.clone());
+                            return;
+                        };
+                        prefix.push(Segment::Variant(name.clone()));
+                        rec(resolver, payload_ty, prefix, allowed, out);
+                        prefix.pop();
+                    }
+                }
+                CoreType::Option(inner_ty) => {
+                    prefix.push(Segment::Variant("some".to_owned()));
+                    rec(resolver, *inner_ty, prefix, allowed, out);
+                    prefix.pop();
+                }
+                CoreType::List(elem_ty) => {
+                    prefix.push(Segment::Each);
+                    rec(resolver, *elem_ty, prefix, allowed, out);
+                    prefix.pop();
+                }
+                CoreType::Prim => {
+                    out.push(prefix.clone());
+                }
+            }
+        }
+        let mut out = Vec::new();
+        let mut prefix = Vec::new();
+        rec(self, root_ty, &mut prefix, allowed, &mut out);
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    /// Lowers one resolved `allow_only` restriction into the complement set of
+    /// forbidden sink probes `(NodeId, Vec<Seg>)` and parallel sink endpoint
+    /// descriptions over the program's closed outward-sink universe.
+    fn expand_allow_only(
+        &mut self,
+        contract: &Contract,
+        restriction: &Restriction,
+    ) -> Result<ExpandedAllowOnly, Diagnostic> {
+        let mut allowed_effects: BTreeSet<HostEffect> = BTreeSet::new();
+        let mut allowed_caps: BTreeMap<&str, Vec<&[Segment]>> = BTreeMap::new();
+        let mut explicit_effect_caps: BTreeSet<HostEffect> = BTreeSet::new();
+        for sink_id in &restriction.allow {
+            let Some(node) = contract.node(sink_id) else {
+                return Err(incomplete(
+                    "an allow_only restriction names a node the contract does not hold",
+                ));
+            };
+            match &node.endpoint {
+                Endpoint::HostEffect { effect } => {
+                    allowed_effects.insert(*effect);
+                }
+                Endpoint::CapabilityArgument {
+                    capability,
+                    field_path,
+                } => {
+                    allowed_caps
+                        .entry(capability.as_str())
+                        .or_default()
+                        .push(field_path.as_slice());
+                    if let Some(adapter) = self.host_adapter(capability)
+                        && let AdapterEffect::Selectable(effect) = host_adapter_effect(adapter)
+                    {
+                        explicit_effect_caps.insert(effect);
+                    }
+                }
+                _ => {
+                    return Err(incomplete(
+                        "an allow_only restriction names a non-sink endpoint",
+                    ));
+                }
+            }
+        }
+
+        let outward_caps: Vec<(String, DeclInfo)> = self
+            .decl_index
+            .iter()
+            .filter(|&(&name, &decl)| self.is_outward_capability(name, decl))
+            .map(|(&name, &decl)| (name.to_owned(), decl))
+            .collect();
+
+        let mut forbidden_endpoints: Vec<Endpoint> = Vec::new();
+        for (cap_name, decl) in outward_caps {
+            if let Some(adapter) = self.host_adapter(&cap_name)
+                && let AdapterEffect::Selectable(effect) = host_adapter_effect(adapter)
+                && allowed_effects.contains(&effect)
+                && !explicit_effect_caps.contains(&effect)
+            {
+                continue;
+            }
+            match allowed_caps.get(cap_name.as_str()) {
+                None => {
+                    forbidden_endpoints.push(Endpoint::CapabilityArgument {
+                        capability: cap_name,
+                        field_path: Vec::new(),
+                    });
+                }
+                Some(paths) => {
+                    if paths.iter().any(|p| p.is_empty()) {
+                        continue;
+                    }
+                    for comp_path in self.complement_paths(decl.input_ty, paths) {
+                        forbidden_endpoints.push(Endpoint::CapabilityArgument {
+                            capability: cap_name.clone(),
+                            field_path: comp_path,
+                        });
+                    }
+                }
+            }
+        }
+
+        for &effect in HostEffect::ALL {
+            if !allowed_effects.contains(&effect) {
+                forbidden_endpoints.push(Endpoint::HostEffect { effect });
+            }
+        }
+
+        let mut seen: BTreeSet<(NodeId, Vec<Seg>)> = BTreeSet::new();
+        let mut probes: Vec<(NodeId, Vec<Seg>)> = Vec::new();
+        let mut endpoints: Vec<Endpoint> = Vec::new();
+        for endpoint in forbidden_endpoints {
+            match self.resolve(&endpoint) {
+                Ok(Target::Sink {
+                    probes: resolved_probes,
+                }) => {
+                    for probe in resolved_probes {
+                        if seen.insert(probe.clone()) {
+                            probes.push(probe);
+                            endpoints.push(endpoint.clone());
+                        }
+                    }
+                }
+                _ => {
+                    return Err(incomplete(
+                        "an expanded allow_only sink failed to resolve against the program",
+                    ));
+                }
+            }
+        }
+        Ok((probes, endpoints))
     }
 
     fn resolve(&mut self, endpoint: &Endpoint) -> Result<Target, UnresolvedReason> {
@@ -1311,10 +1531,12 @@ struct Asked<'a> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Verdict {
     Passed,
-    /// A fact of the source holds at the sink; the edges that carried it.
+    /// A fact of the source holds at the sink; the edges that carried it and
+    /// the index of the sink probe that was reached.
     Violated {
         control: bool,
         steps: Vec<usize>,
+        probe: usize,
     },
     /// The source's element was not found where its owner is shown.
     Unseen(Span),
@@ -1424,6 +1646,7 @@ fn decide_recorded(
                     Verdict::Violated {
                         control: found.fact.control,
                         steps: found.edges.clone(),
+                        probe: found.probe,
                     },
                     [Some(found), None, None],
                 )
@@ -1656,12 +1879,23 @@ pub fn analyse(inputs: &Inputs<'_>, limits: Limits) -> Result<Report, Diagnostic
         let Some(Err(reason)) = targets.get(node.id.as_str()) else {
             continue;
         };
-        let rules: Vec<&str> = contract
+        let mut rules: Vec<&str> = contract
             .edges()
             .iter()
             .filter(|edge| edge.from == node.id || edge.to == node.id)
             .map(|edge| edge.id.as_str())
+            .chain(
+                contract
+                    .restrictions()
+                    .iter()
+                    .filter(|restriction| {
+                        restriction.from == node.id
+                            || restriction.allow.iter().any(|sink| sink == &node.id)
+                    })
+                    .map(|restriction| restriction.id.as_str()),
+            )
             .collect();
+        rules.sort();
         let Some(first) = rules.first() else {
             // A node no rule uses decides nothing.
             continue;
@@ -1686,41 +1920,177 @@ pub fn analyse(inputs: &Inputs<'_>, limits: Limits) -> Result<Report, Diagnostic
         ));
     }
 
-    // The rules that can be decided, each with its place in the contract.
-    let mut asked: Vec<Asked<'_>> = Vec::new();
-    let mut places: Vec<usize> = Vec::new();
-    let mut rules = Vec::new();
-    for (index, edge) in contract.edges().iter().enumerate() {
-        rules.push(RuleReport {
-            id: edge.id.clone(),
-            from: edge.from.clone(),
-            to: edge.to.clone(),
-            status: RuleStatus::Passed,
-            dependency: None,
-        });
-        let (Some(Ok(Target::Source { seeds, unseen })), Some(Ok(Target::Sink { probes }))) = (
-            targets.get(edge.from.as_str()),
-            targets.get(edge.to.as_str()),
-        ) else {
-            if let (Some(Ok(_)), Some(Ok(_))) = (
-                targets.get(edge.from.as_str()),
-                targets.get(edge.to.as_str()),
-            ) {
-                // The parser admits only source-to-sink edges.
-                return Err(incomplete(
-                    "a rule's endpoints resolved against its direction",
-                ));
-            }
-            rules[index].status = RuleStatus::Unresolved;
-            continue;
-        };
-        asked.push(Asked {
-            seeds,
-            unseen: *unseen,
-            probes,
-        });
-        places.push(index);
+    enum RuleRef<'a> {
+        Forbid(&'a Edge),
+        AllowOnly(&'a Restriction),
     }
+    impl<'a> RuleRef<'a> {
+        fn id(&self) -> &'a str {
+            match self {
+                Self::Forbid(edge) => &edge.id,
+                Self::AllowOnly(restriction) => &restriction.id,
+            }
+        }
+        fn from(&self) -> &'a str {
+            match self {
+                Self::Forbid(edge) => &edge.from,
+                Self::AllowOnly(restriction) => &restriction.from,
+            }
+        }
+    }
+
+    let mut all_rules: Vec<RuleRef<'_>> = contract
+        .edges()
+        .iter()
+        .map(RuleRef::Forbid)
+        .chain(contract.restrictions().iter().map(RuleRef::AllowOnly))
+        .collect();
+    all_rules.sort_by(|left, right| left.id().cmp(right.id()));
+
+    enum PreparedProbes<'a> {
+        Borrowed(&'a [(NodeId, Vec<Seg>)]),
+        Expanded {
+            probes: Vec<(NodeId, Vec<Seg>)>,
+            endpoints: Vec<Endpoint>,
+        },
+    }
+    impl<'a> PreparedProbes<'a> {
+        fn as_slice(&self) -> &[(NodeId, Vec<Seg>)] {
+            match self {
+                Self::Borrowed(probes) => probes,
+                Self::Expanded { probes, .. } => probes,
+            }
+        }
+    }
+
+    struct PreparedRule<'a> {
+        index: usize,
+        seeds: &'a [Seed],
+        unseen: Option<Span>,
+        probes: PreparedProbes<'a>,
+    }
+
+    // The rules that can be decided, each with its place in the sorted rule list.
+    let mut prepared: Vec<PreparedRule<'_>> = Vec::new();
+    let mut rules = Vec::with_capacity(all_rules.len());
+    #[cfg(feature = "release-evidence")]
+    let mut restriction_expansions: Vec<super::evidence::RestrictionExpansion> = Vec::new();
+    for (index, rule) in all_rules.iter().enumerate() {
+        match rule {
+            RuleRef::Forbid(edge) => {
+                rules.push(RuleReport {
+                    id: edge.id.clone(),
+                    from: edge.from.clone(),
+                    to: edge.to.clone(),
+                    allow: None,
+                    status: RuleStatus::Passed,
+                    dependency: None,
+                });
+                let (Some(Ok(Target::Source { seeds, unseen })), Some(Ok(Target::Sink { probes }))) = (
+                    targets.get(edge.from.as_str()),
+                    targets.get(edge.to.as_str()),
+                ) else {
+                    if let (Some(Ok(_)), Some(Ok(_))) = (
+                        targets.get(edge.from.as_str()),
+                        targets.get(edge.to.as_str()),
+                    ) {
+                        // The parser admits only source-to-sink edges.
+                        return Err(incomplete(
+                            "a rule's endpoints resolved against its direction",
+                        ));
+                    }
+                    rules[index].status = RuleStatus::Unresolved;
+                    continue;
+                };
+                prepared.push(PreparedRule {
+                    index,
+                    seeds,
+                    unseen: *unseen,
+                    probes: PreparedProbes::Borrowed(probes),
+                });
+            }
+            RuleRef::AllowOnly(restriction) => {
+                rules.push(RuleReport {
+                    id: restriction.id.clone(),
+                    from: restriction.from.clone(),
+                    to: String::new(),
+                    allow: Some(restriction.allow.clone()),
+                    status: RuleStatus::Passed,
+                    dependency: None,
+                });
+                let Some(Ok(Target::Source { seeds, unseen })) =
+                    targets.get(restriction.from.as_str())
+                else {
+                    if matches!(targets.get(restriction.from.as_str()), Some(Ok(_))) {
+                        return Err(incomplete(
+                            "a rule's endpoints resolved against its direction",
+                        ));
+                    }
+                    rules[index].status = RuleStatus::Unresolved;
+                    continue;
+                };
+                let mut unresolved_sink = false;
+                for sink_id in &restriction.allow {
+                    match targets.get(sink_id.as_str()) {
+                        Some(Ok(Target::Sink { .. })) => {}
+                        Some(Ok(_)) => {
+                            return Err(incomplete(
+                                "a rule's endpoints resolved against its direction",
+                            ));
+                        }
+                        _ => {
+                            unresolved_sink = true;
+                        }
+                    }
+                }
+                if unresolved_sink {
+                    rules[index].status = RuleStatus::Unresolved;
+                    continue;
+                }
+                let (probes, endpoints) = resolver.expand_allow_only(contract, restriction)?;
+                #[cfg(feature = "release-evidence")]
+                if inputs.capture.is_some() {
+                    restriction_expansions.push(super::evidence::RestrictionExpansion {
+                        id: restriction.id.clone(),
+                        from: restriction.from.clone(),
+                        allow: restriction.allow.clone(),
+                        forbidden_probes: probes
+                            .iter()
+                            .map(|(node, path)| super::evidence::Probe {
+                                node: *node,
+                                path: path.clone(),
+                            })
+                            .collect(),
+                    });
+                }
+                prepared.push(PreparedRule {
+                    index,
+                    seeds,
+                    unseen: *unseen,
+                    probes: PreparedProbes::Expanded { probes, endpoints },
+                });
+            }
+        }
+    }
+
+    #[cfg(feature = "release-evidence")]
+    if let Some(capture) = inputs.capture
+        && !restriction_expansions.is_empty()
+        && capture.reserve(&restriction_expansions, 1)
+    {
+        capture.update(|data| {
+            data.restriction_expansions = restriction_expansions;
+        });
+    }
+
+    let asked: Vec<Asked<'_>> = prepared
+        .iter()
+        .map(|item| Asked {
+            seeds: item.seeds,
+            unseen: item.unseen,
+            probes: item.probes.as_slice(),
+        })
+        .collect();
 
     let (verdicts, work) = decide_recorded(
         &lowered,
@@ -1729,30 +2099,37 @@ pub fn analyse(inputs: &Inputs<'_>, limits: Limits) -> Result<Report, Diagnostic
         #[cfg(feature = "release-evidence")]
         inputs.capture,
     )?;
-    for (verdict, index) in verdicts.iter().zip(&places) {
-        let edge = &contract.edges()[*index];
-        let report = &mut rules[*index];
+    for (verdict, item) in verdicts.iter().zip(&prepared) {
+        let rule = &all_rules[item.index];
+        let report = &mut rules[item.index];
         report.status = verdict.status();
         let Some(code) = verdict.code() else {
             continue;
         };
-        let key = (edge.id.clone(), edge.from.clone(), code.name());
+        let key = (rule.id().to_owned(), rule.from().to_owned(), code.name());
         let diagnostic = match verdict {
             Verdict::Passed => continue,
-            Verdict::Violated { control, steps } => {
+            Verdict::Violated {
+                control,
+                steps,
+                probe,
+            } => {
                 let dependency = if *control {
                     DependencyKind::Control
                 } else {
                     DependencyKind::Value
                 };
                 report.dependency = Some(dependency);
-                let (Some(from), Some(to)) = (contract.node(&edge.from), contract.node(&edge.to))
-                else {
+                let Some(from) = contract.node(rule.from()) else {
                     return Err(incomplete("a rule names a node the contract does not hold"));
                 };
-                let mut diagnostic = at(
-                    Diagnostic::new(
-                        code.name(),
+                let message = match rule {
+                    RuleRef::Forbid(edge) => {
+                        let Some(to) = contract.node(&edge.to) else {
+                            return Err(incomplete(
+                                "a rule names a node the contract does not hold",
+                            ));
+                        };
                         format!(
                             "flow contract rule {} is violated: {} ({}) reaches {} ({}) through a {} dependency",
                             edge.id,
@@ -1761,27 +2138,45 @@ pub fn analyse(inputs: &Inputs<'_>, limits: Limits) -> Result<Report, Diagnostic
                             edge.to,
                             describe(&to.endpoint),
                             dependency.name()
-                        ),
-                        0,
-                        0,
-                    ),
+                        )
+                    }
+                    RuleRef::AllowOnly(restriction) => {
+                        let sink_desc = match &item.probes {
+                            PreparedProbes::Expanded { endpoints, .. } => endpoints
+                                .get(*probe)
+                                .map(describe)
+                                .unwrap_or_else(|| "outward sink".to_owned()),
+                            PreparedProbes::Borrowed(_) => "outward sink".to_owned(),
+                        };
+                        format!(
+                            "flow contract rule {} is violated: {} ({}) reaches disallowed sink {} through a {} dependency",
+                            restriction.id,
+                            restriction.from,
+                            describe(&from.endpoint),
+                            sink_desc,
+                            dependency.name()
+                        )
+                    }
+                };
+                let mut diagnostic = at(
+                    Diagnostic::new(code.name(), message, 0, 0),
                     last_span(&lowered, steps),
                 );
                 diagnostic.related = related(&lowered, steps);
                 diagnostic
             }
             Verdict::Unseen(span) => unsupported(
-                &edge.id,
+                rule.id(),
                 "the input site is declared in a view the program shows and its element was not found there",
                 Some(*span),
             ),
             Verdict::Lost(steps) => unsupported(
-                &edge.id,
+                rule.id(),
                 "its source is written where the analysis does not follow it",
                 last_span(&lowered, steps),
             ),
             Verdict::Untraced(steps) => unsupported(
-                &edge.id,
+                rule.id(),
                 "its sink receives a value the analysis cannot trace to its origin",
                 first_span(&lowered, steps),
             ),
@@ -1935,7 +2330,8 @@ mod tests {
             verdicts[0],
             Verdict::Violated {
                 control: true,
-                steps: vec![0]
+                steps: vec![0],
+                probe: 0,
             }
         );
         assert_eq!(verdicts[0].status(), RuleStatus::Violated);
@@ -1965,7 +2361,8 @@ mod tests {
             run(&lowered(&[(SOURCE, SINK, &[])])),
             [Verdict::Violated {
                 control: false,
-                steps: vec![0]
+                steps: vec![0],
+                probe: 0,
             }]
         );
     }

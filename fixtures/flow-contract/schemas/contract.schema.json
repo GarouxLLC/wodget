@@ -143,6 +143,35 @@
       "maxItems": 32,
       "type": "array"
     },
+    "restriction": {
+      "additionalProperties": false,
+      "properties": {
+        "allow": {
+          "items": {
+            "$ref": "#/$defs/id"
+          },
+          "maxItems": 4096,
+          "type": "array",
+          "uniqueItems": true
+        },
+        "from": {
+          "$ref": "#/$defs/id"
+        },
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "label": {
+          "const": "allow_only"
+        }
+      },
+      "required": [
+        "id",
+        "from",
+        "allow",
+        "label"
+      ],
+      "type": "object"
+    },
     "segment": {
       "oneOf": [
         {
@@ -266,6 +295,18 @@
   "$id": "urn:interface:flow-contract:contract:1",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
+  "else": {
+    "required": [
+      "restrictions"
+    ]
+  },
+  "if": {
+    "properties": {
+      "schema_version": {
+        "const": 1
+      }
+    }
+  },
   "properties": {
     "edges": {
       "items": {
@@ -288,8 +329,18 @@
       "maxItems": 4096,
       "type": "array"
     },
+    "restrictions": {
+      "items": {
+        "$ref": "#/$defs/restriction"
+      },
+      "maxItems": 16384,
+      "type": "array"
+    },
     "schema_version": {
-      "const": 1
+      "enum": [
+        1,
+        2
+      ]
     }
   },
   "required": [
@@ -297,5 +348,12 @@
     "nodes",
     "edges"
   ],
+  "then": {
+    "not": {
+      "required": [
+        "restrictions"
+      ]
+    }
+  },
   "type": "object"
 }

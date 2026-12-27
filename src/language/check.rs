@@ -429,6 +429,28 @@ impl<'c> ContractOptions<'c> {
     }
 }
 
+/// Fail-closed programmatic check for `--require-flow-contract`: rejects
+/// missing contracts and contracts that declare no rules (`FLOW_CONTRACT_REQUIRED`).
+pub fn require_flow_contract<'c>(
+    contract: Option<ContractOptions<'c>>,
+) -> Result<ContractOptions<'c>, ContractFailure> {
+    let Some(options) = contract else {
+        let diagnostic = crate::flow_contract::require_contract(None)
+            .expect_err("missing contract fails closed");
+        return Err(ContractFailure {
+            diagnostic,
+            report: None,
+        });
+    };
+    if let Err(diagnostic) = crate::flow_contract::require_contract(Some(options.contract)) {
+        return Err(ContractFailure {
+            diagnostic,
+            report: None,
+        });
+    }
+    Ok(options)
+}
+
 /// A failed compilation that was given a flow contract.
 #[derive(Debug)]
 pub struct ContractFailure {

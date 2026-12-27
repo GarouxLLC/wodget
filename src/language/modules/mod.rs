@@ -166,6 +166,26 @@ impl LinkedProgram {
         );
         Ok(out)
     }
+    pub fn compile_profile_at_with_contract(
+        &self,
+        policy: &Policy,
+        demo: bool,
+        profile: crate::web::profile::Profile,
+        base: &crate::web::ApplicationBase,
+        contract: crate::check::ContractOptions<'_>,
+    ) -> Result<crate::artifacts::Artifacts, crate::check::ContractFailure> {
+        let checked = self.check_profile_with_contract(policy, profile, contract)?;
+        let mut out = if demo {
+            crate::demo::emit_at(&checked, base)
+        } else {
+            crate::web::emit_at(&checked, base)
+        };
+        out.files.insert(
+            "modules.json".into(),
+            serde_json::to_string_pretty(&self.manifest).expect("module manifest"),
+        );
+        Ok(out)
+    }
 }
 fn error(code: &str, message: impl Into<String>) -> Diagnostic {
     Diagnostic::new(code, message, 1, 1)

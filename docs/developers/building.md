@@ -58,11 +58,11 @@ Each command below follows `cargo run --locked --` or the built executable:
 | `fmt --write FILE...` | Format explicitly named files in place after validating the batch. |
 | `ast SOURCE` | Load/link modules and print the source AST; this is not policy admission. |
 | `schema-policy SOURCE` | Inspect source nominal schema names, exact record/union/scalar shapes and specialization counters; generates no authority grants. |
-| `check SOURCE POLICY` | Type and authority admission with the selected policy; no assets are written. With `--flow-contract=FILE` it also checks each rule of that flow contract. Without one no flow rule is checked. |
+| `check SOURCE POLICY` | Type and authority admission with the selected policy; no assets are written. With `--flow-contract=FILE` it also checks each `forbid` and `allow_only` rule of that flow contract. Add `--require-flow-contract` to fail closed (`FLOW_CONTRACT_REQUIRED`) if no non-empty contract is supplied. |
 | `ir SOURCE POLICY` | Print admitted typed IR for inspection. |
-| `compile-wasm SOURCE POLICY OUT` | **Primary standalone target.** Write a standalone WebAssembly bundle (`index.html`, `app.css`, `app.wir`, `dom-shell.mjs`, `manifest.json`, `flow-contract.evidence.json`, `modules.json`, plus runtime `.wasm` modules when `--runtime-dir` is given; `0 B app.js`, `0 B ses.js`). Equivalent to `--target=wasm compile` / `--target=wasm compile-web`. Accepts `--flow-contract=FILE`. |
-| `compile-wasm-embed SOURCE POLICY OUT` | **Primary embed target.** Write an embeddable WebAssembly module bundle (omits `index.html`) ready for host `mount(rootEl, hostEnv)`. Equivalent to `--target=wasm --embed compile`. Accepts `--flow-contract=FILE`. |
-| `--target=wasm providers-compile SOURCE POLICY PACKAGE APPROVAL OUT` | **Primary provider-neutral target.** Compile an independently approved provider-neutral WebAssembly bundle (`Transport::Neutral`, `ConfinedWasm` / `TrustedHost` approval, verified `--provider-plan=FILE` `CheckedPlan` inputs). Also available via `--target=wasm --provider-package=FILE --provider-approval=FILE compile`. Rejects `--flow-contract`. |
+| `compile-wasm SOURCE POLICY OUT` | **Primary standalone target.** Write a standalone WebAssembly bundle (`index.html`, `app.css`, `app.wir`, `dom-shell.mjs`, `manifest.json`, `flow-contract.evidence.json`, `modules.json`, plus runtime `.wasm` modules when `--runtime-dir` is given; `0 B app.js`, `0 B ses.js`). Equivalent to `--target=wasm compile` / `--target=wasm compile-web`. Accepts `--flow-contract=FILE` and `--require-flow-contract`. |
+| `compile-wasm-embed SOURCE POLICY OUT` | **Primary embed target.** Write an embeddable WebAssembly module bundle (omits `index.html`) ready for host `mount(rootEl, hostEnv)`. Equivalent to `--target=wasm --embed compile`. Accepts `--flow-contract=FILE` and `--require-flow-contract`. |
+| `--target=wasm providers-compile SOURCE POLICY PACKAGE APPROVAL OUT` | **Primary provider-neutral target.** Compile an independently approved provider-neutral WebAssembly bundle (`Transport::Neutral`, `ConfinedWasm` / `TrustedHost` approval, verified `--provider-plan=FILE` `CheckedPlan` inputs). Also available via `--target=wasm --provider-package=FILE --provider-approval=FILE compile`. Accepts `--flow-contract=FILE` and `--require-flow-contract`. |
 | `providers-check SOURCE POLICY PACKAGE APPROVAL OUT` | Check neutral inputs and write inspection artifacts; does not emit an executable app. |
 | `providers-report REQUIREMENTS APPROVAL` | Check compatibility with separate operator approval; the report does not approve itself. |
 | `serve OUT PORT` | Run the loopback development host over emitted assets. Automatically detects standalone WebAssembly bundles, serving strictly allowlisted artifacts and `.wasm` runtimes (`application/wasm`) with `'wasm-unsafe-eval'` HTTP CSP parity; also serves legacy JS + SES bundles. |
@@ -106,9 +106,15 @@ Global and WebAssembly options (place before the command for clarity):
   standalone and WASM embed bundles (default `/`).
 - `--target-profile=web-legacy` is the default; `web-uix-1` opts into the current
   experimental UIX subset.
-- `--flow-contract=FILE` names a flow contract for `check`, `compile-wasm`, and
-  `compile-wasm-embed`. Any other command (including `providers-compile` and
-  legacy `compile` / `compile-web` / `compile-web-static`) rejects the option.
+- `--flow-contract=FILE` names a `schema_version: 1` (`forbid`) or
+  `schema_version: 2` (`forbid` + `allow_only`) flow contract for `check`,
+  `compile`, `compile-web`, `compile-wasm`, `compile-wasm-embed`, and
+  `--target=wasm providers-compile`. Any other command (such as `ir`,
+  `providers-check`, `compile-web-static`, or legacy `providers-compile
+  --experimental`) rejects the option.
+- `--require-flow-contract` (for the same commands as `--flow-contract`) fails
+  closed with `FLOW_CONTRACT_REQUIRED` if `--flow-contract=FILE` is omitted or
+  declares zero rules.
 - `--root DIRECTORY` must appear before the command. For compilation/linking it
   selects import containment and canonical module paths; it does not relocate the
   source/policy CLI arguments. For `fmt`, it is the base for relative filenames.
@@ -477,6 +483,7 @@ tests and design statements; do not add proofs or claim verified noninterference
 | Symptom | First investigation |
 | --- | --- |
 | `FLOW_CONTRACT_VIOLATION` | Read the reported flow steps. Trace argument and control dependencies, including conditions, disabled state and resource inputs. Do not drop the contract rule to silence it. |
+| `FLOW_CONTRACT_REQUIRED` | `--require-flow-contract` was passed without a non-empty `--flow-contract=FILE`. Supply a contract declaring at least one `forbid` edge or `allow_only` restriction. |
 | `UIX_PROFILE` naming `browser host contract` | The source carries the host contract declaration, which only neutral admission under `web-uix-1` admits. See [Host contract declaration](#host-contract-declaration). |
 | `POLICY_VERSION` | The policy must declare `schema_version` 3. |
 | `WASM_UNSUPPORTED_TRUST` | A provider-neutral WASM build received a legacy `confined_adapter` (SES JS) binding; switch to `confined_wasm` or `trusted_host`, or use the legacy JS + SES target. |

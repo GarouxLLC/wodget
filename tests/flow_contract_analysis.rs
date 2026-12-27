@@ -5083,3 +5083,616 @@ fn cached_and_cap_bypassed_end_to_end_analysis_produce_identical_reports() {
         assert_eq!(status(&full_cache, bad), RuleStatus::Unresolved, "{bad}");
     }
 }
+
+#[test]
+fn allow_only_enforces_closed_outward_sink_universe_new_caps_empty_allow_and_fields() {
+    fn v2_contract(
+        nodes: Vec<Value>,
+        edges: &[(&str, &str, &str)],
+        restrictions: &[(&str, &str, &[&str])],
+    ) -> String {
+        let edges: Vec<Value> = edges
+            .iter()
+            .map(|(id, from, to)| json!({"id": id, "from": from, "to": to, "label": "forbid"}))
+            .collect();
+        let restrictions: Vec<Value> = restrictions
+            .iter()
+            .map(|(id, from, allow)| json!({"id": id, "from": from, "allow": allow, "label": "allow_only"}))
+            .collect();
+        json!({
+            "schema_version": 2,
+            "nodes": nodes,
+            "edges": edges,
+            "restrictions": restrictions
+        })
+        .to_string()
+    }
+
+    // 1. Field-level allow_only on submit_claim.request.ssn + NoOutwardEffect focus adapter +
+    //    newly added audit_log capability & store_write lobby_post.
+    let policy: Policy = serde_json::from_value(json!({
+        "schema_version": 3,
+        "data": {
+            "lobby": {"fields": {"msg": "text"}}
+        },
+        "capabilities": {
+            "post_lobby": {"store": "lobby", "field": "msg"}
+        },
+        "records": {
+            "ClaimMeta": {"tag": "text", "region": "text"},
+            "ClaimInput": {"ssn": "text", "notes": "text", "meta": {"record": "ClaimMeta"}},
+            "Empty": {},
+            "FocusStatus": {"ok": "bool"},
+            "FocusInput": {"target": {"elementref": "focusable"}, "prevent_scroll": "bool"}
+        },
+        "scalars": {
+            "FocusStatusEnum": {"kind": "enum", "values": ["focused", "not_mounted", "not_focusable", "blocked_by_modal"]},
+            "FocusError": {"kind": "enum", "values": ["denied", "unsupported", "invalid_input", "stale_owner", "stale_handle", "limit_exceeded", "busy", "io_failure", "activation_required", "unknown_completion"]},
+            "FocusRetry": {"kind": "enum", "values": ["never", "explicit", "reconcile"]},
+            "FocusMessage": {"kind": "text", "max_utf8_bytes": 512}
+        },
+        "unions": {
+            "FocusReply": {"Ok": {"record": "FocusStatusEnum"}, "Error": {"record": "FocusProblem"}}
+        },
+        "actors": {
+            "Intake": {"reads": [], "uses": ["submit_claim", "audit_log", "post_lobby", "open_ext", "focus_el"]}
+        },
+        "operations": {
+            "submit_claim": {"kind": "mutation", "input": {"record": "ClaimInput"}, "output": {"record": "Empty"}, "binding": "submit_claim"},
+            "audit_log": {"kind": "mutation", "input": "text", "output": {"record": "Empty"}, "binding": "audit_log"},
+            "open_ext": {"kind": "mutation", "input": "text", "output": {"record": "Empty"}, "binding": "open_ext"},
+            "focus_el": {"kind": "mutation", "input": {"record": "FocusInput"}, "output": {"record": "FocusReply"}, "binding": "focus_el"}
+        },
+        "providers": {
+            "submit_claim": {"transport": "json", "path": "/api/claim"},
+            "audit_log": {"transport": "json", "path": "/api/audit"},
+            "open_ext": {"transport": "host", "adapter": "external_open", "configuration": {"hosts": ["example.test"]}},
+            "focus_el": {"transport": "host", "adapter": "focus"}
+        }
+    }))
+    .unwrap();
+    // Fix FocusProblem record into policy cleanly.
+    let mut policy_json = serde_json::to_value(&policy).unwrap();
+    policy_json["records"]["FocusProblem"] = json!({
+        "code": {"record": "FocusError"},
+        "retry": {"record": "FocusRetry"},
+        "message": {"record": "FocusMessage"}
+    });
+    let policy: Policy = serde_json::from_value(policy_json).unwrap();
+
+    let make_program = |actions: &str| {
+        let src = format!(
+            r#"app "AllowOnlySuite" {{
+                layout workspace;
+                record ClaimMeta {{ tag: text; region: text; }}
+                record ClaimInput {{ ssn: text; notes: text; meta: ClaimMeta; }}
+                record Empty {{}}
+                type FocusStatusEnum = enum {{ values: ["focused", "not_mounted", "not_focusable", "blocked_by_modal"]; }};
+                type FocusError = enum {{ values: ["denied", "unsupported", "invalid_input", "stale_owner", "stale_handle", "limit_exceeded", "busy", "io_failure", "activation_required", "unknown_completion"]; }};
+                type FocusRetry = enum {{ values: ["never", "explicit", "reconcile"]; }};
+                type FocusMessage = text {{ max_utf8_bytes: 512; }};
+                record FocusProblem {{ code: FocusError; retry: FocusRetry; message: FocusMessage; }}
+                record FocusInput {{ target: element_ref<focusable>; prevent_scroll: bool; }}
+                union FocusReply {{ Ok(FocusStatusEnum); Error(FocusProblem); }}
+                data lobby {{ msg: text = ""; }}
+                capability post_lobby writes lobby.msg;
+                capability submit_claim mutation(ClaimInput) -> Empty;
+                capability audit_log mutation(text) -> Empty;
+                capability open_ext mutation(text) -> Empty;
+                capability focus_el mutation(FocusInput) -> FocusReply;
+                actor Intake {{
+                    uses submit_claim, audit_log, post_lobby, open_ext, focus_el;
+                    ref box: element_ref<focusable>;
+                    state ssn: text = "";
+                    state public_note: text = "";
+                    action focus_box() {{
+                        let _f = await focus_el(FocusInput {{ target: box, prevent_scroll: true }});
+                    }}
+                    {actions}
+                    view {{
+                        <input ref={{box}} type="text" input="ssn" bind:value={{ssn}}>
+                        <input type="text" input="note" bind:value={{public_note}}>
+                        <p>{{ssn}}</p>
+                        <button on:click={{run()}}>Run</button>
+                        <button on:click={{focus_box()}}>Focus</button>
+                    }}
+                }}
+            }}"#
+        );
+        parser::parse(&src).unwrap()
+    };
+
+    let ssn_node = json!({"id": "ssn", "kind": "source", "endpoint": {"kind": "user_input", "input": "actor:Intake/ssn", "field_path": []}});
+    let note_node = json!({"id": "note", "kind": "source", "endpoint": {"kind": "user_input", "input": "actor:Intake/note", "field_path": []}});
+    let claim_ssn_sink = argument("claim_ssn", "submit_claim", json!(["ssn"]));
+    let claim_meta_tag_sink = argument("claim_tag", "submit_claim", json!(["meta", "tag"]));
+    let audit_sink = argument("audit", "audit_log", json!([]));
+
+    let field_contract = Contract::from_boundary(Some(&v2_contract(
+        vec![ssn_node.clone(), claim_ssn_sink.clone()],
+        &[],
+        &[("ssn_field_only", "ssn", &["claim_ssn"])],
+    )))
+    .unwrap();
+
+    // Passing: ssn goes ONLY to submit_claim.ssn (and renders in <p>{ssn}</p>, and NoOutwardEffect focus_el is called).
+    // Independent actions exercise post_lobby and audit_log with constant payloads.
+    let pass_prog = make_program(
+        r#"action run() {
+            let _r = await submit_claim(ClaimInput { ssn: ssn, notes: "fixed", meta: ClaimMeta { tag: "t", region: "us" } });
+        }
+        action log_const() {
+            invoke post_lobby("ok");
+            let _a = await audit_log("ok");
+        }"#,
+    );
+    let checked = check::check_profile_with_contract(
+        &pass_prog,
+        &policy,
+        Profile::Uix1,
+        ContractOptions::new(&field_contract),
+    )
+    .expect("ssn flowing only to allowed field submit_claim.ssn must pass");
+    assert_eq!(
+        checked.flow_contract().status,
+        Some(ContractStatus::Checked)
+    );
+    assert_eq!(
+        status(checked.flow_contract(), "ssn_field_only"),
+        RuleStatus::Passed
+    );
+
+    // Failing (field sibling): ssn flows into submit_claim.notes instead of submit_claim.ssn!
+    let sibling_leak = make_program(
+        r#"action run() {
+            let _r = await submit_claim(ClaimInput { ssn: "fixed", notes: ssn, meta: ClaimMeta { tag: "t", region: "us" } });
+        }"#,
+    );
+    let err = check::check_profile_with_contract(
+        &sibling_leak,
+        &policy,
+        Profile::Uix1,
+        ContractOptions::new(&field_contract),
+    )
+    .err()
+    .expect("ssn reaching disallowed sibling field submit_claim.notes must fail");
+    let rep = err.report.unwrap();
+    assert_eq!(status(&rep, "ssn_field_only"), RuleStatus::Violated);
+    assert_eq!(rep.rules[0].dependency, Some(DependencyKind::Value));
+    assert!(
+        rep.diagnostics[0].message.contains("submit_claim")
+            && rep.diagnostics[0].message.contains("notes"),
+        "{}",
+        rep.diagnostics[0].message
+    );
+
+    // Failing (control dependency on submit_claim): ssn gates calling submit_claim!
+    let ctrl_claim_leak = make_program(
+        r#"action run() {
+            if (ssn == "999") {
+                let _r = await submit_claim(ClaimInput { ssn: "fixed", notes: "fixed", meta: ClaimMeta { tag: "t", region: "us" } });
+            }
+        }"#,
+    );
+    let err = check::check_profile_with_contract(
+        &ctrl_claim_leak,
+        &policy,
+        Profile::Uix1,
+        ContractOptions::new(&field_contract),
+    )
+    .err()
+    .expect("control dependency from ssn gating submit_claim must fail field-only allow");
+    let rep = err.report.unwrap();
+    assert_eq!(status(&rep, "ssn_field_only"), RuleStatus::Violated);
+    assert_eq!(rep.rules[0].dependency, Some(DependencyKind::Control));
+
+    // Failing (new/other capability value dependency): ssn reaches audit_log (not in allow list).
+    let audit_val_leak = make_program(
+        r#"action run() {
+            let _a = await audit_log(ssn);
+        }"#,
+    );
+    let err = check::check_profile_with_contract(
+        &audit_val_leak,
+        &policy,
+        Profile::Uix1,
+        ContractOptions::new(&field_contract),
+    )
+    .err()
+    .expect("ssn reaching disallowed capability audit_log must fail");
+    let rep = err.report.unwrap();
+    assert_eq!(status(&rep, "ssn_field_only"), RuleStatus::Violated);
+    assert_eq!(rep.rules[0].dependency, Some(DependencyKind::Value));
+
+    // Failing (new/other store_write control dependency): ssn gates post_lobby!
+    let store_ctrl_leak = make_program(
+        r#"action run() {
+            if (ssn == "000") {
+                invoke post_lobby("flagged");
+            }
+        }"#,
+    );
+    let err = check::check_profile_with_contract(
+        &store_ctrl_leak,
+        &policy,
+        Profile::Uix1,
+        ContractOptions::new(&field_contract),
+    )
+    .err()
+    .expect("control dependency from ssn to store_write post_lobby must fail");
+    let rep = err.report.unwrap();
+    assert_eq!(status(&rep, "ssn_field_only"), RuleStatus::Violated);
+    assert_eq!(rep.rules[0].dependency, Some(DependencyKind::Control));
+
+    // Nested field-level complement: allow submit_claim.meta.tag, forbid submit_claim.meta.region.
+    let nested_contract = Contract::from_boundary(Some(&v2_contract(
+        vec![ssn_node.clone(), claim_meta_tag_sink],
+        &[],
+        &[("ssn_nested_tag", "ssn", &["claim_tag"])],
+    )))
+    .unwrap();
+    let nested_ok = make_program(
+        r#"action run() {
+            let _r = await submit_claim(ClaimInput { ssn: "fixed", notes: "fixed", meta: ClaimMeta { tag: ssn, region: "us" } });
+        }"#,
+    );
+    assert!(
+        check::check_profile_with_contract(
+            &nested_ok,
+            &policy,
+            Profile::Uix1,
+            ContractOptions::new(&nested_contract),
+        )
+        .is_ok()
+    );
+    let nested_bad = make_program(
+        r#"action run() {
+            let _r = await submit_claim(ClaimInput { ssn: "fixed", notes: "fixed", meta: ClaimMeta { tag: "t", region: ssn } });
+        }"#,
+    );
+    let err = check::check_profile_with_contract(
+        &nested_bad,
+        &policy,
+        Profile::Uix1,
+        ContractOptions::new(&nested_contract),
+    )
+    .err()
+    .expect("ssn reaching sibling nested field meta.region must fail");
+    assert_eq!(
+        status(err.report.as_deref().unwrap(), "ssn_nested_tag"),
+        RuleStatus::Violated
+    );
+
+    // 2. Empty allow list (`allow: []`): blocks ALL outward sinks (capabilities, store_write,
+    //    clipboard_write host adapter) while allowing local state, rendering, and focus_el.
+    let empty_allow_contract = Contract::from_boundary(Some(&v2_contract(
+        vec![ssn_node.clone()],
+        &[],
+        &[("ssn_no_egress", "ssn", &[])],
+    )))
+    .unwrap();
+    let local_only_prog = make_program(
+        r#"action run() {
+            let _f = await focus_el(FocusInput { target: box, prevent_scroll: true });
+            let _a = await audit_log("constant");
+            invoke post_lobby("constant");
+        }"#,
+    );
+    assert!(
+        check::check_profile_with_contract(
+            &local_only_prog,
+            &policy,
+            Profile::Uix1,
+            ContractOptions::new(&empty_allow_contract),
+        )
+        .is_ok(),
+        "allow: [] must permit local rendering and NoOutwardEffect focus_el"
+    );
+    let ext_leak = make_program(
+        r#"action run() {
+            let _c = await open_ext(ssn);
+        }"#,
+    );
+    let err = check::check_profile_with_contract(
+        &ext_leak,
+        &policy,
+        Profile::Uix1,
+        ContractOptions::new(&empty_allow_contract),
+    )
+    .err()
+    .expect("allow: [] must block outward external_open host adapter");
+    assert_eq!(
+        status(err.report.as_deref().unwrap(), "ssn_no_egress"),
+        RuleStatus::Violated
+    );
+
+    // Allowing host_effect external_open permits open_ext while still blocking audit_log.
+    let ext_allow_contract = Contract::from_boundary(Some(&v2_contract(
+        vec![ssn_node.clone(), effect("ext_eff", "external_open")],
+        &[],
+        &[("ssn_only_ext", "ssn", &["ext_eff"])],
+    )))
+    .unwrap();
+    assert!(
+        check::check_profile_with_contract(
+            &ext_leak,
+            &policy,
+            Profile::Uix1,
+            ContractOptions::new(&ext_allow_contract),
+        )
+        .is_ok(),
+        "allow: [host_effect external_open] must permit open_ext"
+    );
+    assert!(
+        check::check_profile_with_contract(
+            &audit_val_leak,
+            &policy,
+            Profile::Uix1,
+            ContractOptions::new(&ext_allow_contract),
+        )
+        .is_err(),
+        "allow: [host_effect external_open] must still block audit_log"
+    );
+
+    // 3. Composing forbid + allow_only in the same v2 contract.
+    let composed_contract = Contract::from_boundary(Some(&v2_contract(
+        vec![
+            ssn_node.clone(),
+            note_node,
+            claim_ssn_sink.clone(),
+            audit_sink,
+        ],
+        &[("no_note_audit", "note", "audit")],
+        &[("ssn_only_claim", "ssn", &["claim_ssn"])],
+    )))
+    .unwrap();
+    let note_leaks_audit = make_program(
+        r#"action run() {
+            let _a = await audit_log(public_note);
+        }
+        action submit_ssn() {
+            let _r = await submit_claim(ClaimInput { ssn: ssn, notes: "ok", meta: ClaimMeta { tag: "t", region: "us" } });
+        }"#,
+    );
+    let err = check::check_profile_with_contract(
+        &note_leaks_audit,
+        &policy,
+        Profile::Uix1,
+        ContractOptions::new(&composed_contract),
+    )
+    .err()
+    .expect("forbid edge in composed v2 contract must still catch note -> audit_log");
+    let rep = err.report.unwrap();
+    assert_eq!(status(&rep, "ssn_only_claim"), RuleStatus::Passed);
+    assert_eq!(status(&rep, "no_note_audit"), RuleStatus::Violated);
+
+    // 4. Unresolved endpoints in allow_only fail closed as `unresolved`.
+    let unresolved_contract = Contract::from_boundary(Some(&v2_contract(
+        vec![
+            ssn_node,
+            json!({"id": "bad_src", "kind": "source", "endpoint": {"kind": "user_input", "input": "actor:Intake/nope", "field_path": []}}),
+            argument("bad_cap", "nonexistent_cap", json!([])),
+            argument("bad_field", "submit_claim", json!(["no_such_field"])),
+        ],
+        &[],
+        &[
+            ("r_bad_src", "bad_src", &[]),
+            ("r_bad_cap", "ssn", &["bad_cap"]),
+            ("r_bad_field", "ssn", &["bad_field"]),
+        ],
+    )))
+    .unwrap();
+    let err = check::check_profile_with_contract(
+        &local_only_prog,
+        &policy,
+        Profile::Uix1,
+        ContractOptions::new(&unresolved_contract),
+    )
+    .err()
+    .expect("unresolved source or allowed sink must fail closed");
+    let rep = err.report.unwrap();
+    for id in ["r_bad_src", "r_bad_cap", "r_bad_field"] {
+        assert_eq!(status(&rep, id), RuleStatus::Unresolved, "{id}");
+    }
+    assert!(
+        rep.diagnostics
+            .iter()
+            .all(|d| d.code == "FLOW_CONTRACT_UNRESOLVED")
+    );
+}
+
+#[test]
+fn cli_require_flow_contract_rejects_missing_or_empty_and_admits_v2_allow_only() {
+    use std::fs;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "wodget-require-flow-contract-{}-{nanos}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&root).unwrap();
+    let src_path = root.join("app.wodget");
+    let pol_path = root.join("policy.json");
+    let empty_path = root.join("empty.contract.json");
+    let pass_path = root.join("allow-only-pass.contract.json");
+    let fail_path = root.join("allow-only-fail.contract.json");
+    let dist_compile = root.join("dist-compile");
+    let dist_wasm = root.join("dist-wasm");
+    let dist_embed = root.join("dist-embed");
+
+    fs::write(
+        &src_path,
+        r#"app "RequireFC" {
+            layout workspace;
+            data vault { ssn: text = ""; }
+            data lobby { msg: text = ""; }
+            capability store_ssn writes vault.ssn;
+            capability post_lobby writes lobby.msg;
+            actor intake {
+                uses store_ssn, post_lobby;
+                state ssn: text = "";
+                action save() { invoke store_ssn(ssn); }
+                action announce() { invoke post_lobby("ready"); }
+                view {
+                    <input type="text" input="ssn" bind:value={ssn}>
+                    <button on:click={save()}>Save</button>
+                    <button on:click={announce()}>Announce</button>
+                }
+            }
+        }"#,
+    )
+    .unwrap();
+    fs::write(
+        &pol_path,
+        r#"{
+            "schema_version": 3,
+            "data": {
+                "vault": {"fields": {"ssn": "text"}},
+                "lobby": {"fields": {"msg": "text"}}
+            },
+            "capabilities": {
+                "store_ssn": {"store": "vault", "field": "ssn"},
+                "post_lobby": {"store": "lobby", "field": "msg"}
+            },
+            "actors": {"intake": {"reads": [], "uses": ["store_ssn", "post_lobby"]}}
+        }"#,
+    )
+    .unwrap();
+    fs::write(
+        &empty_path,
+        r#"{"schema_version":2,"nodes":[],"edges":[],"restrictions":[]}"#,
+    )
+    .unwrap();
+    fs::write(
+        &pass_path,
+        r#"{
+            "schema_version": 2,
+            "nodes": [
+                {"id": "ssn", "kind": "source", "endpoint": {"kind": "user_input", "input": "actor:intake/ssn", "field_path": []}},
+                {"id": "vault", "kind": "sink", "endpoint": {"kind": "capability_argument", "capability": "store_ssn", "field_path": []}}
+            ],
+            "edges": [],
+            "restrictions": [
+                {"id": "ssn_confined", "from": "ssn", "allow": ["vault"], "label": "allow_only"}
+            ]
+        }"#,
+    )
+    .unwrap();
+    fs::write(
+        &fail_path,
+        r#"{
+            "schema_version": 2,
+            "nodes": [
+                {"id": "ssn", "kind": "source", "endpoint": {"kind": "user_input", "input": "actor:intake/ssn", "field_path": []}}
+            ],
+            "edges": [],
+            "restrictions": [
+                {"id": "ssn_blocked", "from": "ssn", "allow": [], "label": "allow_only"}
+            ]
+        }"#,
+    )
+    .unwrap();
+
+    let run_cli = |args: &[&str]| {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_wodget"))
+            .args(args)
+            .output()
+            .unwrap();
+        (
+            output.status.success(),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    };
+
+    let src = src_path.to_str().unwrap();
+    let pol = pol_path.to_str().unwrap();
+    let empty_flag = format!("--flow-contract={}", empty_path.display());
+    let pass_flag = format!("--flow-contract={}", pass_path.display());
+    let fail_flag = format!("--flow-contract={}", fail_path.display());
+    let out_c = dist_compile.to_str().unwrap();
+    let out_w = dist_wasm.to_str().unwrap();
+    let out_e = dist_embed.to_str().unwrap();
+
+    // Missing contract must fail with FLOW_CONTRACT_REQUIRED on check, compile, compile-wasm, compile-wasm-embed.
+    let missing_cases: [&[&str]; 4] = [
+        &["--require-flow-contract", "check", src, pol],
+        &["--require-flow-contract", "compile", src, pol, out_c],
+        &["--require-flow-contract", "compile-wasm", src, pol, out_w],
+        &[
+            "--require-flow-contract",
+            "compile-wasm-embed",
+            src,
+            pol,
+            out_e,
+        ],
+    ];
+    for args in missing_cases {
+        let (ok, _, err) = run_cli(args);
+        assert!(!ok, "expected failure for {args:?}");
+        assert!(err.contains("FLOW_CONTRACT_REQUIRED"), "{args:?}: {err}");
+    }
+
+    // Empty 0-rule contract must also fail with FLOW_CONTRACT_REQUIRED.
+    let (ok, _, err) = run_cli(&["--require-flow-contract", &empty_flag, "check", src, pol]);
+    assert!(!ok);
+    assert!(err.contains("FLOW_CONTRACT_REQUIRED"), "{err}");
+
+    // Valid passing v2 allow_only contract succeeds across check, compile, compile-wasm, compile-wasm-embed.
+    let valid_cases: [&[&str]; 4] = [
+        &["--require-flow-contract", &pass_flag, "check", src, pol],
+        &[
+            "--require-flow-contract",
+            &pass_flag,
+            "compile",
+            src,
+            pol,
+            out_c,
+        ],
+        &[
+            "--require-flow-contract",
+            &pass_flag,
+            "compile-wasm",
+            src,
+            pol,
+            out_w,
+        ],
+        &[
+            "--require-flow-contract",
+            &pass_flag,
+            "compile-wasm-embed",
+            src,
+            pol,
+            out_e,
+        ],
+    ];
+    for args in valid_cases {
+        let (ok, out, err) = run_cli(args);
+        assert!(ok, "{args:?} failed:\nstdout: {out}\nstderr: {err}");
+        assert!(out.contains("checked (1 rules)"), "{args:?}: {out}");
+    }
+
+    // Violating v2 allow_only contract fails closed with FLOW_CONTRACT_VIOLATION.
+    let (ok, _, err) = run_cli(&[
+        "--require-flow-contract",
+        &fail_flag,
+        "compile-wasm",
+        src,
+        pol,
+        out_w,
+    ]);
+    assert!(!ok);
+    assert!(err.contains("FLOW_CONTRACT_VIOLATION"), "{err}");
+
+    // Unsupported command rejects --require-flow-contract.
+    let (ok, _, err) = run_cli(&["--require-flow-contract", "ir", src, pol]);
+    assert!(!ok);
+    assert!(
+        err.contains("--require-flow-contract applies only to"),
+        "{err}"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}

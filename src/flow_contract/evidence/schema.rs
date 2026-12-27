@@ -50,6 +50,8 @@ pub struct Evidence {
     pub places: Vec<Place>,
     pub lowering: Option<Lowering>,
     pub resolutions: Vec<Resolution>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub restriction_expansions: Vec<RestrictionExpansion>,
     pub runs: Vec<Run>,
     pub status: Status,
     pub diagnostic: Option<String>,
@@ -164,10 +166,21 @@ pub struct NodeResult {
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct RestrictionExpansion {
+    pub id: String,
+    pub from: String,
+    pub allow: Vec<String>,
+    pub forbidden_probes: Vec<Probe>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RuleResult {
     pub id: String,
     pub from: String,
     pub to: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow: Option<Vec<String>>,
     pub status: String,
     pub dependency: Option<String>,
 }

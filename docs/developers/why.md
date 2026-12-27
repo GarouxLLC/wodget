@@ -33,11 +33,15 @@ capability is a policy change, which is small and is someone's decision.
 ## Flow contracts control where data goes
 
 A grant says what an actor may do, not which data it may send there. A flow
-contract, also the owner's, adds rules of the form "nothing that depends on
-this input may reach that sink". The compiler follows values and decisions: it
-rejects a change that puts the data in a sink's argument, and also one that
-only decides from the data whether to call the sink. The example below shows
-both.
+contract, also the owner's, adds either deny-list rules (`forbid`: "nothing that
+depends on this input may reach that sink", `schema_version: 1`/`2`) or positive
+confinement rules (`allow_only` in `schema_version: 2`: "this input may reach
+only these allowed outward sinks—or none when `allow` is `[]`—and nothing else,
+even if new capabilities are added later"). The compiler follows values and
+decisions: it rejects a change that puts the data in a disallowed sink's
+argument, and also one that only decides from the data whether to call it. Pass
+`--require-flow-contract` in CI to reject builds that omit a contract. The
+example below shows both value and control dependencies.
 
 ## Built to be verified, with proofs already in place
 
@@ -151,8 +155,10 @@ edits are admitted; the policy grants `post_status`, and its argument is text.
 - **Two layers:** capability isolation via `policy.json` and per-actor WASM
   linear memories is **always on and default-deny** (an actor has zero network,
   storage, or cross-actor access unless granted). Flow contracts
-  (`--flow-contract=FILE`) are **opt-in deny-list rules** that additionally
-  check intra-actor value and control flows for the rules you declare.
+  (`--flow-contract=FILE`, optionally enforced with `--require-flow-contract`)
+  add intra-actor value and control-flow rules using `forbid` edges
+  (`schema_version: 1`/`2`) and/or positive `allow_only` confinement
+  restrictions (`schema_version: 2`, closed over all outward sinks).
 - **Scoped TCB:** prefer declarative `neutral` and `confined_wasm` capabilities
   mediated by `fetch_broker_wasm.wasm`; opt-in `trusted_host` JavaScript
   capabilities widen the TCB and must be audited as host code.

@@ -245,3 +245,135 @@ view{<input type="text" input="source" bind:value={x}><button on:click={post()}>
     }
     assert!(replay(&encode(&stripped_fail).unwrap(), &build_id).is_err());
 }
+
+#[test]
+fn replay_independently_verifies_allow_only_restriction_expansions_and_rejects_tampering() {
+    let build_id = "c".repeat(64);
+    let policy: check::Policy = serde_json::from_str(
+        r#"{
+            "schema_version": 3,
+            "data": {
+                "vault": {"fields": {"ssn": "text"}},
+                "lobby": {"fields": {"msg": "text"}}
+            },
+            "capabilities": {
+                "store_ssn": {"store": "vault", "field": "ssn"},
+                "post_lobby": {"store": "lobby", "field": "msg"}
+            },
+            "actors": {
+                "Intake": {"reads": [], "uses": ["store_ssn", "post_lobby"]}
+            }
+        }"#,
+    )
+    .unwrap();
+    let contract = Contract::from_boundary(Some(
+        r#"{
+            "schema_version": 2,
+            "nodes": [
+                {"id": "ssn", "kind": "source", "endpoint": {"kind": "user_input", "input": "actor:Intake/ssn", "field_path": []}},
+                {"id": "vault_sink", "kind": "sink", "endpoint": {"kind": "capability_argument", "capability": "store_ssn", "field_path": []}}
+            ],
+            "edges": [],
+            "restrictions": [
+                {"id": "ssn_only_vault", "from": "ssn", "allow": ["vault_sink"], "label": "allow_only"}
+            ]
+        }"#,
+    ))
+    .unwrap();
+
+    let pass_program = crate::parser::parse(
+        r#"app "AllowOnlyPass" {
+            layout workspace;
+            data vault { ssn: text = ""; }
+            data lobby { msg: text = ""; }
+            capability store_ssn writes vault.ssn;
+            capability post_lobby writes lobby.msg;
+            actor Intake {
+                uses store_ssn, post_lobby;
+                state ssn: text = "";
+                action file() { invoke store_ssn(ssn); }
+                action announce() { invoke post_lobby("received"); }
+                view {
+                    <input type="text" input="ssn" bind:value={ssn}>
+                    <button on:click={file()}>File</button>
+                    <button on:click={announce()}>Announce</button>
+                }
+            }
+        }"#,
+    )
+    .unwrap();
+    let pass_capture = Capture::new(build_id.clone());
+    check::check_profile_with_evidence(
+        &pass_program,
+        &policy,
+        Profile::Uix1,
+        check::ContractOptions::new(&contract),
+        &pass_capture,
+    )
+    .unwrap();
+    let pass_ev = pass_capture.snapshot().unwrap();
+    assert_eq!(pass_ev.status, Status::Checked);
+    assert_eq!(pass_ev.restriction_expansions.len(), 1);
+    assert!(
+        !pass_ev.restriction_expansions[0]
+            .forbidden_probes
+            .is_empty(),
+        "post_lobby must be recorded in forbidden_probes"
+    );
+    let pass_replay = replay(&encode(&pass_ev).unwrap(), &build_id).unwrap();
+    assert_eq!(pass_replay.status, Status::Checked);
+    assert!(pass_replay.certificates > 0);
+    assert!(pass_replay.negative_queries > 0);
+    assert_eq!(pass_replay.witnesses, 0);
+
+    // Tampering with restriction_expansions (dropping expansion or faking probes) must fail replay.
+    let mut dropped_exp = pass_ev.clone();
+    dropped_exp.restriction_expansions.clear();
+    assert!(replay(&encode(&dropped_exp).unwrap(), &build_id).is_err());
+
+    let mut stripped_roots = pass_ev;
+    for run in &mut stripped_roots.runs {
+        run.roots.clear();
+    }
+    assert!(replay(&encode(&stripped_roots).unwrap(), &build_id).is_err());
+
+    // Violating allow_only program (ssn leaks to disallowed post_lobby).
+    let fail_program = crate::parser::parse(
+        r#"app "AllowOnlyFail" {
+            layout workspace;
+            data vault { ssn: text = ""; }
+            data lobby { msg: text = ""; }
+            capability store_ssn writes vault.ssn;
+            capability post_lobby writes lobby.msg;
+            actor Intake {
+                uses store_ssn, post_lobby;
+                state ssn: text = "";
+                action file() { invoke store_ssn(ssn); }
+                action announce() { invoke post_lobby(ssn); }
+                view {
+                    <input type="text" input="ssn" bind:value={ssn}>
+                    <button on:click={file()}>File</button>
+                    <button on:click={announce()}>Announce</button>
+                }
+            }
+        }"#,
+    )
+    .unwrap();
+    let fail_capture = Capture::new(build_id.clone());
+    assert!(
+        check::check_profile_with_evidence(
+            &fail_program,
+            &policy,
+            Profile::Uix1,
+            check::ContractOptions::new(&contract),
+            &fail_capture,
+        )
+        .is_err()
+    );
+    let fail_ev = fail_capture.snapshot().unwrap();
+    assert_eq!(fail_ev.status, Status::RuleFailure);
+    let fail_replay = replay(&encode(&fail_ev).unwrap(), &build_id).unwrap();
+    assert_eq!(fail_replay.status, Status::RuleFailure);
+    assert!(fail_replay.certificates > 0);
+    assert!(fail_replay.witnesses > 0);
+}

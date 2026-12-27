@@ -639,3 +639,77 @@ fn discovery_lists_input_sites_and_capabilities_without_a_policy() {
     let unknown = run(json!({"operation": "erase", "entry": "app.wodget", "sources": {}}));
     assert_eq!(unknown["diagnostics"][0]["code"], "REQUEST_FORMAT");
 }
+
+#[test]
+fn schema_version_2_allow_only_and_require_flow_contract_work_in_browser_compiler() {
+    let source = read("examples/pii-flow/app.wodget");
+    let policy = read("examples/pii-flow/policy.json");
+    let v2_contract = json!({
+        "schema_version": 2,
+        "nodes": [
+            {"id": "ssn", "kind": "source", "endpoint": {"kind": "user_input", "input": "actor:intake/ssn", "field_path": []}},
+            {"id": "store", "kind": "sink", "endpoint": {"kind": "capability_argument", "capability": "store_ssn", "field_path": []}}
+        ],
+        "edges": [],
+        "restrictions": [
+            {"id": "ssn_only_store", "from": "ssn", "allow": ["store"], "label": "allow_only"}
+        ]
+    })
+    .to_string();
+
+    // require_flow_contract rejects missing contract with FLOW_CONTRACT_REQUIRED.
+    let missing = run(json!({
+        "entry": "app.wodget",
+        "sources": {"app.wodget": source},
+        "policy": policy,
+        "require_flow_contract": true,
+    }));
+    assert_eq!(missing["status"], "rejected", "{missing}");
+    assert_eq!(missing["diagnostics"][0]["code"], "FLOW_CONTRACT_REQUIRED");
+
+    // require_flow_contract rejects empty 0-rule contract with FLOW_CONTRACT_REQUIRED.
+    let empty = run(json!({
+        "entry": "app.wodget",
+        "sources": {"app.wodget": source},
+        "policy": policy,
+        "flow_contract": r#"{"schema_version":2,"nodes":[],"edges":[],"restrictions":[]}"#,
+        "require_flow_contract": true,
+    }));
+    assert_eq!(empty["status"], "rejected", "{empty}");
+    assert_eq!(empty["diagnostics"][0]["code"], "FLOW_CONTRACT_REQUIRED");
+
+    // Valid v2 allow_only contract passes with require_flow_contract: true.
+    let ok = run(json!({
+        "entry": "app.wodget",
+        "sources": {"app.wodget": source},
+        "policy": policy,
+        "flow_contract": v2_contract,
+        "require_flow_contract": true,
+    }));
+    assert_eq!(ok["status"], "compiled", "{ok}");
+    assert_eq!(ok["flow"]["status"], "checked");
+    assert_eq!(
+        ok["flow"]["rules"],
+        json!([{"id": "ssn_only_store", "status": "passed"}])
+    );
+
+    // Violating program fails closed under v2 allow_only.
+    let leak = source.replace(
+        "invoke post_status(status);",
+        "invoke post_status(\"Case received for \" + ssn);",
+    );
+    let bad = run(json!({
+        "entry": "app.wodget",
+        "sources": {"app.wodget": leak},
+        "policy": policy,
+        "flow_contract": v2_contract,
+        "require_flow_contract": true,
+    }));
+    assert_eq!(bad["status"], "rejected", "{bad}");
+    assert_eq!(bad["flow"]["status"], "failed");
+    assert_eq!(
+        bad["flow"]["rules"],
+        json!([{"id": "ssn_only_store", "status": "violated"}])
+    );
+    assert_eq!(bad["diagnostics"][0]["code"], "FLOW_CONTRACT_VIOLATION");
+}

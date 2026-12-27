@@ -325,7 +325,7 @@ fn the_first_fault_in_traversal_order_is_reported() {
     // A later version is reported as a version mismatch even when its other
     // members are unknown to this parser.
     assert_eq!(
-        fault(r#"{"schema_version":2,"nodes":null,"rules":[]}"#),
+        fault(r#"{"schema_version":3,"nodes":null,"rules":[]}"#),
         (Code::Version, None, "/schema_version".into())
     );
     // Root members, then nodes in array order, then edges in array order.
@@ -365,16 +365,16 @@ fn the_first_fault_in_traversal_order_is_reported() {
     }
     // The wire-level checks come before the version check.
     assert_eq!(
-        fault(r#"{"schema_version":2,"nodes":[],"nodes":[]}"#).1,
+        fault(r#"{"schema_version":3,"nodes":[],"nodes":[]}"#).1,
         Some(InvalidReason::DuplicateKey)
     );
     assert_eq!(
-        fault(r#"{"schema_version":2,"nodes":["#).1,
+        fault(r#"{"schema_version":3,"nodes":["#).1,
         Some(InvalidReason::NotJson)
     );
     assert_eq!(
         fault(&format!(
-            r#"{{"schema_version":2,"nodes":[{}]}}"#,
+            r#"{{"schema_version":3,"nodes":[{}]}}"#,
             vec!["0"; MAX_EDGES + 2].join(",")
         ))
         .1,
@@ -1142,4 +1142,156 @@ fn publish_schemas() {
         )
         .unwrap();
     }
+}
+
+#[test]
+fn schema_version_2_allow_only_canonicalization_and_fail_closed_validation() {
+    use wodget::flow_contract::contract::{EMPTY_V2_CANONICAL, SCHEMA_VERSION_V2};
+
+    let empty_v2 = flow_contract::parse(EMPTY_V2_CANONICAL).unwrap();
+    assert_eq!(empty_v2.schema_version(), SCHEMA_VERSION_V2);
+    assert!(!empty_v2.requests_analysis());
+    assert_eq!(empty_v2.canonical_bytes(), EMPTY_V2_CANONICAL.as_bytes());
+    assert_ne!(empty_v2.identity(), Contract::empty().identity());
+
+    let doc_v2 = |nodes: &[Json], edges: &[Json], restrictions: &[Json]| {
+        json!({
+            "schema_version": 2,
+            "nodes": nodes,
+            "edges": edges,
+            "restrictions": restrictions
+        })
+        .to_string()
+    };
+
+    // Composable forbid + allow_only, deterministic canonical sorting of allow-lists & rules.
+    let a = flow_contract::parse(&doc_v2(
+        &[
+            source("src"),
+            sink("sink_b", json!([])),
+            sink("sink_a", json!(["x"])),
+        ],
+        &[json!({"id":"e1","from":"src","to":"sink_b","label":"forbid"})],
+        &[
+            json!({"id":"z_rule","from":"src","allow":[],"label":"allow_only"}),
+            json!({"id":"a_rule","from":"src","allow":["sink_b","sink_a"],"label":"allow_only"}),
+        ],
+    ))
+    .unwrap();
+    let b = flow_contract::parse(&doc_v2(
+        &[
+            sink("sink_a", json!(["x"])),
+            source("src"),
+            sink("sink_b", json!([])),
+        ],
+        &[json!({"label":"forbid","to":"sink_b","from":"src","id":"e1"})],
+        &[
+            json!({"label":"allow_only","allow":["sink_a","sink_b"],"from":"src","id":"a_rule"}),
+            json!({"label":"allow_only","allow":[],"from":"src","id":"z_rule"}),
+        ],
+    ))
+    .unwrap();
+    assert_eq!(a, b);
+    assert_eq!(a.canonical_bytes(), b.canonical_bytes());
+    assert_eq!(a.identity(), b.identity());
+    assert!(a.requests_analysis());
+    assert_eq!(a.restrictions().len(), 2);
+    assert_eq!(a.restrictions()[0].id, "a_rule");
+    assert_eq!(a.restrictions()[0].allow, vec!["sink_a", "sink_b"]);
+    assert_eq!(a.restrictions()[1].id, "z_rule");
+    assert!(a.restrictions()[1].allow.is_empty());
+    let roundtrip =
+        flow_contract::parse(std::str::from_utf8(&a.canonical_bytes()).unwrap()).unwrap();
+    assert_eq!(roundtrip, a);
+
+    // v1 rejects restrictions as unknown field.
+    invalid(
+        r#"{"schema_version":1,"nodes":[],"edges":[],"restrictions":[]}"#,
+        InvalidReason::UnknownField,
+        "/restrictions",
+    );
+    // v2 requires restrictions.
+    invalid(
+        r#"{"schema_version":2,"nodes":[],"edges":[]}"#,
+        InvalidReason::MissingField,
+        "/restrictions",
+    );
+    // Wrong restriction label fails closed.
+    invalid(
+        &doc_v2(
+            &[source("src"), sink("s1", json!([]))],
+            &[],
+            &[json!({"id":"r1","from":"src","allow":["s1"],"label":"forbid"})],
+        ),
+        InvalidReason::EdgeLabel,
+        "/restrictions/0/label",
+    );
+    // Duplicate rule ID between edge and restriction fails closed.
+    invalid(
+        &doc_v2(
+            &[source("src"), sink("s1", json!([]))],
+            &[json!({"id":"dup","from":"src","to":"s1","label":"forbid"})],
+            &[json!({"id":"dup","from":"src","allow":["s1"],"label":"allow_only"})],
+        ),
+        InvalidReason::DuplicateId,
+        "/restrictions/0/id",
+    );
+    // Duplicate allowed sink ID inside allow list fails closed.
+    invalid(
+        &doc_v2(
+            &[source("src"), sink("s1", json!([]))],
+            &[],
+            &[json!({"id":"r1","from":"src","allow":["s1","s1"],"label":"allow_only"})],
+        ),
+        InvalidReason::DuplicateId,
+        "/restrictions/0/allow/1",
+    );
+    // Unknown node in from or allow fails closed.
+    invalid(
+        &doc_v2(
+            &[sink("s1", json!([]))],
+            &[],
+            &[json!({"id":"r1","from":"missing","allow":["s1"],"label":"allow_only"})],
+        ),
+        InvalidReason::UnknownNode,
+        "/restrictions/0/from",
+    );
+    invalid(
+        &doc_v2(
+            &[source("src")],
+            &[],
+            &[json!({"id":"r1","from":"src","allow":["missing"],"label":"allow_only"})],
+        ),
+        InvalidReason::UnknownNode,
+        "/restrictions/0/allow/0",
+    );
+    // Direction checks on from (must be source) and allow entries (must be sink).
+    invalid(
+        &doc_v2(
+            &[sink("s1", json!([]))],
+            &[],
+            &[json!({"id":"r1","from":"s1","allow":[],"label":"allow_only"})],
+        ),
+        InvalidReason::Direction,
+        "/restrictions/0/from",
+    );
+    invalid(
+        &doc_v2(
+            &[source("src")],
+            &[],
+            &[json!({"id":"r1","from":"src","allow":["src"],"label":"allow_only"})],
+        ),
+        InvalidReason::Direction,
+        "/restrictions/0/allow/0",
+    );
+    // Unknown field on restriction object fails closed.
+    invalid(
+        &doc_v2(
+            &[source("src")],
+            &[],
+            &[json!({"id":"r1","from":"src","allow":[],"label":"allow_only","extra":true})],
+        ),
+        InvalidReason::UnknownField,
+        "/restrictions/0/extra",
+    );
 }

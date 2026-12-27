@@ -5,8 +5,8 @@
 //! edges in array order. The input is a `&str`: decoding bytes as UTF-8 is
 //! the caller's step, and a caller must reject invalid UTF-8, not replace it.
 use super::contract::{
-    Contract, ContractError, Edge, Endpoint, FORBID, Node, NodeKind, ResultPort, Segment, valid_id,
-    valid_input_id, valid_name,
+    ALLOW_ONLY, Contract, ContractError, Edge, Endpoint, FORBID, Node, NodeKind, Restriction,
+    ResultPort, SCHEMA_VERSION, SCHEMA_VERSION_V2, Segment, valid_id, valid_input_id, valid_name,
 };
 use super::vocabulary::{
     Code, HostEffect, InvalidReason as R, label_character_admitted, names_effect_port,
@@ -122,19 +122,31 @@ pub fn parse(raw: &str) -> Parsed<Contract> {
     };
     // The version is examined before any other member so that a document of a
     // later version is reported as a version mismatch, not by its new members.
-    match fields.get("schema_version") {
-        Some(Value::Number(version)) if version.to_string() == "1" => {}
+    let schema_version = match fields.get("schema_version") {
+        Some(Value::Number(version)) if version.to_string() == "1" => SCHEMA_VERSION,
+        Some(Value::Number(version)) if version.to_string() == "2" => SCHEMA_VERSION_V2,
         Some(Value::Number(_)) => {
             return Err(coded(
                 Code::Version,
                 "/schema_version",
-                "unsupported contract schema version; this compiler supports 1",
+                "unsupported contract schema version; this compiler supports 1 or 2",
             ));
         }
-        Some(other) => return Err(wrong(other, "/schema_version", "expected the integer 1")),
-        None => {}
-    }
-    let fields = object(&root, "", &["schema_version", "nodes", "edges"], &[])?;
+        Some(other) => {
+            return Err(wrong(
+                other,
+                "/schema_version",
+                "expected the integer 1 or 2",
+            ));
+        }
+        None => SCHEMA_VERSION,
+    };
+    let required_root: &[&str] = if schema_version == SCHEMA_VERSION_V2 {
+        &["schema_version", "nodes", "edges", "restrictions"]
+    } else {
+        &["schema_version", "nodes", "edges"]
+    };
+    let fields = object(&root, "", required_root, &[])?;
 
     let mut nodes = BTreeMap::new();
     for (at, value) in list(
@@ -204,8 +216,117 @@ pub fn parse(raw: &str) -> Parsed<Contract> {
         }
         edges.push(Edge { id, from, to });
     }
+    let mut restrictions = vec![];
+    if schema_version == SCHEMA_VERSION_V2 {
+        let raw_restrictions = list(
+            &fields["restrictions"],
+            "/restrictions",
+            crate::limits::flow_contract_edges(),
+        )?;
+        if edges.len().saturating_add(raw_restrictions.len()) > crate::limits::flow_contract_edges()
+        {
+            return Err(invalid(
+                R::Budget,
+                "/restrictions",
+                "combined edges and restrictions exceed the rule budget",
+            ));
+        }
+        for (at, value) in raw_restrictions.iter().enumerate() {
+            let pointer = format!("/restrictions/{at}");
+            let rfields = object(value, &pointer, &["id", "from", "allow", "label"], &[])?;
+            let id = identifier(rfields, &pointer, "id")?;
+            let from = identifier(rfields, &pointer, "from")?;
+            if text(rfields, &pointer, "label")? != ALLOW_ONLY {
+                return Err(invalid(
+                    R::EdgeLabel,
+                    &member(&pointer, "label"),
+                    "the only admitted restriction label is allow_only",
+                ));
+            }
+            let from_at = member(&pointer, "from");
+            match nodes.get(&from) {
+                None => {
+                    return Err(invalid(
+                        R::UnknownNode,
+                        &from_at,
+                        "restriction names no declared node",
+                    ));
+                }
+                Some(node) if node.kind != NodeKind::Source => {
+                    return Err(invalid(
+                        R::Direction,
+                        &from_at,
+                        "a restriction runs from a source node to allowed sink nodes",
+                    ));
+                }
+                Some(_) => {}
+            }
+            let allow_pointer = member(&pointer, "allow");
+            let allow_values = list(
+                &rfields["allow"],
+                &allow_pointer,
+                crate::limits::flow_contract_nodes(),
+            )?;
+            let mut allow_set = BTreeSet::new();
+            for (allow_at, item) in allow_values.iter().enumerate() {
+                let item_pointer = format!("{allow_pointer}/{allow_at}");
+                let sink_id = item
+                    .as_str()
+                    .ok_or_else(|| wrong(item, &item_pointer, "expected a string"))?;
+                if !valid_id(sink_id) {
+                    return Err(invalid(
+                        R::Identifier,
+                        &item_pointer,
+                        "identifier does not match the contract ID pattern",
+                    ));
+                }
+                match nodes.get(sink_id) {
+                    None => {
+                        return Err(invalid(
+                            R::UnknownNode,
+                            &item_pointer,
+                            "restriction names no declared node",
+                        ));
+                    }
+                    Some(node) if node.kind != NodeKind::Sink => {
+                        return Err(invalid(
+                            R::Direction,
+                            &item_pointer,
+                            "a restriction runs from a source node to allowed sink nodes",
+                        ));
+                    }
+                    Some(_) => {}
+                }
+                if !allow_set.insert(sink_id.to_owned()) {
+                    return Err(invalid(
+                        R::DuplicateId,
+                        &item_pointer,
+                        "duplicate allowed sink node ID",
+                    ));
+                }
+            }
+            if !ids.insert(id.clone()) {
+                return Err(invalid(
+                    R::DuplicateId,
+                    &member(&pointer, "id"),
+                    "duplicate rule ID",
+                ));
+            }
+            restrictions.push(Restriction {
+                id,
+                from,
+                allow: allow_set.into_iter().collect(),
+            });
+        }
+    }
     edges.sort_by(|a, b| a.id.cmp(&b.id));
-    Ok(Contract::from_sorted(nodes.into_values().collect(), edges))
+    restrictions.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(Contract::from_sorted(
+        schema_version,
+        nodes.into_values().collect(),
+        edges,
+        restrictions,
+    ))
 }
 
 fn identifier(fields: &Map<String, Value>, pointer: &str, key: &str) -> Parsed<String> {

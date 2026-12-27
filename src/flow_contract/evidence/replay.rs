@@ -541,7 +541,7 @@ fn rules(e: &Evidence, contract: &Contract, out: &mut Replay) -> Result<()> {
             .ok_or_else(|| "missing endpoint resolution".to_owned())
     };
     ensure(
-        e.rules.len() == contract.edges().len()
+        e.rules.len() == contract.edges().len() + contract.restrictions().len()
             && e.resolutions.len() == contract.nodes().len()
             && e.nodes.len() == contract.nodes().len(),
         "contract result shape",
@@ -633,64 +633,204 @@ fn rules(e: &Evidence, contract: &Contract, out: &mut Replay) -> Result<()> {
             _ => {} // outside initial formal application scope, still replay queries
         }
     }
-    for (rule, expected) in e.rules.iter().zip(contract.edges()) {
+    let mut expansions: BTreeMap<&str, &RestrictionExpansion> = BTreeMap::new();
+    for exp in &e.restriction_expansions {
         ensure(
-            rule.id == expected.id && rule.from == expected.from && rule.to == expected.to,
-            "rule identity",
+            expansions.insert(exp.id.as_str(), exp).is_none(),
+            "duplicate restriction expansion ID",
         )?;
-        let from = selected(&rule.from)?;
-        let to = selected(&rule.to)?;
-        let (status, dependency) = if from.unresolved.is_some() || to.unresolved.is_some() {
-            ("unresolved", None)
-        } else if let Some(control) = query(&queries, &from.seeds, &to.probes)? {
-            ("violated", Some(if control { "control" } else { "value" }))
-        } else if from.unseen {
-            ("unsupported", None)
-        } else if let Some(lost) = location(e, |p| matches!(p, Location::Lost))
-            && query(
-                &queries,
-                &from.seeds,
-                &[Probe {
-                    node: lost,
-                    path: vec![],
-                }],
-            )?
-            .is_some()
-        {
-            ("unsupported", None)
-        } else if let Some(unknown) = location(e, |p| matches!(p, Location::Unknown))
-            && !to.probes.is_empty()
-            && query(
-                &queries,
-                &[kernel::Seed {
-                    node: unknown,
-                    path: vec![],
-                }],
-                &to.probes,
-            )?
-            .is_some()
-        {
-            ("unsupported", None)
-        } else {
-            ("passed", None)
-        };
-        ensure(
-            rule.status == status && rule.dependency.as_deref() == dependency,
-            "rule result not supported by observed queries",
-        )?;
-        if matches!(status, "passed" | "violated")
-            && matches!(
-                contract.node(&rule.from).map(|n| &n.endpoint),
-                Some(Endpoint::CapabilityResult { .. })
-            )
-            && matches!(
-                contract.node(&rule.to).map(|n| &n.endpoint),
-                Some(Endpoint::CapabilityArgument { .. })
-            )
-        {
-            out.capability_rules.push(rule.id.clone());
+    }
+
+    enum ExpectedRule<'a> {
+        Forbid(&'a crate::flow_contract::Edge),
+        AllowOnly(&'a crate::flow_contract::Restriction),
+    }
+    impl<'a> ExpectedRule<'a> {
+        fn id(&self) -> &'a str {
+            match self {
+                Self::Forbid(edge) => &edge.id,
+                Self::AllowOnly(restriction) => &restriction.id,
+            }
         }
     }
+    let mut expected_rules: Vec<ExpectedRule<'_>> = contract
+        .edges()
+        .iter()
+        .map(ExpectedRule::Forbid)
+        .chain(contract.restrictions().iter().map(ExpectedRule::AllowOnly))
+        .collect();
+    expected_rules.sort_by(|left, right| left.id().cmp(right.id()));
+
+    let mut checked_expansions = 0usize;
+    for (rule, expected) in e.rules.iter().zip(&expected_rules) {
+        match expected {
+            ExpectedRule::Forbid(expected) => {
+                ensure(
+                    rule.id == expected.id
+                        && rule.from == expected.from
+                        && rule.to == expected.to
+                        && rule.allow.is_none(),
+                    "rule identity",
+                )?;
+                let from = selected(&rule.from)?;
+                let to = selected(&rule.to)?;
+                let (status, dependency) = if from.unresolved.is_some() || to.unresolved.is_some() {
+                    ("unresolved", None)
+                } else if let Some(control) = query(&queries, &from.seeds, &to.probes)? {
+                    ("violated", Some(if control { "control" } else { "value" }))
+                } else if from.unseen {
+                    ("unsupported", None)
+                } else if let Some(lost) = location(e, |p| matches!(p, Location::Lost))
+                    && query(
+                        &queries,
+                        &from.seeds,
+                        &[Probe {
+                            node: lost,
+                            path: vec![],
+                        }],
+                    )?
+                    .is_some()
+                {
+                    ("unsupported", None)
+                } else if let Some(unknown) = location(e, |p| matches!(p, Location::Unknown))
+                    && !to.probes.is_empty()
+                    && query(
+                        &queries,
+                        &[kernel::Seed {
+                            node: unknown,
+                            path: vec![],
+                        }],
+                        &to.probes,
+                    )?
+                    .is_some()
+                {
+                    ("unsupported", None)
+                } else {
+                    ("passed", None)
+                };
+                ensure(
+                    rule.status == status && rule.dependency.as_deref() == dependency,
+                    "rule result not supported by observed queries",
+                )?;
+                if matches!(status, "passed" | "violated")
+                    && matches!(
+                        contract.node(&rule.from).map(|n| &n.endpoint),
+                        Some(Endpoint::CapabilityResult { .. })
+                    )
+                    && matches!(
+                        contract.node(&rule.to).map(|n| &n.endpoint),
+                        Some(Endpoint::CapabilityArgument { .. })
+                    )
+                {
+                    out.capability_rules.push(rule.id.clone());
+                }
+            }
+            ExpectedRule::AllowOnly(expected) => {
+                ensure(
+                    rule.id == expected.id
+                        && rule.from == expected.from
+                        && rule.to.is_empty()
+                        && rule.allow.as_deref() == Some(expected.allow.as_slice()),
+                    "restriction rule identity",
+                )?;
+                let from = selected(&rule.from)?;
+                let mut sink_unresolved = false;
+                let mut allowed_effects = BTreeSet::new();
+                for sink_id in &expected.allow {
+                    if selected(sink_id)?.unresolved.is_some() {
+                        sink_unresolved = true;
+                    }
+                    if let Some(Endpoint::HostEffect { effect }) =
+                        contract.node(sink_id).map(|n| &n.endpoint)
+                    {
+                        allowed_effects.insert(*effect);
+                    }
+                }
+                let (status, dependency) = if from.unresolved.is_some() || sink_unresolved {
+                    ensure(
+                        !expansions.contains_key(expected.id.as_str()),
+                        "unexpected expansion for unresolved restriction",
+                    )?;
+                    ("unresolved", None)
+                } else {
+                    let exp = expansions
+                        .get(expected.id.as_str())
+                        .copied()
+                        .ok_or("missing allow_only restriction expansion")?;
+                    ensure(
+                        exp.from == expected.from && exp.allow == expected.allow,
+                        "restriction expansion identity mismatch",
+                    )?;
+                    checked_expansions += 1;
+                    // Independently confirm every non-allowed host effect place in the
+                    // lowered graph is covered by the recorded forbidden probes.
+                    let probe_set: BTreeSet<&Probe> = exp.forbidden_probes.iter().collect();
+                    for place in &e.places {
+                        if let Location::Effect { effect } = &place.location
+                            && let Some(parsed) = HostEffect::parse(effect)
+                            && !allowed_effects.contains(&parsed)
+                        {
+                            ensure(
+                                probe_set.contains(&Probe {
+                                    node: place.node,
+                                    path: vec![],
+                                }),
+                                "restriction expansion omitted a disallowed host effect",
+                            )?;
+                        }
+                    }
+                    if let Some(control) = query(&queries, &from.seeds, &exp.forbidden_probes)? {
+                        ("violated", Some(if control { "control" } else { "value" }))
+                    } else if from.unseen {
+                        ("unsupported", None)
+                    } else if let Some(lost) = location(e, |p| matches!(p, Location::Lost))
+                        && query(
+                            &queries,
+                            &from.seeds,
+                            &[Probe {
+                                node: lost,
+                                path: vec![],
+                            }],
+                        )?
+                        .is_some()
+                    {
+                        ("unsupported", None)
+                    } else if let Some(unknown) = location(e, |p| matches!(p, Location::Unknown))
+                        && !exp.forbidden_probes.is_empty()
+                        && query(
+                            &queries,
+                            &[kernel::Seed {
+                                node: unknown,
+                                path: vec![],
+                            }],
+                            &exp.forbidden_probes,
+                        )?
+                        .is_some()
+                    {
+                        ("unsupported", None)
+                    } else {
+                        ("passed", None)
+                    }
+                };
+                ensure(
+                    rule.status == status && rule.dependency.as_deref() == dependency,
+                    "restriction rule result not supported by observed queries",
+                )?;
+                if matches!(status, "passed" | "violated")
+                    && matches!(
+                        contract.node(&rule.from).map(|n| &n.endpoint),
+                        Some(Endpoint::CapabilityResult { .. })
+                    )
+                {
+                    out.capability_rules.push(rule.id.clone());
+                }
+            }
+        }
+    }
+    ensure(
+        checked_expansions == e.restriction_expansions.len(),
+        "extraneous restriction expansion",
+    )?;
     ensure(
         (e.status == Status::Checked) == e.rules.iter().all(|r| r.status == "passed"),
         "overall status mismatch",
@@ -740,6 +880,7 @@ pub fn replay(bytes: &[u8], expected_build: &str) -> Result<Replay> {
             e.work.is_none()
                 && e.rules.is_empty()
                 && e.nodes.is_empty()
+                && e.restriction_expansions.is_empty()
                 && e.diagnostic.as_ref().is_some_and(|s| !s.is_empty()),
             "incomplete analysis claims completed results",
         )?;
@@ -752,6 +893,7 @@ pub fn replay(bytes: &[u8], expected_build: &str) -> Result<Replay> {
                 && e.runs.is_empty()
                 && e.rules.is_empty()
                 && e.resolutions.is_empty()
+                && e.restriction_expansions.is_empty()
                 && e.nodes.is_empty()
                 && e.diagnostic.is_none()
                 && e.work.as_ref().is_some_and(|w| {
@@ -827,6 +969,12 @@ pub fn replay(bytes: &[u8], expected_build: &str) -> Result<Replay> {
             r.seeds.iter().all(|s| s.node < graph.nodes)
                 && r.probes.iter().all(|p| p.node < graph.nodes),
             "endpoint node outside graph",
+        )?;
+    }
+    for exp in &e.restriction_expansions {
+        ensure(
+            exp.forbidden_probes.iter().all(|p| p.node < graph.nodes),
+            "restriction probe node outside graph",
         )?;
     }
     if !e.runs.is_empty() {

@@ -49,11 +49,24 @@ noninterference claim.
   uses and the shared stores it reads; policy files separately approve actor
   grants, operation bindings, and host adapters. Unknown host adapters,
   unapproved capabilities, and undeclared reads fail closed before emission.
-- **Flow contracts (`flow.contract.json`):** Optional rules prohibit selected
-  sources (user input sites or capability results) from reaching selected sinks
-  (capability arguments or compiler-owned host effects). No flow check runs
-  unless a flow contract is supplied. `flow-contract.evidence.json` records
-  contract identity and `not_requested` or `checked` status.
+- **Flow contracts (`flow.contract.json`):** Optional rules in
+  `schema_version: 1` (`forbid` edges) or `schema_version: 2` (`forbid` edges
+  composable with positive `allow_only` `restrictions` over each source's
+  allowed sink list, including `allow: []` to block every outward sink while
+  permitting local state and rendering). Each `allow_only` restriction lowers
+  deterministically against the program's closed outward-sink universe
+  (`store_write` ports, non-host and outward-effect capability request ports
+  per `vocabulary::host_adapter_effect` excluding `NoOutwardEffect` host
+  adapters, field-level complements within structured capability input types,
+  and all compiler-owned `HostEffect`s) into complement forbidden-sink probes
+  checked by the same Verus-verified `flow-kernel-checked` (`FG-01..07`) core
+  and recorded in `restriction_expansions` for independent `FG-05` evidence
+  replay. Unresolved sources or allowed sinks fail closed (`unresolved`).
+  Complement expansion and lowering remain unproved C1 adapters (`L-A2`,
+  `G-A1..G-A3`). No flow check runs unless `--flow-contract=FILE` is supplied;
+  `--require-flow-contract` fails closed (`FLOW_CONTRACT_REQUIRED`) when a
+  contract is omitted or declares no rules. `flow-contract.evidence.json`
+  records contract identity and `not_requested` or `checked` status.
 - **Pinned third-party runtime:** Emitted web bundles include the pinned SES
   `2.3.0` runtime (`vendor/ses-2.3.0.umd.min.js`) and its upstream license
   notices unchanged.

@@ -220,6 +220,7 @@ names! {
         Violation => "FLOW_CONTRACT_VIOLATION",
         Unsupported => "FLOW_CONTRACT_UNSUPPORTED",
         Incomplete => "FLOW_CONTRACT_INCOMPLETE",
+        Required => "FLOW_CONTRACT_REQUIRED",
         InputSite => "INPUT_SITE",
         LabelRemoved => "LABEL_REMOVED",
     }
