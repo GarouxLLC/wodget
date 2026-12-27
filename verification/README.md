@@ -1,44 +1,111 @@
 # Limited formal subprojects
 
-Owner authorized implementation on 2026-11-17. The governing requirements are
-section 4 of `docs/experimental-alpha-release-spec.md` and RH-04, RH-05 and RH-05F
-of its implementation plan. **FG-01..04 are verified in the shared graph core**,
-with two independent reviews. RH-05 production compiler evidence is complete
-locally on both supported targets. **FM-01..03 are verified in the executable
-fetch reference model**, with two independent review/fix rounds. Its effect-plan
-validator is used by ordinary compiler admission; FM-JS remains conditional.
-The scoped exception is in root `AGENTS.md`; other repository contracts remain C1.
+Owner authorized implementation on 2026-11-17 and extended the scoped Stage 0
+authorization on 2026-12-23. The governing requirements are section 4 of
+`docs/experimental-alpha-release-spec.md`, RH-04, RH-05, and RH-05F of its
+implementation plan, and the Stage 0 prospective obligation ledger below.
+**FG-01..04 are verified in the shared graph core**, with two independent
+reviews. RH-05 production compiler evidence is complete locally on both
+supported targets. **FM-01..03 are verified in the executable fetch reference
+model**, with two independent review/fix rounds. Its effect-plan validator is
+used by ordinary compiler admission; `FM-JS` remains conditional on `F-A1..F-A6`.
+Stage 0 obligations **`FG-05..07`, `FM-04..08`, `AI-02..06`, `FL-01..03`, and
+`FS-01` are prospectively registered as `pending`** (0 verified Verus
+obligations for pending targets) and WASM/isolation/flow guarantees remain
+conditional on **`W-A1..W-A5`** (browser, WASM engine, thin app shell,
+host/CSP/server authorization, and unmodeled browser side channels). The scoped
+exception is in root `AGENTS.md`; other repository contracts remain C1.
 
-The graph checker must establish FG-01..04 on arbitrary admitted graphs and
-certificates and be the implementation called by the normal compiler. The fetch
-model must establish FM-01..03; FM-JS stays conditional on F-A1..F-A6. Neither
-result proves lowering completeness, JavaScript refinement or noninterference.
+The graph checker establishes `FG-01..04` on arbitrary admitted graphs and
+certificates and is the implementation called by the normal compiler. The fetch
+model establishes `FM-01..03`; `FM-JS` stays conditional on `F-A1..F-A6`.
+Neither result proves lowering completeness, JavaScript refinement,
+noninterference, or production security.
 
 Downloaded verifier/source distributions are local-only under `.tools/`; raw
 verification outputs are under `.evidence/`. Tool identities and reproducible
 commands belong in tracked manifests. No test or empty verifier run establishes
-a theorem. Do not change a pending status until the complete executable contract
-and corresponding theorem verify with the audited toolchain and source identity.
+a theorem. Do not change a `pending` status until the complete executable
+contract and corresponding theorem verify with the audited toolchain and source
+identity.
+
+## Registered family summary
+
+| Family | Crate | Verified Verus obligations | Gate config | Assumptions |
+| --- | --- | --- | --- | --- |
+| `flow-kernel` | `crates/flow-kernel-checked` | 55 | `verification/flow-kernel/gate.json` | `G-A1..G-A3`, `W-A1..W-A5` |
+| `actor-fetch` | `crates/fetch-boundary-checked`, `crates/actor-broker-checked` | 56 | `verification/actor-fetch/gate.json` | `F-A1..F-A6`, `W-A1..W-A5` |
+| `actor-isolation` | `crates/actor-broker-checked` | 0 | Pending (crate not yet added) | `W-A1..W-A5` |
+| `flow-lower` | `crates/flow-lower-checked` | 0 | Pending (crate not yet added) | `L-A1..L-A3`, `W-A1..W-A5`, `F-A1..F-A6` |
+
+## Registered obligation ledger
+
+| ID | Family | Crate | Status | Scope / target |
+| --- | --- | --- | --- | --- |
+| `FG-01` | `flow-kernel` | `crates/flow-kernel-checked` | `verified_shared_core` | Slice backward closure and path preservation |
+| `FG-02` | `flow-kernel` | `crates/flow-kernel-checked` | `verified_shared_core` | Certificate closure and reachability coverage |
+| `FG-03` | `flow-kernel` | `crates/flow-kernel-checked` | `verified_shared_core` | Exhaustive negative-probe graph exclusion |
+| `FG-04` | `flow-kernel` | `crates/flow-kernel-checked` | `verified_shared_core` | Checked witness finite derivation replay |
+| `FG-05` | `flow-kernel` | `crates/flow-kernel-checked` | `pending` | Extended dynamic/effectful edge propagation soundness |
+| `FG-06` | `flow-kernel` | `crates/flow-kernel-checked` | `pending` | Multi-actor and cross-capability graph flow composition |
+| `FG-07` | `flow-kernel` | `crates/flow-kernel-checked` | `pending` | Bounded-budget total-checker determinism for extended certificates |
+| `FM-01` | `actor-fetch` | `crates/fetch-boundary-checked` | `verified_reference_model` | Authority preservation across aliases, closures, handles, and data-only returns |
+| `FM-02` | `actor-fetch` | `crates/fetch-boundary-checked` | `verified_reference_model` | Reference-machine dispatch grant, identity, lifetime, and request policy |
+| `FM-03` | `actor-fetch` | `crates/fetch-boundary-checked` | `verified_reference_model` | Finite-trace mediation and transfer across all admitted traces |
+| `FM-04` | `actor-fetch` | `crates/fetch-boundary-checked` | `pending` | Checked WASM fetch-broker wire protocol and incremental `Machine::step` budget fidelity |
+| `FM-05` | `actor-fetch` | `crates/fetch-boundary-checked` | `pending` | Checked streaming response-budget and credential-header non-override invariants |
+| `FM-06` | `actor-fetch` | `crates/actor-broker-checked` | `pending` | Multi-actor broker dispatch isolation and cross-actor grant separation |
+| `FM-07` | `actor-fetch` | `crates/actor-broker-checked` | `pending` | Concurrent cancellation, disposal, and generation-replacement linearization |
+| `FM-08` | `actor-fetch` | `crates/actor-broker-checked` | `pending` | End-to-end WASM broker mediation trace invariant conditional on `W-A1..W-A5` |
+| `FM-JS` | `actor-fetch` | `crates/fetch-boundary-checked` | `conditional_unproved` | Conditional SES embed runtime corollary under explicit unproved premises `F-A1..F-A6` |
+| `AI-02` | `actor-isolation` | `crates/actor-broker-checked` | `pending` | Per-actor state, scope-generation, and effect-custody isolation |
+| `AI-03` | `actor-isolation` | `crates/actor-broker-checked` | `pending` | Per-actor capability and host-operation allowlist enforcement |
+| `AI-04` | `actor-isolation` | `crates/actor-broker-checked` | `pending` | Confined WASM capability manifest and import-table admission |
+| `AI-05` | `actor-isolation` | `crates/actor-broker-checked` | `pending` | Data-only boundary confinement across actor/capability/broker frames |
+| `AI-06` | `actor-isolation` | `crates/actor-broker-checked` | `pending` | Lifecycle teardown and session/mount disposal isolation |
+| `FL-01` | `flow-lower` | `crates/flow-lower-checked` | `pending` | Typed-IR expression and control-flow lowering soundness |
+| `FL-02` | `flow-lower` | `crates/flow-lower-checked` | `pending` | Actor state, derived value, action, and shared-store lowering soundness |
+| `FL-03` | `flow-lower` | `crates/flow-lower-checked` | `pending` | Source and sink endpoint lowering completeness |
+| `FS-01` | `flow-lower` | `crates/flow-lower-checked` | `pending` | End-to-end flow-exclusion composition combining `FL-01..03` and `FG-01..07` |
 
 ## Completion ledger
 
 | Requirement | Status |
 | --- | --- |
-| Scoped repository authorization and prospective obligations | Recorded |
+| Scoped repository authorization and prospective obligations | Recorded (2026-11-17; Stage 0 extension 2026-12-23) |
 | Pinned Verus/Rust/vstd/SMT identity gates on Windows and Linux | Passed locally on both supported targets |
 | Graph declarative semantics and transfer/probe executable correspondence | Verified and independently reviewed |
-| Checked public graph boundary, slice/solution/witness contracts, FG-01..04 | Verified and independently reviewed |
+| Checked public graph boundary, slice/solution/witness contracts, FG-01..04 | Verified and independently reviewed; 55 obligations on Windows/Linux |
 | Actual compiler integration; no unverified success path | Wired into normal kernel; RH-05 supported-target gates and reviews complete |
 | Independent oracle and core mutation/negative controls | Passed on Windows and Linux |
 | Complete compiler evidence export and application corpus | Complete locally on Windows/Linux; 16 paired cases, representative CRM measurement and two review/fix rounds |
-| Fetch policy, authority/lifecycle machine, FM-01..03 | Verified and independently reviewed; 46 obligations on Windows/Linux |
+| Fetch policy, authority/lifecycle machine, FM-01..03 | Verified and independently reviewed; 56 obligations on Windows/Linux |
 | Production effect-plan validation and profile eligibility | Unconditional shared checker call; same-snapshot ordinary compiler builds and closed applicability report |
-| F-A1..F-A6 inventory/mapping and observed Chromium correspondence | Documented unproved premises; 40 fetch and 8 graph Chromium runs passed locally |
-| Trust/selection/build-identity audit and negative controls | Passed locally; remote CI jobs defined but not run |
+| F-A1..F-A6 and W-A1..W-A5 assumption ledgers and observed Chromium correspondence | Documented unproved premises (`actor-fetch/trusted-assumptions.json`, `actor-isolation/trusted-assumptions.json`); 40 fetch and 8 graph Chromium runs passed locally |
+| Declarative per-family `gate.json` harness, sharded CI formal matrix, and fast `ledger-check` | Implemented in `harnesses/release-hardening` and `.github/workflows/ci.yml` |
+| Trust/selection/build-identity audit and negative controls | Passed locally; remote CI matrix jobs defined |
 | Two consecutive clean-context review/fix rounds per implementation stage | Complete for graph core, RH-05 and RH-05F |
 
 Publication, licensing choices and release tags are not authorized by the request
 to implement the models. Their separate release-plan gates remain separate.
+
+## Commands
+
+Run the fast, non-Verus verification ledger and CI coverage check locally or in CI:
+
+```text
+cargo run --locked --manifest-path harnesses/release-hardening/Cargo.toml -- ledger-check
+```
+
+Run a declarative per-family Verus gate (each with a fresh output directory):
+
+```text
+cargo run --locked --manifest-path harnesses/release-hardening/Cargo.toml -- formal --target flow-kernel . VERUS NEW_OUTPUT
+cargo run --locked --manifest-path harnesses/release-hardening/Cargo.toml -- formal --target actor-fetch . VERUS NEW_OUTPUT
+```
+
+Legacy aliases `formal . VERUS NEW_OUTPUT` (`flow-kernel`) and
+`fetch-formal . VERUS NEW_OUTPUT` (`actor-fetch`) remain supported.
 
 ## Current evidence, not release acceptance
 
@@ -59,19 +126,20 @@ by ordinary compiler builds or checks. This adapter is unproved; RH-05 supplies
 the required integration evidence and negative controls. Mere linking would not
 establish that obligation.
 
-`harnesses/release-hardening` implements whole-crate verification with pinned tool
+`harnesses/release-hardening` implements declarative whole-crate verification
+driven by per-family `verification/<family>/gate.json` manifests with pinned tool
 file identities, a parsed-source audit, project/imported function inventories,
-source snapshots and four mandatory negative controls (false postcondition,
-project assumption, mutation of the actual Control transfer, and a nested
+source snapshots and mandatory negative controls (false postcondition,
+project assumption, mutations of actual checked executable code, and a nested
 configuration that verifies differently from ordinary Cargo). Both platforms
 have built optimized production compiler binaries from the verified snapshot;
 reports record resolved Cargo targets/features and hashes of the binary and
-checked library. The gate rejects alternate manifests, build scripts, Cargo
+checked libraries. The gate rejects alternate manifests, build scripts, Cargo
 configuration and dependency overrides. First-round findings in macro traversal
 and Cargo target identity were fixed before the clean second review.
 See `flow-kernel/README.md` for the exact trusted base and
 unproved production bridges. Its report explicitly does not claim release
-acceptance. GitHub Actions CI jobs are defined for Windows and Linux runners; a
+acceptance. GitHub Actions CI defines sharded per-target formal matrix jobs; a
 remote CI run is not claimed. The actor-fetch model has its separate evidence below.
 
 RH-05 now has an opt-in recorder at the actual analysis boundary, strict data-only
@@ -80,19 +148,16 @@ parity checks, and two Chromium correspondence tests (eight runs). See
 [compiler evidence](flow-kernel/compiler-evidence.md) and its portable validation
 record. Matching supported-target gates and two clean-context review/fix rounds
 close RH-05. The formal driver builds instrumented/uninstrumented compiler runners
-from its immutable snapshot and compares dependency selections. All 317 recorded
-source identities match across the final Windows/Linux runs. No lowering or
+from its immutable snapshot and compares dependency selections. No lowering or
 JavaScript proof follows from their sixteen successful application cases.
 
 RH-05F now includes the ordinary-compiler effect-plan call, a closed runtime
 applicability report, an exact verifier function inventory and thirteen negative
-controls. Both final supported-target gates passed 46 obligations, ordinary
-compiler builds and sixteen paired graph cases, with 327 matching source identities.
-The graph regression gates passed 55 obligations and their four controls on both
-targets, with 329 matching source identities. All twelve fetch and nine graph core
-tests passed on both platforms. Five conversion/inventory, 45 provider/scope,
-155 compiler flow-contract and five evidence-driver tests passed locally, together
-with formatting, Clippy and the 41-obligation C1 registry check.
+controls. Both final supported-target gates passed 56 obligations (including
+`O(1)` incremental `Machine::new/step/reset` and `machine_trace_mediation`/
+`transfer` lemmas over `Ghost<Seq<Observation>>`), ordinary compiler builds and
+sixteen paired graph cases. The graph regression gates passed 55 obligations and
+their four controls on both targets.
 
 The final Chromium gates passed forty fetch runs and eight graph runs, each bound
 to source identities and the observed browser identity. Earlier startup,
@@ -105,4 +170,6 @@ contracts; the second found no substantive issues.
 
 See [production applicability](production-applicability.md) for the
 exact distinction between a production-used checker and executable reference
-semantics, and [runtime premises](actor-fetch/trusted-assumptions.json) for F-A1..F-A6.
+semantics, [SES runtime premises](actor-fetch/trusted-assumptions.json) for
+`F-A1..F-A6`, and [WASM confinement premises](actor-isolation/trusted-assumptions.json)
+for `W-A1..W-A5`.

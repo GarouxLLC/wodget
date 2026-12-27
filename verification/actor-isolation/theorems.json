@@ -1,0 +1,36 @@
+{
+  "schema_version": 1,
+  "model": "actor-isolation-model-v1",
+  "status": "prospectively_registered_pending",
+  "crate_dir": "crates/actor-broker-checked",
+  "scope": "WASM actor-to-actor and capability isolation, broker custody, and host-op scoping under pn3.embed.wasm.confined.v1 (conditional on W-A1..W-A5)",
+  "verified_obligation_count": 0,
+  "obligations": {
+    "AI-02": {
+      "status": "pending",
+      "statement": "Per-actor state, scope-generation, and effect-custody isolation: actions or deliveries for actor A cannot mutate actor B's state table, scope slots, or live invocation handles in crates/actor-broker-checked/."
+    },
+    "AI-03": {
+      "status": "pending",
+      "statement": "Per-actor capability and host-operation allowlist enforcement: every capability call and host adapter invocation checks physical actor identity against independently declared and operator-approved grants in crates/actor-broker-checked/."
+    },
+    "AI-04": {
+      "status": "pending",
+      "statement": "Confined WASM capability manifest and import-table admission: only preloaded capabilities matching pinned source_digest, binding_digest, ConfinedWasm trust, and closed allowed_imports are admitted in crates/actor-broker-checked/."
+    },
+    "AI-05": {
+      "status": "pending",
+      "statement": "Data-only boundary confinement across actor, capability, and broker message frames: no ambient authority, foreign invocation handle, or unvalidated host credential crosses into actor or capability payloads in crates/actor-broker-checked/."
+    },
+    "AI-06": {
+      "status": "pending",
+      "statement": "Lifecycle teardown and session/mount disposal isolation: scope unmount, mount disposal, and session replacement retire all descendant invocations and reject late deliveries or retained handles in crates/actor-broker-checked/."
+    }
+  },
+  "evidence": "Prospectively registered at Stage 0; crates/actor-broker-checked/ has not been verified yet (0 verified Verus obligations).",
+  "limitations": [
+    "All AI-02..06 obligations are pending and not yet proved",
+    "WASM isolation guarantees remain conditional on explicit unproved premises W-A1..W-A5",
+    "No whole-browser, whole-compiler, noninterference, or production-security claim"
+  ]
+}

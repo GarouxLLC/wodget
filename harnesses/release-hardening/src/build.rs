@@ -2,7 +2,7 @@
 use crate::{digest, gate, process};
 use serde_json::{json, Value};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     env, fs,
     path::{Path, PathBuf},
     process::Command,
@@ -10,11 +10,24 @@ use std::{
 };
 type Error = Box<dyn std::error::Error>;
 
+#[cfg(test)]
 pub fn manifests(root_text: &str, core_text: &str) -> Result<(), Error> {
-    manifests_named(root_text, core_text, "flow-kernel-checked")
+    manifests_named(
+        root_text,
+        core_text,
+        "flow-kernel-checked",
+        "crates/flow-kernel-checked",
+        true,
+    )
 }
 
-fn manifests_named(root_text: &str, core_text: &str, name: &str) -> Result<(), Error> {
+pub fn manifests_named(
+    root_text: &str,
+    core_text: &str,
+    name: &str,
+    crate_dir: &str,
+    root_dependency: bool,
+) -> Result<(), Error> {
     let root: toml::Value = toml::from_str(root_text)?;
     let core: toml::Value = toml::from_str(core_text)?;
     for manifest in [&root, &core] {
@@ -45,15 +58,17 @@ fn manifests_named(root_text: &str, core_text: &str, name: &str) -> Result<(), E
     {
         return Err("checked-crate dependency identity changed".into());
     }
-    let dep = root
-        .get("dependencies")
-        .and_then(|d| d.get(name))
-        .and_then(toml::Value::as_table)
-        .ok_or("missing unconditional checked-crate dependency")?;
-    if dep.len() != 1
-        || dep.get("path").and_then(toml::Value::as_str) != Some(format!("crates/{name}").as_str())
-    {
-        return Err("production compiler does not select the reviewed checked-crate path".into());
+    if root_dependency {
+        let dep = root
+            .get("dependencies")
+            .and_then(|d| d.get(name))
+            .and_then(toml::Value::as_table)
+            .ok_or("missing unconditional checked-crate dependency")?;
+        if dep.len() != 1 || dep.get("path").and_then(toml::Value::as_str) != Some(crate_dir) {
+            return Err(
+                "production compiler does not select the reviewed checked-crate path".into(),
+            );
+        }
     }
     Ok(())
 }
@@ -136,23 +151,33 @@ pub fn snapshot(
     root: &Path,
     destination: &Path,
     hashes: &mut BTreeMap<String, String>,
+    checked_crates: &[gate::GateConfig],
 ) -> Result<(), Error> {
-    manifests(
-        &fs::read_to_string(root.join("Cargo.toml"))?,
-        &fs::read_to_string(root.join("crates/flow-kernel-checked/Cargo.toml"))?,
-    )?;
-    manifests_named(
-        &fs::read_to_string(root.join("Cargo.toml"))?,
-        &fs::read_to_string(root.join("crates/fetch-boundary-checked/Cargo.toml"))?,
-        "fetch-boundary-checked",
-    )?;
+    let root_manifest = fs::read_to_string(root.join("Cargo.toml"))?;
+    let mut seen_dirs = BTreeSet::new();
+    for checked in checked_crates {
+        if !seen_dirs.insert(checked.crate_dir.as_str()) {
+            continue;
+        }
+        manifests_named(
+            &root_manifest,
+            &fs::read_to_string(root.join(checked.crate_manifest()))?,
+            &checked.package_name,
+            &checked.crate_dir,
+            checked.root_dependency,
+        )?;
+        for forbidden in [
+            format!("{}/build.rs", checked.crate_dir),
+            format!("{}/.cargo", checked.crate_dir),
+        ] {
+            if root.join(&forbidden).exists() {
+                return Err(format!("unreviewed build/config input: {forbidden}").into());
+            }
+        }
+    }
     config_free(root)?;
     for path in [
         "build.rs",
-        "crates/flow-kernel-checked/build.rs",
-        "crates/flow-kernel-checked/.cargo",
-        "crates/fetch-boundary-checked/build.rs",
-        "crates/fetch-boundary-checked/.cargo",
         "harnesses/flow-evidence/build.rs",
         "harnesses/flow-evidence/.cargo",
     ] {
@@ -170,12 +195,6 @@ pub fn snapshot(
         "vendor",
         "fixtures/formatting",
         "examples/crm-app/model.json",
-        "crates/flow-kernel-checked/Cargo.toml",
-        "crates/flow-kernel-checked/Cargo.lock",
-        "crates/flow-kernel-checked/src",
-        "crates/fetch-boundary-checked/Cargo.toml",
-        "crates/fetch-boundary-checked/Cargo.lock",
-        "crates/fetch-boundary-checked/src",
         "crates/actor-wasm-runtime/Cargo.toml",
         "crates/actor-wasm-runtime/Cargo.lock",
         "crates/actor-wasm-runtime/src",
@@ -185,6 +204,9 @@ pub fn snapshot(
         "crates/gateway-capability-wasm/Cargo.toml",
         "crates/gateway-capability-wasm/Cargo.lock",
         "crates/gateway-capability-wasm/src",
+        "crates/wodget-ssr/Cargo.toml",
+        "crates/wodget-ssr/Cargo.lock",
+        "crates/wodget-ssr/src",
         "harnesses/flow-evidence/Cargo.toml",
         "harnesses/flow-evidence/Cargo.lock",
         "harnesses/flow-evidence/src",
@@ -193,6 +215,19 @@ pub fn snapshot(
     ] {
         copy(root, Path::new(path), destination, hashes)?;
     }
+    let mut copied_dirs = BTreeSet::new();
+    for checked in checked_crates {
+        if !copied_dirs.insert(checked.crate_dir.as_str()) {
+            continue;
+        }
+        for path in [
+            checked.crate_manifest(),
+            checked.crate_lock(),
+            format!("{}/src", checked.crate_dir),
+        ] {
+            copy(root, Path::new(&path), destination, hashes)?;
+        }
+    }
     Ok(())
 }
 
@@ -200,6 +235,7 @@ fn checked_selection<'a>(
     metadata: &'a Value,
     snapshot: &Path,
     name: &str,
+    crate_dir: &str,
 ) -> Result<(&'a Value, &'a Value), Error> {
     let packages = metadata["packages"]
         .as_array()
@@ -207,10 +243,8 @@ fn checked_selection<'a>(
     let core = packages
         .iter()
         .find(|p| p["name"] == name)
-        .ok_or("checked crate not resolved")?;
-    let manifest = snapshot
-        .join(format!("crates/{name}/Cargo.toml"))
-        .canonicalize()?;
+        .ok_or_else(|| format!("checked crate not resolved: {name}"))?;
+    let manifest = snapshot.join(crate_dir).join("Cargo.toml").canonicalize()?;
     let selected = PathBuf::from(
         core["manifest_path"]
             .as_str()
@@ -250,21 +284,16 @@ fn checked_selection<'a>(
     Ok((core, core_node))
 }
 
-pub fn attest(snapshot: &Path, out: &Path) -> Result<Value, Error> {
-    let mut command = cargo(snapshot)?;
-    command.args(["metadata", "--locked", "--offline", "--format-version", "1"]);
-    if !process::run(&mut command, out, "cargo-metadata", Duration::from_secs(60))?.success() {
-        return Err("ordinary Cargo metadata failed".into());
-    }
-    let metadata: Value = serde_json::from_slice(&fs::read(out.join("cargo-metadata.stdout"))?)?;
+fn verify_vstd_and_sources(
+    metadata: &Value,
+    allowed_local_packages: &BTreeSet<&str>,
+) -> Result<(), Error> {
     let packages = metadata["packages"]
         .as_array()
         .ok_or("Cargo packages missing")?;
     let nodes = metadata["resolve"]["nodes"]
         .as_array()
         .ok_or("Cargo resolution missing")?;
-    let (core, core_node) = checked_selection(&metadata, snapshot, "flow-kernel-checked")?;
-    let (fetch, fetch_node) = checked_selection(&metadata, snapshot, "fetch-boundary-checked")?;
     let vstd = packages
         .iter()
         .find(|p| p["name"] == "vstd")
@@ -282,40 +311,32 @@ pub fn attest(snapshot: &Path, out: &Path) -> Result<Value, Error> {
         return Err("unreviewed vstd feature selection".into());
     }
     for package in packages {
-        if package["name"] != "flow-kernel-checked"
-            && package["name"] != "fetch-boundary-checked"
-            && package["name"] != "wodget"
+        let name = package["name"].as_str().unwrap_or("");
+        if !allowed_local_packages.contains(name)
             && package["source"] != "registry+https://github.com/rust-lang/crates.io-index"
         {
-            return Err("unreviewed production dependency override".into());
+            return Err(format!("unreviewed production dependency override: {name}").into());
         }
     }
-    let mut command = cargo(snapshot)?;
-    command
-        .args([
-            "build",
-            "--locked",
-            "--offline",
-            "--release",
-            "--bin",
-            "wodget",
-            "--message-format=json",
-            "--target-dir",
-        ])
-        .arg(out.join("cargo-build"));
-    if !process::run(&mut command, out, "cargo-build", Duration::from_secs(900))?.success() {
-        return Err("ordinary production build failed".into());
-    }
+    Ok(())
+}
+
+fn collect_build_artifacts(
+    output: &str,
+    out: &Path,
+    checked_package_ids: &BTreeSet<String>,
+    include_wodget_bin: bool,
+) -> Result<Vec<Value>, Error> {
     let mut artifacts = Vec::new();
-    let output = fs::read_to_string(out.join("cargo-build.stdout"))?;
     for line in output.lines() {
         let message: Value = serde_json::from_str(line)?;
-        if message["reason"] == "compiler-artifact"
-            && (message["package_id"] == core["id"]
-                || message["package_id"] == fetch["id"]
-                || (message["target"]["name"] == "wodget"
-                    && message["target"]["kind"] == json!(["bin"])))
-        {
+        let pkg_id = message["package_id"].as_str().unwrap_or("");
+        let matches_checked =
+            checked_package_ids.contains(pkg_id) && message["target"]["kind"] == json!(["lib"]);
+        let matches_wodget = include_wodget_bin
+            && message["target"]["name"] == "wodget"
+            && message["target"]["kind"] == json!(["bin"]);
+        if message["reason"] == "compiler-artifact" && (matches_checked || matches_wodget) {
             if message["fresh"] != false {
                 return Err("ordinary build reused a stale artifact".into());
             }
@@ -333,12 +354,201 @@ pub fn attest(snapshot: &Path, out: &Path) -> Result<Value, Error> {
             artifacts.push(json!({"package":message["package_id"],"target":message["target"],"features":message["features"],"profile":message["profile"],"files":files}));
         }
     }
-    if artifacts.len() != 3 {
+    Ok(artifacts)
+}
+
+struct StandaloneAttestation {
+    target_record: Value,
+    artifact: Value,
+    metadata_sha256: String,
+    lock_sha256: String,
+}
+
+fn attest_standalone_target(
+    snapshot: &Path,
+    out: &Path,
+    target: &gate::GateConfig,
+) -> Result<StandaloneAttestation, Error> {
+    let manifest_rel = target.crate_manifest();
+    let mut command = cargo(snapshot)?;
+    command.args([
+        "metadata",
+        "--locked",
+        "--offline",
+        "--format-version",
+        "1",
+        "--manifest-path",
+        &manifest_rel,
+    ]);
+    if !process::run(
+        &mut command,
+        out,
+        "cargo-metadata-target",
+        Duration::from_secs(60),
+    )?
+    .success()
+    {
+        return Err(format!(
+            "ordinary Cargo metadata failed for non-root checked crate `{}`",
+            target.package_name
+        )
+        .into());
+    }
+    let metadata_bytes = fs::read(out.join("cargo-metadata-target.stdout"))?;
+    let metadata: Value = serde_json::from_slice(&metadata_bytes)?;
+    let (pkg, node) =
+        checked_selection(&metadata, snapshot, &target.package_name, &target.crate_dir)?;
+    let allowed_local = BTreeSet::from([target.package_name.as_str()]);
+    verify_vstd_and_sources(&metadata, &allowed_local)?;
+    let pkg_id = pkg["id"]
+        .as_str()
+        .ok_or("non-root checked crate package id missing")?
+        .to_owned();
+    let mut command = cargo(snapshot)?;
+    command
+        .args([
+            "build",
+            "--locked",
+            "--offline",
+            "--release",
+            "--lib",
+            "--manifest-path",
+            &manifest_rel,
+            "--message-format=json",
+            "--target-dir",
+        ])
+        .arg(out.join("cargo-build-target"));
+    if !process::run(
+        &mut command,
+        out,
+        "cargo-build-target",
+        Duration::from_secs(900),
+    )?
+    .success()
+    {
+        return Err(format!(
+            "ordinary release library build failed for non-root checked crate `{}`",
+            target.package_name
+        )
+        .into());
+    }
+    let output = fs::read_to_string(out.join("cargo-build-target.stdout"))?;
+    let checked_ids = BTreeSet::from([pkg_id]);
+    let mut target_artifacts = collect_build_artifacts(&output, out, &checked_ids, false)?;
+    if target_artifacts.len() != 1 {
+        return Err(format!(
+            "missing non-root checked-library artifact for `{}`",
+            target.package_name
+        )
+        .into());
+    }
+    Ok(StandaloneAttestation {
+        target_record: json!({"target": pkg, "resolution": node}),
+        artifact: target_artifacts.pop().unwrap(),
+        metadata_sha256: digest(&metadata_bytes),
+        lock_sha256: digest(&fs::read(snapshot.join(target.crate_lock()))?),
+    })
+}
+
+pub fn attest(
+    snapshot: &Path,
+    out: &Path,
+    target: &gate::GateConfig,
+    checked_crates: &[gate::GateConfig],
+) -> Result<Value, Error> {
+    let mut command = cargo(snapshot)?;
+    command.args(["metadata", "--locked", "--offline", "--format-version", "1"]);
+    if !process::run(&mut command, out, "cargo-metadata", Duration::from_secs(60))?.success() {
+        return Err("ordinary Cargo metadata failed".into());
+    }
+    let metadata: Value = serde_json::from_slice(&fs::read(out.join("cargo-metadata.stdout"))?)?;
+    let mut root_checked = Vec::new();
+    let mut seen_packages = BTreeSet::new();
+    for checked in checked_crates {
+        if checked.root_dependency && seen_packages.insert(checked.package_name.as_str()) {
+            root_checked.push(checked);
+        }
+    }
+    let mut checked_targets = serde_json::Map::new();
+    let mut checked_package_ids = BTreeSet::new();
+    for checked in &root_checked {
+        let (pkg, node) = checked_selection(
+            &metadata,
+            snapshot,
+            &checked.package_name,
+            &checked.crate_dir,
+        )?;
+        if let Some(id) = pkg["id"].as_str() {
+            checked_package_ids.insert(id.to_owned());
+        }
+        checked_targets.insert(
+            checked.package_name.clone(),
+            json!({"target": pkg, "resolution": node}),
+        );
+    }
+    if target.root_dependency && !checked_targets.contains_key(&target.package_name) {
+        return Err(format!(
+            "root-dependency target `{}` missing from attested checked crates",
+            target.package_name
+        )
+        .into());
+    }
+    let mut allowed_local = seen_packages;
+    allowed_local.insert("wodget");
+    verify_vstd_and_sources(&metadata, &allowed_local)?;
+    let mut command = cargo(snapshot)?;
+    command
+        .args([
+            "build",
+            "--locked",
+            "--offline",
+            "--release",
+            "--bin",
+            "wodget",
+            "--message-format=json",
+            "--target-dir",
+        ])
+        .arg(out.join("cargo-build"));
+    if !process::run(&mut command, out, "cargo-build", Duration::from_secs(900))?.success() {
+        return Err("ordinary production build failed".into());
+    }
+    let output = fs::read_to_string(out.join("cargo-build.stdout"))?;
+    let mut artifacts = collect_build_artifacts(&output, out, &checked_package_ids, true)?;
+    let expected_artifacts = root_checked.len() + 1;
+    if artifacts.len() != expected_artifacts {
         return Err("missing production compiler or checked-library artifact".into());
     }
-    Ok(
-        json!({"metadata_sha256":digest(&fs::read(out.join("cargo-metadata.stdout"))?),"checked_target":core,"checked_resolution":core_node,"fetch_checked_target":fetch,"fetch_checked_resolution":fetch_node,"artifacts":artifacts,"profile":"release","cargo_configuration":"none; overrides cleared","lock_sha256":digest(&fs::read(snapshot.join("Cargo.lock"))?)}),
-    )
+    let mut report = serde_json::Map::from_iter([
+        (
+            "metadata_sha256".to_owned(),
+            json!(digest(&fs::read(out.join("cargo-metadata.stdout"))?)),
+        ),
+        ("profile".to_owned(), json!("release")),
+        (
+            "cargo_configuration".to_owned(),
+            json!("none; overrides cleared"),
+        ),
+        (
+            "lock_sha256".to_owned(),
+            json!(digest(&fs::read(snapshot.join("Cargo.lock"))?)),
+        ),
+    ]);
+    if !target.root_dependency {
+        let standalone = attest_standalone_target(snapshot, out, target)?;
+        checked_targets.insert(target.package_name.clone(), standalone.target_record);
+        artifacts.push(standalone.artifact);
+        report.insert(
+            "target_metadata_sha256".to_owned(),
+            json!(standalone.metadata_sha256),
+        );
+        report.insert(
+            "target_lock_sha256".to_owned(),
+            json!(standalone.lock_sha256),
+        );
+    }
+    report.insert("checked_crates".to_owned(), Value::Object(checked_targets));
+    report.insert("artifacts".to_owned(), Value::Array(artifacts));
+    Ok(Value::Object(report))
 }
 
 #[cfg(test)]
@@ -364,5 +574,118 @@ mod tests {
             CORE
         )
         .is_err());
+        // Non-root checked crate still validates its own manifest without requiring root dep.
+        let standalone = "[package]\nname='actor-broker-checked'\n[dependencies]\nvstd='=0.0.0-2026-11-01-0251'\n";
+        assert!(manifests_named(
+            ROOT,
+            standalone,
+            "actor-broker-checked",
+            "crates/actor-broker-checked",
+            false
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn non_root_checked_crate_attestation_verifies_vstd_and_fresh_artifacts() {
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .canonicalize()
+            .unwrap();
+        let tmp = env::temp_dir().join(format!(
+            "wodget-nonroot-attest-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let snapshot = tmp.join("snapshot");
+        let out = tmp.join("out");
+        fs::create_dir_all(&snapshot).unwrap();
+        fs::create_dir_all(&out).unwrap();
+        let mut hashes = BTreeMap::new();
+        for rel in [
+            "crates/flow-kernel-checked/Cargo.toml",
+            "crates/flow-kernel-checked/Cargo.lock",
+            "crates/flow-kernel-checked/src",
+        ] {
+            copy(&repo_root, Path::new(rel), &snapshot, &mut hashes).unwrap();
+        }
+        let target = gate::GateConfig {
+            family: "flow-kernel".to_owned(),
+            package_name: "flow-kernel-checked".to_owned(),
+            crate_name: "flow_kernel_checked".to_owned(),
+            crate_dir: "crates/flow-kernel-checked".to_owned(),
+            root_dependency: false,
+            report_status: "verified".to_owned(),
+            function_inventory: "verification/flow-kernel/function-inventory.json".to_owned(),
+            theorems: "verification/flow-kernel/theorems.json".to_owned(),
+            trusted_assumptions: "verification/flow-kernel/trusted-assumptions.json".to_owned(),
+            correspondence_suite: None,
+            required_functions: vec!["check".to_owned()],
+            negative_mutations: Vec::new(),
+            limitations: vec!["Not a release acceptance report".to_owned()],
+        };
+        let attested = attest_standalone_target(&snapshot, &out, &target).unwrap();
+        assert_eq!(attested.metadata_sha256.len(), 64);
+        assert_eq!(attested.lock_sha256.len(), 64);
+        assert_eq!(
+            attested.target_record["target"]["name"],
+            "flow-kernel-checked"
+        );
+        assert_eq!(attested.artifact["target"]["kind"], json!(["lib"]));
+        let files = attested.artifact["files"].as_object().unwrap();
+        assert!(!files.is_empty());
+        assert!(files
+            .values()
+            .all(|v| v.as_str().is_some_and(|s| s.len() == 64)));
+        fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    #[test]
+    fn vstd_and_artifact_validation_rejects_overrides_and_stale_outputs() {
+        let valid_meta = json!({
+            "packages": [
+                {"id": "standalone#0.1.0", "name": "actor-broker-checked", "source": null},
+                {"id": "vstd#0.0.0-2026-11-01-0251", "name": "vstd", "version": "0.0.0-2026-11-01-0251", "source": "registry+https://github.com/rust-lang/crates.io-index"}
+            ],
+            "resolve": {
+                "nodes": [
+                    {"id": "vstd#0.0.0-2026-11-01-0251", "features": ["alloc", "default", "std"]}
+                ]
+            }
+        });
+        let allowed = BTreeSet::from(["actor-broker-checked"]);
+        assert!(verify_vstd_and_sources(&valid_meta, &allowed).is_ok());
+
+        let mut bad_vstd_ver = valid_meta.clone();
+        bad_vstd_ver["packages"][1]["version"] = json!("0.0.0-other");
+        assert!(verify_vstd_and_sources(&bad_vstd_ver, &allowed).is_err());
+
+        let mut bad_vstd_feat = valid_meta.clone();
+        bad_vstd_feat["resolve"]["nodes"][0]["features"] = json!(["default"]);
+        assert!(verify_vstd_and_sources(&bad_vstd_feat, &allowed).is_err());
+
+        let mut bad_override = valid_meta;
+        bad_override["packages"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id": "sneaky#0.1.0", "name": "sneaky", "source": null}));
+        assert!(verify_vstd_and_sources(&bad_override, &allowed).is_err());
+
+        let stale_line = json!({
+            "reason": "compiler-artifact",
+            "package_id": "standalone#0.1.0",
+            "target": {"name": "actor_broker_checked", "kind": ["lib"]},
+            "fresh": true,
+            "filenames": []
+        })
+        .to_string();
+        let ids = BTreeSet::from(["standalone#0.1.0".to_owned()]);
+        assert!(collect_build_artifacts(&stale_line, Path::new("."), &ids, false).is_err());
     }
 }

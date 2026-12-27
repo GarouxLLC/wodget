@@ -397,7 +397,10 @@ pub fn package(root: &Path, binary: &Path, output: &Path, candidate: bool) -> Re
         "wodget"
     };
     fs::copy(&binary, native.join("bin").join(executable))?;
-    fs::write(native.join("README.txt"), "Experimental compiler rehearsal; not a published or security-approved release.\nRun bin/wodget[.exe] compile-web examples/hello-world/app.wodget examples/hello-world/policy.json dist\nThen bin/wodget[.exe] serve dist 5180\nNo verifier, Node, or external runtime is required. Dependencies and notices are included.\n")?;
+    fs::write(
+        native.join("README.txt"),
+        "Experimental compiler rehearsal; not a published or security-approved release.\nRun bin/wodget[.exe] compile-web examples/hello-world/app.wodget examples/hello-world/policy.json dist\nThen bin/wodget[.exe] serve dist 5180\nNo verifier, Node, or external runtime is required. Dependencies and notices are included.\n",
+    )?;
     let mut hashes = BTreeMap::new();
     files(&native, &native, &mut hashes)?;
     let metadata: toml::Value = toml::from_str(&fs::read_to_string(root.join("Cargo.toml"))?)?;
@@ -496,7 +499,9 @@ pub fn package(root: &Path, binary: &Path, output: &Path, candidate: bool) -> Re
             &json!({"schema":1,"status":"local_rehearsal_passed_not_publication_approval","commit":commit,"dirty":dirty,"source_files":source_hashes.len(),"native_files":hashes.len(),"unpacked_check_format_compile_serve":true,"source_archive_build":"separate required CI job","remaining":["publication and history rights audit","outsider onboarding","candidate-wide CI and formal evidence","signing/attestation and publication authorization"]}),
         )?,
     )?;
-    println!("Source/native rehearsal prepared; unpacked check/format/compile/serve passed; publication remains unauthorized");
+    println!(
+        "Source/native rehearsal prepared; unpacked check/format/compile/serve passed; publication remains unauthorized"
+    );
     Ok(())
 }
 

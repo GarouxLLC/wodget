@@ -7,10 +7,11 @@ compilation, and the claim must retain every unproved boundary around that call.
 
 | Result | Ordinary production execution | Remaining boundary |
 | --- | --- | --- |
-| FG-01..04 graph results | `src/flow_contract/kernel.rs` and `verified_bridge.rs` call `flow-kernel-checked`; accepted slices, certificates and witnesses are retained and used for actual contract decisions. | Source-to-graph lowering, string/number conversion and endpoint selection are C1. A sound checker cannot find a dependency omitted from its input graph. |
+| FG-01..04 graph results | `src/flow_contract/kernel.rs` and `verified_bridge.rs` call `flow-kernel-checked`; accepted slices, certificates and witnesses are retained and used for actual contract decisions. | Source-to-graph lowering, string/number conversion and endpoint selection are C1. A sound checker cannot find a dependency omitted from its input graph. (`FG-05..07` are prospectively registered `pending`.) |
 | Checked fetch effect-plan admission | `src/providers/neutral/admission.rs::approve` unconditionally calls `fetch_effects::check`, which calls `fetch-boundary-checked::effect_plan::check_plan` before constructing `Approved`. | Requirements collection, independent policy conversion and effect classification are C1. The checker proves the supplied effects are allowed; it does not discover omitted effects. |
-| FM-01..03 authority, dispatch and finite traces | The ordinary Rust build compiles executable reference semantics, used by model and correspondence tests. These functions are **not** the browser's dispatcher. | Actual browser execution is related by the unproved F-A1..F-A6 premises. Linking this crate does not prove the emitted JavaScript implements these semantics. |
-| FM-JS | Conditional corollary for eligible provider-neutral SES embed executions with exclusively confined adapters, injected or bundled. | SES, lowering, runtime refinement, host behavior, platform correctness and attribution premises remain explicit. Static, trusted-host and mixed execution are excluded. Not an all-network theorem. |
+| FM-01..03 authority, dispatch and finite traces | The ordinary Rust build compiles executable reference semantics (and `fetch_broker_wasm.wasm` compiles `Machine::step` unmodified). | Actual browser execution is related by the unproved `F-A1..F-A6` (SES) or `W-A1..W-A5` (WASM) premises. Linking this crate does not prove the emitted JavaScript/WASM shell refines these semantics. (`FM-04..08` are prospectively registered `pending`.) |
+| FM-JS | Conditional corollary for eligible provider-neutral SES embed executions with exclusively confined adapters, injected or bundled. | SES, lowering, runtime refinement, host behavior, platform correctness and attribution premises (`F-A1..F-A6`) remain explicit. Static, trusted-host and mixed execution are excluded. Not an all-network theorem. |
+| Stage 0 prospective families (`AI-02..06`, `FL-01..03`, `FS-01`) | Registered prospectively with status `pending`; no Verus proof or checked crate is claimed verified yet. | Remain C1 test evidence only until checked crates verify; future WASM/isolation/flow guarantees remain conditional on `W-A1..W-A5` (browser, WASM engine, thin app shell, host/CSP/server authorization, and unmodeled browser side channels). |
 
 ## Build identity gate
 
@@ -40,12 +41,15 @@ inputs, not automatically to a later commit, compiler binary or browser bundle.
 Hashes detect mismatch; they do not authenticate a hostile compiler or prove a
 translation correct.
 
-Commands, each with a fresh output directory:
+Commands, each with a fresh output directory (declarative per-family `verification/<family>/gate.json` configs drive verification, negative mutations, and optional correspondence suites; CI runs them in a sharded per-target matrix):
 
 ```text
-cargo run --locked --offline --manifest-path harnesses/release-hardening/Cargo.toml -- formal . VERUS OUTPUT
-cargo run --locked --offline --manifest-path harnesses/release-hardening/Cargo.toml -- fetch-formal . VERUS OUTPUT
+cargo run --locked --manifest-path harnesses/release-hardening/Cargo.toml -- ledger-check
+cargo run --locked --offline --manifest-path harnesses/release-hardening/Cargo.toml -- formal --target flow-kernel . VERUS OUTPUT
+cargo run --locked --offline --manifest-path harnesses/release-hardening/Cargo.toml -- formal --target actor-fetch . VERUS OUTPUT
 ```
+
+Legacy aliases `formal . VERUS OUTPUT` and `fetch-formal . VERUS OUTPUT` remain supported.
 
 The fetch gate also runs graph corpus parity, which is useful build evidence but
 does not substitute for fetch-specific browser correspondence or reviews.
@@ -55,15 +59,23 @@ does not substitute for fetch-specific browser correspondence or reviews.
 Provider-neutral emitted bundles include `fetch-mediation.profile.json`. The
 closed report records the execution/profile, approval digest, selected provider
 identities and trust/delivery modes, compiled source fingerprints, bundle entry
-fingerprints and F-A1..F-A6. The surrounding bundle manifest hashes this report too.
+fingerprints and `F-A1..F-A6` (SES) or `W-A1..W-A5` (WASM). The surrounding bundle manifest hashes this report too.
 `applicable_conditional` means the selected shape is a candidate for the conditional
 claim; it does **not** mean all formal gates, reviews or host obligations have passed.
 Unknown source inventory yields `incomplete`; excluded execution modes yield
 `ineligible`. Compiling or running excluded modes remains possible without this claim.
 
 The runtime inventory is compiled into the emitter and compared to reviewed source
-pins. A newly added production Rust source must also appear in the inventory;
-the completeness test checks this. Regenerating pins creates candidate metadata,
+pins over the scoped fetch, WASM, SSR, and admission confinement surface (root
+manifests/toolchain, pinned SES runtime and license, the six checked/WASM/SSR
+confinement crates including `crates/wodget-ssr/`, `src/runtime/**`,
+`src/providers/{mod,host,wire}.rs`, `src/providers/neutral/**`, `src/boundary/**`,
+`src/backends/wasm/**`, core `src/backends/web/{mod,embed,javascript,bootstrap,dom,patch,host,host_adapters,services,html,navigation,navigation_runtime,static_execution}.rs`,
+`src/limits.rs`, `src/language/{check,authority}.rs`, `src/server.rs`, `src/main.rs`,
+and `src/flow_contract/{verified_bridge.rs,kernel.rs}`). A newly added Rust source in
+any of these security-critical directories must also appear in the inventory; the
+fail-closed completeness test checks this while avoiding churn from unrelated
+compiler passes (parser, lexer, formatter, value formatting, CSS/styles, site). Regenerating pins creates candidate metadata,
 not review approval. The strict report reader validates structure and consistency,
 not authenticity or JavaScript refinement. Consumers must join the report's
 identities to a successful gate and to the actual bundle/provider/host they run.

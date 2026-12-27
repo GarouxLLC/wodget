@@ -87,7 +87,7 @@ fn run_suite(root: &Path, out: &Path, suite: Suite) -> Result<(), Box<dyn std::e
             "actor_fetch_mediation_browser::",
             36,
         )?);
-        let control="pn_runtime_browser::pn_conformance_observes_trusted_ambient_violations_and_confined_denial";
+        let control = "pn_runtime_browser::pn_conformance_observes_trusted_ambient_violations_and_confined_denial";
         reports.push(group(&root, &out, "scope-", &[control], control, 4)?);
     } else if matches!(suite, Suite::Graph) {
         reports.push(group(
@@ -99,7 +99,10 @@ fn run_suite(root: &Path, out: &Path, suite: Suite) -> Result<(), Box<dyn std::e
             8,
         )?);
     } else {
-        let guides = ["developer_guide_browser::developer_guide_hello_world_updates_bindings_actions_and_branches", "developer_guide_browser::developer_guide_edits_save_privately_and_publish_to_the_reader"];
+        let guides = [
+            "developer_guide_browser::developer_guide_hello_world_updates_bindings_actions_and_branches",
+            "developer_guide_browser::developer_guide_edits_save_privately_and_publish_to_the_reader",
+        ];
         reports.push(group(
             &root,
             &out,
@@ -109,14 +112,44 @@ fn run_suite(root: &Path, out: &Path, suite: Suite) -> Result<(), Box<dyn std::e
             2,
         )?);
         for (prefix, case, count) in [
-            ("composition-", "composition_map_chart_keyboard_pointer_identity_and_disposal", 1),
-            ("keys-", "composition_browser_key_planner_matches_reference", 1),
-            ("focus-", "renderer_native_drafts_composition_focus_and_blur", 1),
-            ("navigation-", "navigation_typed_urls_history_encoding_and_subscription_lifetime", 1),
-            ("modes-", "pn_runtime_browser::pn_source_delivery_modes_preserve_semantics_and_fresh_instances", 4),
-            ("session-", "pn_runtime_browser::pn_mount_session_generation_retires_calls_and_closes_subscription_races", 1),
-            ("stream-", "composition_stream_replacement_invalid_frames_and_page_disposal", 1),
-        ] { reports.push(group(&root, &out, prefix, &[case], case, count)?); }
+            (
+                "composition-",
+                "composition_map_chart_keyboard_pointer_identity_and_disposal",
+                1,
+            ),
+            (
+                "keys-",
+                "composition_browser_key_planner_matches_reference",
+                1,
+            ),
+            (
+                "focus-",
+                "renderer_native_drafts_composition_focus_and_blur",
+                1,
+            ),
+            (
+                "navigation-",
+                "navigation_typed_urls_history_encoding_and_subscription_lifetime",
+                1,
+            ),
+            (
+                "modes-",
+                "pn_runtime_browser::pn_source_delivery_modes_preserve_semantics_and_fresh_instances",
+                4,
+            ),
+            (
+                "session-",
+                "pn_runtime_browser::pn_mount_session_generation_retires_calls_and_closes_subscription_races",
+                1,
+            ),
+            (
+                "stream-",
+                "composition_stream_replacement_invalid_frames_and_page_disposal",
+                1,
+            ),
+        ] {
+            reports.push(group(&root, &out, prefix, &[case], case, count)?);
+        }
     }
     for (path, hash) in &sources {
         if digest(&fs::read(root.join(path))?) != *hash {

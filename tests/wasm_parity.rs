@@ -108,10 +108,14 @@ fn assert_clean_wasm_bundle_dir(name: &str, out_dir: &Path) -> WasmManifest {
     let wir = fs::read(out_dir.join("app.wir")).expect("app.wir");
     assert!(wir.len() > 16, "{name}: app.wir too small");
     assert_eq!(&wir[..4], WIR_MAGIC, "{name}: bad WIR1 magic");
-    assert_eq!(
-        u32::from_le_bytes(wir[4..8].try_into().unwrap()),
-        WIR_VERSION,
-        "{name}: expected WIR v{WIR_VERSION}"
+    let wir_ver = u32::from_le_bytes(wir[4..8].try_into().unwrap());
+    assert!(
+        matches!(
+            wir_ver,
+            WIR_VERSION | wodget::wasm::ir_encode::WIR_CAP_TABLE_VERSION
+        ),
+        "{name}: expected WIR v{WIR_VERSION} or v{}, got v{wir_ver}",
+        wodget::wasm::ir_encode::WIR_CAP_TABLE_VERSION
     );
 
     let shell = fs::read_to_string(out_dir.join("dom-shell.mjs")).expect("dom-shell.mjs");
@@ -136,7 +140,7 @@ fn assert_clean_wasm_bundle_dir(name: &str, out_dir: &Path) -> WasmManifest {
     let manifest: WasmManifest =
         serde_json::from_str(&manifest_text).expect("valid WasmManifest JSON");
     assert!(!manifest.ses_required, "{name}: ses_required must be false");
-    assert_eq!(manifest.wir_version, WIR_VERSION);
+    assert_eq!(manifest.wir_version, wir_ver);
 
     for (rel, digest_entry) in &manifest.artifacts {
         let disk_bytes = fs::read(out_dir.join(rel))

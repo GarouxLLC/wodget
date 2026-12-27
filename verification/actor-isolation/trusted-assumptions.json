@@ -1,0 +1,66 @@
+{
+  "schema_version": 1,
+  "status": "explicit_unproved_premises_not_acceptance",
+  "scope": "pn3.embed.wasm.confined.v1",
+  "premises": {
+    "W-A1": {
+      "statement": "The browser WebAssembly engine isolates linear memory and enforces verified import tables (WebAssembly.Module.imports allowlist; zero ambient fetch/DOM/window imports) for actor_wasm_runtime_core.wasm, actor_wasm_runtime.wasm, fetch_broker_wasm.wasm, and all confined_wasm capability modules.",
+      "implementation": [
+        "src/backends/wasm/dom_shell/caps.rs",
+        "crates/actor-wasm-runtime/src/lib.rs",
+        "crates/fetch-broker-wasm/src/lib.rs",
+        "crates/gateway-capability-wasm/src/lib.rs"
+      ],
+      "identity": "Pre-instantiation SHA-256 digest and import-table checks in verifyWasmCapability plus scoped confinement source pins.",
+      "limitation": "The browser WebAssembly engine and JIT/runtime isolation are trusted and not formally proved."
+    },
+    "W-A2": {
+      "statement": "Compiler IR encoding (WIR1), actor_wasm_runtime_core.wasm / actor_wasm_runtime.wasm (shared single-mount VM with per-actor state/scope tables), and per-actor broker policy/plan derivation faithfully implement the admitted program and policy without introducing ambient authority.",
+      "implementation": [
+        "src/backends/wasm/ir_encode.rs",
+        "src/backends/wasm/manifest.rs",
+        "crates/actor-wasm-runtime/src/vm.rs",
+        "crates/actor-wasm-runtime/src/runtime.rs"
+      ],
+      "identity": "Covered by scoped confinement source pins and deterministic compiler/runtime parity tests (LAB-048, LAB-050).",
+      "limitation": "IR lowering and the actor WASM VM are C1 test evidence only, not formally proved."
+    },
+    "W-A3": {
+      "statement": "The thin ES-module DOM shell (dom-shell.mjs) faithfully enforces single-mount guards, pre-mount capability preloading and TOCTOU-safe byte snapshots, manifest trust-kind dispatch, canonical request construction, post-Issue host credential injection, one-shot Observation::Dispatch-gated fetch(), broker Cancel/Dispose, per-actor host-op/preference/link scoping, and zero eval/Function/innerHTML.",
+      "implementation": [
+        "src/backends/wasm/dom_shell.rs",
+        "src/backends/wasm/dom_shell/core.rs",
+        "src/backends/wasm/dom_shell/caps.rs",
+        "src/backends/wasm/dom_shell/services.rs"
+      ],
+      "identity": "Emitted per-app from pinned Rust modules in src/backends/wasm/ and exercised by Chromium CDP negative controls.",
+      "limitation": "JavaScript DOM shell refinement is C1 test evidence only, not formally verified."
+    },
+    "W-A4": {
+      "statement": "The host authenticates the complete admitted bundle (manifest.json digests and independent approval), enforces strict HTTP CSP (script-src 'self' 'wasm-unsafe-eval', Cache-Control: private, no-store), supplies conforming transport/capabilities, and retains authoritative server-side authorization, authentication, and input validation; browser, Rust, Verus, and Z3 platforms satisfy their specifications.",
+      "implementation": [
+        "src/providers/neutral/fetch_profile.rs",
+        "verification/flow-kernel/toolchain.json",
+        "verification/flow-kernel/tool-files.json",
+        "Cargo.lock"
+      ],
+      "identity": "Manifest and source-pin digests detect accidental drift but do not authenticate a hostile host or compiler.",
+      "limitation": "A malicious host, misconfigured CSP/edge server, compromised backend, or defective toolchain/browser is outside the trust boundary."
+    },
+    "W-A5": {
+      "statement": "Unmodeled browser and platform side channels — including microarchitectural timing/cache/speculative-execution channels, high-resolution timers, CSS/image/font/navigation/WebSocket/beacon side channels, and browser-extension or OS-level compromise — remain outside the scoped formal models.",
+      "implementation": [
+        "verification/production-applicability.md",
+        "docs/wasm-target.md"
+      ],
+      "identity": "Explicitly excluded scope boundary; no noninterference or side-channel-freedom claim is made.",
+      "limitation": "Scoped functional/authority theorems do not prevent covert timing, resource-contention, or non-Fetch browser side channels."
+    }
+  },
+  "related_assumption_sets": {
+    "ses_fetch": {
+      "file": "verification/actor-fetch/trusted-assumptions.json",
+      "premises": ["F-A1", "F-A2", "F-A3", "F-A4", "F-A5", "F-A6"]
+    }
+  }
+}

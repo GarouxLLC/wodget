@@ -38,7 +38,7 @@ into `fetch_broker_wasm.wasm` for the primary WebAssembly target. The actor VM
 (`crates/actor-wasm-runtime/`), declarative gateway capability runtime
 (`crates/gateway-capability-wasm/`), compiler backends, and `dom-shell.mjs` are
 C1 test evidence only — not formally proved. Runtime results remain conditional
-on explicit, unproved runtime and host premises: **`W-A1..W-A4`** for
+on explicit, unproved runtime and host premises: **`W-A1..W-A5`** for
 WebAssembly bundles (`pn3.embed.wasm.confined.v1`, see
 [the WebAssembly target reference](../wasm-target.md)) and **`F-A1..F-A6`** for
 legacy JavaScript + SES bundles. No whole-compiler, IR-lowering,
@@ -258,7 +258,7 @@ into three distinct planes with **0 B `app.js`** and **0 B `ses.js`**:
      instance per invocation behind `fetch_broker_wasm.wasm`. Bundles using only
      `confined_wasm` (or no external neutral providers) and fetch-free adapters
      classify as `applicable_conditional` under `pn3.embed.wasm.confined.v1`,
-     conditional on the explicit unproved premises `W-A1..W-A4`.
+     conditional on the explicit unproved premises `W-A1..W-A5`.
    - **Trusted-host JavaScript capabilities (`Trust::TrustedHost`, `kind: "js"`)**:
      Receive deeply frozen data-only arguments and a one-shot brokered
      `ctx.transport.fetch` with `broker_check_data` return checks, but execute as
@@ -267,14 +267,14 @@ into three distinct planes with **0 B `app.js`** and **0 B `ses.js`**:
 
 | Mode | Actor execution | Relevant limit |
 | --- | --- | --- |
-| **WebAssembly standalone (`compile-wasm`)** | Zero-dependency WASM actor VM (`app.wir`) + Verus-verified `fetch_broker_wasm.wasm` + tree-shaken `dom-shell.mjs`; `0 B app.js`, `0 B ses.js`, `'wasm-unsafe-eval'` CSP (no JS `'unsafe-eval'`) | Conditional on unproved `W-A1..W-A4` premises (WASM engine isolation, unproved IR lowering and actor VM, unproved `dom-shell.mjs`, intact host/bundle). |
-| **WebAssembly embeddable (`compile-wasm-embed`)** | Same WASM isolation without `index.html`, mounted by a host via `mount(rootEl, hostEnv)` with dual `confined_wasm` and `trusted_host` capability injection | Conditional on `W-A1..W-A4` when exclusively `confined_wasm` with fetch-free adapters; `trusted_host` JS capabilities remain host-trusted. |
+| **WebAssembly standalone (`compile-wasm`)** | Zero-dependency WASM actor VM (`app.wir`) + Verus-verified `fetch_broker_wasm.wasm` + tree-shaken `dom-shell.mjs`; `0 B app.js`, `0 B ses.js`, `'wasm-unsafe-eval'` CSP (no JS `'unsafe-eval'`) | Conditional on unproved `W-A1..W-A5` premises (WASM engine isolation, unproved IR lowering and actor VM, unproved `dom-shell.mjs`, intact host/bundle, and unmodeled browser side channels). |
+| **WebAssembly embeddable (`compile-wasm-embed`)** | Same WASM isolation without `index.html`, mounted by a host via `mount(rootEl, hostEnv)` with dual `confined_wasm` and `trusted_host` capability injection | Conditional on `W-A1..W-A5` when exclusively `confined_wasm` with fetch-free adapters; `trusted_host` JS capabilities remain host-trusted. |
 | **Legacy JavaScript + SES (`compile-web` / `compile`)** | Pinned SES compartments (`ses.js`) with actor-bound APIs; requires `'unsafe-eval'` CSP | Legacy compatibility target. Conditional on unproved `F-A1..F-A6` premises; trusts SES, compiler, host broker/renderer and intact artifacts. |
 | **Legacy static JavaScript (`compile-web-static`)** | Statically emitted actor functions in one JS realm, with intrinsic hardening and actor-bound APIs | No `Compartment.evaluate` path; not equivalent to WASM linear-memory isolation or separate SES compartments. |
 | Proposed worker-static backend | Dedicated workers and message-mediated effects | Design only; do not rely on it as an implemented mode. |
 
 See [the WebAssembly target reference](../wasm-target.md) for the complete
-`W-A1..W-A4` premise table, `pn3.embed.wasm.confined.v1` classification rules,
+`W-A1..W-A5` premise table, `pn3.embed.wasm.confined.v1` classification rules,
 and C1 boundary-hardening evidence.
 
 HTML is constructed through host DOM operations. Interpolated values become text,

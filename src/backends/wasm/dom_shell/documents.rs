@@ -267,9 +267,11 @@ pub(super) const HOST_VIEW_DOCUMENTS: &str = r#"
         try {
           const a = resolveDomPos(sel.anchorNode, sel.anchorOffset);
           const f = resolveDomPos(sel.focusNode, sel.focusOffset);
+          const ownerActor = nodeActorIdx(el);
+          if (ownerActor < 0) return;
           const check = callDocEngine({
             op: 'reader_range_text',
-            actor_idx: nodeActorIdx(el),
+            actor_idx: ownerActor,
             document: current.document,
             revision: current.revision,
             start: a,
@@ -378,6 +380,7 @@ pub(super) const HOST_VIEW_DOCUMENTS: &str = r#"
           if (!live || !v || !v.document) return;
           current = v;
           const actorIdx = nodeActorIdx(el);
+          if (actorIdx < 0) return;
           const nextPrep = callDocEngine({
             op: 'reader_prepare',
             actor_idx: actorIdx,
@@ -569,10 +572,22 @@ pub(super) const HOST_VIEW_DOCUMENTS: &str = r#"
     }
     if (adapter === 'document_editor') {
       const editorId = el.id || String(nodeId);
-      let live = true, current = null, editable = false, composition = null, revision = 0;
+      const ownerActor = nodeActorIdx(el);
+      let live = ownerActor >= 0, owned = false, current = null, editable = false, composition = null, revision = 0;
       let wire = null, lastSel = null, frozenAnchorRect = null, images = [];
       const elements = new Map(), textNodes = new Map(), positions = new WeakMap(), emptyPositions = new WeakMap();
       const events = new AbortController();
+
+      const deactivateEditor = () => {
+        live = false;
+        owned = false;
+        editable = false;
+        composition = null;
+        events.abort();
+        el.contentEditable = 'false';
+        el.setAttribute('aria-readonly', 'true');
+        delete el._hostAnchor;
+      };
 
       el.setAttribute('role', 'textbox');
       el.setAttribute('aria-multiline', 'true');
@@ -740,11 +755,21 @@ pub(super) const HOST_VIEW_DOCUMENTS: &str = r#"
               dom.removeAttribute('role');
               dom.addEventListener('pointerdown', (e) => e.preventDefault());
               dom.addEventListener('click', () => {
-                if (epoch === revision && el.contains(dom) && editable) {
-                  const res = callDocEngine({ op: 'editor_input', editor_id: editorId, command: { tag: 'activate_reference', value: { key: p.reference_key } }, selection: readSelection() });
+                if (live && owned && ownerActor >= 0 && epoch === revision && el.contains(dom) && editable) {
+                  const res = callDocEngine({
+                    op: 'editor_input',
+                    actor_idx: ownerActor,
+                    editor_id: editorId,
+                    command: { tag: 'activate_reference', value: { key: p.reference_key } },
+                    selection: readSelection(),
+                  });
+                  if (res && res.error === 'stale_owner') {
+                    deactivateEditor();
+                    return;
+                  }
                   if (res && res.events) emitList(res.events, false);
                 }
-              });
+              }, { signal: events.signal });
             }
             positions.set(dom, id);
             elements.set(id, dom);
@@ -823,7 +848,11 @@ pub(super) const HOST_VIEW_DOCUMENTS: &str = r#"
       };
 
       const applyEngineResult = (res, asyncEvents = false) => {
-        if (!live || !res) return;
+        if (!live || !owned || !res) return;
+        if (res.error === 'stale_owner') {
+          deactivateEditor();
+          return;
+        }
         if (res.text_patch && textNodes.has(res.text_patch.id)) {
           textNodes.get(res.text_patch.id).data = res.text_patch.text;
           if (res.selection) restoreSelection(res.selection);
@@ -836,9 +865,15 @@ pub(super) const HOST_VIEW_DOCUMENTS: &str = r#"
       };
 
       const runEditorInput = (command, sel) => {
-        if (!live || !editable) return;
+        if (!live || !owned || ownerActor < 0 || !editable) return;
         try {
-          const res = callDocEngine({ op: 'editor_input', editor_id: editorId, command, selection: sel || readSelection() });
+          const res = callDocEngine({
+            op: 'editor_input',
+            actor_idx: ownerActor,
+            editor_id: editorId,
+            command,
+            selection: sel || readSelection(),
+          });
           applyEngineResult(res, false);
         } catch {}
       };
@@ -908,21 +943,38 @@ pub(super) const HOST_VIEW_DOCUMENTS: &str = r#"
       el.addEventListener('drop', (e) => { e.preventDefault(); }, { signal: events.signal });
 
       document.addEventListener('selectionchange', () => {
-        if (!live || composition) return;
+        if (!live || !owned || ownerActor < 0 || composition) return;
         const selObj = document.getSelection();
         if (!selObj || !selObj.anchorNode || !el.contains(selObj.anchorNode)) return;
         const sel = readSelection();
         if (!sel) return;
         try {
-          const res = callDocEngine({ op: 'editor_selection', editor_id: editorId, selection: sel });
+          const res = callDocEngine({
+            op: 'editor_selection',
+            actor_idx: ownerActor,
+            editor_id: editorId,
+            selection: sel,
+          });
+          if (res && res.error === 'stale_owner') {
+            deactivateEditor();
+            return;
+          }
           if (res && res.events) emitList(res.events, false);
         } catch {}
       }, { signal: events.signal });
 
       el.addEventListener('blur', () => {
-        if (!live || composition) return;
+        if (!live || !owned || ownerActor < 0 || composition) return;
         try {
-          const res = callDocEngine({ op: 'editor_flush', editor_id: editorId });
+          const res = callDocEngine({
+            op: 'editor_flush',
+            actor_idx: ownerActor,
+            editor_id: editorId,
+          });
+          if (res && res.error === 'stale_owner') {
+            deactivateEditor();
+            return;
+          }
           if (res && res.events) emitList(res.events, false);
         } catch {}
       }, { signal: events.signal });
@@ -932,15 +984,25 @@ pub(super) const HOST_VIEW_DOCUMENTS: &str = r#"
           if (!live || !v) return;
           current = v;
           const actorIdx = nodeActorIdx(el);
+          if (actorIdx < 0 || actorIdx !== ownerActor) {
+            deactivateEditor();
+            return;
+          }
           const res = callDocEngine({
             op: 'editor_sync',
-            actor_idx: actorIdx,
+            actor_idx: ownerActor,
             editor_id: editorId,
             node_id: nodeId,
             input: v,
-            link_policy: buildLinkPolicy(actorIdx),
+            link_policy: buildLinkPolicy(ownerActor),
           });
-          if (!res || !res.ok) return;
+          if (!res || !res.ok) {
+            if (!res || res.error === 'stale_owner' || res.error === 'invalid_input' || !owned) {
+              deactivateEditor();
+            }
+            return;
+          }
+          owned = true;
           editable = Boolean(res.editable);
           el.contentEditable = editable ? 'true' : 'false';
           el.setAttribute('aria-readonly', editable ? 'false' : 'true');
@@ -952,17 +1014,16 @@ pub(super) const HOST_VIEW_DOCUMENTS: &str = r#"
           if (res.events) emitList(res.events, true);
         },
         applyEngineResult(res) { applyEngineResult(res, true); },
-        emitEngineEvents(evList) { emitList(evList, true); },
+        emitEngineEvents(evList) { if (live && owned) emitList(evList, true); },
         dispose() {
-          live = false;
-          composition = null;
-          events.abort();
+          const shouldDisposeEngine = live && owned && ownerActor >= 0;
+          deactivateEditor();
           for (const [img] of images) img.removeAttribute('src');
           images = [];
-          delete el._hostAnchor;
-          el.contentEditable = 'false';
           el.replaceChildren();
-          try { callDocEngine({ op: 'editor_dispose', editor_id: editorId }); } catch {}
+          if (shouldDisposeEngine) {
+            try { callDocEngine({ op: 'editor_dispose', actor_idx: ownerActor, editor_id: editorId }); } catch {}
+          }
         },
       };
     }

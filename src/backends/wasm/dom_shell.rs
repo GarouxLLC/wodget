@@ -531,13 +531,8 @@ pub fn emit_for_unminified(features: DomShellFeatures) -> String {
     }
     out.push_str(core::MOUNT_RUN_EFFECT_CLOSE);
 
-    // 9. Broker security probes, popstate hook, initial mount, and unmount
+    // 9. Broker security probes, initial mount, and unmount
     out.push_str(core::MOUNT_PROBES);
-    if features.has_history {
-        out.push_str(
-            "\n  const onPopState = () => notifyHistoryWatchers();\n  window.addEventListener('popstate', onPopState);\n",
-        );
-    }
     if features.has_wasm_caps {
         out.push_str("\n  await preloadWasmCapabilities();\n");
     }
@@ -557,14 +552,14 @@ pub fn emit_for_unminified(features: DomShellFeatures) -> String {
     }
     out.push_str(core::MOUNT_READY_AND_UNMOUNT_OPEN);
     if features.has_hydration {
-        out.push_str("    endFallbackRecovery();\n");
+        out.push_str("    try { endFallbackRecovery(); } catch {}\n");
     }
     if features.has_drag {
-        out.push_str("    cancelDragSession();\n");
+        out.push_str("    try { cancelDragSession(); } catch {}\n");
     }
     if features.has_history {
         out.push_str(
-            "    window.removeEventListener('popstate', onPopState);\n    historyWatchers.clear();\n    navGuards.clear();\n",
+            "    try { window.removeEventListener('popstate', onPopState); } catch {}\n    try { historyWatchers.clear(); } catch {}\n    try { navGuards.clear(); } catch {}\n",
         );
     }
     out.push_str(core::MOUNT_UNMOUNT_CLOSE_AND_AUTO_BOOT);

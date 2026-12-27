@@ -29,10 +29,13 @@ separate owner-authorized actions.
   the latest `0.1.0` alpha on a best-effort basis with no SLA.
   `CONTRIBUTING.md` is intentionally deferred for `0.1.0`.
 - **GitHub CI and rehearsal workflows:**
-  - `.github/workflows/ci.yml` runs independent Windows x86-64 (`windows-2022`)
-    and Linux x86-64 (`ubuntu-24.04`) native, Chromium, and Verus formal jobs,
-    including strict `--all-targets` Clippy across all seven crates,
-    `crates/wodget-wasm` (`wasm32-wasip1`), and the `site/` build + link check.
+  - `.github/workflows/ci.yml` runs native, Chromium, and sharded per-target
+    Verus formal matrix jobs (`flow-kernel`, `actor-fetch`), including strict
+    `--all-targets` Clippy and tests across all twelve manifests (root compiler,
+    all eight `crates/` manifests including `crates/gateway-capability-wasm` and
+    the `crates/layout-capabilities` workspace, both `harnesses/`, and `site/`),
+    `release-hardening ledger-check`, `crates/wodget-wasm` (`wasm32-wasip1`),
+    and the `site/` build + link check.
   - `.github/workflows/rehearsal.yml` runs after CI, builds native and source
     `.tar.gz` archives, records OS/runtime baselines, verifies unpacked CLI and
     isolated source builds, generates GitHub Artifact Attestations

@@ -131,6 +131,7 @@ fn make_vm(profile: ValueProfile, type_table: Vec<TypeSpec>, zone_tables: Vec<Zo
         style_params: vec![],
         type_table,
         zone_tables,
+        capabilities: vec![],
     })
 }
 
@@ -155,6 +156,7 @@ fn wir_backwards_compatibility_and_v9_roundtrip() {
         style_params: vec![],
         type_table: vec![],
         zone_tables: vec![],
+        capabilities: vec![],
     };
     let bytes_v7 = encode_program(&prog_v7);
     assert_eq!(&bytes_v7[..4], &WIR_MAGIC);
@@ -228,6 +230,7 @@ fn wir_backwards_compatibility_and_v9_roundtrip() {
             style_params: vec![],
             type_table: type_table.clone(),
             zone_tables: zone_tables.clone(),
+            capabilities: vec![],
         };
         let bytes_v9 = encode_program(&prog_v9);
         assert_eq!(
@@ -1679,6 +1682,7 @@ fn review_remediation_regressions() {
         style_params: vec![],
         type_table: vec![],
         zone_tables: vec![],
+        capabilities: vec![],
     };
     let bad_scalars = [
         ScalarSpec::Decimal {
@@ -2022,6 +2026,7 @@ fn review_remediation_regressions() {
         style_params: vec![],
         type_table: vec![],
         zone_tables: vec![],
+        capabilities: vec![],
     });
     assert_eq!(
         eval_call(
@@ -2288,6 +2293,7 @@ fn review_remediation_regressions() {
         style_params: vec![],
         type_table: vec![TypeSpec::List(Box::new(TypeSpec::Ref(99)))],
         zone_tables: vec![],
+        capabilities: vec![],
     });
     assert!(decode_program(&oob_wir).is_err());
     let cyclic_wir = encode_program(&Program {
@@ -2300,6 +2306,7 @@ fn review_remediation_regressions() {
         style_params: vec![],
         type_table: vec![TypeSpec::Ref(0)],
         zone_tables: vec![],
+        capabilities: vec![],
     });
     assert!(decode_program(&cyclic_wir).is_err());
 
@@ -2495,6 +2502,7 @@ fn review_remediation_regressions() {
         style_params: vec![],
         type_table: vec![TypeSpec::List(Box::new(TypeSpec::Ref(0)))],
         zone_tables: vec![],
+        capabilities: vec![],
     });
     assert!(decode_program(&indirect_list_cycle).is_err());
 
@@ -2514,6 +2522,7 @@ fn review_remediation_regressions() {
             TypeSpec::Record(vec![("back".to_owned(), TypeSpec::Ref(0))]),
         ],
         zone_tables: vec![],
+        capabilities: vec![],
     });
     assert!(decode_program(&indirect_record_cycle).is_err());
 
@@ -2530,6 +2539,7 @@ fn review_remediation_regressions() {
         style_params: vec![],
         type_table: chain_32.clone(),
         zone_tables: vec![],
+        capabilities: vec![],
     });
     assert!(decode_program(&wir_32).is_ok());
     assert_eq!(
@@ -2555,6 +2565,7 @@ fn review_remediation_regressions() {
         style_params: vec![],
         type_table: chain_33.clone(),
         zone_tables: vec![],
+        capabilities: vec![],
     });
     assert!(decode_program(&wir_33).is_err());
     assert!(
@@ -2601,6 +2612,7 @@ fn review_remediation_regressions() {
             style_params: vec![],
             type_table: table.clone(),
             zone_tables: vec![],
+            capabilities: vec![],
         });
         assert!(
             decode_program(&wir).is_ok(),
@@ -2641,6 +2653,7 @@ fn review_remediation_regressions() {
             style_params: vec![],
             type_table: table,
             zone_tables: vec![],
+            capabilities: vec![],
         });
         assert!(
             decode_program(&wir).is_err(),

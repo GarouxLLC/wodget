@@ -1,6 +1,6 @@
 //! Build/run the instrumented and ordinary compiler libraries from the same
 //! snapshot verified by this invocation. No separately maintained model runner.
-use crate::{build, digest, process};
+use crate::{build, digest, gate, process};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -85,7 +85,12 @@ fn same_dependencies(base: &Value, runner: &Value, on: bool) -> Result<(), Error
     Ok(())
 }
 
-pub fn run(root: &Path, out: &Path, sources: &BTreeMap<String, String>) -> Result<Value, Error> {
+pub fn run(
+    root: &Path,
+    out: &Path,
+    sources: &BTreeMap<String, String>,
+    checked_crates: &[gate::GateConfig],
+) -> Result<Value, Error> {
     let runner_manifest: toml::Value = toml::from_str(&fs::read_to_string(
         root.join("harnesses/flow-evidence/Cargo.toml"),
     )?)?;
@@ -107,6 +112,14 @@ pub fn run(root: &Path, out: &Path, sources: &BTreeMap<String, String>) -> Resul
             return Err("alternate evidence package build selection".into());
         }
     }
+    let mut expected_targets: BTreeSet<&str> = checked_crates
+        .iter()
+        .filter(|g| g.root_dependency)
+        .map(|g| g.crate_name.as_str())
+        .collect();
+    expected_targets.insert("wodget");
+    expected_targets.insert("flow-evidence");
+
     let base: Value = serde_json::from_slice(&fs::read(out.join("cargo-metadata.stdout"))?)?;
     let mut reports = Vec::new();
     let mut parity: Option<BTreeMap<String, String>> = None;
@@ -166,14 +179,7 @@ pub fn run(root: &Path, out: &Path, sources: &BTreeMap<String, String>) -> Resul
                 continue;
             }
             let name = message["target"]["name"].as_str().unwrap_or("");
-            if ![
-                "flow_kernel_checked",
-                "fetch_boundary_checked",
-                "wodget",
-                "flow-evidence",
-            ]
-            .contains(&name)
-            {
+            if !expected_targets.contains(name) {
                 continue;
             }
             if message["fresh"] != false {
@@ -199,7 +205,7 @@ pub fn run(root: &Path, out: &Path, sources: &BTreeMap<String, String>) -> Resul
                 json!({"target":message["target"],"features":message["features"],"files":files}),
             );
         }
-        if artifacts.len() != 4 {
+        if artifacts.len() != expected_targets.len() {
             return Err("missing compiler/checker/runner artifacts".into());
         }
         let executable = executable.ok_or("missing runner executable")?;

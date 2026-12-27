@@ -39,6 +39,7 @@ pub struct Runtime {
     dom_prefix: String,
     ssr_context: SsrContext,
     emit_control_ids_on_next_mount: bool,
+    load_error: Option<String>,
     session: Option<LoadedSession>,
 }
 
@@ -58,6 +59,7 @@ impl Runtime {
             dom_prefix: String::new(),
             ssr_context: SsrContext::new(),
             emit_control_ids_on_next_mount: false,
+            load_error: None,
             session: None,
         }
     }
@@ -98,6 +100,7 @@ impl Runtime {
         self.session
             .as_ref()
             .and_then(|s| s.vdom.last_error().or_else(|| s.vm.last_error()))
+            .or(self.load_error.as_deref())
     }
 
     pub fn set_dom_prefix(&mut self, prefix: &str) -> i32 {
@@ -163,6 +166,7 @@ impl Runtime {
 
     pub fn load_program_from_input(&mut self, len: usize) -> i32 {
         self.output.clear();
+        self.load_error = None;
         if len > self.input.len() {
             return ERR_BAD_INPUT_LEN;
         }
@@ -175,7 +179,12 @@ impl Runtime {
         };
         self.release_oversized_input();
         let actor_count = program.actors.len();
-        let vm = Vm::new(program);
+        let mut vm = Vm::new(program);
+        if let Some(err) = vm.take_last_error() {
+            self.session = None;
+            self.load_error = Some(err);
+            return ERR_RUNTIME;
+        }
         let mut vdom = VdomEngine::new(actor_count);
         if !self.dom_prefix.is_empty() {
             vdom.set_dom_prefix(self.dom_prefix.clone());
@@ -515,9 +524,17 @@ impl Runtime {
         };
         #[cfg(feature = "doc-engine")]
         {
+            if session.vm.global_revision.checked_add(1).is_none() {
+                session.vdom.set_last_error("COUNTER_OVERFLOW".to_owned());
+                return ERR_RUNTIME;
+            }
             match Arc::make_mut(&mut session.vm.docs).handle_call_json(_raw_json) {
                 Ok(resp) => {
                     session.vm.bump_global_revision();
+                    if let Some(err) = session.vm.take_last_error() {
+                        session.vdom.set_last_error(err);
+                        return ERR_RUNTIME;
+                    }
                     self.output = resp.into_bytes();
                     0
                 }
@@ -534,6 +551,7 @@ impl Runtime {
 
     pub fn dispose(&mut self) -> i32 {
         self.output.clear();
+        self.load_error = None;
         self.ssr_context = SsrContext::new();
         self.dom_prefix.clear();
         if let Some(mut session) = self.session.take() {
@@ -595,5 +613,52 @@ impl Runtime {
             state_commits_total: session.vm.state_commits_total,
         };
         self.output = encode_ssr_frame(&chunks, &effects, telemetry);
+    }
+}
+
+#[cfg(all(test, feature = "doc-engine"))]
+mod tests {
+    use super::*;
+    use crate::ir_bin::{Actor, Program, encode::encode_program};
+
+    #[test]
+    fn doc_call_prechecks_global_revision_before_mutating_docs() {
+        let mut rt = Runtime::new();
+        let prog = Program {
+            actors: vec![Actor {
+                name: "main".into(),
+                reads: vec![],
+                uses: vec![],
+                state: vec![],
+                scope_fields: vec![],
+                derived: vec![],
+                resources: vec![],
+                resource_order: vec![],
+                interactions: vec![],
+                actions: vec![],
+                view: vec![],
+            }],
+            ..Program::default()
+        };
+        let wir = encode_program(&prog);
+        let len = rt.set_input_bytes(&wir).unwrap();
+        assert_eq!(rt.load_program_from_input(len), 1);
+        assert_eq!(rt.mount(), 0);
+
+        rt.session.as_mut().unwrap().vm.global_revision = u64::MAX;
+        let req = br#"{"op":"document_parse","actor_idx":0,"source":"Hello","format":"markdown"}"#;
+        let req_len = rt.set_input_bytes(req).unwrap();
+        assert_eq!(rt.doc_call_from_input(req_len), ERR_RUNTIME);
+        assert_eq!(rt.last_error(), Some("COUNTER_OVERFLOW"));
+        assert!(
+            rt.session
+                .as_ref()
+                .unwrap()
+                .vm
+                .docs
+                .get_doc_by_handle(0, 1)
+                .is_none(),
+            "DocEngine must not be mutated when global_revision would overflow"
+        );
     }
 }

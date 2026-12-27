@@ -618,6 +618,7 @@ export async function mount(rootEl, hostEnv = {}) {
   let activeNativeEvent = null;
 
   const nodes = new Map();
+  const actorRoots = new Map();
   const listeners = new Map();
   const inFlightCtrl = new Map();
   const timers = new Map();
@@ -848,10 +849,7 @@ export async function mount(rootEl, hostEnv = {}) {
     for (let aid = 1; aid <= actorCount; aid++) {
       ensureActorEntered(aid);
     }
-    disposeOnMountError = () => {
-      stats.disposed = true;
-      brokerDispose();
-    };
+    disposeOnMountError = () => unmount();
   }
 
   function deliverJson(id, val) {
@@ -945,6 +943,101 @@ pub(super) const MOUNT_DOM_HELPERS: &str = r#"
       return [];
     }
     return [];
+  }
+
+  function subtreeHasForeignActor(node, targetActor) {
+    if (!node) return false;
+    if (typeof node._actorIdx === 'number' && node._actorIdx !== targetActor) return true;
+    if (node.childNodes && node.childNodes.length) {
+      for (const ch of node.childNodes) {
+        if (subtreeHasForeignActor(ch, targetActor)) return true;
+      }
+    }
+    return false;
+  }
+
+  function subtreeHasAnyActor(node) {
+    if (!node) return false;
+    if (typeof node._actorIdx === 'number') return true;
+    if (node.childNodes && node.childNodes.length) {
+      for (const ch of node.childNodes) {
+        if (subtreeHasAnyActor(ch)) return true;
+      }
+    }
+    return false;
+  }
+
+  function stampSubtreeActor(node, actorIdx) {
+    if (!node || !Number.isInteger(actorIdx) || actorIdx < 0) return;
+    node._actorIdx = actorIdx;
+    if (node.childNodes && node.childNodes.length) {
+      for (const ch of node.childNodes) {
+        stampSubtreeActor(ch, actorIdx);
+      }
+    }
+  }
+
+  function canMutateActorNode(el, expectedActor = null) {
+    if (!el) return false;
+    const ownerActor = nodeActorIdx(el);
+    if (ownerActor < 0) return false;
+    if (expectedActor !== null && ownerActor !== expectedActor) return false;
+    const ownerRoot = actorRoots.get(ownerActor);
+    if (!ownerRoot || !rootEl.contains(ownerRoot) || !ownerRoot.contains(el)) return false;
+    if (typeof el._actorIdx === 'number' && el._actorIdx !== ownerActor) return false;
+    if (el !== ownerRoot) {
+      let cur = el.parentNode;
+      while (cur && cur !== ownerRoot) {
+        if (typeof cur._actorIdx === 'number' && cur._actorIdx !== ownerActor) return false;
+        cur = cur.parentNode;
+      }
+    }
+    return true;
+  }
+
+  function canMutatePatchNode(el, expectedActor = null) {
+    if (!el || el._isActorRoot) return false;
+    if (rootEl.contains(el)) {
+      return canMutateActorNode(el, expectedActor);
+    }
+    if (el.isConnected) return false;
+    const ownerActor = nodeActorIdx(el);
+    if (expectedActor !== null) {
+      return ownerActor === expectedActor && !subtreeHasForeignActor(el, expectedActor);
+    }
+    if (ownerActor >= 0) {
+      return canMutateActorNode(el, expectedActor);
+    }
+    return true;
+  }
+
+  function findActorElementById(actorIdx, id) {
+    if (typeof id !== 'string' || !id || !Number.isInteger(actorIdx) || actorIdx < 0) return null;
+    const actorRoot = actorRoots.get(actorIdx);
+    if (!actorRoot || !rootEl.contains(actorRoot)) return null;
+    const fast = typeof document !== 'undefined' && typeof document.getElementById === 'function'
+      ? document.getElementById(id)
+      : null;
+    if (fast && actorRoot.contains(fast) && nodeActorIdx(fast) === actorIdx) return fast;
+    if (typeof actorRoot.querySelectorAll === 'function') {
+      for (const cand of actorRoot.querySelectorAll('[id]')) {
+        if (cand.id === id && nodeActorIdx(cand) === actorIdx) return cand;
+      }
+    }
+    return null;
+  }
+
+  function resolveActorTargetElement(actorIdx, t) {
+    if (!Number.isInteger(actorIdx) || actorIdx < 0) return null;
+    const actorRoot = actorRoots.get(actorIdx);
+    if (!actorRoot || !rootEl.contains(actorRoot)) return null;
+    if (typeof t === 'number') {
+      const el = nodes.get(t);
+      return (el && actorRoot.contains(el) && nodeActorIdx(el) === actorIdx) ? el : null;
+    }
+    const id = typeof t === 'string' ? t : (t && typeof t.id === 'string' ? t.id : null);
+    if (!id) return null;
+    return findActorElementById(actorIdx, id);
   }
 
   function resolveAssetUrl(symbol) {
@@ -1105,18 +1198,40 @@ pub(super) const MOUNT_HOST_VIEW_CLOSE: &str = r#"
     return { update() {}, dispose() {} };
   }
 
-  function syncHostView(nodeId, op, lid, argJson) {
+  function syncHostView(nodeId, op, lid, argJson, expectedActorIdx = null) {
     const el = nodes.get(nodeId);
     if (!el) return;
+    if (el._isActorRoot) {
+      stats.blockedAttacks += 1;
+      recordError('denied', 'cross-actor SyncHost denied');
+      return;
+    }
     const actorIdx = nodeActorIdx(el);
     if (actorIdx < 0) {
+      if (expectedActorIdx !== null) {
+        stats.blockedAttacks += 1;
+        recordError('denied', 'cross-actor SyncHost denied');
+        return;
+      }
       if (activePendingDomSync) {
-        activePendingDomSync.set(el, () => syncHostView(nodeId, op, lid, argJson));
+        activePendingDomSync.set(el, () => syncHostView(nodeId, op, lid, argJson, expectedActorIdx));
+      } else {
+        stats.blockedAttacks += 1;
+        recordError('denied', 'cross-actor SyncHost denied');
       }
       return;
     }
-    const opAllowed = (!Array.isArray(config.actor_host_ops) && !hasExplicitGrants)
-      || actorAllowedHostOps(actorIdx).includes(op);
+    if (!canMutateActorNode(el, expectedActorIdx)) {
+      if (!rootEl.contains(el) && !el.isConnected && activePendingDomSync && (expectedActorIdx === null || actorIdx === expectedActorIdx)) {
+        activePendingDomSync.set(el, () => syncHostView(nodeId, op, lid, argJson, expectedActorIdx));
+        return;
+      }
+      stats.blockedAttacks += 1;
+      recordError('denied', 'cross-actor SyncHost denied');
+      return;
+    }
+    const authActorIdx = expectedActorIdx !== null ? expectedActorIdx : actorIdx;
+    const opAllowed = actorAllowedHostOps(authActorIdx).includes(op);
     const hostOp = opAllowed && config.host_ops && Object.prototype.hasOwnProperty.call(config.host_ops, op)
       ? config.host_ops[op]
       : null;
@@ -1204,8 +1319,10 @@ pub(super) const MOUNT_EVENT_AND_APPLY_PREFIX: &str = r#"
   function positionAnchoredPopover(el) {
     const aid = el.dataset.anchor;
     if (!aid) return;
-    const anchor = document.getElementById(aid);
-    if (!anchor) return;
+    const ownerActor = nodeActorIdx(el);
+    if (ownerActor < 0) return;
+    const anchor = findActorElementById(ownerActor, aid);
+    if (!anchor || nodeActorIdx(anchor) !== ownerActor) return;
     let rect = null;
     if (el.dataset.anchorSpec && typeof anchor._hostAnchor === 'function') {
       try { rect = anchor._hostAnchor(JSON.parse(el.dataset.anchorSpec)); } catch {}
@@ -1229,13 +1346,14 @@ pub(super) const MOUNT_EVENT_AND_APPLY_PREFIX: &str = r#"
     }
   }
 
-  function applyFrame(bytes, triggerEvent = null, deferEffects = false) {
+  function applyFrame(bytes, triggerEvent = null, deferEffects = false, expectedActorIdx = null) {
     const r = new BR(bytes);
     if (r.u32() !== WFRM) throw new Error('bad actor response frame magic');
     const pCount = r.u32();
     stats.patchTotal += pCount;
     const pendingDomSync = new Map();
     const pendingHostViews = [];
+    const pendingActorOps = [];
     const prevPendingDomSync = activePendingDomSync;
     activePendingDomSync = pendingDomSync;
     try {
@@ -1243,35 +1361,68 @@ pub(super) const MOUNT_EVENT_AND_APPLY_PREFIX: &str = r#"
       const op = r.u8v();
       if (op === 0) {
         const rid = r.u32(); const actorIdx = r.u32(); const name = r.str();
-        if (!nodes.has(rid)) {
+        const existingRoot = actorRoots.get(actorIdx);
+        if (expectedActorIdx !== null && actorIdx !== expectedActorIdx) {
+          stats.blockedAttacks += 1;
+          recordError('denied', 'cross-actor MountRoot denied');
+        } else if (!nodes.has(rid) && !existingRoot) {
           const d = document.createElement('div');
           d._actorIdx = actorIdx;
+          d._isActorRoot = true;
           d.dataset.actorRoot = name;
           d.dataset.compartment = name;
           if (config.profile === 'web-uix-1') d.dataset.ifcActor = name;
           rootEl.appendChild(d);
           nodes.set(rid, d);
+          actorRoots.set(actorIdx, d);
+        } else if (!(existingRoot && nodes.get(rid) === existingRoot)) {
+          stats.blockedAttacks += 1;
+          recordError('denied', 'cross-actor MountRoot denied');
         }
       } else if (op === 1) {
         const id = r.u32(), tag = r.str(), svg = r.u8v();
-        const el = svg ? document.createElementNS(SVG_NS, tag) : document.createElement(tag);
-        if (!svg && tag === 'button') el.type = 'button';
-        if (!svg && tag === 'form' && config.profile === 'web-uix-1') el.noValidate = true;
-        el._wid = id;
-        if (!svg && (tag === 'input' || tag === 'textarea')) {
-          el.addEventListener('compositionstart', () => { el._comp = true; });
-          el.addEventListener('compositionend', () => { el._comp = false; });
+        if (nodes.has(id)) {
+          stats.blockedAttacks += 1;
+          recordError('denied', 'duplicate node id in CreateElement');
+        } else {
+          const el = svg ? document.createElementNS(SVG_NS, tag) : document.createElement(tag);
+          if (!svg && tag === 'button') el.type = 'button';
+          if (!svg && tag === 'form' && config.profile === 'web-uix-1') el.noValidate = true;
+          el._wid = id;
+          if (expectedActorIdx !== null) el._actorIdx = expectedActorIdx;
+          if (!svg && (tag === 'input' || tag === 'textarea')) {
+            el.addEventListener('compositionstart', () => { el._comp = true; });
+            el.addEventListener('compositionend', () => { el._comp = false; });
+          }
+          nodes.set(id, el);
         }
-        nodes.set(id, el);
       } else if (op === 2) {
-        nodes.set(r.u32(), document.createTextNode(r.str()));
+        const id = r.u32(), txt = r.str();
+        if (nodes.has(id)) {
+          stats.blockedAttacks += 1;
+          recordError('denied', 'duplicate node id in CreateText');
+        } else {
+          const tn = document.createTextNode(txt);
+          if (expectedActorIdx !== null) tn._actorIdx = expectedActorIdx;
+          nodes.set(id, tn);
+        }
       } else if (op === 3) {
         const n = nodes.get(r.u32()), t = r.str();
-        if (n) n.nodeValue = t;
+        if (n) {
+          if (!canMutatePatchNode(n, expectedActorIdx)) {
+            stats.blockedAttacks += 1;
+            recordError('denied', 'cross-actor SetText denied');
+          } else {
+            n.nodeValue = t;
+          }
+        }
       } else if (op === 4) {
         const id = r.u32(), k = r.str(), v = r.str(), el = nodes.get(id);
         if (el) {
-          if (k === 'native:range') {
+          if (!canMutatePatchNode(el, expectedActorIdx)) {
+            stats.blockedAttacks += 1;
+            recordError('denied', 'cross-actor SetAttr denied');
+          } else if (k === 'native:range') {
             el._rangePlan = parseRangePlan(v);
           } else if (k.startsWith('native:')) {
             // Compiler-only native metadata.
@@ -1297,7 +1448,10 @@ pub(super) const MOUNT_APPLY_REMOVE_ATTR_PREFIX: &str = r#"          }
       } else if (op === 5) {
         const el = nodes.get(r.u32()), k = r.str();
         if (el) {
-          if (k === 'style') clearInlineStyle(el);
+          if (!canMutatePatchNode(el, expectedActorIdx)) {
+            stats.blockedAttacks += 1;
+            recordError('denied', 'cross-actor RemoveAttr denied');
+          } else if (k === 'style') clearInlineStyle(el);
           else if (k === 'native:range') el._rangePlan = null;
           else if (k === 'multiple') { el.multiple = false; el.removeAttribute('multiple'); }
           else if (el.tagName === 'IMG' && k === 'src') syncImgSrc(el, null);
@@ -1310,7 +1464,10 @@ pub(super) const MOUNT_APPLY_BEFORE_BIND_OPS: &str = r#"          else el.remove
         if (pk === 0) {
           const v = r.str();
           if (el) {
-            if (el.tagName === 'SELECT') {
+            if (!canMutatePatchNode(el, expectedActorIdx)) {
+              stats.blockedAttacks += 1;
+              recordError('denied', 'cross-actor SetProp denied');
+            } else if (el.tagName === 'SELECT') {
               syncSelectValue(el, v);
             } else if (!el._comp && el.value !== v) {
               el.value = v;
@@ -1320,10 +1477,21 @@ pub(super) const MOUNT_APPLY_BEFORE_BIND_OPS: &str = r#"          else el.remove
           }
         } else {
           const b = !!r.u8v();
-          if (el && BOOL_PROPS[pk]) el[BOOL_PROPS[pk]] = b;
+          if (el) {
+            if (!canMutatePatchNode(el, expectedActorIdx)) {
+              stats.blockedAttacks += 1;
+              recordError('denied', 'cross-actor SetProp denied');
+            } else if (BOOL_PROPS[pk]) {
+              el[BOOL_PROPS[pk]] = b;
+            }
+          }
         }
       } else if (op === 7) {
         const id = r.u32(), ev = r.str(), lid = r.u32(), flags = r.u8v(), el = nodes.get(id), key = `${id}:${ev}`;
+        if (el && !canMutatePatchNode(el, expectedActorIdx)) {
+          stats.blockedAttacks += 1;
+          recordError('denied', 'cross-actor SetEventListener denied');
+        } else {
         if (el && listeners.has(key)) {
           const prev = listeners.get(key);
           if (prev && prev.synthetic) { /* synthetic listener map entry */ }
@@ -1399,45 +1567,124 @@ pub(super) const MOUNT_APPLY_BEFORE_BIND_OPS: &str = r#"          else el.remove
             listeners.set(key, fn);
           }
         }
+        }
       } else if (op === 8) {
-        const p = nodes.get(r.u32()), c = nodes.get(r.u32()), b = r.u32();
+        const pid = r.u32(), cid = r.u32(), b = r.u32();
+        const p = nodes.get(pid), c = nodes.get(cid);
         if (p && c) {
-          p.insertBefore(c, b ? nodes.get(b) || null : null);
-          if (p.tagName === 'SELECT' && p._pv !== undefined) syncSelectValue(p, p._pv);
+          const pActor = nodeActorIdx(p);
+          const cActor = nodeActorIdx(c);
+          const beforeNode = b ? (nodes.get(b) || null) : null;
+          const bActor = beforeNode ? nodeActorIdx(beforeNode) : -1;
+          let crossActor = false;
+          if (c._isActorRoot) {
+            crossActor = true;
+          } else if (expectedActorIdx !== null && (pActor !== expectedActorIdx || cActor !== expectedActorIdx || (beforeNode && bActor !== expectedActorIdx))) {
+            crossActor = true;
+          } else if (p.isConnected && !canMutateActorNode(p, expectedActorIdx)) {
+            crossActor = true;
+          } else if (pActor >= 0) {
+            if ((cActor >= 0 && cActor !== pActor) || subtreeHasForeignActor(c, pActor)) {
+              crossActor = true;
+            } else if (beforeNode && (bActor !== pActor || beforeNode.parentNode !== p)) {
+              crossActor = true;
+            }
+          } else if (cActor >= 0 || subtreeHasAnyActor(c)) {
+            crossActor = true;
+          } else if (beforeNode && (bActor >= 0 || beforeNode.parentNode !== p)) {
+            crossActor = true;
+          }
+          if (crossActor) {
+            stats.blockedAttacks += 1;
+            recordError('denied', 'cross-actor InsertChild denied');
+          } else {
+            p.insertBefore(c, beforeNode);
+            if (pActor >= 0) stampSubtreeActor(c, pActor);
+            if (p.tagName === 'SELECT' && p._pv !== undefined) syncSelectValue(p, p._pv);
+          }
         }
       } else if (op === 9) {
-        const id = r.u32(), n = nodes.get(id), hv = hostViews.get(id);
-        if (hv) { hv.inst.dispose(); hostViews.delete(id); }
-        if (n && n.parentNode) n.parentNode.removeChild(n);
-        nodes.delete(id);
+        const id = r.u32(), n = nodes.get(id);
+        if (n) {
+          const nActor = nodeActorIdx(n);
+          const pActor = n.parentNode ? nodeActorIdx(n.parentNode) : -1;
+          const ownerRoot = nActor >= 0 ? actorRoots.get(nActor) : null;
+          const crossActor = Boolean(
+            n._isActorRoot
+            || (expectedActorIdx !== null && nActor !== expectedActorIdx)
+            || (n.parentNode && (!rootEl.contains(n) || (nActor >= 0 && pActor >= 0 && nActor !== pActor)))
+            || (nActor >= 0 && n.parentNode && (!ownerRoot || !ownerRoot.contains(n)))
+          );
+          if (crossActor) {
+            stats.blockedAttacks += 1;
+            recordError('denied', 'cross-actor RemoveNode denied');
+          } else {
+            const hv = hostViews.get(id);
+            if (hv) { try { hv.inst.dispose(); } catch {} hostViews.delete(id); }
+            if (n.parentNode) n.parentNode.removeChild(n);
+            nodes.delete(id);
+          }
+        }
       } else if (op === 10) {
         const el = nodes.get(r.u32()), open = !!r.u8v(), modal = !!r.u8v();
-        if (el && el.tagName === 'DIALOG' && el.open !== open) {
-          try { open ? (modal ? el.showModal() : el.show()) : el.close(); } catch {}
+        if (el && el.tagName === 'DIALOG') {
+          const applyDialog = () => {
+            if (!canMutateActorNode(el, expectedActorIdx)) {
+              stats.blockedAttacks += 1;
+              recordError('denied', 'cross-actor SyncDialog denied');
+              return;
+            }
+            if (el.open !== open) {
+              try { open ? (modal ? el.showModal() : el.show()) : el.close(); } catch {}
+            }
+          };
+          if (!rootEl.contains(el) && !el.isConnected && (expectedActorIdx === null || nodeActorIdx(el) === expectedActorIdx)) pendingActorOps.push(applyDialog);
+          else applyDialog();
         }
       } else if (op === 11) {
         const el = nodes.get(r.u32()), open = !!r.u8v();
         if (el && el.showPopover) {
-          try {
-            if (!el.hasAttribute('popover')) el.setAttribute('popover', 'manual');
-            if (open) {
-              el.style.removeProperty('display');
-              if (!el.matches(':popover-open')) el.showPopover();
-              positionAnchoredPopover(el);
-            } else {
-              const hadFocus = el.contains(document.activeElement);
-              if (el.matches(':popover-open')) el.hidePopover();
-              el.style.display = 'none';
-              if (hadFocus && el.dataset.focusFallback) {
-                const fb = document.getElementById(el.dataset.focusFallback);
-                if (fb && fb.focus) fb.focus({ preventScroll: true });
-              }
+          const applyPopover = () => {
+            if (!canMutateActorNode(el, expectedActorIdx)) {
+              stats.blockedAttacks += 1;
+              recordError('denied', 'cross-actor SyncPopover denied');
+              return;
             }
-          } catch {}
+            const ownerActor = nodeActorIdx(el);
+            try {
+              if (!el.hasAttribute('popover')) el.setAttribute('popover', 'manual');
+              if (open) {
+                el.style.removeProperty('display');
+                if (!el.matches(':popover-open')) el.showPopover();
+                positionAnchoredPopover(el);
+              } else {
+                const hadFocus = el.contains(document.activeElement);
+                if (el.matches(':popover-open')) el.hidePopover();
+                el.style.display = 'none';
+                if (hadFocus && el.dataset.focusFallback) {
+                  const fb = findActorElementById(ownerActor, el.dataset.focusFallback);
+                  if (fb && nodeActorIdx(fb) === ownerActor && fb.focus) fb.focus({ preventScroll: true });
+                }
+              }
+            } catch {}
+          };
+          if (!rootEl.contains(el) && !el.isConnected && (expectedActorIdx === null || nodeActorIdx(el) === expectedActorIdx)) pendingActorOps.push(applyPopover);
+          else applyPopover();
         }
       } else if (op === 12) {
         const el = nodes.get(r.u32()), ps = !!r.u8v();
-        if (el && el.focus) el.focus({ preventScroll: ps });
+        if (el && el.focus) {
+          const applyFocus = () => {
+            if (!canMutateActorNode(el, expectedActorIdx)) {
+              stats.blockedAttacks += 1;
+              recordError('denied', 'cross-actor FocusNode denied');
+              return;
+            }
+            el.focus({ preventScroll: ps });
+          };
+          if (!rootEl.contains(el) && !el.isConnected && (expectedActorIdx === null || nodeActorIdx(el) === expectedActorIdx)) pendingActorOps.push(applyFocus);
+          else applyFocus();
+        }
       } else if (op === 13) {
         pendingHostViews.push([r.u32(), r.str(), r.u32(), r.str()]);
 "#;
@@ -1451,7 +1698,17 @@ pub(super) const MOUNT_APPLY_AFTER_BIND_OPS_AND_WIRE: &str = r#"      }
       if (nodeActorIdx(el) >= 0) fn(el);
     }
     for (const [hid, hop, hlid, harg] of pendingHostViews) {
-      syncHostView(hid, hop, hlid, harg);
+      const hEl = nodes.get(hid);
+      if (hEl && (hEl._isActorRoot || !canMutateActorNode(hEl, expectedActorIdx))) {
+        stats.blockedAttacks += 1;
+        recordError('denied', 'cross-actor SyncHost denied');
+        continue;
+      }
+      const hActor = expectedActorIdx !== null ? expectedActorIdx : (hEl ? nodeActorIdx(hEl) : -1);
+      syncHostView(hid, hop, hlid, harg, hActor >= 0 ? hActor : expectedActorIdx);
+    }
+    for (const runOp of pendingActorOps) {
+      runOp();
     }
     const eCount = r.u32();
     const effects = [];
@@ -1606,18 +1863,23 @@ pub(super) const MOUNT_HOST_OP_OPEN: &str = r#"
     try { arg = JSON.parse(ef.body || 'null'); } catch {}
     if (adapter === 'focus') {
       const t = arg && arg.target;
-      const el = typeof t === 'number' ? nodes.get(t) : (typeof t === 'string' ? document.getElementById(t) : (t && t.id ? document.getElementById(t.id) : null));
-      if (el && el.focus) { el.focus({ preventScroll: Boolean(arg && arg.prevent_scroll) }); deliverJson(ef.id, { tag: 'Ok', value: 'focused' }); }
-      else deliverJson(ef.id, { tag: 'Ok', value: 'not_mounted' });
+      const el = resolveActorTargetElement(ef.actor, t);
+      if (el && nodeActorIdx(el) === ef.actor && el.focus) {
+        el.focus({ preventScroll: Boolean(arg && arg.prevent_scroll) });
+        deliverJson(ef.id, { tag: 'Ok', value: 'focused' });
+      } else {
+        deliverJson(ef.id, { tag: 'Ok', value: 'not_mounted' });
+      }
       return;
     }
     if (adapter === 'scroll_to') {
       const t = arg && arg.target;
-      const el = typeof t === 'number' ? nodes.get(t) : (typeof t === 'string' ? document.getElementById(t) : (t && t.id ? document.getElementById(t.id) : null));
+      const el = resolveActorTargetElement(ef.actor, t);
       const behavior = arg && arg.behavior === 'smooth' ? 'smooth' : 'auto';
       const block = arg && ['start', 'center', 'end', 'nearest'].includes(arg.block) ? arg.block : 'nearest';
-      if (el && el.scrollIntoView) el.scrollIntoView({ behavior, block });
-      deliverJson(ef.id, { tag: 'Ok', value: el ? 'applied' : 'not_mounted' });
+      const canScroll = Boolean(el && nodeActorIdx(el) === ef.actor && el.scrollIntoView);
+      if (canScroll) el.scrollIntoView({ behavior, block });
+      deliverJson(ef.id, { tag: 'Ok', value: canScroll ? 'applied' : 'not_mounted' });
       return;
     }
 "#;
@@ -1646,8 +1908,7 @@ pub(super) const MOUNT_RUN_EFFECT_MID: &str = r#"      cancelBrokerEffect(ef.id)
       ? config.host_ops[ef.op]
       : null;
     if (hostOp) {
-      const hostOpAllowed = (!Array.isArray(config.actor_host_ops) && !hasExplicitGrants)
-        || actorAllowedHostOps(ef.actor).includes(ef.op);
+      const hostOpAllowed = actorAllowedHostOps(ef.actor).includes(ef.op);
       if (!hostOpAllowed) {
         stats.blockedAttacks += 1;
         deliverError(ef.id, 'denied', 'host operation denied for actor');
@@ -1751,22 +2012,22 @@ pub(super) const MOUNT_READY_AND_UNMOUNT_OPEN: &str = r#"  stats.ready = true;
   function unmount() {
     if (stats.disposed) return;
     stats.disposed = true;
-    for (const effectId of Array.from(liveBrokerCalls.keys())) {
-      cancelBrokerEffect(effectId);
-    }
+    for (const effectId of Array.from(liveBrokerCalls.keys())) { try { cancelBrokerEffect(effectId); } catch {} }
     liveBrokerCalls.clear();
-    brokerDispose();
+    for (const hv of hostViews.values()) { try { hv.inst.dispose(); } catch {} }
+    hostViews.clear();
+    if (actorEx && typeof actorEx.actor_dispose === 'function') try { actorEx.actor_dispose(); } catch {}
+    try { brokerDispose(); } catch {}
     actorApiSlots.clear();
 "#;
 
-pub(super) const MOUNT_UNMOUNT_CLOSE_AND_AUTO_BOOT: &str = r#"    for (const c of inFlightCtrl.values()) c.abort();
+pub(super) const MOUNT_UNMOUNT_CLOSE_AND_AUTO_BOOT: &str = r#"    for (const c of inFlightCtrl.values()) { try { c.abort(); } catch {} }
     inFlightCtrl.clear();
-    for (const t of timers.values()) clearTimeout(t);
+    for (const t of timers.values()) { try { clearTimeout(t); } catch {} }
     timers.clear();
-    for (const hv of hostViews.values()) hv.inst.dispose();
-    hostViews.clear();
-    rootEl.replaceChildren();
+    try { rootEl.replaceChildren(); } catch {}
     nodes.clear();
+    actorRoots.clear();
     listeners.clear();
     mountedRoots.delete(rootEl);
   }

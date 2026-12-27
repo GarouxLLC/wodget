@@ -1,0 +1,47 @@
+{
+  "schema_version": 1,
+  "status": "explicit_unproved_premises_not_acceptance",
+  "scope": "flow-lower-checked.v1",
+  "premises": {
+    "L-A1": {
+      "statement": "The compiler parser, module linker, and type checker produce well-typed IR matching source syntax and declared actor/capability schemas.",
+      "implementation": [
+        "src/language/parser.rs",
+        "src/language/resolver.rs",
+        "src/language/check.rs",
+        "src/language/ir.rs"
+      ],
+      "identity": "Compiler frontend passes are C1 test evidence only and remain outside the scoped formal exception.",
+      "limitation": "A frontend type-checking or IR construction bug could misrepresent program structure prior to lowering."
+    },
+    "L-A2": {
+      "statement": "The Rust adapter connecting compiler typed IR and flow-contract sites to flow-lower-checked preserves node, expression, source, and sink identities without omission.",
+      "implementation": [
+        "src/flow_contract/lower.rs",
+        "src/flow_contract/sites.rs",
+        "src/flow_contract/verified_bridge.rs"
+      ],
+      "identity": "Bridge adapter will be audited alongside crates/flow-lower-checked/ when implemented.",
+      "limitation": "Conversion adapters remain C1 Rust, not formally verified."
+    },
+    "L-A3": {
+      "statement": "Emitted WASM or JS runtime execution refines the abstract typed-IR operational semantics under W-A1..W-A5 or F-A1..F-A6.",
+      "implementation": [
+        "verification/actor-isolation/trusted-assumptions.json",
+        "verification/actor-fetch/trusted-assumptions.json"
+      ],
+      "identity": "Explicitly chains to W-A1..W-A5 (WASM target) and F-A1..F-A6 (SES target).",
+      "limitation": "Neither IR-to-WASM/JS codegen refinement nor browser noninterference is proved."
+    }
+  },
+  "related_assumption_sets": {
+    "wasm_confinement": {
+      "file": "verification/actor-isolation/trusted-assumptions.json",
+      "premises": ["W-A1", "W-A2", "W-A3", "W-A4", "W-A5"]
+    },
+    "ses_fetch": {
+      "file": "verification/actor-fetch/trusted-assumptions.json",
+      "premises": ["F-A1", "F-A2", "F-A3", "F-A4", "F-A5", "F-A6"]
+    }
+  }
+}

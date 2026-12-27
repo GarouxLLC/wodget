@@ -28,9 +28,47 @@ use crate::{
     },
 };
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, VecDeque},
     sync::Arc,
 };
+
+enum FrameBinding<'a> {
+    Eager(Value),
+    Lazy {
+        expr: &'a Expr,
+        memo: RefCell<Option<Result<Value, String>>>,
+    },
+}
+
+struct LocalEnv<'a, 'b> {
+    parent: Option<&'b LocalEnv<'a, 'b>>,
+    base: &'b [(String, Value)],
+    bindings: &'b [(String, FrameBinding<'a>)],
+}
+
+impl<'a, 'b> LocalEnv<'a, 'b> {
+    fn lookup_eager_str(&self, name: &str) -> Option<&str> {
+        let mut cur = Some(self);
+        while let Some(env) = cur {
+            for (k, b) in env.bindings.iter().rev() {
+                if k == name {
+                    return match b {
+                        FrameBinding::Eager(v) => v.as_str(),
+                        FrameBinding::Lazy { .. } => None,
+                    };
+                }
+            }
+            for (k, v) in env.base.iter().rev() {
+                if k == name {
+                    return v.as_str();
+                }
+            }
+            cur = env.parent;
+        }
+        None
+    }
+}
 
 pub const MAX_EVAL_DEPTH: usize = 128;
 pub const MAX_FN_STEPS: usize = 50_000;
@@ -273,7 +311,10 @@ impl PendingEffect {
 }
 
 pub(crate) fn is_fatal_runtime_error(err: &str) -> bool {
-    err == "MATH_DOMAIN" || err == "VALUE_REJECTED"
+    matches!(
+        err,
+        "MATH_DOMAIN" | "VALUE_REJECTED" | "READ_DENIED" | "CAP_DENIED" | "COUNTER_OVERFLOW"
+    )
 }
 
 pub(crate) struct ActorScopeSnapshot {
@@ -321,6 +362,7 @@ impl Vm {
         }
 
         let mut next_form_owner: u32 = 1;
+        let mut init_error: Option<String> = None;
         let mut actors = Vec::with_capacity(program.actors.len());
         for actor in &program.actors {
             let mut state = Vec::with_capacity(actor.state.len());
@@ -329,8 +371,12 @@ impl Vm {
                 state_indices.insert(name.clone(), idx);
                 let mut val = initial.clone();
                 if is_form_record(&val) {
-                    val = init_form_value(val, next_form_owner);
-                    next_form_owner = next_form_owner.wrapping_add(1).max(1);
+                    if let Some(next_owner) = next_form_owner.checked_add(1) {
+                        val = init_form_value(val, next_form_owner);
+                        next_form_owner = next_owner;
+                    } else if init_error.is_none() {
+                        init_error = Some("COUNTER_OVERFLOW".to_owned());
+                    }
                 }
                 state.push(val);
             }
@@ -378,7 +424,7 @@ impl Vm {
             state_commits_total: 0,
             effects_emitted_total: 0,
             global_revision: 1,
-            last_error: None,
+            last_error: init_error,
             #[cfg(feature = "doc-engine")]
             docs: Arc::new(DocEngine::new()),
         }
@@ -416,22 +462,39 @@ impl Vm {
         }
     }
 
+    fn fail_counter_overflow(&mut self) -> String {
+        let err = "COUNTER_OVERFLOW".to_owned();
+        self.last_error = Some(err.clone());
+        err
+    }
+
     pub fn bump_global_revision(&mut self) {
-        self.global_revision = self.global_revision.wrapping_add(1).max(1);
+        let Some(next) = self.global_revision.checked_add(1) else {
+            let _ = self.fail_counter_overflow();
+            return;
+        };
+        self.global_revision = next;
     }
 
     fn mark_actor_mutated(&mut self, actor_idx: usize) {
+        let Some(next) = self.actors[actor_idx].revision.checked_add(1) else {
+            let _ = self.fail_counter_overflow();
+            return;
+        };
         let actor = &mut self.actors[actor_idx];
         actor.dirty = true;
-        actor.revision = actor.revision.wrapping_add(1).max(1);
+        actor.revision = next;
     }
 
     fn mark_actor_action_changed(&mut self, actor_idx: usize) {
-        let actor = &mut self.actors[actor_idx];
-        actor.dirty = true;
-        if actor.derived_reads_actions {
-            actor.revision = actor.revision.wrapping_add(1).max(1);
+        if self.actors[actor_idx].derived_reads_actions {
+            let Some(next) = self.actors[actor_idx].revision.checked_add(1) else {
+                let _ = self.fail_counter_overflow();
+                return;
+            };
+            self.actors[actor_idx].revision = next;
         }
+        self.actors[actor_idx].dirty = true;
     }
 
     pub fn take_derived_cache(&mut self, actor_idx: usize) -> (Vec<Option<Value>>, Vec<bool>) {
@@ -494,10 +557,14 @@ impl Vm {
         std::mem::take(&mut self.out_effects)
     }
 
-    fn alloc_effect_id(&mut self) -> u32 {
+    fn alloc_effect_id(&mut self) -> Result<u32, String> {
         let id = self.next_effect_id;
-        self.next_effect_id = self.next_effect_id.wrapping_add(1).max(1);
-        id
+        let next = self
+            .next_effect_id
+            .checked_add(1)
+            .ok_or_else(|| self.fail_counter_overflow())?;
+        self.next_effect_id = next;
+        Ok(id)
     }
 
     fn push_effect(&mut self, intent: EffectIntent) {
@@ -516,7 +583,11 @@ impl Vm {
             return scope_gen;
         }
         let scope_gen = actor_rt.next_scope_gen;
-        actor_rt.next_scope_gen = scope_gen.wrapping_add(1).max(1);
+        let Some(next_gen) = scope_gen.checked_add(1) else {
+            let _ = self.fail_counter_overflow();
+            return 0;
+        };
+        actor_rt.next_scope_gen = next_gen;
         actor_rt
             .scope_generations
             .insert(scope_path.to_owned(), scope_gen);
@@ -558,13 +629,54 @@ impl Vm {
     }
 
     pub fn ensure_scope_initialized(&mut self, actor_idx: usize, use_id: u32, scope_path: &str) {
-        self.ensure_scope_mounted(actor_idx, scope_path);
+        if self.last_error.is_some() {
+            return;
+        }
+        let Some(actor_rt) = self.actors.get(actor_idx) else {
+            return;
+        };
+        let needs_mount =
+            !scope_path.is_empty() && !actor_rt.scope_generations.contains_key(scope_path);
+        if needs_mount && actor_rt.next_scope_gen.checked_add(1).is_none() {
+            let _ = self.fail_counter_overflow();
+            return;
+        }
         let program = Arc::clone(&self.program);
-        let Some((_, defaults)) = program
+        let defaults = program
             .actors
             .get(actor_idx)
             .and_then(|a| a.scope_fields.iter().find(|(id, _)| *id == use_id))
-        else {
+            .map(|(_, d)| d);
+        let mut missing_forms: u32 = 0;
+        let mut missing_any = false;
+        if let Some(defaults) = defaults {
+            let existing = self.actors[actor_idx].scope_state.get(scope_path);
+            for (name, val) in defaults {
+                let absent = existing.is_none_or(|entry| !entry.contains_key(name.as_str()));
+                if absent {
+                    missing_any = true;
+                    if is_form_record(val) {
+                        let Some(next_missing) = missing_forms.checked_add(1) else {
+                            let _ = self.fail_counter_overflow();
+                            return;
+                        };
+                        missing_forms = next_missing;
+                    }
+                }
+            }
+        }
+        if missing_any
+            && (self.next_form_owner.checked_add(missing_forms).is_none()
+                || self.actors[actor_idx].revision.checked_add(1).is_none())
+        {
+            let _ = self.fail_counter_overflow();
+            return;
+        }
+        self.ensure_scope_mounted(actor_idx, scope_path);
+        if self.last_error.is_some() {
+            return;
+        }
+        let Some(defaults) = defaults else {
             return;
         };
         let mut mutated = false;
@@ -575,7 +687,11 @@ impl Vm {
             if !entry.contains_key(name.as_str()) {
                 let initialized = if is_form_record(val) {
                     let owner = self.next_form_owner;
-                    self.next_form_owner = self.next_form_owner.wrapping_add(1).max(1);
+                    let Some(next_owner) = self.next_form_owner.checked_add(1) else {
+                        let _ = self.fail_counter_overflow();
+                        return;
+                    };
+                    self.next_form_owner = next_owner;
                     init_form_value(val.clone(), owner)
                 } else {
                     val.clone()
@@ -585,12 +701,108 @@ impl Vm {
             }
         }
         if mutated {
-            self.actors[actor_idx].revision =
-                self.actors[actor_idx].revision.wrapping_add(1).max(1);
+            let Some(next_rev) = self.actors[actor_idx].revision.checked_add(1) else {
+                let _ = self.fail_counter_overflow();
+                return;
+            };
+            self.actors[actor_idx].revision = next_rev;
         }
     }
 
     pub fn prune_dead_scopes(&mut self, actor_idx: usize, live_paths: &IndexedSet<String>) {
+        if self.last_error.is_some() {
+            return;
+        }
+        let Some(actor_rt) = self.actors.get(actor_idx) else {
+            return;
+        };
+        let will_prune_scopes = actor_rt
+            .scope_state
+            .keys()
+            .any(|path| !live_paths.contains(path.as_str()))
+            || actor_rt
+                .scope_generations
+                .keys()
+                .any(|path| !live_paths.contains(path.as_str()));
+
+        // Determine stale pending effects BEFORE mutating scope_generations so all
+        // counter increments can be pre-checked atomically.
+        let stale_ids: Vec<u32> = self
+            .pending_effects
+            .iter()
+            .filter_map(|(&id, eff)| {
+                if eff.actor_idx() != actor_idx {
+                    return None;
+                }
+                let (scope_tag, scope_gen) = eff.scope_owner();
+                let tag = scope_tag?;
+                let still_live = scope_gen != 0
+                    && live_paths.contains(tag)
+                    && actor_rt.scope_generations.get(tag) == Some(&scope_gen);
+                (!still_live).then_some(id)
+            })
+            .collect();
+
+        let mut will_cancel_action = false;
+        let mut will_cancel_resource = false;
+        let mut cell_rev_bumps: BTreeMap<(String, Option<String>), u32> = BTreeMap::new();
+        for &id in &stale_ids {
+            let Some(eff) = self.pending_effects.get(&id) else {
+                continue;
+            };
+            match eff {
+                PendingEffect::ActionAwait { .. } => {
+                    will_cancel_action = true;
+                }
+                PendingEffect::ResourceQuery {
+                    resource_name,
+                    family_key,
+                    generation,
+                    ..
+                } => {
+                    will_cancel_resource = true;
+                    if let Some(rt) = actor_rt.resources.get(resource_name.as_str()) {
+                        let cell = match family_key {
+                            Some(k) => rt.members.get(k.as_str()),
+                            None => Some(&rt.root),
+                        };
+                        if let Some(cell) = cell
+                            && cell.generation == *generation
+                        {
+                            let entry = cell_rev_bumps
+                                .entry((resource_name.clone(), family_key.clone()))
+                                .or_insert(0);
+                            let Some(next_cnt) = entry.checked_add(1) else {
+                                let _ = self.fail_counter_overflow();
+                                return;
+                            };
+                            *entry = next_cnt;
+                            if cell.revision.checked_add(*entry).is_none() {
+                                let _ = self.fail_counter_overflow();
+                                return;
+                            }
+                        }
+                    }
+                }
+                PendingEffect::Activation { .. } => {}
+            }
+        }
+        let mut actor_rev_bumps: u64 = 0;
+        if will_prune_scopes {
+            actor_rev_bumps += 1;
+        }
+        if will_cancel_action {
+            if actor_rt.derived_reads_actions {
+                actor_rev_bumps += 1;
+            }
+        } else if will_prune_scopes || will_cancel_resource {
+            actor_rev_bumps += 1;
+        }
+        if actor_rt.revision.checked_add(actor_rev_bumps).is_none() {
+            let _ = self.fail_counter_overflow();
+            return;
+        }
+
         let mut scopes_pruned = false;
         if let Some(actor_rt) = self.actors.get_mut(actor_idx) {
             let before_state = actor_rt.scope_state.len();
@@ -604,27 +816,10 @@ impl Vm {
             if actor_rt.scope_state.len() != before_state
                 || actor_rt.scope_generations.len() != before_gens
             {
-                actor_rt.revision = actor_rt.revision.wrapping_add(1).max(1);
+                actor_rt.revision = actor_rt.revision.checked_add(1).expect("pre-checked");
                 scopes_pruned = true;
             }
-        } else {
-            return;
         }
-
-        // Cancel and drop all pending effects whose owning scope is no longer live
-        // (either unmounted or remounted under a newer generation).
-        let stale_ids: Vec<u32> = self
-            .pending_effects
-            .iter()
-            .filter_map(|(&id, eff)| {
-                if eff.actor_idx() != actor_idx {
-                    return None;
-                }
-                let (scope_tag, scope_gen) = eff.scope_owner();
-                (scope_tag.is_some() && !self.is_scope_live(actor_idx, scope_tag, scope_gen))
-                    .then_some(id)
-            })
-            .collect();
 
         let mut actions_to_drain: Vec<String> = Vec::new();
         let mut cancelled_any_action = false;
@@ -663,11 +858,12 @@ impl Vm {
                         if let Some(cell) = cell
                             && cell.generation == generation
                         {
+                            let next_rev = cell.revision.checked_add(1).expect("pre-checked");
                             cell.pending = false;
                             cell.appending = false;
                             cell.active_effect = None;
                             cell.status = "cancelled".to_owned();
-                            cell.revision = cell.revision.wrapping_add(1);
+                            cell.revision = next_rev;
                         }
                     }
                     scopes_pruned = true;
@@ -778,6 +974,37 @@ impl Vm {
         budget: &mut EvalBudget,
         depth: usize,
     ) -> Result<Value, String> {
+        let root_env = LocalEnv {
+            parent: None,
+            base: locals,
+            bindings: &[],
+        };
+        self.eval_expr_in_env(
+            actor_idx,
+            expr,
+            &root_env,
+            interaction,
+            scope_tag,
+            derived_cache,
+            derived_visiting,
+            budget,
+            depth,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_expr_in_env<'a>(
+        &self,
+        actor_idx: usize,
+        expr: &'a Expr,
+        env: &LocalEnv<'a, '_>,
+        interaction: Option<&Value>,
+        scope_tag: &str,
+        derived_cache: &mut [Option<Value>],
+        derived_visiting: &mut [bool],
+        budget: &mut EvalBudget,
+        depth: usize,
+    ) -> Result<Value, String> {
         if depth > MAX_EVAL_DEPTH {
             return Err("evaluation depth exceeded".to_owned());
         }
@@ -796,9 +1023,7 @@ impl Vm {
             Expr::SrcState { scope, index, name } => {
                 if let Some(use_id) = scope {
                     let key = scope_var_name(*use_id);
-                    let scope_path = lookup_local(locals, &key)
-                        .and_then(Value::as_str)
-                        .unwrap_or(scope_tag);
+                    let scope_path = env.lookup_eager_str(&key).unwrap_or(scope_tag);
                     if let Some(val) = actor_rt
                         .scope_state
                         .get(scope_path)
@@ -830,20 +1055,42 @@ impl Vm {
                 }
             }
             Expr::SrcLocal { name } => {
-                if name.starts_with("$letlazy") {
-                    let err_key = format!("$letlazy_err:{name}");
-                    for (k, v) in locals.iter().rev() {
+                let mut cur = Some(env);
+                while let Some(frame) = cur {
+                    for (k, binding) in frame.bindings.iter().rev() {
+                        if k == name {
+                            return match binding {
+                                FrameBinding::Eager(v) => Ok(v.clone()),
+                                FrameBinding::Lazy { expr, memo } => {
+                                    if let Some(cached) = memo.borrow().as_ref() {
+                                        return cached.clone();
+                                    }
+                                    let outer_env = frame.parent.expect("Let frame has outer env");
+                                    let res = self.eval_expr_in_env(
+                                        actor_idx,
+                                        expr,
+                                        outer_env,
+                                        interaction,
+                                        scope_tag,
+                                        derived_cache,
+                                        derived_visiting,
+                                        budget,
+                                        depth + 1,
+                                    );
+                                    *memo.borrow_mut() = Some(res.clone());
+                                    res
+                                }
+                            };
+                        }
+                    }
+                    for (k, v) in frame.base.iter().rev() {
                         if k == name {
                             return Ok(v.clone());
                         }
-                        if k == &err_key {
-                            return Err(v.as_str().unwrap_or("MATH_DOMAIN").to_owned());
-                        }
                     }
-                    Ok(Value::Null)
-                } else {
-                    Ok(lookup_local(locals, name).cloned().unwrap_or(Value::Null))
+                    cur = frame.parent;
                 }
+                Ok(Value::Null)
             }
             Expr::SrcResource { name, member } => {
                 let Some(res_rt) = actor_rt.resources.get(name) else {
@@ -878,12 +1125,17 @@ impl Vm {
                     _ => Ok(Value::Null),
                 }
             }
-            Expr::SrcData { store, field } => Ok(self
-                .data_stores
-                .get(store)
-                .and_then(|s| s.get(field))
-                .cloned()
-                .unwrap_or(Value::Null)),
+            Expr::SrcData { store, field } => {
+                if !actor_def.reads.iter().any(|r| r == store) {
+                    return Err("READ_DENIED".to_owned());
+                }
+                Ok(self
+                    .data_stores
+                    .get(store)
+                    .and_then(|s| s.get(field))
+                    .cloned()
+                    .unwrap_or(Value::Null))
+            }
             Expr::SrcInteraction { .. } => Ok(interaction.cloned().unwrap_or(Value::Null)),
             Expr::Derived { index, name } => {
                 let idx = actor_def
@@ -924,10 +1176,10 @@ impl Vm {
             }
             Expr::Binary { op, lhs, rhs } => match op {
                 BinaryOp::And => {
-                    let l = self.eval_expr(
+                    let l = self.eval_expr_in_env(
                         actor_idx,
                         lhs,
-                        locals,
+                        env,
                         interaction,
                         scope_tag,
                         derived_cache,
@@ -938,10 +1190,10 @@ impl Vm {
                     if !l.as_bool().unwrap_or(false) {
                         return Ok(Value::Bool(false));
                     }
-                    let r = self.eval_expr(
+                    let r = self.eval_expr_in_env(
                         actor_idx,
                         rhs,
-                        locals,
+                        env,
                         interaction,
                         scope_tag,
                         derived_cache,
@@ -952,10 +1204,10 @@ impl Vm {
                     Ok(Value::Bool(r.as_bool().unwrap_or(false)))
                 }
                 BinaryOp::Or => {
-                    let l = self.eval_expr(
+                    let l = self.eval_expr_in_env(
                         actor_idx,
                         lhs,
-                        locals,
+                        env,
                         interaction,
                         scope_tag,
                         derived_cache,
@@ -966,10 +1218,10 @@ impl Vm {
                     if l.as_bool().unwrap_or(false) {
                         return Ok(Value::Bool(true));
                     }
-                    let r = self.eval_expr(
+                    let r = self.eval_expr_in_env(
                         actor_idx,
                         rhs,
-                        locals,
+                        env,
                         interaction,
                         scope_tag,
                         derived_cache,
@@ -980,10 +1232,10 @@ impl Vm {
                     Ok(Value::Bool(r.as_bool().unwrap_or(false)))
                 }
                 _ => {
-                    let l = self.eval_expr(
+                    let l = self.eval_expr_in_env(
                         actor_idx,
                         lhs,
-                        locals,
+                        env,
                         interaction,
                         scope_tag,
                         derived_cache,
@@ -991,10 +1243,10 @@ impl Vm {
                         budget,
                         depth + 1,
                     )?;
-                    let r = self.eval_expr(
+                    let r = self.eval_expr_in_env(
                         actor_idx,
                         rhs,
-                        locals,
+                        env,
                         interaction,
                         scope_tag,
                         derived_cache,
@@ -1006,10 +1258,10 @@ impl Vm {
                 }
             },
             Expr::Unary { op, val } => {
-                let v = self.eval_expr(
+                let v = self.eval_expr_in_env(
                     actor_idx,
                     val,
-                    locals,
+                    env,
                     interaction,
                     scope_tag,
                     derived_cache,
@@ -1026,10 +1278,10 @@ impl Vm {
                 }
             }
             Expr::If { cond, yes, no } => {
-                let c = self.eval_expr(
+                let c = self.eval_expr_in_env(
                     actor_idx,
                     cond,
-                    locals,
+                    env,
                     interaction,
                     scope_tag,
                     derived_cache,
@@ -1042,10 +1294,10 @@ impl Vm {
                 } else {
                     no
                 };
-                self.eval_expr(
+                self.eval_expr_in_env(
                     actor_idx,
                     branch,
-                    locals,
+                    env,
                     interaction,
                     scope_tag,
                     derived_cache,
@@ -1055,10 +1307,10 @@ impl Vm {
                 )
             }
             Expr::Length(inner) => {
-                let v = self.eval_expr(
+                let v = self.eval_expr_in_env(
                     actor_idx,
                     inner,
-                    locals,
+                    env,
                     interaction,
                     scope_tag,
                     derived_cache,
@@ -1078,10 +1330,10 @@ impl Vm {
             Expr::Record(fields) => {
                 let mut out = Vec::with_capacity(fields.len());
                 for (k, expr) in fields {
-                    let v = self.eval_expr(
+                    let v = self.eval_expr_in_env(
                         actor_idx,
                         expr,
-                        locals,
+                        env,
                         interaction,
                         scope_tag,
                         derived_cache,
@@ -1096,10 +1348,10 @@ impl Vm {
             Expr::List(items) => {
                 let mut out = Vec::with_capacity(items.len());
                 for expr in items {
-                    let v = self.eval_expr(
+                    let v = self.eval_expr_in_env(
                         actor_idx,
                         expr,
-                        locals,
+                        env,
                         interaction,
                         scope_tag,
                         derived_cache,
@@ -1112,10 +1364,10 @@ impl Vm {
                 Ok(Value::list(out))
             }
             Expr::Field { base, name } => {
-                let b = self.eval_expr(
+                let b = self.eval_expr_in_env(
                     actor_idx,
                     base,
-                    locals,
+                    env,
                     interaction,
                     scope_tag,
                     derived_cache,
@@ -1129,7 +1381,7 @@ impl Vm {
                 actor_idx,
                 name,
                 args,
-                locals,
+                env,
                 interaction,
                 scope_tag,
                 derived_cache,
@@ -1150,10 +1402,10 @@ impl Vm {
                     .ok_or_else(|| format!("unknown function {name}"))?;
                 let mut fn_locals = Vec::with_capacity(func.params.len());
                 for (param, arg_expr) in func.params.iter().zip(args.iter()) {
-                    let val = self.eval_expr(
+                    let val = self.eval_expr_in_env(
                         actor_idx,
                         arg_expr,
-                        locals,
+                        env,
                         interaction,
                         scope_tag,
                         derived_cache,
@@ -1176,31 +1428,40 @@ impl Vm {
                 )
             }
             Expr::Let { bindings, body } => {
-                let mut child_locals = locals.to_vec();
+                let mut frame_bindings = Vec::with_capacity(bindings.len());
                 for (name, val_expr) in bindings {
-                    let res = self.eval_expr(
-                        actor_idx,
-                        val_expr,
-                        &child_locals,
-                        interaction,
-                        scope_tag,
-                        derived_cache,
-                        derived_visiting,
-                        budget,
-                        depth + 1,
-                    );
-                    match res {
-                        Ok(v) => child_locals.push((name.clone(), v)),
-                        Err(e) if name.starts_with("$letlazy") => {
-                            child_locals.push((format!("$letlazy_err:{name}"), Value::Text(e)));
-                        }
-                        Err(e) => return Err(e),
+                    if name.starts_with("$letlazy") {
+                        frame_bindings.push((
+                            name.clone(),
+                            FrameBinding::Lazy {
+                                expr: val_expr,
+                                memo: RefCell::new(None),
+                            },
+                        ));
+                    } else {
+                        let val = self.eval_expr_in_env(
+                            actor_idx,
+                            val_expr,
+                            env,
+                            interaction,
+                            scope_tag,
+                            derived_cache,
+                            derived_visiting,
+                            budget,
+                            depth + 1,
+                        )?;
+                        frame_bindings.push((name.clone(), FrameBinding::Eager(val)));
                     }
                 }
-                self.eval_expr(
+                let child_env = LocalEnv {
+                    parent: Some(env),
+                    base: &[],
+                    bindings: &frame_bindings,
+                };
+                self.eval_expr_in_env(
                     actor_idx,
                     body,
-                    &child_locals,
+                    &child_env,
                     interaction,
                     scope_tag,
                     derived_cache,
@@ -1214,10 +1475,10 @@ impl Vm {
                 value,
                 arms,
             } => {
-                let val = self.eval_expr(
+                let val = self.eval_expr_in_env(
                     actor_idx,
                     value,
-                    locals,
+                    env,
                     interaction,
                     scope_tag,
                     derived_cache,
@@ -1228,12 +1489,16 @@ impl Vm {
                 let (arm, payload) = select_match_arm(*is_option, &val, arms)
                     .ok_or_else(|| "non-exhaustive match".to_owned())?;
                 if let Some(bind) = &arm.binding {
-                    let mut child_locals = locals.to_vec();
-                    child_locals.push((bind.clone(), payload));
-                    self.eval_expr(
+                    let single = [(bind.clone(), FrameBinding::Eager(payload))];
+                    let child_env = LocalEnv {
+                        parent: Some(env),
+                        base: &[],
+                        bindings: &single,
+                    };
+                    self.eval_expr_in_env(
                         actor_idx,
                         &arm.body,
-                        &child_locals,
+                        &child_env,
                         interaction,
                         scope_tag,
                         derived_cache,
@@ -1242,10 +1507,10 @@ impl Vm {
                         depth + 1,
                     )
                 } else {
-                    self.eval_expr(
+                    self.eval_expr_in_env(
                         actor_idx,
                         &arm.body,
-                        locals,
+                        env,
                         interaction,
                         scope_tag,
                         derived_cache,
@@ -1261,10 +1526,10 @@ impl Vm {
                 binding,
                 body,
             } => {
-                let list_val = self.eval_expr(
+                let list_val = self.eval_expr_in_env(
                     actor_idx,
                     items,
-                    locals,
+                    env,
                     interaction,
                     scope_tag,
                     derived_cache,
@@ -1278,16 +1543,20 @@ impl Vm {
                 if list.len() > self.program.value_profile.limit(MAX_LIST_ITEMS) {
                     return Err("list limit exceeded".to_owned());
                 }
-                let mut child_locals = locals.to_vec();
                 match name.as_str() {
                     "map" => {
                         let mut out = Vec::with_capacity(list.len());
                         for item in list {
-                            child_locals.push((binding.clone(), item.clone()));
-                            let v = self.eval_expr(
+                            let single = [(binding.clone(), FrameBinding::Eager(item.clone()))];
+                            let child_env = LocalEnv {
+                                parent: Some(env),
+                                base: &[],
+                                bindings: &single,
+                            };
+                            let v = self.eval_expr_in_env(
                                 actor_idx,
                                 body,
-                                &child_locals,
+                                &child_env,
                                 interaction,
                                 scope_tag,
                                 derived_cache,
@@ -1295,7 +1564,6 @@ impl Vm {
                                 budget,
                                 depth + 1,
                             )?;
-                            child_locals.pop();
                             out.push(v);
                         }
                         Ok(Value::list(out))
@@ -1303,11 +1571,16 @@ impl Vm {
                     "filter" => {
                         let mut out = Vec::new();
                         for item in list {
-                            child_locals.push((binding.clone(), item.clone()));
-                            let keep = self.eval_expr(
+                            let single = [(binding.clone(), FrameBinding::Eager(item.clone()))];
+                            let child_env = LocalEnv {
+                                parent: Some(env),
+                                base: &[],
+                                bindings: &single,
+                            };
+                            let keep = self.eval_expr_in_env(
                                 actor_idx,
                                 body,
-                                &child_locals,
+                                &child_env,
                                 interaction,
                                 scope_tag,
                                 derived_cache,
@@ -1315,7 +1588,6 @@ impl Vm {
                                 budget,
                                 depth + 1,
                             )?;
-                            child_locals.pop();
                             if keep.as_bool().unwrap_or(false) {
                                 out.push(item.clone());
                             }
@@ -1324,11 +1596,16 @@ impl Vm {
                     }
                     "find" => {
                         for item in list {
-                            child_locals.push((binding.clone(), item.clone()));
-                            let hit = self.eval_expr(
+                            let single = [(binding.clone(), FrameBinding::Eager(item.clone()))];
+                            let child_env = LocalEnv {
+                                parent: Some(env),
+                                base: &[],
+                                bindings: &single,
+                            };
+                            let hit = self.eval_expr_in_env(
                                 actor_idx,
                                 body,
-                                &child_locals,
+                                &child_env,
                                 interaction,
                                 scope_tag,
                                 derived_cache,
@@ -1336,7 +1613,6 @@ impl Vm {
                                 budget,
                                 depth + 1,
                             )?;
-                            child_locals.pop();
                             if hit.as_bool().unwrap_or(false) {
                                 return Ok(item.clone());
                             }
@@ -1345,11 +1621,16 @@ impl Vm {
                     }
                     "any" => {
                         for item in list {
-                            child_locals.push((binding.clone(), item.clone()));
-                            let hit = self.eval_expr(
+                            let single = [(binding.clone(), FrameBinding::Eager(item.clone()))];
+                            let child_env = LocalEnv {
+                                parent: Some(env),
+                                base: &[],
+                                bindings: &single,
+                            };
+                            let hit = self.eval_expr_in_env(
                                 actor_idx,
                                 body,
-                                &child_locals,
+                                &child_env,
                                 interaction,
                                 scope_tag,
                                 derived_cache,
@@ -1357,7 +1638,6 @@ impl Vm {
                                 budget,
                                 depth + 1,
                             )?;
-                            child_locals.pop();
                             if hit.as_bool().unwrap_or(false) {
                                 return Ok(Value::Bool(true));
                             }
@@ -1366,11 +1646,16 @@ impl Vm {
                     }
                     "all" => {
                         for item in list {
-                            child_locals.push((binding.clone(), item.clone()));
-                            let ok = self.eval_expr(
+                            let single = [(binding.clone(), FrameBinding::Eager(item.clone()))];
+                            let child_env = LocalEnv {
+                                parent: Some(env),
+                                base: &[],
+                                bindings: &single,
+                            };
+                            let ok = self.eval_expr_in_env(
                                 actor_idx,
                                 body,
-                                &child_locals,
+                                &child_env,
                                 interaction,
                                 scope_tag,
                                 derived_cache,
@@ -1378,7 +1663,6 @@ impl Vm {
                                 budget,
                                 depth + 1,
                             )?;
-                            child_locals.pop();
                             if !ok.as_bool().unwrap_or(false) {
                                 return Ok(Value::Bool(false));
                             }
@@ -1389,11 +1673,16 @@ impl Vm {
                         let desc = name == "sort_desc_by";
                         let mut keyed: Vec<(Value, usize, Value)> = Vec::with_capacity(list.len());
                         for (idx, item) in list.iter().enumerate() {
-                            child_locals.push((binding.clone(), item.clone()));
-                            let k = self.eval_expr(
+                            let single = [(binding.clone(), FrameBinding::Eager(item.clone()))];
+                            let child_env = LocalEnv {
+                                parent: Some(env),
+                                base: &[],
+                                bindings: &single,
+                            };
+                            let k = self.eval_expr_in_env(
                                 actor_idx,
                                 body,
-                                &child_locals,
+                                &child_env,
                                 interaction,
                                 scope_tag,
                                 derived_cache,
@@ -1401,7 +1690,6 @@ impl Vm {
                                 budget,
                                 depth + 1,
                             )?;
-                            child_locals.pop();
                             keyed.push((k, idx, item.clone()));
                         }
                         keyed.sort_by(|a, b| {
@@ -1415,11 +1703,16 @@ impl Vm {
                         let mut seen = IndexedSet::new();
                         let mut out = Vec::new();
                         for item in list {
-                            child_locals.push((binding.clone(), item.clone()));
-                            let k = self.eval_expr(
+                            let single = [(binding.clone(), FrameBinding::Eager(item.clone()))];
+                            let child_env = LocalEnv {
+                                parent: Some(env),
+                                base: &[],
+                                bindings: &single,
+                            };
+                            let k = self.eval_expr_in_env(
                                 actor_idx,
                                 body,
-                                &child_locals,
+                                &child_env,
                                 interaction,
                                 scope_tag,
                                 derived_cache,
@@ -1427,7 +1720,6 @@ impl Vm {
                                 budget,
                                 depth + 1,
                             )?;
-                            child_locals.pop();
                             let key_str = k.to_canonical_json();
                             if seen.insert(key_str) {
                                 out.push(item.clone());
@@ -1438,11 +1730,16 @@ impl Vm {
                     "take_while" | "drop_while" => {
                         let mut split_idx = 0usize;
                         for item in list {
-                            child_locals.push((binding.clone(), item.clone()));
-                            let ok = self.eval_expr(
+                            let single = [(binding.clone(), FrameBinding::Eager(item.clone()))];
+                            let child_env = LocalEnv {
+                                parent: Some(env),
+                                base: &[],
+                                bindings: &single,
+                            };
+                            let ok = self.eval_expr_in_env(
                                 actor_idx,
                                 body,
-                                &child_locals,
+                                &child_env,
                                 interaction,
                                 scope_tag,
                                 derived_cache,
@@ -1450,7 +1747,6 @@ impl Vm {
                                 budget,
                                 depth + 1,
                             )?;
-                            child_locals.pop();
                             if !ok.as_bool().unwrap_or(false) {
                                 break;
                             }
@@ -1474,10 +1770,10 @@ impl Vm {
                 body,
                 ..
             } => {
-                let list_val = self.eval_expr(
+                let list_val = self.eval_expr_in_env(
                     actor_idx,
                     items,
-                    locals,
+                    env,
                     interaction,
                     scope_tag,
                     derived_cache,
@@ -1489,10 +1785,10 @@ impl Vm {
                     .as_list()
                     .ok_or_else(|| "pair_transform expects list".to_owned())?;
                 let other_list = if let Some(other_expr) = other {
-                    let ov = self.eval_expr(
+                    let ov = self.eval_expr_in_env(
                         actor_idx,
                         other_expr,
-                        locals,
+                        env,
                         interaction,
                         scope_tag,
                         derived_cache,
@@ -1514,19 +1810,25 @@ impl Vm {
                 if list.len() > self.program.value_profile.limit(MAX_LIST_ITEMS) {
                     return Err("list limit exceeded".to_owned());
                 }
-                let mut child_locals = locals.to_vec();
                 let mut out = Vec::with_capacity(list.len());
                 for (idx, item) in list.iter().enumerate() {
                     let second_val = match &other_list {
                         Some(ol) => ol[idx].clone(),
                         None => Value::Num(idx as f64),
                     };
-                    child_locals.push((first.clone(), item.clone()));
-                    child_locals.push((second.clone(), second_val));
-                    let v = self.eval_expr(
+                    let pair = [
+                        (first.clone(), FrameBinding::Eager(item.clone())),
+                        (second.clone(), FrameBinding::Eager(second_val)),
+                    ];
+                    let child_env = LocalEnv {
+                        parent: Some(env),
+                        base: &[],
+                        bindings: &pair,
+                    };
+                    let v = self.eval_expr_in_env(
                         actor_idx,
                         body,
-                        &child_locals,
+                        &child_env,
                         interaction,
                         scope_tag,
                         derived_cache,
@@ -1534,8 +1836,6 @@ impl Vm {
                         budget,
                         depth + 1,
                     )?;
-                    child_locals.pop();
-                    child_locals.pop();
                     out.push(v);
                 }
                 Ok(Value::list(out))
@@ -1547,10 +1847,10 @@ impl Vm {
                 binding,
                 body,
             } => {
-                let list_val = self.eval_expr(
+                let list_val = self.eval_expr_in_env(
                     actor_idx,
                     items,
-                    locals,
+                    env,
                     interaction,
                     scope_tag,
                     derived_cache,
@@ -1564,10 +1864,10 @@ impl Vm {
                 if list.len() > self.program.value_profile.limit(MAX_LIST_ITEMS) {
                     return Err("fold list limit exceeded".to_owned());
                 }
-                let mut acc = self.eval_expr(
+                let mut acc = self.eval_expr_in_env(
                     actor_idx,
                     initial,
-                    locals,
+                    env,
                     interaction,
                     scope_tag,
                     derived_cache,
@@ -1575,18 +1875,24 @@ impl Vm {
                     budget,
                     depth + 1,
                 )?;
-                let mut child_locals = locals.to_vec();
                 for item in list {
                     budget.fold_steps += 1;
                     if budget.fold_steps > MAX_FOLD_STEPS {
                         return Err("fold step limit exceeded".to_owned());
                     }
-                    child_locals.push((accumulator.clone(), acc));
-                    child_locals.push((binding.clone(), item.clone()));
-                    acc = self.eval_expr(
+                    let pair = [
+                        (accumulator.clone(), FrameBinding::Eager(acc)),
+                        (binding.clone(), FrameBinding::Eager(item.clone())),
+                    ];
+                    let child_env = LocalEnv {
+                        parent: Some(env),
+                        base: &[],
+                        bindings: &pair,
+                    };
+                    acc = self.eval_expr_in_env(
                         actor_idx,
                         body,
-                        &child_locals,
+                        &child_env,
                         interaction,
                         scope_tag,
                         derived_cache,
@@ -1594,8 +1900,6 @@ impl Vm {
                         budget,
                         depth + 1,
                     )?;
-                    child_locals.pop();
-                    child_locals.pop();
                 }
                 Ok(acc)
             }
@@ -1606,10 +1910,10 @@ impl Vm {
             } => {
                 let owner_part = match owner {
                     Some(o) => self
-                        .eval_expr(
+                        .eval_expr_in_env(
                             actor_idx,
                             o,
-                            locals,
+                            env,
                             interaction,
                             scope_tag,
                             derived_cache,
@@ -1632,10 +1936,10 @@ impl Vm {
                 if let Some(k) = key {
                     out.push('-');
                     let kv = self
-                        .eval_expr(
+                        .eval_expr_in_env(
                             actor_idx,
                             k,
-                            locals,
+                            env,
                             interaction,
                             scope_tag,
                             derived_cache,
@@ -1652,12 +1956,12 @@ impl Vm {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn eval_builtin(
+    fn eval_builtin<'a>(
         &self,
         actor_idx: usize,
         name: &str,
-        args: &[Expr],
-        locals: &[(String, Value)],
+        args: &'a [Expr],
+        env: &LocalEnv<'a, '_>,
         interaction: Option<&Value>,
         scope_tag: &str,
         derived_cache: &mut [Option<Value>],
@@ -1667,10 +1971,10 @@ impl Vm {
     ) -> Result<Value, String> {
         // Short-circuit `value_or(opt, fallback)`.
         if name == "value_or" {
-            let opt = self.eval_expr(
+            let opt = self.eval_expr_in_env(
                 actor_idx,
                 args.first().ok_or("value_or missing arg0")?,
-                locals,
+                env,
                 interaction,
                 scope_tag,
                 derived_cache,
@@ -1679,10 +1983,10 @@ impl Vm {
                 depth,
             )?;
             return if opt.is_null() {
-                self.eval_expr(
+                self.eval_expr_in_env(
                     actor_idx,
                     args.get(1).ok_or("value_or missing arg1")?,
-                    locals,
+                    env,
                     interaction,
                     scope_tag,
                     derived_cache,
@@ -1697,10 +2001,10 @@ impl Vm {
 
         let mut vals = Vec::with_capacity(args.len());
         for arg in args {
-            vals.push(self.eval_expr(
+            vals.push(self.eval_expr_in_env(
                 actor_idx,
                 arg,
-                locals,
+                env,
                 interaction,
                 scope_tag,
                 derived_cache,
@@ -2198,7 +2502,7 @@ impl Vm {
                 #[cfg(feature = "doc-engine")]
                 {
                     let doc = vals.first().unwrap_or(&Value::Null);
-                    Ok(self.docs.eval_outline(doc))
+                    Ok(self.docs.eval_outline(actor_idx, doc))
                 }
                 #[cfg(not(feature = "doc-engine"))]
                 {
@@ -2216,7 +2520,7 @@ impl Vm {
                     let revision = vals.get(1).and_then(Value::as_str).unwrap_or("");
                     let range = vals.get(2).unwrap_or(&Value::Null);
                     Ok(Value::Bool(
-                        self.docs.eval_range_valid(doc, revision, range),
+                        self.docs.eval_range_valid(actor_idx, doc, revision, range),
                     ))
                 }
                 #[cfg(not(feature = "doc-engine"))]
@@ -2741,6 +3045,9 @@ impl Vm {
     }
 
     fn reconcile_resource(&mut self, actor_idx: usize, res_name: &str) -> bool {
+        if self.last_error.is_some() {
+            return false;
+        }
         let program = Arc::clone(&self.program);
         let Some(res_def) = program.actors[actor_idx]
             .resources
@@ -2790,18 +3097,41 @@ impl Vm {
             if already {
                 return false;
             }
+            // Pre-check all counter increments before mutating via `retire_resource`:
+            // 1 actor revision in `retire_resource` + 1 in `mark_actor_mutated`,
+            // root.revision + 1, root.generation + 1, and every member.generation + 1.
+            let precheck_ok = self.actors[actor_idx].revision.checked_add(2).is_some()
+                && self.actors[actor_idx]
+                    .resources
+                    .get(res_name)
+                    .is_none_or(|rt| {
+                        rt.root.revision.checked_add(1).is_some()
+                            && rt.root.generation.checked_add(1).is_some()
+                            && rt
+                                .members
+                                .values()
+                                .all(|cell| cell.generation.checked_add(1).is_some())
+                    });
+            if !precheck_ok {
+                let _ = self.fail_counter_overflow();
+                return false;
+            }
             self.retire_resource(actor_idx, res_name);
+            if self.last_error.is_some() {
+                return false;
+            }
             if let Some(rt) = self.actors[actor_idx].resources.get_mut(res_name) {
+                let next_rev = rt.root.revision.checked_add(1).expect("pre-checked");
                 rt.root.key = Some(target_key.to_owned());
                 rt.root.status = if enabled { "waiting" } else { "idle" }.to_owned();
                 rt.root.data = Value::Null;
                 rt.root.pending = false;
                 rt.root.error = None;
                 rt.root.failure_code = None;
-                rt.root.revision = rt.root.revision.wrapping_add(1);
+                rt.root.revision = next_rev;
             }
             self.mark_actor_mutated(actor_idx);
-            return true;
+            return self.last_error.is_none();
         }
 
         let arg_val = match self.eval_expr_fresh(actor_idx, &res_def.argument, &[], None, "") {
@@ -2844,6 +3174,105 @@ impl Vm {
                 }
             }
 
+            // Pre-check EVERY counter increment (member cell gen/rev, effect IDs,
+            // root summary rev, actor rev) BEFORE removing members, mutating
+            // family_order, or clearing force/force_keys.
+            let mut planned_starts: Vec<(String, Value, String, String)> = Vec::new();
+            {
+                let Some(rt) = self.actors[actor_idx].resources.get(res_name) else {
+                    return false;
+                };
+                let force_all = rt.force;
+                let invalidation = rt.invalidation;
+                for k in &new_order {
+                    let Some(inp) = key_to_input.get(k.as_str()).cloned() else {
+                        continue;
+                    };
+                    let identity = build_resource_identity(&inp, &watch_val, &parent_revisions);
+                    let full_key = append_invalidation(&identity, invalidation);
+                    let force = force_all || rt.force_keys.contains(k.as_str());
+                    let existing = rt.members.get(k.as_str());
+                    let need_start =
+                        force || existing.and_then(|c| c.key.as_deref()) != Some(full_key.as_str());
+                    if need_start {
+                        if let Some(cell) = existing
+                            && (cell.generation.checked_add(1).is_none()
+                                || cell.revision.checked_add(1).is_none())
+                        {
+                            let _ = self.fail_counter_overflow();
+                            return false;
+                        }
+                        planned_starts.push((k.clone(), inp, identity, full_key));
+                    }
+                }
+                let Ok(starts_u32) = u32::try_from(planned_starts.len()) else {
+                    let _ = self.fail_counter_overflow();
+                    return false;
+                };
+                if self.next_effect_id.checked_add(starts_u32).is_none() {
+                    let _ = self.fail_counter_overflow();
+                    return false;
+                }
+
+                // Compute whether `recompute_family_summary` will mark root changed.
+                let mut post_pending = !planned_starts.is_empty();
+                let mut post_error: Option<String> = None;
+                let mut post_failure_code: Option<String> = None;
+                let mut post_all_complete = !new_order.is_empty() && planned_starts.is_empty();
+                let mut post_capped = false;
+                for k in &new_order {
+                    if planned_starts.iter().any(|(pk, _, _, _)| pk == k) {
+                        continue;
+                    }
+                    if let Some(c) = rt.members.get(k.as_str()) {
+                        if c.pending {
+                            post_pending = true;
+                        }
+                        if post_error.is_none() && c.error.is_some() {
+                            post_error = c.error.clone();
+                        }
+                        if post_failure_code.is_none() && c.failure_code.is_some() {
+                            post_failure_code = c.failure_code.clone();
+                        }
+                        if !c.complete {
+                            post_all_complete = false;
+                        }
+                        if c.capped {
+                            post_capped = true;
+                        }
+                    } else {
+                        post_all_complete = false;
+                    }
+                }
+                let post_status = if post_pending {
+                    "loading"
+                } else if post_error.is_some() {
+                    "error"
+                } else {
+                    "ready"
+                };
+                let will_change_summary = !planned_starts.is_empty()
+                    || rt.root.pending != post_pending
+                    || rt.root.error != post_error
+                    || rt.root.failure_code != post_failure_code
+                    || rt.root.status != post_status
+                    || rt.root.complete != post_all_complete
+                    || rt.root.capped != post_capped;
+                if will_change_summary && rt.root.revision.checked_add(1).is_none() {
+                    let _ = self.fail_counter_overflow();
+                    return false;
+                }
+                let actor_bumps = u64::from(starts_u32) + u64::from(will_change_summary);
+                if self.actors[actor_idx]
+                    .revision
+                    .checked_add(actor_bumps)
+                    .is_none()
+                {
+                    let _ = self.fail_counter_overflow();
+                    return false;
+                }
+            }
+
             // Retire removed family members.
             let removed_keys: Vec<String> = self.actors[actor_idx]
                 .resources
@@ -2867,57 +3296,34 @@ impl Vm {
                 }
             }
 
-            let (force_all, force_keys, invalidation) = {
+            {
                 let rt = self.actors[actor_idx]
                     .resources
                     .get_mut(res_name)
                     .expect("resource runtime exists");
-                rt.family_order = new_order.clone();
+                rt.family_order = new_order;
                 rt.root.key = Some("family".to_owned());
-                let fa = std::mem::take(&mut rt.force);
-                let fk = std::mem::take(&mut rt.force_keys);
-                (fa, fk, rt.invalidation)
-            };
+                rt.force = false;
+                rt.force_keys = IndexedSet::new();
+            }
 
-            let mut any_started = false;
-            for k in &new_order {
-                let Some(inp) = key_to_input.get(k.as_str()).cloned() else {
-                    continue;
-                };
-                let identity = build_resource_identity(&inp, &watch_val, &parent_revisions);
-                let full_key = append_invalidation(&identity, invalidation);
-                let force = force_all || force_keys.contains(k.as_str());
-                let need_start = {
-                    let rt = self.actors[actor_idx]
-                        .resources
-                        .get_mut(res_name)
-                        .expect("resource runtime exists");
-                    let cell = rt.members.get_or_insert_default(k.clone());
-                    force || cell.key.as_deref() != Some(full_key.as_str())
-                };
-                if need_start {
-                    self.start_cell_query(
-                        actor_idx,
-                        res_def,
-                        Some(k.clone()),
-                        inp,
-                        identity,
-                        full_key,
-                    );
-                    any_started = true;
+            let any_started = !planned_starts.is_empty();
+            for (k, inp, identity, full_key) in planned_starts {
+                self.start_cell_query(actor_idx, res_def, Some(k), inp, identity, full_key);
+                if self.last_error.is_some() {
+                    return false;
                 }
             }
             self.recompute_family_summary(actor_idx, res_name, any_started);
-            any_started
+            any_started && self.last_error.is_none()
         } else {
             let identity = build_resource_identity(&arg_val, &watch_val, &parent_revisions);
             let (force, invalidation) = {
                 let rt = self.actors[actor_idx]
                     .resources
-                    .get_mut(res_name)
+                    .get(res_name)
                     .expect("resource runtime exists");
-                let f = std::mem::take(&mut rt.force);
-                (f, rt.invalidation)
+                (rt.force, rt.invalidation)
             };
             let full_key = append_invalidation(&identity, invalidation);
             let unchanged = !force
@@ -2929,8 +3335,25 @@ impl Vm {
             if unchanged {
                 return false;
             }
+            // Pre-check all counters BEFORE clearing `rt.force` or starting the cell query.
+            let precheck_ok = self.next_effect_id.checked_add(1).is_some()
+                && self.actors[actor_idx].revision.checked_add(1).is_some()
+                && self.actors[actor_idx]
+                    .resources
+                    .get(res_name)
+                    .is_some_and(|rt| {
+                        rt.root.generation.checked_add(1).is_some()
+                            && rt.root.revision.checked_add(1).is_some()
+                    });
+            if !precheck_ok {
+                let _ = self.fail_counter_overflow();
+                return false;
+            }
+            if let Some(rt) = self.actors[actor_idx].resources.get_mut(res_name) {
+                rt.force = false;
+            }
             self.start_cell_query(actor_idx, res_def, None, arg_val, identity, full_key);
-            true
+            self.last_error.is_none()
         }
     }
 
@@ -2943,6 +3366,31 @@ impl Vm {
         identity: String,
         full_key: String,
     ) {
+        let (next_gen, next_rev) = {
+            let rt = self.actors[actor_idx]
+                .resources
+                .get_mut(&res_def.name)
+                .expect("resource runtime exists");
+            let cell = match &family_key {
+                Some(k) => rt.members.get_or_insert_default(k.clone()),
+                None => &mut rt.root,
+            };
+            let Some(ng) = cell.generation.checked_add(1) else {
+                let _ = self.fail_counter_overflow();
+                return;
+            };
+            let Some(nr) = cell.revision.checked_add(1) else {
+                let _ = self.fail_counter_overflow();
+                return;
+            };
+            (ng, nr)
+        };
+        if self.next_effect_id.checked_add(1).is_none()
+            || self.actors[actor_idx].revision.checked_add(1).is_none()
+        {
+            let _ = self.fail_counter_overflow();
+            return;
+        }
         let prev_effect = {
             let rt = self.actors[actor_idx]
                 .resources
@@ -2958,7 +3406,9 @@ impl Vm {
             self.cancel_effect_internal(eff_id);
         }
 
-        let effect_id = self.alloc_effect_id();
+        let Ok(effect_id) = self.alloc_effect_id() else {
+            return;
+        };
         let body_json = input.to_json_string();
         let generation = {
             let rt = self.actors[actor_idx]
@@ -2970,7 +3420,7 @@ impl Vm {
                 None => &mut rt.root,
             };
             let identity_changed = cell.identity.as_deref() != Some(identity.as_str());
-            cell.generation = cell.generation.wrapping_add(1);
+            cell.generation = next_gen;
             cell.key = Some(full_key);
             cell.identity = Some(identity);
             cell.input = input.clone();
@@ -2988,7 +3438,7 @@ impl Vm {
             cell.error = None;
             cell.failure_code = None;
             cell.active_effect = Some(effect_id);
-            cell.revision = cell.revision.wrapping_add(1);
+            cell.revision = next_rev;
             cell.generation
         };
 
@@ -3019,6 +3469,9 @@ impl Vm {
     }
 
     fn append_resource(&mut self, actor_idx: usize, res_name: &str, family_key: Option<String>) {
+        if self.last_error.is_some() {
+            return;
+        }
         let program = Arc::clone(&self.program);
         let Some(res_def) = program.actors[actor_idx]
             .resources
@@ -3057,7 +3510,39 @@ impl Vm {
             next_input
         };
 
-        let effect_id = self.alloc_effect_id();
+        let next_gen = {
+            let rt = self.actors[actor_idx]
+                .resources
+                .get(res_name)
+                .expect("resource exists");
+            if family_key.is_some() && rt.root.revision.checked_add(1).is_none() {
+                let _ = self.fail_counter_overflow();
+                return;
+            }
+            let cell = match &family_key {
+                Some(k) => rt.members.get(k).expect("family member exists"),
+                None => &rt.root,
+            };
+            let Some(ng) = cell.generation.checked_add(1) else {
+                let _ = self.fail_counter_overflow();
+                return;
+            };
+            ng
+        };
+        let needed_actor_revs: u64 = if family_key.is_some() { 2 } else { 1 };
+        if self.next_effect_id.checked_add(1).is_none()
+            || self.actors[actor_idx]
+                .revision
+                .checked_add(needed_actor_revs)
+                .is_none()
+        {
+            let _ = self.fail_counter_overflow();
+            return;
+        }
+
+        let Ok(effect_id) = self.alloc_effect_id() else {
+            return;
+        };
         let body_json = next_req.to_json_string();
         let generation = {
             let rt = self.actors[actor_idx]
@@ -3068,7 +3553,7 @@ impl Vm {
                 Some(k) => rt.members.get_mut(k).expect("family member exists"),
                 None => &mut rt.root,
             };
-            cell.generation = cell.generation.wrapping_add(1);
+            cell.generation = next_gen;
             cell.pending = true;
             cell.appending = true;
             cell.status = "loading".to_owned();
@@ -3079,6 +3564,9 @@ impl Vm {
         };
         if family_key.is_some() {
             self.recompute_family_summary(actor_idx, res_name, true);
+            if self.last_error.is_some() {
+                return;
+            }
         }
 
         self.pending_effects.insert(
@@ -3107,14 +3595,28 @@ impl Vm {
     }
 
     fn retire_resource(&mut self, actor_idx: usize, res_name: &str) {
+        let Some(next_actor_rev) = self.actors[actor_idx].revision.checked_add(1) else {
+            let _ = self.fail_counter_overflow();
+            return;
+        };
+        if let Some(rt) = self.actors[actor_idx].resources.get(res_name)
+            && (rt.root.generation.checked_add(1).is_none()
+                || rt
+                    .members
+                    .values()
+                    .any(|cell| cell.generation.checked_add(1).is_none()))
+        {
+            let _ = self.fail_counter_overflow();
+            return;
+        }
         let mut to_cancel = Vec::new();
         if let Some(rt) = self.actors[actor_idx].resources.get_mut(res_name) {
-            rt.root.generation = rt.root.generation.wrapping_add(1);
+            rt.root.generation = rt.root.generation.checked_add(1).expect("checked above");
             if let Some(id) = rt.root.active_effect.take() {
                 to_cancel.push(id);
             }
             for cell in rt.members.values_mut() {
-                cell.generation = cell.generation.wrapping_add(1);
+                cell.generation = cell.generation.checked_add(1).expect("checked above");
                 if let Some(id) = cell.active_effect.take() {
                     to_cancel.push(id);
                 }
@@ -3125,7 +3627,7 @@ impl Vm {
         for id in to_cancel {
             self.cancel_effect_internal(id);
         }
-        self.actors[actor_idx].revision = self.actors[actor_idx].revision.wrapping_add(1).max(1);
+        self.actors[actor_idx].revision = next_actor_rev;
     }
 
     fn cancel_effect_internal(&mut self, effect_id: u32) {
@@ -3135,8 +3637,13 @@ impl Vm {
     }
 
     fn recompute_family_summary(&mut self, actor_idx: usize, res_name: &str, member_changed: bool) {
-        let mut changed = member_changed;
-        if let Some(rt) = self.actors[actor_idx].resources.get_mut(res_name) {
+        if self.last_error.is_some() {
+            return;
+        }
+        let summary = {
+            let Some(rt) = self.actors[actor_idx].resources.get(res_name) else {
+                return;
+            };
             let pending = rt.members.values().any(|c| c.pending);
             let error = rt.members.values().find_map(|c| c.error.clone());
             let failure_code = rt.members.values().find_map(|c| c.failure_code.clone());
@@ -3149,23 +3656,47 @@ impl Vm {
             } else {
                 "ready"
             };
-            if rt.root.pending != pending
+            let changed = member_changed
+                || rt.root.pending != pending
                 || rt.root.error != error
                 || rt.root.failure_code != failure_code
                 || rt.root.status != status
                 || rt.root.complete != complete
-                || rt.root.capped != capped
-            {
-                changed = true;
-            }
+                || rt.root.capped != capped;
+            let next_rev = if changed {
+                let Some(nr) = rt.root.revision.checked_add(1) else {
+                    let _ = self.fail_counter_overflow();
+                    return;
+                };
+                if self.actors[actor_idx].revision.checked_add(1).is_none() {
+                    let _ = self.fail_counter_overflow();
+                    return;
+                }
+                Some(nr)
+            } else {
+                None
+            };
+            (
+                pending,
+                error,
+                failure_code,
+                complete,
+                capped,
+                status,
+                changed,
+                next_rev,
+            )
+        };
+        let (pending, error, failure_code, complete, capped, status, changed, next_rev) = summary;
+        if let Some(rt) = self.actors[actor_idx].resources.get_mut(res_name) {
             rt.root.pending = pending;
             rt.root.error = error;
             rt.root.failure_code = failure_code;
             rt.root.status = status.to_owned();
             rt.root.complete = complete;
             rt.root.capped = capped;
-            if changed {
-                rt.root.revision = rt.root.revision.wrapping_add(1);
+            if let Some(nr) = next_rev {
+                rt.root.revision = nr;
             }
         }
         if changed {
@@ -3337,12 +3868,24 @@ impl Vm {
         scope_gen: u64,
         emit_depth: usize,
     ) {
+        if self.last_error.is_some() {
+            return;
+        }
+        if self.actors[actor_idx].derived_reads_actions
+            && self.actors[actor_idx].revision.checked_add(1).is_none()
+        {
+            let _ = self.fail_counter_overflow();
+            return;
+        }
         self.actions_total = self.actions_total.saturating_add(1);
         if let Some(rt) = self.actors[actor_idx].actions.get_mut(&action_def.name) {
             rt.active_count = rt.active_count.saturating_add(1);
             rt.error = None;
         }
         self.mark_actor_action_changed(actor_idx);
+        if self.last_error.is_some() {
+            return;
+        }
 
         let mut locals = Vec::with_capacity(action_def.params.len());
         for (i, param) in action_def.params.iter().enumerate() {
@@ -3373,11 +3916,17 @@ impl Vm {
     }
 
     fn resume_execution(&mut self, mut exec: ActionExecution, emit_depth: usize) {
+        if self.last_error.is_some() {
+            return;
+        }
         let actor_idx = exec.actor_idx;
         let mut steps = 0usize;
         const MAX_STMT_STEPS: usize = 50_000;
 
         while let Some(top) = exec.frames.last_mut() {
+            if self.last_error.is_some() {
+                return;
+            }
             steps += 1;
             if steps > MAX_STMT_STEPS {
                 break;
@@ -3404,7 +3953,11 @@ impl Vm {
                             // Suspended on Await!
                             return;
                         }
-                        Ok(false) => {}
+                        Ok(false) => {
+                            if self.last_error.is_some() {
+                                return;
+                            }
+                        }
                         Err(err) => {
                             // Fatal runtime trap (e.g. MATH_DOMAIN): abort action immediately
                             // without executing subsequent statements, emitting outputs, or draining queue.
@@ -3449,10 +4002,19 @@ impl Vm {
         }
 
         // Action finished!
+        if self.actors[actor_idx].derived_reads_actions
+            && self.actors[actor_idx].revision.checked_add(1).is_none()
+        {
+            let _ = self.fail_counter_overflow();
+            return;
+        }
         if let Some(rt) = self.actors[actor_idx].actions.get_mut(&exec.action_name) {
             rt.active_count = rt.active_count.saturating_sub(1);
         }
         self.mark_actor_action_changed(actor_idx);
+        if self.last_error.is_some() {
+            return;
+        }
 
         // Deliver any emitted component outputs (preserving owner scope if still live).
         let emit_owner = exec
@@ -3476,6 +4038,9 @@ impl Vm {
         }
 
         // Start next live queued execution if any.
+        if self.last_error.is_some() {
+            return;
+        }
         self.drain_next_queued_action(actor_idx, &exec.action_name, emit_depth + 1);
     }
 
@@ -3488,6 +4053,9 @@ impl Vm {
                 match self.eval_expr_fresh(actor_idx, &value, &exec.locals, None, "") {
                     Ok(val) => {
                         self.assign_state_path(actor_idx, scope, &exec.locals, &path, val);
+                        if let Some(err) = self.last_error.clone() {
+                            return Err(err);
+                        }
                     }
                     Err(e) if is_fatal_runtime_error(&e) => return Err(e),
                     Err(_) => {}
@@ -3511,6 +4079,9 @@ impl Vm {
                         match next_val {
                             Ok(val) => {
                                 self.assign_state_path(actor_idx, scope, &exec.locals, &path, val);
+                                if let Some(err) = self.last_error.clone() {
+                                    return Err(err);
+                                }
                             }
                             Err(e) if is_fatal_runtime_error(&e) => return Err(e),
                             Err(_) => {}
@@ -3618,7 +4189,7 @@ impl Vm {
                         arg_val.set_field(ref_field, Value::Text(resolved));
                     }
                 }
-                let effect_id = self.alloc_effect_id();
+                let effect_id = self.alloc_effect_id()?;
                 let body_json = arg_val.to_json_string();
                 let scope_tag = exec.scope_tag.clone();
                 let scope_gen = exec.scope_gen;
@@ -3659,19 +4230,31 @@ impl Vm {
                     rt.root.key = None;
                 }
                 self.mark_actor_mutated(actor_idx);
+                if let Some(err) = self.last_error.clone() {
+                    return Err(err);
+                }
                 Ok(false)
             }
             Stmt::Cancel { name } => {
                 self.retire_resource(actor_idx, &name);
+                if let Some(err) = self.last_error.clone() {
+                    return Err(err);
+                }
                 if let Some(rt) = self.actors[actor_idx].resources.get_mut(&name) {
                     rt.root.status = "cancelled".to_owned();
                     rt.root.pending = false;
                 }
                 self.mark_actor_mutated(actor_idx);
+                if let Some(err) = self.last_error.clone() {
+                    return Err(err);
+                }
                 Ok(false)
             }
             Stmt::CancelAction { name } => {
                 self.cancel_action_executions(actor_idx, &name);
+                if let Some(err) = self.last_error.clone() {
+                    return Err(err);
+                }
                 Ok(false)
             }
             Stmt::ResourceCommand { command, name, key } => {
@@ -3697,9 +4280,15 @@ impl Vm {
                             }
                         }
                         self.mark_actor_mutated(actor_idx);
+                        if let Some(err) = self.last_error.clone() {
+                            return Err(err);
+                        }
                     }
                     "append" => {
                         self.append_resource(actor_idx, &name, key_val);
+                        if let Some(err) = self.last_error.clone() {
+                            return Err(err);
+                        }
                     }
                     _ => {}
                 }
@@ -3712,110 +4301,132 @@ impl Vm {
                 predicate,
                 targets,
             } => {
-                for target_actor in 0..self.actors.len() {
-                    let matching: Vec<(String, bool)> = self.program.actors[target_actor]
-                        .resources
-                        .iter()
-                        .filter(|r| {
-                            let matches_query =
-                                r.query.as_deref() == Some(query.as_str()) || r.operation == query;
-                            let matches_target = targets.is_empty()
-                                || target_actor != actor_idx
-                                || targets.iter().any(|t| t == &r.name);
-                            matches_query && matches_target
-                        })
-                        .map(|r| (r.name.clone(), r.family.is_some()))
-                        .collect();
+                // B07 isolation: Stmt::Invalidate operates strictly on the calling
+                // actor's own resources and never inspects or invalidates any other actor.
+                let matching: Vec<(String, bool)> = self.program.actors[actor_idx]
+                    .resources
+                    .iter()
+                    .filter(|r| {
+                        let matches_query =
+                            r.query.as_deref() == Some(query.as_str()) || r.operation == query;
+                        let matches_target =
+                            targets.is_empty() || targets.iter().any(|t| t == &r.name);
+                        matches_query && matches_target
+                    })
+                    .map(|r| (r.name.clone(), r.family.is_some()))
+                    .collect();
 
-                    let mut actor_invalidated = false;
-                    for (res_name, is_family) in matching {
-                        if is_family {
-                            let cells: Vec<(String, Value, Value)> = self.actors[target_actor]
-                                .resources
-                                .get(&res_name)
-                                .map(|rt| {
-                                    rt.members
-                                        .iter()
-                                        .map(|(k, c)| (k.clone(), c.input.clone(), c.data.clone()))
-                                        .collect()
-                                })
-                                .unwrap_or_default();
-                            let mut to_force = Vec::new();
-                            for (k, inp, data) in cells {
-                                let mut pred_locals = exec.locals.clone();
-                                pred_locals.push((input.clone(), inp));
-                                pred_locals.push((result.clone(), data));
-                                let hit = match self.eval_expr_fresh(
-                                    actor_idx,
-                                    &predicate,
-                                    &pred_locals,
-                                    None,
-                                    "",
-                                ) {
-                                    Ok(v) => v.as_bool().unwrap_or(false),
-                                    Err(e) if is_fatal_runtime_error(&e) => return Err(e),
-                                    Err(_) => false,
-                                };
-                                if hit {
-                                    to_force.push(k);
-                                }
+                // Evaluate all predicates before committing any invalidations
+                // (matching Classic Web `invalidateQuery`).
+                let mut selected_family: Vec<(String, Vec<String>)> = Vec::new();
+                let mut selected_root: Vec<String> = Vec::new();
+                for (res_name, is_family) in matching {
+                    if is_family {
+                        let cells: Vec<(String, Value, Value)> = self.actors[actor_idx]
+                            .resources
+                            .get(&res_name)
+                            .map(|rt| {
+                                rt.members
+                                    .iter()
+                                    .map(|(k, c)| (k.clone(), c.input.clone(), c.data.clone()))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let mut to_force = Vec::new();
+                        for (k, inp, data) in cells {
+                            let mut pred_locals = exec.locals.clone();
+                            pred_locals.push((input.clone(), inp));
+                            pred_locals.push((result.clone(), data));
+                            let hit = match self.eval_expr_fresh(
+                                actor_idx,
+                                &predicate,
+                                &pred_locals,
+                                None,
+                                "",
+                            ) {
+                                Ok(v) => v.as_bool().unwrap_or(false),
+                                Err(e) if is_fatal_runtime_error(&e) => return Err(e),
+                                Err(_) => false,
+                            };
+                            if hit {
+                                to_force.push(k);
                             }
-                            if !to_force.is_empty()
-                                && let Some(rt) =
-                                    self.actors[target_actor].resources.get_mut(&res_name)
-                            {
-                                for k in to_force {
-                                    rt.force_keys.insert(k);
-                                }
-                                actor_invalidated = true;
-                            }
-                        } else {
-                            let cell_pair = self.actors[target_actor]
-                                .resources
-                                .get(&res_name)
-                                .map(|rt| (rt.root.input.clone(), rt.root.data.clone()));
-                            if let Some((inp, data)) = cell_pair {
-                                let mut pred_locals = exec.locals.clone();
-                                pred_locals.push((input.clone(), inp));
-                                pred_locals.push((result.clone(), data));
-                                let hit = match self.eval_expr_fresh(
-                                    actor_idx,
-                                    &predicate,
-                                    &pred_locals,
-                                    None,
-                                    "",
-                                ) {
-                                    Ok(v) => v.as_bool().unwrap_or(false),
-                                    Err(e) if is_fatal_runtime_error(&e) => return Err(e),
-                                    Err(_) => false,
-                                };
-                                if hit
-                                    && let Some(rt) =
-                                        self.actors[target_actor].resources.get_mut(&res_name)
-                                {
-                                    rt.force = true;
-                                    rt.root.key = None;
-                                    actor_invalidated = true;
-                                }
+                        }
+                        if !to_force.is_empty() {
+                            selected_family.push((res_name, to_force));
+                        }
+                    } else {
+                        let cell_pair = self.actors[actor_idx]
+                            .resources
+                            .get(&res_name)
+                            .map(|rt| (rt.root.input.clone(), rt.root.data.clone()));
+                        if let Some((inp, data)) = cell_pair {
+                            let mut pred_locals = exec.locals.clone();
+                            pred_locals.push((input.clone(), inp));
+                            pred_locals.push((result.clone(), data));
+                            let hit = match self.eval_expr_fresh(
+                                actor_idx,
+                                &predicate,
+                                &pred_locals,
+                                None,
+                                "",
+                            ) {
+                                Ok(v) => v.as_bool().unwrap_or(false),
+                                Err(e) if is_fatal_runtime_error(&e) => return Err(e),
+                                Err(_) => false,
+                            };
+                            if hit {
+                                selected_root.push(res_name);
                             }
                         }
                     }
-                    if actor_invalidated {
-                        self.mark_actor_mutated(target_actor);
+                }
+                let did_invalidate = !selected_family.is_empty() || !selected_root.is_empty();
+                if did_invalidate && self.actors[actor_idx].revision.checked_add(1).is_none() {
+                    return Err(self.fail_counter_overflow());
+                }
+                for (res_name, keys) in selected_family {
+                    if let Some(rt) = self.actors[actor_idx].resources.get_mut(&res_name) {
+                        for k in keys {
+                            rt.force_keys.insert(k);
+                        }
                     }
                 }
-                self.mark_actor_mutated(actor_idx);
+                for res_name in selected_root {
+                    if let Some(rt) = self.actors[actor_idx].resources.get_mut(&res_name) {
+                        rt.force = true;
+                        rt.root.key = None;
+                    }
+                }
+                if did_invalidate {
+                    self.mark_actor_mutated(actor_idx);
+                    if let Some(err) = self.last_error.clone() {
+                        return Err(err);
+                    }
+                }
                 Ok(false)
             }
             Stmt::Invoke {
+                capability,
                 store,
                 field,
                 argument,
-                ..
             } => {
+                let cap_allowed = self.program.actors[actor_idx]
+                    .uses
+                    .iter()
+                    .any(|u| u == &capability)
+                    && self
+                        .program
+                        .capabilities
+                        .iter()
+                        .any(|(c, s, f)| c == &capability && s == &store && f == &field);
+                if !cap_allowed {
+                    return Err("CAP_DENIED".to_owned());
+                }
                 match self.eval_expr_fresh(actor_idx, &argument, &exec.locals, None, "") {
                     Ok(val) => {
-                        self.write_data_store(&store, &field, val);
+                        self.write_data_store(&store, &field, val)?;
                     }
                     Err(e) if is_fatal_runtime_error(&e) => return Err(e),
                     Err(_) => {}
@@ -3823,13 +4434,25 @@ impl Vm {
                 Ok(false)
             }
             Stmt::InvokeUpdate {
+                capability,
                 store,
                 field,
                 binding,
                 current,
                 value,
-                ..
             } => {
+                let cap_allowed = self.program.actors[actor_idx]
+                    .uses
+                    .iter()
+                    .any(|u| u == &capability)
+                    && self
+                        .program
+                        .capabilities
+                        .iter()
+                        .any(|(c, s, f)| c == &capability && s == &store && f == &field);
+                if !cap_allowed {
+                    return Err("CAP_DENIED".to_owned());
+                }
                 match self.eval_expr_fresh(actor_idx, &current, &exec.locals, None, "") {
                     Ok(curr_val) => {
                         let saved = exec.locals.len();
@@ -3839,7 +4462,7 @@ impl Vm {
                         exec.locals.truncate(saved);
                         match next_val {
                             Ok(val) => {
-                                self.write_data_store(&store, &field, val);
+                                self.write_data_store(&store, &field, val)?;
                             }
                             Err(e) if is_fatal_runtime_error(&e) => return Err(e),
                             Err(_) => {}
@@ -3902,6 +4525,10 @@ impl Vm {
         let Some(root_field) = path.first() else {
             return;
         };
+        if self.actors[actor_idx].revision.checked_add(1).is_none() {
+            let _ = self.fail_counter_overflow();
+            return;
+        }
         if let Some(use_id) = scope {
             let key = scope_var_name(use_id);
             let Some(scope_path) = lookup_local(locals, &key).and_then(Value::as_str) else {
@@ -3928,18 +4555,22 @@ impl Vm {
         self.mark_actor_mutated(actor_idx);
     }
 
-    fn write_data_store(&mut self, store: &str, field: &str, val: Value) {
+    fn write_data_store(&mut self, store: &str, field: &str, val: Value) -> Result<(), String> {
+        let next_rev = self
+            .global_revision
+            .checked_add(1)
+            .ok_or_else(|| self.fail_counter_overflow())?;
         self.data_stores
             .get_or_insert_default(store.to_owned())
             .insert(field.to_owned(), val);
         self.state_commits_total = self.state_commits_total.saturating_add(1);
-        self.bump_global_revision();
+        self.global_revision = next_rev;
         for (idx, actor) in self.actors.iter_mut().enumerate() {
-            let reads = &self.program.actors[idx].reads;
-            if reads.is_empty() || reads.iter().any(|r| r == store) {
+            if self.program.actors[idx].reads.iter().any(|r| r == store) {
                 actor.dirty = true;
             }
         }
+        Ok(())
     }
 
     fn cancel_action_executions(&mut self, actor_idx: usize, action_name: &str) {
@@ -4012,6 +4643,9 @@ impl Vm {
             &[TypeSpec],
         ) -> Result<Value, &'static str>,
     ) -> Result<(), &'static str> {
+        if self.last_error.is_some() {
+            return Ok(());
+        }
         let is_stream = matches!(
             self.pending_effects.get(&effect_id),
             Some(PendingEffect::ResourceQuery {
@@ -4081,7 +4715,9 @@ impl Vm {
                     self.push_effect(EffectIntent::Cancel { effect_id });
                 }
                 self.settle_pending_error(effect_id, pending, decode_error_code, err_msg);
-                self.flush_all_resources();
+                if self.last_error.is_none() {
+                    self.flush_all_resources();
+                }
                 return Ok(());
             }
         };
@@ -4115,6 +4751,9 @@ impl Vm {
                 ..
             } => {
                 self.trigger_op_invalidations(&operation, &validated);
+                if self.last_error.is_some() {
+                    return Ok(());
+                }
                 let delivered = if settled {
                     Value::variant("Returned", validated)
                 } else {
@@ -4136,6 +4775,9 @@ impl Vm {
                 operation,
             } => {
                 self.trigger_op_invalidations(&operation, &validated);
+                if self.last_error.is_some() {
+                    return Ok(());
+                }
                 let interaction = Value::variant("Returned", validated);
                 let eval_scope = scope_tag.as_deref().unwrap_or("");
                 let mut evaluated = Vec::with_capacity(arguments.len());
@@ -4202,7 +4844,9 @@ impl Vm {
                 arg_val.set_field(ref_field, Value::Text(resolved));
             }
         }
-        let effect_id = self.alloc_effect_id();
+        let Ok(effect_id) = self.alloc_effect_id() else {
+            return;
+        };
         let body_json = arg_val.to_json_string();
         self.pending_effects.insert(
             effect_id,
@@ -4260,12 +4904,16 @@ impl Vm {
             if cell.generation != generation {
                 false
             } else {
+                let Some(next_rev) = cell.revision.checked_add(1) else {
+                    let _ = self.fail_counter_overflow();
+                    return;
+                };
                 cell.pending = false;
                 cell.appending = false;
                 cell.complete = true;
                 cell.status = "ready".to_owned();
                 cell.active_effect = None;
-                cell.revision = cell.revision.wrapping_add(1);
+                cell.revision = next_rev;
                 true
             }
         };
@@ -4320,6 +4968,10 @@ impl Vm {
                     if cell.generation != generation {
                         false
                     } else {
+                        let Some(next_rev) = cell.revision.checked_add(1) else {
+                            let _ = self.fail_counter_overflow();
+                            return;
+                        };
                         cell.pending = false;
                         cell.appending = false;
                         cell.active_effect = None;
@@ -4336,7 +4988,7 @@ impl Vm {
                                 message.to_owned()
                             });
                         }
-                        cell.revision = cell.revision.wrapping_add(1);
+                        cell.revision = next_rev;
                         true
                     }
                 };
@@ -4422,6 +5074,9 @@ impl Vm {
         is_stream: bool,
         page: Value,
     ) {
+        if self.last_error.is_some() {
+            return;
+        }
         let program = Arc::clone(&self.program);
         let Some(res_def) = program.actors[actor_idx]
             .resources
@@ -4462,6 +5117,36 @@ impl Vm {
             return;
         };
 
+        // Pre-check all counter increments before mutating `cell`.
+        let next_rev = {
+            let rt = self.actors[actor_idx]
+                .resources
+                .get(res_name)
+                .expect("resource exists");
+            if family_key.is_some() && rt.root.revision.checked_add(1).is_none() {
+                let _ = self.fail_counter_overflow();
+                return;
+            }
+            let cell = match family_key {
+                Some(k) => rt.members.get(k).expect("member exists"),
+                None => &rt.root,
+            };
+            let Some(nr) = cell.revision.checked_add(1) else {
+                let _ = self.fail_counter_overflow();
+                return;
+            };
+            nr
+        };
+        let needed_actor_revs: u64 = if family_key.is_some() { 2 } else { 1 };
+        if self.actors[actor_idx]
+            .revision
+            .checked_add(needed_actor_revs)
+            .is_none()
+        {
+            let _ = self.fail_counter_overflow();
+            return;
+        }
+
         {
             let rt = self.actors[actor_idx]
                 .resources
@@ -4495,13 +5180,19 @@ impl Vm {
             }
             cell.error = None;
             cell.failure_code = None;
-            cell.revision = cell.revision.wrapping_add(1);
+            cell.revision = next_rev;
         }
 
         if family_key.is_some() {
             self.recompute_family_summary(actor_idx, res_name, true);
+            if self.last_error.is_some() {
+                return;
+            }
         }
         self.mark_actor_mutated(actor_idx);
+        if self.last_error.is_some() {
+            return;
+        }
 
         if let Some(ready_action) = &res_def.ready {
             self.dispatch_action(actor_idx, ready_action, vec![final_data]);
@@ -4509,6 +5200,9 @@ impl Vm {
     }
 
     fn trigger_op_invalidations(&mut self, operation: &str, response: &Value) {
+        if self.last_error.is_some() {
+            return;
+        }
         let program = Arc::clone(&self.program);
         let Some(op_spec) = program.operations.iter().find(|op| op.name == operation) else {
             return;
@@ -4529,12 +5223,32 @@ impl Vm {
         if invalidated_ops.is_empty() {
             return;
         }
+        // Pre-check EVERY matching resource `invalidation` counter and actor `revision`
+        // across ALL actors BEFORE mutating any resource or actor.
+        for actor_idx in 0..self.actors.len() {
+            let mut actor_matched = false;
+            for r in &program.actors[actor_idx].resources {
+                if invalidated_ops.contains(r.operation.as_str()) {
+                    if let Some(rt) = self.actors[actor_idx].resources.get(&r.name)
+                        && rt.invalidation.checked_add(1).is_none()
+                    {
+                        let _ = self.fail_counter_overflow();
+                        return;
+                    }
+                    actor_matched = true;
+                }
+            }
+            if actor_matched && self.actors[actor_idx].revision.checked_add(1).is_none() {
+                let _ = self.fail_counter_overflow();
+                return;
+            }
+        }
         for actor_idx in 0..self.actors.len() {
             let mut mutated = false;
             for r in &program.actors[actor_idx].resources {
                 if invalidated_ops.contains(r.operation.as_str()) {
                     if let Some(rt) = self.actors[actor_idx].resources.get_mut(&r.name) {
-                        rt.invalidation = rt.invalidation.wrapping_add(1);
+                        rt.invalidation = rt.invalidation.checked_add(1).expect("pre-checked");
                         rt.force = true;
                     }
                     mutated = true;

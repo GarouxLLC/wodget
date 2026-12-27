@@ -1,0 +1,95 @@
+{
+  "schema_version": 1,
+  "family": "actor-fetch",
+  "package_name": "fetch-boundary-checked",
+  "crate_name": "fetch_boundary_checked",
+  "crate_dir": "crates/fetch-boundary-checked",
+  "root_dependency": true,
+  "report_status": "verified_fetch_reference_model_with_production_plan_checker",
+  "function_inventory": "verification/actor-fetch/function-inventory.json",
+  "theorems": "verification/actor-fetch/theorems.json",
+  "trusted_assumptions": "verification/actor-fetch/trusted-assumptions.json",
+  "correspondence_suite": "flow-evidence",
+  "required_functions": [
+    "check_plan",
+    "check_grant",
+    "check_owned",
+    "check_value",
+    "check_data",
+    "confined_has_no_ambient",
+    "closure_preserves_authority",
+    "check_request",
+    "admit_dispatch",
+    "execute",
+    "finite_trace_mediation",
+    "finite_trace_transfer"
+  ],
+  "limitations": [
+    "Not a release acceptance report",
+    "Compiler conversion/lowering and JavaScript/WASM shell refinement remain unproved",
+    "Only effect_plan::check_plan is production-executed in the compiler and Machine::step is compiled into fetch_broker_wasm.wasm; dispatch/authority/trace remain reference semantics conditional on F-A1..F-A6 or W-A1..W-A5",
+    "Browser correspondence and remaining release gates are separate requirements"
+  ],
+  "negative_mutations": [
+    {
+      "name": "actor-identity",
+      "file": "effect_plan.rs",
+      "needle": "a.actor == b.actor &&",
+      "replacement": "true &&"
+    },
+    {
+      "name": "independent-approval",
+      "file": "effect_plan.rs",
+      "needle": "&& grant_equal(policy.approved[approved_slot], grant)",
+      "replacement": "&& true"
+    },
+    {
+      "name": "retired-invocation",
+      "file": "dispatch.rs",
+      "needle": "if !current.alive || !call.live ||",
+      "replacement": "if !current.alive || false ||"
+    },
+    {
+      "name": "ambient-authority",
+      "file": "authority.rs",
+      "needle": "&& crate::effect_plan::check_grant(policy, grant, declared_slot, approved_slot),\n        _ => false,",
+      "replacement": "&& crate::effect_plan::check_grant(policy, grant, declared_slot, approved_slot),\n        _ => true,"
+    },
+    {
+      "name": "cancel-state",
+      "file": "mediation.rs",
+      "needle": "state.calls.set(*invocation, Invocation { live:false, ..call });\n            Observation::Cancelled",
+      "replacement": "state.calls.set(*invocation, Invocation { live:true, ..call });\n            Observation::Cancelled"
+    },
+    {
+      "name": "return-state",
+      "file": "mediation.rs",
+      "needle": "state.calls.set(*invocation, Invocation { live:false, ..call });\n                Observation::Returned",
+      "replacement": "state.calls.set(*invocation, Invocation { live:true, ..call });\n                Observation::Returned"
+    },
+    {
+      "name": "dispose-state",
+      "file": "mediation.rs",
+      "needle": "state.alive = false; Observation::Disposed",
+      "replacement": "state.alive = true; Observation::Disposed"
+    },
+    {
+      "name": "generation-state",
+      "file": "mediation.rs",
+      "needle": "state.generation += 1; Observation::Replaced",
+      "replacement": "state.generation += 0; Observation::Replaced"
+    },
+    {
+      "name": "issued-state",
+      "file": "mediation.rs",
+      "needle": "state.calls.set(*invocation, Invocation { issued:true, ..call });",
+      "replacement": "state.calls.set(*invocation, Invocation { issued:false, ..call });"
+    },
+    {
+      "name": "returned-authority",
+      "file": "mediation.rs",
+      "needle": "if !authority::check_data(value, usize::MAX) {",
+      "replacement": "if false {"
+    }
+  ]
+}

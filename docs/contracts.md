@@ -1,11 +1,14 @@
 # Wodget Boundary Contracts
 
 This document records the standalone C1 compiler and runtime boundaries for
-Wodget `0.1.0`. Outside the scoped Verus models in
-`crates/flow-kernel-checked/` and `crates/fetch-boundary-checked/`
-(`FG-01..04`, `FM-01..03`, and conditional `FM-JS` under unproved premises
-`F-A1..F-A6`), repository contracts are C1 test evidence only and carry no
-whole-compiler proof or noninterference claim.
+Wodget `0.1.0`. Outside the scoped Verus authorization in `AGENTS.md`
+(`FG-01..04` verified in `crates/flow-kernel-checked/`, `FM-01..03` verified in
+`crates/fetch-boundary-checked/`, `FG-05..07`, `FM-04..08`, `AI-02..06`,
+`FL-01..03`, and `FS-01` prospectively registered `pending`, conditional `FM-JS`
+under unproved premises `F-A1..F-A6`, and WASM/isolation/flow guarantees
+conditional on unproved premises `W-A1..W-A5`), repository contracts are C1 test
+evidence only and carry no whole-browser, whole-compiler, or noninterference
+claim.
 
 ## Core compiler and policy boundary
 
@@ -418,20 +421,25 @@ admission, including denying `print_page`):
   supports host-trusted injected JS capabilities (`kind: "js"`, deeply frozen
   args, one-shot brokered `ctx.transport.fetch`, and `broker_check_data` return
   checks).
-- **Closed applicability, expanded 331-pin source inventory, and claim hygiene:**
+- **Closed applicability, scoped fail-closed source inventory, and claim hygiene:**
   `build_manifest_checked` classifies every WASM bundle's `fetch_profile` via
   `fetch_profile::build_wasm_report` / `classify_wasm_checked` against the
-  331-pin `verification/actor-fetch/runtime-sources.json` inventory covering
-  `src/**`, `crates/{flow-kernel-checked,fetch-boundary-checked}/{src/**,Cargo.toml,Cargo.lock}`,
-  `crates/{actor-wasm-runtime,fetch-broker-wasm,gateway-capability-wasm}/{src/**,Cargo.toml,Cargo.lock}`,
-  root manifests/toolchain, and pinned `vendor/ses-2.3.0.umd.min.js` +
-  `vendor/SES-LICENSE` (reporting `incomplete` with `source_inventory` when any
-  compiler or WASM runtime crate pin is missing or stale). Pure
+  scoped fail-closed `verification/actor-fetch/runtime-sources.json` inventory
+  covering root manifests/toolchain, pinned `vendor/ses-2.3.0.umd.min.js` +
+  `vendor/SES-LICENSE`,
+  `crates/{flow-kernel-checked,fetch-boundary-checked,actor-wasm-runtime,fetch-broker-wasm,gateway-capability-wasm,wodget-ssr}/**`,
+  `src/runtime/**`, `src/providers/{mod,host,wire}.rs`,
+  `src/providers/neutral/**`, `src/boundary/**`, `src/backends/wasm/**`, core
+  `src/backends/web/{mod,embed,javascript,bootstrap,dom,patch,host,host_adapters,services,html,navigation,navigation_runtime,static_execution}.rs`,
+  `src/limits.rs`, `src/language/{check,authority}.rs`, `src/server.rs`,
+  `src/main.rs`, and `src/flow_contract/{verified_bridge.rs,kernel.rs}`
+  (reporting `incomplete` with `source_inventory` when any scoped compiler, SSR,
+  or WASM runtime crate pin is missing or stale). Pure
   `confined_wasm` (or zero-external-provider) WASM bundles with fetch-free host
   adapters, no legacy transports, and current source pins classify as
   `applicable_conditional` under `pn3.embed.wasm.confined.v1`
   (`ses_required: false`), conditional on explicit unproved premises
-  `W-A1..W-A4` (analogous to `F-A1..F-A6` for SES). Mixing `trusted_host` JS
+  `W-A1..W-A5` (analogous to `F-A1..F-A6` for SES). Mixing `trusted_host` JS
   capabilities classifies honestly as `ineligible` (`trusted_provider`) for
   unconditional fetch-impossibility; `confined_adapter` in WASM or
   `confined_wasm` in SES classifies as `ineligible` (`incompatible_trust`). No
@@ -745,3 +753,76 @@ If publication fails after tagging, re-run the original run. Only that
 run may resume at the same commit while it remains reachable from main.
 GitHub enforces job permissions and tag protection. A release does not
 update Platform dependencies or deploy images.
+
+## STAGE-0-HARDENING
+
+Stage 0 verification infrastructure hardening and governance (C1 test evidence
+only; does not execute Verus proofs or upgrade any `pending` obligation):
+
+- **Declarative per-family formal gates:** `harnesses/release-hardening/` reads
+  `verification/<family>/gate.json` (`flow-kernel`, `actor-fetch`, and future
+  Stage 0 families) instead of hardcoding two checked crates, supports
+  `release-hardening formal --target <family>` alongside backwards-compatible
+  `formal` and `fetch-formal` subcommands, and shards `.github/workflows/ci.yml`
+  into a per-target `formal` matrix (`matrix.target: [flow-kernel, actor-fetch]`).
+- **Fast non-Verus `ledger-check`:** `release-hardening ledger-check` validates
+  every `verification/<family>/` JSON ledger (`theorems.json`,
+  `trusted-assumptions.json`, and `gate.json` / `function-inventory.json` when a
+  checked crate exists), cross-checks obligation IDs, statuses, and verified
+  counts against `verification/README.md`, and verifies `.github/workflows/ci.yml`
+  and `.github/actions/setup/action.yml` cover every crate manifest under
+  `crates/`.
+- **Scoped fail-closed confinement source pinning:** `fetch-inventory` and
+  `src/providers/neutral/fetch_profile.rs` pin the security-critical fetch,
+  SES `FM-JS`, WASM, admission, and SSR confinement surface (`Cargo.toml`,
+  `Cargo.lock`, `rust-toolchain.toml`, `vendor/ses-2.3.0.umd.min.js`,
+  `vendor/SES-LICENSE`,
+  `crates/{flow-kernel-checked,fetch-boundary-checked,actor-wasm-runtime,fetch-broker-wasm,gateway-capability-wasm,wodget-ssr}/{Cargo.toml,Cargo.lock,src/**}`,
+  `src/runtime/**`, `src/providers/{mod,host,wire}.rs`, `src/providers/neutral/**`,
+  `src/boundary/**`, `src/limits.rs`, `src/language/{check,authority}.rs`,
+  `src/server.rs`, `src/main.rs`,
+  `src/backends/web/{mod,embed,javascript,bootstrap,dom,patch,host,host_adapters,services,html,navigation,navigation_runtime,static_execution}.rs`,
+  `src/backends/wasm/**`, and `src/flow_contract/{verified_bridge.rs,kernel.rs}`)
+  while failing closed if any file is added or modified inside those scoped
+  roots without re-pinning.
+- **WASM actor-runtime, broker wire, and DOM shell isolation hardening (C1):**
+  - `crates/actor-wasm-runtime/src/{ir_bin.rs,vm.rs,vdom.rs,runtime.rs,doc_engine.rs}`
+    & `src/backends/wasm/ir_encode.rs`:
+    encodes store capability `(name, store, field)` bindings in backwards-compatible
+    `WIR1` v10 (`WIR_CAP_TABLE_VERSION = 10`, emitted when store capabilities
+    are present while retaining v1..v9 decode compatibility); enforces
+    `actor_def.reads` on `Expr::SrcData` (`READ_DENIED`) and both
+    `actor_def.uses` and `(capability, store, field)` binding on
+    `Stmt::Invoke`/`InvokeUpdate` (`CAP_DENIED`); dirties only actors
+    explicitly reading a written store; restricts `Stmt::Invalidate` strictly
+    to the calling actor (zero cross-actor private query reads, gating
+    mutation marks on actual invalidation); mandates `actor_idx` on all
+    `DocEngine` operations, keys `DocEngine.editors` by `(actor_idx, editor_id)`,
+    and partitions `DOC_MAX_RETAINED_HANDLES` FIFO eviction per actor; replaces
+    wrapping/saturating counters across `Vm`, `VdomEngine`, and `DocEngine`
+    with pre-checked fail-closed `COUNTER_OVERFLOW` increments and `init_error`
+    propagation; and aligns `Expr::Let` to parallel outer-scope evaluation with
+    true lazy per-frame memoized `$letlazy` thunks.
+  - `crates/fetch-broker-wasm/src/{wire.rs,broker.rs}`: replaces silent `u32`
+    saturation in wire encoding with fallible `ERR_LIMIT_EXCEEDED` errors,
+    rollback-safe `try_encode_*` paths, and pre-checked 64-bit `step_bytes`
+    atomicity.
+  - `src/backends/wasm/dom_shell.rs` &
+    `src/backends/wasm/dom_shell/{core.rs,documents.rs,drag.rs,services.rs,history.rs,hydrate.rs}`:
+    enforces `nodeActorIdx(el) === ef.actor` and actor-root containment on
+    `focus`, `scroll_to`, `drag.rs` surfaces/visuals, and anchored
+    popover/fallback resolution; passes mandatory `actor_idx` on every
+    `callDocEngine` call and deactivates `stale_owner` editors; deduplicates
+    `window` `popstate` listeners and disposes `hostViews` before
+    `actor_dispose()` with `try/catch`-guarded teardown reused by
+    `disposeOnMountError`; removes all permissive legacy `actor_host_ops`
+    fallbacks so missing/non-array `actor_host_ops` always fails closed; and
+    enforces per-actor `expectedActorIdx` / DOM ownership guards across all
+    `WFRM` ops `0..15` (including direct-child `OP_BIND_ROOT` and duplicate-ID
+    rejection in `OP_BIND_NODE`) without changing the `WFRM` binary format
+    (`tests/wasm_actor_isolation.rs`).
+- **Prospective Stage 0 governance:** `AGENTS.md`, `verification/README.md`,
+  `verification/production-applicability.md`, and the four `verification/*/`
+  assumption/theorem ledgers prospectively register `FG-05..07`, `FM-04..08`,
+  `AI-02..06`, `FL-01..03`, and `FS-01` as `pending` alongside explicit unproved
+  premises `W-A1..W-A5` and `F-A1..F-A6`.
