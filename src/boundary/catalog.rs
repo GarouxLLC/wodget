@@ -1,6 +1,6 @@
 //! Maintained source inventory corresponding to docs/actor-capability-boundary-inventory.md.
 use crate::providers::Transport;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Owner {
@@ -451,4 +451,388 @@ pub fn check_coverage(
         }
     }
     Ok(())
+}
+
+/// Closed disposition categories for `docs/coverage-ledger.json`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CoverageDisposition {
+    Proved,
+    EliminatedByOptionB,
+    C1Tested,
+    ExplicitExclusion,
+}
+
+/// Single boundary or flow-path entry in `docs/coverage-ledger.json`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CoverageEntry {
+    pub id: String,
+    pub disposition: CoverageDisposition,
+    pub reference: String,
+    pub rationale: String,
+}
+
+/// Machine-checked coverage ledger schema (`docs/coverage-ledger.json`).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CoverageLedger {
+    pub schema_version: u32,
+    pub boundaries: Vec<CoverageEntry>,
+    pub flow_paths: Vec<CoverageEntry>,
+}
+
+/// Summary counts returned by [`validate_coverage_ledger`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CoverageLedgerSummary {
+    pub boundaries: usize,
+    pub flow_paths: usize,
+    pub proved: usize,
+    pub eliminated_by_option_b: usize,
+    pub c1_tested: usize,
+    pub explicit_exclusion: usize,
+}
+
+const VALID_OBLIGATIONS: &[&str] = &[
+    "FG-01", "FG-02", "FG-03", "FG-04", "FG-05", "FG-06", "FG-07", "FM-01", "FM-02", "FM-03",
+    "FM-04", "FM-05", "FM-06", "FM-07", "FM-08", "AI-02", "AI-03", "AI-04", "AI-05", "AI-06",
+    "FL-01", "FL-02", "FL-03", "FS-01",
+];
+
+const VALID_OPTION_B_MECHANISMS: &[&str] = &[
+    "disjoint_wasm_linear_memory",
+    "non_nested_dom_slots",
+    "per_actor_wir_slice",
+    "physical_actor_id_stamping",
+];
+
+const VALID_EXCLUSION_PREMISES: &[&str] = &[
+    "W-A1", "W-A2", "W-A3", "W-A4", "W-A5", "F-A1", "F-A2", "F-A3", "F-A4", "F-A5", "F-A6", "L-A1",
+    "L-A2", "L-A3", "G-A1", "G-A2", "G-A3",
+];
+
+fn is_flow_path_family_id(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    bytes.len() == 3
+        && matches!(bytes[0], b'S' | b'K' | b'P' | b'U' | b'F' | b'H')
+        && bytes[1].is_ascii_digit()
+        && bytes[2].is_ascii_digit()
+}
+
+/// Extracts all flow-path family IDs from Sections 1-6 of `docs/flow-path-inventory.md`.
+pub fn extract_flow_path_inventory_ids(
+    inventory_markdown: &str,
+) -> std::result::Result<BTreeSet<String>, String> {
+    let mut ids = BTreeSet::new();
+    for line in inventory_markdown.lines() {
+        if line.starts_with("## 7.") {
+            break;
+        }
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix('|') else {
+            continue;
+        };
+        let Some(first_cell) = rest.split('|').next() else {
+            continue;
+        };
+        let candidate = first_cell.trim();
+        if is_flow_path_family_id(candidate) && !ids.insert(candidate.to_owned()) {
+            return Err(format!(
+                "duplicate flow-path family ID `{candidate}` in inventory"
+            ));
+        }
+    }
+    if ids.is_empty() {
+        return Err("no flow-path family IDs found in inventory".into());
+    }
+    Ok(ids)
+}
+
+fn split_nonempty_unique_refs<'a>(
+    entry_id: &str,
+    reference: &'a str,
+) -> std::result::Result<Vec<&'a str>, String> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for raw in reference.split(',') {
+        let token = raw.trim();
+        if token.is_empty() {
+            return Err(format!(
+                "entry `{entry_id}` contains an empty reference token"
+            ));
+        }
+        if !seen.insert(token) {
+            return Err(format!(
+                "entry `{entry_id}` duplicates reference token `{token}`"
+            ));
+        }
+        out.push(token);
+    }
+    if out.is_empty() {
+        return Err(format!("entry `{entry_id}` has an empty reference"));
+    }
+    Ok(out)
+}
+
+const VERIFIED_THEOREM_STATUSES: &[&str] = &[
+    "verified",
+    "verified_shared_core",
+    "verified_reference_model",
+];
+
+fn is_valid_rust_ident(segment: &str) -> bool {
+    let mut chars = segment.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
+fn load_verification_obligation_statuses(
+    repo_root: &std::path::Path,
+) -> std::result::Result<BTreeMap<String, String>, String> {
+    let verification_dir = repo_root.join("verification");
+    let entries = std::fs::read_dir(&verification_dir).map_err(|err| {
+        format!(
+            "failed to read verification directory {}: {err}",
+            verification_dir.display()
+        )
+    })?;
+    let mut theorem_files = Vec::new();
+    for entry in entries {
+        let entry = entry
+            .map_err(|err| format!("failed to enumerate {}: {err}", verification_dir.display()))?;
+        let candidate = entry.path().join("theorems.json");
+        if candidate.is_file() {
+            theorem_files.push(candidate);
+        }
+    }
+    theorem_files.sort();
+    if theorem_files.is_empty() {
+        return Err(format!(
+            "no verification/*/theorems.json files found under {}",
+            verification_dir.display()
+        ));
+    }
+    let mut statuses: BTreeMap<String, String> = BTreeMap::new();
+    for path in theorem_files {
+        let raw = std::fs::read_to_string(&path)
+            .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
+        let doc: serde_json::Value = serde_json::from_str(&raw)
+            .map_err(|err| format!("invalid JSON in {}: {err}", path.display()))?;
+        let obligations = doc
+            .get("obligations")
+            .and_then(|v| v.as_object())
+            .ok_or_else(|| format!("missing `obligations` object in {}", path.display()))?;
+        for (id, meta) in obligations {
+            let status = meta.get("status").and_then(|v| v.as_str()).ok_or_else(|| {
+                format!(
+                    "missing string `status` for obligation `{id}` in {}",
+                    path.display()
+                )
+            })?;
+            if let Some(existing) = statuses.get(id)
+                && existing != status
+            {
+                return Err(format!(
+                    "conflicting status for obligation `{id}` across theorems.json (`{existing}` vs `{status}`)"
+                ));
+            }
+            statuses.insert(id.clone(), status.to_owned());
+        }
+    }
+    Ok(statuses)
+}
+
+fn validate_entry(
+    entry: &CoverageEntry,
+    repo_root: Option<&std::path::Path>,
+    obligation_statuses: Option<&BTreeMap<String, String>>,
+) -> std::result::Result<(), String> {
+    if entry.rationale.trim().is_empty()
+        || entry.rationale.contains('\n')
+        || entry.rationale.contains('\r')
+    {
+        return Err(format!(
+            "entry `{}` must have a non-empty single-line rationale",
+            entry.id
+        ));
+    }
+    let refs = split_nonempty_unique_refs(&entry.id, &entry.reference)?;
+    match entry.disposition {
+        CoverageDisposition::Proved => {
+            for token in refs {
+                if !VALID_OBLIGATIONS.contains(&token) {
+                    return Err(format!(
+                        "entry `{}` has invalid proved obligation `{token}`",
+                        entry.id
+                    ));
+                }
+                if let Some(statuses) = obligation_statuses {
+                    let status = statuses.get(token).ok_or_else(|| {
+                        format!(
+                            "entry `{}` references proved obligation `{token}` missing from verification/*/theorems.json",
+                            entry.id
+                        )
+                    })?;
+                    if !VERIFIED_THEOREM_STATUSES.contains(&status.as_str()) {
+                        return Err(format!(
+                            "entry `{}` references proved obligation `{token}` with non-verified status `{status}`",
+                            entry.id
+                        ));
+                    }
+                }
+            }
+        }
+        CoverageDisposition::EliminatedByOptionB => {
+            for token in refs {
+                if !VALID_OPTION_B_MECHANISMS.contains(&token) {
+                    return Err(format!(
+                        "entry `{}` has invalid Option B mechanism `{token}`",
+                        entry.id
+                    ));
+                }
+            }
+        }
+        CoverageDisposition::C1Tested => {
+            for token in refs {
+                let (path_part, symbol_suffix) = match token.split_once("::") {
+                    Some((path, suffix)) => (path, Some(suffix)),
+                    None => (token, None),
+                };
+                if !(path_part.starts_with("tests/") || path_part.starts_with("crates/"))
+                    || !path_part.ends_with(".rs")
+                    || path_part.contains("..")
+                    || path_part.contains('\\')
+                    || path_part.contains(':')
+                    || path_part.chars().any(char::is_whitespace)
+                {
+                    return Err(format!(
+                        "entry `{}` has invalid c1_tested reference `{token}`",
+                        entry.id
+                    ));
+                }
+                if let Some(suffix) = symbol_suffix
+                    && (suffix.is_empty() || !suffix.split("::").all(is_valid_rust_ident))
+                {
+                    return Err(format!(
+                        "entry `{}` has malformed c1_tested symbol suffix in `{token}`",
+                        entry.id
+                    ));
+                }
+                if let Some(root) = repo_root
+                    && !root.join(path_part).is_file()
+                {
+                    return Err(format!(
+                        "entry `{}` references missing test file `{path_part}`",
+                        entry.id
+                    ));
+                }
+            }
+        }
+        CoverageDisposition::ExplicitExclusion => {
+            for token in refs {
+                if !VALID_EXCLUSION_PREMISES.contains(&token) {
+                    return Err(format!(
+                        "entry `{}` has invalid exclusion premise `{token}`",
+                        entry.id
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_bijection(
+    section: &str,
+    entries: &[CoverageEntry],
+    expected: &BTreeSet<String>,
+    repo_root: Option<&std::path::Path>,
+    obligation_statuses: Option<&BTreeMap<String, String>>,
+    summary: &mut CoverageLedgerSummary,
+) -> std::result::Result<(), String> {
+    let mut seen = BTreeSet::new();
+    for entry in entries {
+        if !seen.insert(entry.id.clone()) {
+            return Err(format!("duplicate {section} ID `{}` in ledger", entry.id));
+        }
+        if !expected.contains(&entry.id) {
+            return Err(format!("unknown {section} ID `{}` in ledger", entry.id));
+        }
+        validate_entry(entry, repo_root, obligation_statuses)?;
+        match entry.disposition {
+            CoverageDisposition::Proved => summary.proved += 1,
+            CoverageDisposition::EliminatedByOptionB => summary.eliminated_by_option_b += 1,
+            CoverageDisposition::C1Tested => summary.c1_tested += 1,
+            CoverageDisposition::ExplicitExclusion => summary.explicit_exclusion += 1,
+        }
+    }
+    for id in expected {
+        if !seen.contains(id) {
+            return Err(format!("missing {section} ID `{id}` in ledger"));
+        }
+    }
+    Ok(())
+}
+
+/// Validates `docs/coverage-ledger.json` against `catalog::ALL` and `docs/flow-path-inventory.md`.
+pub fn validate_coverage_ledger(
+    ledger_json: &str,
+    inventory_markdown: &str,
+    repo_root: Option<&std::path::Path>,
+) -> std::result::Result<CoverageLedgerSummary, String> {
+    let ledger: CoverageLedger = serde_json::from_str(ledger_json)
+        .map_err(|err| format!("invalid coverage-ledger JSON: {err}"))?;
+    if ledger.schema_version != 1 {
+        return Err(format!(
+            "unsupported coverage-ledger schema_version {}",
+            ledger.schema_version
+        ));
+    }
+    let obligation_statuses = match repo_root {
+        Some(root) => Some(load_verification_obligation_statuses(root)?),
+        None => None,
+    };
+    let expected_boundaries: BTreeSet<String> = ALL.iter().map(|b| b.id.to_owned()).collect();
+    let expected_flow_paths = extract_flow_path_inventory_ids(inventory_markdown)?;
+    let mut summary = CoverageLedgerSummary {
+        boundaries: expected_boundaries.len(),
+        flow_paths: expected_flow_paths.len(),
+        proved: 0,
+        eliminated_by_option_b: 0,
+        c1_tested: 0,
+        explicit_exclusion: 0,
+    };
+    validate_bijection(
+        "boundary",
+        &ledger.boundaries,
+        &expected_boundaries,
+        repo_root,
+        obligation_statuses.as_ref(),
+        &mut summary,
+    )?;
+    validate_bijection(
+        "flow_path",
+        &ledger.flow_paths,
+        &expected_flow_paths,
+        repo_root,
+        obligation_statuses.as_ref(),
+        &mut summary,
+    )?;
+    Ok(summary)
+}
+
+/// Reads and validates `docs/coverage-ledger.json` and `docs/flow-path-inventory.md` from disk.
+pub fn validate_coverage_ledger_files(
+    ledger_path: &std::path::Path,
+    inventory_path: &std::path::Path,
+    repo_root: Option<&std::path::Path>,
+) -> std::result::Result<CoverageLedgerSummary, String> {
+    let ledger_json = std::fs::read_to_string(ledger_path)
+        .map_err(|err| format!("failed to read {}: {err}", ledger_path.display()))?;
+    let inventory_markdown = std::fs::read_to_string(inventory_path)
+        .map_err(|err| format!("failed to read {}: {err}", inventory_path.display()))?;
+    validate_coverage_ledger(&ledger_json, &inventory_markdown, repo_root)
 }

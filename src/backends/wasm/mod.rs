@@ -163,16 +163,124 @@ pub fn compile_wasm_neutral_linked(
     approval: &boundary::Policy,
     options: &WasmEmitOptions,
 ) -> Result<WasmBundle, Diagnostic> {
-    let checked = neutral_admission::check(&linked.program, policy, profile, inputs, approval)?;
+    compile_wasm_neutral_linked_with_contract(
+        linked, policy, profile, inputs, approval, None, options,
+    )
+    .map_err(|failure| failure.diagnostic)
+}
+
+/// Runs real provider-neutral admission against `inputs` and independent operator
+/// `approval`, enforces an optional flow contract (`ContractOptions`) with
+/// fail-closed semantics, compiles a multi-file [`LinkedProgram`] into a WASM
+/// bundle (attaching `modules.json`), and verifies `AI-06` relay-table coverage
+/// when `options.per_actor_isolation` is enabled.
+pub fn compile_wasm_neutral_linked_with_contract(
+    linked: &LinkedProgram,
+    policy: &Policy,
+    profile: Profile,
+    inputs: &neutral_admission::Inputs,
+    approval: &boundary::Policy,
+    contract: Option<ContractOptions<'_>>,
+    options: &WasmEmitOptions,
+) -> Result<WasmBundle, ContractFailure> {
+    let mut checked = neutral_admission::check(&linked.program, policy, profile, inputs, approval)
+        .map_err(|diagnostic| ContractFailure {
+            diagnostic: locate_linked_diagnostic(diagnostic, linked),
+            report: None,
+        })?;
+
+    if let Some(opts) = contract {
+        let mut source_for_sites = linked.program.clone();
+        let sites =
+            crate::flow_contract::sites::collect(&mut source_for_sites).map_err(|diagnostic| {
+                ContractFailure {
+                    diagnostic: locate_linked_diagnostic(diagnostic, linked),
+                    report: None,
+                }
+            })?;
+        let target = match profile {
+            Profile::Legacy => &crate::backends::web::admission::TARGET,
+            Profile::Uix1 => &crate::backends::web::native::TARGET,
+        };
+        let reader = |binding: &crate::providers::Binding, kind: crate::ast::OperationKind| {
+            let effects = (target.document_effects)(binding, kind);
+            crate::flow_contract::lower::DocumentUse {
+                links: effects.reader_links,
+                images: effects.images,
+            }
+        };
+        let report = crate::flow_contract::analysis::analyse(
+            &crate::flow_contract::analysis::Inputs {
+                contract: opts.contract,
+                source: &checked.checked.program,
+                ir: &checked.checked.ir,
+                policy,
+                bindings: &checked.checked.deployment.operations,
+                schemas: &checked.checked.schemas,
+                sites: &sites,
+                reader: &reader,
+                asset_files: true,
+                #[cfg(feature = "release-evidence")]
+                capture: None,
+            },
+            opts.limits,
+        )
+        .map_err(|diagnostic| ContractFailure {
+            diagnostic: locate_linked_diagnostic(diagnostic, linked),
+            report: None,
+        })?;
+        if let Some(first) = report.diagnostics.first().cloned() {
+            let mut located_report = report;
+            located_report.diagnostics = located_report
+                .diagnostics
+                .into_iter()
+                .map(|diagnostic| locate_linked_diagnostic(diagnostic, linked))
+                .collect();
+            return Err(ContractFailure {
+                diagnostic: locate_linked_diagnostic(first, linked),
+                report: Some(Box::new(located_report)),
+            });
+        }
+        if report.status.is_none()
+            || report
+                .rules
+                .iter()
+                .any(|rule| rule.status != crate::flow_contract::RuleStatus::Passed)
+        {
+            return Err(ContractFailure {
+                diagnostic: locate_linked_diagnostic(
+                    Diagnostic::new(
+                        "FLOW_CONTRACT_INCOMPLETE",
+                        "flow contract analysis did not produce a passing verdict for every rule",
+                        0,
+                        0,
+                    ),
+                    linked,
+                ),
+                report: Some(Box::new(report)),
+            });
+        }
+        checked.checked.flow_contract = report;
+        checked.checked.flow_contract_identity = opts.contract.identity();
+    }
+
     let mut bundle = bundle::emit_bundle_with_provider_checked(
         Some(&checked),
         &checked.checked,
         Some(policy),
         Some(approval),
         options,
-    )?;
-    let modules_json = serde_json::to_string_pretty(&linked.manifest)
-        .map_err(|e| Diagnostic::new("WASM_MODULES", e.to_string(), 0, 0))?;
+    )
+    .map_err(|diagnostic| ContractFailure {
+        diagnostic: locate_linked_diagnostic(diagnostic, linked),
+        report: None,
+    })?;
+
+    let modules_json =
+        serde_json::to_string_pretty(&linked.manifest).map_err(|e| ContractFailure {
+            diagnostic: Diagnostic::new("WASM_MODULES", e.to_string(), 0, 0),
+            report: None,
+        })?;
     bundle.manifest.artifacts.insert(
         "modules.json".to_owned(),
         ArtifactDigest {
@@ -183,9 +291,41 @@ pub fn compile_wasm_neutral_linked(
     bundle
         .extra_text_files
         .insert("modules.json".to_owned(), modules_json);
-    bundle.manifest_json = serde_json::to_string_pretty(&bundle.manifest)
-        .map_err(|e| Diagnostic::new("WASM_MANIFEST", e.to_string(), 0, 0))?;
+    bundle.manifest_json =
+        serde_json::to_string_pretty(&bundle.manifest).map_err(|e| ContractFailure {
+            diagnostic: Diagnostic::new("WASM_MANIFEST", e.to_string(), 0, 0),
+            report: None,
+        })?;
     Ok(bundle)
+}
+
+fn locate_linked_diagnostic(mut diagnostic: Diagnostic, linked: &LinkedProgram) -> Diagnostic {
+    diagnostic = diagnostic
+        .with_fallback_span(linked.program.span)
+        .locate(&linked.program.sources);
+    let files = &linked.manifest.files;
+    for related in &mut diagnostic.related {
+        if let Some(file) = files.iter().find(|file| Some(file.id) == related.file) {
+            related.source = Some(file.path.clone());
+            if let Some(range) = related.range
+                && let Some((line, column)) = file.source.position(range.start)
+            {
+                related.line = line;
+                related.column = column;
+            }
+        }
+    }
+    if let Some(file) = files.iter().find(|file| Some(file.id) == diagnostic.file) {
+        diagnostic.source = Some(file.path.clone());
+        if let Some(range) = diagnostic.range
+            && let Some((line, column)) = file.source.position(range.start)
+        {
+            diagnostic.line = line;
+            diagnostic.column = column;
+        }
+        diagnostic.file = Some(file.id);
+    }
+    diagnostic
 }
 
 /// Checks (with optional flow contract enforcement) and compiles a multi-file
