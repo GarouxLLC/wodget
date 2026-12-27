@@ -18,10 +18,6 @@ const CAP_SSR_HTML = 2;
 const CAP_HYDRATE = 4;
 const CAP_DOC_ENGINE = 8;
 const CAP_ISOLATED_BIND = 16;
-const DOC_ENGINE_ADAPTERS = new Set([
-  'document_editor', 'editor_command', 'editor_state',
-  'document_reader', 'document_reader_v2', 'document_parse', 'document_export',
-]);
 
 function decodeUtf8Strict(bytes, label = 'response') {
   try {
