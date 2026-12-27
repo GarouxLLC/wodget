@@ -358,7 +358,15 @@ fn format_wasm_sig(params: &[u8], results: &[u8]) -> String {
     format!("({}) -> ({})", p.join(", "), r.join(", "))
 }
 
-fn eval_const_i32_expr(expr: &[u8]) -> Option<u32> {
+fn eval_const_i32_expr(
+    expr: &[u8],
+    imported_count: usize,
+    candidates: &BTreeMap<usize, Vec<u8>>,
+    depth: usize,
+) -> Option<u32> {
+    if depth > 4 {
+        return None;
+    }
     let mut cur = WasmCursor::new(expr);
     let mut stack: Vec<i32> = Vec::with_capacity(8);
     let mut steps = 0usize;
@@ -370,6 +378,17 @@ fn eval_const_i32_expr(expr: &[u8]) -> Option<u32> {
         let op = cur.read_u8().ok()?;
         match op {
             0x01 => {} // nop
+            0x10 => {
+                // call: follow trivial zero-arg () -> i32 helper thunks (depth-bounded)
+                let func_idx = cur.read_u32_leb128().ok()? as usize;
+                let callee_def = func_idx.checked_sub(imported_count)?;
+                let callee_expr = candidates.get(&callee_def)?;
+                let v = eval_const_i32_expr(callee_expr, imported_count, candidates, depth + 1)?;
+                if stack.len() >= 16 {
+                    return None;
+                }
+                stack.push(v as i32);
+            }
             0x41 => {
                 // i32.const
                 let v = cur.read_i32_leb128().ok()?;
@@ -464,6 +483,7 @@ fn parse_wasm_module(bytes: &[u8]) -> Result<ParsedWasmModule, String> {
     let mut start_func: Option<u32> = None;
     let mut saw_code_section = false;
     let mut const_i32_returns: BTreeMap<usize, u32> = BTreeMap::new();
+    let mut candidate_const_exprs: BTreeMap<usize, Vec<u8>> = BTreeMap::new();
 
     while !cur.is_empty() {
         section_count += 1;
@@ -699,9 +719,14 @@ fn parse_wasm_module(bytes: &[u8]) -> Result<ParsedWasmModule, String> {
                         ));
                     }
                     let sig = &types[type_idx as usize];
-                    if sig.params.is_empty()
-                        && sig.results.as_slice() == [WASM_VALTYPE_I32]
-                        && let Some(val) = eval_const_i32_expr(expr)
+                    if sig.params.is_empty() && sig.results.as_slice() == [WASM_VALTYPE_I32] {
+                        candidate_const_exprs.insert(def_idx, expr.to_vec());
+                    }
+                }
+                let imported_count = imported_func_types.len();
+                for (&def_idx, expr) in &candidate_const_exprs {
+                    if let Some(val) =
+                        eval_const_i32_expr(expr, imported_count, &candidate_const_exprs, 0)
                     {
                         const_i32_returns.insert(def_idx, val);
                     }

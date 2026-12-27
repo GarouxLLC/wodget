@@ -321,18 +321,25 @@ fn build_wasm_artifact(crate_rel: &str, artifact_name: &str, extra_args: &[&str]
         return bytes;
     }
 
-    let manifest_path = root.join(crate_rel).join("Cargo.toml");
+    let crate_dir = root.join(crate_rel);
+    let target_dir = if is_actor_core {
+        crate_dir.join("target").join("core-variant")
+    } else {
+        crate_dir.join("target")
+    };
     let mut cmd = ProcessCommand::new("cargo");
-    cmd.current_dir(&root)
+    cmd.current_dir(&crate_dir)
+        .env_remove("RUSTFLAGS")
+        .env_remove("CARGO_ENCODED_RUSTFLAGS")
         .args([
             "build",
             "--offline",
             "--release",
             "--target",
             wasm_target,
-            "--manifest-path",
+            "--target-dir",
         ])
-        .arg(&manifest_path)
+        .arg(&target_dir)
         .args(extra_args);
     let output = cmd.output().expect("invoke cargo build for wasm target");
     assert!(
@@ -341,9 +348,7 @@ fn build_wasm_artifact(crate_rel: &str, artifact_name: &str, extra_args: &[&str]
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    let wasm_path = env::var_os("CARGO_TARGET_DIR")
-        .map(|path| root.join(path))
-        .unwrap_or_else(|| root.join(crate_rel).join("target"))
+    let wasm_path = target_dir
         .join(wasm_target)
         .join("release")
         .join(artifact_name);
@@ -351,6 +356,34 @@ fn build_wasm_artifact(crate_rel: &str, artifact_name: &str, extra_args: &[&str]
         fs::read(&wasm_path).unwrap_or_else(|e| panic!("read {}: {e}", wasm_path.display()));
     cache.lock().unwrap().insert(key, bytes.clone());
     bytes
+}
+
+fn stage_wasm_runtime_dir() -> PathBuf {
+    static STAGED: OnceLock<PathBuf> = OnceLock::new();
+    STAGED
+        .get_or_init(|| {
+            let dir = unique_temp_dir("ssr-browser-rt");
+            let actor_core = build_wasm_artifact(
+                "crates/actor-wasm-runtime",
+                "actor_wasm_runtime.wasm",
+                &["--no-default-features"],
+            );
+            let broker =
+                build_wasm_artifact("crates/fetch-broker-wasm", "fetch_broker_wasm.wasm", &[]);
+            fs::write(dir.join("actor_wasm_runtime_core.wasm"), &actor_core)
+                .expect("stage actor_wasm_runtime_core.wasm");
+            fs::write(dir.join("fetch_broker_wasm.wasm"), &broker)
+                .expect("stage fetch_broker_wasm.wasm");
+            dir
+        })
+        .clone()
+}
+
+fn ssr_test_emit_options() -> WasmEmitOptions {
+    WasmEmitOptions {
+        runtime_dir: Some(stage_wasm_runtime_dir()),
+        ..WasmEmitOptions::default()
+    }
 }
 
 fn unique_temp_dir(label: &str) -> PathBuf {
@@ -823,7 +856,7 @@ fn real_chromium_ssr_streaming_hydration_zero_double_fetch_and_fallback() {
             actor_wasm_url: "./actor_wasm_runtime_core.wasm".to_owned(),
             broker_wasm_url: "./fetch_broker_wasm.wasm".to_owned(),
             per_actor_isolation: false,
-            ..WasmEmitOptions::default()
+            ..ssr_test_emit_options()
         },
     )
     .expect("compile E2E SSR bundle");
@@ -1264,7 +1297,7 @@ fn benchmark_ssr_streaming_vs_csr_and_classic() {
             broker_wasm_url: "./fetch_broker_wasm.wasm".to_owned(),
             enable_ssr: false,
             per_actor_isolation: false,
-            ..WasmEmitOptions::default()
+            ..ssr_test_emit_options()
         };
         let csr = wodget::wasm::emit_with_options(&checked, Some(&policy), &csr_opts).unwrap();
         let csr_app_bytes = csr.app_wir.as_deref().map_or(0, <[u8]>::len)
@@ -1278,7 +1311,7 @@ fn benchmark_ssr_streaming_vs_csr_and_classic() {
             broker_wasm_url: "./fetch_broker_wasm.wasm".to_owned(),
             enable_ssr: true,
             per_actor_isolation: false,
-            ..WasmEmitOptions::default()
+            ..ssr_test_emit_options()
         };
         let mut ssr = wodget::wasm::emit_with_options(&checked, Some(&policy), &ssr_opts).unwrap();
         let stream_swap_len = ssr
@@ -1391,7 +1424,7 @@ fn benchmark_ssr_streaming_vs_csr_and_classic() {
             broker_wasm_url: "./fetch_broker_wasm.wasm".to_owned(),
             enable_ssr: false,
             per_actor_isolation: false,
-            ..WasmEmitOptions::default()
+            ..ssr_test_emit_options()
         },
     )
     .unwrap();
@@ -1404,7 +1437,7 @@ fn benchmark_ssr_streaming_vs_csr_and_classic() {
             broker_wasm_url: "./fetch_broker_wasm.wasm".to_owned(),
             enable_ssr: true,
             per_actor_isolation: false,
-            ..WasmEmitOptions::default()
+            ..ssr_test_emit_options()
         },
     )
     .unwrap();
@@ -1787,7 +1820,7 @@ fn real_chromium_ssr_preserves_input_across_swap_skips_untouched_select_and_repl
             actor_wasm_url: "./actor_wasm_runtime_core.wasm".to_owned(),
             broker_wasm_url: "./fetch_broker_wasm.wasm".to_owned(),
             per_actor_isolation: false,
-            ..WasmEmitOptions::default()
+            ..ssr_test_emit_options()
         },
     )
     .unwrap();
@@ -1854,7 +1887,7 @@ app "Untouched Select Hydration" {
             actor_wasm_url: "./actor_wasm_runtime_core.wasm".to_owned(),
             broker_wasm_url: "./fetch_broker_wasm.wasm".to_owned(),
             per_actor_isolation: false,
-            ..WasmEmitOptions::default()
+            ..ssr_test_emit_options()
         },
     )
     .unwrap();
@@ -1938,7 +1971,7 @@ app "Concurrent Out-Of-Order Replay" {
             actor_wasm_url: "./actor_wasm_runtime_core.wasm".to_owned(),
             broker_wasm_url: "./fetch_broker_wasm.wasm".to_owned(),
             per_actor_isolation: false,
-            ..WasmEmitOptions::default()
+            ..ssr_test_emit_options()
         },
     )
     .unwrap();
@@ -2283,7 +2316,7 @@ app "Hardening Swap Controls" {
             actor_wasm_url: "./actor_wasm_runtime_core.wasm".to_owned(),
             broker_wasm_url: "./fetch_broker_wasm.wasm".to_owned(),
             per_actor_isolation: false,
-            ..WasmEmitOptions::default()
+            ..ssr_test_emit_options()
         },
     )
     .unwrap();
@@ -2356,7 +2389,7 @@ app "Hardening Range and Table" {
             actor_wasm_url: "./actor_wasm_runtime_core.wasm".to_owned(),
             broker_wasm_url: "./fetch_broker_wasm.wasm".to_owned(),
             per_actor_isolation: false,
-            ..WasmEmitOptions::default()
+            ..ssr_test_emit_options()
         },
     )
     .unwrap();
@@ -2671,7 +2704,7 @@ fn real_chromium_ssr_delayed_swap_script_and_keyed_each_radio_group() {
             actor_wasm_url: "./actor_wasm_runtime_core.wasm".to_owned(),
             broker_wasm_url: "./fetch_broker_wasm.wasm".to_owned(),
             per_actor_isolation: false,
-            ..WasmEmitOptions::default()
+            ..ssr_test_emit_options()
         },
     )
     .unwrap();
@@ -2765,7 +2798,7 @@ app "Keyed Each Radio Exclusion" {
             actor_wasm_url: "./actor_wasm_runtime_core.wasm".to_owned(),
             broker_wasm_url: "./fetch_broker_wasm.wasm".to_owned(),
             per_actor_isolation: false,
-            ..WasmEmitOptions::default()
+            ..ssr_test_emit_options()
         },
     )
     .unwrap();
@@ -3025,7 +3058,7 @@ app "QueryGatedFallback" {
             actor_wasm_url: "./actor_wasm_runtime_core.wasm".to_owned(),
             broker_wasm_url: "./fetch_broker_wasm.wasm".to_owned(),
             per_actor_isolation: false,
-            ..WasmEmitOptions::default()
+            ..ssr_test_emit_options()
         },
     )
     .expect("compile query-gated app");
@@ -3247,7 +3280,7 @@ app "Fallback Per-Control Recovery" {
             actor_wasm_url: "./actor_wasm_runtime_core.wasm".to_owned(),
             broker_wasm_url: "./fetch_broker_wasm.wasm".to_owned(),
             per_actor_isolation: false,
-            ..WasmEmitOptions::default()
+            ..ssr_test_emit_options()
         },
     )
     .expect("compile per-control fallback app");
@@ -4127,7 +4160,7 @@ app "Neutral SSR E2E" {
             actor_wasm_url: "./actor_wasm_runtime_core.wasm".to_owned(),
             broker_wasm_url: "./fetch_broker_wasm.wasm".to_owned(),
             per_actor_isolation: false,
-            ..WasmEmitOptions::default()
+            ..ssr_test_emit_options()
         },
     )
     .expect("compile multi-binding neutral SSR bundle");
@@ -5363,7 +5396,7 @@ app "Orders & Inventory {revision_tag}" {{
             actor_wasm_url: "./actor_wasm_runtime_core.wasm".to_owned(),
             broker_wasm_url: "./fetch_broker_wasm.wasm".to_owned(),
             per_actor_isolation: false,
-            ..WasmEmitOptions::default()
+            ..ssr_test_emit_options()
         },
     )
     .expect("compile Orders & Inventory neutral SSR bundle");
@@ -7256,7 +7289,7 @@ app "Orders 4-Query Benchmark" {
             actor_wasm_url: "./actor_wasm_runtime_core.wasm".to_owned(),
             broker_wasm_url: "./fetch_broker_wasm.wasm".to_owned(),
             per_actor_isolation: false,
-            ..WasmEmitOptions::default()
+            ..ssr_test_emit_options()
         },
     )
     .expect("compile CSR benchmark bundle");
@@ -7277,7 +7310,7 @@ app "Orders 4-Query Benchmark" {
             actor_wasm_url: "./actor_wasm_runtime_core.wasm".to_owned(),
             broker_wasm_url: "./fetch_broker_wasm.wasm".to_owned(),
             per_actor_isolation: false,
-            ..WasmEmitOptions::default()
+            ..ssr_test_emit_options()
         },
     )
     .expect("compile SSR benchmark bundle");

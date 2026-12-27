@@ -69,7 +69,7 @@
     "crates/wodget-ssr/src/stream.rs": "0a943261cff6cf7161bdc677383f46aa95d3643fafb18e983022577032b84bad",
     "crates/wodget-ssr/src/transport.rs": "39ba5f6c494390f4f0c19b29d3da0579c9e4b5f9091bd2ca96e7617e11d43f0e",
     "rust-toolchain.toml": "f715f440167e20fd8ea9afa0498c3d1ab80174cfcb8cbc895f106a34d907a1e1",
-    "src/backends/wasm/bundle.rs": "5e093a5270dd1f7c918e343c89a83730660a61685747071ef07f23eb07c11f41",
+    "src/backends/wasm/bundle.rs": "6b89d8ae9141f7a2521037e0ffb5f32e0ee35014681863d3a7a2d3d5eff87a99",
     "src/backends/wasm/dom_shell.rs": "aeb6ca534ed2957a12f83f351950250421acdd85af0d0bc0ba4e38e2ab7362ef",
     "src/backends/wasm/dom_shell/canvas.rs": "a71df9e2da0e15a2b011acdd3e5462bce25e2b502b18af37f7af1c9064c4104e",
     "src/backends/wasm/dom_shell/caps.rs": "2e2ebfc71fee47f68cedbb84c99e0f088c1430d9f79a9c84814de2494d7e797f",
