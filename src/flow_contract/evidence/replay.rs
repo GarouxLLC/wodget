@@ -541,8 +541,9 @@ fn rules(e: &Evidence, contract: &Contract, out: &mut Replay) -> Result<()> {
             .copied()
             .ok_or_else(|| "missing endpoint resolution".to_owned())
     };
+    let effective_restrictions = contract.effective_restrictions();
     ensure(
-        e.rules.len() == contract.edges().len() + contract.restrictions().len()
+        e.rules.len() == contract.edges().len() + effective_restrictions.len()
             && e.resolutions.len() == contract.nodes().len()
             && e.nodes.len() == contract.nodes().len(),
         "contract result shape",
@@ -634,10 +635,12 @@ fn rules(e: &Evidence, contract: &Contract, out: &mut Replay) -> Result<()> {
             _ => {} // outside initial formal application scope, still replay queries
         }
     }
-    let mut expansions: BTreeMap<&str, &RestrictionExpansion> = BTreeMap::new();
+    let mut expansions: BTreeMap<(&str, &str), &RestrictionExpansion> = BTreeMap::new();
     for exp in &e.restriction_expansions {
         ensure(
-            expansions.insert(exp.id.as_str(), exp).is_none(),
+            expansions
+                .insert((exp.id.as_str(), exp.from.as_str()), exp)
+                .is_none(),
             "duplicate restriction expansion ID",
         )?;
     }
@@ -649,13 +652,19 @@ fn rules(e: &Evidence, contract: &Contract, out: &mut Replay) -> Result<()> {
 
     enum ExpectedRule<'a> {
         Forbid(&'a crate::flow_contract::Edge),
-        AllowOnly(&'a crate::flow_contract::Restriction),
+        AllowOnly(crate::flow_contract::EffectiveRestriction<'a>),
     }
     impl<'a> ExpectedRule<'a> {
         fn id(&self) -> &'a str {
             match self {
                 Self::Forbid(edge) => &edge.id,
-                Self::AllowOnly(restriction) => &restriction.id,
+                Self::AllowOnly(restriction) => restriction.id,
+            }
+        }
+        fn from(&self) -> &'a str {
+            match self {
+                Self::Forbid(edge) => &edge.from,
+                Self::AllowOnly(restriction) => restriction.from,
             }
         }
     }
@@ -663,9 +672,18 @@ fn rules(e: &Evidence, contract: &Contract, out: &mut Replay) -> Result<()> {
         .edges()
         .iter()
         .map(ExpectedRule::Forbid)
-        .chain(contract.restrictions().iter().map(ExpectedRule::AllowOnly))
+        .chain(
+            effective_restrictions
+                .iter()
+                .copied()
+                .map(ExpectedRule::AllowOnly),
+        )
         .collect();
-    expected_rules.sort_by(|left, right| left.id().cmp(right.id()));
+    expected_rules.sort_by(|left, right| {
+        left.id()
+            .cmp(right.id())
+            .then(left.from().cmp(right.from()))
+    });
 
     let mut checked_expansions = 0usize;
     for (rule, expected) in e.rules.iter().zip(&expected_rules) {
@@ -736,7 +754,7 @@ fn rules(e: &Evidence, contract: &Contract, out: &mut Replay) -> Result<()> {
                     rule.id == expected.id
                         && rule.from == expected.from
                         && rule.to.is_empty()
-                        && rule.allow.as_deref() == Some(expected.allow.as_slice()),
+                        && rule.allow.as_deref() == Some(expected.allow),
                     "restriction rule identity",
                 )?;
                 let from = selected(&rule.from)?;
@@ -744,7 +762,7 @@ fn rules(e: &Evidence, contract: &Contract, out: &mut Replay) -> Result<()> {
                 let mut allowed_effects = BTreeSet::new();
                 let mut allowed_caps: BTreeSet<&str> = BTreeSet::new();
                 let mut explicit_effect_caps = BTreeSet::new();
-                for sink_id in &expected.allow {
+                for sink_id in expected.allow {
                     if selected(sink_id)?.unresolved.is_some() {
                         sink_unresolved = true;
                     }
@@ -752,7 +770,10 @@ fn rules(e: &Evidence, contract: &Contract, out: &mut Replay) -> Result<()> {
                         Some(Endpoint::HostEffect { effect }) => {
                             allowed_effects.insert(*effect);
                         }
-                        Some(Endpoint::CapabilityArgument { capability, .. }) => {
+                        Some(
+                            Endpoint::CapabilityArgument { capability, .. }
+                            | Endpoint::CapabilityOccurrence { capability },
+                        ) => {
                             allowed_caps.insert(capability.as_str());
                             if let Some(CapabilityEffect::Selectable { effect, .. }) =
                                 cap_map.get(capability.as_str())
@@ -766,17 +787,17 @@ fn rules(e: &Evidence, contract: &Contract, out: &mut Replay) -> Result<()> {
                 }
                 let (status, dependency) = if from.unresolved.is_some() || sink_unresolved {
                     ensure(
-                        !expansions.contains_key(expected.id.as_str()),
+                        !expansions.contains_key(&(expected.id, expected.from)),
                         "unexpected expansion for unresolved restriction",
                     )?;
                     ("unresolved", None)
                 } else {
                     let exp = expansions
-                        .get(expected.id.as_str())
+                        .get(&(expected.id, expected.from))
                         .copied()
                         .ok_or("missing allow_only restriction expansion")?;
                     ensure(
-                        exp.from == expected.from && exp.allow == expected.allow,
+                        exp.from == expected.from && exp.allow.as_slice() == expected.allow,
                         "restriction expansion identity mismatch",
                     )?;
                     checked_expansions += 1;

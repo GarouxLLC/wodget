@@ -422,7 +422,7 @@ depend on another rule's content.
 
 | Level | Values |
 | --- | --- |
-| Contract status in evidence | `not_requested` (no edges; no flow propagation is run) or `checked` (every rule passed). A contract with nodes and no edges is `not_requested`. |
+| Contract status in evidence | `not_requested` (no prohibition edges and no effective restrictions; no flow propagation is run) or `checked` (every rule passed). A contract with nodes or allow lists and no rules is `not_requested`. |
 | Rule status in the resolved record | `passed`, `violated`, `unsupported`, `unresolved`. |
 | Endpoint use | `used: false` marks an endpoint that resolves to a declaration no actor uses or to an input site or effect with no occurrence. Its rule passes and is reported as having no reachable flow. |
 

@@ -48,9 +48,9 @@ activation and provider/mount gaps.
 | Provider-neutral admission (`check_provider_inputs`) | No. Not wired at this stage |
 
 The contract is parsed by `Contract::from_boundary` (LAB-040) before the
-program is checked. A caller that supplies no contract, or a contract with no
-edges, gets the status `not_requested`: no node is resolved, no graph is
-built and no propagation runs.
+program is checked. A caller that supplies no contract, or a contract with
+neither prohibition edges nor effective restrictions, gets the status
+`not_requested`: no node is resolved, no graph is built and no propagation runs.
 
 No artifact is emitted from a contract check, and the compile commands do not
 accept a contract, so no emitted file depends on one.
@@ -1016,7 +1016,7 @@ missing from the graph.
 
 | Outcome | Report |
 | --- | --- |
-| No contract, or no edges | `not_requested` |
+| No contract, or no prohibition edges and no effective restrictions | `not_requested` |
 | Every rule passed | `checked`, with each node's `used` flag |
 | Any rule `violated`, `unsupported` or `unresolved` | The compilation fails. The failure carries the first diagnostic and a report with every rule's status and every contract diagnostic; the report has no contract status |
 | Graph, walk or propagation budget exceeded, a slice does not check, the solution does not certify, a sink lies outside the slice its source was followed in, a witness does not replay, the lowering delivered without a grant, a rule's endpoints resolved against its direction, a rule names a node the contract does not hold, or an edge, seed or sink names a node outside the graph | `FLOW_CONTRACT_INCOMPLETE`; no report. All but the budgets and the grant are defensive: a parsed contract and this lowering are not expected to produce them |

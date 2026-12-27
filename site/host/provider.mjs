@@ -288,6 +288,8 @@ function describeEndpoint(endpoint) {
       return { name: String(endpoint.capability), detail: (endpoint.port ? endpoint.port : 'result') + ' of ' + endpoint.capability + path };
     case 'capability_argument':
       return { name: String(endpoint.capability), detail: 'argument of ' + endpoint.capability + path };
+    case 'capability_occurrence':
+      return { name: String(endpoint.capability), detail: 'occurrence of ' + endpoint.capability };
     case 'host_effect':
       return { name: String(endpoint.effect), detail: 'host effect ' + endpoint.effect + path };
     default:
@@ -349,8 +351,13 @@ function describe(discovered, contractText) {
       if (!Array.isArray(contract.restrictions)) {
         return contractView(false, [hostProblem('FLOW_CONTRACT_INVALID', 'A schema_version 2 contract needs nodes, edges, and restrictions lists. Fix it in the Text view.')], [], [], []);
       }
-      if (contract.restrictions.length > 0) {
-        return contractView(false, [hostProblem('FLOW_CONTRACT_V2', 'Visual editing supports schema_version 1 forbid edges. This schema_version 2 contract uses allow_only restrictions — edit it in the Text view; Check and Run enforce all forbid and allow_only rules.')], [], [], []);
+      if (contract.allow_lists !== undefined && !Array.isArray(contract.allow_lists)) {
+        return contractView(false, [hostProblem('FLOW_CONTRACT_INVALID', 'A schema_version 2 contract allow_lists member must be an array. Fix it in the Text view.')], [], [], []);
+      }
+      const hasAllowLists = Array.isArray(contract.allow_lists) && contract.allow_lists.length > 0;
+      const hasOccurrence = contract.nodes.some((n) => n && n.endpoint && n.endpoint.kind === 'capability_occurrence');
+      if (contract.restrictions.length > 0 || hasAllowLists || hasOccurrence) {
+        return contractView(false, [hostProblem('FLOW_CONTRACT_V2', 'Visual editing supports schema_version 1 forbid edges. This schema_version 2 contract uses allow_only restrictions, allow_lists, or capability_occurrence endpoints — edit it in the Text view; Check and Run enforce all rules without dropping them.')], [], [], []);
       }
     }
   }
