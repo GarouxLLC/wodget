@@ -62,11 +62,31 @@ struct ActorCountComparison {
 }
 
 #[derive(Debug, Clone, Serialize)]
+struct InteractionValidationSummary {
+    metric_label: String,
+    warmup_clicks: usize,
+    verified_events: usize,
+    initial_writer_count: u64,
+    final_writer_count: u64,
+    final_writer_clicks: u64,
+    final_reader_count: u64,
+    final_reader_theme: String,
+    bystander_unchanged_val: String,
+    actions_delta: u64,
+    dom_commits_delta: u64,
+    state_commits_delta: u64,
+    runtime_errors: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
 struct InteractionComparison {
     workload: String,
+    metric_kind: String,
     events_per_side: usize,
-    before_commit_ms: TimeStats,
-    after_commit_ms: TimeStats,
+    before_synchronous_dispatch_to_dom_commit_ms: TimeStats,
+    after_synchronous_dispatch_to_dom_commit_ms: TimeStats,
+    before_validation: InteractionValidationSummary,
+    after_validation: InteractionValidationSummary,
     median_delta_pct: f64,
     p95_delta_pct: f64,
     before_raw_ms: Vec<f64>,
@@ -103,7 +123,7 @@ struct LifecycleBenchReport {
     chromium: String,
     before_exe: String,
     after_exe: String,
-    positive_control: PositiveControlReport,
+    positive_control: Option<PositiveControlReport>,
     actor_scaling: Vec<ActorCountComparison>,
     interaction: InteractionComparison,
     shell_sizes: Vec<ShellSizeComparison>,
@@ -522,8 +542,9 @@ impl SimpleCdp {
         self.call("Page.navigate", json!({ "url": url }))?;
         let deadline = Instant::now() + Duration::from_secs(20);
         while Instant::now() < deadline {
-            if let Ok(v) = self.eval_json("document.readyState")
-                && v.as_str() == Some("complete")
+            if let Ok(v) = self.eval_json("({ state: document.readyState, href: location.href })")
+                && v["state"].as_str() == Some("complete")
+                && v["href"].as_str() == Some(url)
             {
                 return Ok(());
             }
@@ -906,12 +927,109 @@ fn measure_actor_side(
     })
 }
 
+fn build_interaction_eval_script(events: usize, warmup: usize) -> String {
+    format!(
+        r#"(async () => {{
+          const root = document.getElementById('app');
+          const byId = (id) => root.querySelector('#' + id) || root.querySelector('[id$="-' + id + '"]');
+          const h = await window.__wodgetShell.mount(root, {{ config: './manifest.json' }});
+          const initStats = h.getStats();
+          if (!initStats || !initStats.ready || initStats.actorInstanceCount !== 3) {{
+            throw new Error('INTERACTION_VALIDATION_FAILED: mount did not reach ready state with 3 actors');
+          }}
+          const btn = byId('btn-bump');
+          const writerCountEl = byId('writer-count');
+          const writerClicksEl = byId('writer-clicks');
+          const readerCountEl = byId('reader-count');
+          const readerThemeEl = byId('reader-theme');
+          const bystanderValEl = byId('bystander-val');
+          if (!btn || !writerCountEl || !writerClicksEl || !readerCountEl || !readerThemeEl || !bystanderValEl) {{
+            throw new Error('INTERACTION_VALIDATION_FAILED: missing required #btn-bump or writer/reader/bystander elements');
+          }}
+          const initWriterCount = Number(writerCountEl.textContent.trim());
+          const initWriterClicks = Number(writerClicksEl.textContent.trim());
+          const initReaderCount = Number(readerCountEl.textContent.trim());
+          const initReaderTheme = readerThemeEl.textContent.trim();
+          const initBystander = bystanderValEl.textContent.trim();
+          if (initWriterCount !== 0 || initWriterClicks !== 0 || initReaderCount !== 0 || initReaderTheme !== 'light' || initBystander !== '0') {{
+            throw new Error(`INTERACTION_VALIDATION_FAILED: unexpected initial state writer=${{initWriterCount}}/${{initWriterClicks}} reader=${{initReaderCount}}/${{initReaderTheme}} bystander=${{initBystander}}`);
+          }}
+          // Warmup clicks with explicit state-transition verification outside timed loop.
+          for (let w = 1; w <= {warmup}; w++) {{
+            btn.click();
+            const wc = Number(writerCountEl.textContent.trim());
+            const wk = Number(writerClicksEl.textContent.trim());
+            const rc = Number(readerCountEl.textContent.trim());
+            const rt = readerThemeEl.textContent.trim();
+            const bv = bystanderValEl.textContent.trim();
+            if (wc !== w || wk !== w || rc !== w || rt !== 'dark' || bv !== initBystander) {{
+              throw new Error(`INTERACTION_VALIDATION_FAILED: warmup step ${{w}} mismatch writer=${{wc}}/${{wk}} reader=${{rc}}/${{rt}} bystander=${{bv}}`);
+            }}
+          }}
+          const preStats = h.getStats();
+          const out = [];
+          for (let i = 1; i <= {events}; i++) {{
+            const expected = {warmup} + i;
+            // Timed interval measures ONLY synchronous event dispatch through DOM commit (distinct from browser paint).
+            const t0 = performance.now();
+            btn.click();
+            const dt = performance.now() - t0;
+            // Validation executes strictly OUTSIDE the timed interval.
+            const wc = Number(writerCountEl.textContent.trim());
+            const wk = Number(writerClicksEl.textContent.trim());
+            const rc = Number(readerCountEl.textContent.trim());
+            const rt = readerThemeEl.textContent.trim();
+            const bv = bystanderValEl.textContent.trim();
+            if (wc !== expected || wk !== expected || rc !== expected || rt !== 'dark' || bv !== initBystander) {{
+              throw new Error(`INTERACTION_VALIDATION_FAILED: measured step ${{i}} expected=${{expected}} got writer=${{wc}}/${{wk}} reader=${{rc}}/${{rt}} bystander=${{bv}}`);
+            }}
+            out.push(dt);
+          }}
+          const postStats = h.getStats();
+          const actionsDelta = postStats.actionsTotal - preStats.actionsTotal;
+          const domCommitsDelta = postStats.domCommitCount - preStats.domCommitCount;
+          const stateCommitsDelta = postStats.stateCommitsTotal - preStats.stateCommitsTotal;
+          const runtimeErrors = Array.isArray(postStats.lastErrors) ? postStats.lastErrors.length : 0;
+          if (actionsDelta < {events} || domCommitsDelta < {events} || stateCommitsDelta < {events}) {{
+            throw new Error(`INTERACTION_VALIDATION_FAILED: counter regression actions=${{actionsDelta}} domCommits=${{domCommitsDelta}} stateCommits=${{stateCommitsDelta}} expected>=${{ {events} }}`);
+          }}
+          if (runtimeErrors !== 0) {{
+            throw new Error(`INTERACTION_VALIDATION_FAILED: runtime errors recorded (${{runtimeErrors}})`);
+          }}
+          const finalWriterCount = Number(writerCountEl.textContent.trim());
+          const finalWriterClicks = Number(writerClicksEl.textContent.trim());
+          const finalReaderCount = Number(readerCountEl.textContent.trim());
+          const finalReaderTheme = readerThemeEl.textContent.trim();
+          const finalBystander = bystanderValEl.textContent.trim();
+          h.unmount();
+          return {{
+            samples: out,
+            validation: {{
+              metric_label: 'synchronous_dispatch_to_dom_commit_ms (excludes browser paint/presentation)',
+              warmup_clicks: {warmup},
+              verified_events: out.length,
+              initial_writer_count: initWriterCount,
+              final_writer_count: finalWriterCount,
+              final_writer_clicks: finalWriterClicks,
+              final_reader_count: finalReaderCount,
+              final_reader_theme: finalReaderTheme,
+              bystander_unchanged_val: finalBystander,
+              actions_delta: actionsDelta,
+              dom_commits_delta: domCommitsDelta,
+              state_commits_delta: stateCommitsDelta,
+              runtime_errors: runtimeErrors,
+            }},
+          }};
+        }})()"#
+    )
+}
+
 fn measure_interaction_side(
     chrome_bin: &Path,
     bundle_dir: &Path,
     label: &str,
     events: usize,
-) -> Result<Vec<f64>, String> {
+) -> Result<(Vec<f64>, InteractionValidationSummary), String> {
     let mut pages = BTreeMap::new();
     pages.insert("/bench.html".to_owned(), BENCH_PAGE_HTML.to_owned());
     let server = KeepAliveServer::spawn(bundle_dir, pages);
@@ -919,30 +1037,106 @@ fn measure_interaction_side(
     cdp.navigate_and_wait(&server.url("/bench.html"))?;
     wait_ready(&mut cdp)?;
 
-    let samples = cdp.eval_promise(&format!(
-        r#"(async () => {{
-          const root = document.getElementById('app');
-          const h = await window.__wodgetShell.mount(root, {{ config: './manifest.json' }});
-          const btn = root.querySelector('button');
-          // Warmup 5 clicks
-          for (let i = 0; i < 5; i++) btn.click();
-          const out = [];
-          for (let i = 0; i < {events}; i++) {{
-            const t0 = performance.now();
-            btn.click();
-            out.push(performance.now() - t0);
-          }}
-          h.unmount();
-          return out;
-        }})()"#
-    ))?;
-    Ok(samples
+    let res = cdp.eval_promise(&build_interaction_eval_script(events, 5))?;
+    let samples: Vec<f64> = res["samples"]
         .as_array()
         .cloned()
         .unwrap_or_default()
         .into_iter()
         .filter_map(|v| v.as_f64())
-        .collect())
+        .collect();
+    if samples.len() != events {
+        return Err(format!(
+            "INTERACTION_VALIDATION_FAILED: expected {events} samples, got {}",
+            samples.len()
+        ));
+    }
+    let v = &res["validation"];
+    let summary = InteractionValidationSummary {
+        metric_label: v["metric_label"].as_str().unwrap_or("").to_owned(),
+        warmup_clicks: v["warmup_clicks"].as_u64().unwrap_or(0) as usize,
+        verified_events: v["verified_events"].as_u64().unwrap_or(0) as usize,
+        initial_writer_count: v["initial_writer_count"].as_u64().unwrap_or(0),
+        final_writer_count: v["final_writer_count"].as_u64().unwrap_or(0),
+        final_writer_clicks: v["final_writer_clicks"].as_u64().unwrap_or(0),
+        final_reader_count: v["final_reader_count"].as_u64().unwrap_or(0),
+        final_reader_theme: v["final_reader_theme"].as_str().unwrap_or("").to_owned(),
+        bystander_unchanged_val: v["bystander_unchanged_val"]
+            .as_str()
+            .unwrap_or("")
+            .to_owned(),
+        actions_delta: v["actions_delta"].as_u64().unwrap_or(0),
+        dom_commits_delta: v["dom_commits_delta"].as_u64().unwrap_or(0),
+        state_commits_delta: v["state_commits_delta"].as_u64().unwrap_or(0),
+        runtime_errors: v["runtime_errors"].as_u64().unwrap_or(0) as usize,
+    };
+    Ok((samples, summary))
+}
+
+fn verify_interaction_negative_controls(chrome_bin: &Path) -> Result<(), String> {
+    // Negative controls proving that (1) missing #btn-bump and (2) an ineffective
+    // button click that does not advance DOM state MUST fail the benchmark validator.
+    let make_page = |body_js: &str| {
+        format!(
+            r#"<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Interaction Negative Control</title></head>
+<body>
+<div id="app"></div>
+<script>
+window.__wodgetReady = true;
+window.__wodgetShell = {{
+  mount: async (root) => {{
+    {body_js}
+    return {{
+      unmount() {{}},
+      getStats: () => ({{ ready: true, actorInstanceCount: 3, actionsTotal: 100, domCommitCount: 100, stateCommitsTotal: 100, lastErrors: [] }}),
+    }};
+  }},
+}};
+</script>
+</body>
+</html>"#
+        )
+    };
+    let missing_btn_page = make_page(
+        "root.innerHTML = '<span id=\"writer-count\">0</span><span id=\"writer-clicks\">0</span><span id=\"reader-count\">0</span><span id=\"reader-theme\">light</span><span id=\"bystander-val\">0</span>';",
+    );
+    let noop_click_page = make_page(
+        "root.innerHTML = '<button id=\"btn-bump\">Noop</button><span id=\"writer-count\">0</span><span id=\"writer-clicks\">0</span><span id=\"reader-count\">0</span><span id=\"reader-theme\">light</span><span id=\"bystander-val\">0</span>';",
+    );
+
+    let tmp = std::env::temp_dir().join(format!("wodget-inter-neg-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+    let mut pages = BTreeMap::new();
+    pages.insert("/missing.html".to_owned(), missing_btn_page);
+    pages.insert("/noop.html".to_owned(), noop_click_page);
+    let server = KeepAliveServer::spawn(&tmp, pages);
+    let mut cdp = SimpleCdp::launch(chrome_bin, "inter-neg-ctrl")?;
+
+    let script = build_interaction_eval_script(5, 2);
+
+    cdp.navigate_and_wait(&server.url("/missing.html"))?;
+    wait_ready(&mut cdp)?;
+    let missing_err = cdp
+        .eval_promise(&script)
+        .expect_err("missing #btn-bump MUST fail interaction validator");
+    if !missing_err.contains("INTERACTION_VALIDATION_FAILED") {
+        return Err(format!("unexpected missing-button error: {missing_err}"));
+    }
+
+    cdp.navigate_and_wait(&server.url("/noop.html"))?;
+    wait_ready(&mut cdp)?;
+    let noop_err = cdp
+        .eval_promise(&script)
+        .expect_err("no-op click MUST fail interaction validator");
+    if !noop_err.contains("INTERACTION_VALIDATION_FAILED") {
+        return Err(format!("unexpected no-op click error: {noop_err}"));
+    }
+
+    let _ = fs::remove_dir_all(&tmp);
+    Ok(())
 }
 
 pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
@@ -955,10 +1149,14 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut runs = 20usize;
     let mut compiler_runs = 15usize;
     let mut interaction_events = 50usize;
+    let mut sanity_only = false;
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--sanity-only" => {
+                sanity_only = true;
+            }
             "--repo" => {
                 i += 1;
                 repo_root = PathBuf::from(&args[i]);
@@ -1026,9 +1224,10 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     fs::create_dir_all(&stage_dir)?;
     fs::create_dir_all(&bundles_dir)?;
 
-    // Generate 1, 8, 32, 64 sparse actor workloads + browser_interactive_3a
+    // Generate sparse actor workloads (64 only in --sanity-only mode, or 1/8/32/64) + browser_interactive_3a
+    let actor_counts: &[usize] = if sanity_only { &[64] } else { &[1, 8, 32, 64] };
     let mut sparse_wls = BTreeMap::new();
-    for n in [1usize, 8, 32, 64] {
+    for &n in actor_counts {
         let wl = generate_actor_sweep_sparse(&stage_dir.join(format!("sparse_{n}")), n)?;
         compile_with_cli(
             &before_exe,
@@ -1075,25 +1274,30 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         None,
     )?;
 
-    // 1. Pre-fix positive control (64-actor retained handle -> OOM on mount #2 -> drop + GC -> recovery)
-    eprintln!("[lifecycle-bench] Running pre-fix positive control on sweep_sparse_64a...");
-    let positive_control = run_positive_control(
-        &chrome_bin,
-        &before_exe,
-        &bundles_dir.join("before_sparse_64"),
-    )?;
-    eprintln!(
-        "[lifecycle-bench] Positive control: after_m1_gc_mem={} mount2_failed={} at_fail_mem={} after_drop_mem={} mount3_ok={}",
-        positive_control.after_mount1_unmount_gc_live_memories,
-        positive_control.mount2_failed,
-        positive_control.mount2_failure_live_memories,
-        positive_control.after_drop_and_gc_live_memories,
-        positive_control.mount3_after_drop_succeeded
-    );
+    // 1. Pre-fix positive control (skipped in --sanity-only mode when comparing against 14faacd)
+    let positive_control = if sanity_only {
+        None
+    } else {
+        eprintln!("[lifecycle-bench] Running pre-fix positive control on sweep_sparse_64a...");
+        let pc = run_positive_control(
+            &chrome_bin,
+            &before_exe,
+            &bundles_dir.join("before_sparse_64"),
+        )?;
+        eprintln!(
+            "[lifecycle-bench] Positive control: after_m1_gc_mem={} mount2_failed={} at_fail_mem={} after_drop_mem={} mount3_ok={}",
+            pc.after_mount1_unmount_gc_live_memories,
+            pc.mount2_failed,
+            pc.mount2_failure_live_memories,
+            pc.after_drop_and_gc_live_memories,
+            pc.mount3_after_drop_succeeded
+        );
+        Some(pc)
+    };
 
-    // 2. 1, 8, 32, 64 isolated actors before vs after
+    // 2. Isolated actor startup/teardown/memory before vs after
     let mut actor_scaling = Vec::new();
-    for n in [1usize, 8, 32, 64] {
+    for &n in actor_counts {
         eprintln!(
             "[lifecycle-bench] Measuring {n}-actor isolated startup/teardown/memory (n={runs})..."
         );
@@ -1102,7 +1306,7 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             &bundles_dir.join(format!("before_sparse_{n}")),
             &format!("b{n}"),
             runs,
-            false,
+            sanity_only,
         )?;
         let after = measure_actor_side(
             &chrome_bin,
@@ -1134,17 +1338,21 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    // 3. Interaction / rendering latency (browser_interactive_3a)
+    // 3. Validated synchronous dispatch-to-DOM-commit interaction latency (browser_interactive_3a)
     eprintln!(
-        "[lifecycle-bench] Measuring interaction/render latency (events={interaction_events})..."
+        "[lifecycle-bench] Verifying interaction negative controls (missing #btn-bump & no-op click)..."
     );
-    let before_inter = measure_interaction_side(
+    verify_interaction_negative_controls(&chrome_bin)?;
+    eprintln!(
+        "[lifecycle-bench] Measuring validated interaction dispatch-to-DOM-commit latency (events={interaction_events})..."
+    );
+    let (before_inter, before_val) = measure_interaction_side(
         &chrome_bin,
         &bundles_dir.join("before_inter_3a"),
         "inter-before",
         interaction_events,
     )?;
-    let after_inter = measure_interaction_side(
+    let (after_inter, after_val) = measure_interaction_side(
         &chrome_bin,
         &bundles_dir.join("after_inter_3a"),
         "inter-after",
@@ -1154,11 +1362,16 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let a_is = summarize_times(&after_inter);
     let interaction = InteractionComparison {
         workload: "browser_interactive_3a".to_owned(),
+        metric_kind:
+            "synchronous_dispatch_to_dom_commit_ms (distinct from browser paint/presentation)"
+                .to_owned(),
         events_per_side: interaction_events,
         median_delta_pct: round3(pct_delta(a_is.median_ms, b_is.median_ms)),
         p95_delta_pct: round3(pct_delta(a_is.p95_ms, b_is.p95_ms)),
-        before_commit_ms: b_is,
-        after_commit_ms: a_is,
+        before_synchronous_dispatch_to_dom_commit_ms: b_is,
+        after_synchronous_dispatch_to_dom_commit_ms: a_is,
+        before_validation: before_val,
+        after_validation: after_val,
         before_raw_ms: before_inter,
         after_raw_ms: after_inter,
     };
@@ -1252,90 +1465,92 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    // 5. Representative compiler wall time & peak RSS (interleaved before/after CLI runs)
+    // 5. Representative compiler wall time & peak RSS (skipped in --sanity-only mode)
     let mut compiler = Vec::new();
     let sparse64 = sparse_wls.get(&64).unwrap();
-    for (label, src, pol) in [
-        (
-            "crm-board",
-            repo_root.join("examples/crm-board/app.wodget"),
-            repo_root.join("examples/crm-board/policy.json"),
-        ),
-        (
-            "sweep_sparse_64a",
-            sparse64.source.clone(),
-            sparse64.policy.clone(),
-        ),
-    ] {
-        eprintln!(
-            "[lifecycle-bench] Measuring compiler wall time & peak RSS for {label} (n={compiler_runs})..."
-        );
-        let mut bt = Vec::with_capacity(compiler_runs);
-        let mut brss = Vec::with_capacity(compiler_runs);
-        let mut bpf = Vec::with_capacity(compiler_runs);
-        let mut at = Vec::with_capacity(compiler_runs);
-        let mut arss = Vec::with_capacity(compiler_runs);
-        let mut apf = Vec::with_capacity(compiler_runs);
-        for it in 0..(compiler_runs + 2) {
-            let db = bundles_dir.join(format!("cmp_b_{label}"));
-            let da = bundles_dir.join(format!("cmp_a_{label}"));
-            let _ = fs::remove_dir_all(&db);
-            let _ = fs::remove_dir_all(&da);
-            let ab = vec![
-                "compile-wasm".to_owned(),
-                format!("--runtime-dir={}", rt_dir.display()),
-                src.to_string_lossy().into_owned(),
-                pol.to_string_lossy().into_owned(),
-                db.to_string_lossy().into_owned(),
-            ];
-            let aa = vec![
-                "compile-wasm".to_owned(),
-                format!("--runtime-dir={}", rt_dir.display()),
-                src.to_string_lossy().into_owned(),
-                pol.to_string_lossy().into_owned(),
-                da.to_string_lossy().into_owned(),
-            ];
-            let (rb, ra) = if it % 2 == 0 {
-                (
-                    run_measured(&before_exe, &ab, Some(&repo_root))?,
-                    run_measured(&after_exe, &aa, Some(&repo_root))?,
-                )
-            } else {
-                let ra = run_measured(&after_exe, &aa, Some(&repo_root))?;
-                let rb = run_measured(&before_exe, &ab, Some(&repo_root))?;
-                (rb, ra)
-            };
-            if rb.exit_code != 0 || ra.exit_code != 0 {
-                return Err(format!("compiler bench failed for {label}").into());
+    if !sanity_only {
+        for (label, src, pol) in [
+            (
+                "crm-board",
+                repo_root.join("examples/crm-board/app.wodget"),
+                repo_root.join("examples/crm-board/policy.json"),
+            ),
+            (
+                "sweep_sparse_64a",
+                sparse64.source.clone(),
+                sparse64.policy.clone(),
+            ),
+        ] {
+            eprintln!(
+                "[lifecycle-bench] Measuring compiler wall time & peak RSS for {label} (n={compiler_runs})..."
+            );
+            let mut bt = Vec::with_capacity(compiler_runs);
+            let mut brss = Vec::with_capacity(compiler_runs);
+            let mut bpf = Vec::with_capacity(compiler_runs);
+            let mut at = Vec::with_capacity(compiler_runs);
+            let mut arss = Vec::with_capacity(compiler_runs);
+            let mut apf = Vec::with_capacity(compiler_runs);
+            for it in 0..(compiler_runs + 2) {
+                let db = bundles_dir.join(format!("cmp_b_{label}"));
+                let da = bundles_dir.join(format!("cmp_a_{label}"));
+                let _ = fs::remove_dir_all(&db);
+                let _ = fs::remove_dir_all(&da);
+                let ab = vec![
+                    "compile-wasm".to_owned(),
+                    format!("--runtime-dir={}", rt_dir.display()),
+                    src.to_string_lossy().into_owned(),
+                    pol.to_string_lossy().into_owned(),
+                    db.to_string_lossy().into_owned(),
+                ];
+                let aa = vec![
+                    "compile-wasm".to_owned(),
+                    format!("--runtime-dir={}", rt_dir.display()),
+                    src.to_string_lossy().into_owned(),
+                    pol.to_string_lossy().into_owned(),
+                    da.to_string_lossy().into_owned(),
+                ];
+                let (rb, ra) = if it % 2 == 0 {
+                    (
+                        run_measured(&before_exe, &ab, Some(&repo_root))?,
+                        run_measured(&after_exe, &aa, Some(&repo_root))?,
+                    )
+                } else {
+                    let ra = run_measured(&after_exe, &aa, Some(&repo_root))?;
+                    let rb = run_measured(&before_exe, &ab, Some(&repo_root))?;
+                    (rb, ra)
+                };
+                if rb.exit_code != 0 || ra.exit_code != 0 {
+                    return Err(format!("compiler bench failed for {label}").into());
+                }
+                if it >= 2 {
+                    bt.push(rb.wall_ms);
+                    brss.push(rb.peak_working_set_bytes);
+                    bpf.push(rb.peak_pagefile_bytes);
+                    at.push(ra.wall_ms);
+                    arss.push(ra.peak_working_set_bytes);
+                    apf.push(ra.peak_pagefile_bytes);
+                }
             }
-            if it >= 2 {
-                bt.push(rb.wall_ms);
-                brss.push(rb.peak_working_set_bytes);
-                bpf.push(rb.peak_pagefile_bytes);
-                at.push(ra.wall_ms);
-                arss.push(ra.peak_working_set_bytes);
-                apf.push(ra.peak_pagefile_bytes);
-            }
+            let bw = summarize_times(&bt);
+            let aw = summarize_times(&at);
+            let bm = summarize_memory(&brss, &bpf);
+            let am = summarize_memory(&arss, &apf);
+            compiler.push(CompilerComparison {
+                workload: label.to_owned(),
+                samples: compiler_runs,
+                wall_median_delta_pct: round3(pct_delta(aw.median_ms, bw.median_ms)),
+                rss_median_delta_pct: round3(pct_delta(
+                    am.peak_working_set_median_mib,
+                    bm.peak_working_set_median_mib,
+                )),
+                before_wall_ms: bw,
+                after_wall_ms: aw,
+                before_memory: bm,
+                after_memory: am,
+                before_raw_wall_ms: bt,
+                after_raw_wall_ms: at,
+            });
         }
-        let bw = summarize_times(&bt);
-        let aw = summarize_times(&at);
-        let bm = summarize_memory(&brss, &bpf);
-        let am = summarize_memory(&arss, &apf);
-        compiler.push(CompilerComparison {
-            workload: label.to_owned(),
-            samples: compiler_runs,
-            wall_median_delta_pct: round3(pct_delta(aw.median_ms, bw.median_ms)),
-            rss_median_delta_pct: round3(pct_delta(
-                am.peak_working_set_median_mib,
-                bm.peak_working_set_median_mib,
-            )),
-            before_wall_ms: bw,
-            after_wall_ms: aw,
-            before_memory: bm,
-            after_memory: am,
-            before_raw_wall_ms: bt,
-            after_raw_wall_ms: at,
-        });
     }
 
     let report = LifecycleBenchReport {
@@ -1356,4 +1571,39 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     eprintln!("[lifecycle-bench] Wrote report to {}", out_json.display());
     let _ = fs::remove_dir_all(&work_dir);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interaction_eval_script_targets_btn_bump_and_validates_state_outside_timer() {
+        let script = build_interaction_eval_script(25, 5);
+        assert!(script.contains("byId('btn-bump')"));
+        assert!(script.contains("byId('writer-count')"));
+        assert!(script.contains("byId('writer-clicks')"));
+        assert!(script.contains("byId('reader-count')"));
+        assert!(script.contains("byId('reader-theme')"));
+        assert!(script.contains("byId('bystander-val')"));
+        assert!(script.contains("INTERACTION_VALIDATION_FAILED"));
+        let t0_pos = script.find("const t0 = performance.now();").unwrap();
+        let dt_pos = script.find("const dt = performance.now() - t0;").unwrap();
+        let timed_slice = &script[t0_pos..dt_pos];
+        assert!(
+            timed_slice.contains("btn.click()")
+                && !timed_slice.contains("writerCountEl.textContent"),
+            "state/DOM validation must execute strictly outside the timed interval"
+        );
+    }
+
+    #[test]
+    fn interaction_negative_controls_reject_missing_button_and_noop_click_in_chromium() {
+        let Some(chrome) = find_chromium() else {
+            eprintln!("skipping chromium negative control: Chromium binary not found");
+            return;
+        };
+        verify_interaction_negative_controls(&chrome)
+            .expect("missing #btn-bump and no-op click must both fail interaction validator");
+    }
 }

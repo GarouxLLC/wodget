@@ -1347,27 +1347,25 @@ pub(super) const MOUNT_OPEN_ACTORS_LEGACY: &str = r#"  const declaredIsolation =
   {
     const requestedActorCount = declaredIsolation === 'not_applicable' ? 0 : 1;
     let instantiatedActors = 0;
-    let partialActorEx = null;
-    let partialBrokerEx = null;
     const disposePartialLegacy = () => {
       mountAborted = true;
-      if (partialActorEx && typeof partialActorEx.actor_dispose === 'function') {
-        try { partialActorEx.actor_dispose(); } catch {}
+      const aEx = actorEx;
+      actorEx = null;
+      aMem = null;
+      if (aEx && typeof aEx.actor_dispose === 'function') {
+        try { aEx.actor_dispose(); } catch {}
       }
-      partialActorEx = null;
-      if (partialBrokerEx && typeof partialBrokerEx.broker_step === 'function') {
+      const bEx = brokerEx;
+      brokerEx = null;
+      bMem = null;
+      if (bEx && typeof bEx.broker_step === 'function') {
         try {
           const dw = new BW(16);
           dw.owner({ k: 0 });
           dw.u8(7);
-          callWasm(partialBrokerEx, 'broker', 'broker_step', dw.out());
+          callWasm(bEx, 'broker', 'broker_step', dw.out());
         } catch {}
       }
-      partialBrokerEx = null;
-      actorEx = null;
-      aMem = null;
-      brokerEx = null;
-      bMem = null;
       actorLoaded = null;
       brokerLoaded = null;
       wirBytes = null;
@@ -1395,10 +1393,9 @@ pub(super) const MOUNT_OPEN_ACTORS_LEGACY: &str = r#"  const declaredIsolation =
         return null;
       }
       instantiatedActors = 1;
-      partialActorEx = ex;
       actorEx = ex;
       aMem = ex ? ex.memory : null;
-      return ex;
+      return null;
     };
     const instBroker = async () => {
       if (mountAborted) return null;
@@ -1420,12 +1417,11 @@ pub(super) const MOUNT_OPEN_ACTORS_LEGACY: &str = r#"  const declaredIsolation =
         }
         return null;
       }
-      partialBrokerEx = ex;
       brokerEx = ex;
       bMem = ex ? ex.memory : null;
-      return ex;
+      return null;
     };
-    const settled = await Promise.allSettled([instActor(), instBroker()]);
+    let settled = await Promise.allSettled([instActor(), instBroker()]);
     let firstReject = null;
     for (const s of settled) {
       if (s.status === 'rejected') {
@@ -1436,6 +1432,7 @@ pub(super) const MOUNT_OPEN_ACTORS_LEGACY: &str = r#"  const declaredIsolation =
         if (firstReject === null) firstReject = s.reason;
       }
     }
+    settled = null;
     if (firstReject !== null) throw firstReject;
   }
   validateBrokerInstanceExports(brokerEx, declaredIsolation != null);
@@ -2003,47 +2000,47 @@ pub(super) const MOUNT_OPEN_ACTORS_PER_ACTOR: &str = r#"  const declaredIsolatio
       ? actorSlots.length
       : (declaredIsolation === 'not_applicable' ? 0 : 1);
     let instantiatedActors = 0;
-    const partialActorExports = [];
-    let partialBrokerEx = null;
     const disposePartialPerActor = () => {
       mountAborted = true;
-      for (let i = 0; i < partialActorExports.length; i++) {
-        const ex = partialActorExports[i];
+      if (isPerActor) {
+        for (let i = 0; i < actorSlots.length; i++) {
+          const slot = actorSlots[i];
+          if (!slot) continue;
+          const ex = slot.ex;
+          slot.ex = null;
+          slot.mem = null;
+          slot.mod = null;
+          slot.wirBytes = null;
+          slot.nodes.clear();
+          slot.listeners.clear();
+          slot.hostViews.clear();
+          slot.localToShellEffect.clear();
+          if (ex && typeof ex.actor_dispose === 'function') {
+            try { ex.actor_dispose(); } catch {}
+          }
+        }
+        actorSlots.length = 0;
+        actorEx = null;
+        aMem = null;
+      } else {
+        const ex = actorEx;
+        actorEx = null;
+        aMem = null;
         if (ex && typeof ex.actor_dispose === 'function') {
           try { ex.actor_dispose(); } catch {}
         }
-        partialActorExports[i] = null;
       }
-      partialActorExports.length = 0;
-      if (partialBrokerEx && typeof partialBrokerEx.broker_step === 'function') {
+      const bEx = brokerEx;
+      brokerEx = null;
+      bMem = null;
+      if (bEx && typeof bEx.broker_step === 'function') {
         try {
           const dw = new BW(16);
           dw.owner({ k: 0 });
           dw.u8(7);
-          callWasm(partialBrokerEx, 'broker', 'broker_step', dw.out());
+          callWasm(bEx, 'broker', 'broker_step', dw.out());
         } catch {}
       }
-      partialBrokerEx = null;
-      for (let i = 0; i < actorSlots.length; i++) {
-        const slot = actorSlots[i];
-        if (!slot) continue;
-        if (slot.ex && typeof slot.ex.actor_dispose === 'function') {
-          try { slot.ex.actor_dispose(); } catch {}
-        }
-        slot.ex = null;
-        slot.mem = null;
-        slot.mod = null;
-        slot.wirBytes = null;
-        slot.nodes.clear();
-        slot.listeners.clear();
-        slot.hostViews.clear();
-        slot.localToShellEffect.clear();
-      }
-      actorSlots.length = 0;
-      actorEx = null;
-      aMem = null;
-      brokerEx = null;
-      bMem = null;
       actorLoaded = null;
       brokerLoaded = null;
       wirBytes = null;
@@ -2075,10 +2072,9 @@ pub(super) const MOUNT_OPEN_ACTORS_PER_ACTOR: &str = r#"  const declaredIsolatio
         }
         return null;
       }
-      partialBrokerEx = ex;
       brokerEx = ex;
       bMem = ex ? ex.memory : null;
-      return ex;
+      return null;
     };
     if (isPerActor) {
       const instConcurrency = (
@@ -2104,10 +2100,9 @@ pub(super) const MOUNT_OPEN_ACTORS_PER_ACTOR: &str = r#"  const declaredIsolatio
         instantiatedActors += 1;
         slot.ex = ex;
         slot.mem = ex ? ex.memory : null;
-        if (ex) partialActorExports.push(ex);
-        return ex;
+        return null;
       };
-      const settled = await Promise.allSettled([
+      let settled = await Promise.allSettled([
         runBoundedWork(actorSlots, instConcurrency, instSlot),
         instBroker(),
       ]);
@@ -2121,6 +2116,7 @@ pub(super) const MOUNT_OPEN_ACTORS_PER_ACTOR: &str = r#"  const declaredIsolatio
           if (firstReject === null) firstReject = s.reason;
         }
       }
+      settled = null;
       if (firstReject !== null) throw firstReject;
       const hasLegacyRelays = Boolean(
         config.relays
@@ -2180,10 +2176,9 @@ pub(super) const MOUNT_OPEN_ACTORS_PER_ACTOR: &str = r#"  const declaredIsolatio
         instantiatedActors = 1;
         actorEx = ex;
         aMem = ex ? ex.memory : null;
-        if (ex) partialActorExports.push(ex);
-        return ex;
+        return null;
       };
-      const settled = await Promise.allSettled([instActor(), instBroker()]);
+      let settled = await Promise.allSettled([instActor(), instBroker()]);
       let firstReject = null;
       for (const s of settled) {
         if (s.status === 'rejected') {
@@ -2194,6 +2189,7 @@ pub(super) const MOUNT_OPEN_ACTORS_PER_ACTOR: &str = r#"  const declaredIsolatio
           if (firstReject === null) firstReject = s.reason;
         }
       }
+      settled = null;
       if (firstReject !== null) throw firstReject;
       validateBrokerInstanceExports(brokerEx, declaredIsolation != null);
       capFlags = validateActorInstanceExports(actorEx, {

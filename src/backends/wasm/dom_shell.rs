@@ -1879,6 +1879,16 @@ mod tests {
                     ),
                     "mount() must not assign an inline closure to globalThis.fetch"
                 );
+                assert!(
+                    !raw.contains("partialActorExports") && !raw.contains("partialBrokerEx"),
+                    "partial initialization must use single-owner slot/alias disposal without redundant bookkeeping"
+                );
+                if per_actor && has_hydration {
+                    assert!(
+                        raw.contains("if (slot.idx === 0 || actorEx === slot.ex)"),
+                        "resetActorSlot must clear primary actorEx/aMem aliases before awaiting replacement"
+                    );
+                }
             }
         }
     }

@@ -732,6 +732,10 @@ pub(super) const MOUNT_HYDRATE_PER_ACTOR: &str = r#"
     if (slot.ex && typeof slot.ex.actor_dispose === 'function') {
       try { slot.ex.actor_dispose(); } catch {}
     }
+    if (slot.idx === 0 || actorEx === slot.ex) {
+      actorEx = null;
+      aMem = null;
+    }
     slot.ex = null;
     slot.mem = null;
     if (stats.disposed || mountAborted || !slot.mod) return;

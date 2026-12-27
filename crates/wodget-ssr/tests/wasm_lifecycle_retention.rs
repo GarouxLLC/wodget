@@ -16,7 +16,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command as ProcessCommand, Stdio},
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, OnceLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
@@ -28,8 +28,9 @@ use wodget::{
     web::profile::Profile,
 };
 use wodget_ssr::{
-    ApiResponse, HttpApiHandler, SsrBundle, SsrHttpServerConfig, SsrPageOptions, SsrQueryOutcome,
-    SsrQueryRequest, SsrServerOptions, SsrTransport, spawn_ssr_server,
+    ApiResponse, HttpApiHandler, InProcessActorEngine, InProcessBrokerEngine, SsrBundle,
+    SsrHttpServerConfig, SsrPageOptions, SsrQueryOutcome, SsrQueryRequest, SsrRequest,
+    SsrServerOptions, SsrTransport, spawn_ssr_server, stream_page,
 };
 
 fn repo_root() -> PathBuf {
@@ -53,71 +54,114 @@ fn unique_temp_dir(label: &str) -> PathBuf {
     dir
 }
 
-type WasmArtifactKey = (String, String, Vec<String>);
+fn read_leb_u32(bytes: &[u8], pos: &mut usize) -> Option<u32> {
+    let mut result = 0u32;
+    let mut shift = 0u32;
+    while *pos < bytes.len() && shift < 35 {
+        let b = bytes[*pos];
+        *pos += 1;
+        result |= ((b & 0x7f) as u32) << shift;
+        if (b & 0x80) == 0 {
+            return Some(result);
+        }
+        shift += 7;
+    }
+    None
+}
 
-fn build_wasm_artifact(crate_rel: &str, artifact_name: &str, extra_args: &[&str]) -> Vec<u8> {
-    static CACHE: OnceLock<Mutex<BTreeMap<WasmArtifactKey, Vec<u8>>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
-    let key: WasmArtifactKey = (
-        crate_rel.to_owned(),
-        artifact_name.to_owned(),
-        extra_args.iter().map(|s| (*s).to_owned()).collect(),
+/// Inspects a compiled WebAssembly binary to extract its declared initial memory
+/// page count and exported symbol names so tests verify crate-local stack/feature
+/// configuration without trusting opaque prebuilt files.
+fn inspect_wasm_binary(bytes: &[u8]) -> (Option<u32>, Vec<String>) {
+    assert!(
+        bytes.len() >= 8 && &bytes[0..4] == b"\0asm",
+        "invalid WASM magic header"
     );
-    if let Some(cached) = cache.lock().unwrap().get(&key) {
-        return cached.clone();
+    let mut pos = 8usize;
+    let mut initial_pages = None;
+    let mut exports = Vec::new();
+    while pos < bytes.len() {
+        let sec_id = bytes[pos];
+        pos += 1;
+        let sec_len = read_leb_u32(bytes, &mut pos).expect("wasm section len") as usize;
+        let sec_end = pos + sec_len;
+        if sec_id == 5 {
+            // Memory section
+            let mut p = pos;
+            let count = read_leb_u32(bytes, &mut p).expect("memory count");
+            if count >= 1 {
+                let flags = bytes[p];
+                p += 1;
+                let init = read_leb_u32(bytes, &mut p).expect("memory initial pages");
+                let _ = flags;
+                initial_pages = Some(init);
+            }
+        } else if sec_id == 7 {
+            // Export section
+            let mut p = pos;
+            let count = read_leb_u32(bytes, &mut p).expect("export count");
+            for _ in 0..count {
+                let name_len = read_leb_u32(bytes, &mut p).expect("export name len") as usize;
+                let name = String::from_utf8_lossy(&bytes[p..p + name_len]).into_owned();
+                p += name_len;
+                let _kind = bytes[p];
+                p += 1;
+                let _idx = read_leb_u32(bytes, &mut p).expect("export index");
+                exports.push(name);
+            }
+        }
+        pos = sec_end;
     }
+    (initial_pages, exports)
+}
 
+/// Canonical locked WASM runtime build executed from the crate's own working
+/// directory so crate-local `.cargo/config.toml` stack-size rustflags
+/// (`-zstack-size=131072` for actor, `-zstack-size=65536` for broker) are
+/// always preserved. Uses separate target directories for core vs full actor
+/// variants so one can never overwrite or silently satisfy the other.
+fn build_canonical_wasm_artifact(
+    crate_rel: &str,
+    artifact_name: &str,
+    target_dir_rel: &str,
+    extra_args: &[&str],
+) -> Vec<u8> {
     let root = repo_root();
-    let is_actor_core =
-        crate_rel == "crates/actor-wasm-runtime" && extra_args.contains(&"--no-default-features");
-    let prebuilt_name = if is_actor_core {
-        "actor_wasm_runtime_core.wasm"
-    } else {
-        artifact_name
-    };
-    let prebuilt_path = root
-        .join(crate_rel)
-        .join("target")
-        .join("wasm32-wasip1")
-        .join("release")
-        .join(prebuilt_name);
-    if prebuilt_path.is_file() {
-        let bytes = fs::read(&prebuilt_path)
-            .unwrap_or_else(|e| panic!("read {}: {e}", prebuilt_path.display()));
-        cache.lock().unwrap().insert(key, bytes.clone());
-        return bytes;
-    }
-
-    let manifest_path = root.join(crate_rel).join("Cargo.toml");
+    let crate_dir = root.join(crate_rel);
+    let target_dir = root.join(target_dir_rel);
     let mut cmd = ProcessCommand::new("cargo");
-    cmd.current_dir(&root)
+    // Clear inherited RUSTFLAGS / CARGO_ENCODED_RUSTFLAGS so crate-local
+    // `.cargo/config.toml` target rustflags are always honored identically
+    // across clean checkouts and CI environments.
+    cmd.current_dir(&crate_dir)
+        .env_remove("RUSTFLAGS")
+        .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        .env("CARGO_INCREMENTAL", "0")
         .args([
             "build",
-            "--offline",
+            "--locked",
             "--release",
             "--target",
             "wasm32-wasip1",
-            "--manifest-path",
+            "--target-dir",
         ])
-        .arg(&manifest_path)
+        .arg(&target_dir)
         .args(extra_args);
-    let output = cmd.output().expect("invoke cargo build for wasm target");
+    let output = cmd
+        .output()
+        .expect("invoke canonical cargo build for wasm target");
     assert!(
         output.status.success(),
-        "failed to build {crate_rel} ({artifact_name}):\nstdout: {}\nstderr: {}",
+        "canonical WASM build failed in {} ({artifact_name}):\nstdout: {}\nstderr: {}",
+        crate_dir.display(),
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    let wasm_path = root
-        .join(crate_rel)
-        .join("target")
+    let wasm_path = target_dir
         .join("wasm32-wasip1")
         .join("release")
         .join(artifact_name);
-    let bytes =
-        fs::read(&wasm_path).unwrap_or_else(|e| panic!("read {}: {e}", wasm_path.display()));
-    cache.lock().unwrap().insert(key, bytes.clone());
-    bytes
+    fs::read(&wasm_path).unwrap_or_else(|e| panic!("read {}: {e}", wasm_path.display()))
 }
 
 fn stage_wasm_runtime_dir() -> PathBuf {
@@ -125,15 +169,73 @@ fn stage_wasm_runtime_dir() -> PathBuf {
     STAGED
         .get_or_init(|| {
             let dir = unique_temp_dir("validated-rt");
-            let actor_full =
-                build_wasm_artifact("crates/actor-wasm-runtime", "actor_wasm_runtime.wasm", &[]);
-            let actor_core = build_wasm_artifact(
+            let actor_core = build_canonical_wasm_artifact(
                 "crates/actor-wasm-runtime",
                 "actor_wasm_runtime.wasm",
+                "crates/actor-wasm-runtime/target/core-variant",
                 &["--no-default-features"],
             );
-            let broker =
-                build_wasm_artifact("crates/fetch-broker-wasm", "fetch_broker_wasm.wasm", &[]);
+            let actor_full = build_canonical_wasm_artifact(
+                "crates/actor-wasm-runtime",
+                "actor_wasm_runtime.wasm",
+                "crates/actor-wasm-runtime/target",
+                &[],
+            );
+            let broker = build_canonical_wasm_artifact(
+                "crates/fetch-broker-wasm",
+                "fetch_broker_wasm.wasm",
+                "crates/fetch-broker-wasm/target",
+                &[],
+            );
+
+            // Verify declared memory pages, exported ABI symbols, and core-vs-full
+            // feature distinction match canonical production builds.
+            let (core_pages, core_exports) = inspect_wasm_binary(&actor_core);
+            assert!(
+                matches!(core_pages, Some(p) if p <= 4),
+                "actor core declared memory pages unexpected (expected <=4, got {core_pages:?}); crate-local -zstack-size=131072 may not have applied"
+            );
+            assert!(
+                core_exports.iter().any(|e| e == "actor_bind_isolated_actor")
+                    && core_exports.iter().any(|e| e == "actor_hydrate")
+                    && core_exports.iter().any(|e| e == "actor_capabilities_flags")
+                    && core_exports.iter().any(|e| e == "actor_deliver_store_update_batch")
+                    && core_exports.iter().any(|e| e == "actor_dispose"),
+                "actor core missing required isolated/hydration ABI exports"
+            );
+
+            let (full_pages, full_exports) = inspect_wasm_binary(&actor_full);
+            assert!(
+                matches!(full_pages, Some(p) if p <= 4),
+                "actor full declared memory pages unexpected (expected <=4, got {full_pages:?})"
+            );
+            assert!(
+                full_exports.iter().any(|e| e == "actor_bind_isolated_actor")
+                    && full_exports.iter().any(|e| e == "actor_hydrate")
+                    && full_exports.iter().any(|e| e == "actor_capabilities_flags")
+                    && full_exports.iter().any(|e| e == "actor_deliver_store_update_batch")
+                    && full_exports.iter().any(|e| e == "actor_dispose"),
+                "actor full missing required isolated/hydration ABI exports"
+            );
+            assert!(
+                actor_core.len() < actor_full.len(),
+                "expected core actor runtime (--no-default-features, {} bytes) to be smaller than full doc-engine runtime ({} bytes)",
+                actor_core.len(),
+                actor_full.len()
+            );
+
+            let (broker_pages, broker_exports) = inspect_wasm_binary(&broker);
+            assert_eq!(
+                broker_pages,
+                Some(2),
+                "fetch broker declared memory pages must equal 2 (crate-local -zstack-size=65536)"
+            );
+            assert!(
+                broker_exports.iter().any(|e| e == "broker_init_relays")
+                    && broker_exports.iter().any(|e| e == "broker_route_store_write_batch"),
+                "fetch broker missing isolated relay exports"
+            );
+
             fs::write(dir.join("actor_wasm_runtime.wasm"), &actor_full)
                 .expect("stage actor_wasm_runtime.wasm");
             fs::write(dir.join("actor_wasm_runtime_core.wasm"), &actor_core)
@@ -1075,7 +1177,9 @@ app "Lifecycle Standard App" {
         <span class="alpha-echo">{#if has_value(res.data)}{value_or(res.data, PingRes { echo: 0 }).echo}{:else}loading{/if}</span>
         <button class="btn-bump" on:click={bump()}>Bump</button>
         <button class="btn-delay" on:click={delayed_tick()}>Delay</button>
-        <host capability="once" value={TimerInput { milliseconds: 40, token: timer_tok }} on:event={on_timer(event)}></host>
+        {#if timer_tok != "t0"}
+          <host capability="once" value={TimerInput { milliseconds: 40, token: timer_tok }} on:event={on_timer(event)}></host>
+        {/if}
       </div>
     }
   }
@@ -1172,28 +1276,34 @@ fn real_chromium_standard_lifecycle_and_autoboot_and_hydration() {
 (() => {
   const instRefs = [];
   const memRefs = [];
+  const trackedInstances = new WeakSet();
   const origInstantiate = WebAssembly.instantiate.bind(WebAssembly);
   window.__origInstantiate = origInstantiate;
   window.__instInterceptor = null;
-  WebAssembly.instantiate = async function(mod, imports) {
-    if (typeof window.__instInterceptor === 'function') {
-      return window.__instInterceptor(mod, imports, origInstantiate);
-    }
-    const res = await origInstantiate(mod, imports);
-    const inst = (res && res.instance) ? res.instance : res;
-    if (inst instanceof WebAssembly.Instance) {
+  function trackInstantiationResult(res) {
+    const inst = (res && res.instance instanceof WebAssembly.Instance)
+      ? res.instance
+      : (res instanceof WebAssembly.Instance ? res : null);
+    if (inst && !trackedInstances.has(inst)) {
+      trackedInstances.add(inst);
       instRefs.push(new WeakRef(inst));
       if (inst.exports && inst.exports.memory instanceof WebAssembly.Memory) {
         memRefs.push(new WeakRef(inst.exports.memory));
       }
     }
     return res;
+  }
+  WebAssembly.instantiate = async function(mod, imports) {
+    const res = typeof window.__instInterceptor === 'function'
+      ? await window.__instInterceptor(mod, imports, origInstantiate)
+      : await origInstantiate(mod, imports);
+    return trackInstantiationResult(res);
   };
   window.__countLiveWasm = () => {
     let liveInstances = 0, liveMemories = 0;
     for (const r of instRefs) if (r.deref() !== undefined) liveInstances += 1;
     for (const r of memRefs) if (r.deref() !== undefined) liveMemories += 1;
-    return { liveInstances, liveMemories, total: instRefs.length };
+    return { liveInstances, liveMemories, total: instRefs.length, totalMemories: memRefs.length };
   };
   window.__resetWasmTracker = () => { instRefs.length = 0; memRefs.length = 0; };
   window.__retained = [];
@@ -1274,23 +1384,90 @@ import('./dom-shell.mjs').then((shell) => {
         .cdp
         .eval_promise(
             r#"(async () => {
-              let lateFetchResolver = null;
-              let pingHits = 0;
-              const makeTransport = (holdFirst) => ({
+              // Track host-view setTimeout/clearTimeout registrations deterministically (timer_once
+              // uses a host-view setTimeout rather than the runtime's ordinary activeTimers map).
+              const origSetTimeout = window.setTimeout.bind(window);
+              const origClearTimeout = window.clearTimeout.bind(window);
+              const trackedTimers = new Map();
+              let hostTimerIdsForA = [];
+              let hostTimerFiredForA = 0;
+              let hostTimerCancelledForA = 0;
+              let capturingTimersForA = false;
+              let timerARegisteredResolve = null;
+              const timerARegisteredPromise = new Promise((r) => { timerARegisteredResolve = r; });
+              window.setTimeout = (fn, ms, ...rest) => {
+                if (capturingTimersForA && ms >= 35 && ms <= 60) {
+                  let wrappedId = null;
+                  const wrapped = (...cbArgs) => {
+                    hostTimerFiredForA += 1;
+                    trackedTimers.delete(wrappedId);
+                    return fn(...cbArgs);
+                  };
+                  wrappedId = origSetTimeout(wrapped, ms, ...rest);
+                  hostTimerIdsForA.push(wrappedId);
+                  trackedTimers.set(wrappedId, { pending: true });
+                  if (timerARegisteredResolve) {
+                    const r = timerARegisteredResolve;
+                    timerARegisteredResolve = null;
+                    r();
+                  }
+                  return wrappedId;
+                }
+                return origSetTimeout(fn, ms, ...rest);
+              };
+              window.clearTimeout = (id) => {
+                if (trackedTimers.has(id)) {
+                  hostTimerCancelledForA += 1;
+                  trackedTimers.delete(id);
+                }
+                return origClearTimeout(id);
+              };
+
+              let fetchAStartedResolve = null;
+              const fetchAStartedPromise = new Promise((r) => { fetchAStartedResolve = r; });
+              let fetchAStarted = false;
+              let fetchAResolved = false;
+              let lateFetchResolverA = null;
+              let fetchBCompletedResolve = null;
+              const fetchBCompletedPromise = new Promise((r) => { fetchBCompletedResolve = r; });
+              let pingHitsA = 0;
+              let pingHitsB = 0;
+
+              // Delayed transport for App A: intentionally ignores AbortSignal so we can deliver
+              // a genuinely late response AFTER App A is unmounted and App B has replaced it.
+              const transportA = {
                 fetch: async (url, init) => {
                   const u = String(url);
                   if (u.includes('/api/ping')) {
-                    pingHits += 1;
-                    if (holdFirst && !lateFetchResolver) {
-                      return await new Promise((resolve) => {
-                        lateFetchResolver = () => resolve(new Response(JSON.stringify({ echo: 999 }), {
+                    pingHitsA += 1;
+                    fetchAStarted = true;
+                    if (fetchAStartedResolve) {
+                      const r = fetchAStartedResolve;
+                      fetchAStartedResolve = null;
+                      r();
+                    }
+                    return await new Promise((resolve) => {
+                      lateFetchResolverA = () => {
+                        fetchAResolved = true;
+                        resolve(new Response(JSON.stringify({ echo: 999 }), {
                           status: 200, headers: { 'content-type': 'application/json' },
                         }));
-                      });
-                    }
-                    return new Response(JSON.stringify({ echo: pingHits }), {
+                      };
+                    });
+                  }
+                  return fetch(url, init);
+                },
+              };
+              const makeFastTransport = (echoVal, onDone = null) => ({
+                fetch: async (url, init) => {
+                  const u = String(url);
+                  if (u.includes('/api/ping')) {
+                    pingHitsB += 1;
+                    const resp = new Response(JSON.stringify({ echo: echoVal }), {
                       status: 200, headers: { 'content-type': 'application/json' },
                     });
+                    if (onDone) onDone();
+                    return resp;
                   }
                   return fetch(url, init);
                 },
@@ -1299,29 +1476,79 @@ import('./dom-shell.mjs').then((shell) => {
               const rootA = document.getElementById('root-a');
               const rootB = document.getElementById('root-b');
 
-              // Mount two independent roots.
-              const hA = await window.__wodgetShell.mount(rootA, { config: './manifest.json', transport: makeTransport(true) });
-              const hB = await window.__wodgetShell.mount(rootB, { config: './manifest.json', transport: makeTransport(false) });
+              // 1. Mount App A into #root-a (with delayed fetch + host timer_once) and independent App R into #root-b.
+              capturingTimersForA = true;
+              const hA = await window.__wodgetShell.mount(rootA, { config: './manifest.json', transport: transportA });
+              capturingTimersForA = false;
+              const hIndep = await window.__wodgetShell.mount(rootB, { config: './manifest.json', transport: makeFastTransport(77) });
 
               // Simulate older handle registered on globalThis.__WODGET_WASM__, then replaced by newer handle.
               globalThis.__WODGET_WASM__ = hA;
-              globalThis.__WODGET_WASM__ = hB;
+              globalThis.__WODGET_WASM__ = hIndep;
 
-              // Trigger pending timer + bump on rootA while fetch is still in flight.
+              // 2-3. Trigger bump + timer_once update on App A and deterministically await preconditions.
+              capturingTimersForA = true;
               rootA.querySelector('.btn-bump').click();
               rootA.querySelector('.btn-delay').click();
-              await new Promise((r) => setTimeout(r, 15));
+              capturingTimersForA = false;
+              await Promise.all([fetchAStartedPromise, timerARegisteredPromise]);
               const liveA = hA.getStats();
+              const precondA = {
+                fetchStarted: fetchAStarted,
+                fetchOutstanding: !fetchAResolved && typeof lateFetchResolverA === 'function',
+                inFlightRequests: liveA.inFlightRequests,
+                liveBrokerCalls: liveA.liveBrokerCalls,
+                timerRegisteredCount: hostTimerIdsForA.length,
+                timerPendingCount: trackedTimers.size,
+                timerNotYetFired: hostTimerFiredForA === 0,
+                actorReady: liveA.ready,
+                actionsTotal: liveA.actionsTotal,
+              };
 
-              // Unmount hA (repeatedly for idempotence).
+              // 4-6. Unmount App A while fetch and timer are still outstanding; retain disposed handle.
               hA.unmount();
               hA.unmount();
-              const globalStillHB = globalThis.__WODGET_WASM__ === hB;
+              const globalStillIndep = globalThis.__WODGET_WASM__ === hIndep;
+              const dispAImmediate = hA.getStats();
 
-              // Resolve the late fetch + wait past the 40ms timer window.
-              if (lateFetchResolver) lateFetchResolver();
-              await new Promise((r) => setTimeout(r, 70));
+              // 7-8. Immediately mount replacement App B into the SAME #root-a!
+              const hReplacementB = await window.__wodgetShell.mount(rootA, {
+                config: './manifest.json',
+                transport: makeFastTransport(42, () => {
+                  if (fetchBCompletedResolve) {
+                    const r = fetchBCompletedResolve;
+                    fetchBCompletedResolve = null;
+                    r();
+                  }
+                }),
+              });
+              await fetchBCompletedPromise;
+              // Wait until App B renders echo === "42".
+              const bReadyDl = performance.now() + 5000;
+              while (rootA.querySelector('.alpha-echo')?.textContent !== '42') {
+                if (performance.now() > bReadyDl) throw new Error('replacement App B did not settle initial fetch');
+                await new Promise((r) => origSetTimeout(r, 5));
+              }
+              const bBeforeStats = hReplacementB.getStats();
+              const bBeforeDom = {
+                ticks: rootA.querySelector('.alpha-ticks')?.textContent,
+                shared: rootA.querySelector('.alpha-shared')?.textContent,
+                echo: rootA.querySelector('.alpha-echo')?.textContent,
+                betaShared: rootA.querySelector('.beta-shared')?.textContent,
+              };
 
+              // 9-10. Deliver App A's delayed response AFTER App B mounted AND let A's original 40ms timer deadline pass!
+              lateFetchResolverA();
+              await new Promise((r) => origSetTimeout(r, 75));
+
+              // 11. Observe App B & App A after late completions.
+              const bAfterStats = hReplacementB.getStats();
+              const bAfterDom = {
+                ticks: rootA.querySelector('.alpha-ticks')?.textContent,
+                shared: rootA.querySelector('.alpha-shared')?.textContent,
+                echo: rootA.querySelector('.alpha-echo')?.textContent,
+                betaShared: rootA.querySelector('.beta-shared')?.textContent,
+              };
               const dispA1 = hA.getStats();
               // Mutate returned stats arrays to confirm detached defensive copying.
               dispA1.telemetry[0] = 777777;
@@ -1335,53 +1562,41 @@ import('./dom-shell.mjs').then((shell) => {
               const probeAmbient = hA.testAmbientAttack();
               const dispA3 = hA.getStats();
 
-              // Verify rootB is completely undisturbed by hA disposal.
+              // 12. Confirm App B remains interactive and functional, and independent #root-b is undisturbed.
+              rootA.querySelector('.btn-bump').click();
+              const bInteractiveBeta = rootA.querySelector('.beta-shared')?.textContent;
+              const bInteractiveActions = hReplacementB.getStats().actionsTotal;
               rootB.querySelector('.btn-bump').click();
               const rootBBetaText = rootB.querySelector('.beta-shared')?.textContent;
 
-              // Retain both disposed handles, then dispose hB -> should clear globalThis.__WODGET_WASM__.
-              window.__retained.push(hA, hB);
-              hB.unmount();
-              const globalAfterHBUnmount = globalThis.__WODGET_WASM__;
-
-              // Partial instantiation failure: fail the 2nd actor after 1st actor succeeds.
-              let instCalls = 0;
-              let lateConcurrentSettled = false;
-              window.__instInterceptor = async (mod, imports, orig) => {
-                instCalls += 1;
-                if (instCalls === 1) {
-                  // Slow concurrent instantiation that resolves AFTER failure!
-                  await new Promise((r) => setTimeout(r, 30));
-                  const res = await orig(mod, imports);
-                  lateConcurrentSettled = true;
-                  return res;
-                }
-                if (instCalls === 2) {
-                  throw new Error('INJECTED_PARTIAL_INIT_FAILURE');
-                }
-                return orig(mod, imports);
-              };
-              let partialErrMsg = null;
-              try {
-                await window.__wodgetShell.mount(rootA, { config: './manifest.json', transport: makeTransport(false) });
-              } catch (e) {
-                partialErrMsg = String(e && e.message || e);
-              }
-              window.__instInterceptor = null;
-              await new Promise((r) => setTimeout(r, 50));
-
-              // Clean remount on rootA after partial init failure must succeed!
-              const hA2 = await window.__wodgetShell.mount(rootA, { config: './manifest.json', transport: makeTransport(false) });
-              rootA.querySelector('.btn-bump').click();
-              const remountBeta = rootA.querySelector('.beta-shared')?.textContent;
-              window.__retained.push(hA2);
-              hA2.unmount();
+              // 13. Retain all disposed handles, unmount B and #root-b -> clearing globalThis.__WODGET_WASM__.
+              window.__retained.push(hA, hReplacementB, hIndep);
+              hReplacementB.unmount();
+              hIndep.unmount();
+              const globalAfterIndepUnmount = globalThis.__WODGET_WASM__;
+              window.setTimeout = origSetTimeout;
+              window.clearTimeout = origClearTimeout;
 
               return {
-                liveATimers: liveA.activeTimers,
-                liveAInFlight: liveA.inFlightRequests,
-                globalStillHB,
-                globalAfterHBUnmount,
+                precondA,
+                hostTimerCancelledForA,
+                hostTimerFiredForA,
+                fetchAResolved,
+                globalStillIndep,
+                globalAfterIndepUnmount,
+                bBeforeDom,
+                bAfterDom,
+                bStatsUnchangedByLateCompletions: Boolean(
+                  bAfterStats.actionsTotal === bBeforeStats.actionsTotal
+                  && bAfterStats.rendersTotal === bBeforeStats.rendersTotal
+                  && bAfterStats.stateCommitsTotal === bBeforeStats.stateCommitsTotal
+                  && bAfterStats.domCommitCount === bBeforeStats.domCommitCount
+                  && bAfterStats.brokerSteps === bBeforeStats.brokerSteps
+                  && bAfterStats.dispatches === bBeforeStats.dispatches
+                ),
+                bInteractiveBeta,
+                bInteractiveAdvanced: bInteractiveActions > bAfterStats.actionsTotal,
+                dispAUnchangedByLateFetch: dispA1.brokerSteps === dispAImmediate.brokerSteps && dispA1.actionsTotal === dispAImmediate.actionsTotal,
                 dispA1Disposed: dispA1.disposed,
                 dispA1BrokerDisposed: dispA1.brokerDisposed,
                 dispA1ActorMem: dispA1.actorMemoryBytes,
@@ -1397,22 +1612,113 @@ import('./dom-shell.mjs').then((shell) => {
                   && probeAmbient.denied && probeAmbient.brokerUs === 0
                 ),
                 rootBBetaText,
-                partialErrMsg,
-                lateConcurrentSettled,
-                remountBeta,
                 retainedCount: window.__retained.length,
               };
             })()"#,
         )
         .expect("group C part 1");
 
+    // Explicit Finding 4 precondition assertions before unmount
     assert_eq!(
-        c1["globalStillHB"],
+        c1["precondA"]["fetchStarted"],
+        json!(true),
+        "delayed fetch must have started: {c1}"
+    );
+    assert_eq!(
+        c1["precondA"]["fetchOutstanding"],
+        json!(true),
+        "delayed fetch must be outstanding at unmount: {c1}"
+    );
+    assert!(
+        c1["precondA"]["inFlightRequests"].as_u64().unwrap_or(0) >= 1,
+        "inFlightRequests precondition must be >= 1: {c1}"
+    );
+    assert!(
+        c1["precondA"]["liveBrokerCalls"].as_u64().unwrap_or(0) >= 1,
+        "liveBrokerCalls precondition must be >= 1: {c1}"
+    );
+    assert!(
+        c1["precondA"]["timerRegisteredCount"].as_u64().unwrap_or(0) >= 1,
+        "host timer_once setTimeout must be registered before unmount: {c1}"
+    );
+    assert!(
+        c1["precondA"]["timerPendingCount"].as_u64().unwrap_or(0) >= 1,
+        "host timer_once setTimeout must still be pending before unmount: {c1}"
+    );
+    assert_eq!(
+        c1["precondA"]["timerNotYetFired"],
+        json!(true),
+        "timer must not have fired before unmount: {c1}"
+    );
+    assert_eq!(
+        c1["precondA"]["actorReady"],
+        json!(true),
+        "actor A must be active: {c1}"
+    );
+    assert!(
+        c1["precondA"]["actionsTotal"].as_u64().unwrap_or(0) >= 1,
+        "{c1}"
+    );
+
+    // Verify timer was cancelled by unmount and delayed fetch was genuinely delivered after B mounted
+    assert!(
+        c1["hostTimerCancelledForA"].as_u64().unwrap_or(0) >= 1,
+        "unmount must cancel pending host timer: {c1}"
+    );
+    assert_eq!(
+        c1["hostTimerFiredForA"],
+        json!(0),
+        "cancelled timer from A must never fire: {c1}"
+    );
+    assert_eq!(
+        c1["fetchAResolved"],
+        json!(true),
+        "delayed fetch A must actually resolve after B mounted: {c1}"
+    );
+
+    // Verify replacement App B was completely unaffected by A's late response and timer deadline
+    assert_eq!(
+        c1["bBeforeDom"], c1["bAfterDom"],
+        "late completions from A must not alter replacement App B DOM: {c1}"
+    );
+    assert_eq!(
+        c1["bAfterDom"]["echo"],
+        json!("42"),
+        "App B must retain its own response (not A's 999): {c1}"
+    );
+    assert_eq!(
+        c1["bAfterDom"]["ticks"],
+        json!("0"),
+        "App B ticks must remain 0: {c1}"
+    );
+    assert_eq!(
+        c1["bStatsUnchangedByLateCompletions"],
+        json!(true),
+        "late completions from A must not increment App B counters: {c1}"
+    );
+    assert_eq!(
+        c1["bInteractiveBeta"],
+        json!("1"),
+        "App B must remain interactive: {c1}"
+    );
+    assert_eq!(
+        c1["bInteractiveAdvanced"],
+        json!(true),
+        "App B actions must advance on click: {c1}"
+    );
+    assert_eq!(
+        c1["dispAUnchangedByLateFetch"],
+        json!(true),
+        "late fetch must not mutate disposed A stats or broker: {c1}"
+    );
+
+    assert_eq!(
+        c1["globalStillIndep"],
         json!(true),
         "older handle must not clear newer global: {c1}"
     );
     assert_eq!(
-        c1["globalAfterHBUnmount"],
+        c1["globalAfterIndepUnmount"],
         json!(null),
         "unmounting current global handle must clear it: {c1}"
     );
@@ -1446,21 +1752,9 @@ import('./dom-shell.mjs').then((shell) => {
     );
     assert_eq!(c1["rootBBetaText"], json!("1"), "rootB undisturbed: {c1}");
     assert!(
-        c1["partialErrMsg"]
-            .as_str()
-            .unwrap_or("")
-            .contains("INJECTED_PARTIAL_INIT_FAILURE"),
-        "partial init error propagated: {c1}"
-    );
-    assert_eq!(
-        c1["lateConcurrentSettled"],
-        json!(true),
-        "late concurrent promise settled cleanly: {c1}"
-    );
-    assert_eq!(
-        c1["remountBeta"],
-        json!("1"),
-        "rootA reusable after partial failure: {c1}"
+        session.cdp.console_errors.is_empty(),
+        "late completions must not trigger console errors or unhandled rejections: {:?}",
+        session.cdp.console_errors
     );
 
     session.cdp.collect_garbage().expect("GC C1 #1");
@@ -2011,4 +2305,1022 @@ import('./dom-shell.mjs').then((shell) => {
 
     println!("GROUP_D_ALLOCATION_DIAGNOSTICS_PASS: {out}");
     let _ = fs::remove_dir_all(&work_dir);
+}
+
+/// Group E (Findings 1 & 3):
+/// - Verifies that intercepted/delayed WebAssembly.instantiate results flow
+///   through common WeakRef tracking (with a test-only positive control proving
+///   a deliberately retained delayed instance is detected as live!).
+/// - Covers both actor init failure while another actor is delayed AND broker
+///   init failure while actors are outstanding/delayed.
+/// - Counts `actor_dispose()` invocations by instance identity and asserts
+///   EXACTLY ONE disposal attempt per instantiated actor across: normal
+///   mount/unmount, actor partial init failure, broker init failure, actor
+///   export validation failure, throwing disposal on one actor, and shared-mode
+///   partial init failure.
+#[test]
+#[ignore = "requires real Chromium and release WASM runtimes"]
+fn real_chromium_concurrent_init_failure_tracking_and_exactly_once_disposal() {
+    let iso_dir = unique_temp_dir("group-e-iso-4a");
+    let (src4, pol4) = generate_sparse_isolated_program(4);
+    let _iso = compile_and_write_bundle(
+        &src4,
+        &pol4,
+        WasmEmitOptions {
+            per_actor_isolation: true,
+            value_profile: Some(ValueProfile::Bounded),
+            ..WasmEmitOptions::default()
+        },
+        &iso_dir,
+    );
+
+    let shared_dir = unique_temp_dir("group-e-shared");
+    let _shared = compile_and_write_bundle(
+        &src4,
+        &pol4,
+        WasmEmitOptions {
+            per_actor_isolation: false,
+            value_profile: Some(ValueProfile::Bounded),
+            ..WasmEmitOptions::default()
+        },
+        &shared_dir,
+    );
+
+    let tracker_html = r#"<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Group E Tracking & Exactly-Once Disposal</title></head>
+<body>
+<div id="app"></div>
+<script>
+(() => {
+  const instRefs = [];
+  const memRefs = [];
+  const trackedSet = new WeakSet();
+  let nextInstId = 0;
+  // Keyed by numeric id ONLY (zero strong references to Instance/Memory/exports!).
+  const actorDisposeCounts = new Map();
+  const instMeta = new Map();
+  const origInstantiate = WebAssembly.instantiate.bind(WebAssembly);
+  window.__instInterceptor = null;
+  window.__throwDisposeOnActorSeq = 0;
+  window.__actorCreatedSeq = 0;
+  window.__testOnlyLeakHolder = null;
+
+  function wrapInstance(res) {
+    const isPair = Boolean(res && res.instance instanceof WebAssembly.Instance);
+    let rawInst = isPair ? res.instance : (res instanceof WebAssembly.Instance ? res : null);
+    let customExports = null;
+    if (!rawInst && res && res.exports && res.exports.__wodgetTestRawInst instanceof WebAssembly.Instance) {
+      rawInst = res.exports.__wodgetTestRawInst;
+      delete res.exports.__wodgetTestRawInst;
+      customExports = res.exports;
+    }
+    if (!rawInst) return res;
+    if (!trackedSet.has(rawInst)) {
+      trackedSet.add(rawInst);
+      const id = ++nextInstId;
+      const isBroker = typeof rawInst.exports.broker_abi_version === 'function';
+      instRefs.push({ id, isBroker, ref: new WeakRef(rawInst) });
+      if (rawInst.exports && rawInst.exports.memory instanceof WebAssembly.Memory) {
+        memRefs.push({ id, isBroker, ref: new WeakRef(rawInst.exports.memory) });
+      }
+      instMeta.set(id, { isBroker });
+      if (!isBroker) {
+        actorDisposeCounts.set(id, 0);
+        const actorSeq = ++window.__actorCreatedSeq;
+        const shouldThrow = window.__throwDisposeOnActorSeq === actorSeq;
+        const srcExports = customExports || rawInst.exports;
+        const wrappedExports = Object.create(null);
+        for (const k of Object.keys(srcExports)) {
+          wrappedExports[k] = srcExports[k];
+        }
+        if (typeof srcExports.actor_dispose === 'function') {
+          const origDispose = srcExports.actor_dispose;
+          wrappedExports.actor_dispose = function() {
+            actorDisposeCounts.set(id, (actorDisposeCounts.get(id) || 0) + 1);
+            const rv = origDispose();
+            if (shouldThrow) {
+              throw new Error('INJECTED_ACTOR_DISPOSE_THROW');
+            }
+            return rv;
+          };
+        }
+        const instWrapper = { exports: wrappedExports };
+        return isPair ? { module: res.module, instance: instWrapper } : instWrapper;
+      }
+    }
+    return res;
+  }
+
+  WebAssembly.instantiate = async function(mod, imports) {
+    const res = typeof window.__instInterceptor === 'function'
+      ? await window.__instInterceptor(mod, imports, origInstantiate)
+      : await origInstantiate(mod, imports);
+    return wrapInstance(res);
+  };
+
+  window.__resetTracker = () => {
+    instRefs.length = 0;
+    memRefs.length = 0;
+    actorDisposeCounts.clear();
+    instMeta.clear();
+    window.__actorCreatedSeq = 0;
+    window.__throwDisposeOnActorSeq = 0;
+    window.__testOnlyLeakHolder = null;
+  };
+  window.__snapshotTracker = () => {
+    let liveInstances = 0, liveMemories = 0;
+    for (const e of instRefs) if (e.ref.deref() !== undefined) liveInstances += 1;
+    for (const e of memRefs) if (e.ref.deref() !== undefined) liveMemories += 1;
+    const disposeList = Array.from(actorDisposeCounts.entries()).map(([id, count]) => ({ id, count }));
+    return {
+      totalTrackedInstances: instRefs.length,
+      totalTrackedMemories: memRefs.length,
+      liveInstances,
+      liveMemories,
+      disposeList,
+      allDisposedExactlyOnce: disposeList.length > 0 && disposeList.every((d) => d.count === 1),
+    };
+  };
+})();
+</script>
+<script type="module">
+import('./dom-shell.mjs').then((shell) => {
+  window.__wodgetShell = shell;
+  window.__wodgetReady = true;
+}).catch((err) => { window.__wodgetLoadErr = String(err && err.stack || err); });
+</script>
+</body>
+</html>"#;
+
+    let mut iso_pages = BTreeMap::new();
+    iso_pages.insert("/e.html".to_owned(), tracker_html.to_owned());
+    let iso_server = StaticFileServer::spawn(iso_dir.clone(), iso_pages);
+
+    let mut shared_pages = BTreeMap::new();
+    shared_pages.insert("/e.html".to_owned(), tracker_html.to_owned());
+    let shared_server = StaticFileServer::spawn(shared_dir.clone(), shared_pages);
+
+    let mut session = BrowserSession::launch("group-e-tracking").expect("launch chromium");
+    session
+        .cdp
+        .navigate_and_wait(&iso_server.url("/e.html"))
+        .expect("navigate iso");
+    wait_for_shell_ready(&mut session.cdp).expect("shell ready");
+
+    // 1. Positive control for delayed-instance WeakRef tracking:
+    //    Deliberately retain the delayed successful instance in __testOnlyLeakHolder,
+    //    confirm the tracker registers it AND sees liveInstances >= 1 & liveMemories >= 1
+    //    after GC, then drop __testOnlyLeakHolder and confirm reclamation to 0/0!
+    let pos_ctrl = session
+        .cdp
+        .eval_promise(
+            r#"(async () => {
+              window.__resetTracker();
+              let actorCalls = 0;
+              let releaseDelayed = null;
+              let failureOccurredAt = 0;
+              let delayedSettledAt = 0;
+              window.__instInterceptor = async (mod, imports, orig) => {
+                const isBroker = WebAssembly.Module.exports(mod).some((e) => e.name === 'broker_abi_version');
+                if (!isBroker) {
+                  actorCalls += 1;
+                  if (actorCalls === 2) {
+                    // Delayed actor instantiation: resolves ONLY after actor #3 rejects!
+                    await new Promise((r) => { releaseDelayed = r; });
+                    const res = await orig(mod, imports);
+                    delayedSettledAt = performance.now();
+                    window.__testOnlyLeakHolder = res;
+                    return res;
+                  }
+                  if (actorCalls === 3) {
+                    failureOccurredAt = performance.now();
+                    if (releaseDelayed) setTimeout(releaseDelayed, 15);
+                    throw new Error('INJECTED_ACTOR_FAIL_POS_CTRL');
+                  }
+                }
+                return orig(mod, imports);
+              };
+              let errMsg = '';
+              try {
+                await window.__wodgetShell.mount(document.getElementById('app'), { config: './manifest.json' });
+              } catch (e) {
+                errMsg = String(e && e.message || e);
+              }
+              window.__instInterceptor = null;
+              return {
+                errMsg,
+                delayedSettledAfterFail: delayedSettledAt > failureOccurredAt && failureOccurredAt > 0,
+              };
+            })()"#,
+        )
+        .expect("positive control eval");
+    assert!(
+        pos_ctrl["errMsg"]
+            .as_str()
+            .unwrap_or("")
+            .contains("INJECTED_ACTOR_FAIL_POS_CTRL"),
+        "{pos_ctrl}"
+    );
+    assert_eq!(
+        pos_ctrl["delayedSettledAfterFail"],
+        json!(true),
+        "delayed actor must settle after failure: {pos_ctrl}"
+    );
+    session.cdp.collect_garbage().expect("GC pos ctrl #1");
+    session.cdp.collect_garbage().expect("GC pos ctrl #2");
+    let pos_leaked = session
+        .cdp
+        .eval_json("window.__snapshotTracker()")
+        .expect("snapshot positive control leaked");
+    assert!(
+        pos_leaked["liveInstances"].as_u64().unwrap_or(0) >= 1
+            && pos_leaked["liveMemories"].as_u64().unwrap_or(0) >= 1,
+        "positive control MUST detect deliberately retained delayed instance: {pos_leaked}"
+    );
+    // Drop the test-only leak holder -> now GC must reclaim it to 0/0!
+    let _ = session
+        .cdp
+        .eval_json("window.__testOnlyLeakHolder = null; true")
+        .expect("drop leak holder");
+    session.cdp.collect_garbage().expect("GC pos ctrl drop #1");
+    session.cdp.collect_garbage().expect("GC pos ctrl drop #2");
+    let pos_clean = session
+        .cdp
+        .eval_json("window.__snapshotTracker()")
+        .expect("snapshot positive control clean");
+    assert_eq!(pos_clean["liveInstances"], json!(0), "{pos_clean}");
+    assert_eq!(pos_clean["liveMemories"], json!(0), "{pos_clean}");
+    assert_eq!(
+        pos_clean["allDisposedExactlyOnce"],
+        json!(true),
+        "every instantiated actor (including delayed!) must be disposed exactly once: {pos_clean}"
+    );
+
+    // 2. Actor init failure while another actor is delayed (NO leak holder) +
+    //    verify delayed instance is tracked, disposed once, and reclaimed to 0/0!
+    let sc_actor = session
+        .cdp
+        .eval_promise(
+            r#"(async () => {
+              window.__resetTracker();
+              let actorCalls = 0;
+              let releaseDelayed = null;
+              let failed = false;
+              let delayedSettledAfterFail = false;
+              window.__instInterceptor = async (mod, imports, orig) => {
+                const isBroker = WebAssembly.Module.exports(mod).some((e) => e.name === 'broker_abi_version');
+                if (!isBroker) {
+                  actorCalls += 1;
+                  if (actorCalls === 2) {
+                    await new Promise((r) => { releaseDelayed = r; });
+                    const res = await orig(mod, imports);
+                    delayedSettledAfterFail = failed;
+                    return res;
+                  }
+                  if (actorCalls === 3) {
+                    failed = true;
+                    if (releaseDelayed) setTimeout(releaseDelayed, 15);
+                    throw new Error('INJECTED_ACTOR_INIT_CONCURRENT_FAIL');
+                  }
+                }
+                return orig(mod, imports);
+              };
+              let err = '';
+              try {
+                await window.__wodgetShell.mount(document.getElementById('app'), { config: './manifest.json' });
+              } catch (e) { err = String(e && e.message || e); }
+              window.__instInterceptor = null;
+              return { err, delayedSettledAfterFail };
+            })()"#,
+        )
+        .expect("actor concurrent fail");
+    assert!(
+        sc_actor["err"]
+            .as_str()
+            .unwrap_or("")
+            .contains("INJECTED_ACTOR_INIT_CONCURRENT_FAIL"),
+        "{sc_actor}"
+    );
+    assert_eq!(
+        sc_actor["delayedSettledAfterFail"],
+        json!(true),
+        "{sc_actor}"
+    );
+    session.cdp.collect_garbage().expect("GC actor fail #1");
+    session.cdp.collect_garbage().expect("GC actor fail #2");
+    let snap_actor = session
+        .cdp
+        .eval_json("window.__snapshotTracker()")
+        .expect("snap actor");
+    // Expected tracked: broker + actor 1 + delayed actor 2 + (possibly actor 4) >= 3, and rejected actor 3 NOT tracked.
+    assert!(
+        snap_actor["totalTrackedInstances"].as_u64().unwrap_or(0) >= 3,
+        "delayed actor must be tracked alongside broker and actor 1: {snap_actor}"
+    );
+    assert_eq!(snap_actor["liveInstances"], json!(0), "{snap_actor}");
+    assert_eq!(snap_actor["liveMemories"], json!(0), "{snap_actor}");
+    assert_eq!(
+        snap_actor["allDisposedExactlyOnce"],
+        json!(true),
+        "exactly-once actor disposal: {snap_actor}"
+    );
+
+    // 3. Broker init failure while actor instantiations are outstanding & delayed!
+    let sc_broker = session
+        .cdp
+        .eval_promise(
+            r#"(async () => {
+              window.__resetTracker();
+              let releaseActor = null;
+              let brokerFailed = false;
+              let delayedActorSettledAfterBrokerFail = false;
+              window.__instInterceptor = async (mod, imports, orig) => {
+                const isBroker = WebAssembly.Module.exports(mod).some((e) => e.name === 'broker_abi_version');
+                if (isBroker) {
+                  await new Promise((r) => setTimeout(r, 5));
+                  brokerFailed = true;
+                  if (releaseActor) setTimeout(releaseActor, 15);
+                  throw new Error('INJECTED_BROKER_INIT_FAIL');
+                }
+                if (!releaseActor) {
+                  await new Promise((r) => { releaseActor = r; });
+                  const res = await orig(mod, imports);
+                  delayedActorSettledAfterBrokerFail = brokerFailed;
+                  return res;
+                }
+                return orig(mod, imports);
+              };
+              let err = '';
+              try {
+                await window.__wodgetShell.mount(document.getElementById('app'), { config: './manifest.json' });
+              } catch (e) { err = String(e && e.message || e); }
+              window.__instInterceptor = null;
+              return { err, delayedActorSettledAfterBrokerFail };
+            })()"#,
+        )
+        .expect("broker concurrent fail");
+    assert!(
+        sc_broker["err"]
+            .as_str()
+            .unwrap_or("")
+            .contains("INJECTED_BROKER_INIT_FAIL"),
+        "{sc_broker}"
+    );
+    assert_eq!(
+        sc_broker["delayedActorSettledAfterBrokerFail"],
+        json!(true),
+        "{sc_broker}"
+    );
+    session.cdp.collect_garbage().expect("GC broker fail #1");
+    session.cdp.collect_garbage().expect("GC broker fail #2");
+    let snap_broker = session
+        .cdp
+        .eval_json("window.__snapshotTracker()")
+        .expect("snap broker");
+    assert!(
+        snap_broker["totalTrackedInstances"].as_u64().unwrap_or(0) >= 1,
+        "delayed actors must be tracked: {snap_broker}"
+    );
+    assert_eq!(snap_broker["liveInstances"], json!(0), "{snap_broker}");
+    assert_eq!(snap_broker["liveMemories"], json!(0), "{snap_broker}");
+    assert_eq!(
+        snap_broker["allDisposedExactlyOnce"],
+        json!(true),
+        "broker fail exactly-once actor disposal: {snap_broker}"
+    );
+
+    // 4. Actor export validation failure (all 4 actors instantiate, then validation fails on actor 2!)
+    //    PLUS throwing actor_dispose() on actor #1 -> remaining actors STILL disposed exactly once!
+    let sc_export = session
+        .cdp
+        .eval_promise(
+            r#"(async () => {
+              window.__resetTracker();
+              window.__throwDisposeOnActorSeq = 1;
+              let actorSeq = 0;
+              window.__instInterceptor = async (mod, imports, orig) => {
+                const isBroker = WebAssembly.Module.exports(mod).some((e) => e.name === 'broker_abi_version');
+                const res = await orig(mod, imports);
+                if (!isBroker) {
+                  actorSeq += 1;
+                  if (actorSeq === 3) {
+                    const rawInst = res.instance || res;
+                    const badExports = Object.create(null);
+                    for (const k of Object.keys(rawInst.exports)) {
+                      if (k === 'actor_bind_isolated_actor') continue;
+                      badExports[k] = rawInst.exports[k];
+                    }
+                    // Keep original rawInst attached as a hidden test-only symbol ONLY inside
+                    // this pre-wrap handoff; wrapInstance strips it immediately while tracking rawInst.
+                    badExports.__wodgetTestRawInst = rawInst;
+                    return { exports: badExports };
+                  }
+                }
+                return res;
+              };
+              let errCode = '';
+              try {
+                await window.__wodgetShell.mount(document.getElementById('app'), { config: './manifest.json' });
+              } catch (e) { errCode = e.code || String(e && e.message || e); }
+              window.__instInterceptor = null;
+              return { errCode };
+            })()"#,
+        )
+        .expect("export validation fail");
+    assert_eq!(
+        sc_export["errCode"],
+        json!("RUNTIME_INCOMPATIBLE"),
+        "{sc_export}"
+    );
+    session.cdp.collect_garbage().expect("GC export fail #1");
+    session.cdp.collect_garbage().expect("GC export fail #2");
+    let snap_export = session
+        .cdp
+        .eval_json("window.__snapshotTracker()")
+        .expect("snap export");
+    assert_eq!(
+        snap_export["disposeList"].as_array().map(|a| a.len()),
+        Some(4),
+        "all 4 actors tracked: {snap_export}"
+    );
+    assert_eq!(
+        snap_export["allDisposedExactlyOnce"],
+        json!(true),
+        "export fail + throwing dispose must still dispose all 4 actors once: {snap_export}"
+    );
+    assert_eq!(snap_export["liveInstances"], json!(0), "{snap_export}");
+    assert_eq!(snap_export["liveMemories"], json!(0), "{snap_export}");
+
+    // 5. Normal mount + unmount (with throwing actor_dispose on actor #1) -> all 4 actors disposed ONCE + root reusable!
+    let sc_normal = session
+        .cdp
+        .eval_promise(
+            r#"(async () => {
+              window.__resetTracker();
+              window.__throwDisposeOnActorSeq = 1;
+              const root = document.getElementById('app');
+              const h = await window.__wodgetShell.mount(root, { config: './manifest.json' });
+              root.querySelector('.actor-a0 button').click();
+              const val = root.querySelector('.actor-a3 .val')?.textContent || '';
+              h.unmount();
+              h.unmount();
+              return { val };
+            })()"#,
+        )
+        .expect("normal mount/unmount");
+    assert_eq!(
+        sc_normal["val"],
+        json!("1"),
+        "root reusable after all partial failures: {sc_normal}"
+    );
+    session.cdp.collect_garbage().expect("GC normal #1");
+    session.cdp.collect_garbage().expect("GC normal #2");
+    let snap_normal = session
+        .cdp
+        .eval_json("window.__snapshotTracker()")
+        .expect("snap normal");
+    assert_eq!(
+        snap_normal["disposeList"].as_array().map(|a| a.len()),
+        Some(4),
+        "{snap_normal}"
+    );
+    assert_eq!(
+        snap_normal["allDisposedExactlyOnce"],
+        json!(true),
+        "normal unmount exactly-once disposal: {snap_normal}"
+    );
+    assert_eq!(snap_normal["liveInstances"], json!(0), "{snap_normal}");
+    assert_eq!(snap_normal["liveMemories"], json!(0), "{snap_normal}");
+
+    // 6. Shared-mode partial initialization failure (broker fails while actor succeeds) -> actor disposed ONCE + 0/0 live!
+    session
+        .cdp
+        .navigate_and_wait(&shared_server.url("/e.html"))
+        .expect("navigate shared");
+    wait_for_shell_ready(&mut session.cdp).expect("shared shell ready");
+    let sc_shared = session
+        .cdp
+        .eval_promise(
+            r#"(async () => {
+              window.__resetTracker();
+              window.__instInterceptor = async (mod, imports, orig) => {
+                const isBroker = WebAssembly.Module.exports(mod).some((e) => e.name === 'broker_abi_version');
+                if (isBroker) {
+                  await new Promise((r) => setTimeout(r, 10));
+                  throw new Error('INJECTED_SHARED_BROKER_FAIL');
+                }
+                return orig(mod, imports);
+              };
+              let err = '';
+              try {
+                await window.__wodgetShell.mount(document.getElementById('app'), { config: './manifest.json' });
+              } catch (e) { err = String(e && e.message || e); }
+              window.__instInterceptor = null;
+              return { err };
+            })()"#,
+        )
+        .expect("shared partial fail");
+    assert!(
+        sc_shared["err"]
+            .as_str()
+            .unwrap_or("")
+            .contains("INJECTED_SHARED_BROKER_FAIL"),
+        "{sc_shared}"
+    );
+    session.cdp.collect_garbage().expect("GC shared fail #1");
+    session.cdp.collect_garbage().expect("GC shared fail #2");
+    let snap_shared = session
+        .cdp
+        .eval_json("window.__snapshotTracker()")
+        .expect("snap shared");
+    assert_eq!(
+        snap_shared["disposeList"].as_array().map(|a| a.len()),
+        Some(1),
+        "{snap_shared}"
+    );
+    assert_eq!(
+        snap_shared["allDisposedExactlyOnce"],
+        json!(true),
+        "shared partial fail exactly-once disposal: {snap_shared}"
+    );
+    assert_eq!(snap_shared["liveInstances"], json!(0), "{snap_shared}");
+    assert_eq!(snap_shared["liveMemories"], json!(0), "{snap_shared}");
+
+    println!("GROUP_E_CONCURRENT_TRACKING_AND_EXACTLY_ONCE_DISPOSAL_PASS");
+    let _ = fs::remove_dir_all(&iso_dir);
+    let _ = fs::remove_dir_all(&shared_dir);
+}
+
+/// Group F (Finding 2):
+/// Focused real-Chromium regression for per-actor hydration fallback:
+/// - Primary actor (`a0`) fallback with paused replacement instantiation:
+///   observes via WeakRef + CDP GC BEFORE replacement begins that the original
+///   `a0` instance & linear memory are ALREADY unreachable (proving `actorEx`
+///   and `aMem` aliases were cleared prior to `await WebAssembly.instantiate`).
+/// - Non-primary actor (`a1`) fallback preserves `a0` hydration and reclaims old `a1`.
+/// - Replacement allocation failure throws `WASM_MEMORY_ALLOCATION_FAILED` with
+///   accurate counts, releases all references, and leaves root cleanly reusable.
+/// - Strict SSR (`confirmReplay`) fails closed on tampered primary DOM (never
+///   silently enters permissive fallback) and leaves 0 live instances/memories.
+#[test]
+#[ignore = "requires real Chromium and release WASM runtimes"]
+fn real_chromium_hydration_fallback_primary_alias_release_and_alloc_failure() {
+    struct StaticPingTransport;
+    impl SsrTransport for StaticPingTransport {
+        fn execute_query(&self, req: &SsrQueryRequest) -> SsrQueryOutcome {
+            if req.path == "/api/ping" {
+                SsrQueryOutcome::OkJson(json!({ "echo": 55 }).to_string())
+            } else {
+                SsrQueryOutcome::Error {
+                    code: "not_found".to_owned(),
+                    message: req.path.clone(),
+                }
+            }
+        }
+    }
+
+    let ssr_dir = unique_temp_dir("group-f-hydrate-fallback");
+    let _bundle = compile_and_write_bundle(
+        STANDARD_LIFECYCLE_APP,
+        STANDARD_LIFECYCLE_POLICY,
+        WasmEmitOptions {
+            per_actor_isolation: true,
+            enable_ssr: true,
+            value_profile: Some(ValueProfile::Bounded),
+            ..WasmEmitOptions::default()
+        },
+        &ssr_dir,
+    );
+    let loaded = SsrBundle::load_from_dir(&ssr_dir).expect("load ssr bundle");
+
+    // Serve the test-only WeakRef + pause/failure instrumentation as a same-origin
+    // external script so SSR's strict Content-Security-Policy (`script-src 'self'`) allows it.
+    let instr_js = r#"(() => {
+  const instRefs = [];
+  const memRefs = [];
+  const trackedSet = new WeakSet();
+  const actorDisposeCounts = new Map();
+  let actorSeq = 0;
+  const origInst = WebAssembly.instantiate.bind(WebAssembly);
+  window.__origInst = origInst;
+  window.__pauseReplacementResolve = null;
+  window.__replacementStartedResolve = null;
+  window.__pauseOnActorSeq = 0;
+  window.__failAllocOnActorSeq = 0;
+  window.__injectedAllocCause = null;
+  window.__trackedA0OrigId = 0;
+  window.__trackedA1OrigId = 0;
+
+  WebAssembly.instantiate = async function(mod, imports) {
+    const isBroker = WebAssembly.Module.exports(mod).some((e) => e.name === 'broker_abi_version');
+    let mySeq = 0;
+    if (!isBroker) {
+      mySeq = ++actorSeq;
+      if (window.__pauseOnActorSeq === mySeq) {
+        if (window.__replacementStartedResolve) {
+          const r = window.__replacementStartedResolve;
+          window.__replacementStartedResolve = null;
+          r();
+        }
+        await new Promise((r) => { window.__pauseReplacementResolve = r; });
+      }
+      if (window.__failAllocOnActorSeq === mySeq) {
+        const cause = new RangeError('WebAssembly.instantiate(): Out of memory: Cannot allocate Wasm memory for new instance');
+        window.__injectedAllocCause = cause;
+        throw cause;
+      }
+    }
+    const res = await origInst(mod, imports);
+    const rawInst = (res && res.instance) ? res.instance : res;
+    if (rawInst instanceof WebAssembly.Instance && !trackedSet.has(rawInst)) {
+      trackedSet.add(rawInst);
+      const id = instRefs.length + 1;
+      instRefs.push({ id, isBroker, actorSeq: mySeq, ref: new WeakRef(rawInst) });
+      if (rawInst.exports && rawInst.exports.memory instanceof WebAssembly.Memory) {
+        memRefs.push({ id, isBroker, actorSeq: mySeq, ref: new WeakRef(rawInst.exports.memory) });
+      }
+      if (!isBroker) {
+        if (mySeq === 1) window.__trackedA0OrigId = id;
+        if (mySeq === 2) window.__trackedA1OrigId = id;
+        actorDisposeCounts.set(id, 0);
+        const rawExports = rawInst.exports;
+        const wrappedExports = Object.create(null);
+        for (const k of Object.keys(rawExports)) {
+          wrappedExports[k] = rawExports[k];
+        }
+        if (typeof rawExports.actor_dispose === 'function') {
+          const origDispose = rawExports.actor_dispose;
+          wrappedExports.actor_dispose = function() {
+            actorDisposeCounts.set(id, (actorDisposeCounts.get(id) || 0) + 1);
+            return origDispose();
+          };
+        }
+        const instWrapper = { exports: wrappedExports };
+        return (res && res.instance) ? { module: res.module, instance: instWrapper } : instWrapper;
+      }
+    }
+    return res;
+  };
+  window.__inspectHydrateRefs = () => {
+    let liveInstances = 0, liveMemories = 0;
+    let origA0InstLive = false, origA0MemLive = false;
+    let origA1InstLive = false, origA1MemLive = false;
+    for (const e of instRefs) {
+      const alive = e.ref.deref() !== undefined;
+      if (alive) liveInstances += 1;
+      if (e.id === window.__trackedA0OrigId) origA0InstLive = alive;
+      if (e.id === window.__trackedA1OrigId) origA1InstLive = alive;
+    }
+    for (const e of memRefs) {
+      const alive = e.ref.deref() !== undefined;
+      if (alive) liveMemories += 1;
+      if (e.id === window.__trackedA0OrigId) origA0MemLive = alive;
+      if (e.id === window.__trackedA1OrigId) origA1MemLive = alive;
+    }
+    return {
+      totalInstances: instRefs.length,
+      liveInstances,
+      liveMemories,
+      origA0InstLive,
+      origA0MemLive,
+      origA1InstLive,
+      origA1MemLive,
+      origA0Disposes: actorDisposeCounts.get(window.__trackedA0OrigId) || 0,
+      origA1Disposes: actorDisposeCounts.get(window.__trackedA1OrigId) || 0,
+    };
+  };
+  const origFetch = globalThis.fetch.bind(globalThis);
+  window.__fastPingTransport = {
+    fetch: async (url, init) => {
+      if (String(url).includes('/api/ping')) {
+        return new Response(JSON.stringify({ echo: 55 }), {
+          status: 200, headers: { 'content-type': 'application/json' },
+        });
+      }
+      return origFetch(url, init);
+    },
+  };
+})();"#;
+    fs::write(ssr_dir.join("group-f-instr.js"), instr_js).expect("write group-f-instr.js");
+
+    let render_ssr_html = |tamper_slot: Option<&str>| -> String {
+        let mut raw = Vec::new();
+        let mut actor = InProcessActorEngine::new();
+        let mut broker = InProcessBrokerEngine::new();
+        let req = SsrRequest::new("/", "")
+            .with_deadline_ms(2_000)
+            .with_autostart(false);
+        stream_page(
+            &loaded,
+            &req,
+            &mut actor,
+            &mut broker,
+            Arc::new(StaticPingTransport),
+            &mut raw,
+        )
+        .expect("stream_page");
+        let mut html = String::from_utf8(raw).expect("utf8 html");
+        if let Some(slot_id) = tamper_slot {
+            // Tamper the rendered actor root element directly (works whether streamed via
+            // `<template data-wodget-swap=...>` or inline inside `data-wodget-slot=...`)
+            // so `BindNode` throws `HydrationMismatchError` for that exact actor slot.
+            let target_el = match slot_id {
+                "a0" => "<div class=\"alpha-box\"",
+                "a1" => "<div class=\"beta-box\"",
+                other => panic!("unexpected tamper_slot {other}"),
+            };
+            assert!(
+                html.contains(target_el),
+                "expected rendered {target_el} in SSR HTML for slot {slot_id}"
+            );
+            html = html.replace(
+                target_el,
+                &format!("<span class=\"tampered-mismatch\">MISMATCH</span>{target_el}"),
+            );
+        }
+        html.replace(
+            "</body>",
+            "<script src=\"./group-f-instr.js\"></script></body>",
+        )
+    };
+
+    let mut pages = BTreeMap::new();
+    pages.insert("/tamper-a0.html".to_owned(), render_ssr_html(Some("a0")));
+    pages.insert("/tamper-a1.html".to_owned(), render_ssr_html(Some("a1")));
+    pages.insert("/clean.html".to_owned(), render_ssr_html(None));
+    let server = StaticFileServer::spawn(ssr_dir.clone(), pages);
+    let mut session = BrowserSession::launch("group-f-hydrate-fallback").expect("launch chromium");
+
+    // 1. Primary actor (a0) hydration fallback with PAUSED replacement instantiation:
+    //    Prove old a0 instance + memory are ALREADY reclaimed BEFORE replacement allocates!
+    session
+        .cdp
+        .navigate_and_wait(&server.url("/tamper-a0.html"))
+        .expect("navigate tamper-a0");
+    let started_pause = session
+        .cdp
+        .eval_promise(
+            r#"(async () => {
+              const mod = await import('./dom-shell.mjs');
+              window.__mod = mod;
+              // Initial mount creates a0 (seq 1) and a1 (seq 2); fallback resetActorSlot(a0) creates seq 3!
+              window.__pauseOnActorSeq = 3;
+              const started = new Promise((r) => { window.__replacementStartedResolve = r; });
+              window.__mountPromise = mod.mount(document.getElementById('app'), {
+                config: './manifest.json',
+                instantiateConcurrency: 1,
+                transport: window.__fastPingTransport,
+              });
+              const raceRes = await Promise.race([
+                started.then(() => ({ paused: true })),
+                window.__mountPromise.then(
+                  (h) => ({ paused: false, finished: true, stats: h.getStats(), html: document.getElementById('app')?.innerHTML?.slice(0, 300) }),
+                  (e) => ({ paused: false, rejected: String(e && e.stack || e) }),
+                ),
+              ]);
+              if (!raceRes.paused) {
+                throw new Error('did not hit replacement pause: ' + JSON.stringify(raceRes));
+              }
+              return true;
+            })()"#,
+        )
+        .expect("pause before primary replacement");
+    assert_eq!(started_pause, json!(true));
+
+    // While paused BEFORE replacement allocates, force GC twice and inspect WeakRefs in a separate eval!
+    session.cdp.collect_garbage().expect("GC paused a0 #1");
+    session.cdp.collect_garbage().expect("GC paused a0 #2");
+    let during_pause = session
+        .cdp
+        .eval_json("window.__inspectHydrateRefs()")
+        .expect("inspect during pause");
+    assert_eq!(
+        during_pause["origA0Disposes"],
+        json!(1),
+        "old primary a0 must be disposed before replacement allocation: {during_pause}"
+    );
+    assert_eq!(
+        during_pause["origA0InstLive"],
+        json!(false),
+        "Finding 2: old primary a0 instance must be unreachable BEFORE replacement allocates (actorEx alias cleared): {during_pause}"
+    );
+    assert_eq!(
+        during_pause["origA0MemLive"],
+        json!(false),
+        "Finding 2: old primary a0 memory must be unreachable BEFORE replacement allocates (aMem alias cleared): {during_pause}"
+    );
+    assert_eq!(
+        during_pause["origA1InstLive"],
+        json!(true),
+        "non-primary a1 must remain alive while a0 replaces: {during_pause}"
+    );
+
+    // Resume replacement and verify fallback works, relay works, and unmount cleans up to 0/0!
+    let a0_done = session
+        .cdp
+        .eval_promise(
+            r#"(async () => {
+              window.__pauseReplacementResolve();
+              const h = await window.__mountPromise;
+              const st = h.getStats();
+              document.querySelector('.btn-bump').click();
+              const betaVal = document.querySelector('.beta-shared')?.textContent;
+              window.__kept = h;
+              h.unmount();
+              return { fallback: st.hydrationFallback, betaVal, disposed: h.getStats().disposed };
+            })()"#,
+        )
+        .expect("resume primary fallback");
+    assert_eq!(a0_done["fallback"], json!(true), "{a0_done}");
+    assert_eq!(
+        a0_done["betaVal"],
+        json!("1"),
+        "store relay after primary fallback: {a0_done}"
+    );
+    assert_eq!(a0_done["disposed"], json!(true), "{a0_done}");
+    session.cdp.collect_garbage().expect("GC a0 done #1");
+    session.cdp.collect_garbage().expect("GC a0 done #2");
+    let after_a0 = session
+        .cdp
+        .eval_json("window.__inspectHydrateRefs()")
+        .expect("after a0");
+    assert_eq!(after_a0["liveInstances"], json!(0), "{after_a0}");
+    assert_eq!(after_a0["liveMemories"], json!(0), "{after_a0}");
+
+    // 2. Non-primary actor (a1) hydration fallback: a1 replaced, old a1 disposed & reclaimed, a0 intact!
+    session
+        .cdp
+        .navigate_and_wait(&server.url("/tamper-a1.html"))
+        .expect("navigate tamper-a1");
+    let a1_res = session
+        .cdp
+        .eval_promise(
+            r#"(async () => {
+              const mod = await import('./dom-shell.mjs');
+              const h = await mod.mount(document.getElementById('app'), {
+                config: './manifest.json',
+                instantiateConcurrency: 1,
+                transport: window.__fastPingTransport,
+              });
+              const st = h.getStats();
+              document.querySelector('.btn-bump').click();
+              const betaVal = document.querySelector('.beta-shared')?.textContent;
+              window.__kept = h;
+              h.unmount();
+              return { fallback: st.hydrationFallback, betaVal };
+            })()"#,
+        )
+        .expect("non-primary a1 fallback");
+    assert_eq!(a1_res["fallback"], json!(true), "{a1_res}");
+    assert_eq!(
+        a1_res["betaVal"],
+        json!("1"),
+        "relay to replaced a1: {a1_res}"
+    );
+    session.cdp.collect_garbage().expect("GC a1 #1");
+    session.cdp.collect_garbage().expect("GC a1 #2");
+    let after_a1 = session
+        .cdp
+        .eval_json("window.__inspectHydrateRefs()")
+        .expect("after a1");
+    assert_eq!(after_a1["origA1Disposes"], json!(1), "{after_a1}");
+    assert_eq!(after_a1["liveInstances"], json!(0), "{after_a1}");
+    assert_eq!(after_a1["liveMemories"], json!(0), "{after_a1}");
+
+    // 3. Replacement allocation failure during primary a0 fallback -> WASM_MEMORY_ALLOCATION_FAILED,
+    //    0/0 live after rollback + GC, AND clean subsequent CSR remount into the same root!
+    session
+        .cdp
+        .navigate_and_wait(&server.url("/tamper-a0.html"))
+        .expect("navigate tamper-a0 alloc fail");
+    let alloc_fail = session
+        .cdp
+        .eval_promise(
+            r#"(async () => {
+              const mod = await import('./dom-shell.mjs');
+              window.__failAllocOnActorSeq = 3;
+              let errObj = null;
+              try {
+                await mod.mount(document.getElementById('app'), {
+                  config: './manifest.json',
+                  instantiateConcurrency: 1,
+                  transport: window.__fastPingTransport,
+                });
+              } catch (e) {
+                errObj = {
+                  code: e.code,
+                  role: e.role,
+                  requestedActors: e.requestedActors,
+                  instantiatedActors: e.instantiatedActors,
+                  causeMatches: e.cause === window.__injectedAllocCause,
+                };
+              }
+              window.__failAllocOnActorSeq = 0;
+              return errObj;
+            })()"#,
+        )
+        .expect("primary replacement alloc fail");
+    assert_eq!(
+        alloc_fail["code"],
+        json!("WASM_MEMORY_ALLOCATION_FAILED"),
+        "{alloc_fail}"
+    );
+    assert_eq!(alloc_fail["role"], json!("actor"), "{alloc_fail}");
+    assert_eq!(alloc_fail["requestedActors"], json!(2), "{alloc_fail}");
+    assert_eq!(
+        alloc_fail["instantiatedActors"],
+        json!(1),
+        "a0 already cleared, only a1 live: {alloc_fail}"
+    );
+    assert_eq!(alloc_fail["causeMatches"], json!(true), "{alloc_fail}");
+
+    session.cdp.collect_garbage().expect("GC alloc fail #1");
+    session.cdp.collect_garbage().expect("GC alloc fail #2");
+    let after_alloc_fail = session
+        .cdp
+        .eval_json("window.__inspectHydrateRefs()")
+        .expect("after alloc fail");
+    assert_eq!(
+        after_alloc_fail["liveInstances"],
+        json!(0),
+        "all instances reclaimed on replacement failure: {after_alloc_fail}"
+    );
+    assert_eq!(
+        after_alloc_fail["liveMemories"],
+        json!(0),
+        "{after_alloc_fail}"
+    );
+
+    // Remount into the same root after replacement failure must succeed cleanly!
+    let remount_ok = session
+        .cdp
+        .eval_promise(
+            r#"(async () => {
+              const mod = await import('./dom-shell.mjs');
+              const root = document.getElementById('app');
+              delete root.dataset.wodgetSsr;
+              const h = await mod.mount(root, {
+                config: './manifest.json',
+                transport: window.__fastPingTransport,
+              });
+              root.querySelector('.btn-bump').click();
+              const betaVal = root.querySelector('.beta-shared')?.textContent;
+              h.unmount();
+              return { betaVal, actors: h.getStats().actorInstanceCount };
+            })()"#,
+        )
+        .expect("remount after replacement failure");
+    assert_eq!(remount_ok["betaVal"], json!("1"), "{remount_ok}");
+    assert_eq!(remount_ok["actors"], json!(2), "{remount_ok}");
+
+    // 4. Strict SSR (`confirmReplay`) on tampered primary DOM MUST fail closed (no silent fallback)
+    //    and leave 0/0 live after GC!
+    session
+        .cdp
+        .navigate_and_wait(&server.url("/tamper-a0.html"))
+        .expect("navigate tamper-a0 strict");
+    let strict_fail = session
+        .cdp
+        .eval_promise(
+            r#"(async () => {
+              const mod = await import('./dom-shell.mjs');
+              let callbackCalled = false;
+              let errName = '';
+              try {
+                await mod.mount(document.getElementById('app'), {
+                  config: './manifest.json',
+                  confirmReplay: () => { callbackCalled = true; return true; },
+                  transport: window.__fastPingTransport,
+                });
+              } catch (e) {
+                errName = e.name || String(e && e.message || e);
+              }
+              return { callbackCalled, errName };
+            })()"#,
+        )
+        .expect("strict tamper fail closed");
+    assert_eq!(
+        strict_fail["callbackCalled"],
+        json!(false),
+        "confirmReplay must not run on mismatch: {strict_fail}"
+    );
+    assert!(
+        strict_fail["errName"]
+            .as_str()
+            .unwrap_or("")
+            .contains("HydrationMismatchError"),
+        "strict mode must fail closed on mismatch without fallback: {strict_fail}"
+    );
+    session.cdp.collect_garbage().expect("GC strict fail #1");
+    session.cdp.collect_garbage().expect("GC strict fail #2");
+    let after_strict = session
+        .cdp
+        .eval_json("window.__inspectHydrateRefs()")
+        .expect("after strict fail");
+    assert_eq!(after_strict["liveInstances"], json!(0), "{after_strict}");
+    assert_eq!(after_strict["liveMemories"], json!(0), "{after_strict}");
+
+    println!("GROUP_F_HYDRATION_FALLBACK_PRIMARY_ALIAS_RELEASE_PASS");
+    let _ = fs::remove_dir_all(&ssr_dir);
 }
