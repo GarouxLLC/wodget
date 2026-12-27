@@ -26,7 +26,7 @@ pub const REQUIRED_COMPILER_SCALING: &[&str] = &[
     "sweep_dense_32a",
     "mixed_doc_core_8a",
     "mixed_doc_core_32a",
-    "b3_dense_4096",
+    "synthetic_b3_dense_4096_boundary",
     "long_list_200",
     "cancellation_storm",
     "browser_interactive_3a",
@@ -44,7 +44,7 @@ pub const REQUIRED_BROWSER_STARTUP: &[&str] = &[
 pub const REQUIRED_FOUR_MODES: &[&str] = &["base_shared", "base_iso", "cand_shared", "cand_iso"];
 pub const REQUIRED_STRICT_MODES: &[&str] = &["cand_shared", "cand_iso"];
 pub const REQUIRED_SSR_MODES: &[&str] = &["stream", "prerender"];
-pub const REQUIRED_PUB_MODES: &[&str] = &["clean", "unchanged", "incremental", "concurrent_reader"];
+pub const REQUIRED_PUB_MODES: &[&str] = &["clean", "unchanged", "incremental", "concurrent-reader"];
 pub const REQUIRED_LIST_ROWS: &[usize] = &[20, 200, 1000];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

@@ -1341,6 +1341,7 @@ pub fn bench_browser_startup_and_interaction(
               const byId = (s) => document.getElementById(s) || document.querySelector('[id$="-' + s + '"]') || document.querySelector('[id$="' + s + '"]');
               const btn = byId('btn-bump');
               const rafSamples = [];
+              await new Promise(r => requestAnimationFrame(() => setTimeout(r, 0)));
               for (let p = 0; p < {n}; p++) {{
                 performance.mark('wodget-ev-start-' + p);
                 const t0 = performance.now();
@@ -1348,12 +1349,11 @@ pub fn bench_browser_startup_and_interaction(
                 performance.mark('wodget-ev-commit-' + p);
                 await new Promise(r => requestAnimationFrame(() => {{
                   performance.mark('wodget-ev-raf-' + p);
-                  r();
+                  rafSamples.push(performance.now() - t0);
+                  setTimeout(r, 0);
                 }}));
-                rafSamples.push(performance.now() - t0);
               }}
-              await new Promise(r => requestAnimationFrame(() => r()));
-              await new Promise(r => setTimeout(r, 60));
+              await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 100))));
               const stats = window.__handle && window.__handle.getStats ? window.__handle.getStats() : null;
               const peakSnap = window.__bench ? window.__bench.wasmPageSnapshot(true) : null;
               return {{ rafSamples, stats, peakSnap }};
@@ -1392,7 +1392,9 @@ pub fn bench_browser_startup_and_interaction(
             peak_actor_pages = peak_a.clone();
         }
 
-        // Measure post-teardown retained mappings on the clean interaction handle before diagnostic pass.
+        // Measure post-teardown retained mappings AND unintended API calls from the clean
+        // interaction phases (3a + 3b) BEFORE Phase 3c mounts a fresh diagnostic instance.
+        let (_, _, _, unintended_api) = server.stats.snapshot();
         let teardown_st = chrome.cdp.eval_promise(
             r#"(() => {
               const h = window.__handle;
@@ -1476,7 +1478,6 @@ pub fn bench_browser_startup_and_interaction(
             .and_then(|v| v.as_u64())
             .map(|v| v as usize);
 
-        let (_, _, _, unintended_api) = server.stats.snapshot();
         Some(BrowserInteractionReport {
             label: label.to_owned(),
             mode: mode.to_owned(),
