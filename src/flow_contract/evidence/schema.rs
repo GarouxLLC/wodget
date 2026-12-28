@@ -50,6 +50,10 @@ pub struct Evidence {
     pub places: Vec<Place>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub capabilities: Vec<CapabilityClassification>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_metadata: Option<ProgramMetadata>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_metadata_sha256: Option<String>,
     pub lowering: Option<Lowering>,
     pub resolutions: Vec<Resolution>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -194,6 +198,95 @@ pub enum CapabilityEffect {
 pub struct CapabilityClassification {
     pub capability: String,
     pub effect: CapabilityEffect,
+}
+
+/// Compact, schema-canonical type representation used to independently
+/// reconstruct `allow_only` field complements and validate graph places
+/// during evidence replay.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SchemaType {
+    Primitive,
+    Record { name: String },
+    Union { name: String },
+    Option { inner: Box<SchemaType> },
+    List { element: Box<SchemaType> },
+}
+
+/// Admitted host adapter binding classification for one capability declaration.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AdapterBinding {
+    /// Non-host capability (`store_write`, `neutral`, `wire`, `json`, `ndjson`).
+    NonHost,
+    /// Host adapter with no outward delivery (local UI/focus/canvas/reader).
+    NoOutwardEffect { adapter: String },
+    /// Host adapter delivering to a contract-selectable host effect.
+    Selectable { adapter: String, effect: String },
+    /// Host adapter with an outward effect outside the selectable host-effect vocabulary.
+    OutsideContract { adapter: String },
+}
+
+/// Admitted declaration of one program capability (operation or `store_write`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CapabilityDecl {
+    pub name: String,
+    pub kind: String,
+    pub input: SchemaType,
+    pub output: SchemaType,
+    pub adapter: AdapterBinding,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store_target: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SchemaField {
+    pub name: String,
+    pub ty: SchemaType,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecordSchema {
+    pub name: String,
+    pub fields: Vec<SchemaField>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SchemaVariant {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload: Option<SchemaType>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnionSchema {
+    pub name: String,
+    pub variants: Vec<SchemaVariant>,
+}
+
+/// Admitted actor declaration and its sorted capability grant list.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActorGrant {
+    pub actor: String,
+    pub uses: Vec<String>,
+}
+
+/// Canonical program metadata required to independently reconstruct `allow_only`
+/// restriction expansions and cross-check lowered places without invoking the
+/// production resolver.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProgramMetadata {
+    pub capabilities: Vec<CapabilityDecl>,
+    pub records: Vec<RecordSchema>,
+    pub unions: Vec<UnionSchema>,
+    pub actors: Vec<ActorGrant>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -45,6 +45,89 @@ pub struct Replay {
     /// Rules with capability endpoints and a complete, consistent graph result.
     /// A passing rule excludes graph reachability, not concrete browser flow.
     pub capability_rules: Vec<String>,
+    /// Number of resolved `allow_only` restriction expansions independently
+    /// reconstructed and verified against FG-05 checked queries.
+    pub restriction_expansions_verified: usize,
+    /// Whether the artifact was verified against caller-supplied independent
+    /// program/policy/contract/metadata identities.
+    pub metadata_bound: bool,
+}
+
+/// Independently computed program, policy, contract, and metadata identities
+/// supplied by a trusted caller or harness to bind submitted evidence to the
+/// exact program under review. A digest contained solely inside a submitted
+/// artifact does not prove that the artifact belongs to the target program.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExpectedProgramInputs {
+    pub build_id: String,
+    pub profile: crate::web::profile::Profile,
+    pub asset_files: bool,
+    pub sources: Vec<Source>,
+    pub asset_sha256: Vec<Source>,
+    pub source_ast_sha256: String,
+    pub policy_sha256: String,
+    pub contract_sha256: String,
+    pub graph_edges_limit: usize,
+    pub solve_steps_limit: usize,
+    pub program_metadata: ProgramMetadata,
+    pub program_metadata_sha256: String,
+}
+
+impl ExpectedProgramInputs {
+    /// Computes expected identities and canonical [`ProgramMetadata`] directly
+    /// from `(program, policy, profile, options)` without running the
+    /// flow-contract analysis or trusting submitted evidence.
+    pub fn from_program(
+        build_id: String,
+        program: &crate::ast::Program,
+        policy: &crate::check::Policy,
+        profile: crate::web::profile::Profile,
+        options: crate::check::ContractOptions<'_>,
+    ) -> Result<Self> {
+        Self::from_program_with_delivery(build_id, program, policy, profile, true, options)
+    }
+
+    pub fn from_program_with_delivery(
+        build_id: String,
+        program: &crate::ast::Program,
+        policy: &crate::check::Policy,
+        profile: crate::web::profile::Profile,
+        asset_files: bool,
+        options: crate::check::ContractOptions<'_>,
+    ) -> Result<Self> {
+        ensure(digest(&build_id), "invalid expected build identity")?;
+        let program_metadata = record::program_metadata_from_source(program, policy, profile);
+        reference_expand::validate_program_metadata(&program_metadata)?;
+        let program_metadata_sha256 = hash(&program_metadata)?;
+        Ok(Self {
+            build_id,
+            profile,
+            asset_files,
+            sources: program
+                .sources
+                .values()
+                .map(|s| Source {
+                    path: s.path().into(),
+                    sha256: s.digest().into(),
+                })
+                .collect(),
+            asset_sha256: program
+                .asset_snapshots
+                .iter()
+                .map(|(name, bytes)| Source {
+                    path: name.clone(),
+                    sha256: crate::artifacts::digest(bytes),
+                })
+                .collect(),
+            source_ast_sha256: hash(program)?,
+            policy_sha256: hash(policy)?,
+            contract_sha256: options.contract.identity(),
+            graph_edges_limit: options.limits.graph_edges,
+            solve_steps_limit: options.limits.solve_steps,
+            program_metadata,
+            program_metadata_sha256,
+        })
+    }
 }
 
 fn atom(s: &Atom) -> m::Segment {
@@ -523,7 +606,12 @@ fn complete_observation(e: &Evidence, g: &kernel::Graph) -> Result<()> {
     )?;
     Ok(())
 }
-fn rules(e: &Evidence, contract: &Contract, out: &mut Replay) -> Result<()> {
+fn rules(
+    e: &Evidence,
+    contract: &Contract,
+    meta: &ProgramMetadata,
+    out: &mut Replay,
+) -> Result<()> {
     let mut queries: Queries<'_> = BTreeMap::new();
     for run in &e.runs {
         let held = queries.entry(&run.seeds).or_default();
@@ -534,6 +622,8 @@ fn rules(e: &Evidence, contract: &Contract, out: &mut Replay) -> Result<()> {
             }
         }
     }
+    let place_by_node: BTreeMap<usize, &Location> =
+        e.places.iter().map(|p| (p.node, &p.location)).collect();
     let resolutions: BTreeMap<_, _> = e.resolutions.iter().map(|r| (r.id.as_str(), r)).collect();
     let selected = |id: &str| {
         resolutions
@@ -566,6 +656,20 @@ fn rules(e: &Evidence, contract: &Contract, out: &mut Replay) -> Result<()> {
                 && report.used == (!r.seeds.is_empty() || !r.probes.is_empty() || r.unseen),
             "node report mismatch",
         )?;
+        if let Some(expected_res) =
+            reference_expand::resolve_endpoint_from_metadata(meta, &node.endpoint)
+        {
+            match expected_res {
+                Ok(()) => ensure(
+                    r.unresolved.is_none(),
+                    "resolved capability or host endpoint falsely marked unresolved",
+                )?,
+                Err(expected_reason) => ensure(
+                    r.unresolved.as_deref() == Some(expected_reason.name()),
+                    "unresolved capability endpoint contradicts program metadata",
+                )?,
+            }
+        }
         if let Some(reason) = &r.unresolved {
             ensure(
                 UnresolvedReason::parse(reason).is_some()
@@ -651,23 +755,42 @@ fn rules(e: &Evidence, contract: &Contract, out: &mut Replay) -> Result<()> {
                     "capability occurrence sink mapping",
                 )?;
             }
-            _ => {} // outside initial formal application scope, still replay queries
+            Endpoint::HostEffect { effect } => {
+                let expected: Vec<_> = e
+                    .places
+                    .iter()
+                    .filter_map(|p| match &p.location {
+                        Location::Effect { effect: name } if name == effect.name() => Some(Probe {
+                            node: p.node,
+                            path: vec![],
+                        }),
+                        _ => None,
+                    })
+                    .collect();
+                ensure(
+                    r.probes == expected && r.seeds.is_empty() && !r.unseen,
+                    "host effect sink mapping",
+                )?;
+            }
+            Endpoint::UserInput { .. } => {} // outside initial formal application scope, still replay queries
         }
     }
     let mut expansions: BTreeMap<(&str, &str), &RestrictionExpansion> = BTreeMap::new();
+    let mut prev_exp: Option<(&str, &str)> = None;
     for exp in &e.restriction_expansions {
+        let key = (exp.id.as_str(), exp.from.as_str());
+        if let Some(prev) = prev_exp {
+            ensure(
+                prev < key,
+                "restriction expansions not strictly sorted or duplicate",
+            )?;
+        }
+        prev_exp = Some(key);
         ensure(
-            expansions
-                .insert((exp.id.as_str(), exp.from.as_str()), exp)
-                .is_none(),
+            expansions.insert(key, exp).is_none(),
             "duplicate restriction expansion ID",
         )?;
     }
-    let cap_map: BTreeMap<&str, &CapabilityEffect> = e
-        .capabilities
-        .iter()
-        .map(|entry| (entry.capability.as_str(), &entry.effect))
-        .collect();
 
     enum ExpectedRule<'a> {
         Forbid(&'a crate::flow_contract::Edge),
@@ -776,56 +899,11 @@ fn rules(e: &Evidence, contract: &Contract, out: &mut Replay) -> Result<()> {
                         && rule.allow.as_deref() == Some(expected.allow),
                     "restriction rule identity",
                 )?;
-                #[derive(Default)]
-                struct ReplayCapAllowance {
-                    whole: bool,
-                    occurrence: bool,
-                    has_fields: bool,
-                }
                 let from = selected(&rule.from)?;
                 let mut sink_unresolved = false;
-                let mut allowed_effects = BTreeSet::new();
-                let mut allowed_caps: BTreeMap<&str, ReplayCapAllowance> = BTreeMap::new();
-                let mut explicit_effect_caps = BTreeSet::new();
                 for sink_id in expected.allow {
                     if selected(sink_id)?.unresolved.is_some() {
                         sink_unresolved = true;
-                    }
-                    match contract.node(sink_id).map(|n| &n.endpoint) {
-                        Some(Endpoint::HostEffect { effect }) => {
-                            allowed_effects.insert(*effect);
-                        }
-                        Some(Endpoint::CapabilityArgument {
-                            capability,
-                            field_path,
-                        }) => {
-                            let entry = allowed_caps.entry(capability.as_str()).or_default();
-                            if field_path.is_empty() {
-                                entry.whole = true;
-                                entry.occurrence = true;
-                            } else {
-                                entry.has_fields = true;
-                            }
-                            if let Some(CapabilityEffect::Selectable { effect, .. }) =
-                                cap_map.get(capability.as_str())
-                                && let Some(parsed) = HostEffect::parse(effect)
-                            {
-                                explicit_effect_caps.insert(parsed);
-                            }
-                        }
-                        Some(Endpoint::CapabilityOccurrence { capability }) => {
-                            allowed_caps
-                                .entry(capability.as_str())
-                                .or_default()
-                                .occurrence = true;
-                            if let Some(CapabilityEffect::Selectable { effect, .. }) =
-                                cap_map.get(capability.as_str())
-                                && let Some(parsed) = HostEffect::parse(effect)
-                            {
-                                explicit_effect_caps.insert(parsed);
-                            }
-                        }
-                        _ => {}
                     }
                 }
                 let (status, dependency) = if from.unresolved.is_some() || sink_unresolved {
@@ -844,108 +922,63 @@ fn rules(e: &Evidence, contract: &Contract, out: &mut Replay) -> Result<()> {
                         "restriction expansion identity mismatch",
                     )?;
                     checked_expansions += 1;
-                    // Independently confirm every disallowed outward capability request,
-                    // occurrence, payload, host effect, and direct host effect place in
-                    // the lowered graph is covered by the recorded forbidden probes.
-                    let mut probe_set: BTreeSet<&Probe> = BTreeSet::new();
+
+                    let mut actual_set: BTreeSet<&Probe> = BTreeSet::new();
                     for probe in &exp.forbidden_probes {
                         ensure(
-                            probe_set.insert(probe),
+                            actual_set.insert(probe),
                             "duplicate probe in restriction expansion",
                         )?;
                     }
-                    let is_outward = |capability: &str| -> Result<bool> {
-                        let cls = cap_map
-                            .get(capability)
-                            .ok_or("missing capability classification for request place")?;
-                        Ok(match cls {
-                            CapabilityEffect::NoOutwardEffect { .. } => false,
-                            CapabilityEffect::Selectable { effect, .. }
-                                if HostEffect::parse(effect)
-                                    .is_some_and(|eff| allowed_effects.contains(&eff)) =>
-                            {
-                                false
-                            }
-                            CapabilityEffect::Outward | CapabilityEffect::Selectable { .. } => true,
-                        })
-                    };
-                    for place in &e.places {
-                        match &place.location {
-                            Location::Request { capability, .. } => {
-                                if is_outward(capability)?
-                                    && !allowed_caps.contains_key(capability.as_str())
-                                {
-                                    ensure(
-                                        probe_set.contains(&Probe {
-                                            node: place.node,
-                                            path: vec![],
-                                        }),
-                                        "restriction expansion omitted a disallowed outward capability",
-                                    )?;
+
+                    // Independently reconstruct ExpectedForbidden =
+                    // ProgramOutwardSinkUniverse - EffectiveAllowedSelection
+                    // without invoking production `analysis::Resolver`.
+                    let expected_probes = reference_expand::expand_allow_only_validated(
+                        contract,
+                        meta,
+                        &e.places,
+                        expected.allow,
+                    )?;
+                    let expected_set: BTreeSet<&Probe> = expected_probes.iter().collect();
+                    if actual_set != expected_set {
+                        if let Some(missing) = expected_set.difference(&actual_set).next() {
+                            let why = match place_by_node.get(&missing.node) {
+                                Some(Location::Request { .. }) => {
+                                    "restriction expansion omitted a disallowed outward capability"
                                 }
-                            }
-                            Location::RequestOccurrence { capability, .. } => {
-                                if is_outward(capability)?
-                                    && let Some(allowance) = allowed_caps.get(capability.as_str())
-                                    && !allowance.whole
-                                    && !allowance.occurrence
-                                {
-                                    ensure(
-                                        probe_set.contains(&Probe {
-                                            node: place.node,
-                                            path: vec![],
-                                        }),
-                                        "restriction expansion omitted a disallowed capability occurrence",
-                                    )?;
+                                Some(Location::RequestOccurrence { .. }) => {
+                                    "restriction expansion omitted a disallowed capability occurrence"
                                 }
-                            }
-                            Location::RequestPayload { capability, .. } => {
-                                if is_outward(capability)?
-                                    && let Some(allowance) = allowed_caps.get(capability.as_str())
-                                    && !allowance.whole
-                                    && !allowance.has_fields
-                                {
-                                    ensure(
-                                        probe_set.contains(&Probe {
-                                            node: place.node,
-                                            path: vec![],
-                                        }),
-                                        "restriction expansion omitted a disallowed capability payload",
-                                    )?;
+                                Some(Location::RequestPayload { .. }) => {
+                                    "restriction expansion omitted a disallowed capability payload or structural guard"
                                 }
-                            }
-                            Location::Effect { effect } => {
-                                if let Some(parsed) = HostEffect::parse(effect)
-                                    && !allowed_effects.contains(&parsed)
-                                    && !explicit_effect_caps.contains(&parsed)
-                                {
-                                    ensure(
-                                        probe_set.contains(&Probe {
-                                            node: place.node,
-                                            path: vec![],
-                                        }),
-                                        "restriction expansion omitted a disallowed host effect",
-                                    )?;
+                                Some(Location::RequestListStructure { .. }) => {
+                                    "restriction expansion omitted a disallowed list-structure guard"
                                 }
-                            }
-                            Location::DirectEffect { effect } => {
-                                if let Some(parsed) = HostEffect::parse(effect)
-                                    && !allowed_effects.contains(&parsed)
-                                    && explicit_effect_caps.contains(&parsed)
-                                {
-                                    ensure(
-                                        probe_set.contains(&Probe {
-                                            node: place.node,
-                                            path: vec![],
-                                        }),
-                                        "restriction expansion omitted a disallowed direct host effect",
-                                    )?;
+                                Some(Location::Effect { .. }) => {
+                                    "restriction expansion omitted a disallowed host effect"
                                 }
-                            }
-                            _ => {}
+                                Some(Location::DirectEffect { .. }) => {
+                                    "restriction expansion omitted a disallowed direct host effect"
+                                }
+                                _ => "restriction expansion omitted a required forbidden probe",
+                            };
+                            return Err(why.into());
                         }
+                        return Err("restriction expansion included an unexpected probe".into());
                     }
-                    if let Some(control) = query(&queries, &from.seeds, &exp.forbidden_probes)? {
+                    ensure(
+                        exp.forbidden_probes.len() == expected_probes.len(),
+                        "restriction expansion probe count mismatch",
+                    )?;
+
+                    // Require the FG-05 checked query to match the exact
+                    // duplicate-free probe set that equals our independently
+                    // reconstructed `expected_probes` canonical set.
+                    let outcome = if let Some(control) =
+                        query(&queries, &from.seeds, &exp.forbidden_probes)?
+                    {
                         ("violated", Some(if control { "control" } else { "value" }))
                     } else if from.unseen {
                         ("unsupported", None)
@@ -976,7 +1009,9 @@ fn rules(e: &Evidence, contract: &Contract, out: &mut Replay) -> Result<()> {
                         ("unsupported", None)
                     } else {
                         ("passed", None)
-                    }
+                    };
+                    out.restriction_expansions_verified += 1;
+                    outcome
                 };
                 ensure(
                     rule.status == status && rule.dependency.as_deref() == dependency,
@@ -1008,6 +1043,25 @@ fn rules(e: &Evidence, contract: &Contract, out: &mut Replay) -> Result<()> {
 /// never from the submitted artifact itself. Source hashes are checked against
 /// this compiled replayer as well. Reproducibility binding is not authentication.
 pub fn replay(bytes: &[u8], expected_build: &str) -> Result<Replay> {
+    replay_inner(bytes, expected_build, None)
+}
+
+/// Replays submitted evidence while independently binding its program, policy,
+/// contract, profile, limits, and canonical [`ProgramMetadata`] against
+/// caller-supplied [`ExpectedProgramInputs`] computed outside the evidence
+/// artifact.
+pub fn replay_with_expected_inputs(
+    bytes: &[u8],
+    expected: &ExpectedProgramInputs,
+) -> Result<Replay> {
+    replay_inner(bytes, &expected.build_id, Some(expected))
+}
+
+fn replay_inner(
+    bytes: &[u8],
+    expected_build: &str,
+    expected_inputs: Option<&ExpectedProgramInputs>,
+) -> Result<Replay> {
     let e = decode(bytes)?;
     ensure(
         digest(expected_build) && e.build_id == expected_build,
@@ -1034,12 +1088,73 @@ pub fn replay(bytes: &[u8], expected_build: &str) -> Result<Replay> {
             && contract.canonical_bytes() == e.contract.as_bytes(),
         "contract identity",
     )?;
+    if let Some(expected) = expected_inputs {
+        reference_expand::validate_program_metadata(&expected.program_metadata)?;
+        ensure(
+            digest(&expected.program_metadata_sha256)
+                && hash(&expected.program_metadata)? == expected.program_metadata_sha256,
+            "expected program metadata digest mismatch",
+        )?;
+        ensure(
+            e.profile == expected.profile,
+            "profile mismatch against expected inputs",
+        )?;
+        ensure(
+            e.asset_files == expected.asset_files,
+            "asset delivery mode mismatch against expected inputs",
+        )?;
+        ensure(
+            e.sources == expected.sources,
+            "source file inventory mismatch against expected inputs",
+        )?;
+        ensure(
+            e.asset_sha256 == expected.asset_sha256,
+            "asset snapshot mismatch against expected inputs",
+        )?;
+        ensure(
+            e.source_ast_sha256 == expected.source_ast_sha256,
+            "source AST digest mismatch against expected inputs",
+        )?;
+        ensure(
+            e.policy_sha256 == expected.policy_sha256,
+            "policy digest mismatch against expected inputs",
+        )?;
+        ensure(
+            e.contract_sha256 == expected.contract_sha256,
+            "contract digest mismatch against expected inputs",
+        )?;
+        ensure(
+            e.graph_edges_limit == expected.graph_edges_limit,
+            "graph edge limit mismatch against expected inputs",
+        )?;
+        ensure(
+            e.solve_steps_limit == expected.solve_steps_limit,
+            "solve step limit mismatch against expected inputs",
+        )?;
+    }
+    ensure(
+        e.program_metadata.is_some() == e.program_metadata_sha256.is_some(),
+        "program metadata and digest must appear together",
+    )?;
+    if let (Some(meta), Some(meta_sha)) = (&e.program_metadata, &e.program_metadata_sha256) {
+        ensure(digest(meta_sha), "invalid program metadata digest")?;
+        ensure(hash(meta)? == *meta_sha, "program metadata digest mismatch")?;
+        reference_expand::validate_program_metadata(meta)?;
+        if let Some(expected) = expected_inputs {
+            ensure(
+                meta == &expected.program_metadata && *meta_sha == expected.program_metadata_sha256,
+                "program metadata mismatch against expected inputs",
+            )?;
+        }
+    }
     let mut out = Replay {
         status: e.status.clone(),
         certificates: 0,
         negative_queries: 0,
         witnesses: 0,
         capability_rules: vec![],
+        restriction_expansions_verified: 0,
+        metadata_bound: expected_inputs.is_some(),
     };
     if e.status == Status::Incomplete {
         ensure(
@@ -1056,6 +1171,8 @@ pub fn replay(bytes: &[u8], expected_build: &str) -> Result<Replay> {
         ensure(
             !contract.requests_analysis()
                 && e.graph.is_none()
+                && e.program_metadata.is_none()
+                && e.program_metadata_sha256.is_none()
                 && e.runs.is_empty()
                 && e.rules.is_empty()
                 && e.resolutions.is_empty()
@@ -1075,6 +1192,10 @@ pub fn replay(bytes: &[u8], expected_build: &str) -> Result<Replay> {
         )?;
         return Ok(out);
     }
+    let meta = e
+        .program_metadata
+        .as_ref()
+        .ok_or("missing program metadata")?;
     let context = e.context.as_ref().ok_or("missing checked inputs")?;
     ensure(
         [
@@ -1130,6 +1251,30 @@ pub fn replay(bytes: &[u8], expected_build: &str) -> Result<Replay> {
             _ => {}
         }
     }
+    let meta_caps: BTreeMap<&str, &CapabilityDecl> = meta
+        .capabilities
+        .iter()
+        .map(|c| (c.name.as_str(), c))
+        .collect();
+    let meta_actors: BTreeMap<&str, BTreeSet<&str>> = meta
+        .actors
+        .iter()
+        .map(|a| {
+            (
+                a.actor.as_str(),
+                a.uses.iter().map(String::as_str).collect(),
+            )
+        })
+        .collect();
+    let store_nodes: BTreeMap<&str, usize> = e
+        .places
+        .iter()
+        .filter_map(|p| match &p.location {
+            Location::Store { field } => Some((field.as_str(), p.node)),
+            _ => None,
+        })
+        .collect();
+    let store_node_set: BTreeSet<usize> = store_nodes.values().copied().collect();
     let effect_nodes: BTreeMap<&str, usize> = e
         .places
         .iter()
@@ -1148,6 +1293,27 @@ pub fn replay(bytes: &[u8], expected_build: &str) -> Result<Replay> {
             _ => None,
         })
         .collect();
+    let payload_nodes: BTreeMap<(&str, &str), usize> = e
+        .places
+        .iter()
+        .filter_map(|p| match &p.location {
+            Location::RequestPayload { actor, capability } => {
+                Some(((actor.as_str(), capability.as_str()), p.node))
+            }
+            _ => None,
+        })
+        .collect();
+    let list_structure_nodes: BTreeMap<(&str, &str), usize> = e
+        .places
+        .iter()
+        .filter_map(|p| match &p.location {
+            Location::RequestListStructure { actor, capability } => {
+                Some(((actor.as_str(), capability.as_str()), p.node))
+            }
+            _ => None,
+        })
+        .collect();
+    let list_projection_depth = crate::limits::flow_contract_path().min(11);
     for p in &e.places {
         match &p.location {
             Location::DirectEffect { effect } => {
@@ -1163,8 +1329,70 @@ pub fn replay(bytes: &[u8], expected_build: &str) -> Result<Replay> {
                     "direct effect place missing edge to host effect",
                 )?;
             }
-            Location::RequestPayload { actor, capability }
-            | Location::RequestOccurrence { actor, capability } => {
+            Location::Request { actor, capability } => {
+                let decl = meta_caps
+                    .get(capability.as_str())
+                    .copied()
+                    .ok_or("request place names undeclared capability")?;
+                ensure(
+                    meta_actors
+                        .get(actor.as_str())
+                        .is_some_and(|uses| uses.contains(capability.as_str())),
+                    "request place actor lacks capability grant",
+                )?;
+                if decl.kind == OperationKind::StoreWrite.name() {
+                    let target = decl
+                        .store_target
+                        .as_deref()
+                        .ok_or("store_write capability missing store_target")?;
+                    let store_node = store_nodes
+                        .get(target)
+                        .copied()
+                        .ok_or("store_write request place missing destination store place")?;
+                    ensure(
+                        graph
+                            .edges
+                            .iter()
+                            .any(|edge| edge.from == p.node && edge.to == store_node),
+                        "store_write request place missing edge to destination store",
+                    )?;
+                }
+                match &decl.adapter {
+                    AdapterBinding::Selectable { effect, .. } => {
+                        let eff_node = effect_nodes
+                            .get(effect.as_str())
+                            .copied()
+                            .ok_or("selectable capability request missing host effect place")?;
+                        ensure(
+                            graph
+                                .edges
+                                .iter()
+                                .any(|edge| edge.from == p.node && edge.to == eff_node),
+                            "selectable capability request missing edge to host effect",
+                        )?;
+                    }
+                    AdapterBinding::NoOutwardEffect { .. } => {
+                        ensure(
+                            !graph.edges.iter().any(|edge| {
+                                edge.from == p.node && store_node_set.contains(&edge.to)
+                            }),
+                            "no_outward_effect capability writes directly to store",
+                        )?;
+                    }
+                    AdapterBinding::NonHost | AdapterBinding::OutsideContract { .. } => {}
+                }
+            }
+            Location::RequestPayload { actor, capability } => {
+                let decl = meta_caps
+                    .get(capability.as_str())
+                    .copied()
+                    .ok_or("request payload place names undeclared capability")?;
+                ensure(
+                    meta_actors
+                        .get(actor.as_str())
+                        .is_some_and(|uses| uses.contains(capability.as_str())),
+                    "request payload place actor lacks capability grant",
+                )?;
                 let total = request_nodes
                     .get(&(actor.as_str(), capability.as_str()))
                     .copied()
@@ -1175,6 +1403,108 @@ pub fn replay(bytes: &[u8], expected_build: &str) -> Result<Replay> {
                         .iter()
                         .any(|edge| edge.from == p.node && edge.to == total),
                     "request sub-place missing edge to request place",
+                )?;
+                if reference_expand::schema_has_list_within_depth(
+                    meta,
+                    &decl.input,
+                    list_projection_depth,
+                ) {
+                    let list_node = list_structure_nodes
+                        .get(&(actor.as_str(), capability.as_str()))
+                        .copied()
+                        .ok_or(
+                            "list-bearing request payload missing request_list_structure place",
+                        )?;
+                    ensure(
+                        graph.edges.iter().any(|edge| {
+                            edge.from == p.node
+                                && edge.to == list_node
+                                && edge.steps.contains(&kernel::Step::Whole)
+                        }),
+                        "request payload missing Whole-step edge to request_list_structure",
+                    )?;
+                }
+            }
+            Location::RequestListStructure { actor, capability } => {
+                let decl = meta_caps
+                    .get(capability.as_str())
+                    .copied()
+                    .ok_or("request_list_structure place names undeclared capability")?;
+                ensure(
+                    meta_actors
+                        .get(actor.as_str())
+                        .is_some_and(|uses| uses.contains(capability.as_str())),
+                    "request_list_structure place actor lacks capability grant",
+                )?;
+                ensure(
+                    reference_expand::schema_has_list_within_depth(
+                        meta,
+                        &decl.input,
+                        list_projection_depth,
+                    ),
+                    "request_list_structure place declared for capability without list schema",
+                )?;
+                ensure(
+                    request_nodes.contains_key(&(actor.as_str(), capability.as_str())),
+                    "request_list_structure place missing matching request place",
+                )?;
+                let payload = payload_nodes
+                    .get(&(actor.as_str(), capability.as_str()))
+                    .copied()
+                    .ok_or("request_list_structure place missing matching request_payload place")?;
+                ensure(
+                    graph.edges.iter().any(|edge| {
+                        edge.from == payload
+                            && edge.to == p.node
+                            && edge.steps.contains(&kernel::Step::Whole)
+                    }),
+                    "request_list_structure place missing Whole-step edge from request_payload",
+                )?;
+            }
+            Location::RequestOccurrence { actor, capability } => {
+                ensure(
+                    meta_caps.contains_key(capability.as_str()),
+                    "request occurrence place names undeclared capability",
+                )?;
+                ensure(
+                    meta_actors
+                        .get(actor.as_str())
+                        .is_some_and(|uses| uses.contains(capability.as_str())),
+                    "request occurrence place actor lacks capability grant",
+                )?;
+                let total = request_nodes
+                    .get(&(actor.as_str(), capability.as_str()))
+                    .copied()
+                    .ok_or("request sub-place missing matching request place")?;
+                ensure(
+                    graph
+                        .edges
+                        .iter()
+                        .any(|edge| edge.from == p.node && edge.to == total),
+                    "request sub-place missing edge to request place",
+                )?;
+            }
+            Location::Port {
+                actor,
+                capability,
+                port,
+            } => {
+                let decl = meta_caps
+                    .get(capability.as_str())
+                    .copied()
+                    .ok_or("port place names undeclared capability")?;
+                ensure(
+                    meta_actors
+                        .get(actor.as_str())
+                        .is_some_and(|uses| uses.contains(capability.as_str())),
+                    "port place actor lacks capability grant",
+                )?;
+                let kind = OperationKind::parse(&decl.kind)
+                    .ok_or("unknown operation kind in program metadata")?;
+                let parsed_port = LifecyclePort::parse(port).ok_or("unknown lifecycle port")?;
+                ensure(
+                    port_role(kind, parsed_port) != PortRole::Absent,
+                    "port place not valid for capability operation kind",
                 )?;
             }
             _ => {}
@@ -1219,11 +1549,6 @@ pub fn replay(bytes: &[u8], expected_build: &str) -> Result<Replay> {
         }
     }
     if !no_outward_caps.is_empty() {
-        let store_nodes: BTreeSet<usize> = e
-            .places
-            .iter()
-            .filter_map(|p| matches!(p.location, Location::Store { .. }).then_some(p.node))
-            .collect();
         for p in &e.places {
             if let Location::Request { capability, .. } = &p.location
                 && no_outward_caps.contains(capability.as_str())
@@ -1232,21 +1557,44 @@ pub fn replay(bytes: &[u8], expected_build: &str) -> Result<Replay> {
                     !graph
                         .edges
                         .iter()
-                        .any(|edge| edge.from == p.node && store_nodes.contains(&edge.to)),
+                        .any(|edge| edge.from == p.node && store_node_set.contains(&edge.to)),
                     "no_outward_effect capability writes directly to store",
                 )?;
             }
         }
     }
-    if !contract.restrictions().is_empty() {
-        for p in &e.places {
-            if let Location::Request { capability, .. } = &p.location {
-                ensure(
-                    cap_names.contains(capability.as_str()),
-                    "missing capability classification for request place",
-                )?;
+    let request_cap_names: BTreeSet<&str> = request_nodes.keys().map(|(_, cap)| *cap).collect();
+    for cap in &request_cap_names {
+        ensure(
+            cap_names.contains(cap),
+            "missing capability classification for request place",
+        )?;
+    }
+    ensure(
+        cap_names == request_cap_names,
+        "extraneous capability classification without request place",
+    )?;
+    for entry in &e.capabilities {
+        let decl = meta_caps
+            .get(entry.capability.as_str())
+            .copied()
+            .ok_or("capability classification names undeclared capability")?;
+        let expected_effect = match &decl.adapter {
+            AdapterBinding::NonHost | AdapterBinding::OutsideContract { .. } => {
+                CapabilityEffect::Outward
             }
-        }
+            AdapterBinding::Selectable { adapter, effect } => CapabilityEffect::Selectable {
+                adapter: adapter.clone(),
+                effect: effect.clone(),
+            },
+            AdapterBinding::NoOutwardEffect { adapter } => CapabilityEffect::NoOutwardEffect {
+                adapter: adapter.clone(),
+            },
+        };
+        ensure(
+            entry.effect == expected_effect,
+            "capability classification contradicts program metadata",
+        )?;
     }
     for r in &e.resolutions {
         ensure(
@@ -1269,7 +1617,7 @@ pub fn replay(bytes: &[u8], expected_build: &str) -> Result<Replay> {
         }
     }
     complete_observation(&e, graph)?;
-    rules(&e, &contract, &mut out)?;
+    rules(&e, &contract, meta, &mut out)?;
     Ok(out)
 }
 

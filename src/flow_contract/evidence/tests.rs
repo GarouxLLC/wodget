@@ -535,3 +535,40 @@ fn replay_verifies_selectable_adapter_allow_only_and_direct_effect_tampering() {
         "unexpected error: {err}"
     );
 }
+
+#[test]
+fn replay_with_expected_inputs_binds_program_metadata_and_rejects_contradictions() {
+    let build_id = "f".repeat(64);
+    let (program, policy, contract) = inputs();
+    let options = check::ContractOptions::new(&contract);
+    let capture = Capture::new(build_id.clone());
+    check::check_profile_with_evidence(&program, &policy, Profile::Uix1, options, &capture)
+        .unwrap();
+    let ev = capture.snapshot().unwrap();
+    let bytes = encode(&ev).unwrap();
+    let expected = ExpectedProgramInputs::from_program(
+        build_id.clone(),
+        &program,
+        &policy,
+        Profile::Uix1,
+        options,
+    )
+    .unwrap();
+    let bound = replay_with_expected_inputs(&bytes, &expected).unwrap();
+    assert_eq!(bound.status, Status::Checked);
+    assert!(bound.metadata_bound);
+
+    // Reject unsorted program_metadata capabilities.
+    let mut bad_meta = ev.clone();
+    bad_meta.program_metadata = None;
+    let err = replay(&canonical(&bad_meta).unwrap(), &build_id)
+        .expect_err("metadata/digest pairing mismatch must fail");
+    assert!(err.contains("appear together"), "unexpected error: {err}");
+
+    // Reject evidence when expected inputs carry a different policy digest.
+    let mut wrong_expected = expected;
+    wrong_expected.policy_sha256 = "0".repeat(64);
+    let err = replay_with_expected_inputs(&bytes, &wrong_expected)
+        .expect_err("policy digest mismatch must fail bound replay");
+    assert!(err.contains("policy digest"), "unexpected error: {err}");
+}
