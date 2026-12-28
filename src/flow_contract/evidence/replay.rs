@@ -96,7 +96,13 @@ impl ExpectedProgramInputs {
         options: crate::check::ContractOptions<'_>,
     ) -> Result<Self> {
         ensure(digest(&build_id), "invalid expected build identity")?;
-        let program_metadata = record::program_metadata_from_source(program, policy, profile);
+        let program_metadata = record::program_metadata_from_source(
+            program,
+            policy,
+            profile,
+            asset_files,
+            options.contract,
+        )?;
         reference_expand::validate_program_metadata(&program_metadata)?;
         let program_metadata_sha256 = hash(&program_metadata)?;
         Ok(Self {
@@ -1211,7 +1217,7 @@ fn replay_inner(
     )?;
     let lowering = e.lowering.as_ref().ok_or("missing lowering state")?;
     ensure(
-        !lowering.overflow && lowering.ungranted.is_empty(),
+        !lowering.overflow && !lowering.list_projection_overflow && lowering.ungranted.is_empty(),
         "lowering is incomplete",
     )?;
     let graph = e.graph.as_ref().ok_or("missing graph")?;
@@ -1283,6 +1289,14 @@ fn replay_inner(
             _ => None,
         })
         .collect();
+    let direct_effect_nodes: BTreeMap<&str, usize> = e
+        .places
+        .iter()
+        .filter_map(|p| match &p.location {
+            Location::DirectEffect { effect } => Some((effect.as_str(), p.node)),
+            _ => None,
+        })
+        .collect();
     let request_nodes: BTreeMap<(&str, &str), usize> = e
         .places
         .iter()
@@ -1303,6 +1317,16 @@ fn replay_inner(
             _ => None,
         })
         .collect();
+    let occurrence_nodes: BTreeMap<(&str, &str), usize> = e
+        .places
+        .iter()
+        .filter_map(|p| match &p.location {
+            Location::RequestOccurrence { actor, capability } => {
+                Some(((actor.as_str(), capability.as_str()), p.node))
+            }
+            _ => None,
+        })
+        .collect();
     let list_structure_nodes: BTreeMap<(&str, &str), usize> = e
         .places
         .iter()
@@ -1313,7 +1337,101 @@ fn replay_inner(
             _ => None,
         })
         .collect();
-    let list_projection_depth = crate::limits::flow_contract_path().min(11);
+
+    // Exact bidirectional outward-sink universe correspondence against bound
+    // `ProgramMetadata`: every required place must exist, no unexpected or
+    // misclassified outward place may exist, and every required list-structure
+    // path must have its exact `Select... + Step::Whole + Wrap...` edge.
+    let expected_request_keys: BTreeSet<(&str, &str)> = meta
+        .expected_requests
+        .iter()
+        .map(|r| (r.actor.as_str(), r.capability.as_str()))
+        .collect();
+    let actual_request_keys: BTreeSet<(&str, &str)> = request_nodes.keys().copied().collect();
+    ensure(
+        actual_request_keys == expected_request_keys,
+        "request places do not match expected outward-sink universe",
+    )?;
+
+    let expected_payload_keys: BTreeSet<(&str, &str)> = meta
+        .expected_requests
+        .iter()
+        .filter(|r| r.has_payload)
+        .map(|r| (r.actor.as_str(), r.capability.as_str()))
+        .collect();
+    let actual_payload_keys: BTreeSet<(&str, &str)> = payload_nodes.keys().copied().collect();
+    ensure(
+        actual_payload_keys == expected_payload_keys,
+        "request_payload places do not match expected outward-sink universe",
+    )?;
+
+    let expected_occurrence_keys: BTreeSet<(&str, &str)> = meta
+        .expected_requests
+        .iter()
+        .filter(|r| r.has_occurrence)
+        .map(|r| (r.actor.as_str(), r.capability.as_str()))
+        .collect();
+    let actual_occurrence_keys: BTreeSet<(&str, &str)> = occurrence_nodes.keys().copied().collect();
+    ensure(
+        actual_occurrence_keys == expected_occurrence_keys,
+        "request_occurrence places do not match expected outward-sink universe",
+    )?;
+
+    let mut expected_list_paths: BTreeMap<(&str, &str), &[Vec<kernel::Seg>]> = BTreeMap::new();
+    for req in &meta.expected_requests {
+        if req.has_payload {
+            let ref_paths = reference_expand::required_list_paths_for_capability(
+                &contract,
+                &meta.capabilities,
+                &meta.records,
+                &meta.unions,
+                &req.capability,
+            )?;
+            ensure(
+                req.required_list_paths == ref_paths,
+                "program metadata required_list_paths contradicts contract schema",
+            )?;
+            if !req.required_list_paths.is_empty() {
+                expected_list_paths.insert(
+                    (req.actor.as_str(), req.capability.as_str()),
+                    req.required_list_paths.as_slice(),
+                );
+            }
+        }
+    }
+    let expected_list_keys: BTreeSet<(&str, &str)> = expected_list_paths.keys().copied().collect();
+    let actual_list_keys: BTreeSet<(&str, &str)> = list_structure_nodes.keys().copied().collect();
+    ensure(
+        actual_list_keys == expected_list_keys,
+        "request_list_structure places do not match expected outward-sink universe",
+    )?;
+
+    let expected_direct_effect_keys: BTreeSet<&str> = meta
+        .expected_direct_effects
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let actual_direct_effect_keys: BTreeSet<&str> = direct_effect_nodes.keys().copied().collect();
+    ensure(
+        actual_direct_effect_keys == expected_direct_effect_keys,
+        "direct_effect places do not match expected outward-sink universe",
+    )?;
+
+    let expected_effect_keys: BTreeSet<&str> =
+        meta.expected_effects.iter().map(String::as_str).collect();
+    let actual_effect_keys: BTreeSet<&str> = effect_nodes.keys().copied().collect();
+    ensure(
+        actual_effect_keys == expected_effect_keys,
+        "effect places do not match expected outward-sink universe",
+    )?;
+
+    for target in &meta.expected_store_targets {
+        ensure(
+            store_nodes.contains_key(target.as_str()),
+            "missing expected store write target place",
+        )?;
+    }
+
     for p in &e.places {
         match &p.location {
             Location::DirectEffect { effect } => {
@@ -1383,10 +1501,10 @@ fn replay_inner(
                 }
             }
             Location::RequestPayload { actor, capability } => {
-                let decl = meta_caps
-                    .get(capability.as_str())
-                    .copied()
-                    .ok_or("request payload place names undeclared capability")?;
+                ensure(
+                    meta_caps.contains_key(capability.as_str()),
+                    "request payload place names undeclared capability",
+                )?;
                 ensure(
                     meta_actors
                         .get(actor.as_str())
@@ -1404,46 +1522,56 @@ fn replay_inner(
                         .any(|edge| edge.from == p.node && edge.to == total),
                     "request sub-place missing edge to request place",
                 )?;
-                if reference_expand::schema_has_list_within_depth(
-                    meta,
-                    &decl.input,
-                    list_projection_depth,
-                ) {
+                if let Some(req_paths) =
+                    expected_list_paths.get(&(actor.as_str(), capability.as_str()))
+                {
                     let list_node = list_structure_nodes
                         .get(&(actor.as_str(), capability.as_str()))
                         .copied()
                         .ok_or(
                             "list-bearing request payload missing request_list_structure place",
                         )?;
+                    let expected_step_seqs: BTreeSet<Vec<kernel::Step>> = req_paths
+                        .iter()
+                        .map(|path| reference_expand::list_projection_steps(path))
+                        .collect();
+                    for expected_steps in &expected_step_seqs {
+                        ensure(
+                            graph.edges.iter().any(|edge| {
+                                edge.from == p.node
+                                    && edge.to == list_node
+                                    && edge.steps == *expected_steps
+                            }),
+                            "request payload missing exact list-structure projection edge",
+                        )?;
+                    }
                     ensure(
-                        graph.edges.iter().any(|edge| {
-                            edge.from == p.node
-                                && edge.to == list_node
-                                && edge.steps.contains(&kernel::Step::Whole)
+                        graph.edges.iter().all(|edge| {
+                            edge.from != p.node
+                                || edge.to != list_node
+                                || expected_step_seqs.contains(&edge.steps)
                         }),
-                        "request payload missing Whole-step edge to request_list_structure",
+                        "request payload has unexpected edge to request_list_structure",
                     )?;
                 }
             }
             Location::RequestListStructure { actor, capability } => {
-                let decl = meta_caps
-                    .get(capability.as_str())
-                    .copied()
-                    .ok_or("request_list_structure place names undeclared capability")?;
+                ensure(
+                    meta_caps.contains_key(capability.as_str()),
+                    "request_list_structure place names undeclared capability",
+                )?;
                 ensure(
                     meta_actors
                         .get(actor.as_str())
                         .is_some_and(|uses| uses.contains(capability.as_str())),
                     "request_list_structure place actor lacks capability grant",
                 )?;
-                ensure(
-                    reference_expand::schema_has_list_within_depth(
-                        meta,
-                        &decl.input,
-                        list_projection_depth,
-                    ),
-                    "request_list_structure place declared for capability without list schema",
-                )?;
+                let req_paths = expected_list_paths
+                    .get(&(actor.as_str(), capability.as_str()))
+                    .copied()
+                    .ok_or(
+                        "request_list_structure place declared without required list projections",
+                    )?;
                 ensure(
                     request_nodes.contains_key(&(actor.as_str(), capability.as_str())),
                     "request_list_structure place missing matching request place",
@@ -1452,14 +1580,17 @@ fn replay_inner(
                     .get(&(actor.as_str(), capability.as_str()))
                     .copied()
                     .ok_or("request_list_structure place missing matching request_payload place")?;
-                ensure(
-                    graph.edges.iter().any(|edge| {
-                        edge.from == payload
-                            && edge.to == p.node
-                            && edge.steps.contains(&kernel::Step::Whole)
-                    }),
-                    "request_list_structure place missing Whole-step edge from request_payload",
-                )?;
+                for path in req_paths {
+                    let expected_steps = reference_expand::list_projection_steps(path);
+                    ensure(
+                        graph.edges.iter().any(|edge| {
+                            edge.from == payload
+                                && edge.to == p.node
+                                && edge.steps == expected_steps
+                        }),
+                        "request_list_structure place missing exact projection edge from request_payload",
+                    )?;
+                }
             }
             Location::RequestOccurrence { actor, capability } => {
                 ensure(

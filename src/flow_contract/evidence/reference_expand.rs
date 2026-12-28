@@ -11,7 +11,8 @@ use super::schema::{
 };
 use crate::flow_contract::{
     contract::{Contract, Endpoint, ResultPort, Segment},
-    kernel::Seg,
+    kernel::{Seg, Step},
+    lower::{MAX_LIST_PROJECTION_PATHS, max_list_projection_depth},
     vocabulary::{
         AdapterEffect, HostEffect, LifecyclePort, OperationKind, PortRole, UnresolvedReason,
         host_adapter_effect, port_role,
@@ -225,6 +226,7 @@ pub(crate) fn validate_program_metadata(meta: &ProgramMetadata) -> Result<()> {
         }
     }
 
+    let mut actor_grants: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     let mut prev_actor: Option<&str> = None;
     for grant in &meta.actors {
         ensure(
@@ -239,6 +241,7 @@ pub(crate) fn validate_program_metadata(meta: &ProgramMetadata) -> Result<()> {
         }
         prev_actor = Some(grant.actor.as_str());
         let mut prev_use: Option<&str> = None;
+        let mut uses_set = BTreeSet::new();
         for cap in &grant.uses {
             if let Some(prev) = prev_use {
                 ensure(
@@ -251,70 +254,265 @@ pub(crate) fn validate_program_metadata(meta: &ProgramMetadata) -> Result<()> {
                 cap_names.contains(cap.as_str()),
                 "program metadata actor grants undeclared capability",
             )?;
+            uses_set.insert(cap.as_str());
+        }
+        actor_grants.insert(grant.actor.as_str(), uses_set);
+    }
+
+    let cap_by_name: BTreeMap<&str, &CapabilityDecl> = meta
+        .capabilities
+        .iter()
+        .map(|c| (c.name.as_str(), c))
+        .collect();
+    let max_list_depth = max_list_projection_depth();
+    let mut prev_req: Option<(&str, &str)> = None;
+    let mut derived_store_targets: BTreeSet<&str> = BTreeSet::new();
+    for req in &meta.expected_requests {
+        ensure(
+            !req.actor.is_empty() && !req.capability.is_empty(),
+            "empty actor or capability in expected_requests",
+        )?;
+        let key = (req.actor.as_str(), req.capability.as_str());
+        if let Some(prev) = prev_req {
+            ensure(
+                prev < key,
+                "program metadata expected_requests not strictly sorted",
+            )?;
+        }
+        prev_req = Some(key);
+        let decl = cap_by_name
+            .get(req.capability.as_str())
+            .copied()
+            .ok_or("program metadata expected_requests names undeclared capability")?;
+        ensure(
+            actor_grants
+                .get(req.actor.as_str())
+                .is_some_and(|uses| uses.contains(req.capability.as_str())),
+            "program metadata expected_requests actor lacks capability grant",
+        )?;
+        if !req.required_list_paths.is_empty() {
+            ensure(
+                req.has_payload,
+                "expected_requests declares required_list_paths without payload role",
+            )?;
+            ensure(
+                req.required_list_paths.len() <= MAX_LIST_PROJECTION_PATHS,
+                "expected_requests exceeds required_list_paths bound",
+            )?;
+            let mut prev_path: Option<&[Seg]> = None;
+            for path in &req.required_list_paths {
+                ensure(
+                    path.len() <= max_list_depth,
+                    "expected_requests required_list_paths exceeds depth bound",
+                )?;
+                if let Some(prev) = prev_path {
+                    ensure(
+                        prev < path.as_slice(),
+                        "expected_requests required_list_paths not strictly sorted",
+                    )?;
+                }
+                prev_path = Some(path.as_slice());
+                let resolved = walk_schema_to_type(&record_map, &union_map, &decl.input, path)
+                    .ok_or("expected_requests required_list_paths does not walk schema")?;
+                ensure(
+                    matches!(resolved, SchemaType::List { .. }),
+                    "expected_requests required_list_paths does not name a list",
+                )?;
+            }
+        }
+        if let Some(target) = decl.store_target.as_deref() {
+            derived_store_targets.insert(target);
         }
     }
+
+    let mut effect_set: BTreeSet<&str> = BTreeSet::new();
+    let mut prev_eff: Option<&str> = None;
+    for eff in &meta.expected_effects {
+        ensure(
+            HostEffect::parse(eff).is_some(),
+            "unknown host effect in expected_effects",
+        )?;
+        if let Some(prev) = prev_eff {
+            ensure(
+                prev < eff.as_str(),
+                "program metadata expected_effects not strictly sorted",
+            )?;
+        }
+        prev_eff = Some(eff.as_str());
+        effect_set.insert(eff.as_str());
+    }
+
+    let mut prev_direct: Option<&str> = None;
+    for eff in &meta.expected_direct_effects {
+        ensure(
+            HostEffect::parse(eff).is_some(),
+            "unknown host effect in expected_direct_effects",
+        )?;
+        if let Some(prev) = prev_direct {
+            ensure(
+                prev < eff.as_str(),
+                "program metadata expected_direct_effects not strictly sorted",
+            )?;
+        }
+        prev_direct = Some(eff.as_str());
+        ensure(
+            effect_set.contains(eff.as_str()),
+            "expected_direct_effects must be a subset of expected_effects",
+        )?;
+    }
+
+    let mut prev_store: Option<&str> = None;
+    let mut meta_store_targets: BTreeSet<&str> = BTreeSet::new();
+    for target in &meta.expected_store_targets {
+        let (store, field) = target
+            .split_once('.')
+            .ok_or("malformed store target in expected_store_targets")?;
+        ensure(
+            !store.is_empty() && !field.is_empty() && !field.contains('.'),
+            "malformed store target in expected_store_targets",
+        )?;
+        if let Some(prev) = prev_store {
+            ensure(
+                prev < target.as_str(),
+                "program metadata expected_store_targets not strictly sorted",
+            )?;
+        }
+        prev_store = Some(target.as_str());
+        meta_store_targets.insert(target.as_str());
+    }
+    ensure(
+        meta_store_targets == derived_store_targets,
+        "expected_store_targets contradicts expected_requests store_write targets",
+    )?;
     Ok(())
 }
 
-/// Whether `ty` contains a [`SchemaType::List`] reachable within `max_depth`
-/// steps (matching `lower::wire_list_structure_projections`).
-pub(crate) fn schema_has_list_within_depth(
-    meta: &ProgramMetadata,
-    ty: &SchemaType,
-    max_depth: usize,
-) -> bool {
-    let records: BTreeMap<&str, &RecordSchema> =
-        meta.records.iter().map(|r| (r.name.as_str(), r)).collect();
-    let unions: BTreeMap<&str, &UnionSchema> =
-        meta.unions.iter().map(|u| (u.name.as_str(), u)).collect();
-    fn rec<'a>(
-        records: &BTreeMap<&'a str, &'a RecordSchema>,
-        unions: &BTreeMap<&'a str, &'a UnionSchema>,
-        ty: &'a SchemaType,
-        depth: usize,
-        max_depth: usize,
-        visiting: &mut BTreeSet<&'a str>,
-    ) -> bool {
-        if depth > max_depth {
-            return false;
-        }
-        match ty {
-            SchemaType::List { .. } => true,
-            SchemaType::Option { inner } => {
-                depth < max_depth && rec(records, unions, inner, depth + 1, max_depth, visiting)
+fn walk_schema_to_type<'a>(
+    records: &BTreeMap<&'a str, &'a RecordSchema>,
+    unions: &BTreeMap<&'a str, &'a UnionSchema>,
+    root: &'a SchemaType,
+    path: &[Seg],
+) -> Option<&'a SchemaType> {
+    let mut cur = root;
+    for seg in path {
+        match (cur, seg) {
+            (SchemaType::Record { name }, Seg::Field(fname)) => {
+                let schema = records.get(name.as_str())?;
+                cur = &schema.fields.iter().find(|f| f.name == *fname)?.ty;
             }
-            SchemaType::Record { name } => {
-                if depth >= max_depth || !visiting.insert(name.as_str()) {
-                    return false;
-                }
-                let found = records.get(name.as_str()).is_some_and(|schema| {
-                    schema
-                        .fields
-                        .iter()
-                        .any(|f| rec(records, unions, &f.ty, depth + 1, max_depth, visiting))
-                });
-                visiting.remove(name.as_str());
-                found
+            (SchemaType::List { element }, Seg::Each) => {
+                cur = element;
             }
-            SchemaType::Union { name } => {
-                if depth >= max_depth || !visiting.insert(name.as_str()) {
-                    return false;
-                }
-                let found = unions.get(name.as_str()).is_some_and(|schema| {
-                    schema.variants.iter().any(|v| {
-                        v.payload.as_ref().is_some_and(|p| {
-                            rec(records, unions, p, depth + 1, max_depth, visiting)
-                        })
-                    })
-                });
-                visiting.remove(name.as_str());
-                found
+            (SchemaType::Option { inner }, Seg::Variant(vname)) if vname == "some" => {
+                cur = inner;
             }
-            SchemaType::Primitive => false,
+            (SchemaType::Union { name }, Seg::Variant(vname)) => {
+                let schema = unions.get(name.as_str())?;
+                let variant = schema.variants.iter().find(|v| v.name == *vname)?;
+                static PRIM: SchemaType = SchemaType::Primitive;
+                cur = variant.payload.as_ref().unwrap_or(&PRIM);
+            }
+            _ => return None,
         }
     }
-    let mut visiting = BTreeSet::new();
-    rec(&records, &unions, ty, 0, max_depth, &mut visiting)
+    Some(cur)
+}
+
+/// Exact `Select... + Step::Whole + Wrap...` edge step sequence for one
+/// `RequestPayload -> RequestListStructure` list-cardinality projection path.
+pub(crate) fn list_projection_steps(path: &[Seg]) -> Vec<Step> {
+    let mut steps = Vec::with_capacity(path.len() * 2 + 1);
+    for seg in path {
+        steps.push(Step::Select(seg.clone()));
+    }
+    steps.push(Step::Whole);
+    for seg in path.iter().rev() {
+        steps.push(Step::Wrap(seg.clone()));
+    }
+    steps
+}
+
+/// Independently computes the exact sorted required `RequestListStructure`
+/// projection paths for `capability` from `(contract, meta)` without invoking
+/// `analysis.rs` or `lower.rs`.
+pub(crate) fn required_list_paths_for_capability(
+    contract: &Contract,
+    capabilities: &[CapabilityDecl],
+    records: &[RecordSchema],
+    unions: &[UnionSchema],
+    capability: &str,
+) -> Result<Vec<Vec<Seg>>> {
+    if contract.restrictions().is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some(decl) = capabilities.iter().find(|c| c.name == capability) else {
+        return Ok(Vec::new());
+    };
+    let record_map: BTreeMap<&str, &RecordSchema> =
+        records.iter().map(|r| (r.name.as_str(), r)).collect();
+    let union_map: BTreeMap<&str, &UnionSchema> =
+        unions.iter().map(|u| (u.name.as_str(), u)).collect();
+    let cap_selectable = selectable_effect(decl);
+    let max_depth = max_list_projection_depth();
+    let mut required: BTreeSet<Vec<Seg>> = BTreeSet::new();
+
+    for restriction in contract.restrictions() {
+        let allow = restriction.effective_allow(contract);
+        let mut subsumed = false;
+        let mut whole = false;
+        let mut paths: Vec<&[Segment]> = Vec::new();
+        for sink_id in allow {
+            let Some(node) = contract.node(sink_id) else {
+                continue;
+            };
+            match &node.endpoint {
+                Endpoint::HostEffect { effect } if cap_selectable == Some(*effect) => {
+                    subsumed = true;
+                    break;
+                }
+                Endpoint::CapabilityArgument {
+                    capability: cap_name,
+                    field_path,
+                } if cap_name == capability => {
+                    if field_path.is_empty() {
+                        whole = true;
+                        break;
+                    }
+                    paths.push(field_path.as_slice());
+                }
+                _ => {}
+            }
+        }
+        if subsumed || whole || paths.is_empty() {
+            continue;
+        }
+        let mut all_valid = true;
+        for path in &paths {
+            if walk_schema_path(&record_map, &union_map, &decl.input, path).is_err() {
+                all_valid = false;
+                break;
+            }
+        }
+        if !all_valid {
+            continue;
+        }
+        for (is_list_structure, comp_path) in
+            reference_complement_paths(&record_map, &union_map, &decl.input, &paths)
+        {
+            if is_list_structure {
+                ensure(
+                    comp_path.len() <= max_depth,
+                    "required list-structure projection exceeds depth bound",
+                )?;
+                required.insert(comp_path);
+                ensure(
+                    required.len() <= MAX_LIST_PROJECTION_PATHS,
+                    "required list-structure projections exceed path count bound",
+                )?;
+            }
+        }
+    }
+    Ok(required.into_iter().collect())
 }
 
 fn walk_schema_path<'a>(
