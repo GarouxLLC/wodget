@@ -1569,3 +1569,65 @@ fn tamper_omitted_request_occurrence_direct_effect_and_single_list_edge_rejected
         "request payload missing exact list-structure projection edge",
     );
 }
+
+#[test]
+fn evidence_budget_exhaustion_fails_capture_without_affecting_compiler_verdict() {
+    let policy_json = r#"{
+        "schema_version": 3,
+        "data": {"vault": {"fields": {"v": "text"}}},
+        "capabilities": {"save_vault": {"store": "vault", "field": "v"}},
+        "actors": {"A": {"reads": [], "uses": ["save_vault"]}}
+    }"#;
+    let src = r#"app "TightEv" {
+        layout workspace;
+        data vault { v: text = ""; }
+        capability save_vault writes vault.v;
+        actor A {
+            uses save_vault;
+            state s1: text = "";
+            state s2: text = "";
+            action save() { invoke save_vault(s1); invoke save_vault(s2); }
+            view {
+                <input type="text" input="s1" bind:value={s1}>
+                <input type="text" input="s2" bind:value={s2}>
+                <button on:click={save()}>Save</button>
+            }
+        }
+    }"#;
+    let contract_json = r#"{
+        "schema_version": 2,
+        "nodes": [
+            {"id": "s1", "kind": "source", "endpoint": {"kind": "user_input", "input": "actor:A/s1", "field_path": []}},
+            {"id": "s2", "kind": "source", "endpoint": {"kind": "user_input", "input": "actor:A/s2", "field_path": []}},
+            {"id": "vault", "kind": "sink", "endpoint": {"kind": "capability_argument", "capability": "save_vault", "field_path": []}}
+        ],
+        "edges": [],
+        "restrictions": [
+            {"id": "confine", "from": ["s1", "s2"], "allow": ["vault"], "label": "allow_only"}
+        ]
+    }"#;
+    let prog = parser::parse(src).unwrap();
+    let pol: Policy = serde_json::from_str(policy_json).unwrap();
+    let contract = Contract::from_boundary(Some(contract_json)).unwrap();
+    let mut limits = wodget::limits::CompilerLimits::default();
+    limits.set("flow_evidence_bytes", 1024u64).unwrap();
+    limits.run(|| {
+        let capture = Capture::new(build_id().to_owned());
+        let checked = check::check_profile_with_evidence(
+            &prog,
+            &pol,
+            Profile::Uix1,
+            ContractOptions::new(&contract),
+            &capture,
+        )
+        .expect("tiny evidence budget must not change compiler decision");
+        assert_eq!(
+            checked.flow_contract().status,
+            Some(wodget::flow_contract::ContractStatus::Checked)
+        );
+        assert!(
+            capture.snapshot().is_err(),
+            "over-budget evidence capture must fail cleanly"
+        );
+    });
+}

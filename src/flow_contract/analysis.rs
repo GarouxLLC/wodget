@@ -40,6 +40,7 @@ use crate::check::Policy;
 use crate::providers::host::HostAdapter;
 use crate::{Diagnostic, RelatedDiagnostic, ir};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 /// Operational bounds. Exceeding one is exhaustion, never a pass.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,9 +119,11 @@ pub struct RuleReport {
     pub from: String,
     /// Target sink node ID for a `forbid` edge; empty string for an `allow_only` restriction.
     pub to: String,
-    /// Declared allowed sink node IDs (sorted) for an `allow_only` restriction;
-    /// `None` for a `forbid` edge.
-    pub allow: Option<Vec<String>>,
+    /// Declared allowed sink node IDs (sorted, shared immutably across grouped
+    /// sources) for an `allow_only` restriction; `None` for a `forbid` edge.
+    pub allow: Option<Arc<[String]>>,
+    /// True when this report entry comes from a grouped `from: [...]` restriction.
+    pub grouped: bool,
     pub status: RuleStatus,
     /// Present exactly for a violated rule.
     pub dependency: Option<DependencyKind>,
@@ -583,6 +586,9 @@ enum ProbeOrigin {
 struct ExpansionPlan {
     probes: Vec<(NodeId, Vec<Seg>)>,
     origins: Vec<ProbeOrigin>,
+    /// Sorted, deduplicated graph node roots of `probes`, built once per plan
+    /// and reused across all sources sharing this plan.
+    probe_roots: Vec<NodeId>,
 }
 
 struct Resolver<'a> {
@@ -1393,7 +1399,14 @@ impl<'a> Resolver<'a> {
             }
         }
 
-        Ok(ExpansionPlan { probes, origins })
+        let mut probe_roots: Vec<NodeId> = probes.iter().map(|(node, _)| *node).collect();
+        probe_roots.sort_unstable();
+        probe_roots.dedup();
+        Ok(ExpansionPlan {
+            probes,
+            origins,
+            probe_roots,
+        })
     }
 
     fn resolve(&mut self, endpoint: &Endpoint) -> Result<Target, UnresolvedReason> {
@@ -1920,6 +1933,9 @@ struct Asked<'a> {
     /// A declared site whose element the lowering did not find.
     unseen: Option<Span>,
     probes: &'a [(NodeId, Vec<Seg>)],
+    /// Optional precomputed sorted deduplicated root node IDs for `probes`
+    /// (shared across all sources using the same `ExpansionPlan`).
+    probe_roots: Option<&'a [NodeId]>,
 }
 
 /// How one resolved rule is decided. The cases are tried in this order, so a
@@ -1982,17 +1998,86 @@ fn decide_recorded(
     #[cfg(feature = "release-evidence")] capture: Option<&super::evidence::Capture>,
 ) -> Result<(Vec<Verdict>, Work), Diagnostic> {
     let lost = lowered.places.get(&Place::Lost).copied();
+    enum SourceRoots<'a> {
+        Empty,
+        Shared(&'a [NodeId]),
+        Owned(BTreeSet<NodeId>),
+    }
+    impl<'a> SourceRoots<'a> {
+        fn add_shared(&mut self, slice: &'a [NodeId]) {
+            match self {
+                Self::Empty => *self = Self::Shared(slice),
+                Self::Shared(existing) if std::ptr::eq(*existing, slice) => {}
+                Self::Shared(existing) => {
+                    let mut set: BTreeSet<NodeId> = existing.iter().copied().collect();
+                    set.extend(slice.iter().copied());
+                    *self = Self::Owned(set);
+                }
+                Self::Owned(set) => set.extend(slice.iter().copied()),
+            }
+        }
+        fn add_probes(&mut self, probes: &[(NodeId, Vec<Seg>)]) {
+            match self {
+                Self::Empty => {
+                    *self = Self::Owned(probes.iter().map(|(n, _)| *n).collect());
+                }
+                Self::Shared(existing) => {
+                    let mut set: BTreeSet<NodeId> = existing.iter().copied().collect();
+                    set.extend(probes.iter().map(|(n, _)| *n));
+                    *self = Self::Owned(set);
+                }
+                Self::Owned(set) => set.extend(probes.iter().map(|(n, _)| *n)),
+            }
+        }
+    }
     // The rules by what their source resolves to: two nodes that select the
     // same places are one source. With each source go the nodes its facts
-    // are asked for.
-    let mut sources: BTreeMap<&[Seed], (BTreeSet<NodeId>, Vec<usize>)> = BTreeMap::new();
+    // are asked for. When a source uses a single shared `ExpansionPlan`, we
+    // reuse that plan's precomputed root slice without per-source BTreeSet
+    // reconstruction.
+    let mut sources: BTreeMap<&[Seed], (SourceRoots<'_>, Vec<usize>)> = BTreeMap::new();
     let mut sinks: BTreeSet<NodeId> = BTreeSet::new();
+    let mut seen_sink_slices: BTreeSet<(usize, usize)> = BTreeSet::new();
     for (index, rule) in asked.iter().enumerate() {
-        let (roots, uses) = sources.entry(rule.seeds).or_default();
-        roots.extend(rule.probes.iter().map(|(node, _)| *node));
-        roots.extend(lost);
+        let (roots, uses) = sources
+            .entry(rule.seeds)
+            .or_insert_with(|| (SourceRoots::Empty, Vec::new()));
+        if let Some(shared) = rule.probe_roots {
+            roots.add_shared(shared);
+            let slice_key = (shared.as_ptr() as usize, shared.len());
+            if seen_sink_slices.insert(slice_key) {
+                sinks.extend(shared.iter().copied());
+            }
+        } else {
+            roots.add_probes(rule.probes);
+            let slice_key = (rule.probes.as_ptr() as usize, rule.probes.len());
+            if seen_sink_slices.insert(slice_key) {
+                sinks.extend(rule.probes.iter().map(|(node, _)| *node));
+            }
+        }
         uses.push(index);
-        sinks.extend(rule.probes.iter().map(|(node, _)| *node));
+    }
+    // Cache `shared_roots ∪ {lost}` once per distinct shared root slice when
+    // `Place::Lost` exists, avoiding per-source root reconstruction.
+    let mut shared_with_lost: BTreeMap<(usize, usize), Vec<NodeId>> = BTreeMap::new();
+    if let Some(lost_node) = lost {
+        for (roots, _) in sources.values() {
+            if let SourceRoots::Shared(shared) = roots {
+                let key = (shared.as_ptr() as usize, shared.len());
+                shared_with_lost.entry(key).or_insert_with(|| {
+                    let mut v = Vec::with_capacity(shared.len() + 1);
+                    match shared.binary_search(&lost_node) {
+                        Ok(_) => v.extend_from_slice(shared),
+                        Err(pos) => {
+                            v.extend_from_slice(&shared[..pos]);
+                            v.push(lost_node);
+                            v.extend_from_slice(&shared[pos..]);
+                        }
+                    }
+                    v
+                });
+            }
+        }
     }
 
     let mut engine = Engine {
@@ -2027,7 +2112,35 @@ fn decide_recorded(
     // the untraced values. Within one source, rules that share an identical
     // probe slice and unseen state share one verified query batch.
     for (seeds, (roots, uses)) in &sources {
-        let mut source = engine.solved(seeds, &roots.iter().copied().collect::<Vec<_>>())?;
+        let owned_roots: Vec<NodeId>;
+        let root_slice: &[NodeId] = match roots {
+            SourceRoots::Empty => match lost {
+                Some(lost_node) => {
+                    owned_roots = vec![lost_node];
+                    &owned_roots
+                }
+                None => &[],
+            },
+            SourceRoots::Shared(shared) => {
+                if lost.is_some() {
+                    let key = (shared.as_ptr() as usize, shared.len());
+                    shared_with_lost[&key].as_slice()
+                } else {
+                    shared
+                }
+            }
+            SourceRoots::Owned(set) => {
+                let mut v: Vec<NodeId> = set.iter().copied().collect();
+                if let Some(lost_node) = lost
+                    && let Err(pos) = v.binary_search(&lost_node)
+                {
+                    v.insert(pos, lost_node);
+                }
+                owned_roots = v;
+                &owned_roots
+            }
+        };
+        let mut source = engine.solved(seeds, root_slice)?;
         let mut unique_groups: Vec<(usize, Vec<usize>)> = Vec::new();
         let mut group_by_key: BTreeMap<(usize, usize, bool), usize> = BTreeMap::new();
         for &index in uses {
@@ -2405,11 +2518,28 @@ pub fn analyse(inputs: &Inputs<'_>, limits: Limits) -> Result<Report, Diagnostic
     let mut plan_cache: BTreeMap<CanonicalSelection, usize> = BTreeMap::new();
     let mut plans: Vec<ExpansionPlan> = Vec::new();
 
+    // Cache shared immutable allow lists and per-slice resolution/plan lookup
+    // keyed by `(allow.as_ptr(), allow.len())` so grouped sources sharing an
+    // `allow_ref` or inline allow list avoid O(sources * allow_len) cloning
+    // and redundant validation/canonicalization.
+    let mut shared_allows: BTreeMap<(usize, usize), Arc<[String]>> = BTreeMap::new();
+    enum CachedAllowOutcome {
+        Unresolved,
+        Plan(usize),
+    }
+    let mut allow_plan_cache: BTreeMap<(usize, usize), CachedAllowOutcome> = BTreeMap::new();
+
     // The rules that can be decided, each with its place in the sorted rule list.
     let mut prepared: Vec<PreparedRule<'_>> = Vec::new();
     let mut rules = Vec::with_capacity(all_rules.len());
     #[cfg(feature = "release-evidence")]
     let mut restriction_expansions: Vec<super::evidence::RestrictionExpansion> = Vec::new();
+    #[cfg(feature = "release-evidence")]
+    let mut evidence_allow_bytes: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+    #[cfg(feature = "release-evidence")]
+    let mut evidence_plan_probes: Vec<Option<(Vec<super::evidence::Probe>, usize)>> = Vec::new();
+    #[cfg(feature = "release-evidence")]
+    let mut evidence_expansion_ok = inputs.capture.is_some();
     for (index, rule) in all_rules.iter().enumerate() {
         match rule {
             RuleRef::Forbid(edge) => {
@@ -2418,6 +2548,7 @@ pub fn analyse(inputs: &Inputs<'_>, limits: Limits) -> Result<Report, Diagnostic
                     from: edge.from.clone(),
                     to: edge.to.clone(),
                     allow: None,
+                    grouped: false,
                     status: RuleStatus::Passed,
                     dependency: None,
                 });
@@ -2445,11 +2576,18 @@ pub fn analyse(inputs: &Inputs<'_>, limits: Limits) -> Result<Report, Diagnostic
                 });
             }
             RuleRef::AllowOnly(restriction) => {
+                let allow_key = (restriction.allow.as_ptr() as usize, restriction.allow.len());
+                let shared_allow = Arc::clone(
+                    shared_allows
+                        .entry(allow_key)
+                        .or_insert_with(|| Arc::from(restriction.allow)),
+                );
                 rules.push(RuleReport {
                     id: restriction.id.to_owned(),
                     from: restriction.from.to_owned(),
                     to: String::new(),
-                    allow: Some(restriction.allow.to_vec()),
+                    allow: Some(shared_allow),
+                    grouped: restriction.grouped,
                     status: RuleStatus::Passed,
                     dependency: None,
                 });
@@ -2463,66 +2601,134 @@ pub fn analyse(inputs: &Inputs<'_>, limits: Limits) -> Result<Report, Diagnostic
                     rules[index].status = RuleStatus::Unresolved;
                     continue;
                 };
-                let mut unresolved_sink = false;
-                for sink_id in restriction.allow {
-                    match targets.get(sink_id.as_str()) {
-                        Some(Ok(Target::Sink { .. })) => {}
-                        Some(Ok(_)) => {
-                            return Err(incomplete(
-                                "a rule's endpoints resolved against its direction",
-                            ));
+                expansion_budget.charge_work(1)?;
+                let plan_id = if let Some(cached) = allow_plan_cache.get(&allow_key) {
+                    match cached {
+                        CachedAllowOutcome::Unresolved => {
+                            rules[index].status = RuleStatus::Unresolved;
+                            continue;
                         }
-                        _ => {
-                            unresolved_sink = true;
-                        }
+                        CachedAllowOutcome::Plan(id) => *id,
                     }
-                }
-                if unresolved_sink {
-                    rules[index].status = RuleStatus::Unresolved;
-                    continue;
-                }
-                let inventory = match outward_inventory.as_ref() {
-                    Some(inv) => inv,
-                    None => {
-                        let inv = OutwardSinkInventory::build(&resolver, &mut expansion_budget)?;
-                        outward_inventory.insert(inv)
-                    }
-                };
-                let selection = resolver.canonicalize_allow_selection(
-                    contract,
-                    inventory,
-                    restriction.allow,
-                    &mut expansion_budget,
-                )?;
-                let plan_id = if let Some(&existing) = plan_cache.get(&selection) {
-                    existing
                 } else {
-                    let plan = resolver.build_expansion_plan(
+                    let mut unresolved_sink = false;
+                    for sink_id in restriction.allow {
+                        match targets.get(sink_id.as_str()) {
+                            Some(Ok(Target::Sink { .. })) => {}
+                            Some(Ok(_)) => {
+                                return Err(incomplete(
+                                    "a rule's endpoints resolved against its direction",
+                                ));
+                            }
+                            _ => {
+                                unresolved_sink = true;
+                            }
+                        }
+                    }
+                    if unresolved_sink {
+                        allow_plan_cache.insert(allow_key, CachedAllowOutcome::Unresolved);
+                        rules[index].status = RuleStatus::Unresolved;
+                        continue;
+                    }
+                    let inventory = match outward_inventory.as_ref() {
+                        Some(inv) => inv,
+                        None => {
+                            let inv =
+                                OutwardSinkInventory::build(&resolver, &mut expansion_budget)?;
+                            outward_inventory.insert(inv)
+                        }
+                    };
+                    let selection = resolver.canonicalize_allow_selection(
+                        contract,
                         inventory,
-                        &selection,
+                        restriction.allow,
                         &mut expansion_budget,
                     )?;
-                    let id = plans.len();
-                    plans.push(plan);
-                    plan_cache.insert(selection, id);
+                    let id = if let Some(&existing) = plan_cache.get(&selection) {
+                        existing
+                    } else {
+                        let plan = resolver.build_expansion_plan(
+                            inventory,
+                            &selection,
+                            &mut expansion_budget,
+                        )?;
+                        let id = plans.len();
+                        plans.push(plan);
+                        plan_cache.insert(selection, id);
+                        id
+                    };
+                    allow_plan_cache.insert(allow_key, CachedAllowOutcome::Plan(id));
                     id
                 };
                 #[cfg(feature = "release-evidence")]
-                if inputs.capture.is_some() {
-                    let plan = &plans[plan_id];
-                    restriction_expansions.push(super::evidence::RestrictionExpansion {
-                        id: restriction.id.to_owned(),
-                        from: restriction.from.to_owned(),
-                        allow: restriction.allow.to_vec(),
-                        forbidden_probes: plan
+                if evidence_expansion_ok && let Some(capture) = inputs.capture {
+                    let allow_bytes = *evidence_allow_bytes.entry(allow_key).or_insert_with(|| {
+                        restriction
+                            .allow
+                            .iter()
+                            .map(|s| s.len().saturating_mul(6).saturating_add(16))
+                            .sum::<usize>()
+                            .saturating_add(32)
+                    });
+                    if evidence_plan_probes.len() <= plan_id {
+                        evidence_plan_probes.resize(plan_id + 1, None);
+                    }
+                    let plan_bytes = if let Some((_, bytes)) = &evidence_plan_probes[plan_id] {
+                        *bytes
+                    } else {
+                        let plan = &plans[plan_id];
+                        let bytes: usize = plan
                             .probes
                             .iter()
-                            .map(|(node, path)| super::evidence::Probe {
-                                node: *node,
-                                path: path.clone(),
+                            .map(|(_, path)| {
+                                path.iter()
+                                    .map(|seg| match seg {
+                                        Seg::Field(n) | Seg::Variant(n) => {
+                                            n.len().saturating_mul(6).saturating_add(32)
+                                        }
+                                        Seg::Each => 16,
+                                    })
+                                    .sum::<usize>()
+                                    .saturating_add(48)
                             })
-                            .collect(),
-                    });
+                            .sum::<usize>()
+                            .saturating_add(32);
+                        bytes
+                    };
+                    let entry_bytes = restriction
+                        .id
+                        .len()
+                        .saturating_mul(6)
+                        .saturating_add(restriction.from.len().saturating_mul(6))
+                        .saturating_add(allow_bytes)
+                        .saturating_add(plan_bytes)
+                        .saturating_add(128);
+                    // Charge the evidence budget BEFORE materializing the
+                    // `RestrictionExpansion` entry so over-budget captures
+                    // never amplify heap memory.
+                    if !capture.reserve_bytes(entry_bytes) {
+                        evidence_expansion_ok = false;
+                        restriction_expansions.clear();
+                    } else {
+                        let probes_template =
+                            evidence_plan_probes[plan_id].get_or_insert_with(|| {
+                                let built: Vec<super::evidence::Probe> = plans[plan_id]
+                                    .probes
+                                    .iter()
+                                    .map(|(node, path)| super::evidence::Probe {
+                                        node: *node,
+                                        path: path.clone(),
+                                    })
+                                    .collect();
+                                (built, plan_bytes)
+                            });
+                        restriction_expansions.push(super::evidence::RestrictionExpansion {
+                            id: restriction.id.to_owned(),
+                            from: restriction.from.to_owned(),
+                            allow: restriction.allow.to_vec(),
+                            forbidden_probes: probes_template.0.clone(),
+                        });
+                    }
                 }
                 prepared.push(PreparedRule {
                     index,
@@ -2535,9 +2741,9 @@ pub fn analyse(inputs: &Inputs<'_>, limits: Limits) -> Result<Report, Diagnostic
     }
 
     #[cfg(feature = "release-evidence")]
-    if let Some(capture) = inputs.capture
+    if evidence_expansion_ok
+        && let Some(capture) = inputs.capture
         && !restriction_expansions.is_empty()
-        && capture.reserve(&restriction_expansions, 1)
     {
         capture.update(|data| {
             data.restriction_expansions = restriction_expansions;
@@ -2552,6 +2758,10 @@ pub fn analyse(inputs: &Inputs<'_>, limits: Limits) -> Result<Report, Diagnostic
             probes: match item.probes {
                 PreparedProbes::Borrowed(probes) => probes,
                 PreparedProbes::Plan(plan_id) => plans[plan_id].probes.as_slice(),
+            },
+            probe_roots: match item.probes {
+                PreparedProbes::Borrowed(_) => None,
+                PreparedProbes::Plan(plan_id) => Some(plans[plan_id].probe_roots.as_slice()),
             },
         })
         .collect();
@@ -2753,6 +2963,7 @@ mod tests {
                 seeds,
                 unseen: None,
                 probes,
+                probe_roots: None,
             })
             .collect();
         decide(lowered, Limits::default(), &asked).expect("the analysis completes")
@@ -2818,6 +3029,7 @@ mod tests {
                     seeds: &seeds,
                     unseen: Some(span),
                     probes: &probes,
+                    probe_roots: None,
                 }],
             )
             .expect("the analysis completes")
@@ -2857,6 +3069,7 @@ mod tests {
                 seeds: &seeds,
                 unseen: None,
                 probes: &probes,
+                probe_roots: None,
             }],
         )
         .expect_err("the analysis does not complete");

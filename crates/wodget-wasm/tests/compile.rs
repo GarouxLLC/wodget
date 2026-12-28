@@ -1017,3 +1017,103 @@ fn web_and_wasm_targets_propagate_flow_contracts_consistently_across_all_modes()
         }
     }
 }
+
+#[test]
+fn grouped_restriction_reports_from_and_preserves_single_rule_compatibility() {
+    let policy = json!({
+        "schema_version": 3,
+        "data": {
+            "vault": {"fields": {"v": "text"}},
+            "lobby": {"fields": {"msg": "text"}}
+        },
+        "capabilities": {
+            "save_vault": {"store": "vault", "field": "v"},
+            "post_lobby": {"store": "lobby", "field": "msg"}
+        },
+        "actors": {
+            "intake": {"reads": [], "uses": ["save_vault", "post_lobby"]}
+        }
+    })
+    .to_string();
+    let pass_src = r#"app "WasmGrouped" {
+        layout workspace;
+        data vault { v: text = ""; }
+        data lobby { msg: text = ""; }
+        capability save_vault writes vault.v;
+        capability post_lobby writes lobby.msg;
+        actor intake {
+            uses save_vault, post_lobby;
+            state first_name: text = "";
+            state ssn: text = "";
+            action save() { invoke save_vault(first_name); invoke save_vault(ssn); }
+            action announce() { invoke post_lobby("ok"); }
+            view {
+                <input type="text" input="first_name" bind:value={first_name}>
+                <input type="text" input="ssn" bind:value={ssn}>
+                <button on:click={save()}>Save</button>
+                <button on:click={announce()}>Announce</button>
+            }
+        }
+    }"#;
+    let mixed_src = pass_src.replace(r#"invoke post_lobby("ok");"#, "invoke post_lobby(ssn);");
+    let contract = json!({
+        "schema_version": 2,
+        "nodes": [
+            {"id": "first_name", "kind": "source", "endpoint": {"kind": "user_input", "input": "actor:intake/first_name", "field_path": []}},
+            {"id": "ssn", "kind": "source", "endpoint": {"kind": "user_input", "input": "actor:intake/ssn", "field_path": []}},
+            {"id": "vault", "kind": "sink", "endpoint": {"kind": "capability_argument", "capability": "save_vault", "field_path": []}}
+        ],
+        "allow_lists": [
+            {"id": "vault_only", "allow": ["vault"]}
+        ],
+        "edges": [],
+        "restrictions": [
+            {"id": "pii_group", "from": ["first_name", "ssn"], "allow_ref": "vault_only", "label": "allow_only"},
+            {"id": "single_rule", "from": "first_name", "allow_ref": "vault_only", "label": "allow_only"}
+        ]
+    })
+    .to_string();
+
+    for target in ["wasm", "web"] {
+        // Mixed pass/violate in grouped restriction + single-source passing rule.
+        let mixed = run(json!({
+            "target": target,
+            "entry": "app.wodget",
+            "sources": {"app.wodget": mixed_src},
+            "policy": policy,
+            "flow_contract": contract,
+            "require_flow_contract": true,
+        }));
+        assert_eq!(mixed["status"], "rejected", "target={target}: {mixed}");
+        assert_eq!(mixed["flow"]["status"], "failed");
+        assert_eq!(
+            mixed["flow"]["rules"],
+            json!([
+                {"id": "pii_group", "from": "first_name", "status": "passed"},
+                {"id": "pii_group", "from": "ssn", "status": "violated"},
+                {"id": "single_rule", "status": "passed"}
+            ]),
+            "target={target}: grouped rules must carry `from` while single-source rules omit it"
+        );
+
+        // All passing grouped restriction + single-source rule.
+        let passed = run(json!({
+            "target": target,
+            "entry": "app.wodget",
+            "sources": {"app.wodget": pass_src},
+            "policy": policy,
+            "flow_contract": contract,
+            "require_flow_contract": true,
+        }));
+        assert_eq!(passed["status"], "compiled", "target={target}: {passed}");
+        assert_eq!(passed["flow"]["status"], "checked");
+        assert_eq!(
+            passed["flow"]["rules"],
+            json!([
+                {"id": "pii_group", "from": "first_name", "status": "passed"},
+                {"id": "pii_group", "from": "ssn", "status": "passed"},
+                {"id": "single_rule", "status": "passed"}
+            ])
+        );
+    }
+}

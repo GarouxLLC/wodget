@@ -118,6 +118,8 @@ pub struct Flow {
 #[derive(Serialize)]
 pub struct Rule {
     pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
     /// `passed`, `violated`, `unsupported` or `unresolved`.
     pub status: String,
 }
@@ -135,6 +137,7 @@ impl Flow {
                 .iter()
                 .map(|rule| Rule {
                     id: rule.id.clone(),
+                    from: rule.grouped.then(|| rule.from.clone()),
                     status: rule.status.name().into(),
                 })
                 .collect(),

@@ -6491,11 +6491,8 @@ fn list_cardinality_256th_and_257th_boundary_and_depth_limit() {
     // 1a. Allowing `.each` on the 257th list field must NOT silently allow a secret
     // to control list emptiness (derived directly from selected paths -> 1 required path).
     let c_257_only = build_contract(&[257]);
-    let prog_257_empty = parser::parse(&build_src(
-        257,
-        r#"if secret != "" then ["ok"] else []"#,
-    ))
-    .unwrap();
+    let prog_257_empty =
+        parser::parse(&build_src(257, r#"if secret != "" then ["ok"] else []"#)).unwrap();
     let err_257 = check::check_profile_with_contract(
         &prog_257_empty,
         &pol,
@@ -6523,11 +6520,8 @@ fn list_cardinality_256th_and_257th_boundary_and_depth_limit() {
     // protects the 256th list's cardinality.
     let idx_256: Vec<usize> = (1..=256).collect();
     let c_256 = build_contract(&idx_256);
-    let prog_256_empty = parser::parse(&build_src(
-        256,
-        r#"if secret != "" then ["ok"] else []"#,
-    ))
-    .unwrap();
+    let prog_256_empty =
+        parser::parse(&build_src(256, r#"if secret != "" then ["ok"] else []"#)).unwrap();
     let err_256 = check::check_profile_with_contract(
         &prog_256_empty,
         &pol,
@@ -6650,26 +6644,18 @@ fn list_cardinality_256th_and_257th_boundary_and_depth_limit() {
 
     // Depth 11 list prefix (`f` x 10 + `items` = length 11 <= 11): protected.
     let (p11, pol11, c11) = build_deep(11, r#"if secret != "" then ["ok"] else []"#);
-    let err11 = check::check_profile_with_contract(
-        &p11,
-        &pol11,
-        Profile::Uix1,
-        ContractOptions::new(&c11),
-    )
-    .err()
-    .expect("depth-11 list cardinality leak must be caught");
+    let err11 =
+        check::check_profile_with_contract(&p11, &pol11, Profile::Uix1, ContractOptions::new(&c11))
+            .err()
+            .expect("depth-11 list cardinality leak must be caught");
     assert_eq!(err11.diagnostic.code, "FLOW_CONTRACT_VIOLATION");
 
     // Depth 12 list prefix (`f` x 11 + `items` = length 12 > 11): fails closed.
     let (p12, pol12, c12) = build_deep(12, r#"if secret != "" then ["ok"] else []"#);
-    let err12 = check::check_profile_with_contract(
-        &p12,
-        &pol12,
-        Profile::Uix1,
-        ContractOptions::new(&c12),
-    )
-    .err()
-    .expect("depth-12 list projection must fail closed with FLOW_CONTRACT_INCOMPLETE");
+    let err12 =
+        check::check_profile_with_contract(&p12, &pol12, Profile::Uix1, ContractOptions::new(&c12))
+            .err()
+            .expect("depth-12 list projection must fail closed with FLOW_CONTRACT_INCOMPLETE");
     assert_eq!(err12.diagnostic.code, "FLOW_CONTRACT_INCOMPLETE");
     assert!(err12.report.is_none());
 }
@@ -6779,5 +6765,291 @@ fn shared_resource_cache_routes_through_occurrence_for_allow_only_and_forbid() {
     assert_eq!(
         run(&uncached_src, &forbid_occ).unwrap().status,
         Some(ContractStatus::Checked)
+    );
+}
+
+#[test]
+fn grouped_restriction_shared_allow_and_cli_mixed_pass_violate_reporting() {
+    use std::fs;
+    use std::sync::Arc;
+
+    let src = r#"app "GroupedCli" {
+        layout workspace;
+        data vault { v: text = ""; }
+        data lobby { msg: text = ""; }
+        capability save_vault writes vault.v;
+        capability post_lobby writes lobby.msg;
+        actor intake {
+            uses save_vault, post_lobby;
+            state first_name: text = "";
+            state ssn: text = "";
+            action save() { invoke save_vault(first_name); invoke save_vault(ssn); }
+            action leak_ssn() { invoke post_lobby(ssn); }
+            view {
+                <input type="text" input="first_name" bind:value={first_name}>
+                <input type="text" input="ssn" bind:value={ssn}>
+                <button on:click={save()}>Save</button>
+                <button on:click={leak_ssn()}>Leak</button>
+            }
+        }
+    }"#;
+    let policy_json = r#"{
+        "schema_version": 3,
+        "data": {
+            "vault": {"fields": {"v": "text"}},
+            "lobby": {"fields": {"msg": "text"}}
+        },
+        "capabilities": {
+            "save_vault": {"store": "vault", "field": "v"},
+            "post_lobby": {"store": "lobby", "field": "msg"}
+        },
+        "actors": {"intake": {"reads": [], "uses": ["save_vault", "post_lobby"]}}
+    }"#;
+    let contract_json = r#"{
+        "schema_version": 2,
+        "nodes": [
+            {"id": "first_name", "kind": "source", "endpoint": {"kind": "user_input", "input": "actor:intake/first_name", "field_path": []}},
+            {"id": "ssn", "kind": "source", "endpoint": {"kind": "user_input", "input": "actor:intake/ssn", "field_path": []}},
+            {"id": "vault", "kind": "sink", "endpoint": {"kind": "capability_argument", "capability": "save_vault", "field_path": []}}
+        ],
+        "allow_lists": [
+            {"id": "vault_only", "allow": ["vault"]}
+        ],
+        "edges": [],
+        "restrictions": [
+            {"id": "pii_group", "from": ["first_name", "ssn"], "allow_ref": "vault_only", "label": "allow_only"},
+            {"id": "single_rule", "from": "first_name", "allow_ref": "vault_only", "label": "allow_only"}
+        ]
+    }"#;
+
+    // 1. Verify shared `Arc<[String]>` allow list across grouped and single rules sharing `allow_ref`.
+    let prog = parser::parse(src).unwrap();
+    let pol: Policy = serde_json::from_str(policy_json).unwrap();
+    let c = Contract::from_boundary(Some(contract_json)).unwrap();
+    let failure =
+        check::check_profile_with_contract(&prog, &pol, Profile::Uix1, ContractOptions::new(&c))
+            .err()
+            .expect("ssn leak must fail");
+    let report = failure.report.expect("rule report");
+    assert_eq!(report.rules.len(), 3);
+    let r_first = &report.rules[0];
+    let r_ssn = &report.rules[1];
+    let r_single = &report.rules[2];
+    assert_eq!(
+        (
+            r_first.id.as_str(),
+            r_first.from.as_str(),
+            r_first.grouped,
+            r_first.status
+        ),
+        ("pii_group", "first_name", true, RuleStatus::Passed)
+    );
+    assert_eq!(
+        (
+            r_ssn.id.as_str(),
+            r_ssn.from.as_str(),
+            r_ssn.grouped,
+            r_ssn.status
+        ),
+        ("pii_group", "ssn", true, RuleStatus::Violated)
+    );
+    assert_eq!(
+        (
+            r_single.id.as_str(),
+            r_single.from.as_str(),
+            r_single.grouped,
+            r_single.status
+        ),
+        ("single_rule", "first_name", false, RuleStatus::Passed)
+    );
+    assert!(Arc::ptr_eq(
+        r_first.allow.as_ref().unwrap(),
+        r_ssn.allow.as_ref().unwrap()
+    ));
+    assert!(Arc::ptr_eq(
+        r_first.allow.as_ref().unwrap(),
+        r_single.allow.as_ref().unwrap()
+    ));
+
+    // 2. Verify CLI reporting for BOTH `check` and `compile-wasm` prints
+    //    `rule <id> (from <from>): <status>` for grouped rules and preserves
+    //    `rule <id>: <status>` for single-source rules.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root =
+        std::env::temp_dir().join(format!("wodget-grouped-cli-{}-{nanos}", std::process::id()));
+    fs::create_dir_all(&root).unwrap();
+    let src_path = root.join("app.wodget");
+    let pol_path = root.join("policy.json");
+    let con_path = root.join("flow.contract.json");
+    let out_dir = root.join("dist");
+    fs::write(&src_path, src).unwrap();
+    fs::write(&pol_path, policy_json).unwrap();
+    fs::write(&con_path, contract_json).unwrap();
+
+    let fc_flag = format!("--flow-contract={}", con_path.to_string_lossy());
+    for args in [
+        vec![
+            fc_flag.clone(),
+            "check".to_owned(),
+            src_path.to_string_lossy().into_owned(),
+            pol_path.to_string_lossy().into_owned(),
+        ],
+        vec![
+            fc_flag,
+            "compile-wasm".to_owned(),
+            src_path.to_string_lossy().into_owned(),
+            pol_path.to_string_lossy().into_owned(),
+            out_dir.to_string_lossy().into_owned(),
+        ],
+    ] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_wodget"))
+            .args(&args)
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "expected failure for {args:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("rule pii_group (from first_name): passed"),
+            "missing grouped passed line in stderr:\n{stderr}"
+        );
+        assert!(
+            stderr.contains("rule pii_group (from ssn): violated"),
+            "missing grouped violated line in stderr:\n{stderr}"
+        );
+        assert!(
+            stderr.contains("rule single_rule: passed"),
+            "single-source rule must keep backwards-compatible format in stderr:\n{stderr}"
+        );
+        assert!(
+            !stderr.contains("rule single_rule (from"),
+            "single-source rule must not include (from ...) in stderr:\n{stderr}"
+        );
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn grouped_1000_sources_sharing_1000_allow_entries_shares_allow_and_roots() {
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    let count = 1000usize;
+    let mut store_fields_src = String::new();
+    let mut store_fields_pol = serde_json::Map::new();
+    let mut cap_decls = String::new();
+    let mut cap_pol = serde_json::Map::new();
+    let mut uses_list = Vec::with_capacity(count);
+    let mut nodes_json = Vec::with_capacity(count * 2);
+    let mut from_ids = Vec::with_capacity(count);
+    let mut allow_ids = Vec::with_capacity(count);
+
+    // 1000 allow entries (capabilities) + 1000 grouped source nodes (referencing
+    // real user_input sites across 10 actors x 100 inputs, or 1000 distinct inputs).
+    // Keep actor state/inputs compact while giving 1,000 distinct source nodes
+    // and 1,000 distinct sink nodes in one shared `allow_ref` list.
+    for i in 0..count {
+        let f = format!("f{i:04}");
+        let cap = format!("c{i:04}");
+        store_fields_src.push_str(&format!("{f}: text = \"\"; "));
+        store_fields_pol.insert(f.clone(), json!("text"));
+        cap_decls.push_str(&format!("capability {cap} writes vault.{f}; "));
+        cap_pol.insert(cap.clone(), json!({"store": "vault", "field": f}));
+        uses_list.push(cap.clone());
+        let sink_id = format!("k{i:04}");
+        allow_ids.push(sink_id.clone());
+        nodes_json.push(json!({
+            "id": sink_id,
+            "kind": "sink",
+            "endpoint": {"kind": "capability_argument", "capability": cap, "field_path": []}
+        }));
+    }
+    // 1000 grouped sources referencing 20 distinct inputs across 1 actor (50 aliases each
+    // or 100 distinct inputs x 10 aliases -> still 1000 distinct contract source nodes
+    // expanding to 1000 effective RuleReports sharing the 1000-entry allow_ref).
+    let mut states_src = String::new();
+    let mut inputs_view = String::new();
+    let physical_inputs = 50usize;
+    for p in 0..physical_inputs {
+        states_src.push_str(&format!("state s{p:02}: text = \"\"; "));
+        inputs_view.push_str(&format!(
+            "<input type=\"text\" input=\"s{p:02}\" bind:value={{s{p:02}}}>"
+        ));
+    }
+    for i in 0..count {
+        let src_id = format!("u{i:04}");
+        let phys = i % physical_inputs;
+        from_ids.push(src_id.clone());
+        nodes_json.push(json!({
+            "id": src_id,
+            "kind": "source",
+            "endpoint": {"kind": "user_input", "input": format!("actor:A/s{phys:02}"), "field_path": []}
+        }));
+    }
+
+    let src = format!(
+        r#"app "Grouped1000" {{
+            layout workspace;
+            data vault {{ {store_fields_src} }}
+            {cap_decls}
+            actor A {{
+                uses {};
+                {states_src}
+                action save() {{ invoke c0000(s00); }}
+                view {{
+                    {inputs_view}
+                    <button on:click={{save()}}>Save</button>
+                }}
+            }}
+        }}"#,
+        uses_list.join(", ")
+    );
+    let pol: Policy = serde_json::from_value(json!({
+        "schema_version": 3,
+        "data": {"vault": {"fields": store_fields_pol}},
+        "capabilities": cap_pol,
+        "actors": {"A": {"reads": [], "uses": uses_list}}
+    }))
+    .unwrap();
+    let raw_contract = json!({
+        "schema_version": 2,
+        "nodes": nodes_json,
+        "allow_lists": [
+            {"id": "big_allow", "allow": allow_ids}
+        ],
+        "edges": [],
+        "restrictions": [
+            {"id": "big_group", "from": from_ids, "allow_ref": "big_allow", "label": "allow_only"}
+        ]
+    })
+    .to_string();
+
+    let prog = parser::parse(&src).unwrap();
+    let contract = Contract::from_boundary(Some(&raw_contract)).unwrap();
+    let started = Instant::now();
+    let checked = check::check_profile_with_contract(
+        &prog,
+        &pol,
+        Profile::Uix1,
+        ContractOptions::new(&contract),
+    )
+    .expect("1000x1000 grouped contract must pass");
+    let elapsed = started.elapsed();
+    let report = checked.flow_contract();
+    assert_eq!(report.status, Some(ContractStatus::Checked));
+    assert_eq!(report.rules.len(), count);
+    let first_allow = report.rules[0].allow.as_ref().unwrap();
+    assert_eq!(first_allow.len(), count);
+    for rule in &report.rules {
+        assert!(rule.grouped);
+        assert!(Arc::ptr_eq(first_allow, rule.allow.as_ref().unwrap()));
+    }
+    eprintln!(
+        "BENCH_1000x1000: rules={} allow_len={} elapsed_ms={:.2}",
+        report.rules.len(),
+        first_allow.len(),
+        elapsed.as_secs_f64() * 1000.0
     );
 }
