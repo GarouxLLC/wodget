@@ -6392,3 +6392,392 @@ fn allow_only_exhaustive_monotonicity_permutation_parity_and_budget_exhaustion()
         .expect("tiny expansion budget must fail closed");
     assert_eq!(err.diagnostic.code, "FLOW_CONTRACT_INCOMPLETE");
 }
+
+#[test]
+fn list_cardinality_256th_and_257th_boundary_and_depth_limit() {
+    // 257 list fields on one capability input record.
+    let field_count = 257usize;
+    let mut rec_decl_fields = String::new();
+    let mut policy_rec_fields = serde_json::Map::new();
+    let mut lit_const_fields = Vec::with_capacity(field_count);
+    for i in 1..=field_count {
+        let fname = format!("l{i:03}");
+        rec_decl_fields.push_str(&format!("{fname}: list<text>; "));
+        policy_rec_fields.insert(fname.clone(), json!({"list": "text"}));
+        lit_const_fields.push(format!("{fname}: []"));
+    }
+    let policy_json = json!({
+        "schema_version": 3,
+        "data": {},
+        "capabilities": {},
+        "records": {
+            "Empty": {},
+            "ManyLists": policy_rec_fields
+        },
+        "operations": {
+            "send_many": {
+                "kind": "mutation",
+                "input": {"record": "ManyLists"},
+                "output": {"record": "Empty"},
+                "binding": "send_many"
+            }
+        },
+        "providers": {
+            "send_many": {"transport": "json", "path": "/api/many"}
+        },
+        "actors": {
+            "A": {"reads": [], "uses": ["send_many"]}
+        }
+    });
+    let pol: Policy = serde_json::from_value(policy_json).unwrap();
+
+    let build_src = |target_idx: usize, expr: &str| -> String {
+        let mut fields = lit_const_fields.clone();
+        fields[target_idx - 1] = format!("l{target_idx:03}: {expr}");
+        format!(
+            r#"app "ManyListsApp" {{
+                layout workspace;
+                record Empty {{}}
+                record ManyLists {{ {rec_decl_fields} }}
+                capability send_many mutation(ManyLists) -> Empty;
+                actor A {{
+                    uses send_many;
+                    state secret: text = "";
+                    action go() {{
+                        let _r = await send_many(ManyLists {{ {} }});
+                    }}
+                    view {{
+                        <input type="text" input="secret" bind:value={{secret}}>
+                        <button on:click={{go()}}>Go</button>
+                    }}
+                }}
+            }}"#,
+            fields.join(", ")
+        )
+    };
+
+    let build_contract = |indices: &[usize]| -> Contract {
+        let mut nodes = vec![
+            json!({"id": "secret", "kind": "source", "endpoint": {"kind": "user_input", "input": "actor:A/secret", "field_path": []}}),
+            json!({"id": "occ", "kind": "sink", "endpoint": {"kind": "capability_occurrence", "capability": "send_many", "field_path": []}}),
+        ];
+        let mut allow = vec!["occ".to_owned()];
+        for &i in indices {
+            let sid = format!("s{i:03}");
+            let fname = format!("l{i:03}");
+            nodes.push(json!({
+                "id": sid,
+                "kind": "sink",
+                "endpoint": {
+                    "kind": "capability_argument",
+                    "capability": "send_many",
+                    "field_path": [fname, {"each": true}]
+                }
+            }));
+            allow.push(sid);
+        }
+        let raw = json!({
+            "schema_version": 2,
+            "nodes": nodes,
+            "edges": [],
+            "restrictions": [
+                {"id": "confine", "from": "secret", "allow": allow, "label": "allow_only"}
+            ]
+        })
+        .to_string();
+        Contract::from_boundary(Some(&raw)).unwrap()
+    };
+
+    // 1a. Allowing `.each` on the 257th list field must NOT silently allow a secret
+    // to control list emptiness (derived directly from selected paths -> 1 required path).
+    let c_257_only = build_contract(&[257]);
+    let prog_257_empty = parser::parse(&build_src(
+        257,
+        r#"if secret != "" then ["ok"] else []"#,
+    ))
+    .unwrap();
+    let err_257 = check::check_profile_with_contract(
+        &prog_257_empty,
+        &pol,
+        Profile::Uix1,
+        ContractOptions::new(&c_257_only),
+    )
+    .err()
+    .expect("secret controlling 257th list emptiness must be caught");
+    assert_eq!(err_257.diagnostic.code, "FLOW_CONTRACT_VIOLATION");
+    let rep_257 = err_257.report.expect("violation report");
+    assert_eq!(rep_257.rules[0].status, RuleStatus::Violated);
+    assert_eq!(rep_257.rules[0].dependency, Some(DependencyKind::Control));
+
+    let prog_257_elem = parser::parse(&build_src(257, "[secret]")).unwrap();
+    let ok_257 = check::check_profile_with_contract(
+        &prog_257_elem,
+        &pol,
+        Profile::Uix1,
+        ContractOptions::new(&c_257_only),
+    )
+    .expect("secret flowing only into allowed 257th list element must pass");
+    assert_eq!(ok_257.flow_contract().status, Some(ContractStatus::Checked));
+
+    // 1b. Exact 256-path boundary: selecting `.each` on l001..l256 succeeds and
+    // protects the 256th list's cardinality.
+    let idx_256: Vec<usize> = (1..=256).collect();
+    let c_256 = build_contract(&idx_256);
+    let prog_256_empty = parser::parse(&build_src(
+        256,
+        r#"if secret != "" then ["ok"] else []"#,
+    ))
+    .unwrap();
+    let err_256 = check::check_profile_with_contract(
+        &prog_256_empty,
+        &pol,
+        Profile::Uix1,
+        ContractOptions::new(&c_256),
+    )
+    .err()
+    .expect("secret controlling 256th list emptiness must be caught");
+    assert_eq!(err_256.diagnostic.code, "FLOW_CONTRACT_VIOLATION");
+    assert_eq!(
+        err_256.report.expect("report").rules[0].dependency,
+        Some(DependencyKind::Control)
+    );
+
+    let prog_256_elem = parser::parse(&build_src(256, "[secret]")).unwrap();
+    let ok_256 = check::check_profile_with_contract(
+        &prog_256_elem,
+        &pol,
+        Profile::Uix1,
+        ContractOptions::new(&c_256),
+    )
+    .expect("secret flowing only into allowed 256th list element must pass");
+    assert_eq!(ok_256.flow_contract().status, Some(ContractStatus::Checked));
+
+    // 1c. 257th required list path (selecting `.each` on l001..l257) exceeds the
+    // 256-path projection cap and MUST fail closed with FLOW_CONTRACT_INCOMPLETE.
+    let idx_257: Vec<usize> = (1..=257).collect();
+    let c_257_all = build_contract(&idx_257);
+    let err_cap = check::check_profile_with_contract(
+        &prog_257_empty,
+        &pol,
+        Profile::Uix1,
+        ContractOptions::new(&c_257_all),
+    )
+    .err()
+    .expect("257 required list projections must fail closed");
+    assert_eq!(err_cap.diagnostic.code, "FLOW_CONTRACT_INCOMPLETE");
+    assert!(err_cap.report.is_none());
+
+    // 1d. Depth boundary: list at depth 11 (exact max) protects cardinality; list
+    // at depth 12 (> 11) MUST fail closed with FLOW_CONTRACT_INCOMPLETE.
+    let build_deep = |depth: usize, leaf_expr: &str| -> (ast::Program, Policy, Contract) {
+        let mut recs_src = String::from("record Empty {}\n");
+        let mut recs_pol = serde_json::Map::new();
+        recs_pol.insert("Empty".into(), json!({}));
+        for d in 0..depth {
+            let name = format!("D{d}");
+            if d + 1 == depth {
+                recs_src.push_str(&format!("record {name} {{ items: list<text>; }}\n"));
+                recs_pol.insert(name, json!({"items": {"list": "text"}}));
+            } else {
+                let next = format!("D{}", d + 1);
+                recs_src.push_str(&format!("record {name} {{ f: {next}; }}\n"));
+                recs_pol.insert(name, json!({"f": {"record": next}}));
+            }
+        }
+        let mut expr = format!("D{} {{ items: {leaf_expr} }}", depth - 1);
+        for d in (0..depth - 1).rev() {
+            expr = format!("D{d} {{ f: {expr} }}");
+        }
+        let src = format!(
+            r#"app "DeepList" {{
+                layout workspace;
+                {recs_src}
+                capability send_deep mutation(D0) -> Empty;
+                actor A {{
+                    uses send_deep;
+                    state secret: text = "";
+                    action go() {{ let _r = await send_deep({expr}); }}
+                    view {{
+                        <input type="text" input="secret" bind:value={{secret}}>
+                        <button on:click={{go()}}>Go</button>
+                    }}
+                }}
+            }}"#
+        );
+        let pol: Policy = serde_json::from_value(json!({
+            "schema_version": 3,
+            "data": {},
+            "capabilities": {},
+            "records": recs_pol,
+            "operations": {
+                "send_deep": {
+                    "kind": "mutation",
+                    "input": {"record": "D0"},
+                    "output": {"record": "Empty"},
+                    "binding": "send_deep"
+                }
+            },
+            "providers": {
+                "send_deep": {"transport": "json", "path": "/api/deep"}
+            },
+            "actors": {
+                "A": {"reads": [], "uses": ["send_deep"]}
+            }
+        }))
+        .unwrap();
+        let mut field_path: Vec<serde_json::Value> = (0..depth - 1).map(|_| json!("f")).collect();
+        field_path.push(json!("items"));
+        field_path.push(json!({"each": true}));
+        let raw = json!({
+            "schema_version": 2,
+            "nodes": [
+                {"id": "secret", "kind": "source", "endpoint": {"kind": "user_input", "input": "actor:A/secret", "field_path": []}},
+                {"id": "occ", "kind": "sink", "endpoint": {"kind": "capability_occurrence", "capability": "send_deep", "field_path": []}},
+                {"id": "deep_each", "kind": "sink", "endpoint": {"kind": "capability_argument", "capability": "send_deep", "field_path": field_path}}
+            ],
+            "edges": [],
+            "restrictions": [
+                {"id": "confine_deep", "from": "secret", "allow": ["occ", "deep_each"], "label": "allow_only"}
+            ]
+        })
+        .to_string();
+        (
+            parser::parse(&src).unwrap(),
+            pol,
+            Contract::from_boundary(Some(&raw)).unwrap(),
+        )
+    };
+
+    // Depth 11 list prefix (`f` x 10 + `items` = length 11 <= 11): protected.
+    let (p11, pol11, c11) = build_deep(11, r#"if secret != "" then ["ok"] else []"#);
+    let err11 = check::check_profile_with_contract(
+        &p11,
+        &pol11,
+        Profile::Uix1,
+        ContractOptions::new(&c11),
+    )
+    .err()
+    .expect("depth-11 list cardinality leak must be caught");
+    assert_eq!(err11.diagnostic.code, "FLOW_CONTRACT_VIOLATION");
+
+    // Depth 12 list prefix (`f` x 11 + `items` = length 12 > 11): fails closed.
+    let (p12, pol12, c12) = build_deep(12, r#"if secret != "" then ["ok"] else []"#);
+    let err12 = check::check_profile_with_contract(
+        &p12,
+        &pol12,
+        Profile::Uix1,
+        ContractOptions::new(&c12),
+    )
+    .err()
+    .expect("depth-12 list projection must fail closed with FLOW_CONTRACT_INCOMPLETE");
+    assert_eq!(err12.diagnostic.code, "FLOW_CONTRACT_INCOMPLETE");
+    assert!(err12.report.is_none());
+}
+
+#[test]
+fn shared_resource_cache_routes_through_occurrence_for_allow_only_and_forbid() {
+    let source = |cache: &str| {
+        with_uses(
+            &notes(
+                PAGES,
+                &format!(
+                    r#"resource rows:Page=use Pages(PageQuery{{cursor:null,search:"fixed"}}){{bind read=list_rows;{cache}}};resource other:Page=use Pages(PageQuery{{cursor:null,search:"fixed"}}){{bind read=list_other;{cache}}};"#
+                ),
+                r#"<p>{if has_value(other.data) then "ok" else "wait"}</p>"#,
+            ),
+            "list_rows,list_other",
+        )
+    };
+    let cached_src = source("cache{entries:4;max_bytes:131072;stale_ms:15000;}");
+    let uncached_src = source("");
+
+    // (a) Partial `allow_only` permitting B's (`list_other`) payload fields
+    // without `capability_occurrence(list_other)` MUST catch the shared cache dependency.
+    let allow_payload_no_occ = json!({
+        "schema_version": 2,
+        "nodes": [
+            page_field("items", "items"),
+            argument("rows_whole", "list_rows", json!([])),
+            argument("other_cursor", "list_other", json!(["cursor"])),
+            argument("other_search", "list_other", json!(["search"]))
+        ],
+        "edges": [],
+        "restrictions": [
+            {
+                "id": "cache_no_occ",
+                "from": "items",
+                "allow": ["rows_whole", "other_cursor", "other_search"],
+                "label": "allow_only"
+            }
+        ]
+    })
+    .to_string();
+    let rep_a = failed(&cached_src, &allow_payload_no_occ);
+    assert_eq!(
+        dependency(&rep_a, "cache_no_occ"),
+        Some(DependencyKind::Control)
+    );
+    assert!(
+        rep_a
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("capability_occurrence list_other")),
+        "expected diagnostic mentioning capability_occurrence list_other, got: {:?}",
+        rep_a.diagnostics
+    );
+
+    // (b) Explicit `forbid` on `capability_occurrence(list_other)` MUST catch it.
+    let forbid_occ = json!({
+        "schema_version": 2,
+        "nodes": [
+            page_field("items", "items"),
+            {"id": "other_occ", "kind": "sink", "endpoint": {"kind": "capability_occurrence", "capability": "list_other", "field_path": []}}
+        ],
+        "edges": [
+            {"id": "forbid_cache_occ", "from": "items", "to": "other_occ", "label": "forbid"}
+        ],
+        "restrictions": []
+    })
+    .to_string();
+    let rep_b = failed(&cached_src, &forbid_occ);
+    assert_eq!(
+        dependency(&rep_b, "forbid_cache_occ"),
+        Some(DependencyKind::Control)
+    );
+
+    // (c) Allowing `capability_occurrence(list_other)` + B's payload fields PASSES.
+    let allow_payload_and_occ = json!({
+        "schema_version": 2,
+        "nodes": [
+            page_field("items", "items"),
+            argument("rows_whole", "list_rows", json!([])),
+            argument("other_cursor", "list_other", json!(["cursor"])),
+            argument("other_search", "list_other", json!(["search"])),
+            {"id": "other_occ", "kind": "sink", "endpoint": {"kind": "capability_occurrence", "capability": "list_other", "field_path": []}}
+        ],
+        "edges": [],
+        "restrictions": [
+            {
+                "id": "cache_with_occ",
+                "from": "items",
+                "allow": ["rows_whole", "other_cursor", "other_search", "other_occ"],
+                "label": "allow_only"
+            }
+        ]
+    })
+    .to_string();
+    assert_eq!(
+        run(&cached_src, &allow_payload_and_occ).unwrap().status,
+        Some(ContractStatus::Checked)
+    );
+
+    // Without a shared cache, both (a) and (b) pass.
+    assert_eq!(
+        run(&uncached_src, &allow_payload_no_occ).unwrap().status,
+        Some(ContractStatus::Checked)
+    );
+    assert_eq!(
+        run(&uncached_src, &forbid_occ).unwrap().status,
+        Some(ContractStatus::Checked)
+    );
+}

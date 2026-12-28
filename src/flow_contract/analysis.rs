@@ -464,6 +464,7 @@ struct OutwardCapEntry {
     selectable_effect: Option<HostEffect>,
     request_nodes: Vec<NodeId>,
     payload_nodes: Vec<NodeId>,
+    payload_actors: Vec<String>,
     list_structure_nodes: Vec<NodeId>,
     occurrence_nodes: Vec<NodeId>,
 }
@@ -506,6 +507,7 @@ impl OutwardSinkInventory {
                 selectable_effect,
                 request_nodes: Vec::new(),
                 payload_nodes: Vec::new(),
+                payload_actors: Vec::new(),
                 list_structure_nodes: Vec::new(),
                 occurrence_nodes: Vec::new(),
             });
@@ -519,9 +521,10 @@ impl OutwardSinkInventory {
                         caps[idx].request_nodes.push(node);
                     }
                 }
-                Place::RequestPayload { capability, .. } => {
+                Place::RequestPayload { actor, capability } => {
                     if let Some(&idx) = cap_index.get(capability.as_str()) {
                         caps[idx].payload_nodes.push(node);
+                        caps[idx].payload_actors.push(actor.clone());
                     }
                 }
                 Place::RequestListStructure { capability, .. } => {
@@ -1333,6 +1336,34 @@ impl<'a> Resolver<'a> {
                         for (is_list_structure, comp_segs, origin) in
                             self.complement_trie(cap_idx, cap.input_ty, &allowance.fields, budget)?
                         {
+                            if is_list_structure {
+                                if comp_segs.len() > lower::max_list_projection_depth() {
+                                    return Err(incomplete(
+                                        "required list-structure projection exceeds depth bound",
+                                    ));
+                                }
+                                if !cap.payload_nodes.is_empty() {
+                                    if cap.list_structure_nodes.len() != cap.payload_nodes.len() {
+                                        return Err(incomplete(
+                                            "missing request_list_structure place for required list projection",
+                                        ));
+                                    }
+                                    for actor in &cap.payload_actors {
+                                        let covered = self
+                                            .lowered
+                                            .list_projections
+                                            .get(&(actor.clone(), cap.name.clone()))
+                                            .is_some_and(|paths| {
+                                                paths.binary_search(&comp_segs).is_ok()
+                                            });
+                                        if !covered {
+                                            return Err(incomplete(
+                                                "missing list-structure projection edge for required list path",
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
                             let target_nodes = if is_list_structure {
                                 &cap.list_structure_nodes
                             } else {
@@ -2206,6 +2237,11 @@ pub fn analyse(inputs: &Inputs<'_>, limits: Limits) -> Result<Report, Diagnostic
     if lowered.overflow {
         return Err(incomplete("the flow graph exceeds its budget"));
     }
+    if lowered.list_projection_overflow {
+        return Err(incomplete(
+            "required list-structure projections exceed analysis bounds",
+        ));
+    }
     if !lowered.ungranted.is_empty() {
         return Err(incomplete(
             "the flow graph delivers to a capability the actor is not granted",
@@ -2688,6 +2724,8 @@ mod tests {
             instantiated: BTreeSet::new(),
             unplaced_generic: false,
             overflow: false,
+            list_projection_overflow: false,
+            list_projections: BTreeMap::new(),
         }
     }
 
@@ -3631,6 +3669,8 @@ app "RecursiveSchemaFL03" {
             instantiated: BTreeSet::new(),
             unplaced_generic: false,
             overflow: false,
+            list_projection_overflow: false,
+            list_projections: BTreeMap::new(),
         };
         let mut resolver = Resolver::new(&inputs, &lowered);
 
@@ -5076,6 +5116,8 @@ app "DiffRecursiveFL03" {
             instantiated: BTreeSet::new(),
             unplaced_generic: false,
             overflow: false,
+            list_projection_overflow: false,
+            list_projections: BTreeMap::new(),
         };
         let run = || {
             let mut resolver = Resolver::new(&inputs, &lowered);
