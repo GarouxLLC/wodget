@@ -710,10 +710,101 @@ struct Lower<'a> {
     /// Flow contract supplying `allow_only` partial field selections for exact
     /// list-structure projection derivation.
     contract: &'a Contract,
+    /// Lazily built index of distinct `allow_only` allow-list selections by
+    /// capability name so each distinct allow list is scanned at most once per
+    /// lowering run.
+    allow_projection_index: Option<AllowListProjectionIndex<'a>>,
     /// Memoized required list-structure projection paths per capability name.
     /// `Err(())` records that required coverage exceeded path count or depth
     /// bounds (fail-closed `list_projection_overflow`).
     required_list_cache: HashMap<String, Result<Vec<Vec<Seg>>, ()>>,
+}
+
+/// Partial `allow_only` field selections for one capability within a single
+/// distinct allow list, paired with the allow list's `HostEffect` bitmask.
+struct IndexedCapabilityAllow<'a> {
+    effects_mask: u32,
+    paths: Vec<&'a [Segment]>,
+}
+
+/// Indexed partial `allow_only` selections across distinct contract allow lists,
+/// built lazily at most once per `Lower` run.
+#[derive(Default)]
+struct AllowListProjectionIndex<'a> {
+    by_capability: HashMap<&'a str, Vec<IndexedCapabilityAllow<'a>>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum TrieEdge<'a> {
+    Field(&'a str),
+    Each,
+    Variant(&'a str),
+}
+
+#[derive(Default)]
+struct PathTrie<'a> {
+    terminal: bool,
+    children: BTreeMap<TrieEdge<'a>, PathTrie<'a>>,
+}
+
+fn host_effect_bit(effect: HostEffect) -> u32 {
+    let idx = HostEffect::ALL
+        .iter()
+        .position(|candidate| *candidate == effect)
+        .unwrap_or(0);
+    1u32 << (idx as u32)
+}
+
+fn charge_work(work: &mut usize, max_work: usize, overflow: &mut bool, units: usize) -> bool {
+    *work = work.saturating_add(units);
+    if *work > max_work {
+        *overflow = true;
+    }
+    *overflow
+}
+
+fn collect_uncovered_list_prefixes(
+    node: &PathTrie<'_>,
+    prefix: &mut Vec<Seg>,
+    max_depth: usize,
+    required: &mut BTreeSet<Vec<Seg>>,
+    work: &mut usize,
+    max_work: usize,
+    overflow: &mut bool,
+) -> Result<(), ()> {
+    if charge_work(work, max_work, overflow, 1) {
+        return Ok(());
+    }
+    // If an ancestor or this exact prefix is explicitly allowed as a whole,
+    // neither this node nor any deeper list prefix is uncovered.
+    if node.terminal {
+        return Ok(());
+    }
+    if node.children.contains_key(&TrieEdge::Each) {
+        if prefix.len() > max_depth {
+            return Err(());
+        }
+        required.insert(prefix.clone());
+        if required.len() > MAX_LIST_PROJECTION_PATHS {
+            return Err(());
+        }
+    }
+    for (edge, child) in &node.children {
+        let seg = match *edge {
+            TrieEdge::Field(name) => Seg::Field(name.to_owned()),
+            TrieEdge::Each => Seg::Each,
+            TrieEdge::Variant(name) => Seg::Variant(name.to_owned()),
+        };
+        prefix.push(seg);
+        collect_uncovered_list_prefixes(
+            child, prefix, max_depth, required, work, max_work, overflow,
+        )?;
+        prefix.pop();
+        if *overflow {
+            return Ok(());
+        }
+    }
+    Ok(())
 }
 
 /// The role attributes of a typed drag interaction, each with the member of
@@ -1331,11 +1422,103 @@ impl Lower<'_> {
         result
     }
 
+    fn ensure_allow_projection_index(&mut self) {
+        if self.allow_projection_index.is_some() {
+            return;
+        }
+        let mut index = AllowListProjectionIndex::default();
+        let restrictions = self.contract.restrictions();
+        if self.charge(restrictions.len()) {
+            self.allow_projection_index = Some(index);
+            return;
+        }
+        let mut seen_refs: HashSet<&str> = HashSet::new();
+        let mut seen_inline: HashSet<&[String]> = HashSet::new();
+        enum CapSelection<'c> {
+            Whole,
+            Partial(Vec<&'c [Segment]>),
+        }
+        for restriction in restrictions {
+            let allow = match &restriction.allow {
+                super::contract::RestrictionAllow::Ref(id) => {
+                    if !seen_refs.insert(id.as_str()) {
+                        continue;
+                    }
+                    restriction.effective_allow(self.contract)
+                }
+                super::contract::RestrictionAllow::Inline(allow) => {
+                    let slice = allow.as_slice();
+                    if !seen_inline.insert(slice) {
+                        continue;
+                    }
+                    slice
+                }
+            };
+            if self.charge(allow.len().max(1)) {
+                self.allow_projection_index = Some(index);
+                return;
+            }
+            let mut effects_mask = 0u32;
+            let mut cap_entries: HashMap<&str, CapSelection<'_>> = HashMap::new();
+            for sink_id in allow {
+                let Some(node) = self.contract.node(sink_id) else {
+                    continue;
+                };
+                match &node.endpoint {
+                    Endpoint::HostEffect { effect } => {
+                        effects_mask |= host_effect_bit(*effect);
+                    }
+                    Endpoint::CapabilityArgument {
+                        capability: cap_name,
+                        field_path,
+                    } => {
+                        if field_path.is_empty() {
+                            cap_entries.insert(cap_name.as_str(), CapSelection::Whole);
+                        } else {
+                            match cap_entries.get_mut(cap_name.as_str()) {
+                                Some(CapSelection::Whole) => {}
+                                Some(CapSelection::Partial(paths)) => {
+                                    paths.push(field_path.as_slice());
+                                }
+                                None => {
+                                    cap_entries.insert(
+                                        cap_name.as_str(),
+                                        CapSelection::Partial(vec![field_path.as_slice()]),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for (cap_name, selection) in cap_entries {
+                if let CapSelection::Partial(paths) = selection
+                    && !paths.is_empty()
+                {
+                    index
+                        .by_capability
+                        .entry(cap_name)
+                        .or_default()
+                        .push(IndexedCapabilityAllow {
+                            effects_mask,
+                            paths,
+                        });
+                }
+            }
+        }
+        self.allow_projection_index = Some(index);
+    }
+
     fn compute_required_list_paths_for_capability(
-        &self,
+        &mut self,
         capability: &str,
     ) -> Result<Vec<Vec<Seg>>, ()> {
-        if self.contract.restrictions().is_empty() {
+        if self.contract.restrictions().is_empty() || self.out.overflow {
+            return Ok(Vec::new());
+        }
+        self.ensure_allow_projection_index();
+        if self.out.overflow {
             return Ok(Vec::new());
         }
         let input_ty = if let Some(op) = self.policy.operations.get(capability) {
@@ -1351,96 +1534,86 @@ impl Lower<'_> {
         let Some(input_ty) = input_ty else {
             return Ok(Vec::new());
         };
-        let cap_selectable = match self.adapter(capability) {
-            Some(AdapterEffect::Selectable(eff)) => Some(eff),
+        let cap_effect_bit = match self.adapter(capability) {
+            Some(AdapterEffect::Selectable(eff)) => Some(host_effect_bit(eff)),
             _ => None,
+        };
+        let Some(entries) = self
+            .allow_projection_index
+            .as_ref()
+            .and_then(|idx| idx.by_capability.get(capability))
+        else {
+            return Ok(Vec::new());
         };
         let max_depth = max_list_projection_depth();
         let max_contract_path = crate::limits::flow_contract_path();
         let mut required: BTreeSet<Vec<Seg>> = BTreeSet::new();
+        let policy = self.policy;
+        let schemas = self.schemas;
+        let unions = self.unions;
+        let max_work = self.max_work;
 
-        for restriction in self.contract.restrictions() {
-            let allow = restriction.effective_allow(self.contract);
-            let mut subsumed = false;
-            let mut whole = false;
-            let mut paths: Vec<&[Segment]> = Vec::new();
-            for sink_id in allow {
-                let Some(node) = self.contract.node(sink_id) else {
-                    continue;
-                };
-                match &node.endpoint {
-                    Endpoint::HostEffect { effect } if cap_selectable == Some(*effect) => {
-                        subsumed = true;
-                        break;
-                    }
-                    Endpoint::CapabilityArgument {
-                        capability: cap_name,
-                        field_path,
-                    } if cap_name == capability => {
-                        if field_path.is_empty() {
-                            whole = true;
-                            break;
-                        }
-                        paths.push(field_path.as_slice());
-                    }
-                    _ => {}
-                }
+        for entry in entries {
+            if charge_work(&mut self.work, max_work, &mut self.out.overflow, 1) {
+                return Ok(Vec::new());
             }
-            if subsumed || whole || paths.is_empty() {
+            if cap_effect_bit.is_some_and(|bit| (entry.effects_mask & bit) != 0) {
                 continue;
             }
-            // Validate every selected path against the admitted schema; if any
-            // path is invalid the restriction will resolve as Unresolved and
-            // is not expanded.
-            let mut validated_list_prefixes: Vec<Vec<&Segment>> = Vec::new();
+            // Validate every selected path against the admitted schema and build
+            // a normalized field trie in a single linear pass; if any path is
+            // invalid the restriction will resolve as Unresolved and is not
+            // expanded.
+            let mut trie = PathTrie::default();
             let mut all_valid = true;
-            for path in &paths {
+            for path in &entry.paths {
+                if charge_work(
+                    &mut self.work,
+                    max_work,
+                    &mut self.out.overflow,
+                    path.len().max(1),
+                ) {
+                    return Ok(Vec::new());
+                }
                 if path.len() > max_contract_path {
                     all_valid = false;
                     break;
                 }
-                let mut cur = input_ty;
+                let mut cur_ty = input_ty;
+                let mut cur_node = &mut trie;
                 let mut valid = true;
-                for (idx, seg) in path.iter().enumerate() {
-                    match (cur, seg) {
+                for seg in *path {
+                    let edge = match (cur_ty, seg) {
                         (Type::List(elem), Segment::Each) => {
-                            let prefix = &path[..idx];
-                            let covered = paths
-                                .iter()
-                                .any(|other| other.len() <= idx && prefix.starts_with(other));
-                            if !covered {
-                                validated_list_prefixes.push(prefix.iter().collect());
-                            }
-                            cur = elem;
+                            cur_ty = elem;
+                            TrieEdge::Each
                         }
                         (Type::Option(inner), Segment::Variant(vname)) if vname == "some" => {
-                            cur = inner;
+                            cur_ty = inner;
+                            TrieEdge::Variant(vname.as_str())
                         }
                         (Type::Record(name), Segment::Field(fname)) => {
-                            let field_ty = self
-                                .policy
+                            let field_ty = policy
                                 .records
                                 .get(name)
                                 .and_then(|fields| fields.get(fname))
-                                .or_else(|| {
-                                    self.schemas.get(name).and_then(|fields| fields.get(fname))
-                                });
+                                .or_else(|| schemas.get(name).and_then(|fields| fields.get(fname)));
                             let Some(next) = field_ty else {
                                 valid = false;
                                 break;
                             };
-                            cur = next;
+                            cur_ty = next;
+                            TrieEdge::Field(fname.as_str())
                         }
                         (Type::Record(name), Segment::Variant(vname)) => {
                             static UNIT_PRIM: Type = Type::Bool;
-                            let variant_lookup = self
-                                .policy
+                            let variant_lookup = policy
                                 .unions
                                 .get(name)
                                 .and_then(|variants| variants.get(vname))
                                 .map(|opt| opt.as_ref())
                                 .or_else(|| {
-                                    self.unions.iter().find(|u| u.name == *name).and_then(|u| {
+                                    unions.iter().find(|u| u.name == *name).and_then(|u| {
                                         u.variants
                                             .iter()
                                             .find(|(vn, _)| vn == vname)
@@ -1451,38 +1624,37 @@ impl Lower<'_> {
                                 valid = false;
                                 break;
                             };
-                            cur = payload_opt.unwrap_or(&UNIT_PRIM);
+                            cur_ty = payload_opt.unwrap_or(&UNIT_PRIM);
+                            TrieEdge::Variant(vname.as_str())
                         }
                         _ => {
                             valid = false;
                             break;
                         }
-                    }
+                    };
+                    cur_node = cur_node.children.entry(edge).or_default();
                 }
                 if !valid {
                     all_valid = false;
                     break;
                 }
+                cur_node.terminal = true;
             }
             if !all_valid {
                 continue;
             }
-            for prefix in validated_list_prefixes {
-                if prefix.len() > max_depth {
-                    return Err(());
-                }
-                let segs: Vec<Seg> = prefix
-                    .into_iter()
-                    .map(|seg| match seg {
-                        Segment::Field(name) => Seg::Field(name.clone()),
-                        Segment::Each => Seg::Each,
-                        Segment::Variant(name) => Seg::Variant(name.clone()),
-                    })
-                    .collect();
-                required.insert(segs);
-                if required.len() > MAX_LIST_PROJECTION_PATHS {
-                    return Err(());
-                }
+            let mut prefix = Vec::new();
+            collect_uncovered_list_prefixes(
+                &trie,
+                &mut prefix,
+                max_depth,
+                &mut required,
+                &mut self.work,
+                max_work,
+                &mut self.out.overflow,
+            )?;
+            if self.out.overflow {
+                return Ok(Vec::new());
             }
         }
         Ok(required.into_iter().collect())
@@ -4994,6 +5166,7 @@ pub fn lower(inputs: &super::analysis::Inputs<'_>, max_edges: usize) -> Lowered 
         schemas: inputs.schemas,
         unions: &inputs.source.unions,
         contract: inputs.contract,
+        allow_projection_index: None,
         required_list_cache: HashMap::new(),
     };
     // Before any view is walked: a dialog, a shortcut view, focus the page

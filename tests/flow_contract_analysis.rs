@@ -7053,3 +7053,303 @@ fn grouped_1000_sources_sharing_1000_allow_entries_shares_allow_and_roots() {
         elapsed.as_secs_f64() * 1000.0
     );
 }
+
+fn measure_peak_working_set_bytes() -> Option<u64> {
+    std::env::var_os("WODGET_MEASURE_PEAK_WS")?;
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+            for line in status.lines() {
+                if let Some(rest) = line.strip_prefix("VmHWM:") {
+                    let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+                    return Some(kb.saturating_mul(1024));
+                }
+            }
+        }
+        None
+    }
+    #[cfg(windows)]
+    {
+        let pid = std::process::id();
+        let output = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-Command",
+                &format!("(Get-Process -Id {pid}).PeakWorkingSet64"),
+            ])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        String::from_utf8_lossy(&output.stdout).trim().parse().ok()
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        None
+    }
+}
+
+#[test]
+fn perf_many_capabilities_shared_allow_list_projection_discovery() {
+    use std::time::Instant;
+
+    // 250 used list-bearing capabilities x 250 restrictions sharing one 250-entry
+    // partial-field allow list. Without `AllowListProjectionIndex` this would
+    // perform 250 * 250 * 250 = 15,625,000 contract node lookups during lowering.
+    let cap_count = 250usize;
+    let restriction_count = 250usize;
+    let mut store_fields_src = String::new();
+    let mut store_fields_pol = serde_json::Map::new();
+    let mut cap_decls = String::new();
+    let mut cap_pol = serde_json::Map::new();
+    let mut uses_list = Vec::with_capacity(cap_count);
+    let mut nodes_json = Vec::with_capacity(cap_count + 1);
+    let mut allow_ids = Vec::with_capacity(cap_count);
+    let mut action_defs = String::new();
+    let mut buttons_view = String::new();
+
+    nodes_json.push(json!({
+        "id": "src_secret",
+        "kind": "source",
+        "endpoint": {"kind": "user_input", "input": "actor:A/secret", "field_path": []}
+    }));
+
+    for i in 0..cap_count {
+        let field = format!("f_{i:03}");
+        let cap = format!("op_{i:03}");
+        store_fields_src.push_str(&format!("{field}: list<Row> = [];\n"));
+        store_fields_pol.insert(field.clone(), json!({"list": {"record": "Row"}}));
+        cap_decls.push_str(&format!("capability {cap} writes vault.{field};\n"));
+        cap_pol.insert(cap.clone(), json!({"store": "vault", "field": field}));
+        uses_list.push(cap.clone());
+        let sink_id = format!("k_{i:03}");
+        allow_ids.push(sink_id.clone());
+        nodes_json.push(json!({
+            "id": sink_id,
+            "kind": "sink",
+            "endpoint": {
+                "kind": "capability_argument",
+                "capability": cap,
+                "field_path": [{"each": true}, "safe"]
+            }
+        }));
+    }
+
+    // Split 250 invocations across 5 actions (50 statements each, within action_block_statements).
+    for chunk in 0..5 {
+        let start = chunk * 50;
+        let end = start + 50;
+        action_defs.push_str(&format!("action run_{chunk}() {{\n"));
+        for i in start..end {
+            action_defs.push_str(&format!(
+                "invoke op_{i:03}([Row {{ safe: secret, hidden: \"c\" }}]);\n"
+            ));
+        }
+        action_defs.push_str("}\n");
+        buttons_view.push_str(&format!(
+            "<button on:click={{run_{chunk}()}}>Run {chunk}</button>\n"
+        ));
+    }
+
+    let mut restrictions_json = Vec::with_capacity(restriction_count);
+    for r in 0..restriction_count {
+        restrictions_json.push(json!({
+            "id": format!("r_{r:03}"),
+            "from": "src_secret",
+            "allow_ref": "shared_partial",
+            "label": "allow_only"
+        }));
+    }
+
+    let src = format!(
+        r#"app "ManyCapsSharedAllow" {{
+            layout workspace;
+            record Row {{ safe: text; hidden: text; }}
+            data vault {{ {store_fields_src} }}
+            {cap_decls}
+            actor A {{
+                uses {};
+                state secret: text = "";
+                {action_defs}
+                view {{
+                    <input type="text" input="secret" bind:value={{secret}}>
+                    {buttons_view}
+                }}
+            }}
+        }}"#,
+        uses_list.join(", ")
+    );
+    let pol: Policy = serde_json::from_value(json!({
+        "schema_version": 3,
+        "data": {"vault": {"fields": store_fields_pol}},
+        "capabilities": cap_pol,
+        "records": {
+            "Row": {"safe": "text", "hidden": "text"}
+        },
+        "actors": {"A": {"reads": [], "uses": uses_list}}
+    }))
+    .unwrap();
+    let raw_contract = json!({
+        "schema_version": 2,
+        "nodes": nodes_json,
+        "allow_lists": [
+            {"id": "shared_partial", "allow": allow_ids}
+        ],
+        "edges": [],
+        "restrictions": restrictions_json
+    })
+    .to_string();
+
+    let prog = parser::parse(&src).unwrap();
+    let contract = Contract::from_boundary(Some(&raw_contract)).unwrap();
+    let started = Instant::now();
+    let checked = check::check_profile_with_contract(
+        &prog,
+        &pol,
+        Profile::Uix1,
+        ContractOptions::new(&contract),
+    )
+    .expect("250 used caps x 250 restrictions sharing partial allow list must pass");
+    let elapsed = started.elapsed();
+    let report = checked.flow_contract();
+    assert_eq!(report.status, Some(ContractStatus::Checked));
+    assert_eq!(report.rules.len(), restriction_count);
+    let peak_ws = measure_peak_working_set_bytes();
+    eprintln!(
+        "BENCH_MANY_CAPS: caps={cap_count} restrictions={restriction_count} allow_len={cap_count} elapsed_ms={:.2} peak_ws_bytes={:?}",
+        elapsed.as_secs_f64() * 1000.0,
+        peak_ws
+    );
+}
+
+#[test]
+fn perf_many_distinct_sources_500_inputs_shared_allow_list() {
+    use std::time::Instant;
+
+    // 500 genuinely distinct physical state/input sources across 5 actors (100
+    // distinct inputs per actor) sharing a single allow_ref list.
+    let actor_count = 5usize;
+    let inputs_per_actor = 100usize;
+    let total_sources = actor_count * inputs_per_actor;
+    let cap_count = 50usize;
+
+    let mut store_fields_src = String::new();
+    let mut store_fields_pol = serde_json::Map::new();
+    let mut cap_decls = String::new();
+    let mut cap_pol = serde_json::Map::new();
+    let mut uses_list = Vec::with_capacity(cap_count);
+    let mut nodes_json = Vec::with_capacity(total_sources + cap_count);
+    let mut allow_ids = Vec::with_capacity(cap_count);
+    let mut from_ids = Vec::with_capacity(total_sources);
+
+    for i in 0..cap_count {
+        let f = format!("f{i:03}");
+        let cap = format!("save_{i:03}");
+        store_fields_src.push_str(&format!("{f}: text = \"\"; "));
+        store_fields_pol.insert(f.clone(), json!("text"));
+        cap_decls.push_str(&format!("capability {cap} writes vault.{f}; "));
+        cap_pol.insert(cap.clone(), json!({"store": "vault", "field": f}));
+        uses_list.push(cap.clone());
+        let sink_id = format!("k_{i:03}");
+        allow_ids.push(sink_id.clone());
+        nodes_json.push(json!({
+            "id": sink_id,
+            "kind": "sink",
+            "endpoint": {"kind": "capability_argument", "capability": cap, "field_path": []}
+        }));
+    }
+
+    let mut actors_src = String::new();
+    let mut actors_pol = serde_json::Map::new();
+    for a in 0..actor_count {
+        let actor_name = format!("A{a}");
+        actors_pol.insert(actor_name.clone(), json!({"reads": [], "uses": uses_list}));
+        let mut states = String::new();
+        let mut inputs_view = String::new();
+        let mut save_stmts = String::new();
+        for j in 0..inputs_per_actor {
+            let sname = format!("s{j:03}");
+            states.push_str(&format!("state {sname}: text = \"\"; "));
+            inputs_view.push_str(&format!(
+                "<input type=\"text\" input=\"{sname}\" bind:value={{{sname}}}>"
+            ));
+            let target_cap = format!("save_{:03}", (a * inputs_per_actor + j) % cap_count);
+            save_stmts.push_str(&format!("invoke {target_cap}({sname}); "));
+            let src_id = format!("u_{a}_{j:03}");
+            from_ids.push(src_id.clone());
+            nodes_json.push(json!({
+                "id": src_id,
+                "kind": "source",
+                "endpoint": {
+                    "kind": "user_input",
+                    "input": format!("actor:{actor_name}/{sname}"),
+                    "field_path": []
+                }
+            }));
+        }
+        actors_src.push_str(&format!(
+            r#"actor {actor_name} {{
+                uses {};
+                {states}
+                action save_all() {{ {save_stmts} }}
+                view {{
+                    {inputs_view}
+                    <button on:click={{save_all()}}>Save</button>
+                }}
+            }}"#,
+            uses_list.join(", ")
+        ));
+    }
+
+    let src = format!(
+        r#"app "ManyDistinctSources" {{
+            layout workspace;
+            data vault {{ {store_fields_src} }}
+            {cap_decls}
+            {actors_src}
+        }}"#
+    );
+    let pol: Policy = serde_json::from_value(json!({
+        "schema_version": 3,
+        "data": {"vault": {"fields": store_fields_pol}},
+        "capabilities": cap_pol,
+        "actors": actors_pol
+    }))
+    .unwrap();
+    let raw_contract = json!({
+        "schema_version": 2,
+        "nodes": nodes_json,
+        "allow_lists": [
+            {"id": "vault_all", "allow": allow_ids}
+        ],
+        "edges": [],
+        "restrictions": [
+            {"id": "confine_500", "from": from_ids, "allow_ref": "vault_all", "label": "allow_only"}
+        ]
+    })
+    .to_string();
+
+    let prog = parser::parse(&src).unwrap();
+    let contract = Contract::from_boundary(Some(&raw_contract)).unwrap();
+    let started = Instant::now();
+    let checked = check::check_profile_with_contract(
+        &prog,
+        &pol,
+        Profile::Uix1,
+        ContractOptions::new(&contract),
+    )
+    .expect("500 distinct physical sources sharing allow_ref must pass");
+    let elapsed = started.elapsed();
+    let report = checked.flow_contract();
+    assert_eq!(report.status, Some(ContractStatus::Checked));
+    assert_eq!(report.rules.len(), total_sources);
+    assert_eq!(report.work.propagations, total_sources);
+    let peak_ws = measure_peak_working_set_bytes();
+    eprintln!(
+        "BENCH_MANY_SOURCES: distinct_sources={total_sources} allow_len={cap_count} propagations={} elapsed_ms={:.2} peak_ws_bytes={:?}",
+        report.work.propagations,
+        elapsed.as_secs_f64() * 1000.0,
+        peak_ws
+    );
+}
