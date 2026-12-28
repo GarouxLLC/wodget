@@ -1072,25 +1072,38 @@ otherwise):
   deliveries of that effect (even if a specific adapter is also listed).
 - **Independent occurrence and payload structure:** Each capability delivery
   splits payload values (`Place::RequestPayload`) from invocation control
-  (`Place::RequestOccurrence`), with list-level structural facts projected via
-  `Step::Whole` into `Place::RequestListStructure` and both feeding
-  `Place::Request` so existing `forbid` rules and `FL-03` resolution remain
-  unchanged. Whole-capability allowance (`field_path: []`) authorizes both
+  (`Place::RequestOccurrence`), including shared actor resource-cache pool
+  decisions (`pool -> RequestOccurrence`), with required list-level structural
+  facts derived from selected `allow_only` field paths and projected via exact
+  `Select... + Step::Whole + Wrap...` edges into `Place::RequestListStructure`
+  (failing closed with `FLOW_CONTRACT_INCOMPLETE` if required list projection
+  count exceeds `256` or depth exceeds `11`; never silently stopping) and both
+  feeding `Place::Request` so existing `forbid` rules and `FL-03` resolution
+  remain unchanged. Whole-capability allowance (`field_path: []`) authorizes both
   payload and occurrence; field-level allowance authorizes only that payload
   subtree (never occurrence, even when all fields are allowed) while keeping
   unconditional conditional computation of an allowed field permitted and
   guarding option presence (`Variant("none")`), union discriminants
   (`Variant("$union_tag")`), and list cardinality (`RequestListStructure`).
-- **Lazy inventory, canonical plan caching, and budgets:** An immutable
-  `OutwardSinkInventory` is built once per analysis only when `allow_only`
-  restrictions exist. Each restriction is normalized into a `CanonicalSelection`
-  with a hierarchical `FieldTrie`, cached into shared `ExpansionPlan`s (avoiding
-  `O(restrictions × sinks)` cloning and deferring diagnostic formatting until a
-  violation occurs), and checked against deterministic work and retained-probe
-  budgets (`FLOW_CONTRACT_INCOMPLETE` on exhaustion).
+- **Lazy inventory, canonical plan caching, shared allow lists, and budgets:**
+  An immutable `OutwardSinkInventory` is built once per analysis only when
+  `allow_only` restrictions exist. Each restriction is normalized into a
+  `CanonicalSelection` with a hierarchical `FieldTrie`, cached into shared
+  `ExpansionPlan`s with precomputed reusable `probe_roots` (sharing immutable
+  `Arc<[String]>` allow lists across effective `RuleReport`s, charging evidence
+  `reserve_bytes` before materializing `restriction_expansions`, and deferring
+  diagnostic formatting until a violation occurs), and checked against
+  deterministic work and retained-probe budgets (`FLOW_CONTRACT_INCOMPLETE` on
+  exhaustion). Grouped `from: [...]` rules report `from` in CLI and
+  `wodget-wasm` (`Rule.from`), while single-source rules preserve their existing
+  format.
 - **Assurance boundary and Stage 6 prospective obligations:** Complement
   forbidden probes execute directly through the Verus-verified
-  `flow-kernel-checked` (`FG-01..07`) core and `FG-05` evidence replay; lowering
+  `flow-kernel-checked` (`FG-01..07`) core and `FG-05` evidence replay, with
+  `ProgramMetadata` independently binding expected outward-sink places
+  (`expected_requests`, `expected_direct_effects`, `expected_effects`,
+  `expected_store_targets`, and exact `required_list_paths`) from `ir::Program`
+  for bidirectional replay verification; lowering
   and complement expansion remain C1 adapters (`L-A2`, `G-A1..G-A3`), with
   Stage 6 prospective obligations registered in
   `docs/developers/formal-verification.md` (monotonicity, outward-sink

@@ -254,11 +254,7 @@ impl<'a> MetadataSchemaCollector<'a> {
     }
 }
 
-fn mark_request(
-    requests: &mut BTreeMap<(String, String), (bool, bool)>,
-    actor: &str,
-    cap: &str,
-) {
+fn mark_request(requests: &mut BTreeMap<(String, String), (bool, bool)>, actor: &str, cap: &str) {
     let entry = requests
         .entry((actor.to_owned(), cap.to_owned()))
         .or_insert((false, false));

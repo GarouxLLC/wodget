@@ -63,11 +63,22 @@ noninterference claim.
   universe (`store_write` ports, non-host and outward-effect capability request
   ports per `vocabulary::host_adapter_effect` excluding `NoOutwardEffect` host
   adapters, separate `RequestPayload`/`RequestOccurrence`/`RequestListStructure`
-  and `DirectEffect` places, structured field complements preserving option
+  and `DirectEffect` places — with shared actor cache pool decisions routed
+  through `RequestOccurrence` and required `RequestListStructure` projection
+  paths derived from selected `allow_only` field paths, failing closed with
+  `FLOW_CONTRACT_INCOMPLETE` if path count (`256`) or depth (`11`) bounds are
+  exceeded — structured field complements preserving option
   presence, union discriminant, and list cardinality guards, and compiler-owned
   `HostEffect`s) into complement forbidden-sink probes checked by the same
   Verus-verified `flow-kernel-checked` (`FG-01..07`) core and recorded in
-  `restriction_expansions` for independent `FG-05` evidence replay. Unresolved
+  `restriction_expansions` alongside independently derived `ProgramMetadata`
+  outward-sink universe bindings (`expected_requests`, `expected_direct_effects`,
+  `expected_effects`, `expected_store_targets`, and exact `required_list_paths`)
+  for bidirectional `FG-05` evidence replay. Effective `RuleReport`s share
+  immutable allow lists (`Arc<[String]>`) and reuse per-plan probe-root sets,
+  while grouped `from: [...]` restriction entries report `from` in both CLI
+  (`rule <id> (from <from>): <status>`) and `wodget-wasm` (`Rule.from`, omitted
+  for single-source rules). Unresolved
   sources or allowed sinks fail closed (`unresolved`). Complement expansion and
   lowering remain unproved C1 adapters (`L-A2`, `G-A1..G-A3`). No flow check
   runs unless `--flow-contract=FILE` is supplied; `--require-flow-contract`

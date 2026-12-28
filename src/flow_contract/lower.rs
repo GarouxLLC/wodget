@@ -1318,7 +1318,10 @@ impl Lower<'_> {
         payload
     }
 
-    fn required_list_paths_for_capability(&mut self, capability: &str) -> Result<Vec<Vec<Seg>>, ()> {
+    fn required_list_paths_for_capability(
+        &mut self,
+        capability: &str,
+    ) -> Result<Vec<Vec<Seg>>, ()> {
         if let Some(cached) = self.required_list_cache.get(capability) {
             return cached.clone();
         }
@@ -1420,9 +1423,7 @@ impl Lower<'_> {
                                 .get(name)
                                 .and_then(|fields| fields.get(fname))
                                 .or_else(|| {
-                                    self.schemas
-                                        .get(name)
-                                        .and_then(|fields| fields.get(fname))
+                                    self.schemas.get(name).and_then(|fields| fields.get(fname))
                                 });
                             let Some(next) = field_ty else {
                                 valid = false;
