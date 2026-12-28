@@ -978,6 +978,14 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
+        "src/providers/neutral/doc_markdown.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/providers/neutral/doc_markdown.rs"
+        )),
+    ),
+    (
         "src/providers/neutral/fetch_effects.rs",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),

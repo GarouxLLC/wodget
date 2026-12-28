@@ -11,6 +11,123 @@ class HydrationMismatchError extends Error {
   }
 }
 
+function registerEarlyBrokerSwapAdmitter(rootEl, earlyEx, config, declaredIsolation, actorCountHint) {
+  if (
+    !rootEl
+    || !rootEl.dataset
+    || rootEl.dataset.wodgetSsr !== 'true'
+    || declaredIsolation === 'not_applicable'
+    || !earlyEx
+    || typeof globalThis === 'undefined'
+    || typeof globalThis.__WODGET_REGISTER_SWAP_ADMITTER__ !== 'function'
+  ) {
+    return false;
+  }
+  validateBrokerInstanceExports(earlyEx, declaredIsolation != null, config);
+  const declaredActorCount = Math.max(1, Number(actorCountHint) || Number(config && config.actor_count) || 1);
+  const declaredSurfaces = Array.isArray(config && config.surfaces) ? config.surfaces : [];
+  const earlySlotOwners = new Map();
+  const brokerSlots = [];
+  const seenNames = new Set();
+  let nextSlotNum = 1;
+  for (const s of declaredSurfaces) {
+    if (!s || typeof s.slot_id !== 'string' || !SLOT_ID_RE.test(s.slot_id)) continue;
+    if (!Number.isInteger(s.actor_idx) || s.actor_idx < 0 || s.actor_idx >= declaredActorCount) continue;
+    if (seenNames.has(s.slot_id)) continue;
+    earlySlotOwners.set(s.slot_id, s.actor_idx);
+    brokerSlots.push({ slotIdNum: nextSlotNum++, actorIdx: s.actor_idx, slotName: s.slot_id });
+    seenNames.add(s.slot_id);
+  }
+  for (let a = 0; a < declaredActorCount; a++) {
+    const defName = `a${a}`;
+    if (!seenNames.has(defName) && brokerSlots.length < MAX_TOTAL_SURFACES) {
+      earlySlotOwners.set(defName, a);
+      brokerSlots.push({ slotIdNum: nextSlotNum++, actorIdx: a, slotName: defName });
+      seenNames.add(defName);
+    }
+  }
+  const stw = new BW(16 + brokerSlots.length * 16);
+  stw.u32(declaredActorCount);
+  stw.u32(brokerSlots.length);
+  for (const s of brokerSlots) {
+    stw.u32(s.slotIdNum); stw.u32(s.actorIdx); stw.u8(0);
+  }
+  stw.u32(0);
+  if (callWasm(earlyEx, 'broker', 'broker_validate_slot_table', stw.out()).rc !== 1) {
+    return false;
+  }
+  const idw = new BW(64 + brokerSlots.length * 32);
+  idw.u32(declaredActorCount);
+  idw.u32(brokerSlots.length);
+  for (const s of brokerSlots) {
+    idw.u32(s.slotIdNum); idw.u32(s.actorIdx); idw.u8(0); idw.str(s.slotName);
+  }
+  idw.u32(0);
+  if (callWasm(earlyEx, 'broker', 'broker_init_dom_slots', idw.out()).rc !== 1) {
+    return false;
+  }
+  const earlyAdmitter = (slotId, fragment) => {
+    let slotActorIdx = earlySlotOwners.has(slotId) ? earlySlotOwners.get(slotId) : -1;
+    if (slotActorIdx < 0) {
+      const m = /^a(0|[1-9]\d*)$/.exec(slotId);
+      if (m) slotActorIdx = Number(m[1]);
+    }
+    if (!Number.isInteger(slotActorIdx) || slotActorIdx < 0) {
+      throw new HydrationMismatchError(`SSR_SWAP_REJECTED: unknown swap slot ${slotId}`);
+    }
+    const outNodes = [];
+    let nextSynthId = 0x70000000;
+    const walk = (parentEl, parentId) => {
+      const list = parentEl && parentEl.childNodes ? parentEl.childNodes : [];
+      for (let i = 0; i < list.length; i++) {
+        const ch = list[i];
+        const nodeId = nextSynthId++;
+        if (ch.nodeType === 1) {
+          const isSvg = ch.namespaceURI === SVG_NS;
+          const tag = isSvg ? ch.tagName : ch.tagName.toLowerCase();
+          const attrs = [];
+          const attrList = ch.attributes || [];
+          for (let ai = 0; ai < attrList.length; ai++) {
+            attrs.push([attrList[ai].name, attrList[ai].value]);
+          }
+          outNodes.push({ nodeId, parentId, kind: isSvg ? 1 : 0, tag, attrs });
+          walk(ch, nodeId);
+        } else if (ch.nodeType === 3) {
+          outNodes.push({ nodeId, parentId, kind: 2, tag: '', attrs: [] });
+        } else if (ch.nodeType === 8) {
+          if (ch.nodeValue === 'wte' || ch.nodeValue === 'wt') {
+            outNodes.push({ nodeId, parentId, kind: 3, tag: '', attrs: [] });
+          } else {
+            throw new HydrationMismatchError('SSR_ADOPT_REJECTED: unexpected comment node in SSR slot subtree');
+          }
+        } else {
+          throw new HydrationMismatchError(`SSR_ADOPT_REJECTED: unsupported DOM nodeType ${ch.nodeType} in SSR slot subtree`);
+        }
+      }
+    };
+    walk(fragment, 0x7fffffff);
+    const bw = new BW(128 + outNodes.length * 48);
+    bw.str(slotId);
+    bw.u32(0x7fffffff);
+    bw.u32(outNodes.length);
+    for (const n of outNodes) {
+      bw.u32(n.nodeId >>> 0); bw.u32(n.parentId >>> 0); bw.u8(n.kind); bw.u8(0);
+      bw.str(n.tag); bw.u32(n.attrs.length);
+      for (const [ak, av] of n.attrs) { bw.str(ak); bw.str(av); }
+    }
+    const payload = bw.out();
+    const ptr = earlyEx.broker_wfrm_input_ptr(payload.length >>> 0) >>> 0;
+    new Uint8Array(earlyEx.memory.buffer, ptr, payload.length).set(payload);
+    const rc = earlyEx.broker_adopt_subtree(slotActorIdx >>> 0, payload.length >>> 0) | 0;
+    try { earlyEx.broker_reset_actor_dom(slotActorIdx >>> 0); } catch {}
+    if (rc !== 1) {
+      throw new HydrationMismatchError(`SSR_SWAP_REJECTED: tampered template[data-wodget-swap="${slotId}"] rejected (rc=${rc})`);
+    }
+  };
+  globalThis.__WODGET_REGISTER_SWAP_ADMITTER__(rootEl, earlyAdmitter);
+  return true;
+}
+
 const preHydrateJournal = ensurePreHydrateJournal();
 if (
   typeof document !== 'undefined' &&
@@ -110,12 +227,16 @@ pub(super) const APPLY_BIND_OPS: &str = r#"      } else if (op === 14) {
           parent.replaceChild(tn, child);
           if (strictHydrationHold) strictHydrateCommentSwaps.push({ parent, tn, comment: child });
           nodes.set(id, tn);
+          nodeParent.set(id, parentId);
+          { let cs = nodeChildren.get(parentId); if (!cs) { cs = new Set(); nodeChildren.set(parentId, cs); } cs.add(id); }
         } else if (kind === 2) {
           if (child.nodeType !== 3 || child.nodeValue !== tagOrText) {
             throw new HydrationMismatchError(`expected text node at child[${childIndex}] under parent ${parentId}`);
           }
           child._actorIdx = parentActor;
           nodes.set(id, child);
+          nodeParent.set(id, parentId);
+          { let cs = nodeChildren.get(parentId); if (!cs) { cs = new Set(); nodeChildren.set(parentId, cs); } cs.add(id); }
         } else if (kind === 0 || kind === 1) {
           const nsOk = kind === 1 ? (child.namespaceURI === SVG_NS) : (child.namespaceURI !== SVG_NS);
           if (child.nodeType !== 1 || child.tagName.toLowerCase() !== ltag || !nsOk) {
@@ -142,14 +263,15 @@ pub(super) const APPLY_BIND_OPS: &str = r#"      } else if (op === 14) {
           child._actorIdx = parentActor;
           if (kind === 0) {
             if (ltag === 'input' || ltag === 'textarea') {
-              child.addEventListener('compositionstart', () => { if (!isHydrationGateBlocked()) child._comp = true; }, { signal: shellDomAbort.signal });
-              child.addEventListener('compositionend', () => { if (!isHydrationGateBlocked()) child._comp = false; }, { signal: shellDomAbort.signal });
+              stageOrAttachComposition(expectedActorIdx, id, child);
             }
             if (ltag === 'form' && config.profile === 'web-uix-1') child.noValidate = true;
             if (ltag === 'button' && !child.hasAttribute('type')) child.type = 'button';
             if (ltag === 'option' && child.hasAttribute('value')) child._optKey = child.getAttribute('value');
           }
           nodes.set(id, child);
+          nodeParent.set(id, parentId);
+          { let cs = nodeChildren.get(parentId); if (!cs) { cs = new Set(); nodeChildren.set(parentId, cs); } cs.add(id); }
         } else {
           throw new HydrationMismatchError(`unknown bind kind ${kind} for node ${id}`);
         }
@@ -300,22 +422,22 @@ pub(super) const MOUNT_HYDRATE_OPEN: &str = r#"
   }
 
   function callBrokerReplay(actorIdx, payload) {
-    if (!brokerEx || typeof brokerEx.broker_input_ptr !== 'function' || typeof brokerEx.broker_admit_replay_entry !== 'function') {
-      const err = new Error('BROKER_MISSING: broker_admit_replay_entry unavailable');
+    if (!brokerEx || typeof brokerEx.broker_replay_input_ptr !== 'function' || typeof brokerEx.broker_admit_replay_entry !== 'function') {
+      const err = new Error('BROKER_MISSING: broker_admit_replay_entry / broker_replay_input_ptr unavailable');
       err.code = 'BROKER_MISSING';
       throw err;
     }
     const len = payload ? payload.length : 0;
     if (len > 0) {
-      const p = brokerEx.broker_input_ptr(len) >>> 0;
+      const p = brokerEx.broker_replay_input_ptr(len) >>> 0;
       if (p === 0) {
-        const err = new Error(`CAP_INPUT_BUDGET_EXCEEDED: broker_input_ptr(${len}) failed`);
+        const err = new Error(`SSR_REPLAY_DENIED: broker_replay_input_ptr(${len}) rejected oversized replay input`);
         err.code = 'budget';
-        throw err;
+        throw new HydrationMismatchError(err.message);
       }
       new Uint8Array(brokerEx.memory.buffer, p, len).set(payload);
     } else {
-      brokerEx.broker_input_ptr(0);
+      brokerEx.broker_replay_input_ptr(0);
     }
     const rc = brokerEx.broker_admit_replay_entry(actorIdx >>> 0, len >>> 0);
     const op = brokerEx.broker_output_ptr() >>> 0;
@@ -323,37 +445,6 @@ pub(super) const MOUNT_HYDRATE_OPEN: &str = r#"
     const out = new Uint8Array(ol);
     if (ol) out.set(new Uint8Array(brokerEx.memory.buffer, op, ol));
     return { rc, out };
-  }
-
-  function collectPlainJsonAtoms(rawText, maxAtoms = 4096) {
-    if (typeof rawText !== 'string' || rawText.length === 0) return null;
-    let parsed;
-    try { parsed = JSON.parse(rawText); } catch { return null; }
-    const atoms = [];
-    const stack = [parsed];
-    while (stack.length > 0) {
-      const cur = stack.pop();
-      atoms.push({ tag: 0 });
-      if (atoms.length > maxAtoms) return null;
-      if (cur && typeof cur === 'object') {
-        if (Array.isArray(cur)) {
-          for (let i = 0; i < cur.length; i++) stack.push(cur[i]);
-        } else {
-          for (const v of Object.values(cur)) stack.push(v);
-        }
-      }
-    }
-    return atoms;
-  }
-
-  function brokerCheckDataPlainJson(rawText) {
-    if (!brokerEx || typeof brokerEx.broker_check_data !== 'function') return false;
-    const atoms = collectPlainJsonAtoms(rawText, 4096);
-    if (!atoms) return false;
-    const cw = new BW(16 + atoms.length * 2);
-    cw.u32(4096);
-    cw.atoms(atoms);
-    return callWasm(brokerEx, 'broker', 'broker_check_data', cw.out()).rc === 1;
   }
 
   function brokerAdmitReplayEffect(actorIdx, ef, entry) {
@@ -365,27 +456,47 @@ pub(super) const MOUNT_HYDRATE_OPEN: &str = r#"
       stats.blockedAttacks += 1;
       throw new HydrationMismatchError(`SSR_REPLAY_DENIED: HydrationGate not in Hydrating state (${brokerHydrationState()})`);
     }
+    const effectId = Number.isInteger(ef && ef.localId)
+      ? ef.localId
+      : (Number.isInteger(entry && entry.effect_id) ? entry.effect_id : 0);
     const hostOp = config.host_ops && Object.prototype.hasOwnProperty.call(config.host_ops, ef.op)
       ? config.host_ops[ef.op]
       : null;
     if (hostOp) {
-      if (hostOp.adapter !== 'history_watch' && hostOp.adapter !== 'session_info') {
+      const replayKind = hostOp.adapter === 'history_watch'
+        ? 4
+        : (hostOp.adapter === 'session_info' ? 5 : 255);
+      if (replayKind === 255) {
         stats.blockedAttacks += 1;
         throw new HydrationMismatchError(`SSR_REPLAY_DENIED: host op ${ef.op} (${hostOp.adapter}) not permitted in SSR replay`);
       }
-      if (!brokerAdmitHostOp(actorIdx, ef.op)) {
+      const opKindId = hostOpNameToId.get(ef.op);
+      if (opKindId === undefined) {
         stats.blockedAttacks += 1;
-        throw new HydrationMismatchError(`SSR_REPLAY_DENIED: broker_admit_host_op denied replay for ${ef.op}`);
+        throw new HydrationMismatchError(`SSR_REPLAY_DENIED: unregistered host op ${ef.op} for SSR replay`);
       }
-      if (entry.kind === 'ok') {
-        const text = typeof entry.payload === 'string' ? entry.payload : JSON.stringify(entry.payload ?? null);
-        if (!brokerCheckDataPlainJson(text)) {
-          stats.blockedAttacks += 1;
-          throw new HydrationMismatchError(`SSR_REPLAY_DENIED: broker_check_data denied host-op replay payload for ${ef.op}`);
-        }
-      } else if (entry.kind !== 'error') {
+      const outcomeCode = entry.kind === 'ok' ? 0 : (entry.kind === 'error' ? 1 : 255);
+      if (outcomeCode === 255) {
         stats.blockedAttacks += 1;
         throw new HydrationMismatchError(`SSR_REPLAY_DENIED: unsupported host-op replay kind ${String(entry.kind)}`);
+      }
+      const errCode = outcomeCode === 1 ? String(entry.code ?? '') : '';
+      const payloadOrMsg = outcomeCode === 1
+        ? String(entry.message ?? '')
+        : (typeof entry.payload === 'string' ? entry.payload : JSON.stringify(entry.payload ?? null));
+      const hw = new BW(64 + ef.op.length + errCode.length + payloadOrMsg.length);
+      hw.u8(replayKind);
+      hw.u8(outcomeCode);
+      hw.u32(effectId >>> 0);
+      hw.u32(opKindId >>> 0);
+      hw.u32(0);
+      hw.str(ef.op);
+      hw.str(errCode);
+      hw.str(payloadOrMsg);
+      const hRes = callBrokerReplay(actorIdx, hw.out());
+      if (hRes.rc !== 1) {
+        stats.blockedAttacks += 1;
+        throw new HydrationMismatchError(`SSR_REPLAY_DENIED: broker_admit_replay_entry rejected host op ${ef.op} (rc=${hRes.rc})`);
       }
       stats.brokerAdmittedReplayEntries += 1;
       return;
@@ -410,22 +521,12 @@ pub(super) const MOUNT_HYDRATE_OPEN: &str = r#"
     const payloadOrMsg = kindCode === 2
       ? String(entry.message ?? '')
       : (typeof entry.payload === 'string' ? entry.payload : JSON.stringify(entry.payload ?? null));
-    let payloadAtoms = [{ tag: 0 }];
-    if (kindCode === 0 || kindCode === 1) {
-      payloadAtoms = collectPlainJsonAtoms(payloadOrMsg, 4096);
-      if (!payloadAtoms) {
-        stats.blockedAttacks += 1;
-        throw new HydrationMismatchError(`SSR_REPLAY_DENIED: invalid or oversized replay JSON payload for ${ef.op}`);
-      }
-    }
-    const rw = new BW(96 + payloadAtoms.length * 2 + ef.op.length + variantOrCode.length + payloadOrMsg.length);
+    const rw = new BW(96 + ef.op.length + variantOrCode.length + payloadOrMsg.length);
     rw.u8(kindCode);
-    rw.u32(ef.localId >>> 0);
+    rw.u32(effectId >>> 0);
     rw.grant(grantEntry.grant);
     rw.u32(grantEntry.declared_slot >>> 0);
     rw.u32(grantEntry.approved_slot >>> 0);
-    rw.u32(4096);
-    rw.atoms(payloadAtoms);
     rw.str(ef.op);
     rw.str(variantOrCode);
     rw.str(payloadOrMsg);
@@ -452,18 +553,11 @@ pub(super) const MOUNT_HYDRATE_OPEN: &str = r#"
     const storeName = String(su.store ?? '');
     const fieldName = String(su.field ?? '');
     const valueJson = String(su.value_json ?? '');
-    const payloadAtoms = collectPlainJsonAtoms(valueJson, 4096);
-    if (!payloadAtoms) {
-      stats.blockedAttacks += 1;
-      throw new HydrationMismatchError(`SSR_REPLAY_DENIED: invalid or oversized store_update JSON payload for ${storeName}.${fieldName}`);
-    }
     const relaySeq = Number(su.relay_seq) >>> 0;
-    const sw = new BW(64 + payloadAtoms.length * 2 + storeName.length + fieldName.length + valueJson.length);
+    const sw = new BW(64 + storeName.length + fieldName.length + valueJson.length);
     sw.u8(3);
     sw.u32(storeId >>> 0);
     sw.u32(relaySeq);
-    sw.u32(4096);
-    sw.atoms(payloadAtoms);
     sw.str(storeName);
     sw.str(fieldName);
     sw.str(valueJson);
@@ -666,9 +760,10 @@ pub(super) const MOUNT_HYDRATE_OPEN: &str = r#"
       else if (op === 16) { r.u32(); r.u32(); r.str(); r.str(); }
       else { throw new HydrationMismatchError(`unsupported opcode ${op} in hydrate frame`); }
     }
+    const adoptNs = resolveDomBrokerNamespace(expectedActorIdx);
     for (const root of roots) {
       const payload = serializeAdoptSubtree(root.slotName, root.rid, root.el, bindByParentAndIndex);
-      const adoptRes = callBrokerWfrm('broker_adopt_subtree', root.actorIdx, payload);
+      const adoptRes = callBrokerWfrm('broker_adopt_subtree', adoptNs, payload);
       if (adoptRes.rc !== 1) {
         stats.blockedAttacks += 1;
         throw new HydrationMismatchError(`SSR_ADOPT_REJECTED: broker_adopt_subtree denied slot ${root.slotName} for actor ${root.actorIdx} (rc=${adoptRes.rc})`);
@@ -677,9 +772,24 @@ pub(super) const MOUNT_HYDRATE_OPEN: &str = r#"
     }
   }
 
+  let brokerSwapAdmitter = null;
+  function registerBrokerSwapAdmitter() {
+    if (!domSlotsInitialized || !brokerEx || typeof brokerEx.broker_adopt_subtree !== 'function') return;
+    if (!brokerSwapAdmitter) {
+      brokerSwapAdmitter = (slotId, fragment) => {
+        validateSwapFragmentWithBroker(slotId, fragment);
+      };
+      brokerSwapAdmitter.resolveSlot = (slotId) => hostSurfaceSlots.get(slotId) || null;
+    }
+    if (typeof globalThis !== 'undefined' && typeof globalThis.__WODGET_REGISTER_SWAP_ADMITTER__ === 'function') {
+      globalThis.__WODGET_REGISTER_SWAP_ADMITTER__(rootEl, brokerSwapAdmitter);
+    }
+  }
+
   function flushSwaps(markHydrated = true) {
     const domPrefix = (rootEl.dataset && rootEl.dataset.wodgetDomPrefix) || '';
     if (typeof globalThis !== 'undefined' && typeof globalThis.__WODGET_FLUSH_SWAPS__ === 'function') {
+      registerBrokerSwapAdmitter();
       globalThis.__WODGET_FLUSH_SWAPS__(rootEl);
     } else if (typeof document !== 'undefined') {
       const allowUnsentineled = document.readyState !== 'loading';
@@ -1439,10 +1549,15 @@ pub(super) const MOUNT_HYDRATE_PER_ACTOR: &str = r#"
 
   function resetActorDomSlots(actorIdx) {
     const slot = actorSlots[actorIdx];
+    clearPendingListenersForActor(actorIdx);
     if (slot) {
+      try { removeAllDomListeners(slot.nodes, slot.listeners); } catch {}
       for (const hv of slot.hostViews.values()) { try { hv.inst.dispose(); } catch {} }
       slot.hostViews.clear();
       slot.listeners.clear();
+      slot.nodeListeners.clear();
+      slot.nodeChildren.clear();
+      slot.nodeParent.clear();
       slot.nodes.clear();
     }
     clearActorEffects(actorIdx);
@@ -1527,7 +1642,24 @@ pub(super) const MOUNT_HYDRATE_PER_ACTOR: &str = r#"
         throw swapErr;
       }
       recordError('hydration_swap_rejected', String(swapErr && swapErr.message || swapErr));
+      try { if (brokerEx && typeof brokerEx.broker_hydration_confirm === 'function') brokerEx.broker_hydration_confirm(0); } catch {}
+      hydrationGateActive = false;
+      hydrationGateHold = false;
+      discardAllPendingListeners();
+      for (let r = 0; r < actorSlots.length; r++) {
+        brokerResetActorDom(r);
+      }
+      const savedFocus = preHydrateJournal.captureFocus(rootEl);
+      const domPrefix = (rootEl.dataset && rootEl.dataset.wodgetDomPrefix) || '';
+      clearReplayScripts(domPrefix);
+      clearSwapTemplates(domPrefix);
+      finalizeHydratedRoot();
+      rootEl.replaceChildren();
+      clearHostSurfaceElements(false);
+      layoutSlots.clear();
       stats.hydrationFallback = true;
+      mountCsrFallback(domPrefix, savedFocus);
+      return;
     }
     const savedFocus = preHydrateJournal.captureFocus(rootEl);
     const domPrefix = (rootEl.dataset && rootEl.dataset.wodgetDomPrefix) || '';
@@ -1717,7 +1849,7 @@ pub(super) const MOUNT_HYDRATE_PER_ACTOR: &str = r#"
             ) {
               ef = cand;
             } else {
-              brokerAdmitReplayEffect(r, { op: entry.op, opKind: 0 }, entry);
+              brokerAdmitReplayEffect(r, { localId: entry.effect_id, op: entry.op, opKind: 0 }, entry);
               throw new HydrationMismatchError(
                 `hydration replay effect_id ${entry.effect_id} mismatch for ${entry.op} on actor ${slot.name}`
               );
@@ -1730,7 +1862,7 @@ pub(super) const MOUNT_HYDRATE_PER_ACTOR: &str = r#"
               }
             }
             if (!ef) {
-              brokerAdmitReplayEffect(r, { op: entry.op, opKind: 0 }, entry);
+              brokerAdmitReplayEffect(r, { localId: Number.isInteger(entry.effect_id) ? entry.effect_id : 1, op: entry.op, opKind: 0 }, entry);
               throw new HydrationMismatchError(`hydration replay unmatched entry for ${entry.op} on actor ${slot.name}`);
             }
           }
@@ -1958,6 +2090,7 @@ pub(super) const MOUNT_HYDRATE_PER_ACTOR: &str = r#"
     if (anyHydrated) {
       stats.hydrated = true;
     }
+    flushPendingListeners();
     flushDeferredHostViews();
     flushDeferredImgNotifies();
     flushPendingDomActivations();
@@ -2061,7 +2194,7 @@ pub(super) const MOUNT_HYDRATE_SSR_BODY: &str = r#"    const consumed = confirmR
           ) {
             ef = cand;
           } else {
-            brokerAdmitReplayEffect(Number.isInteger(entry.actor) ? entry.actor : 0, { op: entry.op, opKind: 0 }, entry);
+            brokerAdmitReplayEffect(Number.isInteger(entry.actor) ? entry.actor : 0, { localId: entry.effect_id, op: entry.op, opKind: 0 }, entry);
             throw new HydrationMismatchError(
               `hydration replay effect_id ${entry.effect_id} mismatch for ${entry.op}`
             );
@@ -2074,7 +2207,7 @@ pub(super) const MOUNT_HYDRATE_SSR_BODY: &str = r#"    const consumed = confirmR
             }
           }
           if (!ef) {
-            brokerAdmitReplayEffect(Number.isInteger(entry.actor) ? entry.actor : 0, { op: entry.op, opKind: 0 }, entry);
+            brokerAdmitReplayEffect(Number.isInteger(entry.actor) ? entry.actor : 0, { localId: Number.isInteger(entry.effect_id) ? entry.effect_id : 1, op: entry.op, opKind: 0 }, entry);
             throw new HydrationMismatchError(`hydration replay unmatched entry for ${entry.op}`);
           }
         }
@@ -2156,6 +2289,7 @@ pub(super) const MOUNT_HYDRATE_MID: &str = r#"        const res = deliverReplayE
         hydrationGateHold = false;
       }
       stats.hydrated = true;
+      flushPendingListeners();
       flushDeferredHostViews();
       flushDeferredImgNotifies();
       flushPendingDomActivations();
@@ -2177,6 +2311,7 @@ pub(super) const MOUNT_HYDRATE_MID: &str = r#"        const res = deliverReplayE
       }
       hydrationGateActive = false;
       hydrationGateHold = false;
+      discardAllPendingListeners();
       deferredHostViewSyncs.length = 0;
       deferredImgNotifies.length = 0;
       pendingDomActivations.length = 0;
@@ -2185,9 +2320,13 @@ pub(super) const MOUNT_HYDRATE_MID: &str = r#"        const res = deliverReplayE
       recordError('hydration_fallback', String(err && err.message || err));
       for (const hv of hostViews.values()) { try { hv.inst.dispose(); } catch {} }
       hostViews.clear();
+      try { removeAllDomListeners(nodes, listeners); } catch {}
       nodes.clear();
+      nodeChildren.clear();
+      nodeParent.clear();
       actorRoots.clear();
       listeners.clear();
+      nodeListeners.clear();
 "#;
 
 pub(super) const MOUNT_HYDRATE_FALLBACK_HISTORY_CLEANUP: &str = r#"      historyWatchers.clear();
@@ -2355,9 +2494,11 @@ pub(super) const MOUNT_HYDRATE_TAIL: &str = r#"    if (!hasPendingEdits) {
         if (confirmReplay) throw new Error('SSR hydration unavailable');
         mountCsrFresh();
       } else if ((capFlags & 4) !== 0 && typeof actorEx.actor_hydrate === 'function') {
+        registerBrokerSwapAdmitter();
         await hydrateSsr();
       } else {
         if (confirmReplay) throw new Error('SSR hydration unavailable');
+        registerBrokerSwapAdmitter();
         flushSwaps();
         const savedFocus = preHydrateJournal.captureFocus(rootEl);
         const domPrefix = (rootEl.dataset && rootEl.dataset.wodgetDomPrefix) || '';

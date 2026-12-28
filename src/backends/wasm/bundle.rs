@@ -615,6 +615,7 @@ fn validate_parsed_wasm_role(
     const P0: &[ValType] = &[];
     const P1: &[ValType] = &[ValType::I32];
     const P2: &[ValType] = &[ValType::I32, ValType::I32];
+    const P3: &[ValType] = &[ValType::I32, ValType::I32, ValType::I32];
     const R1: &[ValType] = &[ValType::I32];
 
     require_wasm_memory_export(parsed, label)?;
@@ -751,6 +752,7 @@ fn validate_parsed_wasm_role(
                 ("broker_input_ptr", P1, R1),
                 ("broker_neutral_input_ptr", P1, R1),
                 ("broker_wfrm_input_ptr", P1, R1),
+                ("broker_replay_input_ptr", P1, R1),
                 ("broker_output_ptr", P0, R1),
                 ("broker_output_len", P0, R1),
                 ("broker_frame_count", P0, R1),
@@ -764,6 +766,9 @@ fn validate_parsed_wasm_role(
                 ("broker_evaluate_neutral_response", P1, R1),
                 ("broker_validate_credentials", P1, R1),
                 ("broker_admit_host_op", P1, R1),
+                ("broker_init_host_grants", P1, R1),
+                ("broker_admit_host_op_cached", P3, R1),
+                ("broker_init_replay_ops", P1, R1),
                 ("broker_validate_slot_table", P1, R1),
                 ("broker_admit_dom_op", P1, R1),
                 ("broker_admit_capability_pin", P1, R1),
@@ -6313,6 +6318,7 @@ app "Phase45OneActor" {
         const P0: &[u8] = &[];
         const P1: &[u8] = &[WASM_VALTYPE_I32];
         const P2: &[u8] = &[WASM_VALTYPE_I32, WASM_VALTYPE_I32];
+        const P3: &[u8] = &[WASM_VALTYPE_I32, WASM_VALTYPE_I32, WASM_VALTYPE_I32];
         const R1: &[u8] = &[WASM_VALTYPE_I32];
 
         let mut all_exports: Vec<SyntheticExportSpec<'_>> = vec![
@@ -6322,6 +6328,7 @@ app "Phase45OneActor" {
             ("broker_input_ptr", P1, R1, Some(0)),
             ("broker_neutral_input_ptr", P1, R1, Some(0)),
             ("broker_wfrm_input_ptr", P1, R1, Some(0)),
+            ("broker_replay_input_ptr", P1, R1, Some(0)),
             ("broker_output_ptr", P0, R1, Some(0)),
             ("broker_output_len", P0, R1, Some(0)),
             ("broker_frame_count", P0, R1, Some(0)),
@@ -6335,6 +6342,9 @@ app "Phase45OneActor" {
             ("broker_evaluate_neutral_response", P1, R1, Some(0)),
             ("broker_validate_credentials", P1, R1, Some(0)),
             ("broker_admit_host_op", P1, R1, Some(0)),
+            ("broker_init_host_grants", P1, R1, Some(1)),
+            ("broker_admit_host_op_cached", P3, R1, Some(1)),
+            ("broker_init_replay_ops", P1, R1, Some(1)),
             ("broker_validate_slot_table", P1, R1, Some(0)),
             ("broker_admit_dom_op", P1, R1, Some(0)),
             ("broker_admit_capability_pin", P1, R1, Some(0)),

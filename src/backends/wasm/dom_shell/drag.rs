@@ -190,6 +190,10 @@ pub(super) const MOUNT_DRAG: &str = r#"
 
   function bindDrag(el, id) {
     if (el._dragBound) return;
+    if (isHydrationGateBlocked()) {
+      stageAuxBinding('drag', nodeActorIdx(el), id, el, (targetEl) => bindDrag(targetEl, id));
+      return;
+    }
     el._dragBound = true;
 
     el.addEventListener('dragstart', (e) => {

@@ -432,6 +432,17 @@ const STREAM_SWAP_MJS_BODY: &str = r#"// Wodget HTML Streaming — CSP-Safe Swap
 
 const SLOT_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const preHydrateJournal = ensurePreHydrateJournal();
+const rootAdmitters = new WeakMap();
+const rootRejectionErrors = new WeakMap();
+let globalAdmitter = null;
+
+function getAdmitterForRoot(root) {
+  if (root) {
+    const fn = rootAdmitters.get(root);
+    if (typeof fn === 'function') return fn;
+  }
+  return typeof globalAdmitter === 'function' ? globalAdmitter : null;
+}
 
 function resolveTargetRoot(prefix, rootEl) {
   if (prefix) {
@@ -514,7 +525,7 @@ function findTopLevelSlot(root, slotId) {
   return null;
 }
 
-function applySwap(tpl, rootEl, sentinelMeta = null) {
+function applySwap(tpl, rootEl, sentinelMeta = null, throwOnReject = false) {
   const slotId = tpl.getAttribute('data-wodget-swap');
   if (!slotId || !SLOT_ID_RE.test(slotId)) return false;
   const prefix = tpl.getAttribute('data-wodget-prefix') || '';
@@ -527,15 +538,36 @@ function applySwap(tpl, rootEl, sentinelMeta = null) {
     if (meta) meta.remove();
     return false;
   }
-  const slot = findTopLevelSlot(root, slotId);
-  if (!slot) return false;
+  const admitter = getAdmitterForRoot(root);
+  if (typeof admitter !== 'function') {
+    // Keep arriving <template data-wodget-swap> fragments inert until the
+    // broker admission function is registered by dom-shell.mjs.
+    return false;
+  }
+  let slot = (typeof admitter.resolveSlot === 'function' ? admitter.resolveSlot(slotId) : null)
+    || findTopLevelSlot(root, slotId);
+  if (!slot && !meta && document.readyState === 'loading') return false;
+  try {
+    admitter(slotId, tpl.content, root, slot);
+  } catch (err) {
+    tpl.remove();
+    if (meta) meta.remove();
+    if (!rootRejectionErrors.has(root)) rootRejectionErrors.set(root, err);
+    if (throwOnReject) throw err;
+    return false;
+  }
+  if (!slot) {
+    tpl.remove();
+    if (meta) meta.remove();
+    return false;
+  }
   preHydrateJournal.swapSlot(root, slot, tpl.content);
   tpl.remove();
   if (meta) meta.remove();
   return true;
 }
 
-function applySentinel(meta, rootEl) {
+function applySentinel(meta, rootEl, throwOnReject = false) {
   const slotId = meta.getAttribute('data-wodget-swap-end');
   if (!slotId || !SLOT_ID_RE.test(slotId)) return false;
   const prefix = meta.getAttribute('data-wodget-prefix') || '';
@@ -548,28 +580,77 @@ function applySentinel(meta, rootEl) {
     }
     return false;
   }
-  return applySwap(tpl, rootEl, meta);
+  return applySwap(tpl, rootEl, meta, throwOnReject);
 }
 
 function flushPendingSwaps(rootEl) {
   if (typeof document === 'undefined') return 0;
+  if (rootEl && rootRejectionErrors.has(rootEl)) {
+    const prevErr = rootRejectionErrors.get(rootEl);
+    rootRejectionErrors.delete(rootEl);
+    throw prevErr;
+  }
+  if (rootEl && !getAdmitterForRoot(rootEl)) {
+    return 0;
+  }
+  const throwOnReject = Boolean(rootEl);
   let count = 0;
   for (const meta of document.querySelectorAll('meta[data-wodget-swap-end]')) {
-    if (applySentinel(meta, rootEl)) count += 1;
+    if (applySentinel(meta, rootEl, throwOnReject)) count += 1;
   }
   if (document.readyState !== 'loading') {
     for (const tpl of document.querySelectorAll('template[data-wodget-swap]')) {
-      if (applySwap(tpl, rootEl)) count += 1;
+      if (applySwap(tpl, rootEl, null, throwOnReject)) count += 1;
     }
     for (const meta of document.querySelectorAll('meta[data-wodget-swap-end]')) {
       const slotId = meta.getAttribute('data-wodget-swap-end');
       const prefix = meta.getAttribute('data-wodget-prefix') || '';
       if (!slotId || !SLOT_ID_RE.test(slotId)) continue;
       if (prefix && !SLOT_ID_RE.test(prefix)) continue;
-      if (resolveTargetRoot(prefix, rootEl)) meta.remove();
+      const targetRoot = resolveTargetRoot(prefix, rootEl);
+      if (
+        targetRoot &&
+        ((targetRoot.dataset && targetRoot.dataset.wodgetHydrated === 'true') || getAdmitterForRoot(targetRoot))
+      ) {
+        meta.remove();
+      }
     }
   }
+  if (rootEl && rootRejectionErrors.has(rootEl)) {
+    const err = rootRejectionErrors.get(rootEl);
+    rootRejectionErrors.delete(rootEl);
+    throw err;
+  }
   return count;
+}
+
+function registerSwapAdmitter(rootElOrAdmitter, maybeAdmitter) {
+  let targetRoot = null;
+  let admitter = null;
+  if (typeof rootElOrAdmitter === 'function' || (rootElOrAdmitter == null && maybeAdmitter === undefined)) {
+    admitter = typeof rootElOrAdmitter === 'function' ? rootElOrAdmitter : null;
+    globalAdmitter = admitter;
+  } else {
+    targetRoot = rootElOrAdmitter || null;
+    admitter = typeof maybeAdmitter === 'function' ? maybeAdmitter : null;
+    if (targetRoot) {
+      if (admitter) {
+        rootAdmitters.set(targetRoot, admitter);
+      } else {
+        rootAdmitters.delete(targetRoot);
+        rootRejectionErrors.delete(targetRoot);
+      }
+    }
+  }
+  if (!admitter || typeof document === 'undefined') return 0;
+  try {
+    return flushPendingSwaps(targetRoot);
+  } catch (err) {
+    if (targetRoot && !rootRejectionErrors.has(targetRoot)) {
+      rootRejectionErrors.set(targetRoot, err);
+    }
+    return 0;
+  }
 }
 
 let observer = null;
@@ -577,11 +658,14 @@ let onReadyRef = null;
 let stopped = false;
 
 function stopStreamSwap(rootEl) {
-  if (rootEl && rootEl.dataset) {
-    rootEl.dataset.wodgetHydrated = 'true';
+  if (rootEl) {
+    rootAdmitters.delete(rootEl);
+    rootRejectionErrors.delete(rootEl);
+    if (rootEl.dataset) rootEl.dataset.wodgetHydrated = 'true';
     preHydrateJournal.cleanupIfDone();
     return;
   }
+  globalAdmitter = null;
   stopped = true;
   if (observer) {
     observer.disconnect();
@@ -601,7 +685,13 @@ function startStreamSwap() {
   const onReady = () => {
     if (stopped) return;
     flushPendingSwaps();
-    stopStreamSwap();
+    const hasPendingRoots = Boolean(
+      document.querySelector('[data-wodget-ssr="true"]:not([data-wodget-hydrated="true"])') ||
+      document.querySelector('template[data-wodget-swap]')
+    );
+    if (!hasPendingRoots) {
+      stopStreamSwap();
+    }
   };
   onReadyRef = onReady;
   if (document.readyState !== 'loading') {
@@ -620,10 +710,10 @@ function startStreamSwap() {
       for (const node of m.addedNodes) {
         if (node.nodeType !== 1) continue;
         if (node.tagName === 'META' && node.hasAttribute('data-wodget-swap-end')) {
-          applySentinel(node);
+          applySentinel(node, null, false);
         } else if (node.querySelectorAll) {
           const nested = node.querySelectorAll('meta[data-wodget-swap-end]');
-          for (const meta of nested) applySentinel(meta);
+          for (const meta of nested) applySentinel(meta, null, false);
         }
       }
     }
@@ -633,6 +723,7 @@ function startStreamSwap() {
 }
 
 if (typeof globalThis !== 'undefined') {
+  globalThis.__WODGET_REGISTER_SWAP_ADMITTER__ = registerSwapAdmitter;
   globalThis.__WODGET_FLUSH_SWAPS__ = flushPendingSwaps;
   globalThis.__WODGET_STOP_STREAM_SWAP__ = stopStreamSwap;
 }
