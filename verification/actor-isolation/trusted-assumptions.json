@@ -4,37 +4,42 @@
   "scope": "pn3.embed.wasm.confined.v1",
   "premises": {
     "W-A1": {
-      "statement": "The browser WebAssembly engine isolates linear memory and enforces verified import tables (WebAssembly.Module.imports allowlist; zero ambient fetch/DOM/window imports) for actor_wasm_runtime_core.wasm, actor_wasm_runtime.wasm, fetch_broker_wasm.wasm, and all confined_wasm capability modules.",
+      "statement": "The browser WebAssembly engine isolates linear memory and enforces verified import tables (WebAssembly.Module.imports allowlist; zero ambient fetch/DOM/window imports) for each per-actor actor_wasm_runtime.wasm instance, fetch_broker_wasm.wasm, and all confined_wasm capability modules.",
       "implementation": [
         "src/backends/wasm/dom_shell/caps.rs",
         "crates/actor-wasm-runtime/src/lib.rs",
         "crates/fetch-broker-wasm/src/lib.rs",
         "crates/gateway-capability-wasm/src/lib.rs"
       ],
-      "identity": "Pre-instantiation SHA-256 digest and import-table checks in verifyWasmCapability plus scoped confinement source pins.",
+      "identity": "Pre-instantiation SHA-256 digest and import-table checks in verifyWasmCapability plus broker_admit_capability_pin (FM-08) and scoped confinement source pins.",
       "limitation": "The browser WebAssembly engine and JIT/runtime isolation are trusted and not formally proved."
     },
     "W-A2": {
-      "statement": "Compiler IR encoding (WIR1), actor_wasm_runtime_core.wasm / actor_wasm_runtime.wasm (shared single-mount VM with per-actor state/scope tables), and per-actor broker policy/plan derivation faithfully implement the admitted program and policy without introducing ambient authority.",
+      "statement": "Compiler IR encoding (WIR1 per-actor sliced actor-{i}.wir and shared app.wir), the single unified actor_wasm_runtime.wasm (zero built-in doc_engine, per-actor linear-memory isolation in default per_actor mode with shared-VM fallback only when explicitly selected), shared wodget-dom-vocab ABI v1, and per-actor broker policy/plan/relay derivation faithfully implement the admitted program and policy without introducing ambient authority.",
       "implementation": [
         "src/backends/wasm/ir_encode.rs",
         "src/backends/wasm/manifest.rs",
+        "crates/wodget-dom-vocab/src/lib.rs",
         "crates/actor-wasm-runtime/src/vm.rs",
-        "crates/actor-wasm-runtime/src/runtime.rs"
+        "crates/actor-wasm-runtime/src/runtime.rs",
+        "crates/actor-wasm-runtime/src/ssr.rs"
       ],
-      "identity": "Covered by scoped confinement source pins and deterministic compiler/runtime parity tests (LAB-048, LAB-050).",
-      "limitation": "IR lowering and the actor WASM VM are C1 test evidence only, not formally proved."
+      "identity": "Covered by scoped confinement source pins and deterministic compiler/runtime/SSR parity tests (LAB-048, LAB-050).",
+      "limitation": "IR lowering, SSR HTML rendering, and the actor WASM VM are C1 test evidence only, not formally proved."
     },
     "W-A3": {
-      "statement": "The thin ES-module DOM shell (dom-shell.mjs) faithfully enforces single-mount guards, pre-mount capability preloading and TOCTOU-safe byte snapshots, manifest trust-kind dispatch, canonical request construction, post-Issue host credential injection, one-shot Observation::Dispatch-gated fetch(), broker Cancel/Dispose, per-actor host-op/preference/link scoping, and zero eval/Function/innerHTML.",
+      "statement": "The ES-module DOM shell (dom-shell.mjs) acts as a mechanical browser adapter that fails closed without the verified fetch_broker_wasm.wasm module: it validates dom_vocab_abi_version and wfrm_abi_version agreement at startup, initializes broker_validate_slot_table (AI-03) and broker_init_dom_slots, passes every WFRM patch frame through stateful broker_validate_frame before any DOM mutation (preserving opaque OP_SYNC_HOST subtrees distinct from trusted_host JS capabilities), verifies every SSR swap/slot subtree through broker_adopt_subtree before ownership binding, enforces the broker-driven HydrationGate (Hydrating -> AwaitingConfirm -> Live | Failed) blocking listeners/SyncHost/focus/dialog/popover/img/effects until all actors adopt and confirmReplay === true, routes all SSR replay entries through broker_admit_replay_entry, delegates neutral response evaluation (FM-06, zero JS fallback), value-oblivious credential policy/injection checks (FM-07, injecting strictly post-Issue), capability pin admission (FM-08), and host-op checks (AI-02) to fetch_broker_wasm.wasm, enforces single-mount guards, pre-mount TOCTOU-safe capability preloading, canonical request construction, one-shot Observation::Dispatch-gated fetch(), broker Cancel/Dispose, and zero eval/Function/innerHTML.",
       "implementation": [
         "src/backends/wasm/dom_shell.rs",
         "src/backends/wasm/dom_shell/core.rs",
+        "src/backends/wasm/dom_shell/hydrate.rs",
         "src/backends/wasm/dom_shell/caps.rs",
-        "src/backends/wasm/dom_shell/services.rs"
+        "src/backends/wasm/dom_shell/services.rs",
+        "crates/fetch-broker-wasm/src/dom_broker.rs",
+        "crates/fetch-broker-wasm/src/hydration.rs"
       ],
-      "identity": "Emitted per-app from pinned Rust modules in src/backends/wasm/ and exercised by Chromium CDP negative controls.",
-      "limitation": "JavaScript DOM shell refinement is C1 test evidence only, not formally verified."
+      "identity": "Emitted per-app from pinned Rust modules in src/backends/wasm/ and exercised by C1 unit and real Chromium CDP negative controls.",
+      "limitation": "JavaScript DOM shell mechanical lowering and browser DOM/Trusted Types APIs are C1 test evidence only, not formally verified."
     },
     "W-A4": {
       "statement": "The host authenticates the complete admitted bundle (manifest.json digests and independent approval), enforces strict HTTP CSP (script-src 'self' 'wasm-unsafe-eval', Cache-Control: private, no-store), supplies conforming transport/capabilities, and retains authoritative server-side authorization, authentication, and input validation; browser, Rust, Verus, and Z3 platforms satisfy their specifications.",

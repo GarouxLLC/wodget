@@ -65,7 +65,7 @@
       "id": "B11",
       "disposition": "proved",
       "reference": "AI-03",
-      "rationale": "Owned native DOM enforces verified unique-owner non-nested slot tables, live-actor DOM op admission, and injective scope_local_id encoding."
+      "rationale": "Owned native DOM enforces verified unique-owner non-nested slot tables, live-actor DOM op admission, and injective scope_local_id encoding; C1 stateful WFRM patch validation (broker_validate_frame), opaque OP_SYNC_HOST isolation, SSR adopt verification (broker_adopt_subtree), HydrationGate, and broker_admit_replay_entry are additionally covered by tests/pre_stage6_dom_freeze.rs and crates/wodget-ssr/tests/pre_stage6_browser.rs."
     },
     {
       "id": "B12",

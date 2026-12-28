@@ -7,6 +7,38 @@
     "note":  "C1 contract registry for Wodget 0.1.0. Scoped Verus formal models (verified FG-01..07, FM-01..08, AI-02..06, FL-01..03, FS-01; conditional FM-JS under F-A1..F-A6, flow lowering under L-A1..L-A3, and WASM/isolation/flow under W-A1..W-A5) are tracked separately under verification/.",
     "obligations":  [
     {
+      "id": "PRE-STAGE-6-DOM-FREEZE",
+      "level": "C1",
+      "paths": [
+        "docs/contracts.md",
+        "docs/wasm-target.md",
+        "docs/coverage-ledger.json",
+        "verification/actor-isolation/trusted-assumptions.json",
+        "verification/actor-fetch/runtime-sources.json",
+        "crates/wodget-dom-vocab/Cargo.toml",
+        "crates/wodget-dom-vocab/src/lib.rs",
+        "crates/fetch-broker-wasm/src/dom_broker.rs",
+        "crates/fetch-broker-wasm/src/hydration.rs",
+        "crates/fetch-broker-wasm/src/lib.rs",
+        "crates/fetch-broker-wasm/tests/dom_hydration_broker.rs",
+        "crates/actor-wasm-runtime/src/ssr.rs",
+        "crates/wodget-ssr/src/stream.rs",
+        "crates/wodget-ssr/tests/pre_stage6_browser.rs",
+        "src/backends/wasm/manifest.rs",
+        "src/backends/wasm/bundle.rs",
+        "src/backends/wasm/dom_shell/core.rs",
+        "src/backends/wasm/dom_shell/hydrate.rs",
+        "src/backends/wasm/dom_shell/caps.rs",
+        "src/backends/wasm/dom_shell/history.rs",
+        "src/backends/wasm/dom_shell/drag.rs",
+        "src/backends/wasm/dom_shell/services.rs",
+        "src/backends/wasm/dom_shell/precomputed.rs",
+        "src/providers/neutral/fetch_profile/sources.rs",
+        "harnesses/release-hardening/src/inventory.rs",
+        "tests/pre_stage6_dom_freeze.rs"
+      ]
+    },
+    {
       "id": "FLOW-CONTRACT-ALLOW-ONLY",
       "level": "C1",
       "paths": [

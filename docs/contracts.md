@@ -266,28 +266,50 @@ in `manifest.json`), a modular tree-shaken ES module DOM shell (`dom-shell.mjs`)
 `app.js` and **zero** `ses.js` (`compile-wasm-embed` enforces shared-document
 admission, including denying `print_page`):
 
-- **WASM linear-memory planes & single-mount multi-actor boundary:** All actors
-  in a single mount run inside **one unified `actor_wasm_runtime.wasm` VM
-  instance** (`665,697 B`, `#[forbid(unsafe_code)]` core, C1 unproved; zero
-  built-in `doc_engine` or `Type::Document*` handles — pure Markdown/text parse,
-  export, and command normalization run in standalone `local_only` Tier 1
-  `ConfinedWasm` capability `crates/doc-capabilities/markdown/`
-  (`platform.doc.markdown.v1`), while interactive rich editing runs in the Tier 2
-  policy-bound `OP_SYNC_HOST` `document_editor` host `view` adapter over ordinary
-  typed records) interpreting `app.wir` bytecode with only no-op WASI preview1
-  shims and zero `fetch`/DOM/`window` imports.
-  The WASM linear-memory isolation boundary separates **Actor VM <-> Fetch
-  Broker WASM (`fetch_broker_wasm.wasm`, `65,093 B`) <-> Confined Capability
-  WASM (`gateway_capability_wasm.wasm`, `74,565 B`, fresh per-invocation WASM
-  instance)**. Actor-to-actor isolation within a single mount relies on the
-  Rust interpreter's per-actor state/scope tables plus **per-actor broker
-  grants** (`actor_id = actor_idx + 1`, with actor-declared `uses` separated
-  from operator-approved grants in `fetch_broker_wasm.wasm`, compiled from the
-  unmodified Verus-verified `O(1)` `Machine::step` in
-  `crates/fetch-boundary-checked/`, where `FM-01..03` remain verified for the
-  fetch reference machine). `WasmManifest` always serializes `broker_declared`,
-  `broker_approved`, and `actor_grants` (preserving explicitly empty grant
-  arrays at `mount()` without falling back to `routes[].grant`).
+- **WASM linear-memory planes, per-actor isolation & Pre-Stage 6 DOM shell boundary freeze:**
+  Default Option B (`actor_isolation: "per_actor"`) runs each actor in its own
+  isolated `actor_wasm_runtime.wasm` linear-memory VM instance (`678,939 B`,
+  `#[forbid(unsafe_code)]` core, C1 unproved; zero built-in `doc_engine` or
+  `Type::Document*` handles — pure Markdown/text parse, export, and command
+  normalization run in standalone `local_only` Tier 1 `ConfinedWasm` capability
+  `crates/doc-capabilities/markdown/` (`doc_markdown_v1.wasm`, `100,263 B`),
+  while interactive rich editing runs in the Tier 2 policy-bound opaque
+  `OP_SYNC_HOST` `document_editor` host `view` adapter over ordinary typed
+  records, explicitly distinct from `trusted_host` JS capabilities which remain
+  classified `ineligible` (`trusted_provider`) under `pn3.embed.wasm.confined.v1`)
+  loading only its own sliced `actor-{i}.wir` module with only no-op WASI
+  preview1 shims and zero `fetch`/DOM/`window` imports; explicit legacy
+  `actor_isolation: "shared"` mode remains supported with per-actor broker
+  grants. The WASM linear-memory isolation boundary separates **Actor VM(s) <->
+  Unified Broker WASM (`fetch_broker_wasm.wasm`, `201,211 B` `wasm32-wasip1` /
+  `179,853 B` `wasm32-unknown-unknown`) <-> Confined Capability WASM
+  (`gateway_capability_wasm.wasm`, `74,565 B`, fresh per-invocation WASM
+  instance)**. `crates/wodget-dom-vocab/` defines the single versioned closed
+  DOM/SVG/URL vocabulary (`DOM_VOCAB_ABI_VERSION = 1`, `WFRM_ABI_VERSION = 1`),
+  recorded in `manifest.json` and checked fail-closed at startup in
+  `crates/wodget-ssr/` and `dom-shell.mjs`. In `dom-shell.mjs`, every `WFRM`
+  patch frame is validated fail-closed by stateful `broker_validate_frame`
+  before any DOM mutation (zero DOM mutations on rejection; opaque
+  `OP_SYNC_HOST` subtrees protected against child/attr writes;
+  `broker_reset_actor_dom` called on reset/fallback/unmount), every SSR swap
+  template and slot subtree is validated by `broker_adopt_subtree` before
+  ownership binding (`HydrationMismatchError`, Trusted Types compatible),
+  `HydrationGate` (`Hydrating -> AwaitingConfirm -> Live | Failed`) blocks
+  listeners, `SyncHost`, focus/dialog/popover, `syncImgSrc`, and effect
+  dispatches until every actor adopts and `confirmReplay(receipt) === true`
+  (including across `await resetActorSlot`), SSR replay rows route through
+  `broker_admit_replay_entry`, and `dom-shell.mjs` delegates neutral response
+  evaluation (`broker_evaluate_neutral_response`, zero JS fallback),
+  value-oblivious credential policy/injection checks
+  (`broker_validate_credentials` `FM-07`, injecting strictly post-`Issue`),
+  capability pin admission (`broker_admit_capability_pin` `FM-08`), host-op
+  admission (`broker_admit_host_op` `AI-02`), and slot-table checks
+  (`broker_validate_slot_table` `AI-03`) to `fetch_broker_wasm.wasm`.
+  `WasmManifest` always serializes `broker_declared`, `broker_approved`, and
+  `actor_grants` (preserving explicitly empty grant arrays at `mount()` without
+  falling back to `routes[].grant`). All DOM-broker, SSR `adopt`,
+  `HydrationGate`, and `dom-shell.mjs` integration contracts are C1 test
+  evidence only (`W-A1..W-A5`).
 - **Hardened transport, broker lifecycle, Wire/Neutral lowering, actor-scoped host ops, and runtime settlement:**
   `manifest.origins` assigns distinct `origin_id >= 2` entries to approved
   third-party origins (`ORIGIN_SAME = 1`, `ORIGIN_NONE = 0` fail-closed
