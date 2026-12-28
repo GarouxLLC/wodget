@@ -208,6 +208,9 @@ struct PublishSummaryEntry {
 #[derive(Debug, Clone, Serialize)]
 struct RuntimeScenarioComparison {
     scenario: String,
+    target_profile: String,
+    base_target_profile: String,
+    cand_target_profile: String,
     base_total_ms: f64,
     cand_total_ms: f64,
     delta_total_pct: f64,
@@ -236,6 +239,7 @@ struct CliDirectEntry {
 
 #[derive(Debug, Clone, Serialize)]
 struct FullCampaignReport {
+    schema_version: u32,
     environment: EnvironmentMeta,
     compiler_apps: Vec<WorkloadFourWayReport>,
     compiler_cli_direct: Vec<CliDirectEntry>,
@@ -385,6 +389,54 @@ fn build_cli_compile_args(
     args
 }
 
+fn build_runtime_bench_args(scenario: &str, target_profile: &str) -> Vec<String> {
+    vec![
+        "runtime-bench".to_owned(),
+        scenario.to_owned(),
+        format!("--target-profile={target_profile}"),
+    ]
+}
+
+fn parse_and_verify_runner_profile(
+    stdout: &str,
+    requested_profile: &str,
+    context_label: &str,
+) -> Result<(Value, String), String> {
+    let v: Value = serde_json::from_str(stdout.trim())
+        .map_err(|e| format!("invalid runner JSON for {context_label}: {e}"))?;
+    let reported = v
+        .get("target_profile")
+        .and_then(|p| p.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            format!("missing required `target_profile` in runner JSON output for {context_label}")
+        })?;
+    let canonical = canonical_target_profile(reported).map_err(|e| {
+        format!("invalid `target_profile` in runner JSON output for {context_label}: {e}")
+    })?;
+    if canonical != requested_profile {
+        return Err(format!(
+            "target_profile mismatch for {context_label}: requested `{requested_profile}`, runner reported `{canonical}`"
+        ));
+    }
+    Ok((v, canonical.to_owned()))
+}
+
+fn summary_target_profile(
+    reported: Option<&str>,
+    exit_code: i32,
+    requested_profile: &str,
+    context_label: &str,
+) -> Result<String, String> {
+    match reported {
+        Some(actual) => Ok(actual.to_owned()),
+        None if exit_code == 0 => Err(format!(
+            "runner succeeded (exit_code=0) without reporting `target_profile` for {context_label}"
+        )),
+        None => Ok(requested_profile.to_owned()),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_four_way_compile(
     w: &StagedWorkload,
@@ -421,6 +473,7 @@ fn run_four_way_compile(
     let mut p_wr = [vec![], vec![], vec![], vec![]];
     let mut p_tot = [vec![], vec![], vec![], vec![]];
     let mut last_rc = [0i32; 4];
+    let mut reported_profiles: [Option<String>; 4] = [None, None, None, None];
     let mut actor_counts = [0usize; 4];
     let mut relay_counts = [0usize; 4];
     let mut has_agg = [false; 4];
@@ -460,25 +513,24 @@ fn run_four_way_compile(
                     w.id, run.exit_code, run.stdout, run.stderr
                 ));
             }
-            if run.exit_code == 0
-                && let Ok(v) = serde_json::from_str::<Value>(run.stdout.trim())
-                && let Some(actual_profile) = v["target_profile"].as_str()
-                && actual_profile != target_profile
-            {
-                return Err(format!(
-                    "target_profile mismatch for {} ({mkey}): requested `{target_profile}`, runner reported `{actual_profile}`",
-                    w.id
-                ));
-            }
+            let parsed_ok = if run.exit_code == 0 {
+                let (v, actual_profile) = parse_and_verify_runner_profile(
+                    &run.stdout,
+                    target_profile,
+                    &format!("{} ({mkey})", w.id),
+                )?;
+                reported_profiles[idx] = Some(actual_profile);
+                Some(v)
+            } else {
+                None
+            };
             last_rc[idx] = run.exit_code;
             if iter >= warmup {
                 walls[idx].push(run.wall_ms);
                 pair_ids[idx].push(iter - warmup);
                 rss[idx].push(run.peak_working_set_bytes);
                 pf[idx].push(run.peak_pagefile_bytes);
-                if run.exit_code == 0
-                    && let Ok(v) = serde_json::from_str::<Value>(run.stdout.trim())
-                {
+                if let Some(v) = &parsed_ok {
                     p_load[idx].push(v["load_parse_ms"].as_f64().unwrap_or(0.0));
                     p_chk[idx].push(v["check_ms"].as_f64().unwrap_or(0.0));
                     p_emit[idx].push(v["emit_ms"].as_f64().unwrap_or(0.0));
@@ -496,8 +548,14 @@ fn run_four_way_compile(
         }
     }
 
-    let make_summary = |idx: usize| -> ModeCompileSummary {
+    let make_summary = |idx: usize| -> Result<ModeCompileSummary, String> {
         let (mkey, rev, _, _, per_actor) = specs[idx];
+        let recorded_profile = summary_target_profile(
+            reported_profiles[idx].as_deref(),
+            last_rc[idx],
+            target_profile,
+            &format!("{} ({mkey})", w.id),
+        )?;
         let phases = if !p_tot[idx].is_empty() {
             Some(PhaseMedians {
                 load_parse_ms: summarize_times(&p_load[idx]).median_ms,
@@ -510,10 +568,10 @@ fn run_four_way_compile(
         } else {
             None
         };
-        ModeCompileSummary {
+        Ok(ModeCompileSummary {
             mode_key: mkey.to_owned(),
             revision: rev.to_owned(),
-            target_profile: target_profile.to_owned(),
+            target_profile: recorded_profile,
             per_actor_isolation: per_actor,
             embed,
             flow_contract: use_contract,
@@ -526,13 +584,13 @@ fn run_four_way_compile(
             relay_edge_count: relay_counts[idx],
             has_aggregate_wir: has_agg[idx],
             exit_code: last_rc[idx],
-        }
+        })
     };
 
-    let bs = make_summary(0);
-    let bi = make_summary(1);
-    let cs = make_summary(2);
-    let ci = make_summary(3);
+    let bs = make_summary(0)?;
+    let bi = make_summary(1)?;
+    let cs = make_summary(2)?;
+    let ci = make_summary(3)?;
 
     let gz_of = |s: &ModeCompileSummary| -> f64 {
         s.bundle_size
@@ -1702,12 +1760,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let pub_arr: Vec<Value> = serde_json::from_str(pub_r.stdout.trim())?;
     let mut publication = Vec::new();
     for item in pub_arr {
+        let mode_label = item["mode"].as_str().unwrap_or("").to_owned();
+        let reported_profile = item
+            .get("target_profile")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                format!("publish-bench ({mode_label}) output missing required `target_profile`")
+            })?;
+        let canonical_pub_profile = canonical_target_profile(reported_profile)?;
+        if canonical_pub_profile != crm_board_profile {
+            return Err(format!(
+                "publish-bench ({mode_label}) target_profile mismatch: requested `{crm_board_profile}`, runner reported `{canonical_pub_profile}`"
+            )
+            .into());
+        }
         publication.push(PublishSummaryEntry {
-            mode: item["mode"].as_str().unwrap_or("").to_owned(),
-            target_profile: item["target_profile"]
-                .as_str()
-                .unwrap_or(crm_board_profile)
-                .to_owned(),
+            mode: mode_label,
+            target_profile: canonical_pub_profile.to_owned(),
             iters: item["iters"].as_u64().unwrap_or(0) as usize,
             attach_validate: summarize_times(&parse_samples_ms(
                 &item,
@@ -1729,28 +1799,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 10. Runtime benchmarks (100k sustained updates, single-field vs unrelated state, burst-tx) + sorted read grants
     let mut runtime_benchmarks = Vec::new();
     for scen in ["sustained-100k", "single-field-unrelated", "burst-tx"] {
-        eprintln!("[p45-bench] Runtime benchmark `{scen}` (base vs cand)...");
-        let rb = run_measured(
-            &base_runner,
-            &["runtime-bench".to_owned(), scen.to_owned()],
-            Some(&repo_root),
-        )?;
-        let rc = run_measured(
-            &cand_runner,
-            &["runtime-bench".to_owned(), scen.to_owned()],
-            Some(&repo_root),
-        )?;
+        eprintln!(
+            "[p45-bench] Runtime benchmark `{scen}` (profile={default_target_profile}, base vs cand)..."
+        );
+        let rt_args = build_runtime_bench_args(scen, default_target_profile);
+        let rb = run_measured(&base_runner, &rt_args, Some(&repo_root))?;
+        let rc = run_measured(&cand_runner, &rt_args, Some(&repo_root))?;
         if rb.exit_code != 0 || rc.exit_code != 0 {
             return Err(
                 format!("runtime-bench {scen} failed: {} | {}", rb.stderr, rc.stderr).into(),
             );
         }
-        let vb: Value = serde_json::from_str(rb.stdout.trim())?;
-        let vc: Value = serde_json::from_str(rc.stdout.trim())?;
+        let (vb, base_prof) = parse_and_verify_runner_profile(
+            &rb.stdout,
+            default_target_profile,
+            &format!("runtime-bench {scen} (base)"),
+        )?;
+        let (vc, cand_prof) = parse_and_verify_runner_profile(
+            &rc.stdout,
+            default_target_profile,
+            &format!("runtime-bench {scen} (cand)"),
+        )?;
         let bt = vb["total_ms"].as_f64().unwrap_or(0.0);
         let ct = vc["total_ms"].as_f64().unwrap_or(0.0);
         runtime_benchmarks.push(RuntimeScenarioComparison {
             scenario: scen.to_owned(),
+            target_profile: cand_prof.clone(),
+            base_target_profile: base_prof,
+            cand_target_profile: cand_prof,
             base_total_ms: round3(bt),
             cand_total_ms: round3(ct),
             delta_total_pct: pct_delta(ct, bt),
@@ -1760,12 +1836,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             cand_extra: vc["extra"].clone(),
         });
     }
-    let srg_r = run_measured(
-        &cand_runner,
-        &["runtime-bench".to_owned(), "sorted-read-grants".to_owned()],
-        Some(&repo_root),
+    let srg_args = build_runtime_bench_args("sorted-read-grants", default_target_profile);
+    let srg_r = run_measured(&cand_runner, &srg_args, Some(&repo_root))?;
+    if srg_r.exit_code != 0 {
+        return Err(format!("runtime-bench sorted-read-grants failed: {}", srg_r.stderr).into());
+    }
+    let (sorted_read_grants, _) = parse_and_verify_runner_profile(
+        &srg_r.stdout,
+        default_target_profile,
+        "runtime-bench sorted-read-grants (cand)",
     )?;
-    let sorted_read_grants: Value = serde_json::from_str(srg_r.stdout.trim())?;
 
     // 11. Real Headless Chromium CDP Benchmarks
     let mut browser_startup = Vec::new();
@@ -2004,6 +2084,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
 
     let full_report = FullCampaignReport {
+        schema_version: report::CAMPAIGN_REPORT_SCHEMA_VERSION,
         environment: env_meta,
         compiler_apps,
         compiler_cli_direct,
@@ -2197,6 +2278,69 @@ mod tests {
         assert!(
             cli_prod.iter().any(|a| a == "--target-profile=web-uix-1"),
             "production-default CLI compare must explicitly pass --target-profile=web-uix-1: {cli_prod:?}"
+        );
+    }
+
+    #[test]
+    fn runner_profile_verification_rejects_missing_or_mismatched_and_records_reported_profile() {
+        // Missing `target_profile` in exit_code==0 runner JSON MUST fail (never silently pass).
+        let missing = parse_and_verify_runner_profile(
+            r#"{"load_parse_ms":1.0,"total_ms":5.0}"#,
+            "web-uix-1",
+            "crm (cand_iso)",
+        )
+        .expect_err("missing target_profile must be rejected");
+        assert!(missing.contains("missing required `target_profile`"));
+
+        // Mismatched `target_profile` MUST fail.
+        let mismatch = parse_and_verify_runner_profile(
+            r#"{"target_profile":"web-legacy","total_ms":5.0}"#,
+            "web-uix-1",
+            "crm (cand_iso)",
+        )
+        .expect_err("mismatched target_profile must be rejected");
+        assert!(mismatch.contains("target_profile mismatch"));
+
+        // Valid runner JSON returns the runner-reported canonical profile.
+        let (val, reported) = parse_and_verify_runner_profile(
+            r#"{"target_profile":"uix1","total_ms":5.0}"#,
+            "web-uix-1",
+            "crm (cand_iso)",
+        )
+        .expect("matching profile alias must succeed");
+        assert_eq!(reported, "web-uix-1");
+        assert_eq!(val["total_ms"].as_f64(), Some(5.0));
+
+        // Summary recording uses runner-reported profile and refuses None on exit_code==0.
+        assert_eq!(
+            summary_target_profile(Some("web-uix-1"), 0, "web-legacy", "crm (cand_iso)"),
+            Ok("web-uix-1".to_owned()),
+            "summary must preserve runner-reported profile instead of blindly copying requested"
+        );
+        let no_rep = summary_target_profile(None, 0, "web-uix-1", "crm (cand_iso)")
+            .expect_err("exit_code==0 without reported profile must fail");
+        assert!(no_rep.contains("without reporting `target_profile`"));
+        assert_eq!(
+            summary_target_profile(None, 1, "web-legacy", "over_budget (cand_iso)"),
+            Ok("web-legacy".to_owned())
+        );
+    }
+
+    #[test]
+    fn runtime_bench_args_propagate_explicit_target_profile() {
+        let legacy = build_runtime_bench_args("sustained-100k", MATCHED_BASELINE_TARGET_PROFILE);
+        assert_eq!(
+            legacy,
+            vec![
+                "runtime-bench",
+                "sustained-100k",
+                "--target-profile=web-legacy"
+            ]
+        );
+        let uix = build_runtime_bench_args("burst-tx", PRODUCTION_DEFAULT_TARGET_PROFILE);
+        assert_eq!(
+            uix,
+            vec!["runtime-bench", "burst-tx", "--target-profile=web-uix-1"]
         );
     }
 }

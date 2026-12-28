@@ -119,6 +119,7 @@ struct PublishModeStats {
 #[derive(Serialize)]
 struct RuntimeBenchResult {
     scenario: String,
+    target_profile: String,
     total_ms: f64,
     ops: usize,
     samples_us: Vec<f64>,
@@ -1085,7 +1086,7 @@ fn cmd_publish_bench(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn build_store_reader_program(unrelated_fields: usize) -> Vec<u8> {
+fn build_store_reader_program(unrelated_fields: usize, profile: Profile) -> Vec<u8> {
     let mut state_defs = vec![("v".to_owned(), "\"0\"".to_owned())];
     for u in 0..unrelated_fields {
         state_defs.push((
@@ -1116,21 +1117,38 @@ fn build_store_reader_program(unrelated_fields: usize) -> Vec<u8> {
         per_actor_isolation: false,
         ..Default::default()
     };
-    let bundle = wodget::wasm::compile_wasm(&src, &pol, Profile::Legacy, &opts).unwrap();
+    let bundle = wodget::wasm::compile_wasm(&src, &pol, profile, &opts).unwrap();
     bundle.app_wir.expect("shared app_wir")
+}
+
+fn parse_runtime_bench_profile(args: &[String]) -> Result<Profile, String> {
+    let mut profile_str: Option<&str> = None;
+    let mut i = 0;
+    while i < args.len() {
+        if let Some(v) = args[i].strip_prefix("--target-profile=") {
+            profile_str = Some(v);
+        } else if args[i] == "--target-profile" && i + 1 < args.len() {
+            i += 1;
+            profile_str = Some(args[i].as_str());
+        }
+        i += 1;
+    }
+    parse_profile(profile_str)
 }
 
 fn cmd_runtime_bench(args: &[String]) -> Result<(), String> {
     if args.is_empty() {
         return Err(
-            "usage: runtime-bench <sustained-100k|single-field-unrelated|burst-tx|sorted-read-grants>"
+            "usage: runtime-bench <sustained-100k|single-field-unrelated|burst-tx|sorted-read-grants> --target-profile=<web-legacy|web-uix-1>"
                 .to_owned(),
         );
     }
     let scenario = args[0].as_str();
+    let profile = parse_runtime_bench_profile(&args[1..])?;
+    let target_profile = profile_name(profile).to_owned();
     match scenario {
         "sustained-100k" => {
-            let wir = build_store_reader_program(0);
+            let wir = build_store_reader_program(0, profile);
             let mut rt = Runtime::new();
             load_runtime(&mut rt, &wir)?;
 
@@ -1211,6 +1229,7 @@ fn cmd_runtime_bench(args: &[String]) -> Result<(), String> {
             let total_ms = elapsed_ms(t_all);
             let res = RuntimeBenchResult {
                 scenario: "sustained-100k".to_owned(),
+                target_profile,
                 total_ms,
                 ops: total_ops,
                 samples_us,
@@ -1225,7 +1244,7 @@ fn cmd_runtime_bench(args: &[String]) -> Result<(), String> {
             let mut all_samples = Vec::new();
             let t_all = Instant::now();
             for sz in sizes {
-                let wir = build_store_reader_program(sz);
+                let wir = build_store_reader_program(sz, profile);
                 let mut rt = Runtime::new();
                 load_runtime(&mut rt, &wir)?;
                 let mut samples = Vec::with_capacity(1000);
@@ -1251,6 +1270,7 @@ fn cmd_runtime_bench(args: &[String]) -> Result<(), String> {
             }
             let res = RuntimeBenchResult {
                 scenario: "single-field-unrelated".to_owned(),
+                target_profile,
                 total_ms: elapsed_ms(t_all),
                 ops: 4000,
                 samples_us: all_samples,
@@ -1260,7 +1280,7 @@ fn cmd_runtime_bench(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "burst-tx" => {
-            let wir = build_store_reader_program(20);
+            let wir = build_store_reader_program(20, profile);
             let mut rt = Runtime::new();
             load_runtime(&mut rt, &wir)?;
             let mut samples_us = Vec::with_capacity(1000);
@@ -1289,6 +1309,7 @@ fn cmd_runtime_bench(args: &[String]) -> Result<(), String> {
             }
             let res = RuntimeBenchResult {
                 scenario: "burst-tx".to_owned(),
+                target_profile,
                 total_ms: elapsed_ms(t_all),
                 ops: 5000,
                 samples_us,
@@ -1328,6 +1349,7 @@ fn cmd_runtime_bench(args: &[String]) -> Result<(), String> {
             let _counters_type = RelayWorkCounters::default();
             let res = RuntimeBenchResult {
                 scenario: "sorted-read-grants".to_owned(),
+                target_profile,
                 total_ms: elapsed_ms(t_all),
                 ops: 5457,
                 samples_us: vec![],
@@ -1381,5 +1403,34 @@ mod tests {
 
         let bad = parse_profile(Some("web-v9")).expect_err("unknown profile must fail");
         assert!(bad.contains("unknown profile"));
+    }
+
+    #[test]
+    fn runtime_bench_propagates_explicit_target_profile_and_compiles_both_profiles() {
+        let missing = parse_runtime_bench_profile(&[])
+            .expect_err("runtime-bench without --target-profile must fail");
+        assert!(missing.contains("missing required --target-profile"));
+
+        assert_eq!(
+            parse_runtime_bench_profile(&["--target-profile=web-legacy".to_owned()]),
+            Ok(Profile::Legacy)
+        );
+        assert_eq!(
+            parse_runtime_bench_profile(&["--target-profile=web-uix-1".to_owned()]),
+            Ok(Profile::Uix1)
+        );
+        assert_eq!(
+            parse_runtime_bench_profile(&["--target-profile".to_owned(), "web-uix-1".to_owned()]),
+            Ok(Profile::Uix1)
+        );
+
+        let wir_legacy = build_store_reader_program(0, Profile::Legacy);
+        let wir_uix = build_store_reader_program(0, Profile::Uix1);
+        assert!(!wir_legacy.is_empty());
+        assert!(!wir_uix.is_empty());
+        let mut rt_legacy = Runtime::new();
+        load_runtime(&mut rt_legacy, &wir_legacy).expect("legacy runtime WIR must mount");
+        let mut rt_uix = Runtime::new();
+        load_runtime(&mut rt_uix, &wir_uix).expect("web-uix-1 runtime WIR must mount");
     }
 }
