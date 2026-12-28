@@ -1631,3 +1631,391 @@ fn evidence_budget_exhaustion_fails_capture_without_affecting_compiler_verdict()
         );
     });
 }
+
+#[test]
+fn tamper_coordinated_payload_occurrence_substitution_on_scalar_request_rejected_by_bound_replay() {
+    // Scalar request (`store_write` of `text`): both `RequestPayload` and
+    // `RequestOccurrence` have empty-step edges directly to `Request`.
+    // Allowing only `capability_occurrence(send)` forbids `RequestPayload`.
+    // A coordinated attack that swaps `RequestPayload` and `RequestOccurrence`
+    // node IDs in `places` AND updates every `Probe` and `RestrictionExpansion`
+    // (and `Resolution` / `Run` queries) consistently MUST be rejected by
+    // independently bound replay (`replay_with_expected_inputs`).
+    let policy_json = r#"{
+        "schema_version": 3,
+        "data": {"out": {"fields": {"v": "text"}}},
+        "capabilities": {"send": {"store": "out", "field": "v"}},
+        "actors": {"A": {"reads": [], "uses": ["send"]}}
+    }"#;
+    let src = r#"app "ScalarSwap" {
+        layout workspace;
+        data out { v: text = ""; }
+        capability send writes out.v;
+        actor A {
+            uses send;
+            state secret: text = "";
+            action fire() {
+                if (secret != "") { invoke send("fixed"); }
+            }
+            view {
+                <input type="text" input="secret" bind:value={secret}>
+                <button on:click={fire()}>Fire</button>
+            }
+        }
+    }"#;
+    let contract_json = r#"{
+        "schema_version": 2,
+        "nodes": [
+            {"id": "secret", "kind": "source", "endpoint": {"kind": "user_input", "input": "actor:A/secret", "field_path": []}},
+            {"id": "send_occ", "kind": "sink", "endpoint": {"kind": "capability_occurrence", "capability": "send", "field_path": []}}
+        ],
+        "edges": [],
+        "restrictions": [
+            {"id": "occ_only", "from": "secret", "allow": ["send_occ"], "label": "allow_only"}
+        ]
+    }"#;
+
+    let (_, _, _, ev, expected, rep) =
+        capture_and_bound_replay(src, policy_json, contract_json, Profile::Uix1);
+    assert_eq!(rep.status, Status::Checked);
+    assert_eq!(rep.restriction_expansions_verified, 1);
+
+    let payload_node = ev
+        .places
+        .iter()
+        .find(|p| {
+            matches!(
+                &p.location,
+                Location::RequestPayload { actor, capability } if actor == "A" && capability == "send"
+            )
+        })
+        .expect("RequestPayload place")
+        .node;
+    let occ_node = ev
+        .places
+        .iter()
+        .find(|p| {
+            matches!(
+                &p.location,
+                Location::RequestOccurrence { actor, capability } if actor == "A" && capability == "send"
+            )
+        })
+        .expect("RequestOccurrence place")
+        .node;
+    assert_ne!(payload_node, occ_node);
+
+    // Attack 1: Swap `RequestPayload` and `RequestOccurrence` node IDs in `places`
+    // AND consistently rewrite every `Probe` in `resolutions`, `restriction_expansions`,
+    // and `runs` (and `runs[*].roots`) referencing them.
+    let swap_id = |node: usize| -> usize {
+        if node == payload_node {
+            occ_node
+        } else if node == occ_node {
+            payload_node
+        } else {
+            node
+        }
+    };
+    let mut swapped_places = ev.clone();
+    for p in &mut swapped_places.places {
+        if p.node == payload_node {
+            p.node = occ_node;
+        } else if p.node == occ_node {
+            p.node = payload_node;
+        }
+    }
+    for res in &mut swapped_places.resolutions {
+        for probe in &mut res.probes {
+            probe.node = swap_id(probe.node);
+        }
+    }
+    for exp in &mut swapped_places.restriction_expansions {
+        for probe in &mut exp.forbidden_probes {
+            probe.node = swap_id(probe.node);
+        }
+    }
+    for run in &mut swapped_places.runs {
+        for root in &mut run.roots {
+            *root = swap_id(*root);
+        }
+        for q in &mut run.queries {
+            for probe in &mut q.probes {
+                probe.node = swap_id(probe.node);
+            }
+            if let Some(w) = &mut q.witness {
+                w.node = swap_id(w.node);
+            }
+        }
+    }
+    assert_bound_replay_err(
+        &swapped_places,
+        &expected,
+        "canonical outward sink/source place node binding mismatch",
+    );
+
+    // Attack 2: Keep `places` untouched, but swap incoming transfer edges between
+    // `RequestPayload` and `RequestOccurrence` in `graph` and `numeric_graph`.
+    let mut swapped_edges = ev;
+    for edge in &mut swapped_edges.graph.as_mut().unwrap().edges {
+        if edge.to == payload_node {
+            edge.to = occ_node;
+        } else if edge.to == occ_node {
+            edge.to = payload_node;
+        }
+    }
+    for edge in &mut swapped_edges.numeric_graph.as_mut().unwrap().edges {
+        if edge.to == payload_node {
+            edge.to = occ_node;
+        } else if edge.to == occ_node {
+            edge.to = payload_node;
+        }
+    }
+    assert_bound_replay_err(
+        &swapped_edges,
+        &expected,
+        "outward sink/source transfer edge binding mismatch",
+    );
+}
+
+#[test]
+fn tamper_omitted_inbound_port_place_or_request_to_port_edge_rejected() {
+    let policy_json = r#"{
+        "schema_version": 3,
+        "data": {"out": {"fields": {"v": "text"}}},
+        "capabilities": {"save_out": {"store": "out", "field": "v"}},
+        "records": {"Req": {}, "Secret": {"token": "text"}},
+        "operations": {
+            "fetch_secret": {
+                "kind": "query",
+                "input": {"record": "Req"},
+                "output": {"record": "Secret"},
+                "binding": "fetch_secret"
+            }
+        },
+        "providers": {
+            "fetch_secret": {"transport": "json", "path": "/api/secret"}
+        },
+        "actors": {
+            "A": {"reads": [], "uses": ["fetch_secret", "save_out"]}
+        }
+    }"#;
+    let src = r#"app "InboundPortTamper" {
+        layout workspace;
+        record Req {}
+        record Secret { token: text; }
+        data out { v: text = ""; }
+        capability fetch_secret query(Req) -> Secret;
+        capability save_out writes out.v;
+        actor A {
+            uses fetch_secret, save_out;
+            resource sec: Secret = fetch_secret(Req {});
+            action post_fixed() { invoke save_out("ok"); }
+            view {
+                <p>{if has_value(sec.data) then "loaded" else "loading"}</p>
+                <button on:click={post_fixed()}>Post</button>
+            }
+        }
+    }"#;
+    let contract_json = r#"{
+        "schema_version": 2,
+        "nodes": [
+            {"id": "tok", "kind": "source", "endpoint": {"kind": "capability_result", "capability": "fetch_secret", "field_path": ["token"]}},
+            {"id": "sink", "kind": "sink", "endpoint": {"kind": "capability_argument", "capability": "save_out", "field_path": []}}
+        ],
+        "edges": [
+            {"id": "no_leak", "from": "tok", "to": "sink", "label": "forbid"}
+        ],
+        "restrictions": []
+    }"#;
+
+    let (_, _, _, ev, expected, rep) =
+        capture_and_bound_replay(src, policy_json, contract_json, Profile::Uix1);
+    assert_eq!(rep.status, Status::Checked);
+
+    let req_node = ev
+        .places
+        .iter()
+        .find(|p| {
+            matches!(
+                &p.location,
+                Location::Request { actor, capability } if actor == "A" && capability == "fetch_secret"
+            )
+        })
+        .expect("Request place")
+        .node;
+    let result_port_node = ev
+        .places
+        .iter()
+        .find(|p| {
+            matches!(
+                &p.location,
+                Location::Port { actor, capability, port }
+                    if actor == "A" && capability == "fetch_secret" && port == "result"
+            )
+        })
+        .expect("result Port place")
+        .node;
+
+    // Tamper 1: Omit the required inbound `Location::Port` (`result`) place and
+    // clear its corresponding source seed from `resolutions` and `runs`.
+    let mut omitted_port = ev.clone();
+    for p in &mut omitted_port.places {
+        if p.node == result_port_node {
+            p.location = Location::Temp { index: 999_911 };
+        }
+    }
+    for res in &mut omitted_port.resolutions {
+        res.seeds.retain(|s| s.node != result_port_node);
+    }
+    for run in &mut omitted_port.runs {
+        run.seeds.retain(|s| s.node != result_port_node);
+        run.numeric_seeds.retain(|s| s.node != result_port_node);
+    }
+    assert_replay_err(
+        &omitted_port,
+        "port places do not match expected capability source universe",
+    );
+
+    // Even if attacker also strips `"result"` from `expected_requests[*].inbound_ports`
+    // and recomputes `program_metadata_sha256`, standalone AND bound replay reject it.
+    for req in &mut omitted_port
+        .program_metadata
+        .as_mut()
+        .unwrap()
+        .expected_requests
+    {
+        if req.actor == "A" && req.capability == "fetch_secret" {
+            req.inbound_ports.retain(|p| p != "result");
+        }
+    }
+    recompute_meta_digest(&mut omitted_port);
+    assert_replay_err(
+        &omitted_port,
+        "expected_requests inbound_ports contradicts capability operation kind",
+    );
+    assert_bound_replay_err(
+        &omitted_port,
+        &expected,
+        "expected_requests inbound_ports contradicts capability operation kind",
+    );
+
+    // Tamper 2: Drop the `Request -> Port` (`Step::Flatten`) transfer edge.
+    let mut dropped_port_edge = ev;
+    let graph = dropped_port_edge.graph.as_mut().unwrap();
+    let before = graph.edges.len();
+    graph.edges.retain(|edge| {
+        !(edge.from == req_node
+            && edge.to == result_port_node
+            && edge.steps == vec![wodget::flow_contract::kernel::Step::Flatten])
+    });
+    assert_eq!(graph.edges.len(), before - 1);
+    assert_replay_err(
+        &dropped_port_edge,
+        "port place missing request-to-port transfer edge",
+    );
+}
+
+#[test]
+fn replay_enforces_aggregate_work_budget_across_metadata_structure_and_expansion() {
+    let policy_json = r#"{
+        "schema_version": 3,
+        "data": {"vault": {"fields": {"a": "text"}}},
+        "capabilities": {"save_a": {"store": "vault", "field": "a"}},
+        "records": {
+            "Row": {"safe": "text", "hidden": "text"},
+            "Batch": {"rows": {"list": {"record": "Row"}}},
+            "Empty": {}
+        },
+        "operations": {
+            "send_batch": {
+                "kind": "mutation",
+                "input": {"record": "Batch"},
+                "output": {"record": "Empty"},
+                "binding": "send_batch"
+            }
+        },
+        "providers": {
+            "send_batch": {"transport": "json", "path": "/api/batch"}
+        },
+        "actors": {
+            "Alpha": {"reads": [], "uses": ["save_a", "send_batch"]},
+            "Beta": {"reads": [], "uses": ["send_batch"]}
+        }
+    }"#;
+    let src = r#"app "ReplayBudget" {
+        layout workspace;
+        record Row { safe: text; hidden: text; }
+        record Batch { rows: list<Row>; }
+        record Empty {}
+        data vault { a: text = ""; }
+        capability save_a writes vault.a;
+        capability send_batch mutation(Batch) -> Empty;
+        actor Alpha {
+            uses save_a, send_batch;
+            state s1: text = "";
+            state s2: text = "";
+            state s3: text = "";
+            action send_all() {
+                invoke save_a(s1);
+                let _r = await send_batch(Batch { rows: [Row { safe: s2, hidden: "c" }] });
+            }
+            view {
+                <input type="text" input="s1" bind:value={s1}>
+                <input type="text" input="s2" bind:value={s2}>
+                <input type="text" input="s3" bind:value={s3}>
+                <button on:click={send_all()}>Go</button>
+            }
+        }
+        actor Beta {
+            uses send_batch;
+            action send_const() {
+                let _r = await send_batch(Batch { rows: [Row { safe: "ok", hidden: "c" }] });
+            }
+            view {
+                <button on:click={send_const()}>Beta</button>
+            }
+        }
+    }"#;
+    let contract_json = r#"{
+        "schema_version": 2,
+        "nodes": [
+            {"id": "s1", "kind": "source", "endpoint": {"kind": "user_input", "input": "actor:Alpha/s1", "field_path": []}},
+            {"id": "s2", "kind": "source", "endpoint": {"kind": "user_input", "input": "actor:Alpha/s2", "field_path": []}},
+            {"id": "s3", "kind": "source", "endpoint": {"kind": "user_input", "input": "actor:Alpha/s3", "field_path": []}},
+            {"id": "k_save", "kind": "sink", "endpoint": {"kind": "capability_argument", "capability": "save_a", "field_path": []}},
+            {"id": "k_rows_safe", "kind": "sink", "endpoint": {"kind": "capability_argument", "capability": "send_batch", "field_path": ["rows", {"each": true}, "safe"]}}
+        ],
+        "allow_lists": [
+            {"id": "shared", "allow": ["k_save", "k_rows_safe"]}
+        ],
+        "edges": [],
+        "restrictions": [
+            {"id": "grouped_rule", "from": ["s1", "s2", "s3"], "allow_ref": "shared", "label": "allow_only"}
+        ]
+    }"#;
+
+    let (_, _, _, ev, expected, rep) =
+        capture_and_bound_replay(src, policy_json, contract_json, Profile::Uix1);
+    assert_eq!(rep.status, Status::Checked);
+    assert_eq!(rep.restriction_expansions_verified, 3);
+    let bytes = ev::encode(&ev).expect("encode evidence");
+
+    // Exhausting `flow_replay_total_work` must fail closed before/during metadata
+    // validation, structural validation, and reference expansion.
+    let mut tiny = wodget::limits::CompilerLimits::default();
+    tiny.set("flow_replay_total_work", 10u64).unwrap();
+    tiny.run(|| {
+        let err = ev::replay(&bytes, build_id())
+            .expect_err("tiny replay work budget must reject standalone replay");
+        assert!(
+            err.contains("aggregate replay work exhausted"),
+            "unexpected error: {err}"
+        );
+        let bound_err = ev::replay_with_expected_inputs(&bytes, &expected)
+            .expect_err("tiny replay work budget must reject bound replay");
+        assert!(
+            bound_err.contains("aggregate replay work exhausted"),
+            "unexpected error: {bound_err}"
+        );
+    });
+}
