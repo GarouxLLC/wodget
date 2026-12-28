@@ -103,7 +103,6 @@ pub fn policy(program: &Program) -> Policy {
             (
                 &op.name,
                 match op.name.as_str() {
-                    "reader" => json!({"transport":"host","adapter":"document_reader_v2"}),
                     "copy" => json!({"transport":"host","adapter":"clipboard_write"}),
                     "load" => json!({"transport":"json","path":"/demo-api/review_version"}),
                     _ => panic!("unexpected fixture operation"),

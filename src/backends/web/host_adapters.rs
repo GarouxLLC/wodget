@@ -9,12 +9,10 @@ pub(crate) fn document_effects(
     binding: &crate::providers::Binding,
     kind: OperationKind,
 ) -> crate::analysis::DocumentEffects {
-    let reader = super::document_reader::registered(binding, kind)
-        || super::document_reader_v2::registered(binding, kind);
+    let _ = (binding, kind);
     crate::analysis::DocumentEffects {
-        reader_links: reader,
-        images: reader
-            || kind == OperationKind::View && super::document_editor::registered(binding, kind),
+        reader_links: false,
+        images: false,
     }
 }
 fn is_focus(binding: &crate::providers::Binding, kind: OperationKind) -> bool {
@@ -29,15 +27,11 @@ pub(crate) fn observes_view_commit(
     binding: &crate::providers::Binding,
     kind: OperationKind,
 ) -> bool {
-    is_focus(binding, kind)
-        || super::interaction_services::is_scroll(binding, kind)
-        || kind != OperationKind::View && super::document_editor::registered(binding, kind)
+    is_focus(binding, kind) || super::interaction_services::is_scroll(binding, kind)
 }
 
 pub(crate) fn observes_modality(binding: &crate::providers::Binding, kind: OperationKind) -> bool {
-    is_focus(binding, kind)
-        || super::interaction_services::is_scroll(binding, kind)
-        || kind != OperationKind::View && super::document_editor::registered(binding, kind)
+    is_focus(binding, kind) || super::interaction_services::is_scroll(binding, kind)
 }
 
 pub(crate) fn changes_browser_focus(
@@ -47,7 +41,6 @@ pub(crate) fn changes_browser_focus(
     // Actor-owned references contain the target, not the effect on document
     // focus. Full signature validation remains a separate admission boundary.
     is_focus(binding, kind)
-        || kind == OperationKind::Mutation && super::document_editor::registered(binding, kind)
 }
 
 pub(crate) fn focusable_view(binding: &crate::providers::Binding, kind: OperationKind) -> bool {
@@ -56,15 +49,7 @@ pub(crate) fn focusable_view(binding: &crate::providers::Binding, kind: Operatio
         && binding.path.is_empty()
         && matches!(
             binding.adapter.as_deref(),
-            Some(
-                "canvas_points"
-                    | "canvas_board"
-                    | "force_graph"
-                    | "tile_map"
-                    | "document_reader"
-                    | "document_reader_v2"
-                    | "document_editor",
-            )
+            Some("canvas_points" | "canvas_board" | "force_graph" | "tile_map" | "document_editor",)
         )
 }
 
@@ -87,8 +72,6 @@ pub(crate) fn events_observe_modality(
                     | "force_graph"
                     | "tile_map"
                     | "shortcut"
-                    | "document_reader"
-                    | "document_reader_v2"
                     | "document_editor"
             )
         )
@@ -111,8 +94,6 @@ pub(crate) fn changes_browser_defaults(
                     | "force_graph"
                     | "tile_map"
                     | "shortcut"
-                    | "document_reader"
-                    | "document_reader_v2"
                     | "document_editor"
             )
         )
@@ -123,18 +104,7 @@ pub(crate) fn input_port(
     kind: OperationKind,
 ) -> crate::providers::InputPort {
     use crate::providers::InputPort;
-    if super::document_editor::registered(binding, kind) {
-        return if kind == OperationKind::View {
-            InputPort::EditorView
-        } else {
-            InputPort::ActorLocal
-        };
-    }
-    if super::document_reader::registered(binding, kind)
-        || super::document_reader_v2::registered(binding, kind)
-    {
-        InputPort::BundledView
-    } else if is_focus(binding, kind) || super::interaction_services::is_scroll(binding, kind) {
+    if is_focus(binding, kind) || super::interaction_services::is_scroll(binding, kind) {
         InputPort::ActorLocal
     } else {
         InputPort::Portable
@@ -185,17 +155,8 @@ pub(crate) fn validate(
     // The closed registry and this exhaustive dispatch must change together.
     // Individual signature/effect validators remain the authority boundary.
     match binding.adapter.as_deref().and_then(H::parse) {
-        Some(H::DocumentEditor | H::EditorCommand | H::EditorState) => {
+        Some(H::DocumentEditor) => {
             return super::document_editor::admit(program, op, binding);
-        }
-        Some(H::DocumentReaderV2) => {
-            return super::document_reader_v2::admit(program, op, binding);
-        }
-        Some(H::DocumentReader) => {
-            return super::document_reader::admit(program, op, binding);
-        }
-        Some(H::DocumentParse | H::DocumentExport) => {
-            return super::documents::admit(program, op, binding);
         }
         Some(H::ClipboardWrite | H::PrintPage) => {
             return super::activation::admit(program, op, binding);
@@ -1363,7 +1324,7 @@ mod commit_observation_tests {
             "canvas_board",
             "force_graph",
             "tile_map",
-            "document_reader",
+            "document_editor",
             "shortcut",
             "relative_clock",
             "visibility",
@@ -1401,7 +1362,7 @@ mod commit_observation_tests {
                                     "force_graph",
                                     "tile_map",
                                     "shortcut",
-                                    "document_reader"
+                                    "document_editor"
                                 ]
                                 .contains(&adapter)
                         );
@@ -1416,7 +1377,7 @@ mod commit_observation_tests {
                                     "force_graph",
                                     "tile_map",
                                     "shortcut",
-                                    "document_reader"
+                                    "document_editor"
                                 ]
                                 .contains(&adapter)
                         );
@@ -1437,7 +1398,7 @@ mod commit_observation_tests {
                                     "canvas_board",
                                     "force_graph",
                                     "tile_map",
-                                    "document_reader"
+                                    "document_editor"
                                 ]
                                 .contains(&adapter)
                         );

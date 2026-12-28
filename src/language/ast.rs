@@ -33,11 +33,6 @@ pub enum Type {
     /// Actor-local, view-only relationship; never a serializable value.
     Anchor,
     Text,
-    Document,
-    #[serde(rename = "document_value")]
-    DocumentValue,
-    #[serde(rename = "doc_text")]
-    DocText,
     Number,
     Bool,
     Record(String),
@@ -78,13 +73,6 @@ pub struct TypeParameter {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Value {
-    // Only schema-directed admission can construct these immutable values.
-    #[serde(skip_deserializing)]
-    Document(crate::values::documents::Document),
-    #[serde(skip_deserializing)]
-    DocumentValue(crate::values::documents::Document),
-    #[serde(skip_deserializing)]
-    DocText(crate::values::documents::DocText),
     Text(String),
     Number(f64),
     Bool(bool),
@@ -95,9 +83,6 @@ pub enum Value {
 impl Value {
     pub fn ty(&self) -> Type {
         match self {
-            Self::Document(_) => Type::Document,
-            Self::DocumentValue(_) => Type::DocumentValue,
-            Self::DocText(_) => Type::DocText,
             Self::Text(_) => Type::Text,
             Self::Number(_) => Type::Number,
             Self::Bool(_) => Type::Bool,
@@ -275,13 +260,6 @@ pub struct HostDeclaration {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SourceHostAdapter {
-    DocumentReader,
-    DocumentReaderV2,
-    DocumentEditor,
-    EditorCommand,
-    EditorState,
-    DocumentParse,
-    DocumentExport,
     ScrollTo,
     Focus,
     RelativeClock,
@@ -300,13 +278,6 @@ pub enum SourceHostAdapter {
 impl SourceHostAdapter {
     pub fn parse(name: &str) -> Option<Self> {
         Some(match name {
-            "document_reader" => Self::DocumentReader,
-            "document_reader_v2" => Self::DocumentReaderV2,
-            "document_editor" => Self::DocumentEditor,
-            "editor_command" => Self::EditorCommand,
-            "editor_state" => Self::EditorState,
-            "document_parse" => Self::DocumentParse,
-            "document_export" => Self::DocumentExport,
             "scroll_to" => Self::ScrollTo,
             "focus" => Self::Focus,
             "relative_clock" => Self::RelativeClock,
@@ -326,13 +297,6 @@ impl SourceHostAdapter {
     }
     pub const fn name(self) -> &'static str {
         match self {
-            Self::DocumentReader => "document_reader",
-            Self::DocumentReaderV2 => "document_reader_v2",
-            Self::DocumentEditor => "document_editor",
-            Self::EditorCommand => "editor_command",
-            Self::EditorState => "editor_state",
-            Self::DocumentParse => "document_parse",
-            Self::DocumentExport => "document_export",
             Self::ScrollTo => "scroll_to",
             Self::Focus => "focus",
             Self::RelativeClock => "relative_clock",

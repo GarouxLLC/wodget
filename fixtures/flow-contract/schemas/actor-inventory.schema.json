@@ -201,12 +201,6 @@
             "adapter": {
               "enum": [
                 "document_editor",
-                "editor_command",
-                "editor_state",
-                "document_reader",
-                "document_reader_v2",
-                "document_parse",
-                "document_export",
                 "clipboard_write",
                 "print_page",
                 "focus",

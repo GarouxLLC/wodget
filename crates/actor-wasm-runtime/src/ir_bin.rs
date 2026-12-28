@@ -24,10 +24,10 @@ pub const FRAME_MAGIC: u32 = 0x5746_524D; // "WFRM"
 pub const SSR_FRAME_MAGIC: u32 = 0x5753_524D; // "WSRM"
 
 // Capability bitflags returned by `actor_capabilities_flags()`.
+// Note: bit 3 (1 << 3) was formerly reserved for the retired `doc_engine` and is no longer emitted.
 pub const CAP_NEEDS_WIR: u32 = 1 << 0;
 pub const CAP_SSR_HTML: u32 = 1 << 1;
 pub const CAP_HYDRATE: u32 = 1 << 2;
-pub const CAP_DOC_ENGINE: u32 = 1 << 3;
 pub const CAP_ISOLATED_BIND: u32 = 1 << 4;
 
 // Bind node kind tags for `OP_BIND_NODE`.
@@ -183,8 +183,6 @@ pub enum TypeSpec {
     Patch(Vec<(String, TypeSpec)>),
     /// Tag 11: Tagged union `{"tag": "<name>", "value": <payload>}`.
     Union(Vec<(String, TypeSpec)>),
-    /// Tag 12: Opaque host document (`0=Document`, `1=DocumentValue`, `2=DocText`).
-    Document(u8),
     /// Tag 13: Uninhabited bottom type (`Never`) — rejects every value.
     Never,
     /// Tag 14: Reference to an entry in `Program::type_table` (WIR v9 shared DAG schemas).
@@ -1101,13 +1099,7 @@ impl<'a> Decoder<'a> {
                 let t = d.read_type_spec(next)?;
                 Ok((tag, t))
             })?)),
-            12 => {
-                let doc_kind = self.read_u8()?;
-                if doc_kind > 2 {
-                    return Err(ERR_INVALID_TAG);
-                }
-                Ok(TypeSpec::Document(doc_kind))
-            }
+            // Tag 12 (former built-in Document/DocumentValue/DocText) is retired and fails closed.
             13 => Ok(TypeSpec::Never),
             14 => Ok(TypeSpec::Ref(self.read_u32()?)),
             _ => Err(ERR_INVALID_TAG),
@@ -1837,7 +1829,6 @@ fn collect_direct_type_refs(ty: &TypeSpec, out: &mut Vec<usize>) {
             | TypeSpec::Int
             | TypeSpec::Text
             | TypeSpec::Scalar(_)
-            | TypeSpec::Document(_)
             | TypeSpec::Never => {}
             TypeSpec::List(inner) | TypeSpec::Option(inner) => stack.push(inner),
             TypeSpec::Record(fields) | TypeSpec::Patch(fields) | TypeSpec::Union(fields) => {
@@ -2385,7 +2376,6 @@ pub fn slice_program_for_actor(program: &Program, actor_idx: usize) -> Option<Pr
                 | TypeSpec::Number
                 | TypeSpec::Int
                 | TypeSpec::Text
-                | TypeSpec::Document(_)
                 | TypeSpec::Never => {}
             }
         }
@@ -3204,10 +3194,6 @@ pub mod encode {
                         e.write_str(tag);
                         e.write_type_spec(t);
                     });
-                }
-                TypeSpec::Document(kind) => {
-                    self.write_u8(12);
-                    self.write_u8(*kind);
                 }
                 TypeSpec::Never => self.write_u8(13),
                 TypeSpec::Ref(idx) => {

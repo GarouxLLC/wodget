@@ -297,11 +297,9 @@ impl<'a> Engine<'a> {
                     || crate::values::scalar(self.source, ty).is_some()
             }
             Constraint::Value | Constraint::Wire => match ty {
-                Type::Text | Type::Number | Type::Bool | Type::Document | Type::DocText => true,
+                Type::Text | Type::Number | Type::Bool => true,
                 Type::Anchor => false,
-                Type::Asset(_) | Type::ElementRef(_) | Type::DocumentValue => {
-                    constraint == Constraint::Value
-                }
+                Type::Asset(_) | Type::ElementRef(_) => constraint == Constraint::Value,
                 Type::Patch(t) => self.admits(t, Constraint::Wire, depth + 1)?,
                 Type::Submission(t) | Type::Issue(t) | Type::Flags(t) => {
                     constraint == Constraint::Value

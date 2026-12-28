@@ -337,7 +337,7 @@ function convertValue(op,args){
 }
 function convTyped(v,t,depth=0,budget={n:0}){
  if(depth>__IFC_LIMIT_value_depth__||++budget.n>__IFC_LIMIT_value_nodes__)fail('VALUE_REJECTED');
- if(t==='document'||t==='document_value'||t==='doc_text'||t.elementref||t.form||t.submission||t.issue||t.flags||t.outcome||t.snapshot||t.queryentry)fail('TYPE_DENIED');
+ if(t.elementref||t.form||t.submission||t.issue||t.flags||t.outcome||t.snapshot||t.queryentry)fail('TYPE_DENIED');
  if(!t.option&&(contentBranded(v)||referenceBrands.has(v)))fail('TYPE_DENIED');
  if(!t.option&&typeof v==='string'){if(!v.isWellFormed()||(budget.bytes=(budget.bytes||0)+utf8(v))>__IFC_LIMIT_value_bytes__)fail('VALUE_REJECTED');}
  if(t.record&&Object.hasOwn(program.scalars,t.record)){const out=scalarParse(t.record,v);if(out===null)fail('VALUE_REJECTED');return out;}

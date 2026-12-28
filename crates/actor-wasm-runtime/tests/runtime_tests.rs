@@ -2325,137 +2325,38 @@ fn wir_v1_backwards_compat_decode() {
 }
 
 #[test]
-fn doc_text_handle_views_builtins_and_anchors_without_text_copy() {
+fn host_view_sync_ordinary_document_record_and_anchor_attr() {
     let mut actor = empty_actor("docs");
-    let handle_a = Value::record(vec![
-        ("$doc_handle".into(), Value::Num(101.0)),
-        ("$doc_kind".into(), Value::Text("doc_text".into())),
-        ("length".into(), Value::Num(250_000.0)),
-        ("digest".into(), Value::Text("sha256:abc".into())),
+    let doc_record = Value::record(vec![
         (
-            "outline".into(),
+            "blocks".into(),
             Value::list(vec![Value::record(vec![
-                ("node".into(), Value::Text("h1".into())),
+                ("id".into(), Value::Text("b1".into())),
+                ("kind".into(), Value::Text("heading".into())),
                 ("level".into(), Value::Num(1.0)),
                 ("text".into(), Value::Text("Overview".into())),
             ])]),
         ),
         (
-            "nodes".into(),
-            Value::record(vec![
-                (
-                    "p1".into(),
-                    Value::record(vec![
-                        ("start".into(), Value::Num(0.0)),
-                        ("length".into(), Value::Num(20.0)),
-                    ]),
-                ),
-                (
-                    "p2".into(),
-                    Value::record(vec![
-                        ("start".into(), Value::Num(21.0)),
-                        ("length".into(), Value::Num(15.0)),
-                    ]),
-                ),
-            ]),
+            "outline".into(),
+            Value::list(vec![Value::record(vec![
+                ("node".into(), Value::Text("b1".into())),
+                ("level".into(), Value::Num(1.0)),
+                ("text".into(), Value::Text("Overview".into())),
+            ])]),
         ),
     ]);
-    let handle_b_same_digest = Value::record(vec![
-        ("$doc_handle".into(), Value::Num(202.0)),
-        ("$doc_kind".into(), Value::Text("doc_text".into())),
-        ("length".into(), Value::Num(250_000.0)),
-        ("digest".into(), Value::Text("sha256:abc".into())),
-    ]);
-    assert!(handle_a.is_doc_handle());
-    assert!(handle_a.structural_eq(&handle_b_same_digest));
-
-    actor.state.push(("src".into(), handle_a));
+    actor.state.push(("doc".into(), doc_record));
     actor
         .state
         .push(("last_event".into(), Value::Text("none".into())));
 
-    // length(src) reads handle metadata in O(1) without copying 250k chars!
     actor.derived.push((
-        "char_count".into(),
-        Expr::Length(Box::new(state_expr(0, "src"))),
-    ));
-    actor.derived.push((
-        "as_doc_val".into(),
-        Expr::Call {
-            name: "document_value".into(),
-            args: vec![state_expr(0, "src")],
-        },
-    ));
-    actor.derived.push((
-        "as_snapshot".into(),
-        Expr::Call {
-            name: "document_snapshot".into(),
-            args: vec![Expr::Derived {
-                index: 1,
-                name: "as_doc_val".into(),
-            }],
-        },
-    ));
-    actor.derived.push((
-        "outline_len".into(),
-        Expr::Length(Box::new(Expr::Call {
-            name: "document_outline".into(),
-            args: vec![state_expr(0, "src")],
+        "block_count".into(),
+        Expr::Length(Box::new(Expr::Field {
+            base: Box::new(state_expr(0, "doc")),
+            name: "blocks".into(),
         })),
-    ));
-    actor.derived.push((
-        "range_ok".into(),
-        Expr::Call {
-            name: "document_range_valid".into(),
-            args: vec![
-                state_expr(0, "src"),
-                lit_str("rev-1"),
-                Expr::Record(vec![
-                    ("revision".into(), lit_str("rev-1")),
-                    (
-                        "start".into(),
-                        Expr::Record(vec![
-                            ("node".into(), lit_str("p1")),
-                            ("offset".into(), lit_num(2.0)),
-                        ]),
-                    ),
-                    (
-                        "end".into(),
-                        Expr::Record(vec![
-                            ("node".into(), lit_str("p2")),
-                            ("offset".into(), lit_num(5.0)),
-                        ]),
-                    ),
-                ]),
-            ],
-        },
-    ));
-    actor.derived.push((
-        "range_bad".into(),
-        Expr::Call {
-            name: "document_range_valid".into(),
-            args: vec![
-                state_expr(0, "src"),
-                lit_str("rev-1"),
-                Expr::Record(vec![
-                    ("revision".into(), lit_str("rev-1")),
-                    (
-                        "start".into(),
-                        Expr::Record(vec![
-                            ("node".into(), lit_str("p1")),
-                            ("offset".into(), lit_num(99.0)),
-                        ]),
-                    ),
-                    (
-                        "end".into(),
-                        Expr::Record(vec![
-                            ("node".into(), lit_str("p2")),
-                            ("offset".into(), lit_num(5.0)),
-                        ]),
-                    ),
-                ]),
-            ],
-        },
     ));
 
     actor.actions.push(Action {
@@ -2477,13 +2378,7 @@ fn doc_text_handle_views_builtins_and_anchors_without_text_copy() {
     actor.view.push(Node::Host {
         operation: "document_editor".into(),
         argument: Expr::Record(vec![
-            (
-                "document".into(),
-                Expr::Derived {
-                    index: 1,
-                    name: "as_doc_val".into(),
-                },
-            ),
+            ("document".into(), state_expr(0, "doc")),
             ("revision".into(), lit_num(3.0)),
         ]),
         event: Box::new(EventBinding {
@@ -2506,7 +2401,7 @@ fn doc_text_handle_views_builtins_and_anchors_without_text_copy() {
             "anchor".into(),
             Expr::Call {
                 name: "key_anchor".into(),
-                args: vec![lit_str("wref-0-1"), lit_str("heading-1")],
+                args: vec![lit_str("wref-0-1"), lit_str("b1")],
             },
         )],
         children: vec![Node::Text {
@@ -2516,19 +2411,7 @@ fn doc_text_handle_views_builtins_and_anchors_without_text_copy() {
                     Expr::List(vec![
                         Expr::Derived {
                             index: 0,
-                            name: "char_count".into(),
-                        },
-                        Expr::Derived {
-                            index: 3,
-                            name: "outline_len".into(),
-                        },
-                        Expr::Derived {
-                            index: 4,
-                            name: "range_ok".into(),
-                        },
-                        Expr::Derived {
-                            index: 5,
-                            name: "range_bad".into(),
+                            name: "block_count".into(),
                         },
                         state_expr(1, "last_event"),
                     ]),
@@ -2554,7 +2437,6 @@ fn doc_text_handle_views_builtins_and_anchors_without_text_copy() {
 
     let (mut rt, mount) = load_and_mount(&program);
 
-    // Verify OP_SYNC_HOST emitted compact opaque handle with $doc_kind = "document_value".
     let sync = mount
         .patches
         .iter()
@@ -2570,29 +2452,13 @@ fn doc_text_handle_views_builtins_and_anchors_without_text_copy() {
         .expect("SyncHost for document_editor");
     let sync_val = parse_json(&sync.1).expect("parse SyncHost arg");
     let doc_arg = sync_val.get_field("document").expect("document field");
-    assert_eq!(doc_arg.get_field("$doc_handle"), Some(&Value::Num(101.0)));
-    assert_eq!(
-        doc_arg.get_field("$doc_kind"),
-        Some(&Value::Text("document_value".into()))
-    );
+    assert!(doc_arg.get_field("blocks").is_some());
 
-    // Verify key_anchor emitted both data-anchor and data-anchor-spec.
     assert!(mount.patches.iter().any(|p| matches!(
         p,
-        PatchOp::SetAttr { name, value, .. } if name == "data-anchor" && value == "wref-0-1"
-    )));
-    assert!(mount.patches.iter().any(|p| matches!(
-        p,
-        PatchOp::SetAttr { name, value, .. } if name == "data-anchor-spec" && value.contains("\"key_anchor\"")
+        PatchOp::CreateText { text, .. } if text == "1|none"
     )));
 
-    // Verify derived values rendered cleanly: 250000|1|true|false|none.
-    assert!(mount.patches.iter().any(|p| matches!(
-        p,
-        PatchOp::CreateText { text, .. } if text == "250000|1|true|false|none"
-    )));
-
-    // Deliver editor host event -> updates DOM without re-emitting unchanged SyncHost!
     let ev_frame = dispatch(
         &mut rt,
         EventInput::DomEvent {
@@ -2604,14 +2470,14 @@ fn doc_text_handle_views_builtins_and_anchors_without_text_copy() {
     );
     assert!(ev_frame.patches.iter().any(|p| matches!(
         p,
-        PatchOp::SetText { text, .. } if text == "250000|1|true|false|selection"
+        PatchOp::SetText { text, .. } if text == "1|selection"
     )));
     assert!(
         !ev_frame
             .patches
             .iter()
             .any(|p| matches!(p, PatchOp::SyncHost { .. })),
-        "unchanged opaque handle must not re-emit SyncHost"
+        "unchanged ordinary record must not re-emit SyncHost"
     );
 }
 
@@ -3515,32 +3381,6 @@ fn flat_map_and_set_from_unsorted_deduplicates_and_sorts() {
     assert!(!set.contains(&4));
 }
 
-#[cfg(not(feature = "doc-engine"))]
-#[test]
-fn core_profile_doc_call_returns_clean_disabled_error() {
-    let program = Program {
-        value_profile: Default::default(),
-        scalars: vec![],
-        operations: vec![],
-        data_stores: vec![],
-        functions: vec![],
-        actors: vec![empty_actor("core_only")],
-        style_params: vec![],
-        type_table: vec![],
-        zone_tables: vec![],
-        capabilities: vec![],
-        store_field_types: vec![],
-    };
-    let (mut rt, _mount) = load_and_mount(&program);
-    let req = br#"{"op":"document_parse","text":"hi","format":"plain"}"#;
-    let len = rt.set_input_bytes(req).expect("set input");
-    assert_eq!(rt.doc_call_from_input(len), 0);
-    assert_eq!(
-        std::str::from_utf8(rt.output()).unwrap(),
-        r#"{"ok":false,"error":"doc_engine_disabled"}"#
-    );
-}
-
 #[test]
 fn wir_v5_typespec_roundtrip_and_v4_backwards_compatibility() {
     use actor_wasm_runtime::ir_bin::{TypeSpec, encode::encode_program_v4};
@@ -3566,9 +3406,6 @@ fn wir_v5_typespec_roundtrip_and_v4_backwards_compatibility() {
                 ("Empty".into(), TypeSpec::Null),
             ]),
         ),
-        ("doc".into(), TypeSpec::Document(0)),
-        ("doc_val".into(), TypeSpec::Document(1)),
-        ("doc_txt".into(), TypeSpec::Document(2)),
         (
             "impossible".into(),
             TypeSpec::Option(Box::new(TypeSpec::Never)),

@@ -99,7 +99,7 @@ function refresh(a){
    referenceBegin(a);
    a.nextInstances=new Map();const v=values(a.instance.view(),a.config.descriptors,{n:0,actor:a},a.nextInstances),instances=a.nextInstances;
    preparation.instances=instances;contentRetain(a,preparation,v);
-   nativePlan(a.config.template,v);validateDragPlan(a,a.config.template,v);validateDocumentReaders(a,a.config.template,v);validateDocumentEditors(a,a.config.template,v);let commit;
+   nativePlan(a.config.template,v);validateDragPlan(a,a.config.template,v);let commit;
    if(a.mounted){shape(a.root,a.tree);const commits=a.tree.map(r=>prepareUpdate(a,r,v));commit=()=>commits.forEach(apply=>apply());}
    else{const tree=a.config.template.map(n=>mount(a,n,v));commit=()=>{a.root.replaceChildren(...flat(tree));a.tree=tree;a.mounted=true;};}
    const references=referenceWebPrepare(a);

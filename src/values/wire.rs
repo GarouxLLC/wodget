@@ -15,7 +15,7 @@ pub fn decode_with_links(
     p: &Program,
     t: &Type,
     raw: &str,
-    policy: &impl super::documents::LinkAdmission,
+    _policy: &impl super::documents::LinkAdmission,
 ) -> Result<Value, String> {
     let frame_limit = super::documents::frame_limit(p, t)?;
     let content = super::documents::contains(p, t)?;
@@ -31,23 +31,8 @@ pub fn decode_with_links(
     } else {
         (parse(raw)?, vec![])
     };
-    let value = convert(p, t, &v, 0, &mut 0, &mut 0, policy)?;
-    // The response frame can exceed a document's own raw-input ceiling. Keep
-    // original object spans, including whitespace/escape spelling, independently
-    // of the normalized representation used by the document codec.
-    for path in oversized_objects {
-        let mut at = Some(&value);
-        for key in path {
-            at = match at {
-                Some(Value::Object(fields)) => fields.get(&key),
-                Some(Value::List(items)) => key.parse::<usize>().ok().and_then(|i| items.get(i)),
-                _ => None,
-            };
-        }
-        if matches!(at, Some(Value::Document(_))) {
-            return Err("document raw byte budget".into());
-        }
-    }
+    let value = convert(p, t, &v, 0, &mut 0)?;
+    let _ = oversized_objects;
     preflight(&value, 0, &mut 0, &mut 0)?;
     if content
         && serde_json::to_vec(&ordinary(&value))
@@ -62,7 +47,6 @@ pub fn decode_with_links(
 
 fn ordinary(value: &Value) -> serde_json::Value {
     match value {
-        Value::Document(_) | Value::DocumentValue(_) | Value::DocText(_) => serde_json::Value::Null,
         Value::List(items) => serde_json::Value::Array(items.iter().map(ordinary).collect()),
         Value::Object(fields) => serde_json::Value::Object(
             fields
@@ -279,18 +263,10 @@ fn convert(
     v: &serde_json::Value,
     depth: usize,
     nodes: &mut usize,
-    special: &mut usize,
-    policy: &impl super::documents::LinkAdmission,
 ) -> Result<Value, String> {
     *nodes += 1;
     if depth > crate::limits::value_depth() || *nodes > crate::limits::value_nodes() {
         return Err("wire work budget".into());
-    }
-    if matches!(t, Type::Document | Type::DocText) {
-        *special += 1;
-        if *special > crate::limits::content_slots() {
-            return Err("document response field budget".into());
-        }
     }
     if let Some(s) = scalar(p, t) {
         let raw = match (s, v) {
@@ -322,7 +298,7 @@ fn convert(
             .ok_or("unknown union tag")?;
         let payload = fields.get("value").ok_or("union value")?;
         let value = match ty {
-            Some(ty) => convert(p, ty, payload, depth + 1, nodes, special, policy)?,
+            Some(ty) => convert(p, ty, payload, depth + 1, nodes)?,
             None if payload.is_null() => Value::Null,
             None => return Err("unit union value".into()),
         };
@@ -332,13 +308,6 @@ fn convert(
         ])));
     }
     Ok(match (t, v) {
-        (Type::Document, _) => Value::Document(
-            super::documents::decode(&v.to_string(), policy)
-                .map_err(|e| format!("document {e:?}"))?,
-        ),
-        (Type::DocText, serde_json::Value::String(s)) => Value::DocText(
-            super::documents::DocText::new(s).map_err(|e| format!("doc_text {e:?}"))?,
-        ),
         (Type::Patch(inner), serde_json::Value::Object(fields)) => {
             let Type::Record(name) = inner.as_ref() else {
                 return Err("patch requires record".into());
@@ -357,16 +326,13 @@ fn convert(
                             .iter()
                             .find(|f| &f.name == k)
                             .ok_or("unknown patch field")?;
-                        Ok((
-                            k.clone(),
-                            convert(p, &f.ty, v, depth + 1, nodes, special, policy)?,
-                        ))
+                        Ok((k.clone(), convert(p, &f.ty, v, depth + 1, nodes)?))
                     })
                     .collect::<Result<_, String>>()?,
             )
         }
         (Type::Option(_), serde_json::Value::Null) => Value::Null,
-        (Type::Option(t), v) => return convert(p, t, v, depth + 1, nodes, special, policy),
+        (Type::Option(t), v) => return convert(p, t, v, depth + 1, nodes),
         (Type::Text, serde_json::Value::String(s)) if s.len() <= crate::limits::text_bytes() => {
             Value::Text(s.clone())
         }
@@ -382,7 +348,7 @@ fn convert(
             Value::List(
                 items
                     .iter()
-                    .map(|v| convert(p, t, v, depth + 1, nodes, special, policy))
+                    .map(|v| convert(p, t, v, depth + 1, nodes))
                     .collect::<Result<_, _>>()?,
             )
         }
@@ -409,8 +375,6 @@ fn convert(
                                 fields.get(&f.name).ok_or("missing field")?,
                                 depth + 1,
                                 nodes,
-                                special,
-                                policy,
                             )?,
                         ))
                     })
@@ -490,26 +454,6 @@ pub fn encode_with_links(
                 return Err("closed union fields".into());
             }
             return Ok(serde_json::json!({"tag":tag,"value":value}));
-        }
-        match (t, v) {
-            (Type::DocumentValue, _) | (_, Value::DocumentValue(_)) => {
-                return Err("document_value is actor-local; use document_snapshot".into());
-            }
-            (Type::Document, Value::Document(document)) => {
-                return serde_json::from_str(document.canonical())
-                    .map_err(|_| "document encoding".into());
-            }
-            (Type::DocText, Value::DocText(text)) => {
-                return Ok(serde_json::Value::String(text.as_str().to_owned()));
-            }
-            (Type::Document | Type::DocText, _) => {
-                return Err("special document representation".into());
-            }
-            (Type::Option(_), _) => (),
-            (_, Value::Document(_) | Value::DocText(_)) => {
-                return Err("special document type mismatch".into());
-            }
-            _ => (),
         }
         if let Some(scalar) = scalar(p, t) {
             let Value::Text(s) = v else {

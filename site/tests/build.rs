@@ -21,9 +21,8 @@ fn per_actor_manifest_stub() -> Vec<u8> {
         "actor_isolation": "per_actor",
         "actor_count": 1,
         "runtime_profile": "core",
-        "needs_doc_engine": false,
         "runtime": {
-            "actor_wasm": "./actor_wasm_runtime_core.wasm",
+            "actor_wasm": "./actor_wasm_runtime.wasm",
             "broker_wasm": "./fetch_broker_wasm.wasm",
             "css": "./app.css",
             "dom_shell": "./dom-shell.mjs",
@@ -31,7 +30,7 @@ fn per_actor_manifest_stub() -> Vec<u8> {
                 {
                     "actor_idx": 0,
                     "actor_name": "site",
-                    "wasm": "./actor_wasm_runtime_core.wasm",
+                    "wasm": "./actor_wasm_runtime.wasm",
                     "sha256": "a6309517d47167bf62b89677048f057cab5cd12e2c822fa9f2df8688261cce4c",
                     "needs_wir": true,
                     "wir": "./actor-0.wir"
@@ -48,9 +47,8 @@ fn shared_manifest_stub() -> Vec<u8> {
         "actor_isolation": "shared",
         "actor_count": 1,
         "runtime_profile": "core",
-        "needs_doc_engine": false,
         "runtime": {
-            "actor_wasm": "./actor_wasm_runtime_core.wasm",
+            "actor_wasm": "./actor_wasm_runtime.wasm",
             "broker_wasm": "./fetch_broker_wasm.wasm",
             "wir": "./app.wir",
             "css": "./app.css",
@@ -79,8 +77,7 @@ fn demo() -> Demo {
         },
         wasm: b"\0asm".to_vec(),
         runtimes: WasmRuntimes {
-            actor_core: b"\0asm".to_vec(),
-            actor_full: b"\0asm".to_vec(),
+            actor: b"\0asm".to_vec(),
             broker: b"\0asm".to_vec(),
         },
         catalog: site::Catalog::read(&repository()).unwrap(),
@@ -113,7 +110,6 @@ fn guide_examples_and_notices_build_with_checked_links() {
         "app/actor-0.wir",
         "app/app.css",
         "app/dom-shell.mjs",
-        "runtime/actor_wasm_runtime_core.wasm",
         "runtime/actor_wasm_runtime.wasm",
         "runtime/fetch_broker_wasm.wasm",
         "host/wodget.wasm",
@@ -242,7 +238,7 @@ fn guide_examples_and_notices_build_with_checked_links() {
     assert!(!host_js.contains("\n        wir:"));
     assert!(host_js.contains("import('/app/dom-shell.mjs')"));
     assert!(host_js.contains("const wirFiles = [\"actor-0.wir\"];"));
-    assert!(host_js.contains("const actorWasmFiles = [\"actor_wasm_runtime_core.wasm\"];"));
+    assert!(host_js.contains("const actorWasmFiles = [\"actor_wasm_runtime.wasm\"];"));
     assert!(host_js.contains("actorWir: actorWir"));
     assert!(host_js.contains("actorWasm: actorWasm"));
     assert!(host_js.contains("fetchBytes('/runtime/fetch_broker_wasm.wasm')"));
@@ -470,7 +466,7 @@ fn prerendered_app_pages_embed_per_actor_ssr_html_replay_and_pass_link_check() {
     assert!(index.contains(r#"<link rel="preload" href="/wodget/app/actor-0.wir" as="fetch""#));
     assert!(!index.contains("app.wir"));
     assert!(index.contains(
-        r#"<link rel="preload" href="/wodget/runtime/actor_wasm_runtime_core.wasm" as="fetch""#
+        r#"<link rel="preload" href="/wodget/runtime/actor_wasm_runtime.wasm" as="fetch""#
     ));
     assert!(index.contains(
         r#"<link rel="preload" href="/wodget/runtime/fetch_broker_wasm.wasm" as="fetch""#
@@ -523,7 +519,7 @@ fn shared_mode_app_bundle_preserves_app_wir_and_shared_replay() {
     assert!(!index.contains(r#"data-wodget-replay="a0""#));
     let host_js = text(&site, "host.js");
     assert!(host_js.contains("fetchBytes('/app/app.wir')"));
-    assert!(host_js.contains("fetchBytes('/runtime/actor_wasm_runtime_core.wasm')"));
+    assert!(host_js.contains("fetchBytes('/runtime/actor_wasm_runtime.wasm')"));
     assert!(host_js.contains("fetchBytes('/runtime/fetch_broker_wasm.wasm')"));
     assert!(!host_js.contains("compileWasmUrl"));
     assert!(host_js.contains("wir: loaded[3]"));
@@ -747,8 +743,7 @@ fn real_site_app_compiles_and_prerenders_in_default_per_actor_mode() {
             },
             wasm: b"\0asm".to_vec(),
             runtimes: WasmRuntimes {
-                actor_core: b"\0asm".to_vec(),
-                actor_full: b"\0asm".to_vec(),
+                actor: b"\0asm".to_vec(),
                 broker: b"\0asm".to_vec(),
             },
             catalog,

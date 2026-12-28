@@ -382,9 +382,9 @@ boundaries! {
     "B18", "drag preview drop and animation", ["src/backends/web/drag/mod.rs", "src/backends/web/drag/presentation.rs", "src/backends/web/drag/input.rs"], [A,C], [Input,Present,Request,Observe,Cleanup], ["BC07","BC08","BC10"];
     "B19", "canvas view", ["src/backends/web/host_adapters.rs", "src/backends/web/services.rs"], [A], [Present,Input,Observe,Cleanup], ["BC07"];
     "B20", "shortcut and visibility", ["src/backends/web/services.rs"], [A,C], [Input,Observe,Control,Cleanup], ["BC07","BC10"];
-    "B21", "native editor and clipboard paste", ["src/backends/web/document_editor_dom.rs", "src/backends/web/document_editor_runtime.rs", "src/backends/web/document_editor_controller.rs"], [A], [Present,Input,Request,Result,Cleanup], ["BC09"];
-    "B22", "document reader and links", ["src/backends/web/document_reader.rs", "src/backends/web/document_reader_v2.rs", "src/backends/web/document_links.rs", "src/backends/web/documents.rs"], [A], [Present,Input,Request,Result,Cleanup], ["BC09"];
-    "B23", "document codec and retention", ["src/backends/web/documents.rs", "src/runtime/documents.rs", "src/runtime/document_wire.rs"], [A], [Local,Request,Result,Cleanup], ["BC06","BC09"];
+    "B21", "native editor and clipboard paste", ["src/backends/web/document_editor.rs", "src/backends/wasm/dom_shell/documents.rs"], [A], [Present,Input,Request,Result,Cleanup], ["BC09"];
+    "B22", "document reader and links", ["src/backends/web/host_adapters.rs", "src/backends/web/assets.rs"], [A], [Present,Input,Request,Result,Cleanup], ["BC09"];
+    "B23", "document codec and retention", ["src/runtime/documents.rs", "src/runtime/document_wire.rs"], [A], [Local,Request,Result,Cleanup], ["BC06","BC09"];
     "B24", "app clipboard and print", ["src/backends/web/activation.rs", "src/backends/web/host_adapters.rs", "src/backends/web/embed.rs"], [A], [Request,Result,Present], ["BC09"];
     "B25", "navigation", ["src/backends/web/navigation_runtime.rs", "src/backends/web/dom.rs", "src/backends/web/services.rs"], [A,C], [Request,Result,Observe,Control], ["BC10"];
     "B26", "history initialization and guards", ["src/backends/web/navigation_runtime.rs", "src/backends/web/services.rs"], [C,A], [Request,Observe,Input,Control], ["BC04","BC10"];

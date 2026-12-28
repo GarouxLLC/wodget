@@ -266,41 +266,6 @@ impl BinWriter {
     }
 }
 
-fn encode_json_fallback(w: &mut BinWriter, val: &serde_json::Value) -> Result<(), Diagnostic> {
-    match val {
-        serde_json::Value::Null => {
-            w.u8(0);
-            Ok(())
-        }
-        serde_json::Value::Bool(b) => {
-            w.u8(1);
-            w.bool(*b);
-            Ok(())
-        }
-        serde_json::Value::Number(n) => {
-            w.u8(2);
-            w.f64(n.as_f64().unwrap_or(0.0))
-        }
-        serde_json::Value::String(s) => {
-            w.u8(3);
-            w.str(s)
-        }
-        serde_json::Value::Array(items) => {
-            w.u8(4);
-            w.slice(items, encode_json_fallback)
-        }
-        serde_json::Value::Object(map) => {
-            w.u8(5);
-            w.usize_u32(map.len())?;
-            for (k, v) in map {
-                w.str(k)?;
-                encode_json_fallback(w, v)?;
-            }
-            Ok(())
-        }
-    }
-}
-
 fn encode_value(w: &mut BinWriter, val: &ast::Value) -> Result<(), Diagnostic> {
     match val {
         ast::Value::Null => {
@@ -332,11 +297,6 @@ fn encode_value(w: &mut BinWriter, val: &ast::Value) -> Result<(), Diagnostic> {
                 encode_value(w, v)?;
             }
             Ok(())
-        }
-        ast::Value::Document(_) | ast::Value::DocumentValue(_) | ast::Value::DocText(_) => {
-            let json = serde_json::to_value(val)
-                .map_err(|e| wir_err(format!("failed to encode document value: {e}")))?;
-            encode_json_fallback(w, &json)
         }
     }
 }
@@ -1305,21 +1265,6 @@ fn encode_type_spec_inline(
             w.u8(5);
             Ok(true)
         }
-        ast::Type::Document => {
-            w.u8(12);
-            w.u8(0);
-            Ok(true)
-        }
-        ast::Type::DocumentValue => {
-            w.u8(12);
-            w.u8(1);
-            Ok(true)
-        }
-        ast::Type::DocText => {
-            w.u8(12);
-            w.u8(2);
-            Ok(true)
-        }
         ast::Type::Never => {
             w.u8(13);
             Ok(true)
@@ -1667,21 +1612,6 @@ fn encode_type_spec_interned(
             w.u8(5);
             Ok(())
         }
-        ast::Type::Document => {
-            w.u8(12);
-            w.u8(0);
-            Ok(())
-        }
-        ast::Type::DocumentValue => {
-            w.u8(12);
-            w.u8(1);
-            Ok(())
-        }
-        ast::Type::DocText => {
-            w.u8(12);
-            w.u8(2);
-            Ok(())
-        }
         ast::Type::Never => {
             w.u8(13);
             Ok(())
@@ -1780,9 +1710,6 @@ fn count_inline_type_spec_nodes(
         | ast::Type::Number
         | ast::Type::Text
         | ast::Type::Asset(_)
-        | ast::Type::Document
-        | ast::Type::DocumentValue
-        | ast::Type::DocText
         | ast::Type::Never
         | ast::Type::ElementRef(_)
         | ast::Type::Anchor

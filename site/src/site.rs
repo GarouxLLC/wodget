@@ -26,10 +26,8 @@ pub struct Options {
 
 /// Prebuilt WebAssembly runtime modules published once under `runtime/`.
 pub struct WasmRuntimes {
-    /// Slim actor VM (`crates/actor-wasm-runtime` with `--no-default-features`).
-    pub actor_core: Vec<u8>,
-    /// Full actor VM with document engine (`crates/actor-wasm-runtime` default features).
-    pub actor_full: Vec<u8>,
+    /// Unified actor VM (`crates/actor-wasm-runtime`).
+    pub actor: Vec<u8>,
     /// Verus-verified fetch broker (`crates/fetch-broker-wasm`).
     pub broker: Vec<u8>,
 }
@@ -163,17 +161,10 @@ pub fn is_valid_sha256_hex(digest: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// Map a manifest runtime URL (`./actor_wasm_runtime_core.wasm`,
-/// `/runtime/actor_wasm_runtime.wasm`, etc.) to its canonical runtime filename.
-pub fn runtime_wasm_filename(url: &str, fallback_full: bool) -> &'static str {
-    let trimmed = url.trim_start_matches("./");
-    let file = trimmed.rsplit('/').next().unwrap_or(trimmed);
-    match file {
-        "actor_wasm_runtime_core.wasm" => "actor_wasm_runtime_core.wasm",
-        "actor_wasm_runtime.wasm" => "actor_wasm_runtime.wasm",
-        _ if fallback_full => "actor_wasm_runtime.wasm",
-        _ => "actor_wasm_runtime_core.wasm",
-    }
+/// Map a manifest runtime URL (`./actor_wasm_runtime.wasm`,
+/// `/runtime/actor_wasm_runtime.wasm`, etc.) to the unified actor runtime filename.
+pub fn runtime_wasm_filename(_url: &str) -> &'static str {
+    "actor_wasm_runtime.wasm"
 }
 
 /// Enumerate the canonical portable `.wir` filenames declared by a compiled
@@ -305,10 +296,9 @@ struct AppRuntimeLayout {
 
 fn actor_wasm_for_profile(runtime_profile: &str) -> Result<&'static str, String> {
     match runtime_profile {
-        "core" | "" => Ok("actor_wasm_runtime_core.wasm"),
-        "full" => Ok("actor_wasm_runtime.wasm"),
+        "core" | "" => Ok("actor_wasm_runtime.wasm"),
         other => Err(format!(
-            "unsupported app runtime_profile `{other}`; expected `core` or `full`"
+            "unsupported app runtime_profile `{other}`; expected `core`"
         )),
     }
 }
@@ -322,7 +312,6 @@ fn push_unique(list: &mut Vec<String>, item: String) {
 impl AppRuntimeLayout {
     fn from_bundle(app: &AppBundle) -> Result<Self, String> {
         let fallback_actor_wasm = actor_wasm_for_profile(&app.runtime_profile)?;
-        let fallback_full = fallback_actor_wasm == "actor_wasm_runtime.wasm";
         if let Some(manifest_bytes) = app.files.get("manifest.json")
             && !manifest_bytes.is_empty()
         {
@@ -342,14 +331,13 @@ impl AppRuntimeLayout {
                     for module in modules {
                         push_unique(
                             &mut actor_wasm_files,
-                            runtime_wasm_filename(&module.wasm, fallback_full).to_owned(),
+                            runtime_wasm_filename(&module.wasm).to_owned(),
                         );
                     }
                 } else {
                     push_unique(
                         &mut actor_wasm_files,
-                        runtime_wasm_filename(&manifest.runtime.actor_wasm, fallback_full)
-                            .to_owned(),
+                        runtime_wasm_filename(&manifest.runtime.actor_wasm).to_owned(),
                     );
                 }
                 return Ok(Self {
@@ -397,7 +385,7 @@ impl AppRuntimeLayout {
                         let wasm = module.get("wasm").and_then(|v| v.as_str()).unwrap_or("");
                         push_unique(
                             &mut actor_wasm_files,
-                            runtime_wasm_filename(wasm, fallback_full).to_owned(),
+                            runtime_wasm_filename(wasm).to_owned(),
                         );
                         let needs_wir = module
                             .get("needs_wir")
@@ -433,9 +421,7 @@ impl AppRuntimeLayout {
                     let wir_files = vec![portable_wir_path(raw_wir)?];
                     let actor_wasm_files = vec![
                         runtime_actor_wasm
-                            .map_or(fallback_actor_wasm, |u| {
-                                runtime_wasm_filename(u, fallback_full)
-                            })
+                            .map_or(fallback_actor_wasm, runtime_wasm_filename)
                             .to_owned(),
                     ];
                     return Ok(Self {
@@ -462,7 +448,7 @@ impl AppRuntimeLayout {
                             let wasm = module.get("wasm").and_then(|v| v.as_str()).unwrap_or("");
                             push_unique(
                                 &mut actor_wasm_files,
-                                runtime_wasm_filename(wasm, fallback_full).to_owned(),
+                                runtime_wasm_filename(wasm).to_owned(),
                             );
                             if module
                                 .get("needs_wir")
@@ -486,9 +472,7 @@ impl AppRuntimeLayout {
                             wir_files: vec![portable_wir_path(raw_wir)?],
                             actor_wasm_files: vec![
                                 runtime_actor_wasm
-                                    .map_or(fallback_actor_wasm, |u| {
-                                        runtime_wasm_filename(u, fallback_full)
-                                    })
+                                    .map_or(fallback_actor_wasm, runtime_wasm_filename)
                                     .to_owned(),
                             ],
                         });
@@ -682,7 +666,7 @@ pub const GALLERY_DEMOS: &[GalleryDemo] = &[
         category: GalleryCategory::Interactive,
         anchor: "document-editor",
         title: "Document Editor (document_editor)",
-        summary: "Structured rich-text editor backed by Wodget's actor-owned document engine, initialized locally with document_parse and exported to Markdown via document_export.",
+        summary: "Structured rich-text editor over ordinary typed DocDocument records backed by a policy-bound OP_SYNC_HOST document_editor view adapter.",
         source: "examples/document-editor/app.wodget",
         policy: "examples/document-editor/policy.json",
         contract: None,
@@ -952,12 +936,8 @@ pub fn build(repo: &Repo, options: &Options, demo: &Demo) -> Result<Site, String
         files.add(&format!("app/{path}"), bytes.clone())?;
     }
     files.add(
-        "runtime/actor_wasm_runtime_core.wasm",
-        demo.runtimes.actor_core.clone(),
-    )?;
-    files.add(
         "runtime/actor_wasm_runtime.wasm",
-        demo.runtimes.actor_full.clone(),
+        demo.runtimes.actor.clone(),
     )?;
     files.add(
         "runtime/fetch_broker_wasm.wasm",
@@ -2593,7 +2573,7 @@ impl Builder<'_> {
                 .actor_wasm_files
                 .first()
                 .map(String::as_str)
-                .unwrap_or("actor_wasm_runtime_core.wasm");
+                .unwrap_or("actor_wasm_runtime.wasm");
             format!(
                 r#"  // Fetch modules, manifest, shared WIR bytecode, and verifiable WASM runtime bytes
   // in parallel so every pinned binary is SHA-256-verified before compilation.
@@ -2624,7 +2604,7 @@ impl Builder<'_> {
                 .actor_wasm_files
                 .first()
                 .map(String::as_str)
-                .unwrap_or("actor_wasm_runtime_core.wasm");
+                .unwrap_or("actor_wasm_runtime.wasm");
             format!(
                 r#"  // Fetch modules, manifest, and verifiable WASM runtime bytes in parallel.
   Promise.all([
@@ -3239,11 +3219,11 @@ mod tests {
     }
 
     #[test]
-    fn app_runtime_layout_resolves_mixed_per_actor_and_rejects_app_wir() {
-        let mixed_manifest = serde_json::json!({
+    fn app_runtime_layout_resolves_unified_per_actor_and_rejects_app_wir() {
+        let multi_manifest = serde_json::json!({
             "actor_isolation": "per_actor",
             "actor_count": 2,
-            "runtime_profile": "full",
+            "runtime_profile": "core",
             "runtime": {
                 "actor_wasm": "./actor_wasm_runtime.wasm",
                 "broker_wasm": "./fetch_broker_wasm.wasm",
@@ -3251,7 +3231,7 @@ mod tests {
                     {
                         "actor_idx": 0,
                         "actor_name": "a",
-                        "wasm": "./actor_wasm_runtime_core.wasm",
+                        "wasm": "./actor_wasm_runtime.wasm",
                         "sha256": "a6309517d47167bf62b89677048f057cab5cd12e2c822fa9f2df8688261cce4c",
                         "needs_wir": true,
                         "wir": "./actor-0.wir"
@@ -3260,7 +3240,7 @@ mod tests {
                         "actor_idx": 1,
                         "actor_name": "b",
                         "wasm": "./actor_wasm_runtime.wasm",
-                        "sha256": "0610857cc6ab2eea4cc0bcca077980fe27a995f8304771ba885f5a41b395e4e0",
+                        "sha256": "a6309517d47167bf62b89677048f057cab5cd12e2c822fa9f2df8688261cce4c",
                         "needs_wir": true,
                         "wir": "./actor-1.wir"
                     }
@@ -3270,18 +3250,15 @@ mod tests {
         let bundle = AppBundle {
             files: BTreeMap::from([(
                 "manifest.json".to_owned(),
-                mixed_manifest.to_string().into_bytes(),
+                multi_manifest.to_string().into_bytes(),
             )]),
-            runtime_profile: "full".into(),
+            runtime_profile: "core".into(),
             prerendered: BTreeMap::new(),
         };
         let layout = AppRuntimeLayout::from_bundle(&bundle).unwrap();
         assert!(layout.is_per_actor);
         assert_eq!(layout.wir_files, vec!["actor-0.wir", "actor-1.wir"]);
-        assert_eq!(
-            layout.actor_wasm_files,
-            vec!["actor_wasm_runtime_core.wasm", "actor_wasm_runtime.wasm"]
-        );
+        assert_eq!(layout.actor_wasm_files, vec!["actor_wasm_runtime.wasm"]);
 
         let invalid = serde_json::json!({
             "actor_isolation": "per_actor",
@@ -3292,7 +3269,7 @@ mod tests {
                     {
                         "actor_idx": 0,
                         "actor_name": "a",
-                        "wasm": "./actor_wasm_runtime_core.wasm",
+                        "wasm": "./actor_wasm_runtime.wasm",
                         "sha256": "a6309517d47167bf62b89677048f057cab5cd12e2c822fa9f2df8688261cce4c",
                         "needs_wir": true,
                         "wir": "./actor-0.wir"
@@ -3330,12 +3307,12 @@ mod tests {
                     "actor_count": 1,
                     "runtime_profile": "core",
                     "runtime": {
-                        "actor_wasm": "./actor_wasm_runtime_core.wasm",
+                        "actor_wasm": "./actor_wasm_runtime.wasm",
                         "broker_wasm": "./fetch_broker_wasm.wasm",
                         "actor_modules": [{
                             "actor_idx": 0,
                             "actor_name": "site",
-                            "wasm": "./actor_wasm_runtime_core.wasm",
+                            "wasm": "./actor_wasm_runtime.wasm",
                             "sha256": "a6309517d47167bf62b89677048f057cab5cd12e2c822fa9f2df8688261cce4c",
                             "needs_wir": true,
                             "wir": "./actor-0.wir"
@@ -3350,7 +3327,7 @@ mod tests {
                     "actor_count": 1,
                     "runtime_profile": "core",
                     "runtime": {
-                        "actor_wasm": "./actor_wasm_runtime_core.wasm",
+                        "actor_wasm": "./actor_wasm_runtime.wasm",
                         "broker_wasm": "./fetch_broker_wasm.wasm",
                         "wir": "./app.wir"
                     }
@@ -3363,7 +3340,7 @@ mod tests {
                     "actor_count": 0,
                     "runtime_profile": "core",
                     "runtime": {
-                        "actor_wasm": "./actor_wasm_runtime_core.wasm",
+                        "actor_wasm": "./actor_wasm_runtime.wasm",
                         "broker_wasm": "./fetch_broker_wasm.wasm"
                     }
                 }),

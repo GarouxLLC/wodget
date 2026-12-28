@@ -448,56 +448,26 @@ fn html_attribute_limits_are_independent_and_report_representation_ranges() {
 }
 
 #[test]
-fn content_frame_math_saturates_and_schema_work_counts_reachable_types() {
-    use wodget::{ast::Type, values::documents};
+fn content_frame_math_uses_ordinary_wire_limit_without_document_handles() {
+    use wodget::{
+        ast::Type,
+        values::{documents, wire},
+    };
     let source = SOURCE.replace(
         "layout workspace;",
         "layout workspace;record Unrelated{n:number;}",
     );
     let p = parser::parse(&source).unwrap();
-    let larger = parser::parse(&source.replace(
-        "record Unrelated{n:number;}",
-        "record Unrelated{n:number;}record Other{x:text;}",
-    ))
-    .unwrap();
-    assert!(
-        setting("schema_work", 1)
-            .run(|| documents::frame_limit(&larger, &Type::Document))
-            .is_err()
-    );
-    let union = parser::parse(&source.replace(
-        "layout workspace;",
-        "layout workspace;union Choice{A;B(document);}",
-    ))
-    .unwrap();
-    assert!(
-        setting("document_schema_work", 2)
-            .run(|| documents::frame_limit(&union, &Type::Record("Choice".into())))
-            .is_err()
+    assert_eq!(
+        documents::frame_limit(&p, &Type::Text).unwrap(),
+        wire::MAX_BYTES
     );
     assert_eq!(
-        setting("document_schema_work", 3)
-            .run(|| documents::frame_limit(&union, &Type::Record("Choice".into())))
-            .unwrap(),
-        6 * 1024 * 1024
+        documents::frame_limit(&p, &Type::Record("Unrelated".into())).unwrap(),
+        wire::MAX_BYTES
     );
     assert_eq!(
-        setting("document_schema_work", 1)
-            .run(|| documents::frame_limit(&p, &Type::Document))
-            .unwrap(),
-        6 * 1024 * 1024
-    );
-    assert!(
-        setting("document_schema_work", 1)
-            .run(|| documents::frame_limit(&p, &Type::List(Box::new(Type::Document))))
-            .is_err()
-    );
-    let mut limits = setting("content_slots", 1024);
-    limits.set("list_items", 1024).unwrap();
-    assert_eq!(
-        limits
-            .run(|| documents::frame_limit(&p, &Type::List(Box::new(Type::Document))))
-            .unwrap(),
-        16 * 1024 * 1024
+        documents::frame_limit(&p, &Type::List(Box::new(Type::Text))).unwrap(),
+        wire::MAX_BYTES
     );
 }

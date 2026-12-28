@@ -903,24 +903,6 @@ fn expr(e: &Expr) -> String {
         }
         ExprKind::Derived { index, .. } => format!("d({index})"),
         ExprKind::Binary(op, l, r) => {
-            if matches!(
-                l.ty,
-                crate::ast::Type::Document
-                    | crate::ast::Type::DocumentValue
-                    | crate::ast::Type::DocText
-            ) && matches!(op, BinaryOp::Equal | BinaryOp::NotEqual)
-            {
-                return format!(
-                    "({}api.contentEqual({},{}))",
-                    if matches!(op, BinaryOp::NotEqual) {
-                        "!"
-                    } else {
-                        ""
-                    },
-                    expr(l),
-                    expr(r)
-                );
-            }
             if matches!(op, BinaryOp::Add) && l.ty == crate::ast::Type::Text {
                 let used = ACTOR_TYPES.with(|cell| {
                     let mut slot = cell.borrow_mut();
@@ -957,9 +939,6 @@ fn expr(e: &Expr) -> String {
             expr(value)
         ),
         ExprKind::If(c, a, b) => format!("({}?{}:{})", expr(c), expr(a), expr(b)),
-        ExprKind::Length(e) if e.ty == crate::ast::Type::DocText => {
-            format!("api.contentLength({})", expr(e))
-        }
         ExprKind::Length(e) => format!("Array.from({}).length", expr(e)),
     }
 }
@@ -1783,10 +1762,6 @@ fn emit_environment_scoped(
         })
     };
     let has_editor = has_feature("UIX-07.editor");
-    let has_reader_v2 = has_feature("UIX-07.reader.v2");
-    let has_document_offsets = has_editor || has_reader_v2;
-    let has_reader = has_feature("UIX-07.reader") || has_reader_v2 || has_editor;
-    let has_documents = has_feature("UIX-07.values") || has_reader || has_editor;
     let drag = if uses_drag(checked) {
         super::drag::emit()
     } else {
@@ -1892,40 +1867,10 @@ fn emit_environment_scoped(
         } else {
             super::services::SOURCE
         },
-        if has_documents {
-            super::documents::SOURCE
-        } else {
-            "function documentServiceRequest(){fail('CAP_DENIED');}"
-        },
-        if has_documents {
-            super::document_links::SOURCE
-        } else {
-            "function documentLinkPolicy(){return {allowsExternal:()=>false,allowsRoute:()=>false};}"
-        },
-        if has_reader {
-            super::document_reader::SOURCE
-        } else {
-            "function validateDocumentReaders(){}"
-        },
-        if has_document_offsets {
-            super::document_editor_dom::OFFSETS
+        if has_editor {
+            super::document_editor::WEB_ADAPTER
         } else {
             ""
-        },
-        if has_editor {
-            super::document_editor_dom::SOURCE
-        } else {
-            ""
-        },
-        if has_editor {
-            super::document_editor_controller::SOURCE
-        } else {
-            ""
-        },
-        if has_editor {
-            super::document_editor_runtime::SOURCE
-        } else {
-            "function editorOperation(){return false;}function editorServiceRequest(){fail('CAP_DENIED');}function validateDocumentEditors(){}"
         },
         super::view_services::SOURCE,
     ]
@@ -1935,7 +1880,7 @@ fn emit_environment_scoped(
             "const globalStatus=null,report=()=>{{}};\nconst actors=new Map();let commits=0,scopeId=0,scheduled=false;\n{}\ntry{{\npnActivateSession();root.className=program.layout;\n{}\n{}\n{}\n{}\nreturn Object.freeze({{dispose:pnDispose}});\n}}catch(error){{pnDispose();throw error;}}",
             crate::runtime::provider::LIFETIME,
             crate::render::reconcile::SOURCE,
-            crate::runtime::emit_provider(has_documents),
+            crate::runtime::emit_provider(),
             web_runtime,
             super::bootstrap::EMBEDDED,
         )
@@ -1945,7 +1890,7 @@ fn emit_environment_scoped(
             format_args!(
                 "{}\n{}",
                 crate::render::reconcile::SOURCE,
-                crate::runtime::emit(has_documents)
+                crate::runtime::emit()
             ),
             web_runtime,
             super::bootstrap::SOURCE
@@ -1954,7 +1899,7 @@ fn emit_environment_scoped(
     let runtime = if super::assets::enabled(checked) {
         if embedded.is_some() {
             match asset_urls {
-                Some(urls) => super::assets::extend_inline(runtime, urls, has_reader, has_editor),
+                Some(urls) => super::assets::extend_inline(runtime, urls),
                 None => super::assets::extend_embedded(runtime),
             }
         } else {
@@ -1976,31 +1921,6 @@ fn emit_environment_scoped(
     } else {
         runtime
     };
-    let runtime = if has_documents
-        && checked.ir.base_schema_version >= crate::ir::COLLECTION_SCHEMA_VERSION
-    {
-        runtime.replacen(
-            "const apiFor=a=>harden({",
-            &format!(
-                "{}\n{}",
-                super::document_outline::RANGES,
-                super::document_outline::API
-            ),
-            1,
-        )
-    } else {
-        runtime
-    };
-    let runtime = if checked
-        .features
-        .required_features
-        .iter()
-        .any(|f| f == "UIX-07.reader.v2")
-    {
-        super::document_reader_v2::extend(runtime)
-    } else {
-        runtime
-    };
     let runtime = checked.features.extension_runtime(runtime);
     let runtime = if checked
         .features
@@ -2008,12 +1928,7 @@ fn emit_environment_scoped(
         .iter()
         .any(|f| f == "UIX-02.refs.anchors")
     {
-        super::anchors::extend(
-            runtime,
-            has_reader_v2,
-            has_feature("UIX-07.editor.anchors"),
-            has_editor,
-        )
+        super::anchors::extend(runtime)
     } else {
         runtime
     };
@@ -2036,7 +1951,6 @@ fn emit_environment_scoped(
             embedded.is_some(),
             super::assets::enabled(checked),
             has_feature("UIX-02.refs.anchors"),
-            has_reader_v2,
         )
     } else {
         runtime
@@ -2106,7 +2020,6 @@ fn layout_runtime(
     embedded: bool,
     has_assets: bool,
     has_anchors: bool,
-    has_reader_v2: bool,
 ) -> String {
     let replace_once = |src: &mut String, old: &str, new: &str| {
         assert_eq!(
@@ -2185,18 +2098,6 @@ fn layout_runtime(
         "function recoverView(a,focus){",
         &recover_view_new,
     );
-    if has_reader_v2 {
-        replace_once(
-            &mut source,
-            "walk(nodes,values);validateDocumentReaderV2Plan(a,nodes,values,count,total);",
-            "walk(nodes,values);validateDocumentReaderV2Plan(a,nodes,values,budget);",
-        );
-        replace_once(
-            &mut source,
-            "function validateDocumentReaderV2Plan(actor,nodes,values,count=0,total=0){function walk(ns,v){for(const n of ns){if(n.kind==='host'&&program.providers[n.operation]?.adapter==='document_reader_v2'){const plan=documentInteractionPlan(actor,v[n.slot]);if(++count>__IFC_LIMIT_reader_instances__||(total+=plan.snapshot.node_count)>__IFC_LIMIT_reader_nodes__)fail('DOCUMENT_READER_LIMIT');}",
-            "function validateDocumentReaderV2Plan(actor,nodes,values,budget={count:0,total:0}){function walk(ns,v){for(const n of ns){if(n.kind==='host'&&program.providers[n.operation]?.adapter==='document_reader_v2'){const plan=documentInteractionPlan(actor,v[n.slot]);if(++budget.count>__IFC_LIMIT_reader_instances__||(budget.total+=plan.snapshot.node_count)>__IFC_LIMIT_reader_nodes__)fail('DOCUMENT_READER_LIMIT');}",
-        );
-    }
 
     let refresh_surfaces_new = format!(
         r#"function refreshSurfaces(a){{
@@ -2213,10 +2114,10 @@ fn layout_runtime(
   const instances=a.nextInstances;
   preparation.instances=instances;
   contentRetain(a,preparation,vs);
-  const dragBudget={{surfaces:0}},readerBudget={{count:0,total:0}},editorBudget={{count:0}};
+  const dragBudget={{surfaces:0}};
   for(let i=0;i<a.config.surfaces.length;i++){{
    const s=a.config.surfaces[i],v=vs[i];
-   nativePlan(s.template,v);validateDragPlan(a,s.template,v,dragBudget);validateDocumentReaders(a,s.template,v,readerBudget);validateDocumentEditors(a,s.template,v,editorBudget);
+   nativePlan(s.template,v);validateDragPlan(a,s.template,v,dragBudget);
   }}
   let commit;
   if(a.mounted){{
@@ -2453,11 +2354,11 @@ mod tests {
         parse_js_ok(&conv_js);
         let fmt_js = crate::values::formatting::javascript();
         parse_js_ok(&fmt_js);
-        let runtime_js = crate::limits::javascript(&crate::runtime::emit(false));
+        let runtime_js = crate::limits::javascript(&crate::runtime::emit());
         parse_js_ok(&runtime_js);
         assert!(!runtime_js.contains("convert:(op,args)=>convertValue(op,args),"));
         let runtime_with_conv =
-            crate::limits::javascript(&conversion_runtime(crate::runtime::emit(false)));
+            crate::limits::javascript(&conversion_runtime(crate::runtime::emit()));
         parse_js_ok(&runtime_with_conv);
         assert!(runtime_with_conv.contains("convert:(op,args)=>convertValue(op,args),"));
         assert!(runtime_with_conv.contains("decodeJson:(raw,type)=>decodeJson(raw,type),"));
@@ -2465,7 +2366,7 @@ mod tests {
             runtime_with_conv
                 .contains("encodeJson:(value,type,alias)=>encodeJson(value,type,alias),")
         );
-        let provider_js = crate::limits::javascript(&crate::runtime::emit_provider(false));
+        let provider_js = crate::limits::javascript(&crate::runtime::emit_provider());
         parse_js_ok(&provider_js);
         let math_js = format!("const $math={MATH_HELPER};");
         parse_js_ok(&math_js);

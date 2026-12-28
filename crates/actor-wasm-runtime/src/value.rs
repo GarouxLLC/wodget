@@ -562,12 +562,6 @@ impl Value {
         matches!(self, Self::Null)
     }
 
-    /// Returns `true` when this value is an opaque host-managed document or
-    /// `doc_text` handle (`{"$doc_handle": ...}`).
-    pub fn is_doc_handle(&self) -> bool {
-        self.get_field("$doc_handle").is_some()
-    }
-
     /// Formats a value identically to JS `String(v)` for text interpolation and `text(v)`.
     pub fn to_display_string(&self) -> String {
         match self {
@@ -609,41 +603,6 @@ impl Value {
             (Self::Record(a), Self::Record(b)) => {
                 if Arc::ptr_eq(a, b) {
                     return true;
-                }
-                // Opaque host-managed document / doc_text handles compare by kind + digest (or handle id)
-                // in O(1) without copying large text payloads into WASM linear memory.
-                if let (Some(ha), Some(hb)) = (
-                    a.iter().find(|(k, _)| k == "$doc_handle").map(|(_, v)| v),
-                    b.iter().find(|(k, _)| k == "$doc_handle").map(|(_, v)| v),
-                ) {
-                    let ka = a
-                        .iter()
-                        .find(|(k, _)| k == "$doc_kind")
-                        .and_then(|(_, v)| v.as_str());
-                    let kb = b
-                        .iter()
-                        .find(|(k, _)| k == "$doc_kind")
-                        .and_then(|(_, v)| v.as_str());
-                    if let (Some(ka), Some(kb)) = (ka, kb)
-                        && ka != kb
-                    {
-                        return false;
-                    }
-                    let da = a
-                        .iter()
-                        .find(|(k, _)| k == "digest")
-                        .and_then(|(_, v)| v.as_str());
-                    let db = b
-                        .iter()
-                        .find(|(k, _)| k == "digest")
-                        .and_then(|(_, v)| v.as_str());
-                    if let (Some(da), Some(db)) = (da, db)
-                        && !da.is_empty()
-                        && !db.is_empty()
-                    {
-                        return da == db;
-                    }
-                    return ha.structural_eq_depth(hb, depth + 1);
                 }
                 if a.len() != b.len() {
                     return false;
@@ -1244,13 +1203,6 @@ impl RawJson<'_> {
     fn get_field(&self, name: &str) -> Option<&Self> {
         match self {
             Self::Object(fields) => fields.iter().find(|(k, _)| k == name).map(|(_, v)| v),
-            _ => None,
-        }
-    }
-
-    fn as_str(&self) -> Option<&str> {
-        match self {
-            Self::Text(s) => Some(s.as_str()),
             _ => None,
         }
     }
@@ -1911,38 +1863,6 @@ fn validate_raw_json_depth(
             )?;
             Ok(Value::variant(tag.clone(), checked))
         }
-        TypeSpec::Document(kind) => match kind {
-            0 | 1 => {
-                if raw.get_field("$doc_handle").is_some() {
-                    let dk = raw.get_field("$doc_kind").and_then(RawJson::as_str);
-                    if matches!(dk, Some("doc_text")) {
-                        return Err("expected document handle, got doc_text");
-                    }
-                    raw.to_value(depth, budget.max_depth)
-                } else if matches!(raw, RawJson::Object(_))
-                    && (raw.get_field("blocks").is_some() || raw.get_field("version").is_some())
-                {
-                    raw.to_value(depth, budget.max_depth)
-                } else {
-                    Err("expected document")
-                }
-            }
-            2 => {
-                if raw.get_field("$doc_handle").is_some() {
-                    let dk = raw.get_field("$doc_kind").and_then(RawJson::as_str);
-                    if matches!(dk, None | Some("doc_text")) {
-                        raw.to_value(depth, budget.max_depth)
-                    } else {
-                        Err("expected doc_text handle")
-                    }
-                } else if matches!(raw, RawJson::Text(_)) {
-                    raw.to_value(depth, budget.max_depth)
-                } else {
-                    Err("expected doc_text")
-                }
-            }
-            _ => Err("invalid document kind"),
-        },
     }
 }
 
@@ -2114,38 +2034,6 @@ fn validate_value_depth(
                 validate_value_depth(payload, payload_ty, scalars, type_table, depth + 1)?;
             Ok(Value::variant(tag.clone(), checked))
         }
-        TypeSpec::Document(kind) => match kind {
-            0 | 1 => {
-                if val.is_doc_handle() {
-                    let dk = val.get_field("$doc_kind").and_then(Value::as_str);
-                    if matches!(dk, Some("doc_text")) {
-                        return Err("expected document handle, got doc_text");
-                    }
-                    Ok(val.clone())
-                } else if matches!(val, Value::Record(_))
-                    && (val.get_field("blocks").is_some() || val.get_field("version").is_some())
-                {
-                    Ok(val.clone())
-                } else {
-                    Err("expected document")
-                }
-            }
-            2 => {
-                if val.is_doc_handle() {
-                    let dk = val.get_field("$doc_kind").and_then(Value::as_str);
-                    if matches!(dk, None | Some("doc_text")) {
-                        Ok(val.clone())
-                    } else {
-                        Err("expected doc_text handle")
-                    }
-                } else if matches!(val, Value::Text(_)) {
-                    Ok(val.clone())
-                } else {
-                    Err("expected doc_text")
-                }
-            }
-            _ => Err("invalid document kind"),
-        },
     }
 }
 
@@ -3536,7 +3424,6 @@ fn encode_typed_json_depth(
             out.push('}');
             Ok(())
         }
-        TypeSpec::Document(_) => Err("document is not json-encodable"),
     }
 }
 

@@ -43,325 +43,116 @@ app "Document reader showcase" {
       border: 1px solid #ccd4df;
       padding: 10px;
     }
-    .doc-image {
-      max-width: 100%;
-    }
-    .doc-reference {
-      color: #315ea5;
-    }
     .source, .exported {
       width: 100%;
       min-height: 100px;
     }
-    @media print {
-      .doc-root {
-        border: none;
-        padding: 0;
-      }
-    }
   }
-  record DocumentStyle {
-    root: text;
-    paragraph: text;
-    heading: text;
-    list: text;
-    table: text;
-    cell: text;
-    code: text;
-    image: text;
-    reference: text;
-    selection: text;
+
+  record DocMark { kind: text; href: text; }
+  record DocInline { id: text; kind: text; text: text; marks: list<DocMark>; key: text; alt: text; }
+  record DocListItem { id: text; text: text; checked: bool; }
+  record DocTableRow { header: bool; cells: list<text>; }
+  record DocBlock {
+    id: text;
+    kind: text;
+    level: number;
+    start: number;
+    language: text;
+    text: text;
+    inlines: list<DocInline>;
+    items: list<DocListItem>;
+    rows: list<DocTableRow>;
   }
-  record DocumentImage {
-    key: text;
-    image: asset<image>;
-  }
-  record DocumentReference {
-    key: text;
-    label: text;
-    enabled: bool;
-  }
-  record ReaderInput {
-    document: document;
-    images: list<DocumentImage>;
-    references: list<DocumentReference>;
-    style: DocumentStyle;
-    interactive: bool;
-  }
-  record ReaderReady {
-    nodes: number;
-  }
-  record ReferenceKey {
-    key: text;
-  }
-  record LinkHref {
-    href: text;
-  }
-  union ReaderEvent {
-    Ready(ReaderReady);
-    ReferenceActivated(ReferenceKey);
-    LinkActivated(LinkHref);
-    MediaFailed(ReferenceKey);
-  }
-  capability reader view(ReaderInput) -> ReaderEvent;
-  type Format = enum {
-    values: ["markdown", "plain"];
-  };
-  type U32 = integer {
-    bits: 32;
-    signed: false;
-  };
-  type WarningCode = enum {
-    values: ["unsupported_syntax", "raw_html", "link_rejected", "image_rejected", "reference_invalid", "table_irregular", "depth_flattened"];
-  };
-  type ErrorCode = enum {
-    values: ["denied", "unsupported", "invalid_input", "stale_owner", "stale_handle", "limit_exceeded", "busy", "io_failure", "activation_required", "unknown_completion"];
-  };
-  type Retry = enum {
-    values: ["never", "explicit", "reconcile"];
-  };
-  type Message = text {
-    max_utf8_bytes: 512;
-  };
-  record LoadInput {
-    large: bool;
-  }
-  record Loaded {
-    document: document;
-    source: doc_text;
-  }
-  record Problem {
-    code: ErrorCode;
-    retry: Retry;
-    message: Message;
-  }
-  record Warning {
-    code: WarningCode;
-    line: number;
-    column: number;
-  }
-  record ParseInput {
-    source: doc_text;
-    format: Format;
-  }
-  record Parsed {
-    document: document;
-    warnings: list<Warning>;
-    omitted_warnings: U32;
-  }
-  record ExportInput {
-    document: document;
-    format: Format;
-  }
-  record Exported {
-    text: doc_text;
-  }
-  union ParseReply {
-    Ok(Parsed);
-    Error(Problem);
-  }
-  union ExportReply {
-    Ok(Exported);
-    Error(Problem);
-  }
+  record DocHeading { node: text; level: number; text: text; }
+  record DocDocument { blocks: list<DocBlock>; outline: list<DocHeading>; }
+  record DocWarning { code: text; line: number; column: number; }
+  record LoadInput { large: bool; }
+  record Loaded { document: DocDocument; source: text; }
+  record ParseInput { source: text; format: text; references: bool; }
+  record ParseOutput { document: DocDocument; warnings: list<DocWarning>; omitted_warnings: number; }
+  record ExportInput { document: DocDocument; format: text; }
+  record ExportOutput { text: text; }
+
   capability load query(LoadInput) -> Loaded;
-  capability parse query(ParseInput) -> ParseReply;
-  capability export_doc query(ExportInput) -> ExportReply;
-  component Snapshot {
-    prop value: option<document>;
-    event chosen: document;
-    state retained: option<document> = null;
-    action capture() {
-      match (value) {
-        Some(v) => {
-          set retained = v;
-          emit chosen(v);
-        }
-        None => {}
-      }
-    }
-    action forward() {
-      match (retained) {
-        Some(v) => {
-          emit chosen(v);
-        }
-        None => {}
-      }
-    }
-    view {
-      <div class="snapshot">
-        <button class="capture" disabled={!has_value(value)} on:click={capture()}>Retain snapshot</button>
-        <button class="forward" disabled={!has_value(retained)} on:click={forward()}>Restore retained snapshot</button>
-      </div>
-    }
-  }
+  capability parse query(ParseInput) -> ParseOutput;
+  capability export_doc query(ExportInput) -> ExportOutput;
+
+  fn empty_doc() -> DocDocument = DocDocument { blocks: [], outline: [] };
+
   actor main {
-    uses load,
-    parse,
-    export_doc,
-    reader;
-    state empty_documents: list<document> = [];
-    derive snapshots: list<document> = match (current) {
-      Some(value) => [value];
-      None => empty_documents;
-    };
-    state reader_status: text = "Loading document";
-    action reader_event(value: ReaderEvent) {
-      match (value) {
-        Ready(info) => {
-          set reader_status = "Document ready";
+    uses load, parse, export_doc;
+    state current: DocDocument = { blocks: [], outline: [] };
+    state source: text = "";
+    state exported: text = "";
+    state status: text = "Loading";
+
+    resource initial: Loaded = load(LoadInput { large: false }) ready loaded;
+
+    action loaded(v: Loaded) {
+      set current = v.document;
+      set source = v.source;
+      set status = "Loaded " + text(length(v.document.blocks)) + " blocks";
+    }
+
+    action reparse() {
+      await settled res = parse(ParseInput { source: source, format: "markdown", references: true });
+      match (res) {
+        Returned(out) => {
+          set current = out.document;
+          set status = "Parsed " + text(length(out.document.blocks)) + " blocks";
         }
-        ReferenceActivated(info) => {
-          set reader_status = info.key;
-        }
-        LinkActivated(info) => {
-          set reader_status = "Link opened";
-        }
-        MediaFailed(info) => {
-          set reader_status = "Image unavailable";
-        }
+        Failed(e) => {}
+        Unknown(e) => {}
+        Cancelled => {}
       }
     }
-    state format: Format = "markdown";
-    state large: bool = false;
-    state loading: bool = true;
-    state source: option<doc_text> = null;
-    state current: option<document> = null;
-    state copied: option<document> = null;
-    state exported: option<doc_text> = null;
-    state message: text = "Loading";
-    state show: bool = true;
-    derive characters: number = match (source) {
-      Some(v) => length(v);
-      None => 0;
-    };
-    derive same: bool = match (current) {
-      Some(v) => match (copied) {
-        Some(c) => v == c;
-        None => false;
-      };
-      None => false;
-    };
-    resource initial: Loaded = load(LoadInput {
-      large: large
-    }) when loading ready loaded;
-    action loaded(value: Loaded) {
-      set source = value.source;
-      set current = value.document;
-      set message = "Loaded";
-    }
-    action load_large() {
-      set large = true;
-    }
-    action choose(value: document) {
-      set copied = value;
-      set message = "Copied";
-    }
-    action clear() {
-      set loading = false;
-      set current = null;
-      set copied = null;
-      set source = null;
-      set exported = null;
-    }
-    action remove_snapshot() {
-      set show = false;
-    }
-    action parse_source() {
-      match (source) {
-        Some(value) => {
-          await settled result = parse(ParseInput {
-            source: value,
-            format: format
-          });
-          match (result) {
-            Returned(reply) => {
-              match (reply) {
-                Ok(parsed) => {
-                  set current = parsed.document;
-                  set message = "Parsed";
-                }
-                Error(problem) => {
-                  set message = text(problem.message);
-                }
-              }
-            }
-            Failed(problem) => {
-              set message = "Parse failed";
-            }
-            Unknown(receipt) => {
-              set message = "Parse uncertain";
-            }
-            Cancelled => {
-              set message = "Parse cancelled";
-            }
-          }
+
+    action do_export() {
+      await settled res = export_doc(ExportInput { document: current, format: "markdown" });
+      match (res) {
+        Returned(out) => {
+          set exported = out.text;
+          set status = "Exported";
         }
-        None => {}
+        Failed(e) => {}
+        Unknown(e) => {}
+        Cancelled => {}
       }
     }
-    action export_source() {
-      match (current) {
-        Some(value) => {
-          await settled result = export_doc(ExportInput {
-            document: value,
-            format: format
-          });
-          match (result) {
-            Returned(reply) => {
-              match (reply) {
-                Ok(exported_value) => {
-                  set exported = exported_value.text;
-                  set message = "Exported";
-                }
-                Error(problem) => {
-                  set message = text(problem.message);
-                }
-              }
-            }
-            Failed(problem) => {
-              set message = "Export failed";
-            }
-            Unknown(receipt) => {
-              set message = "Export uncertain";
-            }
-            Cancelled => {
-              set message = "Export cancelled";
-            }
-          }
-        }
-        None => {}
-      }
-    }
+
     view {
-      <section class="documents">
-        <p class="reader-status">{reader_status}</p>
-        {#each snapshots as snapshot key "current"}
-          <host
-            capability="reader"
-            value={ReaderInput { document: snapshot, images: [], references: [], interactive: true, style: DocumentStyle { root: "doc-root", paragraph: "doc-paragraph", heading: "doc-heading", list: "doc-list", table: "doc-table", cell: "doc-cell", code: "doc-code", image: "doc-image", reference: "doc-reference", selection: "doc-selection" } }}
-            on:event={reader_event(event)}
-            aria-label="Project document"
-          ></host>
-        {/each}
+      <main class="documents">
         <h1>Document reader showcase</h1>
-        <p>This developer fixture exercises storage and typed bindings. The visual editor is a separate component.</p>
-        <label>Source storage<textarea class="source" bind:value={source}></textarea>
-        </label>
-        <p class="characters">{characters}</p>
-        <button class="parse" on:click={parse_source()}>Parse stored source</button>
-        <button class="export" on:click={export_source()}>Export snapshot</button>
-        <button class="large" on:click={load_large()}>Load large fixture</button>
-        <button class="clear" on:click={clear()}>Clear actor values</button>
-        <button class="remove" on:click={remove_snapshot()}>Remove snapshot component</button>
-        {#if show}
-          <Snapshot value={current} on:chosen={choose(event)}></Snapshot>
+        <p>{status}</p>
+        <textarea class="source" bind:value={source}></textarea>
+        <button type="button" on:click={reparse()}>Parse Markdown</button>
+        <button type="button" on:click={do_export()}>Export Markdown</button>
+        <article class="doc-root">
+          {#each current.blocks as block key block.id}
+            {#if block.kind == "heading"}
+              <h2 class="doc-heading">{block.text}</h2>
+            {:else}
+              {#if block.kind == "code_block"}
+                <pre class="doc-code"><code>{block.text}</code></pre>
+              {:else}
+                {#if block.kind == "bullet_list" || block.kind == "task_list"}
+                  <ul class="doc-list">
+                    {#each block.items as item key item.id}
+                      <li>{item.text}</li>
+                    {/each}
+                  </ul>
+                {:else}
+                  <p class="doc-paragraph">{block.text}</p>
+                {/if}
+              {/if}
+            {/if}
+          {/each}
+        </article>
+        {#if exported != ""}
+          <pre class="exported">{exported}</pre>
         {/if}
-        <p class="same">{same}</p>
-        <p class="message">{message}</p>
-        <label>Exported storage<textarea class="exported" readonly="true" bind:value={exported}></textarea>
-        </label>
-      </section>
+      </main>
     }
   }
 }

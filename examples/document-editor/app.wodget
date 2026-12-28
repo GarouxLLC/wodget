@@ -80,36 +80,6 @@ app "Document Editor" {
       opacity: 0.45;
       cursor: default;
     }
-    .icon-tool {
-      min-width: 30px;
-      padding: 4px;
-      font-size: 14px;
-    }
-    .bold {
-      font-weight: 700;
-    }
-    .italic {
-      font-family: Georgia, serif;
-      font-style: italic;
-    }
-    .strike {
-      text-decoration: line-through;
-    }
-    .toolbar label {
-      font-size: 12px;
-      color: var(--w-ink-2);
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-    }
-    .link-address {
-      padding: 4px 8px;
-      font-size: 12px;
-      border: 1px solid var(--w-line-2);
-      border-radius: var(--w-radius);
-      background: var(--w-surface-2);
-      color: var(--w-ink);
-    }
     .document-actions {
       display: flex;
       align-items: center;
@@ -146,41 +116,9 @@ app "Document Editor" {
       line-height: 1.25;
       margin: 14px 0 8px;
     }
-    ul.doc-list, ol.doc-list {
+    .doc-list {
       padding-left: 24px;
       color: var(--w-ink);
-    }
-    .doc-list .doc-paragraph {
-      margin: 4px 0;
-    }
-    blockquote.doc-list {
-      margin: 14px 0;
-      padding: 8px 14px;
-      border-left: 3px solid var(--w-accent);
-      background: var(--w-surface-2);
-      color: var(--w-ink);
-    }
-    .doc-list[aria-label="Tasks"] {
-      list-style-type: none;
-      padding-left: 0;
-    }
-    .doc-list[aria-label="Tasks"] > .doc-list {
-      position: relative;
-      padding-left: 28px;
-      margin: 6px 0;
-    }
-    .doc-list[aria-label="Tasks"] > .doc-list > [role="checkbox"] {
-      position: absolute;
-      left: 0;
-      top: 0;
-      padding: 0;
-      width: 24px;
-      height: 26px;
-      border: 0;
-      background: transparent;
-      color: var(--w-accent);
-      font-size: 18px;
-      cursor: pointer;
     }
     .doc-table {
       width: 100%;
@@ -208,10 +146,6 @@ app "Document Editor" {
       color: var(--w-accent);
       font-weight: 500;
     }
-    .doc-root [role="link"] {
-      color: var(--w-accent);
-      text-decoration: underline;
-    }
     .status {
       margin: 0;
       font-size: 12.5px;
@@ -227,80 +161,61 @@ app "Document Editor" {
       font-size: 12px;
       white-space: pre-wrap;
       color: var(--w-ink-2);
-      max-height: 150px;
+      max-height: 180px;
       overflow: auto;
     }
   }
-  type Pressed = enum {
-    values: ["true", "false"];
-  };
-  type Id = text {
-    max_utf8_bytes: 128;
-  };
-  type U64 = integer {
-    bits: 64;
-    signed: false;
-  };
-  type Index = integer {
-    bits: 32;
-    signed: false;
-  };
-  type WarningCode = enum {
-    values: ["unsupported_syntax", "raw_html", "link_rejected", "image_rejected", "reference_invalid", "table_irregular", "depth_flattened"];
-  };
-  record Warning {
-    code: WarningCode;
-    line: number;
-    column: number;
+
+  record DocMark {
+    kind: text;
+    href: text;
   }
-  record ParseInput {
-    source: doc_text;
-    format: Format;
+  record DocInline {
+    id: text;
+    kind: text;
+    text: text;
+    marks: list<DocMark>;
+    key: text;
+    alt: text;
   }
-  record Parsed {
-    document: document;
-    warnings: list<Warning>;
-    omitted_warnings: Index;
+  record DocListItem {
+    id: text;
+    text: text;
+    checked: bool;
   }
-  union ParseReply {
-    Ok(Parsed);
-    Error(Problem);
+  record DocTableRow {
+    header: bool;
+    cells: list<text>;
   }
-  capability parse query(ParseInput) -> ParseReply;
-  type Mark = enum {
-    values: ["strong", "emphasis", "strike", "code"];
-  };
-  type NodeKind = enum {
-    values: ["document", "paragraph", "heading", "blockquote", "bullet_list", "ordered_list", "task_list", "list_item", "task_item", "table", "table_row", "table_cell", "text", "hard_break", "horizontal_rule", "code_block", "image", "reference"];
-  };
-  type Rejection = enum {
-    values: ["schema", "limit", "stale_command", "unsupported_context", "paste_rejected", "readonly"];
-  };
-  type AckReason = enum {
-    values: ["invalid_ack", "ack_expired"];
-  };
-  type ResetReason = enum {
-    values: ["initial", "explicit_reset", "session_changed"];
-  };
-  type HistoryReason = enum {
-    values: ["history_budget"];
-  };
-  type ErrorCode = enum {
-    values: ["denied", "unsupported", "invalid_input", "stale_owner", "stale_handle", "limit_exceeded", "busy", "io_failure", "activation_required", "unknown_completion"];
-  };
-  type Retry = enum {
-    values: ["never", "explicit", "reconcile"];
-  };
-  type Message = text {
-    max_utf8_bytes: 512;
-  };
-  type Format = enum {
-    values: ["markdown", "plain"];
-  };
-  record Problem {
-    code: ErrorCode;
-    retry: Retry;
-    message: Message;
+  record DocBlock {
+    id: text;
+    kind: text;
+    level: number;
+    start: number;
+    language: text;
+    text: text;
+    inlines: list<DocInline>;
+    items: list<DocListItem>;
+    rows: list<DocTableRow>;
+  }
+  record DocHeading {
+    node: text;
+    level: number;
+    text: text;
+  }
+  record DocDocument {
+    blocks: list<DocBlock>;
+    outline: list<DocHeading>;
+  }
+  record DocEditCommand {
+    kind: text;
+    block_id: text;
+    index: number;
+    text: text;
+    level: number;
+    mark: text;
+    href: text;
+    language: text;
   }
   record DocumentStyle {
     root: text;
@@ -314,517 +229,208 @@ app "Document Editor" {
     reference: text;
     selection: text;
   }
-  record DocumentImage {
-    key: text;
-    image: asset<image>;
-  }
-  record DocumentReference {
-    key: text;
-    label: text;
-    enabled: bool;
-  }
   record EditorInput {
-    session_id: Id;
-    revision: U64;
-    ack_sequence: option<U64>;
-    ack_incarnation: option<Id>;
-    document: document_value;
+    document: DocDocument;
+    revision: number;
     editable: bool;
-    reset_epoch: U64;
-    images: list<DocumentImage>;
-    references: list<DocumentReference>;
     style: DocumentStyle;
+    command: option<DocEditCommand>;
+    command_seq: number;
   }
-  record ToolbarState {
-    marks: list<Mark>;
-    link_active: bool;
-    block_kind: NodeKind;
-    in_table: bool;
+  record EditorReady {
+    revision: number;
+    blocks: number;
+  }
+  record EditorChanged {
+    revision: number;
+    sequence: number;
+    document: DocDocument;
+  }
+  record EditorSelection {
+    block_id: text;
+    block_kind: text;
+    marks: list<text>;
     can_undo: bool;
     can_redo: bool;
-    sequence: U64;
-    dedup_epoch: U64;
   }
-  record Changed {
-    session_id: Id;
-    base_revision: U64;
-    sequence: U64;
-    document: document_value;
+  record EditorCommandApplied {
+    command_seq: number;
+    changed: bool;
+    sequence: number;
   }
-  record ReferenceKey {
-    key: text;
-  }
-  record Rejected {
-    reason: Rejection;
-  }
-  record Conflict {
-    incoming_revision: U64;
-    local_sequence: U64;
-  }
-  record HistoryReset {
-    reason: HistoryReason;
-  }
-  record AckRejected {
-    reason: AckReason;
-    latest_sequence: U64;
-  }
-  record Reset {
-    reset_epoch: U64;
-    sequence: U64;
-    reason: ResetReason;
+  record EditorRejected {
+    reason: text;
   }
   union EditorEvent {
-    changed(Changed);
-    selection(ToolbarState);
-    reference_activated(ReferenceKey);
-    rejected(Rejected);
-    conflict(Conflict);
-    history_reset(HistoryReset);
-    ack_rejected(AckRejected);
-    reset(Reset);
-  }
-  record EditorOutput {
-    session_id: Id;
-    attachment_generation: U64;
-    incarnation: Id;
-    event: EditorEvent;
-  }
-  record Heading {
-    level: Index;
-  }
-  record TableSize {
-    rows: Index;
-    columns: Index;
-  }
-  record ExternalLink {
-    href: text;
-  }
-  record RouteParameter {
-    name: text;
-    value: text;
-  }
-  record RouteLink {
-    name: text;
-    parameters: list<RouteParameter>;
-  }
-  union LinkTarget {
-    External(ExternalLink);
-    Route(RouteLink);
-  }
-  record ImageNode {
-    resource_key: text;
-    alt: text;
-    caption: option<text>;
-  }
-  record ReferenceNode {
-    reference_key: text;
-    label: text;
-  }
-  union EditorCommand {
-    undo;
-    redo;
-    toggle_strong;
-    toggle_emphasis;
-    toggle_strike;
-    toggle_code;
-    paragraph;
-    bullet_list;
-    ordered_list;
-    task_list;
-    blockquote;
-    remove_link;
-    add_row_after;
-    add_column_after;
-    delete_row;
-    delete_column;
-    delete_table;
-    heading(Heading);
-    set_link(LinkTarget);
-    insert_table(TableSize);
-    insert_image(ImageNode);
-    insert_reference(ReferenceNode);
-  }
-  record CommandInput {
-    target: element_ref<editor>;
-    session_id: Id;
-    incarnation: Id;
-    request_id: Id;
-    expected_sequence: U64;
-    dedup_epoch: U64;
-    command: EditorCommand;
-  }
-  record CommandResult {
-    sequence: U64;
-    changed: bool;
-    dedup_epoch: U64;
-  }
-  union CommandReply {
-    Ok(CommandResult);
-    Error(Problem);
-  }
-  record StateInput {
-    target: element_ref<editor>;
-    session_id: Id;
-  }
-  record EditorState {
-    incarnation: Id;
-    reset_epoch: U64;
-    state: ToolbarState;
-  }
-  union StateReply {
-    Ok(EditorState);
-    Error(Problem);
+    Ready(EditorReady);
+    Changed(EditorChanged);
+    SelectionChanged(EditorSelection);
+    CommandApplied(EditorCommandApplied);
+    Rejected(EditorRejected);
   }
   record LoadInput {}
   record Loaded {
-    document: document;
-    source: doc_text;
+    document: DocDocument;
+    source: text;
   }
-  record ExportInput {
-    document: document;
-    format: Format;
-  }
-  record Exported {
-    text: doc_text;
-  }
-  record Opened {}
-  union ExportReply {
-    Ok(Exported);
-    Error(Problem);
-  }
+
   capability load query(LoadInput) -> Loaded;
-  capability editor view(EditorInput) -> EditorOutput;
-  capability command mutation(CommandInput) -> CommandReply;
-  capability editor_state query(StateInput) -> StateReply;
-  capability export_doc query(ExportInput) -> ExportReply;
-  capability open_link mutation(text) -> Opened;
-  component Toolbar {
-    prop formatting: ToolbarState;
-    event chosen: EditorCommand;
-    prop link_address: text;
-    event link_changed: text;
-    action choose(value: EditorCommand) {
-      emit chosen(value);
-    }
-    view {
-      <div class="toolbar" role="group" aria-label="Document formatting">
-        <button
-          class="tool icon-tool bold"
-          aria-label="Bold"
-          title="Bold"
-          aria-pressed={if any(formatting.marks, mark => text(mark) == "strong") then Pressed::literal("true") else Pressed::literal("false")}
-          on:click={choose(EditorCommand::toggle_strong())}
-        >B</button>
-        <button
-          class="tool icon-tool italic"
-          aria-label="Italic"
-          title="Italic"
-          aria-pressed={if any(formatting.marks, mark => text(mark) == "emphasis") then Pressed::literal("true") else Pressed::literal("false")}
-          on:click={choose(EditorCommand::toggle_emphasis())}
-        >I</button>
-        <button
-          class="tool icon-tool strike"
-          aria-label="Strike"
-          title="Strike"
-          aria-pressed={if any(formatting.marks, mark => text(mark) == "strike") then Pressed::literal("true") else Pressed::literal("false")}
-          on:click={choose(EditorCommand::toggle_strike())}
-        >S</button>
-        <button
-          class="tool icon-tool code"
-          aria-label="Code"
-          title="Code"
-          aria-pressed={if any(formatting.marks, mark => text(mark) == "code") then Pressed::literal("true") else Pressed::literal("false")}
-          on:click={choose(EditorCommand::toggle_code())}
-        >‹/›</button>
-        <button
-          class="tool icon-tool heading"
-          aria-label="Heading"
-          title="Heading"
-          on:click={choose(EditorCommand::heading(Heading { level: Index::literal("2") }))}
-        >H₂</button>
-        <button
-          class="tool icon-tool paragraph"
-          aria-label="Paragraph"
-          title="Paragraph"
-          on:click={choose(EditorCommand::paragraph())}
-        >¶</button>
-        <button
-          class="tool icon-tool bullets"
-          aria-label="Bullets"
-          title="Bullets"
-          on:click={choose(EditorCommand::bullet_list())}
-        >≡</button>
-        <button
-          class="tool icon-tool numbered"
-          aria-label="Numbered"
-          title="Numbered"
-          on:click={choose(EditorCommand::ordered_list())}
-        >1.</button>
-        <button
-          class="tool icon-tool tasks"
-          aria-label="Tasks"
-          title="Tasks"
-          on:click={choose(EditorCommand::task_list())}
-        >☑</button>
-        <button
-          class="tool icon-tool quote"
-          aria-label="Quote"
-          title="Quote"
-          on:click={choose(EditorCommand::blockquote())}
-        >❝</button>
-        <button
-          class="tool table"
-          on:click={choose(EditorCommand::insert_table(TableSize { rows: Index::literal("2"), columns: Index::literal("3") }))}
-        >Table</button>
-        <button class="tool row" on:click={choose(EditorCommand::add_row_after())}>Add row</button>
-        <button class="tool column" on:click={choose(EditorCommand::add_column_after())}>Add column</button>
-        <button class="tool delete-row" on:click={choose(EditorCommand::delete_row())}>Delete row</button>
-        <button class="tool delete-column" on:click={choose(EditorCommand::delete_column())}>Delete column</button>
-        <button class="tool delete-table" on:click={choose(EditorCommand::delete_table())}>Delete table</button>
-        <button
-          class="tool icon-tool undo"
-          aria-label="Undo"
-          title="Undo"
-          disabled={!formatting.can_undo}
-          on:click={choose(EditorCommand::undo())}
-        >↶</button>
-        <button
-          class="tool icon-tool redo"
-          aria-label="Redo"
-          title="Redo"
-          disabled={!formatting.can_redo}
-          on:click={choose(EditorCommand::redo())}
-        >↷</button>
-        <label>Link <input class="link-address" value={link_address} on:input={link_changed(event.value)}>
-        </label>
-        <button
-          class="tool set-link"
-          on:click={choose(EditorCommand::set_link(LinkTarget::External(ExternalLink { href: link_address })))}
-        >Set link</button>
-        <button class="tool remove-link" on:click={choose(EditorCommand::remove_link())}>Remove link</button>
-        <button
-          class="tool insert-reference"
-          on:click={choose(EditorCommand::insert_reference(ReferenceNode { reference_key: "opportunity:demo", label: "Demo reference" }))}
-        >Insert reference</button>
-      </div>
-    }
-  }
+  capability editor view(EditorInput) -> EditorEvent;
+
+  fn empty_doc() -> DocDocument = DocDocument {
+    blocks: [],
+    outline: []
+  };
+
+  fn default_style() -> DocumentStyle = DocumentStyle {
+    root: "doc-root",
+    paragraph: "doc-paragraph",
+    heading: "doc-heading",
+    list: "doc-list",
+    table: "doc-table",
+    cell: "doc-cell",
+    code: "doc-code",
+    image: "doc-image",
+    reference: "doc-reference",
+    selection: ""
+  };
+
+  fn render_block_markdown(block: DocBlock) -> text =
+    if block.kind == "heading" then
+      (if block.level == 1 then "# " else if block.level == 2 then "## " else "### ") + block.text
+    else if block.kind == "blockquote" then
+      "> " + block.text
+    else if block.kind == "code_block" then
+      "```" + block.language + "\n" + block.text + "\n```"
+    else if block.kind == "horizontal_rule" then
+      "---"
+    else if block.kind == "task_list" then
+      join(map(block.items, item => (if item.checked then "- [x] " else "- [ ] ") + item.text), "\n")
+    else if block.kind == "bullet_list" then
+      join(map(block.items, item => "- " + item.text), "\n")
+    else if block.kind == "ordered_list" then
+      join(map(block.items, item => "1. " + item.text), "\n")
+    else
+      block.text;
+
+  fn export_markdown_text(doc: DocDocument) -> text =
+    join(map(doc.blocks, b => render_block_markdown(b)), "\n\n");
+
   actor main {
-    uses load,
-    editor,
-    command,
-    editor_state,
-    export_doc,
-    parse,
-    open_link;
-    ref edit: element_ref<editor>;
-    state formatting: ToolbarState = {
-      marks: [],
-      link_active: false,
-      block_kind: "paragraph",
-      in_table: false,
-      can_undo: false,
-      can_redo: false,
-      sequence: "0",
-      dedup_epoch: "0"
-    };
-    state link_address: text = "https://example.test/notes";
-    action change_link_address(value: text) {
-      set link_address = value;
+    uses load, editor;
+    state current: DocDocument = { blocks: [], outline: [] };
+    state revision: number = 1;
+    state sequence: number = 0;
+    state command: option<DocEditCommand> = null;
+    state command_seq: number = 0;
+    state active_block_id: text = "";
+    state active_block_kind: text = "paragraph";
+    state active_marks: list<text> = [];
+    state can_undo: bool = false;
+    state can_redo: bool = false;
+    state exported: text = "";
+    state status: text = "Loading notebook...";
+
+    resource initial: Loaded = load(LoadInput {}) ready on_loaded;
+
+    action on_loaded(loaded: Loaded) {
+      set current = loaded.document;
+      set revision = revision + 1;
+      set exported = loaded.source;
+      set status = "Ready (" + text(length(loaded.document.blocks)) + " blocks)";
     }
-    state current: option<document_value> = null;
-    state empty: list<document_value> = [];
-    state revision: U64 = "0";
-    state reset_epoch: U64 = "0";
-    state ack_sequence: option<U64> = null;
-    state ack_incarnation: option<Id> = null;
-    state request: U64 = "0";
-    state message: text = "Loading document...";
-    state saved: option<doc_text> = null;
-    state loading: bool = true;
-    derive snapshots: list<document_value> = match (current) {
-      Some(v) => [v];
-      None => empty;
-    };
-    resource initial: Loaded = load(LoadInput {}) when loading ready loaded;
-    action loaded(v: Loaded) {
-      set current = document_value(v.document);
-      set saved = v.source;
-      set message = "Ready to edit";
+
+    action send_cmd(kind: text, level: number, mark: text) {
+      set command_seq = command_seq + 1;
+      set command = DocEditCommand {
+        kind: kind,
+        block_id: active_block_id,
+        index: 0,
+        text: "",
+        level: level,
+        mark: mark,
+        href: "",
+        language: ""
+      };
     }
-    action changed(output: EditorOutput) lifetime actor {
-      match (output.event) {
-        changed(v) => {
-          set current = v.document;
-          set ack_sequence = v.sequence;
-          set ack_incarnation = output.incarnation;
-          set revision = value_or(checked_add(revision, U64::literal("1")), revision);
-          set message = "Draft updated (revision " + text(revision) + ")";
+
+    action on_editor_event(ev: EditorEvent) {
+      match (ev) {
+        Ready(info) => {
+          set status = "Editor ready (" + text(info.blocks) + " blocks, rev " + text(info.revision) + ")";
         }
-        selection(v) => {
-          set formatting = v;
+        Changed(change) => {
+          set current = change.document;
+          set sequence = change.sequence;
+          set status = "Edited (seq " + text(change.sequence) + ")";
         }
-        reference_activated(v) => {
-          set message = "Activated reference: " + v.key;
+        SelectionChanged(sel) => {
+          set active_block_id = sel.block_id;
+          set active_block_kind = sel.block_kind;
+          set active_marks = sel.marks;
+          set can_undo = sel.can_undo;
+          set can_redo = sel.can_redo;
         }
-        rejected(v) => {
-          set message = text(v.reason);
-        }
-        conflict(v) => {
-          set message = "An external update needs your decision";
-        }
-        history_reset(v) => {
-          set message = "Undo history reset for this edit";
-        }
-        ack_rejected(v) => {
-          set message = text(v.reason);
-        }
-        reset(v) => {
-          set message = "Ready to edit";
-        }
-      }
-    }
-    action format(value: EditorCommand) concurrency queue lifetime actor {
-      await settled outcome = editor_state(StateInput {
-        target: edit,
-        session_id: Id::literal("local-draft")
-      });
-      match (outcome) {
-        Returned(state) => {
-          match (state) {
-            Ok(s) => {
-              set request = value_or(checked_add(request, U64::literal("1")), request);
-              let reply = await command(CommandInput {
-                target: edit,
-                session_id: Id::literal("local-draft"),
-                incarnation: s.incarnation,
-                request_id: value_or(Id(text(request)), Id::literal("request")),
-                expected_sequence: s.state.sequence,
-                dedup_epoch: s.state.dedup_epoch,
-                command: value
-              });
-              match (reply) {
-                Ok(v) => {}
-                Error(e) => {
-                  set message = text(e.message);
-                }
-              }
-            }
-            Error(e) => {
-              set message = text(e.message);
-            }
+        CommandApplied(res) => {
+          set sequence = res.sequence;
+          if (res.changed) {
+            set status = "Command #" + text(res.command_seq) + " applied";
           }
         }
-        Failed(e) => {
-          set message = "Cannot inspect the editor";
-        }
-        Unknown(e) => {
-          set message = "Editor state is uncertain";
-        }
-        Cancelled => {}
-      }
-    }
-    action save() concurrency latest lifetime actor {
-      match (current) {
-        Some(v) => {
-          await settled exported = export_doc(ExportInput {
-            document: document_snapshot(v),
-            format: Format::literal("markdown")
-          });
-          match (exported) {
-            Returned(reply) => {
-              match (reply) {
-                Ok(result) => {
-                  set saved = result.text;
-                  set message = "Exported to Markdown (" + text(length(result.text)) + " chars)";
-                }
-                Error(e) => {
-                  set message = text(e.message);
-                }
-              }
-            }
-            Failed(e) => {
-              set message = "Export failed";
-            }
-            Unknown(e) => {
-              set message = "Export uncertain";
-            }
-            Cancelled => {}
-          }
-        }
-        None => {}
-      }
-    }
-    action reload() concurrency latest lifetime actor {
-      match (saved) {
-        Some(source) => {
-          await settled outcome = parse(ParseInput {
-            source: source,
-            format: Format::literal("markdown")
-          });
-          match (outcome) {
-            Returned(result) => {
-              match (result) {
-                Ok(v) => {
-                  set current = document_value(v.document);
-                  set ack_sequence = null;
-                  set ack_incarnation = null;
-                  set reset_epoch = value_or(checked_add(reset_epoch, U64::literal("1")), reset_epoch);
-                  set revision = value_or(checked_add(revision, U64::literal("1")), revision);
-                  set message = "Reloaded saved Markdown";
-                }
-                Error(e) => {
-                  set message = text(e.message);
-                }
-              }
-            }
-            Failed(e) => {
-              set message = "Reload failed";
-            }
-            Unknown(e) => {
-              set message = "Reload uncertain";
-            }
-            Cancelled => {}
-          }
-        }
-        None => {
-          set message = "Export Markdown before reloading";
+        Rejected(rej) => {
+          set status = "Rejected: " + rej.reason;
         }
       }
     }
+
+    action export_now() {
+      set exported = export_markdown_text(current);
+      set status = "Exported Markdown (" + text(length(current.blocks)) + " blocks)";
+    }
+
     view {
-      <div class="editor-root w-theme theme-corollary">
-        <section class="editor-page">
-          <div class="editor-head">
+      <div class="editor-root">
+        <main class="editor-page">
+          <header class="editor-head">
             <div>
               <h1 class="editor-title">Document Editor</h1>
-              <p class="editor-sub">Structured rich-text editor backed by <code>document_editor</code>, <code>document_parse</code>, and <code>document_export</code>. Click inside the document below to edit.</p>
+              <p class="editor-sub">Ordinary typed DocDocument records edited through a policy-bound OP_SYNC_HOST document_editor view adapter.</p>
             </div>
+            <div class="action-group">
+              <button type="button" class="tool" on:click={export_now()}>Export Markdown</button>
+            </div>
+          </header>
+          <div class="toolbar" aria-label="Formatting">
+            <button type="button" class="tool" disabled={!can_undo} on:click={send_cmd("undo", 0, "")}>Undo</button>
+            <button type="button" class="tool" disabled={!can_redo} on:click={send_cmd("redo", 0, "")}>Redo</button>
+            <button type="button" class="tool" on:click={send_cmd("toggle_mark", 0, "strong")}>Bold</button>
+            <button type="button" class="tool" on:click={send_cmd("toggle_mark", 0, "emphasis")}>Italic</button>
+            <button type="button" class="tool" on:click={send_cmd("toggle_mark", 0, "strike")}>Strike</button>
+            <button type="button" class="tool" on:click={send_cmd("toggle_mark", 0, "code")}>Code</button>
+            <button type="button" class="tool" on:click={send_cmd("set_paragraph", 0, "")}>Paragraph</button>
+            <button type="button" class="tool" on:click={send_cmd("set_heading", 2, "")}>Heading 2</button>
+            <button type="button" class="tool" on:click={send_cmd("insert_block", 0, "")}>+ Block</button>
           </div>
-          <Toolbar
-            formatting={formatting}
-            link_address={link_address}
-            on:link_changed={change_link_address(event)}
-            on:chosen={format(event)}
-          ></Toolbar>
-          {#each snapshots as snapshot key "draft"}
+          <p class="status" role="status">{status}</p>
+          <section class="editor-surface">
             <host
               capability="editor"
-              ref={edit}
-              class="editor-surface"
-              aria-label="Document editor"
-              value={EditorInput { session_id: Id::literal("local-draft"), revision: revision, ack_sequence: ack_sequence, ack_incarnation: ack_incarnation, document: snapshot, editable: true, reset_epoch: reset_epoch, images: [], references: [DocumentReference { key: "opportunity:demo", label: "Demo reference", enabled: true }], style: DocumentStyle { root: "doc-root", paragraph: "doc-paragraph", heading: "doc-heading", list: "doc-list", table: "doc-table", cell: "doc-cell", code: "doc-code", image: "doc-image", reference: "doc-reference", selection: "" } }}
-              on:event={changed(event)}
+              value={EditorInput {
+                document: current,
+                revision: revision,
+                editable: true,
+                style: default_style(),
+                command: command,
+                command_seq: command_seq
+              }}
+              on:event={on_editor_event(event)}
+              aria-label="Structured document editor"
             ></host>
-          {/each}
-          <div class="document-actions">
-            <div class="action-group">
-              <button class="tool save" on:click={save()}>Export Markdown</button>
-              <button class="tool reload" on:click={reload()}>Reload exported Markdown</button>
-            </div>
-            <p class="status" role="status">{message}</p>
-          </div>
-        </section>
+          </section>
+          {#if exported != ""}
+            <pre class="markdown-preview">{exported}</pre>
+          {/if}
+        </main>
       </div>
     }
   }

@@ -1,29 +1,44 @@
 module {
-  export record DocumentStyle {
-    root: text;
-    paragraph: text;
-    heading: text;
-    list: text;
-    table: text;
-    cell: text;
-    code: text;
-    image: text;
-    reference: text;
-    selection: text;
+  export record DocMark {
+    kind: text;
+    href: text;
   }
-  export record DocumentImage {
+  export record DocInline {
+    id: text;
+    kind: text;
+    text: text;
+    marks: list<DocMark>;
     key: text;
-    image: asset<image>;
+    alt: text;
   }
-  export record DocumentReference {
-    key: text;
-    label: text;
-    enabled: bool;
+  export record DocListItem {
+    id: text;
+    text: text;
+    checked: bool;
   }
-  export record Heading {
+  export record DocTableRow {
+    header: bool;
+    cells: list<text>;
+  }
+  export record DocBlock {
+    id: text;
+    kind: text;
+    level: number;
+    start: number;
+    language: text;
+    text: text;
+    inlines: list<DocInline>;
+    items: list<DocListItem>;
+    rows: list<DocTableRow>;
+  }
+  export record DocHeading {
     node: text;
     level: number;
     text: text;
+  }
+  export record DocDocument {
+    blocks: list<DocBlock>;
+    outline: list<DocHeading>;
   }
   export record DocumentPosition {
     node: text;
@@ -39,54 +54,119 @@ module {
     range: DocumentRange;
     class: text;
   }
-  export record DocumentScroll {
-    revision: text;
-    node: text;
-    request: text;
-  }
   export record DocumentSelection {
     range: DocumentRange;
     text: option<text>;
-  }
-  export record SelectionProblem {
-    revision: text;
-    reason: text;
-  }
-  export record DocumentRevision {
-    revision: text;
   }
   export record DecorationKey {
     key: text;
     range: DocumentRange;
   }
-  export record ReaderInput {
-    revision: text;
-    decorations: list<Decoration>;
-    scroll: option<DocumentScroll>;
-    document: document;
-    images: list<DocumentImage>;
-    references: list<DocumentReference>;
-    style: DocumentStyle;
-    interactive: bool;
-  }
-  export record ReaderReady {
-    revision: text;
-    nodes: number;
-  }
-  export record ReferenceKey {
-    key: text;
-  }
-  export record LinkHref {
-    href: text;
-  }
-  export union ReaderEvent {
-    SelectionChanged(DocumentSelection);
-    SelectionCleared(DocumentRevision);
-    SelectionRejected(SelectionProblem);
-    DecorationActivated(DecorationKey);
-    Ready(ReaderReady);
-    ReferenceActivated(ReferenceKey);
-    LinkActivated(LinkHref);
-    MediaFailed(ReferenceKey);
+
+  fn block_has_decoration(decorations: list<Decoration>, block_id: text) -> bool =
+    any(decorations, d => d.range.start.node == block_id || d.range.end.node == block_id);
+
+  fn block_is_deletion(decorations: list<Decoration>, block_id: text) -> bool =
+    any(decorations, d => (d.range.start.node == block_id || d.range.end.node == block_id) && d.class == "review-deletion");
+
+  /// Pure `.wodget` read-only document reader over ordinary `DocDocument` records
+  /// (no built-in `Type::Document*` handle or `document_reader_v2` host adapter).
+  export component DocumentReaderView {
+    prop revision: text;
+    prop document: DocDocument;
+    prop decorations: list<Decoration>;
+    prop active_heading: option<text> = null;
+    prop selected_node: text = "";
+    event block_selected: DocumentSelection;
+    event decoration_activated: DecorationKey;
+
+    action select_block(block: DocBlock) {
+      emit block_selected(DocumentSelection {
+        range: DocumentRange {
+          revision: revision,
+          start: DocumentPosition { node: block.id, offset: 0 },
+          end: DocumentPosition { node: block.id, offset: length(block.text) }
+        },
+        text: block.text
+      });
+    }
+
+    action activate_decoration(deco: Decoration) {
+      emit decoration_activated(DecorationKey {
+        key: deco.key,
+        range: deco.range
+      });
+    }
+
+    view {
+      <article class="review-document" aria-label="Plan document">
+        {#each document.blocks as block key block.id}
+          <section
+            class={"review-block"
+              + (if has_value(active_heading) && value_or(active_heading, "") == block.id then " review-heading-active" else "")
+              + (if selected_node != "" && selected_node == block.id then " review-selected" else "")
+              + (if block_is_deletion(decorations, block.id) then " review-deletion" else if block_has_decoration(decorations, block.id) then " review-highlight" else "")}
+          >
+            {#if block.kind == "heading"}
+              {#if block.level == 1}
+                <h1 class="review-heading">{block.text}</h1>
+              {:else}
+                {#if block.level == 2}
+                  <h2 class="review-heading">{block.text}</h2>
+                {:else}
+                  <h3 class="review-heading">{block.text}</h3>
+                {/if}
+              {/if}
+            {:else}
+              {#if block.kind == "blockquote"}
+                <blockquote class="review-paragraph">{block.text}</blockquote>
+              {:else}
+                {#if block.kind == "code_block"}
+                  <pre class="review-code"><code>{block.text}</code></pre>
+                {:else}
+                  {#if block.kind == "bullet_list" || block.kind == "task_list"}
+                    <ul class="review-list">
+                      {#each block.items as item key item.id}
+                        <li>{item.text}</li>
+                      {/each}
+                    </ul>
+                  {:else}
+                    {#if block.kind == "ordered_list"}
+                      <ol class="review-list">
+                        {#each block.items as item key item.id}
+                          <li>{item.text}</li>
+                        {/each}
+                      </ol>
+                    {:else}
+                      {#if block.kind == "horizontal_rule"}
+                        <hr>
+                      {:else}
+                        <p class="review-paragraph">{block.text}</p>
+                      {/if}
+                    {/if}
+                  {/if}
+                {/if}
+              {/if}
+            {/if}
+            <button
+              type="button"
+              class="review-select-block"
+              on:click={select_block(block)}
+            >Select block</button>
+          </section>
+        {/each}
+        {#if length(decorations) > 0}
+          <div class="review-decoration-bar">
+            {#each decorations as deco key deco.key}
+              <button
+                type="button"
+                class={deco.class}
+                on:click={activate_decoration(deco)}
+              >Highlight #{deco.key}</button>
+            {/each}
+          </div>
+        {/if}
+      </article>
+    }
   }
 }

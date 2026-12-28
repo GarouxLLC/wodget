@@ -1,9 +1,6 @@
 //! Linear-memory session orchestrator combining the `Vm` and `VdomEngine`
 //! behind panic-free, bounded byte-slice entry points.
 
-#[cfg(feature = "doc-engine")]
-use std::sync::Arc;
-
 use crate::{
     ir_bin::{
         ERR_BAD_INPUT_LEN, ERR_INVALID_TAG, ERR_JSON_PARSE, ERR_LIMIT_EXCEEDED, ERR_RUNTIME,
@@ -950,47 +947,6 @@ impl Runtime {
         })
     }
 
-    pub fn doc_call_from_input(&mut self, len: usize) -> i32 {
-        self.output.clear();
-        if len > self.input.len() {
-            return ERR_BAD_INPUT_LEN;
-        }
-        let Ok(_raw_json) = std::str::from_utf8(&self.input[..len]) else {
-            return ERR_JSON_PARSE;
-        };
-        let Some(session) = self.session.as_mut() else {
-            return ERR_UNINITIALIZED;
-        };
-        #[cfg(feature = "doc-engine")]
-        {
-            if session.vm.global_revision.checked_add(1).is_none() {
-                session.vdom.set_last_error("COUNTER_OVERFLOW".to_owned());
-                return ERR_RUNTIME;
-            }
-            let expected_actor = session.vm.isolated_actor().map(|a| a as usize);
-            match Arc::make_mut(&mut session.vm.docs)
-                .handle_call_json_for_actor(_raw_json, expected_actor)
-            {
-                Ok(resp) => {
-                    session.vm.bump_global_revision();
-                    if let Some(err) = session.vm.take_last_error() {
-                        session.vdom.set_last_error(err);
-                        return ERR_RUNTIME;
-                    }
-                    self.output = resp.into_bytes();
-                    0
-                }
-                Err(code) => code,
-            }
-        }
-        #[cfg(not(feature = "doc-engine"))]
-        {
-            let _ = session;
-            self.output = br#"{"ok":false,"error":"doc_engine_disabled"}"#.to_vec();
-            0
-        }
-    }
-
     pub fn dispose(&mut self) -> i32 {
         self.output.clear();
         self.load_error = None;
@@ -1055,55 +1011,6 @@ impl Runtime {
             state_commits_total: session.vm.state_commits_total,
         };
         self.output = encode_ssr_frame(&chunks, &effects, telemetry);
-    }
-}
-
-#[cfg(all(test, feature = "doc-engine"))]
-mod tests {
-    use super::*;
-    use crate::ir_bin::{Actor, Program, encode::encode_program};
-
-    #[test]
-    fn doc_call_prechecks_global_revision_before_mutating_docs() {
-        let mut rt = Runtime::new();
-        let prog = Program {
-            actors: vec![Actor {
-                name: "main".into(),
-                reads: vec![],
-                uses: vec![],
-                state: vec![],
-                scope_fields: vec![],
-                derived: vec![],
-                resources: vec![],
-                resource_order: vec![],
-                interactions: vec![],
-                actions: vec![],
-                view: vec![],
-                headless: false,
-                surfaces: vec![],
-            }],
-            ..Program::default()
-        };
-        let wir = encode_program(&prog);
-        let len = rt.set_input_bytes(&wir).unwrap();
-        assert_eq!(rt.load_program_from_input(len), 1);
-        assert_eq!(rt.mount(), 0);
-
-        rt.session.as_mut().unwrap().vm.global_revision = u64::MAX;
-        let req = br#"{"op":"document_parse","actor_idx":0,"source":"Hello","format":"markdown"}"#;
-        let req_len = rt.set_input_bytes(req).unwrap();
-        assert_eq!(rt.doc_call_from_input(req_len), ERR_RUNTIME);
-        assert_eq!(rt.last_error(), Some("COUNTER_OVERFLOW"));
-        assert!(
-            rt.session
-                .as_ref()
-                .unwrap()
-                .vm
-                .docs
-                .get_doc_by_handle(0, 1)
-                .is_none(),
-            "DocEngine must not be mutated when global_revision would overflow"
-        );
     }
 }
 

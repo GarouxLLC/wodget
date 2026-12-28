@@ -211,7 +211,7 @@ pub(crate) fn admit(p: &Program, op: &Operation, b: &Binding) -> Result<(), Diag
     ) -> Option<usize> {
         *work = work.checked_sub(1)?;
         match t {
-            Type::Text | Type::Number | Type::Bool | Type::Document | Type::DocText => Some(0),
+            Type::Text | Type::Number | Type::Bool => Some(0),
             Type::Option(t) | Type::List(t) => height(p, t, cache, work)?
                 .checked_add(1)
                 .filter(|h| *h <= crate::limits::wire_schema_depth()),

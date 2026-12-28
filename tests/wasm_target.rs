@@ -692,24 +692,23 @@ fn dom_shell_tree_shaking_runtime_profile_and_wir_v4_string_table() {
         "expected WIR1 StringTable to shrink crm total per-actor .wir well below v3 (380,758 B), got {crm_total_wir} B"
     );
 
-    // 2. Runtime profile (`core` vs `full` / `needs_doc_engine`).
+    // 2. Unified actor runtime (`runtime_profile == "core"` for all bundles, including plan-review).
     for (name, m) in [
         ("ui-controls", &ui_manifest),
         ("interactive-map", &map_manifest),
         ("crm-board", &board_manifest),
         ("crm", &crm_manifest),
+        ("plan-review", &pr_manifest),
     ] {
-        assert!(
-            !m.needs_doc_engine,
-            "{name}: needs_doc_engine must be false"
-        );
         assert_eq!(
             m.runtime_profile, "core",
             "{name}: runtime_profile must be core"
         );
+        assert_eq!(
+            m.runtime.actor_wasm, "./actor_wasm_runtime.wasm",
+            "{name}: must select unified actor_wasm_runtime.wasm"
+        );
     }
-    assert!(pr_manifest.needs_doc_engine);
-    assert_eq!(pr_manifest.runtime_profile, "full");
 
     // 3. Tree-shaking assertions on emitted `dom-shell.mjs`.
     let full_shell = wodget::wasm::dom_shell::emit_all();
@@ -719,15 +718,10 @@ fn dom_shell_tree_shaking_runtime_profile_and_wir_v4_string_table() {
         ui_shell.len(),
         full_shell.len()
     );
-    assert!(
-        ui_shell.len() * 100 < pr_shell.len() * 55,
-        "ui-controls dom-shell.mjs ({} B) should be <55% of plan-review ({} B)",
-        ui_shell.len(),
-        pr_shell.len()
-    );
     for omitted in [
         "document_editor",
         "document_reader",
+        "actor_doc_call",
         "canvas_points",
         "lab-drag-overlay",
         "history_watch",
@@ -755,8 +749,9 @@ fn dom_shell_tree_shaking_runtime_profile_and_wir_v4_string_table() {
     assert!(!crm_shell.contains("document_editor"));
     assert!(!crm_shell.contains("canvas_points"));
 
-    assert!(pr_manifest.dom_shell_features.has_documents);
-    assert!(pr_shell.contains("document_reader_v2"));
+    assert!(!pr_manifest.dom_shell_features.has_document_editor);
+    assert!(!pr_shell.contains("document_reader"));
+    assert!(!pr_shell.contains("document_editor"));
     assert!(!pr_shell.contains("canvas_points"));
     assert!(!pr_shell.contains("lab-drag-overlay"));
 
@@ -4161,23 +4156,15 @@ app "Pass3 Finding3 Actor Scoped Links" {
         vec!["go_page".to_owned(), "open_docs".to_owned()]
     );
 
-    // Inspect full dom-shell.mjs document link policy & resolution wiring.
+    // Inspect full dom-shell.mjs actor-scoped external link isolation wiring (native `external:*`
+    // in `services.rs` — zero built-in `document_reader` / `buildLinkPolicy` / `actor_doc_call`).
     let full_shell = strip_js_comments(&dom_shell::emit_all_unminified());
     assert!(full_shell.contains("function actorAllowedHostOps(actorIdx)"));
-    assert!(full_shell.contains("function buildLinkPolicy(actorIdx)"));
-    assert!(full_shell.contains("const allowedOps = actorAllowedHostOps(actorIdx);"));
-    assert!(full_shell.contains("function resolveDocumentLink(target, actorIdx)"));
-    assert!(full_shell.contains("link_policy: buildLinkPolicy(actorIdx)"));
-    assert!(full_shell.contains("resolveDocumentLink(mark.value, actorIdx)"));
-    assert!(full_shell.contains("link_policy: buildLinkPolicy(ef.actor)"));
-    assert!(
-        !full_shell.contains("buildLinkPolicy()"),
-        "all buildLinkPolicy callers must pass explicit actorIdx"
-    );
-    assert!(
-        !full_shell.contains("resolveDocumentLink(mark.value)"),
-        "all resolveDocumentLink callers must pass explicit actorIdx"
-    );
+    assert!(full_shell.contains("const actorOps = actorAllowedHostOps(actorIdx);"));
+    assert!(full_shell.contains("const actorOps = actorAllowedHostOps(nodeActorIdx(el));"));
+    assert!(!full_shell.contains("buildLinkPolicy"));
+    assert!(!full_shell.contains("resolveDocumentLink"));
+    assert!(!full_shell.contains("actor_doc_call"));
 }
 
 #[test]
@@ -8441,7 +8428,7 @@ document.documentElement.dataset.ready = 'true';
 }
 
 #[test]
-#[ignore = "requires real Chromium and built actor_wasm_runtime.wasm + actor_wasm_runtime_core.wasm + fetch_broker_wasm.wasm + gateway_capability_wasm.wasm"]
+#[ignore = "requires real Chromium and built actor_wasm_runtime.wasm + fetch_broker_wasm.wasm + gateway_capability_wasm.wasm"]
 fn real_chromium_remediation_all_ten_findings_live_in_browser() {
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let actor_wasm_path = locate_or_build_wasm(
@@ -8449,12 +8436,6 @@ fn real_chromium_remediation_all_ten_findings_live_in_browser() {
         "WODGET_ACTOR_WASM",
         "crates/actor-wasm-runtime",
         "actor_wasm_runtime.wasm",
-    );
-    let actor_core_wasm_path = actor_wasm_path.with_file_name("actor_wasm_runtime_core.wasm");
-    assert!(
-        actor_core_wasm_path.is_file(),
-        "missing built actor_wasm_runtime_core.wasm at {}",
-        actor_core_wasm_path.display()
     );
     let broker_wasm_path = locate_or_build_wasm(
         &repo_root,
@@ -8470,7 +8451,6 @@ fn real_chromium_remediation_all_ten_findings_live_in_browser() {
     );
 
     let actor_wasm = fs::read(&actor_wasm_path).unwrap();
-    let actor_core_wasm = fs::read(&actor_core_wasm_path).unwrap();
     let broker_wasm = fs::read(&broker_wasm_path).unwrap();
     let cap_wasm = fs::read(&cap_wasm_path).unwrap();
     let cap_digest = sha256_hex(&cap_wasm);
@@ -9415,11 +9395,6 @@ app "Neutral Subpath App" {
     }))
     .unwrap();
     let runtime_stage = unique_temp_dir("rem-runtimes");
-    fs::write(
-        runtime_stage.join("actor_wasm_runtime_core.wasm"),
-        &actor_core_wasm,
-    )
-    .unwrap();
     fs::write(runtime_stage.join("actor_wasm_runtime.wasm"), &actor_wasm).unwrap();
     fs::write(runtime_stage.join("fetch_broker_wasm.wasm"), &broker_wasm).unwrap();
 
@@ -9444,7 +9419,7 @@ app "Neutral Subpath App" {
     .expect("compile neutral subpath bundle");
     assert_eq!(
         neutral_bundle.manifest.runtime.actor_wasm,
-        "./actor_wasm_runtime_core.wasm"
+        "./actor_wasm_runtime.wasm"
     );
     let neutral_origin_id = neutral_bundle
         .manifest
@@ -12195,87 +12170,36 @@ app "Served Standalone WASM" {
     // ------------------------------------------------------------------------
     // Bundle E (Pass 3 #3): Actor-scoped document link isolation!
     // `actor_a` has NO `external_open` grant; `actor_b` has `open_beta` for
-    // `beta.example.test`. Both render the SAME document containing a link to
+    // `beta.example.test`. Both render the SAME document record containing a link to
     // `https://beta.example.test/secret`. Only `actor_b` may render/open it!
     // ------------------------------------------------------------------------
     let doc_iso_source = r#"
 app "Actor Scoped Doc Links" {
   layout main;
   record Empty {}
-  record SharedDoc { id: text; document: document; }
-  record DocStyle {
-    root: text; paragraph: text; heading: text; list: text; table: text;
-    cell: text; code: text; image: text; reference: text; selection: text;
-  }
-  record DocImg { key: text; image: asset<image>; }
-  record DocRef { key: text; label: text; enabled: bool; }
-  record ReaderIn {
-    document: document;
-    images: list<DocImg>;
-    references: list<DocRef>;
-    style: DocStyle;
-    interactive: bool;
-  }
-  record ReadyEvt { nodes: number; }
-  record KeyEvt { key: text; }
-  record LinkEvt { href: text; }
-  union ReaderEv {
-    Ready(ReadyEvt);
-    ReferenceActivated(KeyEvt);
-    LinkActivated(LinkEvt);
-    MediaFailed(KeyEvt);
-  }
+  record SharedDoc { id: text; label: text; href: text; }
   capability fetch_doc query(Empty) -> list<SharedDoc>;
-  capability doc_view view(ReaderIn) -> ReaderEv;
   capability open_beta mutation(text) -> Empty;
 
   actor actor_a {
-    uses fetch_doc, doc_view;
+    uses fetch_doc;
     resource doc: list<SharedDoc> = fetch_doc(Empty {});
-    action on_reader(ev: ReaderEv) {
-      match (ev) {
-        Ready(_) => {}
-        ReferenceActivated(_) => {}
-        LinkActivated(_) => {}
-        MediaFailed(_) => {}
-      }
-    }
     view {
       <section class="doc-actor-a">
         {#each value_or(doc.data, []) as item key item.id}
-          <host class="reader-a" capability="doc_view" value={ReaderIn {
-            document: item.document,
-            images: [],
-            references: [],
-            style: DocStyle { root: "r", paragraph: "p", heading: "h", list: "l", table: "t", cell: "c", code: "k", image: "i", reference: "f", selection: "s" },
-            interactive: true
-          }} on:event={on_reader(event)}></host>
+          <div class="reader-a"><p><span>{item.label}</span></p></div>
         {/each}
       </section>
     }
   }
 
   actor actor_b {
-    uses fetch_doc, doc_view, open_beta;
+    uses fetch_doc, open_beta;
     resource doc: list<SharedDoc> = fetch_doc(Empty {});
-    action on_reader(ev: ReaderEv) {
-      match (ev) {
-        Ready(_) => {}
-        ReferenceActivated(_) => {}
-        LinkActivated(_) => {}
-        MediaFailed(_) => {}
-      }
-    }
     view {
       <section class="doc-actor-b">
         {#each value_or(doc.data, []) as item key item.id}
-          <host class="reader-b" capability="doc_view" value={ReaderIn {
-            document: item.document,
-            images: [],
-            references: [],
-            style: DocStyle { root: "r", paragraph: "p", heading: "h", list: "l", table: "t", cell: "c", code: "k", image: "i", reference: "f", selection: "s" },
-            interactive: true
-          }} on:event={on_reader(event)}></host>
+          <div class="reader-b"><p><a external:open_beta={item.href}>{item.label}</a></p></div>
         {/each}
       </section>
     }
@@ -12289,45 +12213,19 @@ app "Actor Scoped Doc Links" {
   "capabilities": {},
   "records": {
     "Empty": {},
-    "SharedDoc": { "id": "text", "document": "document" },
-    "DocStyle": {
-      "root": "text", "paragraph": "text", "heading": "text", "list": "text", "table": "text",
-      "cell": "text", "code": "text", "image": "text", "reference": "text", "selection": "text"
-    },
-    "DocImg": { "key": "text", "image": { "asset": "image" } },
-    "DocRef": { "key": "text", "label": "text", "enabled": "bool" },
-    "ReaderIn": {
-      "document": "document",
-      "images": { "list": { "record": "DocImg" } },
-      "references": { "list": { "record": "DocRef" } },
-      "style": { "record": "DocStyle" },
-      "interactive": "bool"
-    },
-    "ReadyEvt": { "nodes": "number" },
-    "KeyEvt": { "key": "text" },
-    "LinkEvt": { "href": "text" }
-  },
-  "unions": {
-    "ReaderEv": {
-      "Ready": { "record": "ReadyEvt" },
-      "ReferenceActivated": { "record": "KeyEvt" },
-      "LinkActivated": { "record": "LinkEvt" },
-      "MediaFailed": { "record": "KeyEvt" }
-    }
+    "SharedDoc": { "id": "text", "label": "text", "href": "text" }
   },
   "providers": {
     "fetch_doc": { "transport": "json", "path": "/api/rem/shared-doc" },
-    "doc_view": { "transport": "host", "adapter": "document_reader" },
     "open_beta": { "transport": "host", "adapter": "external_open", "configuration": { "hosts": ["beta.example.test"] } }
   },
   "operations": {
     "fetch_doc": { "kind": "query", "input": { "record": "Empty" }, "output": { "list": { "record": "SharedDoc" } }, "binding": "fetch_doc" },
-    "doc_view": { "kind": "view", "input": { "record": "ReaderIn" }, "output": { "record": "ReaderEv" }, "binding": "doc_view" },
     "open_beta": { "kind": "mutation", "input": "text", "output": { "record": "Empty" }, "binding": "open_beta" }
   },
   "actors": {
-    "actor_a": { "reads": [], "uses": ["fetch_doc", "doc_view"] },
-    "actor_b": { "reads": [], "uses": ["fetch_doc", "doc_view", "open_beta"] }
+    "actor_a": { "reads": [], "uses": ["fetch_doc"] },
+    "actor_b": { "reads": [], "uses": ["fetch_doc", "open_beta"] }
   }
 }"#,
     )
@@ -13122,7 +13020,7 @@ async function runPass5LiveChecks() {{
     const h = await mountP5Budget(host, {{
       config: manifestOverride || '/p5-budget/manifest.json',
       wir: '/p5-budget/app.wir',
-      actorWasm: '/p5-budget/actor_wasm_runtime_core.wasm',
+      actorWasm: '/p5-budget/actor_wasm_runtime.wasm',
       brokerWasm: '/p5-budget/fetch_broker_wasm.wasm',
       transport: {{
         fetch: async (url, init) => {{
@@ -13472,7 +13370,7 @@ async function runPass6LiveChecks() {{
   const mountJsProfile = (config) => mountP6Js(jHost, {{
     config,
     wir: config.replace('manifest.json', 'app.wir'),
-    actorWasm: '/runtime/actor_wasm_runtime_core.wasm',
+    actorWasm: '/runtime/actor_wasm_runtime.wasm',
     brokerWasm: '/runtime/fetch_broker_wasm.wasm',
     transport: {{
       fetch: async (url, init) => {{
@@ -13549,7 +13447,7 @@ async function runPass6LiveChecks() {{
   try {{
     const unexpected = await mountP6Js(jHost, {{
       config: '/p6-js/manifest.json', wir: '/complete-js/app.wir',
-      actorWasm: '/runtime/actor_wasm_runtime_core.wasm', brokerWasm: '/runtime/fetch_broker_wasm.wasm',
+      actorWasm: '/runtime/actor_wasm_runtime.wasm', brokerWasm: '/runtime/fetch_broker_wasm.wasm',
     }});
     unexpected.unmount();
   }} catch (e) {{
@@ -13559,7 +13457,7 @@ async function runPass6LiveChecks() {{
   try {{
     const trunc = await mountP6Js(jHost, {{
       config: '/p6-js/manifest.json', wir: new Uint8Array([0x57, 0x49, 0x52, 0x31, 6, 0, 0, 0]),
-      actorWasm: '/runtime/actor_wasm_runtime_core.wasm', brokerWasm: '/runtime/fetch_broker_wasm.wasm',
+      actorWasm: '/runtime/actor_wasm_runtime.wasm', brokerWasm: '/runtime/fetch_broker_wasm.wasm',
     }});
     trunc.unmount();
   }} catch (e) {{
@@ -13583,7 +13481,7 @@ async function runPass6LiveChecks() {{
   const wH = await mountP6Wire(wHost, {{
     config: '/p6-wire/manifest.json',
     wir: '/p6-wire/app.wir',
-    actorWasm: '/runtime/actor_wasm_runtime_core.wasm',
+    actorWasm: '/runtime/actor_wasm_runtime.wasm',
     brokerWasm: '/runtime/fetch_broker_wasm.wasm',
     transport: {{
       fetch: async (url, init) => {{
@@ -13863,7 +13761,7 @@ async function runPass7LiveChecks() {{
   const lwH = await mountP7WireLong(lwHost, {{
     config: '/p7-wire-long/manifest.json',
     wir: '/p7-wire-long/app.wir',
-    actorWasm: '/runtime/actor_wasm_runtime_core.wasm',
+    actorWasm: '/runtime/actor_wasm_runtime.wasm',
     brokerWasm: '/runtime/fetch_broker_wasm.wasm',
     transport: {{
       fetch: async (url, init) => {{
@@ -14154,8 +14052,8 @@ document.documentElement.dataset.ready = 'true';
         ),
     );
     static_files.insert(
-        "/nested/sub/app/actor_wasm_runtime_core.wasm".to_owned(),
-        ("application/wasm", actor_core_wasm.clone()),
+        "/nested/sub/app/actor_wasm_runtime.wasm".to_owned(),
+        ("application/wasm", actor_wasm.clone()),
     );
     static_files.insert(
         "/nested/sub/app/fetch_broker_wasm.wasm".to_owned(),
@@ -14211,8 +14109,8 @@ document.documentElement.dataset.ready = 'true';
         ),
     );
     static_files.insert(
-        "/stream-p4/actor_wasm_runtime_core.wasm".to_owned(),
-        ("application/wasm", actor_core_wasm.clone()),
+        "/stream-p4/actor_wasm_runtime.wasm".to_owned(),
+        ("application/wasm", actor_wasm.clone()),
     );
     static_files.insert(
         "/stream-p4/fetch_broker_wasm.wasm".to_owned(),
@@ -14234,8 +14132,8 @@ document.documentElement.dataset.ready = 'true';
         ),
     );
     static_files.insert(
-        "/p5-budget/actor_wasm_runtime_core.wasm".to_owned(),
-        ("application/wasm", actor_core_wasm.clone()),
+        "/p5-budget/actor_wasm_runtime.wasm".to_owned(),
+        ("application/wasm", actor_wasm.clone()),
     );
     static_files.insert(
         "/p5-budget/fetch_broker_wasm.wasm".to_owned(),
@@ -14257,8 +14155,8 @@ document.documentElement.dataset.ready = 'true';
         ),
     );
     static_files.insert(
-        "/p5-stream/actor_wasm_runtime_core.wasm".to_owned(),
-        ("application/wasm", actor_core_wasm.clone()),
+        "/p5-stream/actor_wasm_runtime.wasm".to_owned(),
+        ("application/wasm", actor_wasm.clone()),
     );
     static_files.insert(
         "/p5-stream/fetch_broker_wasm.wasm".to_owned(),
@@ -14280,8 +14178,8 @@ document.documentElement.dataset.ready = 'true';
         ),
     );
     static_files.insert(
-        "/p5-early-eof/actor_wasm_runtime_core.wasm".to_owned(),
-        ("application/wasm", actor_core_wasm.clone()),
+        "/p5-early-eof/actor_wasm_runtime.wasm".to_owned(),
+        ("application/wasm", actor_wasm.clone()),
     );
     static_files.insert(
         "/p5-early-eof/fetch_broker_wasm.wasm".to_owned(),
@@ -14307,8 +14205,8 @@ document.documentElement.dataset.ready = 'true';
         ),
     );
     static_files.insert(
-        "/p5-strict-err/actor_wasm_runtime_core.wasm".to_owned(),
-        ("application/wasm", actor_core_wasm.clone()),
+        "/p5-strict-err/actor_wasm_runtime.wasm".to_owned(),
+        ("application/wasm", actor_wasm.clone()),
     );
     static_files.insert(
         "/p5-strict-err/fetch_broker_wasm.wasm".to_owned(),
@@ -14338,8 +14236,8 @@ document.documentElement.dataset.ready = 'true';
         ),
     );
     static_files.insert(
-        "/p6-stream/actor_wasm_runtime_core.wasm".to_owned(),
-        ("application/wasm", actor_core_wasm.clone()),
+        "/p6-stream/actor_wasm_runtime.wasm".to_owned(),
+        ("application/wasm", actor_wasm.clone()),
     );
     static_files.insert(
         "/p6-stream/fetch_broker_wasm.wasm".to_owned(),
@@ -14377,8 +14275,8 @@ document.documentElement.dataset.ready = 'true';
         ),
     );
     static_files.insert(
-        "/p6-js/actor_wasm_runtime_core.wasm".to_owned(),
-        ("application/wasm", actor_core_wasm.clone()),
+        "/p6-js/actor_wasm_runtime.wasm".to_owned(),
+        ("application/wasm", actor_wasm.clone()),
     );
     static_files.insert(
         "/p6-js/fetch_broker_wasm.wasm".to_owned(),
@@ -14400,8 +14298,8 @@ document.documentElement.dataset.ready = 'true';
         ),
     );
     static_files.insert(
-        "/runtime/actor_wasm_runtime_core.wasm".to_owned(),
-        ("application/wasm", actor_core_wasm.clone()),
+        "/runtime/actor_wasm_runtime.wasm".to_owned(),
+        ("application/wasm", actor_wasm.clone()),
     );
     insert_wir(&mut static_files, "/p6-v2", &p6_v2_bundle);
     static_files.insert(
@@ -14419,8 +14317,8 @@ document.documentElement.dataset.ready = 'true';
         ),
     );
     static_files.insert(
-        "/p6-v2/actor_wasm_runtime_core.wasm".to_owned(),
-        ("application/wasm", actor_core_wasm.clone()),
+        "/p6-v2/actor_wasm_runtime.wasm".to_owned(),
+        ("application/wasm", actor_wasm.clone()),
     );
     static_files.insert(
         "/p6-v2/fetch_broker_wasm.wasm".to_owned(),
@@ -14442,8 +14340,8 @@ document.documentElement.dataset.ready = 'true';
         ),
     );
     static_files.insert(
-        "/p7-wasm-stream/actor_wasm_runtime_core.wasm".to_owned(),
-        ("application/wasm", actor_core_wasm.clone()),
+        "/p7-wasm-stream/actor_wasm_runtime.wasm".to_owned(),
+        ("application/wasm", actor_wasm.clone()),
     );
     static_files.insert(
         "/p7-wasm-stream/fetch_broker_wasm.wasm".to_owned(),
@@ -14469,8 +14367,8 @@ document.documentElement.dataset.ready = 'true';
         ),
     );
     static_files.insert(
-        "/p7-js-stream/actor_wasm_runtime_core.wasm".to_owned(),
-        ("application/wasm", actor_core_wasm.clone()),
+        "/p7-js-stream/actor_wasm_runtime.wasm".to_owned(),
+        ("application/wasm", actor_wasm.clone()),
     );
     static_files.insert(
         "/p7-js-stream/fetch_broker_wasm.wasm".to_owned(),
@@ -14511,8 +14409,8 @@ document.documentElement.dataset.ready = 'true';
         ),
     );
     static_files.insert(
-        "/p8-stream-query/actor_wasm_runtime_core.wasm".to_owned(),
-        ("application/wasm", actor_core_wasm.clone()),
+        "/p8-stream-query/actor_wasm_runtime.wasm".to_owned(),
+        ("application/wasm", actor_wasm.clone()),
     );
     static_files.insert(
         "/p8-stream-query/fetch_broker_wasm.wasm".to_owned(),
@@ -14542,8 +14440,8 @@ document.documentElement.dataset.ready = 'true';
         ),
     );
     static_files.insert(
-        "/p8-path-cap/actor_wasm_runtime_core.wasm".to_owned(),
-        ("application/wasm", actor_core_wasm.clone()),
+        "/p8-path-cap/actor_wasm_runtime.wasm".to_owned(),
+        ("application/wasm", actor_wasm.clone()),
     );
     static_files.insert(
         "/p8-path-cap/fetch_broker_wasm.wasm".to_owned(),
@@ -14818,30 +14716,8 @@ document.documentElement.dataset.ready = 'true';
                         if method == "POST" && path == "/api/rem/shared-doc" {
                             let doc_payload = serde_json::to_vec(&json!([{
                                 "id": "shared-1",
-                                "document": {
-                                    "version": 1,
-                                    "root": "n0",
-                                    "nodes": [
-                                        { "id": "n0", "content": { "tag": "document", "value": { "children": ["n1"] } } },
-                                        { "id": "n1", "content": { "tag": "paragraph", "value": { "children": ["n2"] } } },
-                                        {
-                                            "id": "n2",
-                                            "content": {
-                                                "tag": "text",
-                                                "value": {
-                                                    "text": "Beta Link",
-                                                    "marks": [{
-                                                        "tag": "link",
-                                                        "value": {
-                                                            "tag": "External",
-                                                            "value": { "href": "https://beta.example.test/secret" }
-                                                        }
-                                                    }]
-                                                }
-                                            }
-                                        }
-                                    ]
-                                }
+                                "label": "Beta Link",
+                                "href": "https://beta.example.test/secret"
                             }]))
                             .unwrap();
                             write_http(&mut stream, 200, "application/json", &doc_payload);

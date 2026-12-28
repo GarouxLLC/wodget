@@ -1,54 +1,34 @@
-//! Closed editor ABI admission. Nominal record names remain author-selected;
-//! fields, enum members, scalar domains and actor-local boundaries are exact.
+//! Policy-bound Tier 2 `document_editor` host `view` adapter admission over
+//! ordinary closed Wodget records (zero `Type::Document*` handles or built-in
+//! `doc_engine` services).
 use crate::{
     Diagnostic,
     ast::*,
     providers::{Binding, Transport},
-    values::Scalar,
 };
 use serde_json::{Value, json};
+
+pub(crate) const PARTS: &[&str] = &[
+    "root",
+    "paragraph",
+    "heading",
+    "list",
+    "table",
+    "cell",
+    "code",
+    "image",
+    "reference",
+    "selection",
+];
 
 pub(crate) fn registered(binding: &Binding, kind: OperationKind) -> bool {
     binding.transport == Transport::Host
         && binding.path.is_empty()
         && binding.configuration.is_none()
-        && matches!(
-            (binding.adapter.as_deref(), kind),
-            (Some("document_editor"), OperationKind::View)
-                | (Some("editor_command"), OperationKind::Mutation)
-                | (Some("editor_state"), OperationKind::Query)
-        )
+        && binding.adapter.as_deref() == Some("document_editor")
+        && kind == OperationKind::View
 }
-fn scalar(p: &Program, ty: &Type, name: &str) -> bool {
-    let Type::Record(n) = ty else { return false };
-    match (name, p.scalars.get(n)) {
-        (
-            "id",
-            Some(Scalar::Text {
-                max_utf8_bytes,
-                max_utf16_units,
-            }),
-        ) => {
-            *max_utf8_bytes == crate::limits::editor_id_bytes()
-                && max_utf16_units.is_none_or(|n| n >= crate::limits::editor_id_bytes())
-        }
-        (
-            "u64",
-            Some(Scalar::Integer {
-                bits: 64,
-                signed: false,
-            }),
-        ) => true,
-        (
-            "index",
-            Some(Scalar::Integer {
-                bits: 32,
-                signed: false,
-            }),
-        ) => true,
-        _ => false,
-    }
-}
+
 fn shape(p: &Program, ty: &Type, expected: &Value, work: &mut usize, depth: usize) -> bool {
     *work += 1;
     if *work > crate::limits::editor_schema_work() || depth > crate::limits::editor_schema_depth() {
@@ -57,27 +37,16 @@ fn shape(p: &Program, ty: &Type, expected: &Value, work: &mut usize, depth: usiz
     if let Some(name) = expected.as_str() {
         return match name {
             "text" => *ty == Type::Text,
+            "number" => *ty == Type::Number,
             "bool" => *ty == Type::Bool,
-            "document_value" => *ty == Type::DocumentValue,
-            "image" => *ty == Type::Asset(crate::assets::bundle::AssetKind::Image),
-            "editor" => *ty == Type::ElementRef(crate::values::references::Kind::Editor),
-            _ => scalar(p, ty, name),
+            _ => false,
         };
     }
     if let Some(e) = expected.get("$list") {
-        return matches!(ty,Type::List(t) if shape(p,t,e,work,depth+1));
+        return matches!(ty, Type::List(t) if shape(p, t, e, work, depth + 1));
     }
     if let Some(e) = expected.get("$option") {
-        return matches!(ty,Type::Option(t) if shape(p,t,e,work,depth+1));
-    }
-    if let Some(e) = expected.get("$enum") {
-        let values = e
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|s| s.as_str().unwrap())
-            .collect::<Vec<_>>();
-        return super::service_contracts::enumeration(p, ty, &values);
+        return matches!(ty, Type::Option(t) if shape(p, t, e, work, depth + 1));
     }
     if let Some(e) = expected.get("$union") {
         let Type::Record(n) = ty else { return false };
@@ -106,108 +75,190 @@ fn shape(p: &Program, ty: &Type, expected: &Value, work: &mut usize, depth: usiz
                 .is_some_and(|t| shape(p, t, e, work, depth + 1))
         })
 }
-fn toolbar() -> Value {
-    json!({"marks":{"$list":{"$enum":["strong","emphasis","strike","code"]}},"link_active":"bool","block_kind":{"$enum":["document","paragraph","heading","blockquote","bullet_list","ordered_list","task_list","list_item","task_item","table","table_row","table_cell","text","hard_break","horizontal_rule","code_block","image","reference"]},"in_table":"bool","can_undo":"bool","can_redo":"bool","sequence":"u64","dedup_epoch":"u64"})
-}
-fn events() -> Value {
-    json!({"session_id":"id","attachment_generation":"u64","incarnation":"id","event":{"$union":{
-        "changed":{"session_id":"id","base_revision":"u64","sequence":"u64","document":"document_value"},
-        "selection":toolbar(),"reference_activated":{"key":"text"},
-        "rejected":{"reason":{"$enum":["schema","limit","stale_command","unsupported_context","paste_rejected","readonly"]}},
-        "conflict":{"incoming_revision":"u64","local_sequence":"u64"},
-        "history_reset":{"reason":{"$enum":["history_budget"]}},
-        "ack_rejected":{"reason":{"$enum":["invalid_ack","ack_expired"]},"latest_sequence":"u64"},
-        "reset":{"reset_epoch":"u64","sequence":"u64","reason":{"$enum":["initial","explicit_reset","session_changed"]}}
-    }}})
-}
-fn commands() -> Value {
-    let link = json!({"$union":{"External":{"href":"text"},"Route":{"name":"text","parameters":{"$list":{"name":"text","value":"text"}}}}});
-    let mut tags = serde_json::Map::new();
-    for name in [
-        "undo",
-        "redo",
-        "toggle_strong",
-        "toggle_emphasis",
-        "toggle_strike",
-        "toggle_code",
-        "paragraph",
-        "bullet_list",
-        "ordered_list",
-        "task_list",
-        "blockquote",
-        "remove_link",
-        "add_row_after",
-        "add_column_after",
-        "delete_row",
-        "delete_column",
-        "delete_table",
-    ] {
-        tags.insert(name.into(), Value::Null);
-    }
-    tags.insert("heading".into(), json!({"level":"index"}));
-    tags.insert("set_link".into(), link);
-    tags.insert(
-        "insert_table".into(),
-        json!({"rows":"index","columns":"index"}),
-    );
-    tags.insert(
-        "insert_image".into(),
-        json!({"resource_key":"text","alt":"text","caption":{"$option":"text"}}),
-    );
-    tags.insert(
-        "insert_reference".into(),
-        json!({"reference_key":"text","label":"text"}),
-    );
-    json!({"$union":tags})
-}
-pub(crate) fn admit(p: &Program, op: &Operation, binding: &Binding) -> Result<Binding, Diagnostic> {
-    let adapter = binding.adapter.as_deref().unwrap_or("");
-    let mut work = 0;
-    let input = match adapter {
-        "document_editor" => {
-            let style: serde_json::Map<String, Value> = super::document_reader::PARTS
-                .iter()
-                .map(|k| ((*k).into(), json!("text")))
-                .collect();
-            json!({"session_id":"id","revision":"u64","ack_sequence":{"$option":"u64"},"ack_incarnation":{"$option":"id"},"document":"document_value","editable":"bool","reset_epoch":"u64","images":{"$list":{"key":"text","image":"image"}},"references":{"$list":{"key":"text","label":"text","enabled":"bool"}},"style":style})
+
+fn doc_document_schema() -> Value {
+    json!({
+        "blocks": {
+            "$list": {
+                "id": "text",
+                "kind": "text",
+                "level": "number",
+                "start": "number",
+                "language": "text",
+                "text": "text",
+                "inlines": {
+                    "$list": {
+                        "id": "text",
+                        "kind": "text",
+                        "text": "text",
+                        "marks": {
+                            "$list": {
+                                "kind": "text",
+                                "href": "text"
+                            }
+                        },
+                        "key": "text",
+                        "alt": "text"
+                    }
+                },
+                "items": {
+                    "$list": {
+                        "id": "text",
+                        "text": "text",
+                        "checked": "bool"
+                    }
+                },
+                "rows": {
+                    "$list": {
+                        "header": "bool",
+                        "cells": { "$list": "text" }
+                    }
+                }
+            }
+        },
+        "outline": {
+            "$list": {
+                "node": "text",
+                "level": "number",
+                "text": "text"
+            }
         }
-        "editor_command" => {
-            json!({"target":"editor","session_id":"id","incarnation":"id","request_id":"id","expected_sequence":"u64","dedup_epoch":"u64","command":commands()})
+    })
+}
+
+fn edit_command_schema() -> Value {
+    json!({
+        "kind": "text",
+        "block_id": "text",
+        "index": "number",
+        "text": "text",
+        "level": "number",
+        "mark": "text",
+        "href": "text",
+        "language": "text"
+    })
+}
+
+fn input_schema() -> Value {
+    let style: serde_json::Map<String, Value> = PARTS
+        .iter()
+        .map(|part| ((*part).to_owned(), Value::String("text".into())))
+        .collect();
+    json!({
+        "document": doc_document_schema(),
+        "revision": "number",
+        "editable": "bool",
+        "style": style,
+        "command": { "$option": edit_command_schema() },
+        "command_seq": "number"
+    })
+}
+
+fn event_schema() -> Value {
+    json!({
+        "$union": {
+            "Ready": {
+                "revision": "number",
+                "blocks": "number"
+            },
+            "Changed": {
+                "revision": "number",
+                "sequence": "number",
+                "document": doc_document_schema()
+            },
+            "SelectionChanged": {
+                "block_id": "text",
+                "block_kind": "text",
+                "marks": { "$list": "text" },
+                "can_undo": "bool",
+                "can_redo": "bool"
+            },
+            "CommandApplied": {
+                "command_seq": "number",
+                "changed": "bool",
+                "sequence": "number"
+            },
+            "Rejected": {
+                "reason": "text"
+            }
         }
-        _ => json!({"target":"editor","session_id":"id"}),
-    };
-    let output = match adapter {
-        "document_editor" => shape(p, &op.output, &events(), &mut work, 0),
-        "editor_command" => super::service_contracts::result(p, &op.output, |t| {
-            shape(
-                p,
-                t,
-                &json!({"sequence":"u64","changed":"bool","dedup_epoch":"u64"}),
-                &mut 0,
-                0,
-            )
-        }),
-        _ => super::service_contracts::result(p, &op.output, |t| {
-            shape(
-                p,
-                t,
-                &json!({"incarnation":"id","reset_epoch":"u64","state":toolbar()}),
-                &mut 0,
-                0,
-            )
-        }),
-    };
-    if !p.native_profile
-        || !registered(binding, op.kind)
-        || !shape(p, &op.input, &input, &mut work, 0)
-        || !output
-    {
+    })
+}
+
+pub(crate) fn admit(p: &Program, op: &Operation, b: &Binding) -> Result<Binding, Diagnostic> {
+    if !registered(b, op.kind) {
         return Err(Diagnostic::new(
-            "HOST_SCHEMA",
-            "editor services require the exact UIX-07 editor ABI without configuration",
-            0,
-            0,
+            "PROVIDER_BINDING",
+            "document_editor requires a host view binding with no configuration",
+            1,
+            1,
         ));
     }
-    Ok(binding.clone())
+    let mut work = 0usize;
+    let ok = shape(p, &op.input, &input_schema(), &mut work, 0)
+        && shape(p, &op.output, &event_schema(), &mut work, 0);
+    if !ok {
+        return Err(Diagnostic::new(
+            "HOST_SCHEMA",
+            "document_editor requires ordinary DocDocument record EditorInput/EditorEvent contract and no configuration",
+            1,
+            1,
+        ));
+    }
+    Ok(b.clone())
 }
+
+/// Lightweight JS view adapter for the legacy web backend (ordinary records,
+/// opaque container, zero `contentStore` / `Type::Document*`).
+pub(crate) const WEB_ADAPTER: &str = r#"
+hostAdapters.document_editor={
+ validate(v){if(!v||typeof v!=='object'||!v.document||!Array.isArray(v.document.blocks))fail('VALUE_REJECTED');},
+ create(root,emit){
+  let live=true,current=null,seq=0,lastCmdSeq=-1;
+  root.setAttribute('role','textbox');root.setAttribute('aria-multiline','true');
+  if(!root.hasAttribute('aria-label'))root.setAttribute('aria-label','Document editor');
+  const cloneDoc=d=>({blocks:(d.blocks||[]).map(b=>({...b,inlines:(b.inlines||[]).map(i=>({...i,marks:(i.marks||[]).map(m=>({...m}))})),items:(b.items||[]).map(it=>({...it})),rows:(b.rows||[]).map(r=>({...r,cells:[...(r.cells||[])]}))})),outline:(d.outline||[]).map(h=>({...h}))});
+  const rebuildOutline=d=>{d.outline=d.blocks.filter(b=>b.kind==='heading').map(b=>({node:b.id,level:b.level||1,text:b.text||''}));return d;};
+  const render=v=>{
+   if(!live||!v||!v.document)return;
+   const st=v.style||{};const wrap=document.createElement('div');if(st.root)wrap.className=st.root;
+   for(const b of v.document.blocks||[]){
+    const tag=b.kind==='heading'?('h'+Math.min(6,Math.max(1,b.level||2))):b.kind==='blockquote'?'blockquote':b.kind==='code_block'?'pre':b.kind==='horizontal_rule'?'hr':b.kind==='table'?'table':(b.kind==='bullet_list'||b.kind==='task_list')?'ul':b.kind==='ordered_list'?'ol':'p';
+    const el=document.createElement(tag);el.dataset.blockId=b.id;
+    const sk=b.kind==='heading'?'heading':b.kind==='paragraph'?'paragraph':b.kind==='table'?'table':b.kind==='code_block'?'code':'list';
+    if(st[sk])el.className=st[sk];
+    if(b.kind==='task_list'||b.kind==='bullet_list'||b.kind==='ordered_list'){
+     if(b.kind==='task_list')el.setAttribute('aria-label','Tasks');
+     (b.items||[]).forEach((it,idx)=>{
+      const li=document.createElement('li');if(st.list)li.className=st.list;
+      if(b.kind==='task_list'){
+       const btn=document.createElement('button');btn.type='button';btn.setAttribute('role','checkbox');btn.setAttribute('aria-checked',String(!!it.checked));btn.textContent=it.checked?'\u2611 ':'\u2610 ';
+       btn.addEventListener('click',()=>{if(!live||!current||!current.editable)return;const next=cloneDoc(current.document);const tb=next.blocks.find(x=>x.id===b.id);if(tb&&tb.items[idx]){tb.items[idx].checked=!tb.items[idx].checked;seq++;emit({tag:'Changed',value:{revision:current.revision,sequence:seq,document:rebuildOutline(next)}});}});
+       li.appendChild(btn);
+      }
+      li.appendChild(document.createTextNode(it.text||''));el.appendChild(li);
+     });
+    }else if(b.kind==='table'){
+     for(const r of b.rows||[]){const tr=document.createElement('tr');for(const c of r.cells||[]){const td=document.createElement(r.header?'th':'td');if(st.cell)td.className=st.cell;td.textContent=c;tr.appendChild(td);}el.appendChild(tr);}
+    }else if(b.kind!=='horizontal_rule'){
+     el.textContent=b.text||'';
+     if(v.editable){el.contentEditable='true';el.addEventListener('input',()=>{if(!live||!current||!current.editable)return;const next=cloneDoc(current.document);const tb=next.blocks.find(x=>x.id===b.id);if(tb){tb.text=el.textContent||'';tb.inlines=[{id:tb.id+'-i1',kind:'text',text:tb.text,marks:[],key:'',alt:''}];seq++;emit({tag:'Changed',value:{revision:current.revision,sequence:seq,document:rebuildOutline(next)}});}});}
+    }
+    wrap.appendChild(el);
+   }
+   root.replaceChildren(wrap);
+  };
+  return {
+   update(v){
+    if(!live||!v)return;const first=!current;current=v;render(v);
+    if(first)queueMicrotask(()=>{if(live)emit({tag:'Ready',value:{revision:v.revision,blocks:(v.document.blocks||[]).length}});});
+    if(v.command&&typeof v.command_seq==='number'&&v.command_seq>lastCmdSeq){
+     lastCmdSeq=v.command_seq;
+     queueMicrotask(()=>{if(live)emit({tag:'CommandApplied',value:{command_seq:v.command_seq,changed:false,sequence:seq}});});
+    }
+   },
+   dispose(){live=false;root.replaceChildren();}
+  };
+ }
+};
+"#;

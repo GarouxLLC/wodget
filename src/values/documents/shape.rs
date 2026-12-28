@@ -21,8 +21,6 @@ impl Planner<'_> {
             return Err("document schema work budget".into());
         }
         Ok(match ty {
-            Type::Document | Type::DocumentValue => (1, 0),
-            Type::DocText => (0, 1),
             Type::List(t) => {
                 let (a, b) = self.slots(t, depth + 1)?;
                 (

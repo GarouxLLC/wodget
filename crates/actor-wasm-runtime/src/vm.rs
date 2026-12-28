@@ -5,8 +5,6 @@
 //! action concurrency policies, resource queries/families/cursors/invalidations,
 //! and emits structured `EffectIntent`s to the host.
 
-#[cfg(feature = "doc-engine")]
-use crate::doc_engine::DocEngine;
 use crate::{
     ir_bin::{
         Action, BinaryOp, CONC_DROP, CONC_LATEST, CONC_QUEUE, CursorOptions, ERR_INVALID_TAG,
@@ -466,8 +464,6 @@ pub struct Vm {
     tx_turn_depth: u32,
     tx_turn_rollback: Option<(u32, usize)>,
     pub last_error: Option<String>,
-    #[cfg(feature = "doc-engine")]
-    pub docs: Arc<DocEngine>,
 }
 
 impl Vm {
@@ -552,8 +548,6 @@ impl Vm {
             tx_turn_depth: 0,
             tx_turn_rollback: None,
             last_error: init_error,
-            #[cfg(feature = "doc-engine")]
-            docs: Arc::new(DocEngine::new()),
         }
     }
 
@@ -1586,9 +1580,6 @@ impl Vm {
                 match v {
                     Value::Text(s) => Ok(Value::Num(s.chars().count() as f64)),
                     Value::List(items) => Ok(Value::Num(items.len() as f64)),
-                    Value::Record(_) if v.is_doc_handle() => Ok(Value::Num(
-                        v.get_field("length").and_then(Value::as_num).unwrap_or(0.0),
-                    )),
                     _ => Ok(Value::Num(0.0)),
                 }
             }
@@ -2748,55 +2739,6 @@ impl Vm {
                 form.set_field("server_issues", Value::list(Vec::new()));
                 recompute_form_dirty(&mut form);
                 Ok(form)
-            }
-            "document_value" => {
-                let mut v = vals.first().cloned().unwrap_or(Value::Null);
-                if v.is_doc_handle() {
-                    v.set_field("$doc_kind", Value::Text("document_value".to_owned()));
-                }
-                Ok(v)
-            }
-            "document_snapshot" => {
-                let mut v = vals.first().cloned().unwrap_or(Value::Null);
-                if v.is_doc_handle() {
-                    v.set_field("$doc_kind", Value::Text("document".to_owned()));
-                }
-                Ok(v)
-            }
-            "document_outline" => {
-                #[cfg(feature = "doc-engine")]
-                {
-                    let doc = vals.first().unwrap_or(&Value::Null);
-                    let doc_owner = self.emitted_actor_idx(actor_idx) as usize;
-                    Ok(self.docs.eval_outline(doc_owner, doc))
-                }
-                #[cfg(not(feature = "doc-engine"))]
-                {
-                    let doc = vals.first().unwrap_or(&Value::Null);
-                    Ok(doc
-                        .get_field("outline")
-                        .cloned()
-                        .unwrap_or_else(|| Value::list(Vec::new())))
-                }
-            }
-            "document_range_valid" => {
-                #[cfg(feature = "doc-engine")]
-                {
-                    let doc = vals.first().unwrap_or(&Value::Null);
-                    let revision = vals.get(1).and_then(Value::as_str).unwrap_or("");
-                    let range = vals.get(2).unwrap_or(&Value::Null);
-                    let doc_owner = self.emitted_actor_idx(actor_idx) as usize;
-                    Ok(Value::Bool(
-                        self.docs.eval_range_valid(doc_owner, doc, revision, range),
-                    ))
-                }
-                #[cfg(not(feature = "doc-engine"))]
-                {
-                    let doc = vals.first().unwrap_or(&Value::Null);
-                    let revision = vals.get(1).and_then(Value::as_str).unwrap_or("");
-                    let range = vals.get(2).unwrap_or(&Value::Null);
-                    Ok(Value::Bool(handle_range_valid(doc, revision, range)))
-                }
             }
             "selection_anchor" => {
                 let target = vals
@@ -5964,8 +5906,6 @@ impl Vm {
     }
 
     pub fn dispose_all(&mut self) {
-        #[cfg(feature = "doc-engine")]
-        Arc::make_mut(&mut self.docs).clear();
         let ids: Vec<u32> = self.pending_effects.keys().copied().collect();
         self.pending_effects.clear();
         for id in ids {
@@ -6487,62 +6427,6 @@ fn assign_nested_with_form(target: &mut Value, path: &[String], val: Value) {
         recompute_form_dirty(target);
     } else {
         set_nested_field(target, path, val);
-    }
-}
-
-#[cfg(not(feature = "doc-engine"))]
-fn handle_range_valid(doc: &Value, revision: &str, range: &Value) -> bool {
-    if revision.is_empty() || range.get_field("revision").and_then(Value::as_str) != Some(revision)
-    {
-        return false;
-    }
-    let (Some(start), Some(end)) = (range.get_field("start"), range.get_field("end")) else {
-        return false;
-    };
-    let (Some(start_node), Some(end_node)) = (
-        start.get_field("node").and_then(Value::as_str),
-        end.get_field("node").and_then(Value::as_str),
-    ) else {
-        return false;
-    };
-    let (Some(start_off), Some(end_off)) = (
-        start.get_field("offset").and_then(Value::as_num),
-        end.get_field("offset").and_then(Value::as_num),
-    ) else {
-        return false;
-    };
-    if start_node.is_empty()
-        || end_node.is_empty()
-        || !start_off.is_finite()
-        || !end_off.is_finite()
-        || start_off < 0.0
-        || end_off < 0.0
-        || start_off.fract() != 0.0
-        || end_off.fract() != 0.0
-    {
-        return false;
-    }
-    if let Some(nodes) = doc.get_field("nodes") {
-        let (Some(sn), Some(en)) = (nodes.get_field(start_node), nodes.get_field(end_node)) else {
-            return false;
-        };
-        let (Some(s_base), Some(s_len), Some(e_base), Some(e_len)) = (
-            sn.get_field("start").and_then(Value::as_num),
-            sn.get_field("length").and_then(Value::as_num),
-            en.get_field("start").and_then(Value::as_num),
-            en.get_field("length").and_then(Value::as_num),
-        ) else {
-            return false;
-        };
-        if start_off > s_len || end_off > e_len {
-            return false;
-        }
-        return s_base + start_off < e_base + end_off;
-    }
-    if start_node == end_node {
-        start_off < end_off
-    } else {
-        true
     }
 }
 

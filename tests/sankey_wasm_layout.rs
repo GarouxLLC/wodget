@@ -695,7 +695,6 @@ fn sankey_wasm_layout_compiles_confined_local_only_zero_app_js_and_zero_ses() {
     assert_eq!(bundle.manifest.value_profile, ValueProfile::Complete);
     assert_eq!(bundle.manifest.wir_version, WIR_STORE_SCHEMA_VERSION);
     assert!(!bundle.manifest.ses_required);
-    assert!(!bundle.manifest.needs_doc_engine);
     assert_eq!(bundle.manifest.runtime_profile, "core");
     let shell_code = strip_js_comments(&bundle.dom_shell_mjs);
     assert!(shell_code.contains("verifyWasmCapability"));
@@ -1466,10 +1465,7 @@ fn real_chromium_sankey_wasm_layout_e2e_and_all_five_security_controls() {
     let actor_wasm_path = locate_wasm(
         &repo_root,
         "WODGET_ACTOR_WASM",
-        &[
-            "crates/actor-wasm-runtime/target/wasm32-wasip1/release/actor_wasm_runtime_core.wasm",
-            "crates/actor-wasm-runtime/target/wasm32-wasip1/release/actor_wasm_runtime.wasm",
-        ],
+        &["crates/actor-wasm-runtime/target/wasm32-wasip1/release/actor_wasm_runtime.wasm"],
     );
     let broker_wasm_path = locate_wasm(
         &repo_root,
@@ -1585,7 +1581,7 @@ const scenarioApiPlan = {{
 const mainHandle = await mount(document.getElementById('app'), {{
   config: '/happy/manifest.json',
   wir: '/happy/app.wir',
-  actorWasm: '/runtime/actor_wasm_runtime_core.wasm',
+  actorWasm: '/runtime/actor_wasm_runtime.wasm',
   brokerWasm: '/runtime/fetch_broker_wasm.wasm',
   capabilities: {{
     'platform.layout.sankey.v1': {{
@@ -1609,7 +1605,7 @@ async function mountScratch(bundlePrefix, layoutCapUrl) {{
   const handle = await mod.mount(el, {{
     config: `${{bundlePrefix}}/manifest.json`,
     wir: `${{bundlePrefix}}/app.wir`,
-    actorWasm: '/runtime/actor_wasm_runtime_core.wasm',
+    actorWasm: '/runtime/actor_wasm_runtime.wasm',
     brokerWasm: '/runtime/fetch_broker_wasm.wasm',
     capabilities: {{
       'platform.layout.sankey.v1': {{
@@ -1756,7 +1752,7 @@ document.documentElement.dataset.ready = 'true';
         );
     }
     static_files.insert(
-        "/runtime/actor_wasm_runtime_core.wasm".to_owned(),
+        "/runtime/actor_wasm_runtime.wasm".to_owned(),
         ("application/wasm", actor_wasm),
     );
     static_files.insert(

@@ -11,8 +11,6 @@ const completeValues=program.valueProfile==='complete';
 const own=(o,k)=>{const d=Object.getOwnPropertyDescriptor(o,k);if(!d||!Object.hasOwn(d,'value'))fail('VALUE_REJECTED');return d.value;};
 function typed(v,t,depth=0,budget={n:0}){
   if(depth>(completeValues?__IFC_LIMIT_complete_value_depth__:__IFC_LIMIT_value_depth__)||(!completeValues&&++budget.n>__IFC_LIMIT_value_nodes__))fail('VALUE_REJECTED');
-  if(t==='document'||t==='document_value'||t==='doc_text'){if(!budget.actor)fail('DOCUMENT_OWNER');return contentCheck(budget.actor,v,t);}
-  if(!t.option&&contentBranded(v))fail('DOCUMENT_TYPE');
   if(t.elementref){if(!budget.actor)fail('REFERENCE_LOCAL_ONLY');const value=referenceType(v,t.elementref);referenceMeta(budget.actor,value,true);return value;}
   // A branded handle must not be accepted structurally as an empty record or
   // patch. Optional wrappers delegate to their concrete inner type below.

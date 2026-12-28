@@ -95,12 +95,10 @@ fn unused_runtime_subsystems_are_omitted_while_used_ones_stay_enabled() {
         "examples/uix-document-editor-policy.json",
         Profile::Uix1,
     );
-    assert!(editor_js.contains("const documentScalarOffset="));
-    assert!(editor_js.contains("const documentDomOffset="));
-    assert!(editor_js.contains("createDocumentEditorDom"));
+    assert!(!editor_js.contains("createDocumentValueStore"));
     assert!(editor_js.contains("hostAdapters.document_editor"));
 
-    let reader_v2_js = {
+    let reader_js = {
         let linked = source_files::load(
             Path::new("examples/document-interaction.wodget"),
             Some(Path::new(".")),
@@ -112,45 +110,24 @@ fn unused_runtime_subsystems_are_omitted_while_used_ones_stay_enabled() {
         let checked = linked.check_profile(&policy, Profile::Uix1).unwrap();
         web::emit(&checked).files.remove("app.js").unwrap()
     };
-    println!("document-interaction app.js bytes: {}", reader_v2_js.len());
-    assert!(reader_v2_js.contains("const documentScalarOffset="));
-    assert!(reader_v2_js.contains("const documentDomOffset="));
-    assert!(reader_v2_js.contains("hostAdapters.document_reader_v2="));
-    assert!(
-        !reader_v2_js.contains("createDocumentEditorDom"),
-        "reader-v2-only bundles must omit editor DOM runtime"
-    );
+    println!("document-interaction app.js bytes: {}", reader_js.len());
+    assert!(!reader_js.contains("hostAdapters.document_reader_v2="));
+    assert!(!reader_js.contains("hostAdapters.document_editor"));
 }
 
 #[test]
-fn combined_reader_v2_and_editor_bundle_retains_both_surfaces_and_shared_offsets() {
-    let mut policy: serde_json::Value =
-        serde_json::from_str(include_str!("../examples/document-interaction-policy.json")).unwrap();
-    policy["actors"]["editor"] = serde_json::json!({"reads": [], "uses": []});
-    let policy: Policy = serde_json::from_value(policy).unwrap();
-    let mut source = include_str!("../examples/document-interaction.wodget").to_owned();
-    let insert_at = source.rfind('}').unwrap();
-    source.insert_str(
-        insert_at,
-        "\n  actor editor {\n    state draft: option<document_value> = null;\n    view { <p>{has_value(draft)}</p> }\n  }\n",
-    );
-    let files = [
-        ("examples/document-interaction.wodget".into(), source),
-        (
-            "libraries/ui/anchored-popover.wodget".into(),
-            include_str!("../libraries/ui/anchored-popover.wodget").into(),
-        ),
-    ]
-    .into_iter()
-    .collect();
-    let linked = wodget::modules::link("examples/document-interaction.wodget", &files).unwrap();
+fn read_only_document_example_emits_without_editor_or_doc_store_runtime() {
+    let linked = source_files::load(
+        Path::new("examples/plan-review/app.wodget"),
+        Some(Path::new(".")),
+    )
+    .unwrap();
+    let policy = Policy::from_json(include_str!("../examples/plan-review/policy.json")).unwrap();
     let checked = wodget::check::check_profile(&linked.program, &policy, Profile::Uix1).unwrap();
     let js = web::emit(&checked).files.remove("app.js").unwrap();
-    assert_eq!(js.matches("const documentScalarOffset=").count(), 1);
-    assert_eq!(js.matches("const documentDomOffset=").count(), 1);
-    assert!(js.contains("hostAdapters.document_reader_v2="));
-    assert!(js.contains("createDocumentEditorDom"));
-    assert!(js.contains("hostAdapters.document_editor"));
+    assert!(!js.contains("hostAdapters.document_reader_v2="));
+    assert!(!js.contains("hostAdapters.document_editor"));
+    assert!(!js.contains("createDocumentValueStore"));
 }
 
 #[test]
@@ -175,9 +152,8 @@ app "Unmounted editor selection anchor" {
     let checked = wodget::check::check_profile(&program, &policy, Profile::Uix1).unwrap();
     let mut emitted = web::emit(&checked);
     let js = emitted.files.remove("app.js").unwrap();
-    assert!(js.contains("\"UIX-07.editor.anchors\""));
+    assert!(js.contains("\"UIX-02.refs.anchors\""));
     assert!(!js.contains("\"UIX-07.editor\""));
-    assert!(js.contains("UIX-07.editor.anchors"));
     assert!(js.contains("selection_anchor"));
     assert!(!js.contains("hostAdapters.document_editor"));
     assert!(!js.contains("createDocumentEditorDom"));

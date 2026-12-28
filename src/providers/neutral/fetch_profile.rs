@@ -148,12 +148,6 @@ fn host_fetch_free(adapter: HostAdapter) -> bool {
     match adapter {
         HostAdapter::SessionInfo | HostAdapter::SessionEnd => false,
         HostAdapter::DocumentEditor
-        | HostAdapter::EditorCommand
-        | HostAdapter::EditorState
-        | HostAdapter::DocumentReader
-        | HostAdapter::DocumentReaderV2
-        | HostAdapter::DocumentParse
-        | HostAdapter::DocumentExport
         | HostAdapter::ClipboardWrite
         | HostAdapter::PrintPage
         | HostAdapter::Focus

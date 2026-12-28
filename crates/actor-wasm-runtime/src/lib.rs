@@ -12,9 +12,6 @@
 
 use std::sync::Mutex;
 
-#[cfg(feature = "doc-engine")]
-#[forbid(unsafe_code)]
-pub mod doc_engine;
 #[forbid(unsafe_code)]
 pub mod ir_bin;
 #[forbid(unsafe_code)]
@@ -46,18 +43,7 @@ pub extern "C" fn actor_abi_version() -> u32 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn actor_capabilities_flags() -> u32 {
-    let base = ir_bin::CAP_NEEDS_WIR
-        | ir_bin::CAP_SSR_HTML
-        | ir_bin::CAP_HYDRATE
-        | ir_bin::CAP_ISOLATED_BIND;
-    #[cfg(feature = "doc-engine")]
-    {
-        base | ir_bin::CAP_DOC_ENGINE
-    }
-    #[cfg(not(feature = "doc-engine"))]
-    {
-        base
-    }
+    ir_bin::CAP_NEEDS_WIR | ir_bin::CAP_SSR_HTML | ir_bin::CAP_HYDRATE | ir_bin::CAP_ISOLATED_BIND
 }
 
 /// Ensures the runtime's linear-memory input buffer holds at least `len` bytes
@@ -235,14 +221,6 @@ pub extern "C" fn actor_cancel(effect_id: u32) -> i32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn actor_stream_complete(effect_id: u32) -> i32 {
     with_runtime(ir_bin::ERR_REENTRANT, |rt| rt.stream_complete(effect_id))
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn actor_doc_call(len: u32) -> i32 {
-    let Ok(len) = usize::try_from(len) else {
-        return ir_bin::ERR_BAD_INPUT_LEN;
-    };
-    with_runtime(ir_bin::ERR_REENTRANT, |rt| rt.doc_call_from_input(len))
 }
 
 #[unsafe(no_mangle)]

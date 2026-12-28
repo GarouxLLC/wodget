@@ -3,7 +3,7 @@ macro_rules! source {
     ($request:literal, $timeout:literal) => { concat!(r#"
 const host={render,setStatus,
  actionAvailable:retryHostEvents,
- operationInput:(a,op,value)=>focusOperation(op)||scrollOperation(op)||editorOperation(op)||contentPlan(op.input).special?typedLocal(a,value,op.input):typed(value,op.input),
+ operationInput:(a,op,value)=>focusOperation(op)||scrollOperation(op)?typedLocal(a,value,op.input):typed(value,op.input),
  request:"#,$request,r#",
  requestTimeout:op=>"#,$timeout,r#"op.provider.transport==='host'&&(op.kind==='stream'||['history_push','history_replace','external_open'].includes(op.provider.adapter))?null:__IFC_LIMIT_request_timeout_ms__,
  rejected:(a,code)=>setStatus(a,'Rejected: '+code),

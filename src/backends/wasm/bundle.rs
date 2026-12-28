@@ -11,13 +11,12 @@ use crate::{
             dom_shell::{self, DomShellFeatures},
             ir_encode,
             manifest::{
-                ActorIsolationMode, ActorModuleRef, ArtifactDigest, DocEngineIndex,
-                MANIFEST_SCHEMA_VERSION, MAX_RELAY_TABLE_LEN, RUNTIME_ABI_VERSION,
-                RUNTIME_CATALOG_SCHEMA_VERSION, RuntimeCatalog, RuntimeCatalogEntry, RuntimeRefs,
-                WasmManifest, build_manifest_checked, compute_required_capabilities,
-                derive_broker_with_neutral, derive_relay_manifest_with_lowered,
-                derive_slice_wir_header, parse_wir_header, validate_relay_manifest_budget,
-                verify_relay_ai06_coverage,
+                ActorIsolationMode, ActorModuleRef, ArtifactDigest, MANIFEST_SCHEMA_VERSION,
+                MAX_RELAY_TABLE_LEN, RUNTIME_ABI_VERSION, RUNTIME_CATALOG_SCHEMA_VERSION,
+                RuntimeCatalog, RuntimeCatalogEntry, RuntimeRefs, WasmManifest,
+                build_manifest_checked, compute_required_capabilities, derive_broker_with_neutral,
+                derive_relay_manifest_with_lowered, derive_slice_wir_header, parse_wir_header,
+                validate_relay_manifest_budget, verify_relay_ai06_coverage,
             },
         },
         web::{ApplicationBase, html, styles::animations},
@@ -150,7 +149,7 @@ const MAX_WASM_MODULE_BYTES: usize = 32 * 1024 * 1024;
 use crate::backends::wasm::manifest::ACTOR_CAP_SSR_HTML;
 #[cfg(any(feature = "wasm-validate", test))]
 use crate::backends::wasm::manifest::{
-    ACTOR_CAP_DOC_ENGINE, ACTOR_CAP_HYDRATE, ACTOR_CAP_ISOLATED_BIND, ACTOR_CAP_NEEDS_WIR,
+    ACTOR_CAP_HYDRATE, ACTOR_CAP_ISOLATED_BIND, ACTOR_CAP_NEEDS_WIR,
 };
 #[cfg(test)]
 const WASM_VALTYPE_I32: u8 = 0x7F;
@@ -200,7 +199,6 @@ struct ParsedWasmModule {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WasmRuntimeRole {
     Actor {
-        needs_doc_engine: bool,
         enable_ssr: bool,
         per_actor_isolation: bool,
     },
@@ -623,7 +621,6 @@ fn validate_parsed_wasm_role(
 
     match role {
         WasmRuntimeRole::Actor {
-            needs_doc_engine,
             enable_ssr,
             per_actor_isolation,
         } => {
@@ -644,12 +641,8 @@ fn validate_parsed_wasm_role(
             let caps = parsed.func_const_i32(caps_idx).ok_or_else(|| {
                 format!("{label}: `actor_capabilities_flags` must return a static i32 constant")
             })?;
-            let required_caps = compute_required_capabilities(
-                true,
-                enable_ssr,
-                needs_doc_engine,
-                per_actor_isolation,
-            );
+            let required_caps =
+                compute_required_capabilities(true, enable_ssr, per_actor_isolation);
             if (caps & ACTOR_CAP_NEEDS_WIR) == 0 {
                 return Err(format!(
                     "{label}: actor runtime flags 0x{caps:x} missing required CAP_NEEDS_WIR (0x{ACTOR_CAP_NEEDS_WIR:x})"
@@ -658,11 +651,6 @@ fn validate_parsed_wasm_role(
             if enable_ssr && (caps & ACTOR_CAP_HYDRATE) == 0 {
                 return Err(format!(
                     "{label}: actor runtime flags 0x{caps:x} missing required CAP_HYDRATE (0x{ACTOR_CAP_HYDRATE:x}) for SSR hydration"
-                ));
-            }
-            if needs_doc_engine && (caps & ACTOR_CAP_DOC_ENGINE) == 0 {
-                return Err(format!(
-                    "{label}: actor runtime flags 0x{caps:x} missing required CAP_DOC_ENGINE (0x{ACTOR_CAP_DOC_ENGINE:x}) for document-engine actor (refusing core-only runtime)"
                 ));
             }
             if per_actor_isolation && (caps & ACTOR_CAP_ISOLATED_BIND) == 0 {
@@ -700,10 +688,6 @@ fn validate_parsed_wasm_role(
                 ] {
                     require_wasm_func_export(parsed, name, params, results, label)?;
                 }
-            }
-
-            if needs_doc_engine {
-                require_wasm_func_export(parsed, "actor_doc_call", P1, R1, label)?;
             }
 
             if enable_ssr {
@@ -3746,20 +3730,17 @@ impl WasmBundle {
         })
     }
 
-    /// Attaches prebuilt actor runtime (`actor_wasm_runtime_core.wasm` for `"core"`
-    /// bundles when available, otherwise `actor_wasm_runtime.wasm`) and
-    /// `fetch_broker_wasm.wasm` from `runtime_dir`, validates full static WASM
-    /// structure, exports, signatures, ABI version, and capability flags for
-    /// every role and profile BEFORE mutating the bundle, fails closed if any
-    /// runtime is missing or incompatible, and updates `manifest.json` digests
-    /// consistently.
+    /// Attaches the unified prebuilt actor runtime (`actor_wasm_runtime.wasm`)
+    /// and `fetch_broker_wasm.wasm` from `runtime_dir`, validates full static
+    /// WASM structure, exports, signatures, ABI version, and capability flags
+    /// for every role and profile BEFORE mutating the bundle, fails closed if
+    /// any runtime is missing or incompatible, and updates `manifest.json`
+    /// digests consistently.
     ///
     /// When `manifest.runtime.actor_modules` is populated (per-actor isolation),
     /// attaches every distinct actor runtime `.wasm` referenced across all actor
-    /// modules (falling back from `actor_wasm_runtime_core.wasm` to
-    /// `actor_wasm_runtime.wasm` for non-document actors if the core binary is
-    /// absent in `runtime_dir`) and stamps the exact 64-hex SHA-256 digest onto
-    /// each [`ActorModuleRef`].
+    /// modules and stamps the exact 64-hex SHA-256 digest onto each
+    /// [`ActorModuleRef`].
     #[cfg(not(feature = "wasm-validate"))]
     pub fn attach_runtime_dir(&mut self, runtime_dir: &Path) -> io::Result<()> {
         Err(io::Error::new(
@@ -3780,7 +3761,6 @@ impl WasmBundle {
 
         let mut next_manifest = self.manifest.clone();
         let mut required_roles: Vec<(String, WasmRuntimeRole)> = Vec::new();
-        let mut dropped_core = false;
 
         let broker_fname = local_runtime_filename(&next_manifest.runtime.broker_wasm)
             .ok_or_else(|| {
@@ -3802,11 +3782,8 @@ impl WasmBundle {
         ));
 
         if let Some(modules) = next_manifest.runtime.actor_modules.as_mut() {
-            let all_core_named = modules
-                .iter()
-                .all(|m| local_runtime_filename(&m.wasm) == Some("actor_wasm_runtime_core.wasm"));
             for mod_ref in modules.iter_mut() {
-                let mut fname = local_runtime_filename(&mod_ref.wasm)
+                let fname = local_runtime_filename(&mod_ref.wasm)
                     .ok_or_else(|| {
                         io::Error::new(
                             io::ErrorKind::InvalidInput,
@@ -3819,98 +3796,39 @@ impl WasmBundle {
                         )
                     })?
                     .to_owned();
-                let actor_needs_doc = mod_ref
-                    .required_capabilities
-                    .map(|caps| (caps & ACTOR_CAP_DOC_ENGINE) != 0)
-                    .unwrap_or_else(|| {
-                        next_manifest.needs_doc_engine
-                            && (fname != "actor_wasm_runtime_core.wasm" || all_core_named)
-                    });
-                if !actor_needs_doc
-                    && fname == "actor_wasm_runtime_core.wasm"
-                    && !runtime_dir.join(&fname).is_file()
-                    && runtime_dir.join("actor_wasm_runtime.wasm").is_file()
-                {
-                    mod_ref.wasm = "./actor_wasm_runtime.wasm".to_owned();
-                    fname = "actor_wasm_runtime.wasm".to_owned();
-                    dropped_core = true;
-                }
                 required_roles.push((
                     fname,
                     WasmRuntimeRole::Actor {
-                        needs_doc_engine: actor_needs_doc,
                         enable_ssr,
                         per_actor_isolation: is_per_actor,
                     },
                 ));
             }
-            if !next_manifest.needs_doc_engine
-                && (next_manifest.runtime.actor_wasm == "./actor_wasm_runtime.wasm"
-                    || next_manifest.runtime.actor_wasm == "./actor_wasm_runtime_core.wasm")
-            {
-                if runtime_dir.join("actor_wasm_runtime_core.wasm").is_file() {
-                    next_manifest.runtime.actor_wasm = "./actor_wasm_runtime_core.wasm".to_owned();
-                    required_roles.push((
-                        "actor_wasm_runtime_core.wasm".to_owned(),
-                        WasmRuntimeRole::Actor {
-                            needs_doc_engine: false,
-                            enable_ssr,
-                            per_actor_isolation: is_per_actor,
-                        },
-                    ));
-                } else {
-                    next_manifest.runtime.actor_wasm = "./actor_wasm_runtime.wasm".to_owned();
-                    required_roles.push((
-                        "actor_wasm_runtime.wasm".to_owned(),
-                        WasmRuntimeRole::Actor {
-                            needs_doc_engine: false,
-                            enable_ssr,
-                            per_actor_isolation: is_per_actor,
-                        },
-                    ));
-                    dropped_core = true;
-                }
-            } else if let Some(fname) = local_runtime_filename(&next_manifest.runtime.actor_wasm) {
+            if let Some(fname) = local_runtime_filename(&next_manifest.runtime.actor_wasm) {
                 required_roles.push((
                     fname.to_owned(),
                     WasmRuntimeRole::Actor {
-                        needs_doc_engine: next_manifest.needs_doc_engine,
                         enable_ssr,
                         per_actor_isolation: is_per_actor,
                     },
                 ));
             }
         } else {
-            let actor_filename = if !next_manifest.needs_doc_engine
-                && (next_manifest.runtime.actor_wasm == "./actor_wasm_runtime.wasm"
-                    || next_manifest.runtime.actor_wasm == "./actor_wasm_runtime_core.wasm")
-            {
-                if runtime_dir.join("actor_wasm_runtime_core.wasm").is_file() {
-                    next_manifest.runtime.actor_wasm = "./actor_wasm_runtime_core.wasm".to_owned();
-                    "actor_wasm_runtime_core.wasm".to_owned()
-                } else {
-                    next_manifest.runtime.actor_wasm = "./actor_wasm_runtime.wasm".to_owned();
-                    dropped_core = true;
-                    "actor_wasm_runtime.wasm".to_owned()
-                }
-            } else {
-                local_runtime_filename(&next_manifest.runtime.actor_wasm)
-                    .ok_or_else(|| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            format!(
-                                "cannot resolve non-local actor runtime `{}` from --runtime-dir {}",
-                                next_manifest.runtime.actor_wasm,
-                                runtime_dir.display()
-                            ),
-                        )
-                    })?
-                    .to_owned()
-            };
+            let actor_filename = local_runtime_filename(&next_manifest.runtime.actor_wasm)
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "cannot resolve non-local actor runtime `{}` from --runtime-dir {}",
+                            next_manifest.runtime.actor_wasm,
+                            runtime_dir.display()
+                        ),
+                    )
+                })?
+                .to_owned();
             required_roles.push((
                 actor_filename,
                 WasmRuntimeRole::Actor {
-                    needs_doc_engine: next_manifest.needs_doc_engine,
                     enable_ssr,
                     per_actor_isolation: is_per_actor,
                 },
@@ -3936,9 +3854,9 @@ impl WasmBundle {
             }
         }
 
-        // Validate distinct runtime binaries concurrently (at most 3-4 distinct
-        // runtimes: broker, core actor, full actor) while caching parsed
-        // structural validation strictly by `(SHA-256, policy_version)`.
+        // Validate distinct runtime binaries concurrently (unified actor + broker)
+        // while caching parsed structural validation strictly by
+        // `(SHA-256, policy_version)`.
         type LoadedWasmEntry = (String, Vec<u8>, String, std::sync::Arc<ParsedWasmModule>);
         let mut loaded: BTreeMap<String, (Vec<u8>, String, std::sync::Arc<ParsedWasmModule>)> =
             BTreeMap::new();
@@ -4000,16 +3918,7 @@ impl WasmBundle {
                 .map_err(|reason| io::Error::new(io::ErrorKind::InvalidData, reason))?;
         }
 
-        if dropped_core && !loaded.contains_key("actor_wasm_runtime_core.wasm") {
-            next_manifest
-                .artifacts
-                .remove("actor_wasm_runtime_core.wasm");
-        }
-
         let mut next_binary_files = self.binary_files.clone();
-        if dropped_core && !loaded.contains_key("actor_wasm_runtime_core.wasm") {
-            next_binary_files.remove("actor_wasm_runtime_core.wasm");
-        }
         let mut digests: BTreeMap<String, String> = BTreeMap::new();
         for (filename, (bytes, sha256, _)) in loaded {
             next_manifest.artifacts.insert(
@@ -4089,8 +3998,7 @@ fn validate_runtime_catalog(catalog: &RuntimeCatalog) -> Result<(), Diagnostic> 
     }
     let mut pins_by_file: BTreeMap<&str, (&str, usize)> = BTreeMap::new();
     for (role, entry) in [
-        ("actor_core", catalog.actor_core.as_ref()),
-        ("actor_full", catalog.actor_full.as_ref()),
+        ("actor", catalog.actor.as_ref()),
         ("broker", catalog.broker.as_ref()),
     ] {
         let Some(entry) = entry else {
@@ -4216,55 +4124,25 @@ fn record_runtime_pin(
 
 fn resolve_actor_runtime_from_catalog<'a>(
     actor_wasm_url: &str,
-    needs_doc: bool,
     catalog: &'a RuntimeCatalog,
     custom_catalog: bool,
 ) -> Result<(String, &'a RuntimeCatalogEntry), Diagnostic> {
     if actor_wasm_url == "./actor_wasm_runtime.wasm" {
-        if !needs_doc {
-            if let Some(core) = catalog.actor_core.as_ref() {
-                return Ok((format!("./{}", core.filename), core));
-            }
-            if let Some(full) = catalog.actor_full.as_ref() {
-                return Ok((format!("./{}", full.filename), full));
-            }
-            return Err(Diagnostic::new(
-                "WASM_RUNTIME_MISSING",
-                "required actor runtime `actor_wasm_runtime_core.wasm` (or compatible `actor_wasm_runtime.wasm`) is missing from runtime_catalog; pass `--runtime-dir=DIR` or supply a complete `runtime_catalog`",
-                0,
-                0,
-            ));
-        }
-        if let Some(full) = catalog.actor_full.as_ref() {
-            return Ok((format!("./{}", full.filename), full));
+        if let Some(actor) = catalog.actor.as_ref() {
+            return Ok((format!("./{}", actor.filename), actor));
         }
         return Err(Diagnostic::new(
             "WASM_RUNTIME_MISSING",
-            "required full actor runtime `actor_wasm_runtime.wasm` (document engine) is missing from runtime_catalog; pass `--runtime-dir=DIR` or supply a complete `runtime_catalog`",
+            "required actor runtime `actor_wasm_runtime.wasm` is missing from runtime_catalog; pass `--runtime-dir=DIR` or supply a complete `runtime_catalog`",
             0,
             0,
         ));
     }
 
-    if let Some(core) = catalog.actor_core.as_ref()
-        && catalog_url_matches_entry(actor_wasm_url, core, custom_catalog)
+    if let Some(actor) = catalog.actor.as_ref()
+        && catalog_url_matches_entry(actor_wasm_url, actor, custom_catalog)
     {
-        if needs_doc {
-            return Err(Diagnostic::new(
-                "WASM_RUNTIME_MISSING",
-                format!(
-                    "actor runtime `{actor_wasm_url}` is core-only and incompatible with document-engine actors; use `actor_wasm_runtime.wasm` via `--runtime-dir=DIR` or `runtime_catalog`"
-                ),
-                0,
-                0,
-            ));
-        }
-        return Ok((actor_wasm_url.to_owned(), core));
-    }
-    if let Some(full) = catalog.actor_full.as_ref()
-        && catalog_url_matches_entry(actor_wasm_url, full, custom_catalog)
-    {
-        return Ok((actor_wasm_url.to_owned(), full));
+        return Ok((actor_wasm_url.to_owned(), actor));
     }
 
     Err(Diagnostic::new(
@@ -4336,13 +4214,9 @@ fn load_runtime_from_dir(
         })?;
         let sha256 = digest(&bytes);
         if let Some(cat) = catalog {
-            for entry in [
-                cat.actor_core.as_ref(),
-                cat.actor_full.as_ref(),
-                cat.broker.as_ref(),
-            ]
-            .into_iter()
-            .flatten()
+            for entry in [cat.actor.as_ref(), cat.broker.as_ref()]
+                .into_iter()
+                .flatten()
             {
                 if entry.filename == filename
                     && (entry.sha256 != sha256 || entry.bytes != bytes.len())
@@ -4914,7 +4788,7 @@ fn emit_bundle_scoped(
     // finalizing the manifest or bundle. Never emit empty sha256 digests and
     // never fall back to shared execution on missing runtimes.
     let mut actor_modules = actor_modules;
-    let mut resolved_actor_wasm = options.actor_wasm_url.clone();
+    let resolved_actor_wasm;
     let resolved_broker_wasm;
     let mut runtime_pins: BTreeMap<String, String> = BTreeMap::new();
 
@@ -4923,12 +4797,6 @@ fn emit_bundle_scoped(
     }
 
     let is_per_actor = actor_isolation == ActorIsolationMode::PerActor;
-    let doc_engine_index = DocEngineIndex::new(checked, &derived);
-    let actor_doc_flags: Vec<bool> = (0..checked.ir.actors.len())
-        .map(|idx| doc_engine_index.actor_needs_doc_engine(checked, &derived, idx))
-        .collect();
-    let any_actor_needs_doc = actor_doc_flags.iter().any(|&needs| needs);
-    let program_needs_doc_engine = dom_shell_features.needs_doc_engine() || any_actor_needs_doc;
 
     if let Some(runtime_dir) = &options.runtime_dir {
         #[cfg(not(feature = "wasm-validate"))]
@@ -4978,176 +4846,48 @@ fn emit_bundle_scoped(
                 &broker_sha,
             )?;
 
+            let selected_fname =
+                local_runtime_filename(&options.actor_wasm_url).ok_or_else(|| {
+                    Diagnostic::new(
+                        "WASM_RUNTIME_MISSING",
+                        format!(
+                            "cannot resolve non-local actor runtime `{}` from `--runtime-dir={}`",
+                            options.actor_wasm_url,
+                            runtime_dir.display()
+                        ),
+                        0,
+                        0,
+                    )
+                })?;
+            resolved_actor_wasm = format!("./{selected_fname}");
+            let (rt_len, rt_sha) = load_runtime_from_dir(
+                runtime_dir,
+                selected_fname,
+                WasmRuntimeRole::Actor {
+                    enable_ssr: options.enable_ssr,
+                    per_actor_isolation: is_per_actor,
+                },
+                &mut loaded_cache,
+                options.runtime_catalog.as_ref(),
+            )?;
+            record_runtime_pin(
+                &mut runtime_pins,
+                &mut artifacts_map,
+                &resolved_actor_wasm,
+                rt_len,
+                &rt_sha,
+            )?;
+
             if let Some(modules) = actor_modules.as_mut() {
-                let mut saw_full = false;
-                let mut saw_core = false;
                 for mod_ref in modules.iter_mut() {
-                    let needs_doc = actor_doc_flags
-                        .get(mod_ref.actor_idx)
-                        .copied()
-                        .unwrap_or(false);
                     mod_ref.required_capabilities = Some(compute_required_capabilities(
                         mod_ref.needs_wir,
                         options.enable_ssr,
-                        needs_doc,
                         is_per_actor,
                     ));
-                    let (selected_url, selected_fname) = if options.actor_wasm_url
-                        == "./actor_wasm_runtime.wasm"
-                    {
-                        if !needs_doc && runtime_dir.join("actor_wasm_runtime_core.wasm").is_file()
-                        {
-                            saw_core = true;
-                            (
-                                "./actor_wasm_runtime_core.wasm".to_owned(),
-                                "actor_wasm_runtime_core.wasm",
-                            )
-                        } else if runtime_dir.join("actor_wasm_runtime.wasm").is_file() {
-                            saw_full = true;
-                            (
-                                "./actor_wasm_runtime.wasm".to_owned(),
-                                "actor_wasm_runtime.wasm",
-                            )
-                        } else {
-                            let missing = if needs_doc {
-                                "actor_wasm_runtime.wasm"
-                            } else {
-                                "actor_wasm_runtime_core.wasm (or compatible actor_wasm_runtime.wasm)"
-                            };
-                            return Err(Diagnostic::new(
-                                "WASM_RUNTIME_MISSING",
-                                format!(
-                                    "missing required actor runtime `{missing}` in `--runtime-dir={}`; build/copy the runtime binary or omit `--runtime-dir` to use a versioned `runtime_catalog`",
-                                    runtime_dir.display()
-                                ),
-                                0,
-                                0,
-                            ));
-                        }
-                    } else {
-                        let fname = local_runtime_filename(&options.actor_wasm_url)
-                                .ok_or_else(|| {
-                                    Diagnostic::new(
-                                        "WASM_RUNTIME_MISSING",
-                                        format!(
-                                            "cannot resolve non-local actor runtime `{}` from `--runtime-dir={}`",
-                                            options.actor_wasm_url,
-                                            runtime_dir.display()
-                                        ),
-                                        0,
-                                        0,
-                                    )
-                                })?;
-                        if needs_doc && fname == "actor_wasm_runtime_core.wasm" {
-                            return Err(Diagnostic::new(
-                                "WASM_RUNTIME_MISSING",
-                                format!(
-                                    "actor `{}` requires the full document-engine runtime `actor_wasm_runtime.wasm`, not core-only `{fname}`",
-                                    mod_ref.actor_name
-                                ),
-                                0,
-                                0,
-                            ));
-                        }
-                        if fname == "actor_wasm_runtime_core.wasm" {
-                            saw_core = true;
-                        } else {
-                            saw_full = true;
-                        }
-                        (format!("./{fname}"), fname)
-                    };
-                    let (rt_len, rt_sha) = load_runtime_from_dir(
-                        runtime_dir,
-                        selected_fname,
-                        WasmRuntimeRole::Actor {
-                            needs_doc_engine: needs_doc,
-                            enable_ssr: options.enable_ssr,
-                            per_actor_isolation: is_per_actor,
-                        },
-                        &mut loaded_cache,
-                        options.runtime_catalog.as_ref(),
-                    )?;
-                    record_runtime_pin(
-                        &mut runtime_pins,
-                        &mut artifacts_map,
-                        &selected_url,
-                        rt_len,
-                        &rt_sha,
-                    )?;
-                    mod_ref.wasm = selected_url;
-                    mod_ref.sha256 = rt_sha;
+                    mod_ref.wasm = resolved_actor_wasm.clone();
+                    mod_ref.sha256 = rt_sha.clone();
                 }
-                if options.actor_wasm_url == "./actor_wasm_runtime.wasm" && saw_core && !saw_full {
-                    resolved_actor_wasm = "./actor_wasm_runtime_core.wasm".to_owned();
-                }
-            } else {
-                let needs_doc = program_needs_doc_engine;
-                let selected_fname = if options.actor_wasm_url == "./actor_wasm_runtime.wasm" {
-                    if !needs_doc && runtime_dir.join("actor_wasm_runtime_core.wasm").is_file() {
-                        resolved_actor_wasm = "./actor_wasm_runtime_core.wasm".to_owned();
-                        "actor_wasm_runtime_core.wasm"
-                    } else if runtime_dir.join("actor_wasm_runtime.wasm").is_file() {
-                        resolved_actor_wasm = "./actor_wasm_runtime.wasm".to_owned();
-                        "actor_wasm_runtime.wasm"
-                    } else {
-                        let missing = if needs_doc {
-                            "actor_wasm_runtime.wasm"
-                        } else {
-                            "actor_wasm_runtime_core.wasm (or compatible actor_wasm_runtime.wasm)"
-                        };
-                        return Err(Diagnostic::new(
-                            "WASM_RUNTIME_MISSING",
-                            format!(
-                                "missing required actor runtime `{missing}` in `--runtime-dir={}`; build/copy the runtime binary or omit `--runtime-dir` to use a versioned `runtime_catalog`",
-                                runtime_dir.display()
-                            ),
-                            0,
-                            0,
-                        ));
-                    }
-                } else {
-                    let fname =
-                        local_runtime_filename(&options.actor_wasm_url).ok_or_else(|| {
-                            Diagnostic::new(
-                                "WASM_RUNTIME_MISSING",
-                                format!(
-                                    "cannot resolve non-local actor runtime `{}` from `--runtime-dir={}`",
-                                    options.actor_wasm_url,
-                                    runtime_dir.display()
-                                ),
-                                0,
-                                0,
-                            )
-                        })?;
-                    if needs_doc && fname == "actor_wasm_runtime_core.wasm" {
-                        return Err(Diagnostic::new(
-                            "WASM_RUNTIME_MISSING",
-                            "application requires the full document-engine runtime `actor_wasm_runtime.wasm`, not core-only `actor_wasm_runtime_core.wasm`",
-                            0,
-                            0,
-                        ));
-                    }
-                    resolved_actor_wasm = format!("./{fname}");
-                    fname
-                };
-                let (rt_len, rt_sha) = load_runtime_from_dir(
-                    runtime_dir,
-                    selected_fname,
-                    WasmRuntimeRole::Actor {
-                        needs_doc_engine: needs_doc,
-                        enable_ssr: options.enable_ssr,
-                        per_actor_isolation: is_per_actor,
-                    },
-                    &mut loaded_cache,
-                    options.runtime_catalog.as_ref(),
-                )?;
-                record_runtime_pin(
-                    &mut runtime_pins,
-                    &mut artifacts_map,
-                    &resolved_actor_wasm,
-                    rt_len,
-                    &rt_sha,
-                )?;
             }
 
             for (filename, (bytes, _, _)) in loaded_cache {
@@ -5176,67 +4916,27 @@ fn emit_bundle_scoped(
             &broker_entry.sha256,
         )?;
 
+        let (actor_url, actor_entry) =
+            resolve_actor_runtime_from_catalog(&options.actor_wasm_url, catalog, custom_catalog)?;
+        resolved_actor_wasm = actor_url;
+        record_runtime_pin(
+            &mut runtime_pins,
+            &mut artifacts_map,
+            &resolved_actor_wasm,
+            actor_entry.bytes,
+            &actor_entry.sha256,
+        )?;
+
         if let Some(modules) = actor_modules.as_mut() {
-            let mut saw_full = false;
-            let mut saw_core = false;
             for mod_ref in modules.iter_mut() {
-                let needs_doc = actor_doc_flags
-                    .get(mod_ref.actor_idx)
-                    .copied()
-                    .unwrap_or(false);
                 mod_ref.required_capabilities = Some(compute_required_capabilities(
                     mod_ref.needs_wir,
                     options.enable_ssr,
-                    needs_doc,
                     is_per_actor,
                 ));
-                let (mod_url, entry) = resolve_actor_runtime_from_catalog(
-                    &options.actor_wasm_url,
-                    needs_doc,
-                    catalog,
-                    custom_catalog,
-                )?;
-                record_runtime_pin(
-                    &mut runtime_pins,
-                    &mut artifacts_map,
-                    &mod_url,
-                    entry.bytes,
-                    &entry.sha256,
-                )?;
-                if catalog
-                    .actor_core
-                    .as_ref()
-                    .is_some_and(|c| c.filename == entry.filename)
-                {
-                    saw_core = true;
-                } else {
-                    saw_full = true;
-                }
-                mod_ref.wasm = mod_url;
-                mod_ref.sha256 = entry.sha256.clone();
+                mod_ref.wasm = resolved_actor_wasm.clone();
+                mod_ref.sha256 = actor_entry.sha256.clone();
             }
-            if options.actor_wasm_url == "./actor_wasm_runtime.wasm"
-                && saw_core
-                && !saw_full
-                && let Some(core) = catalog.actor_core.as_ref()
-            {
-                resolved_actor_wasm = format!("./{}", core.filename);
-            }
-        } else {
-            let (actor_url, actor_entry) = resolve_actor_runtime_from_catalog(
-                &options.actor_wasm_url,
-                program_needs_doc_engine,
-                catalog,
-                custom_catalog,
-            )?;
-            resolved_actor_wasm = actor_url;
-            record_runtime_pin(
-                &mut runtime_pins,
-                &mut artifacts_map,
-                &resolved_actor_wasm,
-                actor_entry.bytes,
-                &actor_entry.sha256,
-            )?;
         }
     }
 
@@ -5254,8 +4954,6 @@ fn emit_bundle_scoped(
         provider_checked,
         checked,
         &derived,
-        &doc_engine_index,
-        Some(any_actor_needs_doc),
         dom_shell_features,
         artifacts_map,
         runtime,
@@ -5598,28 +5296,15 @@ app "PerActorIsolationBundle" {
       <actor-slot name="list_pane" />
     </div>
   }
-  type Format = enum { values: ["markdown", "plain"]; };
-  type ErrorCode = enum {
-    values: ["denied", "unsupported", "invalid_input", "stale_owner", "stale_handle", "limit_exceeded", "busy", "io_failure", "activation_required", "unknown_completion"];
-  };
-  type Retry = enum { values: ["never", "explicit", "reconcile"]; };
-  type Message = text { max_utf8_bytes: 512; };
-  record Problem { code: ErrorCode; retry: Retry; message: Message; }
-  record ExportInput { document: document; format: Format; }
-  record Exported { text: doc_text; }
-  union ExportReply { Ok(Exported); Error(Problem); }
-
   data Shared {
     filter: text = "all";
   }
   capability write_filter writes Shared.filter;
-  capability export_doc query(ExportInput) -> ExportReply host document_export;
   capability mutate_items mutation(text) -> text invalidates query_items;
   capability query_items query(text) -> text;
 
   actor doc_writer {
     uses write_filter;
-    uses export_doc;
     uses mutate_items;
     state doc_secret: text = "DOC_ACTOR_PRIVATE_STATE";
     action publish() {
@@ -5647,20 +5332,6 @@ app "PerActorIsolationBundle" {
         let policy = Policy::from_json(
             r#"{
   "schema_version": 3,
-  "scalars": {
-    "Format": { "kind": "enum", "values": ["markdown", "plain"] },
-    "ErrorCode": { "kind": "enum", "values": ["denied", "unsupported", "invalid_input", "stale_owner", "stale_handle", "limit_exceeded", "busy", "io_failure", "activation_required", "unknown_completion"] },
-    "Retry": { "kind": "enum", "values": ["never", "explicit", "reconcile"] },
-    "Message": { "kind": "text", "max_utf8_bytes": 512 }
-  },
-  "records": {
-    "Problem": { "code": { "record": "ErrorCode" }, "retry": { "record": "Retry" }, "message": { "record": "Message" } },
-    "ExportInput": { "document": "document", "format": { "record": "Format" } },
-    "Exported": { "text": "doc_text" }
-  },
-  "unions": {
-    "ExportReply": { "Ok": { "record": "Exported" }, "Error": { "record": "Problem" } }
-  },
   "data": {
     "Shared": { "fields": { "filter": "text" } }
   },
@@ -5668,12 +5339,6 @@ app "PerActorIsolationBundle" {
     "write_filter": { "store": "Shared", "field": "filter" }
   },
   "operations": {
-    "export_doc": {
-      "kind": "query",
-      "input": { "record": "ExportInput" },
-      "output": { "record": "ExportReply" },
-      "binding": "export"
-    },
     "mutate_items": {
       "kind": "mutation",
       "input": "text",
@@ -5689,11 +5354,10 @@ app "PerActorIsolationBundle" {
     }
   },
   "providers": {
-    "export": { "transport": "host", "adapter": "document_export" },
     "api": { "transport": "json", "path": "/api/items" }
   },
   "actors": {
-    "doc_writer": { "reads": [], "uses": ["write_filter", "export_doc", "mutate_items"] },
+    "doc_writer": { "reads": [], "uses": ["write_filter", "mutate_items"] },
     "list_reader": { "reads": ["Shared"], "uses": ["query_items"] },
     "bg_worker": { "reads": ["Shared"], "uses": [] }
   }
@@ -5810,14 +5474,14 @@ app "PerActorIsolationBundle" {
 
         assert_eq!(mods[1].actor_idx, 1);
         assert_eq!(mods[1].actor_name, "list_reader");
-        assert_eq!(mods[1].wasm, "./actor_wasm_runtime_core.wasm");
+        assert_eq!(mods[1].wasm, "./actor_wasm_runtime.wasm");
         assert!(mods[1].needs_wir);
         assert_eq!(mods[1].wir.as_deref(), Some("./actor-1.wir"));
         assert!(!mods[1].headless);
 
         assert_eq!(mods[2].actor_idx, 2);
         assert_eq!(mods[2].actor_name, "bg_worker");
-        assert_eq!(mods[2].wasm, "./actor_wasm_runtime_core.wasm");
+        assert_eq!(mods[2].wasm, "./actor_wasm_runtime.wasm");
         assert!(mods[2].needs_wir);
         assert_eq!(mods[2].wir.as_deref(), Some("./actor-2.wir"));
         assert!(mods[2].headless);
@@ -5830,32 +5494,25 @@ app "PerActorIsolationBundle" {
         assert_eq!(relays.approved_invalidations, relays.declared_invalidations);
         assert_eq!(relays.flow_graph_relays.len(), 3); // 2 store edges (0->1, 0->2) + 1 inv edge (0->1)
 
-        // 3. `attach_runtime_dir` attaches BOTH full and core runtimes + broker and stamps exact sha256.
+        // 3. `attach_runtime_dir` attaches the unified actor runtime + broker and stamps exact sha256.
         let tmp_dir =
-            std::env::temp_dir().join(format!("wodget_s4_rt_both_{}", std::process::id()));
+            std::env::temp_dir().join(format!("wodget_s4_rt_unified_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp_dir);
         fs::create_dir_all(&tmp_dir).expect("create tmp runtime dir");
-        let full_bytes = synthetic_full_actor_wasm(b"FULL_RUNTIME_STUB");
-        let core_bytes = synthetic_core_actor_wasm(b"CORE_RUNTIME_STUB");
+        let actor_bytes = synthetic_core_actor_wasm(b"UNIFIED_ACTOR_RUNTIME_STUB");
         let broker_bytes = synthetic_broker_wasm(1, true, &[], &[], b"BROKER_RUNTIME_STUB");
-        fs::write(tmp_dir.join("actor_wasm_runtime.wasm"), &full_bytes).unwrap();
-        fs::write(tmp_dir.join("actor_wasm_runtime_core.wasm"), &core_bytes).unwrap();
+        fs::write(tmp_dir.join("actor_wasm_runtime.wasm"), &actor_bytes).unwrap();
         fs::write(tmp_dir.join("fetch_broker_wasm.wasm"), &broker_bytes).unwrap();
 
         isolated
             .attach_runtime_dir(&tmp_dir)
-            .expect("attach both runtimes");
+            .expect("attach unified runtimes");
         let _ = fs::remove_dir_all(&tmp_dir);
 
         assert!(
             isolated
                 .binary_files
                 .contains_key("actor_wasm_runtime.wasm")
-        );
-        assert!(
-            isolated
-                .binary_files
-                .contains_key("actor_wasm_runtime_core.wasm")
         );
         assert!(isolated.binary_files.contains_key("fetch_broker_wasm.wasm"));
         let mods_after = isolated
@@ -5864,40 +5521,10 @@ app "PerActorIsolationBundle" {
             .actor_modules
             .as_ref()
             .expect("actor_modules after attach");
-        assert_eq!(mods_after[0].sha256, digest(&full_bytes));
-        assert_eq!(mods_after[1].sha256, digest(&core_bytes));
-        assert_eq!(mods_after[2].sha256, digest(&core_bytes));
-        assert_eq!(mods_after[0].sha256.len(), 64);
-        assert_eq!(mods_after[1].sha256.len(), 64);
-
-        // 4. `attach_runtime_dir` falls back from core to full if core wasm is absent.
-        let tmp_full_only =
-            std::env::temp_dir().join(format!("wodget_s4_rt_full_only_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&tmp_full_only);
-        fs::create_dir_all(&tmp_full_only).expect("create tmp full-only dir");
-        fs::write(tmp_full_only.join("actor_wasm_runtime.wasm"), &full_bytes).unwrap();
-        fs::write(tmp_full_only.join("fetch_broker_wasm.wasm"), &broker_bytes).unwrap();
-
-        let fallback_bundle = emit_bundle(
-            &checked,
-            Some(&policy),
-            &WasmEmitOptions {
-                per_actor_isolation: true,
-                runtime_dir: Some(tmp_full_only.clone()),
-                ..WasmEmitOptions::default()
-            },
-        )
-        .expect("emit fallback bundle");
-        let _ = fs::remove_dir_all(&tmp_full_only);
-        let fallback_mods = fallback_bundle
-            .manifest
-            .runtime
-            .actor_modules
-            .as_ref()
-            .expect("fallback actor_modules");
-        for m in fallback_mods {
+        for m in mods_after {
             assert_eq!(m.wasm, "./actor_wasm_runtime.wasm");
-            assert_eq!(m.sha256, digest(&full_bytes));
+            assert_eq!(m.sha256, digest(&actor_bytes));
+            assert_eq!(m.sha256.len(), 64);
         }
     }
 
@@ -6158,7 +5785,7 @@ app "Phase45TwoActor" {
         assert_eq!(relays.approved_reads.len(), 1);
         assert_eq!(relays.flow_graph_relays.len(), 1);
         let builtin = RuntimeCatalog::builtin();
-        let builtin_core = builtin.actor_core.as_ref().unwrap();
+        let builtin_actor = builtin.actor.as_ref().unwrap();
         let builtin_broker = builtin.broker.as_ref().unwrap();
         let mods = emitted
             .manifest
@@ -6168,13 +5795,13 @@ app "Phase45TwoActor" {
             .expect("actor_modules");
         assert_eq!(mods.len(), 2);
         for m in mods {
-            assert_eq!(m.wasm, "./actor_wasm_runtime_core.wasm");
-            assert_eq!(m.sha256, builtin_core.sha256);
+            assert_eq!(m.wasm, "./actor_wasm_runtime.wasm");
+            assert_eq!(m.sha256, builtin_actor.sha256);
             assert_eq!(m.sha256.len(), 64);
         }
         assert_eq!(
-            emitted.manifest.artifacts["actor_wasm_runtime_core.wasm"].sha256,
-            builtin_core.sha256
+            emitted.manifest.artifacts["actor_wasm_runtime.wasm"].sha256,
+            builtin_actor.sha256
         );
         assert_eq!(
             emitted.manifest.artifacts["fetch_broker_wasm.wasm"].sha256,
@@ -6240,8 +5867,7 @@ app "Phase45TwoActor" {
 
         let incomplete_catalog = RuntimeCatalog {
             schema_version: RUNTIME_CATALOG_SCHEMA_VERSION,
-            actor_core: None,
-            actor_full: None,
+            actor: None,
             broker: builtin.broker.clone(),
         };
         let err_incomplete = emit_bundle(
@@ -6258,19 +5884,18 @@ app "Phase45TwoActor" {
 
         let conflicting_catalog = RuntimeCatalog {
             schema_version: RUNTIME_CATALOG_SCHEMA_VERSION,
-            actor_core: Some(RuntimeCatalogEntry {
+            actor: Some(RuntimeCatalogEntry {
                 filename: "actor_wasm_runtime.wasm".to_owned(),
                 bytes: 100,
                 sha256: "a".repeat(64),
                 abi_version: RUNTIME_ABI_VERSION,
             }),
-            actor_full: Some(RuntimeCatalogEntry {
+            broker: Some(RuntimeCatalogEntry {
                 filename: "actor_wasm_runtime.wasm".to_owned(),
                 bytes: 100,
                 sha256: "b".repeat(64),
                 abi_version: RUNTIME_ABI_VERSION,
             }),
-            broker: builtin.broker.clone(),
         };
         let err_conflict = emit_bundle(
             &two_checked,
@@ -6290,8 +5915,8 @@ app "Phase45TwoActor" {
         fs::create_dir_all(&bad_rt_dir).unwrap();
         // Missing broker fails closed with WASM_RUNTIME_MISSING.
         fs::write(
-            bad_rt_dir.join("actor_wasm_runtime_core.wasm"),
-            synthetic_core_actor_wasm(b"CORE"),
+            bad_rt_dir.join("actor_wasm_runtime.wasm"),
+            synthetic_core_actor_wasm(b"ACTOR"),
         )
         .unwrap();
         let err_missing_broker = emit_bundle(
@@ -6609,7 +6234,6 @@ app "Phase45OneActor" {
             ("actor_deliver_invalidation", P1, R1, Some(0)),
             ("actor_cancel", P1, R1, Some(0)),
             ("actor_stream_complete", P1, R1, Some(0)),
-            ("actor_doc_call", P1, R1, Some(0)),
             ("actor_dispose", P0, R1, Some(0)),
         ];
 
@@ -6631,21 +6255,6 @@ app "Phase45OneActor" {
         synthetic_actor_wasm(
             1,
             ACTOR_CAP_NEEDS_WIR | ACTOR_CAP_SSR_HTML | ACTOR_CAP_HYDRATE | ACTOR_CAP_ISOLATED_BIND,
-            &[],
-            &[],
-            true,
-            tag,
-        )
-    }
-
-    fn synthetic_full_actor_wasm(tag: &[u8]) -> Vec<u8> {
-        synthetic_actor_wasm(
-            1,
-            ACTOR_CAP_NEEDS_WIR
-                | ACTOR_CAP_SSR_HTML
-                | ACTOR_CAP_HYDRATE
-                | ACTOR_CAP_DOC_ENGINE
-                | ACTOR_CAP_ISOLATED_BIND,
             &[],
             &[],
             true,
@@ -7095,77 +6704,27 @@ app "SingleIsolatedActor" {
         let single_pol = minimal_policy(&single_prog);
         let single_checked = check_profile(&single_prog, &single_pol, Profile::Legacy).unwrap();
 
-        let mixed_doc_src = r#"
-app "MixedDocAndCore" {
+        let multi_actor_src = r#"
+app "MultiActorValidation" {
   layout workspace;
-  type Format = enum { values: ["markdown", "plain"]; };
-  type ErrorCode = enum {
-    values: ["denied", "unsupported", "invalid_input", "stale_owner", "stale_handle", "limit_exceeded", "busy", "io_failure", "activation_required", "unknown_completion"];
-  };
-  type Retry = enum { values: ["never", "explicit", "reconcile"]; };
-  type Message = text { max_utf8_bytes: 512; };
-  record Problem { code: ErrorCode; retry: Retry; message: Message; }
-  record ExportInput { document: document; format: Format; }
-  record Exported { text: doc_text; }
-  union ExportReply { Ok(Exported); Error(Problem); }
-  capability export_doc query(ExportInput) -> ExportReply host document_export;
-
-  actor core_first {
-    view { <p>{"core"}</p> }
+  actor first {
+    view { <p>{"first"}</p> }
   }
-  actor doc_second {
-    uses export_doc;
-    view { <p>{"doc"}</p> }
+  actor second {
+    view { <p>{"second"}</p> }
   }
 }
 "#;
-        let mixed_doc_policy = Policy::from_json(
-            r#"{
-  "schema_version": 3,
-  "scalars": {
-    "Format": { "kind": "enum", "values": ["markdown", "plain"] },
-    "ErrorCode": { "kind": "enum", "values": ["denied", "unsupported", "invalid_input", "stale_owner", "stale_handle", "limit_exceeded", "busy", "io_failure", "activation_required", "unknown_completion"] },
-    "Retry": { "kind": "enum", "values": ["never", "explicit", "reconcile"] },
-    "Message": { "kind": "text", "max_utf8_bytes": 512 }
-  },
-  "records": {
-    "Problem": { "code": { "record": "ErrorCode" }, "retry": { "record": "Retry" }, "message": { "record": "Message" } },
-    "ExportInput": { "document": "document", "format": { "record": "Format" } },
-    "Exported": { "text": "doc_text" }
-  },
-  "unions": {
-    "ExportReply": { "Ok": { "record": "Exported" }, "Error": { "record": "Problem" } }
-  },
-  "data": {},
-  "capabilities": {},
-  "operations": {
-    "export_doc": {
-      "kind": "query",
-      "input": { "record": "ExportInput" },
-      "output": { "record": "ExportReply" },
-      "binding": "export"
-    }
-  },
-  "providers": {
-    "export": { "transport": "host", "adapter": "document_export" }
-  },
-  "actors": {
-    "core_first": { "reads": [], "uses": [] },
-    "doc_second": { "reads": [], "uses": ["export_doc"] }
-  }
-}"#,
-        )
-        .unwrap();
-        let mixed_prog = parser::parse(mixed_doc_src).unwrap();
-        let mixed_checked = check_profile(&mixed_prog, &mixed_doc_policy, Profile::Uix1).unwrap();
+        let multi_prog = parser::parse(multi_actor_src).unwrap();
+        let multi_policy = minimal_policy(&multi_prog);
+        let multi_checked = check_profile(&multi_prog, &multi_policy, Profile::Legacy).unwrap();
 
         let rt_root =
             std::env::temp_dir().join(format!("wodget_finding4_val_{}", std::process::id()));
         let _ = fs::remove_dir_all(&rt_root);
         fs::create_dir_all(&rt_root).unwrap();
 
-        let valid_core = synthetic_core_actor_wasm(b"valid-core");
-        let valid_full = synthetic_full_actor_wasm(b"valid-full");
+        let valid_actor = synthetic_core_actor_wasm(b"valid-actor");
         let valid_broker = synthetic_broker_wasm(1, true, &[], &[], b"valid-broker");
 
         // 1. Malformed / truncated / bad-version / out-of-order / missing-code WASM binaries rejected.
@@ -7217,7 +6776,7 @@ app "MixedDocAndCore" {
             b"no-bind",
         );
         fs::write(
-            dir_single_bad_actor.join("actor_wasm_runtime_core.wasm"),
+            dir_single_bad_actor.join("actor_wasm_runtime.wasm"),
             &no_bind,
         )
         .unwrap();
@@ -7244,7 +6803,7 @@ app "MixedDocAndCore" {
             b"no-iso-cap",
         );
         fs::write(
-            dir_single_bad_actor.join("actor_wasm_runtime_core.wasm"),
+            dir_single_bad_actor.join("actor_wasm_runtime.wasm"),
             &no_iso_cap,
         )
         .unwrap();
@@ -7275,7 +6834,7 @@ app "MixedDocAndCore" {
             b"wrong-sig",
         );
         fs::write(
-            dir_single_bad_actor.join("actor_wasm_runtime_core.wasm"),
+            dir_single_bad_actor.join("actor_wasm_runtime.wasm"),
             &wrong_sig,
         )
         .unwrap();
@@ -7302,7 +6861,7 @@ app "MixedDocAndCore" {
             b"no-mem",
         );
         fs::write(
-            dir_single_bad_actor.join("actor_wasm_runtime_core.wasm"),
+            dir_single_bad_actor.join("actor_wasm_runtime.wasm"),
             &no_mem,
         )
         .unwrap();
@@ -7329,7 +6888,7 @@ app "MixedDocAndCore" {
             b"wrong-abi",
         );
         fs::write(
-            dir_single_bad_actor.join("actor_wasm_runtime_core.wasm"),
+            dir_single_bad_actor.join("actor_wasm_runtime.wasm"),
             &wrong_abi,
         )
         .unwrap();
@@ -7356,7 +6915,7 @@ app "MixedDocAndCore" {
             b"no-ssr",
         );
         fs::write(
-            dir_single_bad_actor.join("actor_wasm_runtime_core.wasm"),
+            dir_single_bad_actor.join("actor_wasm_runtime.wasm"),
             &no_ssr,
         )
         .unwrap();
@@ -7378,11 +6937,7 @@ app "MixedDocAndCore" {
         //    and broker wrong ABI version rejected.
         let dir_bad_broker = rt_root.join("bad-broker");
         fs::create_dir_all(&dir_bad_broker).unwrap();
-        fs::write(
-            dir_bad_broker.join("actor_wasm_runtime_core.wasm"),
-            &valid_core,
-        )
-        .unwrap();
+        fs::write(dir_bad_broker.join("actor_wasm_runtime.wasm"), &valid_actor).unwrap();
         let legacy_broker = synthetic_broker_wasm(1, false, &[], &[], b"legacy-broker");
         fs::write(
             dir_bad_broker.join("fetch_broker_wasm.wasm"),
@@ -7435,56 +6990,31 @@ app "MixedDocAndCore" {
         assert_eq!(err.code, "WASM_RUNTIME_INVALID");
         assert!(err.message.contains("broker_abi_version"));
 
-        // 4. Core-only runtime disguised as `actor_wasm_runtime.wasm` MUST fail closed
-        //    for a document-engine actor — even when actor 0 is core (cache-hit path)!
-        let dir_disguised_core = rt_root.join("disguised-core");
-        fs::create_dir_all(&dir_disguised_core).unwrap();
-        fs::write(
-            dir_disguised_core.join("actor_wasm_runtime.wasm"),
-            &valid_core,
-        )
-        .unwrap();
-        fs::write(
-            dir_disguised_core.join("fetch_broker_wasm.wasm"),
-            &valid_broker,
-        )
-        .unwrap();
-        let err = emit_bundle(
-            &mixed_checked,
-            Some(&mixed_doc_policy),
+        // 4. Failed `WasmBundle::attach_runtime_dir` leaves bundle unmutated!
+        let mut offline = emit_bundle(
+            &multi_checked,
+            Some(&multi_policy),
             &WasmEmitOptions {
-                runtime_dir: Some(dir_disguised_core.clone()),
+                enable_ssr: true,
                 ..WasmEmitOptions::default()
             },
         )
-        .err()
-        .expect("core-only runtime lacking CAP_DOC_ENGINE must fail closed for doc-engine actor");
-        assert_eq!(err.code, "WASM_RUNTIME_INVALID");
-        assert!(err.message.contains("CAP_DOC_ENGINE"));
-
-        // Same check through `WasmBundle::attach_runtime_dir` — and failed attach leaves bundle unmutated!
-        let mut mixed_offline = emit_bundle(
-            &mixed_checked,
-            Some(&mixed_doc_policy),
-            &WasmEmitOptions::default(),
-        )
         .expect("offline catalog build succeeds");
-        let orig_manifest_json = mixed_offline.manifest_json.clone();
-        let orig_bin_keys: Vec<String> = mixed_offline.binary_files.keys().cloned().collect();
-        let attach_err = mixed_offline
-            .attach_runtime_dir(&dir_disguised_core)
-            .expect_err("attach_runtime_dir must reject core-only runtime for doc-engine actor");
-        assert!(attach_err.to_string().contains("CAP_DOC_ENGINE"));
+        let orig_manifest_json = offline.manifest_json.clone();
+        let orig_bin_keys: Vec<String> = offline.binary_files.keys().cloned().collect();
+        let attach_err = offline
+            .attach_runtime_dir(&dir_single_bad_actor)
+            .expect_err("attach_runtime_dir must reject invalid runtime");
+        assert!(
+            attach_err.to_string().contains("actor_hydrate")
+                || attach_err.to_string().contains("CAP_")
+        );
         assert_eq!(
-            mixed_offline.manifest_json, orig_manifest_json,
+            offline.manifest_json, orig_manifest_json,
             "failed attach_runtime_dir must not mutate manifest_json"
         );
         assert_eq!(
-            mixed_offline
-                .binary_files
-                .keys()
-                .cloned()
-                .collect::<Vec<_>>(),
+            offline.binary_files.keys().cloned().collect::<Vec<_>>(),
             orig_bin_keys,
             "failed attach_runtime_dir must not mutate binary_files"
         );
@@ -7492,8 +7022,7 @@ app "MixedDocAndCore" {
         // 5. Conflicting RuntimeCatalog pin vs --runtime-dir bytes fails with WASM_RUNTIME_PIN_CONFLICT.
         let dir_valid = rt_root.join("valid-all");
         fs::create_dir_all(&dir_valid).unwrap();
-        fs::write(dir_valid.join("actor_wasm_runtime_core.wasm"), &valid_core).unwrap();
-        fs::write(dir_valid.join("actor_wasm_runtime.wasm"), &valid_full).unwrap();
+        fs::write(dir_valid.join("actor_wasm_runtime.wasm"), &valid_actor).unwrap();
         fs::write(dir_valid.join("fetch_broker_wasm.wasm"), &valid_broker).unwrap();
 
         let err_conflict = emit_bundle(
@@ -7511,8 +7040,8 @@ app "MixedDocAndCore" {
 
         // 6. Valid packaged (--runtime-dir), external (builtin catalog), and relocated (custom catalog) all pass!
         let packaged = emit_bundle(
-            &mixed_checked,
-            Some(&mixed_doc_policy),
+            &multi_checked,
+            Some(&multi_policy),
             &WasmEmitOptions {
                 enable_ssr: true,
                 runtime_dir: Some(dir_valid.clone()),
@@ -7521,10 +7050,10 @@ app "MixedDocAndCore" {
         )
         .expect("valid packaged runtimes must pass");
         let pmods = packaged.manifest.runtime.actor_modules.as_ref().unwrap();
-        assert_eq!(pmods[0].wasm, "./actor_wasm_runtime_core.wasm");
-        assert_eq!(pmods[0].sha256, digest(&valid_core));
-        assert_eq!(pmods[1].wasm, "./actor_wasm_runtime.wasm");
-        assert_eq!(pmods[1].sha256, digest(&valid_full));
+        for m in pmods {
+            assert_eq!(m.wasm, "./actor_wasm_runtime.wasm");
+            assert_eq!(m.sha256, digest(&valid_actor));
+        }
         assert_eq!(
             packaged.manifest.artifacts["fetch_broker_wasm.wasm"].sha256,
             digest(&valid_broker)
@@ -7532,16 +7061,10 @@ app "MixedDocAndCore" {
 
         let custom_catalog = RuntimeCatalog {
             schema_version: RUNTIME_CATALOG_SCHEMA_VERSION,
-            actor_core: Some(RuntimeCatalogEntry {
-                filename: "actor_wasm_runtime_core.wasm".to_owned(),
-                bytes: valid_core.len(),
-                sha256: digest(&valid_core),
-                abi_version: RUNTIME_ABI_VERSION,
-            }),
-            actor_full: Some(RuntimeCatalogEntry {
+            actor: Some(RuntimeCatalogEntry {
                 filename: "actor_wasm_runtime.wasm".to_owned(),
-                bytes: valid_full.len(),
-                sha256: digest(&valid_full),
+                bytes: valid_actor.len(),
+                sha256: digest(&valid_actor),
                 abi_version: RUNTIME_ABI_VERSION,
             }),
             broker: Some(RuntimeCatalogEntry {
@@ -7555,7 +7078,7 @@ app "MixedDocAndCore" {
             &single_checked,
             Some(&single_pol),
             &WasmEmitOptions {
-                actor_wasm_url: "https://cdn.example/rt/actor_wasm_runtime_core.wasm".to_owned(),
+                actor_wasm_url: "https://cdn.example/rt/actor_wasm_runtime.wasm".to_owned(),
                 broker_wasm_url: "https://cdn.example/rt/fetch_broker_wasm.wasm".to_owned(),
                 runtime_catalog: Some(custom_catalog),
                 ..WasmEmitOptions::default()
@@ -7564,7 +7087,7 @@ app "MixedDocAndCore" {
         .expect("valid relocated catalog runtimes must pass");
         assert_eq!(
             relocated.manifest.runtime.actor_wasm,
-            "https://cdn.example/rt/actor_wasm_runtime_core.wasm"
+            "https://cdn.example/rt/actor_wasm_runtime.wasm"
         );
         assert_eq!(
             relocated.manifest.runtime.broker_wasm,
@@ -7572,7 +7095,7 @@ app "MixedDocAndCore" {
         );
         assert_eq!(
             relocated.manifest.runtime.actor_modules.as_ref().unwrap()[0].sha256,
-            digest(&valid_core)
+            digest(&valid_actor)
         );
 
         let _ = fs::remove_dir_all(&rt_root);
@@ -7764,17 +7287,8 @@ app "NoValidateFailClosed" {
         }
         let real_artifacts = [
             (
-                "crates/actor-wasm-runtime/target/wasm32-wasip1/release/actor_wasm_runtime_core.wasm",
-                WasmRuntimeRole::Actor {
-                    needs_doc_engine: false,
-                    enable_ssr: true,
-                    per_actor_isolation: true,
-                },
-            ),
-            (
                 "crates/actor-wasm-runtime/target/wasm32-wasip1/release/actor_wasm_runtime.wasm",
                 WasmRuntimeRole::Actor {
-                    needs_doc_engine: true,
                     enable_ssr: true,
                     per_actor_isolation: true,
                 },
@@ -8194,81 +7708,33 @@ app "CoreOnlyOwnership" {
   }
 }
 "#;
-        let doc_src = r#"
-app "DocOwnership" {
+        let alt_src = r#"
+app "AltOwnership" {
   layout workspace;
-  type Format = enum { values: ["markdown", "plain"]; };
-  type ErrorCode = enum {
-    values: ["denied", "unsupported", "invalid_input", "stale_owner", "stale_handle", "limit_exceeded", "busy", "io_failure", "activation_required", "unknown_completion"];
-  };
-  type Retry = enum { values: ["never", "explicit", "reconcile"]; };
-  type Message = text { max_utf8_bytes: 512; };
-  record Problem { code: ErrorCode; retry: Retry; message: Message; }
-  record ExportInput { document: document; format: Format; }
-  record Exported { text: doc_text; }
-  union ExportReply { Ok(Exported); Error(Problem); }
-  capability export_doc query(ExportInput) -> ExportReply host document_export;
-  actor doc_actor {
-    uses export_doc;
-    view { <p>{"doc"}</p> }
+  actor alt_actor {
+    view { <p>{"alt"}</p> }
   }
 }
 "#;
-        let doc_policy = Policy::from_json(
-            r#"{
-  "schema_version": 3,
-  "scalars": {
-    "Format": { "kind": "enum", "values": ["markdown", "plain"] },
-    "ErrorCode": { "kind": "enum", "values": ["denied", "unsupported", "invalid_input", "stale_owner", "stale_handle", "limit_exceeded", "busy", "io_failure", "activation_required", "unknown_completion"] },
-    "Retry": { "kind": "enum", "values": ["never", "explicit", "reconcile"] },
-    "Message": { "kind": "text", "max_utf8_bytes": 512 }
-  },
-  "records": {
-    "Problem": { "code": { "record": "ErrorCode" }, "retry": { "record": "Retry" }, "message": { "record": "Message" } },
-    "ExportInput": { "document": "document", "format": { "record": "Format" } },
-    "Exported": { "text": "doc_text" }
-  },
-  "unions": {
-    "ExportReply": { "Ok": { "record": "Exported" }, "Error": { "record": "Problem" } }
-  },
-  "data": {},
-  "capabilities": {},
-  "operations": {
-    "export_doc": {
-      "kind": "query",
-      "input": { "record": "ExportInput" },
-      "output": { "record": "ExportReply" },
-      "binding": "export"
-    }
-  },
-  "providers": {
-    "export": { "transport": "host", "adapter": "document_export" }
-  },
-  "actors": {
-    "doc_actor": { "reads": [], "uses": ["export_doc"] }
-  }
-}"#,
-        )
-        .unwrap();
-
         let core_prog = parser::parse(core_src).unwrap();
         let core_pol = minimal_policy(&core_prog);
         let core_checked = check_profile(&core_prog, &core_pol, Profile::Legacy).unwrap();
-        let doc_prog = parser::parse(doc_src).unwrap();
-        let doc_checked = check_profile(&doc_prog, &doc_policy, Profile::Uix1).unwrap();
+        let alt_prog = parser::parse(alt_src).unwrap();
+        let alt_policy = minimal_policy(&alt_prog);
+        let alt_checked = check_profile(&alt_prog, &alt_policy, Profile::Legacy).unwrap();
 
         let root = std::env::temp_dir().join(format!("wodget_ownership_{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
 
         // 1. External-catalog rebuilds NEVER list `.wasm` in `published_files` and
-        //    PRESERVE independently provisioned `.wasm` runtimes across runtime changes!
-        let ext_doc =
-            emit_bundle(&doc_checked, Some(&doc_policy), &WasmEmitOptions::default()).unwrap();
+        //    PRESERVE independently provisioned `.wasm` runtimes across rebuilds!
+        let ext_alt =
+            emit_bundle(&alt_checked, Some(&alt_policy), &WasmEmitOptions::default()).unwrap();
         let ext_core =
             emit_bundle(&core_checked, Some(&core_pol), &WasmEmitOptions::default()).unwrap();
         assert!(
-            !ext_doc
+            !ext_alt
                 .manifest
                 .published_files
                 .iter()
@@ -8276,7 +7742,7 @@ app "DocOwnership" {
             "external-catalog build must NOT claim .wasm files in published_files"
         );
         assert!(
-            ext_doc
+            ext_alt
                 .manifest
                 .published_files
                 .contains(&"actor-0.wir".to_owned())
@@ -8286,30 +7752,20 @@ app "DocOwnership" {
         fs::create_dir_all(&ext_dir).unwrap();
         fs::write(
             ext_dir.join("actor_wasm_runtime.wasm"),
-            b"INDEPENDENT_FULL_WASM",
-        )
-        .unwrap();
-        fs::write(
-            ext_dir.join("actor_wasm_runtime_core.wasm"),
-            b"INDEPENDENT_CORE_WASM",
+            b"INDEPENDENT_ACTOR_WASM",
         )
         .unwrap();
 
-        ext_doc.write_to(&ext_dir).unwrap();
+        ext_alt.write_to(&ext_dir).unwrap();
         ext_core.write_to(&ext_dir).unwrap();
         assert_eq!(
             fs::read(ext_dir.join("actor_wasm_runtime.wasm")).unwrap(),
-            b"INDEPENDENT_FULL_WASM",
+            b"INDEPENDENT_ACTOR_WASM",
             "independently provisioned actor_wasm_runtime.wasm must be preserved across external-catalog rebuilds"
-        );
-        assert_eq!(
-            fs::read(ext_dir.join("actor_wasm_runtime_core.wasm")).unwrap(),
-            b"INDEPENDENT_CORE_WASM",
-            "independently provisioned actor_wasm_runtime_core.wasm must be preserved across external-catalog rebuilds"
         );
 
         // 1b. Legacy manifest (empty `published_files`) ALSO preserves independent `.wasm` files!
-        let mut legacy_manifest = ext_doc.manifest.clone();
+        let mut legacy_manifest = ext_alt.manifest.clone();
         legacy_manifest.published_files.clear();
         fs::write(
             ext_dir.join("manifest.json"),
@@ -8319,7 +7775,7 @@ app "DocOwnership" {
         ext_core.write_to(&ext_dir).unwrap();
         assert_eq!(
             fs::read(ext_dir.join("actor_wasm_runtime.wasm")).unwrap(),
-            b"INDEPENDENT_FULL_WASM",
+            b"INDEPENDENT_ACTOR_WASM",
             "legacy manifest fallback must NEVER delete independently provisioned .wasm files"
         );
 
@@ -8329,17 +7785,18 @@ app "DocOwnership" {
         {
             let rt_dir = root.join("runtimes");
             fs::create_dir_all(&rt_dir).unwrap();
-            let valid_core = synthetic_core_actor_wasm(b"own-core");
-            let valid_full = synthetic_full_actor_wasm(b"own-full");
+            let valid_actor = synthetic_core_actor_wasm(b"own-actor");
+            let valid_custom = synthetic_core_actor_wasm(b"own-custom");
             let valid_broker = synthetic_broker_wasm(1, true, &[], &[], b"own-broker");
-            fs::write(rt_dir.join("actor_wasm_runtime_core.wasm"), &valid_core).unwrap();
-            fs::write(rt_dir.join("actor_wasm_runtime.wasm"), &valid_full).unwrap();
+            fs::write(rt_dir.join("actor_wasm_runtime.wasm"), &valid_actor).unwrap();
+            fs::write(rt_dir.join("custom_actor_runtime.wasm"), &valid_custom).unwrap();
             fs::write(rt_dir.join("fetch_broker_wasm.wasm"), &valid_broker).unwrap();
 
-            let pkg_doc = emit_bundle(
-                &doc_checked,
-                Some(&doc_policy),
+            let pkg_custom = emit_bundle(
+                &alt_checked,
+                Some(&alt_policy),
                 &WasmEmitOptions {
+                    actor_wasm_url: "./custom_actor_runtime.wasm".to_owned(),
                     runtime_dir: Some(rt_dir.clone()),
                     ..WasmEmitOptions::default()
                 },
@@ -8355,27 +7812,27 @@ app "DocOwnership" {
             )
             .unwrap();
             assert!(
-                pkg_doc
+                pkg_custom
                     .manifest
                     .published_files
-                    .contains(&"actor_wasm_runtime.wasm".to_owned())
+                    .contains(&"custom_actor_runtime.wasm".to_owned())
             );
             assert!(
                 pkg_core
                     .manifest
                     .published_files
-                    .contains(&"actor_wasm_runtime_core.wasm".to_owned())
+                    .contains(&"actor_wasm_runtime.wasm".to_owned())
             );
 
             let pkg_dir = root.join("packaged");
-            pkg_doc.write_to(&pkg_dir).unwrap();
-            assert!(pkg_dir.join("actor_wasm_runtime.wasm").is_file());
+            pkg_custom.write_to(&pkg_dir).unwrap();
+            assert!(pkg_dir.join("custom_actor_runtime.wasm").is_file());
             pkg_core.write_to(&pkg_dir).unwrap();
             assert!(
-                !pkg_dir.join("actor_wasm_runtime.wasm").exists(),
-                "superseded compiler-published actor_wasm_runtime.wasm must be pruned"
+                !pkg_dir.join("custom_actor_runtime.wasm").exists(),
+                "superseded compiler-published custom_actor_runtime.wasm must be pruned"
             );
-            assert!(pkg_dir.join("actor_wasm_runtime_core.wasm").is_file());
+            assert!(pkg_dir.join("actor_wasm_runtime.wasm").is_file());
             assert!(pkg_dir.join("fetch_broker_wasm.wasm").is_file());
         }
 
@@ -8383,67 +7840,39 @@ app "DocOwnership" {
     }
 
     #[test]
-    fn finding5_required_capabilities_emitted_for_per_actor_shared_ssr_and_helper_doc_engine() {
-        // Pure helper function calling `document_outline` transitively from actor `helper_doc`
-        // while actor `plain_core` never reaches the document engine.
+    fn finding5_required_capabilities_emitted_for_per_actor_shared_and_ssr() {
         let src = r#"
-app "RequiredCapsHelperDoc" {
+app "RequiredCapsUnified" {
   layout workspace;
-  record Heading { node: text; level: number; text: text; }
-
-  fn outline_list(d: document) -> list<Heading> = document_outline::<Heading>(d);
-  fn indirect_count(d: document) -> number = length(outline_list(d));
-
-  actor plain_core {
+  actor first_actor {
     state n: number = 1;
     view { <p>{n}</p> }
   }
-
-  actor helper_doc {
-    state doc: option<document> = null;
-    derive headings: number = match(doc) { Some(d) => indirect_count(d); None => 0; };
-    view { <p>{headings}</p> }
+  actor second_actor {
+    state s: text = "ok";
+    view { <p>{s}</p> }
   }
 }
 "#;
         let prog = parser::parse(src).unwrap();
-        let pol = Policy::from_json(
-            r#"{
-  "schema_version": 3,
-  "records": {
-    "Heading": { "node": "text", "level": "number", "text": "text" }
-  },
-  "data": {},
-  "capabilities": {},
-  "operations": {},
-  "providers": {},
-  "actors": {
-    "plain_core": { "reads": [], "uses": [] },
-    "helper_doc": { "reads": [], "uses": [] }
-  }
-}"#,
-        )
-        .unwrap();
-        let checked = check_profile(&prog, &pol, Profile::Uix1).unwrap();
+        let pol = minimal_policy(&prog);
+        let checked = check_profile(&prog, &pol, Profile::Legacy).unwrap();
 
         // 1. Per-actor without SSR
         let iso = emit_bundle(&checked, Some(&pol), &WasmEmitOptions::default()).unwrap();
         let mods = iso.manifest.runtime.actor_modules.as_ref().unwrap();
         assert_eq!(mods.len(), 2);
-        assert_eq!(
-            mods[0].required_capabilities,
-            Some(ACTOR_CAP_NEEDS_WIR | ACTOR_CAP_ISOLATED_BIND)
-        );
-        assert_eq!(mods[0].wasm, "./actor_wasm_runtime_core.wasm");
-        assert_eq!(
-            mods[1].required_capabilities,
-            Some(ACTOR_CAP_NEEDS_WIR | ACTOR_CAP_DOC_ENGINE | ACTOR_CAP_ISOLATED_BIND)
-        );
-        assert_eq!(mods[1].wasm, "./actor_wasm_runtime.wasm");
-        assert!(iso.manifest.needs_doc_engine);
+        for m in mods {
+            assert_eq!(
+                m.required_capabilities,
+                Some(ACTOR_CAP_NEEDS_WIR | ACTOR_CAP_ISOLATED_BIND)
+            );
+            assert_eq!(m.wasm, "./actor_wasm_runtime.wasm");
+        }
+        assert_eq!(iso.manifest.runtime_profile, "core");
         assert_eq!(
             iso.manifest.required_capabilities,
-            Some(ACTOR_CAP_NEEDS_WIR | ACTOR_CAP_DOC_ENGINE | ACTOR_CAP_ISOLATED_BIND)
+            Some(ACTOR_CAP_NEEDS_WIR | ACTOR_CAP_ISOLATED_BIND)
         );
 
         // 2. Per-actor WITH SSR
@@ -8457,30 +7886,19 @@ app "RequiredCapsHelperDoc" {
         )
         .unwrap();
         let mods_ssr = iso_ssr.manifest.runtime.actor_modules.as_ref().unwrap();
-        assert_eq!(
-            mods_ssr[0].required_capabilities,
-            Some(ACTOR_CAP_NEEDS_WIR | ACTOR_CAP_HYDRATE | ACTOR_CAP_ISOLATED_BIND)
-        );
-        assert_eq!(
-            mods_ssr[1].required_capabilities,
-            Some(
-                ACTOR_CAP_NEEDS_WIR
-                    | ACTOR_CAP_HYDRATE
-                    | ACTOR_CAP_DOC_ENGINE
-                    | ACTOR_CAP_ISOLATED_BIND
-            )
-        );
+        for m in mods_ssr {
+            assert_eq!(
+                m.required_capabilities,
+                Some(ACTOR_CAP_NEEDS_WIR | ACTOR_CAP_HYDRATE | ACTOR_CAP_ISOLATED_BIND)
+            );
+            assert_eq!(m.wasm, "./actor_wasm_runtime.wasm");
+        }
         assert_eq!(
             iso_ssr.manifest.required_capabilities,
-            Some(
-                ACTOR_CAP_NEEDS_WIR
-                    | ACTOR_CAP_HYDRATE
-                    | ACTOR_CAP_DOC_ENGINE
-                    | ACTOR_CAP_ISOLATED_BIND
-            )
+            Some(ACTOR_CAP_NEEDS_WIR | ACTOR_CAP_HYDRATE | ACTOR_CAP_ISOLATED_BIND)
         );
 
-        // 3. Shared mode WITH helper-function doc-engine reachability + SSR
+        // 3. Shared mode WITH SSR
         let shared_ssr = emit_bundle(
             &checked,
             Some(&pol),
@@ -8497,108 +7915,10 @@ app "RequiredCapsHelperDoc" {
         );
         assert_eq!(
             shared_ssr.manifest.required_capabilities,
-            Some(ACTOR_CAP_NEEDS_WIR | ACTOR_CAP_HYDRATE | ACTOR_CAP_DOC_ENGINE)
+            Some(ACTOR_CAP_NEEDS_WIR | ACTOR_CAP_HYDRATE)
         );
 
-        // 4. Shared core-only without SSR
-        let core_src = r#"
-app "CoreShared" {
-  layout workspace;
-  actor solo {
-    view { <p>{"hi"}</p> }
-  }
-}
-"#;
-        let core_prog = parser::parse(core_src).unwrap();
-        let core_pol = minimal_policy(&core_prog);
-        let core_checked = check_profile(&core_prog, &core_pol, Profile::Legacy).unwrap();
-        let core_shared = emit_bundle(
-            &core_checked,
-            Some(&core_pol),
-            &WasmEmitOptions {
-                per_actor_isolation: false,
-                ..WasmEmitOptions::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            core_shared.manifest.required_capabilities,
-            Some(ACTOR_CAP_NEEDS_WIR)
-        );
-        assert_eq!(
-            core_shared.manifest.runtime.actor_wasm,
-            "./actor_wasm_runtime_core.wasm"
-        );
-        assert_eq!(
-            core_shared.manifest.required_capabilities,
-            Some(ACTOR_CAP_NEEDS_WIR)
-        );
-    }
-
-    #[test]
-    fn doc_engine_index_constructed_once_per_bundle_emission() {
-        use crate::backends::wasm::manifest::{
-            doc_engine_index_build_count, reset_doc_engine_index_build_count,
-        };
-
-        let src = r#"
-app "SingleDocIndexBuild" {
-  layout workspace;
-  record Heading { node: text; level: number; text: text; }
-
-  fn outline_list(d: document) -> list<Heading> = document_outline::<Heading>(d);
-  fn indirect_count(d: document) -> number = length(outline_list(d));
-
-  actor plain_a {
-    state n: number = 1;
-    view { <p>{n}</p> }
-  }
-  actor plain_b {
-    state n: number = 2;
-    view { <p>{n}</p> }
-  }
-  actor helper_doc {
-    state doc: option<document> = null;
-    derive headings: number = match(doc) { Some(d) => indirect_count(d); None => 0; };
-    view { <p>{headings}</p> }
-  }
-}
-"#;
-        let prog = parser::parse(src).unwrap();
-        let pol = Policy::from_json(
-            r#"{
-  "schema_version": 3,
-  "records": {
-    "Heading": { "node": "text", "level": "number", "text": "text" }
-  },
-  "data": {},
-  "capabilities": {},
-  "operations": {},
-  "providers": {},
-  "actors": {
-    "plain_a": { "reads": [], "uses": [] },
-    "plain_b": { "reads": [], "uses": [] },
-    "helper_doc": { "reads": [], "uses": [] }
-  }
-}"#,
-        )
-        .unwrap();
-        let checked = check_profile(&prog, &pol, Profile::Uix1).unwrap();
-
-        reset_doc_engine_index_build_count();
-        let iso = emit_bundle(&checked, Some(&pol), &WasmEmitOptions::default()).unwrap();
-        assert_eq!(
-            doc_engine_index_build_count(),
-            1,
-            "per-actor emit_bundle must construct DocEngineIndex exactly once"
-        );
-        assert!(iso.manifest.needs_doc_engine);
-        let mods = iso.manifest.runtime.actor_modules.as_ref().unwrap();
-        assert_eq!(mods[0].wasm, "./actor_wasm_runtime_core.wasm");
-        assert_eq!(mods[1].wasm, "./actor_wasm_runtime_core.wasm");
-        assert_eq!(mods[2].wasm, "./actor_wasm_runtime.wasm");
-
-        reset_doc_engine_index_build_count();
+        // 4. Shared mode without SSR
         let shared = emit_bundle(
             &checked,
             Some(&pol),
@@ -8609,11 +7929,13 @@ app "SingleDocIndexBuild" {
         )
         .unwrap();
         assert_eq!(
-            doc_engine_index_build_count(),
-            1,
-            "shared emit_bundle must construct DocEngineIndex exactly once"
+            shared.manifest.required_capabilities,
+            Some(ACTOR_CAP_NEEDS_WIR)
         );
-        assert!(shared.manifest.needs_doc_engine);
+        assert_eq!(
+            shared.manifest.runtime.actor_wasm,
+            "./actor_wasm_runtime.wasm"
+        );
     }
 
     #[test]
@@ -8814,7 +8136,7 @@ app "Finding1Immutable" {
         let checked = check_profile(&prog, &pol, Profile::Legacy).unwrap();
         let mut bundle = emit_bundle(&checked, Some(&pol), &WasmEmitOptions::default()).unwrap();
         bundle.binary_files.insert(
-            "actor_wasm_runtime_core.wasm".to_owned(),
+            "actor_wasm_runtime.wasm".to_owned(),
             b"\x00asm\x01\x00\x00\x00ORIG".to_vec(),
         );
         bundle.refresh_published_files();
@@ -8830,14 +8152,14 @@ app "Finding1Immutable" {
         let orig_manifest = fs::read(live_dir.join("manifest.json")).unwrap();
         let orig_wir = fs::read(live_dir.join("actor-0.wir")).unwrap();
         let orig_css = fs::read(live_dir.join("app.css")).unwrap();
-        let orig_wasm = fs::read(live_dir.join("actor_wasm_runtime_core.wasm")).unwrap();
+        let orig_wasm = fs::read(live_dir.join("actor_wasm_runtime.wasm")).unwrap();
 
         // Mutate every flat root output IN PLACE (without unlinking — would corrupt any hard link!).
         for rel in [
             "manifest.json",
             "actor-0.wir",
             "app.css",
-            "actor_wasm_runtime_core.wasm",
+            "actor_wasm_runtime.wasm",
         ] {
             let mut f = fs::OpenOptions::new()
                 .write(true)
@@ -8874,7 +8196,7 @@ app "Finding1Immutable" {
         );
         assert_eq!(
             archive
-                .read_entry("actor_wasm_runtime_core.wasm", 4 * 1024 * 1024)
+                .read_entry("actor_wasm_runtime.wasm", 4 * 1024 * 1024)
                 .unwrap()
                 .unwrap(),
             orig_wasm
@@ -8893,7 +8215,7 @@ app "Finding1Immutable" {
         assert_eq!(fs::read(live_dir.join("actor-0.wir")).unwrap(), orig_wir);
         assert_eq!(fs::read(live_dir.join("app.css")).unwrap(), orig_css);
         assert_eq!(
-            fs::read(live_dir.join("actor_wasm_runtime_core.wasm")).unwrap(),
+            fs::read(live_dir.join("actor_wasm_runtime.wasm")).unwrap(),
             orig_wasm
         );
 
@@ -8928,7 +8250,7 @@ app "{title}" {{
 
         // Provision external runtime + application.json before gen 0.
         fs::write(
-            live_dir.join("actor_wasm_runtime_core.wasm"),
+            live_dir.join("actor_wasm_runtime.wasm"),
             b"\x00asm\x01\x00\x00\x00EXT_V0",
         )
         .unwrap();
@@ -8948,7 +8270,7 @@ app "{title}" {{
         let mut all_gens = vec![g0.clone()];
         for i in 1..=6 {
             fs::write(
-                live_dir.join("actor_wasm_runtime_core.wasm"),
+                live_dir.join("actor_wasm_runtime.wasm"),
                 format!("\x00asm\x01\x00\x00\x00EXT_V{i}").as_bytes(),
             )
             .unwrap();
@@ -8966,10 +8288,9 @@ app "{title}" {{
 
         // Gen 0 is pinned -> MUST still exist and serve its ORIGINAL external runtime & application.json!
         assert!(is_generation_accessible(&live_dir, &g0).unwrap());
-        let g0_wasm =
-            read_generation_entry(&live_dir, &g0, "actor_wasm_runtime_core.wasm", 1024 * 1024)
-                .unwrap()
-                .expect("gen0 external wasm snapshot must exist");
+        let g0_wasm = read_generation_entry(&live_dir, &g0, "actor_wasm_runtime.wasm", 1024 * 1024)
+            .unwrap()
+            .expect("gen0 external wasm snapshot must exist");
         assert_eq!(g0_wasm, b"\x00asm\x01\x00\x00\x00EXT_V0");
         let g0_app = read_generation_entry(&live_dir, &g0, "application.json", 4096)
             .unwrap()

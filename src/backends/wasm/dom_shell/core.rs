@@ -128,7 +128,6 @@ const ERR_RUNTIME = -10;
 const CAP_NEEDS_WIR = 1;
 const CAP_SSR_HTML = 2;
 const CAP_HYDRATE = 4;
-const CAP_DOC_ENGINE = 8;
 const CAP_ISOLATED_BIND = 16;
 
 function decodeUtf8Strict(bytes, label = 'response') {
@@ -745,16 +744,6 @@ function validateActorInstanceExports(ex, opts) {
       throw err;
     }
   }
-  const needsDocEngine = requiredCaps !== null
-    ? ((requiredCaps & CAP_DOC_ENGINE) !== 0)
-    : Boolean(opts && opts.needsDocEngine);
-  if (needsDocEngine) {
-    if ((flags & CAP_DOC_ENGINE) === 0 || typeof ex.actor_doc_call !== 'function') {
-      const err = new Error(`RUNTIME_INCOMPATIBLE: actor module (${label}) lacks required doc-engine capability (CAP_DOC_ENGINE) or actor_doc_call`);
-      err.code = 'RUNTIME_INCOMPATIBLE';
-      throw err;
-    }
-  }
   const requireHydration = requiredCaps !== null
     ? ((requiredCaps & CAP_HYDRATE) !== 0 || Boolean(opts && opts.requireHydration))
     : Boolean(opts && opts.requireHydration);
@@ -1075,35 +1064,6 @@ pub(super) const MOUNT_OPEN_PREAMBLE_TAIL: &str = r#"
       throw err;
     }
     return { sha256, bytes };
-  };
-  const anyActorDeclaredDocHostOp = Array.isArray(config.actor_host_ops) && config.actor_host_ops.some(
-    (ops) => Array.isArray(ops) && ops.some((opName) => {
-      const hOp = config.host_ops && Object.prototype.hasOwnProperty.call(config.host_ops, opName)
-        ? config.host_ops[opName]
-        : null;
-      return Boolean(hOp && DOC_ENGINE_ADAPTERS && DOC_ENGINE_ADAPTERS.has(hOp.adapter));
-    }),
-  );
-  const sharedNeedsDocEngine = Boolean(
-    config.needs_doc_engine
-    || config.runtime_profile === 'full'
-    || config.runtime_profile === 'doc_engine'
-    || (config.dom_shell_features && config.dom_shell_features.has_documents === true)
-    || anyActorDeclaredDocHostOp
-  );
-  const actorNeedsDocEngine = (actorIdx) => {
-    if (anyActorDeclaredDocHostOp) {
-      const ops = (Number.isInteger(actorIdx) && actorIdx >= 0 && actorIdx < config.actor_host_ops.length && Array.isArray(config.actor_host_ops[actorIdx]))
-        ? config.actor_host_ops[actorIdx]
-        : [];
-      return ops.some((opName) => {
-        const hOp = config.host_ops && Object.prototype.hasOwnProperty.call(config.host_ops, opName)
-          ? config.host_ops[opName]
-          : null;
-        return Boolean(hOp && DOC_ENGINE_ADAPTERS && DOC_ENGINE_ADAPTERS.has(hOp.adapter));
-      });
-    }
-    return sharedNeedsDocEngine;
   };
   const isSsrHydrateMount = Boolean(rootEl.dataset && rootEl.dataset.wodgetSsr === 'true');
   const requireHydrationSurface = Boolean(
@@ -1440,7 +1400,6 @@ pub(super) const MOUNT_OPEN_ACTORS_LEGACY: &str = r#"  const declaredIsolation =
     label: (primaryActorModRef && primaryActorModRef.actor_name) || 'actor',
     requiredCapabilities: explicitRequiredCaps,
     needsWir: declaredIsolation !== 'not_applicable' && hasWirRef,
-    needsDocEngine: declaredIsolation !== 'not_applicable' && explicitRequiredCaps === null && sharedNeedsDocEngine,
     requireHydration: declaredIsolation != null && declaredIsolation !== 'not_applicable' && requireHydrationSurface,
     requireCapsExport: declaredIsolation != null,
   });
@@ -2134,7 +2093,6 @@ pub(super) const MOUNT_OPEN_ACTORS_PER_ACTOR: &str = r#"  const declaredIsolatio
           label: slot.name,
           requiredCapabilities: slot.requiredCapabilities,
           needsWir: slot.needsWir,
-          needsDocEngine: slot.requiredCapabilities === null && actorNeedsDocEngine(slot.idx),
           requireHydration: declaredIsolation != null && requireHydrationSurface,
           requireIsolated: explicitPerActor,
           validateIsolated: validateIsolatedActorExports,
@@ -2196,7 +2154,6 @@ pub(super) const MOUNT_OPEN_ACTORS_PER_ACTOR: &str = r#"  const declaredIsolatio
         label: 'actor',
         requiredCapabilities: sharedRequiredCaps,
         needsWir: declaredIsolation !== 'not_applicable' && sharedHasWirRef,
-        needsDocEngine: declaredIsolation !== 'not_applicable' && sharedRequiredCaps === null && sharedNeedsDocEngine,
         requireHydration: declaredIsolation != null && declaredIsolation !== 'not_applicable' && requireHydrationSurface,
         requireIsolated: false,
         validateIsolated: validateIsolatedActorExports,
