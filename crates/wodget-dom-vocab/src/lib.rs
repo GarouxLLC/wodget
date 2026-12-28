@@ -387,6 +387,18 @@ fn is_ascii_ident(s: &str) -> bool {
         .all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'-' | b'_'))
 }
 
+/// Validates a controlled pre-hydration `data-wodget-cid` value such as
+/// `a0/0/1|t=text` or `a0/0/1|t=radio|n=grp|v=opt1|id=myid`.
+fn is_safe_cid_value(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || bytes.len() > 256 {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|&b| (0x21..=0x7E).contains(&b) && !matches!(b, b'<' | b'>' | b'"' | b'\'' | b'\\'))
+}
+
 /// Validates that a `style` attribute value emitted in `WFRM` contains ONLY safe
 /// CSS custom property declarations (`--name:value;...`) with no `url(`, `expression(`,
 /// `@import`, braces, quotes, or control characters.
@@ -765,7 +777,7 @@ pub fn validate_attr(
         if !allow_cid {
             return Err(VocabError::ReservedAttr);
         }
-        return if is_ascii_ident(value) {
+        return if is_safe_cid_value(value) {
             Ok(())
         } else {
             Err(VocabError::ReservedAttr)

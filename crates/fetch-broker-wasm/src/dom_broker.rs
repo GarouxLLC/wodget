@@ -129,15 +129,25 @@ pub struct TrackedNode {
     pub is_opaque_host: bool,
 }
 
+/// Sentinel `actor_idx` passed ONLY by legacy shared-VM multi-actor mounts
+/// where one `WFRM` frame carries patches for actors `0..actor_count`.
+/// Per-actor isolated mounts ALWAYS pass a concrete `actor_idx < actor_count`.
+pub const SHARED_MULTI_ACTOR_SENTINEL: u32 = u32::MAX;
+
 /// Persistent linear-memory DOM ownership and opaque-host tracking table.
+/// Nodes are keyed by `(namespace_actor, node_id)` where `namespace_actor` is
+/// the concrete `actor_idx` for per-actor isolated VMs (matching `dom-shell.mjs`
+/// `actorNodesMap(actorIdx)`, where each isolated actor VM allocates local node
+/// IDs independently starting at `1`) or `SHARED_MULTI_ACTOR_SENTINEL` for
+/// legacy shared-VM multi-actor mounts.
 #[derive(Clone, Debug)]
 pub struct DomBrokerState {
     actor_count: usize,
     live_actors: Vec<bool>,
     slots: Vec<SlotEntry>,
     slot_name_to_idx: BTreeMap<String, usize>,
-    nodes: BTreeMap<u32, TrackedNode>,
-    opaque_hosts: BTreeSet<u32>,
+    nodes: BTreeMap<(u32, u32), TrackedNode>,
+    opaque_hosts: BTreeSet<(u32, u32)>,
 }
 
 impl DomBrokerState {
@@ -197,21 +207,30 @@ impl DomBrokerState {
     }
 
     /// Removes all tracked DOM nodes and opaque hosts belonging to `actor_idx`.
+    /// Passing `SHARED_MULTI_ACTOR_SENTINEL` resets all actors' tracked DOM nodes
+    /// (used only during legacy shared-VM fallback reset).
     pub fn reset_actor_dom(&mut self, actor_idx: u32) -> i32 {
+        if actor_idx == SHARED_MULTI_ACTOR_SENTINEL {
+            self.nodes.clear();
+            self.opaque_hosts.clear();
+            return STATUS_ADMITTED;
+        }
         let Ok(idx) = usize::try_from(actor_idx) else {
             return ERR_DOM_OWNERSHIP_VIOLATION;
         };
         if idx >= self.actor_count {
             return ERR_DOM_OWNERSHIP_VIOLATION;
         }
-        let to_remove: Vec<u32> = self
+        let to_remove: Vec<(u32, u32)> = self
             .nodes
             .iter()
-            .filter_map(|(&id, node)| (node.actor_idx == actor_idx).then_some(id))
+            .filter_map(|(&key, node)| {
+                (key.0 == actor_idx || node.actor_idx == actor_idx).then_some(key)
+            })
             .collect();
-        for id in to_remove {
-            self.nodes.remove(&id);
-            self.opaque_hosts.remove(&id);
+        for key in to_remove {
+            self.nodes.remove(&key);
+            self.opaque_hosts.remove(&key);
         }
         STATUS_ADMITTED
     }
@@ -225,11 +244,21 @@ impl DomBrokerState {
     }
 
     pub fn get_node(&self, node_id: u32) -> Option<&TrackedNode> {
-        self.nodes.get(&node_id)
+        self.nodes
+            .iter()
+            .find_map(|(&(_, id), node)| (id == node_id).then_some(node))
+    }
+
+    pub fn get_node_in_actor(&self, actor_idx: u32, node_id: u32) -> Option<&TrackedNode> {
+        self.nodes.get(&(actor_idx, node_id))
     }
 
     pub fn is_opaque_host(&self, node_id: u32) -> bool {
-        self.opaque_hosts.contains(&node_id)
+        self.opaque_hosts.iter().any(|&(_, id)| id == node_id)
+    }
+
+    pub fn is_opaque_host_in_actor(&self, actor_idx: u32, node_id: u32) -> bool {
+        self.opaque_hosts.contains(&(actor_idx, node_id))
     }
 
     fn lookup_slot(&self, slot_name: &str, actor_idx: u32) -> Option<(usize, u32)> {
@@ -267,11 +296,14 @@ impl DomBrokerState {
         if bytes.len() > MAX_WFRM_BYTES {
             return Err((ERR_LIMIT_EXCEEDED, 0));
         }
-        let Ok(actor_usize) = usize::try_from(actor_idx) else {
-            return Err((ERR_DOM_OWNERSHIP_VIOLATION, 0));
-        };
-        if !self.is_actor_live(actor_usize) {
-            return Err((ERR_DOM_OWNERSHIP_VIOLATION, 0));
+        let is_shared_multi = actor_idx == SHARED_MULTI_ACTOR_SENTINEL;
+        if !is_shared_multi {
+            let Ok(actor_usize) = usize::try_from(actor_idx) else {
+                return Err((ERR_DOM_OWNERSHIP_VIOLATION, 0));
+            };
+            if !self.is_actor_live(actor_usize) {
+                return Err((ERR_DOM_OWNERSHIP_VIOLATION, 0));
+            }
         }
 
         let mut dec = RawDecoder::new(bytes);
@@ -280,7 +312,7 @@ impl DomBrokerState {
             return Err((ERR_BAD_MAGIC, 0));
         }
         let patch_count = dec.read_count(MAX_WFRM_PATCHES).map_err(|c| (c, 0))?;
-        let mut overlay = StagedDomOverlay::new(self);
+        let mut overlay = StagedDomOverlay::new(self, actor_idx);
 
         for op_idx in 0..patch_count {
             let idx_u32 = u32::try_from(op_idx).unwrap_or(u32::MAX);
@@ -296,7 +328,7 @@ impl DomBrokerState {
         let effect_count = dec.read_count(MAX_VEC_LEN).map_err(|c| (c, 0))?;
         for ef_idx in 0..effect_count {
             let idx_u32 = u32::try_from(ef_idx).unwrap_or(u32::MAX);
-            validate_effect_intent(actor_idx, &mut dec).map_err(|c| (c, idx_u32))?;
+            validate_effect_intent(actor_idx, self, &mut dec).map_err(|c| (c, idx_u32))?;
         }
         // 7 u32 telemetry counters.
         for _ in 0..7 {
@@ -335,7 +367,7 @@ impl DomBrokerState {
             return Err((ERR_DOM_DECOY_SLOT, 0));
         }
 
-        let mut overlay = StagedDomOverlay::new(self);
+        let mut overlay = StagedDomOverlay::new(self, actor_idx);
         if let Some(existing) = overlay.get_node(root_node_id) {
             if existing.actor_idx != actor_idx
                 || existing.slot_id != Some(slot_id)
@@ -471,6 +503,7 @@ impl DomBrokerState {
 
 struct StagedDomOverlay<'a> {
     base: &'a DomBrokerState,
+    ns: u32,
     upserted: BTreeMap<u32, TrackedNode>,
     removed: BTreeSet<u32>,
     added_opaque: BTreeSet<u32>,
@@ -478,9 +511,10 @@ struct StagedDomOverlay<'a> {
 }
 
 impl<'a> StagedDomOverlay<'a> {
-    fn new(base: &'a DomBrokerState) -> Self {
+    fn new(base: &'a DomBrokerState, ns: u32) -> Self {
         Self {
             base,
+            ns,
             upserted: BTreeMap::new(),
             removed: BTreeSet::new(),
             added_opaque: BTreeSet::new(),
@@ -503,7 +537,7 @@ impl<'a> StagedDomOverlay<'a> {
         if let Some(n) = self.upserted.get(&node_id) {
             return Some(n);
         }
-        self.base.nodes.get(&node_id)
+        self.base.nodes.get(&(self.ns, node_id))
     }
 
     fn upsert(&mut self, node: TrackedNode) {
@@ -523,7 +557,7 @@ impl<'a> StagedDomOverlay<'a> {
         if self.added_opaque.contains(&node_id) {
             return true;
         }
-        self.base.opaque_hosts.contains(&node_id)
+        self.base.opaque_hosts.contains(&(self.ns, node_id))
     }
 
     fn has_opaque_ancestor(&self, mut node_id: u32) -> bool {
@@ -571,7 +605,7 @@ impl<'a> StagedDomOverlay<'a> {
                 return true;
             }
         }
-        for (&id, node) in &self.base.nodes {
+        for (&(_, id), node) in self.base.nodes.range((self.ns, 0)..=(self.ns, u32::MAX)) {
             if !self.removed.contains(&id)
                 && !self.upserted.contains_key(&id)
                 && node.parent_id == Some(parent_id)
@@ -589,7 +623,12 @@ impl<'a> StagedDomOverlay<'a> {
                 to_remove.push(id);
             }
         }
-        for &id in self.base.nodes.keys() {
+        for &(_, id) in self
+            .base
+            .nodes
+            .range((self.ns, 0)..=(self.ns, u32::MAX))
+            .map(|(k, _)| k)
+        {
             if id != root_id
                 && !self.removed.contains(&id)
                 && !self.upserted.contains_key(&id)
@@ -608,6 +647,7 @@ impl<'a> StagedDomOverlay<'a> {
 
     fn into_delta(self) -> StagedDomDelta {
         StagedDomDelta {
+            ns: self.ns,
             upserted: self.upserted,
             removed: self.removed,
             added_opaque: self.added_opaque,
@@ -617,6 +657,7 @@ impl<'a> StagedDomOverlay<'a> {
 }
 
 struct StagedDomDelta {
+    ns: u32,
     upserted: BTreeMap<u32, TrackedNode>,
     removed: BTreeSet<u32>,
     added_opaque: BTreeSet<u32>,
@@ -626,18 +667,35 @@ struct StagedDomDelta {
 impl StagedDomDelta {
     fn commit(self, base: &mut DomBrokerState) {
         for id in self.removed {
-            base.nodes.remove(&id);
-            base.opaque_hosts.remove(&id);
+            base.nodes.remove(&(self.ns, id));
+            base.opaque_hosts.remove(&(self.ns, id));
         }
         for id in self.removed_opaque {
-            base.opaque_hosts.remove(&id);
+            base.opaque_hosts.remove(&(self.ns, id));
         }
         for (id, node) in self.upserted {
-            base.nodes.insert(id, node);
+            base.nodes.insert((self.ns, id), node);
         }
         for id in self.added_opaque {
-            base.opaque_hosts.insert(id);
+            base.opaque_hosts.insert((self.ns, id));
         }
+    }
+}
+
+fn actor_matches_frame(actor_idx: u32, target_actor: u32, base: &DomBrokerState) -> bool {
+    if actor_idx == SHARED_MULTI_ACTOR_SENTINEL {
+        usize::try_from(target_actor).is_ok_and(|i| base.is_actor_live(i))
+    } else {
+        target_actor == actor_idx
+    }
+}
+
+fn node_accessible_to_frame(actor_idx: u32, node_actor: u32, base: &DomBrokerState) -> bool {
+    if actor_idx == SHARED_MULTI_ACTOR_SENTINEL {
+        node_actor == SHARED_MULTI_ACTOR_SENTINEL
+            || usize::try_from(node_actor).is_ok_and(|i| base.is_actor_live(i))
+    } else {
+        node_actor == actor_idx
     }
 }
 
@@ -647,46 +705,47 @@ fn validate_patch_op(
     dec: &mut RawDecoder<'_>,
     overlay: &mut StagedDomOverlay<'_>,
 ) -> Result<(), i32> {
+    let is_shared = actor_idx == SHARED_MULTI_ACTOR_SENTINEL;
     match op {
         OP_MOUNT_ROOT => {
             let root_id = dec.read_u32()?;
             let frame_actor = dec.read_u32()?;
             let _actor_name = dec.read_str(MAX_WFRM_STR_BYTES)?;
-            if frame_actor != actor_idx || root_id == 0 {
+            if !actor_matches_frame(actor_idx, frame_actor, overlay.base) || root_id == 0 {
                 return Err(ERR_DOM_OWNERSHIP_VIOLATION);
             }
-            let Some((slot_idx, slot_id)) = overlay.base.lookup_default_actor_slot(actor_idx)
+            let Some((slot_idx, slot_id)) = overlay.base.lookup_default_actor_slot(frame_actor)
             else {
                 return Err(ERR_DOM_OWNERSHIP_VIOLATION);
             };
-            register_or_verify_root(overlay, root_id, actor_idx, slot_id, slot_idx)
+            register_or_verify_root(overlay, root_id, frame_actor, slot_id, slot_idx)
         }
         OP_MOUNT_SLOT_ROOT => {
             let root_id = dec.read_u32()?;
             let frame_actor = dec.read_u32()?;
             let slot_name = dec.read_str(MAX_SLOT_NAME_BYTES)?;
             let _actor_name = dec.read_str(MAX_WFRM_STR_BYTES)?;
-            if frame_actor != actor_idx || root_id == 0 {
+            if !actor_matches_frame(actor_idx, frame_actor, overlay.base) || root_id == 0 {
                 return Err(ERR_DOM_OWNERSHIP_VIOLATION);
             }
-            let Some((slot_idx, slot_id)) = overlay.base.lookup_slot(slot_name, actor_idx) else {
+            let Some((slot_idx, slot_id)) = overlay.base.lookup_slot(slot_name, frame_actor) else {
                 return Err(ERR_DOM_OWNERSHIP_VIOLATION);
             };
-            register_or_verify_root(overlay, root_id, actor_idx, slot_id, slot_idx)
+            register_or_verify_root(overlay, root_id, frame_actor, slot_id, slot_idx)
         }
         OP_BIND_ROOT => {
             let root_id = dec.read_u32()?;
             let frame_actor = dec.read_u32()?;
             let _actor_name = dec.read_str(MAX_WFRM_STR_BYTES)?;
             let _expected_children = dec.read_u32()?;
-            if frame_actor != actor_idx || root_id == 0 {
+            if !actor_matches_frame(actor_idx, frame_actor, overlay.base) || root_id == 0 {
                 return Err(ERR_DOM_OWNERSHIP_VIOLATION);
             }
-            let Some((slot_idx, slot_id)) = overlay.base.lookup_default_actor_slot(actor_idx)
+            let Some((slot_idx, slot_id)) = overlay.base.lookup_default_actor_slot(frame_actor)
             else {
                 return Err(ERR_DOM_OWNERSHIP_VIOLATION);
             };
-            register_or_verify_root(overlay, root_id, actor_idx, slot_id, slot_idx)
+            register_or_verify_root(overlay, root_id, frame_actor, slot_id, slot_idx)
         }
         OP_BIND_SLOT_ROOT => {
             let root_id = dec.read_u32()?;
@@ -694,13 +753,13 @@ fn validate_patch_op(
             let slot_name = dec.read_str(MAX_SLOT_NAME_BYTES)?;
             let _actor_name = dec.read_str(MAX_WFRM_STR_BYTES)?;
             let _expected_children = dec.read_u32()?;
-            if frame_actor != actor_idx || root_id == 0 {
+            if !actor_matches_frame(actor_idx, frame_actor, overlay.base) || root_id == 0 {
                 return Err(ERR_DOM_OWNERSHIP_VIOLATION);
             }
-            let Some((slot_idx, slot_id)) = overlay.base.lookup_slot(slot_name, actor_idx) else {
+            let Some((slot_idx, slot_id)) = overlay.base.lookup_slot(slot_name, frame_actor) else {
                 return Err(ERR_DOM_OWNERSHIP_VIOLATION);
             };
-            register_or_verify_root(overlay, root_id, actor_idx, slot_id, slot_idx)
+            register_or_verify_root(overlay, root_id, frame_actor, slot_id, slot_idx)
         }
         OP_CREATE_ELEMENT => {
             let node_id = dec.read_u32()?;
@@ -749,7 +808,9 @@ fn validate_patch_op(
             let Some(node) = overlay.get_node(node_id) else {
                 return Err(ERR_DOM_OWNERSHIP_VIOLATION);
             };
-            if node.actor_idx != actor_idx || !matches!(node.kind, TrackedNodeKind::Text) {
+            if !node_accessible_to_frame(actor_idx, node.actor_idx, overlay.base)
+                || !matches!(node.kind, TrackedNodeKind::Text)
+            {
                 return Err(ERR_DOM_OWNERSHIP_VIOLATION);
             }
             if overlay.is_opaque_or_inside(node_id) {
@@ -764,7 +825,7 @@ fn validate_patch_op(
             let Some(node) = overlay.get_node(node_id) else {
                 return Err(ERR_DOM_OWNERSHIP_VIOLATION);
             };
-            if node.actor_idx != actor_idx {
+            if !node_accessible_to_frame(actor_idx, node.actor_idx, overlay.base) {
                 return Err(ERR_DOM_OWNERSHIP_VIOLATION);
             }
             if overlay.is_opaque_or_inside(node_id) {
@@ -782,7 +843,8 @@ fn validate_patch_op(
             let Some(node) = overlay.get_node(node_id) else {
                 return Err(ERR_DOM_OWNERSHIP_VIOLATION);
             };
-            if node.actor_idx != actor_idx || !matches!(node.kind, TrackedNodeKind::Element { .. })
+            if !node_accessible_to_frame(actor_idx, node.actor_idx, overlay.base)
+                || !matches!(node.kind, TrackedNodeKind::Element { .. })
             {
                 return Err(ERR_DOM_OWNERSHIP_VIOLATION);
             }
@@ -812,7 +874,8 @@ fn validate_patch_op(
             let Some(node) = overlay.get_node(node_id) else {
                 return Err(ERR_DOM_OWNERSHIP_VIOLATION);
             };
-            if node.actor_idx != actor_idx || !matches!(node.kind, TrackedNodeKind::Element { .. })
+            if !node_accessible_to_frame(actor_idx, node.actor_idx, overlay.base)
+                || !matches!(node.kind, TrackedNodeKind::Element { .. })
             {
                 return Err(ERR_DOM_OWNERSHIP_VIOLATION);
             }
@@ -829,7 +892,8 @@ fn validate_patch_op(
             let Some(node) = overlay.get_node(node_id) else {
                 return Err(ERR_DOM_OWNERSHIP_VIOLATION);
             };
-            if node.actor_idx != actor_idx || !matches!(node.kind, TrackedNodeKind::Element { .. })
+            if !node_accessible_to_frame(actor_idx, node.actor_idx, overlay.base)
+                || !matches!(node.kind, TrackedNodeKind::Element { .. })
             {
                 return Err(ERR_DOM_OWNERSHIP_VIOLATION);
             }
@@ -848,7 +912,7 @@ fn validate_patch_op(
             let Some(parent) = overlay.get_node(parent_id).cloned() else {
                 return Err(ERR_DOM_OWNERSHIP_VIOLATION);
             };
-            if parent.actor_idx != actor_idx {
+            if !node_accessible_to_frame(actor_idx, parent.actor_idx, overlay.base) {
                 return Err(ERR_DOM_OWNERSHIP_VIOLATION);
             }
             if overlay.is_opaque_or_inside(parent_id) {
@@ -866,7 +930,16 @@ fn validate_patch_op(
             let Some(mut child) = overlay.get_node(child_id).cloned() else {
                 return Err(ERR_DOM_OWNERSHIP_VIOLATION);
             };
-            if child.actor_idx != actor_idx || matches!(child.kind, TrackedNodeKind::Root) {
+            if !node_accessible_to_frame(actor_idx, child.actor_idx, overlay.base)
+                || matches!(child.kind, TrackedNodeKind::Root)
+            {
+                return Err(ERR_DOM_OWNERSHIP_VIOLATION);
+            }
+            if is_shared
+                && parent.actor_idx != SHARED_MULTI_ACTOR_SENTINEL
+                && child.actor_idx != SHARED_MULTI_ACTOR_SENTINEL
+                && child.actor_idx != parent.actor_idx
+            {
                 return Err(ERR_DOM_OWNERSHIP_VIOLATION);
             }
             if overlay.has_opaque_ancestor(child_id) {
@@ -879,11 +952,20 @@ fn validate_patch_op(
                 let Some(before) = overlay.get_node(before_id) else {
                     return Err(ERR_DOM_OWNERSHIP_VIOLATION);
                 };
-                if before.actor_idx != actor_idx || before.parent_id != Some(parent_id) {
+                if before.parent_id != Some(parent_id)
+                    || (!is_shared && before.actor_idx != actor_idx)
+                    || (is_shared
+                        && parent.actor_idx != SHARED_MULTI_ACTOR_SENTINEL
+                        && before.actor_idx != SHARED_MULTI_ACTOR_SENTINEL
+                        && before.actor_idx != parent.actor_idx)
+                {
                     return Err(ERR_DOM_OWNERSHIP_VIOLATION);
                 }
             }
             child.parent_id = Some(parent_id);
+            if parent.actor_idx != SHARED_MULTI_ACTOR_SENTINEL {
+                child.actor_idx = parent.actor_idx;
+            }
             if parent.slot_id.is_some() {
                 child.slot_id = parent.slot_id;
                 child.slot_idx = parent.slot_idx;
@@ -896,7 +978,9 @@ fn validate_patch_op(
             let Some(node) = overlay.get_node(node_id) else {
                 return Err(ERR_DOM_OWNERSHIP_VIOLATION);
             };
-            if node.actor_idx != actor_idx || matches!(node.kind, TrackedNodeKind::Root) {
+            if !node_accessible_to_frame(actor_idx, node.actor_idx, overlay.base)
+                || matches!(node.kind, TrackedNodeKind::Root)
+            {
                 return Err(ERR_DOM_OWNERSHIP_VIOLATION);
             }
             if overlay.has_opaque_ancestor(node_id) {
@@ -912,7 +996,7 @@ fn validate_patch_op(
             let Some(node) = overlay.get_node(node_id) else {
                 return Err(ERR_DOM_OWNERSHIP_VIOLATION);
             };
-            if node.actor_idx != actor_idx {
+            if !node_accessible_to_frame(actor_idx, node.actor_idx, overlay.base) {
                 return Err(ERR_DOM_OWNERSHIP_VIOLATION);
             }
             if overlay.is_opaque_or_inside(node_id) {
@@ -933,7 +1017,7 @@ fn validate_patch_op(
             let Some(node) = overlay.get_node(node_id) else {
                 return Err(ERR_DOM_OWNERSHIP_VIOLATION);
             };
-            if node.actor_idx != actor_idx
+            if !node_accessible_to_frame(actor_idx, node.actor_idx, overlay.base)
                 || !matches!(node.kind, TrackedNodeKind::Element { is_svg: false, .. })
             {
                 return Err(ERR_DOM_OWNERSHIP_VIOLATION);
@@ -949,7 +1033,8 @@ fn validate_patch_op(
             let Some(node) = overlay.get_node(node_id) else {
                 return Err(ERR_DOM_OWNERSHIP_VIOLATION);
             };
-            if node.actor_idx != actor_idx || !matches!(node.kind, TrackedNodeKind::Element { .. })
+            if !node_accessible_to_frame(actor_idx, node.actor_idx, overlay.base)
+                || !matches!(node.kind, TrackedNodeKind::Element { .. })
             {
                 return Err(ERR_DOM_OWNERSHIP_VIOLATION);
             }
@@ -969,7 +1054,7 @@ fn validate_patch_op(
             let Some(mut node) = overlay.get_node(node_id).cloned() else {
                 return Err(ERR_DOM_OWNERSHIP_VIOLATION);
             };
-            if node.actor_idx != actor_idx
+            if !node_accessible_to_frame(actor_idx, node.actor_idx, overlay.base)
                 || !matches!(node.kind, TrackedNodeKind::Element { is_svg: false, .. })
             {
                 return Err(ERR_DOM_OWNERSHIP_VIOLATION);
@@ -998,9 +1083,17 @@ fn validate_patch_op(
             let Some(parent) = overlay.get_node(parent_id).cloned() else {
                 return Err(ERR_DOM_OWNERSHIP_VIOLATION);
             };
-            if parent.actor_idx != actor_idx {
-                return Err(ERR_DOM_OWNERSHIP_VIOLATION);
-            }
+            let owner_actor = if is_shared {
+                if !actor_matches_frame(actor_idx, parent.actor_idx, overlay.base) {
+                    return Err(ERR_DOM_OWNERSHIP_VIOLATION);
+                }
+                parent.actor_idx
+            } else {
+                if parent.actor_idx != actor_idx {
+                    return Err(ERR_DOM_OWNERSHIP_VIOLATION);
+                }
+                actor_idx
+            };
             if overlay.is_opaque_or_inside(parent_id) {
                 return Err(ERR_DOM_OPAQUE_HOST_VIOLATION);
             }
@@ -1037,7 +1130,7 @@ fn validate_patch_op(
             };
             if let Some(existing) = overlay.get_node(node_id) {
                 // Idempotent match when `broker_adopt_subtree` already bound this exact node.
-                if existing.actor_idx != actor_idx
+                if existing.actor_idx != owner_actor
                     || existing.parent_id != Some(parent_id)
                     || existing.slot_id != parent.slot_id
                     || !node_kind_matches(&existing.kind, &desired_kind)
@@ -1048,7 +1141,7 @@ fn validate_patch_op(
             }
             overlay.upsert(TrackedNode {
                 node_id,
-                actor_idx,
+                actor_idx: owner_actor,
                 slot_id: parent.slot_id,
                 slot_idx: parent.slot_idx,
                 parent_id: Some(parent_id),
@@ -1114,7 +1207,11 @@ fn node_kind_matches(a: &TrackedNodeKind, b: &TrackedNodeKind) -> bool {
     }
 }
 
-fn validate_effect_intent(actor_idx: u32, dec: &mut RawDecoder<'_>) -> Result<(), i32> {
+fn validate_effect_intent(
+    actor_idx: u32,
+    base: &DomBrokerState,
+    dec: &mut RawDecoder<'_>,
+) -> Result<(), i32> {
     match dec.read_u8()? {
         EFFECT_FETCH => {
             let _effect_id = dec.read_u32()?;
@@ -1122,7 +1219,7 @@ fn validate_effect_intent(actor_idx: u32, dec: &mut RawDecoder<'_>) -> Result<()
             let op_kind = dec.read_u8()?;
             let _op = dec.read_str(MAX_WFRM_STR_BYTES)?;
             let _body = dec.read_str(MAX_WFRM_STR_BYTES)?;
-            if ef_actor != actor_idx {
+            if !actor_matches_frame(actor_idx, ef_actor, base) {
                 return Err(ERR_DOM_OWNERSHIP_VIOLATION);
             }
             if op_kind > 3 {
@@ -1145,7 +1242,7 @@ fn validate_effect_intent(actor_idx: u32, dec: &mut RawDecoder<'_>) -> Result<()
             let _store = dec.read_str(MAX_WFRM_STR_BYTES)?;
             let _field = dec.read_str(MAX_WFRM_STR_BYTES)?;
             let _val = dec.read_str(MAX_WFRM_STR_BYTES)?;
-            if ef_actor != actor_idx {
+            if !actor_matches_frame(actor_idx, ef_actor, base) {
                 return Err(ERR_DOM_OWNERSHIP_VIOLATION);
             }
             Ok(())
@@ -1160,7 +1257,7 @@ fn validate_effect_intent(actor_idx: u32, dec: &mut RawDecoder<'_>) -> Result<()
             if tx_id == 0 {
                 return Err(ERR_INVALID_TAG);
             }
-            if ef_actor != actor_idx {
+            if !actor_matches_frame(actor_idx, ef_actor, base) {
                 return Err(ERR_DOM_OWNERSHIP_VIOLATION);
             }
             Ok(())
@@ -1171,7 +1268,7 @@ fn validate_effect_intent(actor_idx: u32, dec: &mut RawDecoder<'_>) -> Result<()
             if dec.read_bool()? {
                 let _when = dec.read_str(MAX_WFRM_STR_BYTES)?;
             }
-            if ef_actor != actor_idx {
+            if !actor_matches_frame(actor_idx, ef_actor, base) {
                 return Err(ERR_DOM_OWNERSHIP_VIOLATION);
             }
             Ok(())
