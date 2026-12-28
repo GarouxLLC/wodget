@@ -325,16 +325,16 @@ pub(super) const MOUNT_HYDRATE_OPEN: &str = r#"
     return { rc, out };
   }
 
-  function brokerCheckDataPlainJson(rawText) {
-    if (!brokerEx || typeof brokerEx.broker_check_data !== 'function') return false;
+  function collectPlainJsonAtoms(rawText, maxAtoms = 4096) {
+    if (typeof rawText !== 'string' || rawText.length === 0) return null;
     let parsed;
-    try { parsed = JSON.parse(rawText); } catch { return false; }
+    try { parsed = JSON.parse(rawText); } catch { return null; }
     const atoms = [];
     const stack = [parsed];
     while (stack.length > 0) {
       const cur = stack.pop();
       atoms.push({ tag: 0 });
-      if (atoms.length > 4096) return false;
+      if (atoms.length > maxAtoms) return null;
       if (cur && typeof cur === 'object') {
         if (Array.isArray(cur)) {
           for (let i = 0; i < cur.length; i++) stack.push(cur[i]);
@@ -343,6 +343,13 @@ pub(super) const MOUNT_HYDRATE_OPEN: &str = r#"
         }
       }
     }
+    return atoms;
+  }
+
+  function brokerCheckDataPlainJson(rawText) {
+    if (!brokerEx || typeof brokerEx.broker_check_data !== 'function') return false;
+    const atoms = collectPlainJsonAtoms(rawText, 4096);
+    if (!atoms) return false;
     const cw = new BW(16 + atoms.length * 2);
     cw.u32(4096);
     cw.atoms(atoms);
@@ -403,20 +410,22 @@ pub(super) const MOUNT_HYDRATE_OPEN: &str = r#"
     const payloadOrMsg = kindCode === 2
       ? String(entry.message ?? '')
       : (typeof entry.payload === 'string' ? entry.payload : JSON.stringify(entry.payload ?? null));
+    let payloadAtoms = [{ tag: 0 }];
     if (kindCode === 0 || kindCode === 1) {
-      try { JSON.parse(payloadOrMsg); } catch {
+      payloadAtoms = collectPlainJsonAtoms(payloadOrMsg, 4096);
+      if (!payloadAtoms) {
         stats.blockedAttacks += 1;
-        throw new HydrationMismatchError(`SSR_REPLAY_DENIED: malformed replay JSON payload for ${ef.op}`);
+        throw new HydrationMismatchError(`SSR_REPLAY_DENIED: invalid or oversized replay JSON payload for ${ef.op}`);
       }
     }
-    const rw = new BW(96 + ef.op.length + variantOrCode.length + payloadOrMsg.length);
+    const rw = new BW(96 + payloadAtoms.length * 2 + ef.op.length + variantOrCode.length + payloadOrMsg.length);
     rw.u8(kindCode);
     rw.u32(ef.localId >>> 0);
     rw.grant(grantEntry.grant);
     rw.u32(grantEntry.declared_slot >>> 0);
     rw.u32(grantEntry.approved_slot >>> 0);
     rw.u32(4096);
-    rw.atoms([{ tag: 0 }]);
+    rw.atoms(payloadAtoms);
     rw.str(ef.op);
     rw.str(variantOrCode);
     rw.str(payloadOrMsg);
@@ -443,13 +452,18 @@ pub(super) const MOUNT_HYDRATE_OPEN: &str = r#"
     const storeName = String(su.store ?? '');
     const fieldName = String(su.field ?? '');
     const valueJson = String(su.value_json ?? '');
+    const payloadAtoms = collectPlainJsonAtoms(valueJson, 4096);
+    if (!payloadAtoms) {
+      stats.blockedAttacks += 1;
+      throw new HydrationMismatchError(`SSR_REPLAY_DENIED: invalid or oversized store_update JSON payload for ${storeName}.${fieldName}`);
+    }
     const relaySeq = Number(su.relay_seq) >>> 0;
-    const sw = new BW(64 + storeName.length + fieldName.length + valueJson.length);
+    const sw = new BW(64 + payloadAtoms.length * 2 + storeName.length + fieldName.length + valueJson.length);
     sw.u8(3);
     sw.u32(storeId >>> 0);
     sw.u32(relaySeq);
     sw.u32(4096);
-    sw.atoms([{ tag: 0 }]);
+    sw.atoms(payloadAtoms);
     sw.str(storeName);
     sw.str(fieldName);
     sw.str(valueJson);
@@ -1101,7 +1115,30 @@ pub(super) const MOUNT_HYDRATE_LEGACY_DECODE_AND_OPEN: &str = r#"
     if (!brokerEx || typeof brokerEx.broker_hydration_begin !== 'function' || brokerEx.broker_hydration_begin(sharedActorCount >>> 0) !== 1) {
       throw new HydrationMismatchError('HYDRATION_GATE_FAILED: broker_hydration_begin rejected');
     }
-    flushSwaps(!confirmReplay);
+    try {
+      flushSwaps(!confirmReplay);
+    } catch (swapErr) {
+      if (confirmReplay || !(swapErr instanceof HydrationMismatchError)) {
+        try { if (brokerEx && typeof brokerEx.broker_hydration_confirm === 'function') brokerEx.broker_hydration_confirm(0); } catch {}
+        discardStrictHydrationHold();
+        if (confirmReplay) preHydrateJournal.clearRoot(rootEl);
+        throw swapErr;
+      }
+      recordError('hydration_swap_rejected', String(swapErr && swapErr.message || swapErr));
+      try { brokerEx.broker_hydration_confirm(0); } catch {}
+      hydrationGateActive = false;
+      hydrationGateHold = false;
+      brokerResetActorDom(SHARED_MULTI_ACTOR_SENTINEL);
+      const savedFocus = preHydrateJournal.captureFocus(rootEl);
+      const domPrefix = (rootEl.dataset && rootEl.dataset.wodgetDomPrefix) || '';
+      rootEl.replaceChildren();
+      clearHostSurfaceElements(false);
+      layoutSlots.clear();
+      await resetActorInstance();
+      stats.hydrationFallback = true;
+      mountCsrFallback(domPrefix, savedFocus);
+      return;
+    }
 "#;
 
 pub(super) const MOUNT_HYDRATE_PER_ACTOR: &str = r#"

@@ -198,6 +198,45 @@ fn dom_shell_wires_ssr_adopt_hydration_gate_and_replay_admission() {
     assert!(shell.contains("broker_admit_replay_entry"));
     assert!(shell.contains("function isHydrationGateBlocked()"));
     assert!(shell.contains("brokerResetActorDom"));
+
+    // Replay admission walks real JSON atoms (bounded at 4096) for query and store_update entries.
+    assert!(shell.contains("function collectPlainJsonAtoms(rawText, maxAtoms = 4096)"));
+    let admit_effect = slice_between(
+        &shell,
+        "function brokerAdmitReplayEffect(",
+        "function brokerAdmitReplayStoreUpdate(",
+    );
+    assert!(admit_effect.contains("payloadAtoms = collectPlainJsonAtoms(payloadOrMsg, 4096);"));
+    assert!(admit_effect.contains("rw.atoms(payloadAtoms);"));
+    let admit_store = slice_between(
+        &shell,
+        "function brokerAdmitReplayStoreUpdate(",
+        "function serializeAdoptSubtree(",
+    );
+    assert!(admit_store.contains("const payloadAtoms = collectPlainJsonAtoms(valueJson, 4096);"));
+    assert!(admit_store.contains("sw.atoms(payloadAtoms);"));
+
+    // Legacy non-per-actor hydration shell wraps flushSwaps(!confirmReplay) in try/catch to close HydrationGate cleanly.
+    let legacy_hydrate_shell = dom_shell::emit_for_with_options(
+        dom_shell::DomShellFeatures {
+            has_hydration: true,
+            has_per_actor_isolation: false,
+            ..dom_shell::DomShellFeatures::default()
+        },
+        false,
+    );
+    let legacy_hydrate_fn = slice_between(
+        &legacy_hydrate_shell,
+        "async function hydrateSsr()",
+        "const consumed = confirmReplay ? [] : null;",
+    );
+    assert!(
+        legacy_hydrate_fn
+            .contains("try {\n      flushSwaps(!confirmReplay);\n    } catch (swapErr) {")
+            && legacy_hydrate_fn.contains("brokerEx.broker_hydration_confirm(0)")
+            && legacy_hydrate_fn.contains("mountCsrFallback(domPrefix, savedFocus);"),
+        "legacy hydrateSsr must wrap flushSwaps in try/catch with HydrationGate teardown and CSR fallback"
+    );
 }
 
 #[test]
@@ -223,14 +262,16 @@ fn dom_shell_drops_js_neutral_fallback_and_wires_verified_fm06_fm07_fm08_ai02_ex
         "duplicate JS neutral rule matching loop must be deleted"
     );
 
-    // FM-07 credentials validation wired with value-oblivious byte mask and post-Issue injection.
+    // FM-07 credentials validation wired with value-oblivious byte mask, post-Issue injection, and stats increment.
     assert!(shell.contains("function brokerValidateCredentials("));
     assert!(shell.contains("broker_validate_credentials"));
     assert!(shell.contains("function redactCredentialValueMask("));
+    assert!(shell.contains("stats.brokerValidatedCredentials += 1;"));
 
-    // FM-08 capability pin admission wired into both preload and run paths.
+    // FM-08 capability pin admission wired into both preload and run paths with stats increment.
     assert!(shell.contains("function brokerAdmitCapabilityPin("));
     assert!(shell.contains("broker_admit_capability_pin"));
+    assert!(shell.contains("stats.brokerAdmittedCapPins += 1;"));
 
     // AI-02 host-op admission wired into dom-shell.
     assert!(shell.contains("function brokerAdmitHostOp("));

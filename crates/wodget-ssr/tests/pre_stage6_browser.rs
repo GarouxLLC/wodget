@@ -1052,7 +1052,30 @@ window.__runPreStage6Controls = async function(cleanSsrHtml) {
       entries: [],
       store_updates: [{ kind: 'store_update', store: 'SharedNotes', field: 'headline', relay_seq: 1, value_json: '"pwned"' }],
     });
-    results.replayAdmission = { unauthorizedOp, mutationOp, badStoreUpdate };
+    const oversizedPayload = JSON.stringify({ label: 'ok', extra: new Array(4100).fill(1) });
+    const oversizedQuery = await runBadReplayCase({
+      schema_version: 1, actor_idx: 0, actor_name: 'alpha',
+      entries: [{ effect_id: 1, actor: 0, op: 'load_item', kind: 'ok', payload: oversizedPayload }],
+      store_updates: [],
+    });
+    const malformedQuery = await runBadReplayCase({
+      schema_version: 1, actor_idx: 0, actor_name: 'alpha',
+      entries: [{ effect_id: 1, actor: 0, op: 'load_item', kind: 'ok', payload: '{broken-json' }],
+      store_updates: [],
+    });
+    const malformedStoreUpdate = await runBadReplayCase({
+      schema_version: 1, actor_idx: 0, actor_name: 'alpha',
+      entries: [],
+      store_updates: [{ kind: 'store_update', store: 'SharedNotes', field: 'headline', relay_seq: 1, value_json: '{broken' }],
+    });
+    results.replayAdmission = {
+      unauthorizedOp,
+      mutationOp,
+      badStoreUpdate,
+      oversizedQuery,
+      malformedQuery,
+      malformedStoreUpdate,
+    };
   }
 
   // ---- Control 6: Missing broker exports & ABI version mismatch fail closed (zero JS fallback) ----
@@ -1284,8 +1307,15 @@ window.__runPreStage6Controls = async function(cleanSsrHtml) {
         res["hydrationGate"]["afterAccept"]
     );
 
-    // Assert Control 5: Unauthorized / mutation / bad-store SSR replay rows rejected by broker_admit_replay_entry.
-    for key in ["unauthorizedOp", "mutationOp", "badStoreUpdate"] {
+    // Assert Control 5: Unauthorized / mutation / bad-store / oversized / malformed SSR replay rows rejected.
+    for key in [
+        "unauthorizedOp",
+        "mutationOp",
+        "badStoreUpdate",
+        "oversizedQuery",
+        "malformedQuery",
+        "malformedStoreUpdate",
+    ] {
         assert_eq!(
             res["replayAdmission"][key]["fallback"], true,
             "bad replay {key} must be rejected by broker_admit_replay_entry and trigger fallback"

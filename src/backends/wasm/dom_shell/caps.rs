@@ -488,6 +488,7 @@ pub(super) const MOUNT_WASM_CAPS: &str = r#"
     if (r.rc !== 1 || !r.out || r.out.length !== 1 || r.out[0] !== 1) {
       throw new Error('CAP_PIN_DENIED: fetch-broker rejected WASM capability pin (FM-08)');
     }
+    stats.brokerAdmittedCapPins += 1;
   }
 
   // Preloads, digest-verifies (using private `bytes.slice()` snapshots inside
@@ -3337,6 +3338,7 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
     const r = callWasm(brokerEx, 'broker', 'broker_validate_credentials', w.out());
     if (r.rc === 1 && r.out && r.out.length === 5 && r.out[0] === 1) {
       const totalBytes = new DataView(r.out.buffer, r.out.byteOffset, r.out.byteLength).getUint32(1, true);
+      stats.brokerValidatedCredentials += 1;
       return { ok: true, totalBytes };
     }
     if (r.rc === 0 && r.out && r.out.length === 5 && r.out[0] === 0) {
