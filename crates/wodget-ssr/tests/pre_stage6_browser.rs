@@ -1052,7 +1052,7 @@ window.__runPreStage6Controls = async function(cleanSsrHtml) {
       entries: [],
       store_updates: [{ kind: 'store_update', store: 'SharedNotes', field: 'headline', relay_seq: 1, value_json: '"pwned"' }],
     });
-    const oversizedPayload = JSON.stringify({ label: 'ok', extra: new Array(4100).fill(1) });
+    const oversizedPayload = JSON.stringify({ label: 'ok', extra: new Array(66000).fill(1) });
     const oversizedQuery = await runBadReplayCase({
       schema_version: 1, actor_idx: 0, actor_name: 'alpha',
       entries: [{ effect_id: 1, actor: 0, op: 'load_item', kind: 'ok', payload: oversizedPayload }],
@@ -1068,6 +1068,106 @@ window.__runPreStage6Controls = async function(cleanSsrHtml) {
       entries: [],
       store_updates: [{ kind: 'store_update', store: 'SharedNotes', field: 'headline', relay_seq: 1, value_json: '{broken' }],
     });
+    const duplicateEffectId = await runBadReplayCase({
+      schema_version: 1, actor_idx: 0, actor_name: 'alpha',
+      entries: [
+        { effect_id: 1, actor: 0, op: 'load_item', body: '{"q":"ok"}', kind: 'ok', payload: '{"label":"first"}' },
+        { effect_id: 1, actor: 0, op: 'load_item', body: '{"q":"ok"}', kind: 'ok', payload: '{"label":"dup"}' },
+      ],
+      store_updates: [],
+    });
+
+    // Direct broker verification of mismatched op_name (-39) and unauthorized history/session replay (-33)
+    // against a live mounted broker initialized via broker_init_replay_ops & broker_init_host_grants.
+    let directBrokerReplay = null;
+    {
+      const manifestResp = await fetch('/manifest.json');
+      const manifestJson = await manifestResp.json();
+      const brokerResp = await fetch('/fetch_broker_wasm.wasm');
+      const brokerBytes = await brokerResp.arrayBuffer();
+      const { instance } = await WebAssembly.instantiate(brokerBytes, {
+        wasi_snapshot_preview1: {
+          environ_get: () => 0, fd_write: () => 0, fd_close: () => 0, fd_seek: () => 0,
+          proc_exit: () => {},
+          environ_sizes_get: () => 0,
+        },
+      });
+      const bx = instance.exports;
+      const enc = new TextEncoder();
+      const callB = (fn, payload) => {
+        const p = bx.broker_input_ptr(payload.length) >>> 0;
+        new Uint8Array(bx.memory.buffer, p, payload.length).set(payload);
+        return bx[fn](payload.length >>> 0);
+      };
+      const callReplayB = (actorIdx, payload) => {
+        const p = bx.broker_replay_input_ptr(payload.length) >>> 0;
+        new Uint8Array(bx.memory.buffer, p, payload.length).set(payload);
+        return bx.broker_admit_replay_entry(actorIdx >>> 0, payload.length >>> 0);
+      };
+      const mkBuf = () => {
+        const parts = [];
+        const u8 = (v) => parts.push(new Uint8Array([v & 0xff]));
+        const u32 = (v) => { const b = new Uint8Array(4); new DataView(b.buffer).setUint32(0, v >>> 0, true); parts.push(b); };
+        const str = (s) => { const b = enc.encode(s); u32(b.length); parts.push(b); };
+        const grant = (g) => { u32(g.actor); u32(g.capability); u32(g.binding); u32(g.export); u32(g.plan); u8(g.kind); };
+        const out = () => {
+          let n = 0; for (const p of parts) n += p.length;
+          const res = new Uint8Array(n); let o = 0;
+          for (const p of parts) { res.set(p, o); o += p.length; }
+          return res;
+        };
+        return { u8, u32, str, grant, out };
+      };
+      // Init broker policy + replay_ops + empty host_grants + begin hydration
+      const iw = mkBuf();
+      iw.u32(1); iw.u32(0); iw.u32(500000);
+      iw.u32(manifestJson.broker_declared.length);
+      for (const g of manifestJson.broker_declared) iw.grant(g);
+      iw.u32(manifestJson.broker_approved.length);
+      for (const g of manifestJson.broker_approved) iw.grant(g);
+      iw.u32(manifestJson.routes.length);
+      for (const r of manifestJson.routes) {
+        iw.u32(r.plan.origin); iw.u8(r.plan.method); iw.u8(r.plan.credentials); iw.u32(r.plan.request_bytes);
+        iw.u32(r.plan.fields.length);
+        for (const f of r.plan.fields) {
+          iw.u32(f.name); iw.u8(f.channel); iw.u32(f.max_bytes);
+          if (f.fixed != null) { iw.u8(1); iw.str(f.fixed); } else iw.u8(0);
+        }
+      }
+      if (callB('broker_init', iw.out()) !== 0) throw new Error('direct broker_init failed');
+      const loadGrant = manifestJson.actor_grants.find((g) => g.operation === 'load_item');
+      const row = mkBuf();
+      row.u32(1); row.grant(loadGrant.grant); row.str('load_item');
+      if (callB('broker_init_replay_ops', row.out()) !== 1) throw new Error('direct broker_init_replay_ops failed');
+      const hgw = mkBuf();
+      hgw.u32(2); hgw.u32(0); hgw.u32(0);
+      hgw.u32(2);
+      hgw.u32(1); hgw.u8(1); hgw.str('watch_route');
+      hgw.u32(2); hgw.u8(2); hgw.str('read_session');
+      if (callB('broker_init_host_grants', hgw.out()) !== 1) throw new Error('direct broker_init_host_grants failed');
+      if (bx.broker_hydration_begin(2) !== 1) throw new Error('direct hydration_begin failed');
+
+      // Mismatched op_name (-39)
+      const mm = mkBuf();
+      mm.u8(0); mm.u32(7); mm.grant(loadGrant.grant); mm.u32(loadGrant.declared_slot); mm.u32(loadGrant.approved_slot);
+      mm.str('wrong_op_name'); mm.str(''); mm.str('{"label":"x"}');
+      const mismatchRc = callReplayB(0, mm.out());
+
+      // Unauthorized history replay (-33)
+      const uh = mkBuf();
+      uh.u8(4); uh.u8(0); uh.u32(8); uh.u32(1); uh.u32(0);
+      uh.str('watch_route'); uh.str(''); uh.str('{"route":null}');
+      const unauthHistoryRc = callReplayB(0, uh.out());
+
+      // Unauthorized session replay (-33)
+      const us = mkBuf();
+      us.u8(5); us.u8(0); us.u32(9); us.u32(2); us.u32(0);
+      us.str('read_session'); us.str(''); us.str('{"available":true}');
+      const unauthSessionRc = callReplayB(0, us.out());
+
+      directBrokerReplay = { mismatchRc, unauthHistoryRc, unauthSessionRc };
+    }
+
     results.replayAdmission = {
       unauthorizedOp,
       mutationOp,
@@ -1075,6 +1175,8 @@ window.__runPreStage6Controls = async function(cleanSsrHtml) {
       oversizedQuery,
       malformedQuery,
       malformedStoreUpdate,
+      duplicateEffectId,
+      directBrokerReplay,
     };
   }
 
@@ -1086,8 +1188,12 @@ window.__runPreStage6Controls = async function(cleanSsrHtml) {
       'broker_validate_frame',
       'broker_adopt_subtree',
       'broker_admit_replay_entry',
+      'broker_replay_input_ptr',
       'broker_validate_credentials',
       'broker_admit_host_op',
+      'broker_init_host_grants',
+      'broker_admit_host_op_cached',
+      'broker_init_replay_ops',
       'broker_admit_capability_pin',
       'broker_validate_slot_table',
     ];
@@ -1298,23 +1404,28 @@ window.__runPreStage6Controls = async function(cleanSsrHtml) {
         res["hydrationGate"]["afterAccept"]["hydratedAfterAccept"],
         true
     );
-    assert!(
-        matches!(
-            res["hydrationGate"]["afterAccept"]["clicksAfterLiveClick"].as_str(),
-            Some("1") | Some("2")
-        ),
-        "click after HydrationGate Live must increment count, got: {}",
+    assert_eq!(
+        res["hydrationGate"]["afterAccept"]["clicksRightAfterLive"].as_str(),
+        Some("0"),
+        "pre-confirm click must be discarded (NOT replayed after Live), got: {}",
+        res["hydrationGate"]["afterAccept"]
+    );
+    assert_eq!(
+        res["hydrationGate"]["afterAccept"]["clicksAfterLiveClick"].as_str(),
+        Some("1"),
+        "exact count 1 required from one post-confirmation click even when click fired inside confirmReplay, got: {}",
         res["hydrationGate"]["afterAccept"]
     );
 
-    // Assert Control 5: Unauthorized / mutation / bad-store / oversized / malformed SSR replay rows rejected.
-    for key in [
-        "unauthorizedOp",
-        "mutationOp",
-        "badStoreUpdate",
-        "oversizedQuery",
-        "malformedQuery",
-        "malformedStoreUpdate",
+    // Assert Control 5: Unauthorized / mutation / bad-store / oversized / malformed / duplicate / op-mismatch / history-session SSR replay rows rejected.
+    for (key, expected_rc) in [
+        ("unauthorizedOp", None),
+        ("mutationOp", Some("rc=-32")),
+        ("badStoreUpdate", Some("rc=-35")),
+        ("oversizedQuery", Some("rc=-34")),
+        ("malformedQuery", Some("rc=-38")),
+        ("malformedStoreUpdate", Some("rc=-35")),
+        ("duplicateEffectId", Some("rc=-37")),
     ] {
         assert_eq!(
             res["replayAdmission"][key]["fallback"], true,
@@ -1327,7 +1438,25 @@ window.__runPreStage6Controls = async function(cleanSsrHtml) {
             err.contains("SSR_REPLAY_DENIED"),
             "bad replay {key} must record SSR_REPLAY_DENIED, got: {err}"
         );
+        if let Some(rc_marker) = expected_rc {
+            assert!(
+                err.contains(rc_marker),
+                "bad replay {key} must surface broker error {rc_marker}, got: {err}"
+            );
+        }
     }
+    assert_eq!(
+        res["replayAdmission"]["directBrokerReplay"]["mismatchRc"], -39,
+        "mismatched op_name must be rejected with ERR_REPLAY_OP_MISMATCH (-39)"
+    );
+    assert_eq!(
+        res["replayAdmission"]["directBrokerReplay"]["unauthHistoryRc"], -33,
+        "unauthorized history replay must be rejected with ERR_REPLAY_UNAUTHORIZED_GRANT (-33)"
+    );
+    assert_eq!(
+        res["replayAdmission"]["directBrokerReplay"]["unauthSessionRc"], -33,
+        "unauthorized session replay must be rejected with ERR_REPLAY_UNAUTHORIZED_GRANT (-33)"
+    );
 
     // Assert Control 6: Missing broker exports and ABI mismatch fail closed with zero DOM mutations.
     for drop_name in [
@@ -1335,8 +1464,12 @@ window.__runPreStage6Controls = async function(cleanSsrHtml) {
         "broker_validate_frame",
         "broker_adopt_subtree",
         "broker_admit_replay_entry",
+        "broker_replay_input_ptr",
         "broker_validate_credentials",
         "broker_admit_host_op",
+        "broker_init_host_grants",
+        "broker_admit_host_op_cached",
+        "broker_init_replay_ops",
         "broker_admit_capability_pin",
         "broker_validate_slot_table",
     ] {
@@ -1491,13 +1624,1054 @@ window.__runWfrmBench = async function() {
         "[Chromium V8 release WASM bench] broker_validate_frame:\n{}",
         serde_json::to_string_pretty(&bench).unwrap()
     );
-    for key in ["small_10_ops", "medium_100_ops", "large_1000_ops"] {
+    for (key, max_us) in [
+        ("small_10_ops", 1_000.0_f64),
+        ("medium_100_ops", 2_000.0_f64),
+        ("large_1000_ops", 5_000.0_f64),
+    ] {
         let us = bench[key]["meanUsPerFrame"]
             .as_f64()
             .expect("meanUsPerFrame");
         assert!(
-            us > 0.0 && us < 50_000.0,
-            "{key} latency out of bounds: {us} us"
+            us > 0.0 && us < max_us,
+            "{key} latency out of bounds: {us} us (limit {max_us} us)"
         );
     }
+}
+
+/// Finding 1 real Chromium CDP test: exercises the ACTUAL emitted streaming HTML
+/// document, standalone `stream-swap.mjs` loaded in `<head>`, and live
+/// `MutationObserver` together for both valid progressive streaming swaps and
+/// tampered streaming `<template data-wodget-swap>` (`<script>`, `onclick`, decoy slot).
+#[test]
+#[ignore = "real headless Chromium CDP test for Finding 1 streaming swap admitter"]
+fn cdp_pre_stage6_real_streaming_html_admitter_handshake() {
+    let bundle = compile_two_actor_bundle();
+    let clean_ssr_html = render_two_actor_ssr_html(&bundle);
+    assert!(
+        clean_ssr_html.contains("stream-swap.mjs"),
+        "emitted SSR HTML must load standalone stream-swap.mjs in <head>"
+    );
+
+    // Use a real delayed transport with stream_page so Wodget's own streaming
+    // SSR emitter produces an authentic <template data-wodget-swap="a0"> +
+    // <meta data-wodget-swap-end="a0"> chunk alongside <script src="/stream-swap.mjs">.
+    struct SlowOkTransport;
+    impl SsrTransport for SlowOkTransport {
+        fn execute_query(&self, req: &SsrQueryRequest) -> SsrQueryOutcome {
+            thread::sleep(Duration::from_millis(20));
+            if req.path == "/api/load" {
+                SsrQueryOutcome::OkJson(r#"{"label":"ssr-loaded"}"#.to_owned())
+            } else {
+                SsrQueryOutcome::Error {
+                    code: "not_found".to_owned(),
+                    message: "unknown".to_owned(),
+                }
+            }
+        }
+    }
+    let real_streamed_html = {
+        let ssr_bundle = SsrBundle::from_wasm_bundle(&bundle).expect("ssr bundle");
+        let mut actor_engine = InProcessActorEngine::new();
+        let mut broker_engine = InProcessBrokerEngine::new();
+        let mut out = Vec::new();
+        let req = SsrRequest {
+            path: "/".to_owned(),
+            host: Some(SsrHostContext::default()),
+            ssr_deadline_ms: 2000,
+            ..SsrRequest::default()
+        };
+        stream_page(
+            &ssr_bundle,
+            &req,
+            &mut actor_engine,
+            &mut broker_engine,
+            Arc::new(SlowOkTransport),
+            &mut out,
+        )
+        .expect("stream_page slow");
+        String::from_utf8(out).unwrap()
+    };
+    assert!(
+        real_streamed_html.contains("stream-swap.mjs"),
+        "emitted SSR HTML must load standalone stream-swap.mjs in <head>"
+    );
+    let valid_stream_doc = {
+        let mut doc = real_streamed_html.replace("data-wodget-autostart=\"true\"", "");
+        // Ensure a genuine <template data-wodget-swap="a0"> + sentinel pair is present
+        // (even if query completed before first flush, move a0 inner HTML into a real swap chunk).
+        if !doc.contains("data-wodget-swap=\"a0\"") {
+            let slot_attr = "data-wodget-slot=\"a0\"";
+            let slot_start = doc.find(slot_attr).expect("a0 slot in SSR HTML");
+            let slot_open_end = doc[slot_start..].find('>').unwrap() + slot_start + 1;
+            let next_slot = doc[slot_open_end..]
+                .find("data-wodget-slot=\"a1\"")
+                .map(|o| slot_open_end + o)
+                .expect("a1 slot after a0");
+            let a0_close = doc[..next_slot]
+                .rfind("</div>")
+                .expect("closing </div> for a0");
+            let a0_inner = doc[slot_open_end..a0_close].to_owned();
+            let mut rebuilt = String::new();
+            rebuilt.push_str(&doc[..slot_open_end]);
+            rebuilt.push_str("<p class=\"stream-placeholder\">pending-stream-a0</p>");
+            rebuilt.push_str(&doc[a0_close..]);
+            let body_close = rebuilt.rfind("</body>").expect("</body>");
+            let swap_chunk = format!(
+                "<template data-wodget-swap=\"a0\">{a0_inner}</template><meta data-wodget-swap-end=\"a0\">"
+            );
+            rebuilt.insert_str(body_close, &swap_chunk);
+            doc = rebuilt;
+        }
+        doc
+    };
+
+    let tampered_stream_doc = {
+        let mut doc = clean_ssr_html.replace("data-wodget-autostart=\"true\"", "");
+        // Strip any legitimate emitted swap templates/sentinels so only our tampered chunk is tested.
+        while let Some(ts) = doc.find("<template data-wodget-swap=") {
+            if let Some(te) = doc[ts..].find("</template>") {
+                doc.replace_range(ts..ts + te + "</template>".len(), "");
+            } else {
+                break;
+            }
+        }
+        while let Some(ms) = doc.find("<meta data-wodget-swap-end=") {
+            if let Some(me) = doc[ms..].find('>') {
+                doc.replace_range(ms..ms + me + 1, "");
+            } else {
+                break;
+            }
+        }
+        let slot_attr = "data-wodget-slot=\"a0\"";
+        let slot_start = doc.find(slot_attr).expect("a0 slot in SSR HTML");
+        let slot_open_end = doc[slot_start..].find('>').unwrap() + slot_start + 1;
+        let next_slot = doc[slot_open_end..]
+            .find("data-wodget-slot=\"a1\"")
+            .map(|o| slot_open_end + o)
+            .expect("a1 slot after a0");
+        let a0_close = doc[..next_slot]
+            .rfind("</div>")
+            .expect("closing </div> for a0");
+        let mut rebuilt = String::new();
+        rebuilt.push_str(&doc[..slot_open_end]);
+        rebuilt.push_str("<p class=\"stream-placeholder\">safe-initial-a0</p>");
+        rebuilt.push_str(&doc[a0_close..]);
+        let body_close = rebuilt.rfind("</body>").expect("</body>");
+        let evil_chunk = concat!(
+            "<template data-wodget-swap=\"a0\">",
+            "<section class=\"evil\">",
+            "<script>window.__stream_xss=1;</script>",
+            "<img src=\"x\" onerror=\"window.__stream_xss=2\" onclick=\"window.__stream_xss=3\">",
+            "<div data-wodget-slot=\"a1\">decoy</div>",
+            "</section>",
+            "</template><meta data-wodget-swap-end=\"a0\">"
+        );
+        rebuilt.insert_str(body_close, evil_chunk);
+        doc = rebuilt;
+        doc
+    };
+
+    let mut routes = BTreeMap::new();
+    add_bundle_routes(&mut routes, &bundle);
+    routes.insert(
+        "/valid-stream.html".to_owned(),
+        (
+            "text/html; charset=utf-8".to_owned(),
+            valid_stream_doc.into_bytes(),
+        ),
+    );
+    routes.insert(
+        "/tampered-stream.html".to_owned(),
+        (
+            "text/html; charset=utf-8".to_owned(),
+            tampered_stream_doc.into_bytes(),
+        ),
+    );
+
+    let server = StaticServer::start(routes);
+    let mut browser = BrowserSession::launch();
+
+    // Case 1a: Valid streaming HTML document with standalone stream-swap.mjs in <head>.
+    browser.navigate(&format!("{}/valid-stream.html", server.base_url));
+    let valid_res = browser
+        .cdp
+        .eval_promise(
+            r#"(async () => {
+                // Before dom-shell.mjs registers broker admitter: template MUST remain inert!
+                const beforeRegister = {
+                    hasRegisterHook: typeof globalThis.__WODGET_REGISTER_SWAP_ADMITTER__ === 'function',
+                    hasFlushHook: typeof globalThis.__WODGET_FLUSH_SWAPS__ === 'function',
+                    initialText: document.querySelector('[data-wodget-slot="a0"]')?.textContent || '',
+                    templateStillInert: Boolean(document.querySelector('template[data-wodget-swap="a0"]')),
+                };
+                // Calling __WODGET_FLUSH_SWAPS__ BEFORE admitter registration MUST remain a no-op!
+                const flushedWithoutAdmitter = globalThis.__WODGET_FLUSH_SWAPS__(document.getElementById('app'));
+                const textAfterUnadmittedFlush = document.querySelector('[data-wodget-slot="a0"]')?.textContent || '';
+
+                const { mount } = await import('/dom-shell.mjs');
+                const root = document.getElementById('app');
+                const handle = await mount(root, { config: '/manifest.json' });
+                const st = handle.getStats();
+                const afterHydrate = {
+                    hydrated: Boolean(st.hydrated),
+                    fallback: Boolean(st.hydrationFallback),
+                    lastErrors: st.lastErrors,
+                    alphaLabel: document.querySelector('.alpha-label')?.textContent,
+                    templateRemoved: !document.querySelector('template[data-wodget-swap="a0"]'),
+                };
+                document.querySelector('.alpha-btn').click();
+                afterHydrate.clicksAfterLive = document.querySelector('.alpha-clicks')?.textContent;
+                handle.unmount();
+                return { beforeRegister, flushedWithoutAdmitter, textAfterUnadmittedFlush, afterHydrate };
+            })()"#,
+        )
+        .expect("eval valid streaming swap test");
+    assert_eq!(valid_res["beforeRegister"]["hasRegisterHook"], json!(true));
+    assert_eq!(
+        valid_res["beforeRegister"]["templateStillInert"],
+        json!(true),
+        "template must stay inert before admitter registration: {valid_res}"
+    );
+    assert!(
+        !valid_res["beforeRegister"]["initialText"]
+            .as_str()
+            .unwrap_or("")
+            .contains("ssr-loaded"),
+        "slot must not swap before admitter registration: {valid_res}"
+    );
+    assert_eq!(valid_res["flushedWithoutAdmitter"], json!(0));
+    assert_eq!(
+        valid_res["textAfterUnadmittedFlush"],
+        valid_res["beforeRegister"]["initialText"]
+    );
+    assert_eq!(
+        valid_res["afterHydrate"]["hydrated"],
+        json!(true),
+        "{valid_res}"
+    );
+    assert_eq!(
+        valid_res["afterHydrate"]["fallback"],
+        json!(false),
+        "{valid_res}"
+    );
+    assert_eq!(valid_res["afterHydrate"]["alphaLabel"], json!("ssr-loaded"));
+    assert_eq!(valid_res["afterHydrate"]["templateRemoved"], json!(true));
+    assert_eq!(valid_res["afterHydrate"]["clicksAfterLive"], json!("1"));
+
+    // Case 1b: Tampered streaming HTML (<script> + onerror/onclick + decoy slot) with live stream-swap.mjs.
+    browser.navigate(&format!("{}/tampered-stream.html", server.base_url));
+    let tampered_res = browser
+        .cdp
+        .eval_promise(
+            r#"(async () => {
+                // Before dom-shell.mjs boots: tampered template MUST remain inert -> ZERO DOM insertion, ZERO XSS!
+                const beforeBoot = {
+                    xssUndefined: window.__stream_xss === undefined,
+                    stillPlaceholder: Boolean(document.querySelector('[data-wodget-slot="a0"] .stream-placeholder')),
+                    hasEvilInLiveDom: Boolean(document.querySelector('#app .evil, #app [onclick], #app [onerror]')),
+                };
+                // Also test dynamically appended tampered template + sentinel while live MutationObserver is active!
+                const dynTpl = document.createElement('template');
+                dynTpl.setAttribute('data-wodget-swap', 'a1');
+                const badScript = document.createElement('script');
+                badScript.textContent = 'window.__stream_xss = 99;';
+                dynTpl.content.appendChild(badScript);
+                document.body.appendChild(dynTpl);
+                const dynMeta = document.createElement('meta');
+                dynMeta.setAttribute('data-wodget-swap-end', 'a1');
+                document.body.appendChild(dynMeta);
+                await new Promise((r) => setTimeout(r, 30));
+                const afterDynamicBeforeAdmitter = {
+                    xssUndefined: window.__stream_xss === undefined,
+                    hasLiveScriptInA1: Boolean(document.querySelector('[data-wodget-slot="a1"] script')),
+                };
+
+                const { mount } = await import('/dom-shell.mjs');
+                const root = document.getElementById('app');
+                // Strict confirmReplay mode: MUST fail closed with SSR_SWAP_REJECTED and ZERO XSS!
+                let strictErr = null;
+                try {
+                    await mount(root, { config: '/manifest.json', confirmReplay: () => true });
+                } catch (err) {
+                    strictErr = String(err && err.message || err);
+                }
+                const afterStrict = {
+                    strictRejected: strictErr !== null && strictErr.includes('SSR_SWAP_REJECTED'),
+                    strictErr,
+                    rootHtml: document.getElementById('app')?.innerHTML || '',
+                    xssUndefined: window.__stream_xss === undefined,
+                    rootClearedOrSafe: document.getElementById('app').children.length === 0
+                      || Boolean(document.querySelector('[data-wodget-slot="a0"] .stream-placeholder')),
+                    tamperedTemplateRemoved: !document.querySelector('template[data-wodget-swap="a0"]'),
+                    hasEvilInLiveDom: Boolean(document.querySelector('#app .evil, #app [onclick], #app [onerror], #app script:not([type="application/json"])')),
+                };
+                return { beforeBoot, afterDynamicBeforeAdmitter, afterStrict };
+            })()"#,
+        )
+        .expect("eval tampered streaming swap test");
+    assert_eq!(
+        tampered_res["beforeBoot"]["xssUndefined"],
+        json!(true),
+        "{tampered_res}"
+    );
+    assert_eq!(
+        tampered_res["beforeBoot"]["stillPlaceholder"],
+        json!(true),
+        "{tampered_res}"
+    );
+    assert_eq!(
+        tampered_res["beforeBoot"]["hasEvilInLiveDom"],
+        json!(false),
+        "{tampered_res}"
+    );
+    assert_eq!(
+        tampered_res["afterDynamicBeforeAdmitter"]["xssUndefined"],
+        json!(true),
+        "{tampered_res}"
+    );
+    assert_eq!(
+        tampered_res["afterDynamicBeforeAdmitter"]["hasLiveScriptInA1"],
+        json!(false),
+        "{tampered_res}"
+    );
+    assert_eq!(
+        tampered_res["afterStrict"]["strictRejected"],
+        json!(true),
+        "{tampered_res}"
+    );
+    assert_eq!(
+        tampered_res["afterStrict"]["xssUndefined"],
+        json!(true),
+        "{tampered_res}"
+    );
+    assert_eq!(
+        tampered_res["afterStrict"]["rootClearedOrSafe"],
+        json!(true),
+        "{tampered_res}"
+    );
+    assert_eq!(
+        tampered_res["afterStrict"]["tamperedTemplateRemoved"],
+        json!(true)
+    );
+    assert_eq!(
+        tampered_res["afterStrict"]["hasEvilInLiveDom"],
+        json!(false)
+    );
+
+    // Case 1c: Non-strict mount on tampered streaming HTML -> falls back cleanly to CSR with ZERO XSS!
+    browser.navigate(&format!("{}/tampered-stream.html", server.base_url));
+    let fallback_res = browser
+        .cdp
+        .eval_promise(
+            r#"(async () => {
+                const { mount } = await import('/dom-shell.mjs');
+                const root = document.getElementById('app');
+                const handle = await mount(root, { config: '/manifest.json' });
+                const st = handle.getStats();
+                const out = {
+                    hydrationFallback: Boolean(st.hydrationFallback),
+                    xssUndefined: window.__stream_xss === undefined,
+                    hasEvilInLiveDom: Boolean(document.querySelector('#app .evil, #app [onclick], #app [onerror], #app script:not([type="application/json"])')),
+                    alphaLabel: document.querySelector('.alpha-label')?.textContent,
+                };
+                handle.unmount();
+                return out;
+            })()"#,
+        )
+        .expect("eval non-strict tampered fallback test");
+    assert_eq!(
+        fallback_res["hydrationFallback"],
+        json!(true),
+        "{fallback_res}"
+    );
+    assert_eq!(fallback_res["xssUndefined"], json!(true), "{fallback_res}");
+    assert_eq!(
+        fallback_res["hasEvilInLiveDom"],
+        json!(false),
+        "{fallback_res}"
+    );
+    assert_eq!(
+        fallback_res["alphaLabel"],
+        json!("loading"),
+        "{fallback_res}"
+    );
+}
+
+/// Finding 3 real Chromium CDP test: verifies ALL event kinds (click, keyboard,
+/// submit, navigation, composition, and host-view shortcut) are staged during
+/// `Hydrating` / `AwaitingConfirm`, discarded before confirmation, cleared on
+/// rejection, and installed ONLY after `broker_hydration_confirm(1)` returns `1` (`Live`).
+#[test]
+#[ignore = "real headless Chromium CDP test for Finding 3 staged hydration listeners"]
+fn cdp_pre_stage6_staged_listeners_all_event_kinds() {
+    let source = r#"
+app "StagedListenersProbe" {
+  layout workspace;
+
+  record Empty {}
+  union NavRoute { Home; About; }
+  record RouteState { route: option<NavRoute>; }
+  record ShortcutInput { enabled: bool; }
+
+  capability nav_push mutation(NavRoute) -> RouteState;
+  capability nav_watch stream(Empty) -> RouteState;
+  capability key_shortcut view(ShortcutInput) -> Empty;
+
+  actor main {
+    uses nav_push, nav_watch, key_shortcut;
+    state clicks: number = 0;
+    state keys: number = 0;
+    state submits: number = 0;
+    state shortcuts: number = 0;
+    state draft: text = "";
+
+    action on_click() { set clicks = clicks + 1; }
+    action on_key() { set keys = keys + 1; }
+    action on_submit() { set submits = submits + 1; }
+    action on_shortcut() { set shortcuts = shortcuts + 1; }
+    action set_draft(v: text) { set draft = v; }
+
+    view {
+      <section class="staged-root">
+        <button class="act-btn" on:click={on_click()}>Click</button>
+        <input class="key-box" type="text" value={draft} on:input={set_draft(event.value)} on:keydown={on_key()}>
+        <form class="test-form" on:submit={on_submit()}>
+          <button type="submit" class="sub-btn">Submit</button>
+        </form>
+        <a class="nav-link" route:nav_push={NavRoute::About()}>About</a>
+        <host class="shortcut-host" capability="key_shortcut" value={ShortcutInput { enabled: true }} on:event={on_shortcut()}></host>
+        <span class="c-clicks">{clicks}</span>
+        <span class="c-keys">{keys}</span>
+        <span class="c-submits">{submits}</span>
+        <span class="c-shortcuts">{shortcuts}</span>
+      </section>
+    }
+  }
+}
+"#;
+    let policy = WodgetPolicy::from_json(
+        r#"{
+  "schema_version": 3,
+  "data": {},
+  "capabilities": {},
+  "records": {
+    "Empty": {},
+    "RouteState": { "route": { "option": { "record": "NavRoute" } } },
+    "ShortcutInput": { "enabled": "bool" }
+  },
+  "unions": {
+    "NavRoute": { "Home": null, "About": null }
+  },
+  "providers": {
+    "nav_push": {
+      "transport": "host",
+      "adapter": "history_push",
+      "configuration": { "routes": { "Home": { "path": "/" }, "About": { "path": "/about" } } }
+    },
+    "nav_watch": {
+      "transport": "host",
+      "adapter": "history_watch",
+      "configuration": { "routes": { "Home": { "path": "/" }, "About": { "path": "/about" } } }
+    },
+    "key_shortcut": {
+      "transport": "host",
+      "adapter": "shortcut",
+      "configuration": { "key": "k", "ctrl": true, "alt": false, "shift": false, "meta": false }
+    }
+  },
+  "operations": {
+    "nav_push": { "kind": "mutation", "input": { "record": "NavRoute" }, "output": { "record": "RouteState" }, "binding": "nav_push" },
+    "nav_watch": { "kind": "stream", "input": { "record": "Empty" }, "output": { "record": "RouteState" }, "binding": "nav_watch" },
+    "key_shortcut": { "kind": "view", "input": { "record": "ShortcutInput" }, "output": { "record": "Empty" }, "binding": "key_shortcut" }
+  },
+  "actors": {
+    "main": { "reads": [], "uses": ["nav_push", "nav_watch", "key_shortcut"] }
+  }
+}"#,
+    )
+    .expect("parse staged listeners policy");
+
+    let mut bundle = compile_wasm(
+        source,
+        &policy,
+        Profile::Uix1,
+        &WasmEmitOptions {
+            enable_ssr: true,
+            per_actor_isolation: true,
+            minify_js: false,
+            ..WasmEmitOptions::default()
+        },
+    )
+    .expect("compile staged listeners app");
+    bundle
+        .attach_runtime_dir(&stage_runtime_dir())
+        .expect("attach runtimes");
+    let ssr_html = render_two_actor_ssr_html(&bundle);
+
+    let mut routes = BTreeMap::new();
+    add_bundle_routes(&mut routes, &bundle);
+    let harness = r#"<!doctype html>
+<html><head><meta charset="utf-8"><title>Finding 3 Staged Listeners</title></head>
+<body>
+<div id="host"></div>
+<script type="module">
+import { mount } from '/dom-shell.mjs';
+
+window.__runStagedListenersTest = async function(ssrHtml) {
+  const doc = new DOMParser().parseFromString(ssrHtml, 'text/html');
+  for (const s of doc.body.querySelectorAll('script[type="module"]')) s.remove();
+  const ssrBody = doc.body.innerHTML;
+  const host = document.getElementById('host');
+  let pushedUrls = [];
+  let navDefaultPrevented = null;
+  const navGuard = (ev) => {
+    if (ev.target && ev.target.closest && ev.target.closest('.nav-link')) {
+      navDefaultPrevented = ev.defaultPrevented;
+      ev.preventDefault();
+    }
+  };
+  window.addEventListener('click', navGuard);
+  const fakeHistory = {
+    location: () => ({ pathname: '/', search: '' }),
+    pushState: (u) => { pushedUrls.push(u); },
+    replaceState: (u) => { pushedUrls.push(u); },
+  };
+  const readCounts = (root) => ({
+    clicks: root.querySelector('.c-clicks')?.textContent,
+    keys: root.querySelector('.c-keys')?.textContent,
+    submits: root.querySelector('.c-submits')?.textContent,
+    shortcuts: root.querySelector('.c-shortcuts')?.textContent,
+    pushedCount: pushedUrls.length,
+    navDefaultPrevented,
+    compFlag: Boolean(root.querySelector('.key-box')?._comp),
+  });
+  const fireAll = (root) => {
+    navDefaultPrevented = null;
+    root.querySelector('.act-btn').click();
+    const kb = root.querySelector('.key-box');
+    kb.dispatchEvent(new KeyboardEvent('keydown', { key: 'a', bubbles: true }));
+    kb.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+    root.querySelector('.test-form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    root.querySelector('.nav-link').dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true, cancelable: true }));
+  };
+
+  // 1. Reject inside confirmReplay -> fire ALL events before & after rejection -> ZERO executed!
+  host.innerHTML = ssrBody;
+  let root = host.querySelector('[data-wodget-ssr="true"]');
+  pushedUrls = [];
+  let insideReject = null;
+  let rejectErr = null;
+  try {
+    await mount(root, {
+      config: '/manifest.json',
+      history: fakeHistory,
+      confirmReplay: () => {
+        fireAll(root);
+        insideReject = readCounts(root);
+        return false;
+      },
+    });
+  } catch (e) {
+    rejectErr = String(e && e.message || e);
+  }
+  await new Promise((r) => setTimeout(r, 30));
+  fireAll(root);
+  await new Promise((r) => setTimeout(r, 30));
+  const afterReject = readCounts(root);
+
+  // 2. Accept inside confirmReplay -> fire ALL events inside confirmReplay -> ZERO executed AND ZERO replayed after Live!
+  host.innerHTML = ssrBody;
+  root = host.querySelector('[data-wodget-ssr="true"]');
+  pushedUrls = [];
+  let insideAccept = null;
+  const handle = await mount(root, {
+    config: '/manifest.json',
+    history: fakeHistory,
+    confirmReplay: () => {
+      fireAll(root);
+      insideAccept = readCounts(root);
+      return true;
+    },
+  });
+  await new Promise((r) => setTimeout(r, 40));
+  const rightAfterLive = readCounts(root);
+  const statsAfterLive = handle.getStats();
+
+  // 3. Fire ONE post-Live event of each kind -> ALL must execute cleanly!
+  fireAll(root);
+  await new Promise((r) => setTimeout(r, 40));
+  const afterLiveEvents = readCounts(root);
+  handle.unmount();
+
+  return { rejectErr, insideReject, afterReject, insideAccept, rightAfterLive, statsAfterLive, afterLiveEvents };
+};
+</script>
+</body></html>"#;
+    routes.insert(
+        "/harness.html".to_owned(),
+        (
+            "text/html; charset=utf-8".to_owned(),
+            harness.as_bytes().to_vec(),
+        ),
+    );
+    let server = StaticServer::start(routes);
+    let mut browser = BrowserSession::launch();
+    browser.navigate(&format!("{}/harness.html", server.base_url));
+    let arg = serde_json::to_string(&ssr_html).unwrap();
+    let res = browser
+        .cdp
+        .eval_promise(&format!("window.__runStagedListenersTest({arg})"))
+        .expect("eval staged listeners test");
+    println!(
+        "Finding 3 staged listeners CDP result:\n{}",
+        serde_json::to_string_pretty(&res).unwrap()
+    );
+    assert!(
+        res["rejectErr"]
+            .as_str()
+            .unwrap_or("")
+            .contains("SSR replay not confirmed")
+    );
+    for phase in [
+        "insideReject",
+        "afterReject",
+        "insideAccept",
+        "rightAfterLive",
+    ] {
+        assert_eq!(res[phase]["clicks"], json!("0"), "{phase}: clicks");
+        assert_eq!(res[phase]["keys"], json!("0"), "{phase}: keys");
+        assert_eq!(res[phase]["submits"], json!("0"), "{phase}: submits");
+        assert_eq!(res[phase]["shortcuts"], json!("0"), "{phase}: shortcuts");
+        assert_eq!(res[phase]["pushedCount"], json!(0), "{phase}: nav");
+        assert_eq!(res[phase]["compFlag"], json!(false), "{phase}: composition");
+    }
+    assert_eq!(res["statsAfterLive"]["hydrated"], json!(true));
+    assert_eq!(res["statsAfterLive"]["stagedListeners"], json!(0));
+    assert_eq!(res["afterLiveEvents"]["clicks"], json!("1"));
+    assert_eq!(res["afterLiveEvents"]["keys"], json!("1"));
+    assert_eq!(res["afterLiveEvents"]["submits"], json!("1"));
+    assert_eq!(res["afterLiveEvents"]["shortcuts"], json!("1"));
+    assert_eq!(res["afterLiveEvents"]["pushedCount"], json!(1));
+    assert_eq!(res["afterLiveEvents"]["compFlag"], json!(true));
+}
+
+/// Real Chromium CDP tests covering:
+/// - Finding 6: Shared multi-actor (`--no-per-actor-isolation`) SSR hydration adopts
+///   and validates in the unified `SHARED_MULTI_ACTOR_SENTINEL` namespace and rejects
+///   unadopted `OP_BIND_NODE` frames with `-16`.
+/// - Finding 5 (positive): Valid >4,096-atom replay JSON payload (5,000 atoms) succeeds
+///   through `broker_admit_replay_entry` without JS atom truncation.
+/// - Finding 8: Recursive descendant cleanup on `OP_REMOVE` / subtree replacement
+///   retires all descendant `nodes`, `listeners`, and nested `hostViews` (zero leaks)
+///   while calling `broker_admit_host_op_cached`.
+#[test]
+#[ignore = "real headless Chromium CDP test for Findings 5 (>4096 atoms), 6 (shared SSR), and 8 (cleanup + cached grants)"]
+fn cdp_pre_stage6_shared_ssr_large_replay_and_descendant_cleanup() {
+    // 1. Shared multi-actor bundle (`per_actor_isolation: false`, Finding 6)
+    let policy2 = WodgetPolicy::from_json(TWO_ACTOR_SSR_POLICY).unwrap();
+    let mut shared_bundle = compile_wasm(
+        TWO_ACTOR_SSR_SOURCE,
+        &policy2,
+        Profile::Legacy,
+        &WasmEmitOptions {
+            enable_ssr: true,
+            per_actor_isolation: false,
+            minify_js: false,
+            ..WasmEmitOptions::default()
+        },
+    )
+    .expect("compile shared multi-actor bundle");
+    shared_bundle
+        .attach_runtime_dir(&stage_runtime_dir())
+        .expect("attach runtimes");
+    let shared_ssr_html = render_two_actor_ssr_html(&shared_bundle);
+
+    // 2. Large (>4,096 atoms) replay bundle (Finding 5 positive)
+    let big_replay_src = r#"
+app "LargeReplayApp" {
+  layout workspace;
+  record BigReq { tag: text; }
+  record BigRes { label: text; nums: list<number>; }
+  capability load_big query(BigReq)->BigRes;
+
+  actor main {
+    uses load_big;
+    resource big: BigRes = load_big(BigReq { tag: "5k" });
+    view {
+      <section class="big-panel">
+        <span class="big-label">{value_or(big.data, BigRes { label: "loading", nums: [] }).label}</span>
+        <span class="big-len">{length(value_or(big.data, BigRes { label: "loading", nums: [] }).nums)}</span>
+      </section>
+    }
+  }
+}
+"#;
+    let big_replay_policy = WodgetPolicy::from_json(
+        r#"{
+  "schema_version": 3,
+  "data": {},
+  "capabilities": {},
+  "records": {
+    "BigReq": { "tag": "text" },
+    "BigRes": { "label": "text", "nums": { "list": "number" } }
+  },
+  "providers": { "p_big": { "transport": "json", "path": "/api/big" } },
+  "operations": {
+    "load_big": {
+      "kind": "query",
+      "input": { "record": "BigReq" },
+      "output": { "record": "BigRes" },
+      "binding": "p_big"
+    }
+  },
+  "actors": { "main": { "reads": [], "uses": ["load_big"] } }
+}"#,
+    )
+    .unwrap();
+    struct BigQueryTransport;
+    impl SsrTransport for BigQueryTransport {
+        fn execute_query(&self, _req: &SsrQueryRequest) -> SsrQueryOutcome {
+            let nums: Vec<i32> = (0..5000).collect();
+            SsrQueryOutcome::OkJson(json!({ "label": "big-5k-ok", "nums": nums }).to_string())
+        }
+    }
+    let mut big_bundle = compile_wasm(
+        big_replay_src,
+        &big_replay_policy,
+        Profile::Legacy,
+        &WasmEmitOptions {
+            enable_ssr: true,
+            per_actor_isolation: true,
+            minify_js: false,
+            ..WasmEmitOptions::default()
+        },
+    )
+    .expect("compile big replay bundle");
+    big_bundle
+        .attach_runtime_dir(&stage_runtime_dir())
+        .expect("attach runtimes");
+    let big_ssr_html = {
+        let sb = SsrBundle::from_wasm_bundle(&big_bundle).expect("big ssr bundle");
+        let mut ae = InProcessActorEngine::new();
+        let mut be = InProcessBrokerEngine::new();
+        let mut out = Vec::new();
+        let req = SsrRequest {
+            path: "/".to_owned(),
+            host: Some(SsrHostContext::default()),
+            ssr_deadline_ms: 4000,
+            ..SsrRequest::default()
+        };
+        stream_page(
+            &sb,
+            &req,
+            &mut ae,
+            &mut be,
+            Arc::new(BigQueryTransport),
+            &mut out,
+        )
+        .expect("stream big page");
+        String::from_utf8(out).unwrap()
+    };
+
+    // 3. Subtree replacement / descendant cleanup bundle (Finding 8)
+    let cleanup_src = r#"
+app "DescendantCleanupApp" {
+  layout workspace;
+  record ScInput { enabled: bool; }
+  record ScEv {}
+  capability sc_bind view(ScInput) -> ScEv;
+
+  actor main {
+    uses sc_bind;
+    state show: bool = true;
+    state gen: number = 0;
+    state hits: number = 0;
+    state draft: text = "";
+
+    action toggle() { set show = !show; set gen = gen + 1; }
+    action hit() { set hits = hits + 1; }
+    action set_draft(v: text) { set draft = v; }
+
+    view {
+      <section class="cleanup-root">
+        <button class="toggle-btn" on:click={toggle()}>Toggle</button>
+        <span class="gen-out">{gen}</span>
+        {#if show}
+          <div class="branch-wrap">
+            <div class="nested-a">
+              <button class="nested-btn" on:click={hit()}>Nested</button>
+              <input class="nested-in" type="text" value={draft} on:input={set_draft(event.value)}>
+              <host class="nested-hv" capability="sc_bind" value={ScInput { enabled: true }} on:event={hit()}></host>
+            </div>
+          </div>
+        {/if}
+      </section>
+    }
+  }
+}
+"#;
+    let cleanup_policy = WodgetPolicy::from_json(
+        r#"{
+  "schema_version": 3,
+  "data": {},
+  "capabilities": {},
+  "records": { "ScInput": { "enabled": "bool" }, "ScEv": {} },
+  "providers": {
+    "sc_bind": {
+      "transport": "host",
+      "adapter": "shortcut",
+      "configuration": { "key": "x", "ctrl": true, "alt": false, "shift": false, "meta": false }
+    }
+  },
+  "operations": {
+    "sc_bind": { "kind": "view", "input": { "record": "ScInput" }, "output": { "record": "ScEv" }, "binding": "sc_bind" }
+  },
+  "actors": { "main": { "reads": [], "uses": ["sc_bind"] } }
+}"#,
+    )
+    .unwrap();
+    let mut cleanup_bundle = compile_wasm(
+        cleanup_src,
+        &cleanup_policy,
+        Profile::Uix1,
+        &WasmEmitOptions {
+            enable_ssr: false,
+            per_actor_isolation: true,
+            minify_js: false,
+            ..WasmEmitOptions::default()
+        },
+    )
+    .expect("compile cleanup bundle");
+    cleanup_bundle
+        .attach_runtime_dir(&stage_runtime_dir())
+        .expect("attach runtimes");
+
+    let mut routes = BTreeMap::new();
+    let insert_prefixed = |routes: &mut BTreeMap<String, (String, Vec<u8>)>,
+                           prefix: &str,
+                           b: &wodget::wasm::WasmBundle| {
+        let mut tmp = BTreeMap::new();
+        add_bundle_routes(&mut tmp, b);
+        for (k, v) in tmp {
+            routes.insert(format!("{prefix}{k}"), v);
+        }
+    };
+    insert_prefixed(&mut routes, "/shared", &shared_bundle);
+    insert_prefixed(&mut routes, "/big", &big_bundle);
+    insert_prefixed(&mut routes, "/cleanup", &cleanup_bundle);
+
+    let harness = r#"<!doctype html>
+<html><head><meta charset="utf-8"><title>Findings 5/6/8</title></head>
+<body>
+<div id="host"></div>
+<script type="module">
+window.__runFindings568 = async function(sharedSsrHtml, bigSsrHtml) {
+  const host = document.getElementById('host');
+  const stripMod = (html) => {
+    const d = new DOMParser().parseFromString(html, 'text/html');
+    for (const s of d.body.querySelectorAll('script[type="module"]')) s.remove();
+    return d.body.innerHTML;
+  };
+
+  // --- Finding 6: Shared multi-actor SSR hydration + unadopted OP_BIND_NODE rejection ---
+  const sharedMod = await import('/shared/dom-shell.mjs');
+  host.innerHTML = stripMod(sharedSsrHtml);
+  const sharedRoot = host.querySelector('[data-wodget-ssr="true"]');
+  const sharedHandle = await sharedMod.mount(sharedRoot, {
+    config: '/shared/manifest.json',
+    assetBase: '/shared/',
+  });
+  const sharedStats = sharedHandle.getStats();
+  sharedRoot.querySelector('.alpha-btn').click();
+  const sharedAlphaClicks = sharedRoot.querySelector('.alpha-clicks')?.textContent;
+  const sharedAlphaLabel = sharedRoot.querySelector('.alpha-label')?.textContent;
+  const sharedBetaMsg = sharedRoot.querySelector('.beta-msg')?.textContent;
+  sharedHandle.unmount();
+
+  // Also directly verify unadopted OP_BIND_NODE is rejected with -16 in SHARED_MULTI_ACTOR_SENTINEL namespace!
+  let unadoptedSharedRc = 0;
+  {
+    const resp = await fetch('/shared/fetch_broker_wasm.wasm');
+    const { instance } = await WebAssembly.instantiate(await resp.arrayBuffer(), {
+      wasi_snapshot_preview1: {
+        environ_get: () => 0, fd_write: () => 0, fd_close: () => 0, fd_seek: () => 0,
+        proc_exit: () => {}, environ_sizes_get: () => 0,
+      },
+    });
+    const ex = instance.exports;
+    const enc = new TextEncoder();
+    const mk = () => {
+      const p = [];
+      const u8 = (v) => p.push(new Uint8Array([v & 255]));
+      const u32 = (v) => { const b = new Uint8Array(4); new DataView(b.buffer).setUint32(0, v >>> 0, true); p.push(b); };
+      const str = (s) => { const b = enc.encode(s); u32(b.length); p.push(b); };
+      const out = () => { let n = 0; for (const c of p) n += c.length; const r = new Uint8Array(n); let o = 0; for (const c of p) { r.set(c, o); o += c.length; } return r; };
+      return { u8, u32, str, out };
+    };
+    const w = mk();
+    w.u32(2); w.u32(2);
+    w.u32(1); w.u32(0); w.u8(0); w.str('a0');
+    w.u32(2); w.u32(1); w.u8(0); w.str('a1');
+    w.u32(0);
+    const initB = w.out();
+    const ip = ex.broker_wfrm_input_ptr(initB.length) >>> 0;
+    new Uint8Array(ex.memory.buffer, ip, initB.length).set(initB);
+    ex.broker_init_dom_slots(initB.length >>> 0);
+    ex.broker_hydration_begin(2);
+    // Attempt OP_BIND_ROOT + OP_BIND_NODE without prior broker_adopt_subtree!
+    const f = mk();
+    f.u32(0x5746524d); f.u32(2);
+    f.u8(14); f.u32(1); f.u32(0); f.str('alpha'); f.u32(1);
+    f.u8(15); f.u32(2); f.u32(1); f.u32(0); f.u8(0); f.str('div'); f.u32(0);
+    f.u32(0); for (let i = 0; i < 7; i++) f.u32(0);
+    const fb = f.out();
+    const fp = ex.broker_wfrm_input_ptr(fb.length) >>> 0;
+    new Uint8Array(ex.memory.buffer, fp, fb.length).set(fb);
+    unadoptedSharedRc = ex.broker_validate_frame(0xffffffff >>> 0, fb.length >>> 0);
+  }
+
+  // --- Finding 5 positive: >4,096-atom replay payload (5,000 numbers) ---
+  const bigMod = await import('/big/dom-shell.mjs');
+  host.innerHTML = stripMod(bigSsrHtml);
+  const bigRoot = host.querySelector('[data-wodget-ssr="true"]');
+  const bigHandle = await bigMod.mount(bigRoot, {
+    config: '/big/manifest.json',
+    assetBase: '/big/',
+  });
+  const bigStats = bigHandle.getStats();
+  const bigLabel = bigRoot.querySelector('.big-label')?.textContent;
+  const bigLen = bigRoot.querySelector('.big-len')?.textContent;
+  bigHandle.unmount();
+
+  // --- Finding 8: Recursive descendant cleanup on OP_REMOVE + cached host grants ---
+  const cleanupMod = await import('/cleanup/dom-shell.mjs');
+  host.innerHTML = '';
+  const cleanupRoot = document.createElement('div');
+  host.appendChild(cleanupRoot);
+  const cleanupHandle = await cleanupMod.mount(cleanupRoot, {
+    config: '/cleanup/manifest.json',
+    assetBase: '/cleanup/',
+  });
+  const baselineOn = cleanupHandle.getStats();
+  const btn = cleanupRoot.querySelector('.toggle-btn');
+  btn.click(); // off
+  const baselineOff = cleanupHandle.getStats();
+  for (let i = 0; i < 50; i++) {
+    btn.click(); // on
+    btn.click(); // off
+  }
+  const afterCyclesOff = cleanupHandle.getStats();
+  btn.click(); // on
+  const afterCyclesOn = cleanupHandle.getStats();
+  cleanupHandle.unmount();
+
+  return {
+    finding6: {
+      hydrated: Boolean(sharedStats.hydrated),
+      fallback: Boolean(sharedStats.hydrationFallback),
+      perActorIsolation: Boolean(sharedStats.perActorIsolation),
+      adoptedSubtrees: sharedStats.adoptedSubtrees,
+      alphaClicks: sharedAlphaClicks,
+      alphaLabel: sharedAlphaLabel,
+      betaMsg: sharedBetaMsg,
+      unadoptedSharedRc,
+    },
+    finding5Positive: {
+      hydrated: Boolean(bigStats.hydrated),
+      fallback: Boolean(bigStats.hydrationFallback),
+      admittedReplayEntries: bigStats.brokerAdmittedReplayEntries,
+      label: bigLabel,
+      len: bigLen,
+    },
+    finding8: {
+      baselineOn: { nodes: baselineOn.trackedNodes, listeners: baselineOn.trackedListeners, hostViews: baselineOn.trackedHostViews },
+      baselineOff: { nodes: baselineOff.trackedNodes, listeners: baselineOff.trackedListeners, hostViews: baselineOff.trackedHostViews },
+      afterCyclesOff: { nodes: afterCyclesOff.trackedNodes, listeners: afterCyclesOff.trackedListeners, hostViews: afterCyclesOff.trackedHostViews },
+      afterCyclesOn: { nodes: afterCyclesOn.trackedNodes, listeners: afterCyclesOn.trackedListeners, hostViews: afterCyclesOn.trackedHostViews, hostOps: afterCyclesOn.brokerAdmittedHostOps },
+    },
+  };
+};
+</script>
+</body></html>"#;
+    routes.insert(
+        "/harness.html".to_owned(),
+        (
+            "text/html; charset=utf-8".to_owned(),
+            harness.as_bytes().to_vec(),
+        ),
+    );
+    let server = StaticServer::start(routes);
+    let mut browser = BrowserSession::launch();
+    browser.navigate(&format!("{}/harness.html", server.base_url));
+    let a1 = serde_json::to_string(&shared_ssr_html).unwrap();
+    let a2 = serde_json::to_string(&big_ssr_html).unwrap();
+    let res = browser
+        .cdp
+        .eval_promise(&format!("window.__runFindings568({a1}, {a2})"))
+        .expect("eval Findings 5/6/8 CDP suite");
+    println!(
+        "Findings 5/6/8 CDP result:\n{}",
+        serde_json::to_string_pretty(&res).unwrap()
+    );
+
+    // Assert Finding 6
+    assert_eq!(res["finding6"]["hydrated"], json!(true));
+    assert_eq!(res["finding6"]["fallback"], json!(false));
+    assert_eq!(res["finding6"]["perActorIsolation"], json!(false));
+    assert!(
+        res["finding6"]["adoptedSubtrees"].as_u64().unwrap_or(0) >= 2,
+        "shared multi-actor SSR must adopt both actor slots"
+    );
+    assert_eq!(res["finding6"]["alphaClicks"], json!("1"));
+    assert_eq!(res["finding6"]["alphaLabel"], json!("ssr-loaded"));
+    assert_eq!(res["finding6"]["betaMsg"], json!("beta-ready"));
+    assert_eq!(
+        res["finding6"]["unadoptedSharedRc"],
+        json!(-16),
+        "unadopted OP_BIND_NODE in shared namespace must fail with ERR_DOM_OWNERSHIP_VIOLATION (-16)"
+    );
+
+    // Assert Finding 5 positive (>4,096 JSON atoms)
+    assert_eq!(res["finding5Positive"]["hydrated"], json!(true));
+    assert_eq!(res["finding5Positive"]["fallback"], json!(false));
+    assert!(
+        res["finding5Positive"]["admittedReplayEntries"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1
+    );
+    assert_eq!(res["finding5Positive"]["label"], json!("big-5k-ok"));
+    assert_eq!(res["finding5Positive"]["len"], json!("5000"));
+
+    // Assert Finding 8 (zero leaks across 50 subtree replacement cycles + cached host grants)
+    assert_eq!(
+        res["finding8"]["afterCyclesOff"], res["finding8"]["baselineOff"],
+        "repeated subtree removal must leak zero nodes, listeners, or hostViews"
+    );
+    assert_eq!(
+        res["finding8"]["afterCyclesOn"]["nodes"],
+        res["finding8"]["baselineOn"]["nodes"]
+    );
+    assert_eq!(
+        res["finding8"]["afterCyclesOn"]["listeners"],
+        res["finding8"]["baselineOn"]["listeners"]
+    );
+    assert_eq!(
+        res["finding8"]["afterCyclesOn"]["hostViews"],
+        res["finding8"]["baselineOn"]["hostViews"]
+    );
+    assert_eq!(
+        res["finding8"]["baselineOff"]["hostViews"],
+        json!(0),
+        "nested hostView must be disposed when ancestor subtree is removed"
+    );
+    assert!(
+        res["finding8"]["afterCyclesOn"]["hostOps"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 50,
+        "cached host-grant admission must serve repeated host view updates"
+    );
 }

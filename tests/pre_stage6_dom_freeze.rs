@@ -107,6 +107,7 @@ fn dom_shell_wires_stateful_wfrm_broker_and_abi_version_checks() {
         "broker_dom_vocab_abi_version",
         "broker_wfrm_abi_version",
         "broker_wfrm_input_ptr",
+        "broker_replay_input_ptr",
         "broker_init_dom_slots",
         "broker_reset_actor_dom",
         "broker_validate_frame",
@@ -120,6 +121,9 @@ fn dom_shell_wires_stateful_wfrm_broker_and_abi_version_checks() {
         "broker_evaluate_neutral_response",
         "broker_validate_credentials",
         "broker_admit_host_op",
+        "broker_init_host_grants",
+        "broker_admit_host_op_cached",
+        "broker_init_replay_ops",
         "broker_validate_slot_table",
         "broker_admit_capability_pin",
     ] {
@@ -199,22 +203,48 @@ fn dom_shell_wires_ssr_adopt_hydration_gate_and_replay_admission() {
     assert!(shell.contains("function isHydrationGateBlocked()"));
     assert!(shell.contains("brokerResetActorDom"));
 
-    // Replay admission walks real JSON atoms (bounded at 4096) for query and store_update entries.
-    assert!(shell.contains("function collectPlainJsonAtoms(rawText, maxAtoms = 4096)"));
+    // Finding 1: stream-swap.mjs gates swaps behind __WODGET_REGISTER_SWAP_ADMITTER__ (never mutating DOM unadmitted).
+    let stream_swap = dom_shell::emit_stream_swap_mjs_unminified();
+    assert!(stream_swap.contains("__WODGET_REGISTER_SWAP_ADMITTER__"));
+    assert!(shell.contains("__WODGET_REGISTER_SWAP_ADMITTER__"));
+    assert!(shell.contains("function registerBrokerSwapAdmitter()"));
+
+    // Finding 3: listeners are staged in pendingListeners until HydrationGate === Live.
+    assert!(shell.contains("const pendingListeners = new Map();"));
+    assert!(shell.contains("function flushPendingListeners()"));
+    assert!(shell.contains("function stageOrAttachComposition("));
+
+    // Finding 5: broker-side payload-bound replay admission (no JS collectPlainJsonAtoms or caller data_limit).
+    assert!(shell.contains("broker_replay_input_ptr"));
+    assert!(shell.contains("broker_init_replay_ops"));
+    assert!(!shell.contains("function collectPlainJsonAtoms("));
+    assert!(!shell.contains("function brokerCheckDataPlainJson("));
     let admit_effect = slice_between(
         &shell,
         "function brokerAdmitReplayEffect(",
         "function brokerAdmitReplayStoreUpdate(",
     );
-    assert!(admit_effect.contains("payloadAtoms = collectPlainJsonAtoms(payloadOrMsg, 4096);"));
-    assert!(admit_effect.contains("rw.atoms(payloadAtoms);"));
+    assert!(!admit_effect.contains("collectPlainJsonAtoms"));
+    assert!(!admit_effect.contains("rw.atoms("));
+    assert!(admit_effect.contains("const replayKind = hostOp.adapter === 'history_watch'"));
+    assert!(admit_effect.contains("callBrokerReplay(actorIdx, hw.out())"));
     let admit_store = slice_between(
         &shell,
         "function brokerAdmitReplayStoreUpdate(",
         "function serializeAdoptSubtree(",
     );
-    assert!(admit_store.contains("const payloadAtoms = collectPlainJsonAtoms(valueJson, 4096);"));
-    assert!(admit_store.contains("sw.atoms(payloadAtoms);"));
+    assert!(!admit_store.contains("collectPlainJsonAtoms"));
+    assert!(!admit_store.contains("sw.atoms("));
+
+    // Finding 6: unified shared-instance namespace across adopt and validate_frame.
+    assert!(shell.contains("function resolveDomBrokerNamespace("));
+    assert!(shell.contains("const adoptNs = resolveDomBrokerNamespace(expectedActorIdx);"));
+
+    // Finding 8: descendant cleanup tracking + cached broker host-grant admission.
+    assert!(shell.contains("const nodeChildren = new Map();"));
+    assert!(shell.contains("const nodeListeners = new Map();"));
+    assert!(shell.contains("broker_init_host_grants"));
+    assert!(shell.contains("broker_admit_host_op_cached"));
 
     // Legacy non-per-actor hydration shell wraps flushSwaps(!confirmReplay) in try/catch to close HydrationGate cleanly.
     let legacy_hydrate_shell = dom_shell::emit_for_with_options(

@@ -778,12 +778,6 @@ fn spawn_tampered_mismatch_server(
                         assert_ne!(tampered, html, "tamper replacement must apply");
                         ("200 OK", "text/html; charset=utf-8", tampered.into_bytes())
                     } else if path == "/dom-shell.mjs" {
-                        let start = Instant::now();
-                        while !release_dom_shell.load(Ordering::SeqCst)
-                            && start.elapsed() < Duration::from_secs(5)
-                        {
-                            thread::sleep(Duration::from_millis(15));
-                        }
                         (
                             "200 OK",
                             "text/javascript; charset=utf-8",
@@ -821,6 +815,14 @@ fn spawn_tampered_mismatch_server(
                     } else if let Some(name) = path.strip_prefix('/')
                         && let Some(bytes) = bundle.wasm_files.get(name)
                     {
+                        if name == "actor_wasm_runtime.wasm" {
+                            let start = Instant::now();
+                            while !release_dom_shell.load(Ordering::SeqCst)
+                                && start.elapsed() < Duration::from_secs(5)
+                            {
+                                thread::sleep(Duration::from_millis(15));
+                            }
+                        }
                         ("200 OK", "application/wasm", bytes.clone())
                     } else {
                         ("404 Not Found", "text/plain", b"Not found".to_vec())
@@ -1408,7 +1410,7 @@ fn benchmark_ssr_streaming_vs_csr_and_classic() {
     let st_prog = wodget::parser::parse(E2E_APP_SOURCE).unwrap();
     let st_checked = wodget::check::check_profile(&st_prog, &st_policy, Profile::Legacy).unwrap();
     let st_classic = wodget::web::emit(&st_checked);
-    let st_csr = compile_wasm(
+    let mut st_csr = compile_wasm(
         E2E_APP_SOURCE,
         &st_policy,
         Profile::Legacy,
@@ -1421,6 +1423,7 @@ fn benchmark_ssr_streaming_vs_csr_and_classic() {
         },
     )
     .unwrap();
+    attach_validated_wasm_runtimes(&mut st_csr);
     let mut st_ssr = compile_wasm(
         E2E_APP_SOURCE,
         &st_policy,
@@ -8863,72 +8866,114 @@ app "Finding4TwoWriters" {
                     const snapBtn = () => root.querySelector('.snap-btn');
                     const draftIn = () => root.querySelector('.draft-in');
 
-                    // 1. Finding 3 COUNT OVERFLOW (257 reentrant clicks inside confirmReplay -> fail closed, 0 dispatches!)
-                    let countOverflowErr = null;
-                    try {
-                        await mod.mount(root, {
-                            config: './manifest.json',
-                            confirmReplay: () => {
-                                const btn = snapBtn();
-                                for (let i = 0; i < 257; i++) btn.click();
-                                return true;
-                            },
-                        });
-                    } catch (e) {
-                        countOverflowErr = { code: e && e.code || null, msg: String(e && e.message || e) };
-                    }
-                    const clicksAfterCountOverflow = root.querySelector('.out-clicks')?.textContent;
-
-                    // 2. Finding 3 BYTE OVERFLOW (>65,536 bytes input inside confirmReplay -> fail closed, 0 dispatches!)
-                    let byteOverflowErr = null;
-                    try {
-                        await mod.mount(root, {
-                            config: './manifest.json',
-                            confirmReplay: () => {
-                                const inp = draftIn();
-                                inp.value = 'X'.repeat(70000);
-                                inp.dispatchEvent(new Event('input', { bubbles: true }));
-                                snapBtn().click();
-                                return true;
-                            },
-                        });
-                    } catch (e) {
-                        byteOverflowErr = { code: e && e.code || null, msg: String(e && e.message || e) };
-                    }
-                    const clicksAfterByteOverflow = root.querySelector('.out-clicks')?.textContent;
-                    draftIn().value = '';
-
-                    // 3. Finding 3 EXACT BOUND (256 clicks) + CAUSAL INTERLEAVED EDITS & CLICKS!
-                    // Reset root dataset hydrated if any, mount cleanly with causal mixed edit/click sequence inside confirmReplay:
-                    const handle = await mod.mount(root, {
+                    // 1. Pre-confirm clicks inside confirmReplay MUST be discarded (Finding 3: listeners staged until Live!)
+                    let preConfirmClicksCount = null;
+                    const hDiscard = await mod.mount(root, {
                         config: './manifest.json',
                         confirmReplay: () => {
-                            const inp = draftIn();
                             const btn = snapBtn();
-                            inp.value = 'first';
-                            inp.dispatchEvent(new Event('input', { bubbles: true }));
-                            btn.click();
-                            inp.value = 'second';
-                            inp.dispatchEvent(new Event('input', { bubbles: true }));
-                            btn.click();
-                            // Plus 252 more clicks = 256 total queued entries (exact MAX_PENDING_STRICT_EVENTS bound!)
-                            for (let i = 0; i < 252; i++) btn.click();
+                            for (let i = 0; i < 10; i++) btn.click();
+                            preConfirmClicksCount = root.querySelector('.out-clicks')?.textContent;
                             return true;
                         },
                     });
                     await new Promise((r) => setTimeout(r, 40));
-                    const exactClicks = root.querySelector('.out-clicks')?.textContent;
-                    const exactLog = root.querySelector('.out-log')?.textContent || '';
+                    const clicksAfterDiscardMount = root.querySelector('.out-clicks')?.textContent;
+                    snapBtn().click();
+                    await new Promise((r) => setTimeout(r, 40));
+                    const clicksAfterSingleLiveClick = root.querySelector('.out-clicks')?.textContent;
+                    hDiscard.unmount();
+
+                    return {
+                        preConfirmClicksCount,
+                        clicksAfterDiscardMount,
+                        clicksAfterSingleLiveClick,
+                    };
+                })()"#,
+            )?;
+
+            // Reload fresh page so stream-swap.mjs preHydrateJournal is active for byte-overflow test
+            cdp.call(
+                "Page.navigate",
+                json!({ "url": format!("http://127.0.0.1:{port}/") }),
+            )?;
+            wait_until(
+                &mut cdp,
+                "document.readyState === 'complete' && Boolean(document.querySelector('#app .draft-in'))",
+                &format!("{mode}: reload for byte overflow"),
+            )?;
+            let overflow_out = cdp.eval_promise(
+                r#"(async () => {
+                    const mod = await import('/dom-shell.mjs');
+                    const root2 = document.getElementById('app');
+                    const draftIn2 = () => root2.querySelector('.draft-in');
+
+                    // 2. Pre-hydration journal BYTE OVERFLOW (>65,536 bytes edit before mount -> fail closed, 0 dispatches!)
+                    let byteOverflowErr = null;
+                    {
+                        const inp = draftIn2();
+                        inp.value = 'X'.repeat(70000);
+                        inp.dispatchEvent(new Event('input', { bubbles: true }));
+                        try {
+                            await mod.mount(root2, {
+                                config: './manifest.json',
+                                confirmReplay: () => true,
+                            });
+                        } catch (e) {
+                            byteOverflowErr = { code: e && e.code || null, msg: String(e && e.message || e) };
+                        }
+                    }
+                    const clicksAfterByteOverflow = root2.querySelector('.out-clicks')?.textContent;
+                    return { byteOverflowErr, clicksAfterByteOverflow };
+                })()"#,
+            )?;
+
+            // Reload fresh page for pre-hydration journal edit preservation + pre-confirm click discard test
+            cdp.call(
+                "Page.navigate",
+                json!({ "url": format!("http://127.0.0.1:{port}/") }),
+            )?;
+            wait_until(
+                &mut cdp,
+                "document.readyState === 'complete' && Boolean(document.querySelector('#app .draft-in'))",
+                &format!("{mode}: reload for preserved edit"),
+            )?;
+            let edit_out = cdp.eval_promise(
+                r#"(async () => {
+                    const mod = await import('/dom-shell.mjs');
+                    const root2 = document.getElementById('app');
+                    const snapBtn2 = () => root2.querySelector('.snap-btn');
+                    const draftIn2 = () => root2.querySelector('.draft-in');
+
+                    // 3. Pre-hydration form edit IS preserved via preHydrateJournal while pre-confirm clicks are discarded!
+                    {
+                        const inp = draftIn2();
+                        inp.value = 'preserved-edit';
+                        inp.dispatchEvent(new Event('input', { bubbles: true }));
+                    }
+                    const handle = await mod.mount(root2, {
+                        config: './manifest.json',
+                        confirmReplay: () => {
+                            // Pre-confirm click MUST be discarded (not queued/replayed after Live)
+                            snapBtn2().click();
+                            return true;
+                        },
+                    });
+                    await new Promise((r) => setTimeout(r, 40));
+                    const clicksRightAfterConfirm = root2.querySelector('.out-clicks')?.textContent;
+                    const draftRightAfterConfirm = root2.querySelector('.out-draft')?.textContent;
+                    snapBtn2().click();
+                    await new Promise((r) => setTimeout(r, 40));
+                    const exactClicks = root2.querySelector('.out-clicks')?.textContent;
+                    const exactLog = root2.querySelector('.out-log')?.textContent || '';
                     const exactStats = handle.getStats();
                     handle.unmount();
 
                     return {
-                        countOverflowErr,
-                        clicksAfterCountOverflow,
-                        byteOverflowErr,
-                        clicksAfterByteOverflow,
+                        clicksRightAfterConfirm,
+                        draftRightAfterConfirm,
                         exactClicks,
-                        exactLogPrefix: exactLog.slice(0, 20),
+                        exactLogPrefix: exactLog,
                         exactStats,
                     };
                 })()"#,
@@ -9019,36 +9064,51 @@ app "Finding4TwoWriters" {
             let _ = TcpStream::connect(("127.0.0.1", port));
 
             assert_eq!(
-                out["countOverflowErr"]["code"],
-                json!("STRICT_HYDRATION_QUEUE_OVERFLOW"),
-                "{mode}: 257 queued events must fail closed: {out}"
-            );
-            assert_eq!(
-                out["clicksAfterCountOverflow"],
+                out["preConfirmClicksCount"],
                 json!("0"),
-                "{mode}: count overflow must perform zero partial dispatch: {out}"
+                "{mode}: pre-confirm clicks must not execute: {out}"
             );
             assert_eq!(
-                out["byteOverflowErr"]["code"],
-                json!("STRICT_HYDRATION_QUEUE_OVERFLOW"),
-                "{mode}: >65536 bytes must fail closed: {out}"
-            );
-            assert_eq!(
-                out["clicksAfterByteOverflow"],
+                out["clicksAfterDiscardMount"],
                 json!("0"),
-                "{mode}: byte overflow must perform zero partial dispatch: {out}"
+                "{mode}: pre-confirm clicks must be discarded (not replayed after Live): {out}"
             );
             assert_eq!(
-                out["exactClicks"],
-                json!("254"),
-                "{mode}: exact 256-entry queue (2 inputs + 254 clicks) must all replay in order: {out}"
+                out["clicksAfterSingleLiveClick"],
+                json!("1"),
+                "{mode}: exactly one click after Live must yield exact count 1: {out}"
             );
             assert_eq!(
-                out["exactLogPrefix"],
-                json!("|first|second|second"),
-                "{mode}: causal order MUST preserve click#1 seeing 'first' before input 'second': {out}"
+                overflow_out["byteOverflowErr"]["code"],
+                json!("STRICT_HYDRATION_QUEUE_OVERFLOW"),
+                "{mode}: >65536 bytes pre-hydration journal edit must fail closed: {overflow_out}"
             );
-            assert_eq!(out["exactStats"]["hydrated"], json!(true), "{mode}");
+            assert_eq!(
+                overflow_out["clicksAfterByteOverflow"],
+                json!("0"),
+                "{mode}: byte overflow must perform zero partial dispatch: {overflow_out}"
+            );
+            assert_eq!(
+                edit_out["clicksRightAfterConfirm"],
+                json!("0"),
+                "{mode}: pre-confirm click must be discarded while journal edit replays: {edit_out}"
+            );
+            assert_eq!(
+                edit_out["draftRightAfterConfirm"],
+                json!("preserved-edit"),
+                "{mode}: pre-hydration journal edit must replay after Live: {edit_out}"
+            );
+            assert_eq!(
+                edit_out["exactClicks"],
+                json!("1"),
+                "{mode}: single post-Live click must yield exact count 1: {edit_out}"
+            );
+            assert_eq!(
+                edit_out["exactLogPrefix"],
+                json!("|preserved-edit"),
+                "{mode}: post-Live click must see preserved pre-hydration form edit: {edit_out}"
+            );
+            assert_eq!(edit_out["exactStats"]["hydrated"], json!(true), "{mode}");
             assert_eq!(
                 api_hits.load(Ordering::SeqCst),
                 0,
