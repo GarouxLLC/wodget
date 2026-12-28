@@ -89,6 +89,14 @@ pub const DOM_OP_SCROLL_TO: u8 = 2;
 pub const DOM_OP_DRAG_DROP: u8 = 3;
 pub const DOM_OP_POPOVER: u8 = 4;
 
+// Host-op SSR replay classification tags (`u8`).
+pub const HOST_OP_REPLAY_NONE: u8 = 0;
+pub const HOST_OP_REPLAY_HISTORY: u8 = 1;
+pub const HOST_OP_REPLAY_SESSION: u8 = 2;
+
+/// Maximum UTF-8 byte length of a host operation name in `broker_init_host_grants`.
+pub const MAX_HOST_OP_NAME_BYTES: usize = 256;
+
 #[derive(PartialEq, Eq, Clone, Debug)]
 pub struct EvaluateNeutralResponseInput {
     pub rules: Vec<NeutralRule>,
@@ -135,6 +143,25 @@ pub struct AdmitHostOpInput {
     pub grant: HostOpGrant,
     pub declared_slot: usize,
     pub approved_slot: usize,
+}
+
+/// Immutable host-op metadata binding an `op_kind` ID to its canonical name and
+/// SSR replay eligibility class (`HOST_OP_REPLAY_NONE | HISTORY | SESSION`).
+#[derive(PartialEq, Eq, Clone, Debug)]
+pub struct HostOpMeta {
+    pub op_kind: usize,
+    pub replay_class: u8,
+    pub op_name: String,
+}
+
+/// One-time initialization payload for cached host-operation grant admission
+/// (`broker_init_host_grants`) and host-op SSR replay verification.
+#[derive(Debug)]
+pub struct InitHostGrantsInput {
+    pub actor_count: usize,
+    pub declared: Vec<HostOpGrant>,
+    pub approved: Vec<HostOpGrant>,
+    pub op_meta: Vec<HostOpMeta>,
 }
 
 #[derive(PartialEq, Eq, Clone, Debug)]
@@ -1899,4 +1926,90 @@ pub fn decode_route_invalidation_output(bytes: &[u8]) -> Result<RouteInvalidatio
         relay_seq,
         targets,
     })
+}
+
+// ---------------------------------------------------------------------------
+// 9. Cached Per-Actor Host-Operation Grant Table (Finding 8 + Finding 5d)
+
+pub fn decode_init_host_grants(bytes: &[u8]) -> Result<InitHostGrantsInput, i32> {
+    check_input_budget(bytes)?;
+    let mut dec = Decoder::new(bytes);
+
+    let actor_count = dec.read_count(MAX_VEC_LEN)?;
+    if actor_count == 0 {
+        return Err(ERR_INVALID_TAG);
+    }
+
+    let declared_len = dec.read_count(MAX_VEC_LEN)?;
+    let mut declared = Vec::with_capacity(declared_len.min(dec.remaining() / 12));
+    for _ in 0..declared_len {
+        declared.push(read_host_op_grant(&mut dec)?);
+    }
+
+    let approved_len = dec.read_count(MAX_VEC_LEN)?;
+    let mut approved = Vec::with_capacity(approved_len.min(dec.remaining() / 12));
+    for _ in 0..approved_len {
+        approved.push(read_host_op_grant(&mut dec)?);
+    }
+
+    let meta_len = dec.read_count(MAX_VEC_LEN)?;
+    let mut op_meta = Vec::with_capacity(meta_len.min(dec.remaining() / 9));
+    for _ in 0..meta_len {
+        let op_kind = dec.read_usize()?;
+        let replay_class = dec.read_u8()?;
+        if replay_class > HOST_OP_REPLAY_SESSION {
+            return Err(ERR_INVALID_TAG);
+        }
+        let raw_name = dec.read_bytes()?;
+        if raw_name.is_empty() || raw_name.len() > MAX_HOST_OP_NAME_BYTES {
+            return Err(ERR_LIMIT_EXCEEDED);
+        }
+        let op_name = String::from_utf8(raw_name).map_err(|_| ERR_INVALID_TAG)?;
+        op_meta.push(HostOpMeta {
+            op_kind,
+            replay_class,
+            op_name,
+        });
+    }
+    dec.finish()?;
+
+    Ok(InitHostGrantsInput {
+        actor_count,
+        declared,
+        approved,
+        op_meta,
+    })
+}
+
+pub fn try_encode_init_host_grants(input: &InitHostGrantsInput) -> Result<Vec<u8>, i32> {
+    if input.actor_count == 0 || input.actor_count > MAX_VEC_LEN {
+        return Err(ERR_LIMIT_EXCEEDED);
+    }
+    let mut out = Vec::new();
+    push_usize(&mut out, input.actor_count)?;
+    push_count(&mut out, input.declared.len())?;
+    for g in &input.declared {
+        push_host_op_grant(&mut out, g)?;
+    }
+    push_count(&mut out, input.approved.len())?;
+    for g in &input.approved {
+        push_host_op_grant(&mut out, g)?;
+    }
+    push_count(&mut out, input.op_meta.len())?;
+    for m in &input.op_meta {
+        if m.replay_class > HOST_OP_REPLAY_SESSION {
+            return Err(ERR_INVALID_TAG);
+        }
+        if m.op_name.is_empty() || m.op_name.len() > MAX_HOST_OP_NAME_BYTES {
+            return Err(ERR_LIMIT_EXCEEDED);
+        }
+        push_usize(&mut out, m.op_kind)?;
+        push_u8(&mut out, m.replay_class)?;
+        push_bytes(&mut out, m.op_name.as_bytes())?;
+    }
+    Ok(out)
+}
+
+pub fn encode_init_host_grants(input: &InitHostGrantsInput) -> Vec<u8> {
+    try_encode_init_host_grants(input).expect("unified wire encode overflow")
 }

@@ -12,6 +12,9 @@ dependencies = [
 [[package]]
 name = "actor-wasm-runtime"
 version = "0.1.0"
+dependencies = [
+ "wodget-dom-vocab",
+]
 
 [[package]]
 name = "adler2"
@@ -223,6 +226,7 @@ version = "0.1.0"
 dependencies = [
  "actor-broker-checked",
  "fetch-boundary-checked",
+ "wodget-dom-vocab",
 ]
 
 [[package]]
@@ -1377,7 +1381,12 @@ dependencies = [
  "sha2",
  "toml",
  "wasmparser",
+ "wodget-dom-vocab",
 ]
+
+[[package]]
+name = "wodget-dom-vocab"
+version = "0.1.0"
 
 [[package]]
 name = "wodget-ssr"

@@ -1,7 +1,12 @@
 //! Stateful session broker executing unmodified `fetch-boundary-checked` and
 //! `actor-broker-checked` functions.
 
-use actor_broker_checked::relay::{CheckedRelayRouter, StoreReadGrant, StoreWriteGrant};
+use std::collections::BTreeMap;
+
+use actor_broker_checked::{
+    host_ops::{self, HostOpGrant, HostOpPolicy},
+    relay::{CheckedRelayRouter, StoreReadGrant, StoreWriteGrant},
+};
 use fetch_boundary_checked::{
     authority, dispatch, effect_plan,
     mediation::{self, Machine, Observation},
@@ -10,7 +15,9 @@ use fetch_boundary_checked::{
 
 use crate::{
     dom_broker::{self, DomBrokerState},
-    hydration::{self, HydrationGate},
+    hydration::{
+        self, GrantIdentityKey, HostOpReplayContext, HydrationGate, ReplayAdmissionContext,
+    },
     unified,
     wire::{self, ERR_BAD_INPUT_LEN, ERR_LIMIT_EXCEEDED, ERR_UNINITIALIZED, MAX_INPUT_BYTES},
 };
@@ -31,11 +38,125 @@ struct RelaySession {
     router: CheckedRelayRouter,
 }
 
+struct HostOpSession {
+    actor_count: usize,
+    live_actors: Vec<bool>,
+    policy: HostOpPolicy,
+    grant_index: BTreeMap<(usize, usize, usize), (usize, usize)>,
+    op_meta: BTreeMap<usize, (u8, String)>,
+}
+
+impl HostOpSession {
+    fn new(input: unified::InitHostGrantsInput) -> Option<Self> {
+        if input.actor_count == 0 || input.actor_count > unified::MAX_VEC_LEN {
+            return None;
+        }
+        let mut declared_slots: BTreeMap<(usize, usize, usize), usize> = BTreeMap::new();
+        for (slot, g) in input.declared.iter().enumerate() {
+            declared_slots
+                .entry((g.actor_id, g.op_kind, g.target_id))
+                .or_insert(slot);
+        }
+        let mut grant_index: BTreeMap<(usize, usize, usize), (usize, usize)> = BTreeMap::new();
+        for (approved_slot, g) in input.approved.iter().enumerate() {
+            let key = (g.actor_id, g.op_kind, g.target_id);
+            if let Some(&declared_slot) = declared_slots.get(&key) {
+                grant_index
+                    .entry(key)
+                    .or_insert((declared_slot, approved_slot));
+            }
+        }
+        let mut op_meta: BTreeMap<usize, (u8, String)> = BTreeMap::new();
+        for meta in input.op_meta {
+            let bytes = meta.op_name.as_bytes();
+            if meta.op_kind == 0
+                || meta.replay_class > unified::HOST_OP_REPLAY_SESSION
+                || bytes.is_empty()
+                || bytes[0].is_ascii_whitespace()
+                || bytes[bytes.len() - 1].is_ascii_whitespace()
+                || bytes.iter().any(|&b| b < 0x20 || b == 0x7f)
+            {
+                return None;
+            }
+            if op_meta
+                .insert(meta.op_kind, (meta.replay_class, meta.op_name))
+                .is_some()
+            {
+                return None;
+            }
+        }
+        Some(Self {
+            actor_count: input.actor_count,
+            live_actors: vec![true; input.actor_count],
+            policy: HostOpPolicy {
+                declared: input.declared,
+                approved: input.approved,
+            },
+            grant_index,
+            op_meta,
+        })
+    }
+
+    fn is_actor_live(&self, actor_idx: usize) -> bool {
+        actor_idx < self.actor_count && self.live_actors.get(actor_idx).copied().unwrap_or(false)
+    }
+
+    fn retire_actor(&mut self, actor_idx: usize) -> bool {
+        if let Some(live) = self.live_actors.get_mut(actor_idx) {
+            *live = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn admit_cached(
+        &self,
+        actor_idx: usize,
+        op_kind: usize,
+        target_id: usize,
+        extra_live: bool,
+    ) -> bool {
+        let actor_live = extra_live && self.is_actor_live(actor_idx);
+        if !actor_live {
+            return false;
+        }
+        let Some(&(declared_slot, approved_slot)) =
+            self.grant_index.get(&(actor_idx, op_kind, target_id))
+        else {
+            return false;
+        };
+        let grant = HostOpGrant {
+            actor_id: actor_idx,
+            op_kind,
+            target_id,
+        };
+        host_ops::admit_host_op(
+            &self.policy,
+            actor_live,
+            &grant,
+            declared_slot,
+            approved_slot,
+        )
+    }
+
+    fn replay_context(&self, actor_idx: usize, extra_live: bool) -> HostOpReplayContext<'_> {
+        HostOpReplayContext {
+            actor_live: extra_live && self.is_actor_live(actor_idx),
+            policy: &self.policy,
+            grant_index: &self.grant_index,
+            op_meta: &self.op_meta,
+        }
+    }
+}
+
 /// Safe Rust broker state with owned input/output linear-memory scratch buffers.
 #[derive(Default)]
 pub struct Broker {
     session: Option<Session>,
     relay_session: Option<RelaySession>,
+    host_op_session: Option<HostOpSession>,
+    replay_ops: Option<BTreeMap<GrantIdentityKey, String>>,
     dom_state: Option<DomBrokerState>,
     hydration_gate: HydrationGate,
     input: Vec<u8>,
@@ -47,6 +168,8 @@ impl Broker {
         Self {
             session: None,
             relay_session: None,
+            host_op_session: None,
+            replay_ops: None,
             dom_state: None,
             hydration_gate: HydrationGate::new(),
             input: Vec::new(),
@@ -60,6 +183,16 @@ impl Broker {
 
     pub fn reserve_wfrm_input(&mut self, len: usize) -> Option<*mut u8> {
         if len > dom_broker::MAX_WFRM_BYTES {
+            return None;
+        }
+        if self.input.len() < len {
+            self.input.resize(len, 0);
+        }
+        Some(self.input.as_mut_ptr())
+    }
+
+    pub fn reserve_replay_input(&mut self, len: usize) -> Option<*mut u8> {
+        if len > hydration::MAX_REPLAY_INPUT_BYTES {
             return None;
         }
         if self.input.len() < len {
@@ -107,6 +240,8 @@ impl Broker {
     pub fn reset(&mut self) -> i32 {
         self.output.clear();
         self.relay_session = None;
+        self.host_op_session = None;
+        self.replay_ops = None;
         self.dom_state = None;
         self.hydration_gate.reset();
         let Some(session) = self.session.as_mut() else {
@@ -125,6 +260,8 @@ impl Broker {
     pub fn init_bytes_with_mode(&mut self, bytes: &[u8], query_only: bool) -> i32 {
         self.output.clear();
         self.relay_session = None;
+        self.host_op_session = None;
+        self.replay_ops = None;
         self.dom_state = None;
         self.hydration_gate.reset();
         let config = match wire::decode_init(bytes) {
@@ -208,6 +345,8 @@ impl Broker {
         }
         if disposed {
             self.relay_session = None;
+            self.host_op_session = None;
+            self.replay_ops = None;
             self.dom_state = None;
             self.hydration_gate.reset();
         }
@@ -398,6 +537,112 @@ impl Broker {
         unified::dispatch_admit_host_op(&self.input[..len], &mut self.output)
     }
 
+    pub fn init_host_grants_bytes(&mut self, bytes: &[u8]) -> i32 {
+        self.output.clear();
+        self.host_op_session = None;
+        let input = match unified::decode_init_host_grants(bytes) {
+            Ok(v) => v,
+            Err(code) => return code,
+        };
+        match HostOpSession::new(input) {
+            Some(sess) => {
+                self.host_op_session = Some(sess);
+                self.output.push(1);
+                1
+            }
+            None => {
+                self.output.push(0);
+                0
+            }
+        }
+    }
+
+    pub fn init_host_grants_from_input(&mut self, len: usize) -> i32 {
+        self.output.clear();
+        self.host_op_session = None;
+        let bytes = match self.input_slice(len) {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
+        let input = match unified::decode_init_host_grants(bytes) {
+            Ok(v) => v,
+            Err(code) => return code,
+        };
+        match HostOpSession::new(input) {
+            Some(sess) => {
+                self.host_op_session = Some(sess);
+                self.output.push(1);
+                1
+            }
+            None => {
+                self.output.push(0);
+                0
+            }
+        }
+    }
+
+    pub fn admit_host_op_cached(&mut self, actor_idx: u32, op_kind: u32, target_id: u32) -> i32 {
+        self.output.clear();
+        let Some(host_sess) = self.host_op_session.as_ref() else {
+            return ERR_UNINITIALIZED;
+        };
+        let (Ok(actor_usize), Ok(op_kind_usize), Ok(target_id_usize)) = (
+            usize::try_from(actor_idx),
+            usize::try_from(op_kind),
+            usize::try_from(target_id),
+        ) else {
+            self.output.push(0);
+            return 0;
+        };
+        let session_alive = self.session.as_ref().is_none_or(|s| s.alive);
+        let dom_live = self
+            .dom_state
+            .as_ref()
+            .is_none_or(|d| d.is_actor_live(actor_usize));
+        let ok = host_sess.admit_cached(
+            actor_usize,
+            op_kind_usize,
+            target_id_usize,
+            session_alive && dom_live,
+        );
+        self.output.push(u8::from(ok));
+        i32::from(ok)
+    }
+
+    pub fn init_replay_ops_bytes(&mut self, bytes: &[u8]) -> i32 {
+        self.output.clear();
+        self.replay_ops = None;
+        let input = match hydration::decode_init_replay_ops(bytes) {
+            Ok(v) => v,
+            Err(code) => return code,
+        };
+        let mut map = BTreeMap::new();
+        for b in input.bindings {
+            let key = hydration::grant_identity_key(b.grant);
+            if let Some(prev) = map.insert(key, b.op_name.clone())
+                && prev != b.op_name
+            {
+                self.output.push(0);
+                return 0;
+            }
+        }
+        self.replay_ops = Some(map);
+        self.output.push(1);
+        1
+    }
+
+    pub fn init_replay_ops_from_input(&mut self, len: usize) -> i32 {
+        let bytes = match self.input_slice(len) {
+            Ok(s) => s.to_vec(),
+            Err(code) => {
+                self.output.clear();
+                self.replay_ops = None;
+                return code;
+            }
+        };
+        self.init_replay_ops_bytes(&bytes)
+    }
+
     pub fn validate_slot_table_bytes(&mut self, bytes: &[u8]) -> i32 {
         unified::dispatch_validate_slot_table(bytes, &mut self.output)
     }
@@ -513,7 +758,10 @@ impl Broker {
 
     pub fn retire_actor(&mut self, actor_idx: usize) -> i32 {
         self.output.clear();
-        if self.relay_session.is_none() && self.dom_state.is_none() {
+        if self.relay_session.is_none()
+            && self.dom_state.is_none()
+            && self.host_op_session.is_none()
+        {
             return ERR_UNINITIALIZED;
         }
         let mut ok = true;
@@ -526,6 +774,11 @@ impl Broker {
         }
         if let Some(dom) = self.dom_state.as_mut()
             && !dom.retire_actor(actor_idx)
+        {
+            ok = false;
+        }
+        if let Some(host_sess) = self.host_op_session.as_mut()
+            && !host_sess.retire_actor(actor_idx)
         {
             ok = false;
         }
@@ -838,11 +1091,13 @@ impl Broker {
 
     pub fn validate_frame_bytes(&mut self, actor_idx: u32, bytes: &[u8]) -> i32 {
         self.output.clear();
+        let hydrating = self.hydration_gate.is_hydrating();
         let dom = match dom_broker::ensure_dom_initialized(&mut self.dom_state) {
             Ok(d) => d,
             Err(code) => return code,
         };
-        match dom.validate_frame(actor_idx, bytes) {
+        let require_adopted = hydrating || dom.has_adopted_in_ns(actor_idx);
+        match dom.validate_frame_with_mode(actor_idx, bytes, require_adopted) {
             Ok(patch_count) => {
                 dom_broker::write_dom_ok_output(&mut self.output, patch_count);
                 dom_broker::STATUS_ADMITTED
@@ -859,6 +1114,7 @@ impl Broker {
             self.output.clear();
             return ERR_BAD_INPUT_LEN;
         }
+        let hydrating = self.hydration_gate.is_hydrating();
         let dom = match dom_broker::ensure_dom_initialized(&mut self.dom_state) {
             Ok(d) => d,
             Err(code) => {
@@ -866,7 +1122,8 @@ impl Broker {
                 return code;
             }
         };
-        match dom.validate_frame(actor_idx, &self.input[..len]) {
+        let require_adopted = hydrating || dom.has_adopted_in_ns(actor_idx);
+        match dom.validate_frame_with_mode(actor_idx, &self.input[..len], require_adopted) {
             Ok(patch_count) => {
                 dom_broker::write_dom_ok_output(&mut self.output, patch_count);
                 dom_broker::STATUS_ADMITTED
@@ -966,12 +1223,23 @@ impl Broker {
             .dom_state
             .as_ref()
             .map(|d| usize::try_from(actor_idx).is_ok_and(|idx| d.is_actor_live(idx)));
+        let host_extra_live =
+            self.session.as_ref().is_none_or(|s| s.alive) && dom_live_actor != Some(false);
+        let host_op_ctx = self.host_op_session.as_ref().and_then(|h| {
+            usize::try_from(actor_idx)
+                .ok()
+                .map(|idx| h.replay_context(idx, host_extra_live))
+        });
         let rc = hydration::admit_replay_entry(
             &mut self.hydration_gate,
             actor_idx,
-            session_policy,
-            relay_reads,
-            dom_live_actor,
+            ReplayAdmissionContext {
+                session_policy,
+                relay_reads,
+                host_op_ctx,
+                registered_grant_ops: self.replay_ops.as_ref(),
+                dom_live_actor,
+            },
             bytes,
         );
         if rc == dom_broker::STATUS_ADMITTED {
@@ -984,7 +1252,7 @@ impl Broker {
     }
 
     pub fn admit_replay_entry_from_input(&mut self, actor_idx: u32, len: usize) -> i32 {
-        if len > MAX_INPUT_BYTES || len > self.input.len() {
+        if len > hydration::MAX_REPLAY_INPUT_BYTES || len > self.input.len() {
             self.output.clear();
             return ERR_BAD_INPUT_LEN;
         }
@@ -1000,12 +1268,23 @@ impl Broker {
             .dom_state
             .as_ref()
             .map(|d| usize::try_from(actor_idx).is_ok_and(|idx| d.is_actor_live(idx)));
+        let host_extra_live =
+            self.session.as_ref().is_none_or(|s| s.alive) && dom_live_actor != Some(false);
+        let host_op_ctx = self.host_op_session.as_ref().and_then(|h| {
+            usize::try_from(actor_idx)
+                .ok()
+                .map(|idx| h.replay_context(idx, host_extra_live))
+        });
         let rc = hydration::admit_replay_entry(
             &mut self.hydration_gate,
             actor_idx,
-            session_policy,
-            relay_reads,
-            dom_live_actor,
+            ReplayAdmissionContext {
+                session_policy,
+                relay_reads,
+                host_op_ctx,
+                registered_grant_ops: self.replay_ops.as_ref(),
+                dom_live_actor,
+            },
             &self.input[..len],
         );
         self.output.clear();

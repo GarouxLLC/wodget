@@ -356,7 +356,8 @@ fn cmd_compile_iso(args: &[String]) -> Result<(), String> {
         slice_bytes_total,
         has_aggregate_wir: bundle.app_wir.is_some(),
         relay_edge_count,
-        needs_doc_engine: bundle.manifest.needs_doc_engine,
+        // Built-in doc_engine was decoupled from core/WIR/actor VM; keep field for benchmark schema parity.
+        needs_doc_engine: false,
         generation_id: outcome.generation_id,
         cleanup_warnings: outcome.cleanup_warnings.len(),
     };

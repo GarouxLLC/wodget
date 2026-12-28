@@ -108,6 +108,20 @@ pub extern "C" fn broker_wfrm_input_ptr(len: u32) -> usize {
     })
 }
 
+/// Ensures the broker's linear-memory input buffer holds at least `len` bytes
+/// for `broker_admit_replay_entry` (capped at `MAX_REPLAY_INPUT_BYTES` = 4 MiB + 64 KiB)
+/// and returns its pointer, or `0` on failure.
+#[unsafe(no_mangle)]
+pub extern "C" fn broker_replay_input_ptr(len: u32) -> usize {
+    let Ok(len) = usize::try_from(len) else {
+        return 0;
+    };
+    with_broker(0, |broker| match broker.reserve_replay_input(len) {
+        Some(ptr) => ptr as usize,
+        None => 0,
+    })
+}
+
 /// Returns the linear-memory pointer to the output bytes written by the last call.
 #[unsafe(no_mangle)]
 pub extern "C" fn broker_output_ptr() -> usize {
@@ -242,6 +256,45 @@ pub extern "C" fn broker_admit_host_op(len: u32) -> i32 {
     };
     with_broker(wire::ERR_REENTRANT, |broker| {
         broker.admit_host_op_from_input(len)
+    })
+}
+
+/// Initializes the immutable per-actor host-operation grant & replay metadata
+/// tables once in broker linear memory for O(log G) cached admission via
+/// `broker_admit_host_op_cached` and `REPLAY_KIND_HISTORY`/`REPLAY_KIND_SESSION`.
+/// Writes `[1]` and returns `1` on success, `[0]` and returns `0` on invalid
+/// metadata (fail-closed), or `< 0` on wire error.
+#[unsafe(no_mangle)]
+pub extern "C" fn broker_init_host_grants(len: u32) -> i32 {
+    let Ok(len) = usize::try_from(len) else {
+        return wire::ERR_BAD_INPUT_LEN;
+    };
+    with_broker(wire::ERR_REENTRANT, |broker| {
+        broker.init_host_grants_from_input(len)
+    })
+}
+
+/// Fast-path O(log G) cached host-operation admission against the immutable tables
+/// initialized via `broker_init_host_grants`, still invoking Verus-verified
+/// `actor_broker_checked::host_ops::admit_host_op` without per-call array serialization.
+/// Returns `1` (admitted), `0` (denied), or `ERR_UNINITIALIZED` (`-1`).
+#[unsafe(no_mangle)]
+pub extern "C" fn broker_admit_host_op_cached(actor_idx: u32, op_kind: u32, target_id: u32) -> i32 {
+    with_broker(wire::ERR_REENTRANT, |broker| {
+        broker.admit_host_op_cached(actor_idx, op_kind, target_id)
+    })
+}
+
+/// Optional one-time registration of immutable `(Grant -> op_name)` bindings for
+/// `broker_admit_replay_entry` query responses. Returns `1` on success, `0` on
+/// conflicting bindings (fail-closed), or `< 0` on wire error.
+#[unsafe(no_mangle)]
+pub extern "C" fn broker_init_replay_ops(len: u32) -> i32 {
+    let Ok(len) = usize::try_from(len) else {
+        return wire::ERR_BAD_INPUT_LEN;
+    };
+    with_broker(wire::ERR_REENTRANT, |broker| {
+        broker.init_replay_ops_from_input(len)
     })
 }
 
