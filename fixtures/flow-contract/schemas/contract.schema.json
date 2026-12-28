@@ -1,5 +1,26 @@
 {
   "$defs": {
+    "allow_list": {
+      "additionalProperties": false,
+      "properties": {
+        "allow": {
+          "items": {
+            "$ref": "#/$defs/id"
+          },
+          "maxItems": 4096,
+          "type": "array",
+          "uniqueItems": true
+        },
+        "id": {
+          "$ref": "#/$defs/id"
+        }
+      },
+      "required": [
+        "id",
+        "allow"
+      ],
+      "type": "object"
+    },
     "capability_argument": {
       "additionalProperties": false,
       "properties": {
@@ -17,6 +38,25 @@
         "kind",
         "capability",
         "field_path"
+      ],
+      "type": "object"
+    },
+    "capability_occurrence": {
+      "additionalProperties": false,
+      "properties": {
+        "capability": {
+          "$ref": "#/$defs/name"
+        },
+        "field_path": {
+          "$ref": "#/$defs/empty_path"
+        },
+        "kind": {
+          "const": "capability_occurrence"
+        }
+      },
+      "required": [
+        "kind",
+        "capability"
       ],
       "type": "object"
     },
@@ -145,6 +185,28 @@
     },
     "restriction": {
       "additionalProperties": false,
+      "oneOf": [
+        {
+          "not": {
+            "required": [
+              "allow_ref"
+            ]
+          },
+          "required": [
+            "allow"
+          ]
+        },
+        {
+          "not": {
+            "required": [
+              "allow"
+            ]
+          },
+          "required": [
+            "allow_ref"
+          ]
+        }
+      ],
       "properties": {
         "allow": {
           "items": {
@@ -154,8 +216,24 @@
           "type": "array",
           "uniqueItems": true
         },
-        "from": {
+        "allow_ref": {
           "$ref": "#/$defs/id"
+        },
+        "from": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/id"
+            },
+            {
+              "items": {
+                "$ref": "#/$defs/id"
+              },
+              "maxItems": 4096,
+              "minItems": 1,
+              "type": "array",
+              "uniqueItems": true
+            }
+          ]
         },
         "id": {
           "$ref": "#/$defs/id"
@@ -167,7 +245,6 @@
       "required": [
         "id",
         "from",
-        "allow",
         "label"
       ],
       "type": "object"
@@ -210,6 +287,9 @@
           "oneOf": [
             {
               "$ref": "#/$defs/capability_argument"
+            },
+            {
+              "$ref": "#/$defs/capability_occurrence"
             },
             {
               "$ref": "#/$defs/host_effect"
@@ -308,6 +388,13 @@
     }
   },
   "properties": {
+    "allow_lists": {
+      "items": {
+        "$ref": "#/$defs/allow_list"
+      },
+      "maxItems": 4096,
+      "type": "array"
+    },
     "edges": {
       "items": {
         "$ref": "#/$defs/edge"
@@ -350,8 +437,17 @@
   ],
   "then": {
     "not": {
-      "required": [
-        "restrictions"
+      "anyOf": [
+        {
+          "required": [
+            "restrictions"
+          ]
+        },
+        {
+          "required": [
+            "allow_lists"
+          ]
+        }
       ]
     }
   },

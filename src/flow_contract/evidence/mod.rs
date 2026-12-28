@@ -1,14 +1,17 @@
 //! Opt-in compiler observation. No IO, global recorder, alternate analysis or
 //! proof-code generation. Export/replay are development evidence, not proofs.
 mod codec;
-mod replay;
-pub use replay::{Replay, replay};
 pub(super) mod record;
+mod reference_expand;
+mod replay;
 mod schema;
 #[cfg(test)]
 mod tests;
 use crate::{ast, check, web::profile::Profile};
 pub use codec::{MAX_BYTES, MAX_VALUES, decode, encode};
+pub use record::program_metadata_from_source;
+pub use reference_expand::expand_allow_only_reference;
+pub use replay::{ExpectedProgramInputs, Replay, replay, replay_with_expected_inputs};
 pub use schema::*;
 use std::cell::{Cell, RefCell};
 
@@ -121,6 +124,9 @@ impl Capture {
                 graph: None,
                 numeric_graph: None,
                 places: vec![],
+                capabilities: vec![],
+                program_metadata: None,
+                program_metadata_sha256: None,
                 lowering: None,
                 resolutions: vec![],
                 restriction_expansions: vec![],

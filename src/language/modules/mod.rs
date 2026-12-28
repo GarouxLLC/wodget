@@ -147,6 +147,26 @@ impl LinkedProgram {
             &crate::web::ApplicationBase::default(),
         )
     }
+    /// Emit web (or demo) artifacts from an already-checked program produced by
+    /// this linked program, without re-running checking or flow-contract
+    /// analysis.
+    pub fn emit_checked_at(
+        &self,
+        checked: &Checked<'_>,
+        demo: bool,
+        base: &crate::web::ApplicationBase,
+    ) -> crate::artifacts::Artifacts {
+        let mut out = if demo {
+            crate::demo::emit_at(checked, base)
+        } else {
+            crate::web::emit_at(checked, base)
+        };
+        out.files.insert(
+            "modules.json".into(),
+            serde_json::to_string_pretty(&self.manifest).expect("module manifest"),
+        );
+        out
+    }
     pub fn compile_profile_at(
         &self,
         policy: &Policy,
@@ -155,16 +175,7 @@ impl LinkedProgram {
         base: &crate::web::ApplicationBase,
     ) -> Result<crate::artifacts::Artifacts, Diagnostic> {
         let checked = self.check_profile(policy, profile)?;
-        let mut out = if demo {
-            crate::demo::emit_at(&checked, base)
-        } else {
-            crate::web::emit_at(&checked, base)
-        };
-        out.files.insert(
-            "modules.json".into(),
-            serde_json::to_string_pretty(&self.manifest).expect("module manifest"),
-        );
-        Ok(out)
+        Ok(self.emit_checked_at(&checked, demo, base))
     }
     pub fn compile_profile_at_with_contract(
         &self,
@@ -175,16 +186,7 @@ impl LinkedProgram {
         contract: crate::check::ContractOptions<'_>,
     ) -> Result<crate::artifacts::Artifacts, crate::check::ContractFailure> {
         let checked = self.check_profile_with_contract(policy, profile, contract)?;
-        let mut out = if demo {
-            crate::demo::emit_at(&checked, base)
-        } else {
-            crate::web::emit_at(&checked, base)
-        };
-        out.files.insert(
-            "modules.json".into(),
-            serde_json::to_string_pretty(&self.manifest).expect("module manifest"),
-        );
-        Ok(out)
+        Ok(self.emit_checked_at(&checked, demo, base))
     }
 }
 fn error(code: &str, message: impl Into<String>) -> Diagnostic {

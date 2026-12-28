@@ -16,6 +16,7 @@
         "src/flow_contract/parse.rs",
         "src/flow_contract/vocabulary.rs",
         "src/flow_contract/schema.rs",
+        "src/flow_contract/lower.rs",
         "src/flow_contract/analysis.rs",
         "src/flow_contract/evidence/mod.rs",
         "src/flow_contract/evidence/schema.rs",

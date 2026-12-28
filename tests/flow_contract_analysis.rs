@@ -5696,3 +5696,699 @@ fn cli_require_flow_contract_rejects_missing_or_empty_and_admits_v2_allow_only()
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn allow_only_selectable_host_adapter_allows_named_cap_and_forbids_siblings_and_direct_dom() {
+    let ext_policy: Policy = serde_json::from_str(
+        r#"{
+            "schema_version": 3,
+            "data": {},
+            "capabilities": {},
+            "records": {
+                "Opened": {}
+            },
+            "operations": {
+                "open_ext": {
+                    "kind": "mutation",
+                    "input": "text",
+                    "output": {"record": "Opened"},
+                    "binding": "open_ext"
+                },
+                "open_other": {
+                    "kind": "mutation",
+                    "input": "text",
+                    "output": {"record": "Opened"},
+                    "binding": "open_other"
+                }
+            },
+            "providers": {
+                "open_ext": {
+                    "transport": "host",
+                    "adapter": "external_open",
+                    "configuration": {"hosts": ["allowed.test"]}
+                },
+                "open_other": {
+                    "transport": "host",
+                    "adapter": "external_open",
+                    "configuration": {"hosts": ["other.test"]}
+                }
+            },
+            "actors": {
+                "Portal": {"reads": [], "uses": ["open_ext", "open_other"]}
+            }
+        }"#,
+    )
+    .unwrap();
+
+    let allow_ext_only = Contract::from_boundary(Some(
+        r#"{
+            "schema_version": 2,
+            "nodes": [
+                {"id": "ssn", "kind": "source", "endpoint": {"kind": "user_input", "input": "actor:Portal/ssn", "field_path": []}},
+                {"id": "open_ext_sink", "kind": "sink", "endpoint": {"kind": "capability_argument", "capability": "open_ext", "field_path": []}}
+            ],
+            "edges": [],
+            "restrictions": [
+                {"id": "ssn_only_open_ext", "from": "ssn", "allow": ["open_ext_sink"], "label": "allow_only"}
+            ]
+        }"#,
+    ))
+    .unwrap();
+
+    // (a) Passes when `ssn` flows only to the explicitly allowed `open_ext` capability.
+    let pass_src = r#"app "ExtAllowPass" {
+        layout workspace;
+        record Opened {}
+        capability open_ext mutation(text) -> Opened;
+        capability open_other mutation(text) -> Opened;
+        actor Portal {
+            uses open_ext, open_other;
+            state ssn: text = "";
+            action go_allowed() { let _r = await open_ext(ssn); }
+            action go_other() { let _r = await open_other("https://other.test/static"); }
+            view {
+                <input type="text" input="ssn" bind:value={ssn}>
+                <button on:click={go_allowed()}>Allowed</button>
+                <button on:click={go_other()}>Other</button>
+            }
+        }
+    }"#;
+    let pass_prog = parser::parse(pass_src).unwrap();
+    let checked = check::check_profile_with_contract(
+        &pass_prog,
+        &ext_policy,
+        Profile::Uix1,
+        ContractOptions::new(&allow_ext_only),
+    )
+    .expect("allowing selectable external_open capability must pass when only that cap is reached");
+    let report = checked.flow_contract();
+    assert_eq!(report.status, Some(ContractStatus::Checked));
+    assert_eq!(status(report, "ssn_only_open_ext"), RuleStatus::Passed);
+
+    // (b) Fails when `ssn` flows to a sibling `external_open` capability (`open_other`).
+    let sibling_src = r#"app "ExtAllowSiblingFail" {
+        layout workspace;
+        record Opened {}
+        capability open_ext mutation(text) -> Opened;
+        capability open_other mutation(text) -> Opened;
+        actor Portal {
+            uses open_ext, open_other;
+            state ssn: text = "";
+            action go_allowed() { let _r = await open_ext(ssn); }
+            action go_other() { let _r = await open_other(ssn); }
+            view {
+                <input type="text" input="ssn" bind:value={ssn}>
+                <button on:click={go_allowed()}>Allowed</button>
+                <button on:click={go_other()}>Other</button>
+            }
+        }
+    }"#;
+    let sibling_prog = parser::parse(sibling_src).unwrap();
+    let failure = check::check_profile_with_contract(
+        &sibling_prog,
+        &ext_policy,
+        Profile::Uix1,
+        ContractOptions::new(&allow_ext_only),
+    )
+    .err()
+    .expect("sibling external_open capability must still be rejected");
+    let report = failure.report.as_ref().unwrap();
+    assert_eq!(status(report, "ssn_only_open_ext"), RuleStatus::Violated);
+    assert!(
+        failure.diagnostic.message.contains("open_other"),
+        "expected sibling capability in diagnostic, got: {}",
+        failure.diagnostic.message
+    );
+
+    // (c) Fails when `ssn` flows to a direct DOM external link (`<a external:...={ssn}>`),
+    // ensuring direct DOM host effects cannot bypass capability-scoped `allow_only`.
+    let dom_src = r#"app "ExtAllowDomFail" {
+        layout workspace;
+        record Opened {}
+        capability open_ext mutation(text) -> Opened;
+        capability open_other mutation(text) -> Opened;
+        actor Portal {
+            uses open_ext, open_other;
+            state ssn: text = "";
+            action go_allowed() { let _r = await open_ext(ssn); }
+            view {
+                <input type="text" input="ssn" bind:value={ssn}>
+                <a external:open_ext={ssn}>Direct Link</a>
+                <button on:click={go_allowed()}>Allowed</button>
+            }
+        }
+    }"#;
+    let dom_prog = parser::parse(dom_src).unwrap();
+    let failure = check::check_profile_with_contract(
+        &dom_prog,
+        &ext_policy,
+        Profile::Uix1,
+        ContractOptions::new(&allow_ext_only),
+    )
+    .err()
+    .expect("direct DOM external link must fail closed under capability-scoped allow_only");
+    let report = failure.report.as_ref().unwrap();
+    assert_eq!(status(report, "ssn_only_open_ext"), RuleStatus::Violated);
+    assert!(
+        failure.diagnostic.message.contains("external_open"),
+        "expected host_effect external_open in diagnostic, got: {}",
+        failure.diagnostic.message
+    );
+
+    // (d) Monotonicity: allow: [host_effect(external_open), open_ext] must be at least
+    // as permissive as allow: [host_effect(external_open)] (never forbids sibling open_other).
+    let allow_effect_and_cap = Contract::from_boundary(Some(
+        r#"{
+            "schema_version": 2,
+            "nodes": [
+                {"id": "ssn", "kind": "source", "endpoint": {"kind": "user_input", "input": "actor:Portal/ssn", "field_path": []}},
+                {"id": "open_ext_sink", "kind": "sink", "endpoint": {"kind": "capability_argument", "capability": "open_ext", "field_path": []}},
+                {"id": "ext_effect", "kind": "sink", "endpoint": {"kind": "host_effect", "effect": "external_open", "field_path": []}}
+            ],
+            "edges": [],
+            "restrictions": [
+                {"id": "ssn_ext_monotonic", "from": "ssn", "allow": ["ext_effect", "open_ext_sink"], "label": "allow_only"}
+            ]
+        }"#,
+    ))
+    .unwrap();
+    assert!(
+        check::check_profile_with_contract(
+            &sibling_prog,
+            &ext_policy,
+            Profile::Uix1,
+            ContractOptions::new(&allow_effect_and_cap),
+        )
+        .is_ok(),
+        "adding open_ext to allow: [host_effect(external_open)] must remain monotonic and permit open_other"
+    );
+    assert!(
+        check::check_profile_with_contract(
+            &dom_prog,
+            &ext_policy,
+            Profile::Uix1,
+            ContractOptions::new(&allow_effect_and_cap),
+        )
+        .is_ok(),
+        "allow: [host_effect(external_open), open_ext] must permit direct DOM external link"
+    );
+}
+
+#[test]
+fn allow_only_occurrence_control_separation_structural_guards_and_grouped_sources() {
+    let pol: Policy = serde_json::from_value(json!({
+        "schema_version": 3,
+        "data": {},
+        "capabilities": {},
+        "records": {
+            "Empty": {},
+            "Claim": {
+                "ssn": "text",
+                "notes": "text",
+                "opt_ssn": {"option": "text"},
+                "tags": {"list": "text"},
+                "choice": {"record": "Choice"}
+            }
+        },
+        "unions": {
+            "Choice": {
+                "Left": "text",
+                "Right": "text"
+            }
+        },
+        "actors": {
+            "Intake": {"reads": [], "uses": ["submit_claim", "ping"]}
+        },
+        "operations": {
+            "submit_claim": {"kind": "mutation", "input": {"record": "Claim"}, "output": {"record": "Empty"}, "binding": "submit_claim"},
+            "ping": {"kind": "mutation", "input": {"record": "Empty"}, "output": {"record": "Empty"}, "binding": "ping"}
+        },
+        "providers": {
+            "submit_claim": {"transport": "json", "path": "/api/claim"},
+            "ping": {"transport": "json", "path": "/api/ping"}
+        }
+    }))
+    .unwrap();
+
+    let make_prog = |action_body: &str| {
+        let src = format!(
+            r#"app "OccControl" {{
+                layout workspace;
+                record Empty {{}}
+                union Choice {{ Left(text); Right(text); }}
+                record Claim {{ ssn: text; notes: text; opt_ssn: option<text>; tags: list<text>; choice: Choice; }}
+                capability submit_claim mutation(Claim) -> Empty;
+                capability ping mutation(Empty) -> Empty;
+                actor Intake {{
+                    uses submit_claim, ping;
+                    state ssn: text = "";
+                    state pub_note: text = "";
+                    action run() {{
+                        {action_body}
+                    }}
+                    view {{
+                        <input type="text" input="ssn" bind:value={{ssn}}>
+                        <input type="text" input="pub_note" bind:value={{pub_note}}>
+                        <button on:click={{run()}}>Run</button>
+                    }}
+                }}
+            }}"#
+        );
+        parser::parse(&src).unwrap()
+    };
+
+    let nodes = json!([
+        {"id": "ssn", "kind": "source", "endpoint": {"kind": "user_input", "input": "actor:Intake/ssn", "field_path": []}},
+        {"id": "pub_note", "kind": "source", "endpoint": {"kind": "user_input", "input": "actor:Intake/pub_note", "field_path": []}},
+        {"id": "claim_ssn", "kind": "sink", "endpoint": {"kind": "capability_argument", "capability": "submit_claim", "field_path": ["ssn"]}},
+        {"id": "claim_notes", "kind": "sink", "endpoint": {"kind": "capability_argument", "capability": "submit_claim", "field_path": ["notes"]}},
+        {"id": "claim_opt_some", "kind": "sink", "endpoint": {"kind": "capability_argument", "capability": "submit_claim", "field_path": ["opt_ssn", {"variant": "some"}]}},
+        {"id": "claim_tags_each", "kind": "sink", "endpoint": {"kind": "capability_argument", "capability": "submit_claim", "field_path": ["tags", {"each": true}]}},
+        {"id": "claim_left", "kind": "sink", "endpoint": {"kind": "capability_argument", "capability": "submit_claim", "field_path": ["choice", {"variant": "Left"}]}},
+        {"id": "claim_right", "kind": "sink", "endpoint": {"kind": "capability_argument", "capability": "submit_claim", "field_path": ["choice", {"variant": "Right"}]}},
+        {"id": "claim_occ", "kind": "sink", "endpoint": {"kind": "capability_occurrence", "capability": "submit_claim"}},
+        {"id": "ping_occ", "kind": "sink", "endpoint": {"kind": "capability_occurrence", "capability": "ping"}},
+        {"id": "ping_whole", "kind": "sink", "endpoint": {"kind": "capability_argument", "capability": "ping", "field_path": []}}
+    ]);
+
+    let make_contract = |allow: Value| {
+        Contract::from_boundary(Some(
+            &json!({
+                "schema_version": 2,
+                "nodes": nodes,
+                "edges": [],
+                "restrictions": [
+                    {"id": "r1", "from": "ssn", "allow": allow, "label": "allow_only"}
+                ]
+            })
+            .to_string(),
+        ))
+        .unwrap()
+    };
+
+    // 1. Unconditional invocation with conditional computation of an ALLOWED field MUST PASS.
+    let cond_payload_prog = make_prog(
+        r#"let _r = await submit_claim(Claim { ssn: if ssn == "1" then "high" else "low", notes: "fixed", opt_ssn: null, tags: [], choice: Choice::Left("c") });"#,
+    );
+    assert!(
+        check::check_profile_with_contract(
+            &cond_payload_prog,
+            &pol,
+            Profile::Uix1,
+            ContractOptions::new(&make_contract(json!(["claim_ssn"]))),
+        )
+        .is_ok(),
+        "conditional computation of an allowed field under unconditional invocation must pass"
+    );
+
+    // 2. Conditional invocation with CONSTANT payload MUST FAIL even if EVERY payload field
+    //    is individually allowed, because occurrence is not authorized.
+    let cond_invoke_prog = make_prog(
+        r#"if (ssn == "1") {
+               let _r = await submit_claim(Claim { ssn: "c", notes: "c", opt_ssn: null, tags: [], choice: Choice::Left("c") });
+           }"#,
+    );
+    let all_fields_no_occ = make_contract(json!([
+        "claim_ssn",
+        "claim_notes",
+        "claim_opt_some",
+        "claim_tags_each",
+        "claim_left",
+        "claim_right"
+    ]));
+    let err = check::check_profile_with_contract(
+        &cond_invoke_prog,
+        &pol,
+        Profile::Uix1,
+        ContractOptions::new(&all_fields_no_occ),
+    )
+    .err()
+    .expect("allowing all fields must NOT authorize conditional invocation occurrence");
+    assert!(
+        err.diagnostic
+            .message
+            .contains("capability_occurrence submit_claim"),
+        "expected capability_occurrence violation, got: {}",
+        err.diagnostic.message
+    );
+
+    // 3. Explicitly adding `capability_occurrence` authorizes the conditional constant-payload invocation,
+    //    while STILL rejecting any disallowed payload field!
+    assert!(
+        check::check_profile_with_contract(
+            &cond_invoke_prog,
+            &pol,
+            Profile::Uix1,
+            ContractOptions::new(&make_contract(json!(["claim_occ"]))),
+        )
+        .is_ok(),
+        "allow: [claim_occ] must permit conditional constant-payload invocation"
+    );
+    let cond_and_payload_leak = make_prog(
+        r#"if (ssn == "1") {
+               let _r = await submit_claim(Claim { ssn: "c", notes: ssn, opt_ssn: null, tags: [], choice: Choice::Left("c") });
+           }"#,
+    );
+    assert!(
+        check::check_profile_with_contract(
+            &cond_and_payload_leak,
+            &pol,
+            Profile::Uix1,
+            ContractOptions::new(&make_contract(json!(["claim_occ", "claim_ssn"]))),
+        )
+        .is_err(),
+        "allow: [claim_occ, claim_ssn] must still forbid leaking ssn into notes"
+    );
+
+    // 4. Empty-argument capability (`ping(Empty {})`): forbidden by allow: [], permitted by ping_occ or ping_whole.
+    let empty_arg_prog = make_prog(r#"if (ssn == "1") { let _p = await ping(Empty {}); }"#);
+    assert!(
+        check::check_profile_with_contract(
+            &empty_arg_prog,
+            &pol,
+            Profile::Uix1,
+            ContractOptions::new(&make_contract(json!([]))),
+        )
+        .is_err(),
+        "empty-argument conditional invocation must fail under allow: []"
+    );
+    assert!(
+        check::check_profile_with_contract(
+            &empty_arg_prog,
+            &pol,
+            Profile::Uix1,
+            ContractOptions::new(&make_contract(json!(["ping_occ"]))),
+        )
+        .is_ok(),
+        "ping_occ must permit conditional empty-argument invocation"
+    );
+    assert!(
+        check::check_profile_with_contract(
+            &empty_arg_prog,
+            &pol,
+            Profile::Uix1,
+            ContractOptions::new(&make_contract(json!(["ping_whole"]))),
+        )
+        .is_ok(),
+        "whole-capability ping must permit conditional empty-argument invocation"
+    );
+
+    // 5. Structural leaks under option, union, and list MUST fail closed when only inner
+    //    payloads/variants/elements are allowed:
+    // (5a) Option presence leak (`if ssn == "1" then "c" else null`):
+    let opt_presence_prog = make_prog(
+        r#"let _r = await submit_claim(Claim { ssn: "c", notes: "c", opt_ssn: if ssn == "1" then "c" else null, tags: [], choice: Choice::Left("c") });"#,
+    );
+    assert!(
+        check::check_profile_with_contract(
+            &opt_presence_prog,
+            &pol,
+            Profile::Uix1,
+            ContractOptions::new(&make_contract(json!(["claim_opt_some"]))),
+        )
+        .is_err(),
+        "allowing opt_ssn.some must NOT authorize option presence leak"
+    );
+
+    // (5b) Union discriminant leak (`if ssn == "1" then Left("c") else Right("c")`),
+    //      even when BOTH Left and Right payloads are allowed!
+    let union_tag_prog = make_prog(
+        r#"let _r = await submit_claim(Claim { ssn: "c", notes: "c", opt_ssn: null, tags: [], choice: if ssn == "1" then Choice::Left("c") else Choice::Right("c") });"#,
+    );
+    assert!(
+        check::check_profile_with_contract(
+            &union_tag_prog,
+            &pol,
+            Profile::Uix1,
+            ContractOptions::new(&make_contract(json!(["claim_left", "claim_right"]))),
+        )
+        .is_err(),
+        "allowing every union variant payload must NOT authorize union discriminant leak"
+    );
+    // Unconditional variant payload flow MUST pass:
+    let union_payload_ok = make_prog(
+        r#"let _r = await submit_claim(Claim { ssn: "c", notes: "c", opt_ssn: null, tags: [], choice: Choice::Left(ssn) });"#,
+    );
+    let union_payload_res = check::check_profile_with_contract(
+        &union_payload_ok,
+        &pol,
+        Profile::Uix1,
+        ContractOptions::new(&make_contract(json!(["claim_left"]))),
+    );
+    assert!(
+        union_payload_res.is_ok(),
+        "unconditional Choice::Left(ssn) must pass under allow: [claim_left], got: {:?}",
+        union_payload_res.err().map(|e| e.diagnostic)
+    );
+
+    // (5c) List cardinality leak (`if ssn == "1" then ["c"] else []`):
+    let list_len_prog = make_prog(
+        r#"let _r = await submit_claim(Claim { ssn: "c", notes: "c", opt_ssn: null, tags: if ssn == "1" then ["c"] else [], choice: Choice::Left("c") });"#,
+    );
+    assert!(
+        check::check_profile_with_contract(
+            &list_len_prog,
+            &pol,
+            Profile::Uix1,
+            ContractOptions::new(&make_contract(json!(["claim_tags_each"]))),
+        )
+        .is_err(),
+        "allowing tags.each must NOT authorize list cardinality leak"
+    );
+    // Fixed-length list with secret element MUST pass under allow: [claim_tags_each]:
+    let list_elem_ok = make_prog(
+        r#"let _r = await submit_claim(Claim { ssn: "c", notes: "c", opt_ssn: null, tags: [ssn], choice: Choice::Left("c") });"#,
+    );
+    assert!(
+        check::check_profile_with_contract(
+            &list_elem_ok,
+            &pol,
+            Profile::Uix1,
+            ContractOptions::new(&make_contract(json!(["claim_tags_each"]))),
+        )
+        .is_ok(),
+        "fixed-length [ssn] must pass under allow: [claim_tags_each]"
+    );
+
+    // 6. Grouped `from` + named `allow_lists` / `allow_ref`: evaluates each source independently
+    //    without merging provenance, identifying the exact failing source!
+    let grouped_contract = Contract::from_boundary(Some(
+        &json!({
+            "schema_version": 2,
+            "nodes": nodes,
+            "allow_lists": [
+                {"id": "claim_ssn_only", "allow": ["claim_ssn"]}
+            ],
+            "edges": [],
+            "restrictions": [
+                {"id": "pii_group", "from": ["ssn", "pub_note"], "allow_ref": "claim_ssn_only", "label": "allow_only"}
+            ]
+        })
+        .to_string(),
+    ))
+    .unwrap();
+    let grouped_prog = make_prog(
+        r#"let _r = await submit_claim(Claim { ssn: ssn, notes: pub_note, opt_ssn: null, tags: [], choice: Choice::Left("c") });"#,
+    );
+    let err = check::check_profile_with_contract(
+        &grouped_prog,
+        &pol,
+        Profile::Uix1,
+        ContractOptions::new(&grouped_contract),
+    )
+    .err()
+    .expect("pub_note leaking to notes must fail while ssn to ssn passes independently");
+    let report = err.report.as_ref().unwrap();
+    assert_eq!(report.rules.len(), 2);
+    let pub_rule = report.rules.iter().find(|r| r.from == "pub_note").unwrap();
+    let ssn_rule = report.rules.iter().find(|r| r.from == "ssn").unwrap();
+    assert_eq!(pub_rule.id, "pii_group");
+    assert_eq!(pub_rule.status, RuleStatus::Violated);
+    assert_eq!(ssn_rule.id, "pii_group");
+    assert_eq!(ssn_rule.status, RuleStatus::Passed);
+    assert!(
+        err.diagnostic.message.contains("pub_note"),
+        "diagnostic must identify failing source pub_note: {}",
+        err.diagnostic.message
+    );
+}
+
+#[test]
+fn allow_only_exhaustive_monotonicity_permutation_parity_and_budget_exhaustion() {
+    let pol: Policy = serde_json::from_value(json!({
+        "schema_version": 3,
+        "data": {
+            "vault": {"fields": {"v": "text"}}
+        },
+        "capabilities": {
+            "save_vault": {"store": "vault", "field": "v"}
+        },
+        "records": {
+            "Empty": {},
+            "Opened": {},
+            "Claim": {"ssn": "text", "notes": "text"}
+        },
+        "actors": {
+            "Portal": {"reads": [], "uses": ["open_ext", "open_other", "submit_claim", "save_vault"]}
+        },
+        "operations": {
+            "open_ext": {"kind": "mutation", "input": "text", "output": {"record": "Opened"}, "binding": "open_ext"},
+            "open_other": {"kind": "mutation", "input": "text", "output": {"record": "Opened"}, "binding": "open_other"},
+            "submit_claim": {"kind": "mutation", "input": {"record": "Claim"}, "output": {"record": "Empty"}, "binding": "submit_claim"}
+        },
+        "providers": {
+            "open_ext": {"transport": "host", "adapter": "external_open", "configuration": {"hosts": ["a.test"]}},
+            "open_other": {"transport": "host", "adapter": "external_open", "configuration": {"hosts": ["b.test"]}},
+            "submit_claim": {"transport": "json", "path": "/api/claim"}
+        }
+    }))
+    .unwrap();
+
+    // 5 distinct probe programs covering each axis of the 5-sink universe:
+    let make_prog = |body: &str, extra_view: &str| {
+        parser::parse(&format!(
+            r#"app "Mono" {{
+                layout workspace;
+                record Empty {{}}
+                record Opened {{}}
+                record Claim {{ ssn: text; notes: text; }}
+                data vault {{ v: text = ""; }}
+                capability save_vault writes vault.v;
+                capability open_ext mutation(text) -> Opened;
+                capability open_other mutation(text) -> Opened;
+                capability submit_claim mutation(Claim) -> Empty;
+                actor Portal {{
+                    uses open_ext, open_other, submit_claim, save_vault;
+                    state ssn: text = "";
+                    action run() {{ {body} }}
+                    view {{
+                        <input type="text" input="ssn" bind:value={{ssn}}>
+                        {extra_view}
+                        <button on:click={{run()}}>Run</button>
+                    }}
+                }}
+            }}"#
+        ))
+        .unwrap()
+    };
+    let progs = [
+        make_prog(r#"let _r = await open_ext(ssn);"#, ""),
+        make_prog(r#"let _r = await open_other(ssn);"#, ""),
+        make_prog("", r#"<a external:open_ext={ssn}>Link</a>"#),
+        make_prog(
+            r#"let _r = await submit_claim(Claim { ssn: ssn, notes: "c" });"#,
+            "",
+        ),
+        make_prog(
+            r#"if (ssn == "1") { let _r = await submit_claim(Claim { ssn: "c", notes: "c" }); }"#,
+            "",
+        ),
+    ];
+
+    let sink_ids = ["s_ext", "s_other", "s_eff", "s_ssn", "s_occ"];
+    let nodes = json!([
+        {"id": "src", "kind": "source", "endpoint": {"kind": "user_input", "input": "actor:Portal/ssn", "field_path": []}},
+        {"id": "s_ext", "kind": "sink", "endpoint": {"kind": "capability_argument", "capability": "open_ext", "field_path": []}},
+        {"id": "s_ext_alias", "kind": "sink", "endpoint": {"kind": "capability_argument", "capability": "open_ext", "field_path": []}},
+        {"id": "s_other", "kind": "sink", "endpoint": {"kind": "capability_argument", "capability": "open_other", "field_path": []}},
+        {"id": "s_eff", "kind": "sink", "endpoint": {"kind": "host_effect", "effect": "external_open", "field_path": []}},
+        {"id": "s_ssn", "kind": "sink", "endpoint": {"kind": "capability_argument", "capability": "submit_claim", "field_path": ["ssn"]}},
+        {"id": "s_occ", "kind": "sink", "endpoint": {"kind": "capability_occurrence", "capability": "submit_claim"}},
+        {"id": "s_claim_all", "kind": "sink", "endpoint": {"kind": "capability_argument", "capability": "submit_claim", "field_path": []}}
+    ]);
+
+    // Exhaustively evaluate all 2^5 = 32 subsets over all 5 programs and assert
+    // monotonicity: for every A ⊆ B, Permitted(A) ⊆ Permitted(B).
+    let mut outcomes = [[false; 5]; 32];
+    for (mask, outcome_row) in outcomes.iter_mut().enumerate() {
+        let allow: Vec<&str> = (0..5)
+            .filter(|b| (mask & (1 << b)) != 0)
+            .map(|b| sink_ids[b])
+            .collect();
+        let c = Contract::from_boundary(Some(
+            &json!({
+                "schema_version": 2,
+                "nodes": nodes,
+                "edges": [],
+                "restrictions": [{"id": "r", "from": "src", "allow": allow, "label": "allow_only"}]
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        for (slot, prog) in outcome_row.iter_mut().zip(&progs) {
+            *slot = check::check_profile_with_contract(
+                prog,
+                &pol,
+                Profile::Uix1,
+                ContractOptions::new(&c),
+            )
+            .is_ok();
+        }
+    }
+    for (a, row_a) in outcomes.iter().enumerate() {
+        for (b, row_b) in outcomes.iter().enumerate() {
+            if (a & b) == a {
+                for (p_idx, (&perm_a, &perm_b)) in row_a.iter().zip(row_b).enumerate() {
+                    assert!(
+                        !perm_a || perm_b,
+                        "monotonicity violated: mask {a:#07b} permitted prog {p_idx}, but superset {b:#07b} rejected it"
+                    );
+                }
+            }
+        }
+    }
+
+    // Permutation, alias, and subsumption parity: [s_eff, s_ext_alias, s_claim_all, s_ssn, s_occ]
+    // must behave identically to [s_claim_all, s_eff] (and deduplicate into one canonical plan).
+    let c_min = Contract::from_boundary(Some(
+        &json!({
+            "schema_version": 2,
+            "nodes": nodes,
+            "edges": [],
+            "restrictions": [{"id": "r", "from": "src", "allow": ["s_claim_all", "s_eff"], "label": "allow_only"}]
+        })
+        .to_string(),
+    ))
+    .unwrap();
+    let c_redundant = Contract::from_boundary(Some(
+        &json!({
+            "schema_version": 2,
+            "nodes": nodes,
+            "edges": [],
+            "restrictions": [
+                {"id": "r1", "from": "src", "allow": ["s_occ", "s_ssn", "s_ext_alias", "s_eff", "s_claim_all"], "label": "allow_only"},
+                {"id": "r2", "from": "src", "allow": ["s_eff", "s_claim_all"], "label": "allow_only"}
+            ]
+        })
+        .to_string(),
+    ))
+    .unwrap();
+    for prog in &progs {
+        let r_min = check::check_profile_with_contract(
+            prog,
+            &pol,
+            Profile::Uix1,
+            ContractOptions::new(&c_min),
+        );
+        let r_red = check::check_profile_with_contract(
+            prog,
+            &pol,
+            Profile::Uix1,
+            ContractOptions::new(&c_redundant),
+        );
+        assert_eq!(r_min.is_ok(), r_red.is_ok());
+    }
+
+    // Tight solve_steps budget must fail closed with FLOW_CONTRACT_INCOMPLETE during expansion.
+    let tight = ContractOptions {
+        contract: &c_min,
+        limits: Limits {
+            graph_edges: 4096,
+            solve_steps: 2,
+        },
+    };
+    let err = check::check_profile_with_contract(&progs[0], &pol, Profile::Uix1, tight)
+        .err()
+        .expect("tiny expansion budget must fail closed");
+    assert_eq!(err.diagnostic.code, "FLOW_CONTRACT_INCOMPLETE");
+}

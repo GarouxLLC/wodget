@@ -124,11 +124,23 @@ pub fn run(input: &Path, output: &Path) -> Result<(), Error> {
         )?;
         #[cfg(feature = "evidence")]
         let evidence = {
-            use wodget::flow_contract::evidence::{encode, replay};
+            use wodget::flow_contract::evidence::{
+                ExpectedProgramInputs, encode, replay_with_expected_inputs,
+            };
             let record = capture.snapshot()?;
             let bytes = encode(&record)?;
-            let checked = replay(&bytes, &executable)?;
-            if checked.capability_rules.len() != case.expected.len() || checked.certificates == 0 {
+            let expected = ExpectedProgramInputs::from_program(
+                executable.clone(),
+                &linked.program,
+                &case.policy,
+                case.profile,
+                options,
+            )?;
+            let checked = replay_with_expected_inputs(&bytes, &expected)?;
+            if !checked.metadata_bound
+                || checked.capability_rules.len() != case.expected.len()
+                || checked.certificates == 0
+            {
                 return Err(
                     format!("{}: missing complete capability graph evidence", case.id).into(),
                 );
@@ -136,7 +148,7 @@ pub fn run(input: &Path, output: &Path) -> Result<(), Error> {
             let filename = format!("{}.evidence.json", case.id);
             fs::write(output.join(&filename), &bytes)?;
             Some(
-                json!({"file":filename,"sha256":digest(&bytes),"bytes":bytes.len(),"replay":checked,"theorems":["FG-01","FG-02","FG-03","FG-04"]}),
+                json!({"file":filename,"sha256":digest(&bytes),"bytes":bytes.len(),"replay":checked,"theorems":["FG-01","FG-02","FG-03","FG-04","FG-05"]}),
             )
         };
         #[cfg(not(feature = "evidence"))]

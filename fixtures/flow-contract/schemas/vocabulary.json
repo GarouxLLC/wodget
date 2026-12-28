@@ -39,6 +39,7 @@
     "user_input",
     "capability_result",
     "capability_argument",
+    "capability_occurrence",
     "host_effect"
   ],
   "host_adapters": {

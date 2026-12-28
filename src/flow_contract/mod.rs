@@ -30,8 +30,8 @@ mod verified_bridge;
 pub mod vocabulary;
 
 pub use contract::{
-    Contract, ContractError, Edge, Endpoint, Node, NodeKind, OwnerKind, Restriction, ResultPort,
-    Segment,
+    AllowList, Contract, ContractError, Edge, EffectiveRestriction, Endpoint, Node, NodeKind,
+    OwnerKind, Restriction, RestrictionAllow, RestrictionFrom, ResultPort, Segment,
 };
 pub use parse::parse;
 pub use vocabulary::{

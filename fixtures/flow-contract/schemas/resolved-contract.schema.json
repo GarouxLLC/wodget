@@ -20,6 +20,25 @@
       ],
       "type": "object"
     },
+    "capability_occurrence": {
+      "additionalProperties": false,
+      "properties": {
+        "capability": {
+          "$ref": "#/$defs/name"
+        },
+        "field_path": {
+          "$ref": "#/$defs/empty_path"
+        },
+        "kind": {
+          "const": "capability_occurrence"
+        }
+      },
+      "required": [
+        "kind",
+        "capability"
+      ],
+      "type": "object"
+    },
     "capability_result": {
       "additionalProperties": false,
       "if": {

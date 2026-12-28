@@ -1,6 +1,15 @@
 use super::*;
-use crate::flow_contract::{analysis::Inputs, kernel, lower};
+use crate::ast::{self, Type};
+use crate::check;
+use crate::flow_contract::{
+    analysis::Inputs,
+    kernel, lower,
+    vocabulary::{AdapterEffect, OperationKind, host_adapter_effect, operation_kind},
+};
+use crate::providers::host::HostAdapter;
+use crate::web::profile::Profile;
 use flow_kernel_checked::model as checked;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) fn atom(s: &checked::Segment) -> Atom {
     match s {
@@ -69,6 +78,18 @@ fn location(p: &lower::Place) -> Location {
             actor: actor.clone(),
             capability: capability.clone(),
         },
+        P::RequestPayload { actor, capability } => Location::RequestPayload {
+            actor: actor.clone(),
+            capability: capability.clone(),
+        },
+        P::RequestListStructure { actor, capability } => Location::RequestListStructure {
+            actor: actor.clone(),
+            capability: capability.clone(),
+        },
+        P::RequestOccurrence { actor, capability } => Location::RequestOccurrence {
+            actor: actor.clone(),
+            capability: capability.clone(),
+        },
         P::Port {
             actor,
             capability,
@@ -99,6 +120,9 @@ fn location(p: &lower::Place) -> Location {
             index: *index,
         },
         P::Effect(effect) => Location::Effect {
+            effect: effect.name().into(),
+        },
+        P::DirectEffect(effect) => Location::DirectEffect {
             effect: effect.name().into(),
         },
         P::Preference(identity) => Location::Preference {
@@ -146,6 +170,248 @@ pub(super) fn implementation() -> Vec<Source> {
     )
 }
 
+fn adapter_binding_from_name(adapter: Option<&str>) -> AdapterBinding {
+    let Some(parsed) = adapter.and_then(HostAdapter::parse) else {
+        return AdapterBinding::NonHost;
+    };
+    match host_adapter_effect(parsed) {
+        AdapterEffect::NoOutwardEffect => AdapterBinding::NoOutwardEffect {
+            adapter: parsed.name().into(),
+        },
+        AdapterEffect::Selectable(eff) => AdapterBinding::Selectable {
+            adapter: parsed.name().into(),
+            effect: eff.name().into(),
+        },
+        AdapterEffect::OutsideContract(_) => AdapterBinding::OutsideContract {
+            adapter: parsed.name().into(),
+        },
+    }
+}
+
+struct MetadataSchemaCollector<'a> {
+    unions_lookup: &'a BTreeMap<String, BTreeMap<String, Option<Type>>>,
+    records_lookup: &'a BTreeMap<String, BTreeMap<String, Type>>,
+    visited_records: BTreeSet<String>,
+    visited_unions: BTreeSet<String>,
+    records: BTreeMap<String, RecordSchema>,
+    unions: BTreeMap<String, UnionSchema>,
+}
+
+impl<'a> MetadataSchemaCollector<'a> {
+    fn convert(&mut self, ty: &Type) -> SchemaType {
+        match ty {
+            Type::List(inner) => SchemaType::List {
+                element: Box::new(self.convert(inner)),
+            },
+            Type::Option(inner) => SchemaType::Option {
+                inner: Box::new(self.convert(inner)),
+            },
+            Type::Record(name) => {
+                if let Some(variants) = self.unions_lookup.get(name) {
+                    if self.visited_unions.insert(name.clone()) {
+                        let converted = variants
+                            .iter()
+                            .map(|(vname, payload)| SchemaVariant {
+                                name: vname.clone(),
+                                payload: payload.as_ref().map(|p| self.convert(p)),
+                            })
+                            .collect();
+                        self.unions.insert(
+                            name.clone(),
+                            UnionSchema {
+                                name: name.clone(),
+                                variants: converted,
+                            },
+                        );
+                    }
+                    return SchemaType::Union { name: name.clone() };
+                }
+                if let Some(fields) = self.records_lookup.get(name) {
+                    if self.visited_records.insert(name.clone()) {
+                        let converted = fields
+                            .iter()
+                            .map(|(fname, fty)| SchemaField {
+                                name: fname.clone(),
+                                ty: self.convert(fty),
+                            })
+                            .collect();
+                        self.records.insert(
+                            name.clone(),
+                            RecordSchema {
+                                name: name.clone(),
+                                fields: converted,
+                            },
+                        );
+                    }
+                    return SchemaType::Record { name: name.clone() };
+                }
+                SchemaType::Primitive
+            }
+            _ => SchemaType::Primitive,
+        }
+    }
+}
+
+fn build_program_metadata(
+    source: &ast::Program,
+    policy: &check::Policy,
+    records_lookup: &BTreeMap<String, BTreeMap<String, Type>>,
+    adapter_for_operation: impl Fn(&ast::Operation) -> AdapterBinding,
+) -> ProgramMetadata {
+    let mut unions_lookup: BTreeMap<String, BTreeMap<String, Option<Type>>> = BTreeMap::new();
+    for u in &source.unions {
+        unions_lookup.entry(u.name.clone()).or_insert_with(|| {
+            let mut map = BTreeMap::new();
+            for (vname, payload) in &u.variants {
+                map.entry(vname.clone()).or_insert_with(|| payload.clone());
+            }
+            map
+        });
+    }
+    for (name, variants) in &policy.unions {
+        unions_lookup
+            .entry(name.clone())
+            .or_insert_with(|| variants.clone());
+    }
+
+    let mut data_field_types: BTreeMap<(&str, &str), &Type> = BTreeMap::new();
+    for store in &source.data {
+        for field in &store.fields {
+            data_field_types
+                .entry((store.name.as_str(), field.name.as_str()))
+                .or_insert(&field.ty);
+        }
+    }
+
+    let mut collector = MetadataSchemaCollector {
+        unions_lookup: &unions_lookup,
+        records_lookup,
+        visited_records: BTreeSet::new(),
+        visited_unions: BTreeSet::new(),
+        records: BTreeMap::new(),
+        unions: BTreeMap::new(),
+    };
+
+    let mut cap_map: BTreeMap<String, CapabilityDecl> = BTreeMap::new();
+    for op in &source.operations {
+        let input = collector.convert(&op.input);
+        let output = collector.convert(&op.output);
+        let adapter = adapter_for_operation(op);
+        cap_map.entry(op.name.clone()).or_insert(CapabilityDecl {
+            name: op.name.clone(),
+            kind: operation_kind(op.kind).name().into(),
+            input,
+            output,
+            adapter,
+            store_target: None,
+        });
+    }
+    for write in &source.capabilities {
+        let field_ty = data_field_types
+            .get(&(write.store.as_str(), write.field.as_str()))
+            .copied()
+            .or_else(|| {
+                policy
+                    .data
+                    .get(&write.store)
+                    .and_then(|d| d.fields.get(&write.field))
+            });
+        let input = field_ty.map_or(SchemaType::Primitive, |ty| collector.convert(ty));
+        cap_map.entry(write.name.clone()).or_insert(CapabilityDecl {
+            name: write.name.clone(),
+            kind: OperationKind::StoreWrite.name().into(),
+            input,
+            output: SchemaType::Primitive,
+            adapter: AdapterBinding::NonHost,
+            store_target: Some(format!("{}.{}", write.store, write.field)),
+        });
+    }
+
+    let mut actor_map: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for actor in &source.actors {
+        let entry = actor_map.entry(actor.name.clone()).or_default();
+        for cap in &actor.uses {
+            entry.insert(cap.clone());
+        }
+    }
+    let actors = actor_map
+        .into_iter()
+        .map(|(actor, uses)| ActorGrant {
+            actor,
+            uses: uses.into_iter().collect(),
+        })
+        .collect();
+
+    ProgramMetadata {
+        capabilities: cap_map.into_values().collect(),
+        records: collector.records.into_values().collect(),
+        unions: collector.unions.into_values().collect(),
+        actors,
+    }
+}
+
+pub(crate) fn program_metadata_from_inputs(inputs: &Inputs<'_>) -> ProgramMetadata {
+    let mut records_lookup = inputs.schemas.clone();
+    for (name, fields) in &inputs.policy.records {
+        records_lookup
+            .entry(name.clone())
+            .or_insert_with(|| fields.clone());
+    }
+    build_program_metadata(inputs.source, inputs.policy, &records_lookup, |op| {
+        let binding = inputs.bindings.get(&op.name);
+        if binding.is_some_and(|b| b.transport == crate::providers::Transport::Host) {
+            adapter_binding_from_name(binding.and_then(|b| b.adapter.as_deref()))
+        } else {
+            AdapterBinding::NonHost
+        }
+    })
+}
+
+/// Independently extracts canonical [`ProgramMetadata`] directly from the
+/// caller's source AST, operator policy, and target profile without running
+/// the flow-contract compiler or reading any submitted evidence artifact.
+pub fn program_metadata_from_source(
+    program: &ast::Program,
+    policy: &check::Policy,
+    profile: Profile,
+) -> ProgramMetadata {
+    let mut records_lookup = crate::language::builtins::records();
+    if profile == Profile::Uix1 {
+        records_lookup.extend(crate::language::events::native_schemas());
+    }
+    if let Some(date_parts) = crate::language::builtins::fallback_record(program, "DateParts") {
+        records_lookup.insert("DateParts".into(), date_parts);
+    }
+    for r in &program.records {
+        records_lookup.insert(
+            r.name.clone(),
+            r.fields
+                .iter()
+                .map(|f| (f.name.clone(), f.ty.clone()))
+                .collect(),
+        );
+    }
+    for (name, fields) in &policy.records {
+        records_lookup
+            .entry(name.clone())
+            .or_insert_with(|| fields.clone());
+    }
+    build_program_metadata(program, policy, &records_lookup, |op| {
+        if let Some(host) = &op.host {
+            return adapter_binding_from_name(Some(host.adapter.name()));
+        }
+        let binding = policy
+            .operations
+            .get(&op.name)
+            .and_then(|op_pol| policy.providers.get(&op_pol.binding));
+        if binding.is_some_and(|b| b.transport == crate::providers::Transport::Host) {
+            adapter_binding_from_name(binding.and_then(|b| b.adapter.as_deref()))
+        } else {
+            AdapterBinding::NonHost
+        }
+    })
+}
+
 impl Capture {
     pub(crate) fn context(&self, inputs: &Inputs<'_>, lowered: &lower::Lowered) {
         if !self.reserve(&lowered.graph, 1) {
@@ -166,6 +432,9 @@ impl Capture {
                     .saturating_add(owner.len())
                     .saturating_add(member.len()),
                 P::Request { actor, capability }
+                | P::RequestPayload { actor, capability }
+                | P::RequestListStructure { actor, capability }
+                | P::RequestOccurrence { actor, capability }
                 | P::Port {
                     actor, capability, ..
                 } => actor.len().saturating_add(capability.len()),
@@ -184,8 +453,67 @@ impl Capture {
             // Worst-case JSON escaping plus the closed tag/key/number overhead.
             place_bytes = place_bytes.saturating_add(bytes.saturating_mul(6).saturating_add(512));
         }
+        let mut request_caps: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+        for place in lowered.places.keys() {
+            if let lower::Place::Request { capability, .. } = place {
+                request_caps.insert(capability.as_str());
+            }
+        }
+        let capabilities: Vec<CapabilityClassification> = request_caps
+            .into_iter()
+            .map(|capability| {
+                let effect = if inputs.policy.capabilities.contains_key(capability) {
+                    CapabilityEffect::Outward
+                } else {
+                    match inputs
+                        .bindings
+                        .get(capability)
+                        .and_then(|binding| binding.adapter.as_deref())
+                        .and_then(crate::providers::host::HostAdapter::parse)
+                    {
+                        Some(adapter) => match crate::flow_contract::vocabulary::host_adapter_effect(
+                            adapter,
+                        ) {
+                            crate::flow_contract::vocabulary::AdapterEffect::NoOutwardEffect => {
+                                CapabilityEffect::NoOutwardEffect {
+                                    adapter: adapter.name().into(),
+                                }
+                            }
+                            crate::flow_contract::vocabulary::AdapterEffect::Selectable(eff) => {
+                                CapabilityEffect::Selectable {
+                                    adapter: adapter.name().into(),
+                                    effect: eff.name().into(),
+                                }
+                            }
+                            crate::flow_contract::vocabulary::AdapterEffect::OutsideContract(_) => {
+                                CapabilityEffect::Outward
+                            }
+                        },
+                        None => CapabilityEffect::Outward,
+                    }
+                };
+                CapabilityClassification {
+                    capability: capability.to_owned(),
+                    effect,
+                }
+            })
+            .collect();
+        let program_metadata = program_metadata_from_inputs(inputs);
+        let Ok(program_metadata_sha256) = hash(&program_metadata) else {
+            self.failed.set(true);
+            return;
+        };
         if !self.reserve_bytes(place_bytes.saturating_add(1024))
-            || !self.reserve(&(&lowered.ungranted, &lowered.instantiated), 1)
+            || !self.reserve(
+                &(
+                    &lowered.ungranted,
+                    &lowered.instantiated,
+                    &capabilities,
+                    &program_metadata,
+                    &program_metadata_sha256,
+                ),
+                1,
+            )
         {
             return;
         }
@@ -214,6 +542,9 @@ impl Capture {
                     location: location(p),
                 })
                 .collect();
+            data.capabilities = capabilities;
+            data.program_metadata = Some(program_metadata);
+            data.program_metadata_sha256 = Some(program_metadata_sha256);
             data.lowering = Some(Lowering {
                 overflow: lowered.overflow,
                 ungranted: lowered.ungranted.iter().cloned().collect(),
