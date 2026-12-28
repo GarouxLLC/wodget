@@ -5,7 +5,10 @@ use crate::flow_contract::{
     analysis::Inputs,
     contract::Contract,
     kernel, lower,
-    vocabulary::{AdapterEffect, HostEffect, OperationKind, host_adapter_effect, operation_kind},
+    vocabulary::{
+        AdapterEffect, HostEffect, LifecyclePort, OperationKind, PortRole, host_adapter_effect,
+        operation_kind, port_role,
+    },
 };
 use crate::ir;
 use crate::providers::host::HostAdapter;
@@ -56,7 +59,7 @@ pub(crate) fn fact(f: &checked::Fact) -> NumericFact {
         control: f.control,
     }
 }
-fn location(p: &lower::Place) -> Location {
+pub(super) fn location(p: &lower::Place) -> Location {
     use lower::Place as P;
     match p {
         P::State { actor, scope, name } => Location::State {
@@ -646,11 +649,29 @@ fn build_program_metadata(
         effects.insert(HostEffect::RoutePublish);
     }
 
-    // Compute required list-structure projection paths per used capability.
+    // Compute expected inbound lifecycle ports and required list-structure
+    // projection paths per used capability.
+    let cap_by_name: BTreeMap<&str, &CapabilityDecl> = capabilities
+        .iter()
+        .map(|decl| (decl.name.as_str(), decl))
+        .collect();
     let mut list_paths_cache: BTreeMap<&str, Vec<Vec<kernel::Seg>>> = BTreeMap::new();
     let expected_requests: Vec<ExpectedRequestUsage> = requests
         .into_iter()
         .map(|((actor, capability), (has_payload, has_occurrence))| {
+            let inbound_ports = cap_by_name
+                .get(capability.as_str())
+                .and_then(|decl| OperationKind::parse(&decl.kind))
+                .map(|kind| {
+                    let mut ports: Vec<String> = LifecyclePort::ALL
+                        .iter()
+                        .filter(|port| matches!(port_role(kind, **port), PortRole::Source { .. }))
+                        .map(|port| port.name().to_owned())
+                        .collect();
+                    ports.sort();
+                    ports
+                })
+                .unwrap_or_default();
             let required_list_paths = if has_payload {
                 if let Some(cached) = list_paths_cache.get(capability.as_str()) {
                     cached.clone()
@@ -663,7 +684,7 @@ fn build_program_metadata(
                         &capability,
                     )
                     .unwrap_or_default();
-                    if let Some(decl) = capabilities.iter().find(|c| c.name == capability) {
+                    if let Some(decl) = cap_by_name.get(capability.as_str()) {
                         list_paths_cache.insert(decl.name.as_str(), computed.clone());
                     }
                     computed
@@ -676,6 +697,7 @@ fn build_program_metadata(
                 capability,
                 has_payload,
                 has_occurrence,
+                inbound_ports,
                 required_list_paths,
             }
         })
@@ -776,6 +798,93 @@ pub fn program_metadata_from_source(
             }
         },
     ))
+}
+
+/// Independently extracts canonical [`ProgramMetadata`] and, when the contract
+/// requests analysis, canonical outward sink/source place-to-node and transfer
+/// edge bindings directly from the admitted program without invoking
+/// `analysis.rs`.
+pub(super) fn expected_metadata_and_graph_from_source(
+    program: &ast::Program,
+    policy: &check::Policy,
+    profile: Profile,
+    asset_files: bool,
+    options: check::ContractOptions<'_>,
+) -> Result<(ProgramMetadata, Option<ExpectedGraphBinding>), String> {
+    let mut site_source = program.clone();
+    let sites =
+        crate::flow_contract::sites::collect(&mut site_source).map_err(|d| d.to_string())?;
+    let checked = check::check_profile(program, policy, profile).map_err(|d| d.to_string())?;
+    let mut records_lookup = checked.schemas.clone();
+    for (name, fields) in &policy.records {
+        records_lookup
+            .entry(name.clone())
+            .or_insert_with(|| fields.clone());
+    }
+    let target = match profile {
+        Profile::Legacy => &crate::backends::web::admission::TARGET,
+        Profile::Uix1 => &crate::backends::web::native::TARGET,
+    };
+    let bindings = &checked.deployment.operations;
+    let reader = |binding: &crate::providers::Binding, kind: ast::OperationKind| {
+        let effects = (target.document_effects)(binding, kind);
+        lower::DocumentUse {
+            links: effects.reader_links,
+            images: effects.images,
+        }
+    };
+    let metadata = build_program_metadata(
+        &checked.program,
+        &checked.ir,
+        policy,
+        bindings,
+        &records_lookup,
+        reader,
+        asset_files,
+        options.contract,
+        |op| {
+            let binding = bindings.get(&op.name);
+            if binding.is_some_and(|b| b.transport == crate::providers::Transport::Host) {
+                adapter_binding_from_name(binding.and_then(|b| b.adapter.as_deref()))
+            } else {
+                AdapterBinding::NonHost
+            }
+        },
+    );
+    let graph_binding = if options.contract.requests_analysis() {
+        let inputs = Inputs {
+            contract: options.contract,
+            source: &checked.program,
+            ir: &checked.ir,
+            policy,
+            bindings,
+            schemas: &checked.schemas,
+            sites: &sites,
+            reader: &reader,
+            asset_files,
+            #[cfg(feature = "release-evidence")]
+            capture: None,
+        };
+        let lowered = lower::lower(&inputs, options.limits.graph_edges);
+        let overflow =
+            lowered.overflow || lowered.list_projection_overflow || !lowered.ungranted.is_empty();
+        let places: Vec<Place> = lowered
+            .places
+            .iter()
+            .map(|(p, node)| Place {
+                node: *node,
+                location: location(p),
+            })
+            .collect();
+        Some(super::replay::build_graph_binding(
+            &places,
+            &lowered.graph,
+            overflow,
+        )?)
+    } else {
+        None
+    };
+    Ok((metadata, graph_binding))
 }
 
 impl Capture {

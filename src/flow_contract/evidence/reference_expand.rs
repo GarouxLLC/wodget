@@ -5,12 +5,13 @@
 //! `flow_lower_checked`: computes `ExpectedForbidden = ProgramOutwardSinkUniverse
 //! - EffectiveAllowedSelection` directly from validated [`ProgramMetadata`],
 //! [`Contract`], and lowered graph [`Place`] records.
+use super::Budget;
 use super::schema::{
     AdapterBinding, CapabilityDecl, Location, Place, Probe, ProgramMetadata, RecordSchema,
     SchemaType, UnionSchema,
 };
 use crate::flow_contract::{
-    contract::{Contract, Endpoint, ResultPort, Segment},
+    contract::{Contract, Endpoint, RestrictionAllow, ResultPort, Segment},
     kernel::{Seg, Step},
     lower::{MAX_LIST_PROJECTION_PATHS, max_list_projection_depth},
     vocabulary::{
@@ -19,7 +20,7 @@ use crate::flow_contract::{
     },
 };
 use crate::providers::host::HostAdapter;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -31,9 +32,11 @@ fn validate_schema_type_refs(
     ty: &SchemaType,
     records: &BTreeMap<&str, &RecordSchema>,
     unions: &BTreeMap<&str, &UnionSchema>,
+    budget: &mut Budget,
 ) -> Result<()> {
     let mut stack = vec![ty];
     while let Some(cur) = stack.pop() {
+        budget.charge(1, 1)?;
         match cur {
             SchemaType::Primitive => {}
             SchemaType::Record { name } => {
@@ -58,9 +61,19 @@ fn validate_schema_type_refs(
 /// Validates every structural, ordering, uniqueness, adapter-classification,
 /// and schema-reference invariant on [`ProgramMetadata`].
 pub(crate) fn validate_program_metadata(meta: &ProgramMetadata) -> Result<()> {
+    let mut budget = Budget(crate::limits::flow_replay_total_work());
+    validate_program_metadata_budgeted(meta, &mut budget)
+}
+
+pub(crate) fn validate_program_metadata_budgeted(
+    meta: &ProgramMetadata,
+    budget: &mut Budget,
+) -> Result<()> {
+    budget.charge(meta.records.len().max(1), 1)?;
     let mut record_map: BTreeMap<&str, &RecordSchema> = BTreeMap::new();
     let mut prev_record: Option<&str> = None;
     for rec in &meta.records {
+        budget.charge(rec.fields.len().max(1), 1)?;
         ensure(
             !rec.name.is_empty(),
             "empty record name in program metadata",
@@ -92,9 +105,11 @@ pub(crate) fn validate_program_metadata(meta: &ProgramMetadata) -> Result<()> {
         }
     }
 
+    budget.charge(meta.unions.len().max(1), 1)?;
     let mut union_map: BTreeMap<&str, &UnionSchema> = BTreeMap::new();
     let mut prev_union: Option<&str> = None;
     for uni in &meta.unions {
+        budget.charge(uni.variants.len().max(1), 1)?;
         ensure(!uni.name.is_empty(), "empty union name in program metadata")?;
         if let Some(prev) = prev_union {
             ensure(
@@ -133,20 +148,22 @@ pub(crate) fn validate_program_metadata(meta: &ProgramMetadata) -> Result<()> {
 
     for rec in &meta.records {
         for field in &rec.fields {
-            validate_schema_type_refs(&field.ty, &record_map, &union_map)?;
+            validate_schema_type_refs(&field.ty, &record_map, &union_map, budget)?;
         }
     }
     for uni in &meta.unions {
         for variant in &uni.variants {
             if let Some(payload) = &variant.payload {
-                validate_schema_type_refs(payload, &record_map, &union_map)?;
+                validate_schema_type_refs(payload, &record_map, &union_map, budget)?;
             }
         }
     }
 
+    budget.charge(meta.capabilities.len().max(1), 1)?;
     let mut cap_names: BTreeSet<&str> = BTreeSet::new();
     let mut prev_cap: Option<&str> = None;
     for cap in &meta.capabilities {
+        budget.charge(1, 1)?;
         ensure(
             !cap.name.is_empty(),
             "empty capability name in program metadata",
@@ -164,8 +181,8 @@ pub(crate) fn validate_program_metadata(meta: &ProgramMetadata) -> Result<()> {
         )?;
         let kind =
             OperationKind::parse(&cap.kind).ok_or("unknown operation kind in program metadata")?;
-        validate_schema_type_refs(&cap.input, &record_map, &union_map)?;
-        validate_schema_type_refs(&cap.output, &record_map, &union_map)?;
+        validate_schema_type_refs(&cap.input, &record_map, &union_map, budget)?;
+        validate_schema_type_refs(&cap.output, &record_map, &union_map, budget)?;
         if kind == OperationKind::StoreWrite {
             ensure(
                 cap.adapter == AdapterBinding::NonHost,
@@ -226,9 +243,11 @@ pub(crate) fn validate_program_metadata(meta: &ProgramMetadata) -> Result<()> {
         }
     }
 
+    budget.charge(meta.actors.len().max(1), 1)?;
     let mut actor_grants: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     let mut prev_actor: Option<&str> = None;
     for grant in &meta.actors {
+        budget.charge(grant.uses.len().max(1), 1)?;
         ensure(
             !grant.actor.is_empty(),
             "empty actor name in program metadata",
@@ -259,6 +278,7 @@ pub(crate) fn validate_program_metadata(meta: &ProgramMetadata) -> Result<()> {
         actor_grants.insert(grant.actor.as_str(), uses_set);
     }
 
+    budget.charge(meta.expected_requests.len().max(1), 1)?;
     let cap_by_name: BTreeMap<&str, &CapabilityDecl> = meta
         .capabilities
         .iter()
@@ -268,6 +288,13 @@ pub(crate) fn validate_program_metadata(meta: &ProgramMetadata) -> Result<()> {
     let mut prev_req: Option<(&str, &str)> = None;
     let mut derived_store_targets: BTreeSet<&str> = BTreeSet::new();
     for req in &meta.expected_requests {
+        budget.charge(
+            req.inbound_ports
+                .len()
+                .saturating_add(req.required_list_paths.len())
+                .max(1),
+            1,
+        )?;
         ensure(
             !req.actor.is_empty() && !req.capability.is_empty(),
             "empty actor or capability in expected_requests",
@@ -290,6 +317,33 @@ pub(crate) fn validate_program_metadata(meta: &ProgramMetadata) -> Result<()> {
                 .is_some_and(|uses| uses.contains(req.capability.as_str())),
             "program metadata expected_requests actor lacks capability grant",
         )?;
+        let kind =
+            OperationKind::parse(&decl.kind).ok_or("unknown operation kind in program metadata")?;
+        let mut expected_ports: Vec<&str> = LifecyclePort::ALL
+            .iter()
+            .filter(|port| matches!(port_role(kind, **port), PortRole::Source { .. }))
+            .map(|port| port.name())
+            .collect();
+        expected_ports.sort_unstable();
+        let mut prev_port: Option<&str> = None;
+        for port in &req.inbound_ports {
+            if let Some(prev) = prev_port {
+                ensure(
+                    prev < port.as_str(),
+                    "expected_requests inbound_ports not strictly sorted",
+                )?;
+            }
+            prev_port = Some(port.as_str());
+        }
+        ensure(
+            req.inbound_ports.len() == expected_ports.len()
+                && req
+                    .inbound_ports
+                    .iter()
+                    .zip(&expected_ports)
+                    .all(|(actual, expected)| actual.as_str() == *expected),
+            "expected_requests inbound_ports contradicts capability operation kind",
+        )?;
         if !req.required_list_paths.is_empty() {
             ensure(
                 req.has_payload,
@@ -301,6 +355,7 @@ pub(crate) fn validate_program_metadata(meta: &ProgramMetadata) -> Result<()> {
             )?;
             let mut prev_path: Option<&[Seg]> = None;
             for path in &req.required_list_paths {
+                budget.charge(path.len().max(1), 1)?;
                 ensure(
                     path.len() <= max_list_depth,
                     "expected_requests required_list_paths exceeds depth bound",
@@ -324,6 +379,15 @@ pub(crate) fn validate_program_metadata(meta: &ProgramMetadata) -> Result<()> {
             derived_store_targets.insert(target);
         }
     }
+
+    budget.charge(
+        meta.expected_effects
+            .len()
+            .saturating_add(meta.expected_direct_effects.len())
+            .saturating_add(meta.expected_store_targets.len())
+            .max(1),
+        1,
+    )?;
 
     let mut effect_set: BTreeSet<&str> = BTreeSet::new();
     let mut prev_eff: Option<&str> = None;
@@ -442,12 +506,33 @@ pub(crate) fn required_list_paths_for_capability(
     unions: &[UnionSchema],
     capability: &str,
 ) -> Result<Vec<Vec<Seg>>> {
+    let mut budget = Budget(crate::limits::flow_replay_total_work());
+    required_list_paths_for_capability_budgeted(
+        contract,
+        capabilities,
+        records,
+        unions,
+        capability,
+        &mut budget,
+    )
+}
+
+pub(crate) fn required_list_paths_for_capability_budgeted(
+    contract: &Contract,
+    capabilities: &[CapabilityDecl],
+    records: &[RecordSchema],
+    unions: &[UnionSchema],
+    capability: &str,
+    budget: &mut Budget,
+) -> Result<Vec<Vec<Seg>>> {
     if contract.restrictions().is_empty() {
         return Ok(Vec::new());
     }
+    budget.charge(capabilities.len().max(1), 1)?;
     let Some(decl) = capabilities.iter().find(|c| c.name == capability) else {
         return Ok(Vec::new());
     };
+    budget.charge(records.len().saturating_add(unions.len()).max(1), 1)?;
     let record_map: BTreeMap<&str, &RecordSchema> =
         records.iter().map(|r| (r.name.as_str(), r)).collect();
     let union_map: BTreeMap<&str, &UnionSchema> =
@@ -456,8 +541,26 @@ pub(crate) fn required_list_paths_for_capability(
     let max_depth = max_list_projection_depth();
     let mut required: BTreeSet<Vec<Seg>> = BTreeSet::new();
 
+    let mut seen_refs: HashSet<&str> = HashSet::new();
+    let mut seen_inline: HashSet<&[String]> = HashSet::new();
+    budget.charge(contract.restrictions().len().max(1), 1)?;
     for restriction in contract.restrictions() {
-        let allow = restriction.effective_allow(contract);
+        let allow = match &restriction.allow {
+            RestrictionAllow::Ref(id) => {
+                if !seen_refs.insert(id.as_str()) {
+                    continue;
+                }
+                restriction.effective_allow(contract)
+            }
+            RestrictionAllow::Inline(allow) => {
+                let slice = allow.as_slice();
+                if !seen_inline.insert(slice) {
+                    continue;
+                }
+                slice
+            }
+        };
+        budget.charge(allow.len().max(1), 1)?;
         let mut subsumed = false;
         let mut whole = false;
         let mut paths: Vec<&[Segment]> = Vec::new();
@@ -488,6 +591,7 @@ pub(crate) fn required_list_paths_for_capability(
         }
         let mut all_valid = true;
         for path in &paths {
+            budget.charge(path.len().max(1), 1)?;
             if walk_schema_path(&record_map, &union_map, &decl.input, path).is_err() {
                 all_valid = false;
                 break;
@@ -497,7 +601,7 @@ pub(crate) fn required_list_paths_for_capability(
             continue;
         }
         for (is_list_structure, comp_path) in
-            reference_complement_paths(&record_map, &union_map, &decl.input, &paths)
+            reference_complement_paths(&record_map, &union_map, &decl.input, &paths, budget)?
         {
             if is_list_structure {
                 ensure(
@@ -576,22 +680,12 @@ fn walk_schema_path<'a>(
     Ok(())
 }
 
-/// Independently checks endpoint resolution for capability and host-effect
-/// endpoints against validated [`ProgramMetadata`]. Returns `None` for
-/// `UserInput` (which depends on view input-site lowering).
-pub(crate) fn resolve_endpoint_from_metadata(
-    meta: &ProgramMetadata,
+fn resolve_endpoint_with_maps(
+    caps: &BTreeMap<&str, &CapabilityDecl>,
+    records: &BTreeMap<&str, &RecordSchema>,
+    unions: &BTreeMap<&str, &UnionSchema>,
     endpoint: &Endpoint,
 ) -> Option<std::result::Result<(), UnresolvedReason>> {
-    let caps: BTreeMap<&str, &CapabilityDecl> = meta
-        .capabilities
-        .iter()
-        .map(|c| (c.name.as_str(), c))
-        .collect();
-    let records: BTreeMap<&str, &RecordSchema> =
-        meta.records.iter().map(|r| (r.name.as_str(), r)).collect();
-    let unions: BTreeMap<&str, &UnionSchema> =
-        meta.unions.iter().map(|u| (u.name.as_str(), u)).collect();
     match endpoint {
         Endpoint::UserInput { .. } => None,
         Endpoint::HostEffect { .. } => Some(Ok(())),
@@ -620,7 +714,7 @@ pub(crate) fn resolve_endpoint_from_metadata(
             if port_role(kind, LifecyclePort::Request) != PortRole::Sink {
                 return Err(UnresolvedReason::PortNotOnOperationKind);
             }
-            walk_schema_path(&records, &unions, &decl.input, field_path)
+            walk_schema_path(records, unions, &decl.input, field_path)
         })()),
         Endpoint::CapabilityResult {
             capability,
@@ -641,7 +735,7 @@ pub(crate) fn resolve_endpoint_from_metadata(
             };
             match port_role(kind, lifecycle) {
                 PortRole::Source { fields: true } => {
-                    walk_schema_path(&records, &unions, &decl.output, field_path)
+                    walk_schema_path(records, unions, &decl.output, field_path)
                 }
                 PortRole::Source { fields: false } => {
                     if field_path.is_empty() {
@@ -689,7 +783,8 @@ fn reference_complement_paths(
     unions: &BTreeMap<&str, &UnionSchema>,
     root: &SchemaType,
     allowed_paths: &[&[Segment]],
-) -> Vec<(bool, Vec<Seg>)> {
+    budget: &mut Budget,
+) -> Result<Vec<(bool, Vec<Seg>)>> {
     fn rec(
         records: &BTreeMap<&str, &RecordSchema>,
         unions: &BTreeMap<&str, &UnionSchema>,
@@ -697,41 +792,51 @@ fn reference_complement_paths(
         prefix: &mut Vec<Segment>,
         allowed_paths: &[&[Segment]],
         out: &mut Vec<(bool, Vec<Seg>)>,
-    ) {
+        budget: &mut Budget,
+    ) -> Result<()> {
+        budget.charge(allowed_paths.len().max(1), 1)?;
         if allowed_paths.iter().any(|p| prefix.starts_with(p)) {
-            return;
+            return Ok(());
         }
         let has_deeper = allowed_paths
             .iter()
             .any(|p| p.len() > prefix.len() && p.starts_with(prefix));
         if !has_deeper {
             out.push((false, to_kernel_segs(prefix)));
-            return;
+            return Ok(());
         }
         match ty {
             SchemaType::Record { name } => {
                 let Some(schema) = records.get(name.as_str()) else {
                     out.push((false, to_kernel_segs(prefix)));
-                    return;
+                    return Ok(());
                 };
                 if schema.fields.is_empty() {
                     out.push((false, to_kernel_segs(prefix)));
-                    return;
+                    return Ok(());
                 }
                 for field in &schema.fields {
                     prefix.push(Segment::Field(field.name.clone()));
-                    rec(records, unions, &field.ty, prefix, allowed_paths, out);
+                    rec(
+                        records,
+                        unions,
+                        &field.ty,
+                        prefix,
+                        allowed_paths,
+                        out,
+                        budget,
+                    )?;
                     prefix.pop();
                 }
             }
             SchemaType::Union { name } => {
                 let Some(schema) = unions.get(name.as_str()) else {
                     out.push((false, to_kernel_segs(prefix)));
-                    return;
+                    return Ok(());
                 };
                 if schema.variants.is_empty() {
                     out.push((false, to_kernel_segs(prefix)));
-                    return;
+                    return Ok(());
                 }
                 // Guard union discriminant choice whenever the union container
                 // itself is not allowed, even if every variant payload is allowed.
@@ -748,7 +853,8 @@ fn reference_complement_paths(
                         prefix,
                         allowed_paths,
                         out,
-                    );
+                        budget,
+                    )?;
                     prefix.pop();
                 }
             }
@@ -759,7 +865,7 @@ fn reference_complement_paths(
                 none_probe.push(Seg::Variant("none".into()));
                 out.push((false, none_probe));
                 prefix.push(Segment::Variant("some".into()));
-                rec(records, unions, inner, prefix, allowed_paths, out);
+                rec(records, unions, inner, prefix, allowed_paths, out, budget)?;
                 prefix.pop();
             }
             SchemaType::List { element } => {
@@ -767,224 +873,319 @@ fn reference_complement_paths(
                 // `RequestListStructure` (`Step::Whole` projection).
                 out.push((true, to_kernel_segs(prefix)));
                 prefix.push(Segment::Each);
-                rec(records, unions, element, prefix, allowed_paths, out);
+                rec(records, unions, element, prefix, allowed_paths, out, budget)?;
                 prefix.pop();
             }
             SchemaType::Primitive => {
                 out.push((false, to_kernel_segs(prefix)));
             }
         }
+        Ok(())
     }
 
     let mut out = Vec::new();
     let mut prefix = Vec::new();
-    rec(records, unions, root, &mut prefix, allowed_paths, &mut out);
+    rec(
+        records,
+        unions,
+        root,
+        &mut prefix,
+        allowed_paths,
+        &mut out,
+        budget,
+    )?;
     out.sort();
     out.dedup();
-    out
+    Ok(out)
 }
 
-pub(crate) fn expand_allow_only_validated(
-    contract: &Contract,
-    meta: &ProgramMetadata,
-    places: &[Place],
-    allow: &[String],
-) -> Result<Vec<Probe>> {
-    #[derive(Default)]
-    struct CapAllowance<'a> {
-        whole: bool,
-        occurrence: bool,
-        field_paths: Vec<&'a [Segment]>,
-    }
+/// Pre-indexed metadata and graph-place lookup tables built once per replay so
+/// endpoint resolution and repeated `allow_only` expansions do not rescan
+/// metadata or places per rule.
+pub(crate) struct ReferenceExpandIndex<'a> {
+    cap_map: BTreeMap<&'a str, &'a CapabilityDecl>,
+    record_map: BTreeMap<&'a str, &'a RecordSchema>,
+    union_map: BTreeMap<&'a str, &'a UnionSchema>,
+    request_nodes: BTreeMap<&'a str, BTreeMap<&'a str, usize>>,
+    payload_nodes: BTreeMap<&'a str, BTreeMap<&'a str, usize>>,
+    occurrence_nodes: BTreeMap<&'a str, BTreeMap<&'a str, usize>>,
+    list_structure_nodes: BTreeMap<&'a str, BTreeMap<&'a str, usize>>,
+    effect_nodes: BTreeMap<HostEffect, usize>,
+    direct_effect_nodes: BTreeMap<HostEffect, usize>,
+}
 
-    let cap_map: BTreeMap<&str, &CapabilityDecl> = meta
-        .capabilities
-        .iter()
-        .map(|c| (c.name.as_str(), c))
-        .collect();
-    let record_map: BTreeMap<&str, &RecordSchema> =
-        meta.records.iter().map(|r| (r.name.as_str(), r)).collect();
-    let union_map: BTreeMap<&str, &UnionSchema> =
-        meta.unions.iter().map(|u| (u.name.as_str(), u)).collect();
+impl<'a> ReferenceExpandIndex<'a> {
+    pub(crate) fn new(
+        meta: &'a ProgramMetadata,
+        places: &'a [Place],
+        budget: &mut Budget,
+    ) -> Result<Self> {
+        budget.charge(
+            meta.capabilities
+                .len()
+                .saturating_add(meta.records.len())
+                .saturating_add(meta.unions.len())
+                .saturating_add(places.len())
+                .max(1),
+            1,
+        )?;
+        let cap_map: BTreeMap<&'a str, &'a CapabilityDecl> = meta
+            .capabilities
+            .iter()
+            .map(|c| (c.name.as_str(), c))
+            .collect();
+        let record_map: BTreeMap<&'a str, &'a RecordSchema> =
+            meta.records.iter().map(|r| (r.name.as_str(), r)).collect();
+        let union_map: BTreeMap<&'a str, &'a UnionSchema> =
+            meta.unions.iter().map(|u| (u.name.as_str(), u)).collect();
+        let mut request_nodes: BTreeMap<&'a str, BTreeMap<&'a str, usize>> = BTreeMap::new();
+        let mut payload_nodes: BTreeMap<&'a str, BTreeMap<&'a str, usize>> = BTreeMap::new();
+        let mut occurrence_nodes: BTreeMap<&'a str, BTreeMap<&'a str, usize>> = BTreeMap::new();
+        let mut list_structure_nodes: BTreeMap<&'a str, BTreeMap<&'a str, usize>> = BTreeMap::new();
+        let mut effect_nodes: BTreeMap<HostEffect, usize> = BTreeMap::new();
+        let mut direct_effect_nodes: BTreeMap<HostEffect, usize> = BTreeMap::new();
 
-    // Step 1: Parse the effective allowed sink selection.
-    let mut allowed_effects: BTreeSet<HostEffect> = BTreeSet::new();
-    let mut allowed_caps: BTreeMap<&str, CapAllowance<'_>> = BTreeMap::new();
-    let mut explicit_effect_caps: BTreeSet<HostEffect> = BTreeSet::new();
-
-    for sink_id in allow {
-        let node = contract
-            .node(sink_id)
-            .ok_or("allow_only restriction names unknown contract node")?;
-        match &node.endpoint {
-            Endpoint::HostEffect { effect } => {
-                allowed_effects.insert(*effect);
-            }
-            Endpoint::CapabilityArgument {
-                capability,
-                field_path,
-            } => {
-                let decl = cap_map
-                    .get(capability.as_str())
-                    .copied()
-                    .ok_or("allow_only restriction names undeclared capability")?;
-                walk_schema_path(&record_map, &union_map, &decl.input, field_path)
-                    .map_err(|_| "allow_only restriction names invalid capability field path")?;
-                let entry = allowed_caps.entry(capability.as_str()).or_default();
-                if field_path.is_empty() {
-                    entry.whole = true;
-                    entry.occurrence = true;
-                } else {
-                    entry.field_paths.push(field_path.as_slice());
+        for place in places {
+            match &place.location {
+                Location::Request { actor, capability } => {
+                    request_nodes
+                        .entry(capability.as_str())
+                        .or_default()
+                        .insert(actor.as_str(), place.node);
                 }
-                if let Some(effect) = selectable_effect(decl) {
-                    explicit_effect_caps.insert(effect);
+                Location::RequestPayload { actor, capability } => {
+                    payload_nodes
+                        .entry(capability.as_str())
+                        .or_default()
+                        .insert(actor.as_str(), place.node);
                 }
-            }
-            Endpoint::CapabilityOccurrence { capability } => {
-                let decl = cap_map
-                    .get(capability.as_str())
-                    .copied()
-                    .ok_or("allow_only restriction names undeclared capability")?;
-                allowed_caps
-                    .entry(capability.as_str())
-                    .or_default()
-                    .occurrence = true;
-                if let Some(effect) = selectable_effect(decl) {
-                    explicit_effect_caps.insert(effect);
+                Location::RequestOccurrence { actor, capability } => {
+                    occurrence_nodes
+                        .entry(capability.as_str())
+                        .or_default()
+                        .insert(actor.as_str(), place.node);
                 }
-            }
-            _ => return Err("allow_only restriction names non-sink endpoint".into()),
-        }
-    }
-
-    // Step 2: Index actor-specific graph places in canonical actor order.
-    let mut request_nodes: BTreeMap<&str, BTreeMap<&str, usize>> = BTreeMap::new();
-    let mut payload_nodes: BTreeMap<&str, BTreeMap<&str, usize>> = BTreeMap::new();
-    let mut occurrence_nodes: BTreeMap<&str, BTreeMap<&str, usize>> = BTreeMap::new();
-    let mut list_structure_nodes: BTreeMap<&str, BTreeMap<&str, usize>> = BTreeMap::new();
-    let mut effect_nodes: BTreeMap<HostEffect, usize> = BTreeMap::new();
-    let mut direct_effect_nodes: BTreeMap<HostEffect, usize> = BTreeMap::new();
-
-    for place in places {
-        match &place.location {
-            Location::Request { actor, capability } => {
-                request_nodes
-                    .entry(capability.as_str())
-                    .or_default()
-                    .insert(actor.as_str(), place.node);
-            }
-            Location::RequestPayload { actor, capability } => {
-                payload_nodes
-                    .entry(capability.as_str())
-                    .or_default()
-                    .insert(actor.as_str(), place.node);
-            }
-            Location::RequestOccurrence { actor, capability } => {
-                occurrence_nodes
-                    .entry(capability.as_str())
-                    .or_default()
-                    .insert(actor.as_str(), place.node);
-            }
-            Location::RequestListStructure { actor, capability } => {
-                list_structure_nodes
-                    .entry(capability.as_str())
-                    .or_default()
-                    .insert(actor.as_str(), place.node);
-            }
-            Location::Effect { effect } => {
-                if let Some(parsed) = HostEffect::parse(effect) {
-                    effect_nodes.insert(parsed, place.node);
+                Location::RequestListStructure { actor, capability } => {
+                    list_structure_nodes
+                        .entry(capability.as_str())
+                        .or_default()
+                        .insert(actor.as_str(), place.node);
                 }
-            }
-            Location::DirectEffect { effect } => {
-                if let Some(parsed) = HostEffect::parse(effect) {
-                    direct_effect_nodes.insert(parsed, place.node);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    // Step 3: Compute ExpectedForbidden = ProgramOutwardSinkUniverse - EffectiveAllowedSelection
-    // as a canonical, duplicate-free sorted set of probes.
-    let mut forbidden: BTreeSet<Probe> = BTreeSet::new();
-    let mut push_probe = |node: usize, path: Vec<Seg>| {
-        forbidden.insert(Probe { node, path });
-    };
-
-    for decl in &meta.capabilities {
-        if !is_outward_capability(decl) {
-            continue;
-        }
-        if selectable_effect(decl).is_some_and(|eff| allowed_effects.contains(&eff)) {
-            continue;
-        }
-        match allowed_caps.get(decl.name.as_str()) {
-            None => {
-                if let Some(actors) = request_nodes.get(decl.name.as_str()) {
-                    for &node in actors.values() {
-                        push_probe(node, Vec::new());
+                Location::Effect { effect } => {
+                    if let Some(parsed) = HostEffect::parse(effect) {
+                        effect_nodes.insert(parsed, place.node);
                     }
                 }
-            }
-            Some(allowance) if allowance.whole => {}
-            Some(allowance) => {
-                if !allowance.occurrence
-                    && let Some(actors) = occurrence_nodes.get(decl.name.as_str())
-                {
-                    for &node in actors.values() {
-                        push_probe(node, Vec::new());
+                Location::DirectEffect { effect } => {
+                    if let Some(parsed) = HostEffect::parse(effect) {
+                        direct_effect_nodes.insert(parsed, place.node);
                     }
                 }
-                if allowance.field_paths.is_empty() {
-                    if let Some(actors) = payload_nodes.get(decl.name.as_str()) {
+                _ => {}
+            }
+        }
+        Ok(Self {
+            cap_map,
+            record_map,
+            union_map,
+            request_nodes,
+            payload_nodes,
+            occurrence_nodes,
+            list_structure_nodes,
+            effect_nodes,
+            direct_effect_nodes,
+        })
+    }
+
+    pub(crate) fn resolve_endpoint(
+        &self,
+        endpoint: &Endpoint,
+        budget: &mut Budget,
+    ) -> Result<Option<std::result::Result<(), UnresolvedReason>>> {
+        let path_len = match endpoint {
+            Endpoint::CapabilityArgument { field_path, .. }
+            | Endpoint::CapabilityResult { field_path, .. } => field_path.len().max(1),
+            _ => 1,
+        };
+        budget.charge(path_len, 1)?;
+        Ok(resolve_endpoint_with_maps(
+            &self.cap_map,
+            &self.record_map,
+            &self.union_map,
+            endpoint,
+        ))
+    }
+
+    pub(crate) fn expand_allow_only(
+        &self,
+        contract: &Contract,
+        meta: &ProgramMetadata,
+        allow: &[String],
+        budget: &mut Budget,
+    ) -> Result<BTreeSet<Probe>> {
+        #[derive(Default)]
+        struct CapAllowance<'c> {
+            whole: bool,
+            occurrence: bool,
+            field_paths: Vec<&'c [Segment]>,
+        }
+
+        budget.charge(allow.len().max(1), 1)?;
+
+        // Step 1: Parse the effective allowed sink selection.
+        let mut allowed_effects: BTreeSet<HostEffect> = BTreeSet::new();
+        let mut allowed_caps: BTreeMap<&str, CapAllowance<'_>> = BTreeMap::new();
+        let mut explicit_effect_caps: BTreeSet<HostEffect> = BTreeSet::new();
+
+        for sink_id in allow {
+            let node = contract
+                .node(sink_id)
+                .ok_or("allow_only restriction names unknown contract node")?;
+            match &node.endpoint {
+                Endpoint::HostEffect { effect } => {
+                    allowed_effects.insert(*effect);
+                }
+                Endpoint::CapabilityArgument {
+                    capability,
+                    field_path,
+                } => {
+                    budget.charge(field_path.len().max(1), 1)?;
+                    let decl = self
+                        .cap_map
+                        .get(capability.as_str())
+                        .copied()
+                        .ok_or("allow_only restriction names undeclared capability")?;
+                    walk_schema_path(&self.record_map, &self.union_map, &decl.input, field_path)
+                        .map_err(
+                            |_| "allow_only restriction names invalid capability field path",
+                        )?;
+                    let entry = allowed_caps.entry(capability.as_str()).or_default();
+                    if field_path.is_empty() {
+                        entry.whole = true;
+                        entry.occurrence = true;
+                    } else {
+                        entry.field_paths.push(field_path.as_slice());
+                    }
+                    if let Some(effect) = selectable_effect(decl) {
+                        explicit_effect_caps.insert(effect);
+                    }
+                }
+                Endpoint::CapabilityOccurrence { capability } => {
+                    let decl = self
+                        .cap_map
+                        .get(capability.as_str())
+                        .copied()
+                        .ok_or("allow_only restriction names undeclared capability")?;
+                    allowed_caps
+                        .entry(capability.as_str())
+                        .or_default()
+                        .occurrence = true;
+                    if let Some(effect) = selectable_effect(decl) {
+                        explicit_effect_caps.insert(effect);
+                    }
+                }
+                _ => return Err("allow_only restriction names non-sink endpoint".into()),
+            }
+        }
+
+        // Step 2: Compute ExpectedForbidden = ProgramOutwardSinkUniverse - EffectiveAllowedSelection
+        // as a canonical, duplicate-free sorted set of probes.
+        budget.charge(meta.capabilities.len().max(1), 1)?;
+        let mut forbidden: BTreeSet<Probe> = BTreeSet::new();
+
+        for decl in &meta.capabilities {
+            if !is_outward_capability(decl) {
+                continue;
+            }
+            if selectable_effect(decl).is_some_and(|eff| allowed_effects.contains(&eff)) {
+                continue;
+            }
+            match allowed_caps.get(decl.name.as_str()) {
+                None => {
+                    if let Some(actors) = self.request_nodes.get(decl.name.as_str()) {
+                        budget.charge(actors.len().max(1), 1)?;
                         for &node in actors.values() {
-                            push_probe(node, Vec::new());
+                            forbidden.insert(Probe {
+                                node,
+                                path: Vec::new(),
+                            });
                         }
                     }
-                } else {
-                    let complement = reference_complement_paths(
-                        &record_map,
-                        &union_map,
-                        &decl.input,
-                        &allowance.field_paths,
-                    );
-                    for (is_list_structure, comp_path) in complement {
-                        let actors = if is_list_structure {
-                            list_structure_nodes.get(decl.name.as_str())
-                        } else {
-                            payload_nodes.get(decl.name.as_str())
-                        };
-                        if let Some(actors) = actors {
+                }
+                Some(allowance) if allowance.whole => {}
+                Some(allowance) => {
+                    if !allowance.occurrence
+                        && let Some(actors) = self.occurrence_nodes.get(decl.name.as_str())
+                    {
+                        budget.charge(actors.len().max(1), 1)?;
+                        for &node in actors.values() {
+                            forbidden.insert(Probe {
+                                node,
+                                path: Vec::new(),
+                            });
+                        }
+                    }
+                    if allowance.field_paths.is_empty() {
+                        if let Some(actors) = self.payload_nodes.get(decl.name.as_str()) {
+                            budget.charge(actors.len().max(1), 1)?;
                             for &node in actors.values() {
-                                push_probe(node, comp_path.clone());
+                                forbidden.insert(Probe {
+                                    node,
+                                    path: Vec::new(),
+                                });
+                            }
+                        }
+                    } else {
+                        let complement = reference_complement_paths(
+                            &self.record_map,
+                            &self.union_map,
+                            &decl.input,
+                            &allowance.field_paths,
+                            budget,
+                        )?;
+                        for (is_list_structure, comp_path) in complement {
+                            let actors = if is_list_structure {
+                                self.list_structure_nodes.get(decl.name.as_str())
+                            } else {
+                                self.payload_nodes.get(decl.name.as_str())
+                            };
+                            if let Some(actors) = actors {
+                                budget.charge(actors.len().max(1), 1)?;
+                                for &node in actors.values() {
+                                    forbidden.insert(Probe {
+                                        node,
+                                        path: comp_path.clone(),
+                                    });
+                                }
                             }
                         }
                     }
                 }
             }
         }
-    }
 
-    // Disallowed host effects (`Effect` when no capability for that effect is
-    // explicitly allowed; `DirectEffect` when a capability for that effect is
-    // explicitly allowed so direct bypasses stay forbidden without falsely
-    // flagging the allowed capability).
-    for &effect in HostEffect::ALL {
-        if !allowed_effects.contains(&effect) {
-            let node = if explicit_effect_caps.contains(&effect) {
-                direct_effect_nodes.get(&effect).copied()
-            } else {
-                effect_nodes.get(&effect).copied()
-            };
-            if let Some(node) = node {
-                push_probe(node, Vec::new());
+        // Disallowed host effects (`Effect` when no capability for that effect is
+        // explicitly allowed; `DirectEffect` when a capability for that effect is
+        // explicitly allowed so direct bypasses stay forbidden without falsely
+        // flagging the allowed capability).
+        for &effect in HostEffect::ALL {
+            if !allowed_effects.contains(&effect) {
+                let node = if explicit_effect_caps.contains(&effect) {
+                    self.direct_effect_nodes.get(&effect).copied()
+                } else {
+                    self.effect_nodes.get(&effect).copied()
+                };
+                if let Some(node) = node {
+                    forbidden.insert(Probe {
+                        node,
+                        path: Vec::new(),
+                    });
+                }
             }
         }
-    }
 
-    Ok(forbidden.into_iter().collect())
+        Ok(forbidden)
+    }
 }
 
 /// Independently reconstructs the exact forbidden probe set for one resolved
@@ -996,6 +1197,11 @@ pub fn expand_allow_only_reference(
     places: &[Place],
     allow: &[String],
 ) -> Result<Vec<Probe>> {
-    validate_program_metadata(meta)?;
-    expand_allow_only_validated(contract, meta, places, allow)
+    let mut budget = Budget(crate::limits::flow_replay_total_work());
+    validate_program_metadata_budgeted(meta, &mut budget)?;
+    let index = ReferenceExpandIndex::new(meta, places, &mut budget)?;
+    Ok(index
+        .expand_allow_only(contract, meta, allow, &mut budget)?
+        .into_iter()
+        .collect())
 }

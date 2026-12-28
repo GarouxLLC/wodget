@@ -11,9 +11,28 @@ use crate::{ast, check, web::profile::Profile};
 pub use codec::{MAX_BYTES, MAX_VALUES, decode, encode};
 pub use record::program_metadata_from_source;
 pub use reference_expand::expand_allow_only_reference;
-pub use replay::{ExpectedProgramInputs, Replay, replay, replay_with_expected_inputs};
+pub use replay::{
+    ExpectedGraphBinding, ExpectedProgramInputs, Replay, replay, replay_with_expected_inputs,
+};
 pub use schema::*;
 use std::cell::{Cell, RefCell};
+
+/// Aggregate deterministic replay work budget shared across metadata checks,
+/// structural graph validation, reference expansion, and certificate replay.
+pub(super) struct Budget(pub(super) u64);
+
+impl Budget {
+    pub(super) fn charge(&mut self, count: usize, width: usize) -> Result<(), String> {
+        let cost = (count as u64)
+            .checked_mul(width as u64)
+            .ok_or("replay work overflow")?;
+        self.0 = self
+            .0
+            .checked_sub(cost)
+            .ok_or("aggregate replay work exhausted")?;
+        Ok(())
+    }
+}
 
 /// Caller-owned recorder for one compiler invocation at a time. The build ID
 /// must be bound to the actual harness/compiler binary by the release driver.

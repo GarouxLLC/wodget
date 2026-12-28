@@ -8,24 +8,8 @@ use crate::flow_contract::{
 };
 use crate::providers::host::HostAdapter;
 use flow_kernel_checked::{certificate, decide, interning, model as m, transfer, witness};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-// Aggregate replay accounting, independent of per-certificate admission. Large
-// synthetic apps are allowed; hostile many-query artifacts cannot multiply an
-// individual checker allowance without limit. This is not a wall-clock bound.
-struct Budget(u64);
-impl Budget {
-    fn charge(&mut self, count: usize, width: usize) -> Result<()> {
-        let cost = (count as u64)
-            .checked_mul(width as u64)
-            .ok_or("replay work overflow")?;
-        self.0 = self
-            .0
-            .checked_sub(cost)
-            .ok_or("aggregate replay work exhausted")?;
-        Ok(())
-    }
-}
 type Result<T> = std::result::Result<T, String>;
 fn ensure(test: bool, why: &str) -> Result<()> {
     if test { Ok(()) } else { Err(why.into()) }
@@ -53,6 +37,105 @@ pub struct Replay {
     pub metadata_bound: bool,
 }
 
+/// Independently bound canonical outward sink/source place-to-node assignments
+/// and transfer-edge digest derived directly from the admitted program without
+/// trusting submitted evidence node numbering or labels.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExpectedGraphBinding {
+    /// True if lowering the admitted program overflowed or hit an ungranted
+    /// capability; any claimed complete artifact must be rejected.
+    pub overflow: bool,
+    /// Canonical sorted `(node, location)` bindings for outward sink and
+    /// capability source roles (`Request`, `RequestPayload`,
+    /// `RequestOccurrence`, `RequestListStructure`, `Port`, `DirectEffect`,
+    /// `Effect`, `Store`).
+    pub role_places: Vec<Place>,
+    /// Canonical SHA-256 digest of all sorted `(from, to, steps)` transfer
+    /// edges touching any role-bearing place node.
+    pub role_edges_sha256: String,
+}
+
+fn is_role_location(loc: &Location) -> bool {
+    matches!(
+        loc,
+        Location::Request { .. }
+            | Location::RequestPayload { .. }
+            | Location::RequestOccurrence { .. }
+            | Location::RequestListStructure { .. }
+            | Location::Port { .. }
+            | Location::DirectEffect { .. }
+            | Location::Effect { .. }
+            | Location::Store { .. }
+    )
+}
+
+pub(super) fn build_graph_binding(
+    places: &[Place],
+    graph: &kernel::Graph,
+    overflow: bool,
+) -> Result<ExpectedGraphBinding> {
+    let mut role_places: Vec<Place> = places
+        .iter()
+        .filter(|p| is_role_location(&p.location))
+        .cloned()
+        .collect();
+    role_places.sort_by_key(|p| p.node);
+    let role_nodes: HashSet<usize> = role_places.iter().map(|p| p.node).collect();
+    let mut role_edges: Vec<(usize, usize, &[kernel::Step])> = graph
+        .edges
+        .iter()
+        .filter(|edge| role_nodes.contains(&edge.from) || role_nodes.contains(&edge.to))
+        .map(|edge| (edge.from, edge.to, edge.steps.as_slice()))
+        .collect();
+    role_edges.sort();
+    let role_edges_sha256 = hash(&role_edges)?;
+    Ok(ExpectedGraphBinding {
+        overflow,
+        role_places,
+        role_edges_sha256,
+    })
+}
+
+struct EdgeIndex<'a> {
+    by_pair: HashMap<(usize, usize), Vec<&'a kernel::Edge>>,
+    by_from: HashMap<usize, Vec<&'a kernel::Edge>>,
+}
+
+impl<'a> EdgeIndex<'a> {
+    fn build(graph: &'a kernel::Graph, budget: &mut Budget) -> Result<Self> {
+        budget.charge(graph.edges.len().max(1), 1)?;
+        let mut by_pair: HashMap<(usize, usize), Vec<&'a kernel::Edge>> =
+            HashMap::with_capacity(graph.edges.len());
+        let mut by_from: HashMap<usize, Vec<&'a kernel::Edge>> =
+            HashMap::with_capacity(graph.nodes);
+        for edge in &graph.edges {
+            by_pair.entry((edge.from, edge.to)).or_default().push(edge);
+            by_from.entry(edge.from).or_default().push(edge);
+        }
+        Ok(Self { by_pair, by_from })
+    }
+
+    fn between(&self, from: usize, to: usize) -> &[&'a kernel::Edge] {
+        self.by_pair.get(&(from, to)).map_or(&[], Vec::as_slice)
+    }
+
+    fn from(&self, from: usize) -> &[&'a kernel::Edge] {
+        self.by_from.get(&from).map_or(&[], Vec::as_slice)
+    }
+
+    fn has_edge_with_steps(
+        &self,
+        from: usize,
+        to: usize,
+        steps: &[kernel::Step],
+        budget: &mut Budget,
+    ) -> Result<bool> {
+        let edges = self.between(from, to);
+        budget.charge(edges.len().max(1), 1)?;
+        Ok(edges.iter().any(|edge| edge.steps.as_slice() == steps))
+    }
+}
+
 /// Independently computed program, policy, contract, and metadata identities
 /// supplied by a trusted caller or harness to bind submitted evidence to the
 /// exact program under review. A digest contained solely inside a submitted
@@ -71,6 +154,10 @@ pub struct ExpectedProgramInputs {
     pub solve_steps_limit: usize,
     pub program_metadata: ProgramMetadata,
     pub program_metadata_sha256: String,
+    /// Independently derived canonical place-to-node and transfer-edge binding
+    /// for outward sink and capability source roles (`None` when the contract
+    /// requests no analysis).
+    pub graph_binding: Option<ExpectedGraphBinding>,
 }
 
 impl ExpectedProgramInputs {
@@ -96,12 +183,12 @@ impl ExpectedProgramInputs {
         options: crate::check::ContractOptions<'_>,
     ) -> Result<Self> {
         ensure(digest(&build_id), "invalid expected build identity")?;
-        let program_metadata = record::program_metadata_from_source(
+        let (program_metadata, graph_binding) = record::expected_metadata_and_graph_from_source(
             program,
             policy,
             profile,
             asset_files,
-            options.contract,
+            options,
         )?;
         reference_expand::validate_program_metadata(&program_metadata)?;
         let program_metadata_sha256 = hash(&program_metadata)?;
@@ -132,6 +219,7 @@ impl ExpectedProgramInputs {
             solve_steps_limit: options.limits.solve_steps,
             program_metadata,
             program_metadata_sha256,
+            graph_binding,
         })
     }
 }
@@ -555,13 +643,14 @@ fn location(e: &Evidence, kind: fn(&Location) -> bool) -> Option<usize> {
     e.places.iter().find(|p| kind(&p.location)).map(|p| p.node)
 }
 
-fn complete_observation(e: &Evidence, g: &kernel::Graph) -> Result<()> {
+fn complete_observation(e: &Evidence, g: &kernel::Graph, budget: &mut Budget) -> Result<()> {
     let work = e.work.as_ref().ok_or("missing completed analysis work")?;
     let mut facts = 0u128;
     let mut visited = 0u128;
     let mut slice = 0u128;
     let mut applications = 0u128;
     for run in &e.runs {
+        budget.charge(run.solver.len().saturating_add(g.edges.len()).max(1), 1)?;
         let mut spent = 0u128;
         for (i, row) in run.solver.iter().enumerate() {
             ensure(
@@ -617,9 +706,12 @@ fn rules(
     contract: &Contract,
     meta: &ProgramMetadata,
     out: &mut Replay,
+    budget: &mut Budget,
 ) -> Result<()> {
+    budget.charge(e.runs.len().max(1), 1)?;
     let mut queries: Queries<'_> = BTreeMap::new();
     for run in &e.runs {
+        budget.charge(run.queries.len().max(1), 1)?;
         let held = queries.entry(&run.seeds).or_default();
         for q in &run.queries {
             let next = q.witness.as_ref().map(|w| w.fact.control);
@@ -650,21 +742,52 @@ fn rules(
             && unique(e.nodes.iter().map(|r| r.id.as_str()).collect()),
         "duplicate endpoint ID",
     )?;
+    let expand_index = reference_expand::ReferenceExpandIndex::new(meta, &e.places, budget)?;
+    let node_reports: BTreeMap<&str, &NodeResult> =
+        e.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    let mut port_places_by_cap_port: BTreeMap<(&str, &str), Vec<usize>> = BTreeMap::new();
+    let mut request_places_by_cap: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    let mut occ_places_by_cap: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    let mut effect_places_by_name: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    budget.charge(e.places.len().max(1), 1)?;
+    for p in &e.places {
+        match &p.location {
+            Location::Port {
+                capability, port, ..
+            } => port_places_by_cap_port
+                .entry((capability.as_str(), port.as_str()))
+                .or_default()
+                .push(p.node),
+            Location::Request { capability, .. } => request_places_by_cap
+                .entry(capability.as_str())
+                .or_default()
+                .push(p.node),
+            Location::RequestOccurrence { capability, .. } => occ_places_by_cap
+                .entry(capability.as_str())
+                .or_default()
+                .push(p.node),
+            Location::Effect { effect } => effect_places_by_name
+                .entry(effect.as_str())
+                .or_default()
+                .push(p.node),
+            _ => {}
+        }
+    }
+    let lost_node = location(e, |p| matches!(p, Location::Lost));
+    let unknown_node = location(e, |p| matches!(p, Location::Unknown));
     for node in contract.nodes() {
+        budget.charge(1, 1)?;
         let r = selected(&node.id)?;
-        let report = e
-            .nodes
-            .iter()
-            .find(|n| n.id == node.id)
+        let report = node_reports
+            .get(node.id.as_str())
+            .copied()
             .ok_or("missing node report")?;
         ensure(
             r.unresolved == report.unresolved
                 && report.used == (!r.seeds.is_empty() || !r.probes.is_empty() || r.unseen),
             "node report mismatch",
         )?;
-        if let Some(expected_res) =
-            reference_expand::resolve_endpoint_from_metadata(meta, &node.endpoint)
-        {
+        if let Some(expected_res) = expand_index.resolve_endpoint(&node.endpoint, budget)? {
             match expected_res {
                 Ok(()) => ensure(
                     r.unresolved.is_none(),
@@ -702,19 +825,16 @@ fn rules(
                 field_path,
             } => {
                 let port = port.map_or("result", |p| p.name());
-                let expected: Vec<_> = e
-                    .places
+                let nodes = port_places_by_cap_port
+                    .get(&(capability.as_str(), port))
+                    .map_or(&[][..], Vec::as_slice);
+                budget.charge(nodes.len().max(1), 1)?;
+                let p = path(field_path);
+                let expected: Vec<_> = nodes
                     .iter()
-                    .filter_map(|p| match &p.location {
-                        Location::Port {
-                            capability: c,
-                            port: at,
-                            ..
-                        } if c == capability && at == port => Some(kernel::Seed {
-                            node: p.node,
-                            path: path(field_path),
-                        }),
-                        _ => None,
+                    .map(|&n| kernel::Seed {
+                        node: n,
+                        path: p.clone(),
                     })
                     .collect();
                 ensure(
@@ -726,15 +846,16 @@ fn rules(
                 capability,
                 field_path,
             } => {
-                let expected: Vec<_> = e
-                    .places
+                let nodes = request_places_by_cap
+                    .get(capability.as_str())
+                    .map_or(&[][..], Vec::as_slice);
+                budget.charge(nodes.len().max(1), 1)?;
+                let p = path(field_path);
+                let expected: Vec<_> = nodes
                     .iter()
-                    .filter_map(|p| match &p.location {
-                        Location::Request { capability: c, .. } if c == capability => Some(Probe {
-                            node: p.node,
-                            path: path(field_path),
-                        }),
-                        _ => None,
+                    .map(|&n| Probe {
+                        node: n,
+                        path: p.clone(),
                     })
                     .collect();
                 ensure(
@@ -743,17 +864,15 @@ fn rules(
                 )?;
             }
             Endpoint::CapabilityOccurrence { capability } => {
-                let expected: Vec<_> = e
-                    .places
+                let nodes = occ_places_by_cap
+                    .get(capability.as_str())
+                    .map_or(&[][..], Vec::as_slice);
+                budget.charge(nodes.len().max(1), 1)?;
+                let expected: Vec<_> = nodes
                     .iter()
-                    .filter_map(|p| match &p.location {
-                        Location::RequestOccurrence { capability: c, .. } if c == capability => {
-                            Some(Probe {
-                                node: p.node,
-                                path: vec![],
-                            })
-                        }
-                        _ => None,
+                    .map(|&n| Probe {
+                        node: n,
+                        path: vec![],
                     })
                     .collect();
                 ensure(
@@ -762,15 +881,15 @@ fn rules(
                 )?;
             }
             Endpoint::HostEffect { effect } => {
-                let expected: Vec<_> = e
-                    .places
+                let nodes = effect_places_by_name
+                    .get(effect.name())
+                    .map_or(&[][..], Vec::as_slice);
+                budget.charge(nodes.len().max(1), 1)?;
+                let expected: Vec<_> = nodes
                     .iter()
-                    .filter_map(|p| match &p.location {
-                        Location::Effect { effect: name } if name == effect.name() => Some(Probe {
-                            node: p.node,
-                            path: vec![],
-                        }),
-                        _ => None,
+                    .map(|&n| Probe {
+                        node: n,
+                        path: vec![],
                     })
                     .collect();
                 ensure(
@@ -834,7 +953,9 @@ fn rules(
     });
 
     let mut checked_expansions = 0usize;
+    let mut expansion_cache: BTreeMap<&[String], BTreeSet<Probe>> = BTreeMap::new();
     for (rule, expected) in e.rules.iter().zip(&expected_rules) {
+        budget.charge(1, 1)?;
         match expected {
             ExpectedRule::Forbid(expected) => {
                 ensure(
@@ -852,7 +973,7 @@ fn rules(
                     ("violated", Some(if control { "control" } else { "value" }))
                 } else if from.unseen {
                     ("unsupported", None)
-                } else if let Some(lost) = location(e, |p| matches!(p, Location::Lost))
+                } else if let Some(lost) = lost_node
                     && query(
                         &queries,
                         &from.seeds,
@@ -864,7 +985,7 @@ fn rules(
                     .is_some()
                 {
                     ("unsupported", None)
-                } else if let Some(unknown) = location(e, |p| matches!(p, Location::Unknown))
+                } else if let Some(unknown) = unknown_node
                     && !to.probes.is_empty()
                     && query(
                         &queries,
@@ -929,6 +1050,7 @@ fn rules(
                     )?;
                     checked_expansions += 1;
 
+                    budget.charge(exp.forbidden_probes.len().max(1), 1)?;
                     let mut actual_set: BTreeSet<&Probe> = BTreeSet::new();
                     for probe in &exp.forbidden_probes {
                         ensure(
@@ -939,14 +1061,20 @@ fn rules(
 
                     // Independently reconstruct ExpectedForbidden =
                     // ProgramOutwardSinkUniverse - EffectiveAllowedSelection
-                    // without invoking production `analysis::Resolver`.
-                    let expected_probes = reference_expand::expand_allow_only_validated(
-                        contract,
-                        meta,
-                        &e.places,
-                        expected.allow,
-                    )?;
-                    let expected_set: BTreeSet<&Probe> = expected_probes.iter().collect();
+                    // once per distinct allow slice without invoking
+                    // production `analysis::Resolver`.
+                    if !expansion_cache.contains_key(expected.allow) {
+                        let computed = expand_index.expand_allow_only(
+                            contract,
+                            meta,
+                            expected.allow,
+                            budget,
+                        )?;
+                        expansion_cache.insert(expected.allow, computed);
+                    }
+                    let expected_owned = &expansion_cache[expected.allow];
+                    budget.charge(expected_owned.len().max(1), 1)?;
+                    let expected_set: BTreeSet<&Probe> = expected_owned.iter().collect();
                     if actual_set != expected_set {
                         if let Some(missing) = expected_set.difference(&actual_set).next() {
                             let why = match place_by_node.get(&missing.node) {
@@ -975,7 +1103,7 @@ fn rules(
                         return Err("restriction expansion included an unexpected probe".into());
                     }
                     ensure(
-                        exp.forbidden_probes.len() == expected_probes.len(),
+                        exp.forbidden_probes.len() == expected_owned.len(),
                         "restriction expansion probe count mismatch",
                     )?;
 
@@ -988,7 +1116,7 @@ fn rules(
                         ("violated", Some(if control { "control" } else { "value" }))
                     } else if from.unseen {
                         ("unsupported", None)
-                    } else if let Some(lost) = location(e, |p| matches!(p, Location::Lost))
+                    } else if let Some(lost) = lost_node
                         && query(
                             &queries,
                             &from.seeds,
@@ -1000,7 +1128,7 @@ fn rules(
                         .is_some()
                     {
                         ("unsupported", None)
-                    } else if let Some(unknown) = location(e, |p| matches!(p, Location::Unknown))
+                    } else if let Some(unknown) = unknown_node
                         && !exp.forbidden_probes.is_empty()
                         && query(
                             &queries,
@@ -1069,6 +1197,7 @@ fn replay_inner(
     expected_inputs: Option<&ExpectedProgramInputs>,
 ) -> Result<Replay> {
     let e = decode(bytes)?;
+    let mut budget = Budget(crate::limits::flow_replay_total_work());
     ensure(
         digest(expected_build) && e.build_id == expected_build,
         "compiler executable identity",
@@ -1078,6 +1207,7 @@ fn replay_inner(
         "compiler source identity",
     )?;
     for s in [&e.sources, &e.asset_sha256] {
+        budget.charge(s.len().max(1), 1)?;
         ensure(
             s.iter().all(|s| digest(&s.sha256))
                 && s.iter().map(|s| &s.path).collect::<BTreeSet<_>>().len() == s.len(),
@@ -1095,7 +1225,10 @@ fn replay_inner(
         "contract identity",
     )?;
     if let Some(expected) = expected_inputs {
-        reference_expand::validate_program_metadata(&expected.program_metadata)?;
+        reference_expand::validate_program_metadata_budgeted(
+            &expected.program_metadata,
+            &mut budget,
+        )?;
         ensure(
             digest(&expected.program_metadata_sha256)
                 && hash(&expected.program_metadata)? == expected.program_metadata_sha256,
@@ -1145,7 +1278,7 @@ fn replay_inner(
     if let (Some(meta), Some(meta_sha)) = (&e.program_metadata, &e.program_metadata_sha256) {
         ensure(digest(meta_sha), "invalid program metadata digest")?;
         ensure(hash(meta)? == *meta_sha, "program metadata digest mismatch")?;
-        reference_expand::validate_program_metadata(meta)?;
+        reference_expand::validate_program_metadata_budgeted(meta, &mut budget)?;
         if let Some(expected) = expected_inputs {
             ensure(
                 meta == &expected.program_metadata && *meta_sha == expected.program_metadata_sha256,
@@ -1229,6 +1362,7 @@ fn replay_inner(
                 .all(|edge| edge.from < graph.nodes && edge.to < graph.nodes),
         "graph shape or budget",
     )?;
+    budget.charge(graph.nodes.saturating_add(graph.edges.len()).max(1), 1)?;
     ensure(
         e.places.len() == graph.nodes
             && e.places.iter().all(|p| p.node < graph.nodes)
@@ -1242,6 +1376,7 @@ fn replay_inner(
     )?;
     let mut places = BTreeSet::new();
     for p in &e.places {
+        budget.charge(1, 1)?;
         ensure(
             places.insert(canonical(&p.location)?),
             "duplicate place identity",
@@ -1257,6 +1392,28 @@ fn replay_inner(
             _ => {}
         }
     }
+    // Independently verify canonical outward sink/source place-to-node bindings
+    // and transfer edges against the admitted program when expected inputs are
+    // supplied (rejecting coordinated payload <-> occurrence node swaps or
+    // rewritten incoming dependencies).
+    if let Some(expected) = expected_inputs {
+        let binding = expected
+            .graph_binding
+            .as_ref()
+            .ok_or("unexpected complete graph for non-requested contract")?;
+        ensure(!binding.overflow, "expected program lowering overflowed")?;
+        budget.charge(e.places.len().saturating_add(graph.edges.len()).max(1), 1)?;
+        let actual_binding = build_graph_binding(&e.places, graph, false)?;
+        ensure(
+            actual_binding.role_places == binding.role_places,
+            "canonical outward sink/source place node binding mismatch against expected program",
+        )?;
+        ensure(
+            actual_binding.role_edges_sha256 == binding.role_edges_sha256,
+            "outward sink/source transfer edge binding mismatch against expected program",
+        )?;
+    }
+    let edge_index = EdgeIndex::build(graph, &mut budget)?;
     let meta_caps: BTreeMap<&str, &CapabilityDecl> = meta
         .capabilities
         .iter()
@@ -1337,11 +1494,24 @@ fn replay_inner(
             _ => None,
         })
         .collect();
+    let port_nodes: BTreeMap<(&str, &str, &str), usize> = e
+        .places
+        .iter()
+        .filter_map(|p| match &p.location {
+            Location::Port {
+                actor,
+                capability,
+                port,
+            } => Some(((actor.as_str(), capability.as_str(), port.as_str()), p.node)),
+            _ => None,
+        })
+        .collect();
 
-    // Exact bidirectional outward-sink universe correspondence against bound
-    // `ProgramMetadata`: every required place must exist, no unexpected or
-    // misclassified outward place may exist, and every required list-structure
-    // path must have its exact `Select... + Step::Whole + Wrap...` edge.
+    // Exact bidirectional outward-sink and capability-source universe
+    // correspondence against bound `ProgramMetadata`: every required place must
+    // exist, no unexpected or misclassified place may exist, and every required
+    // list-structure path must have its exact `Select... + Step::Whole + Wrap...`
+    // edge.
     let expected_request_keys: BTreeSet<(&str, &str)> = meta
         .expected_requests
         .iter()
@@ -1377,18 +1547,42 @@ fn replay_inner(
         "request_occurrence places do not match expected outward-sink universe",
     )?;
 
+    let expected_port_keys: BTreeSet<(&str, &str, &str)> = meta
+        .expected_requests
+        .iter()
+        .flat_map(|r| {
+            r.inbound_ports
+                .iter()
+                .map(move |p| (r.actor.as_str(), r.capability.as_str(), p.as_str()))
+        })
+        .collect();
+    let actual_port_keys: BTreeSet<(&str, &str, &str)> = port_nodes.keys().copied().collect();
+    ensure(
+        actual_port_keys == expected_port_keys,
+        "port places do not match expected capability source universe",
+    )?;
+
+    // Cache `required_list_paths_for_capability` per capability rather than
+    // recomputing for every `(actor, capability)` pair.
+    let mut ref_list_paths_cache: BTreeMap<&str, Vec<Vec<kernel::Seg>>> = BTreeMap::new();
     let mut expected_list_paths: BTreeMap<(&str, &str), &[Vec<kernel::Seg>]> = BTreeMap::new();
     for req in &meta.expected_requests {
+        budget.charge(1, 1)?;
         if req.has_payload {
-            let ref_paths = reference_expand::required_list_paths_for_capability(
-                &contract,
-                &meta.capabilities,
-                &meta.records,
-                &meta.unions,
-                &req.capability,
-            )?;
+            if !ref_list_paths_cache.contains_key(req.capability.as_str()) {
+                let ref_paths = reference_expand::required_list_paths_for_capability_budgeted(
+                    &contract,
+                    &meta.capabilities,
+                    &meta.records,
+                    &meta.unions,
+                    &req.capability,
+                    &mut budget,
+                )?;
+                ref_list_paths_cache.insert(req.capability.as_str(), ref_paths);
+            }
+            let ref_paths = &ref_list_paths_cache[req.capability.as_str()];
             ensure(
-                req.required_list_paths == ref_paths,
+                req.required_list_paths == *ref_paths,
                 "program metadata required_list_paths contradicts contract schema",
             )?;
             if !req.required_list_paths.is_empty() {
@@ -1433,6 +1627,7 @@ fn replay_inner(
     }
 
     for p in &e.places {
+        budget.charge(1, 1)?;
         match &p.location {
             Location::DirectEffect { effect } => {
                 let total = effect_nodes
@@ -1440,10 +1635,7 @@ fn replay_inner(
                     .copied()
                     .ok_or("direct effect place missing matching host effect place")?;
                 ensure(
-                    graph
-                        .edges
-                        .iter()
-                        .any(|edge| edge.from == p.node && edge.to == total),
+                    edge_index.has_edge_with_steps(p.node, total, &[], &mut budget)?,
                     "direct effect place missing edge to host effect",
                 )?;
             }
@@ -1468,10 +1660,7 @@ fn replay_inner(
                         .copied()
                         .ok_or("store_write request place missing destination store place")?;
                     ensure(
-                        graph
-                            .edges
-                            .iter()
-                            .any(|edge| edge.from == p.node && edge.to == store_node),
+                        edge_index.has_edge_with_steps(p.node, store_node, &[], &mut budget)?,
                         "store_write request place missing edge to destination store",
                     )?;
                 }
@@ -1482,18 +1671,22 @@ fn replay_inner(
                             .copied()
                             .ok_or("selectable capability request missing host effect place")?;
                         ensure(
-                            graph
-                                .edges
-                                .iter()
-                                .any(|edge| edge.from == p.node && edge.to == eff_node),
+                            edge_index.has_edge_with_steps(
+                                p.node,
+                                eff_node,
+                                &[kernel::Step::Flatten],
+                                &mut budget,
+                            )?,
                             "selectable capability request missing edge to host effect",
                         )?;
                     }
                     AdapterBinding::NoOutwardEffect { .. } => {
+                        let outgoing = edge_index.from(p.node);
+                        budget.charge(outgoing.len().max(1), 1)?;
                         ensure(
-                            !graph.edges.iter().any(|edge| {
-                                edge.from == p.node && store_node_set.contains(&edge.to)
-                            }),
+                            !outgoing
+                                .iter()
+                                .any(|edge| store_node_set.contains(&edge.to)),
                             "no_outward_effect capability writes directly to store",
                         )?;
                     }
@@ -1516,42 +1709,44 @@ fn replay_inner(
                     .copied()
                     .ok_or("request sub-place missing matching request place")?;
                 ensure(
-                    graph
-                        .edges
-                        .iter()
-                        .any(|edge| edge.from == p.node && edge.to == total),
+                    edge_index.has_edge_with_steps(p.node, total, &[], &mut budget)?,
                     "request sub-place missing edge to request place",
+                )?;
+                let list_node = list_structure_nodes
+                    .get(&(actor.as_str(), capability.as_str()))
+                    .copied();
+                let outgoing = edge_index.from(p.node);
+                budget.charge(outgoing.len().max(1), 1)?;
+                ensure(
+                    outgoing
+                        .iter()
+                        .all(|edge| edge.to == total || Some(edge.to) == list_node),
+                    "request payload has unexpected outgoing edge target",
                 )?;
                 if let Some(req_paths) =
                     expected_list_paths.get(&(actor.as_str(), capability.as_str()))
                 {
-                    let list_node = list_structure_nodes
-                        .get(&(actor.as_str(), capability.as_str()))
-                        .copied()
-                        .ok_or(
-                            "list-bearing request payload missing request_list_structure place",
-                        )?;
+                    let list_node = list_node.ok_or(
+                        "list-bearing request payload missing request_list_structure place",
+                    )?;
+                    budget.charge(req_paths.len().max(1), 1)?;
                     let expected_step_seqs: BTreeSet<Vec<kernel::Step>> = req_paths
                         .iter()
                         .map(|path| reference_expand::list_projection_steps(path))
                         .collect();
-                    for expected_steps in &expected_step_seqs {
+                    let proj_edges = edge_index.between(p.node, list_node);
+                    budget.charge(proj_edges.len().max(1), 1)?;
+                    let mut observed_step_seqs: BTreeSet<&[kernel::Step]> = BTreeSet::new();
+                    for edge in proj_edges {
                         ensure(
-                            graph.edges.iter().any(|edge| {
-                                edge.from == p.node
-                                    && edge.to == list_node
-                                    && edge.steps == *expected_steps
-                            }),
-                            "request payload missing exact list-structure projection edge",
+                            expected_step_seqs.contains(&edge.steps),
+                            "request payload has unexpected edge to request_list_structure",
                         )?;
+                        observed_step_seqs.insert(edge.steps.as_slice());
                     }
                     ensure(
-                        graph.edges.iter().all(|edge| {
-                            edge.from != p.node
-                                || edge.to != list_node
-                                || expected_step_seqs.contains(&edge.steps)
-                        }),
-                        "request payload has unexpected edge to request_list_structure",
+                        observed_step_seqs.len() == expected_step_seqs.len(),
+                        "request payload missing exact list-structure projection edge",
                     )?;
                 }
             }
@@ -1566,31 +1761,22 @@ fn replay_inner(
                         .is_some_and(|uses| uses.contains(capability.as_str())),
                     "request_list_structure place actor lacks capability grant",
                 )?;
-                let req_paths = expected_list_paths
-                    .get(&(actor.as_str(), capability.as_str()))
-                    .copied()
-                    .ok_or(
-                        "request_list_structure place declared without required list projections",
-                    )?;
+                ensure(
+                    expected_list_paths.contains_key(&(actor.as_str(), capability.as_str())),
+                    "request_list_structure place declared without required list projections",
+                )?;
                 ensure(
                     request_nodes.contains_key(&(actor.as_str(), capability.as_str())),
                     "request_list_structure place missing matching request place",
                 )?;
-                let payload = payload_nodes
-                    .get(&(actor.as_str(), capability.as_str()))
-                    .copied()
-                    .ok_or("request_list_structure place missing matching request_payload place")?;
-                for path in req_paths {
-                    let expected_steps = reference_expand::list_projection_steps(path);
-                    ensure(
-                        graph.edges.iter().any(|edge| {
-                            edge.from == payload
-                                && edge.to == p.node
-                                && edge.steps == expected_steps
-                        }),
-                        "request_list_structure place missing exact projection edge from request_payload",
-                    )?;
-                }
+                ensure(
+                    payload_nodes.contains_key(&(actor.as_str(), capability.as_str())),
+                    "request_list_structure place missing matching request_payload place",
+                )?;
+                ensure(
+                    edge_index.from(p.node).is_empty(),
+                    "request_list_structure place must not have outgoing edges",
+                )?;
             }
             Location::RequestOccurrence { actor, capability } => {
                 ensure(
@@ -1608,11 +1794,14 @@ fn replay_inner(
                     .copied()
                     .ok_or("request sub-place missing matching request place")?;
                 ensure(
-                    graph
-                        .edges
-                        .iter()
-                        .any(|edge| edge.from == p.node && edge.to == total),
+                    edge_index.has_edge_with_steps(p.node, total, &[], &mut budget)?,
                     "request sub-place missing edge to request place",
+                )?;
+                let outgoing = edge_index.from(p.node);
+                budget.charge(outgoing.len().max(1), 1)?;
+                ensure(
+                    outgoing.iter().all(|edge| edge.to == total),
+                    "request occurrence has unexpected outgoing edge target",
                 )?;
             }
             Location::Port {
@@ -1634,8 +1823,21 @@ fn replay_inner(
                     .ok_or("unknown operation kind in program metadata")?;
                 let parsed_port = LifecyclePort::parse(port).ok_or("unknown lifecycle port")?;
                 ensure(
-                    port_role(kind, parsed_port) != PortRole::Absent,
+                    matches!(port_role(kind, parsed_port), PortRole::Source { .. }),
                     "port place not valid for capability operation kind",
+                )?;
+                let req_node = request_nodes
+                    .get(&(actor.as_str(), capability.as_str()))
+                    .copied()
+                    .ok_or("port place missing matching request place")?;
+                ensure(
+                    edge_index.has_edge_with_steps(
+                        req_node,
+                        p.node,
+                        &[kernel::Step::Flatten],
+                        &mut budget,
+                    )?,
+                    "port place missing request-to-port transfer edge",
                 )?;
             }
             _ => {}
@@ -1645,6 +1847,7 @@ fn replay_inner(
     let mut prev_cap: Option<&str> = None;
     let mut no_outward_caps = BTreeSet::new();
     for entry in &e.capabilities {
+        budget.charge(1, 1)?;
         ensure(
             cap_names.insert(entry.capability.as_str()),
             "duplicate capability classification",
@@ -1680,15 +1883,14 @@ fn replay_inner(
         }
     }
     if !no_outward_caps.is_empty() {
-        for p in &e.places {
-            if let Location::Request { capability, .. } = &p.location
-                && no_outward_caps.contains(capability.as_str())
-            {
+        for ((_, cap), &req_node) in &request_nodes {
+            if no_outward_caps.contains(cap) {
+                let outgoing = edge_index.from(req_node);
+                budget.charge(outgoing.len().max(1), 1)?;
                 ensure(
-                    !graph
-                        .edges
+                    !outgoing
                         .iter()
-                        .any(|edge| edge.from == p.node && store_node_set.contains(&edge.to)),
+                        .any(|edge| store_node_set.contains(&edge.to)),
                     "no_outward_effect capability writes directly to store",
                 )?;
             }
@@ -1728,6 +1930,7 @@ fn replay_inner(
         )?;
     }
     for r in &e.resolutions {
+        budget.charge(r.seeds.len().saturating_add(r.probes.len()).max(1), 1)?;
         ensure(
             r.seeds.iter().all(|s| s.node < graph.nodes)
                 && r.probes.iter().all(|p| p.node < graph.nodes),
@@ -1735,6 +1938,7 @@ fn replay_inner(
         )?;
     }
     for exp in &e.restriction_expansions {
+        budget.charge(exp.forbidden_probes.len().max(1), 1)?;
         ensure(
             exp.forbidden_probes.iter().all(|p| p.node < graph.nodes),
             "restriction probe node outside graph",
@@ -1742,13 +1946,12 @@ fn replay_inner(
     }
     if !e.runs.is_empty() {
         let numeric = e.numeric_graph.as_ref().ok_or("missing checker graph")?;
-        let mut budget = Budget(crate::limits::flow_replay_total_work());
         for run in &e.runs {
             check_run(graph, numeric, run, &mut out, &mut budget)?;
         }
     }
-    complete_observation(&e, graph)?;
-    rules(&e, &contract, meta, &mut out)?;
+    complete_observation(&e, graph, &mut budget)?;
+    rules(&e, &contract, meta, &mut out, &mut budget)?;
     Ok(out)
 }
 

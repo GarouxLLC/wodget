@@ -289,6 +289,8 @@ pub struct ExpectedRequestUsage {
     pub has_payload: bool,
     pub has_occurrence: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inbound_ports: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub required_list_paths: Vec<Vec<kernel::Seg>>,
 }
 
