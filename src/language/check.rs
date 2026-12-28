@@ -667,6 +667,48 @@ pub(crate) fn check_provider_inputs<'a>(
     })
 }
 
+pub(crate) fn check_provider_inputs_with_contract<'a>(
+    program: &Program,
+    policy: &'a Policy,
+    profile: crate::web::profile::Profile,
+    inputs: &crate::providers::neutral::admission::Inputs,
+    approval: &crate::boundary::admission::Policy,
+    contract: ContractOptions<'_>,
+) -> Result<Checked<'a>, ContractFailure> {
+    let target = match profile {
+        crate::web::profile::Profile::Legacy => &crate::backends::web::admission::TARGET,
+        crate::web::profile::Profile::Uix1 => &crate::backends::web::native::TARGET,
+    };
+    let mut failed = None;
+    check_target(
+        program.clone(),
+        policy,
+        target,
+        Some((inputs, approval)),
+        crate::web::embed::AssetDelivery::Files,
+        Some(ContractRequest {
+            options: contract,
+            failed: &mut failed,
+            #[cfg(feature = "release-evidence")]
+            capture: None,
+        }),
+    )
+    .map_err(|error| {
+        let place = |diagnostic: Diagnostic| {
+            diagnostic
+                .with_fallback_span(program.span)
+                .locate(&program.sources)
+        };
+        ContractFailure {
+            diagnostic: place(error),
+            report: failed.map(|mut report| {
+                report.diagnostics = report.diagnostics.into_iter().map(place).collect();
+                Box::new(report)
+            }),
+        }
+    })
+}
+
 fn check_target<'a>(
     mut source: Program,
     policy: &'a Policy,

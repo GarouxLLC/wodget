@@ -7,33 +7,49 @@ use wodget::values::documents::{
 };
 
 const EDITOR_SOURCE: &str = include_str!("../examples/uix-document-editor.wodget");
+const TEST_DOC_MARKDOWN_DIGEST: &str =
+    "0000000000000000000000000000000000000000000000000000000000000000";
+
 fn editor_policy() -> wodget::check::Policy {
     serde_json::from_str(include_str!("../examples/uix-document-editor-policy.json")).unwrap()
 }
+
+fn editor_neutral(
+    policy: &wodget::check::Policy,
+) -> (
+    wodget::providers::neutral::admission::Inputs,
+    wodget::boundary::admission::Policy,
+) {
+    wodget::providers::neutral::doc_markdown::admission_for_policy(policy, TEST_DOC_MARKDOWN_DIGEST)
+        .expect("build doc_markdown_v1 neutral admission")
+}
+
 #[test]
 fn editor_source_abi_feature_and_ordinary_record_boundary() {
     use wodget::{
-        check, parser,
+        parser,
+        providers::neutral::admission,
         web::{self, profile::Profile},
     };
     let p = parser::parse(EDITOR_SOURCE).unwrap();
     let mut policy = editor_policy();
-    let checked = check::check_profile(&p, &policy, Profile::Uix1).unwrap();
-    let artifacts = web::emit(&checked);
+    let (inputs, approval) = editor_neutral(&policy);
+    let checked = admission::check(&p, &policy, Profile::Uix1, &inputs, &approval).unwrap();
+    let artifacts = web::emit(checked.checked());
     assert!(artifacts.files["features.json"].contains("UIX-07.editor"));
     assert!(!artifacts.files["app.js"].contains("actor_doc_call"));
     assert!(!artifacts.files["app.js"].contains("createDocumentValueStore"));
     // Built-in `document` / `document_value` / `doc_text` keywords are retired from core language.
     let retired = EDITOR_SOURCE.replace("document: DocDocument;", "document: document_value;");
     let p_retired = parser::parse(&retired).unwrap();
-    assert!(check::check_profile(&p_retired, &policy, Profile::Uix1).is_err());
+    assert!(admission::check(&p_retired, &policy, Profile::Uix1, &inputs, &approval).is_err());
     // Wrong adapter binding for EditorInput/EditorEvent fails schema admission.
     policy.providers.get_mut("editor").unwrap().adapter = Some("canvas_points".into());
-    assert!(check::check_profile(&p, &policy, Profile::Uix1).is_err());
+    assert!(admission::check(&p, &policy, Profile::Uix1, &inputs, &approval).is_err());
 }
 #[test]
 fn editor_events_require_exact_record_shapes() {
-    use wodget::{ast::Type, check, parser, web::profile::Profile};
+    use wodget::{ast::Type, parser, providers::neutral::admission, web::profile::Profile};
     let mutated = EDITOR_SOURCE.replace(
         "  record EditorReady {\n    revision: number;\n    blocks: number;\n  }",
         "  record EditorReady {\n    revision: number;\n    blocks: number;\n    extra: bool;\n  }",
@@ -46,8 +62,9 @@ fn editor_events_require_exact_record_shapes() {
         .get_mut("EditorReady")
         .unwrap()
         .insert("extra".into(), Type::Bool);
+    let (inputs, approval) = editor_neutral(&policy);
     assert_eq!(
-        check::check_profile(&p, &policy, Profile::Uix1)
+        admission::check(&p, &policy, Profile::Uix1, &inputs, &approval)
             .err()
             .unwrap()
             .code,
@@ -59,10 +76,13 @@ fn editor_events_require_exact_record_shapes() {
 /// the dependency cleanly (no hidden global document ledger control channel).
 #[test]
 fn editor_contract_forbids_a_loaded_document_reaching_the_editor() {
-    use wodget::{check, flow_contract::RuleStatus, parser, web::profile::Profile};
+    use wodget::{
+        flow_contract::RuleStatus, parser, providers::neutral::admission, web::profile::Profile,
+    };
     let p = parser::parse(EDITOR_SOURCE).unwrap();
     let policy = editor_policy();
-    check::check_profile(&p, &policy, Profile::Uix1).unwrap();
+    let (inputs, approval) = editor_neutral(&policy);
+    admission::check(&p, &policy, Profile::Uix1, &inputs, &approval).unwrap();
     let contract = flow_contract::contract(
         vec![
             flow_contract::result("loaded", "load", serde_json::json!(["document"])),
@@ -70,7 +90,8 @@ fn editor_contract_forbids_a_loaded_document_reaching_the_editor() {
         ],
         &[("r1", "loaded", "edited")],
     );
-    let report = flow_contract::violated(&p, &policy, Profile::Uix1, &contract);
+    let report =
+        flow_contract::violated_neutral(&p, &policy, Profile::Uix1, &inputs, &approval, &contract);
     assert_eq!(flow_contract::status(&report, "r1"), RuleStatus::Violated);
     assert_eq!(
         report.rules[0].dependency,
@@ -84,14 +105,15 @@ fn editor_contract_forbids_a_loaded_document_reaching_the_editor() {
     assert!(tail.trim_start().starts_with(STORE));
     let unloaded = format!("{head}{HANDLER}{}", tail.replacen(STORE, "", 1));
     let p = parser::parse(&unloaded).unwrap();
-    check::check_profile(&p, &policy, Profile::Uix1).unwrap();
-    let report = flow_contract::passed(&p, &policy, Profile::Uix1, &contract);
+    admission::check(&p, &policy, Profile::Uix1, &inputs, &approval).unwrap();
+    let report =
+        flow_contract::passed_neutral(&p, &policy, Profile::Uix1, &inputs, &approval, &contract);
     assert_eq!(flow_contract::status(&report, "r1"), RuleStatus::Passed);
 }
 /// N6 (kept): a host ref is an element or a registered editor reference.
 #[test]
 fn editor_host_ref_requires_an_element_or_editor_reference() {
-    use wodget::{check, parser, web::profile::Profile};
+    use wodget::{parser, providers::neutral::admission, web::profile::Profile};
     let source = EDITOR_SOURCE
         .replace(
             "ref edit: element_ref<editor>;",
@@ -100,7 +122,9 @@ fn editor_host_ref_requires_an_element_or_editor_reference() {
         .replace("ref={edit}", "ref={other}");
     assert!(source.contains("ref={other}") && source.contains("ref other:"));
     let p = parser::parse(&source).unwrap();
-    let error = check::check_profile(&p, &editor_policy(), Profile::Uix1)
+    let policy = editor_policy();
+    let (inputs, approval) = editor_neutral(&policy);
+    let error = admission::check(&p, &policy, Profile::Uix1, &inputs, &approval)
         .err()
         .unwrap();
     assert_eq!(error.code, "REFERENCE_TYPE", "{error}");

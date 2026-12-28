@@ -123,11 +123,23 @@ fn editor_anchor_expressions_are_type_checked_locally() {
         );
     }
     let src = include_str!("../examples/uix-document-editor.wodget");
-    let policy =
+    let policy: Policy =
         serde_json::from_str(include_str!("../examples/uix-document-editor-policy.json")).unwrap();
     let p = parser::parse(src).unwrap();
-    let checked = check::check_profile(&p, &policy, Profile::Uix1).unwrap();
-    let output = web::emit(&checked);
+    let (inputs, approval) = wodget::providers::neutral::doc_markdown::admission_for_policy(
+        &policy,
+        "0000000000000000000000000000000000000000000000000000000000000000",
+    )
+    .unwrap();
+    let checked = wodget::providers::neutral::admission::check(
+        &p,
+        &policy,
+        Profile::Uix1,
+        &inputs,
+        &approval,
+    )
+    .unwrap();
+    let output = web::emit(checked.checked());
     assert!(output.files["features.json"].contains("UIX-07.editor"));
 }
 

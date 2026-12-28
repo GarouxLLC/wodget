@@ -36,7 +36,19 @@
   },
   "providers": {
     "load": { "transport": "json", "path": "/demo-api/document" },
-    "parse": { "transport": "json", "path": "/demo-api/document_parse" },
-    "export_doc": { "transport": "json", "path": "/demo-api/document_export" }
+    "parse": {
+      "transport": "neutral",
+      "configuration": {
+        "binding": "platform.doc.markdown.v1",
+        "export": "parse_document"
+      }
+    },
+    "export_doc": {
+      "transport": "neutral",
+      "configuration": {
+        "binding": "platform.doc.markdown.v1",
+        "export": "export_document"
+      }
+    }
   }
 }
