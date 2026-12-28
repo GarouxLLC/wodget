@@ -93,9 +93,22 @@ struct InteractionComparison {
     after_raw_ms: Vec<f64>,
 }
 
+const DEFAULT_LIFECYCLE_TARGET_PROFILE: &str = "web-legacy";
+
+fn canonical_lifecycle_profile(raw: &str) -> Result<&'static str, String> {
+    match raw {
+        "web-legacy" | "legacy" => Ok("web-legacy"),
+        "web-uix-1" | "uix1" => Ok("web-uix-1"),
+        other => Err(format!(
+            "unknown lifecycle-bench target profile `{other}` (expected `web-legacy` or `web-uix-1`)"
+        )),
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 struct ShellSizeComparison {
     workload: String,
+    target_profile: String,
     before_raw_bytes: u64,
     after_raw_bytes: u64,
     raw_delta_bytes: i64,
@@ -107,6 +120,7 @@ struct ShellSizeComparison {
 #[derive(Debug, Clone, Serialize)]
 struct CompilerComparison {
     workload: String,
+    target_profile: String,
     samples: usize,
     before_wall_ms: TimeStats,
     after_wall_ms: TimeStats,
@@ -121,6 +135,7 @@ struct CompilerComparison {
 #[derive(Debug, Clone, Serialize)]
 struct LifecycleBenchReport {
     chromium: String,
+    default_target_profile: String,
     before_exe: String,
     after_exe: String,
     positive_control: Option<PositiveControlReport>,
@@ -638,6 +653,28 @@ fn wait_ready(cdp: &mut SimpleCdp) -> Result<(), String> {
     Ok(())
 }
 
+fn build_cli_args(
+    rt_dir: &Path,
+    src: &Path,
+    policy: &Path,
+    out_dir: &Path,
+    root: Option<&Path>,
+    profile: &str,
+) -> Vec<String> {
+    let mut args = Vec::new();
+    if let Some(r) = root {
+        args.push("--root".to_owned());
+        args.push(r.to_string_lossy().into_owned());
+    }
+    args.push(format!("--target-profile={profile}"));
+    args.push(format!("--runtime-dir={}", rt_dir.display()));
+    args.push("compile-wasm".to_owned());
+    args.push(src.to_string_lossy().into_owned());
+    args.push(policy.to_string_lossy().into_owned());
+    args.push(out_dir.to_string_lossy().into_owned());
+    args
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compile_with_cli(
     exe: &Path,
@@ -647,22 +684,10 @@ fn compile_with_cli(
     out_dir: &Path,
     cwd: &Path,
     root: Option<&Path>,
-    profile: Option<&str>,
+    profile: &str,
 ) -> Result<(), String> {
     let _ = fs::remove_dir_all(out_dir);
-    let mut args = Vec::new();
-    if let Some(r) = root {
-        args.push("--root".to_owned());
-        args.push(r.to_string_lossy().into_owned());
-    }
-    if let Some(p) = profile {
-        args.push(format!("--target-profile={p}"));
-    }
-    args.push(format!("--runtime-dir={}", rt_dir.display()));
-    args.push("compile-wasm".to_owned());
-    args.push(src.to_string_lossy().into_owned());
-    args.push(policy.to_string_lossy().into_owned());
-    args.push(out_dir.to_string_lossy().into_owned());
+    let args = build_cli_args(rt_dir, src, policy, out_dir, root, profile);
     let run = run_measured(exe, &args, Some(cwd))?;
     if run.exit_code != 0 {
         return Err(format!(
@@ -1149,6 +1174,7 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut runs = 20usize;
     let mut compiler_runs = 15usize;
     let mut interaction_events = 50usize;
+    let mut default_target_profile = DEFAULT_LIFECYCLE_TARGET_PROFILE;
     let mut sanity_only = false;
 
     let mut i = 0;
@@ -1184,6 +1210,14 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             "--interaction-events" => {
                 i += 1;
                 interaction_events = args[i].parse()?;
+            }
+            "--target-profile" => {
+                i += 1;
+                default_target_profile = canonical_lifecycle_profile(&args[i])?;
+            }
+            arg if arg.starts_with("--target-profile=") => {
+                let raw = arg.strip_prefix("--target-profile=").unwrap_or_default();
+                default_target_profile = canonical_lifecycle_profile(raw)?;
             }
             other => return Err(format!("unknown lifecycle-bench arg: {other}").into()),
         }
@@ -1237,7 +1271,7 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             &bundles_dir.join(format!("before_sparse_{n}")),
             &repo_root,
             None,
-            None,
+            default_target_profile,
         )?;
         compile_with_cli(
             &after_exe,
@@ -1247,7 +1281,7 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             &bundles_dir.join(format!("after_sparse_{n}")),
             &repo_root,
             None,
-            None,
+            default_target_profile,
         )?;
         sparse_wls.insert(n, wl);
     }
@@ -1261,7 +1295,7 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         &bundles_dir.join("before_inter_3a"),
         &repo_root,
         None,
-        None,
+        default_target_profile,
     )?;
     compile_with_cli(
         &after_exe,
@@ -1271,7 +1305,7 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         &bundles_dir.join("after_inter_3a"),
         &repo_root,
         None,
-        None,
+        default_target_profile,
     )?;
 
     // 1. Pre-fix positive control (skipped in --sanity-only mode when comparing against 14faacd)
@@ -1391,7 +1425,7 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             repo_root.join("examples/crm-board/app.wodget"),
             repo_root.join("examples/crm-board/policy.json"),
             None,
-            None,
+            Some(default_target_profile),
         ),
         (
             "plan-review",
@@ -1402,6 +1436,7 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         ),
     ];
     for (id, src, pol, root_opt, prof_opt) in &example_apps {
+        let prof = prof_opt.unwrap_or(default_target_profile);
         compile_with_cli(
             &before_exe,
             &rt_dir,
@@ -1410,7 +1445,7 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             &bundles_dir.join(format!("before_{id}")),
             &repo_root,
             *root_opt,
-            *prof_opt,
+            prof,
         )?;
         compile_with_cli(
             &after_exe,
@@ -1420,32 +1455,37 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             &bundles_dir.join(format!("after_{id}")),
             &repo_root,
             *root_opt,
-            *prof_opt,
+            prof,
         )?;
     }
-    for (label, b_dir, a_dir) in [
+    for (label, prof, b_dir, a_dir) in [
         (
             "sweep_sparse_64a",
+            default_target_profile,
             bundles_dir.join("before_sparse_64"),
             bundles_dir.join("after_sparse_64"),
         ),
         (
             "browser_interactive_3a",
+            default_target_profile,
             bundles_dir.join("before_inter_3a"),
             bundles_dir.join("after_inter_3a"),
         ),
         (
             "ui-controls",
+            "web-uix-1",
             bundles_dir.join("before_ui-controls"),
             bundles_dir.join("after_ui-controls"),
         ),
         (
             "crm-board",
+            default_target_profile,
             bundles_dir.join("before_crm-board"),
             bundles_dir.join("after_crm-board"),
         ),
         (
             "plan-review",
+            "web-uix-1",
             bundles_dir.join("before_plan-review"),
             bundles_dir.join("after_plan-review"),
         ),
@@ -1456,6 +1496,7 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         let a_gz = gzip_bytes(&a_bytes).len() as u64;
         shell_sizes.push(ShellSizeComparison {
             workload: label.to_owned(),
+            target_profile: prof.to_owned(),
             before_raw_bytes: b_bytes.len() as u64,
             after_raw_bytes: a_bytes.len() as u64,
             raw_delta_bytes: a_bytes.len() as i64 - b_bytes.len() as i64,
@@ -1495,20 +1536,8 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 let da = bundles_dir.join(format!("cmp_a_{label}"));
                 let _ = fs::remove_dir_all(&db);
                 let _ = fs::remove_dir_all(&da);
-                let ab = vec![
-                    "compile-wasm".to_owned(),
-                    format!("--runtime-dir={}", rt_dir.display()),
-                    src.to_string_lossy().into_owned(),
-                    pol.to_string_lossy().into_owned(),
-                    db.to_string_lossy().into_owned(),
-                ];
-                let aa = vec![
-                    "compile-wasm".to_owned(),
-                    format!("--runtime-dir={}", rt_dir.display()),
-                    src.to_string_lossy().into_owned(),
-                    pol.to_string_lossy().into_owned(),
-                    da.to_string_lossy().into_owned(),
-                ];
+                let ab = build_cli_args(&rt_dir, &src, &pol, &db, None, default_target_profile);
+                let aa = build_cli_args(&rt_dir, &src, &pol, &da, None, default_target_profile);
                 let (rb, ra) = if it % 2 == 0 {
                     (
                         run_measured(&before_exe, &ab, Some(&repo_root))?,
@@ -1537,6 +1566,7 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             let am = summarize_memory(&arss, &apf);
             compiler.push(CompilerComparison {
                 workload: label.to_owned(),
+                target_profile: default_target_profile.to_owned(),
                 samples: compiler_runs,
                 wall_median_delta_pct: round3(pct_delta(aw.median_ms, bw.median_ms)),
                 rss_median_delta_pct: round3(pct_delta(
@@ -1555,6 +1585,7 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 
     let report = LifecycleBenchReport {
         chromium: chrome_ver,
+        default_target_profile: default_target_profile.to_owned(),
         before_exe: before_exe.display().to_string(),
         after_exe: after_exe.display().to_string(),
         positive_control,
@@ -1595,6 +1626,36 @@ mod tests {
                 && !timed_slice.contains("writerCountEl.textContent"),
             "state/DOM validation must execute strictly outside the timed interval"
         );
+    }
+
+    #[test]
+    fn lifecycle_cli_args_always_include_explicit_target_profile() {
+        let args_legacy = build_cli_args(
+            Path::new("rt"),
+            Path::new("app.wodget"),
+            Path::new("policy.json"),
+            Path::new("out"),
+            None,
+            "web-legacy",
+        );
+        assert!(
+            args_legacy
+                .iter()
+                .any(|a| a == "--target-profile=web-legacy")
+        );
+
+        let args_uix = build_cli_args(
+            Path::new("rt"),
+            Path::new("app.wodget"),
+            Path::new("policy.json"),
+            Path::new("out"),
+            Some(Path::new(".")),
+            "web-uix-1",
+        );
+        assert!(args_uix.iter().any(|a| a == "--target-profile=web-uix-1"));
+        assert_eq!(canonical_lifecycle_profile("legacy"), Ok("web-legacy"));
+        assert_eq!(canonical_lifecycle_profile("uix1"), Ok("web-uix-1"));
+        assert!(canonical_lifecycle_profile("bogus").is_err());
     }
 
     #[test]

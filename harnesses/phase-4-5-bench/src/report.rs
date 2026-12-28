@@ -536,6 +536,62 @@ fn push_duplicate(
     );
 }
 
+fn check_target_profile_match(
+    checks: &mut Vec<GateCheck>,
+    area: &str,
+    workload: &str,
+    comparison: &str,
+    mode: &str,
+    base_profile: Option<&str>,
+    cand_profile: Option<&str>,
+) {
+    match (base_profile, cand_profile) {
+        (None, None) => {}
+        (Some(bp), Some(cp)) if bp == cp => {
+            push_check(
+                checks,
+                area,
+                workload,
+                comparison,
+                mode,
+                "target_profile_match",
+                1.0,
+                1.0,
+                0.0,
+                "matched",
+                1,
+                1,
+                1,
+                GateStatus::Pass,
+                format!("matched target_profile `{bp}`"),
+            );
+        }
+        (bp, cp) => {
+            push_check(
+                checks,
+                area,
+                workload,
+                comparison,
+                mode,
+                "target_profile_match",
+                1.0,
+                0.0,
+                -100.0,
+                "matched",
+                usize::from(bp.is_some()),
+                usize::from(cp.is_some()),
+                1,
+                GateStatus::Breach,
+                format!(
+                    "target_profile mismatch: baseline={} vs candidate={}",
+                    bp.unwrap_or("<missing>"),
+                    cp.unwrap_or("<missing>")
+                ),
+            );
+        }
+    }
+}
+
 fn recomputed_sample_count(obj: &Value) -> usize {
     match recompute_time_stats(obj) {
         RecomputedStat::Ok { samples, .. } => samples,
@@ -623,6 +679,15 @@ pub fn evaluate_campaign_json(root: &Value) -> BreachReport {
                     );
                     continue;
                 }
+                check_target_profile_match(
+                    &mut checks,
+                    "compiler",
+                    &label,
+                    comp,
+                    ckey,
+                    app[bkey]["target_profile"].as_str(),
+                    app[ckey]["target_profile"].as_str(),
+                );
                 check_time_stat_upper(
                     &mut checks,
                     "compiler",
@@ -734,6 +799,15 @@ pub fn evaluate_campaign_json(root: &Value) -> BreachReport {
                 cn,
                 MIN_MEDIAN_SAMPLES,
             );
+            check_target_profile_match(
+                &mut checks,
+                "compiler_scaling",
+                &wid,
+                "iso_vs_iso",
+                "cand_iso",
+                sc["base_iso"]["target_profile"].as_str(),
+                sc["cand_iso"]["target_profile"].as_str(),
+            );
             check_time_stat_upper(
                 &mut checks,
                 "compiler_scaling",
@@ -775,6 +849,22 @@ pub fn evaluate_campaign_json(root: &Value) -> BreachReport {
                 wid,
                 "all",
                 format!("required compiler_scaling workload `{wid}` is missing"),
+            );
+        }
+    }
+
+    // 2b. Direct CLI comparison target-profile parity (when recorded)
+    if let Some(cli_entries) = root.get("compiler_cli_direct").and_then(|v| v.as_array()) {
+        for entry in cli_entries {
+            let app = entry["app"].as_str().unwrap_or("unknown");
+            check_target_profile_match(
+                &mut checks,
+                "compiler_cli_direct",
+                app,
+                "cli_direct",
+                "cand_default_iso",
+                entry["base_target_profile"].as_str(),
+                entry["cand_target_profile"].as_str(),
             );
         }
     }
@@ -1594,5 +1684,66 @@ mod tests {
             checks: vec![],
         };
         assert_eq!(pending.exit_code(), 3);
+    }
+
+    #[test]
+    fn target_profile_mismatch_is_flagged_as_breach() {
+        let sample = json!({
+            "compiler_apps": [
+                {
+                    "workload_id": "crm",
+                    "embed": false,
+                    "base_shared": { "target_profile": "web-legacy", "wall_time": mk_ts(100, 10.0), "memory": { "peak_working_set_median_bytes": 100 }, "bundle_size": { "total_with_runtime_gzip_bytes": 1000 } },
+                    "base_iso": { "target_profile": "web-legacy", "wall_time": mk_ts(100, 10.0), "memory": { "peak_working_set_median_bytes": 100 }, "bundle_size": { "total_with_runtime_gzip_bytes": 1000 } },
+                    "cand_shared": { "target_profile": "web-legacy", "wall_time": mk_ts(100, 10.0), "memory": { "peak_working_set_median_bytes": 100 }, "bundle_size": { "total_with_runtime_gzip_bytes": 1000 } },
+                    "cand_iso": { "target_profile": "web-uix-1", "has_aggregate_wir": false, "wall_time": mk_ts(100, 10.0), "memory": { "peak_working_set_median_bytes": 100 }, "bundle_size": { "total_with_runtime_gzip_bytes": 1000 } }
+                }
+            ],
+            "compiler_cli_direct": [
+                {
+                    "app": "crm-board",
+                    "base_target_profile": "web-legacy",
+                    "cand_target_profile": "web-uix-1"
+                },
+                {
+                    "app": "crm",
+                    "base_target_profile": "web-legacy",
+                    "cand_target_profile": "web-legacy"
+                }
+            ]
+        });
+        let rep = evaluate_campaign_json(&sample);
+        assert!(
+            rep.checks.iter().any(|c| c.area == "compiler"
+                && c.workload == "crm"
+                && c.comparison == "iso_vs_iso"
+                && c.metric == "target_profile_match"
+                && c.status == GateStatus::Breach
+                && c.detail.contains("web-legacy")
+                && c.detail.contains("web-uix-1")),
+            "mismatched compiler_apps target_profile must breach"
+        );
+        assert!(
+            rep.checks.iter().any(|c| c.area == "compiler"
+                && c.workload == "crm"
+                && c.comparison == "shared_vs_shared"
+                && c.metric == "target_profile_match"
+                && c.status == GateStatus::Pass),
+            "matched compiler_apps target_profile must pass"
+        );
+        assert!(
+            rep.checks.iter().any(|c| c.area == "compiler_cli_direct"
+                && c.workload == "crm-board"
+                && c.metric == "target_profile_match"
+                && c.status == GateStatus::Breach),
+            "mismatched CLI direct target_profile must breach"
+        );
+        assert!(
+            rep.checks.iter().any(|c| c.area == "compiler_cli_direct"
+                && c.workload == "crm"
+                && c.metric == "target_profile_match"
+                && c.status == GateStatus::Pass),
+            "matched CLI direct target_profile must pass"
+        );
     }
 }

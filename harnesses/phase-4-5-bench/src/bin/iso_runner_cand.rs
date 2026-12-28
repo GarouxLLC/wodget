@@ -49,6 +49,7 @@ use wodget_ssr::{
 #[derive(Serialize)]
 struct CompilePhaseResult {
     revision: String,
+    target_profile: String,
     per_actor_isolation: bool,
     embed: bool,
     enable_ssr: bool,
@@ -73,6 +74,8 @@ struct CompilePhaseResult {
 #[derive(Serialize)]
 struct SsrBenchResult {
     mode: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target_profile: Option<String>,
     per_actor_isolation: bool,
     iters: usize,
     warmup: usize,
@@ -100,6 +103,7 @@ struct StrictSsrBenchResult {
 #[derive(Serialize)]
 struct PublishModeStats {
     mode: String,
+    target_profile: String,
     iters: usize,
     attach_validate_samples_ms: Vec<f64>,
     write_samples_ms: Vec<f64>,
@@ -135,9 +139,20 @@ fn elapsed_us(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1_000_000.0
 }
 
+fn profile_name(profile: Profile) -> &'static str {
+    match profile {
+        Profile::Legacy => "web-legacy",
+        Profile::Uix1 => "web-uix-1",
+    }
+}
+
 fn parse_profile(s: Option<&str>) -> Result<Profile, String> {
     match s {
-        None | Some("web-legacy") | Some("legacy") => Ok(Profile::Legacy),
+        None => Err(
+            "missing required --target-profile=<web-legacy|web-uix-1> flag (no implicit fallback)"
+                .to_owned(),
+        ),
+        Some("web-legacy") | Some("legacy") => Ok(Profile::Legacy),
         Some("web-uix-1") | Some("uix1") => Ok(Profile::Uix1),
         Some(other) => Err(format!("unknown profile: {other}")),
     }
@@ -323,6 +338,7 @@ fn cmd_compile_iso(args: &[String]) -> Result<(), String> {
 
     let res = CompilePhaseResult {
         revision: "candidate".to_owned(),
+        target_profile: profile_name(profile).to_owned(),
         per_actor_isolation,
         embed,
         enable_ssr,
@@ -424,6 +440,7 @@ fn cmd_ssr_bench(args: &[String]) -> Result<(), String> {
         } else {
             "stream".to_owned()
         },
+        target_profile: None,
         per_actor_isolation: per_actor,
         iters,
         warmup,
@@ -622,13 +639,17 @@ fn build_fanout_source(readers: usize) -> (String, String) {
 
 fn cmd_ssr_fanout(args: &[String]) -> Result<(), String> {
     if args.len() < 4 {
-        return Err("usage: ssr-fanout <readers> <payload_bytes> <iters> <warmup> [--shared-instance|--per-actor-isolation]".to_owned());
+        return Err("usage: ssr-fanout <readers> <payload_bytes> <iters> <warmup> --target-profile=<web-legacy|web-uix-1> [--shared-instance|--per-actor-isolation]".to_owned());
     }
     let readers: usize = args[0].parse().map_err(|e| format!("readers: {e}"))?;
     let payload_bytes: usize = args[1].parse().map_err(|e| format!("payload_bytes: {e}"))?;
     let iters: usize = args[2].parse().map_err(|e| format!("iters: {e}"))?;
     let warmup: usize = args[3].parse().map_err(|e| format!("warmup: {e}"))?;
     let per_actor = !args.iter().any(|a| a == "--shared-instance");
+    let profile_str = args
+        .iter()
+        .find_map(|a| a.strip_prefix("--target-profile="));
+    let profile = parse_profile(profile_str)?;
 
     let (src, pol_str) = build_fanout_source(readers);
     let policy = Policy::from_json(&pol_str).map_err(|e| format!("policy: {e}"))?;
@@ -637,7 +658,7 @@ fn cmd_ssr_fanout(args: &[String]) -> Result<(), String> {
         enable_ssr: true,
         ..Default::default()
     };
-    let mut bundle = wodget::wasm::compile_wasm(&src, &policy, Profile::Legacy, &opts)
+    let mut bundle = wodget::wasm::compile_wasm(&src, &policy, profile, &opts)
         .map_err(|e| format!("compile: {e}"))?;
     let invoke_stmt = Stmt::Invoke {
         capability: "set_blob".to_owned(),
@@ -739,6 +760,7 @@ fn cmd_ssr_fanout(args: &[String]) -> Result<(), String> {
     let _ = fs::remove_dir_all(&tmp);
     let res = SsrBenchResult {
         mode: format!("fanout_r{readers}_b{payload_bytes}"),
+        target_profile: Some(profile_name(profile).to_owned()),
         per_actor_isolation: per_actor,
         iters,
         warmup,
@@ -753,16 +775,28 @@ fn cmd_ssr_fanout(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_publish_bench(args: &[String]) -> Result<(), String> {
-    if args.len() < 5 {
+    let mut profile_str: Option<&str> = None;
+    let mut pos = Vec::new();
+    for a in args {
+        if let Some(v) = a.strip_prefix("--target-profile=") {
+            profile_str = Some(v);
+        } else {
+            pos.push(a);
+        }
+    }
+    if pos.len() < 5 {
         return Err(
-            "usage: publish-bench <source> <policy> <runtime_dir> <out_dir> <iters>".to_owned(),
+            "usage: publish-bench --target-profile=<web-legacy|web-uix-1> <source> <policy> <runtime_dir> <out_dir> <iters>"
+                .to_owned(),
         );
     }
-    let source = PathBuf::from(&args[0]);
-    let policy_path = PathBuf::from(&args[1]);
-    let runtime_dir = PathBuf::from(&args[2]);
-    let out_dir = PathBuf::from(&args[3]);
-    let iters: usize = args[4].parse().map_err(|e| format!("iters: {e}"))?;
+    let profile = parse_profile(profile_str)?;
+    let profile_label = profile_name(profile).to_owned();
+    let source = PathBuf::from(pos[0]);
+    let policy_path = PathBuf::from(pos[1]);
+    let runtime_dir = PathBuf::from(pos[2]);
+    let out_dir = PathBuf::from(pos[3]);
+    let iters: usize = pos[4].parse().map_err(|e| format!("iters: {e}"))?;
 
     let policy_text = fs::read_to_string(&policy_path).map_err(|e| e.to_string())?;
     let policy = Policy::from_json(&policy_text).map_err(|e| format!("{e}"))?;
@@ -770,7 +804,7 @@ fn cmd_publish_bench(args: &[String]) -> Result<(), String> {
 
     let compile_one = |src: &str| -> Result<(wodget::wasm::WasmBundle, f64), String> {
         let opts = WasmEmitOptions::default();
-        let mut bundle = wodget::wasm::compile_wasm(src, &policy, Profile::Legacy, &opts)
+        let mut bundle = wodget::wasm::compile_wasm(src, &policy, profile, &opts)
             .map_err(|e| format!("compile: {e}"))?;
         let t_att = Instant::now();
         bundle
@@ -817,6 +851,7 @@ fn cmd_publish_bench(args: &[String]) -> Result<(), String> {
         let st = read_generation_state(&out_dir).ok().flatten();
         results.push(PublishModeStats {
             mode: "clean".to_owned(),
+            target_profile: profile_label.clone(),
             iters,
             attach_validate_samples_ms: att_s,
             write_samples_ms: wr_s,
@@ -864,6 +899,7 @@ fn cmd_publish_bench(args: &[String]) -> Result<(), String> {
         let st = read_generation_state(&out_dir).ok().flatten();
         results.push(PublishModeStats {
             mode: "unchanged".to_owned(),
+            target_profile: profile_label.clone(),
             iters,
             attach_validate_samples_ms: att_s,
             write_samples_ms: wr_s,
@@ -926,6 +962,7 @@ fn cmd_publish_bench(args: &[String]) -> Result<(), String> {
         let st = read_generation_state(&out_dir).ok().flatten();
         results.push(PublishModeStats {
             mode: "incremental".to_owned(),
+            target_profile: profile_label.clone(),
             iters,
             attach_validate_samples_ms: att_s,
             write_samples_ms: wr_s,
@@ -1030,6 +1067,7 @@ fn cmd_publish_bench(args: &[String]) -> Result<(), String> {
         let st = read_generation_state(&out_dir).ok().flatten();
         results.push(PublishModeStats {
             mode: "concurrent-reader".to_owned(),
+            target_profile: profile_label.clone(),
             iters,
             attach_validate_samples_ms: att_s,
             write_samples_ms: wr_s,
@@ -1322,5 +1360,26 @@ fn main() {
     if let Err(e) = res {
         eprintln!("error: {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_profile_requires_explicit_selection_and_rejects_omission() {
+        let err = parse_profile(None).expect_err("omitting --target-profile must fail");
+        assert!(err.contains("missing required --target-profile"));
+
+        assert_eq!(parse_profile(Some("web-legacy")), Ok(Profile::Legacy));
+        assert_eq!(parse_profile(Some("legacy")), Ok(Profile::Legacy));
+        assert_eq!(parse_profile(Some("web-uix-1")), Ok(Profile::Uix1));
+        assert_eq!(parse_profile(Some("uix1")), Ok(Profile::Uix1));
+        assert_eq!(profile_name(Profile::Legacy), "web-legacy");
+        assert_eq!(profile_name(Profile::Uix1), "web-uix-1");
+
+        let bad = parse_profile(Some("web-v9")).expect_err("unknown profile must fail");
+        assert!(bad.contains("unknown profile"));
     }
 }

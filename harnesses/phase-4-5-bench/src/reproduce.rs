@@ -32,10 +32,22 @@ pub struct BuildSideManifest {
     pub artifacts: Vec<BuiltArtifactRecord>,
 }
 
+fn default_matched_comparison_profile() -> String {
+    "web-legacy".to_owned()
+}
+
+fn default_production_default_profile() -> String {
+    "web-uix-1".to_owned()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReproBuildManifest {
     pub rustc: String,
     pub cargo: String,
+    #[serde(default = "default_matched_comparison_profile")]
+    pub matched_comparison_profile: String,
+    #[serde(default = "default_production_default_profile")]
+    pub production_default_profile: String,
     pub baseline: BuildSideManifest,
     pub candidate: BuildSideManifest,
     pub broker_declared_page_delta: Option<i64>,
@@ -465,6 +477,8 @@ pub fn cmd_build_artifacts(
     let manifest = ReproBuildManifest {
         rustc: capture("rustc", &["--version"]),
         cargo: capture("cargo", &["--version"]),
+        matched_comparison_profile: default_matched_comparison_profile(),
+        production_default_profile: default_production_default_profile(),
         broker_declared_page_delta: page_delta("fetch_broker_wasm.wasm"),
         actor_core_declared_page_delta: page_delta("actor_wasm_runtime_core.wasm"),
         actor_full_declared_page_delta: page_delta("actor_wasm_runtime.wasm"),
