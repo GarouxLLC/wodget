@@ -107,85 +107,27 @@ impl HtmlWriter {
     }
 }
 
-/// Closed HTML5 void element table (no closing tag, no children).
+/// Closed HTML5 void element table (no closing tag, no children), shared from `wodget-dom-vocab`.
 pub fn is_void_element(tag: &str) -> bool {
-    const VOID_TAGS: [&str; 13] = [
-        "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source",
-        "track", "wbr",
-    ];
-    VOID_TAGS.iter().any(|t| tag.eq_ignore_ascii_case(t))
+    wodget_dom_vocab::is_html_void_element(tag)
 }
 
-const MAX_SSR_TAG_LEN: usize = 64;
-const MAX_SSR_ATTR_LEN: usize = 128;
-
-/// Validates an HTML/SVG element tag name against strict ASCII grammar and
-/// rejects dangerous/raw-text HTML tags fail-closed.
+/// Validates an HTML/SVG element tag name against the shared closed DOM vocabulary.
 pub fn is_valid_ssr_tag(tag: &str) -> bool {
-    let bytes = tag.as_bytes();
-    if bytes.is_empty() || bytes.len() > MAX_SSR_TAG_LEN {
-        return false;
-    }
-    if !bytes[0].is_ascii_alphabetic() {
-        return false;
-    }
-    if !bytes[1..]
-        .iter()
-        .all(|b| b.is_ascii_alphanumeric() || *b == b':' || *b == b'-')
-    {
-        return false;
-    }
-    const FORBIDDEN_TAGS: [&str; 15] = [
-        "script",
-        "style",
-        "iframe",
-        "xmp",
-        "noembed",
-        "noframes",
-        "noscript",
-        "title",
-        "object",
-        "embed",
-        "base",
-        "meta",
-        "link",
-        "plaintext",
-        "template",
-    ];
-    !FORBIDDEN_TAGS.iter().any(|t| tag.eq_ignore_ascii_case(t))
+    wodget_dom_vocab::is_allowed_tag_any_ns(tag)
 }
 
 /// Returns true for reserved host/framework `data-*` attributes that actor
 /// templates must not inject into SSR HTML. The controlled `data-wodget-cid`
 /// attribute is emitted separately from `control_id`.
 fn is_reserved_ssr_attr(name: &str) -> bool {
-    name.eq_ignore_ascii_case("data-wodget")
-        || (name.len() >= 12 && name.as_bytes()[..12].eq_ignore_ascii_case(b"data-wodget-"))
-        || name.eq_ignore_ascii_case("data-actor-root")
-        || name.eq_ignore_ascii_case("data-compartment")
-        || name.eq_ignore_ascii_case("data-ifc-actor")
+    wodget_dom_vocab::is_reserved_wodget_attr(name)
 }
 
 /// Validates an HTML/SVG attribute name against strict ASCII grammar and
 /// rejects inline `on*` event handler attributes fail-closed.
 pub fn is_valid_ssr_attr_name(name: &str) -> bool {
-    let bytes = name.as_bytes();
-    if bytes.is_empty() || bytes.len() > MAX_SSR_ATTR_LEN {
-        return false;
-    }
-    if !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_' || bytes[0] == b':') {
-        return false;
-    }
-    if !bytes[1..]
-        .iter()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'_' | b'.' | b':' | b'-'))
-    {
-        return false;
-    }
-    if bytes.len() >= 2 && bytes[..2].eq_ignore_ascii_case(b"on") {
-        return false;
-    }
-    true
+    wodget_dom_vocab::is_valid_attr_name(name)
 }
 
 /// Escapes text for HTML5 text nodes (`&`, `<`, `>`).
@@ -664,7 +606,7 @@ fn write_node(
             children,
             ..
         } => {
-            if !is_valid_ssr_tag(tag) {
+            if !wodget_dom_vocab::is_allowed_tag(tag, *is_svg) {
                 return Err("SSR_INVALID_TAG".to_owned());
             }
             *leading_pre_newline = false;
@@ -751,6 +693,9 @@ fn write_node(
                             w.write_attr("src", &resolved);
                         }
                     } else {
+                        if !wodget_dom_vocab::is_safe_url_value(value) {
+                            return Err("SSR_INVALID_ATTR".to_owned());
+                        }
                         w.write_attr("src", value);
                     }
                     continue;
@@ -772,6 +717,17 @@ fn write_node(
                         w.write_attr("href", formatted);
                         continue;
                     }
+                }
+                if wodget_dom_vocab::validate_attr(
+                    tag,
+                    *is_svg,
+                    name,
+                    value,
+                    wodget_dom_vocab::AttrContext::SsrSerialize,
+                )
+                .is_err()
+                {
+                    return Err("SSR_INVALID_ATTR".to_owned());
                 }
                 w.write_attr(name, value);
             }

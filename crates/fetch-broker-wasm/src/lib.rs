@@ -11,11 +11,16 @@ use std::sync::Mutex;
 #[forbid(unsafe_code)]
 pub mod broker;
 #[forbid(unsafe_code)]
+pub mod dom_broker;
+#[forbid(unsafe_code)]
+pub mod hydration;
+#[forbid(unsafe_code)]
 pub mod unified;
 #[forbid(unsafe_code)]
 pub mod wire;
 
 pub use broker::Broker;
+pub use dom_broker::{DOM_VOCAB_ABI_VERSION, WFRM_BROKER_ABI_VERSION};
 pub use unified::{
     RouteStoreWriteBatchInput, RouteStoreWriteBatchItem, RouteStoreWriteBatchOutput,
     RoutedStoreWriteEntry, decode_route_store_write_batch_output,
@@ -45,6 +50,18 @@ pub extern "C" fn broker_abi_version() -> u32 {
     wire::ABI_VERSION
 }
 
+/// Returns the versioned ABI identifier for the shared closed DOM vocabulary.
+#[unsafe(no_mangle)]
+pub extern "C" fn broker_dom_vocab_abi_version() -> u32 {
+    dom_broker::DOM_VOCAB_ABI_VERSION
+}
+
+/// Returns the versioned ABI identifier for the stateful per-frame `WFRM` patch broker & adopt ABI.
+#[unsafe(no_mangle)]
+pub extern "C" fn broker_wfrm_abi_version() -> u32 {
+    dom_broker::WFRM_BROKER_ABI_VERSION
+}
+
 /// Ensures the broker's linear-memory input buffer holds at least `len` bytes
 /// (capped at `MAX_INPUT_BYTES` = 1 MiB) and returns its pointer, or `0` on failure.
 ///
@@ -72,6 +89,20 @@ pub extern "C" fn broker_neutral_input_ptr(len: u32) -> usize {
         return 0;
     };
     with_broker(0, |broker| match broker.reserve_neutral_input(len) {
+        Some(ptr) => ptr as usize,
+        None => 0,
+    })
+}
+
+/// Ensures the broker's linear-memory input buffer holds at least `len` bytes
+/// for `broker_validate_frame` / `broker_adopt_subtree` (capped at `MAX_WFRM_BYTES` = 16 MiB)
+/// and returns its pointer, or `0` on failure.
+#[unsafe(no_mangle)]
+pub extern "C" fn broker_wfrm_input_ptr(len: u32) -> usize {
+    let Ok(len) = usize::try_from(len) else {
+        return 0;
+    };
+    with_broker(0, |broker| match broker.reserve_wfrm_input(len) {
         Some(ptr) => ptr as usize,
         None => 0,
     })
@@ -360,5 +391,124 @@ pub extern "C" fn broker_route_invalidation(len: u32) -> i32 {
     };
     with_broker(wire::ERR_REENTRANT, |broker| {
         broker.route_invalidation_from_input(len)
+    })
+}
+
+/// Initializes the stateful DOM slot table & ownership tracker inside broker linear memory
+/// using `actor_broker_checked::surfaces::validate_slot_table`.
+/// Returns `1` when valid, `0` when rejected (clearing state fail-closed), or `< 0` on wire error.
+#[unsafe(no_mangle)]
+pub extern "C" fn broker_init_dom_slots(len: u32) -> i32 {
+    let Ok(len) = usize::try_from(len) else {
+        return wire::ERR_BAD_INPUT_LEN;
+    };
+    with_broker(wire::ERR_REENTRANT, |broker| {
+        broker.init_dom_slots_from_input(len)
+    })
+}
+
+/// Clears all tracked DOM nodes and opaque hosts owned by `actor_idx` (e.g. during fallback reset).
+/// Returns `1` on success or `< 0` on uninitialized/out-of-range actor.
+#[unsafe(no_mangle)]
+pub extern "C" fn broker_reset_actor_dom(actor_idx: u32) -> i32 {
+    with_broker(wire::ERR_REENTRANT, |broker| {
+        broker.reset_actor_dom(actor_idx)
+    })
+}
+
+/// Atomically validates one complete `WFRM` frame in `input[..len]` emitted by `actor_idx`
+/// against `wodget-dom-vocab`, `AI-03` ownership, reserved `data-wodget*` blocking, and
+/// opaque `OP_SYNC_HOST` container protection. Mutates zero ownership state on failure.
+/// Returns `1` when admitted, or a distinct negative status code on violation.
+#[unsafe(no_mangle)]
+pub extern "C" fn broker_validate_frame(actor_idx: u32, len: u32) -> i32 {
+    let Ok(len) = usize::try_from(len) else {
+        return wire::ERR_BAD_INPUT_LEN;
+    };
+    with_broker(wire::ERR_REENTRANT, |broker| {
+        broker.validate_frame_from_input(actor_idx, len)
+    })
+}
+
+/// Atomically validates an SSR walked slot subtree in `input[..len]` for `actor_idx`
+/// against `wodget-dom-vocab`, slot ownership, and decoy-slot rules, committing `NodeOwnership`
+/// ONLY if the entire subtree passes. Mutates zero state on failure.
+/// Returns `1` when admitted, or a distinct negative status code on violation.
+#[unsafe(no_mangle)]
+pub extern "C" fn broker_adopt_subtree(actor_idx: u32, len: u32) -> i32 {
+    let Ok(len) = usize::try_from(len) else {
+        return wire::ERR_BAD_INPUT_LEN;
+    };
+    with_broker(wire::ERR_REENTRANT, |broker| {
+        broker.adopt_subtree_from_input(actor_idx, len)
+    })
+}
+
+/// Starts a new `HydrationGate` mount (`Uninitialized -> Hydrating`) for `actor_count` actors.
+/// Returns `1` on success or `< 0` on invalid state/count.
+#[unsafe(no_mangle)]
+pub extern "C" fn broker_hydration_begin(actor_count: u32) -> i32 {
+    let Ok(actor_count) = usize::try_from(actor_count) else {
+        return wire::ERR_BAD_INPUT_LEN;
+    };
+    with_broker(wire::ERR_REENTRANT, |broker| {
+        broker.hydration_begin(actor_count)
+    })
+}
+
+/// Marks `actor_idx` bound/adopted in `HydrationGate`; automatically transitions
+/// `Hydrating -> AwaitingConfirm` once every actor `0..actor_count` is bound.
+/// Returns `1` on success or `< 0` on invalid state/actor.
+#[unsafe(no_mangle)]
+pub extern "C" fn broker_hydration_mark_actor_bound(actor_idx: u32) -> i32 {
+    let Ok(actor_idx) = usize::try_from(actor_idx) else {
+        return wire::ERR_BAD_INPUT_LEN;
+    };
+    with_broker(wire::ERR_REENTRANT, |broker| {
+        broker.hydration_mark_actor_bound(actor_idx)
+    })
+}
+
+/// Finalizes `HydrationGate` confirmation (`approved`: `1 = true`, `0 = false`).
+/// Transitions `AwaitingConfirm -> Live` when `approved == 1`, or fails closed into `Failed`.
+/// Returns `1` if now `Live`, `0` if cleanly rejected (`approved == 0`), or `< 0` on error.
+#[unsafe(no_mangle)]
+pub extern "C" fn broker_hydration_confirm(approved: u32) -> i32 {
+    let approved_bool = match approved {
+        0 => false,
+        1 => true,
+        _ => return wire::ERR_INVALID_TAG,
+    };
+    with_broker(wire::ERR_REENTRANT, |broker| {
+        broker.hydration_confirm(approved_bool)
+    })
+}
+
+/// Returns `1` iff `HydrationGate` is in `Live`, otherwise `0`.
+#[unsafe(no_mangle)]
+pub extern "C" fn broker_hydration_is_live() -> i32 {
+    with_broker(0, |broker| broker.hydration_is_live())
+}
+
+/// Returns the current `HydrationGate` state code (`0=Uninitialized, 1=Hydrating,
+/// 2=AwaitingConfirm, 3=Live, 4=Failed`).
+#[unsafe(no_mangle)]
+pub extern "C" fn broker_hydration_state() -> u32 {
+    with_broker(hydration::HYDRATION_STATE_FAILED, |broker| {
+        broker.hydration_state()
+    })
+}
+
+/// Dedicated broker-mediated SSR replay admission for `data-wodget-replay` deliveries
+/// (`ok`/`tagged`/`error` query responses and `store_update` entries) in `input[..len]`.
+/// Enforces `Hydrating` state, `FM-08` query-only rules, actor grants, `check_data`,
+/// and `AI-05`/`AI-06` store-read grants. Returns `1` if admitted, or `< 0` on violation.
+#[unsafe(no_mangle)]
+pub extern "C" fn broker_admit_replay_entry(actor_idx: u32, len: u32) -> i32 {
+    let Ok(len) = usize::try_from(len) else {
+        return wire::ERR_BAD_INPUT_LEN;
+    };
+    with_broker(wire::ERR_REENTRANT, |broker| {
+        broker.admit_replay_entry_from_input(actor_idx, len)
     })
 }

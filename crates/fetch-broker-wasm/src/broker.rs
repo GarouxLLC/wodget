@@ -9,6 +9,8 @@ use fetch_boundary_checked::{
 };
 
 use crate::{
+    dom_broker::{self, DomBrokerState},
+    hydration::{self, HydrationGate},
     unified,
     wire::{self, ERR_BAD_INPUT_LEN, ERR_LIMIT_EXCEEDED, ERR_UNINITIALIZED, MAX_INPUT_BYTES},
 };
@@ -34,6 +36,8 @@ struct RelaySession {
 pub struct Broker {
     session: Option<Session>,
     relay_session: Option<RelaySession>,
+    dom_state: Option<DomBrokerState>,
+    hydration_gate: HydrationGate,
     input: Vec<u8>,
     output: Vec<u8>,
 }
@@ -43,9 +47,25 @@ impl Broker {
         Self {
             session: None,
             relay_session: None,
+            dom_state: None,
+            hydration_gate: HydrationGate::new(),
             input: Vec::new(),
             output: Vec::new(),
         }
+    }
+
+    pub fn dom_state(&self) -> Option<&DomBrokerState> {
+        self.dom_state.as_ref()
+    }
+
+    pub fn reserve_wfrm_input(&mut self, len: usize) -> Option<*mut u8> {
+        if len > dom_broker::MAX_WFRM_BYTES {
+            return None;
+        }
+        if self.input.len() < len {
+            self.input.resize(len, 0);
+        }
+        Some(self.input.as_mut_ptr())
     }
 
     pub fn reserve_input(&mut self, len: usize) -> Option<*mut u8> {
@@ -87,6 +107,8 @@ impl Broker {
     pub fn reset(&mut self) -> i32 {
         self.output.clear();
         self.relay_session = None;
+        self.dom_state = None;
+        self.hydration_gate.reset();
         let Some(session) = self.session.as_mut() else {
             return ERR_UNINITIALIZED;
         };
@@ -103,6 +125,8 @@ impl Broker {
     pub fn init_bytes_with_mode(&mut self, bytes: &[u8], query_only: bool) -> i32 {
         self.output.clear();
         self.relay_session = None;
+        self.dom_state = None;
+        self.hydration_gate.reset();
         let config = match wire::decode_init(bytes) {
             Ok(c) => c,
             Err(code) => return code,
@@ -184,6 +208,8 @@ impl Broker {
         }
         if disposed {
             self.relay_session = None;
+            self.dom_state = None;
+            self.hydration_gate.reset();
         }
         if let Err(code) = status {
             self.output.clear();
@@ -487,15 +513,22 @@ impl Broker {
 
     pub fn retire_actor(&mut self, actor_idx: usize) -> i32 {
         self.output.clear();
-        let Some(session) = self.relay_session.as_mut() else {
+        if self.relay_session.is_none() && self.dom_state.is_none() {
             return ERR_UNINITIALIZED;
-        };
-        let ok = if let Some(live) = session.live_actors.get_mut(actor_idx) {
-            *live = false;
-            true
-        } else {
-            false
-        };
+        }
+        let mut ok = true;
+        if let Some(session) = self.relay_session.as_mut() {
+            if let Some(live) = session.live_actors.get_mut(actor_idx) {
+                *live = false;
+            } else {
+                ok = false;
+            }
+        }
+        if let Some(dom) = self.dom_state.as_mut()
+            && !dom.retire_actor(actor_idx)
+        {
+            ok = false;
+        }
         self.output.push(u8::from(ok));
         i32::from(ok)
     }
@@ -755,6 +788,234 @@ impl Broker {
             Err(code) => return code,
         };
         self.route_invalidation_decoded(input)
+    }
+
+    // -----------------------------------------------------------------------
+    // Stateful WFRM patch broker, SSR adopt, HydrationGate & replay admission
+
+    pub fn init_dom_slots_bytes(&mut self, bytes: &[u8]) -> i32 {
+        self.output.clear();
+        self.dom_state = None;
+        let input = match dom_broker::decode_init_dom_slots(bytes) {
+            Ok(v) => v,
+            Err(code) => return code,
+        };
+        match DomBrokerState::new(input) {
+            Ok(state) => {
+                self.dom_state = Some(state);
+                self.output.push(1);
+                dom_broker::STATUS_ADMITTED
+            }
+            Err(code) => {
+                self.output.push(0);
+                code
+            }
+        }
+    }
+
+    pub fn init_dom_slots_from_input(&mut self, len: usize) -> i32 {
+        let bytes = match self.input_slice(len) {
+            Ok(s) => s.to_vec(),
+            Err(code) => {
+                self.output.clear();
+                self.dom_state = None;
+                return code;
+            }
+        };
+        self.init_dom_slots_bytes(&bytes)
+    }
+
+    pub fn reset_actor_dom(&mut self, actor_idx: u32) -> i32 {
+        self.output.clear();
+        let Some(dom) = self.dom_state.as_mut() else {
+            return ERR_UNINITIALIZED;
+        };
+        let rc = dom.reset_actor_dom(actor_idx);
+        self.output
+            .push(u8::from(rc == dom_broker::STATUS_ADMITTED));
+        rc
+    }
+
+    pub fn validate_frame_bytes(&mut self, actor_idx: u32, bytes: &[u8]) -> i32 {
+        self.output.clear();
+        let dom = match dom_broker::ensure_dom_initialized(&mut self.dom_state) {
+            Ok(d) => d,
+            Err(code) => return code,
+        };
+        match dom.validate_frame(actor_idx, bytes) {
+            Ok(patch_count) => {
+                dom_broker::write_dom_ok_output(&mut self.output, patch_count);
+                dom_broker::STATUS_ADMITTED
+            }
+            Err((code, op_idx)) => {
+                dom_broker::write_dom_err_output(&mut self.output, code, op_idx);
+                code
+            }
+        }
+    }
+
+    pub fn validate_frame_from_input(&mut self, actor_idx: u32, len: usize) -> i32 {
+        if len > dom_broker::MAX_WFRM_BYTES || len > self.input.len() {
+            self.output.clear();
+            return ERR_BAD_INPUT_LEN;
+        }
+        let dom = match dom_broker::ensure_dom_initialized(&mut self.dom_state) {
+            Ok(d) => d,
+            Err(code) => {
+                self.output.clear();
+                return code;
+            }
+        };
+        match dom.validate_frame(actor_idx, &self.input[..len]) {
+            Ok(patch_count) => {
+                dom_broker::write_dom_ok_output(&mut self.output, patch_count);
+                dom_broker::STATUS_ADMITTED
+            }
+            Err((code, op_idx)) => {
+                dom_broker::write_dom_err_output(&mut self.output, code, op_idx);
+                code
+            }
+        }
+    }
+
+    pub fn adopt_subtree_bytes(&mut self, actor_idx: u32, bytes: &[u8]) -> i32 {
+        self.output.clear();
+        let dom = match dom_broker::ensure_dom_initialized(&mut self.dom_state) {
+            Ok(d) => d,
+            Err(code) => return code,
+        };
+        match dom.adopt_subtree(actor_idx, bytes) {
+            Ok(node_count) => {
+                dom_broker::write_dom_ok_output(&mut self.output, node_count);
+                dom_broker::STATUS_ADMITTED
+            }
+            Err((code, node_idx)) => {
+                dom_broker::write_dom_err_output(&mut self.output, code, node_idx);
+                code
+            }
+        }
+    }
+
+    pub fn adopt_subtree_from_input(&mut self, actor_idx: u32, len: usize) -> i32 {
+        if len > dom_broker::MAX_WFRM_BYTES || len > self.input.len() {
+            self.output.clear();
+            return ERR_BAD_INPUT_LEN;
+        }
+        let dom = match dom_broker::ensure_dom_initialized(&mut self.dom_state) {
+            Ok(d) => d,
+            Err(code) => {
+                self.output.clear();
+                return code;
+            }
+        };
+        match dom.adopt_subtree(actor_idx, &self.input[..len]) {
+            Ok(node_count) => {
+                dom_broker::write_dom_ok_output(&mut self.output, node_count);
+                dom_broker::STATUS_ADMITTED
+            }
+            Err((code, node_idx)) => {
+                dom_broker::write_dom_err_output(&mut self.output, code, node_idx);
+                code
+            }
+        }
+    }
+
+    pub fn hydration_begin(&mut self, actor_count: usize) -> i32 {
+        self.output.clear();
+        let rc = self.hydration_gate.begin(actor_count);
+        self.output
+            .push(u8::from(rc == dom_broker::STATUS_ADMITTED));
+        rc
+    }
+
+    pub fn hydration_mark_actor_bound(&mut self, actor_idx: usize) -> i32 {
+        self.output.clear();
+        let rc = self.hydration_gate.mark_actor_bound(actor_idx);
+        self.output
+            .push(u8::from(rc == dom_broker::STATUS_ADMITTED));
+        rc
+    }
+
+    pub fn hydration_confirm(&mut self, approved: bool) -> i32 {
+        self.output.clear();
+        let rc = self.hydration_gate.confirm(approved);
+        self.output
+            .push(u8::from(rc == dom_broker::STATUS_ADMITTED));
+        rc
+    }
+
+    pub fn hydration_is_live(&self) -> i32 {
+        i32::from(self.hydration_gate.is_live())
+    }
+
+    pub fn hydration_state(&self) -> u32 {
+        self.hydration_gate.state_code()
+    }
+
+    pub fn admit_replay_entry_bytes(&mut self, actor_idx: u32, bytes: &[u8]) -> i32 {
+        self.output.clear();
+        let session_policy = self
+            .session
+            .as_ref()
+            .map(|s| (s.machine.policy_ref(), s.alive));
+        let relay_reads = self
+            .relay_session
+            .as_ref()
+            .map(|r| (r.live_actors.as_slice(), r.approved_reads.as_slice()));
+        let dom_live_actor = self
+            .dom_state
+            .as_ref()
+            .map(|d| usize::try_from(actor_idx).is_ok_and(|idx| d.is_actor_live(idx)));
+        let rc = hydration::admit_replay_entry(
+            &mut self.hydration_gate,
+            actor_idx,
+            session_policy,
+            relay_reads,
+            dom_live_actor,
+            bytes,
+        );
+        if rc == dom_broker::STATUS_ADMITTED {
+            self.output.push(1);
+        } else {
+            self.output.push(0);
+            self.output.extend_from_slice(&rc.to_le_bytes());
+        }
+        rc
+    }
+
+    pub fn admit_replay_entry_from_input(&mut self, actor_idx: u32, len: usize) -> i32 {
+        if len > MAX_INPUT_BYTES || len > self.input.len() {
+            self.output.clear();
+            return ERR_BAD_INPUT_LEN;
+        }
+        let session_policy = self
+            .session
+            .as_ref()
+            .map(|s| (s.machine.policy_ref(), s.alive));
+        let relay_reads = self
+            .relay_session
+            .as_ref()
+            .map(|r| (r.live_actors.as_slice(), r.approved_reads.as_slice()));
+        let dom_live_actor = self
+            .dom_state
+            .as_ref()
+            .map(|d| usize::try_from(actor_idx).is_ok_and(|idx| d.is_actor_live(idx)));
+        let rc = hydration::admit_replay_entry(
+            &mut self.hydration_gate,
+            actor_idx,
+            session_policy,
+            relay_reads,
+            dom_live_actor,
+            &self.input[..len],
+        );
+        self.output.clear();
+        if rc == dom_broker::STATUS_ADMITTED {
+            self.output.push(1);
+        } else {
+            self.output.push(0);
+            self.output.extend_from_slice(&rc.to_le_bytes());
+        }
+        rc
     }
 }
 

@@ -1,0 +1,1426 @@
+//! Stateful per-frame `WFRM` patch broker, opaque `OP_SYNC_HOST` container
+//! write protection, and SSR `adopt` subtree verification.
+//!
+//! All ownership state lives in `fetch-broker-wasm` linear memory and updates
+//! atomically via a per-call [`StagedDomOverlay`] so rejected frames and failed
+//! SSR subtrees mutate zero broker state.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use actor_broker_checked::surfaces::{self, MAX_SLOTS, SlotEntry};
+use wodget_dom_vocab::{AttrContext, VocabError};
+
+use crate::wire::{
+    ERR_INVALID_TAG, ERR_LIMIT_EXCEEDED, ERR_TRAILING_BYTES, ERR_TRUNCATED, ERR_UNINITIALIZED,
+    MAX_INPUT_BYTES, MAX_VEC_LEN,
+};
+
+/// Exported ABI version for the shared closed DOM vocabulary.
+pub const DOM_VOCAB_ABI_VERSION: u32 = wodget_dom_vocab::DOM_VOCAB_ABI_VERSION;
+/// Exported ABI version for the stateful per-frame `WFRM` patch broker & SSR adopt protocol.
+pub const WFRM_BROKER_ABI_VERSION: u32 = 1;
+
+pub const WFRM_MAGIC: u32 = 0x5746_524D; // "WFRM"
+pub const MAX_WFRM_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_WFRM_PATCHES: usize = 262_144;
+pub const MAX_WFRM_STR_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_ADOPT_NODES: usize = 65_536;
+pub const MAX_ADOPT_ATTRS_PER_NODE: usize = 256;
+pub const MAX_TRACKED_NODES: usize = 131_072;
+pub const MAX_SLOT_NAME_BYTES: usize = 64;
+pub const MAX_ANCESTOR_WALK: usize = 256;
+
+// Domain admission & rejection status codes.
+pub const STATUS_ADMITTED: i32 = 1;
+pub const ERR_BAD_MAGIC: i32 = -8;
+pub const ERR_DOM_DISALLOWED_TAG: i32 = -10;
+pub const ERR_DOM_EVENT_HANDLER_ATTR: i32 = -11;
+pub const ERR_DOM_RESERVED_ATTR: i32 = -12;
+pub const ERR_DOM_DISALLOWED_ATTR: i32 = -13;
+pub const ERR_DOM_UNSAFE_URL: i32 = -14;
+pub const ERR_DOM_UNSAFE_STYLE: i32 = -15;
+pub const ERR_DOM_OWNERSHIP_VIOLATION: i32 = -16;
+pub const ERR_DOM_OPAQUE_HOST_VIOLATION: i32 = -17;
+pub const ERR_DOM_DECOY_SLOT: i32 = -18;
+pub const ERR_DOM_VOID_CHILD: i32 = -19;
+pub const ERR_DOM_UNSUPPORTED_OP: i32 = -20;
+
+// WFRM patch opcodes (matching `actor-wasm-runtime/src/ir_bin.rs`).
+pub const OP_MOUNT_ROOT: u8 = 0x00;
+pub const OP_CREATE_ELEMENT: u8 = 0x01;
+pub const OP_CREATE_TEXT: u8 = 0x02;
+pub const OP_SET_TEXT: u8 = 0x03;
+pub const OP_SET_ATTR: u8 = 0x04;
+pub const OP_REMOVE_ATTR: u8 = 0x05;
+pub const OP_SET_PROP: u8 = 0x06;
+pub const OP_SET_EVENT_LISTENER: u8 = 0x07;
+pub const OP_INSERT_CHILD: u8 = 0x08;
+pub const OP_REMOVE_NODE: u8 = 0x09;
+pub const OP_SYNC_DIALOG: u8 = 0x0A;
+pub const OP_SYNC_POPOVER: u8 = 0x0B;
+pub const OP_FOCUS_NODE: u8 = 0x0C;
+pub const OP_SYNC_HOST: u8 = 0x0D;
+pub const OP_BIND_ROOT: u8 = 0x0E;
+pub const OP_BIND_NODE: u8 = 0x0F;
+pub const OP_MOUNT_SLOT_ROOT: u8 = 0x10;
+pub const OP_BIND_SLOT_ROOT: u8 = 0x11;
+
+// WFRM bind node kind tags.
+pub const BIND_ELEMENT: u8 = 0;
+pub const BIND_SVG: u8 = 1;
+pub const BIND_TEXT: u8 = 2;
+pub const BIND_EMPTY_TEXT: u8 = 3;
+
+// WFRM effect intent tags.
+pub const EFFECT_FETCH: u8 = 0x01;
+pub const EFFECT_CANCEL: u8 = 0x02;
+pub const EFFECT_TIMER: u8 = 0x03;
+pub const EFFECT_RELAY_STORE: u8 = 0x04;
+pub const EFFECT_RELAY_INVALIDATE: u8 = 0x05;
+pub const EFFECT_RELAY_STORE_TX: u8 = 0x06;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DomSlotDecl {
+    pub slot_id: usize,
+    pub actor_idx: usize,
+    pub parent_slot: Option<usize>,
+    pub slot_name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InitDomSlotsInput {
+    pub actor_count: usize,
+    pub slots: Vec<DomSlotDecl>,
+    pub nested_pairs: Vec<(usize, usize)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdoptNodeInput {
+    pub node_id: u32,
+    pub parent_id: u32,
+    pub kind: u8,
+    pub is_opaque: bool,
+    pub tag: String,
+    pub attrs: Vec<(String, String)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdoptSubtreeInput {
+    pub slot_name: String,
+    pub root_node_id: u32,
+    pub nodes: Vec<AdoptNodeInput>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TrackedNodeKind {
+    Root,
+    Element { tag: String, is_svg: bool },
+    Text,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrackedNode {
+    pub node_id: u32,
+    pub actor_idx: u32,
+    pub slot_id: Option<u32>,
+    pub slot_idx: Option<usize>,
+    pub parent_id: Option<u32>,
+    pub kind: TrackedNodeKind,
+    pub is_opaque_host: bool,
+}
+
+/// Persistent linear-memory DOM ownership and opaque-host tracking table.
+#[derive(Clone, Debug)]
+pub struct DomBrokerState {
+    actor_count: usize,
+    live_actors: Vec<bool>,
+    slots: Vec<SlotEntry>,
+    slot_name_to_idx: BTreeMap<String, usize>,
+    nodes: BTreeMap<u32, TrackedNode>,
+    opaque_hosts: BTreeSet<u32>,
+}
+
+impl DomBrokerState {
+    pub fn new(input: InitDomSlotsInput) -> Result<Self, i32> {
+        if input.actor_count == 0
+            || input.actor_count > MAX_VEC_LEN
+            || input.slots.len() > MAX_SLOTS
+        {
+            return Err(0);
+        }
+        let mut slot_entries = Vec::with_capacity(input.slots.len());
+        let mut slot_name_to_idx = BTreeMap::new();
+        for (idx, decl) in input.slots.into_iter().enumerate() {
+            if !is_valid_slot_name(&decl.slot_name) {
+                return Err(0);
+            }
+            if u32::try_from(decl.slot_id).is_err() || u32::try_from(decl.actor_idx).is_err() {
+                return Err(ERR_LIMIT_EXCEEDED);
+            }
+            if slot_name_to_idx.insert(decl.slot_name, idx).is_some() {
+                return Err(0);
+            }
+            slot_entries.push(SlotEntry {
+                slot_id: decl.slot_id,
+                actor_idx: decl.actor_idx,
+                parent_slot: decl.parent_slot,
+            });
+        }
+        if !surfaces::validate_slot_table(input.actor_count, &slot_entries, &input.nested_pairs) {
+            return Err(0);
+        }
+        Ok(Self {
+            actor_count: input.actor_count,
+            live_actors: vec![true; input.actor_count],
+            slots: slot_entries,
+            slot_name_to_idx,
+            nodes: BTreeMap::new(),
+            opaque_hosts: BTreeSet::new(),
+        })
+    }
+
+    pub fn actor_count(&self) -> usize {
+        self.actor_count
+    }
+
+    pub fn is_actor_live(&self, actor_idx: usize) -> bool {
+        self.live_actors.get(actor_idx).copied().unwrap_or(false)
+    }
+
+    pub fn retire_actor(&mut self, actor_idx: usize) -> bool {
+        if let Some(live) = self.live_actors.get_mut(actor_idx) {
+            *live = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Removes all tracked DOM nodes and opaque hosts belonging to `actor_idx`.
+    pub fn reset_actor_dom(&mut self, actor_idx: u32) -> i32 {
+        let Ok(idx) = usize::try_from(actor_idx) else {
+            return ERR_DOM_OWNERSHIP_VIOLATION;
+        };
+        if idx >= self.actor_count {
+            return ERR_DOM_OWNERSHIP_VIOLATION;
+        }
+        let to_remove: Vec<u32> = self
+            .nodes
+            .iter()
+            .filter_map(|(&id, node)| (node.actor_idx == actor_idx).then_some(id))
+            .collect();
+        for id in to_remove {
+            self.nodes.remove(&id);
+            self.opaque_hosts.remove(&id);
+        }
+        STATUS_ADMITTED
+    }
+
+    pub fn node_count(&self) -> usize {
+        self.nodes.len()
+    }
+
+    pub fn opaque_host_count(&self) -> usize {
+        self.opaque_hosts.len()
+    }
+
+    pub fn get_node(&self, node_id: u32) -> Option<&TrackedNode> {
+        self.nodes.get(&node_id)
+    }
+
+    pub fn is_opaque_host(&self, node_id: u32) -> bool {
+        self.opaque_hosts.contains(&node_id)
+    }
+
+    fn lookup_slot(&self, slot_name: &str, actor_idx: u32) -> Option<(usize, u32)> {
+        let &slot_idx = self.slot_name_to_idx.get(slot_name)?;
+        let entry = self.slots.get(slot_idx)?;
+        if entry.actor_idx != actor_idx as usize {
+            return None;
+        }
+        let slot_id = u32::try_from(entry.slot_id).ok()?;
+        Some((slot_idx, slot_id))
+    }
+
+    fn lookup_default_actor_slot(&self, actor_idx: u32) -> Option<(usize, u32)> {
+        let default_name = format!("a{actor_idx}");
+        if let Some(found) = self.lookup_slot(&default_name, actor_idx) {
+            return Some(found);
+        }
+        let mut matched: Option<(usize, u32)> = None;
+        for (idx, entry) in self.slots.iter().enumerate() {
+            if entry.actor_idx == actor_idx as usize {
+                if matched.is_some() {
+                    return None;
+                }
+                let slot_id = u32::try_from(entry.slot_id).ok()?;
+                matched = Some((idx, slot_id));
+            }
+        }
+        matched
+    }
+
+    /// Validates one whole `WFRM` frame atomically against closed DOM vocabulary,
+    /// `AI-03` actor slot/node ownership, reserved attribute blocking, and opaque
+    /// `OP_SYNC_HOST` container protection. Mutates zero state on failure.
+    pub fn validate_frame(&mut self, actor_idx: u32, bytes: &[u8]) -> Result<u32, (i32, u32)> {
+        if bytes.len() > MAX_WFRM_BYTES {
+            return Err((ERR_LIMIT_EXCEEDED, 0));
+        }
+        let Ok(actor_usize) = usize::try_from(actor_idx) else {
+            return Err((ERR_DOM_OWNERSHIP_VIOLATION, 0));
+        };
+        if !self.is_actor_live(actor_usize) {
+            return Err((ERR_DOM_OWNERSHIP_VIOLATION, 0));
+        }
+
+        let mut dec = RawDecoder::new(bytes);
+        let magic = dec.read_u32().map_err(|c| (c, 0))?;
+        if magic != WFRM_MAGIC {
+            return Err((ERR_BAD_MAGIC, 0));
+        }
+        let patch_count = dec.read_count(MAX_WFRM_PATCHES).map_err(|c| (c, 0))?;
+        let mut overlay = StagedDomOverlay::new(self);
+
+        for op_idx in 0..patch_count {
+            let idx_u32 = u32::try_from(op_idx).unwrap_or(u32::MAX);
+            let op = dec.read_u8().map_err(|c| (c, idx_u32))?;
+            validate_patch_op(actor_idx, op, &mut dec, &mut overlay)
+                .map_err(|code| (code, idx_u32))?;
+            if overlay.estimated_live_nodes() > MAX_TRACKED_NODES {
+                return Err((ERR_LIMIT_EXCEEDED, idx_u32));
+            }
+        }
+
+        // Structurally validate effects and telemetry + enforce zero trailing bytes.
+        let effect_count = dec.read_count(MAX_VEC_LEN).map_err(|c| (c, 0))?;
+        for ef_idx in 0..effect_count {
+            let idx_u32 = u32::try_from(ef_idx).unwrap_or(u32::MAX);
+            validate_effect_intent(actor_idx, &mut dec).map_err(|c| (c, idx_u32))?;
+        }
+        // 7 u32 telemetry counters.
+        for _ in 0..7 {
+            dec.read_u32().map_err(|c| (c, 0))?;
+        }
+        dec.finish().map_err(|c| (c, 0))?;
+
+        let delta = overlay.into_delta();
+        delta.commit(self);
+        Ok(u32::try_from(patch_count).unwrap_or(u32::MAX))
+    }
+
+    /// Validates an SSR walked slot subtree atomically against closed DOM vocabulary,
+    /// slot ownership, decoy-slot rejection, and opaque-container rules.
+    /// Commits `NodeOwnership` ONLY if the entire subtree passes.
+    pub fn adopt_subtree(&mut self, actor_idx: u32, bytes: &[u8]) -> Result<u32, (i32, u32)> {
+        if bytes.len() > MAX_WFRM_BYTES {
+            return Err((ERR_LIMIT_EXCEEDED, 0));
+        }
+        let Ok(actor_usize) = usize::try_from(actor_idx) else {
+            return Err((ERR_DOM_OWNERSHIP_VIOLATION, 0));
+        };
+        if !self.is_actor_live(actor_usize) {
+            return Err((ERR_DOM_OWNERSHIP_VIOLATION, 0));
+        }
+
+        let mut dec = RawDecoder::new(bytes);
+        let slot_name = dec.read_str(MAX_SLOT_NAME_BYTES).map_err(|c| (c, 0))?;
+        let root_node_id = dec.read_u32().map_err(|c| (c, 0))?;
+        let node_count = dec.read_count(MAX_ADOPT_NODES).map_err(|c| (c, 0))?;
+
+        let Some((slot_idx, slot_id)) = self.lookup_slot(slot_name, actor_idx) else {
+            return Err((ERR_DOM_DECOY_SLOT, 0));
+        };
+        if root_node_id == 0 {
+            return Err((ERR_DOM_DECOY_SLOT, 0));
+        }
+
+        let mut overlay = StagedDomOverlay::new(self);
+        if let Some(existing) = overlay.get_node(root_node_id) {
+            if existing.actor_idx != actor_idx
+                || existing.slot_id != Some(slot_id)
+                || !matches!(existing.kind, TrackedNodeKind::Root)
+            {
+                return Err((ERR_DOM_DECOY_SLOT, 0));
+            }
+        } else {
+            overlay.upsert(TrackedNode {
+                node_id: root_node_id,
+                actor_idx,
+                slot_id: Some(slot_id),
+                slot_idx: Some(slot_idx),
+                parent_id: None,
+                kind: TrackedNodeKind::Root,
+                is_opaque_host: false,
+            });
+        }
+
+        let mut subtree_ids = BTreeSet::new();
+        subtree_ids.insert(root_node_id);
+
+        for node_idx in 0..node_count {
+            let idx_u32 = u32::try_from(node_idx).unwrap_or(u32::MAX);
+            let node_id = dec.read_u32().map_err(|c| (c, idx_u32))?;
+            let parent_id = dec.read_u32().map_err(|c| (c, idx_u32))?;
+            let kind = dec.read_u8().map_err(|c| (c, idx_u32))?;
+            let is_opaque = dec.read_bool().map_err(|c| (c, idx_u32))?;
+            let tag = dec
+                .read_str(wodget_dom_vocab::MAX_TAG_NAME_BYTES)
+                .map_err(|c| (c, idx_u32))?;
+            let attr_count = dec
+                .read_count(MAX_ADOPT_ATTRS_PER_NODE)
+                .map_err(|c| (c, idx_u32))?;
+
+            if node_id == 0 || subtree_ids.contains(&node_id) {
+                return Err((ERR_DOM_OWNERSHIP_VIOLATION, idx_u32));
+            }
+            if let Some(existing) = overlay.get_node(node_id)
+                && existing.actor_idx != actor_idx
+            {
+                return Err((ERR_DOM_OWNERSHIP_VIOLATION, idx_u32));
+            }
+            if !subtree_ids.contains(&parent_id) {
+                return Err((ERR_DOM_DECOY_SLOT, idx_u32));
+            }
+            let Some(parent) = overlay.get_node(parent_id) else {
+                return Err((ERR_DOM_DECOY_SLOT, idx_u32));
+            };
+            if parent.actor_idx != actor_idx || parent.slot_id != Some(slot_id) {
+                return Err((ERR_DOM_DECOY_SLOT, idx_u32));
+            }
+            if overlay.is_opaque_or_inside(parent_id) {
+                return Err((ERR_DOM_OPAQUE_HOST_VIOLATION, idx_u32));
+            }
+            match &parent.kind {
+                TrackedNodeKind::Text => return Err((ERR_DOM_OWNERSHIP_VIOLATION, idx_u32)),
+                TrackedNodeKind::Element {
+                    tag: ptag,
+                    is_svg: false,
+                } if wodget_dom_vocab::is_html_void_element(ptag) => {
+                    return Err((ERR_DOM_VOID_CHILD, idx_u32));
+                }
+                _ => {}
+            }
+
+            let tracked_kind = match kind {
+                BIND_ELEMENT | BIND_SVG => {
+                    let is_svg = kind == BIND_SVG;
+                    if !wodget_dom_vocab::is_allowed_tag(tag, is_svg) {
+                        return Err((ERR_DOM_DISALLOWED_TAG, idx_u32));
+                    }
+                    if is_opaque && is_svg {
+                        return Err((ERR_DOM_OPAQUE_HOST_VIOLATION, idx_u32));
+                    }
+                    for _ in 0..attr_count {
+                        let attr_name = dec
+                            .read_str(wodget_dom_vocab::MAX_ATTR_NAME_BYTES)
+                            .map_err(|c| (c, idx_u32))?;
+                        let attr_val =
+                            dec.read_str(MAX_WFRM_STR_BYTES).map_err(|c| (c, idx_u32))?;
+                        if is_decoy_slot_attr(attr_name) {
+                            return Err((ERR_DOM_DECOY_SLOT, idx_u32));
+                        }
+                        if let Err(verr) = wodget_dom_vocab::validate_attr(
+                            tag,
+                            is_svg,
+                            attr_name,
+                            attr_val,
+                            AttrContext::SsrAdopt,
+                        ) {
+                            return Err((map_vocab_err(verr), idx_u32));
+                        }
+                    }
+                    TrackedNodeKind::Element {
+                        tag: tag.to_owned(),
+                        is_svg,
+                    }
+                }
+                BIND_TEXT | BIND_EMPTY_TEXT => {
+                    if is_opaque || !tag.is_empty() || attr_count != 0 {
+                        return Err((ERR_INVALID_TAG, idx_u32));
+                    }
+                    TrackedNodeKind::Text
+                }
+                _ => return Err((ERR_INVALID_TAG, idx_u32)),
+            };
+
+            overlay.upsert(TrackedNode {
+                node_id,
+                actor_idx,
+                slot_id: Some(slot_id),
+                slot_idx: Some(slot_idx),
+                parent_id: Some(parent_id),
+                kind: tracked_kind,
+                is_opaque_host: is_opaque,
+            });
+            if is_opaque {
+                overlay.mark_opaque(node_id);
+            }
+            subtree_ids.insert(node_id);
+            if overlay.estimated_live_nodes() > MAX_TRACKED_NODES {
+                return Err((ERR_LIMIT_EXCEEDED, idx_u32));
+            }
+        }
+
+        dec.finish().map_err(|c| (c, 0))?;
+        let delta = overlay.into_delta();
+        delta.commit(self);
+        Ok(u32::try_from(node_count).unwrap_or(u32::MAX))
+    }
+}
+
+struct StagedDomOverlay<'a> {
+    base: &'a DomBrokerState,
+    upserted: BTreeMap<u32, TrackedNode>,
+    removed: BTreeSet<u32>,
+    added_opaque: BTreeSet<u32>,
+    removed_opaque: BTreeSet<u32>,
+}
+
+impl<'a> StagedDomOverlay<'a> {
+    fn new(base: &'a DomBrokerState) -> Self {
+        Self {
+            base,
+            upserted: BTreeMap::new(),
+            removed: BTreeSet::new(),
+            added_opaque: BTreeSet::new(),
+            removed_opaque: BTreeSet::new(),
+        }
+    }
+
+    fn estimated_live_nodes(&self) -> usize {
+        self.base
+            .nodes
+            .len()
+            .saturating_add(self.upserted.len())
+            .saturating_sub(self.removed.len())
+    }
+
+    fn get_node(&self, node_id: u32) -> Option<&TrackedNode> {
+        if self.removed.contains(&node_id) {
+            return None;
+        }
+        if let Some(n) = self.upserted.get(&node_id) {
+            return Some(n);
+        }
+        self.base.nodes.get(&node_id)
+    }
+
+    fn upsert(&mut self, node: TrackedNode) {
+        self.removed.remove(&node.node_id);
+        self.upserted.insert(node.node_id, node);
+    }
+
+    fn mark_opaque(&mut self, node_id: u32) {
+        self.removed_opaque.remove(&node_id);
+        self.added_opaque.insert(node_id);
+    }
+
+    fn is_node_opaque(&self, node_id: u32) -> bool {
+        if self.removed.contains(&node_id) || self.removed_opaque.contains(&node_id) {
+            return false;
+        }
+        if self.added_opaque.contains(&node_id) {
+            return true;
+        }
+        self.base.opaque_hosts.contains(&node_id)
+    }
+
+    fn has_opaque_ancestor(&self, mut node_id: u32) -> bool {
+        for _ in 0..MAX_ANCESTOR_WALK {
+            let Some(node) = self.get_node(node_id) else {
+                return false;
+            };
+            let Some(parent_id) = node.parent_id else {
+                return false;
+            };
+            if self.is_node_opaque(parent_id) {
+                return true;
+            }
+            if parent_id == node_id {
+                return true;
+            }
+            node_id = parent_id;
+        }
+        true
+    }
+
+    fn is_opaque_or_inside(&self, node_id: u32) -> bool {
+        self.is_node_opaque(node_id) || self.has_opaque_ancestor(node_id)
+    }
+
+    fn is_ancestor_of(&self, candidate_ancestor: u32, mut target: u32) -> bool {
+        for _ in 0..MAX_ANCESTOR_WALK {
+            if target == candidate_ancestor {
+                return true;
+            }
+            let Some(node) = self.get_node(target) else {
+                return false;
+            };
+            let Some(parent_id) = node.parent_id else {
+                return false;
+            };
+            target = parent_id;
+        }
+        true
+    }
+
+    fn has_any_child(&self, parent_id: u32) -> bool {
+        for (&id, node) in &self.upserted {
+            if !self.removed.contains(&id) && node.parent_id == Some(parent_id) {
+                return true;
+            }
+        }
+        for (&id, node) in &self.base.nodes {
+            if !self.removed.contains(&id)
+                && !self.upserted.contains_key(&id)
+                && node.parent_id == Some(parent_id)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn remove_subtree(&mut self, root_id: u32) {
+        let mut to_remove = vec![root_id];
+        for &id in self.upserted.keys() {
+            if id != root_id && !self.removed.contains(&id) && self.is_ancestor_of(root_id, id) {
+                to_remove.push(id);
+            }
+        }
+        for &id in self.base.nodes.keys() {
+            if id != root_id
+                && !self.removed.contains(&id)
+                && !self.upserted.contains_key(&id)
+                && self.is_ancestor_of(root_id, id)
+            {
+                to_remove.push(id);
+            }
+        }
+        for id in to_remove {
+            self.upserted.remove(&id);
+            self.removed.insert(id);
+            self.added_opaque.remove(&id);
+            self.removed_opaque.insert(id);
+        }
+    }
+
+    fn into_delta(self) -> StagedDomDelta {
+        StagedDomDelta {
+            upserted: self.upserted,
+            removed: self.removed,
+            added_opaque: self.added_opaque,
+            removed_opaque: self.removed_opaque,
+        }
+    }
+}
+
+struct StagedDomDelta {
+    upserted: BTreeMap<u32, TrackedNode>,
+    removed: BTreeSet<u32>,
+    added_opaque: BTreeSet<u32>,
+    removed_opaque: BTreeSet<u32>,
+}
+
+impl StagedDomDelta {
+    fn commit(self, base: &mut DomBrokerState) {
+        for id in self.removed {
+            base.nodes.remove(&id);
+            base.opaque_hosts.remove(&id);
+        }
+        for id in self.removed_opaque {
+            base.opaque_hosts.remove(&id);
+        }
+        for (id, node) in self.upserted {
+            base.nodes.insert(id, node);
+        }
+        for id in self.added_opaque {
+            base.opaque_hosts.insert(id);
+        }
+    }
+}
+
+fn validate_patch_op(
+    actor_idx: u32,
+    op: u8,
+    dec: &mut RawDecoder<'_>,
+    overlay: &mut StagedDomOverlay<'_>,
+) -> Result<(), i32> {
+    match op {
+        OP_MOUNT_ROOT => {
+            let root_id = dec.read_u32()?;
+            let frame_actor = dec.read_u32()?;
+            let _actor_name = dec.read_str(MAX_WFRM_STR_BYTES)?;
+            if frame_actor != actor_idx || root_id == 0 {
+                return Err(ERR_DOM_OWNERSHIP_VIOLATION);
+            }
+            let Some((slot_idx, slot_id)) = overlay.base.lookup_default_actor_slot(actor_idx)
+            else {
+                return Err(ERR_DOM_OWNERSHIP_VIOLATION);
+            };
+            register_or_verify_root(overlay, root_id, actor_idx, slot_id, slot_idx)
+        }
+        OP_MOUNT_SLOT_ROOT => {
+            let root_id = dec.read_u32()?;
+            let frame_actor = dec.read_u32()?;
+            let slot_name = dec.read_str(MAX_SLOT_NAME_BYTES)?;
+            let _actor_name = dec.read_str(MAX_WFRM_STR_BYTES)?;
+            if frame_actor != actor_idx || root_id == 0 {
+                return Err(ERR_DOM_OWNERSHIP_VIOLATION);
+            }
+            let Some((slot_idx, slot_id)) = overlay.base.lookup_slot(slot_name, actor_idx) else {
+                return Err(ERR_DOM_OWNERSHIP_VIOLATION);
+            };
+            register_or_verify_root(overlay, root_id, actor_idx, slot_id, slot_idx)
+        }
+        OP_BIND_ROOT => {
+            let root_id = dec.read_u32()?;
+            let frame_actor = dec.read_u32()?;
+            let _actor_name = dec.read_str(MAX_WFRM_STR_BYTES)?;
+            let _expected_children = dec.read_u32()?;
+            if frame_actor != actor_idx || root_id == 0 {
+                return Err(ERR_DOM_OWNERSHIP_VIOLATION);
+            }
+            let Some((slot_idx, slot_id)) = overlay.base.lookup_default_actor_slot(actor_idx)
+            else {
+                return Err(ERR_DOM_OWNERSHIP_VIOLATION);
+            };
+            register_or_verify_root(overlay, root_id, actor_idx, slot_id, slot_idx)
+        }
+        OP_BIND_SLOT_ROOT => {
+            let root_id = dec.read_u32()?;
+            let frame_actor = dec.read_u32()?;
+            let slot_name = dec.read_str(MAX_SLOT_NAME_BYTES)?;
+            let _actor_name = dec.read_str(MAX_WFRM_STR_BYTES)?;
+            let _expected_children = dec.read_u32()?;
+            if frame_actor != actor_idx || root_id == 0 {
+                return Err(ERR_DOM_OWNERSHIP_VIOLATION);
+            }
+            let Some((slot_idx, slot_id)) = overlay.base.lookup_slot(slot_name, actor_idx) else {
+                return Err(ERR_DOM_OWNERSHIP_VIOLATION);
+            };
+            register_or_verify_root(overlay, root_id, actor_idx, slot_id, slot_idx)
+        }
+        OP_CREATE_ELEMENT => {
+            let node_id = dec.read_u32()?;
+            let tag = dec.read_str(wodget_dom_vocab::MAX_TAG_NAME_BYTES)?;
+            let is_svg = dec.read_bool()?;
+            if node_id == 0 || overlay.get_node(node_id).is_some() {
+                return Err(ERR_DOM_OWNERSHIP_VIOLATION);
+            }
+            if !wodget_dom_vocab::is_allowed_tag(tag, is_svg) {
+                return Err(ERR_DOM_DISALLOWED_TAG);
+            }
+            overlay.upsert(TrackedNode {
+                node_id,
+                actor_idx,
+                slot_id: None,
+                slot_idx: None,
+                parent_id: None,
+                kind: TrackedNodeKind::Element {
+                    tag: tag.to_owned(),
+                    is_svg,
+                },
+                is_opaque_host: false,
+            });
+            Ok(())
+        }
+        OP_CREATE_TEXT => {
+            let node_id = dec.read_u32()?;
+            let _text = dec.read_str(MAX_WFRM_STR_BYTES)?;
+            if node_id == 0 || overlay.get_node(node_id).is_some() {
+                return Err(ERR_DOM_OWNERSHIP_VIOLATION);
+            }
+            overlay.upsert(TrackedNode {
+                node_id,
+                actor_idx,
+                slot_id: None,
+                slot_idx: None,
+                parent_id: None,
+                kind: TrackedNodeKind::Text,
+                is_opaque_host: false,
+            });
+            Ok(())
+        }
+        OP_SET_TEXT => {
+            let node_id = dec.read_u32()?;
+            let _text = dec.read_str(MAX_WFRM_STR_BYTES)?;
+            let Some(node) = overlay.get_node(node_id) else {
+                return Err(ERR_DOM_OWNERSHIP_VIOLATION);
+            };
+            if node.actor_idx != actor_idx || !matches!(node.kind, TrackedNodeKind::Text) {
+                return Err(ERR_DOM_OWNERSHIP_VIOLATION);
+            }
+            if overlay.is_opaque_or_inside(node_id) {
+                return Err(ERR_DOM_OPAQUE_HOST_VIOLATION);
+            }
+            Ok(())
+        }
+        OP_SET_ATTR => {
+            let node_id = dec.read_u32()?;
+            let name = dec.read_str(wodget_dom_vocab::MAX_ATTR_NAME_BYTES)?;
+            let value = dec.read_str(MAX_WFRM_STR_BYTES)?;
+            let Some(node) = overlay.get_node(node_id) else {
+                return Err(ERR_DOM_OWNERSHIP_VIOLATION);
+            };
+            if node.actor_idx != actor_idx {
+                return Err(ERR_DOM_OWNERSHIP_VIOLATION);
+            }
+            if overlay.is_opaque_or_inside(node_id) {
+                return Err(ERR_DOM_OPAQUE_HOST_VIOLATION);
+            }
+            let TrackedNodeKind::Element { tag, is_svg } = &node.kind else {
+                return Err(ERR_DOM_OWNERSHIP_VIOLATION);
+            };
+            wodget_dom_vocab::validate_attr(tag, *is_svg, name, value, AttrContext::WfrmPatch)
+                .map_err(map_vocab_err)
+        }
+        OP_REMOVE_ATTR => {
+            let node_id = dec.read_u32()?;
+            let name = dec.read_str(wodget_dom_vocab::MAX_ATTR_NAME_BYTES)?;
+            let Some(node) = overlay.get_node(node_id) else {
+                return Err(ERR_DOM_OWNERSHIP_VIOLATION);
+            };
+            if node.actor_idx != actor_idx || !matches!(node.kind, TrackedNodeKind::Element { .. })
+            {
+                return Err(ERR_DOM_OWNERSHIP_VIOLATION);
+            }
+            if overlay.is_opaque_or_inside(node_id) {
+                return Err(ERR_DOM_OPAQUE_HOST_VIOLATION);
+            }
+            if wodget_dom_vocab::is_event_handler_attr(name) {
+                return Err(ERR_DOM_EVENT_HANDLER_ATTR);
+            }
+            if wodget_dom_vocab::is_blocked_actor_attr(name, true) {
+                return Err(ERR_DOM_RESERVED_ATTR);
+            }
+            Ok(())
+        }
+        OP_SET_PROP => {
+            let node_id = dec.read_u32()?;
+            let prop_kind = dec.read_u8()?;
+            match prop_kind {
+                0 => {
+                    let _val = dec.read_str(MAX_WFRM_STR_BYTES)?;
+                }
+                1..=7 => {
+                    let _b = dec.read_bool()?;
+                }
+                _ => return Err(ERR_INVALID_TAG),
+            }
+            let Some(node) = overlay.get_node(node_id) else {
+                return Err(ERR_DOM_OWNERSHIP_VIOLATION);
+            };
+            if node.actor_idx != actor_idx || !matches!(node.kind, TrackedNodeKind::Element { .. })
+            {
+                return Err(ERR_DOM_OWNERSHIP_VIOLATION);
+            }
+            if overlay.is_opaque_or_inside(node_id) {
+                return Err(ERR_DOM_OPAQUE_HOST_VIOLATION);
+            }
+            Ok(())
+        }
+        OP_SET_EVENT_LISTENER => {
+            let node_id = dec.read_u32()?;
+            let event_name = dec.read_str(64)?;
+            let _listener_id = dec.read_u32()?;
+            let _policy_flags = dec.read_u8()?;
+            let Some(node) = overlay.get_node(node_id) else {
+                return Err(ERR_DOM_OWNERSHIP_VIOLATION);
+            };
+            if node.actor_idx != actor_idx || !matches!(node.kind, TrackedNodeKind::Element { .. })
+            {
+                return Err(ERR_DOM_OWNERSHIP_VIOLATION);
+            }
+            if overlay.is_opaque_or_inside(node_id) {
+                return Err(ERR_DOM_OPAQUE_HOST_VIOLATION);
+            }
+            if event_name.is_empty() || !event_name.bytes().all(|b| b.is_ascii_lowercase()) {
+                return Err(ERR_DOM_UNSUPPORTED_OP);
+            }
+            Ok(())
+        }
+        OP_INSERT_CHILD => {
+            let parent_id = dec.read_u32()?;
+            let child_id = dec.read_u32()?;
+            let before_id = dec.read_u32()?;
+            let Some(parent) = overlay.get_node(parent_id).cloned() else {
+                return Err(ERR_DOM_OWNERSHIP_VIOLATION);
+            };
+            if parent.actor_idx != actor_idx {
+                return Err(ERR_DOM_OWNERSHIP_VIOLATION);
+            }
+            if overlay.is_opaque_or_inside(parent_id) {
+                return Err(ERR_DOM_OPAQUE_HOST_VIOLATION);
+            }
+            match &parent.kind {
+                TrackedNodeKind::Text => return Err(ERR_DOM_OWNERSHIP_VIOLATION),
+                TrackedNodeKind::Element { tag, is_svg: false }
+                    if wodget_dom_vocab::is_html_void_element(tag) =>
+                {
+                    return Err(ERR_DOM_VOID_CHILD);
+                }
+                _ => {}
+            }
+            let Some(mut child) = overlay.get_node(child_id).cloned() else {
+                return Err(ERR_DOM_OWNERSHIP_VIOLATION);
+            };
+            if child.actor_idx != actor_idx || matches!(child.kind, TrackedNodeKind::Root) {
+                return Err(ERR_DOM_OWNERSHIP_VIOLATION);
+            }
+            if overlay.has_opaque_ancestor(child_id) {
+                return Err(ERR_DOM_OPAQUE_HOST_VIOLATION);
+            }
+            if child_id == parent_id || overlay.is_ancestor_of(child_id, parent_id) {
+                return Err(ERR_DOM_OWNERSHIP_VIOLATION);
+            }
+            if before_id != 0 {
+                let Some(before) = overlay.get_node(before_id) else {
+                    return Err(ERR_DOM_OWNERSHIP_VIOLATION);
+                };
+                if before.actor_idx != actor_idx || before.parent_id != Some(parent_id) {
+                    return Err(ERR_DOM_OWNERSHIP_VIOLATION);
+                }
+            }
+            child.parent_id = Some(parent_id);
+            if parent.slot_id.is_some() {
+                child.slot_id = parent.slot_id;
+                child.slot_idx = parent.slot_idx;
+            }
+            overlay.upsert(child);
+            Ok(())
+        }
+        OP_REMOVE_NODE => {
+            let node_id = dec.read_u32()?;
+            let Some(node) = overlay.get_node(node_id) else {
+                return Err(ERR_DOM_OWNERSHIP_VIOLATION);
+            };
+            if node.actor_idx != actor_idx || matches!(node.kind, TrackedNodeKind::Root) {
+                return Err(ERR_DOM_OWNERSHIP_VIOLATION);
+            }
+            if overlay.has_opaque_ancestor(node_id) {
+                return Err(ERR_DOM_OPAQUE_HOST_VIOLATION);
+            }
+            overlay.remove_subtree(node_id);
+            Ok(())
+        }
+        OP_SYNC_DIALOG => {
+            let node_id = dec.read_u32()?;
+            let _open = dec.read_bool()?;
+            let _modal = dec.read_bool()?;
+            let Some(node) = overlay.get_node(node_id) else {
+                return Err(ERR_DOM_OWNERSHIP_VIOLATION);
+            };
+            if node.actor_idx != actor_idx {
+                return Err(ERR_DOM_OWNERSHIP_VIOLATION);
+            }
+            if overlay.is_opaque_or_inside(node_id) {
+                return Err(ERR_DOM_OPAQUE_HOST_VIOLATION);
+            }
+            match &node.kind {
+                TrackedNodeKind::Element { tag, is_svg: false }
+                    if tag.eq_ignore_ascii_case("dialog") =>
+                {
+                    Ok(())
+                }
+                _ => Err(ERR_DOM_DISALLOWED_TAG),
+            }
+        }
+        OP_SYNC_POPOVER => {
+            let node_id = dec.read_u32()?;
+            let _open = dec.read_bool()?;
+            let Some(node) = overlay.get_node(node_id) else {
+                return Err(ERR_DOM_OWNERSHIP_VIOLATION);
+            };
+            if node.actor_idx != actor_idx
+                || !matches!(node.kind, TrackedNodeKind::Element { is_svg: false, .. })
+            {
+                return Err(ERR_DOM_OWNERSHIP_VIOLATION);
+            }
+            if overlay.is_opaque_or_inside(node_id) {
+                return Err(ERR_DOM_OPAQUE_HOST_VIOLATION);
+            }
+            Ok(())
+        }
+        OP_FOCUS_NODE => {
+            let node_id = dec.read_u32()?;
+            let _prevent_scroll = dec.read_bool()?;
+            let Some(node) = overlay.get_node(node_id) else {
+                return Err(ERR_DOM_OWNERSHIP_VIOLATION);
+            };
+            if node.actor_idx != actor_idx || !matches!(node.kind, TrackedNodeKind::Element { .. })
+            {
+                return Err(ERR_DOM_OWNERSHIP_VIOLATION);
+            }
+            if overlay.is_opaque_or_inside(node_id) {
+                return Err(ERR_DOM_OPAQUE_HOST_VIOLATION);
+            }
+            Ok(())
+        }
+        OP_SYNC_HOST => {
+            let node_id = dec.read_u32()?;
+            let operation = dec.read_str(256)?;
+            let _listener_id = dec.read_u32()?;
+            let _arg_json = dec.read_str(MAX_WFRM_STR_BYTES)?;
+            if operation.is_empty() {
+                return Err(ERR_DOM_UNSUPPORTED_OP);
+            }
+            let Some(mut node) = overlay.get_node(node_id).cloned() else {
+                return Err(ERR_DOM_OWNERSHIP_VIOLATION);
+            };
+            if node.actor_idx != actor_idx
+                || !matches!(node.kind, TrackedNodeKind::Element { is_svg: false, .. })
+            {
+                return Err(ERR_DOM_OWNERSHIP_VIOLATION);
+            }
+            if overlay.has_opaque_ancestor(node_id) {
+                return Err(ERR_DOM_OPAQUE_HOST_VIOLATION);
+            }
+            if !node.is_opaque_host && overlay.has_any_child(node_id) {
+                return Err(ERR_DOM_OPAQUE_HOST_VIOLATION);
+            }
+            node.is_opaque_host = true;
+            overlay.upsert(node);
+            overlay.mark_opaque(node_id);
+            Ok(())
+        }
+        OP_BIND_NODE => {
+            let node_id = dec.read_u32()?;
+            let parent_id = dec.read_u32()?;
+            let _child_index = dec.read_u32()?;
+            let kind = dec.read_u8()?;
+            let tag_or_text = dec.read_str(MAX_WFRM_STR_BYTES)?;
+            let _expected_children = dec.read_u32()?;
+            if node_id == 0 {
+                return Err(ERR_DOM_OWNERSHIP_VIOLATION);
+            }
+            let Some(parent) = overlay.get_node(parent_id).cloned() else {
+                return Err(ERR_DOM_OWNERSHIP_VIOLATION);
+            };
+            if parent.actor_idx != actor_idx {
+                return Err(ERR_DOM_OWNERSHIP_VIOLATION);
+            }
+            if overlay.is_opaque_or_inside(parent_id) {
+                return Err(ERR_DOM_OPAQUE_HOST_VIOLATION);
+            }
+            match &parent.kind {
+                TrackedNodeKind::Text => return Err(ERR_DOM_OWNERSHIP_VIOLATION),
+                TrackedNodeKind::Element { tag, is_svg: false }
+                    if wodget_dom_vocab::is_html_void_element(tag) =>
+                {
+                    return Err(ERR_DOM_VOID_CHILD);
+                }
+                _ => {}
+            }
+            let desired_kind = match kind {
+                BIND_ELEMENT => {
+                    if !wodget_dom_vocab::is_allowed_tag(tag_or_text, false) {
+                        return Err(ERR_DOM_DISALLOWED_TAG);
+                    }
+                    TrackedNodeKind::Element {
+                        tag: tag_or_text.to_owned(),
+                        is_svg: false,
+                    }
+                }
+                BIND_SVG => {
+                    if !wodget_dom_vocab::is_allowed_tag(tag_or_text, true) {
+                        return Err(ERR_DOM_DISALLOWED_TAG);
+                    }
+                    TrackedNodeKind::Element {
+                        tag: tag_or_text.to_owned(),
+                        is_svg: true,
+                    }
+                }
+                BIND_TEXT | BIND_EMPTY_TEXT => TrackedNodeKind::Text,
+                _ => return Err(ERR_INVALID_TAG),
+            };
+            if let Some(existing) = overlay.get_node(node_id) {
+                // Idempotent match when `broker_adopt_subtree` already bound this exact node.
+                if existing.actor_idx != actor_idx
+                    || existing.parent_id != Some(parent_id)
+                    || existing.slot_id != parent.slot_id
+                    || !node_kind_matches(&existing.kind, &desired_kind)
+                {
+                    return Err(ERR_DOM_OWNERSHIP_VIOLATION);
+                }
+                return Ok(());
+            }
+            overlay.upsert(TrackedNode {
+                node_id,
+                actor_idx,
+                slot_id: parent.slot_id,
+                slot_idx: parent.slot_idx,
+                parent_id: Some(parent_id),
+                kind: desired_kind,
+                is_opaque_host: false,
+            });
+            Ok(())
+        }
+        _ => Err(ERR_DOM_UNSUPPORTED_OP),
+    }
+}
+
+fn register_or_verify_root(
+    overlay: &mut StagedDomOverlay<'_>,
+    root_id: u32,
+    actor_idx: u32,
+    slot_id: u32,
+    slot_idx: usize,
+) -> Result<(), i32> {
+    if let Some(existing) = overlay.get_node(root_id) {
+        if existing.actor_idx == actor_idx
+            && existing.slot_id == Some(slot_id)
+            && matches!(existing.kind, TrackedNodeKind::Root)
+        {
+            return Ok(());
+        }
+        return Err(ERR_DOM_OWNERSHIP_VIOLATION);
+    }
+    overlay.upsert(TrackedNode {
+        node_id: root_id,
+        actor_idx,
+        slot_id: Some(slot_id),
+        slot_idx: Some(slot_idx),
+        parent_id: None,
+        kind: TrackedNodeKind::Root,
+        is_opaque_host: false,
+    });
+    Ok(())
+}
+
+fn node_kind_matches(a: &TrackedNodeKind, b: &TrackedNodeKind) -> bool {
+    match (a, b) {
+        (TrackedNodeKind::Root, TrackedNodeKind::Root) => true,
+        (TrackedNodeKind::Text, TrackedNodeKind::Text) => true,
+        (
+            TrackedNodeKind::Element {
+                tag: ta,
+                is_svg: sa,
+            },
+            TrackedNodeKind::Element {
+                tag: tb,
+                is_svg: sb,
+            },
+        ) => {
+            sa == sb
+                && if *sa {
+                    ta == tb
+                } else {
+                    ta.eq_ignore_ascii_case(tb)
+                }
+        }
+        _ => false,
+    }
+}
+
+fn validate_effect_intent(actor_idx: u32, dec: &mut RawDecoder<'_>) -> Result<(), i32> {
+    match dec.read_u8()? {
+        EFFECT_FETCH => {
+            let _effect_id = dec.read_u32()?;
+            let ef_actor = dec.read_u32()?;
+            let op_kind = dec.read_u8()?;
+            let _op = dec.read_str(MAX_WFRM_STR_BYTES)?;
+            let _body = dec.read_str(MAX_WFRM_STR_BYTES)?;
+            if ef_actor != actor_idx {
+                return Err(ERR_DOM_OWNERSHIP_VIOLATION);
+            }
+            if op_kind > 3 {
+                return Err(ERR_INVALID_TAG);
+            }
+            Ok(())
+        }
+        EFFECT_CANCEL => {
+            let _effect_id = dec.read_u32()?;
+            Ok(())
+        }
+        EFFECT_TIMER => {
+            let _effect_id = dec.read_u32()?;
+            let _delay_ms = dec.read_u32()?;
+            Ok(())
+        }
+        EFFECT_RELAY_STORE => {
+            let ef_actor = dec.read_u32()?;
+            let _cap = dec.read_str(MAX_WFRM_STR_BYTES)?;
+            let _store = dec.read_str(MAX_WFRM_STR_BYTES)?;
+            let _field = dec.read_str(MAX_WFRM_STR_BYTES)?;
+            let _val = dec.read_str(MAX_WFRM_STR_BYTES)?;
+            if ef_actor != actor_idx {
+                return Err(ERR_DOM_OWNERSHIP_VIOLATION);
+            }
+            Ok(())
+        }
+        EFFECT_RELAY_STORE_TX => {
+            let ef_actor = dec.read_u32()?;
+            let tx_id = dec.read_u32()?;
+            let _cap = dec.read_str(MAX_WFRM_STR_BYTES)?;
+            let _store = dec.read_str(MAX_WFRM_STR_BYTES)?;
+            let _field = dec.read_str(MAX_WFRM_STR_BYTES)?;
+            let _val = dec.read_str(MAX_WFRM_STR_BYTES)?;
+            if tx_id == 0 {
+                return Err(ERR_INVALID_TAG);
+            }
+            if ef_actor != actor_idx {
+                return Err(ERR_DOM_OWNERSHIP_VIOLATION);
+            }
+            Ok(())
+        }
+        EFFECT_RELAY_INVALIDATE => {
+            let ef_actor = dec.read_u32()?;
+            let _op = dec.read_str(MAX_WFRM_STR_BYTES)?;
+            if dec.read_bool()? {
+                let _when = dec.read_str(MAX_WFRM_STR_BYTES)?;
+            }
+            if ef_actor != actor_idx {
+                return Err(ERR_DOM_OWNERSHIP_VIOLATION);
+            }
+            Ok(())
+        }
+        _ => Err(ERR_INVALID_TAG),
+    }
+}
+
+fn is_decoy_slot_attr(name: &str) -> bool {
+    name.eq_ignore_ascii_case("data-wodget-slot")
+        || name.eq_ignore_ascii_case("data-actor-root")
+        || name.eq_ignore_ascii_case("data-compartment")
+        || name.eq_ignore_ascii_case("data-ifc-actor")
+}
+
+fn is_valid_slot_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_SLOT_NAME_BYTES {
+        return false;
+    }
+    if !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_') {
+        return false;
+    }
+    bytes[1..]
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_')
+}
+
+pub fn map_vocab_err(err: VocabError) -> i32 {
+    match err {
+        VocabError::InvalidTag => ERR_DOM_DISALLOWED_TAG,
+        VocabError::EventHandlerAttr => ERR_DOM_EVENT_HANDLER_ATTR,
+        VocabError::ReservedAttr => ERR_DOM_RESERVED_ATTR,
+        VocabError::UnsafeUrl | VocabError::UnsafeSvgUrlRef => ERR_DOM_UNSAFE_URL,
+        VocabError::UnsafeStyle => ERR_DOM_UNSAFE_STYLE,
+        VocabError::InvalidAttrName | VocabError::DisallowedAttr | VocabError::AttrValueTooLong => {
+            ERR_DOM_DISALLOWED_ATTR
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wire decoding / encoding for `broker_init_dom_slots` & `broker_adopt_subtree`
+
+pub(crate) struct RawDecoder<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> RawDecoder<'a> {
+    pub(crate) fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pos: 0 }
+    }
+
+    pub(crate) fn remaining(&self) -> usize {
+        self.bytes.len().saturating_sub(self.pos)
+    }
+
+    pub(crate) fn finish(self) -> Result<(), i32> {
+        if self.pos == self.bytes.len() {
+            Ok(())
+        } else {
+            Err(ERR_TRAILING_BYTES)
+        }
+    }
+
+    pub(crate) fn read_u8(&mut self) -> Result<u8, i32> {
+        let Some(&b) = self.bytes.get(self.pos) else {
+            return Err(ERR_TRUNCATED);
+        };
+        self.pos += 1;
+        Ok(b)
+    }
+
+    pub(crate) fn read_bool(&mut self) -> Result<bool, i32> {
+        match self.read_u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(ERR_INVALID_TAG),
+        }
+    }
+
+    pub(crate) fn read_u32(&mut self) -> Result<u32, i32> {
+        let end = self.pos.checked_add(4).ok_or(ERR_TRUNCATED)?;
+        let slice = self.bytes.get(self.pos..end).ok_or(ERR_TRUNCATED)?;
+        let arr: [u8; 4] = slice.try_into().map_err(|_| ERR_TRUNCATED)?;
+        self.pos = end;
+        Ok(u32::from_le_bytes(arr))
+    }
+
+    pub(crate) fn read_usize(&mut self) -> Result<usize, i32> {
+        usize::try_from(self.read_u32()?).map_err(|_| ERR_LIMIT_EXCEEDED)
+    }
+
+    pub(crate) fn read_count(&mut self, max: usize) -> Result<usize, i32> {
+        let n = self.read_usize()?;
+        if n > max {
+            return Err(ERR_LIMIT_EXCEEDED);
+        }
+        Ok(n)
+    }
+
+    pub(crate) fn read_str(&mut self, max_bytes: usize) -> Result<&'a str, i32> {
+        let len = self.read_usize()?;
+        if len > max_bytes {
+            return Err(ERR_LIMIT_EXCEEDED);
+        }
+        if len > self.remaining() {
+            return Err(ERR_TRUNCATED);
+        }
+        let end = self.pos.checked_add(len).ok_or(ERR_TRUNCATED)?;
+        let slice = self.bytes.get(self.pos..end).ok_or(ERR_TRUNCATED)?;
+        let s = std::str::from_utf8(slice).map_err(|_| ERR_INVALID_TAG)?;
+        self.pos = end;
+        Ok(s)
+    }
+}
+
+pub fn decode_init_dom_slots(bytes: &[u8]) -> Result<InitDomSlotsInput, i32> {
+    if bytes.len() > MAX_INPUT_BYTES {
+        return Err(ERR_LIMIT_EXCEEDED);
+    }
+    let mut dec = RawDecoder::new(bytes);
+    let actor_count = dec.read_count(MAX_VEC_LEN)?;
+    let slot_count = dec.read_count(MAX_SLOTS)?;
+    let mut slots = Vec::with_capacity(slot_count.min(dec.remaining() / 13));
+    for _ in 0..slot_count {
+        let slot_id = dec.read_usize()?;
+        let actor_idx = dec.read_usize()?;
+        let has_parent = dec.read_bool()?;
+        let parent_slot = if has_parent {
+            Some(dec.read_usize()?)
+        } else {
+            None
+        };
+        let slot_name = dec.read_str(MAX_SLOT_NAME_BYTES)?.to_owned();
+        slots.push(DomSlotDecl {
+            slot_id,
+            actor_idx,
+            parent_slot,
+            slot_name,
+        });
+    }
+    let nested_count = dec.read_count(MAX_VEC_LEN)?;
+    let mut nested_pairs = Vec::with_capacity(nested_count.min(dec.remaining() / 8));
+    for _ in 0..nested_count {
+        let a = dec.read_usize()?;
+        let b = dec.read_usize()?;
+        nested_pairs.push((a, b));
+    }
+    dec.finish()?;
+    Ok(InitDomSlotsInput {
+        actor_count,
+        slots,
+        nested_pairs,
+    })
+}
+
+pub fn try_encode_init_dom_slots(input: &InitDomSlotsInput) -> Result<Vec<u8>, i32> {
+    let mut out = Vec::new();
+    push_usize(&mut out, input.actor_count)?;
+    if input.slots.len() > MAX_SLOTS {
+        return Err(ERR_LIMIT_EXCEEDED);
+    }
+    push_usize(&mut out, input.slots.len())?;
+    for s in &input.slots {
+        push_usize(&mut out, s.slot_id)?;
+        push_usize(&mut out, s.actor_idx)?;
+        match s.parent_slot {
+            Some(p) => {
+                out.push(1);
+                push_usize(&mut out, p)?;
+            }
+            None => out.push(0),
+        }
+        push_str(&mut out, &s.slot_name)?;
+    }
+    if input.nested_pairs.len() > MAX_VEC_LEN {
+        return Err(ERR_LIMIT_EXCEEDED);
+    }
+    push_usize(&mut out, input.nested_pairs.len())?;
+    for &(a, b) in &input.nested_pairs {
+        push_usize(&mut out, a)?;
+        push_usize(&mut out, b)?;
+    }
+    Ok(out)
+}
+
+pub fn encode_init_dom_slots(input: &InitDomSlotsInput) -> Vec<u8> {
+    try_encode_init_dom_slots(input).expect("dom slots wire encode overflow")
+}
+
+pub fn try_encode_adopt_subtree(input: &AdoptSubtreeInput) -> Result<Vec<u8>, i32> {
+    let mut out = Vec::new();
+    push_str(&mut out, &input.slot_name)?;
+    out.extend_from_slice(&input.root_node_id.to_le_bytes());
+    if input.nodes.len() > MAX_ADOPT_NODES {
+        return Err(ERR_LIMIT_EXCEEDED);
+    }
+    push_usize(&mut out, input.nodes.len())?;
+    for n in &input.nodes {
+        out.extend_from_slice(&n.node_id.to_le_bytes());
+        out.extend_from_slice(&n.parent_id.to_le_bytes());
+        out.push(n.kind);
+        out.push(u8::from(n.is_opaque));
+        push_str(&mut out, &n.tag)?;
+        if n.attrs.len() > MAX_ADOPT_ATTRS_PER_NODE {
+            return Err(ERR_LIMIT_EXCEEDED);
+        }
+        push_usize(&mut out, n.attrs.len())?;
+        for (k, v) in &n.attrs {
+            push_str(&mut out, k)?;
+            push_str(&mut out, v)?;
+        }
+    }
+    Ok(out)
+}
+
+pub fn encode_adopt_subtree(input: &AdoptSubtreeInput) -> Vec<u8> {
+    try_encode_adopt_subtree(input).expect("adopt subtree wire encode overflow")
+}
+
+pub fn write_dom_ok_output(out: &mut Vec<u8>, count: u32) {
+    out.clear();
+    out.push(1);
+    out.extend_from_slice(&count.to_le_bytes());
+}
+
+pub fn write_dom_err_output(out: &mut Vec<u8>, code: i32, failing_index: u32) {
+    out.clear();
+    out.push(0);
+    out.extend_from_slice(&code.to_le_bytes());
+    out.extend_from_slice(&failing_index.to_le_bytes());
+}
+
+pub fn ensure_dom_initialized(
+    state: &mut Option<DomBrokerState>,
+) -> Result<&mut DomBrokerState, i32> {
+    state.as_mut().ok_or(ERR_UNINITIALIZED)
+}
+
+fn push_usize(out: &mut Vec<u8>, v: usize) -> Result<(), i32> {
+    let u = u32::try_from(v).map_err(|_| ERR_LIMIT_EXCEEDED)?;
+    out.extend_from_slice(&u.to_le_bytes());
+    Ok(())
+}
+
+fn push_str(out: &mut Vec<u8>, s: &str) -> Result<(), i32> {
+    push_usize(out, s.len())?;
+    out.extend_from_slice(s.as_bytes());
+    Ok(())
+}

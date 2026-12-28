@@ -15,6 +15,7 @@ default = ["doc-engine"]
 doc-engine = []
 
 [dependencies]
+wodget-dom-vocab = { path = "../wodget-dom-vocab" }
 
 [profile.dev]
 debug = 0

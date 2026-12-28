@@ -1,0 +1,19 @@
+[package]
+name = "wodget-dom-vocab"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+rust-version = "1.99.1"
+description = "Shared closed HTML/SVG tag, attribute, void-element, URL, and reserved-attribute vocabulary for Wodget"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.test]
+debug = 0
+incremental = false
