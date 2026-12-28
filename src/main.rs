@@ -520,7 +520,9 @@ fn run_with_args(
                             eprintln!("  {}:{}:{}: {}",related.source.as_deref().unwrap_or("source"),related.line,related.column,related.message);
                         }
                     }
-                    for rule in &report.rules { eprintln!("rule {}: {}",rule.id,rule.status.name()); }
+                    for rule in &report.rules {
+                        print_rule_status(rule);
+                    }
                     return Err("flow contract check failed".into());
                 }
             };
@@ -739,6 +741,19 @@ fn load_flow_contract(
     }
 }
 
+fn print_rule_status(rule: &wodget::flow_contract::analysis::RuleReport) {
+    if rule.grouped {
+        eprintln!(
+            "rule {} (from {}): {}",
+            rule.id,
+            rule.from,
+            rule.status.name()
+        );
+    } else {
+        eprintln!("rule {}: {}", rule.id, rule.status.name());
+    }
+}
+
 fn report_contract_failure(failure: wodget::check::ContractFailure) -> Box<dyn std::error::Error> {
     let Some(report) = failure.report else {
         return failure.diagnostic.into();
@@ -756,7 +771,7 @@ fn report_contract_failure(failure: wodget::check::ContractFailure) -> Box<dyn s
         }
     }
     for rule in &report.rules {
-        eprintln!("rule {}: {}", rule.id, rule.status.name());
+        print_rule_status(rule);
     }
     "flow contract check failed".into()
 }

@@ -224,11 +224,22 @@ impl Observation<'_> {
                     }
                 };
                 if let Some(report) = report {
+                    let allow_bytes: usize = report
+                        .rules
+                        .iter()
+                        .filter_map(|r| r.allow.as_deref())
+                        .map(|a| {
+                            a.iter()
+                                .map(|s| s.len().saturating_mul(6).saturating_add(16))
+                                .sum::<usize>()
+                        })
+                        .sum();
                     let bytes = report
                         .nodes
                         .len()
                         .saturating_mul(2048)
                         .saturating_add(report.rules.len().saturating_mul(4096))
+                        .saturating_add(allow_bytes)
                         .saturating_add(1024);
                     if !self.capture.reserve_bytes(bytes) {
                         return;
@@ -254,7 +265,7 @@ impl Observation<'_> {
                             id: r.id.clone(),
                             from: r.from.clone(),
                             to: r.to.clone(),
-                            allow: r.allow.clone(),
+                            allow: r.allow.as_deref().map(|a| a.to_vec()),
                             status: r.status.name().into(),
                             dependency: r.dependency.map(|d| d.name().into()),
                         })

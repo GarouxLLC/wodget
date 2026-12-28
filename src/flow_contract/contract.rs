@@ -181,6 +181,8 @@ pub struct EffectiveRestriction<'a> {
     pub id: &'a str,
     pub from: &'a str,
     pub allow: &'a [String],
+    /// True when this rule expanded from a grouped `from: [...]` restriction.
+    pub grouped: bool,
 }
 
 /// A structurally valid contract; nodes, allow lists, edges and restrictions
@@ -276,11 +278,13 @@ impl Contract {
         let mut out = Vec::new();
         for restriction in &self.restrictions {
             let allow = restriction.effective_allow(self);
+            let grouped = matches!(restriction.from, RestrictionFrom::Group(_));
             for source in restriction.sources() {
                 out.push(EffectiveRestriction {
                     id: restriction.id.as_str(),
                     from: source.as_str(),
                     allow,
+                    grouped,
                 });
             }
         }

@@ -156,6 +156,8 @@ pub enum Location {
 #[serde(deny_unknown_fields)]
 pub struct Lowering {
     pub overflow: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub list_projection_overflow: bool,
     pub ungranted: Vec<(String, String)>,
     pub instantiated: Vec<String>,
     pub unplaced_generic: bool,
@@ -277,6 +279,19 @@ pub struct ActorGrant {
     pub uses: Vec<String>,
 }
 
+/// Expected `(actor, capability)` request usage and required sub-place roles
+/// independently derived from `ir::Program` (without calling `analysis.rs`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExpectedRequestUsage {
+    pub actor: String,
+    pub capability: String,
+    pub has_payload: bool,
+    pub has_occurrence: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_list_paths: Vec<Vec<kernel::Seg>>,
+}
+
 /// Canonical program metadata required to independently reconstruct `allow_only`
 /// restriction expansions and cross-check lowered places without invoking the
 /// production resolver.
@@ -287,6 +302,19 @@ pub struct ProgramMetadata {
     pub records: Vec<RecordSchema>,
     pub unions: Vec<UnionSchema>,
     pub actors: Vec<ActorGrant>,
+    /// Sorted expected `(actor, capability)` request usages and roles.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expected_requests: Vec<ExpectedRequestUsage>,
+    /// Sorted expected direct outward `DirectEffect` host effect names.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expected_direct_effects: Vec<String>,
+    /// Sorted expected aggregate `Effect` host effect names.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expected_effects: Vec<String>,
+    /// Sorted expected store write targets (`"store.field"`) written by used
+    /// `store_write` capabilities.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expected_store_targets: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -1310,7 +1310,9 @@ fn differential_matrix_production_compiler_matches_independent_reference_expande
         // Independently extract metadata directly from source+policy and run
         // the standalone reference expander; assert exact probe-vector equality
         // against production compiler's recorded expansion!
-        let indep_meta = program_metadata_from_source(&program, &policy, Profile::Uix1);
+        let indep_meta =
+            program_metadata_from_source(&program, &policy, Profile::Uix1, true, &contract)
+                .unwrap_or_else(|err| panic!("case `{label}` metadata extraction failed: {err}"));
         assert_eq!(
             ev.program_metadata.as_ref(),
             Some(&indep_meta),
@@ -1343,4 +1345,289 @@ fn differential_matrix_production_compiler_matches_independent_reference_expande
             );
         }
     }
+}
+
+#[test]
+fn tamper_omitted_request_occurrence_direct_effect_and_single_list_edge_rejected() {
+    let policy_json = r#"{
+        "schema_version": 3,
+        "data": {},
+        "capabilities": {},
+        "records": {
+            "Empty": {},
+            "Opened": {},
+            "Row": {"allowed": "text", "hidden": "text"},
+            "MultiListPayload": {
+                "items": {"list": {"record": "Row"}},
+                "tags": {"list": "text"},
+                "other": "text"
+            }
+        },
+        "operations": {
+            "submit": {
+                "kind": "mutation",
+                "input": {"record": "MultiListPayload"},
+                "output": {"record": "Empty"},
+                "binding": "submit"
+            },
+            "open_doc": {
+                "kind": "mutation",
+                "input": "text",
+                "output": {"record": "Opened"},
+                "binding": "open_doc"
+            }
+        },
+        "providers": {
+            "submit": {"transport": "json", "path": "/api/submit"},
+            "open_doc": {"transport": "host", "adapter": "external_open", "configuration": {"hosts": ["doc.test"]}}
+        },
+        "actors": {
+            "A": {"reads": [], "uses": ["submit", "open_doc"]}
+        }
+    }"#;
+    let src = r#"app "TamperUniverse" {
+        layout workspace;
+        record Empty {}
+        record Opened {}
+        record Row { allowed: text; hidden: text; }
+        record MultiListPayload {
+            items: list<Row>;
+            tags: list<text>;
+            other: text;
+        }
+        capability submit mutation(MultiListPayload) -> Empty;
+        capability open_doc mutation(text) -> Opened;
+        actor A {
+            uses submit, open_doc;
+            state secret: text = "";
+            action send_safe() {
+                let _r = await submit(MultiListPayload {
+                    items: [Row { allowed: secret, hidden: "c" }],
+                    tags: [secret],
+                    other: "c"
+                });
+            }
+            action open_link() {
+                let _o = await open_doc("https://doc.test");
+            }
+            view {
+                <input type="text" input="secret" bind:value={secret}>
+                <a external:open_doc={"https://doc.test"}>Doc</a>
+                <button on:click={send_safe()}>Send</button>
+                <button on:click={open_link()}>Open</button>
+            }
+        }
+    }"#;
+    // Allow `items.each.allowed`, `tags.each`, and `open_doc` (so `RequestOccurrence(submit)`,
+    // `DirectEffect(external_open)`, and BOTH `items` & `tags` list projection edges are required).
+    let contract_json = r#"{
+        "schema_version": 2,
+        "nodes": [
+            {"id": "secret", "kind": "source", "endpoint": {"kind": "user_input", "input": "actor:A/secret", "field_path": []}},
+            {"id": "s_items_allowed", "kind": "sink", "endpoint": {"kind": "capability_argument", "capability": "submit", "field_path": ["items", {"each": true}, "allowed"]}},
+            {"id": "s_tags_each", "kind": "sink", "endpoint": {"kind": "capability_argument", "capability": "submit", "field_path": ["tags", {"each": true}]}},
+            {"id": "s_doc", "kind": "sink", "endpoint": {"kind": "capability_argument", "capability": "open_doc", "field_path": []}}
+        ],
+        "edges": [],
+        "restrictions": [
+            {"id": "confine", "from": "secret", "allow": ["s_items_allowed", "s_tags_each", "s_doc"], "label": "allow_only"}
+        ]
+    }"#;
+
+    let (_, _, _, ev, expected, rep) =
+        capture_and_bound_replay(src, policy_json, contract_json, Profile::Uix1);
+    assert_eq!(rep.status, Status::Checked);
+    assert_eq!(rep.restriction_expansions_verified, 1);
+
+    let occ_node = ev
+        .places
+        .iter()
+        .find(|p| matches!(&p.location, Location::RequestOccurrence { actor, capability } if actor == "A" && capability == "submit"))
+        .expect("RequestOccurrence place")
+        .node;
+    let direct_node = ev
+        .places
+        .iter()
+        .find(|p| matches!(&p.location, Location::DirectEffect { effect } if effect == "external_open"))
+        .expect("DirectEffect place")
+        .node;
+    let payload_node = ev
+        .places
+        .iter()
+        .find(|p| matches!(&p.location, Location::RequestPayload { actor, capability } if actor == "A" && capability == "submit"))
+        .expect("RequestPayload place")
+        .node;
+    let list_node = ev
+        .places
+        .iter()
+        .find(|p| matches!(&p.location, Location::RequestListStructure { actor, capability } if actor == "A" && capability == "submit"))
+        .expect("RequestListStructure place")
+        .node;
+
+    // Tamper (a): omit `RequestOccurrence` place together with its probes.
+    let mut omit_occ = ev.clone();
+    for p in &mut omit_occ.places {
+        if p.node == occ_node {
+            p.location = Location::Temp { index: 999_901 };
+        }
+    }
+    let probes_without_occ: Vec<Probe> = omit_occ.restriction_expansions[0]
+        .forbidden_probes
+        .iter()
+        .filter(|p| p.node != occ_node)
+        .cloned()
+        .collect();
+    sync_first_expansion_and_queries(&mut omit_occ, probes_without_occ);
+    assert_replay_err(
+        &omit_occ,
+        "request_occurrence places do not match expected outward-sink universe",
+    );
+    // Even if attacker also tampers metadata `has_occurrence = false` + recomputes digest,
+    // bound replay MUST still reject.
+    for req in &mut omit_occ
+        .program_metadata
+        .as_mut()
+        .unwrap()
+        .expected_requests
+    {
+        if req.actor == "A" && req.capability == "submit" {
+            req.has_occurrence = false;
+        }
+    }
+    recompute_meta_digest(&mut omit_occ);
+    assert_bound_replay_err(
+        &omit_occ,
+        &expected,
+        "program metadata mismatch against expected inputs",
+    );
+
+    // Tamper (b): omit `DirectEffect` place together with its probes.
+    let mut omit_direct = ev.clone();
+    for p in &mut omit_direct.places {
+        if p.node == direct_node {
+            p.location = Location::Temp { index: 999_902 };
+        }
+    }
+    let probes_without_direct: Vec<Probe> = omit_direct.restriction_expansions[0]
+        .forbidden_probes
+        .iter()
+        .filter(|p| p.node != direct_node)
+        .cloned()
+        .collect();
+    sync_first_expansion_and_queries(&mut omit_direct, probes_without_direct);
+    assert_replay_err(
+        &omit_direct,
+        "direct_effect places do not match expected outward-sink universe",
+    );
+    omit_direct
+        .program_metadata
+        .as_mut()
+        .unwrap()
+        .expected_direct_effects
+        .retain(|eff| eff != "external_open");
+    recompute_meta_digest(&mut omit_direct);
+    assert_bound_replay_err(
+        &omit_direct,
+        &expected,
+        "program metadata mismatch against expected inputs",
+    );
+
+    // Tamper (c): omit ONE required list-structure projection edge (`tags`) while
+    // leaving the other (`items`) intact.
+    let mut omit_one_list_edge = ev.clone();
+    let tags_steps = vec![
+        wodget::flow_contract::kernel::Step::Select(Seg::Field("tags".into())),
+        wodget::flow_contract::kernel::Step::Whole,
+        wodget::flow_contract::kernel::Step::Wrap(Seg::Field("tags".into())),
+    ];
+    let graph = omit_one_list_edge.graph.as_mut().unwrap();
+    let before_edges = graph.edges.len();
+    graph.edges.retain(|edge| {
+        !(edge.from == payload_node && edge.to == list_node && edge.steps == tags_steps)
+    });
+    assert_eq!(
+        graph.edges.len(),
+        before_edges - 1,
+        "expected exactly one `tags` projection edge to remove"
+    );
+    // Confirm the `items` projection edge is still intact.
+    assert!(
+        graph.edges.iter().any(|edge| {
+            edge.from == payload_node
+                && edge.to == list_node
+                && edge.steps
+                    == vec![
+                        wodget::flow_contract::kernel::Step::Select(Seg::Field("items".into())),
+                        wodget::flow_contract::kernel::Step::Whole,
+                        wodget::flow_contract::kernel::Step::Wrap(Seg::Field("items".into())),
+                    ]
+        }),
+        "expected `items` projection edge to remain intact"
+    );
+    assert_replay_err(
+        &omit_one_list_edge,
+        "request payload missing exact list-structure projection edge",
+    );
+}
+
+#[test]
+fn evidence_budget_exhaustion_fails_capture_without_affecting_compiler_verdict() {
+    let policy_json = r#"{
+        "schema_version": 3,
+        "data": {"vault": {"fields": {"v": "text"}}},
+        "capabilities": {"save_vault": {"store": "vault", "field": "v"}},
+        "actors": {"A": {"reads": [], "uses": ["save_vault"]}}
+    }"#;
+    let src = r#"app "TightEv" {
+        layout workspace;
+        data vault { v: text = ""; }
+        capability save_vault writes vault.v;
+        actor A {
+            uses save_vault;
+            state s1: text = "";
+            state s2: text = "";
+            action save() { invoke save_vault(s1); invoke save_vault(s2); }
+            view {
+                <input type="text" input="s1" bind:value={s1}>
+                <input type="text" input="s2" bind:value={s2}>
+                <button on:click={save()}>Save</button>
+            }
+        }
+    }"#;
+    let contract_json = r#"{
+        "schema_version": 2,
+        "nodes": [
+            {"id": "s1", "kind": "source", "endpoint": {"kind": "user_input", "input": "actor:A/s1", "field_path": []}},
+            {"id": "s2", "kind": "source", "endpoint": {"kind": "user_input", "input": "actor:A/s2", "field_path": []}},
+            {"id": "vault", "kind": "sink", "endpoint": {"kind": "capability_argument", "capability": "save_vault", "field_path": []}}
+        ],
+        "edges": [],
+        "restrictions": [
+            {"id": "confine", "from": ["s1", "s2"], "allow": ["vault"], "label": "allow_only"}
+        ]
+    }"#;
+    let prog = parser::parse(src).unwrap();
+    let pol: Policy = serde_json::from_str(policy_json).unwrap();
+    let contract = Contract::from_boundary(Some(contract_json)).unwrap();
+    let mut limits = wodget::limits::CompilerLimits::default();
+    limits.set("flow_evidence_bytes", 1024u64).unwrap();
+    limits.run(|| {
+        let capture = Capture::new(build_id().to_owned());
+        let checked = check::check_profile_with_evidence(
+            &prog,
+            &pol,
+            Profile::Uix1,
+            ContractOptions::new(&contract),
+            &capture,
+        )
+        .expect("tiny evidence budget must not change compiler decision");
+        assert_eq!(
+            checked.flow_contract().status,
+            Some(wodget::flow_contract::ContractStatus::Checked)
+        );
+        assert!(
+            capture.snapshot().is_err(),
+            "over-budget evidence capture must fail cleanly"
+        );
+    });
 }

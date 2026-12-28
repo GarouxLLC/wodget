@@ -13,6 +13,7 @@
 //!
 //! That this graph over-approximates the dependencies of the emitted program
 //! is an unproved target. It is covered by tests, which are test evidence.
+use super::contract::{Contract, Endpoint, Segment};
 use super::kernel::{Edge, Graph, NodeId, Seg, Step};
 use super::sites::Sites;
 use super::vocabulary::{
@@ -24,6 +25,18 @@ use crate::check::Policy;
 use crate::ir::{self, Expr, ExprKind, SourceRef, Statement};
 use crate::providers::host::HostAdapter;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+/// Maximum number of distinct required list-structure projection paths per
+/// capability request payload. Exceeding this bound fails closed with
+/// `FLOW_CONTRACT_INCOMPLETE` rather than silently omitting list cardinality
+/// protection.
+pub(crate) const MAX_LIST_PROJECTION_PATHS: usize = 256;
+
+/// Maximum list-container prefix depth whose `Select... + Whole + Wrap...`
+/// projection preserves element-vs-container separation under `kernel::MAX_PATH`.
+pub(crate) fn max_list_projection_depth() -> usize {
+    crate::limits::flow_contract_path().min(super::kernel::MAX_PATH.saturating_sub(1))
+}
 
 /// Compact interned symbol for actor/field/capability/action/store names during lowering.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -411,6 +424,15 @@ pub struct Lowered {
     /// not identified. Every generic component then counts as instantiated.
     pub unplaced_generic: bool,
     pub overflow: bool,
+    /// True when required list-structure projections for an `allow_only`
+    /// capability selection exceeded [`MAX_LIST_PROJECTION_PATHS`] or
+    /// [`max_list_projection_depth()`]; analysis must fail closed with
+    /// `FLOW_CONTRACT_INCOMPLETE`.
+    pub list_projection_overflow: bool,
+    /// Exact sorted list-structure projection paths wired from
+    /// `Place::RequestPayload` to `Place::RequestListStructure` per
+    /// `(actor, capability)`.
+    pub list_projections: BTreeMap<(String, String), Vec<Vec<Seg>>>,
 }
 
 type Val = Vec<(NodeId, Vec<Step>)>;
@@ -682,9 +704,16 @@ struct Lower<'a> {
     /// forms itself (`validates`).
     native: bool,
     /// Record schemas by name, and the program's unions, for the types that
-    /// can hold a document (`documents`).
+    /// can hold a document (`documents`) and list-structure projections.
     schemas: &'a BTreeMap<String, BTreeMap<String, Type>>,
     unions: &'a [ast::Union],
+    /// Flow contract supplying `allow_only` partial field selections for exact
+    /// list-structure projection derivation.
+    contract: &'a Contract,
+    /// Memoized required list-structure projection paths per capability name.
+    /// `Err(())` records that required coverage exceeded path count or depth
+    /// bounds (fail-closed `list_projection_overflow`).
+    required_list_cache: HashMap<String, Result<Vec<Vec<Seg>>, ()>>,
 }
 
 /// The role attributes of a typed drag interaction, each with the member of
@@ -1289,13 +1318,26 @@ impl Lower<'_> {
         payload
     }
 
-    fn wire_list_structure_projections(
+    fn required_list_paths_for_capability(
         &mut self,
-        actor_sym: Sym,
-        cap_sym: Sym,
         capability: &str,
-        payload: NodeId,
-    ) {
+    ) -> Result<Vec<Vec<Seg>>, ()> {
+        if let Some(cached) = self.required_list_cache.get(capability) {
+            return cached.clone();
+        }
+        let result = self.compute_required_list_paths_for_capability(capability);
+        self.required_list_cache
+            .insert(capability.to_owned(), result.clone());
+        result
+    }
+
+    fn compute_required_list_paths_for_capability(
+        &self,
+        capability: &str,
+    ) -> Result<Vec<Vec<Seg>>, ()> {
+        if self.contract.restrictions().is_empty() {
+            return Ok(Vec::new());
+        }
         let input_ty = if let Some(op) = self.policy.operations.get(capability) {
             Some(&op.input)
         } else if let Some(cap) = self.policy.capabilities.get(capability) {
@@ -1307,75 +1349,159 @@ impl Lower<'_> {
             None
         };
         let Some(input_ty) = input_ty else {
-            return;
+            return Ok(Vec::new());
         };
-        let max_depth = crate::limits::flow_contract_path().min(11);
-        let mut paths: Vec<Vec<Seg>> = Vec::new();
-        let mut prefix: Vec<Seg> = Vec::new();
-        let mut visiting: BTreeSet<String> = BTreeSet::new();
-        fn collect_lists(
-            policy: &Policy,
-            ty: &Type,
-            prefix: &mut Vec<Seg>,
-            visiting: &mut BTreeSet<String>,
-            max_depth: usize,
-            out: &mut Vec<Vec<Seg>>,
-        ) {
-            if prefix.len() > max_depth || out.len() >= 256 {
-                return;
+        let cap_selectable = match self.adapter(capability) {
+            Some(AdapterEffect::Selectable(eff)) => Some(eff),
+            _ => None,
+        };
+        let max_depth = max_list_projection_depth();
+        let max_contract_path = crate::limits::flow_contract_path();
+        let mut required: BTreeSet<Vec<Seg>> = BTreeSet::new();
+
+        for restriction in self.contract.restrictions() {
+            let allow = restriction.effective_allow(self.contract);
+            let mut subsumed = false;
+            let mut whole = false;
+            let mut paths: Vec<&[Segment]> = Vec::new();
+            for sink_id in allow {
+                let Some(node) = self.contract.node(sink_id) else {
+                    continue;
+                };
+                match &node.endpoint {
+                    Endpoint::HostEffect { effect } if cap_selectable == Some(*effect) => {
+                        subsumed = true;
+                        break;
+                    }
+                    Endpoint::CapabilityArgument {
+                        capability: cap_name,
+                        field_path,
+                    } if cap_name == capability => {
+                        if field_path.is_empty() {
+                            whole = true;
+                            break;
+                        }
+                        paths.push(field_path.as_slice());
+                    }
+                    _ => {}
+                }
             }
-            match ty {
-                Type::List(elem) => {
-                    out.push(prefix.clone());
-                    if prefix.len() < max_depth {
-                        prefix.push(Seg::Each);
-                        collect_lists(policy, elem, prefix, visiting, max_depth, out);
-                        prefix.pop();
-                    }
+            if subsumed || whole || paths.is_empty() {
+                continue;
+            }
+            // Validate every selected path against the admitted schema; if any
+            // path is invalid the restriction will resolve as Unresolved and
+            // is not expanded.
+            let mut validated_list_prefixes: Vec<Vec<&Segment>> = Vec::new();
+            let mut all_valid = true;
+            for path in &paths {
+                if path.len() > max_contract_path {
+                    all_valid = false;
+                    break;
                 }
-                Type::Option(inner) => {
-                    if prefix.len() < max_depth {
-                        prefix.push(variant("some"));
-                        collect_lists(policy, inner, prefix, visiting, max_depth, out);
-                        prefix.pop();
-                    }
-                }
-                Type::Record(name) => {
-                    if !visiting.insert(name.clone()) {
-                        return;
-                    }
-                    if let Some(variants) = policy.unions.get(name) {
-                        if prefix.len() < max_depth {
-                            for (vname, payload_ty) in variants {
-                                if let Some(pty) = payload_ty {
-                                    prefix.push(variant(vname));
-                                    collect_lists(policy, pty, prefix, visiting, max_depth, out);
-                                    prefix.pop();
-                                }
+                let mut cur = input_ty;
+                let mut valid = true;
+                for (idx, seg) in path.iter().enumerate() {
+                    match (cur, seg) {
+                        (Type::List(elem), Segment::Each) => {
+                            let prefix = &path[..idx];
+                            let covered = paths
+                                .iter()
+                                .any(|other| other.len() <= idx && prefix.starts_with(other));
+                            if !covered {
+                                validated_list_prefixes.push(prefix.iter().collect());
                             }
+                            cur = elem;
                         }
-                    } else if let Some(fields) = policy.records.get(name)
-                        && prefix.len() < max_depth
-                    {
-                        for (fname, fty) in fields {
-                            prefix.push(field(fname));
-                            collect_lists(policy, fty, prefix, visiting, max_depth, out);
-                            prefix.pop();
+                        (Type::Option(inner), Segment::Variant(vname)) if vname == "some" => {
+                            cur = inner;
+                        }
+                        (Type::Record(name), Segment::Field(fname)) => {
+                            let field_ty = self
+                                .policy
+                                .records
+                                .get(name)
+                                .and_then(|fields| fields.get(fname))
+                                .or_else(|| {
+                                    self.schemas.get(name).and_then(|fields| fields.get(fname))
+                                });
+                            let Some(next) = field_ty else {
+                                valid = false;
+                                break;
+                            };
+                            cur = next;
+                        }
+                        (Type::Record(name), Segment::Variant(vname)) => {
+                            static UNIT_PRIM: Type = Type::Bool;
+                            let variant_lookup = self
+                                .policy
+                                .unions
+                                .get(name)
+                                .and_then(|variants| variants.get(vname))
+                                .map(|opt| opt.as_ref())
+                                .or_else(|| {
+                                    self.unions.iter().find(|u| u.name == *name).and_then(|u| {
+                                        u.variants
+                                            .iter()
+                                            .find(|(vn, _)| vn == vname)
+                                            .map(|(_, payload)| payload.as_ref())
+                                    })
+                                });
+                            let Some(payload_opt) = variant_lookup else {
+                                valid = false;
+                                break;
+                            };
+                            cur = payload_opt.unwrap_or(&UNIT_PRIM);
+                        }
+                        _ => {
+                            valid = false;
+                            break;
                         }
                     }
-                    visiting.remove(name);
                 }
-                _ => {}
+                if !valid {
+                    all_valid = false;
+                    break;
+                }
+            }
+            if !all_valid {
+                continue;
+            }
+            for prefix in validated_list_prefixes {
+                if prefix.len() > max_depth {
+                    return Err(());
+                }
+                let segs: Vec<Seg> = prefix
+                    .into_iter()
+                    .map(|seg| match seg {
+                        Segment::Field(name) => Seg::Field(name.clone()),
+                        Segment::Each => Seg::Each,
+                        Segment::Variant(name) => Seg::Variant(name.clone()),
+                    })
+                    .collect();
+                required.insert(segs);
+                if required.len() > MAX_LIST_PROJECTION_PATHS {
+                    return Err(());
+                }
             }
         }
-        collect_lists(
-            self.policy,
-            input_ty,
-            &mut prefix,
-            &mut visiting,
-            max_depth,
-            &mut paths,
-        );
+        Ok(required.into_iter().collect())
+    }
+
+    fn wire_list_structure_projections(
+        &mut self,
+        actor_sym: Sym,
+        cap_sym: Sym,
+        capability: &str,
+        payload: NodeId,
+    ) {
+        let paths = match self.required_list_paths_for_capability(capability) {
+            Ok(paths) => paths,
+            Err(()) => {
+                self.out.list_projection_overflow = true;
+                return;
+            }
+        };
         if paths.is_empty() {
             return;
         }
@@ -1383,9 +1509,11 @@ impl Lower<'_> {
             actor: actor_sym,
             capability: cap_sym,
         });
-        for path in paths {
+        let actor_name = self.interner.resolve(actor_sym).to_owned();
+        let cap_name = capability.to_owned();
+        for path in &paths {
             let mut steps = Vec::with_capacity(path.len() * 2 + 1);
-            for seg in &path {
+            for seg in path {
                 steps.push(Step::Select(seg.clone()));
             }
             steps.push(Step::Whole);
@@ -1394,6 +1522,9 @@ impl Lower<'_> {
             }
             self.edge(payload, structure, steps);
         }
+        self.out
+            .list_projections
+            .insert((actor_name, cap_name), paths);
     }
 
     fn request_occurrence(&mut self, actor: &ir::Actor, capability: &str) -> NodeId {
@@ -2506,7 +2637,12 @@ impl Lower<'_> {
                 for held in [request, data] {
                     self.edge(held, pool, vec![Step::Flatten, Step::Control]);
                 }
-                for decided in [status, data, request] {
+                // Route cache eviction / re-request decisions through
+                // `request_occurrence` (which already flows to `request`) so
+                // both partial `allow_only` rules and explicit
+                // `capability_occurrence` forbids observe shared cache traffic.
+                let occurrence = self.request_occurrence(actor, &resource.operation);
+                for decided in [status, data, occurrence] {
                     self.edge(pool, decided, Vec::new());
                 }
             }
@@ -4774,8 +4910,8 @@ impl Lower<'_> {
     }
 }
 
-/// The flow graph of the checked program `inputs` describe. The contract is
-/// not read.
+/// The flow graph of the checked program `inputs` describe. Reads `inputs.contract`
+/// only to derive required `allow_only` list-structure projection paths.
 pub fn lower(inputs: &super::analysis::Inputs<'_>, max_edges: usize) -> Lowered {
     let program = inputs.ir;
     let touch_policy = crate::web::styles::graphics::touch(&inputs.source.styles);
@@ -4827,6 +4963,8 @@ pub fn lower(inputs: &super::analysis::Inputs<'_>, max_edges: usize) -> Lowered 
             instantiated: BTreeSet::new(),
             unplaced_generic: false,
             overflow: false,
+            list_projection_overflow: false,
+            list_projections: BTreeMap::new(),
         },
         site: 0,
         temps: 0,
@@ -4855,6 +4993,8 @@ pub fn lower(inputs: &super::analysis::Inputs<'_>, max_edges: usize) -> Lowered 
         native: inputs.source.native_profile,
         schemas: inputs.schemas,
         unions: &inputs.source.unions,
+        contract: inputs.contract,
+        required_list_cache: HashMap::new(),
     };
     // Before any view is walked: a dialog, a shortcut view, focus the page
     // moves or a captured pointer in one actor decides the events of every

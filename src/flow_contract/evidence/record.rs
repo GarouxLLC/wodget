@@ -3,9 +3,11 @@ use crate::ast::{self, Type};
 use crate::check;
 use crate::flow_contract::{
     analysis::Inputs,
+    contract::Contract,
     kernel, lower,
-    vocabulary::{AdapterEffect, OperationKind, host_adapter_effect, operation_kind},
+    vocabulary::{AdapterEffect, HostEffect, OperationKind, host_adapter_effect, operation_kind},
 };
+use crate::ir;
 use crate::providers::host::HostAdapter;
 use crate::web::profile::Profile;
 use flow_kernel_checked::model as checked;
@@ -252,10 +254,179 @@ impl<'a> MetadataSchemaCollector<'a> {
     }
 }
 
+fn mark_request(requests: &mut BTreeMap<(String, String), (bool, bool)>, actor: &str, cap: &str) {
+    let entry = requests
+        .entry((actor.to_owned(), cap.to_owned()))
+        .or_insert((false, false));
+    entry.0 = true;
+    entry.1 = true;
+}
+
+fn collect_stmt_requests(
+    actor: &ir::Actor,
+    stmts: &[ir::Statement],
+    requests: &mut BTreeMap<(String, String), (bool, bool)>,
+) {
+    for stmt in stmts {
+        match stmt {
+            ir::Statement::Invoke { capability, .. }
+            | ir::Statement::InvokeUpdate { capability, .. } => {
+                mark_request(requests, &actor.name, &capability.name);
+            }
+            ir::Statement::Await { operation, .. } => {
+                mark_request(requests, &actor.name, operation);
+            }
+            ir::Statement::Refresh(name, _)
+            | ir::Statement::Cancel(name, _)
+            | ir::Statement::ResourceCommand { name, .. } => {
+                if let Some(res) = actor.resources.iter().find(|r| r.name == *name) {
+                    mark_request(requests, &actor.name, &res.operation);
+                }
+            }
+            ir::Statement::Invalidate { targets, .. } => {
+                for target in targets {
+                    if let Some(res) = actor.resources.iter().find(|r| r.name == *target) {
+                        mark_request(requests, &actor.name, &res.operation);
+                    }
+                }
+            }
+            ir::Statement::For { body, .. } => {
+                collect_stmt_requests(actor, body, requests);
+            }
+            ir::Statement::If { yes, no, .. } => {
+                collect_stmt_requests(actor, yes, requests);
+                collect_stmt_requests(actor, no, requests);
+            }
+            ir::Statement::Match { arms, .. } => {
+                for arm in arms {
+                    collect_stmt_requests(actor, &arm.body, requests);
+                }
+            }
+            ir::Statement::Emit { .. }
+            | ir::Statement::Update { .. }
+            | ir::Statement::Set { .. }
+            | ir::Statement::CancelAction(_, _) => {}
+        }
+    }
+}
+
+fn collect_view_requests_and_effects(
+    actor: &ir::Actor,
+    nodes: &[ir::Node],
+    asset_files: bool,
+    requests: &mut BTreeMap<(String, String), (bool, bool)>,
+    direct_effects: &mut BTreeSet<HostEffect>,
+    effects: &mut BTreeSet<HostEffect>,
+) {
+    for node in nodes {
+        match node {
+            ir::Node::Host {
+                operation, event, ..
+            } => {
+                let entry = requests
+                    .entry((actor.name.clone(), operation.clone()))
+                    .or_insert((false, false));
+                entry.0 = true;
+                entry.1 = true;
+                if let Some(act) = &event.activation {
+                    let act_entry = requests
+                        .entry((actor.name.clone(), act.operation.clone()))
+                        .or_insert((false, false));
+                    act_entry.0 = true;
+                    act_entry.1 = true;
+                }
+            }
+            ir::Node::Element {
+                events,
+                dynamic,
+                children,
+                ..
+            } => {
+                for event in events.values() {
+                    if let Some(act) = &event.activation {
+                        let act_entry = requests
+                            .entry((actor.name.clone(), act.operation.clone()))
+                            .or_insert((false, false));
+                        act_entry.0 = true;
+                        act_entry.1 = true;
+                    }
+                }
+                for (key, value) in dynamic {
+                    let eff = match key.split_once(':').map(|(kind, _)| kind) {
+                        Some("route") => Some(HostEffect::RoutePublish),
+                        Some("external") => Some(HostEffect::ExternalOpen),
+                        _ => (asset_files && matches!(value.ty, Type::Asset(_)))
+                            .then_some(HostEffect::AssetRequest),
+                    };
+                    if let Some(eff) = eff {
+                        direct_effects.insert(eff);
+                        effects.insert(eff);
+                    }
+                }
+                collect_view_requests_and_effects(
+                    actor,
+                    children,
+                    asset_files,
+                    requests,
+                    direct_effects,
+                    effects,
+                );
+            }
+            ir::Node::Fragment { children, .. }
+            | ir::Node::Scope { children, .. }
+            | ir::Node::Each { children, .. } => {
+                collect_view_requests_and_effects(
+                    actor,
+                    children,
+                    asset_files,
+                    requests,
+                    direct_effects,
+                    effects,
+                );
+            }
+            ir::Node::Slot { fallback, .. } => {
+                collect_view_requests_and_effects(
+                    actor,
+                    fallback,
+                    asset_files,
+                    requests,
+                    direct_effects,
+                    effects,
+                );
+            }
+            ir::Node::If { yes, no, .. } => {
+                collect_view_requests_and_effects(
+                    actor,
+                    yes,
+                    asset_files,
+                    requests,
+                    direct_effects,
+                    effects,
+                );
+                collect_view_requests_and_effects(
+                    actor,
+                    no,
+                    asset_files,
+                    requests,
+                    direct_effects,
+                    effects,
+                );
+            }
+            ir::Node::Text { .. } => {}
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_program_metadata(
     source: &ast::Program,
+    ir: &ir::Program,
     policy: &check::Policy,
+    bindings: &BTreeMap<String, crate::providers::Binding>,
     records_lookup: &BTreeMap<String, BTreeMap<String, Type>>,
+    reader_doc_use: impl Fn(&crate::providers::Binding, ast::OperationKind) -> lower::DocumentUse,
+    asset_files: bool,
+    contract: &Contract,
     adapter_for_operation: impl Fn(&ast::Operation) -> AdapterBinding,
 ) -> ProgramMetadata {
     let mut unions_lookup: BTreeMap<String, BTreeMap<String, Option<Type>>> = BTreeMap::new();
@@ -342,11 +513,193 @@ fn build_program_metadata(
         })
         .collect();
 
+    let capabilities: Vec<CapabilityDecl> = cap_map.into_values().collect();
+    let records: Vec<RecordSchema> = collector.records.into_values().collect();
+    let unions: Vec<UnionSchema> = collector.unions.into_values().collect();
+
+    // Independently derive expected outward-sink universe directly from
+    // `ir::Program`, `policy`, `bindings`, `asset_files`, and `contract`
+    // without calling `analysis.rs` or `lower.rs`.
+    let mut requests: BTreeMap<(String, String), (bool, bool)> = BTreeMap::new();
+    let mut direct_effects: BTreeSet<HostEffect> = BTreeSet::new();
+    let mut effects: BTreeSet<HostEffect> = BTreeSet::new();
+    let mut store_targets: BTreeSet<String> = BTreeSet::new();
+
+    for actor in &ir.actors {
+        for resource in &actor.resources {
+            let entry = requests
+                .entry((actor.name.clone(), resource.operation.clone()))
+                .or_insert((false, false));
+            entry.0 = true;
+            entry.1 = true;
+        }
+        for action in &actor.actions {
+            collect_stmt_requests(actor, &action.body, &mut requests);
+        }
+        for view in actor.all_views() {
+            collect_view_requests_and_effects(
+                actor,
+                view,
+                asset_files,
+                &mut requests,
+                &mut direct_effects,
+                &mut effects,
+            );
+        }
+    }
+
+    let host_adapter_of = |cap: &str| -> Option<HostAdapter> {
+        let binding = bindings.get(cap)?;
+        if binding.transport != crate::providers::Transport::Host {
+            return None;
+        }
+        HostAdapter::parse(binding.adapter.as_deref()?)
+    };
+
+    // Pass 2a: document reader/editor images and link-navigation requests.
+    let initial_requests: Vec<(String, String)> = requests.keys().cloned().collect();
+    for (actor_name, cap_name) in initial_requests {
+        let uses = match (policy.operations.get(&cap_name), bindings.get(&cap_name)) {
+            (Some(op), Some(binding)) => reader_doc_use(binding, op.kind),
+            _ => lower::DocumentUse::default(),
+        };
+        if uses.images && asset_files {
+            direct_effects.insert(HostEffect::AssetRequest);
+            effects.insert(HostEffect::AssetRequest);
+        }
+        if uses.links
+            && let Some(actor) = ir.actors.iter().find(|a| a.name == actor_name)
+        {
+            for granted in &actor.uses {
+                if let Some(adapter) = host_adapter_of(granted)
+                    && matches!(
+                        host_adapter_effect(adapter),
+                        AdapterEffect::Selectable(
+                            HostEffect::ExternalOpen | HostEffect::RoutePublish
+                        )
+                    )
+                {
+                    let entry = requests
+                        .entry((actor_name.clone(), granted.clone()))
+                        .or_insert((false, false));
+                    entry.0 = true;
+                    entry.1 = true;
+                }
+            }
+        }
+    }
+
+    // Pass 2b: invalidations, store targets, selectable effects, fallback
+    // history watch, preference/session direct effects, and navigation guards.
+    let all_requests: Vec<(String, String)> = requests.keys().cloned().collect();
+    let mut has_nav_guard = false;
+    for (_, cap_name) in &all_requests {
+        let invalidated: BTreeSet<&String> = policy
+            .operations
+            .get(cap_name)
+            .into_iter()
+            .flat_map(|op| &op.invalidates)
+            .flat_map(|rule| &rule.queries)
+            .collect();
+        if !invalidated.is_empty() {
+            for reader in &ir.actors {
+                for resource in &reader.resources {
+                    if invalidated.contains(&resource.operation) {
+                        let entry = requests
+                            .entry((reader.name.clone(), resource.operation.clone()))
+                            .or_insert((false, false));
+                        entry.1 = true;
+                    }
+                }
+            }
+        }
+        if let Some(store) = policy.capabilities.get(cap_name) {
+            store_targets.insert(format!("{}.{}", store.store, store.field));
+        }
+        if let Some(adapter) = host_adapter_of(cap_name) {
+            if let AdapterEffect::Selectable(eff) = host_adapter_effect(adapter) {
+                effects.insert(eff);
+            }
+            if adapter == HostAdapter::HistoryWatch
+                && bindings
+                    .get(cap_name)
+                    .and_then(|b| b.configuration.as_ref())
+                    .and_then(|c| c.get("fallback"))
+                    .is_some_and(|v| !v.is_null())
+            {
+                direct_effects.insert(HostEffect::RoutePublish);
+                effects.insert(HostEffect::RoutePublish);
+            }
+            if matches!(
+                adapter,
+                HostAdapter::SessionEnd | HostAdapter::PreferenceRead
+            ) {
+                direct_effects.insert(HostEffect::PreferenceStore);
+                effects.insert(HostEffect::PreferenceStore);
+            }
+            if adapter == HostAdapter::NavigationGuard {
+                has_nav_guard = true;
+            }
+        }
+    }
+    if has_nav_guard {
+        effects.insert(HostEffect::RoutePublish);
+    }
+
+    // Compute required list-structure projection paths per used capability.
+    let mut list_paths_cache: BTreeMap<&str, Vec<Vec<kernel::Seg>>> = BTreeMap::new();
+    let expected_requests: Vec<ExpectedRequestUsage> = requests
+        .into_iter()
+        .map(|((actor, capability), (has_payload, has_occurrence))| {
+            let required_list_paths = if has_payload {
+                if let Some(cached) = list_paths_cache.get(capability.as_str()) {
+                    cached.clone()
+                } else {
+                    let computed = super::reference_expand::required_list_paths_for_capability(
+                        contract,
+                        &capabilities,
+                        &records,
+                        &unions,
+                        &capability,
+                    )
+                    .unwrap_or_default();
+                    if let Some(decl) = capabilities.iter().find(|c| c.name == capability) {
+                        list_paths_cache.insert(decl.name.as_str(), computed.clone());
+                    }
+                    computed
+                }
+            } else {
+                Vec::new()
+            };
+            ExpectedRequestUsage {
+                actor,
+                capability,
+                has_payload,
+                has_occurrence,
+                required_list_paths,
+            }
+        })
+        .collect();
+
+    let mut expected_direct_effects: Vec<String> = direct_effects
+        .into_iter()
+        .map(|e| e.name().to_owned())
+        .collect();
+    expected_direct_effects.sort();
+    let mut expected_effects: Vec<String> =
+        effects.into_iter().map(|e| e.name().to_owned()).collect();
+    expected_effects.sort();
+    let expected_store_targets: Vec<String> = store_targets.into_iter().collect();
+
     ProgramMetadata {
-        capabilities: cap_map.into_values().collect(),
-        records: collector.records.into_values().collect(),
-        unions: collector.unions.into_values().collect(),
+        capabilities,
+        records,
+        unions,
         actors,
+        expected_requests,
+        expected_direct_effects,
+        expected_effects,
+        expected_store_targets,
     }
 }
 
@@ -357,59 +710,72 @@ pub(crate) fn program_metadata_from_inputs(inputs: &Inputs<'_>) -> ProgramMetada
             .entry(name.clone())
             .or_insert_with(|| fields.clone());
     }
-    build_program_metadata(inputs.source, inputs.policy, &records_lookup, |op| {
-        let binding = inputs.bindings.get(&op.name);
-        if binding.is_some_and(|b| b.transport == crate::providers::Transport::Host) {
-            adapter_binding_from_name(binding.and_then(|b| b.adapter.as_deref()))
-        } else {
-            AdapterBinding::NonHost
-        }
-    })
+    build_program_metadata(
+        inputs.source,
+        inputs.ir,
+        inputs.policy,
+        inputs.bindings,
+        &records_lookup,
+        |binding, kind| (inputs.reader)(binding, kind),
+        inputs.asset_files,
+        inputs.contract,
+        |op| {
+            let binding = inputs.bindings.get(&op.name);
+            if binding.is_some_and(|b| b.transport == crate::providers::Transport::Host) {
+                adapter_binding_from_name(binding.and_then(|b| b.adapter.as_deref()))
+            } else {
+                AdapterBinding::NonHost
+            }
+        },
+    )
 }
 
 /// Independently extracts canonical [`ProgramMetadata`] directly from the
-/// caller's source AST, operator policy, and target profile without running
-/// the flow-contract compiler or reading any submitted evidence artifact.
+/// caller's source AST, checked IR (without running flow-contract analysis),
+/// operator policy, target profile, asset delivery mode, and contract.
 pub fn program_metadata_from_source(
     program: &ast::Program,
     policy: &check::Policy,
     profile: Profile,
-) -> ProgramMetadata {
-    let mut records_lookup = crate::language::builtins::records();
-    if profile == Profile::Uix1 {
-        records_lookup.extend(crate::language::events::native_schemas());
-    }
-    if let Some(date_parts) = crate::language::builtins::fallback_record(program, "DateParts") {
-        records_lookup.insert("DateParts".into(), date_parts);
-    }
-    for r in &program.records {
-        records_lookup.insert(
-            r.name.clone(),
-            r.fields
-                .iter()
-                .map(|f| (f.name.clone(), f.ty.clone()))
-                .collect(),
-        );
-    }
+    asset_files: bool,
+    contract: &Contract,
+) -> Result<ProgramMetadata, String> {
+    let checked = check::check_profile(program, policy, profile).map_err(|d| d.to_string())?;
+    let mut records_lookup = checked.schemas.clone();
     for (name, fields) in &policy.records {
         records_lookup
             .entry(name.clone())
             .or_insert_with(|| fields.clone());
     }
-    build_program_metadata(program, policy, &records_lookup, |op| {
-        if let Some(host) = &op.host {
-            return adapter_binding_from_name(Some(host.adapter.name()));
-        }
-        let binding = policy
-            .operations
-            .get(&op.name)
-            .and_then(|op_pol| policy.providers.get(&op_pol.binding));
-        if binding.is_some_and(|b| b.transport == crate::providers::Transport::Host) {
-            adapter_binding_from_name(binding.and_then(|b| b.adapter.as_deref()))
-        } else {
-            AdapterBinding::NonHost
-        }
-    })
+    let target = match profile {
+        Profile::Legacy => &crate::backends::web::admission::TARGET,
+        Profile::Uix1 => &crate::backends::web::native::TARGET,
+    };
+    let bindings = &checked.deployment.operations;
+    Ok(build_program_metadata(
+        &checked.program,
+        &checked.ir,
+        policy,
+        bindings,
+        &records_lookup,
+        |binding, kind| {
+            let effects = (target.document_effects)(binding, kind);
+            lower::DocumentUse {
+                links: effects.reader_links,
+                images: effects.images,
+            }
+        },
+        asset_files,
+        contract,
+        |op| {
+            let binding = bindings.get(&op.name);
+            if binding.is_some_and(|b| b.transport == crate::providers::Transport::Host) {
+                adapter_binding_from_name(binding.and_then(|b| b.adapter.as_deref()))
+            } else {
+                AdapterBinding::NonHost
+            }
+        },
+    ))
 }
 
 impl Capture {
@@ -547,6 +913,7 @@ impl Capture {
             data.program_metadata_sha256 = Some(program_metadata_sha256);
             data.lowering = Some(Lowering {
                 overflow: lowered.overflow,
+                list_projection_overflow: lowered.list_projection_overflow,
                 ungranted: lowered.ungranted.iter().cloned().collect(),
                 instantiated: lowered.instantiated.iter().cloned().collect(),
                 unplaced_generic: lowered.unplaced_generic,
