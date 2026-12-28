@@ -134,6 +134,7 @@ app "Visual document editor" {
   record NormalizeOutput {
     document: DocDocument;
     changed: bool;
+    normalized_kind: text;
   }
   record DocumentStyle {
     root: text;
@@ -186,7 +187,9 @@ app "Visual document editor" {
     CommandApplied(EditorCommandApplied);
     Rejected(EditorRejected);
   }
-  record LoadInput {}
+  record LoadInput {
+    large: bool;
+  }
   record Loaded {
     document: DocDocument;
     source: text;
@@ -231,7 +234,7 @@ app "Visual document editor" {
     state exported: text = "";
     state status: text = "Loading";
 
-    resource initial: Loaded = load(LoadInput {}) ready loaded;
+    resource initial: Loaded = load(LoadInput { large: false }) ready loaded;
 
     action loaded(v: Loaded) {
       set current = v.document;
@@ -341,15 +344,20 @@ app "Visual document editor" {
     view {
       <main class="editor-page">
         <div class="toolbar">
-          <button type="button" class="tool" disabled={!can_undo} on:click={send_cmd("undo", "")}>Undo</button>
-          <button type="button" class="tool" disabled={!can_redo} on:click={send_cmd("redo", "")}>Redo</button>
-          <button type="button" class="tool" on:click={send_cmd("toggle_mark", "strong")}>Bold</button>
-          <button type="button" class="tool" on:click={send_cmd("toggle_mark", "emphasis")}>Italic</button>
-          <button type="button" class="tool" on:click={apply_normalized_heading(2)}>H2</button>
-          <button type="button" class="tool" on:click={import_markdown()}>Parse Markdown</button>
-          <button type="button" class="tool" on:click={export_markdown()}>Export Markdown</button>
+          <button type="button" class="tool undo" disabled={!can_undo} on:click={send_cmd("undo", "")}>Undo</button>
+          <button type="button" class="tool redo" disabled={!can_redo} on:click={send_cmd("redo", "")}>Redo</button>
+          <button type="button" class="tool bold" on:click={send_cmd("toggle_mark", "strong")}>Bold</button>
+          <button type="button" class="tool italic" on:click={send_cmd("toggle_mark", "emphasis")}>Italic</button>
+          <button type="button" class="tool heading" on:click={apply_normalized_heading(2)}>H2</button>
+          <button type="button" class="tool parse" on:click={import_markdown()}>Parse Markdown</button>
+          <button type="button" class="tool export" on:click={export_markdown()}>Export Markdown</button>
         </div>
         <p class="status">{status}</p>
+        <nav class="doc-outline" aria-label="Document outline">
+          {#each current.outline as h key h.node}
+            <span class="outline-item">{h.text}</span>
+          {/each}
+        </nav>
         <section class="editor-surface">
           <host
             ref={edit}
@@ -366,7 +374,7 @@ app "Visual document editor" {
           ></host>
         </section>
         {#if exported != ""}
-          <pre>{exported}</pre>
+          <pre class="exported">{exported}</pre>
         {/if}
       </main>
     }

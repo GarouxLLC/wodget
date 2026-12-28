@@ -36,9 +36,22 @@ fn document_interaction_example_uses_ordinary_records_without_reader_v2() {
     assert!(files["app.js"].contains("doc-root"));
 
     let p = parser::parse(include_str!("../examples/uix-document-reader.wodget")).unwrap();
-    let policy =
+    let policy: Policy =
         serde_json::from_str(include_str!("../examples/uix-document-reader-policy.json")).unwrap();
-    let files = web::emit(&check::check_profile(&p, &policy, Profile::Uix1).unwrap()).files;
+    let (inputs, approval) = wodget::providers::neutral::doc_markdown::admission_for_policy(
+        &policy,
+        "0000000000000000000000000000000000000000000000000000000000000000",
+    )
+    .unwrap();
+    let checked = wodget::providers::neutral::admission::check(
+        &p,
+        &policy,
+        Profile::Uix1,
+        &inputs,
+        &approval,
+    )
+    .unwrap();
+    let files = web::emit(checked.checked()).files;
     assert!(!files["app.js"].contains("document_reader"));
 }
 

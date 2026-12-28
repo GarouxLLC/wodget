@@ -3,16 +3,77 @@
 //! footprint in `actor-wasm-runtime`, emitted WIR, and `dom-shell.mjs`, and verifies
 //! single unified `actor_wasm_runtime.wasm` selection across all bundles.
 
-use std::{collections::BTreeSet, fs, path::Path};
+use std::{
+    collections::BTreeSet,
+    env, fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
 use wasmparser::{ExternalKind, Parser, Payload};
 use wodget::{
     check::Policy,
     parser,
-    providers::host::HostAdapter,
+    providers::{host::HostAdapter, neutral::doc_markdown},
     source_files,
     wasm::{WasmEmitOptions, compile_wasm, compile_wasm_linked, dom_shell},
     web::profile::Profile,
 };
+
+fn locate_or_build_wasm(
+    repo_root: &Path,
+    env_var: &str,
+    crate_dir: &str,
+    target: &str,
+    wasm_name: &str,
+) -> PathBuf {
+    if let Some(explicit) = env::var_os(env_var) {
+        let p = PathBuf::from(explicit);
+        assert!(
+            p.is_file(),
+            "{env_var} points to missing WASM binary: {}",
+            p.display()
+        );
+        return p;
+    }
+    let built = repo_root
+        .join(crate_dir)
+        .join("target")
+        .join(target)
+        .join("release")
+        .join(wasm_name);
+    if built.is_file() {
+        return built;
+    }
+    let manifest = repo_root.join(crate_dir).join("Cargo.toml");
+    assert!(
+        manifest.is_file(),
+        "missing {wasm_name} manifest at {}",
+        manifest.display()
+    );
+    let status = Command::new("cargo")
+        .args([
+            "build",
+            "--locked",
+            "--release",
+            "--target",
+            target,
+            "--manifest-path",
+        ])
+        .arg(&manifest)
+        .status()
+        .unwrap_or_else(|e| panic!("failed to invoke cargo build for {wasm_name}: {e}"));
+    assert!(
+        status.success(),
+        "failed to build {wasm_name} ({target}) from {}",
+        manifest.display()
+    );
+    assert!(
+        built.is_file(),
+        "cargo build succeeded but {wasm_name} is missing at {}",
+        built.display()
+    );
+    built
+}
 
 #[test]
 fn actor_wasm_runtime_source_has_zero_doc_engine_footprint() {
@@ -58,11 +119,13 @@ fn actor_wasm_runtime_source_has_zero_doc_engine_footprint() {
 #[test]
 fn built_unified_actor_wasm_omits_actor_doc_call_export() {
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let wasm_path = repo_root
-        .join("crates/actor-wasm-runtime/target/wasm32-wasip1/release/actor_wasm_runtime.wasm");
-    if !wasm_path.is_file() {
-        return;
-    }
+    let wasm_path = locate_or_build_wasm(
+        repo_root,
+        "WODGET_ACTOR_WASM",
+        "crates/actor-wasm-runtime",
+        "wasm32-wasip1",
+        "actor_wasm_runtime.wasm",
+    );
     let bytes = fs::read(&wasm_path).unwrap();
     let mut exports = BTreeSet::new();
     for payload in Parser::new(0).parse_all(&bytes) {
@@ -88,11 +151,13 @@ fn built_unified_actor_wasm_omits_actor_doc_call_export() {
 #[test]
 fn built_doc_markdown_capability_wasm_is_confined_zero_import_abi_v1() {
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let wasm_path = repo_root
-        .join("crates/doc-capabilities/target/wasm32-unknown-unknown/release/doc_markdown_v1.wasm");
-    if !wasm_path.is_file() {
-        return;
-    }
+    let wasm_path = locate_or_build_wasm(
+        repo_root,
+        "WODGET_DOC_MARKDOWN_WASM",
+        "crates/doc-capabilities",
+        "wasm32-unknown-unknown",
+        "doc_markdown_v1.wasm",
+    );
     let bytes = fs::read(&wasm_path).unwrap();
     let mut imports = Vec::new();
     let mut exports = BTreeSet::new();
@@ -296,11 +361,13 @@ fn tier1_confined_wasm_doc_markdown_compiles_with_local_only_plan_and_unified_ru
     };
 
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let wasm_path = repo_root
-        .join("crates/doc-capabilities/target/wasm32-unknown-unknown/release/doc_markdown_v1.wasm");
-    if !wasm_path.is_file() {
-        return;
-    }
+    let wasm_path = locate_or_build_wasm(
+        repo_root,
+        "WODGET_DOC_MARKDOWN_WASM",
+        "crates/doc-capabilities",
+        "wasm32-unknown-unknown",
+        "doc_markdown_v1.wasm",
+    );
     let wasm_bytes = fs::read(&wasm_path).unwrap();
     let wasm_digest = format!("{:x}", Sha256::digest(&wasm_bytes));
 
@@ -534,4 +601,80 @@ app "Tier1 Doc Markdown Capability" {
     );
     assert!(!bundle.dom_shell_mjs.contains("actor_doc_call"));
     assert!(!bundle.dom_shell_mjs.contains("CAP_DOC_ENGINE"));
+}
+
+#[test]
+fn uix_document_editor_example_binds_doc_markdown_v1_confined_wasm_end_to_end() {
+    use sha2::{Digest, Sha256};
+    use wodget::wasm::compile_wasm_neutral;
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let wasm_path = locate_or_build_wasm(
+        repo_root,
+        "WODGET_DOC_MARKDOWN_WASM",
+        "crates/doc-capabilities",
+        "wasm32-unknown-unknown",
+        "doc_markdown_v1.wasm",
+    );
+    let wasm_bytes = fs::read(&wasm_path).unwrap();
+    let wasm_digest = format!("{:x}", Sha256::digest(&wasm_bytes));
+
+    let source = include_str!("../examples/uix-document-editor.wodget");
+    let policy =
+        Policy::from_json(include_str!("../examples/uix-document-editor-policy.json")).unwrap();
+    let (inputs, approval) =
+        doc_markdown::admission_for_policy(&policy, &wasm_digest).expect("doc_markdown admission");
+    let bundle = compile_wasm_neutral(
+        source,
+        &policy,
+        Profile::Uix1,
+        &inputs,
+        &approval,
+        &WasmEmitOptions {
+            embed: true,
+            ..WasmEmitOptions::default()
+        },
+    )
+    .expect("compile examples/uix-document-editor.wodget with doc_markdown_v1.wasm");
+
+    assert_eq!(bundle.manifest.runtime_profile, "core");
+    assert_eq!(
+        bundle.manifest.runtime.actor_wasm,
+        "./actor_wasm_runtime.wasm"
+    );
+    assert!(bundle.manifest.dom_shell_features.has_document_editor);
+    assert!(bundle.manifest.dom_shell_features.has_wasm_caps);
+    let doc_cap = bundle
+        .manifest
+        .capabilities
+        .approved
+        .iter()
+        .find(|c| c.binding == doc_markdown::BINDING_ID)
+        .expect("approved platform.doc.markdown.v1 capability");
+    assert_eq!(doc_cap.trust, "confined_wasm");
+    assert!(doc_cap.allowed_imports.is_empty());
+    assert_eq!(doc_cap.source_digest.as_deref(), Some(wasm_digest.as_str()));
+    for op in ["parse", "export_doc", "normalize_cmd"] {
+        let slot = *bundle
+            .manifest
+            .op_to_slot
+            .get(op)
+            .unwrap_or_else(|| panic!("missing route slot for `{op}`"));
+        let route = &bundle.manifest.routes[slot];
+        assert!(
+            route.local_only && route.origin.is_none() && route.method == "NONE",
+            "`{op}` must execute via local-only ConfinedWasm (got {:?})",
+            route
+        );
+    }
+    let op_ids = doc_markdown::op_ids_for_policy(&policy);
+    assert_eq!(op_ids.get("parse"), Some(&doc_markdown::OP_PARSE_DOCUMENT));
+    assert_eq!(
+        op_ids.get("export_doc"),
+        Some(&doc_markdown::OP_EXPORT_DOCUMENT)
+    );
+    assert_eq!(
+        op_ids.get("normalize_cmd"),
+        Some(&doc_markdown::OP_NORMALIZE_COMMAND)
+    );
 }

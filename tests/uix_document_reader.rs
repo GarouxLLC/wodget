@@ -2,23 +2,33 @@
 mod flow_contract;
 use serde_json::json;
 use wodget::{
-    check::{self, Policy},
+    check::Policy,
     flow_contract::RuleStatus,
     parser,
+    providers::neutral::{admission, doc_markdown},
     web::{self, profile::Profile},
 };
 
 const SOURCE: &str = include_str!("../examples/uix-document-reader.wodget");
+const TEST_DOC_MARKDOWN_DIGEST: &str =
+    "0000000000000000000000000000000000000000000000000000000000000000";
+
 fn reader_policy() -> Policy {
     serde_json::from_str(include_str!("../examples/uix-document-reader-policy.json")).unwrap()
+}
+
+fn reader_neutral(policy: &Policy) -> (admission::Inputs, wodget::boundary::admission::Policy) {
+    doc_markdown::admission_for_policy(policy, TEST_DOC_MARKDOWN_DIGEST)
+        .expect("build doc_markdown_v1 neutral admission")
 }
 
 #[test]
 fn reader_example_renders_ordinary_records_without_retired_host_adapters() {
     let p = parser::parse(SOURCE).unwrap();
     let policy = reader_policy();
-    let checked = check::check_profile(&p, &policy, Profile::Uix1).unwrap();
-    let artifacts = web::emit(&checked);
+    let (inputs, approval) = reader_neutral(&policy);
+    let checked = admission::check(&p, &policy, Profile::Uix1, &inputs, &approval).unwrap();
+    let artifacts = web::emit(checked.checked());
     assert!(!artifacts.files["app.js"].contains("document_reader"));
     assert!(!artifacts.files["app.js"].contains("createDocumentValueStore"));
     assert!(artifacts.files["app.js"].contains("doc-root"));
@@ -31,15 +41,17 @@ fn retired_document_reader_host_adapter_is_rejected() {
         "load".into(),
         serde_json::from_value(json!({"transport":"host","adapter":"document_reader"})).unwrap(),
     );
+    let (inputs, approval) = reader_neutral(&policy);
     let p = parser::parse(SOURCE).unwrap();
-    assert!(check::check_profile(&p, &policy, Profile::Uix1).is_err());
+    assert!(admission::check(&p, &policy, Profile::Uix1, &inputs, &approval).is_err());
 }
 
 #[test]
 fn reader_contract_tracks_loaded_document_flowing_to_export() {
     let p = parser::parse(SOURCE).unwrap();
     let policy = reader_policy();
-    check::check_profile(&p, &policy, Profile::Uix1).unwrap();
+    let (inputs, approval) = reader_neutral(&policy);
+    admission::check(&p, &policy, Profile::Uix1, &inputs, &approval).unwrap();
     let contract = flow_contract::contract(
         vec![
             flow_contract::result("loaded", "load", json!(["document"])),
@@ -47,7 +59,8 @@ fn reader_contract_tracks_loaded_document_flowing_to_export() {
         ],
         &[("r1", "loaded", "exported")],
     );
-    let report = flow_contract::violated(&p, &policy, Profile::Uix1, &contract);
+    let report =
+        flow_contract::violated_neutral(&p, &policy, Profile::Uix1, &inputs, &approval, &contract);
     assert_eq!(flow_contract::status(&report, "r1"), RuleStatus::Violated);
     assert_eq!(
         report.rules[0].dependency,
@@ -62,7 +75,8 @@ fn reader_contract_tracks_loaded_document_flowing_to_export() {
     );
     assert_ne!(unloaded, SOURCE);
     let p = parser::parse(&unloaded).unwrap();
-    check::check_profile(&p, &policy, Profile::Uix1).unwrap();
-    let report = flow_contract::passed(&p, &policy, Profile::Uix1, &contract);
+    admission::check(&p, &policy, Profile::Uix1, &inputs, &approval).unwrap();
+    let report =
+        flow_contract::passed_neutral(&p, &policy, Profile::Uix1, &inputs, &approval, &contract);
     assert_eq!(flow_contract::status(&report, "r1"), RuleStatus::Passed);
 }

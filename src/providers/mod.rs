@@ -1,6 +1,6 @@
 pub mod board_fixture;
 pub mod crm_app_fixture;
-mod document_fixture;
+pub mod document_fixture;
 pub mod fixture;
 pub mod host;
 pub mod neutral;

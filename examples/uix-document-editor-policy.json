@@ -88,7 +88,8 @@
     },
     "NormalizeOutput": {
       "document": { "record": "DocDocument" },
-      "changed": "bool"
+      "changed": "bool",
+      "normalized_kind": "text"
     },
     "DocumentStyle": {
       "root": "text",
@@ -134,7 +135,9 @@
     "EditorRejected": {
       "reason": "text"
     },
-    "LoadInput": {},
+    "LoadInput": {
+      "large": "bool"
+    },
     "Loaded": {
       "document": { "record": "DocDocument" },
       "source": "text"
@@ -187,16 +190,25 @@
       "path": "/demo-api/document_load"
     },
     "parse": {
-      "transport": "json",
-      "path": "/demo-api/document_parse"
+      "transport": "neutral",
+      "configuration": {
+        "binding": "platform.doc.markdown.v1",
+        "export": "parse_document"
+      }
     },
     "export_doc": {
-      "transport": "json",
-      "path": "/demo-api/document_export"
+      "transport": "neutral",
+      "configuration": {
+        "binding": "platform.doc.markdown.v1",
+        "export": "export_document"
+      }
     },
     "normalize_cmd": {
-      "transport": "json",
-      "path": "/demo-api/document_normalize"
+      "transport": "neutral",
+      "configuration": {
+        "binding": "platform.doc.markdown.v1",
+        "export": "normalize_command"
+      }
     },
     "editor": {
       "transport": "host",

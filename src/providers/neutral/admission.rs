@@ -574,6 +574,21 @@ pub fn check<'a>(
     )
 }
 
+pub fn check_with_contract<'a>(
+    program: &ast::Program,
+    policy: &'a Policy,
+    profile: crate::web::profile::Profile,
+    inputs: &Inputs,
+    approval: &boundary::Policy,
+    contract: crate::check::ContractOptions<'_>,
+) -> std::result::Result<ProviderChecked<'a>, crate::check::ContractFailure> {
+    Ok(ProviderChecked {
+        checked: crate::check::check_provider_inputs_with_contract(
+            program, policy, profile, inputs, approval, contract,
+        )?,
+    })
+}
+
 pub(crate) fn check_with_delivery<'a>(
     program: &ast::Program,
     policy: &'a Policy,
@@ -589,6 +604,11 @@ pub(crate) fn check_with_delivery<'a>(
     })
 }
 impl ProviderChecked<'_> {
+    /// Read-only access to the underlying checked language model.
+    pub fn checked(&self) -> &Checked<'_> {
+        &self.checked
+    }
+
     /// Identity of the approval consumed by successful compiler admission.
     /// Retain this compiler-issued value with authenticated artifacts. Reading the
     /// same string from an untrusted bundle does not establish host authorization.
