@@ -123,6 +123,9 @@ function createDetachedAppHandle(live) {
 }
 
 const WFRM = 0x5746524d;
+const DOM_VOCAB_ABI_VERSION = 1;
+const WFRM_ABI_VERSION = 1;
+const SHARED_MULTI_ACTOR_SENTINEL = 0xffffffff;
 const ERR_LIMIT_EXCEEDED = -6;
 const ERR_RUNTIME = -10;
 const CAP_NEEDS_WIR = 1;
@@ -654,15 +657,22 @@ async function loadVerifiedWasmModule(src, fetcher, expectedSha256, artifactSha2
   return { mod, bytesLen: snapshot.length };
 }
 
-function validateBrokerInstanceExports(ex, requirePhase45Surface) {
+function validateBrokerInstanceExports(ex, requirePhase45Surface, cfg = null) {
   if (!ex || !(ex.memory instanceof WebAssembly.Memory)) {
     const err = new Error('RUNTIME_INCOMPATIBLE: broker module missing WebAssembly.Memory export');
     err.code = 'RUNTIME_INCOMPATIBLE';
     throw err;
   }
   const requiredBase = [
-    'broker_abi_version', 'broker_input_ptr', 'broker_output_ptr', 'broker_output_len',
-    'broker_init', 'broker_check_plan', 'broker_step',
+    'broker_abi_version', 'broker_dom_vocab_abi_version', 'broker_wfrm_abi_version',
+    'broker_input_ptr', 'broker_wfrm_input_ptr', 'broker_neutral_input_ptr',
+    'broker_output_ptr', 'broker_output_len',
+    'broker_init', 'broker_check_plan', 'broker_step', 'broker_check_data',
+    'broker_evaluate_neutral_response', 'broker_validate_credentials',
+    'broker_admit_host_op', 'broker_validate_slot_table', 'broker_admit_capability_pin',
+    'broker_init_dom_slots', 'broker_reset_actor_dom', 'broker_validate_frame', 'broker_adopt_subtree',
+    'broker_hydration_begin', 'broker_hydration_mark_actor_bound', 'broker_hydration_confirm',
+    'broker_hydration_is_live', 'broker_hydration_state', 'broker_admit_replay_entry',
   ];
   for (const fn of requiredBase) {
     if (typeof ex[fn] !== 'function') {
@@ -675,6 +685,32 @@ function validateBrokerInstanceExports(ex, requirePhase45Surface) {
     const err = new Error('WASM actor/broker ABI version mismatch');
     err.code = 'RUNTIME_INCOMPATIBLE';
     throw err;
+  }
+  const brokerVocabAbi = ex.broker_dom_vocab_abi_version() >>> 0;
+  if (brokerVocabAbi !== DOM_VOCAB_ABI_VERSION) {
+    const err = new Error(`DOM_VOCAB_ABI_MISMATCH: broker dom_vocab_abi_version ${brokerVocabAbi} !== ${DOM_VOCAB_ABI_VERSION}`);
+    err.code = 'RUNTIME_INCOMPATIBLE';
+    throw err;
+  }
+  if (cfg && cfg.dom_vocab_abi_version !== undefined && cfg.dom_vocab_abi_version !== null) {
+    if (!Number.isInteger(cfg.dom_vocab_abi_version) || (cfg.dom_vocab_abi_version >>> 0) !== DOM_VOCAB_ABI_VERSION) {
+      const err = new Error(`DOM_VOCAB_ABI_MISMATCH: manifest dom_vocab_abi_version ${String(cfg.dom_vocab_abi_version)} !== ${DOM_VOCAB_ABI_VERSION}`);
+      err.code = 'RUNTIME_INCOMPATIBLE';
+      throw err;
+    }
+  }
+  const brokerWfrmAbi = ex.broker_wfrm_abi_version() >>> 0;
+  if (brokerWfrmAbi !== WFRM_ABI_VERSION) {
+    const err = new Error(`WFRM_ABI_MISMATCH: broker wfrm_abi_version ${brokerWfrmAbi} !== ${WFRM_ABI_VERSION}`);
+    err.code = 'RUNTIME_INCOMPATIBLE';
+    throw err;
+  }
+  if (cfg && cfg.wfrm_abi_version !== undefined && cfg.wfrm_abi_version !== null) {
+    if (!Number.isInteger(cfg.wfrm_abi_version) || (cfg.wfrm_abi_version >>> 0) !== WFRM_ABI_VERSION) {
+      const err = new Error(`WFRM_ABI_MISMATCH: manifest wfrm_abi_version ${String(cfg.wfrm_abi_version)} !== ${WFRM_ABI_VERSION}`);
+      err.code = 'RUNTIME_INCOMPATIBLE';
+      throw err;
+    }
   }
   if (requirePhase45Surface) {
     for (const fn of [
@@ -1395,7 +1431,7 @@ pub(super) const MOUNT_OPEN_ACTORS_LEGACY: &str = r#"  const declaredIsolation =
     settled = null;
     if (firstReject !== null) throw firstReject;
   }
-  validateBrokerInstanceExports(brokerEx, declaredIsolation != null);
+  validateBrokerInstanceExports(brokerEx, declaredIsolation != null, config);
   const capFlags = validateActorInstanceExports(actorEx, {
     label: (primaryActorModRef && primaryActorModRef.actor_name) || 'actor',
     requiredCapabilities: explicitRequiredCaps,
@@ -2083,7 +2119,7 @@ pub(super) const MOUNT_OPEN_ACTORS_PER_ACTOR: &str = r#"  const declaredIsolatio
         && ((Array.isArray(config.relays.declared_writes) && config.relays.declared_writes.length > 0)
           || (Array.isArray(config.relays.declared_invalidations) && config.relays.declared_invalidations.length > 0))
       );
-      validateBrokerInstanceExports(brokerEx, declaredIsolation != null);
+      validateBrokerInstanceExports(brokerEx, declaredIsolation != null, config);
       if (explicitPerActor || hasLegacyRelays) {
         validateIsolatedBrokerExports(brokerEx);
       }
@@ -2149,7 +2185,7 @@ pub(super) const MOUNT_OPEN_ACTORS_PER_ACTOR: &str = r#"  const declaredIsolatio
       }
       settled = null;
       if (firstReject !== null) throw firstReject;
-      validateBrokerInstanceExports(brokerEx, declaredIsolation != null);
+      validateBrokerInstanceExports(brokerEx, declaredIsolation != null, config);
       capFlags = validateActorInstanceExports(actorEx, {
         label: 'actor',
         requiredCapabilities: sharedRequiredCaps,
@@ -2214,6 +2250,13 @@ pub(super) const MOUNT_OPEN_STATS_SUFFIX: &str = r#"    error: null,
     wasmCapPreloaded: 0,
     brokerCancelledCount: 0,
     brokerDisposed: false,
+    wfrmValidatedFrames: 0,
+    wfrmRejectedFrames: 0,
+    adoptedSubtrees: 0,
+    brokerAdmittedHostOps: 0,
+    brokerValidatedCredentials: 0,
+    brokerAdmittedCapPins: 0,
+    brokerAdmittedReplayEntries: 0,
     inFlight: 0,
     telemetry: [0, 0, 0, 0, 0, 0, 0],
     lastErrors: [],
@@ -2223,6 +2266,7 @@ pub(super) const MOUNT_OPEN_STATS_SUFFIX: &str = r#"    error: null,
   const onFrameCommitHook = typeof hostEnv.onFrameCommit === 'function' ? hostEnv.onFrameCommit : null;
   const actorApiSlots = new Map();
   let brokerDisposed = false;
+  let domSlotsInitialized = false;
   const liveBrokerCalls = new Map();
   let lastDisp = null;
   let activeNativeEvent = null;
@@ -2239,9 +2283,13 @@ pub(super) const MOUNT_OPEN_STATS_SUFFIX: &str = r#"    error: null,
   const hostViews = new Map();
   const shellDomAbort = new AbortController();
   let strictHydrationHold = false;
+  let hydrationGateActive = false;
+  let hydrationGateHold = false;
   const MAX_PENDING_STRICT_EVENTS = 256;
   const MAX_PENDING_STRICT_BYTES = 65536;
   const deferredHostViewSyncs = [];
+  const deferredImgNotifies = [];
+  const pendingDomActivations = [];
   const pendingStrictEvents = [];
   let pendingStrictBytes = 0;
   let pendingStrictOverflowReason = null;
@@ -2443,6 +2491,7 @@ pub(super) const MOUNT_PER_ACTOR_STATE_AND_HELPERS: &str = r#"
     slot.faulted = true;
     stats.isolatedActorFaults += 1;
     try { brokerRetireActor(actorIdx); } catch {}
+    try { brokerResetActorDom(actorIdx); } catch {}
     for (const hv of slot.hostViews.values()) { try { hv.inst.dispose(); } catch {} }
     slot.hostViews.clear();
     if (typeof dragSession !== 'undefined' && dragSession && dragSession.sourceActor === actorIdx && typeof cancelDragSession === 'function') {
@@ -2587,8 +2636,112 @@ pub(super) const MOUNT_BROKER_HELPERS_AND_INIT_OPEN: &str = r#"
     return true;
   }
 
+  function brokerHydrationState() {
+    if (!brokerEx || typeof brokerEx.broker_hydration_state !== 'function') return 4;
+    return brokerEx.broker_hydration_state() >>> 0;
+  }
+
+  function brokerHydrationIsLive() {
+    if (!brokerEx || typeof brokerEx.broker_hydration_is_live !== 'function') return false;
+    return brokerEx.broker_hydration_is_live() === 1;
+  }
+
+  function isHydrationGateBlocked() {
+    if (strictHydrationHold || hydrationGateHold) return true;
+    if (hydrationGateActive && !brokerHydrationIsLive()) return true;
+    return false;
+  }
+
+  function callBrokerWfrm(fn, actorIdx, payload) {
+    if (!brokerEx || typeof brokerEx.broker_wfrm_input_ptr !== 'function' || typeof brokerEx[fn] !== 'function') {
+      const err = new Error(`BROKER_MISSING: ${fn} export unavailable`);
+      err.code = 'BROKER_MISSING';
+      throw err;
+    }
+    const len = payload ? payload.length : 0;
+    if (len > 0) {
+      const p = brokerEx.broker_wfrm_input_ptr(len) >>> 0;
+      if (p === 0) {
+        const err = new Error(`CAP_INPUT_BUDGET_EXCEEDED: broker_wfrm_input_ptr(${len}) failed`);
+        err.code = 'budget';
+        throw err;
+      }
+      new Uint8Array(brokerEx.memory.buffer, p, len).set(payload);
+    } else {
+      brokerEx.broker_wfrm_input_ptr(0);
+    }
+    const rc = brokerEx[fn](actorIdx >>> 0, len >>> 0);
+    const op = brokerEx.broker_output_ptr() >>> 0;
+    const ol = brokerEx.broker_output_len() >>> 0;
+    const out = new Uint8Array(ol);
+    if (ol) out.set(new Uint8Array(brokerEx.memory.buffer, op, ol));
+    return { rc, out };
+  }
+
+  function brokerResetActorDom(actorIdx) {
+    if (!domSlotsInitialized || !brokerEx || typeof brokerEx.broker_reset_actor_dom !== 'function') return;
+    try { brokerEx.broker_reset_actor_dom(actorIdx >>> 0); } catch {}
+  }
+
+  const hostOpNameToId = new Map();
+  const hostOpDeclaredGrants = [];
+  const hostOpApprovedGrants = [];
+  const hostOpGrantSlotMap = new Map();
+  if (config.host_ops && typeof config.host_ops === 'object') {
+    const sortedOpNames = Object.keys(config.host_ops).sort();
+    for (let i = 0; i < sortedOpNames.length; i++) {
+      hostOpNameToId.set(sortedOpNames[i], i + 1);
+    }
+  }
+  if (Array.isArray(config.actor_host_ops)) {
+    for (let aIdx = 0; aIdx < config.actor_host_ops.length; aIdx++) {
+      const ops = config.actor_host_ops[aIdx];
+      if (!Array.isArray(ops)) continue;
+      for (const opName of ops) {
+        const opId = hostOpNameToId.get(opName);
+        if (opId === undefined) continue;
+        const key = `${aIdx}:${opName}`;
+        if (hostOpGrantSlotMap.has(key)) continue;
+        const slot = hostOpDeclaredGrants.length;
+        const g = { actorId: aIdx, opKind: opId, targetId: 0 };
+        hostOpDeclaredGrants.push(g);
+        hostOpApprovedGrants.push(g);
+        hostOpGrantSlotMap.set(key, { slot, grant: g });
+      }
+    }
+  }
+
+  function brokerAdmitHostOp(actorIdx, opName) {
+    if (!brokerEx || typeof brokerEx.broker_admit_host_op !== 'function') return false;
+    if (!Number.isInteger(actorIdx) || actorIdx < 0) return false;
+    const entry = hostOpGrantSlotMap.get(`${actorIdx}:${opName}`);
+    if (!entry) return false;
+    const actorLive = !stats.disposed && !isActorFaulted(actorIdx);
+    const w = new BW(32 + (hostOpDeclaredGrants.length + hostOpApprovedGrants.length) * 12);
+    w.u32(hostOpDeclaredGrants.length);
+    for (const g of hostOpDeclaredGrants) {
+      w.u32(g.actorId); w.u32(g.opKind); w.u32(g.targetId);
+    }
+    w.u32(hostOpApprovedGrants.length);
+    for (const g of hostOpApprovedGrants) {
+      w.u32(g.actorId); w.u32(g.opKind); w.u32(g.targetId);
+    }
+    w.u8(actorLive ? 1 : 0);
+    w.u32(entry.grant.actorId);
+    w.u32(entry.grant.opKind);
+    w.u32(entry.grant.targetId);
+    w.u32(entry.slot);
+    w.u32(entry.slot);
+    const res = callWasm(brokerEx, 'broker', 'broker_admit_host_op', w.out());
+    if (res.rc === 1) {
+      stats.brokerAdmittedHostOps += 1;
+      return true;
+    }
+    return false;
+  }
+
   function isEffectLive(efId, ctrl) {
-    return !stats.disposed && !strictHydrationHold && !brokerDisposed && !(ctrl && ctrl.signal && ctrl.signal.aborted) && liveBrokerCalls.has(efId);
+    return !stats.disposed && !strictHydrationHold && !isHydrationGateBlocked() && !brokerDisposed && !(ctrl && ctrl.signal && ctrl.signal.aborted) && liveBrokerCalls.has(efId);
   }
 
   // Initialize Verus-verified O(1) fetch_broker_wasm.wasm with independent
@@ -2839,7 +2992,10 @@ pub(super) const MOUNT_BROKER_INIT_CLOSE_AND_DELIVER: &str = r#"    disposeOnMou
 
   function discardStrictHydrationHold() {
     strictHydrationHold = false;
+    hydrationGateHold = false;
     deferredHostViewSyncs.length = 0;
+    deferredImgNotifies.length = 0;
+    pendingDomActivations.length = 0;
     pendingStrictEvents.length = 0;
     pendingStrictBytes = 0;
     pendingStrictOverflowReason = null;
@@ -2850,7 +3006,8 @@ pub(super) const MOUNT_BROKER_INIT_CLOSE_AND_DELIVER: &str = r#"    disposeOnMou
   }
 
   function flushDeferredHostViews() {
-    if (stats.disposed || strictHydrationHold || deferredHostViewSyncs.length === 0) return;
+    if (stats.disposed || strictHydrationHold) return;
+    if (isHydrationGateBlocked() || deferredHostViewSyncs.length === 0) return;
     const list = deferredHostViewSyncs.splice(0, deferredHostViewSyncs.length);
     for (const [hid, hop, hlid, harg, hActor] of list) {
       if (stats.disposed) break;
@@ -2858,8 +3015,29 @@ pub(super) const MOUNT_BROKER_INIT_CLOSE_AND_DELIVER: &str = r#"    disposeOnMou
     }
   }
 
+  function flushDeferredImgNotifies() {
+    if (stats.disposed || strictHydrationHold) return;
+    if (isHydrationGateBlocked() || deferredImgNotifies.length === 0) return;
+    const list = deferredImgNotifies.splice(0, deferredImgNotifies.length);
+    for (const run of list) {
+      if (stats.disposed) break;
+      try { run(); } catch {}
+    }
+  }
+
+  function flushPendingDomActivations() {
+    if (stats.disposed || strictHydrationHold) return;
+    if (isHydrationGateBlocked() || pendingDomActivations.length === 0) return;
+    const list = pendingDomActivations.splice(0, pendingDomActivations.length);
+    for (const run of list) {
+      if (stats.disposed) break;
+      try { run(); } catch {}
+    }
+  }
+
   function flushPendingStrictEvents(savedFocus = undefined) {
     if (stats.disposed || strictHydrationHold) return;
+    if (isHydrationGateBlocked()) return;
     if (pendingStrictEvents.length > 0) {
       const queued = pendingStrictEvents.splice(0, pendingStrictEvents.length);
       pendingStrictBytes = 0;
@@ -2962,6 +3140,7 @@ pub(super) const MOUNT_BROKER_INIT_CLOSE_AND_DELIVER: &str = r#"    disposeOnMou
 
   function deliverJson(id, val) {
     if (stats.disposed || strictHydrationHold) return false;
+    if (isHydrationGateBlocked()) return false;
     const target = resolveEffectTarget(id);
     if (!target || !target.ex || target.faulted) return false;
     const text = typeof val === 'string' ? val : JSON.stringify(val);
@@ -2998,6 +3177,7 @@ pub(super) const MOUNT_BROKER_INIT_CLOSE_AND_DELIVER: &str = r#"    disposeOnMou
 
   function deliverTaggedJson(id, variant, rawJson) {
     if (stats.disposed || strictHydrationHold) return false;
+    if (isHydrationGateBlocked()) return false;
     const target = resolveEffectTarget(id);
     if (!target || !target.ex || target.faulted) return false;
     const tagStr = String(variant ?? '');
@@ -3036,6 +3216,7 @@ pub(super) const MOUNT_BROKER_INIT_CLOSE_AND_DELIVER: &str = r#"    disposeOnMou
 
   function deliverError(id, code, msg) {
     if (stats.disposed || strictHydrationHold) return false;
+    if (isHydrationGateBlocked()) return false;
     recordError(code, msg);
     const target = resolveEffectTarget(id);
     if (!target || !target.ex || target.faulted) {
@@ -3071,6 +3252,7 @@ pub(super) const MOUNT_BROKER_INIT_CLOSE_AND_DELIVER: &str = r#"    disposeOnMou
       queueStrictEvent({ kind: 'json', actorIdx, lid, json: preSerialized ? String(obj) : JSON.stringify(obj) });
       return;
     }
+    if (isHydrationGateBlocked()) return;
     const ex = getActorExports(actorIdx);
     if (!ex) return;
     const w = new BW(128);
@@ -3374,7 +3556,73 @@ pub(super) const MOUNT_DOM_HELPERS: &str = r#"
       actorSurfaceCounts.set(s.actor_idx, nextActorCount);
       slotOwners.set(s.slot_id, s.actor_idx);
     }
-    if (hostEnv.surfaces === undefined || hostEnv.surfaces === null) return;
+    const registerBrokerDomSlots = (nestedPairs) => {
+      const effectiveActorCount = declaredIsolation === 'not_applicable'
+        ? 0
+        : Math.max(1, isPerActor ? actorSlots.length : (declaredActorCount || 1));
+      if (effectiveActorCount <= 0) return;
+      const brokerSlots = [];
+      const seenNames = new Set();
+      let nextSlotNum = 1;
+      for (const s of declaredSurfaces) {
+        brokerSlots.push({ slotIdNum: nextSlotNum++, actorIdx: s.actor_idx, slotName: s.slot_id });
+        seenNames.add(s.slot_id);
+      }
+      for (let a = 0; a < effectiveActorCount; a++) {
+        const defName = `a${a}`;
+        if (!seenNames.has(defName) && brokerSlots.length < MAX_TOTAL_SURFACES) {
+          brokerSlots.push({ slotIdNum: nextSlotNum++, actorIdx: a, slotName: defName });
+          seenNames.add(defName);
+        }
+      }
+      if (!brokerEx || typeof brokerEx.broker_validate_slot_table !== 'function' || typeof brokerEx.broker_init_dom_slots !== 'function') {
+        const err = new Error('BROKER_MISSING: broker_validate_slot_table / broker_init_dom_slots export required');
+        err.code = 'BROKER_MISSING';
+        throw err;
+      }
+      const stw = new BW(16 + brokerSlots.length * 16 + nestedPairs.length * 8);
+      stw.u32(effectiveActorCount);
+      stw.u32(brokerSlots.length);
+      for (const s of brokerSlots) {
+        stw.u32(s.slotIdNum);
+        stw.u32(s.actorIdx);
+        stw.u8(0);
+      }
+      stw.u32(nestedPairs.length);
+      for (const [na, nb] of nestedPairs) {
+        stw.u32(na); stw.u32(nb);
+      }
+      const stRes = callWasm(brokerEx, 'broker', 'broker_validate_slot_table', stw.out());
+      if (stRes.rc !== 1) {
+        const err = new Error(`SURFACE_INVALID: broker_validate_slot_table rejected slot table (rc=${stRes.rc})`);
+        err.code = 'SURFACE_INVALID';
+        throw err;
+      }
+      const idw = new BW(64 + brokerSlots.length * 32 + nestedPairs.length * 8);
+      idw.u32(effectiveActorCount);
+      idw.u32(brokerSlots.length);
+      for (const s of brokerSlots) {
+        idw.u32(s.slotIdNum);
+        idw.u32(s.actorIdx);
+        idw.u8(0);
+        idw.str(s.slotName);
+      }
+      idw.u32(nestedPairs.length);
+      for (const [na, nb] of nestedPairs) {
+        idw.u32(na); idw.u32(nb);
+      }
+      const dsRes = callWasm(brokerEx, 'broker', 'broker_init_dom_slots', idw.out());
+      if (dsRes.rc !== 1) {
+        const err = new Error(`SURFACE_INVALID: broker_init_dom_slots rejected slot table (rc=${dsRes.rc})`);
+        err.code = 'SURFACE_INVALID';
+        throw err;
+      }
+      domSlotsInitialized = true;
+    };
+    if (hostEnv.surfaces === undefined || hostEnv.surfaces === null) {
+      registerBrokerDomSlots([]);
+      return;
+    }
     if (typeof hostEnv.surfaces !== 'object' || Array.isArray(hostEnv.surfaces)) {
       const err = new Error('SURFACE_MISSING: hostEnv.surfaces must be an object mapping slot IDs to DOM elements');
       err.code = 'SURFACE_MISSING';
@@ -3444,6 +3692,7 @@ pub(super) const MOUNT_DOM_HELPERS: &str = r#"
       hostSurfaceElements.add(item.el);
       mountedRoots.add(item.el);
     }
+    registerBrokerDomSlots([]);
   }
 
   function clearPureAncestors(node) {
@@ -3591,6 +3840,10 @@ pub(super) const MOUNT_DOM_HELPERS: &str = r#"
     }
     const notify = (loaded) => {
       if (stats.disposed || el._imgRev !== rev || !el.isConnected) return;
+      if (isHydrationGateBlocked()) {
+        deferredImgNotifies.push(() => notify(loaded));
+        return;
+      }
       const evName = loaded ? 'load' : 'error';
       const ownerActor = nodeActorIdx(el);
       const rec = actorListenersMap(ownerActor).get(`${el._wid}:${evName}`);
@@ -3726,7 +3979,7 @@ pub(super) const MOUNT_HOST_VIEW_CLOSE: &str = r#"
       return;
     }
     const authActorIdx = expectedActorIdx !== null ? expectedActorIdx : actorIdx;
-    const opAllowed = actorAllowedHostOps(authActorIdx).includes(op);
+    const opAllowed = brokerAdmitHostOp(authActorIdx, op);
     const hostOp = opAllowed && config.host_ops && Object.prototype.hasOwnProperty.call(config.host_ops, op)
       ? config.host_ops[op]
       : null;
@@ -3866,6 +4119,7 @@ pub(super) const MOUNT_EVENT_AND_APPLY_PREFIX: &str = r#"
 pub(super) const MOUNT_DISPATCH_LEGACY: &str = r#"
   function dispatchEffects(effects, triggerEvent = null) {
     if (stats.disposed || strictHydrationHold) return;
+    if (isHydrationGateBlocked()) return;
     for (const ef of effects) {
       Promise.resolve(runEffect(ef, triggerEvent)).catch((err) => {
         const msg = String(err && err.message || err);
@@ -3881,6 +4135,7 @@ pub(super) const MOUNT_DISPATCH_LEGACY: &str = r#"
 pub(super) const MOUNT_DISPATCH_AND_RELAYS_PER_ACTOR: &str = r#"
   function runNonRelayEffect(ef, triggerEvent = null) {
     if (stats.disposed || strictHydrationHold) return;
+    if (isHydrationGateBlocked()) return;
     if (isPerActor && ef.actor !== null && ef.actor !== undefined && isActorFaulted(ef.actor)) {
       if (ef.k === 1 || ef.k === 3) releaseShellEffect(ef.id);
       return;
@@ -3912,7 +4167,7 @@ pub(super) const MOUNT_DISPATCH_AND_RELAYS_PER_ACTOR: &str = r#"
   }
 
   function flushDeferredNonRelays() {
-    while (pendingNonRelayHead < pendingNonRelayEffects.length && !stats.disposed && !strictHydrationHold) {
+    while (pendingNonRelayHead < pendingNonRelayEffects.length && !stats.disposed && !strictHydrationHold && !isHydrationGateBlocked()) {
       const next = pendingNonRelayEffects[pendingNonRelayHead];
       pendingNonRelayEffects[pendingNonRelayHead] = null;
       pendingNonRelayHead += 1;
@@ -3938,6 +4193,7 @@ pub(super) const MOUNT_DISPATCH_AND_RELAYS_PER_ACTOR: &str = r#"
 
   function dispatchEffects(effects, triggerEvent = null) {
     if (stats.disposed || strictHydrationHold) return;
+    if (isHydrationGateBlocked()) return;
     const nonRelays = [];
     for (const ef of effects) {
       if (ef.k === 4 || ef.k === 5) {
@@ -3972,7 +4228,7 @@ pub(super) const MOUNT_DISPATCH_AND_RELAYS_PER_ACTOR: &str = r#"
   }
 
   function enqueueRelayIntent(ef) {
-    if (!isPerActor || suppressOutboundRelaysDepth > 0 || stats.disposed || strictHydrationHold) return;
+    if (!isPerActor || suppressOutboundRelaysDepth > 0 || stats.disposed || strictHydrationHold || isHydrationGateBlocked()) return;
     stats.relayQueueOps += 1;
     if (ef.k === 4) {
       const txId = (typeof ef.txId === 'number' && Number.isInteger(ef.txId) && ef.txId > 0)
@@ -4004,7 +4260,7 @@ pub(super) const MOUNT_DISPATCH_AND_RELAYS_PER_ACTOR: &str = r#"
   }
 
   function drainRelayQueue() {
-    if (!isPerActor || relayPumpActive || stats.disposed || brokerDisposed || strictHydrationHold) return;
+    if (!isPerActor || relayPumpActive || stats.disposed || brokerDisposed || strictHydrationHold || isHydrationGateBlocked()) return;
     const maxPasses = (relayCfg && Number.isInteger(relayCfg.max_relay_passes) && relayCfg.max_relay_passes >= 0)
       ? relayCfg.max_relay_passes
       : 32;
@@ -4358,6 +4614,34 @@ pub(super) const MOUNT_DISPATCH_AND_RELAYS_PER_ACTOR: &str = r#"
 
 pub(super) const MOUNT_APPLY_FRAME_OPEN: &str = r#"
   function applyFrame(bytes, triggerEvent = null, deferEffects = false, expectedActorIdx = null) {
+    const frameActorIdx = expectedActorIdx !== null
+      ? expectedActorIdx
+      : (isPerActor ? 0 : ((Number(config.actor_count) || 1) > 1 ? SHARED_MULTI_ACTOR_SENTINEL : 0));
+    if (!domSlotsInitialized || !brokerEx || typeof brokerEx.broker_validate_frame !== 'function') {
+      stats.blockedAttacks += 1;
+      stats.wfrmRejectedFrames += 1;
+      const err = new Error('WFRM_BROKER_REJECTED: broker_validate_frame unavailable');
+      err.code = 'WFRM_BROKER_REJECTED';
+      recordError('wfrm_rejected', err.message);
+      throw err;
+    }
+    const vfRes = callBrokerWfrm('broker_validate_frame', frameActorIdx, bytes);
+    if (vfRes.rc !== 1) {
+      stats.blockedAttacks += 1;
+      stats.wfrmRejectedFrames += 1;
+      let failIdx = 0;
+      if (vfRes.out && vfRes.out.length >= 9) {
+        const dv = new DataView(vfRes.out.buffer, vfRes.out.byteOffset, vfRes.out.byteLength);
+        failIdx = dv.getUint32(5, true);
+      }
+      const err = new Error(`WFRM_BROKER_REJECTED: broker_validate_frame denied frame for actor ${frameActorIdx} (rc=${vfRes.rc}, opIdx=${failIdx})`);
+      err.code = 'WFRM_BROKER_REJECTED';
+      err.brokerStatus = vfRes.rc;
+      err.failingIndex = failIdx;
+      recordError('wfrm_rejected', err.message);
+      throw err;
+    }
+    stats.wfrmValidatedFrames += 1;
     const nodes = actorNodesMap(expectedActorIdx);
     const listeners = actorListenersMap(expectedActorIdx);
     const hostViews = actorHostViewsMap(expectedActorIdx);
@@ -4410,8 +4694,8 @@ pub(super) const MOUNT_APPLY_FRAME_OPEN: &str = r#"
             el._pureActor = -2;
           }
           if (!svg && (tag === 'input' || tag === 'textarea')) {
-            el.addEventListener('compositionstart', () => { el._comp = true; }, { signal: shellDomAbort.signal });
-            el.addEventListener('compositionend', () => { el._comp = false; }, { signal: shellDomAbort.signal });
+            el.addEventListener('compositionstart', () => { if (!isHydrationGateBlocked()) el._comp = true; }, { signal: shellDomAbort.signal });
+            el.addEventListener('compositionend', () => { if (!isHydrationGateBlocked()) el._comp = false; }, { signal: shellDomAbort.signal });
           }
           nodes.set(id, el);
         }
@@ -4541,6 +4825,7 @@ pub(super) const MOUNT_APPLY_BEFORE_BIND_OPS: &str = r#"          else el.remove
                 queueStrictEvent({ kind: 'encoded', actorIdx: ownerActor, nodeId: id, ev: 'activation', lid, payload: w.out().slice() });
                 return;
               }
+              if (isHydrationGateBlocked()) return;
               const slotEx = getActorExports(ownerActor);
               if (!slotEx) return;
               const w = new BW(16);
@@ -4574,6 +4859,7 @@ pub(super) const MOUNT_APPLY_BEFORE_BIND_OPS: &str = r#"          else el.remove
                 }
                 return;
               }
+              if (isHydrationGateBlocked()) return;
               if (!el._fw) { el._fw = true; dispatchJsonEventForActor(ownerActor, lid, { within: true }); }
             };
             const outFn = (e) => {
@@ -4584,6 +4870,7 @@ pub(super) const MOUNT_APPLY_BEFORE_BIND_OPS: &str = r#"          else el.remove
                 }
                 return;
               }
+              if (isHydrationGateBlocked()) return;
               if (el._fw && (!e.relatedTarget || !el.contains(e.relatedTarget))) { el._fw = false; dispatchJsonEventForActor(ownerActor, lid, { within: false }); }
             };
             el.addEventListener('focusin', inFn, { signal: shellDomAbort.signal }); el.addEventListener('focusout', outFn, { signal: shellDomAbort.signal });
@@ -4620,6 +4907,7 @@ pub(super) const MOUNT_APPLY_BEFORE_BIND_OPS: &str = r#"          else el.remove
                 });
                 return;
               }
+              if (isHydrationGateBlocked()) return;
               if ((flags & 1) || (flags & 8)) { e.preventDefault(); stats.syncPreventCount += 1; }
               if (flags & 2) e.stopPropagation();
               if (ev === 'input' && el._comp) return;
@@ -4765,6 +5053,8 @@ pub(super) const MOUNT_APPLY_BEFORE_BIND_OPS: &str = r#"          else el.remove
           };
           if (strictHydrationHold) {
             queueStrictEvent({ kind: 'dom_activation', run: applyDialog });
+          } else if (isHydrationGateBlocked()) {
+            pendingDomActivations.push(applyDialog);
           } else if (!isWithinAnyMountedRoot(el) && !el.isConnected && (expectedActorIdx === null || nodeActorIdx(el) === expectedActorIdx)) pendingActorOps.push(applyDialog);
           else applyDialog();
         }
@@ -4802,6 +5092,8 @@ pub(super) const MOUNT_APPLY_BEFORE_BIND_OPS: &str = r#"          else el.remove
           };
           if (strictHydrationHold) {
             queueStrictEvent({ kind: 'dom_activation', run: applyPopover });
+          } else if (isHydrationGateBlocked()) {
+            pendingDomActivations.push(applyPopover);
           } else if (!isWithinAnyMountedRoot(el) && !el.isConnected && (expectedActorIdx === null || nodeActorIdx(el) === expectedActorIdx)) pendingActorOps.push(applyPopover);
           else applyPopover();
         }
@@ -4818,6 +5110,8 @@ pub(super) const MOUNT_APPLY_BEFORE_BIND_OPS: &str = r#"          else el.remove
           };
           if (strictHydrationHold) {
             queueStrictEvent({ kind: 'dom_activation', run: applyFocus });
+          } else if (isHydrationGateBlocked()) {
+            pendingDomActivations.push(applyFocus);
           } else if (!isWithinAnyMountedRoot(el) && !el.isConnected && (expectedActorIdx === null || nodeActorIdx(el) === expectedActorIdx)) pendingActorOps.push(applyFocus);
           else applyFocus();
         }
@@ -4891,7 +5185,7 @@ pub(super) const MOUNT_APPLY_AFTER_BIND_OPS_PREFIX: &str = r#"      }
         continue;
       }
       const hActor = expectedActorIdx !== null ? expectedActorIdx : (hEl ? nodeActorIdx(hEl) : -1);
-      if (strictHydrationHold) {
+      if (strictHydrationHold || isHydrationGateBlocked()) {
         deferredHostViewSyncs.push([hid, hop, hlid, harg, hActor >= 0 ? hActor : expectedActorIdx]);
       } else {
         syncHostView(hid, hop, hlid, harg, hActor >= 0 ? hActor : expectedActorIdx);
@@ -5156,6 +5450,7 @@ pub(super) const MOUNT_HOST_OP_CLOSE: &str = r#"
 pub(super) const MOUNT_RUN_EFFECT_OPEN: &str = r#"
   async function runEffect(ef, triggerEvent = null) {
     if (stats.disposed || strictHydrationHold) return;
+    if (isHydrationGateBlocked()) return;
     if (ef.k === 2) {
 "#;
 
@@ -5182,7 +5477,7 @@ pub(super) const MOUNT_RUN_EFFECT_HOST_OP: &str = r#"    const hostOp = config.h
       ? config.host_ops[ef.op]
       : null;
     if (hostOp) {
-      const hostOpAllowed = actorAllowedHostOps(ef.actor).includes(ef.op);
+      const hostOpAllowed = brokerAdmitHostOp(ef.actor, ef.op);
       if (!hostOpAllowed) {
         stats.blockedAttacks += 1;
         deliverError(ef.id, 'denied', 'host operation denied for actor');
@@ -5489,6 +5784,7 @@ pub(super) const MOUNT_READY_AND_UNMOUNT_OPEN_PER_ACTOR: &str = r#"  stats.ready
         try { removeAllDomListeners(slot.nodes, slot.listeners); } catch {}
         if (preserveDomOnUnmount) { try { clearNodeShellProps(slot.nodes); } catch {} }
         if (slot.ex && typeof slot.ex.actor_dispose === 'function') try { slot.ex.actor_dispose(); } catch {}
+        try { brokerResetActorDom(slot.idx); } catch {}
         try { brokerRetireActor(slot.idx); } catch {}
         slot.nodes.clear();
         slot.listeners.clear();
@@ -5507,6 +5803,7 @@ pub(super) const MOUNT_READY_AND_UNMOUNT_OPEN_PER_ACTOR: &str = r#"  stats.ready
     } else {
       wirBytes = null;
       if (actorEx && typeof actorEx.actor_dispose === 'function') try { actorEx.actor_dispose(); } catch {}
+      try { brokerResetActorDom(SHARED_MULTI_ACTOR_SENTINEL); } catch {}
     }
     try { brokerDispose(); } catch {}
     actorApiSlots.clear();
@@ -5543,6 +5840,7 @@ pub(super) const MOUNT_READY_AND_UNMOUNT_OPEN_LEGACY: &str = r#"  stats.ready = 
     for (const hv of hostViews.values()) { try { hv.inst.dispose(); } catch {} }
     hostViews.clear();
     if (actorEx && typeof actorEx.actor_dispose === 'function') try { actorEx.actor_dispose(); } catch {}
+    try { brokerResetActorDom(SHARED_MULTI_ACTOR_SENTINEL); } catch {}
     wirBytes = null;
     try { brokerDispose(); } catch {}
     actorApiSlots.clear();

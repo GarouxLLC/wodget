@@ -717,9 +717,40 @@ fn validate_parsed_wasm_role(
                 ));
             }
 
+            let vocab_abi_idx =
+                require_wasm_func_export(parsed, "broker_dom_vocab_abi_version", P0, R1, label)?;
+            let vocab_abi = parsed.func_const_i32(vocab_abi_idx).ok_or_else(|| {
+                format!(
+                    "{label}: `broker_dom_vocab_abi_version` must return a static i32 constant ({})",
+                    super::manifest::DOM_VOCAB_ABI_VERSION
+                )
+            })?;
+            if vocab_abi != super::manifest::DOM_VOCAB_ABI_VERSION {
+                return Err(format!(
+                    "{label}: incompatible `broker_dom_vocab_abi_version` {vocab_abi} (expected {})",
+                    super::manifest::DOM_VOCAB_ABI_VERSION
+                ));
+            }
+
+            let wfrm_abi_idx =
+                require_wasm_func_export(parsed, "broker_wfrm_abi_version", P0, R1, label)?;
+            let wfrm_abi = parsed.func_const_i32(wfrm_abi_idx).ok_or_else(|| {
+                format!(
+                    "{label}: `broker_wfrm_abi_version` must return a static i32 constant ({})",
+                    super::manifest::WFRM_ABI_VERSION
+                )
+            })?;
+            if wfrm_abi != super::manifest::WFRM_ABI_VERSION {
+                return Err(format!(
+                    "{label}: incompatible `broker_wfrm_abi_version` {wfrm_abi} (expected {})",
+                    super::manifest::WFRM_ABI_VERSION
+                ));
+            }
+
             for (name, params, results) in [
                 ("broker_input_ptr", P1, R1),
                 ("broker_neutral_input_ptr", P1, R1),
+                ("broker_wfrm_input_ptr", P1, R1),
                 ("broker_output_ptr", P0, R1),
                 ("broker_output_len", P0, R1),
                 ("broker_frame_count", P0, R1),
@@ -736,6 +767,16 @@ fn validate_parsed_wasm_role(
                 ("broker_validate_slot_table", P1, R1),
                 ("broker_admit_dom_op", P1, R1),
                 ("broker_admit_capability_pin", P1, R1),
+                ("broker_init_dom_slots", P1, R1),
+                ("broker_reset_actor_dom", P1, R1),
+                ("broker_validate_frame", P2, R1),
+                ("broker_adopt_subtree", P2, R1),
+                ("broker_hydration_begin", P1, R1),
+                ("broker_hydration_mark_actor_bound", P1, R1),
+                ("broker_hydration_confirm", P1, R1),
+                ("broker_hydration_is_live", P0, R1),
+                ("broker_hydration_state", P0, R1),
+                ("broker_admit_replay_entry", P2, R1),
             ] {
                 require_wasm_func_export(parsed, name, params, results, label)?;
             }
@@ -6271,12 +6312,16 @@ app "Phase45OneActor" {
     ) -> Vec<u8> {
         const P0: &[u8] = &[];
         const P1: &[u8] = &[WASM_VALTYPE_I32];
+        const P2: &[u8] = &[WASM_VALTYPE_I32, WASM_VALTYPE_I32];
         const R1: &[u8] = &[WASM_VALTYPE_I32];
 
         let mut all_exports: Vec<SyntheticExportSpec<'_>> = vec![
             ("broker_abi_version", P0, R1, Some(abi)),
+            ("broker_dom_vocab_abi_version", P0, R1, Some(1)),
+            ("broker_wfrm_abi_version", P0, R1, Some(1)),
             ("broker_input_ptr", P1, R1, Some(0)),
             ("broker_neutral_input_ptr", P1, R1, Some(0)),
+            ("broker_wfrm_input_ptr", P1, R1, Some(0)),
             ("broker_output_ptr", P0, R1, Some(0)),
             ("broker_output_len", P0, R1, Some(0)),
             ("broker_frame_count", P0, R1, Some(0)),
@@ -6293,6 +6338,16 @@ app "Phase45OneActor" {
             ("broker_validate_slot_table", P1, R1, Some(0)),
             ("broker_admit_dom_op", P1, R1, Some(0)),
             ("broker_admit_capability_pin", P1, R1, Some(0)),
+            ("broker_init_dom_slots", P1, R1, Some(1)),
+            ("broker_reset_actor_dom", P1, R1, Some(1)),
+            ("broker_validate_frame", P2, R1, Some(1)),
+            ("broker_adopt_subtree", P2, R1, Some(1)),
+            ("broker_hydration_begin", P1, R1, Some(1)),
+            ("broker_hydration_mark_actor_bound", P1, R1, Some(1)),
+            ("broker_hydration_confirm", P1, R1, Some(1)),
+            ("broker_hydration_is_live", P0, R1, Some(1)),
+            ("broker_hydration_state", P0, R1, Some(3)),
+            ("broker_admit_replay_entry", P2, R1, Some(1)),
         ];
         if include_isolation {
             all_exports.extend([

@@ -37,6 +37,14 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Schema version for `manifest.json` emitted by the first-class WASM backend.
 pub const MANIFEST_SCHEMA_VERSION: u32 = 1;
 
+/// Versioned DOM vocabulary ABI shared between SSR (`actor-wasm-runtime`),
+/// the broker (`fetch-broker-wasm`), and `dom-shell.mjs`.
+pub const DOM_VOCAB_ABI_VERSION: u32 = wodget_dom_vocab::DOM_VOCAB_ABI_VERSION;
+
+/// Versioned `WFRM` patch frame ABI shared between `actor-wasm-runtime`,
+/// `fetch-broker-wasm`, and `dom-shell.mjs`.
+pub const WFRM_ABI_VERSION: u32 = 1;
+
 /// Actor capability bitflags matching `actor-wasm-runtime/src/ir_bin.rs` and
 /// `dom_shell/core.rs`.
 pub const ACTOR_CAP_NEEDS_WIR: u32 = 1 << 0;
@@ -532,15 +540,15 @@ impl RuntimeCatalog {
             schema_version: RUNTIME_CATALOG_SCHEMA_VERSION,
             actor: Some(RuntimeCatalogEntry {
                 filename: "actor_wasm_runtime.wasm".to_owned(),
-                bytes: 665_697,
-                sha256: "dc7ab6fe3441ee85f86dc752cd0dcd191f09b911611c9e6eb18fb20af0ac5629"
+                bytes: 678_939,
+                sha256: "f73125ff66f631bc5f19abed9e55889f0e5d034d0c1287acfd66558a81f5dc0c"
                     .to_owned(),
                 abi_version: RUNTIME_ABI_VERSION,
             }),
             broker: Some(RuntimeCatalogEntry {
                 filename: "fetch_broker_wasm.wasm".to_owned(),
-                bytes: 102_770,
-                sha256: "443623df95d354a5e35ffa1064ef0af690e7a0381df5371051c1b16f3ab1c8ac"
+                bytes: 201_211,
+                sha256: "0fb76e9d920d4b155bdee15ec4eb40a6eaa5d23f34de5e4456839f55e54c0f49"
                     .to_owned(),
                 abi_version: RUNTIME_ABI_VERSION,
             }),
@@ -567,6 +575,10 @@ pub struct WasmManifest {
     #[serde(default)]
     pub value_profile: super::ValueProfile,
     pub wir_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dom_vocab_abi_version: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wfrm_abi_version: Option<u32>,
     pub runtime_profile: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub required_capabilities: Option<u32>,
@@ -4156,6 +4168,8 @@ pub(crate) fn build_manifest_checked(
             super::ValueProfile::Bounded => WIR_VERSION,
             super::ValueProfile::Complete => super::ir_encode::WIR_PROFILE_VERSION,
         }),
+        dom_vocab_abi_version: Some(DOM_VOCAB_ABI_VERSION),
+        wfrm_abi_version: Some(WFRM_ABI_VERSION),
         runtime_profile,
         required_capabilities,
         dom_shell_features,
@@ -4861,19 +4875,19 @@ app "UnusedOpAI06" {
         let builtin = RuntimeCatalog::builtin();
         let actor = builtin.actor.as_ref().expect("builtin actor");
         assert_eq!(actor.filename, "actor_wasm_runtime.wasm");
-        assert_eq!(actor.bytes, 665_697);
+        assert_eq!(actor.bytes, 678_939);
         assert_eq!(
             actor.sha256,
-            "dc7ab6fe3441ee85f86dc752cd0dcd191f09b911611c9e6eb18fb20af0ac5629"
+            "f73125ff66f631bc5f19abed9e55889f0e5d034d0c1287acfd66558a81f5dc0c"
         );
         assert_eq!(actor.abi_version, RUNTIME_ABI_VERSION);
 
         let broker = builtin.broker.as_ref().expect("builtin broker");
         assert_eq!(broker.filename, "fetch_broker_wasm.wasm");
-        assert_eq!(broker.bytes, 102_770);
+        assert_eq!(broker.bytes, 201_211);
         assert_eq!(
             broker.sha256,
-            "443623df95d354a5e35ffa1064ef0af690e7a0381df5371051c1b16f3ab1c8ac"
+            "0fb76e9d920d4b155bdee15ec4eb40a6eaa5d23f34de5e4456839f55e54c0f49"
         );
         assert_eq!(broker.abi_version, RUNTIME_ABI_VERSION);
     }

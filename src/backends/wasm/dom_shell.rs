@@ -1334,19 +1334,20 @@ mod tests {
                     "block.entries loop must charge unified replaySteps"
                 );
 
-                // Fail-closed snapshot sync isolation MUST precede offset advancement and dispatchEffects.
+                // Fail-closed snapshot sync isolation MUST precede offset advancement and deferred fallback batching
+                // (Deliverable 5: HydrationGate defers fallback effects until confirmReplay succeeds).
                 let sync_iso_idx = hyd_section
                     .find("isolateActorFault(r, 'hydration_snapshot_sync', snapSyncErr);")
                     .expect("hydration_snapshot_sync isolation present");
                 let offset_idx = hyd_section
                     .find("slot.storeRelaySeqOffset = seedSeq;")
                     .expect("slot.storeRelaySeqOffset assignment present");
-                let fb_dispatch_idx = hyd_section
-                    .find("dispatchEffects([...fbActive.values(), ...fbOther], null);")
-                    .expect("fallback dispatchEffects present");
+                let fb_defer_idx = hyd_section
+                    .find("hydratedDeferredBatches.push([...fbActive.values(), ...fbOther]);")
+                    .expect("fallback deferred batch push present");
                 assert!(
-                    sync_iso_idx < offset_idx && offset_idx < fb_dispatch_idx,
-                    "hydration_snapshot_sync fail-closed isolation must precede storeRelaySeqOffset advance and fallback dispatchEffects"
+                    sync_iso_idx < offset_idx && offset_idx < fb_defer_idx,
+                    "hydration_snapshot_sync fail-closed isolation must precede storeRelaySeqOffset advance and deferred fallback batching"
                 );
             }
         }

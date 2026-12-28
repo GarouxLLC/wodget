@@ -2851,12 +2851,35 @@ impl SsrBundle {
             && self.dom_shell_mjs.contains("actor_hydrate_prepare")
     }
 
-    /// Rejects CSR-only bundles compiled without `--enable-ssr`.
+    /// Rejects CSR-only bundles compiled without `--enable-ssr` and checks
+    /// versioned `dom_vocab_abi_version` / `wfrm_abi_version` agreement.
     pub fn validate_ssr_compatible(&self) -> io::Result<()> {
         if !self.supports_ssr_streaming() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "bundle was compiled without --enable-ssr (manifest.dom_shell_features.has_hydration is false); recompile with --enable-ssr before serving with wodget-ssr",
+            ));
+        }
+        if let Some(vocab_ver) = self.manifest.dom_vocab_abi_version
+            && vocab_ver != fetch_broker_wasm::DOM_VOCAB_ABI_VERSION
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "DOM_VOCAB_ABI_MISMATCH: manifest dom_vocab_abi_version {vocab_ver} does not match runtime {}",
+                    fetch_broker_wasm::DOM_VOCAB_ABI_VERSION
+                ),
+            ));
+        }
+        if let Some(wfrm_ver) = self.manifest.wfrm_abi_version
+            && wfrm_ver != fetch_broker_wasm::WFRM_BROKER_ABI_VERSION
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "WFRM_ABI_MISMATCH: manifest wfrm_abi_version {wfrm_ver} does not match runtime {}",
+                    fetch_broker_wasm::WFRM_BROKER_ABI_VERSION
+                ),
             ));
         }
         Ok(())

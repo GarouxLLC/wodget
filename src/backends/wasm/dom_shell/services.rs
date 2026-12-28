@@ -67,13 +67,13 @@ pub(super) const MOUNT_CLIPBOARD_PRINT_HELPERS: &str = r#"
       el._externalClickBound = true;
       el.addEventListener('click', (e) => {
         if (stats.disposed || strictHydrationHold) return;
+        if (isHydrationGateBlocked()) return;
         if (actorListenersMap(nodeActorIdx(el)).has(`${el._wid}:click`)) return;
         const op = el.dataset.externalOp;
         if (!op) return;
         e.preventDefault();
         stats.syncPreventCount += 1;
-        const actorOps = actorAllowedHostOps(nodeActorIdx(el));
-        const opAllowed = actorOps.includes(op);
+        const opAllowed = brokerAdmitHostOp(nodeActorIdx(el), op);
         const hOp = opAllowed && config.host_ops && Object.prototype.hasOwnProperty.call(config.host_ops, op)
           ? config.host_ops[op]
           : null;
@@ -115,8 +115,7 @@ pub(super) const MOUNT_CLIPBOARD_PRINT_HELPERS: &str = r#"
       if (activePendingDomSync) activePendingDomSync.set(el, syncExternalLink);
       return;
     }
-    const actorOps = actorAllowedHostOps(actorIdx);
-    const opAllowed = actorOps.includes(op);
+    const opAllowed = brokerAdmitHostOp(actorIdx, op);
     const hOp = opAllowed && config.host_ops && Object.prototype.hasOwnProperty.call(config.host_ops, op)
       ? config.host_ops[op]
       : null;
