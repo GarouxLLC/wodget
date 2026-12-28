@@ -1,0 +1,263 @@
+//! C1 regression tests for Pre-Stage 6 DOM Shell Boundary Freeze
+//! (Deliverables 3, 4, 5, and 6).
+//!
+//! Run with:
+//!   cargo test --locked --test pre_stage6_dom_freeze
+
+use wodget::{
+    check::Policy as WodgetPolicy,
+    providers::neutral::{
+        abi::Trust,
+        fetch_profile::{Execution, Reason, Status, classify_wasm_trusts},
+    },
+    wasm::{
+        DOM_VOCAB_ABI_VERSION, WFRM_ABI_VERSION, WasmEmitOptions, compile_wasm, dom_shell,
+        manifest::RuntimeCatalog,
+    },
+    web::profile::Profile,
+};
+
+fn slice_between<'a>(haystack: &'a str, start_marker: &str, end_marker: &str) -> &'a str {
+    let start = haystack
+        .find(start_marker)
+        .unwrap_or_else(|| panic!("missing start marker: {start_marker}"));
+    let end = haystack[start..]
+        .find(end_marker)
+        .unwrap_or_else(|| panic!("missing end marker `{end_marker}` after `{start_marker}`"));
+    &haystack[start..start + end]
+}
+
+const SIMPLE_APP: &str = r#"
+app "PreStage6Probe" {
+  layout workspace;
+
+  actor main {
+    state count: number = 0;
+    action inc() { set count = count + 1; }
+    view {
+      <section class="panel">
+        <p>{count}</p>
+        <button on:click={inc()}>Inc</button>
+      </section>
+    }
+  }
+}
+"#;
+
+const SIMPLE_POLICY: &str = r#"{
+  "schema_version": 3,
+  "data": {},
+  "capabilities": {},
+  "operations": {},
+  "providers": {},
+  "actors": {
+    "main": { "reads": [], "uses": [] }
+  }
+}"#;
+
+#[test]
+fn manifest_records_versioned_dom_vocab_and_wfrm_abi_versions() {
+    let policy = WodgetPolicy::from_json(SIMPLE_POLICY).expect("parse policy");
+    let bundle = compile_wasm(
+        SIMPLE_APP,
+        &policy,
+        Profile::Legacy,
+        &WasmEmitOptions {
+            enable_ssr: true,
+            minify_js: false,
+            ..WasmEmitOptions::default()
+        },
+    )
+    .expect("compile wasm");
+
+    assert_eq!(
+        bundle.manifest.dom_vocab_abi_version,
+        Some(DOM_VOCAB_ABI_VERSION)
+    );
+    assert_eq!(bundle.manifest.wfrm_abi_version, Some(WFRM_ABI_VERSION));
+    assert_eq!(DOM_VOCAB_ABI_VERSION, 1);
+    assert_eq!(WFRM_ABI_VERSION, 1);
+
+    let parsed: serde_json::Value =
+        serde_json::from_str(&bundle.manifest_json).expect("valid manifest.json");
+    assert_eq!(parsed["dom_vocab_abi_version"], 1);
+    assert_eq!(parsed["wfrm_abi_version"], 1);
+
+    // Built-in catalog uses single unified actor_wasm_runtime.wasm and updated fetch_broker_wasm.wasm.
+    let catalog = RuntimeCatalog::builtin();
+    let actor = catalog.actor.as_ref().expect("actor entry");
+    let broker = catalog.broker.as_ref().expect("broker entry");
+    assert_eq!(actor.filename, "actor_wasm_runtime.wasm");
+    assert_eq!(broker.filename, "fetch_broker_wasm.wasm");
+    assert_eq!(actor.sha256.len(), 64);
+    assert_eq!(broker.sha256.len(), 64);
+}
+
+#[test]
+fn dom_shell_wires_stateful_wfrm_broker_and_abi_version_checks() {
+    let shell = dom_shell::emit_all_unminified();
+
+    // Startup ABI version checks fail closed on mismatch.
+    let validate_broker = slice_between(
+        &shell,
+        "function validateBrokerInstanceExports(ex, requirePhase45Surface, cfg = null)",
+        "function parseRequiredCapabilities(",
+    );
+    for required_export in [
+        "broker_dom_vocab_abi_version",
+        "broker_wfrm_abi_version",
+        "broker_wfrm_input_ptr",
+        "broker_init_dom_slots",
+        "broker_reset_actor_dom",
+        "broker_validate_frame",
+        "broker_adopt_subtree",
+        "broker_hydration_begin",
+        "broker_hydration_mark_actor_bound",
+        "broker_hydration_confirm",
+        "broker_hydration_is_live",
+        "broker_hydration_state",
+        "broker_admit_replay_entry",
+        "broker_evaluate_neutral_response",
+        "broker_validate_credentials",
+        "broker_admit_host_op",
+        "broker_validate_slot_table",
+        "broker_admit_capability_pin",
+    ] {
+        assert!(
+            validate_broker.contains(required_export),
+            "validateBrokerInstanceExports must require {required_export}"
+        );
+    }
+    assert!(validate_broker.contains("DOM_VOCAB_ABI_MISMATCH"));
+    assert!(validate_broker.contains("WFRM_ABI_MISMATCH"));
+    assert!(validate_broker.contains("cfg.dom_vocab_abi_version"));
+    assert!(validate_broker.contains("cfg.wfrm_abi_version"));
+
+    // applyFrame validates every WFRM frame via broker_validate_frame BEFORE any DOM mutation.
+    let apply_frame = slice_between(
+        &shell,
+        "function applyFrame(bytes, triggerEvent = null, deferEffects = false, expectedActorIdx = null)",
+        "function buildCanonicalFetchRequest(",
+    );
+    let broker_check_pos = apply_frame
+        .find("broker_validate_frame")
+        .expect("applyFrame must call broker_validate_frame");
+    let first_dom_mutation_pos = apply_frame
+        .find("document.createElement")
+        .expect("applyFrame contains createElement");
+    assert!(
+        broker_check_pos < first_dom_mutation_pos,
+        "applyFrame must call broker_validate_frame BEFORE any DOM mutation"
+    );
+    assert!(
+        shell.contains("broker_wfrm_input_ptr"),
+        "dom-shell must write WFRM bytes via broker_wfrm_input_ptr"
+    );
+
+    // Declared slot initialization validates via both broker_validate_slot_table (AI-03) and broker_init_dom_slots.
+    let init_surfaces = slice_between(
+        &shell,
+        "function initDeclaredSurfaces()",
+        "domSlotsInitialized = true;",
+    );
+    assert!(init_surfaces.contains("broker_validate_slot_table"));
+    assert!(init_surfaces.contains("broker_init_dom_slots"));
+}
+
+#[test]
+fn dom_shell_wires_ssr_adopt_hydration_gate_and_replay_admission() {
+    let shell = dom_shell::emit_all_unminified();
+
+    // Deliverable 4: SSR adopt runs before ownership binding / hydrate frame application.
+    assert!(shell.contains("function serializeAdoptSubtree("));
+    assert!(shell.contains("broker_adopt_subtree"));
+    assert!(shell.contains("function validateSwapFragmentWithBroker("));
+    assert!(shell.contains("function adoptSubtreeBeforeHydrateFrame("));
+
+    let flush_swaps = slice_between(
+        &shell,
+        "function flushSwaps(markHydrated = true)",
+        "function replayPrefixMatches(",
+    );
+    let validate_pos = flush_swaps
+        .find("validateSwapFragmentWithBroker")
+        .expect("flushSwaps must validate swap template with broker");
+    let swap_pos = flush_swaps
+        .find("preHydrateJournal.swapSlot(")
+        .expect("flushSwaps calls preHydrateJournal.swapSlot");
+    assert!(
+        validate_pos < swap_pos,
+        "flushSwaps must validate template with broker_adopt_subtree BEFORE swapping into live DOM"
+    );
+
+    // Deliverable 5: HydrationGate + broker_admit_replay_entry wired in both per-actor and shared hydration.
+    assert!(shell.contains("broker_hydration_begin"));
+    assert!(shell.contains("broker_hydration_mark_actor_bound"));
+    assert!(shell.contains("broker_hydration_confirm"));
+    assert!(shell.contains("broker_hydration_is_live"));
+    assert!(shell.contains("broker_admit_replay_entry"));
+    assert!(shell.contains("function isHydrationGateBlocked()"));
+    assert!(shell.contains("brokerResetActorDom"));
+}
+
+#[test]
+fn dom_shell_drops_js_neutral_fallback_and_wires_verified_fm06_fm07_fm08_ai02_exports() {
+    let shell = dom_shell::emit_all_unminified();
+
+    // Deliverable 6: No duplicate JS evaluateNeutralResponse fallback.
+    let eval_fn = slice_between(
+        &shell,
+        "async function evaluateNeutralResponse(",
+        "function evaluateNeutralStreamStart(",
+    );
+    assert!(
+        eval_fn.contains("broker_evaluate_neutral_response"),
+        "evaluateNeutralResponse must delegate to broker_evaluate_neutral_response"
+    );
+    assert!(
+        eval_fn.contains("WASM_BROKER_REQUIRED"),
+        "evaluateNeutralResponse must fail closed when broker export is missing"
+    );
+    assert!(
+        !eval_fn.contains("for (const r of rules)"),
+        "duplicate JS neutral rule matching loop must be deleted"
+    );
+
+    // FM-07 credentials validation wired with value-oblivious byte mask and post-Issue injection.
+    assert!(shell.contains("function brokerValidateCredentials("));
+    assert!(shell.contains("broker_validate_credentials"));
+    assert!(shell.contains("function redactCredentialValueMask("));
+
+    // FM-08 capability pin admission wired into both preload and run paths.
+    assert!(shell.contains("function brokerAdmitCapabilityPin("));
+    assert!(shell.contains("broker_admit_capability_pin"));
+
+    // AI-02 host-op admission wired into dom-shell.
+    assert!(shell.contains("function brokerAdmitHostOp("));
+    assert!(shell.contains("broker_admit_host_op"));
+}
+
+#[test]
+fn trusted_host_remains_ineligible_distinct_from_opaque_sync_host_adapters() {
+    // Opaque OP_SYNC_HOST adapters (like document_editor) are fetch-free host views, NOT trusted_host JS capabilities.
+    let host_view_only = classify_wasm_trusts(
+        Execution::WasmEmbed,
+        vec![Trust::ConfinedWasm],
+        vec![Some("document_editor")],
+        false,
+    )
+    .expect("classify wasm embed");
+    assert_eq!(host_view_only.status, Status::ApplicableConditional);
+    assert!(host_view_only.reasons.is_empty());
+
+    // Any trusted_host JS capability remains explicitly ineligible (`trusted_provider`).
+    let with_trusted_js = classify_wasm_trusts(
+        Execution::WasmEmbed,
+        vec![Trust::ConfinedWasm, Trust::TrustedHost],
+        vec![Some("document_editor")],
+        false,
+    )
+    .expect("classify wasm embed with trusted_host");
+    assert_eq!(with_trusted_js.status, Status::Ineligible);
+    assert!(with_trusted_js.reasons.contains(&Reason::TrustedProvider));
+}

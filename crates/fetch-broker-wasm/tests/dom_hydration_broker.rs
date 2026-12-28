@@ -892,3 +892,71 @@ fn hydration_gate_fails_closed_on_premature_confirm_or_rejection() {
     assert_eq!(broker.hydration_state(), HYDRATION_STATE_FAILED);
     assert_eq!(broker.hydration_is_live(), 0);
 }
+
+#[test]
+fn wfrm_broker_per_frame_validation_benchmark_native() {
+    use std::time::Instant;
+
+    fn build_update_frame(ops: usize) -> Vec<u8> {
+        let mut fb = FrameBuilder::new();
+        for i in 0..ops {
+            let nid = 1024 + (i as u32 % 500);
+            if i % 2 == 0 {
+                fb.set_attr(nid, "class", "row active");
+            } else {
+                fb.set_text(2048 + (i as u32 % 500), "updated cell");
+            }
+        }
+        fb.build()
+    }
+
+    let mut broker = Broker::new();
+    let slots = encode_init_dom_slots(&InitDomSlotsInput {
+        actor_count: 1,
+        slots: vec![DomSlotDecl {
+            slot_id: 1,
+            actor_idx: 0,
+            parent_slot: None,
+            slot_name: "a0".to_owned(),
+        }],
+        nested_pairs: Vec::new(),
+    });
+    assert_eq!(broker.init_dom_slots_bytes(&slots), STATUS_ADMITTED);
+
+    // Mount 500 elements + 500 text nodes once.
+    let mut init = FrameBuilder::new();
+    init.mount_root(1, 0, "main");
+    for i in 0..500u32 {
+        init.create_element(1024 + i, "div", false)
+            .set_attr(1024 + i, "class", "row")
+            .create_text(2048 + i, "initial")
+            .insert_child(1024 + i, 2048 + i, 0)
+            .insert_child(1, 1024 + i, 0);
+    }
+    assert_eq!(
+        broker.validate_frame_bytes(0, &init.build()),
+        STATUS_ADMITTED
+    );
+
+    for (label, ops, iters) in [
+        ("small_10_ops", 10usize, 2000usize),
+        ("medium_100_ops", 100usize, 1000usize),
+        ("large_1000_ops", 1000usize, 200usize),
+    ] {
+        let frame = build_update_frame(ops);
+        for _ in 0..20 {
+            assert_eq!(broker.validate_frame_bytes(0, &frame), STATUS_ADMITTED);
+        }
+        let start = Instant::now();
+        for _ in 0..iters {
+            assert_eq!(broker.validate_frame_bytes(0, &frame), STATUS_ADMITTED);
+        }
+        let elapsed_us = start.elapsed().as_secs_f64() * 1_000_000.0;
+        let per_frame_us = elapsed_us / (iters as f64);
+        println!(
+            "[native bench] {label}: bytes={} iters={} mean={per_frame_us:.2} us/frame",
+            frame.len(),
+            iters
+        );
+    }
+}

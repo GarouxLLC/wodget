@@ -254,11 +254,15 @@ fn synthetic_actor_runtime_wasm(tag: &[u8]) -> Vec<u8> {
 fn synthetic_broker_runtime_wasm(tag: &[u8]) -> Vec<u8> {
     const P0: &[u8] = &[];
     const P1: &[u8] = &[0x7F];
+    const P2: &[u8] = &[0x7F, 0x7F];
     const R1: &[u8] = &[0x7F];
     let exports: &[(&str, &[u8], &[u8], i32)] = &[
         ("broker_abi_version", P0, R1, 1),
+        ("broker_dom_vocab_abi_version", P0, R1, 1),
+        ("broker_wfrm_abi_version", P0, R1, 1),
         ("broker_input_ptr", P1, R1, 0),
         ("broker_neutral_input_ptr", P1, R1, 0),
+        ("broker_wfrm_input_ptr", P1, R1, 0),
         ("broker_output_ptr", P0, R1, 0),
         ("broker_output_len", P0, R1, 0),
         ("broker_frame_count", P0, R1, 0),
@@ -275,6 +279,16 @@ fn synthetic_broker_runtime_wasm(tag: &[u8]) -> Vec<u8> {
         ("broker_validate_slot_table", P1, R1, 0),
         ("broker_admit_dom_op", P1, R1, 0),
         ("broker_admit_capability_pin", P1, R1, 0),
+        ("broker_init_dom_slots", P1, R1, 1),
+        ("broker_reset_actor_dom", P1, R1, 1),
+        ("broker_validate_frame", P2, R1, 1),
+        ("broker_adopt_subtree", P2, R1, 1),
+        ("broker_hydration_begin", P1, R1, 1),
+        ("broker_hydration_mark_actor_bound", P1, R1, 1),
+        ("broker_hydration_confirm", P1, R1, 1),
+        ("broker_hydration_is_live", P0, R1, 1),
+        ("broker_hydration_state", P0, R1, 3),
+        ("broker_admit_replay_entry", P2, R1, 1),
         ("broker_check_relay_coverage", P1, R1, 0),
         ("broker_check_routing_tables_covered", P1, R1, 0),
         ("broker_init_relays", P1, R1, 0),

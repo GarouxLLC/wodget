@@ -4062,14 +4062,16 @@ app "Pass3 Finding2 Neutral Evaluator" {
     assert!(shell_code.contains("DEADLINE_EXCEEDED"));
     assert!(shell_code.contains("deadline.clear();"));
     assert!(shell_code.contains("async function evaluateNeutralResponse(route, resp, rawBytes, completionKind = null, completionPayload = null)"));
-    assert!(shell_code.contains("if (matches.length !== 1)"));
+    assert!(
+        shell_code
+            .contains("WASM_BROKER_REQUIRED: broker_evaluate_neutral_response export is missing")
+    );
+    assert!(shell_code.contains("if (totalMatches === 1 && firstMatch && firstMatch.valid && firstMatch.globalIdx < encodedRules.length)"));
     assert!(shell_code.contains("matched 0 approved evaluator rules"));
     assert!(shell_code.contains("ambiguous evaluator rules"));
     assert!(shell_code.contains("await sha256Hex(rawBytes)"));
     assert!(shell_code.contains("neutralHeadersMatch(r.headers, resp.headers)"));
-    assert!(
-        shell_code.contains("matchesNeutralCompletion(rule, completionKind, completionPayload)")
-    );
+    assert!(shell_code.contains("function matchesNeutralCompletion(rule, kind, payloadOrCode)"));
     assert!(shell_code.contains("STREAM_CHUNKS_EXCEEDED"));
     assert!(shell_code.contains("STREAM_STAGING_EXCEEDED"));
     assert!(shell_code.contains("STREAM_ITEMS_EXCEEDED"));
@@ -4160,8 +4162,9 @@ app "Pass3 Finding3 Actor Scoped Links" {
     // in `services.rs` — zero built-in `document_reader` / `buildLinkPolicy` / `actor_doc_call`).
     let full_shell = strip_js_comments(&dom_shell::emit_all_unminified());
     assert!(full_shell.contains("function actorAllowedHostOps(actorIdx)"));
-    assert!(full_shell.contains("const actorOps = actorAllowedHostOps(actorIdx);"));
-    assert!(full_shell.contains("const actorOps = actorAllowedHostOps(nodeActorIdx(el));"));
+    assert!(full_shell.contains("function brokerAdmitHostOp(actorIdx, opName)"));
+    assert!(full_shell.contains("const opAllowed = brokerAdmitHostOp(actorIdx, op);"));
+    assert!(full_shell.contains("const opAllowed = brokerAdmitHostOp(nodeActorIdx(el), op);"));
     assert!(!full_shell.contains("buildLinkPolicy"));
     assert!(!full_shell.contains("resolveDocumentLink"));
     assert!(!full_shell.contains("actor_doc_call"));
@@ -16786,8 +16789,8 @@ fn dom_shell_audit_remediation_guards_host_ops_budgets_origins_credentials_utf8_
         .expect("end of runEffect");
     let run_eff = &shell[run_eff_start..run_eff_start + run_eff_end];
     let check_pos = run_eff
-        .find("actorAllowedHostOps(ef.actor).includes(ef.op)")
-        .expect("runEffect must check actorAllowedHostOps(ef.actor)");
+        .find("brokerAdmitHostOp(ef.actor, ef.op)")
+        .expect("runEffect must check brokerAdmitHostOp(ef.actor, ef.op)");
     let denied_pos = run_eff
         .find("deliverError(ef.id, 'denied', 'host operation denied for actor')")
         .expect("runEffect must fail closed with denied on unauthorized host op");
@@ -17000,8 +17003,8 @@ fn dom_shell_round2_audit_remediation_guards_replay_js_cap_urls_headers_limits_a
         "hydration replay must fail closed when actor_host_ops is absent"
     );
     assert!(
-        hydrate_body.contains("actorAllowedHostOps(ef.actor).includes(ef.op)"),
-        "hydration replay must check actorAllowedHostOps(ef.actor) before registering historyWatchers"
+        hydrate_body.contains("brokerAdmitHostOp(ef.actor, ef.op)"),
+        "hydration replay must check brokerAdmitHostOp(ef.actor, ef.op) before registering historyWatchers"
     );
     assert!(
         hydrate_body.contains(
@@ -17209,12 +17212,12 @@ fn dom_shell_round2_audit_remediation_guards_replay_js_cap_urls_headers_limits_a
         "syncRouteHref must fail closed when actor_host_ops is absent"
     );
     assert!(
-        route_href_fn.contains("actorAllowedHostOps(nodeActorIdx(el)).includes(clickOp)"),
-        "syncRouteHref click handler must check actorAllowedHostOps"
+        route_href_fn.contains("brokerAdmitHostOp(nodeActorIdx(el), clickOp)"),
+        "syncRouteHref click handler must check brokerAdmitHostOp"
     );
     assert!(
-        route_href_fn.contains("actorAllowedHostOps(actorIdx).includes(op)"),
-        "syncRouteHref href sync must check actorAllowedHostOps"
+        route_href_fn.contains("brokerAdmitHostOp(actorIdx, op)"),
+        "syncRouteHref href sync must check brokerAdmitHostOp"
     );
     assert!(
         route_href_fn.contains("activePendingDomSync.set(el, syncRouteHref)"),
@@ -17443,8 +17446,8 @@ fn dom_shell_round3_audit_remediation_guards_utf8_userinfo_sticky_denials_origin
         "syncHostView must fail closed when actor_host_ops is absent"
     );
     assert!(
-        sync_hv_fn.contains("actorAllowedHostOps(authActorIdx).includes(op)"),
-        "syncHostView must check actorAllowedHostOps(authActorIdx).includes(op)"
+        sync_hv_fn.contains("brokerAdmitHostOp(authActorIdx, op)"),
+        "syncHostView must check brokerAdmitHostOp(authActorIdx, op)"
     );
     assert!(
         sync_hv_fn.contains("Object.prototype.hasOwnProperty.call(config.host_ops, op)"),
@@ -17504,12 +17507,10 @@ fn dom_shell_round4_audit_remediation_guards_path_smuggling_external_link_base_a
         !ext_fn.contains("(!Array.isArray(config.actor_host_ops) && !hasExplicitGrants)"),
         "syncExternalLink must fail closed when actor_host_ops is absent"
     );
-    assert_eq!(
-        ext_fn
-            .matches("const opAllowed = actorOps.includes(op);")
-            .count(),
-        2,
-        "syncExternalLink must gate both click and sync paths on actorOps.includes(op)"
+    assert!(
+        ext_fn.contains("const opAllowed = brokerAdmitHostOp(nodeActorIdx(el), op);")
+            && ext_fn.contains("const opAllowed = brokerAdmitHostOp(actorIdx, op);"),
+        "syncExternalLink must gate both click and sync paths on brokerAdmitHostOp"
     );
     assert_eq!(
         ext_fn
@@ -17656,8 +17657,11 @@ fn dom_shell_delegates_neutral_response_evaluation_to_unified_broker_and_passes_
 
     assert!(
         eval_fallback_section
-            .contains("typeof brokerEx.broker_evaluate_neutral_response === 'function'"),
-        "evaluateNeutralResponse must feature-detect brokerEx.broker_evaluate_neutral_response"
+            .contains("typeof brokerEx.broker_evaluate_neutral_response !== 'function'")
+            && eval_fallback_section.contains(
+                "WASM_BROKER_REQUIRED: broker_evaluate_neutral_response export is missing"
+            ),
+        "evaluateNeutralResponse must require brokerEx.broker_evaluate_neutral_response and fail closed when absent"
     );
     assert!(
         broker_eval_section.contains(
@@ -17720,20 +17724,11 @@ fn dom_shell_delegates_neutral_response_evaluation_to_unified_broker_and_passes_
         "evaluateNeutralResponseViaBroker must skip unmatchable malformed headers, encode malformed metadata rules for ambiguity counting, fail closed on unique match, and emit broker-verified canonicalVerdict"
     );
     assert!(
-        eval_fallback_section.contains("if (matches.length !== 1)")
-            && eval_fallback_section.contains("typeof completionKind !== 'string'")
-            && eval_fallback_section.contains("typeof rule.verdict === 'string'")
-            && eval_fallback_section.contains("typeof rule.completion.tag === 'string'")
-            && eval_fallback_section.contains("typeof rule.completion.variant === 'string'")
-            && eval_fallback_section.contains("typeof rule.completion.code === 'string'")
+        !eval_fallback_section.contains("if (matches.length !== 1)")
+            && eval_fallback_section.contains("evaluateNeutralResponseViaBroker(")
             && eval_fallback_section
-                .contains("matchesNeutralCompletion(rule, completionKind, completionPayload)")
-            && eval_fallback_section.contains("if (!validVerdict || !validCompTag)")
-            && eval_fallback_section.contains(
-                "if (rule.verdict === 'applied' && (rule.completion.tag === 'failed' || completionKind === 'failed'))"
-            )
-            && eval_fallback_section.contains("verdict: canonicalVerdict, evalTag, verdictCode, settledOutcome"),
-        "legacy JS fallback in evaluateNeutralResponse must enforce primitive-string validation, reject applied+failed even when completionKind is null, and return canonical verdict/evalTag/verdictCode/settledOutcome"
+                .contains("WASM_BROKER_REQUIRED: broker_evaluate_neutral_response failed closed"),
+        "evaluateNeutralResponse must NOT retain a duplicate JS evaluator fallback and must fail closed if broker delegation returns null"
     );
     assert!(
         matches_comp_section.contains("if (typeof kind !== 'string') return false;")
@@ -17793,11 +17788,9 @@ fn dom_shell_delegates_neutral_response_evaluation_to_unified_broker_and_passes_
         broker_eval_section.contains("const hasRuleHash = typeof r.body_sha256 === 'string';")
             && eval_fallback_section
                 .contains("rules.some((r) => Boolean(r && typeof r.body_sha256 === 'string'))")
-            && eval_fallback_section.contains(
-                "if (typeof r.body_sha256 === 'string' && bodyHash !== r.body_sha256.toLowerCase()) continue;"
-            )
-            && stream_start_section
-                .contains("const hasHashRules = matches.some((r) => typeof r.body_sha256 === 'string');"),
+            && stream_start_section.contains(
+                "const hasHashRules = matches.some((r) => typeof r.body_sha256 === 'string');"
+            ),
         "neutral response evaluation and stream start must use typeof r.body_sha256 === 'string' for Rust parity"
     );
     assert!(

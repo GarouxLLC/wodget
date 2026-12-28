@@ -305,8 +305,8 @@ fn actor_host_ops_fails_closed_without_permissive_legacy_fallback() {
         "syncHostView must derive authoritative actor index from expectedActorIdx when supplied"
     );
     assert!(
-        sync_hv.contains("const opAllowed = actorAllowedHostOps(authActorIdx).includes(op);"),
-        "syncHostView must gate strictly on actorAllowedHostOps(authActorIdx)"
+        sync_hv.contains("const opAllowed = brokerAdmitHostOp(authActorIdx, op);"),
+        "syncHostView must gate strictly on brokerAdmitHostOp(authActorIdx, op)"
     );
 
     let run_effect = slice_between(
@@ -315,8 +315,8 @@ fn actor_host_ops_fails_closed_without_permissive_legacy_fallback() {
         "function runAmbient()",
     );
     assert!(
-        run_effect.contains("const hostOpAllowed = actorAllowedHostOps(ef.actor).includes(ef.op);"),
-        "runEffect must gate strictly on actorAllowedHostOps(ef.actor)"
+        run_effect.contains("const hostOpAllowed = brokerAdmitHostOp(ef.actor, ef.op);"),
+        "runEffect must gate strictly on brokerAdmitHostOp(ef.actor, ef.op)"
     );
 
     let sync_ext = slice_between(
@@ -326,10 +326,10 @@ fn actor_host_ops_fails_closed_without_permissive_legacy_fallback() {
     );
     assert_eq!(
         sync_ext
-            .matches("const opAllowed = actorOps.includes(op);")
+            .matches("const opAllowed = brokerAdmitHostOp(")
             .count(),
         2,
-        "syncExternalLink must fail closed on both click and sync paths"
+        "syncExternalLink must fail closed via brokerAdmitHostOp on both click and sync paths"
     );
 
     let sync_route = slice_between(
@@ -338,13 +338,12 @@ fn actor_host_ops_fails_closed_without_permissive_legacy_fallback() {
         "let activePendingDomSync = null;",
     );
     assert!(
-        sync_route
-            .contains("const opAllowed = actorAllowedHostOps(nodeActorIdx(el)).includes(clickOp);"),
-        "syncRouteHref click handler must fail closed via actorAllowedHostOps"
+        sync_route.contains("const opAllowed = brokerAdmitHostOp(nodeActorIdx(el), clickOp);"),
+        "syncRouteHref click handler must fail closed via brokerAdmitHostOp"
     );
     assert!(
-        sync_route.contains("const opAllowed = actorAllowedHostOps(actorIdx).includes(op);"),
-        "syncRouteHref sync path must fail closed via actorAllowedHostOps"
+        sync_route.contains("const opAllowed = brokerAdmitHostOp(actorIdx, op);"),
+        "syncRouteHref sync path must fail closed via brokerAdmitHostOp"
     );
 
     let hydrate_fn = slice_between(
@@ -353,9 +352,8 @@ fn actor_host_ops_fails_closed_without_permissive_legacy_fallback() {
         "function mountCsrFallback(",
     );
     assert!(
-        hydrate_fn
-            .contains("const replayHostOpAllowed = actorAllowedHostOps(ef.actor).includes(ef.op);"),
-        "hydration replay history_watch registration must fail closed via actorAllowedHostOps"
+        hydrate_fn.contains("const replayHostOpAllowed = brokerAdmitHostOp(ef.actor, ef.op);"),
+        "hydration replay history_watch registration must fail closed via brokerAdmitHostOp"
     );
 }
 
