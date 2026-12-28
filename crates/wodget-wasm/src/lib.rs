@@ -59,9 +59,14 @@ pub struct Request {
     pub policy: Option<String>,
     /// A flow contract as JSON text. When present, the program is checked
     /// against its rules before it is compiled, as `check --flow-contract`
-    /// does. When absent, no flow rule is checked.
+    /// does. When absent, no flow rule is checked unless `require_flow_contract`
+    /// is true.
     #[serde(default)]
     pub flow_contract: Option<String>,
+    /// When true, reject compile requests that omit `flow_contract` or supply a
+    /// contract with zero rules (`FLOW_CONTRACT_REQUIRED`).
+    #[serde(default)]
+    pub require_flow_contract: Option<bool>,
     /// `web-legacy` (default) or `web-uix-1`.
     #[serde(default)]
     pub profile: Option<String>,
@@ -113,6 +118,8 @@ pub struct Flow {
 #[derive(Serialize)]
 pub struct Rule {
     pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
     /// `passed`, `violated`, `unsupported` or `unresolved`.
     pub status: String,
 }
@@ -130,6 +137,7 @@ impl Flow {
                 .iter()
                 .map(|rule| Rule {
                     id: rule.id.clone(),
+                    from: rule.grouped.then(|| rule.from.clone()),
                     status: rule.status.name().into(),
                 })
                 .collect(),
@@ -299,22 +307,21 @@ fn compile_checked(request: &Request) -> Result<Response, Diagnostic> {
             })
         })
         .transpose()?;
+    if request.require_flow_contract.unwrap_or(false) {
+        wodget::flow_contract::require_contract(contract.as_ref()).map_err(|mut diagnostic| {
+            diagnostic.source = Some(CONTRACT_FILE.into());
+            diagnostic
+        })?;
+    }
     let linked = link(request)?.with_asset_snapshots(&BTreeMap::new())?;
-    let flow = match &contract {
-        None => Flow {
-            identity: Contract::empty().identity(),
-            status: "not_requested".into(),
-            rules: vec![],
-        },
+    let checked = match &contract {
+        None => linked.check_profile(&policy, profile)?,
         Some(contract) => match linked.check_profile_with_contract(
             &policy,
             profile,
             ContractOptions::new(contract),
         ) {
-            Ok(checked) => Flow::of(
-                checked.flow_contract_identity().to_owned(),
-                checked.flow_contract(),
-            ),
+            Ok(checked) => checked,
             Err(failure) => {
                 return Ok(match failure.report {
                     Some(report) => Response::Rejected {
@@ -329,6 +336,10 @@ fn compile_checked(request: &Request) -> Result<Response, Diagnostic> {
             }
         },
     };
+    let flow = Flow::of(
+        checked.flow_contract_identity().to_owned(),
+        checked.flow_contract(),
+    );
 
     match target {
         Target::Wasm => {
@@ -337,14 +348,8 @@ fn compile_checked(request: &Request) -> Result<Response, Diagnostic> {
                 per_actor_isolation: per_actor_isolation.unwrap_or(true),
                 ..WasmEmitOptions::default()
             };
-            let bundle = wasm::compile_wasm_linked(
-                &linked,
-                &policy,
-                profile,
-                contract.as_ref().map(ContractOptions::new),
-                &options,
-            )
-            .map_err(|failure| failure.diagnostic)?;
+            let bundle =
+                wasm::emit_wasm_linked_checked(&linked, &checked, Some(&policy), &options)?;
 
             let mut files = bundle.extra_text_files;
             files.insert("app.css".to_owned(), bundle.app_css);
@@ -373,7 +378,7 @@ fn compile_checked(request: &Request) -> Result<Response, Diagnostic> {
             })
         }
         Target::Web => {
-            let artifacts = linked.compile_profile_at(&policy, false, profile, &base)?;
+            let artifacts = linked.emit_checked_at(&checked, false, &base);
             let mut binary_contents = BTreeMap::new();
             for (name, bin) in &artifacts.binary_files {
                 binary_contents.insert(name.clone(), encode_base64(bin.bytes()));
@@ -399,6 +404,14 @@ fn discover(request: &Request) -> Result<Response, Diagnostic> {
         return Err(Diagnostic::new(
             "REQUEST_FORMAT",
             "per_actor_isolation is only supported for wasm compile requests",
+            1,
+            1,
+        ));
+    }
+    if request.require_flow_contract.is_some() {
+        return Err(Diagnostic::new(
+            "REQUEST_FORMAT",
+            "require_flow_contract is only supported for compile requests",
             1,
             1,
         ));

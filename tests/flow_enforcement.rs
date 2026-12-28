@@ -436,3 +436,173 @@ fn cli_rejects_the_mode_flag_and_reports_the_contract_status() {
     }
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn cli_compile_and_compile_wasm_keep_stdout_evidence_and_manifest_consistent() {
+    use std::{
+        fs,
+        process::Command,
+        time::{SystemTime, UNIX_EPOCH},
+    };
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("test-output")
+        .join(format!(
+            "flow-cli-propagate-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+    fs::create_dir_all(&root).unwrap();
+
+    let source_path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/pii-flow/app.wodget");
+    let policy_path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/pii-flow/policy.json");
+    let leak_source = fs::read_to_string(&source_path).unwrap().replace(
+        "invoke post_status(status);",
+        "invoke post_status(\"Case received for \" + ssn);",
+    );
+    let leak_path = root.join("leak.wodget");
+    fs::write(&leak_path, leak_source).unwrap();
+
+    let empty_v2_raw = r#"{"schema_version":2,"nodes":[],"edges":[],"restrictions":[]}"#;
+    let empty_v2_path = root.join("empty-v2.contract.json");
+    fs::write(&empty_v2_path, empty_v2_raw).unwrap();
+    let empty_v2_id = Contract::from_boundary(Some(empty_v2_raw))
+        .unwrap()
+        .identity();
+
+    let v2_mixed_raw = json!({
+        "schema_version": 2,
+        "nodes": [
+            {"id": "ssn", "kind": "source", "endpoint": {"kind": "user_input", "input": "actor:intake/ssn", "field_path": []}},
+            {"id": "lobby", "kind": "sink", "endpoint": {"kind": "capability_argument", "capability": "post_status", "field_path": []}},
+            {"id": "store", "kind": "sink", "endpoint": {"kind": "capability_argument", "capability": "store_ssn", "field_path": []}}
+        ],
+        "edges": [
+            {"id": "forbid_lobby", "from": "ssn", "to": "lobby", "label": "forbid"}
+        ],
+        "restrictions": [
+            {"id": "allow_store", "from": "ssn", "allow": ["store"], "label": "allow_only"}
+        ]
+    })
+    .to_string();
+    let v2_mixed_path = root.join("mixed.contract.json");
+    fs::write(&v2_mixed_path, &v2_mixed_raw).unwrap();
+    let v2_mixed_id = Contract::from_boundary(Some(&v2_mixed_raw))
+        .unwrap()
+        .identity();
+
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+
+    for command in ["compile", "compile-web", "compile-wasm"] {
+        let is_wasm = command == "compile-wasm";
+
+        // 1. Optional empty v2 contract: identity is empty v2's, status is not_requested, 0 rules.
+        let out_empty = root.join(format!("{command}-empty-v2"));
+        let res = Command::new(env!("CARGO_BIN_EXE_wodget"))
+            .arg(format!("--flow-contract={}", empty_v2_path.display()))
+            .arg(command)
+            .arg(&source_path)
+            .arg(&policy_path)
+            .arg(&out_empty)
+            .output()
+            .unwrap();
+        assert!(
+            res.status.success(),
+            "{command} empty v2 failed: {}",
+            text(&res.stderr)
+        );
+        let stdout = text(&res.stdout);
+        assert!(
+            stdout.contains(&format!(
+                "flow contract {empty_v2_id}: not_requested (0 rules)"
+            )),
+            "{command} stdout: {stdout}"
+        );
+        let ev: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(out_empty.join("flow-contract.evidence.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            ev,
+            json!({"schema_version":2,"contract_identity":empty_v2_id,"status":"not_requested"})
+        );
+        if is_wasm {
+            let manifest: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(out_empty.join("manifest.json")).unwrap())
+                    .unwrap();
+            assert_eq!(manifest["flow_contract"]["contract_identity"], empty_v2_id);
+            assert_eq!(manifest["flow_contract"]["status"], "not_requested");
+            assert_eq!(manifest["flow_contract"]["rule_count"], 0);
+        }
+
+        // 2. Passing mixed v2 contract with --require-flow-contract
+        let out_ok = root.join(format!("{command}-mixed-ok"));
+        let res = Command::new(env!("CARGO_BIN_EXE_wodget"))
+            .arg(format!("--flow-contract={}", v2_mixed_path.display()))
+            .arg("--require-flow-contract")
+            .arg(command)
+            .arg(&source_path)
+            .arg(&policy_path)
+            .arg(&out_ok)
+            .output()
+            .unwrap();
+        assert!(
+            res.status.success(),
+            "{command} mixed ok failed: {}",
+            text(&res.stderr)
+        );
+        let stdout = text(&res.stdout);
+        assert!(
+            stdout.contains(&format!("flow contract {v2_mixed_id}: checked (2 rules)")),
+            "{command} stdout: {stdout}"
+        );
+        let ev: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(out_ok.join("flow-contract.evidence.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            ev,
+            json!({"schema_version":2,"contract_identity":v2_mixed_id,"status":"checked"})
+        );
+        if is_wasm {
+            let manifest: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(out_ok.join("manifest.json")).unwrap())
+                    .unwrap();
+            assert_eq!(manifest["flow_contract"]["contract_identity"], v2_mixed_id);
+            assert_eq!(manifest["flow_contract"]["status"], "checked");
+            assert_eq!(manifest["flow_contract"]["rule_count"], 2);
+        }
+
+        // 3. Violated contract rejects before publishing any artifacts
+        let out_bad = root.join(format!("{command}-mixed-bad"));
+        let res = Command::new(env!("CARGO_BIN_EXE_wodget"))
+            .arg(format!("--flow-contract={}", v2_mixed_path.display()))
+            .arg("--require-flow-contract")
+            .arg(command)
+            .arg(&leak_path)
+            .arg(&policy_path)
+            .arg(&out_bad)
+            .output()
+            .unwrap();
+        assert!(!res.status.success(), "{command} violated must fail");
+        let stderr = text(&res.stderr);
+        assert!(
+            stderr.contains("FLOW_CONTRACT_VIOLATION"),
+            "{command}: {stderr}"
+        );
+        assert!(
+            !out_bad.join("flow-contract.evidence.json").exists(),
+            "{command} failed contract must not emit flow-contract.evidence.json"
+        );
+        assert!(
+            !out_bad.join("index.html").exists() && !out_bad.join("manifest.json").exists(),
+            "{command} failed contract must not publish artifacts"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}

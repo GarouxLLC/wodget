@@ -325,7 +325,7 @@ fn the_first_fault_in_traversal_order_is_reported() {
     // A later version is reported as a version mismatch even when its other
     // members are unknown to this parser.
     assert_eq!(
-        fault(r#"{"schema_version":2,"nodes":null,"rules":[]}"#),
+        fault(r#"{"schema_version":3,"nodes":null,"rules":[]}"#),
         (Code::Version, None, "/schema_version".into())
     );
     // Root members, then nodes in array order, then edges in array order.
@@ -365,16 +365,16 @@ fn the_first_fault_in_traversal_order_is_reported() {
     }
     // The wire-level checks come before the version check.
     assert_eq!(
-        fault(r#"{"schema_version":2,"nodes":[],"nodes":[]}"#).1,
+        fault(r#"{"schema_version":3,"nodes":[],"nodes":[]}"#).1,
         Some(InvalidReason::DuplicateKey)
     );
     assert_eq!(
-        fault(r#"{"schema_version":2,"nodes":["#).1,
+        fault(r#"{"schema_version":3,"nodes":["#).1,
         Some(InvalidReason::NotJson)
     );
     assert_eq!(
         fault(&format!(
-            r#"{{"schema_version":2,"nodes":[{}]}}"#,
+            r#"{{"schema_version":3,"nodes":[{}]}}"#,
             vec!["0"; MAX_EDGES + 2].join(",")
         ))
         .1,
@@ -762,7 +762,7 @@ fn lifecycle_and_effect_port_vocabularies_are_disjoint() {
         };
         assert_eq!(sources, expected, "{}", kind.name());
     }
-    assert_eq!(Endpoint::KINDS.len(), 4);
+    assert_eq!(Endpoint::KINDS.len(), 5);
 }
 
 #[test]
@@ -1142,4 +1142,376 @@ fn publish_schemas() {
         )
         .unwrap();
     }
+}
+
+#[test]
+fn schema_version_2_allow_only_canonicalization_and_fail_closed_validation() {
+    use wodget::flow_contract::contract::{EMPTY_V2_CANONICAL, SCHEMA_VERSION_V2};
+
+    let empty_v2 = flow_contract::parse(EMPTY_V2_CANONICAL).unwrap();
+    assert_eq!(empty_v2.schema_version(), SCHEMA_VERSION_V2);
+    assert!(!empty_v2.requests_analysis());
+    assert_eq!(empty_v2.canonical_bytes(), EMPTY_V2_CANONICAL.as_bytes());
+    assert_ne!(empty_v2.identity(), Contract::empty().identity());
+
+    let doc_v2 = |nodes: &[Json], edges: &[Json], restrictions: &[Json]| {
+        json!({
+            "schema_version": 2,
+            "nodes": nodes,
+            "edges": edges,
+            "restrictions": restrictions
+        })
+        .to_string()
+    };
+
+    // Composable forbid + allow_only, deterministic canonical sorting of allow-lists & rules.
+    let a = flow_contract::parse(&doc_v2(
+        &[
+            source("src"),
+            sink("sink_b", json!([])),
+            sink("sink_a", json!(["x"])),
+        ],
+        &[json!({"id":"e1","from":"src","to":"sink_b","label":"forbid"})],
+        &[
+            json!({"id":"z_rule","from":"src","allow":[],"label":"allow_only"}),
+            json!({"id":"a_rule","from":"src","allow":["sink_b","sink_a"],"label":"allow_only"}),
+        ],
+    ))
+    .unwrap();
+    let b = flow_contract::parse(&doc_v2(
+        &[
+            sink("sink_a", json!(["x"])),
+            source("src"),
+            sink("sink_b", json!([])),
+        ],
+        &[json!({"label":"forbid","to":"sink_b","from":"src","id":"e1"})],
+        &[
+            json!({"label":"allow_only","allow":["sink_a","sink_b"],"from":"src","id":"a_rule"}),
+            json!({"label":"allow_only","allow":[],"from":"src","id":"z_rule"}),
+        ],
+    ))
+    .unwrap();
+    assert_eq!(a, b);
+    assert_eq!(a.canonical_bytes(), b.canonical_bytes());
+    assert_eq!(a.identity(), b.identity());
+    assert!(a.requests_analysis());
+    assert_eq!(a.restrictions().len(), 2);
+    assert_eq!(a.restrictions()[0].id, "a_rule");
+    assert_eq!(
+        a.restrictions()[0].effective_allow(&a),
+        &["sink_a".to_owned(), "sink_b".to_owned()]
+    );
+    assert_eq!(a.restrictions()[1].id, "z_rule");
+    assert!(a.restrictions()[1].effective_allow(&a).is_empty());
+    // Existing v2 contracts without allow_lists omit "allow_lists" from canonical bytes.
+    assert!(
+        !std::str::from_utf8(&a.canonical_bytes())
+            .unwrap()
+            .contains("\"allow_lists\""),
+        "v2 without allow_lists must keep canonical bytes unchanged"
+    );
+    let roundtrip =
+        flow_contract::parse(std::str::from_utf8(&a.canonical_bytes()).unwrap()).unwrap();
+    assert_eq!(roundtrip, a);
+
+    // v1 rejects restrictions as unknown field.
+    invalid(
+        r#"{"schema_version":1,"nodes":[],"edges":[],"restrictions":[]}"#,
+        InvalidReason::UnknownField,
+        "/restrictions",
+    );
+    // v2 requires restrictions.
+    invalid(
+        r#"{"schema_version":2,"nodes":[],"edges":[]}"#,
+        InvalidReason::MissingField,
+        "/restrictions",
+    );
+    // Wrong restriction label fails closed.
+    invalid(
+        &doc_v2(
+            &[source("src"), sink("s1", json!([]))],
+            &[],
+            &[json!({"id":"r1","from":"src","allow":["s1"],"label":"forbid"})],
+        ),
+        InvalidReason::EdgeLabel,
+        "/restrictions/0/label",
+    );
+    // Duplicate rule ID between edge and restriction fails closed.
+    invalid(
+        &doc_v2(
+            &[source("src"), sink("s1", json!([]))],
+            &[json!({"id":"dup","from":"src","to":"s1","label":"forbid"})],
+            &[json!({"id":"dup","from":"src","allow":["s1"],"label":"allow_only"})],
+        ),
+        InvalidReason::DuplicateId,
+        "/restrictions/0/id",
+    );
+    // Duplicate allowed sink ID inside allow list fails closed.
+    invalid(
+        &doc_v2(
+            &[source("src"), sink("s1", json!([]))],
+            &[],
+            &[json!({"id":"r1","from":"src","allow":["s1","s1"],"label":"allow_only"})],
+        ),
+        InvalidReason::DuplicateId,
+        "/restrictions/0/allow/1",
+    );
+    // Unknown node in from or allow fails closed.
+    invalid(
+        &doc_v2(
+            &[sink("s1", json!([]))],
+            &[],
+            &[json!({"id":"r1","from":"missing","allow":["s1"],"label":"allow_only"})],
+        ),
+        InvalidReason::UnknownNode,
+        "/restrictions/0/from",
+    );
+    invalid(
+        &doc_v2(
+            &[source("src")],
+            &[],
+            &[json!({"id":"r1","from":"src","allow":["missing"],"label":"allow_only"})],
+        ),
+        InvalidReason::UnknownNode,
+        "/restrictions/0/allow/0",
+    );
+    // Direction checks on from (must be source) and allow entries (must be sink).
+    invalid(
+        &doc_v2(
+            &[sink("s1", json!([]))],
+            &[],
+            &[json!({"id":"r1","from":"s1","allow":[],"label":"allow_only"})],
+        ),
+        InvalidReason::Direction,
+        "/restrictions/0/from",
+    );
+    invalid(
+        &doc_v2(
+            &[source("src")],
+            &[],
+            &[json!({"id":"r1","from":"src","allow":["src"],"label":"allow_only"})],
+        ),
+        InvalidReason::Direction,
+        "/restrictions/0/allow/0",
+    );
+    // Unknown field on restriction object fails closed.
+    invalid(
+        &doc_v2(
+            &[source("src")],
+            &[],
+            &[json!({"id":"r1","from":"src","allow":[],"label":"allow_only","extra":true})],
+        ),
+        InvalidReason::UnknownField,
+        "/restrictions/0/extra",
+    );
+
+    // Authoring syntax: allow_lists, allow_ref, grouped from, capability_occurrence.
+    let occ_omitted = json!({
+        "id": "occ_a",
+        "kind": "sink",
+        "endpoint": {"kind": "capability_occurrence", "capability": "submit_claim"}
+    });
+    let occ_empty = json!({
+        "id": "occ_a",
+        "kind": "sink",
+        "endpoint": {"kind": "capability_occurrence", "capability": "submit_claim", "field_path": []}
+    });
+    let rich_a = flow_contract::parse(
+        &json!({
+            "schema_version": 2,
+            "nodes": [
+                source("src_b"),
+                source("src_a"),
+                sink("sink_b", json!([])),
+                sink("sink_a", json!(["ssn"])),
+                occ_omitted,
+            ],
+            "allow_lists": [
+                {"id": "list_empty", "allow": []},
+                {"id": "list_claim", "allow": ["occ_a", "sink_a"]},
+            ],
+            "edges": [],
+            "restrictions": [
+                {"id": "r_group", "from": ["src_b", "src_a"], "allow_ref": "list_claim", "label": "allow_only"},
+                {"id": "r_empty_ref", "from": "src_a", "allow_ref": "list_empty", "label": "allow_only"},
+            ],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let rich_b = flow_contract::parse(
+        &json!({
+            "schema_version": 2,
+            "nodes": [
+                occ_empty,
+                sink("sink_a", json!(["ssn"])),
+                sink("sink_b", json!([])),
+                source("src_a"),
+                source("src_b"),
+            ],
+            "allow_lists": [
+                {"id": "list_claim", "allow": ["sink_a", "occ_a"]},
+                {"id": "list_empty", "allow": []},
+            ],
+            "edges": [],
+            "restrictions": [
+                {"id": "r_empty_ref", "from": "src_a", "allow_ref": "list_empty", "label": "allow_only"},
+                {"id": "r_group", "from": ["src_a", "src_b"], "allow_ref": "list_claim", "label": "allow_only"},
+            ],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(rich_a, rich_b);
+    assert_eq!(rich_a.canonical_bytes(), rich_b.canonical_bytes());
+    assert_eq!(rich_a.identity(), rich_b.identity());
+    assert_eq!(rich_a.allow_lists().len(), 2);
+    assert_eq!(rich_a.effective_restrictions().len(), 3);
+    assert_eq!(
+        flow_contract::parse(std::str::from_utf8(&rich_a.canonical_bytes()).unwrap()).unwrap(),
+        rich_a
+    );
+
+    // v1 rejects allow_lists.
+    invalid(
+        r#"{"schema_version":1,"nodes":[],"edges":[],"allow_lists":[]}"#,
+        InvalidReason::UnknownField,
+        "/allow_lists",
+    );
+    // capability_occurrence rejects non-empty field_path and source direction.
+    invalid(
+        &json!({
+            "schema_version": 2,
+            "nodes": [{"id": "occ", "kind": "sink", "endpoint": {"kind": "capability_occurrence", "capability": "c", "field_path": ["a"]}}],
+            "edges": [],
+            "restrictions": [],
+        })
+        .to_string(),
+        InvalidReason::FieldPath,
+        "/nodes/0/endpoint/field_path",
+    );
+    invalid(
+        &json!({
+            "schema_version": 2,
+            "nodes": [{"id": "occ", "kind": "source", "endpoint": {"kind": "capability_occurrence", "capability": "c"}}],
+            "edges": [],
+            "restrictions": [],
+        })
+        .to_string(),
+        InvalidReason::Direction,
+        "/nodes/0/endpoint/kind",
+    );
+    // Restriction specifying both allow and allow_ref, or neither, fails closed.
+    invalid(
+        &json!({
+            "schema_version": 2,
+            "nodes": [source("src"), sink("s1", json!([]))],
+            "allow_lists": [{"id": "al1", "allow": ["s1"]}],
+            "edges": [],
+            "restrictions": [{"id": "r1", "from": "src", "allow": ["s1"], "allow_ref": "al1", "label": "allow_only"}],
+        })
+        .to_string(),
+        InvalidReason::Shape,
+        "/restrictions/0",
+    );
+    invalid(
+        &json!({
+            "schema_version": 2,
+            "nodes": [source("src")],
+            "edges": [],
+            "restrictions": [{"id": "r1", "from": "src", "label": "allow_only"}],
+        })
+        .to_string(),
+        InvalidReason::MissingField,
+        "/restrictions/0/allow",
+    );
+    // Undefined allow_ref fails closed.
+    invalid(
+        &json!({
+            "schema_version": 2,
+            "nodes": [source("src")],
+            "edges": [],
+            "restrictions": [{"id": "r1", "from": "src", "allow_ref": "missing_list", "label": "allow_only"}],
+        })
+        .to_string(),
+        InvalidReason::UnknownNode,
+        "/restrictions/0/allow_ref",
+    );
+    // Recursive allow_ref inside allow_lists is rejected as unknown field.
+    invalid(
+        &json!({
+            "schema_version": 2,
+            "nodes": [],
+            "allow_lists": [{"id": "al1", "allow": [], "allow_ref": "al1"}],
+            "edges": [],
+            "restrictions": [],
+        })
+        .to_string(),
+        InvalidReason::UnknownField,
+        "/allow_lists/0/allow_ref",
+    );
+    // Grouped from: empty array, duplicate source ID, or sink node in from all fail closed.
+    invalid(
+        &doc_v2(
+            &[source("src")],
+            &[],
+            &[json!({"id":"r1","from":[],"allow":[],"label":"allow_only"})],
+        ),
+        InvalidReason::Shape,
+        "/restrictions/0/from",
+    );
+    invalid(
+        &doc_v2(
+            &[source("src")],
+            &[],
+            &[json!({"id":"r1","from":["src","src"],"allow":[],"label":"allow_only"})],
+        ),
+        InvalidReason::DuplicateId,
+        "/restrictions/0/from/1",
+    );
+    invalid(
+        &doc_v2(
+            &[source("src"), sink("s1", json!([]))],
+            &[],
+            &[json!({"id":"r1","from":["src","s1"],"allow":[],"label":"allow_only"})],
+        ),
+        InvalidReason::Direction,
+        "/restrictions/0/from/1",
+    );
+    // Duplicate IDs across nodes / allow_lists / edges / restrictions fail closed in v2.
+    invalid(
+        &json!({
+            "schema_version": 2,
+            "nodes": [source("shared")],
+            "allow_lists": [{"id": "shared", "allow": []}],
+            "edges": [],
+            "restrictions": [],
+        })
+        .to_string(),
+        InvalidReason::DuplicateId,
+        "/allow_lists/0/id",
+    );
+    invalid(
+        &json!({
+            "schema_version": 2,
+            "nodes": [source("src")],
+            "allow_lists": [{"id": "shared", "allow": []}],
+            "edges": [],
+            "restrictions": [{"id": "shared", "from": "src", "allow_ref": "shared", "label": "allow_only"}],
+        })
+        .to_string(),
+        InvalidReason::DuplicateId,
+        "/restrictions/0/id",
+    );
+    invalid(
+        &json!({
+            "schema_version": 2,
+            "nodes": [source("shared")],
+            "edges": [],
+            "restrictions": [{"id": "shared", "from": "shared", "allow": [], "label": "allow_only"}],
+        })
+        .to_string(),
+        InvalidReason::DuplicateId,
+        "/restrictions/0/id",
+    );
 }

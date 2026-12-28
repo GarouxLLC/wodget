@@ -1,16 +1,38 @@
 //! Opt-in compiler observation. No IO, global recorder, alternate analysis or
 //! proof-code generation. Export/replay are development evidence, not proofs.
 mod codec;
-mod replay;
-pub use replay::{Replay, replay};
 pub(super) mod record;
+mod reference_expand;
+mod replay;
 mod schema;
 #[cfg(test)]
 mod tests;
 use crate::{ast, check, web::profile::Profile};
 pub use codec::{MAX_BYTES, MAX_VALUES, decode, encode};
+pub use record::program_metadata_from_source;
+pub use reference_expand::expand_allow_only_reference;
+pub use replay::{
+    ExpectedGraphBinding, ExpectedProgramInputs, Replay, replay, replay_with_expected_inputs,
+};
 pub use schema::*;
 use std::cell::{Cell, RefCell};
+
+/// Aggregate deterministic replay work budget shared across metadata checks,
+/// structural graph validation, reference expansion, and certificate replay.
+pub(super) struct Budget(pub(super) u64);
+
+impl Budget {
+    pub(super) fn charge(&mut self, count: usize, width: usize) -> Result<(), String> {
+        let cost = (count as u64)
+            .checked_mul(width as u64)
+            .ok_or("replay work overflow")?;
+        self.0 = self
+            .0
+            .checked_sub(cost)
+            .ok_or("aggregate replay work exhausted")?;
+        Ok(())
+    }
+}
 
 /// Caller-owned recorder for one compiler invocation at a time. The build ID
 /// must be bound to the actual harness/compiler binary by the release driver.
@@ -121,8 +143,12 @@ impl Capture {
                 graph: None,
                 numeric_graph: None,
                 places: vec![],
+                capabilities: vec![],
+                program_metadata: None,
+                program_metadata_sha256: None,
                 lowering: None,
                 resolutions: vec![],
+                restriction_expansions: vec![],
                 runs: vec![],
                 status: Status::Incomplete,
                 diagnostic: None,
@@ -217,11 +243,22 @@ impl Observation<'_> {
                     }
                 };
                 if let Some(report) = report {
+                    let allow_bytes: usize = report
+                        .rules
+                        .iter()
+                        .filter_map(|r| r.allow.as_deref())
+                        .map(|a| {
+                            a.iter()
+                                .map(|s| s.len().saturating_mul(6).saturating_add(16))
+                                .sum::<usize>()
+                        })
+                        .sum();
                     let bytes = report
                         .nodes
                         .len()
                         .saturating_mul(2048)
                         .saturating_add(report.rules.len().saturating_mul(4096))
+                        .saturating_add(allow_bytes)
                         .saturating_add(1024);
                     if !self.capture.reserve_bytes(bytes) {
                         return;
@@ -247,6 +284,7 @@ impl Observation<'_> {
                             id: r.id.clone(),
                             from: r.from.clone(),
                             to: r.to.clone(),
+                            allow: r.allow.as_deref().map(|a| a.to_vec()),
                             status: r.status.name().into(),
                             dependency: r.dependency.map(|d| d.name().into()),
                         })

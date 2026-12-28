@@ -5,7 +5,9 @@
 //! other than `1` (such as `1.0`), the byte and nesting budgets, a label
 //! longer than its bound in UTF-8 bytes, and the tag characters U+E0000 to
 //! U+E007F in a label.
-use super::contract::{Endpoint, FORBID, NodeKind, ResultPort, SCHEMA_VERSION};
+use super::contract::{
+    ALLOW_ONLY, Endpoint, FORBID, NodeKind, ResultPort, SCHEMA_VERSION, SCHEMA_VERSION_V2,
+};
 use super::vocabulary::{
     Code, ContractStatus, DependencyKind, EFFECT_FAMILIES, EFFECT_PORT_IDS, HostEffect,
     InvalidReason, LifecyclePort, OperationKind, PortRole, RuleStatus, UnresolvedReason,
@@ -75,11 +77,12 @@ pub(super) fn shared_defs() -> Value {
             "then":{"properties":{"field_path":reference("empty_path")}}
         },
         "capability_argument":named("capability_argument", json!({"capability":reference("name"),"field_path":reference("path")}), &["capability","field_path"]),
+        "capability_occurrence":named("capability_occurrence", json!({"capability":reference("name"),"field_path":reference("empty_path")}), &["capability"]),
         "host_effect":named("host_effect", json!({"effect":{"enum":names(HostEffect::ALL, HostEffect::name)},"field_path":reference("empty_path")}), &["effect","field_path"])
     })
 }
 
-/// Contract v1 as an author or tool writes it.
+/// Contract v1 and v2 as an author or tool writes it.
 pub fn contract() -> Value {
     let label = json!({
         "type":"string","minLength":1,"maxLength":crate::limits::flow_contract_label_bytes(),
@@ -99,7 +102,14 @@ pub fn contract() -> Value {
     };
     let mut defs = shared_defs();
     defs["source_node"] = node(NodeKind::Source, &["user_input", "capability_result"]);
-    defs["sink_node"] = node(NodeKind::Sink, &["capability_argument", "host_effect"]);
+    defs["sink_node"] = node(
+        NodeKind::Sink,
+        &[
+            "capability_argument",
+            "capability_occurrence",
+            "host_effect",
+        ],
+    );
     defs["edge"] = object(
         json!({
             "id":reference("id"),
@@ -109,18 +119,48 @@ pub fn contract() -> Value {
         }),
         &["id", "from", "to", "label"],
     );
-    document(
-        "contract",
-        object(
-            json!({
-                "schema_version":{"const":SCHEMA_VERSION},
-                "nodes":array(one_of(&["source_node","sink_node"]), crate::limits::flow_contract_nodes()),
-                "edges":array(reference("edge"), crate::limits::flow_contract_edges())
-            }),
-            &["schema_version", "nodes", "edges"],
-        ),
-        defs,
-    )
+    let mut allow_list_items = array(reference("id"), crate::limits::flow_contract_nodes());
+    allow_list_items["uniqueItems"] = json!(true);
+    defs["allow_list"] = object(
+        json!({
+            "id":reference("id"),
+            "allow":allow_list_items.clone()
+        }),
+        &["id", "allow"],
+    );
+    let mut from_group = array(reference("id"), crate::limits::flow_contract_nodes());
+    from_group["minItems"] = json!(1);
+    from_group["uniqueItems"] = json!(true);
+    let mut restriction = object(
+        json!({
+            "id":reference("id"),
+            "from":{"oneOf":[reference("id"), from_group]},
+            "allow":allow_list_items,
+            "allow_ref":reference("id"),
+            "label":{"const":ALLOW_ONLY}
+        }),
+        &["id", "from", "label"],
+    );
+    restriction["oneOf"] = json!([
+        {"required":["allow"], "not":{"required":["allow_ref"]}},
+        {"required":["allow_ref"], "not":{"required":["allow"]}}
+    ]);
+    defs["restriction"] = restriction;
+    let mut root = object(
+        json!({
+            "schema_version":{"enum":[SCHEMA_VERSION,SCHEMA_VERSION_V2]},
+            "nodes":array(one_of(&["source_node","sink_node"]), crate::limits::flow_contract_nodes()),
+            "allow_lists":array(reference("allow_list"), crate::limits::flow_contract_nodes()),
+            "edges":array(reference("edge"), crate::limits::flow_contract_edges()),
+            "restrictions":array(reference("restriction"), crate::limits::flow_contract_edges())
+        }),
+        &["schema_version", "nodes", "edges"],
+    );
+    root["if"] = json!({"properties":{"schema_version":{"const":SCHEMA_VERSION}}});
+    root["then"] =
+        json!({"not":{"anyOf":[{"required":["restrictions"]},{"required":["allow_lists"]}]}});
+    root["else"] = json!({"required":["restrictions"]});
+    document("contract", root, defs)
 }
 
 /// The closed vocabularies as data, for consumers that must not hard-code
@@ -158,9 +198,11 @@ pub fn vocabulary() -> Value {
         .collect();
     json!({
         "schema_version":SCHEMA_VERSION,
+        "supported_schema_versions":[SCHEMA_VERSION, SCHEMA_VERSION_V2],
         "endpoint_kinds":Endpoint::KINDS,
         "node_kinds":names(NodeKind::ALL, NodeKind::name),
         "edge_labels":[FORBID],
+        "restriction_labels":[ALLOW_ONLY],
         "result_ports":names(ResultPort::ALL, ResultPort::name),
         "host_effects":names(HostEffect::ALL, HostEffect::name),
         "host_adapters":adapters,

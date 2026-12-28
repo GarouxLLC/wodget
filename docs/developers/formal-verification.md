@@ -50,7 +50,12 @@ verified Verus obligations**:
 ### Distinction between `verified_shared_core` and `verified_reference_model`
 
 - **`verified_shared_core` (`FG-01..07`, `FL-03`):** The verified Rust crate is called
-  directly by the production compiler's flow-contract checker on every checked run.
+  directly by the production compiler's flow-contract checker on every checked run,
+  including `schema_version: 2` `allow_only` restrictions (which lower against the
+  closed outward-sink universe into complement forbidden-sink probes verified by
+  `FG-01..07` and recorded for independent `FG-05` evidence replay; the complement
+  expander itself remains unproved C1 adapter logic alongside lowering under `L-A2`
+  and `G-A1..G-A3`).
 - **`verified_reference_model` (`FM-01..08`, `AI-02..06`, `FL-01..02`, `FS-01`):**
   The executable Rust model is verified in Verus and compiled directly into
   `fetch_broker_wasm.wasm` / `wodget-ssr` (for `FM`/`AI`) or verified against an
@@ -81,7 +86,7 @@ assumption ledgers under [`verification/`](../../verification/README.md):
 
 | Milestone | Planned verification work |
 | --- | --- |
-| **Stage 6** | Close the production correspondence gap for `FL-01`, `FL-02`, and `FS-01` (either executing verified lowering directly in production or checking explicit graph correspondence), and verify transactional actor-VM state/relay semantics across action/await boundaries. |
+| **Stage 6** | Close the production correspondence gap for `FL-01`, `FL-02`, and `FS-01` (either executing verified lowering directly in production or checking explicit graph correspondence), verify transactional actor-VM state/relay semantics across action/await boundaries, and discharge prospective `allow_only` formal obligations (monotonicity `A ⊆ B => Forbidden(B) ⊆ Forbidden(A)`, closed outward-sink complement soundness including `DirectEffect` and `RequestOccurrence`/`RequestPayload`/`RequestListStructure` separation, and canonical selection equivalence). |
 | **Stage 7** | Extend flow and isolation assurance to full AOT-compiled per-actor WebAssembly modules and end-to-end SSR/hydration boundary correspondence (still keeping browser, WASM engine, Rust-to-WASM compiler, and thin host shell as explicit premises `W-A1..W-A5`). |
 
 ---

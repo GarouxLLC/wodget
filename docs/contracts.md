@@ -49,11 +49,43 @@ noninterference claim.
   uses and the shared stores it reads; policy files separately approve actor
   grants, operation bindings, and host adapters. Unknown host adapters,
   unapproved capabilities, and undeclared reads fail closed before emission.
-- **Flow contracts (`flow.contract.json`):** Optional rules prohibit selected
-  sources (user input sites or capability results) from reaching selected sinks
-  (capability arguments or compiler-owned host effects). No flow check runs
-  unless a flow contract is supplied. `flow-contract.evidence.json` records
-  contract identity and `not_requested` or `checked` status.
+- **Flow contracts (`flow.contract.json`):** Optional rules in
+  `schema_version: 1` (`forbid` edges) or `schema_version: 2` (`forbid` edges
+  composable with positive `allow_only` `restrictions` supporting single or
+  grouped `from` source lists, inline `allow` or named top-level `allow_lists` /
+  `allow_ref`, including `allow: []` to block every outward sink while
+  permitting local state and rendering, plus the `capability_occurrence` sink
+  endpoint for authorizing or forbidding invocation occurrence separately from
+  payload data). Each `allow_only` restriction normalizes into a monotonic
+  canonical selection (cached by canonical semantic selection over a lazily
+  built per-analysis outward-sink inventory with checked work and probe budgets)
+  and lowers deterministically against the program's closed outward-sink
+  universe (`store_write` ports, non-host and outward-effect capability request
+  ports per `vocabulary::host_adapter_effect` excluding `NoOutwardEffect` host
+  adapters, separate `RequestPayload`/`RequestOccurrence`/`RequestListStructure`
+  and `DirectEffect` places — with shared actor cache pool decisions routed
+  through `RequestOccurrence` and required `RequestListStructure` projection
+  paths derived from selected `allow_only` field paths, failing closed with
+  `FLOW_CONTRACT_INCOMPLETE` if path count (`256`) or depth (`11`) bounds are
+  exceeded — structured field complements preserving option
+  presence, union discriminant, and list cardinality guards, and compiler-owned
+  `HostEffect`s) into complement forbidden-sink probes checked by the same
+  Verus-verified `flow-kernel-checked` (`FG-01..07`) core and recorded in
+  `restriction_expansions` alongside independently derived `ProgramMetadata`
+  outward-sink universe bindings (`expected_requests`, `expected_direct_effects`,
+  `expected_effects`, `expected_store_targets`, and exact `required_list_paths`)
+  for bidirectional `FG-05` evidence replay. Effective `RuleReport`s share
+  immutable allow lists (`Arc<[String]>`) and reuse per-plan probe-root sets,
+  while grouped `from: [...]` restriction entries report `from` in both CLI
+  (`rule <id> (from <from>): <status>`) and `wodget-wasm` (`Rule.from`, omitted
+  for single-source rules). Unresolved
+  sources or allowed sinks fail closed (`unresolved`). Complement expansion and
+  lowering remain unproved C1 adapters (`L-A2`, `G-A1..G-A3`). No flow check
+  runs unless `--flow-contract=FILE` is supplied; `--require-flow-contract`
+  fails closed (`FLOW_CONTRACT_REQUIRED`) when a contract is omitted or declares
+  no effective rules. `flow-contract.evidence.json` records contract identity
+  and `not_requested` (no edges and no effective restrictions) or `checked`
+  status.
 - **Pinned third-party runtime:** Emitted web bundles include the pinned SES
   `2.3.0` runtime (`vendor/ses-2.3.0.umd.min.js`) and its upstream license
   notices unchanged.

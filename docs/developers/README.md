@@ -30,7 +30,7 @@ The compiler enforces **two distinct security layers**:
 | Layer | Mode | What it enforces |
 | --- | --- | --- |
 | Operator policy + per-actor WASM | **Always on (default-deny)** | Every actor starts with zero network, storage, store-read, or DOM-escape authority. Only capabilities and shared stores explicitly granted in `policy.json` exist, enforced at compile time and at runtime across isolated per-actor WASM linear memories and the Verus-verified `fetch_broker_wasm.wasm`. |
-| Flow contract (`--flow-contract=FILE`) | **Opt-in (deny-list rules)** | Adds intra-actor value and control-flow rules (`forbid source -> sink`) for actors that hold both sensitive data and an outbound capability. Without a supplied flow contract, no flow rule is checked. |
+| Flow contract (`--flow-contract=FILE`, `--require-flow-contract`) | **Opt-in (`forbid` & `allow_only`)** | Adds intra-actor value and control-flow rules (`forbid source -> sink` in `schema_version: 1`/`2`, or positive confinement `allow_only` `restrictions` in `schema_version: 2` blocking every outward sink not listed, including `allow: []`). Without `--flow-contract`, no flow rule is checked; pass `--require-flow-contract` to reject builds that omit a non-empty contract (`FLOW_CONTRACT_REQUIRED`). |
 
 Four scoped Verus formal families are verified in CI (**854 obligations** across
 `FG-01..07`, `FM-01..08`, `AI-02..06`, `FL-01..03`, and `FS-01`); the rest of the
@@ -93,9 +93,13 @@ flowchart LR
 ```
 
 A flow contract is a fourth, optional document. It selects sources and sinks and
-forbids edges between them. Pass `--flow-contract=FILE` to `check`,
-`compile-wasm`, or `compile-wasm-embed` to check its rules; legacy
-`compile-web` / `compile` and `providers-compile` read no contract.
+declares `forbid` edges (`schema_version: 1` or `2`) and/or positive
+`allow_only` `restrictions` (`schema_version: 2`, confining a source to only the
+listed outward sinks—or none when `allow` is `[]`—while still permitting local
+state and rendering). Pass `--flow-contract=FILE` to `check`, `compile`,
+`compile-web`, `compile-wasm`, `compile-wasm-embed`, or `--target=wasm
+providers-compile` to check its rules, and add `--require-flow-contract` in CI
+to fail closed (`FLOW_CONTRACT_REQUIRED`) if a contract is missing or empty.
 
 The browser is not handed arbitrary author JavaScript — or, under the primary
 WebAssembly target, compiled actor JavaScript (`app.js`) or a JavaScript

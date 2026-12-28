@@ -2521,6 +2521,9 @@ fn place_actor_name(place: &crate::flow_contract::lower::Place) -> Option<&str> 
         Place::State { actor, .. }
         | Place::Member { actor, .. }
         | Place::Request { actor, .. }
+        | Place::RequestPayload { actor, .. }
+        | Place::RequestListStructure { actor, .. }
+        | Place::RequestOccurrence { actor, .. }
         | Place::Port { actor, .. }
         | Place::Called { actor, .. }
         | Place::Parameter { actor, .. }
@@ -3560,6 +3563,10 @@ fn derive_relay_manifest_with_lowered_and_budget(
                             ..
                         },
                         Place::Request {
+                            actor: reader_name,
+                            capability: query_name,
+                        }
+                        | Place::RequestOccurrence {
                             actor: reader_name,
                             capability: query_name,
                         },

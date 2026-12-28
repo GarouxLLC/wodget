@@ -81,10 +81,13 @@ For each action or resource, distinguish:
    per-actor WASM memories and `fetch_broker_wasm.wasm`.
 2. **Shape (always on):** do arguments and results match their closed types and
    value limits?
-3. **Information flow (opt-in, deny-list rules today):** does a data/control
-   dependency that the flow contract forbids reach this effect sink? Checked
-   when `--flow-contract=FILE` is passed to `check`, `compile-wasm`, or
-   `compile-wasm-embed`, and only for the rules that contract states.
+3. **Information flow (opt-in, `forbid` and `allow_only` rules):** does a
+   data/control dependency violate a `forbid` edge (`schema_version: 1`/`2`) or
+   reach any outward sink outside an `allow_only` restriction
+   (`schema_version: 2`)? Checked when `--flow-contract=FILE` is passed to
+   `check`, `compile`, `compile-web`, `compile-wasm`, `compile-wasm-embed`, or
+   `--target=wasm providers-compile`, and enforced as required when
+   `--require-flow-contract` is set (`FLOW_CONTRACT_REQUIRED`).
 4. **Business authorization (server-side):** may this authenticated principal
    perform this operation on these server-side records right now?
 
@@ -145,19 +148,22 @@ would move authority into the string's meaning and defeat the intended boundary.
 ## Flow rules are stated in a flow contract
 
 No flow check runs by default: a flow rule is checked only when you pass
-`--flow-contract=FILE` to `check`, `compile-wasm`, or `compile-wasm-embed`, and
-only the rules that contract states are checked.
+`--flow-contract=FILE` to `check`, `compile`, `compile-web`, `compile-wasm`,
+`compile-wasm-embed`, or `--target=wasm providers-compile`, and only the rules
+that contract states are checked. Pass `--require-flow-contract` on any of those
+commands to fail closed with `FLOW_CONTRACT_REQUIRED` whenever `--flow-contract`
+is omitted or declares zero rules.
 
-Other commands reject `--flow-contract` rather than silently ignoring it, so:
+Other commands reject `--flow-contract` and `--require-flow-contract` rather
+than silently ignoring them, so:
 
-- No flow rule is checked on a provider-neutral build (`--target=wasm providers-compile`,
-  `--provider-package`/`--provider-approval`, `providers-check`, or legacy
-  `providers-compile --experimental`) or on legacy `compile`, `compile-web`, and
-  `compile-web-static` runs.
-- No flow rule is checked on a source that carries
-  `browser host contract trusted_document_observers;`. `check`, `compile-wasm`,
-  and legacy `compile` reject that source with `UIX_PROFILE`; only neutral
-  admission under `web-uix-1` admits it.
+- No flow rule is checked on `providers-check`, legacy `providers-compile
+  --experimental`, or `compile-web-static` runs.
+- On `check`, `compile-wasm`, and `compile`, a source that carries
+  `browser host contract trusted_document_observers;` is rejected with
+  `UIX_PROFILE`; only neutral admission under `web-uix-1` admits it (use
+  `--target=wasm providers-compile --flow-contract=FILE` to enforce a flow
+  contract on neutral WASM builds).
 
 The host contract declaration states a requirement on the embedding host. It
 says nothing about what the document displays and does not authenticate the
@@ -172,8 +178,39 @@ A flow contract is a separate JSON document. Its nodes select endpoints:
 | Sink | `capability_argument` | What an actor passes to a capability. |
 | Sink | `host_effect` | A compiler-owned outward host effect, such as `route_publish`, `external_open` or `asset_request`. |
 
-Its edges each join one source to one sink with the label `forbid`. An edge is a
-rule: what the source selects must not reach the sink. The frozen names and
+In `schema_version: 1`, `edges` each join one source to one sink with the label
+`forbid`: what the source selects must not reach that sink.
+
+In `schema_version: 2`, a contract may combine `edges` (`forbid`) with positive
+confinement rules in `restrictions` (`label: "allow_only"`): each restriction
+names one `from` source node (or a non-empty array of distinct source node IDs,
+evaluated independently without merging taint provenance) and either an inline
+`allow` list or an `allow_ref` referencing a declared top-level `allow_lists`
+entry of `0..N` permitted sink node IDs (including `allow: []` to block every
+outward sink while still permitting local state and rendering). Whole-capability
+allowances (`capability_argument` with `field_path: []`) authorize both payload
+and occurrence; field-level allowances authorize only that payload subtree and
+keep invocation occurrence (`capability_occurrence`), option presence, union
+discriminant, and list cardinality forbidden unless explicitly authorized.
+Allow-list semantics are strictly monotonic (`A ⊆ B` implies `Permitted(A) ⊆
+Permitted(B)`): allowing a specific `Selectable` host adapter permits that
+capability while still forbidding sibling adapters and direct DOM host effects
+(e.g. `<a external:...>`), whereas allowing the broader `host_effect` permits
+all deliveries of that effect. The compiler normalizes and caches each
+`allow_only` selection over a lazy outward-sink inventory with checked work and
+probe budgets, lowering it deterministically against the program's closed
+outward-sink universe—every `store_write` port, every non-host and
+outward-effect capability request port per `vocabulary::host_adapter_effect`
+(excluding `NoOutwardEffect` host adapters such as `focus`, `scroll_to`,
+`canvas_*`, `force_graph`, `tile_map`, `timer_*`, `shortcut`, `visibility`,
+`session_info`, `relative_clock`, `preference_read`, `history_watch`,
+`document_*`, and `editor_*`), field-level complements within structured
+capability input types, and every compiler-owned `HostEffect`—and feeds the
+complement forbidden-sink probes directly through the same Verus-verified
+`flow-kernel-checked` (`FG-01..07`) checker and `FG-05` witness/exclusion
+replay. Adding a new outbound capability or store write to a policy therefore
+fails closed under `allow_only` without editing the contract. Any unresolved
+source or allowed sink fails closed as `unresolved`. The frozen v1 names and
 shapes are in [flow-contract-v1](../flow-contract-v1.md).
 
 Selecting a value as a source does not encrypt it or hide it from the trusted
@@ -220,21 +257,24 @@ A rule that is violated, or that the analysis cannot resolve or does not support
 fails the check. Exceeding an analysis budget is `FLOW_CONTRACT_INCOMPLETE`,
 never a pass.
 
-`checked` covers the flows the contract forbids; a flow the contract does not
-forbid is not checked. The analysis runs on `check`, `compile-wasm`, and
-`compile-wasm-embed` when `--flow-contract=FILE` is supplied. Its
+`checked` covers the rules the contract states (`forbid` edges and `allow_only`
+restrictions); without an `allow_only` restriction on a source, flows not named
+by a `forbid` edge are not checked. The analysis runs on `check`, `compile`,
+`compile-web`, `compile-wasm`, `compile-wasm-embed`, and `--target=wasm
+providers-compile` when `--flow-contract=FILE` is supplied. Its
 [stated limits](../flow-contract-analysis.md#5-stated-limits) list the
 dependencies known not to be followed, and
 [the analysis as implemented](../flow-contract-analysis.md) describes what the
 graph follows.
 
-When you run `compile-wasm` or `compile-wasm-embed` with `--flow-contract=FILE`,
+When you run `compile-wasm`, `compile-wasm-embed`, `--target=wasm
+providers-compile`, or `compile` / `compile-web` with `--flow-contract=FILE`,
 compilation fails closed on any violation and records the checked contract
-identity and `checked` status in `flow-contract.evidence.json` and
-`manifest.json`. Without `--flow-contract` (and on legacy `compile` /
-`compile-web` commands, which accept no contract), no flow graph is emitted and
-`flow-contract.evidence.json` records `not_requested`. End-to-end
-whole-compiler correspondence theorems are not implemented guarantees.
+identity and `checked` status in `flow-contract.evidence.json` (and
+`manifest.json` on WASM targets). Without `--flow-contract`, no flow check runs
+and `flow-contract.evidence.json` records `not_requested`; pass
+`--require-flow-contract` to reject builds that omit a non-empty contract.
+End-to-end whole-compiler correspondence theorems are not implemented guarantees.
 
 ## The flow check is static; freshness is runtime
 

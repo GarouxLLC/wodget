@@ -13,6 +13,7 @@
 //!
 //! That this graph over-approximates the dependencies of the emitted program
 //! is an unproved target. It is covered by tests, which are test evidence.
+use super::contract::{Contract, Endpoint, Segment};
 use super::kernel::{Edge, Graph, NodeId, Seg, Step};
 use super::sites::Sites;
 use super::vocabulary::{
@@ -24,6 +25,18 @@ use crate::check::Policy;
 use crate::ir::{self, Expr, ExprKind, SourceRef, Statement};
 use crate::providers::host::HostAdapter;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+/// Maximum number of distinct required list-structure projection paths per
+/// capability request payload. Exceeding this bound fails closed with
+/// `FLOW_CONTRACT_INCOMPLETE` rather than silently omitting list cardinality
+/// protection.
+pub(crate) const MAX_LIST_PROJECTION_PATHS: usize = 256;
+
+/// Maximum list-container prefix depth whose `Select... + Whole + Wrap...`
+/// projection preserves element-vs-container separation under `kernel::MAX_PATH`.
+pub(crate) fn max_list_projection_depth() -> usize {
+    crate::limits::flow_contract_path().min(super::kernel::MAX_PATH.saturating_sub(1))
+}
 
 /// Compact interned symbol for actor/field/capability/action/store names during lowering.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -104,6 +117,18 @@ enum InternedPlace {
         actor: Sym,
         capability: Sym,
     },
+    RequestPayload {
+        actor: Sym,
+        capability: Sym,
+    },
+    RequestListStructure {
+        actor: Sym,
+        capability: Sym,
+    },
+    RequestOccurrence {
+        actor: Sym,
+        capability: Sym,
+    },
     Port {
         actor: Sym,
         capability: Sym,
@@ -124,6 +149,7 @@ enum InternedPlace {
         index: usize,
     },
     Effect(HostEffect),
+    DirectEffect(HostEffect),
     Preference(Sym),
     Navigation,
     Layers,
@@ -167,6 +193,18 @@ impl InternedPlace {
                 actor: interner.resolve(actor).to_owned(),
                 capability: interner.resolve(capability).to_owned(),
             },
+            Self::RequestPayload { actor, capability } => Place::RequestPayload {
+                actor: interner.resolve(actor).to_owned(),
+                capability: interner.resolve(capability).to_owned(),
+            },
+            Self::RequestListStructure { actor, capability } => Place::RequestListStructure {
+                actor: interner.resolve(actor).to_owned(),
+                capability: interner.resolve(capability).to_owned(),
+            },
+            Self::RequestOccurrence { actor, capability } => Place::RequestOccurrence {
+                actor: interner.resolve(actor).to_owned(),
+                capability: interner.resolve(capability).to_owned(),
+            },
             Self::Port {
                 actor,
                 capability,
@@ -195,6 +233,7 @@ impl InternedPlace {
                 index,
             },
             Self::Effect(effect) => Place::Effect(effect),
+            Self::DirectEffect(effect) => Place::DirectEffect(effect),
             Self::Preference(id) => Place::Preference(interner.resolve(id).to_owned()),
             Self::Navigation => Place::Navigation,
             Self::Layers => Place::Layers,
@@ -240,8 +279,29 @@ pub enum Place {
         owner: String,
         member: &'static str,
     },
-    /// Everything one actor delivers to one capability's request port.
+    /// Everything one actor delivers to one capability's request port (both
+    /// payload data and occurrence control).
     Request {
+        actor: String,
+        capability: String,
+    },
+    /// Payload data delivered by one actor to one capability's request port,
+    /// separate from invocation occurrence control (`RequestOccurrence`).
+    RequestPayload {
+        actor: String,
+        capability: String,
+    },
+    /// Whole-list structural facts (cardinality, filtering, conditional list
+    /// choice) projected via `Step::Whole` from `RequestPayload` at each list
+    /// path in the capability's input schema, separate from element payloads.
+    RequestListStructure {
+        actor: String,
+        capability: String,
+    },
+    /// Whether, when, and how many times one actor invokes one capability
+    /// (`pc`, branching, loops, cancellation, refresh/invalidation), separate
+    /// from payload values (`RequestPayload`).
+    RequestOccurrence {
         actor: String,
         capability: String,
     },
@@ -268,6 +328,13 @@ pub enum Place {
         index: usize,
     },
     Effect(HostEffect),
+    /// Direct non-capability writers into a [`HostEffect`] (for example DOM
+    /// `external:*` / `route:*` attributes, inline asset fetches, fallback
+    /// `history_watch`, and `session_end` / `preference_read`), connected to
+    /// [`Place::Effect`] so `forbid host_effect` still sees every writer while
+    /// `allow_only` on a specific `Selectable` host adapter can forbid direct
+    /// bypasses without falsely flagging the explicitly allowed capability.
+    DirectEffect(HostEffect),
     /// What the browser holds under one preference storage identity.
     Preference(String),
     /// Whether the page navigates: what each navigation guard of the page
@@ -357,6 +424,15 @@ pub struct Lowered {
     /// not identified. Every generic component then counts as instantiated.
     pub unplaced_generic: bool,
     pub overflow: bool,
+    /// True when required list-structure projections for an `allow_only`
+    /// capability selection exceeded [`MAX_LIST_PROJECTION_PATHS`] or
+    /// [`max_list_projection_depth()`]; analysis must fail closed with
+    /// `FLOW_CONTRACT_INCOMPLETE`.
+    pub list_projection_overflow: bool,
+    /// Exact sorted list-structure projection paths wired from
+    /// `Place::RequestPayload` to `Place::RequestListStructure` per
+    /// `(actor, capability)`.
+    pub list_projections: BTreeMap<(String, String), Vec<Vec<Seg>>>,
 }
 
 type Val = Vec<(NodeId, Vec<Step>)>;
@@ -628,9 +704,107 @@ struct Lower<'a> {
     /// forms itself (`validates`).
     native: bool,
     /// Record schemas by name, and the program's unions, for the types that
-    /// can hold a document (`documents`).
+    /// can hold a document (`documents`) and list-structure projections.
     schemas: &'a BTreeMap<String, BTreeMap<String, Type>>,
     unions: &'a [ast::Union],
+    /// Flow contract supplying `allow_only` partial field selections for exact
+    /// list-structure projection derivation.
+    contract: &'a Contract,
+    /// Lazily built index of distinct `allow_only` allow-list selections by
+    /// capability name so each distinct allow list is scanned at most once per
+    /// lowering run.
+    allow_projection_index: Option<AllowListProjectionIndex<'a>>,
+    /// Memoized required list-structure projection paths per capability name.
+    /// `Err(())` records that required coverage exceeded path count or depth
+    /// bounds (fail-closed `list_projection_overflow`).
+    required_list_cache: HashMap<String, Result<Vec<Vec<Seg>>, ()>>,
+}
+
+/// Partial `allow_only` field selections for one capability within a single
+/// distinct allow list, paired with the allow list's `HostEffect` bitmask.
+struct IndexedCapabilityAllow<'a> {
+    effects_mask: u32,
+    paths: Vec<&'a [Segment]>,
+}
+
+/// Indexed partial `allow_only` selections across distinct contract allow lists,
+/// built lazily at most once per `Lower` run.
+#[derive(Default)]
+struct AllowListProjectionIndex<'a> {
+    by_capability: HashMap<&'a str, Vec<IndexedCapabilityAllow<'a>>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum TrieEdge<'a> {
+    Field(&'a str),
+    Each,
+    Variant(&'a str),
+}
+
+#[derive(Default)]
+struct PathTrie<'a> {
+    terminal: bool,
+    children: BTreeMap<TrieEdge<'a>, PathTrie<'a>>,
+}
+
+fn host_effect_bit(effect: HostEffect) -> u32 {
+    let idx = HostEffect::ALL
+        .iter()
+        .position(|candidate| *candidate == effect)
+        .unwrap_or(0);
+    1u32 << (idx as u32)
+}
+
+fn charge_work(work: &mut usize, max_work: usize, overflow: &mut bool, units: usize) -> bool {
+    *work = work.saturating_add(units);
+    if *work > max_work {
+        *overflow = true;
+    }
+    *overflow
+}
+
+fn collect_uncovered_list_prefixes(
+    node: &PathTrie<'_>,
+    prefix: &mut Vec<Seg>,
+    max_depth: usize,
+    required: &mut BTreeSet<Vec<Seg>>,
+    work: &mut usize,
+    max_work: usize,
+    overflow: &mut bool,
+) -> Result<(), ()> {
+    if charge_work(work, max_work, overflow, 1) {
+        return Ok(());
+    }
+    // If an ancestor or this exact prefix is explicitly allowed as a whole,
+    // neither this node nor any deeper list prefix is uncovered.
+    if node.terminal {
+        return Ok(());
+    }
+    if node.children.contains_key(&TrieEdge::Each) {
+        if prefix.len() > max_depth {
+            return Err(());
+        }
+        required.insert(prefix.clone());
+        if required.len() > MAX_LIST_PROJECTION_PATHS {
+            return Err(());
+        }
+    }
+    for (edge, child) in &node.children {
+        let seg = match *edge {
+            TrieEdge::Field(name) => Seg::Field(name.to_owned()),
+            TrieEdge::Each => Seg::Each,
+            TrieEdge::Variant(name) => Seg::Variant(name.to_owned()),
+        };
+        prefix.push(seg);
+        collect_uncovered_list_prefixes(
+            child, prefix, max_depth, required, work, max_work, overflow,
+        )?;
+        prefix.pop();
+        if *overflow {
+            return Ok(());
+        }
+    }
+    Ok(())
 }
 
 /// The role attributes of a typed drag interaction, each with the member of
@@ -687,6 +861,17 @@ impl Lower<'_> {
         self.places.insert(place, id);
         self.place_keys.push(place);
         id
+    }
+
+    fn direct_effect(&mut self, effect: HostEffect) -> NodeId {
+        let key = InternedPlace::DirectEffect(effect);
+        if let Some(&existing) = self.places.get(&key) {
+            return existing;
+        }
+        let direct = self.place(key);
+        let total = self.place(InternedPlace::Effect(effect));
+        self.edge(direct, total, Vec::new());
+        direct
     }
 
     fn has_sym(&self, set: &HashSet<Sym>, name: &str) -> bool {
@@ -1207,6 +1392,329 @@ impl Lower<'_> {
         self.place(InternedPlace::Request { actor, capability })
     }
 
+    fn request_payload(&mut self, actor: &ir::Actor, capability: &str) -> NodeId {
+        let actor_sym = self.sym(&actor.name);
+        let cap_sym = self.sym(capability);
+        let key = InternedPlace::RequestPayload {
+            actor: actor_sym,
+            capability: cap_sym,
+        };
+        if let Some(&existing) = self.places.get(&key) {
+            return existing;
+        }
+        let payload = self.place(key);
+        let request = self.request(actor, capability);
+        self.edge(payload, request, Vec::new());
+        self.wire_list_structure_projections(actor_sym, cap_sym, capability, payload);
+        payload
+    }
+
+    fn required_list_paths_for_capability(
+        &mut self,
+        capability: &str,
+    ) -> Result<Vec<Vec<Seg>>, ()> {
+        if let Some(cached) = self.required_list_cache.get(capability) {
+            return cached.clone();
+        }
+        let result = self.compute_required_list_paths_for_capability(capability);
+        self.required_list_cache
+            .insert(capability.to_owned(), result.clone());
+        result
+    }
+
+    fn ensure_allow_projection_index(&mut self) {
+        if self.allow_projection_index.is_some() {
+            return;
+        }
+        let mut index = AllowListProjectionIndex::default();
+        let restrictions = self.contract.restrictions();
+        if self.charge(restrictions.len()) {
+            self.allow_projection_index = Some(index);
+            return;
+        }
+        let mut seen_refs: HashSet<&str> = HashSet::new();
+        let mut seen_inline: HashSet<&[String]> = HashSet::new();
+        enum CapSelection<'c> {
+            Whole,
+            Partial(Vec<&'c [Segment]>),
+        }
+        for restriction in restrictions {
+            let allow = match &restriction.allow {
+                super::contract::RestrictionAllow::Ref(id) => {
+                    if !seen_refs.insert(id.as_str()) {
+                        continue;
+                    }
+                    restriction.effective_allow(self.contract)
+                }
+                super::contract::RestrictionAllow::Inline(allow) => {
+                    let slice = allow.as_slice();
+                    if !seen_inline.insert(slice) {
+                        continue;
+                    }
+                    slice
+                }
+            };
+            if self.charge(allow.len().max(1)) {
+                self.allow_projection_index = Some(index);
+                return;
+            }
+            let mut effects_mask = 0u32;
+            let mut cap_entries: HashMap<&str, CapSelection<'_>> = HashMap::new();
+            for sink_id in allow {
+                let Some(node) = self.contract.node(sink_id) else {
+                    continue;
+                };
+                match &node.endpoint {
+                    Endpoint::HostEffect { effect } => {
+                        effects_mask |= host_effect_bit(*effect);
+                    }
+                    Endpoint::CapabilityArgument {
+                        capability: cap_name,
+                        field_path,
+                    } => {
+                        if field_path.is_empty() {
+                            cap_entries.insert(cap_name.as_str(), CapSelection::Whole);
+                        } else {
+                            match cap_entries.get_mut(cap_name.as_str()) {
+                                Some(CapSelection::Whole) => {}
+                                Some(CapSelection::Partial(paths)) => {
+                                    paths.push(field_path.as_slice());
+                                }
+                                None => {
+                                    cap_entries.insert(
+                                        cap_name.as_str(),
+                                        CapSelection::Partial(vec![field_path.as_slice()]),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for (cap_name, selection) in cap_entries {
+                if let CapSelection::Partial(paths) = selection
+                    && !paths.is_empty()
+                {
+                    index
+                        .by_capability
+                        .entry(cap_name)
+                        .or_default()
+                        .push(IndexedCapabilityAllow {
+                            effects_mask,
+                            paths,
+                        });
+                }
+            }
+        }
+        self.allow_projection_index = Some(index);
+    }
+
+    fn compute_required_list_paths_for_capability(
+        &mut self,
+        capability: &str,
+    ) -> Result<Vec<Vec<Seg>>, ()> {
+        if self.contract.restrictions().is_empty() || self.out.overflow {
+            return Ok(Vec::new());
+        }
+        self.ensure_allow_projection_index();
+        if self.out.overflow {
+            return Ok(Vec::new());
+        }
+        let input_ty = if let Some(op) = self.policy.operations.get(capability) {
+            Some(&op.input)
+        } else if let Some(cap) = self.policy.capabilities.get(capability) {
+            self.policy
+                .data
+                .get(&cap.store)
+                .and_then(|s| s.fields.get(&cap.field))
+        } else {
+            None
+        };
+        let Some(input_ty) = input_ty else {
+            return Ok(Vec::new());
+        };
+        let cap_effect_bit = match self.adapter(capability) {
+            Some(AdapterEffect::Selectable(eff)) => Some(host_effect_bit(eff)),
+            _ => None,
+        };
+        let Some(entries) = self
+            .allow_projection_index
+            .as_ref()
+            .and_then(|idx| idx.by_capability.get(capability))
+        else {
+            return Ok(Vec::new());
+        };
+        let max_depth = max_list_projection_depth();
+        let max_contract_path = crate::limits::flow_contract_path();
+        let mut required: BTreeSet<Vec<Seg>> = BTreeSet::new();
+        let policy = self.policy;
+        let schemas = self.schemas;
+        let unions = self.unions;
+        let max_work = self.max_work;
+
+        for entry in entries {
+            if charge_work(&mut self.work, max_work, &mut self.out.overflow, 1) {
+                return Ok(Vec::new());
+            }
+            if cap_effect_bit.is_some_and(|bit| (entry.effects_mask & bit) != 0) {
+                continue;
+            }
+            // Validate every selected path against the admitted schema and build
+            // a normalized field trie in a single linear pass; if any path is
+            // invalid the restriction will resolve as Unresolved and is not
+            // expanded.
+            let mut trie = PathTrie::default();
+            let mut all_valid = true;
+            for path in &entry.paths {
+                if charge_work(
+                    &mut self.work,
+                    max_work,
+                    &mut self.out.overflow,
+                    path.len().max(1),
+                ) {
+                    return Ok(Vec::new());
+                }
+                if path.len() > max_contract_path {
+                    all_valid = false;
+                    break;
+                }
+                let mut cur_ty = input_ty;
+                let mut cur_node = &mut trie;
+                let mut valid = true;
+                for seg in *path {
+                    let edge = match (cur_ty, seg) {
+                        (Type::List(elem), Segment::Each) => {
+                            cur_ty = elem;
+                            TrieEdge::Each
+                        }
+                        (Type::Option(inner), Segment::Variant(vname)) if vname == "some" => {
+                            cur_ty = inner;
+                            TrieEdge::Variant(vname.as_str())
+                        }
+                        (Type::Record(name), Segment::Field(fname)) => {
+                            let field_ty = policy
+                                .records
+                                .get(name)
+                                .and_then(|fields| fields.get(fname))
+                                .or_else(|| schemas.get(name).and_then(|fields| fields.get(fname)));
+                            let Some(next) = field_ty else {
+                                valid = false;
+                                break;
+                            };
+                            cur_ty = next;
+                            TrieEdge::Field(fname.as_str())
+                        }
+                        (Type::Record(name), Segment::Variant(vname)) => {
+                            static UNIT_PRIM: Type = Type::Bool;
+                            let variant_lookup = policy
+                                .unions
+                                .get(name)
+                                .and_then(|variants| variants.get(vname))
+                                .map(|opt| opt.as_ref())
+                                .or_else(|| {
+                                    unions.iter().find(|u| u.name == *name).and_then(|u| {
+                                        u.variants
+                                            .iter()
+                                            .find(|(vn, _)| vn == vname)
+                                            .map(|(_, payload)| payload.as_ref())
+                                    })
+                                });
+                            let Some(payload_opt) = variant_lookup else {
+                                valid = false;
+                                break;
+                            };
+                            cur_ty = payload_opt.unwrap_or(&UNIT_PRIM);
+                            TrieEdge::Variant(vname.as_str())
+                        }
+                        _ => {
+                            valid = false;
+                            break;
+                        }
+                    };
+                    cur_node = cur_node.children.entry(edge).or_default();
+                }
+                if !valid {
+                    all_valid = false;
+                    break;
+                }
+                cur_node.terminal = true;
+            }
+            if !all_valid {
+                continue;
+            }
+            let mut prefix = Vec::new();
+            collect_uncovered_list_prefixes(
+                &trie,
+                &mut prefix,
+                max_depth,
+                &mut required,
+                &mut self.work,
+                max_work,
+                &mut self.out.overflow,
+            )?;
+            if self.out.overflow {
+                return Ok(Vec::new());
+            }
+        }
+        Ok(required.into_iter().collect())
+    }
+
+    fn wire_list_structure_projections(
+        &mut self,
+        actor_sym: Sym,
+        cap_sym: Sym,
+        capability: &str,
+        payload: NodeId,
+    ) {
+        let paths = match self.required_list_paths_for_capability(capability) {
+            Ok(paths) => paths,
+            Err(()) => {
+                self.out.list_projection_overflow = true;
+                return;
+            }
+        };
+        if paths.is_empty() {
+            return;
+        }
+        let structure = self.place(InternedPlace::RequestListStructure {
+            actor: actor_sym,
+            capability: cap_sym,
+        });
+        let actor_name = self.interner.resolve(actor_sym).to_owned();
+        let cap_name = capability.to_owned();
+        for path in &paths {
+            let mut steps = Vec::with_capacity(path.len() * 2 + 1);
+            for seg in path {
+                steps.push(Step::Select(seg.clone()));
+            }
+            steps.push(Step::Whole);
+            for seg in path.iter().rev() {
+                steps.push(Step::Wrap(seg.clone()));
+            }
+            self.edge(payload, structure, steps);
+        }
+        self.out
+            .list_projections
+            .insert((actor_name, cap_name), paths);
+    }
+
+    fn request_occurrence(&mut self, actor: &ir::Actor, capability: &str) -> NodeId {
+        let actor_sym = self.sym(&actor.name);
+        let cap_sym = self.sym(capability);
+        let key = InternedPlace::RequestOccurrence {
+            actor: actor_sym,
+            capability: cap_sym,
+        };
+        if let Some(&existing) = self.places.get(&key) {
+            return existing;
+        }
+        let occ = self.place(key);
+        let request = self.request(actor, capability);
+        self.edge(occ, request, Vec::new());
+        occ
+    }
+
     fn kind(&self, capability: &str) -> Option<OperationKind> {
         if let Some(operation) = self.policy.operations.get(capability) {
             Some(operation_kind(operation.kind))
@@ -1419,12 +1927,23 @@ impl Lower<'_> {
                 with(&value, &[step])
             }
             ExprKind::Record(fields) => {
-                let mut out = Val::new();
-                for (name, value) in fields {
-                    let value = self.eval(actor, env, value);
-                    out = join(out, with(&value, &[Step::Wrap(field(name))]));
+                if let Type::Record(type_name) = &expr.ty
+                    && self.policy.unions.contains_key(type_name)
+                    && fields.len() == 2
+                    && fields[0].0 == "tag"
+                    && fields[1].0 == "value"
+                    && let ExprKind::Literal(ast::Value::Text(variant_name)) = &fields[0].1.kind
+                {
+                    let value = self.eval(actor, env, &fields[1].1);
+                    with(&value, &[Step::Wrap(variant(variant_name))])
+                } else {
+                    let mut out = Val::new();
+                    for (name, value) in fields {
+                        let value = self.eval(actor, env, value);
+                        out = join(out, with(&value, &[Step::Wrap(field(name))]));
+                    }
+                    out
                 }
-                out
             }
             ExprKind::List(items) => {
                 let mut out = Val::new();
@@ -1740,9 +2259,11 @@ impl Lower<'_> {
             let cap_sym = self.sym(capability);
             self.loose.insert((actor_sym, cap_sym));
         }
+        let payload = self.request_payload(actor, capability);
+        let occurrence = self.request_occurrence(actor, capability);
         let request = self.request(actor, capability);
-        self.write(value, request, &[]);
-        self.write(pc, request, &[]);
+        self.write(value, payload, &[]);
+        self.write(pc, occurrence, &[]);
         request
     }
 
@@ -2017,8 +2538,9 @@ impl Lower<'_> {
                     inner.locals.insert(input_sym, held.clone());
                     inner.locals.insert(result_sym, held);
                     let decides = self.control(actor, &inner, predicate);
+                    let inv_pc = self.compact(join(pc.clone(), decides));
                     for target in targets {
-                        self.resource_request(actor, target, &decides, pc);
+                        self.resource_request(actor, target, &Val::new(), &inv_pc);
                     }
                     self.flushed(actor, action, pc);
                     awaited = true;
@@ -2287,7 +2809,12 @@ impl Lower<'_> {
                 for held in [request, data] {
                     self.edge(held, pool, vec![Step::Flatten, Step::Control]);
                 }
-                for decided in [status, data, request] {
+                // Route cache eviction / re-request decisions through
+                // `request_occurrence` (which already flows to `request`) so
+                // both partial `allow_only` rules and explicit
+                // `capability_occurrence` forbids observe shared cache traffic.
+                let occurrence = self.request_occurrence(actor, &resource.operation);
+                for decided in [status, data, occurrence] {
                     self.edge(pool, decided, Vec::new());
                 }
             }
@@ -3322,7 +3849,7 @@ impl Lower<'_> {
                         };
                         if let Some(effect) = effect {
                             let value = self.eval(actor, env, value);
-                            let to = self.place(InternedPlace::Effect(effect));
+                            let to = self.direct_effect(effect);
                             self.write(&value, to, &[Step::Flatten]);
                             // An asset is requested when the element is
                             // shown, whether it loads at once or lazily:
@@ -3648,7 +4175,7 @@ impl Lower<'_> {
                 continue;
             };
             if uses.images && self.asset_files {
-                let to = self.place(InternedPlace::Effect(HostEffect::AssetRequest));
+                let to = self.direct_effect(HostEffect::AssetRequest);
                 self.edge(node, to, vec![Step::Flatten]);
                 if self.host(self.interner.resolve(cap_sym)) == Some(HostAdapter::DocumentEditor) {
                     // An editor requests the images of the document it
@@ -3683,10 +4210,12 @@ impl Lower<'_> {
                         HostEffect::ExternalOpen | HostEffect::RoutePublish
                     ))
                 ) {
-                    let to = self.request(actor, granted);
-                    self.edge(node, to, vec![Step::Flatten]);
+                    let payload = self.request_payload(actor, granted);
+                    let occ = self.request_occurrence(actor, granted);
+                    self.edge(node, payload, vec![Step::Flatten]);
+                    self.edge(node, occ, vec![Step::Flatten, Step::Control]);
                     for from in [covered, keys].into_iter().flatten() {
-                        self.edge(from, to, Vec::new());
+                        self.edge(from, occ, Vec::new());
                     }
                 }
             }
@@ -3736,9 +4265,9 @@ impl Lower<'_> {
                             return;
                         }
                         if invalidated.contains(&resource.operation) {
-                            let to = self.request(reader, &resource.operation);
+                            let occ = self.request_occurrence(reader, &resource.operation);
                             for from in &arrivals {
-                                self.edge(*from, to, vec![Step::Whole, Step::Control]);
+                                self.edge(*from, occ, vec![Step::Whole, Step::Control]);
                             }
                         }
                     }
@@ -3765,7 +4294,7 @@ impl Lower<'_> {
             if self.host(self.interner.resolve(cap_sym)) == Some(HostAdapter::HistoryWatch)
                 && self.falls_back(self.interner.resolve(cap_sym))
             {
-                let to = self.place(InternedPlace::Effect(HostEffect::RoutePublish));
+                let to = self.direct_effect(HostEffect::RoutePublish);
                 self.edge(node, to, vec![Step::Flatten, Step::Control]);
             }
             // A `focus` call moves focus: the person's next key presses and
@@ -3814,7 +4343,7 @@ impl Lower<'_> {
                 host,
                 Some(HostAdapter::SessionEnd | HostAdapter::PreferenceRead)
             ) {
-                let to = self.place(InternedPlace::Effect(HostEffect::PreferenceStore));
+                let to = self.direct_effect(HostEffect::PreferenceStore);
                 self.edge(node, to, vec![Step::Flatten, Step::Control]);
             }
         }
@@ -4553,8 +5082,8 @@ impl Lower<'_> {
     }
 }
 
-/// The flow graph of the checked program `inputs` describe. The contract is
-/// not read.
+/// The flow graph of the checked program `inputs` describe. Reads `inputs.contract`
+/// only to derive required `allow_only` list-structure projection paths.
 pub fn lower(inputs: &super::analysis::Inputs<'_>, max_edges: usize) -> Lowered {
     let program = inputs.ir;
     let touch_policy = crate::web::styles::graphics::touch(&inputs.source.styles);
@@ -4606,6 +5135,8 @@ pub fn lower(inputs: &super::analysis::Inputs<'_>, max_edges: usize) -> Lowered 
             instantiated: BTreeSet::new(),
             unplaced_generic: false,
             overflow: false,
+            list_projection_overflow: false,
+            list_projections: BTreeMap::new(),
         },
         site: 0,
         temps: 0,
@@ -4634,6 +5165,9 @@ pub fn lower(inputs: &super::analysis::Inputs<'_>, max_edges: usize) -> Lowered 
         native: inputs.source.native_profile,
         schemas: inputs.schemas,
         unions: &inputs.source.unions,
+        contract: inputs.contract,
+        allow_projection_index: None,
+        required_list_cache: HashMap::new(),
     };
     // Before any view is walked: a dialog, a shortcut view, focus the page
     // moves or a captured pointer in one actor decides the events of every
