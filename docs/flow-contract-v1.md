@@ -442,6 +442,7 @@ is safe.
 | `FLOW_CONTRACT_VIOLATION` | A prohibited dependency exists. | Rule ID, resolved source and sink paths, source spans, a witness path, and `value` or `control`. |
 | `FLOW_CONTRACT_UNSUPPORTED` | A rule's path crosses something the analysis cannot follow. | Rule ID, the operation or construct, its span. |
 | `FLOW_CONTRACT_INCOMPLETE` | Operational exhaustion. The compilation is incomplete. | No partial result. |
+| `FLOW_CONTRACT_REQUIRED` | `--require-flow-contract` was set without a non-empty contract. | Fixed diagnostic text. |
 | `INPUT_SITE` | An `input` attribute is invalid (section 3). | The element span. |
 | `LABEL_REMOVED` | A removed label construct was found (IFC-FLOW4). | The construct and the migration command. |
 
@@ -549,3 +550,15 @@ the negative fixtures the contract schema accepted were only those whose
 fault the schema is stated above not to express (duplicate keys, an unpaired
 surrogate escape, duplicate IDs, dangling or misdirected edges, a
 `schema_version` written `1.0` or `1e0`, and a tag character in a label).
+
+## 11. `schema_version: 2` additive extensions (`allow_only`, `allow_lists`, grouped `from`, `capability_occurrence`)
+
+`schema_version: 1` canonical bytes and SHA-256 identities are unchanged.
+`schema_version: 2` adds:
+
+- **`capability_occurrence` sink endpoint:** `{ "kind": "capability_occurrence", "capability": "<name>" }` (optional `"field_path": []`; canonicalized with `"field_path": []`) selects whether, when, and how many times a capability is invoked independently of its argument payload.
+- **Optional top-level `allow_lists`:** `[{ "id": "<id>", "allow": ["<sink_id>", ...] }]` (0..N distinct declared sink IDs, explicit empty `[]` valid; omitted from canonical bytes when empty so existing v2 contracts without `allow_lists` keep identical canonical bytes).
+- **`restrictions` (`label: "allow_only"`):**
+  - `"from"` accepts either a single declared source node ID string or a non-empty array of distinct declared source node IDs (evaluated independently per source without merging taint provenance).
+  - Accepts **either** inline `"allow": [...]` **or** `"allow_ref": "<allow_list_id>"` (specifying both or neither, undefined `allow_ref`, duplicate IDs across `nodes`/`allow_lists`/`edges`/`restrictions`, recursive refs, or unknown fields fail closed).
+- **Contract identity vs. semantic normalization:** Contract `identity()` hashes the canonicalized authored document (preserving authored `allow_lists`, `allow_ref`, grouped `from`, and node IDs). During analysis, each restriction's resolved allow set is normalized into a canonical semantic selection (independent of ordering, node aliases, covered descendant fields, and `Selectable` adapters subsumed by `host_effect`) for expansion-plan caching without altering the contract's serialized identity.

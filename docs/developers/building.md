@@ -107,14 +107,18 @@ Global and WebAssembly options (place before the command for clarity):
 - `--target-profile=web-legacy` is the default; `web-uix-1` opts into the current
   experimental UIX subset.
 - `--flow-contract=FILE` names a `schema_version: 1` (`forbid`) or
-  `schema_version: 2` (`forbid` + `allow_only`) flow contract for `check`,
+  `schema_version: 2` (`forbid` + `allow_only` restrictions, optional named
+  `allow_lists` / `allow_ref`, grouped `from` source lists, and
+  `capability_occurrence` sink endpoints) flow contract for `check`,
   `compile`, `compile-web`, `compile-wasm`, `compile-wasm-embed`, and
-  `--target=wasm providers-compile`. Any other command (such as `ir`,
-  `providers-check`, `compile-web-static`, or legacy `providers-compile
-  --experimental`) rejects the option.
+  `--target=wasm providers-compile`. Both web and WebAssembly targets check the
+  program once and propagate the exact checked contract identity and status into
+  emitted `flow-contract.evidence.json` (and `manifest.json` on WASM targets).
+  Any other command (such as `ir`, `providers-check`, `compile-web-static`, or
+  legacy `providers-compile --experimental`) rejects the option.
 - `--require-flow-contract` (for the same commands as `--flow-contract`) fails
   closed with `FLOW_CONTRACT_REQUIRED` if `--flow-contract=FILE` is omitted or
-  declares zero rules.
+  declares neither prohibition edges nor effective restrictions.
 - `--root DIRECTORY` must appear before the command. For compilation/linking it
   selects import containment and canonical module paths; it does not relocate the
   source/policy CLI arguments. For `fmt`, it is the base for relative filenames.
