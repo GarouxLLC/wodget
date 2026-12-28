@@ -38,7 +38,7 @@ app "Synthetic CRM" {
   .record-main .timeline { margin-top:0; }
   .nav-link { width:100%; background:transparent; border:none; color:var(--text); justify-content:flex-start; }
   .mobile-nav { display:none; }
-  .sidebar { position: fixed; left: 0; top: 0; bottom: 0; width: 220px; box-sizing: border-box; display: flex; flex-direction: column; gap: 2px; padding: 12px 8px; min-height: 100vh; }
+  .sidebar { position: fixed; left: 0; top: 0; bottom: 0; width: 220px; box-sizing: border-box; display: flex; flex-direction: column; gap: 2px; padding: 12px 8px; overflow-y: auto; }
   .brand { display: flex; align-items: center; gap: 8px; padding: 6px 8px 12px; font-weight: 600; }
   .workspace-logo { width: 20px; height: 20px; border-radius: 5px; background: var(--accent); color: #ffffff; display: grid; place-items: center; font-size: 11px; }
   .nav-item { display: flex; align-items: center; gap: 8px; height: 28px; padding: 0 8px; border-radius: 4px; color: var(--text-2); }

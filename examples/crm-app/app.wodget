@@ -48,7 +48,7 @@ union Route{Home;AllTasks;Members;MembersRecord(RouteKey);Companies;CompaniesRec
 style {
  body {margin:0;background:#fff;color:#333;font-family:Inter,system-ui,sans-serif;font-size:13px;}
  .workspace {margin-left:220px;padding:24px;}
- .sidebar {position:fixed;left:0;top:0;bottom:0;width:180px;background:#f7f7f7;border-right:1px solid #e8e8e8;padding:20px;}
+ .sidebar {position:fixed;left:0;top:0;bottom:0;width:180px;background:#f7f7f7;border-right:1px solid #e8e8e8;padding:20px;overflow-y:auto;}
  .sidebar nav {display:flex;flex-direction:column;gap:8px;}
  a {color:#555;text-decoration:none;padding:6px;border-radius:5px;}.sidebar a:hover,.entity a:hover {background:#eee;}
  h1 {font-size:22px;font-weight:600;text-transform:capitalize;}h2 {font-size:17px;}
