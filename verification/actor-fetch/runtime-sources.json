@@ -87,7 +87,7 @@
     "src/backends/wasm/dom_shell/tile_map.rs": "dbe17dd131dea1cb5588194f595cfbd933c628f3e016cd19903d4aebd10288da",
     "src/backends/wasm/dom_shell/timers.rs": "681b41f3be5aced764045da9bb68d1693c69b766d21209aaa462b388a6d1d41b",
     "src/backends/wasm/ir_encode.rs": "02126b7c0e638a10bc991133fc12a85b91b2f29ea9c3ccb311b5cdf719d28da6",
-    "src/backends/wasm/manifest.rs": "a11300dccb99ec5dccf9f20a5fdd4e03ece9bde826cd5a664101190770ca84d7",
+    "src/backends/wasm/manifest.rs": "630fa0e2c0adeefcfde2768e1de5b6c9ed9bffa735867d409d9b81daa4cbc819",
     "src/backends/wasm/mod.rs": "68c178ea97d5e4ecc05227f563d169a93d968f6b79e7cc395e4d6539cc6035de",
     "src/backends/web/bootstrap.rs": "8b6e81a3cceb9653ee62ee04ca5b40a83861e7e336b5ceae0e36448ed04a715b",
     "src/backends/web/dom.rs": "2dc8cda4a267fcd868a1a8eed099f5a2271616301f9bdc81e700099ebbb1307f",
