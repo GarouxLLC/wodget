@@ -44,7 +44,7 @@ jobs:
       - name: Format and lint public compiler/tooling
         run: |
           $ErrorActionPreference = 'Stop'
-          $manifests = @('Cargo.toml', 'crates/flow-kernel-checked/Cargo.toml', 'crates/flow-lower-checked/Cargo.toml', 'crates/fetch-boundary-checked/Cargo.toml', 'crates/actor-broker-checked/Cargo.toml', 'crates/wodget-dom-vocab/Cargo.toml', 'crates/actor-wasm-runtime/Cargo.toml', 'crates/fetch-broker-wasm/Cargo.toml', 'crates/gateway-capability-wasm/Cargo.toml', 'crates/doc-capabilities/Cargo.toml', 'crates/layout-capabilities/Cargo.toml', 'crates/wodget-ssr/Cargo.toml', 'harnesses/release-hardening/Cargo.toml', 'harnesses/flow-evidence/Cargo.toml', 'crates/wodget-wasm/Cargo.toml', 'site/Cargo.toml')
+          $manifests = @('Cargo.toml', 'crates/flow-kernel-checked/Cargo.toml', 'crates/flow-lower-checked/Cargo.toml', 'crates/fetch-boundary-checked/Cargo.toml', 'crates/actor-broker-checked/Cargo.toml', 'crates/wodget-dom-vocab/Cargo.toml', 'crates/actor-wasm-runtime/Cargo.toml', 'crates/fetch-broker-wasm/Cargo.toml', 'crates/gateway-capability-wasm/Cargo.toml', 'crates/doc-capabilities/Cargo.toml', 'crates/layout-capabilities/Cargo.toml', 'crates/wodget-ssr/Cargo.toml', 'harnesses/release-hardening/Cargo.toml', 'harnesses/flow-evidence/Cargo.toml', 'harnesses/phase-4-5-bench/Cargo.toml', 'crates/wodget-wasm/Cargo.toml', 'site/Cargo.toml')
           foreach ($manifest in $manifests) {
             if ($manifest -eq 'crates/layout-capabilities/Cargo.toml' -or $manifest -eq 'crates/doc-capabilities/Cargo.toml') {
               cargo fmt --all --check --manifest-path $manifest
@@ -54,6 +54,8 @@ jobs:
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
             if ($manifest -eq 'harnesses/flow-evidence/Cargo.toml') {
               cargo clippy --locked --features evidence --all-targets --manifest-path $manifest -- -D warnings
+            } elseif ($manifest -eq 'harnesses/phase-4-5-bench/Cargo.toml') {
+              cargo check --locked --all-targets --manifest-path $manifest
             } else {
               cargo clippy --locked --all-targets --manifest-path $manifest -- -D warnings
             }
@@ -62,9 +64,17 @@ jobs:
       - name: Native tests and explicit evidence-feature regression
         run: |
           $ErrorActionPreference = 'Stop'
-          rustup target add wasm32-wasip1 --toolchain 1.99.1
+          rustup target add wasm32-wasip1 wasm32-unknown-unknown --toolchain 1.99.1
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo build --locked --release --target wasm32-unknown-unknown --manifest-path crates/actor-wasm-runtime/Cargo.toml
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo build --locked --release --target wasm32-unknown-unknown --manifest-path crates/doc-capabilities/Cargo.toml
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo test --locked --lib --tests
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --locked --test pre_stage6_dom_freeze
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --locked --test doc_decouple_regression
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           foreach ($manifest in @('crates/flow-kernel-checked/Cargo.toml', 'crates/flow-lower-checked/Cargo.toml', 'crates/fetch-boundary-checked/Cargo.toml', 'crates/actor-broker-checked/Cargo.toml', 'crates/wodget-dom-vocab/Cargo.toml', 'crates/actor-wasm-runtime/Cargo.toml', 'crates/fetch-broker-wasm/Cargo.toml', 'crates/gateway-capability-wasm/Cargo.toml', 'crates/doc-capabilities/Cargo.toml', 'crates/layout-capabilities/Cargo.toml', 'crates/wodget-ssr/Cargo.toml', 'harnesses/release-hardening/Cargo.toml', 'crates/wodget-wasm/Cargo.toml', 'site/Cargo.toml')) {
             cargo test --locked --manifest-path $manifest
@@ -172,6 +182,22 @@ jobs:
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }
           rustup target add wasm32-wasip1 wasm32-unknown-unknown --toolchain 1.99.1
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo build --locked --release --target wasm32-wasip1 --manifest-path crates/actor-wasm-runtime/Cargo.toml
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo build --locked --release --target wasm32-wasip1 --manifest-path crates/fetch-broker-wasm/Cargo.toml
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo build --locked --release --target wasm32-unknown-unknown --manifest-path crates/fetch-broker-wasm/Cargo.toml
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo build --locked --release --target wasm32-unknown-unknown --manifest-path crates/actor-wasm-runtime/Cargo.toml
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo build --locked --release --target wasm32-unknown-unknown --manifest-path crates/doc-capabilities/Cargo.toml
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --locked --manifest-path crates/wodget-ssr/Cargo.toml --test pre_stage6_browser -- --ignored --test-threads=1 --nocapture
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --locked --test wasm_parity chromium_plan_review_wasm_parity -- --ignored --test-threads=1 --nocapture
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --locked --test wasm_parity chromium_document_editor_codecs_wasm_parity -- --ignored --test-threads=1 --nocapture
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo test --locked --manifest-path crates/wodget-ssr/Cargo.toml --test ssr_browser real_chromium_ssr_ -- --ignored --test-threads=1
           if ($LASTEXITCODE) { exit $LASTEXITCODE }

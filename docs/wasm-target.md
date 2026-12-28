@@ -81,9 +81,11 @@ broker-gated ES module DOM shell (`dom-shell.mjs`):
      the C1 stateful `WFRM` patch broker (`dom_broker.rs`), SSR `adopt`
      verifier, `HydrationGate` (`hydration.rs`), and shared
      `crates/wodget-dom-vocab/` closed DOM/SVG/URL vocabulary into a separate
-     WASM instance (`201,211 B` `wasm32-wasip1` / `179,853 B`
+     WASM instance (`244,138 B` `wasm32-wasip1` / `222,736 B`
      `wasm32-unknown-unknown`, `-zstack-size=65536` -> `128 KiB` / 2-page
-     initial linear memory).
+     initial linear memory). See
+     [`docs/pre-stage-6-benchmarks.md`](pre-stage-6-benchmarks.md) for the
+     7-workload comparative benchmark against `b88ebac`.
    - Enforces independent declared vs. operator-approved per-actor grants
      (`actor_id = actor_idx + 1`), one-shot invocation custody,
      lifetime/generation retirement, distinct approved origin IDs
