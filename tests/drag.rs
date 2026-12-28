@@ -7,11 +7,15 @@ fn drag_admission_checks_surface_sources_and_closed_payloads() {
     for (from, to, code) in [
         ("on:drop={dropped(event)}", "", "DOM_DRAG"),
         ("data-drag-scope=\"true\"", "", "DOM_DRAG"),
-        ("data-drag-source={source}", "data-drag-source={12}", "TYPE"),
+        (
+            "data-drag-source={source}",
+            "data-drag-source={12}",
+            "UIX_ATTRIBUTE_TYPE",
+        ),
         (
             "data-drag-disabled={disabled}",
             "data-drag-disabled={source}",
-            "TYPE",
+            "UIX_ATTRIBUTE_TYPE",
         ),
         ("value.source", "value.clientX", "UNKNOWN_FIELD"),
         (
@@ -34,4 +38,18 @@ fn drag_admission_checks_surface_sources_and_closed_payloads() {
             "{from}"
         );
     }
+    assert_eq!(
+        wodget::check::check_profile(
+            &wodget::parser::parse(
+                &fixture::SOURCE.replace("data-drag-source={source}", "data-drag-source={12}")
+            )
+            .unwrap(),
+            &fixture::policy(),
+            wodget::web::profile::Profile::Legacy,
+        )
+        .err()
+        .unwrap()
+        .code,
+        "TYPE"
+    );
 }

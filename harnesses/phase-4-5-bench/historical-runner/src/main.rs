@@ -1,17 +1,18 @@
 use actor_broker_checked::relay::{RelayEdge, StoreReadGrant, StoreWriteGrant};
 use actor_wasm_runtime::{
-    Runtime,
     ir_bin::{
-        Expr, Stmt, StoreUpdateInput, decode_program,
+        decode_program,
         encode::{encode_deliver_store_update, encode_deliver_store_update_batch, encode_program},
+        Expr, Stmt, StoreUpdateInput,
     },
+    Runtime,
 };
 use fetch_broker_wasm::{
-    Broker,
     unified::{
-        InitRelaysInput, RouteStoreWriteInput, decode_route_store_write_output,
-        encode_init_relays, encode_route_store_write,
+        decode_route_store_write_output, encode_init_relays, encode_route_store_write,
+        InitRelaysInput, RouteStoreWriteInput,
     },
+    Broker,
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -25,17 +26,18 @@ use wodget::{
     check::{ContractOptions, Policy},
     flow_contract::Contract,
     source_files,
-    wasm::{RELAY_KIND_STORE, WasmEmitOptions, emit_bundle},
+    wasm::{emit_bundle, WasmEmitOptions, RELAY_KIND_STORE},
     web::profile::Profile,
 };
 use wodget_ssr::{
-    ClosureSsrTransport, InProcessActorEngine, InProcessBrokerEngine, PreparedBundle,
-    SsrQueryOutcome, SsrRequest, prerender_route, stream_page_prepared,
+    prerender_route, stream_page_prepared, ClosureSsrTransport, InProcessActorEngine,
+    InProcessBrokerEngine, PreparedBundle, SsrQueryOutcome, SsrRequest,
 };
 
 #[derive(Serialize)]
 struct CompilePhaseResult {
     revision: String,
+    target_profile: String,
     per_actor_isolation: bool,
     embed: bool,
     enable_ssr: bool,
@@ -71,6 +73,7 @@ struct SsrBenchResult {
 #[derive(Serialize)]
 struct RuntimeBenchResult {
     scenario: String,
+    target_profile: String,
     total_ms: f64,
     ops: usize,
     samples_us: Vec<f64>,
@@ -91,9 +94,20 @@ fn elapsed_us(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1_000_000.0
 }
 
+fn profile_name(profile: Profile) -> &'static str {
+    match profile {
+        Profile::Legacy => "web-legacy",
+        Profile::Uix1 => "web-uix-1",
+    }
+}
+
 fn parse_profile(s: Option<&str>) -> Result<Profile, String> {
     match s {
-        None | Some("web-legacy") | Some("legacy") => Ok(Profile::Legacy),
+        None => Err(
+            "missing required --target-profile=<web-legacy|web-uix-1> flag (no implicit fallback)"
+                .to_owned(),
+        ),
+        Some("web-legacy") | Some("legacy") => Ok(Profile::Legacy),
         Some("web-uix-1") | Some("uix1") => Ok(Profile::Uix1),
         Some(other) => Err(format!("unknown profile: {other}")),
     }
@@ -204,10 +218,9 @@ fn cmd_compile_iso(args: &[String]) -> Result<(), String> {
     }
 
     let t2 = Instant::now();
-    let mut bundle = emit_bundle(&checked, Some(&policy), &options)
-        .map_err(|e| format!("emit: {e}"))?;
-    let modules_json =
-        serde_json::to_string_pretty(&linked.manifest).map_err(|e| e.to_string())?;
+    let mut bundle =
+        emit_bundle(&checked, Some(&policy), &options).map_err(|e| format!("emit: {e}"))?;
+    let modules_json = serde_json::to_string_pretty(&linked.manifest).map_err(|e| e.to_string())?;
     bundle.manifest.artifacts.insert(
         "modules.json".to_owned(),
         wodget::wasm::ArtifactDigest {
@@ -262,6 +275,7 @@ fn cmd_compile_iso(args: &[String]) -> Result<(), String> {
 
     let res = CompilePhaseResult {
         revision: "d014ef1".to_owned(),
+        target_profile: profile_name(profile).to_owned(),
         per_actor_isolation,
         embed,
         enable_ssr,
@@ -308,7 +322,8 @@ fn cmd_ssr_bench(args: &[String]) -> Result<(), String> {
     let warmup: usize = args[2].parse().map_err(|e| format!("warmup: {e}"))?;
     let prerender = args.iter().any(|a| a == "--prerender");
 
-    let prepared = PreparedBundle::from_dir(&bundle_dir).map_err(|e| format!("load bundle: {e}"))?;
+    let prepared =
+        PreparedBundle::from_dir(&bundle_dir).map_err(|e| format!("load bundle: {e}"))?;
     let per_actor = prepared.bundle().manifest.runtime.actor_modules.is_some();
     let transport = Arc::new(synthetic_fixture_transport());
 
@@ -322,8 +337,8 @@ fn cmd_ssr_bench(args: &[String]) -> Result<(), String> {
         let req = SsrRequest::new("/", "");
         let t0 = Instant::now();
         if prerender {
-            let page = prerender_route(prepared.bundle(), &req)
-                .map_err(|e| format!("prerender: {e}"))?;
+            let page =
+                prerender_route(prepared.bundle(), &req).map_err(|e| format!("prerender: {e}"))?;
             let dt = elapsed_ms(t0);
             if iter >= warmup {
                 samples_ms.push(dt);
@@ -423,13 +438,17 @@ fn cmd_ssr_fanout(args: &[String]) -> Result<(), String> {
     let iters: usize = args[2].parse().map_err(|e| format!("iters: {e}"))?;
     let warmup: usize = args[3].parse().map_err(|e| format!("warmup: {e}"))?;
     let per_actor = args.iter().any(|a| a == "--per-actor-isolation");
+    let profile_str = args
+        .iter()
+        .find_map(|a| a.strip_prefix("--target-profile="));
+    let profile = parse_profile(profile_str)?;
 
     let (src, pol_str) = build_fanout_source(readers);
     let policy = Policy::from_json(&pol_str).map_err(|e| format!("policy: {e}"))?;
     let mut opts = WasmEmitOptions::default();
     opts.per_actor_isolation = per_actor;
     opts.enable_ssr = true;
-    let mut bundle = wodget::wasm::compile_wasm(&src, &policy, Profile::Legacy, &opts)
+    let mut bundle = wodget::wasm::compile_wasm(&src, &policy, profile, &opts)
         .map_err(|e| format!("compile: {e}"))?;
     let invoke_stmt = Stmt::Invoke {
         capability: "set_blob".to_owned(),
@@ -458,7 +477,9 @@ fn cmd_ssr_fanout(args: &[String]) -> Result<(), String> {
         let patched = encode_program(&prog);
         let new_sha = sha256_hex(&patched);
         let new_len = patched.len();
-        bundle.binary_files.insert("actor-0.wir".to_owned(), patched);
+        bundle
+            .binary_files
+            .insert("actor-0.wir".to_owned(), patched);
         if let Some(a) = bundle.manifest.artifacts.get_mut("actor-0.wir") {
             a.sha256 = new_sha;
             a.bytes = new_len;
@@ -550,7 +571,7 @@ fn cmd_ssr_fanout(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn build_store_reader_program(unrelated_fields: usize) -> Vec<u8> {
+fn build_store_reader_program(unrelated_fields: usize, profile: Profile) -> Vec<u8> {
     let mut state_defs = vec![("v".to_owned(), "\"0\"".to_owned())];
     for u in 0..unrelated_fields {
         state_defs.push((
@@ -578,18 +599,38 @@ fn build_store_reader_program(unrelated_fields: usize) -> Vec<u8> {
     });
     let pol = Policy::from_json(&policy.to_string()).unwrap();
     let opts = WasmEmitOptions::default();
-    let bundle = wodget::wasm::compile_wasm(&src, &pol, Profile::Legacy, &opts).unwrap();
+    let bundle = wodget::wasm::compile_wasm(&src, &pol, profile, &opts).unwrap();
     bundle.app_wir
+}
+
+fn parse_runtime_bench_profile(args: &[String]) -> Result<Profile, String> {
+    let mut profile_str: Option<&str> = None;
+    let mut i = 0;
+    while i < args.len() {
+        if let Some(v) = args[i].strip_prefix("--target-profile=") {
+            profile_str = Some(v);
+        } else if args[i] == "--target-profile" && i + 1 < args.len() {
+            i += 1;
+            profile_str = Some(args[i].as_str());
+        }
+        i += 1;
+    }
+    parse_profile(profile_str)
 }
 
 fn cmd_runtime_bench(args: &[String]) -> Result<(), String> {
     if args.is_empty() {
-        return Err("usage: runtime-bench <sustained-100k|single-field-unrelated|burst-tx>".to_owned());
+        return Err(
+            "usage: runtime-bench <sustained-100k|single-field-unrelated|burst-tx> --target-profile=<web-legacy|web-uix-1>"
+                .to_owned(),
+        );
     }
     let scenario = args[0].as_str();
+    let profile = parse_runtime_bench_profile(&args[1..])?;
+    let target_profile = profile_name(profile).to_owned();
     match scenario {
         "sustained-100k" => {
-            let wir = build_store_reader_program(0);
+            let wir = build_store_reader_program(0, profile);
             let mut rt = Runtime::new();
             load_runtime(&mut rt, &wir)?;
 
@@ -659,7 +700,9 @@ fn cmd_runtime_bench(args: &[String]) -> Result<(), String> {
                     .map_err(|rc| format!("set_input_bytes rc={rc}"))?;
                 let rc_r = rt.deliver_store_update_from_input(len);
                 if rc_r < 0 {
-                    return Err(format!("deliver_store_update failed at seq {seq}: rc={rc_r}"));
+                    return Err(format!(
+                        "deliver_store_update failed at seq {seq}: rc={rc_r}"
+                    ));
                 }
                 if let Some(st) = t0 {
                     samples_us.push(elapsed_us(st));
@@ -668,6 +711,7 @@ fn cmd_runtime_bench(args: &[String]) -> Result<(), String> {
             let total_ms = elapsed_ms(t_all);
             let res = RuntimeBenchResult {
                 scenario: "sustained-100k".to_owned(),
+                target_profile,
                 total_ms,
                 ops: total_ops,
                 samples_us,
@@ -682,7 +726,7 @@ fn cmd_runtime_bench(args: &[String]) -> Result<(), String> {
             let mut all_samples = Vec::new();
             let t_all = Instant::now();
             for sz in sizes {
-                let wir = build_store_reader_program(sz);
+                let wir = build_store_reader_program(sz, profile);
                 let mut rt = Runtime::new();
                 load_runtime(&mut rt, &wir)?;
                 let mut samples = Vec::with_capacity(1000);
@@ -708,6 +752,7 @@ fn cmd_runtime_bench(args: &[String]) -> Result<(), String> {
             }
             let res = RuntimeBenchResult {
                 scenario: "single-field-unrelated".to_owned(),
+                target_profile,
                 total_ms: elapsed_ms(t_all),
                 ops: 4000,
                 samples_us: all_samples,
@@ -717,7 +762,7 @@ fn cmd_runtime_bench(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "burst-tx" => {
-            let wir = build_store_reader_program(20);
+            let wir = build_store_reader_program(20, profile);
             let mut rt = Runtime::new();
             load_runtime(&mut rt, &wir)?;
             let mut samples_us = Vec::with_capacity(1000);
@@ -746,6 +791,7 @@ fn cmd_runtime_bench(args: &[String]) -> Result<(), String> {
             }
             let res = RuntimeBenchResult {
                 scenario: "burst-tx".to_owned(),
+                target_profile,
                 total_ms: elapsed_ms(t_all),
                 ops: 5000,
                 samples_us,

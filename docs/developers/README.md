@@ -145,8 +145,8 @@ Start from these checked samples:
 | [Chat](../../examples/chat.wodget) | Typed messages, streaming and actor-owned interaction. |
 | [Map/chart/canvas](../../examples/map.wodget) | SVG, pointer interactions and a trusted host adapter. |
 | [CRM](../../examples/crm/app.wodget) | Records, forms, queries, related data, navigation and optimistic writes. |
-| [UIX native controls](../../examples/uix-native.wodget) | Experimental native-control profile and feature negotiation. |
-| [Typed slots](../../examples/uix-slots.wodget) | Experimental scoped fills, fallback and instance ownership. |
+| [UIX native controls](../../examples/uix-native.wodget) | Default `web-uix-1` native-control profile and feature negotiation. |
+| [Typed slots](../../examples/uix-slots.wodget) | Default `web-uix-1` scoped fills, fallback and instance ownership. |
 
 HTML/CSS support is a checked subset. Arbitrary JavaScript, DOM APIs, URLs,
 unrestricted HTML/CSS and arbitrary third-party widgets are not implied. A new

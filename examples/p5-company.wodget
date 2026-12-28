@@ -28,7 +28,7 @@ app "CRM · Query resources" {
   .toolbar {display:flex;gap:8px;align-items:center;flex-wrap:wrap;}
   input,select {padding:9px;border:1px solid #ddd;border-radius:6px;background:white;}
   button {padding:9px 13px;border:1px solid #d9e4ff;border-radius:6px;background:#edf3ff;color:#1961ed;cursor:pointer;}
-  button:disabled {opacity:0.5;cursor:default;}
+  .workspace button:disabled {opacity:0.5;cursor:default;}
   ul {padding:0;margin:15px 0;}
   li {padding:12px 0;border-bottom:1px solid #eee;display:flex;justify-content:space-between;gap:12px;}
   small,.muted {color:#777;}

@@ -46,6 +46,29 @@ use workloads::{
     generate_list_scaling_app, generate_long_list_app, generate_mixed_doc_core, stage_wodget_site,
 };
 
+const MATCHED_BASELINE_TARGET_PROFILE: &str = "web-legacy";
+const PRODUCTION_DEFAULT_TARGET_PROFILE: &str = "web-uix-1";
+
+fn canonical_target_profile(raw: &str) -> Result<&'static str, String> {
+    match raw {
+        "web-legacy" | "legacy" => Ok(MATCHED_BASELINE_TARGET_PROFILE),
+        "web-uix-1" | "uix1" => Ok(PRODUCTION_DEFAULT_TARGET_PROFILE),
+        other => Err(format!(
+            "unknown target profile `{other}` (expected `web-legacy` or `web-uix-1`)"
+        )),
+    }
+}
+
+fn resolve_workload_target_profile(
+    w: &StagedWorkload,
+    default_profile: &str,
+) -> Result<&'static str, String> {
+    match w.profile.as_deref() {
+        Some(profile) => canonical_target_profile(profile),
+        None => canonical_target_profile(default_profile),
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 struct ArtifactInfo {
     file: String,
@@ -65,6 +88,8 @@ struct EnvironmentMeta {
     chromium: String,
     baseline_rev: String,
     candidate_rev: String,
+    default_target_profile: String,
+    production_default_profile: String,
     baseline_artifacts: Vec<ArtifactInfo>,
     candidate_artifacts: Vec<ArtifactInfo>,
     noise_floor_pct: f64,
@@ -84,6 +109,7 @@ struct PhaseMedians {
 struct ModeCompileSummary {
     mode_key: String,
     revision: String,
+    target_profile: String,
     per_actor_isolation: bool,
     embed: bool,
     flow_contract: bool,
@@ -120,6 +146,7 @@ struct ThreeWayDelta {
 #[derive(Debug, Clone, Serialize)]
 struct WorkloadFourWayReport {
     workload_id: String,
+    target_profile: String,
     flow_contract: bool,
     embed: bool,
     samples_per_side: usize,
@@ -134,6 +161,7 @@ struct WorkloadFourWayReport {
 #[derive(Debug, Clone, Serialize)]
 struct SsrComparisonEntry {
     workload_id: String,
+    target_profile: String,
     mode: String,
     base_shared: TimeStats,
     base_iso: TimeStats,
@@ -164,6 +192,7 @@ struct StrictSsrEntry {
 #[derive(Debug, Clone, Serialize)]
 struct PublishSummaryEntry {
     mode: String,
+    target_profile: String,
     iters: usize,
     attach_validate: TimeStats,
     write: TimeStats,
@@ -179,6 +208,9 @@ struct PublishSummaryEntry {
 #[derive(Debug, Clone, Serialize)]
 struct RuntimeScenarioComparison {
     scenario: String,
+    target_profile: String,
+    base_target_profile: String,
+    cand_target_profile: String,
     base_total_ms: f64,
     cand_total_ms: f64,
     delta_total_pct: f64,
@@ -191,6 +223,9 @@ struct RuntimeScenarioComparison {
 #[derive(Debug, Clone, Serialize)]
 struct CliDirectEntry {
     app: String,
+    target_profile: String,
+    base_target_profile: String,
+    cand_target_profile: String,
     cand_default_iso_wall: TimeStats,
     cand_default_iso_mem: MemoryStats,
     cand_shared_optout_wall: TimeStats,
@@ -204,6 +239,7 @@ struct CliDirectEntry {
 
 #[derive(Debug, Clone, Serialize)]
 struct FullCampaignReport {
+    schema_version: u32,
     environment: EnvironmentMeta,
     compiler_apps: Vec<WorkloadFourWayReport>,
     compiler_cli_direct: Vec<CliDirectEntry>,
@@ -291,6 +327,7 @@ fn collect_artifacts(dir: &Path) -> Result<Vec<ArtifactInfo>, String> {
 fn build_runner_args(
     w: &StagedWorkload,
     out_dir: &Path,
+    target_profile: &str,
     per_actor: bool,
     embed: bool,
     enable_ssr: bool,
@@ -313,9 +350,7 @@ fn build_runner_args(
         args.push("--root".to_owned());
         args.push(root.to_string_lossy().into_owned());
     }
-    if let Some(profile) = &w.profile {
-        args.push(format!("--target-profile={profile}"));
-    }
+    args.push(format!("--target-profile={target_profile}"));
     if use_contract && let Some(c) = &w.contract {
         args.push(format!("--flow-contract={}", c.display()));
     }
@@ -328,9 +363,84 @@ fn build_runner_args(
     args
 }
 
+fn build_cli_compile_args(
+    source: &Path,
+    policy: &Path,
+    out_dir: &Path,
+    runtime_dir: &Path,
+    target_profile: &str,
+    shared_instance: bool,
+    root: Option<&Path>,
+) -> Vec<String> {
+    let mut args = Vec::new();
+    if shared_instance {
+        args.push("--no-per-actor-isolation".to_owned());
+    }
+    if let Some(root_dir) = root {
+        args.push("--root".to_owned());
+        args.push(root_dir.to_string_lossy().into_owned());
+    }
+    args.push(format!("--target-profile={target_profile}"));
+    args.push(format!("--runtime-dir={}", runtime_dir.display()));
+    args.push("compile-wasm".to_owned());
+    args.push(source.to_string_lossy().into_owned());
+    args.push(policy.to_string_lossy().into_owned());
+    args.push(out_dir.to_string_lossy().into_owned());
+    args
+}
+
+fn build_runtime_bench_args(scenario: &str, target_profile: &str) -> Vec<String> {
+    vec![
+        "runtime-bench".to_owned(),
+        scenario.to_owned(),
+        format!("--target-profile={target_profile}"),
+    ]
+}
+
+fn parse_and_verify_runner_profile(
+    stdout: &str,
+    requested_profile: &str,
+    context_label: &str,
+) -> Result<(Value, String), String> {
+    let v: Value = serde_json::from_str(stdout.trim())
+        .map_err(|e| format!("invalid runner JSON for {context_label}: {e}"))?;
+    let reported = v
+        .get("target_profile")
+        .and_then(|p| p.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            format!("missing required `target_profile` in runner JSON output for {context_label}")
+        })?;
+    let canonical = canonical_target_profile(reported).map_err(|e| {
+        format!("invalid `target_profile` in runner JSON output for {context_label}: {e}")
+    })?;
+    if canonical != requested_profile {
+        return Err(format!(
+            "target_profile mismatch for {context_label}: requested `{requested_profile}`, runner reported `{canonical}`"
+        ));
+    }
+    Ok((v, canonical.to_owned()))
+}
+
+fn summary_target_profile(
+    reported: Option<&str>,
+    exit_code: i32,
+    requested_profile: &str,
+    context_label: &str,
+) -> Result<String, String> {
+    match reported {
+        Some(actual) => Ok(actual.to_owned()),
+        None if exit_code == 0 => Err(format!(
+            "runner succeeded (exit_code=0) without reporting `target_profile` for {context_label}"
+        )),
+        None => Ok(requested_profile.to_owned()),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_four_way_compile(
     w: &StagedWorkload,
+    default_target_profile: &str,
     use_contract: bool,
     embed: bool,
     enable_ssr: bool,
@@ -343,6 +453,7 @@ fn run_four_way_compile(
     out_root: &Path,
     repo_root: &Path,
 ) -> Result<WorkloadFourWayReport, String> {
+    let target_profile = resolve_workload_target_profile(w, default_target_profile)?;
     // 0: base_shared, 1: base_iso, 2: cand_shared, 3: cand_iso
     let specs: [(&str, &str, &Path, &Path, bool); 4] = [
         ("base_shared", "d014ef1", base_runner, base_rt_dir, false),
@@ -362,6 +473,7 @@ fn run_four_way_compile(
     let mut p_wr = [vec![], vec![], vec![], vec![]];
     let mut p_tot = [vec![], vec![], vec![], vec![]];
     let mut last_rc = [0i32; 4];
+    let mut reported_profiles: [Option<String>; 4] = [None, None, None, None];
     let mut actor_counts = [0usize; 4];
     let mut relay_counts = [0usize; 4];
     let mut has_agg = [false; 4];
@@ -387,6 +499,7 @@ fn run_four_way_compile(
             let args = build_runner_args(
                 w,
                 &out_dir,
+                target_profile,
                 per_actor,
                 embed,
                 enable_ssr,
@@ -400,15 +513,24 @@ fn run_four_way_compile(
                     w.id, run.exit_code, run.stdout, run.stderr
                 ));
             }
+            let parsed_ok = if run.exit_code == 0 {
+                let (v, actual_profile) = parse_and_verify_runner_profile(
+                    &run.stdout,
+                    target_profile,
+                    &format!("{} ({mkey})", w.id),
+                )?;
+                reported_profiles[idx] = Some(actual_profile);
+                Some(v)
+            } else {
+                None
+            };
             last_rc[idx] = run.exit_code;
             if iter >= warmup {
                 walls[idx].push(run.wall_ms);
                 pair_ids[idx].push(iter - warmup);
                 rss[idx].push(run.peak_working_set_bytes);
                 pf[idx].push(run.peak_pagefile_bytes);
-                if run.exit_code == 0
-                    && let Ok(v) = serde_json::from_str::<Value>(run.stdout.trim())
-                {
+                if let Some(v) = &parsed_ok {
                     p_load[idx].push(v["load_parse_ms"].as_f64().unwrap_or(0.0));
                     p_chk[idx].push(v["check_ms"].as_f64().unwrap_or(0.0));
                     p_emit[idx].push(v["emit_ms"].as_f64().unwrap_or(0.0));
@@ -426,8 +548,14 @@ fn run_four_way_compile(
         }
     }
 
-    let make_summary = |idx: usize| -> ModeCompileSummary {
+    let make_summary = |idx: usize| -> Result<ModeCompileSummary, String> {
         let (mkey, rev, _, _, per_actor) = specs[idx];
+        let recorded_profile = summary_target_profile(
+            reported_profiles[idx].as_deref(),
+            last_rc[idx],
+            target_profile,
+            &format!("{} ({mkey})", w.id),
+        )?;
         let phases = if !p_tot[idx].is_empty() {
             Some(PhaseMedians {
                 load_parse_ms: summarize_times(&p_load[idx]).median_ms,
@@ -440,9 +568,10 @@ fn run_four_way_compile(
         } else {
             None
         };
-        ModeCompileSummary {
+        Ok(ModeCompileSummary {
             mode_key: mkey.to_owned(),
             revision: rev.to_owned(),
+            target_profile: recorded_profile,
             per_actor_isolation: per_actor,
             embed,
             flow_contract: use_contract,
@@ -455,13 +584,13 @@ fn run_four_way_compile(
             relay_edge_count: relay_counts[idx],
             has_aggregate_wir: has_agg[idx],
             exit_code: last_rc[idx],
-        }
+        })
     };
 
-    let bs = make_summary(0);
-    let bi = make_summary(1);
-    let cs = make_summary(2);
-    let ci = make_summary(3);
+    let bs = make_summary(0)?;
+    let bi = make_summary(1)?;
+    let cs = make_summary(2)?;
+    let ci = make_summary(3)?;
 
     let gz_of = |s: &ModeCompileSummary| -> f64 {
         s.bundle_size
@@ -503,6 +632,7 @@ fn run_four_way_compile(
 
     Ok(WorkloadFourWayReport {
         workload_id: w.id.clone(),
+        target_profile: target_profile.to_owned(),
         flow_contract: use_contract,
         embed,
         samples_per_side: samples,
@@ -719,6 +849,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut out_dir = PathBuf::from("perf-p45-out");
     let mut base_rev = "d014ef1".to_owned();
     let mut cand_rev = "67f7be5".to_owned();
+    let mut default_target_profile = MATCHED_BASELINE_TARGET_PROFILE;
     let mut median_runs = 30usize;
     let mut p95_runs = 100usize;
     let mut interact_events = 1000usize;
@@ -750,6 +881,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--cand-rev" => {
                 i += 1;
                 cand_rev = args[i].clone();
+            }
+            "--target-profile" => {
+                i += 1;
+                default_target_profile = canonical_target_profile(&args[i])?;
+            }
+            arg if arg.starts_with("--target-profile=") => {
+                let raw = arg.strip_prefix("--target-profile=").unwrap_or_default();
+                default_target_profile = canonical_target_profile(raw)?;
             }
             "--median-runs" => {
                 i += 1;
@@ -958,6 +1097,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         profile: None,
         expect_failure_code: None,
     };
+    let crm_board_profile = resolve_workload_target_profile(&crm_board_w, default_target_profile)?;
     let mut aa_a = Vec::with_capacity(30);
     let mut aa_b = Vec::with_capacity(30);
     for it in 0..33 {
@@ -968,6 +1108,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let args_a = build_runner_args(
             &crm_board_w,
             &dir_a,
+            crm_board_profile,
             true,
             false,
             false,
@@ -977,6 +1118,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let args_b = build_runner_args(
             &crm_board_w,
             &dir_b,
+            crm_board_profile,
             true,
             false,
             false,
@@ -1006,6 +1148,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         chromium: chrome_ver,
         baseline_rev: base_rev,
         candidate_rev: cand_rev,
+        default_target_profile: default_target_profile.to_owned(),
+        production_default_profile: PRODUCTION_DEFAULT_TARGET_PROFILE.to_owned(),
         baseline_artifacts,
         candidate_artifacts,
         noise_floor_pct,
@@ -1092,6 +1236,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("[p45-bench] 4-way compile `{}` (n={n})...", app.id);
         let rep = run_four_way_compile(
             app,
+            default_target_profile,
             false,
             false,
             false,
@@ -1109,6 +1254,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     eprintln!("[p45-bench] 4-way compile `crm-board` embed mode (n={p95_runs})...");
     compiler_apps.push(run_four_way_compile(
         &crm_board_w,
+        default_target_profile,
         false,
         true,
         false,
@@ -1131,7 +1277,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .unwrap()
             .0
             .clone();
-        eprintln!("[p45-bench] Production CLI direct `{app_id}` (n={median_runs})...");
+        let cli_profile = resolve_workload_target_profile(&app, default_target_profile)?;
+        eprintln!(
+            "[p45-bench] Production CLI direct `{app_id}` (profile={cli_profile}, n={median_runs})..."
+        );
         let mut c_def_t = Vec::new();
         let mut c_def_rss = Vec::new();
         let mut c_def_pf = Vec::new();
@@ -1150,28 +1299,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let _ = fs::remove_dir_all(&d2);
             let _ = fs::remove_dir_all(&d3);
 
-            let a1 = vec![
-                "compile-wasm".to_owned(),
-                format!("--runtime-dir={}", cand_dir.display()),
-                app.source.to_string_lossy().into_owned(),
-                app.policy.to_string_lossy().into_owned(),
-                d1.to_string_lossy().into_owned(),
-            ];
-            let a2 = vec![
-                "--no-per-actor-isolation".to_owned(),
-                format!("--runtime-dir={}", cand_dir.display()),
-                "compile-wasm".to_owned(),
-                app.source.to_string_lossy().into_owned(),
-                app.policy.to_string_lossy().into_owned(),
-                d2.to_string_lossy().into_owned(),
-            ];
-            let a3 = vec![
-                "compile-wasm".to_owned(),
-                format!("--runtime-dir={}", base_dir.display()),
-                app.source.to_string_lossy().into_owned(),
-                app.policy.to_string_lossy().into_owned(),
-                d3.to_string_lossy().into_owned(),
-            ];
+            let a1 = build_cli_compile_args(
+                &app.source,
+                &app.policy,
+                &d1,
+                &cand_dir,
+                cli_profile,
+                false,
+                app.root.as_deref(),
+            );
+            let a2 = build_cli_compile_args(
+                &app.source,
+                &app.policy,
+                &d2,
+                &cand_dir,
+                cli_profile,
+                true,
+                app.root.as_deref(),
+            );
+            let a3 = build_cli_compile_args(
+                &app.source,
+                &app.policy,
+                &d3,
+                &base_dir,
+                cli_profile,
+                false,
+                app.root.as_deref(),
+            );
             let r1 = run_measured(&cand_wodget, &a1, Some(&repo_root))?;
             let r2 = run_measured(&cand_wodget, &a2, Some(&repo_root))?;
             let r3 = run_measured(&base_wodget, &a3, Some(&repo_root))?;
@@ -1205,6 +1359,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let s3 = summarize_times(&b_sh_t);
         compiler_cli_direct.push(CliDirectEntry {
             app: app_id.to_owned(),
+            target_profile: cli_profile.to_owned(),
+            base_target_profile: cli_profile.to_owned(),
+            cand_target_profile: cli_profile.to_owned(),
             cand_default_vs_base_shared_median_pct: pct_delta(s1.median_ms, s3.median_ms),
             cand_optout_vs_base_shared_median_pct: pct_delta(s2.median_ms, s3.median_ms),
             cand_default_iso_wall: s1,
@@ -1249,6 +1406,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
             compiler_flow_contracts.push(run_four_way_compile(
                 fa,
+                default_target_profile,
                 use_c,
                 false,
                 false,
@@ -1283,6 +1441,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("[p45-bench] 4-way scaling `{}` (n={median_runs})...", sw.id);
         compiler_scaling.push(run_four_way_compile(
             sw,
+            default_target_profile,
             false,
             false,
             false,
@@ -1303,13 +1462,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut ob_cand_ms = Vec::new();
     let mut ob_base_code = String::new();
     let mut ob_cand_code = String::new();
+    let ob_profile = resolve_workload_target_profile(&b3_65x64, default_target_profile)?;
     for it in 0..(median_runs + 2) {
         let d_b = bundles_dir.join("ob_base");
         let d_c = bundles_dir.join("ob_cand");
         let _ = fs::remove_dir_all(&d_b);
         let _ = fs::remove_dir_all(&d_c);
-        let ab = build_runner_args(&b3_65x64, &d_b, true, false, false, false, Some(&base_dir));
-        let ac = build_runner_args(&b3_65x64, &d_c, true, false, false, false, Some(&cand_dir));
+        let ab = build_runner_args(
+            &b3_65x64,
+            &d_b,
+            ob_profile,
+            true,
+            false,
+            false,
+            false,
+            Some(&base_dir),
+        );
+        let ac = build_runner_args(
+            &b3_65x64,
+            &d_c,
+            ob_profile,
+            true,
+            false,
+            false,
+            false,
+            Some(&cand_dir),
+        );
         let rb = run_measured(&base_runner, &ab, Some(&repo_root))?;
         let rc = run_measured(&cand_runner, &ac, Some(&repo_root))?;
         if it >= 2 {
@@ -1329,6 +1507,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let compiler_over_budget = json!({
         "workload": b3_65x64.id,
+        "target_profile": ob_profile,
         "base_iso": summarize_times(&ob_base_ms),
         "cand_iso": summarize_times(&ob_cand_ms),
         "base_result": ob_base_code,
@@ -1337,8 +1516,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // 5. Compile SSR-enabled interactive 3-actor app in all 4 modes for SSR, Strict SSR, and Chromium benchmarks
     eprintln!("[p45-bench] Compiling SSR-enabled browser_interactive_3a in all 4 modes...");
+    let browser_3a_profile = resolve_workload_target_profile(&browser_3a, default_target_profile)?;
     let _b3a_rep = run_four_way_compile(
         &browser_3a,
+        default_target_profile,
         false,
         false,
         true,
@@ -1394,6 +1575,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let s_ci = summarize_times(&parse_samples_ms(&v_ci, "samples_ms"));
         ssr_comparisons.push(SsrComparisonEntry {
             workload_id: "browser_interactive_3a".to_owned(),
+            target_profile: browser_3a_profile.to_owned(),
             mode: mode_name.to_owned(),
             cand_iso_vs_base_iso_median_pct: if bi_unavail.is_none() {
                 pct_delta(s_ci.median_ms, s_bi.median_ms)
@@ -1441,6 +1623,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 payload_bytes.to_string(),
                 n.to_string(),
                 "3".to_owned(),
+                format!("--target-profile={default_target_profile}"),
             ];
             if iso {
                 a.push("--per-actor-isolation".to_owned());
@@ -1481,6 +1664,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let s_ci = stat_of(&v_ci);
         ssr_fanout.push(SsrComparisonEntry {
             workload_id: format!("fanout_r{readers}_b{payload_bytes}"),
+            target_profile: default_target_profile.to_owned(),
             mode: "stream".to_owned(),
             cand_iso_vs_base_iso_median_pct: if v_ci.is_some() && v_bi.is_some() {
                 pct_delta(s_ci.median_ms, s_bi.median_ms)
@@ -1561,6 +1745,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &cand_runner,
         &[
             "publish-bench".to_owned(),
+            format!("--target-profile={crm_board_profile}"),
             crm_board_w.source.to_string_lossy().into_owned(),
             crm_board_w.policy.to_string_lossy().into_owned(),
             cand_dir.to_string_lossy().into_owned(),
@@ -1575,8 +1760,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let pub_arr: Vec<Value> = serde_json::from_str(pub_r.stdout.trim())?;
     let mut publication = Vec::new();
     for item in pub_arr {
+        let mode_label = item["mode"].as_str().unwrap_or("").to_owned();
+        let reported_profile = item
+            .get("target_profile")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                format!("publish-bench ({mode_label}) output missing required `target_profile`")
+            })?;
+        let canonical_pub_profile = canonical_target_profile(reported_profile)?;
+        if canonical_pub_profile != crm_board_profile {
+            return Err(format!(
+                "publish-bench ({mode_label}) target_profile mismatch: requested `{crm_board_profile}`, runner reported `{canonical_pub_profile}`"
+            )
+            .into());
+        }
         publication.push(PublishSummaryEntry {
-            mode: item["mode"].as_str().unwrap_or("").to_owned(),
+            mode: mode_label,
+            target_profile: canonical_pub_profile.to_owned(),
             iters: item["iters"].as_u64().unwrap_or(0) as usize,
             attach_validate: summarize_times(&parse_samples_ms(
                 &item,
@@ -1598,28 +1799,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 10. Runtime benchmarks (100k sustained updates, single-field vs unrelated state, burst-tx) + sorted read grants
     let mut runtime_benchmarks = Vec::new();
     for scen in ["sustained-100k", "single-field-unrelated", "burst-tx"] {
-        eprintln!("[p45-bench] Runtime benchmark `{scen}` (base vs cand)...");
-        let rb = run_measured(
-            &base_runner,
-            &["runtime-bench".to_owned(), scen.to_owned()],
-            Some(&repo_root),
-        )?;
-        let rc = run_measured(
-            &cand_runner,
-            &["runtime-bench".to_owned(), scen.to_owned()],
-            Some(&repo_root),
-        )?;
+        eprintln!(
+            "[p45-bench] Runtime benchmark `{scen}` (profile={default_target_profile}, base vs cand)..."
+        );
+        let rt_args = build_runtime_bench_args(scen, default_target_profile);
+        let rb = run_measured(&base_runner, &rt_args, Some(&repo_root))?;
+        let rc = run_measured(&cand_runner, &rt_args, Some(&repo_root))?;
         if rb.exit_code != 0 || rc.exit_code != 0 {
             return Err(
                 format!("runtime-bench {scen} failed: {} | {}", rb.stderr, rc.stderr).into(),
             );
         }
-        let vb: Value = serde_json::from_str(rb.stdout.trim())?;
-        let vc: Value = serde_json::from_str(rc.stdout.trim())?;
+        let (vb, base_prof) = parse_and_verify_runner_profile(
+            &rb.stdout,
+            default_target_profile,
+            &format!("runtime-bench {scen} (base)"),
+        )?;
+        let (vc, cand_prof) = parse_and_verify_runner_profile(
+            &rc.stdout,
+            default_target_profile,
+            &format!("runtime-bench {scen} (cand)"),
+        )?;
         let bt = vb["total_ms"].as_f64().unwrap_or(0.0);
         let ct = vc["total_ms"].as_f64().unwrap_or(0.0);
         runtime_benchmarks.push(RuntimeScenarioComparison {
             scenario: scen.to_owned(),
+            target_profile: cand_prof.clone(),
+            base_target_profile: base_prof,
+            cand_target_profile: cand_prof,
             base_total_ms: round3(bt),
             cand_total_ms: round3(ct),
             delta_total_pct: pct_delta(ct, bt),
@@ -1629,12 +1836,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             cand_extra: vc["extra"].clone(),
         });
     }
-    let srg_r = run_measured(
-        &cand_runner,
-        &["runtime-bench".to_owned(), "sorted-read-grants".to_owned()],
-        Some(&repo_root),
+    let srg_args = build_runtime_bench_args("sorted-read-grants", default_target_profile);
+    let srg_r = run_measured(&cand_runner, &srg_args, Some(&repo_root))?;
+    if srg_r.exit_code != 0 {
+        return Err(format!("runtime-bench sorted-read-grants failed: {}", srg_r.stderr).into());
+    }
+    let (sorted_read_grants, _) = parse_and_verify_runner_profile(
+        &srg_r.stdout,
+        default_target_profile,
+        "runtime-bench sorted-read-grants (cand)",
     )?;
-    let sorted_read_grants: Value = serde_json::from_str(srg_r.stdout.trim())?;
 
     // 11. Real Headless Chromium CDP Benchmarks
     let mut browser_startup = Vec::new();
@@ -1808,6 +2019,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let lw_dir = workloads_dir.join(format!("list_scale_{rows}"));
         match generate_list_scaling_app(&lw_dir, rows) {
             Ok(lw) => {
+                let lw_profile = resolve_workload_target_profile(&lw, default_target_profile)?;
                 for (mode_label, runner, rdir, iso) in [
                     ("base_shared", &base_runner, &base_dir, false),
                     ("base_iso", &base_runner, &base_dir, true),
@@ -1816,7 +2028,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ] {
                     let bdir = bundles_dir.join(format!("list_scale_{rows}_{mode_label}"));
                     let _ = fs::remove_dir_all(&bdir);
-                    let cargs = build_runner_args(&lw, &bdir, iso, false, false, false, Some(rdir));
+                    let cargs = build_runner_args(
+                        &lw,
+                        &bdir,
+                        lw_profile,
+                        iso,
+                        false,
+                        false,
+                        false,
+                        Some(rdir),
+                    );
                     match run_measured(runner, &cargs, Some(&repo_root)) {
                         Ok(r) if r.exit_code == 0 => {
                             eprintln!(
@@ -1863,6 +2084,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
 
     let full_report = FullCampaignReport {
+        schema_version: report::CAMPAIGN_REPORT_SCHEMA_VERSION,
         environment: env_meta,
         compiler_apps,
         compiler_cli_direct,
@@ -1921,4 +2143,204 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(code);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_workload(profile: Option<&str>) -> StagedWorkload {
+        StagedWorkload {
+            id: "crm-board".to_owned(),
+            source: PathBuf::from("examples/crm-board/app.wodget"),
+            policy: PathBuf::from("examples/crm-board/policy.json"),
+            contract: None,
+            root: None,
+            profile: profile.map(str::to_owned),
+            expect_failure_code: None,
+        }
+    }
+
+    #[test]
+    fn resolves_explicit_and_default_target_profiles() {
+        assert_eq!(canonical_target_profile("web-legacy"), Ok("web-legacy"));
+        assert_eq!(canonical_target_profile("legacy"), Ok("web-legacy"));
+        assert_eq!(canonical_target_profile("web-uix-1"), Ok("web-uix-1"));
+        assert_eq!(canonical_target_profile("uix1"), Ok("web-uix-1"));
+        assert!(canonical_target_profile("unknown").is_err());
+
+        let implicit = sample_workload(None);
+        assert_eq!(
+            resolve_workload_target_profile(&implicit, MATCHED_BASELINE_TARGET_PROFILE),
+            Ok("web-legacy")
+        );
+        assert_eq!(
+            resolve_workload_target_profile(&implicit, PRODUCTION_DEFAULT_TARGET_PROFILE),
+            Ok("web-uix-1")
+        );
+
+        let explicit_uix = sample_workload(Some("web-uix-1"));
+        assert_eq!(
+            resolve_workload_target_profile(&explicit_uix, MATCHED_BASELINE_TARGET_PROFILE),
+            Ok("web-uix-1")
+        );
+    }
+
+    #[test]
+    fn build_runner_and_cli_args_always_pass_explicit_target_profile() {
+        let w = sample_workload(None);
+        let out = PathBuf::from("out/bundle");
+        let rt = PathBuf::from("rt/dir");
+
+        let runner_legacy = build_runner_args(
+            &w,
+            &out,
+            MATCHED_BASELINE_TARGET_PROFILE,
+            true,
+            false,
+            false,
+            false,
+            Some(&rt),
+        );
+        assert!(
+            runner_legacy
+                .iter()
+                .any(|a| a == "--target-profile=web-legacy"),
+            "runner args must explicitly pass --target-profile=web-legacy: {runner_legacy:?}"
+        );
+
+        let runner_uix = build_runner_args(
+            &w,
+            &out,
+            PRODUCTION_DEFAULT_TARGET_PROFILE,
+            true,
+            false,
+            false,
+            false,
+            Some(&rt),
+        );
+        assert!(
+            runner_uix.iter().any(|a| a == "--target-profile=web-uix-1"),
+            "runner args must explicitly pass --target-profile=web-uix-1: {runner_uix:?}"
+        );
+
+        let cli_base = build_cli_compile_args(
+            &w.source,
+            &w.policy,
+            &out,
+            &rt,
+            MATCHED_BASELINE_TARGET_PROFILE,
+            false,
+            None,
+        );
+        let cli_cand_iso = build_cli_compile_args(
+            &w.source,
+            &w.policy,
+            &out,
+            &rt,
+            MATCHED_BASELINE_TARGET_PROFILE,
+            false,
+            None,
+        );
+        let cli_cand_shared = build_cli_compile_args(
+            &w.source,
+            &w.policy,
+            &out,
+            &rt,
+            MATCHED_BASELINE_TARGET_PROFILE,
+            true,
+            None,
+        );
+        for args in [&cli_base, &cli_cand_iso, &cli_cand_shared] {
+            let prof_idx = args
+                .iter()
+                .position(|a| a == "--target-profile=web-legacy")
+                .expect("explicit --target-profile=web-legacy required for matched CLI compare");
+            let cmd_idx = args
+                .iter()
+                .position(|a| a == "compile-wasm")
+                .expect("compile-wasm subcommand required");
+            assert!(
+                prof_idx < cmd_idx,
+                "target profile flag must precede compile-wasm: {args:?}"
+            );
+        }
+
+        let cli_prod = build_cli_compile_args(
+            &w.source,
+            &w.policy,
+            &out,
+            &rt,
+            PRODUCTION_DEFAULT_TARGET_PROFILE,
+            false,
+            None,
+        );
+        assert!(
+            cli_prod.iter().any(|a| a == "--target-profile=web-uix-1"),
+            "production-default CLI compare must explicitly pass --target-profile=web-uix-1: {cli_prod:?}"
+        );
+    }
+
+    #[test]
+    fn runner_profile_verification_rejects_missing_or_mismatched_and_records_reported_profile() {
+        // Missing `target_profile` in exit_code==0 runner JSON MUST fail (never silently pass).
+        let missing = parse_and_verify_runner_profile(
+            r#"{"load_parse_ms":1.0,"total_ms":5.0}"#,
+            "web-uix-1",
+            "crm (cand_iso)",
+        )
+        .expect_err("missing target_profile must be rejected");
+        assert!(missing.contains("missing required `target_profile`"));
+
+        // Mismatched `target_profile` MUST fail.
+        let mismatch = parse_and_verify_runner_profile(
+            r#"{"target_profile":"web-legacy","total_ms":5.0}"#,
+            "web-uix-1",
+            "crm (cand_iso)",
+        )
+        .expect_err("mismatched target_profile must be rejected");
+        assert!(mismatch.contains("target_profile mismatch"));
+
+        // Valid runner JSON returns the runner-reported canonical profile.
+        let (val, reported) = parse_and_verify_runner_profile(
+            r#"{"target_profile":"uix1","total_ms":5.0}"#,
+            "web-uix-1",
+            "crm (cand_iso)",
+        )
+        .expect("matching profile alias must succeed");
+        assert_eq!(reported, "web-uix-1");
+        assert_eq!(val["total_ms"].as_f64(), Some(5.0));
+
+        // Summary recording uses runner-reported profile and refuses None on exit_code==0.
+        assert_eq!(
+            summary_target_profile(Some("web-uix-1"), 0, "web-legacy", "crm (cand_iso)"),
+            Ok("web-uix-1".to_owned()),
+            "summary must preserve runner-reported profile instead of blindly copying requested"
+        );
+        let no_rep = summary_target_profile(None, 0, "web-uix-1", "crm (cand_iso)")
+            .expect_err("exit_code==0 without reported profile must fail");
+        assert!(no_rep.contains("without reporting `target_profile`"));
+        assert_eq!(
+            summary_target_profile(None, 1, "web-legacy", "over_budget (cand_iso)"),
+            Ok("web-legacy".to_owned())
+        );
+    }
+
+    #[test]
+    fn runtime_bench_args_propagate_explicit_target_profile() {
+        let legacy = build_runtime_bench_args("sustained-100k", MATCHED_BASELINE_TARGET_PROFILE);
+        assert_eq!(
+            legacy,
+            vec![
+                "runtime-bench",
+                "sustained-100k",
+                "--target-profile=web-legacy"
+            ]
+        );
+        let uix = build_runtime_bench_args("burst-tx", PRODUCTION_DEFAULT_TARGET_PROFILE);
+        assert_eq!(
+            uix,
+            vec!["runtime-bench", "burst-tx", "--target-profile=web-uix-1"]
+        );
+    }
 }

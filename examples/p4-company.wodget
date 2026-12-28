@@ -21,7 +21,7 @@ app "Company workspace — owned forms" {
   :root {--bg:#f7f7f7;--panel:#ffffff;--border:#ebebeb;--text:#333333;--text-2:#666666;--accent:#1961ed;--accent-soft:#e8efff;--danger:#d6331c;}
   body {background:var(--bg);color:var(--text);font-family:Inter,ui-sans-serif,system-ui;font-size:13px;}
   .workspace {display:grid;grid-template-columns:minmax(0,1fr);padding:32px;gap:16px;}
-  .workspace > div {display:flex;flex-direction:column;gap:16px;}
+  .editor-stack {display:flex;flex-direction:column;gap:16px;}
   section {background:var(--panel);border:1px solid var(--border);border-radius:8px;padding:24px;max-width:780px;}
   .eyebrow {color:#82858c;font-size:12px;letter-spacing:1px;text-transform:uppercase;}
   h1 {font-size:24px;margin:8px 0 24px;}
@@ -138,6 +138,7 @@ app "Company workspace — owned forms" {
    }
   }
   view {
+   <div class="editor-stack">
    <section><p class="eyebrow">Workspace / Companies / Details</p><h1>Company details</h1>
     <TextField label="Name" value={details.draft.name} css="name" disabled={!loaded} on:change={name(event)} on:touched={touch_name(event)}></TextField>
     <TextField label="Domain" value={details.draft.domain} css="domain" disabled={!loaded} on:change={domain(event)} on:touched={touch_domain(event)}></TextField>
@@ -161,6 +162,7 @@ app "Company workspace — owned forms" {
     <button class="create" on:click={create(form_capture(creator))} disabled={create.pending || create_uncertain}>Create company</button><p class="created">{created}</p>{#if create_uncertain}<p class="create-uncertain" role="alert">Creation is unconfirmed. Reading another company cannot reconcile this request.</p>{/if}
     <p class="muted">Synthetic local create operation; full field coverage follows in P7.</p>
    </section>
+   </div>
   }
  }
 }

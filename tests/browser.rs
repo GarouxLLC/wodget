@@ -881,12 +881,12 @@ const text=s=>root.querySelector(s).textContent,click=s=>root.querySelector(s).c
 const input=el=>el.dispatchEvent(new InputEvent('input',{bubbles:true}));
 const composing=(el,type)=>el.dispatchEvent(new CompositionEvent(type,{bubbles:true,data:el.value}));
 expect(root.querySelector('.date').value==='2026-10-27'&&root.querySelector('.email').type==='email','native date/email contracts');
-const choice=root.querySelector('.choice');expect(choice.value==='b','initial select value');choice.value='a';choice.dispatchEvent(new Event('change',{bubbles:true}));
+const choice=root.querySelector('.choice');const selectByText=(el,label)=>{const opt=[...el.options].find(o=>o.textContent===label);expect(!!opt,'missing option '+label);el.value=opt.value;el.dispatchEvent(new Event('change',{bubbles:true}));};expect(choice.selectedOptions[0]?.textContent==='B','initial select value');selectByText(choice,'A');
 name.focus();expect(text('.focused')==='true','typed focus event');
 composing(name,'compositionstart');name.value='仮';name.dispatchEvent(new InputEvent('input',{bubbles:true,isComposing:true}));
 name.dispatchEvent(new Event('change',{bubbles:true}));
 click('.tick');expect(name.value==='仮'&&text('.name-value')==='initial'&&text('.inputs')==='0','composition leaked or was overwritten');
-expect(choice.value==='a','replaced options lost selected model value');
+expect(choice.selectedOptions[0]?.textContent==='A','replaced options lost selected model value');
 name.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,isComposing:true}));
 root.querySelector('form').dispatchEvent(new Event('submit',{bubbles:true,cancelable:true}));
 expect(text('.submits')==='0','composition submitted');

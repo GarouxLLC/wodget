@@ -17,8 +17,7 @@ app "Synthetic CRM" {
    }
   }
   body { background: var(--bg); color: var(--text); font-family: Inter, ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; font-size: 13px; line-height: 1.45; }
-  .workspace { display: grid; grid-template-columns: 220px minmax(0, 1fr); gap: 0; min-height: 100vh; }
-  .workspace > div { display:contents; }
+  .workspace { margin-left: 220px; min-height: 100vh; }
   .spacer { flex:1; }
   .drawer { position:fixed; top:8px; right:8px; bottom:8px; left:auto; margin:0; padding:0; width:min(520px, calc(100vw - 16px)); max-width:none; height:calc(100vh - 16px); max-height:none; color:var(--text); background:var(--panel); border:1px solid var(--border); border-radius:8px; box-shadow:0 8px 24px rgba(0, 0, 0, 0.08); }
   .drawer[open] { display:flex; flex-direction:column; }
@@ -39,7 +38,7 @@ app "Synthetic CRM" {
   .record-main .timeline { margin-top:0; }
   .nav-link { width:100%; background:transparent; border:none; color:var(--text); justify-content:flex-start; }
   .mobile-nav { display:none; }
-  .sidebar { display: flex; flex-direction: column; gap: 2px; padding: 12px 8px; min-height: 100vh; }
+  .sidebar { position: fixed; left: 0; top: 0; bottom: 0; width: 220px; box-sizing: border-box; display: flex; flex-direction: column; gap: 2px; padding: 12px 8px; overflow-y: auto; }
   .brand { display: flex; align-items: center; gap: 8px; padding: 6px 8px 12px; font-weight: 600; }
   .workspace-logo { width: 20px; height: 20px; border-radius: 5px; background: var(--accent); color: #ffffff; display: grid; place-items: center; font-size: 11px; }
   .nav-item { display: flex; align-items: center; gap: 8px; height: 28px; padding: 0 8px; border-radius: 4px; color: var(--text-2); }
@@ -80,8 +79,8 @@ app "Synthetic CRM" {
   .view-tabs {display:flex;gap:2px;margin-left:12px;}
   .search { width: 260px; border: none; height: 28px; }
   button { display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 10px; border-radius: 4px; border: 1px solid var(--accent); background: var(--accent); color: #ffffff; cursor: pointer; font-weight: 500; white-space: nowrap; }
-  button:hover { background: var(--accent-soft); color: var(--accent); }
-  button:disabled { opacity: 0.5; cursor: default; }
+  .sidebar button:hover, .mobile-nav button:hover, .panel button:hover, .drawer button:hover, .toasts button:hover { background: var(--accent-soft); color: var(--accent); }
+  .sidebar button:disabled, .mobile-nav button:disabled, .panel button:disabled, .drawer button:disabled, .toasts button:disabled { opacity: 0.5; cursor: default; }
   .secondary { background: var(--panel); color: var(--text); border-color: var(--border); }
   .secondary:hover { background: var(--hover); color: var(--text); }
   .company { background: var(--panel); color: var(--text); padding: 0; text-align: left; border: none; height: 20px; }
@@ -104,10 +103,11 @@ app "Synthetic CRM" {
   .table-wrap { overflow:auto; max-height:calc(100vh - 230px); }
   th { position:sticky; top:0; z-index:1; background:var(--panel); }
   @media (max-width: 1100px) {
-   .workspace { grid-template-columns:180px minmax(0, 1fr); }
+   .workspace { margin-left: 180px; }
+   .sidebar { width: 180px; }
   }
   @media (max-width: 760px) {
-   .workspace { grid-template-columns:minmax(0, 1fr); grid-template-rows:auto minmax(0, 1fr); }
+   .workspace { margin-left: 0; }
    .record { grid-template-columns:minmax(0, 1fr); }
    .record-side { border-right:none; border-bottom:1px solid var(--border); }
    .sidebar { display:none; }
@@ -320,7 +320,7 @@ app "Synthetic CRM" {
   slot children;
   state expanded: bool = true;
   action toggle() { set expanded = !expanded; }
-  view { <section><button class="nav-section nav-toggle" aria-expanded={text(expanded)} on:click={toggle()}>{label}</button>{#if expanded}<slot></slot>{/if}</section> }
+  view { <section><button class="nav-section nav-toggle" aria-expanded={expanded} on:click={toggle()}>{label}</button>{#if expanded}<slot></slot>{/if}</section> }
  }
  component NavItem {
   prop icon: text;
@@ -743,7 +743,7 @@ app "Synthetic CRM" {
   view {
    {#if opportunity_list_route(current_route) && !opportunity_view.board}<Panel>
     <OpportunityHeader board={false} on:view_change={view_change(event)} on:create={create(event)}></OpportunityHeader>
-    <div class="toolbar"><input type="search" class="search" aria-label="Search opportunities" placeholder="Search opportunities" bind:value={filter.search} on:input={reset()}><select aria-label="Filter stage" value={if has_value(stage_filter) then stage_name(value_or(stage_filter,Stage::New())) else ""} on:change={stage_change(event.value)}><option value="">All stages</option><option>New</option><option>Screening</option><option>Meeting</option><option>Proposal</option><option>Customer</option><option>Lost</option></select><button class="secondary" on:click={retry()}>Refresh</button></div>
+    <div class="toolbar"><input type="search" class="search" aria-label="Search opportunities" placeholder="Search opportunities" bind:value={filter.search} on:input={reset()}><select aria-label="Filter stage" value={if has_value(stage_filter) then stage_name(value_or(stage_filter,Stage::New())) else ""} on:change={stage_change(event.value)}><option value="">All stages</option><option value="New">New</option><option value="Screening">Screening</option><option value="Meeting">Meeting</option><option value="Proposal">Proposal</option><option value="Customer">Customer</option><option value="Lost">Lost</option></select><button class="secondary" on:click={retry()}>Refresh</button></div>
     {#if results.pending}<p class="muted">Loading opportunities…</p>{/if}
     {#if has_value(results.error)}<div class="error">{value_or(results.error,"")}</div>{:else}
      {#if page.total==0}<div class="empty">No opportunities found.</div>{:else}

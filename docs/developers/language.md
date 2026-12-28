@@ -432,7 +432,7 @@ disposes owned work; remounting initializes fresh state. A component library
 does not introduce module singletons or shared actor state.
 
 Ordinary slot content uses the caller's lexical scope. Named fills select outlets.
-The modern `web-uix-1` profile (`--target-profile=web-uix-1`, used by
+The default `web-uix-1` profile (used by
 `wodget.dev`, `libraries/{ui,themes,charts}`, and the gallery) additionally
 scopes CSS per actor and component (preventing global style leakage across
 actors) and supports reactive prop defaults, optional prop omission, typed slot
@@ -629,9 +629,10 @@ current module grammar deliberately keeps actors/data/capability declarations
 in the app. A module refactor alone does not split that authority boundary.
 
 See `examples/modules/` and `examples/crm/` for larger multi-module examples.
-Pass `--target-profile=web-uix-1` to enable actor/component-scoped CSS,
+`web-uix-1` is the default profile, enabling actor/component-scoped CSS,
 generics, `libraries/{ui,themes,charts}`, and interactive host adapters;
-`web-legacy` remains the backwards-compatible default profile for older apps.
+pass `--target-profile=web-legacy` when compiling older legacy sources that
+require backwards-compatibility mode.
 Additional UIX capabilities (such as file/media handles) remain future work; a
 design spec is not evidence that its full API is implemented.
 

@@ -1,0 +1,1 @@
+{"schema_version":3,"data":{},"capabilities":{},"actors":{"conversation":{"reads":[],"uses":["respond"]}},"records":{"Chunk":{"text":"text"}},"operations":{"respond":{"kind":"stream","input":"text","output":{"record":"Chunk"},"binding":"local_chat"}},"providers":{"local_chat":{"transport":"ndjson","path":"/demo-api/chat"}}}

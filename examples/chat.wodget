@@ -38,7 +38,7 @@ app "Signal · Streaming chat" {
   action toggle() { set expanded = !expanded; }
   view {
    <article class={role_class(message.role)}>
-    <h2>{role_title(message.role)}</h2><button class="secondary" aria-expanded={text(expanded)} on:click={toggle()}>{if expanded then "Collapse" else "Expand"}</button>{#if expanded}<p>{message.body}</p>{/if}
+    <h2>{role_title(message.role)}</h2><button class="secondary" aria-expanded={expanded} on:click={toggle()}>{if expanded then "Collapse" else "Expand"}</button>{#if expanded}<p>{message.body}</p>{/if}
    </article>
   }
  }

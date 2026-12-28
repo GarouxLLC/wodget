@@ -97,7 +97,7 @@ impl LinkedProgram {
         crate::assets::source::package(&self.program)
     }
     pub fn check<'a>(&'a self, policy: &'a Policy) -> Result<Checked<'a>, Diagnostic> {
-        self.check_profile(policy, crate::web::profile::Profile::Legacy)
+        self.check_profile(policy, crate::web::profile::Profile::default())
     }
     pub fn check_profile<'a>(
         &'a self,
@@ -132,7 +132,7 @@ impl LinkedProgram {
         policy: &Policy,
         demo: bool,
     ) -> Result<crate::artifacts::Artifacts, Diagnostic> {
-        self.compile_profile(policy, demo, crate::web::profile::Profile::Legacy)
+        self.compile_profile(policy, demo, crate::web::profile::Profile::default())
     }
     pub fn compile_profile(
         &self,

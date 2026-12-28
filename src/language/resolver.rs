@@ -4957,7 +4957,7 @@ mod conversion_tests {
             r#"app "Legacy" { layout workspace; actor main { state x: number = 1; view { <p>{text(x)}</p> } } }"#,
         )
         .unwrap();
-        let checked = crate::check::check(&unchanged, &policy).unwrap();
+        let checked = crate::check::check_profile(&unchanged, &policy, Profile::Legacy).unwrap();
         assert_eq!(checked.ir.schema_version, SCHEMA_VERSION);
         assert!(!checked.schemas.contains_key("DateParts"));
 
@@ -4983,7 +4983,7 @@ mod conversion_tests {
             }"#,
         )
         .unwrap();
-        let checked = crate::check::check(&shadowed, &policy).unwrap();
+        let checked = crate::check::check_profile(&shadowed, &policy, Profile::Legacy).unwrap();
         assert_eq!(checked.ir.schema_version, SCHEMA_VERSION);
 
         // 3. Fallback Rounding and DateParts work in web-legacy when not declared by user.
@@ -5003,7 +5003,7 @@ mod conversion_tests {
             }"#,
         )
         .unwrap();
-        let checked = crate::check::check(&legacy_conv, &policy).unwrap();
+        let checked = crate::check::check_profile(&legacy_conv, &policy, Profile::Legacy).unwrap();
         assert_eq!(checked.ir.schema_version, CONVERSION_SCHEMA_VERSION);
         assert!(checked.schemas.contains_key("DateParts"));
     }

@@ -528,19 +528,11 @@ fn field_valid_inner(program: &Program, field: &Field) -> Result<(), Diagnostic>
 }
 
 pub fn check<'a>(program: &'a Program, policy: &'a Policy) -> Result<Checked<'a>, Diagnostic> {
-    check_target(
-        program.clone(),
+    check_profile(
+        program,
         policy,
-        &crate::backends::web::admission::TARGET,
-        None,
-        crate::web::embed::AssetDelivery::Files,
-        None,
+        crate::backends::web::profile::Profile::default(),
     )
-    .map_err(|error| {
-        error
-            .with_fallback_span(program.span)
-            .locate(&program.sources)
-    })
 }
 pub fn check_profile<'a>(
     program: &'a Program,

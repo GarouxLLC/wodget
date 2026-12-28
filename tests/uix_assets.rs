@@ -317,7 +317,14 @@ fn asset_declarations_link_relative_to_defining_modules_and_capture_immutable_by
     ]);
     let linked = linked.with_asset_snapshots(&bytes).unwrap();
     let policy: wodget::check::Policy = serde_json::from_str(r#"{"schema_version":3,"data":{},"capabilities":{},"actors":{"main":{"reads":[],"uses":[]}}}"#).unwrap();
-    assert_eq!(linked.check(&policy).err().unwrap().code, "UIX_PROFILE");
+    assert_eq!(
+        linked
+            .check_profile(&policy, wodget::web::profile::Profile::Legacy)
+            .err()
+            .unwrap()
+            .code,
+        "UIX_PROFILE"
+    );
     let checked = linked
         .check_profile(&policy, wodget::web::profile::Profile::Uix1)
         .unwrap();

@@ -49,10 +49,14 @@ fn countdown_and_pointer_features_are_independently_negotiated() {
         38
     );
     assert_eq!(
-        wodget::compile(source, &fixture::policy())
-            .err()
-            .unwrap()
-            .code,
+        wodget::check::check_profile(
+            &wodget::parser::parse(source).unwrap(),
+            &fixture::policy(),
+            wodget::web::profile::Profile::Legacy,
+        )
+        .err()
+        .unwrap()
+        .code,
         "DOM_EVENT"
     );
 }
@@ -98,9 +102,14 @@ fn countdown_schema_and_authority_are_closed() {
         "HOST_SCHEMA"
     );
     assert_eq!(
-        wodget::compile(
-            &fixture::SOURCE.replace(" on:pointerenter={enter()} on:pointerleave={leave()}", ""),
-            &fixture::policy()
+        wodget::check::check_profile(
+            &wodget::parser::parse(
+                &fixture::SOURCE
+                    .replace(" on:pointerenter={enter()} on:pointerleave={leave()}", "")
+            )
+            .unwrap(),
+            &fixture::policy(),
+            wodget::web::profile::Profile::Legacy,
         )
         .err()
         .unwrap()

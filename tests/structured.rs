@@ -187,7 +187,7 @@ fn an_input_reaches_a_query_argument_through_assignments_and_view_controls() {
         vec![input("search", "actor:companies/search"), query()],
         &[("r", "search", "query")],
     );
-    let report = violated(&parser::parse(&named).unwrap(), &p, Profile::Legacy, &text);
+    let report = violated(&parser::parse(&named).unwrap(), &p, Profile::Uix1, &text);
     assert_eq!(dependency(&report), DependencyKind::Value);
     // An input the query does not read passes, until an assignment branches on
     // it or a control's availability follows it.
@@ -206,7 +206,7 @@ fn an_input_reaches_a_query_argument_through_assignments_and_view_controls() {
         &[("r", "secret", "query")],
     );
     compile(&secret, &p).unwrap();
-    passed(&parser::parse(&secret).unwrap(), &p, Profile::Legacy, &text);
+    passed(&parser::parse(&secret).unwrap(), &p, Profile::Uix1, &text);
     for (from, to) in [
         (
             "action reset_page() { set offset = 0; }",
@@ -217,7 +217,7 @@ fn an_input_reaches_a_query_argument_through_assignments_and_view_controls() {
         let source = secret.replace(from, to);
         assert_ne!(source, secret, "{from}");
         compile(&source, &p).unwrap();
-        let report = violated(&parser::parse(&source).unwrap(), &p, Profile::Legacy, &text);
+        let report = violated(&parser::parse(&source).unwrap(), &p, Profile::Uix1, &text);
         assert_eq!(dependency(&report), DependencyKind::Control, "{to}");
     }
 }
@@ -326,7 +326,7 @@ fn an_awaited_result_controls_what_the_action_sends_afterwards() {
         let report = violated(
             &parser::parse(&source).unwrap(),
             &policy,
-            Profile::Legacy,
+            Profile::Uix1,
             &text,
         );
         assert_eq!(dependency(&report), kind, "{body}");
@@ -336,7 +336,7 @@ fn an_awaited_result_controls_what_the_action_sends_afterwards() {
     passed(
         &parser::parse(&source).unwrap(),
         &policy,
-        Profile::Legacy,
+        Profile::Uix1,
         &text,
     );
 }
@@ -374,7 +374,7 @@ fn a_query_result_reaches_a_dependent_query_by_value_and_by_control() {
         let report = violated(
             &parser::parse(&source).unwrap(),
             &policy,
-            Profile::Legacy,
+            Profile::Uix1,
             &text,
         );
         assert_eq!(dependency(&report), kind, "{input}");
@@ -384,7 +384,7 @@ fn a_query_result_reaches_a_dependent_query_by_value_and_by_control() {
     passed(
         &parser::parse(&source).unwrap(),
         &policy,
-        Profile::Legacy,
+        Profile::Uix1,
         &text,
     );
 }

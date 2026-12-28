@@ -63,7 +63,14 @@ fn style_parameters_reject_untyped_or_unsafe_uses() {
     }
     let source = source("", "width");
     let parsed = parser::parse(&source).unwrap();
-    assert!(check::check(&parsed, &fixture::policy(&source)).is_err());
+    assert!(
+        check::check_profile(
+            &parsed,
+            &fixture::policy(&source),
+            web::profile::Profile::Legacy,
+        )
+        .is_err()
+    );
 }
 #[test]
 fn dynamic_layout_conservatively_controls_other_actor_interactions() {

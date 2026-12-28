@@ -104,8 +104,10 @@ Global and WebAssembly options (place before the command for clarity):
   transport port.
 - `--application-base=/apps/name/` sets the application base URL path for
   standalone and WASM embed bundles (default `/`).
-- `--target-profile=web-legacy` is the default; `web-uix-1` opts into the current
-  experimental UIX subset.
+- `--target-profile=web-uix-1` is the default (enabling actor/component-scoped
+  CSS, typed ARIA/attributes, native controls, generics, prop defaults, and
+  scoped slots); `--target-profile=web-legacy` remains available as an explicit
+  backwards-compatibility opt-out.
 - `--flow-contract=FILE` names a `schema_version: 1` (`forbid`) or
   `schema_version: 2` (`forbid` + `allow_only` restrictions, optional named
   `allow_lists` / `allow_ref`, grouped `from` source lists, and
@@ -165,13 +167,17 @@ checks the reparsed result against the original syntax.
 
 ## Profiles, versions and supported features
 
-`web-legacy` is a profile name, not a statement that only the original tiny
-prototype syntax is supported. It includes later core types, modules, owned forms,
-query resources and other admitted features. `web-uix-1` adds reviewed experimental
-native controls, synchronous event policies, prop defaults and scoped slots.
+`web-uix-1` is the default compiler profile. It enforces actor/component-scoped
+CSS and typed ARIA attributes, and enables native controls, synchronous event
+policies, prop defaults, scoped slots, explicit generics, and formatting.
+`web-legacy` remains available via `--target-profile=web-legacy` for older
+programs that rely on legacy unscoped selectors or string-typed ARIA attributes.
 
 ```powershell
-cargo run --locked -- --target-profile=web-uix-1 --runtime-dir=dist-runtime compile-wasm examples/uix-slots.wodget examples/uix-native-policy.json dist-slots
+cargo run --locked -- --runtime-dir=dist-runtime compile-wasm examples/uix-slots.wodget examples/uix-native-policy.json dist-slots
+
+# Explicit backwards-compatibility opt-out for legacy sources
+cargo run --locked -- --target-profile=web-legacy --runtime-dir=dist-runtime compile-wasm legacy-app.wodget policy.json dist-legacy
 ```
 
 The features a program uses select its checked IR version: 22 for a baseline
@@ -437,7 +443,7 @@ What it does not state: it says nothing about what the document displays, does
 not authenticate the host, and does not establish that the screen is physically
 isolated. The host remains a trusted boundary.
 
-Only neutral admission under `--target-profile=web-uix-1` (`providers-check`,
+Only neutral admission under the default `web-uix-1` profile (`providers-check`,
 `--target=wasm providers-compile`, or legacy `providers-compile --experimental`)
 admits a source that carries the declaration. `check`, `compile-wasm`, and
 legacy `compile` reject it under every target profile, at the line and column of
@@ -500,7 +506,7 @@ tests and design statements; do not add proofs or claim verified noninterference
 | A resource waits indefinitely | Inspect upstream `.data` readiness, gates and initialization dependencies. A fallback expression does not remove the dependency. |
 | Async result does not update UI | Check owner disposal, action/resource generations, captured versions and pending mutation status. |
 | Unknown mutation outcome | Reconcile under the operation contract; do not treat cancellation or missing receipt as rollback. |
-| UIX syntax rejected | Confirm `--target-profile=web-uix-1` and that the exact subprofile is implemented. |
+| UIX syntax rejected | Confirm `--target-profile=web-legacy` is not forcing legacy mode and that the exact `web-uix-1` subprofile is implemented. |
 | Browser startup rejects assets | Check emitted profile/features and adapter release pins; rebuild as one coherent bundle. |
 | Windows cannot replace executable | Stop your own preview or use another target directory; do not terminate unrelated running installations. |
 

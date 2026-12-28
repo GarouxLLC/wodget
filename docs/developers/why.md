@@ -151,7 +151,10 @@ edits are admitted; the policy grants `post_status`, and its argument is text.
 ## Scope
 
 - The language is deliberately bounded: views, state, pure functions, actions
-  and declared capabilities, with no arbitrary JavaScript.
+  and declared capabilities, with no arbitrary JavaScript. The default
+  `web-uix-1` profile also enforces actor/component-scoped CSS and typed ARIA
+  attributes (`--target-profile=web-legacy` remains available as an explicit
+  compatibility opt-out).
 - **Two layers:** capability isolation via `policy.json` and per-actor WASM
   linear memories is **always on and default-deny** (an actor has zero network,
   storage, or cross-actor access unless granted). Flow contracts

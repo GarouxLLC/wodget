@@ -127,8 +127,8 @@ fn legacy_artifacts() -> BTreeMap<&'static str, BTreeMap<String, String>> {
         ),
         (
             "chat-ses",
-            "examples/chat.wodget",
-            "examples/chat-policy.json",
+            "fixtures/provider-neutral/legacy-sources/chat.ifc",
+            "fixtures/provider-neutral/legacy-sources/chat-policy.json",
             web::profile::Profile::Legacy,
             "ses",
         ),

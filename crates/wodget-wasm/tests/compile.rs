@@ -715,6 +715,66 @@ fn schema_version_2_allow_only_and_require_flow_contract_work_in_browser_compile
 }
 
 #[test]
+fn default_profile_is_web_uix_1_and_web_legacy_opt_out_stays_supported() {
+    assert_eq!(Profile::default(), Profile::Uix1);
+
+    // UIX-1 source (scoped slots) compiles with `profile` omitted, and is
+    // rejected when explicitly opting into `web-legacy`.
+    let uix_source = read("examples/uix-slots.wodget");
+    let uix_policy = read("examples/uix-native-policy.json");
+
+    let default_ok = run(json!({
+        "entry": "app.wodget",
+        "sources": {"app.wodget": uix_source},
+        "policy": uix_policy,
+    }));
+    assert_eq!(default_ok["status"], "compiled", "{default_ok}");
+
+    let legacy_rejects_uix = run(json!({
+        "entry": "app.wodget",
+        "sources": {"app.wodget": uix_source},
+        "policy": uix_policy,
+        "profile": "web-legacy",
+    }));
+    assert_eq!(
+        legacy_rejects_uix["status"], "rejected",
+        "{legacy_rejects_uix}"
+    );
+    assert_eq!(legacy_rejects_uix["diagnostics"][0]["code"], "UIX_PROFILE");
+
+    // Legacy source with an unscoped pseudo-class selector is rejected under
+    // the web-uix-1 default and admitted with explicit `"profile": "web-legacy"`.
+    let legacy_source = r#"app "Legacy CSS" {
+        layout workspace;
+        style { button:hover { color: #000; } }
+        actor main { view { <button>Hi</button> } }
+    }"#;
+    let minimal_policy = r#"{"schema_version":3,"data":{},"capabilities":{},"actors":{"main":{"reads":[],"uses":[]}}}"#;
+
+    let default_rejects_legacy = run(json!({
+        "entry": "app.wodget",
+        "sources": {"app.wodget": legacy_source},
+        "policy": minimal_policy,
+    }));
+    assert_eq!(
+        default_rejects_legacy["status"], "rejected",
+        "{default_rejects_legacy}"
+    );
+    assert_eq!(
+        default_rejects_legacy["diagnostics"][0]["code"],
+        "UIX_STYLE_HOST_SELECTOR"
+    );
+
+    let legacy_admits = run(json!({
+        "entry": "app.wodget",
+        "sources": {"app.wodget": legacy_source},
+        "policy": minimal_policy,
+        "profile": "web-legacy",
+    }));
+    assert_eq!(legacy_admits["status"], "compiled", "{legacy_admits}");
+}
+
+#[test]
 fn web_and_wasm_targets_propagate_flow_contracts_consistently_across_all_modes() {
     use wodget::{check::ContractOptions, flow_contract::Contract, web::ApplicationBase};
 

@@ -89,6 +89,14 @@ noninterference claim.
 - **Pinned third-party runtime:** Emitted web bundles include the pinned SES
   `2.3.0` runtime (`vendor/ses-2.3.0.umd.min.js`) and its upstream license
   notices unchanged.
+- **Default target profile (`web-uix-1`) and legacy opt-out (`web-legacy`):**
+  `Profile::Uix1` (`web-uix-1`) is the default target profile across the CLI,
+  Rust library entry points (`check::check`, `LinkedProgram::check`,
+  `LinkedProgram::compile`), and `wodget-wasm`, enforcing actor/component-scoped
+  CSS (`UIX_STYLE_HOST_SELECTOR`), typed ARIA attributes (`UIX_ATTRIBUTE_TYPE`),
+  and native UIX feature negotiation. `--target-profile=web-legacy` (and
+  `Profile::Legacy`) remains explicitly supported and regression-tested for
+  backwards compatibility.
 - **Feature-gated target emission:** Actor `view` and `inspect` paths evaluate a
   single shared slot program parameterized by laziness, and optional web runtime
   subsystems (document value store/services, document reader, document editor,
