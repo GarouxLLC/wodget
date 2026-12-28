@@ -57,12 +57,7 @@ pub(super) fn extend_embedded(mut runtime: String) -> String {
 /// Transform only the compiler runtime template, before authored strings or
 /// provider material are joined to it. All image owners keep their decoder and
 /// lifetime logic. Files-mode output remains unchanged.
-pub(super) fn extend_inline(
-    runtime: String,
-    urls: &BTreeMap<String, String>,
-    has_reader: bool,
-    has_editor: bool,
-) -> String {
+pub(super) fn extend_inline(runtime: String, urls: &BTreeMap<String, String>) -> String {
     let mut runtime = extend_embedded(runtime);
     replace(
         &mut runtime,
@@ -73,33 +68,12 @@ pub(super) fn extend_inline(
         ),
         1,
     );
-    for (from, to, enabled) in [
-        (
-            "new URL(descriptor.path,assetBase).href",
-            "assetUrls[descriptor.path]",
-            true,
-        ),
-        (
-            "new URL(asset.path,assetBase).href",
-            "assetUrls[asset.path]",
-            has_reader,
-        ),
-        (
-            "new URL(program.assets[symbol].path,assetBase).href",
-            "assetUrls[program.assets[symbol].path]",
-            has_editor,
-        ),
-    ] {
-        if enabled {
-            replace(&mut runtime, from, to, 1);
-        } else {
-            assert_eq!(
-                runtime.matches(from).count(),
-                0,
-                "unexpected asset runtime marker when subsystem disabled: {from}"
-            );
-        }
-    }
+    replace(
+        &mut runtime,
+        "new URL(descriptor.path,assetBase).href",
+        "assetUrls[descriptor.path]",
+        1,
+    );
     runtime
 }
 

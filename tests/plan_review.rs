@@ -7,7 +7,8 @@ fn components_are_reused_by_a_message_workspace_without_capabilities() {
 #[test]
 fn modular_review_example_compiles_with_actor_owned_capabilities() {
     let out = fixture::output();
-    assert!(out.files["app.js"].contains("document_reader_v2"));
+    assert!(!out.files["app.js"].contains("document_reader_v2"));
+    assert!(out.files["app.js"].contains("review-document"));
     assert!(out.files["app.css"].contains("--ui-pane-width"));
 }
 #[test]

@@ -159,7 +159,6 @@ enum InternedPlace {
     Scroll,
     Selection,
     Layout,
-    Attachments,
     Documents,
     Lost,
     Unknown,
@@ -243,7 +242,6 @@ impl InternedPlace {
             Self::Scroll => Place::Scroll,
             Self::Selection => Place::Selection,
             Self::Layout => Place::Layout,
-            Self::Attachments => Place::Attachments,
             Self::Documents => Place::Documents,
             Self::Lost => Place::Lost,
             Self::Unknown => Place::Unknown,
@@ -378,10 +376,6 @@ pub enum Place {
     /// Dynamic numeric layout parameters may affect native targeting anywhere
     /// on the page. The shared dependency deliberately loses actor precision.
     Layout,
-    /// The page's count of `document_editor` attachments, which numbers each
-    /// editor view as it is mounted: what decides the mount of every editor
-    /// view of the page. Exists only where some actor shows one.
-    Attachments,
     /// The page's document retention ledger: every part of every value that
     /// holds a document, in any actor. Exists only where the program's types
     /// can hold one.
@@ -448,40 +442,6 @@ enum Editor {
     /// The editor views mounted under one reference declaration of the
     /// actor, by its index. A keyed declaration is one place for all its keys.
     Named(usize),
-}
-
-/// The reference declarations `expr` can name, when every alternative is a
-/// reference the actor itself declares. `None` for anything else: a derived
-/// value, a local, a parameter, a reference owned by a component instance.
-fn named(expr: &Expr, out: &mut BTreeSet<usize>) -> bool {
-    match &expr.kind {
-        ExprKind::Reference {
-            owner: None,
-            declaration,
-            ..
-        } => {
-            out.insert(*declaration);
-            true
-        }
-        ExprKind::If(_, yes, no) => named(yes, out) && named(no, out),
-        ExprKind::Let { body, .. } => named(body, out),
-        _ => false,
-    }
-}
-
-/// The editors a request to an editor service names: the `target` field of a
-/// record written where the request is made.
-fn targets(argument: &Expr) -> Option<BTreeSet<usize>> {
-    let ExprKind::Record(fields) = &argument.kind else {
-        return None;
-    };
-    let mut found = fields.iter().filter(|(name, _)| name == "target");
-    let (_, target) = found.next()?;
-    if found.next().is_some() {
-        return None;
-    }
-    let mut out = BTreeSet::new();
-    named(target, &mut out).then_some(out)
 }
 
 #[derive(Clone, Default)]
@@ -819,14 +779,9 @@ const DRAG_ROLES: &[(&str, &str)] = &[
 /// names where focus goes when the focused element inside it is removed.
 const FOCUSING: [&str; 3] = ["focus-on-mount", "autofocus", "focus-fallback"];
 
-/// Whether a binding stores typed text as a document text, which the runtime
-/// imports into the page's document store and so can refuse.
-fn document_text(ty: &Type) -> bool {
-    match ty {
-        Type::DocText => true,
-        Type::Option(inner) => matches!(**inner, Type::DocText),
-        _ => false,
-    }
+/// Built-in `doc_text` was removed in Pre-Stage 6; text is ordinary `text`.
+fn document_text(_ty: &Type) -> bool {
+    false
 }
 
 /// Whether an element is a drag surface, typed or `web-legacy`.
@@ -939,7 +894,6 @@ impl Lower<'_> {
                 ir::Node::Host { operation, .. } => match self.host(operation) {
                     Some(HostAdapter::Shortcut) => self.shortcut = true,
                     Some(HostAdapter::Visibility) => self.scrolled = true,
-                    Some(HostAdapter::DocumentReaderV2) => self.selecting = true,
                     _ => (),
                 },
                 ir::Node::Fragment { children, .. }
@@ -2236,24 +2190,6 @@ impl Lower<'_> {
         pc: &Val,
         argument: Option<&Expr>,
     ) -> NodeId {
-        if matches!(
-            self.host(capability),
-            Some(HostAdapter::EditorCommand | HostAdapter::EditorState)
-        ) {
-            // One capability aimed at two editors is one request port, so
-            // each of those editors receives what is sent to either.
-            let named = match argument.and_then(targets) {
-                Some(named) if self.has_sym(&self.apart, &actor.name) => named,
-                _ => BTreeSet::new(),
-            };
-            let actor_sym = self.sym(&actor.name);
-            let cap_sym = self.sym(capability);
-            let aimed = self.aimed.entry((actor_sym, cap_sym)).or_default();
-            if named.is_empty() {
-                aimed.insert(Editor::Any);
-            }
-            aimed.extend(named.into_iter().map(Editor::Named));
-        }
         if argument.is_some() && self.host(capability) == Some(HostAdapter::DocumentEditor) {
             let actor_sym = self.sym(&actor.name);
             let cap_sym = self.sym(capability);
@@ -3335,53 +3271,6 @@ impl Lower<'_> {
                             self.write(&eligible, to, &[Step::Flatten, Step::Control]);
                         }
                     }
-                    if self.has_sym(&self.dynamic_anchors, &actor.name)
-                        && self.host(operation) == Some(HostAdapter::DocumentReaderV2)
-                    {
-                        // Semantic target existence depends on the admitted document,
-                        // revision and range/key membership, never decoration paint.
-                        let range = self.member(actor, MemberOwner::Static("anchors"), "range");
-                        let key = self.member(actor, MemberOwner::Static("anchors"), "key");
-                        let focus = self.member(actor, MemberOwner::Static("anchors"), "focus");
-                        for name in ["document", "revision"] {
-                            let semantic =
-                                with(&value, &[Step::Select(field(name)), Step::Flatten]);
-                            for target in [range, key, focus] {
-                                self.write(&semantic, target, &[]);
-                            }
-                        }
-                        for target in [range, key, focus] {
-                            self.write(pc, target, &[Step::Control]);
-                        }
-                        for name in ["key", "range"] {
-                            let semantic = with(
-                                &value,
-                                &[
-                                    Step::Select(field("decorations")),
-                                    Step::Select(Seg::Each),
-                                    Step::Select(field(name)),
-                                    Step::Flatten,
-                                ],
-                            );
-                            self.write(&semantic, key, &[]);
-                            self.write(&semantic, focus, &[]);
-                        }
-                        self.write(
-                            &value,
-                            key,
-                            &[Step::Select(field("decorations")), Step::Whole],
-                        );
-                        self.write(
-                            &value,
-                            focus,
-                            &[Step::Select(field("decorations")), Step::Whole],
-                        );
-                        self.write(
-                            &value,
-                            focus,
-                            &[Step::Select(field("interactive")), Step::Flatten],
-                        );
-                    }
                     if let Some(reference) = reference {
                         let reference = self.eval(actor, env, reference);
                         self.mounted(actor, &reference, pc);
@@ -3425,26 +3314,11 @@ impl Lower<'_> {
                         }
                     }
                     if let Some(own) = own {
-                        // So is what editor commands put there (`relays`):
-                        // those that name this editor, and those the walk
-                        // could not place.
+                        // Track what commands target this Tier 2 `document_editor` view
+                        // without any global page-wide attachment counter or document ledger.
                         for editor in BTreeSet::from([own, Editor::Any]) {
                             payload.push((self.held_by_name(&actor.name, editor), Vec::new()));
                         }
-                        // The runtime numbers each editor view of the page
-                        // as it is mounted, with one counter for the page,
-                        // and every event an editor reports, and every
-                        // editor state and command reply, carries that
-                        // number. So what decides the mount of any editor
-                        // view of the page, in any actor, is in what each
-                        // reports (`relays` adds the replies).
-                        let attachments = self.place(InternedPlace::Attachments);
-                        self.write(pc, attachments, &[]);
-                        self.edge(request, attachments, vec![Step::Flatten]);
-                        payload.push((attachments, Vec::new()));
-                        // A snapshot of the edited document that the page's
-                        // document ledger refuses is reported as an event.
-                        payload.push((self.place(InternedPlace::Documents), Vec::new()));
                     }
                     if own.is_some() && self.has_sym(&self.dynamic_anchors, &actor.name) {
                         let target =
@@ -3469,24 +3343,12 @@ impl Lower<'_> {
                         payload.push((self.place(InternedPlace::Keys), Vec::new()));
                         payload = join(payload, self.focus());
                     }
-                    if self.selecting
-                        && matches!(
-                            self.host(operation),
-                            Some(HostAdapter::DocumentEditor | HostAdapter::DocumentReaderV2)
-                        )
-                    {
+                    if self.selecting && self.host(operation) == Some(HostAdapter::DocumentEditor) {
                         // Native input and retained editor state can also
                         // decide a later selection restore, even when the
                         // application discards the editor's changed event.
                         let selection = self.place(InternedPlace::Selection);
                         self.write(&payload, selection, &[Step::Flatten, Step::Control]);
-                    }
-                    if self.selecting && self.host(operation) == Some(HostAdapter::DocumentReaderV2)
-                    {
-                        // A command or focus change in any actor may replace
-                        // native Selection and produce SelectionCleared here,
-                        // without another user gesture in this reader.
-                        payload.push((self.place(InternedPlace::Selection), vec![Step::Control]));
                     }
                     if self.host(operation) == Some(HostAdapter::Visibility) {
                         // What the program scrolls decides what comes into
@@ -4307,32 +4169,16 @@ impl Lower<'_> {
                 self.edge(node, to, vec![Step::Flatten, Step::Control]);
             }
             if self.selecting
-                && matches!(
-                    host,
-                    Some(
-                        HostAdapter::DocumentEditor
-                            | HostAdapter::EditorCommand
-                            | HostAdapter::DocumentReaderV2
-                            | HostAdapter::Focus
-                    )
-                )
+                && matches!(host, Some(HostAdapter::DocumentEditor | HostAdapter::Focus))
             {
                 // Requests include input values and mount/call control. Editor
-                // present/restore, command application, reader restore/reset,
-                // and focus can change the page-wide native Selection.
+                // present/restore and focus can change the page-wide native Selection.
                 let selection = self.place(InternedPlace::Selection);
                 self.edge(node, selection, vec![Step::Flatten, Step::Control]);
             }
             // A `scroll_to` call scrolls, and a `focus` call scrolls unless
             // it asks not to.
-            if self.scrolled
-                && matches!(
-                    host,
-                    Some(
-                        HostAdapter::Focus | HostAdapter::ScrollTo | HostAdapter::DocumentReaderV2
-                    )
-                )
-            {
+            if self.scrolled && matches!(host, Some(HostAdapter::Focus | HostAdapter::ScrollTo)) {
                 let to = self.place(InternedPlace::Scroll);
                 self.edge(node, to, vec![Step::Flatten, Step::Control]);
             }
@@ -4427,7 +4273,6 @@ impl Lower<'_> {
     /// to hold one; `seen` stops a recursive type.
     fn holds(&self, ty: &Type, seen: &mut BTreeSet<String>) -> bool {
         match ty {
-            Type::Document | Type::DocumentValue | Type::DocText => true,
             Type::Record(name) => {
                 if !seen.insert(name.clone()) {
                     return false;
@@ -4476,71 +4321,8 @@ impl Lower<'_> {
     /// a document value or a document text. Every type is built from those
     /// the record schemas, the unions, the operations and the state name.
     fn mentions_documents(&self, program: &ir::Program) -> bool {
-        fn mentions(ty: &Type) -> bool {
-            match ty {
-                Type::Document | Type::DocumentValue | Type::DocText => true,
-                Type::List(inner)
-                | Type::Option(inner)
-                | Type::Patch(inner)
-                | Type::Outcome(inner)
-                | Type::Form(inner)
-                | Type::Submission(inner)
-                | Type::Issue(inner)
-                | Type::Flags(inner)
-                | Type::Snapshot(inner)
-                | Type::QueryEntry(inner) => mentions(inner),
-                _ => false,
-            }
-        }
-        self.schemas
-            .values()
-            .flat_map(BTreeMap::values)
-            .any(mentions)
-            || self
-                .unions
-                .iter()
-                .flat_map(|union| union.variants.iter().filter_map(|(_, ty)| ty.as_ref()))
-                .any(mentions)
-            || self
-                .policy
-                .unions
-                .values()
-                .flat_map(|variants| variants.values().flatten())
-                .any(mentions)
-            || self
-                .policy
-                .records
-                .values()
-                .flat_map(BTreeMap::values)
-                .any(mentions)
-            || self
-                .policy
-                .operations
-                .values()
-                .any(|operation| mentions(&operation.input) || mentions(&operation.output))
-            || self
-                .policy
-                .data
-                .values()
-                .flat_map(|data| data.fields.values())
-                .any(mentions)
-            || program.actors.iter().any(|actor| {
-                actor
-                    .state
-                    .iter()
-                    .chain(actor.scope_fields.values().flatten())
-                    .any(|state| mentions(&state.field.ty))
-                    || actor
-                        .resources
-                        .iter()
-                        .any(|resource| mentions(&resource.ty))
-            })
-            || program.components.iter().any(|component| {
-                component
-                    .state
-                    .iter()
-                    .any(|state| mentions(&state.field.ty))
-            })
+        let _ = program;
+        false
     }
 
     /// The document retention ledger. The runtime keeps one store of
@@ -4718,7 +4500,7 @@ impl Lower<'_> {
             }
             if !matches!(
                 self.host(self.interner.resolve(cap_sym)),
-                Some(HostAdapter::Focus | HostAdapter::ScrollTo | HostAdapter::DocumentReaderV2)
+                Some(HostAdapter::Focus | HostAdapter::ScrollTo)
             ) {
                 continue;
             }
@@ -4972,13 +4754,6 @@ impl Lower<'_> {
                     // a later read returns this write or the one before it.
                     self.edge(node, to, vec![Step::Flatten, Step::Control]);
                 }
-                // A command is in the editors its capability is aimed at.
-                Some(HostAdapter::EditorCommand) => {
-                    for editor in self.aims(writer, capability) {
-                        let held = self.held(writer, editor);
-                        self.edge(node, held, vec![Step::Flatten]);
-                    }
-                }
                 // What editor views are given is in the actor's one editor
                 // place. Where the views are told apart each was handed its
                 // own value by the view walk, and only a request that did
@@ -4993,35 +4768,12 @@ impl Lower<'_> {
                 _ => (),
             }
         }
-        // Every editor place of each actor that some edge writes: those are
-        // created by the view walk and by the loop above.
-        if self.charge(self.place_keys.len()) {
-            return;
-        }
-        let mut editors: HashMap<Sym, Vec<(String, NodeId)>> = HashMap::new();
-        for (node, place) in self.place_keys.iter().enumerate() {
-            if let InternedPlace::Member {
-                actor,
-                owner,
-                member: "held",
-            } = *place
-            {
-                editors
-                    .entry(actor)
-                    .or_default()
-                    .push((owner.to_string_with(&self.interner), node));
-            }
-        }
-        for list in editors.values_mut() {
-            list.sort_by(|(a, _), (b, _)| a.cmp(b));
-        }
         // A published route is the page location, which every history watch
         // reports, whichever actor or link published it.
         let published = self
             .places
             .get(&InternedPlace::Effect(HostEffect::RoutePublish))
             .copied();
-        let attachments = self.places.get(&InternedPlace::Attachments).copied();
         for (actor, capability, port, to) in ports {
             if self.spent() {
                 return;
@@ -5040,40 +4792,6 @@ impl Lower<'_> {
                 (Some(HostAdapter::HistoryWatch), LifecyclePort::Item) => {
                     if let Some(published) = published {
                         self.edge(published, to, Vec::new());
-                    }
-                }
-                // The state of an editor, and whether a command changed it.
-                (
-                    Some(HostAdapter::EditorCommand | HostAdapter::EditorState),
-                    LifecyclePort::Result,
-                ) => {
-                    let mut aims = self.aims(actor, capability);
-                    let from: Vec<NodeId> = if aims.contains(&Editor::Any) {
-                        let any = self.held(actor, Editor::Any);
-                        let mut all: Vec<NodeId> = editors
-                            .get(&actor)
-                            .map(|list| list.iter().map(|(_, node)| *node).collect())
-                            .unwrap_or_default();
-                        if !all.contains(&any) {
-                            all.push(any);
-                        }
-                        all
-                    } else {
-                        aims.insert(Editor::Any);
-                        aims.into_iter()
-                            .map(|editor| self.held(actor, editor))
-                            .collect()
-                    };
-                    if self.charge(from.len()) {
-                        return;
-                    }
-                    for held in from {
-                        self.edge(held, to, Vec::new());
-                    }
-                    // A reply carries the number the page gave the editor
-                    // when it was mounted (`Place::Attachments`).
-                    if let Some(attachments) = attachments {
-                        self.edge(attachments, to, Vec::new());
                     }
                 }
                 _ => (),
@@ -5300,15 +5018,13 @@ mod fold_tests {
             sites::Sites,
         };
         use std::collections::BTreeMap;
-        for (expression, dependent) in [
-            ("length(document_outline::<Heading>(value))", true),
-            ("0", false),
-        ] {
+        for (expression, dependent) in [("length(value.outline)", true), ("0", false)] {
             let source=crate::parser::parse(&format!(r#"app "Outline flow"{{layout workspace;
           record Heading{{node:text;level:number;text:text;}}
-          actor main{{state count:number=0;action inspect(value:document){{set count={expression};}}view{{<p>{{count}}</p>}}}}
+          record Doc{{outline:list<Heading>;}}
+          actor main{{state count:number=0;action inspect(value:Doc){{set count={expression};}}view{{<p>{{count}}</p>}}}}
         }}"#)).unwrap();
-            let policy:Policy=serde_json::from_value(serde_json::json!({"schema_version":3,"records":{"Heading":{"node":"text","level":"number","text":"text"}},"data":{},"capabilities":{},"actors":{"main":{"reads":[],"uses":[]}}})).unwrap();
+            let policy:Policy=serde_json::from_value(serde_json::json!({"schema_version":3,"records":{"Heading":{"node":"text","level":"number","text":"text"},"Doc":{"outline":{"list":{"record":"Heading"}}}},"data":{},"capabilities":{},"actors":{"main":{"reads":[],"uses":[]}}})).unwrap();
             let checked =
                 crate::check::check_profile(&source, &policy, crate::web::profile::Profile::Uix1)
                     .unwrap();

@@ -61,9 +61,6 @@ pub fn value_matches(p: &Program, v: &Value, t: &Type, depth: usize) -> bool {
         return matches!(v,Value::Text(v) if crate::values::normalize(p,t,v).as_ref()==Some(v));
     }
     match (v, t) {
-        (Value::Document(_), Type::Document)
-        | (Value::DocumentValue(_), Type::DocumentValue)
-        | (Value::DocText(_), Type::DocText) => true,
         (Value::Object(values), Type::Form(inner)) => {
             values
                 .get("draft")

@@ -56,24 +56,6 @@
     "document_editor": {
       "position": "no_outward_effect"
     },
-    "document_export": {
-      "position": "no_outward_effect"
-    },
-    "document_parse": {
-      "position": "no_outward_effect"
-    },
-    "document_reader": {
-      "position": "no_outward_effect"
-    },
-    "document_reader_v2": {
-      "position": "no_outward_effect"
-    },
-    "editor_command": {
-      "position": "no_outward_effect"
-    },
-    "editor_state": {
-      "position": "no_outward_effect"
-    },
     "external_open": {
       "effect": "external_open",
       "position": "selectable"

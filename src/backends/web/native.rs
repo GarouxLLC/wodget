@@ -716,12 +716,6 @@ pub(crate) fn binding_accepts(
     ty: &Type,
     attrs: &[Attribute],
 ) -> Option<bool> {
-    if tag == "textarea"
-        && property == "value"
-        && (ty == &Type::DocText || matches!(ty, Type::Option(t) if **t==Type::DocText))
-    {
-        return Some(true);
-    }
     if tag == "select" && property == "value" {
         return Some(if attrs.iter().any(|a| a.name() == "multiple") {
             matches!(ty,Type::List(key) if key_type(program,key))

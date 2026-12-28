@@ -1,5 +1,5 @@
 //! Feature-gated local relationship runtime. Geometry never crosses into IFC.
-pub(crate) fn extend(mut source: String, reader: bool, editor: bool, has_editor: bool) -> String {
+pub(crate) fn extend(mut source: String) -> String {
     let edits = [
         (
             "const apiFor=a=>harden({",
@@ -20,10 +20,6 @@ pub(crate) fn extend(mut source: String, reader: bool, editor: bool, has_editor:
         (
             "return name==='ref'||name==='focus-fallback'",
             "return name==='anchor'||name==='ref'||name==='focus-fallback'",
-        ),
-        (
-            "if(n.kind==='host'){if(program.providers",
-            "if(n.kind==='host'){if(program.providers[n.operation]?.adapter==='document_reader_v2')kinds.push('reader');if(program.providers",
         ),
         (
             " return {candidate,patches,domIds,fallbacks,records:",
@@ -70,37 +66,9 @@ pub(crate) fn extend(mut source: String, reader: bool, editor: bool, has_editor:
         );
         source = source.replacen(from, to, 1);
     }
-    if reader {
-        for (from, to) in [
-            (
-                " return {prepare,update(v){const next=prepare(v),identity=contentKey(actor,v.document);",
-                " const anchorIndex=createReaderAnchorIndex(root,()=>({current,plan,maps,active,disposed,generation}));\n return {anchor:anchorIndex,prepare,update(v){const next=prepare(v),identity=contentKey(actor,v.document);",
-            ),
-            (
-                "decorate(maps,plan);}},node(id,el)",
-                "decorate(maps,plan);anchorIndex.invalidate();anchorSchedule();}},node(id,el)",
-            ),
-            (
-                "events.abort();base.dispose();contentRelease(actor,holder);maps=null;",
-                "events.abort();anchorIndex.dispose();base.dispose();contentRelease(actor,holder);maps=null;",
-            ),
-        ] {
-            assert_eq!(
-                source.matches(from).count(),
-                1,
-                "reader anchor hook changed: {from}"
-            );
-            source = source.replacen(from, to, 1);
-        }
-    }
     let at = "const viewServices=new Set()";
     assert_eq!(source.matches(at).count(), 1);
-    let source = source.replacen(at, &format!("{SOURCE}\n{READER}\n{at}"), 1);
-    if editor {
-        super::editor_anchors::extend(source, has_editor)
-    } else {
-        source
-    }
+    source.replacen(at, &format!("{SOURCE}\n{READER}\n{at}"), 1)
 }
 
 const SOURCE: &str = r#"

@@ -491,9 +491,6 @@ fn type_uses_formatting(ty: &Type) -> bool {
         | Type::ElementRef(_)
         | Type::Anchor
         | Type::Text
-        | Type::Document
-        | Type::DocumentValue
-        | Type::DocText
         | Type::Number
         | Type::Bool
         | Type::Null

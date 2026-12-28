@@ -12,8 +12,8 @@
 //!    unauthorized `B06` store delivery rejection, transactional type-mismatch
 //!    rollback, and isolated recipient retirement via `broker_retire_actor`.
 //! 4. Explicit real headless Chromium CDP E2E verification (`#[ignore]`) against
-//!    the freshly built `actor_wasm_runtime.wasm`, `actor_wasm_runtime_core.wasm`,
-//!    and `fetch_broker_wasm.wasm` binaries covering live `B06`/`B07` relays,
+//!    the freshly built `actor_wasm_runtime.wasm` and `fetch_broker_wasm.wasm`
+//!    binaries covering live `B06`/`B07` relays,
 //!    Option B SSR per-actor hydration, `P9` replay suppression, and isolated
 //!    single-actor `HydrationMismatchError` recovery.
 
@@ -1661,27 +1661,21 @@ fn locate_wasm_runtime_dir(repo_root: &Path) -> PathBuf {
             .as_nanos()
     ));
     fs::create_dir_all(&stage).unwrap();
-    let actor_full = repo_root
+    let actor = repo_root
         .join("crates/actor-wasm-runtime/target/wasm32-wasip1/release/actor_wasm_runtime.wasm");
-    let actor_core = repo_root.join(
-        "crates/actor-wasm-runtime/target/wasm32-wasip1/release/actor_wasm_runtime_core.wasm",
-    );
     let broker = repo_root
         .join("crates/fetch-broker-wasm/target/wasm32-wasip1/release/fetch_broker_wasm.wasm");
     assert!(
-        actor_full.is_file(),
+        actor.is_file(),
         "missing built actor_wasm_runtime.wasm at {}",
-        actor_full.display()
+        actor.display()
     );
     assert!(
         broker.is_file(),
         "missing built fetch_broker_wasm.wasm at {}",
         broker.display()
     );
-    fs::copy(&actor_full, stage.join("actor_wasm_runtime.wasm")).unwrap();
-    if actor_core.is_file() {
-        fs::copy(&actor_core, stage.join("actor_wasm_runtime_core.wasm")).unwrap();
-    }
+    fs::copy(&actor, stage.join("actor_wasm_runtime.wasm")).unwrap();
     fs::copy(&broker, stage.join("fetch_broker_wasm.wasm")).unwrap();
     stage
 }
@@ -7888,7 +7882,7 @@ fn remediation_f5_exact_first_byte_replay_limits_sync_async_and_prerender() {
 }
 
 #[test]
-#[ignore = "requires real Chromium and built actor_wasm_runtime.wasm + actor_wasm_runtime_core.wasm + fetch_broker_wasm.wasm"]
+#[ignore = "requires real Chromium and built actor_wasm_runtime.wasm + fetch_broker_wasm.wasm"]
 fn real_chromium_remediation_f1_f4_slice_binding_relocation_broker_pins_and_runtime_compat() {
     let chrome = find_chromium().expect("Chromium/Chrome/Edge executable not found");
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -7979,13 +7973,13 @@ fn real_chromium_remediation_f1_f4_slice_binding_relocation_broker_pins_and_runt
         ],
     );
 
-    let core_wasm_path = runtime_dir.join("actor_wasm_runtime_core.wasm");
-    let core_wasm_bytes = fs::read(&core_wasm_path).expect("built actor_wasm_runtime_core.wasm");
+    let actor_wasm_path = runtime_dir.join("actor_wasm_runtime.wasm");
+    let actor_wasm_bytes = fs::read(&actor_wasm_path).expect("built actor_wasm_runtime.wasm");
 
     ssr_bundle.assets.insert(
         "relocated/rt/actor.wasm".to_owned(),
         ServedAsset {
-            bytes: core_wasm_bytes.clone(),
+            bytes: actor_wasm_bytes.clone(),
             mime: "application/wasm".to_owned(),
         },
     );
@@ -8020,13 +8014,6 @@ fn real_chromium_remediation_f1_f4_slice_binding_relocation_broker_pins_and_runt
         "bad/missing_iso_actor.wasm".to_owned(),
         ServedAsset {
             bytes: missing_iso_wasm.clone(),
-            mime: "application/wasm".to_owned(),
-        },
-    );
-    ssr_bundle.assets.insert(
-        "bad/core_no_doc.wasm".to_owned(),
-        ServedAsset {
-            bytes: core_wasm_bytes.clone(),
             mime: "application/wasm".to_owned(),
         },
     );
@@ -8081,34 +8068,27 @@ fn real_chromium_remediation_f1_f4_slice_binding_relocation_broker_pins_and_runt
         },
     );
 
-    let mut core_for_doc_manifest = ssr_bundle.manifest.clone();
-    let core_sha = sha256_hex_bytes(&core_wasm_bytes);
-    core_for_doc_manifest.runtime_profile = "full".to_owned();
-    core_for_doc_manifest.needs_doc_engine = true;
-    for m in core_for_doc_manifest
-        .runtime
-        .actor_modules
-        .as_mut()
-        .unwrap()
-    {
-        m.wasm = "./bad/core_no_doc.wasm".to_owned();
-        m.sha256 = core_sha.clone();
+    let mut bad_cap_manifest = ssr_bundle.manifest.clone();
+    let actor_sha = sha256_hex_bytes(&actor_wasm_bytes);
+    for m in bad_cap_manifest.runtime.actor_modules.as_mut().unwrap() {
+        m.wasm = "./bad/missing_cap.wasm".to_owned();
+        m.sha256 = actor_sha.clone();
         if let Some(rc) = m.required_capabilities.as_mut() {
-            *rc |= 8u32;
+            *rc |= 64u32;
         }
     }
-    core_for_doc_manifest.artifacts.insert(
-        "bad/core_no_doc.wasm".to_owned(),
+    bad_cap_manifest.artifacts.insert(
+        "bad/missing_cap.wasm".to_owned(),
         ArtifactDigest {
-            bytes: core_wasm_bytes.len(),
-            sha256: core_sha,
+            bytes: actor_wasm_bytes.len(),
+            sha256: actor_sha,
         },
     );
 
     for (path, mf) in [
         ("manifests/swapped.json", &swapped_manifest),
         ("manifests/missing-iso.json", &missing_iso_manifest),
-        ("manifests/core-for-doc.json", &core_for_doc_manifest),
+        ("manifests/bad-cap.json", &bad_cap_manifest),
     ] {
         let raw = serde_json::to_vec(mf).unwrap();
         ssr_bundle.assets.insert(
@@ -8265,10 +8245,10 @@ fn real_chromium_remediation_f1_f4_slice_binding_relocation_broker_pins_and_runt
                     config: missingIsoManifest,
                 });
 
-                // Case 7: Wrong core-for-doc runtime (CAP_DOC_ENGINE missing) -> rejected!
-                const coreDocManifest = await (await fetch('/manifests/core-for-doc.json')).json();
-                const c7 = await expectReject('core_for_doc_missing_cap', {
-                    config: coreDocManifest,
+                // Case 7: Unknown/unsatisfied required capability bit -> rejected!
+                const badCapManifest = await (await fetch('/manifests/bad-cap.json')).json();
+                const c7 = await expectReject('missing_required_cap', {
+                    config: badCapManifest,
                 });
 
                 return { c1, c2, c3, c4, c5, c6, c7 };

@@ -68,12 +68,6 @@ pub const fn host_adapter_effect(adapter: HostAdapter) -> AdapterEffect {
             "browser-owned prompt without application text: argument schema, actor grant",
         ),
         HostAdapter::DocumentEditor
-        | HostAdapter::EditorCommand
-        | HostAdapter::EditorState
-        | HostAdapter::DocumentReader
-        | HostAdapter::DocumentReaderV2
-        | HostAdapter::DocumentParse
-        | HostAdapter::DocumentExport
         | HostAdapter::Focus
         | HostAdapter::ScrollTo
         | HostAdapter::Shortcut

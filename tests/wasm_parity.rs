@@ -34,7 +34,6 @@ use wodget::{
     assets::bundle::AssetKind,
     check::Policy as WodgetPolicy,
     providers::host::HostAdapter,
-    values::documents::{self as doc_codec, Format as DocFormat, NoLinks, ParseOptions},
     wasm::{
         WIR_MAGIC, WIR_VERSION, WasmEmitOptions, WasmManifest, compile_wasm, compile_wasm_embed,
     },
@@ -502,11 +501,11 @@ const SERVICES_CONTROLS_STREAM_POLICY: &str = r#"{
 // ============================================================================
 
 #[test]
-fn all_29_host_adapters_compile_cleanly_through_compile_wasm_without_app_js_or_ses_js() {
+fn all_23_host_adapters_compile_cleanly_through_compile_wasm_without_app_js_or_ses_js() {
     assert_eq!(
         HostAdapter::ALL.len(),
-        29,
-        "expected exactly 29 closed HostAdapter variants"
+        23,
+        "expected exactly 23 closed HostAdapter variants after Pre-Stage 6 decoupling"
     );
 
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -781,7 +780,7 @@ app "Tile Map Parity" {
         missing.is_empty(),
         "missing HostAdapter variants in compile-wasm parity check: {missing:?}"
     );
-    assert_eq!(covered.len(), 29);
+    assert_eq!(covered.len(), 23);
 
     // Verify the services bundle contains every adapter it declares while tree-shaking unused ones.
     let svc_shell = &svc_bundle.dom_shell_mjs;
@@ -836,13 +835,11 @@ fn plan_review_and_uix_presentation_compile_wasm_with_bundled_assets_and_sha256_
         String::from_utf8_lossy(&pr_out.stderr)
     );
     let pr_manifest = assert_clean_wasm_bundle_dir("plan-review", &pr_dir);
-    assert_eq!(
-        pr_manifest
-            .host_ops
-            .get("reader")
-            .map(|h| h.adapter.as_str()),
-        Some("document_reader_v2")
+    assert!(
+        !pr_manifest.host_ops.contains_key("reader"),
+        "plan-review renders via ordinary .wodget DocumentReaderView without host reader adapter"
     );
+    assert_eq!(pr_manifest.runtime_profile, "core");
     assert_eq!(
         pr_manifest.host_ops.get("copy").map(|h| h.adapter.as_str()),
         Some("clipboard_write")
@@ -1039,14 +1036,80 @@ fn load_dir_into_static(dir: &Path, prefix: &str, out: &mut BTreeMap<String, (St
 }
 
 fn parse_markdown_wire(md: &str) -> Value {
-    let parsed = doc_codec::parse(
-        md,
-        DocFormat::Markdown,
-        ParseOptions { references: true },
-        &NoLinks,
-    )
-    .expect("parse markdown fixture");
-    serde_json::from_str(parsed.document.canonical()).expect("valid wire json")
+    let mut blocks = Vec::new();
+    let mut outline = Vec::new();
+    let mut task_items = Vec::new();
+    let mut idx = 0usize;
+    let flush_tasks = |blocks: &mut Vec<Value>, task_items: &mut Vec<Value>, idx: &mut usize| {
+        if task_items.is_empty() {
+            return;
+        }
+        *idx += 1;
+        let items = std::mem::take(task_items);
+        blocks.push(json!({
+            "id": format!("b{}", *idx),
+            "kind": "task_list",
+            "level": 0,
+            "start": 0,
+            "language": "",
+            "text": "",
+            "inlines": [],
+            "items": items,
+            "rows": []
+        }));
+    };
+    for raw_line in md.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            flush_tasks(&mut blocks, &mut task_items, &mut idx);
+            continue;
+        }
+        if let Some(rest) = line
+            .strip_prefix("- [ ] ")
+            .or_else(|| line.strip_prefix("- [x] "))
+        {
+            let checked = line.starts_with("- [x] ");
+            task_items.push(json!({
+                "id": format!("t{}", task_items.len() + 1),
+                "text": rest.trim(),
+                "checked": checked
+            }));
+            continue;
+        }
+        flush_tasks(&mut blocks, &mut task_items, &mut idx);
+        idx += 1;
+        let id = format!("b{idx}");
+        let hashes = line.bytes().take_while(|&b| b == b'#').count();
+        if (1..=6).contains(&hashes) && line.as_bytes().get(hashes) == Some(&b' ') {
+            let text = line[hashes + 1..].trim();
+            outline.push(json!({ "node": id, "level": hashes, "text": text }));
+            blocks.push(json!({
+                "id": id,
+                "kind": "heading",
+                "level": hashes,
+                "start": 0,
+                "language": "",
+                "text": text,
+                "inlines": [{ "id": format!("{id}-i1"), "kind": "text", "text": text, "marks": [], "key": "", "alt": "" }],
+                "items": [],
+                "rows": []
+            }));
+        } else {
+            blocks.push(json!({
+                "id": id,
+                "kind": "paragraph",
+                "level": 0,
+                "start": 0,
+                "language": "",
+                "text": line,
+                "inlines": [{ "id": format!("{id}-i1"), "kind": "text", "text": line, "marks": [], "key": "", "alt": "" }],
+                "items": [],
+                "rows": []
+            }));
+        }
+    }
+    flush_tasks(&mut blocks, &mut task_items, &mut idx);
+    json!({ "blocks": blocks, "outline": outline })
 }
 
 type DynamicHandler =
@@ -1337,7 +1400,7 @@ fn chromium_plan_review_wasm_parity() {
         wait_until(
             cdp,
             "document.documentElement?.dataset?.ready === 'true' && document.body?.innerText.includes('Release Plan v1') && document.body?.innerText.includes('Version 1 ready')",
-            "plan-review v1 did not load in document_reader_v2",
+            "plan-review v1 did not load in DocumentReaderView",
         )?;
 
         // Switch to Version 2!
@@ -1377,7 +1440,7 @@ fn chromium_plan_review_wasm_parity() {
 
         save_screenshot(cdp, &shot_path)?;
         println!(
-            "Screenshot: {} | Plan review running via WASM document_reader_v2",
+            "Screenshot: {} | Plan review running via WASM DocumentReaderView",
             shot_path.display()
         );
         Ok(())

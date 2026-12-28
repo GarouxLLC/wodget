@@ -203,8 +203,6 @@ pub(crate) fn admit(p: &Program, op: &Operation, b: &Binding) -> Result<Binding,
 macro_rules! services_begin { () => { r#"
 async function browserRequest(op,arg,signal,onItem,evidence,context,navigationCurrent=()=>true){
  const adapter=op.provider.adapter;
- if(['editor_command','editor_state'].includes(adapter))return editorServiceRequest(op,arg,signal,evidence);
- if(['document_parse','document_export'].includes(adapter))return documentServiceRequest(op,arg,signal,context);
  if(['clipboard_write','print_page'].includes(adapter)){
    evidence.dispatched=false;evidence.refused=false;
    if(!activationOperation(op))fail('CAP_DENIED');

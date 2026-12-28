@@ -53,36 +53,6 @@ pub(crate) fn present(nodes: &[crate::ir::Node]) -> bool {
     })
 }
 
-pub(crate) fn editor_selection(nodes: &[crate::ir::Node]) -> bool {
-    use crate::ir::{Expr, ExprKind, Node};
-    fn expression(e: &Expr) -> bool {
-        match &e.kind {
-            ExprKind::Call(name, _) => name == "selection_anchor",
-            ExprKind::If(_, yes, no) => expression(yes) || expression(no),
-            ExprKind::Let { bindings, body } => {
-                bindings.iter().any(|(_, v)| expression(v)) || expression(body)
-            }
-            _ => false,
-        }
-    }
-    nodes.iter().any(|node| match node {
-        Node::Element {
-            dynamic, children, ..
-        } => dynamic.get("anchor").is_some_and(expression) || editor_selection(children),
-        Node::Scope {
-            props, children, ..
-        } => props.values().any(expression) || editor_selection(children),
-        Node::Each { children, .. } | Node::Fragment { children, .. } => editor_selection(children),
-        Node::If { yes, no, .. } => editor_selection(yes) || editor_selection(no),
-        Node::Slot {
-            arguments,
-            fallback,
-            ..
-        } => arguments.values().any(expression) || editor_selection(fallback),
-        _ => false,
-    })
-}
-
 /// Diagnose unconditional actor-reference cycles statically. Conditional,
 /// keyed and component alias relationships receive the same check at preflight.
 pub(crate) fn validate_cycles<'a>(

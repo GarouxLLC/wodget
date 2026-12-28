@@ -23,8 +23,8 @@ const USAGE: &str = "Usage:
 build assembles the Wodget website. --compiler is a built compiler binary
 (for example target/debug/wodget); --wasm is the browser compiler,
 crates/wodget-wasm built for wasm32-wasip1; --runtime-dir optionally locates
-prebuilt actor_wasm_runtime_core.wasm, actor_wasm_runtime.wasm and
-fetch_broker_wasm.wasm (otherwise discovered under crates/*/target/wasm32-wasip1/release/).
+prebuilt actor_wasm_runtime.wasm and fetch_broker_wasm.wasm (otherwise
+discovered under crates/*/target/wasm32-wasip1/release/).
 OUTPUT_DIRECTORY must be absent, empty, or a previous output of this command,
 which is replaced.
 serve previews a built site on 127.0.0.1 only.";
@@ -247,17 +247,14 @@ fn read_wasm_module(path: &Path, label: &str, hint: &str) -> Result<Vec<u8>, Str
     Ok(bytes)
 }
 
-const RUNTIME_BUILD_HINT: &str = "  cargo build --locked --release --target wasm32-wasip1 --no-default-features --manifest-path crates/actor-wasm-runtime/Cargo.toml
-  cp crates/actor-wasm-runtime/target/wasm32-wasip1/release/actor_wasm_runtime.wasm crates/actor-wasm-runtime/target/wasm32-wasip1/release/actor_wasm_runtime_core.wasm
-  cargo build --locked --release --target wasm32-wasip1 --manifest-path crates/actor-wasm-runtime/Cargo.toml
+const RUNTIME_BUILD_HINT: &str = "  cargo build --locked --release --target wasm32-wasip1 --manifest-path crates/actor-wasm-runtime/Cargo.toml
   cargo build --locked --release --target wasm32-wasip1 --manifest-path crates/fetch-broker-wasm/Cargo.toml";
 
-/// Load the three shared WebAssembly runtime modules from `--runtime-dir` or
+/// Load the shared WebAssembly runtime modules from `--runtime-dir` or
 /// auto-discover them under `crates/*/target/wasm32-wasip1/release/`.
 fn load_runtimes(root: &Path, runtime_dir: Option<&Path>) -> Result<WasmRuntimes, String> {
-    let (core_path, full_path, broker_path) = match runtime_dir {
+    let (actor_path, broker_path) = match runtime_dir {
         Some(dir) => (
-            dir.join("actor_wasm_runtime_core.wasm"),
             dir.join("actor_wasm_runtime.wasm"),
             dir.join("fetch_broker_wasm.wasm"),
         ),
@@ -265,19 +262,13 @@ fn load_runtimes(root: &Path, runtime_dir: Option<&Path>) -> Result<WasmRuntimes
             let actor_rel = root.join("crates/actor-wasm-runtime/target/wasm32-wasip1/release");
             let broker_rel = root.join("crates/fetch-broker-wasm/target/wasm32-wasip1/release");
             (
-                actor_rel.join("actor_wasm_runtime_core.wasm"),
                 actor_rel.join("actor_wasm_runtime.wasm"),
                 broker_rel.join("fetch_broker_wasm.wasm"),
             )
         }
     };
     Ok(WasmRuntimes {
-        actor_core: read_wasm_module(
-            &core_path,
-            "actor_wasm_runtime_core.wasm",
-            RUNTIME_BUILD_HINT,
-        )?,
-        actor_full: read_wasm_module(&full_path, "actor_wasm_runtime.wasm", RUNTIME_BUILD_HINT)?,
+        actor: read_wasm_module(&actor_path, "actor_wasm_runtime.wasm", RUNTIME_BUILD_HINT)?,
         broker: read_wasm_module(&broker_path, "fetch_broker_wasm.wasm", RUNTIME_BUILD_HINT)?,
     })
 }
@@ -321,8 +312,7 @@ fn point_demo_to_shared_runtime(destination: &Path, base: &str, name: &str) -> R
             ));
         }
     }
-    let fallback_full = manifest.needs_doc_engine || manifest.runtime_profile == "full";
-    let actor_file = site::runtime_wasm_filename(&manifest.runtime.actor_wasm, fallback_full);
+    let actor_file = site::runtime_wasm_filename(&manifest.runtime.actor_wasm);
     manifest.runtime.actor_wasm = format!("{base}runtime/{actor_file}");
     manifest.runtime.broker_wasm = format!("{base}runtime/fetch_broker_wasm.wasm");
     if let Some(modules) = manifest.runtime.actor_modules.as_mut() {
@@ -333,15 +323,11 @@ fn point_demo_to_shared_runtime(destination: &Path, base: &str, name: &str) -> R
                     mod_ref.actor_name
                 ));
             }
-            let mod_file = site::runtime_wasm_filename(&mod_ref.wasm, fallback_full);
+            let mod_file = site::runtime_wasm_filename(&mod_ref.wasm);
             mod_ref.wasm = format!("{base}runtime/{mod_file}");
         }
     }
-    for local_runtime in [
-        "actor_wasm_runtime_core.wasm",
-        "actor_wasm_runtime.wasm",
-        "fetch_broker_wasm.wasm",
-    ] {
+    for local_runtime in ["actor_wasm_runtime.wasm", "fetch_broker_wasm.wasm"] {
         let local_path = destination.join(local_runtime);
         if local_path.is_file() {
             fs::remove_file(&local_path)
@@ -372,8 +358,7 @@ fn stage_runtimes(runtimes: &WasmRuntimes) -> Result<PathBuf, String> {
     let dir = std::env::temp_dir().join(format!("wodget-site-runtimes-{}", std::process::id()));
     fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     for (name, bytes) in [
-        ("actor_wasm_runtime_core.wasm", &runtimes.actor_core),
-        ("actor_wasm_runtime.wasm", &runtimes.actor_full),
+        ("actor_wasm_runtime.wasm", &runtimes.actor),
         ("fetch_broker_wasm.wasm", &runtimes.broker),
     ] {
         let target = dir.join(name);
@@ -854,15 +839,7 @@ fn build(arguments: &Arguments) -> Result<(), String> {
                 let md = fs::read_to_string(&initial_md_path)
                     .map_err(|e| format!("{}: {e}", initial_md_path.display()))?
                     .replace("\r\n", "\n");
-                let parsed = wodget::values::documents::parse(
-                    &md,
-                    wodget::values::documents::Format::Markdown,
-                    wodget::values::documents::ParseOptions { references: true },
-                    &wodget::values::documents::NoLinks,
-                )
-                .map_err(|e| format!("failed to parse {}: {e:?}", initial_md_path.display()))?;
-                let doc_json: serde_json::Value = serde_json::from_str(parsed.document.canonical())
-                    .map_err(|e| format!("invalid canonical document json: {e}"))?;
+                let doc_json = parse_initial_markdown_to_doc_record(&md);
                 let payload = serde_json::json!({
                     "document": doc_json,
                     "source": md,
@@ -895,6 +872,160 @@ fn build(arguments: &Arguments) -> Result<(), String> {
         let _ = fs::remove_dir_all(&dir);
     }
     result
+}
+
+/// Converts a demo's `initial.md` fixture into the ordinary typed `DocDocument`
+/// JSON record consumed by the Tier 2 `document_editor` host view adapter.
+fn parse_initial_markdown_to_doc_record(md: &str) -> serde_json::Value {
+    let mut blocks: Vec<serde_json::Value> = Vec::new();
+    let mut outline: Vec<serde_json::Value> = Vec::new();
+    let lines: Vec<&str> = md.lines().collect();
+    let mut i = 0usize;
+    let mut next_block = 1usize;
+
+    let make_block = |id: String,
+                      kind: &str,
+                      level: u32,
+                      text: String,
+                      items: Vec<serde_json::Value>,
+                      rows: Vec<serde_json::Value>| {
+        let inlines = if text.is_empty() {
+            Vec::new()
+        } else {
+            vec![serde_json::json!({
+                "id": format!("{id}-i1"),
+                "kind": "text",
+                "text": text,
+                "marks": [],
+                "key": "",
+                "alt": ""
+            })]
+        };
+        serde_json::json!({
+            "id": id,
+            "kind": kind,
+            "level": level,
+            "start": 1,
+            "language": "",
+            "text": text,
+            "inlines": inlines,
+            "items": items,
+            "rows": rows
+        })
+    };
+
+    while i < lines.len() {
+        let trimmed = lines[i].trim();
+        if trimmed.is_empty() {
+            i += 1;
+            continue;
+        }
+        let id = format!("b{next_block}");
+        if let Some(rest) = trimmed.strip_prefix("### ") {
+            let text = rest.trim().to_owned();
+            outline.push(serde_json::json!({ "node": id, "level": 3, "text": text }));
+            blocks.push(make_block(id, "heading", 3, text, Vec::new(), Vec::new()));
+            next_block += 1;
+            i += 1;
+        } else if let Some(rest) = trimmed.strip_prefix("## ") {
+            let text = rest.trim().to_owned();
+            outline.push(serde_json::json!({ "node": id, "level": 2, "text": text }));
+            blocks.push(make_block(id, "heading", 2, text, Vec::new(), Vec::new()));
+            next_block += 1;
+            i += 1;
+        } else if let Some(rest) = trimmed.strip_prefix("# ") {
+            let text = rest.trim().to_owned();
+            outline.push(serde_json::json!({ "node": id, "level": 1, "text": text }));
+            blocks.push(make_block(id, "heading", 1, text, Vec::new(), Vec::new()));
+            next_block += 1;
+            i += 1;
+        } else if let Some(rest) = trimmed.strip_prefix("> ") {
+            blocks.push(make_block(
+                id,
+                "blockquote",
+                0,
+                rest.trim().to_owned(),
+                Vec::new(),
+                Vec::new(),
+            ));
+            next_block += 1;
+            i += 1;
+        } else if trimmed.starts_with("- [") {
+            let mut items = Vec::new();
+            let mut idx = 1usize;
+            while i < lines.len() {
+                let t = lines[i].trim();
+                let (checked, body) = if let Some(r) = t.strip_prefix("- [x] ") {
+                    (true, r)
+                } else if let Some(r) = t.strip_prefix("- [X] ") {
+                    (true, r)
+                } else if let Some(r) = t.strip_prefix("- [ ] ") {
+                    (false, r)
+                } else {
+                    break;
+                };
+                items.push(serde_json::json!({
+                    "id": format!("{id}-li{idx}"),
+                    "text": body.trim(),
+                    "checked": checked
+                }));
+                idx += 1;
+                i += 1;
+            }
+            blocks.push(make_block(
+                id,
+                "task_list",
+                0,
+                String::new(),
+                items,
+                Vec::new(),
+            ));
+            next_block += 1;
+        } else if trimmed.starts_with("| ") && trimmed.ends_with(" |") {
+            let mut rows = Vec::new();
+            let mut row_idx = 0usize;
+            while i < lines.len() {
+                let t = lines[i].trim();
+                if !(t.starts_with('|') && t.ends_with('|')) {
+                    break;
+                }
+                let cells: Vec<String> = t
+                    .trim_matches('|')
+                    .split('|')
+                    .map(|c| c.trim().to_owned())
+                    .collect();
+                let is_sep = cells
+                    .iter()
+                    .all(|c| !c.is_empty() && c.chars().all(|ch| ch == '-' || ch == ':'));
+                if !is_sep {
+                    rows.push(serde_json::json!({
+                        "header": row_idx == 0,
+                        "cells": cells
+                    }));
+                    row_idx += 1;
+                }
+                i += 1;
+            }
+            blocks.push(make_block(id, "table", 0, String::new(), Vec::new(), rows));
+            next_block += 1;
+        } else {
+            blocks.push(make_block(
+                id,
+                "paragraph",
+                0,
+                trimmed.to_owned(),
+                Vec::new(),
+                Vec::new(),
+            ));
+            next_block += 1;
+            i += 1;
+        }
+    }
+
+    serde_json::json!({
+        "blocks": blocks,
+        "outline": outline
+    })
 }
 
 fn main() -> ExitCode {
@@ -959,7 +1090,7 @@ mod tests {
             .collect();
         bundle.write_to(&dir).unwrap();
         // Simulate local runtime copies placed by `--runtime-dir`.
-        fs::write(dir.join("actor_wasm_runtime_core.wasm"), b"\0asm").unwrap();
+        fs::write(dir.join("actor_wasm_runtime.wasm"), b"\0asm").unwrap();
         fs::write(dir.join("fetch_broker_wasm.wasm"), b"\0asm").unwrap();
 
         point_demo_to_shared_runtime(&dir, "/wodget/", "demo").unwrap();
@@ -967,7 +1098,7 @@ mod tests {
         assert!(!dir.join("app.wir").exists());
         assert!(dir.join("actor-0.wir").is_file());
         assert!(dir.join("actor-1.wir").is_file());
-        assert!(!dir.join("actor_wasm_runtime_core.wasm").exists());
+        assert!(!dir.join("actor_wasm_runtime.wasm").exists());
         assert!(!dir.join("fetch_broker_wasm.wasm").exists());
 
         let rewritten: WasmManifest =
@@ -978,7 +1109,7 @@ mod tests {
         );
         assert_eq!(
             rewritten.runtime.actor_wasm,
-            "/wodget/runtime/actor_wasm_runtime_core.wasm"
+            "/wodget/runtime/actor_wasm_runtime.wasm"
         );
         assert_eq!(
             rewritten.runtime.broker_wasm,
@@ -987,7 +1118,7 @@ mod tests {
         let modules = rewritten.runtime.actor_modules.as_ref().unwrap();
         assert_eq!(modules.len(), 2);
         for (i, m) in modules.iter().enumerate() {
-            assert_eq!(m.wasm, "/wodget/runtime/actor_wasm_runtime_core.wasm");
+            assert_eq!(m.wasm, "/wodget/runtime/actor_wasm_runtime.wasm");
             assert_eq!(m.sha256, original_digests[i]);
             assert!(site::is_valid_sha256_hex(&m.sha256));
         }

@@ -98,16 +98,6 @@ fn validate_decode_json_target(
                     span,
                 ));
             }
-            T::Document | T::DocumentValue | T::DocText => {
-                if !program.native_profile {
-                    return Err(error(
-                        "UIX_PROFILE",
-                        "document values require web-uix-1",
-                        span,
-                    ));
-                }
-                (0, 0)
-            }
             T::Asset(_) => {
                 if !program.native_profile {
                     return Err(error("UIX_PROFILE", "asset types require web-uix-1", span));
@@ -308,9 +298,6 @@ pub(crate) fn is_json_wire_type(
             T::Anchor
             | T::ElementRef(_)
             | T::Asset(_)
-            | T::Document
-            | T::DocumentValue
-            | T::DocText
             | T::Form(_)
             | T::Submission(_)
             | T::Issue(_)
@@ -3151,7 +3138,7 @@ impl<'a> Resolver<'a> {
                             return Err(error(
                                 "TYPE",
                                 format!(
-                                    "{name} requires {}; reader hosts support range_anchor(reader, Range | option<Range>) and key_anchor(reader, text | option<text>); editor hosts support selection_anchor(editor)",
+                                    "{name} requires {}; editor hosts support selection_anchor(editor)",
                                     if name == "selection_anchor" {
                                         "one element_ref<editor>"
                                     } else {
@@ -3161,89 +3148,6 @@ impl<'a> Resolver<'a> {
                                 span,
                             ));
                         }
-                        ("document_range_valid", [a, b, c])
-                            if a.ty == Type::Document && b.ty == Type::Text =>
-                        {
-                            let fields = |ty: &Type| {
-                                self.program
-                                    .records
-                                    .iter()
-                                    .find(|r| matches!(ty,Type::Record(n) if &r.name == n))
-                            };
-                            let valid = fields(&c.ty).is_some_and(|r| {
-                                let get =
-                                    |name| r.fields.iter().find(|f| f.name == name).map(|f| &f.ty);
-                                r.fields.len() == 3
-                                    && get("revision") == Some(&Type::Text)
-                                    && get("start") == get("end")
-                                    && get("start").and_then(fields).is_some_and(|p| {
-                                        p.fields.len() == 2
-                                            && p.fields
-                                                .iter()
-                                                .any(|f| f.name == "node" && f.ty == Type::Text)
-                                            && p.fields
-                                                .iter()
-                                                .any(|f| f.name == "offset" && f.ty == Type::Number)
-                                    })
-                            });
-                            if !valid {
-                                return Err(error(
-                                    "TYPE",
-                                    "document_range_valid requires a range {revision:text,start:Position,end:Position}, where Position is {node:text,offset:number}",
-                                    span,
-                                ));
-                            }
-                            Type::Bool
-                        }
-                        ("document_outline", [a]) if a.ty == Type::Document => {
-                            let inferred = match context {
-                                Some(Type::List(item)) => Some(item.as_ref()),
-                                _ => None,
-                            };
-                            let result = match source.type_arguments.as_slice() {
-                                [] => inferred,
-                                [ty] => Some(ty),
-                                _ => None,
-                            };
-                            let Some(Type::Record(name)) = result else {
-                                return Err(error(
-                                    "TYPE",
-                                    "document_outline needs a contextual list<Heading> type or explicit ::<Heading>, with {node:text, level:number, text:text}",
-                                    span,
-                                ));
-                            };
-                            let valid = self
-                                .program
-                                .records
-                                .iter()
-                                .find(|r| r.name == *name)
-                                .is_some_and(|r| {
-                                    r.fields.len() == 3
-                                        && [
-                                            ("node", Type::Text),
-                                            ("level", Type::Number),
-                                            ("text", Type::Text),
-                                        ]
-                                        .iter()
-                                        .all(
-                                            |(name, ty)| {
-                                                r.fields
-                                                    .iter()
-                                                    .any(|f| f.name == *name && f.ty == *ty)
-                                            },
-                                        )
-                                });
-                            if !valid {
-                                return Err(error(
-                                    "TYPE",
-                                    "document_outline result record must have exactly node:text, level:number and text:text",
-                                    span,
-                                ));
-                            }
-                            Type::List(Box::new(Type::Record(name.clone())))
-                        }
-                        ("document_value", [a]) if a.ty == Type::Document => Type::DocumentValue,
-                        ("document_snapshot", [a]) if a.ty == Type::DocumentValue => Type::Document,
                         ("contains", [a, b])
                             if crate::values::text_type(self.program, &a.ty)
                                 && crate::values::text_type(self.program, &b.ty) =>
@@ -3435,7 +3339,7 @@ impl<'a> Resolver<'a> {
                 };
                 if value.ty != expected
                     && !(matches!(&source.kind, A::Length(_))
-                        && (matches!(value.ty, Type::List(_) | Type::DocText)
+                        && (matches!(value.ty, Type::List(_))
                             || crate::values::text_type(self.program, &value.ty)))
                 {
                     return Err(error(
@@ -3473,13 +3377,7 @@ impl<'a> Resolver<'a> {
                         if (left.ty == right.ty
                             && matches!(
                                 left.ty,
-                                Type::Text
-                                    | Type::Number
-                                    | Type::Bool
-                                    | Type::Null
-                                    | Type::Document
-                                    | Type::DocumentValue
-                                    | Type::DocText
+                                Type::Text | Type::Number | Type::Bool | Type::Null
                             ))
                             || (left.ty == Type::Null && matches!(right.ty, Type::Option(_)))
                             || (right.ty == Type::Null && matches!(left.ty, Type::Option(_))) =>
@@ -5036,11 +4934,17 @@ mod conversion_tests {
                 Profile::Legacy,
                 "TYPE",
             ),
-            // decode_json::<document> rejected (non-Wire)
+            // decode_json::<element_ref<element>> rejected (non-Wire)
             (
-                r#"app "E5" { layout workspace; type J = json; actor main { state j: J = "{}"; derive y: option<document> = decode_json::<document>(j); view { <p>x</p> } } }"#,
+                r#"app "E5" { layout workspace; type J = json; actor main { state j: J = "{}"; derive y: option<element_ref<element>> = decode_json::<element_ref<element>>(j); view { <p>x</p> } } }"#,
                 Profile::Uix1,
                 "TYPE",
+            ),
+            // retired built-in `document` type rejected with UNKNOWN_TYPE
+            (
+                r#"app "E5b" { layout workspace; type J = json; actor main { state j: J = "{}"; derive y: option<document> = decode_json::<document>(j); view { <p>x</p> } } }"#,
+                Profile::Uix1,
+                "UNKNOWN_TYPE",
             ),
             // Date::from_instant in web-legacy rejected
             (

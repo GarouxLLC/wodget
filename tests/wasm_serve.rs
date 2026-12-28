@@ -215,12 +215,12 @@ fn build_synthetic_runtime_wasm(
     wasm
 }
 
-fn synthetic_actor_runtime_wasm(doc_engine: bool, tag: &[u8]) -> Vec<u8> {
+fn synthetic_actor_runtime_wasm(tag: &[u8]) -> Vec<u8> {
     const P0: &[u8] = &[];
     const P1: &[u8] = &[0x7F];
     const P2: &[u8] = &[0x7F, 0x7F];
     const R1: &[u8] = &[0x7F];
-    let caps = 1 | 2 | 4 | 16 | if doc_engine { 8 } else { 0 };
+    let caps = 1 | 2 | 4 | 16;
     let exports: &[(&str, &[u8], &[u8], i32)] = &[
         ("actor_abi_version", P0, R1, 1),
         ("actor_capabilities_flags", P0, R1, caps),
@@ -246,7 +246,6 @@ fn synthetic_actor_runtime_wasm(doc_engine: bool, tag: &[u8]) -> Vec<u8> {
         ("actor_deliver_invalidation", P1, R1, 0),
         ("actor_cancel", P1, R1, 0),
         ("actor_stream_complete", P1, R1, 0),
-        ("actor_doc_call", P1, R1, 0),
         ("actor_dispose", P0, R1, 0),
     ];
     build_synthetic_runtime_wasm(exports, tag)
@@ -318,22 +317,12 @@ fn standalone_wasm_bundle_serves_all_artifacts_wasm_runtimes_and_bundled_assets(
     let runtime_dir = unique_temp_dir("runtimes");
     let bundle_dir = unique_temp_dir("standalone");
 
-    let actor_core_wasm = synthetic_actor_runtime_wasm(false, b"actor_core");
-    let actor_full_wasm = synthetic_actor_runtime_wasm(true, b"actor_full");
+    let actor_wasm = synthetic_actor_runtime_wasm(b"actor_unified");
     let broker_wasm = synthetic_broker_runtime_wasm(b"fetch_broker");
     let gateway_cap_wasm = synthetic_wasm_module(b"gateway_cap");
     let versioned_cap_wasm = synthetic_wasm_module(b"cap_v1_0");
 
-    fs::write(
-        runtime_dir.join("actor_wasm_runtime_core.wasm"),
-        &actor_core_wasm,
-    )
-    .unwrap();
-    fs::write(
-        runtime_dir.join("actor_wasm_runtime.wasm"),
-        &actor_full_wasm,
-    )
-    .unwrap();
+    fs::write(runtime_dir.join("actor_wasm_runtime.wasm"), &actor_wasm).unwrap();
     fs::write(runtime_dir.join("fetch_broker_wasm.wasm"), &broker_wasm).unwrap();
 
     // Compile a real multi-file Wodget app with bundled font + image assets.
@@ -354,8 +343,7 @@ fn standalone_wasm_bundle_serves_all_artifacts_wasm_runtimes_and_bundled_assets(
         .expect("compile_wasm_linked should succeed");
     bundle.write_to(&bundle_dir).unwrap();
 
-    // Also place full actor runtime + capability .wasm modules at bundle root.
-    fs::write(bundle_dir.join("actor_wasm_runtime.wasm"), &actor_full_wasm).unwrap();
+    // Also place capability .wasm modules at bundle root.
     fs::write(
         bundle_dir.join("gateway_capability_wasm.wasm"),
         &gateway_cap_wasm,
@@ -491,8 +479,7 @@ fn standalone_wasm_bundle_serves_all_artifacts_wasm_runtimes_and_bundled_assets(
 
     // 6. Root runtime & capability .wasm files
     for (path, expected) in [
-        ("/actor_wasm_runtime_core.wasm", &actor_core_wasm),
-        ("/actor_wasm_runtime.wasm", &actor_full_wasm),
+        ("/actor_wasm_runtime.wasm", &actor_wasm),
         ("/fetch_broker_wasm.wasm", &broker_wasm),
         ("/gateway_capability_wasm.wasm", &gateway_cap_wasm),
         ("/cap-v1.0.wasm", &versioned_cap_wasm),
@@ -622,13 +609,9 @@ fn standalone_wasm_bundle_without_fonts_enforces_font_src_none_and_supports_base
     let runtime_dir = unique_temp_dir("base-runtimes");
     let bundle_dir = unique_temp_dir("base-bundle");
 
-    let actor_core_wasm = synthetic_actor_runtime_wasm(false, b"nav_actor_core");
+    let actor_wasm = synthetic_actor_runtime_wasm(b"nav_actor_unified");
     let broker_wasm = synthetic_broker_runtime_wasm(b"nav_broker");
-    fs::write(
-        runtime_dir.join("actor_wasm_runtime_core.wasm"),
-        &actor_core_wasm,
-    )
-    .unwrap();
+    fs::write(runtime_dir.join("actor_wasm_runtime.wasm"), &actor_wasm).unwrap();
     fs::write(runtime_dir.join("fetch_broker_wasm.wasm"), &broker_wasm).unwrap();
 
     let options = WasmEmitOptions {
@@ -686,10 +669,7 @@ fn standalone_wasm_bundle_without_fonts_enforces_font_src_none_and_supports_base
             "application/json; charset=utf-8",
         ),
         ("/apps/demo/actor-0.wir", "application/octet-stream"),
-        (
-            "/apps/demo/actor_wasm_runtime_core.wasm",
-            "application/wasm",
-        ),
+        ("/apps/demo/actor_wasm_runtime.wasm", "application/wasm"),
         ("/apps/demo/fetch_broker_wasm.wasm", "application/wasm"),
     ] {
         let (headers, body) = http_request(port, "GET", path);
@@ -1301,15 +1281,9 @@ fn f3_live_http_barrier_rebuilds_preserve_in_flight_generations_and_update_fresh
     let runtime_dir = unique_temp_dir("f3-barrier-rt");
     let bundle_dir = unique_temp_dir("f3-barrier-bundle");
 
-    let actor_core_v1 = synthetic_actor_runtime_wasm(false, b"f3_actor_core_v1");
-    let actor_full_v1 = synthetic_actor_runtime_wasm(true, b"f3_actor_full_v1");
+    let actor_v1 = synthetic_actor_runtime_wasm(b"f3_actor_v1");
     let broker_v1 = synthetic_broker_runtime_wasm(b"f3_broker_v1");
-    fs::write(
-        runtime_dir.join("actor_wasm_runtime_core.wasm"),
-        &actor_core_v1,
-    )
-    .unwrap();
-    fs::write(runtime_dir.join("actor_wasm_runtime.wasm"), &actor_full_v1).unwrap();
+    fs::write(runtime_dir.join("actor_wasm_runtime.wasm"), &actor_v1).unwrap();
     fs::write(runtime_dir.join("fetch_broker_wasm.wasm"), &broker_v1).unwrap();
 
     let two_actor_policy = Policy::from_json(
@@ -1401,12 +1375,12 @@ app "F3BarrierTwoActor" {
     )
     .unwrap();
 
-    // Gen 4: Navigation routes at base "/apps/nav/" with updated core runtime bytes.
+    // Gen 4: Navigation routes at base "/apps/nav/" with updated runtime bytes.
     let runtime_dir_v2 = unique_temp_dir("f3-barrier-rt-v2");
-    let actor_core_v2 = synthetic_actor_runtime_wasm(false, b"f3_actor_core_v2_changed");
+    let actor_core_v2 = synthetic_actor_runtime_wasm(b"f3_actor_v2_changed");
     let broker_v2 = synthetic_broker_runtime_wasm(b"f3_broker_v2_changed");
     fs::write(
-        runtime_dir_v2.join("actor_wasm_runtime_core.wasm"),
+        runtime_dir_v2.join("actor_wasm_runtime.wasm"),
         &actor_core_v2,
     )
     .unwrap();
@@ -1520,7 +1494,7 @@ app "F3BarrierTwoActor" {
         ("app.css", "text/css; charset=utf-8"),
         ("actor-0.wir", "application/octet-stream"),
         ("actor-1.wir", "application/octet-stream"),
-        ("actor_wasm_runtime_core.wasm", "application/wasm"),
+        ("actor_wasm_runtime.wasm", "application/wasm"),
         ("fetch_broker_wasm.wasm", "application/wasm"),
     ] {
         let req_path = format!("{gen1_prefix}/{rel}");
@@ -1589,7 +1563,7 @@ app "F3BarrierTwoActor" {
     let (rt4_h, rt4_b) = http_request(
         port,
         "GET",
-        &format!("/apps/nav/_wodget_gen/{g4_id}/actor_wasm_runtime_core.wasm"),
+        &format!("/apps/nav/_wodget_gen/{g4_id}/actor_wasm_runtime.wasm"),
     );
     assert!(rt4_h.starts_with("HTTP/1.1 200 OK\r\n"), "{rt4_h}");
     assert_eq!(rt4_b, actor_core_v2);
@@ -1698,13 +1672,9 @@ fn finding2_in_flight_navigation_survives_six_publishes_with_external_runtime_an
     .unwrap();
 
     // Provision EXTERNAL (non-packaged) runtime files in `bundle_dir` before publishing Gen 0.
-    let ext_actor_v0 = synthetic_actor_runtime_wasm(false, b"f2_ext_actor_v0");
+    let ext_actor_v0 = synthetic_actor_runtime_wasm(b"f2_ext_actor_v0");
     let ext_broker_v0 = synthetic_broker_runtime_wasm(b"f2_ext_broker_v0");
-    fs::write(
-        bundle_dir.join("actor_wasm_runtime_core.wasm"),
-        &ext_actor_v0,
-    )
-    .unwrap();
+    fs::write(bundle_dir.join("actor_wasm_runtime.wasm"), &ext_actor_v0).unwrap();
     fs::write(bundle_dir.join("fetch_broker_wasm.wasm"), &ext_broker_v0).unwrap();
 
     let gen0 = compile_wasm(
@@ -1718,13 +1688,13 @@ fn finding2_in_flight_navigation_survives_six_publishes_with_external_runtime_an
 
     // Pre-compile all 6 subsequent generations BEFORE opening the short-TTL pin lease so
     // the 6 publishes between HTTP barriers run purely as disk publishes (~30ms << 1500ms TTL).
-    let ext_actor_v6 = synthetic_actor_runtime_wasm(false, b"f2_ext_actor_v6_mutated");
+    let ext_actor_v6 = synthetic_actor_runtime_wasm(b"f2_ext_actor_v6_mutated");
     let mut precompiled_publishes = Vec::new();
     for i in 1..=6 {
         let ext_bytes = if i == 6 {
             ext_actor_v6.clone()
         } else {
-            synthetic_actor_runtime_wasm(false, format!("f2_ext_actor_v{i}").as_bytes())
+            synthetic_actor_runtime_wasm(format!("f2_ext_actor_v{i}").as_bytes())
         };
         let b = compile_wasm(
             &format!(
@@ -1765,7 +1735,7 @@ fn finding2_in_flight_navigation_survives_six_publishes_with_external_runtime_an
         // Publish 6 MORE distinct generations (>4!) switching modes, actor counts, bases,
         // and mutating the external runtime `.wasm` bytes on disk!
         for (ext_bytes, b) in precompiled_publishes {
-            fs::write(w_dir.join("actor_wasm_runtime_core.wasm"), &ext_bytes).unwrap();
+            fs::write(w_dir.join("actor_wasm_runtime.wasm"), &ext_bytes).unwrap();
             b.write_to_with_outcome(&w_dir).unwrap();
         }
         b2.wait();
@@ -1792,7 +1762,7 @@ fn finding2_in_flight_navigation_survives_six_publishes_with_external_runtime_an
         port,
         "GET",
         &format!(
-            "/_wodget_gen/{}/actor_wasm_runtime_core.wasm",
+            "/_wodget_gen/{}/actor_wasm_runtime.wasm",
             g0_out.generation_id
         ),
     );
@@ -1811,11 +1781,7 @@ fn finding2_in_flight_navigation_survives_six_publishes_with_external_runtime_an
     let html6 = String::from_utf8(body6).unwrap();
     let m6_href = extract_html_attr(&html6, "data-wodget-manifest").unwrap();
     let g6_prefix = m6_href.strip_suffix("/manifest.json").unwrap();
-    let (rt6_h, rt6_b) = http_request(
-        port,
-        "GET",
-        &format!("{g6_prefix}/actor_wasm_runtime_core.wasm"),
-    );
+    let (rt6_h, rt6_b) = http_request(port, "GET", &format!("{g6_prefix}/actor_wasm_runtime.wasm"));
     assert!(rt6_h.starts_with("HTTP/1.1 200 OK\r\n"), "{rt6_h}");
     assert_eq!(rt6_b, ext_actor_v6);
 

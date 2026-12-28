@@ -4,14 +4,14 @@ use actor_wasm_runtime::{
     actor_dispose, actor_input_ptr, actor_load_program, actor_load_program_for_actor, actor_mount,
     actor_mount_ssr, actor_output_len, actor_output_ptr, actor_set_isolated_actor,
     ir_bin::{
-        ABI_VERSION, Action, Actor, BinaryOp, CAP_DOC_ENGINE, CAP_HYDRATE, CAP_ISOLATED_BIND,
-        CAP_NEEDS_WIR, CAP_SSR_HTML, CONC_DROP, DataStore, EFFECT_RELAY_INVALIDATE,
-        EFFECT_RELAY_STORE, EFFECT_RELAY_STORE_TX, ERR_BAD_INPUT_LEN, ERR_INVALID_TAG,
-        ERR_JSON_PARSE, ERR_LIMIT_EXCEEDED, ERR_RUNTIME, ERR_TRAILING_BYTES, ERR_TRUNCATED,
-        ERR_UNINITIALIZED, EffectIntent, EventBinding, EventInput, EventPayload, Expr, Function,
-        InvalidationInput, LIFE_ACTOR, MAX_STR_BYTES, MAX_VEC_LEN, Node, OP_MUTATION, OP_QUERY,
-        OperationSpec, PatchOp, Program, Resource, SsrChunk, SsrContext, Stmt, StoreUpdateInput,
-        StoreUpdateRef, StyleParam, TelemetryStats, TypeSpec, ZoneTable, ZoneTransition,
+        ABI_VERSION, Action, Actor, BinaryOp, CAP_HYDRATE, CAP_ISOLATED_BIND, CAP_NEEDS_WIR,
+        CAP_SSR_HTML, CONC_DROP, DataStore, EFFECT_RELAY_INVALIDATE, EFFECT_RELAY_STORE,
+        EFFECT_RELAY_STORE_TX, ERR_BAD_INPUT_LEN, ERR_INVALID_TAG, ERR_JSON_PARSE,
+        ERR_LIMIT_EXCEEDED, ERR_RUNTIME, ERR_TRAILING_BYTES, ERR_TRUNCATED, ERR_UNINITIALIZED,
+        EffectIntent, EventBinding, EventInput, EventPayload, Expr, Function, InvalidationInput,
+        LIFE_ACTOR, MAX_STR_BYTES, MAX_VEC_LEN, Node, OP_MUTATION, OP_QUERY, OperationSpec,
+        PatchOp, Program, Resource, SsrChunk, SsrContext, Stmt, StoreUpdateInput, StoreUpdateRef,
+        StyleParam, TelemetryStats, TypeSpec, ZoneTable, ZoneTransition,
         decode_deliver_invalidation, decode_deliver_store_update,
         decode_deliver_store_update_batch, decode_deliver_store_update_batch_with_profile,
         decode_program, decode_response_frame, decode_response_frame_with_profile,
@@ -1320,19 +1320,6 @@ fn stage4_review_remediations_schema_validation_relay_seq_write_only_and_doc_act
         stale_frame.patches.is_empty(),
         "stale relay_seq must not overwrite newer store state"
     );
-
-    // 3. Isolated doc_call_from_input rejects mismatched actor_idx fail-closed.
-    #[cfg(feature = "doc-engine")]
-    {
-        let wrong_actor_doc =
-            br#"{"op":"document_parse","actor_idx":0,"source":"Hello","format":"markdown"}"#;
-        let dl = rt.set_input_bytes(wrong_actor_doc).unwrap();
-        assert_eq!(rt.doc_call_from_input(dl), ERR_INVALID_TAG);
-        let right_actor_doc =
-            br#"{"op":"document_parse","actor_idx":1,"source":"Hello","format":"markdown"}"#;
-        let dl = rt.set_input_bytes(right_actor_doc).unwrap();
-        assert_eq!(rt.doc_call_from_input(dl), 0);
-    }
 }
 
 fn build_batch_reader_program(value_profile: ValueProfile) -> Program {
@@ -3187,15 +3174,7 @@ fn c_abi_actor_bind_isolated_actor_works_and_fails_closed() {
 
     // Uninitialized -> ERR_UNINITIALIZED
     assert_eq!(actor_abi_version(), ABI_VERSION);
-    let expected_caps = CAP_NEEDS_WIR
-        | CAP_SSR_HTML
-        | CAP_HYDRATE
-        | CAP_ISOLATED_BIND
-        | if cfg!(feature = "doc-engine") {
-            CAP_DOC_ENGINE
-        } else {
-            0
-        };
+    let expected_caps = CAP_NEEDS_WIR | CAP_SSR_HTML | CAP_HYDRATE | CAP_ISOLATED_BIND;
     assert_eq!(actor_capabilities_flags(), expected_caps);
     assert_eq!(actor_dispose(), 0);
     let nlen = write_input(b"reader");

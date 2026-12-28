@@ -39,8 +39,6 @@ pub enum Transport {
 pub(crate) enum InputPort {
     Portable,
     ActorLocal,
-    /// Registered owned views may resolve bundled images, never arbitrary URLs.
-    BundledView,
     /// Closed editor input/output values remain in their owning actor.
     EditorView,
 }

@@ -509,10 +509,7 @@ impl Parser {
                 Type::ElementRef(kind)
             }
             "text" => Type::Text,
-            "document" => Type::Document,
-            "document_value" => Type::DocumentValue,
             "anchor" => Type::Anchor,
-            "doc_text" => Type::DocText,
             "number" => Type::Number,
             "bool" => Type::Bool,
             "list" | "option" | "patch" | "outcome" | "form" | "submission" | "issue"
@@ -1118,7 +1115,7 @@ impl Parser {
                             self.take();
                             let adapter = self.ident()?;
                             let adapter = SourceHostAdapter::parse(&adapter).ok_or_else(|| {
-                                Diagnostic::new("HOST_DECLARATION", "unknown source-owned browser adapter; supported services are document_reader, document_editor, editor_command, editor_state, document_parse, document_export, scroll_to, focus, relative_clock, shortcut, visibility, external_open, history_watch, history_push, history_replace, navigation_guard, preference_read, preference_write, timer_once and timer_countdown; use a selected PN operation for identity/logout", span.line, span.column).at_span(span)
+                                Diagnostic::new("HOST_DECLARATION", "unknown source-owned browser adapter; supported services are scroll_to, focus, relative_clock, shortcut, visibility, external_open, history_watch, history_push, history_replace, navigation_guard, preference_read, preference_write, timer_once and timer_countdown; use a policy-bound host view or selected PN operation for document/editor/identity capabilities", span.line, span.column).at_span(span)
                             })?;
                             if self.peek() == &Kind::Ident("accepts".into()) {
                                 if self.migration.is_none() {

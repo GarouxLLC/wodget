@@ -169,13 +169,7 @@ fn stage_wasm_runtime_dir() -> PathBuf {
     STAGED
         .get_or_init(|| {
             let dir = unique_temp_dir("validated-rt");
-            let actor_core = build_canonical_wasm_artifact(
-                "crates/actor-wasm-runtime",
-                "actor_wasm_runtime.wasm",
-                "crates/actor-wasm-runtime/target/core-variant",
-                &["--no-default-features"],
-            );
-            let actor_full = build_canonical_wasm_artifact(
+            let actor = build_canonical_wasm_artifact(
                 "crates/actor-wasm-runtime",
                 "actor_wasm_runtime.wasm",
                 "crates/actor-wasm-runtime/target",
@@ -188,40 +182,24 @@ fn stage_wasm_runtime_dir() -> PathBuf {
                 &[],
             );
 
-            // Verify declared memory pages, exported ABI symbols, and core-vs-full
-            // feature distinction match canonical production builds.
-            let (core_pages, core_exports) = inspect_wasm_binary(&actor_core);
+            // Verify declared memory pages and exported ABI symbols match
+            // canonical production builds (zero doc-engine exports).
+            let (actor_pages, actor_exports) = inspect_wasm_binary(&actor);
             assert!(
-                matches!(core_pages, Some(p) if p <= 4),
-                "actor core declared memory pages unexpected (expected <=4, got {core_pages:?}); crate-local -zstack-size=131072 may not have applied"
+                matches!(actor_pages, Some(p) if p <= 4),
+                "actor declared memory pages unexpected (expected <=4, got {actor_pages:?}); crate-local -zstack-size=131072 may not have applied"
             );
             assert!(
-                core_exports.iter().any(|e| e == "actor_bind_isolated_actor")
-                    && core_exports.iter().any(|e| e == "actor_hydrate")
-                    && core_exports.iter().any(|e| e == "actor_capabilities_flags")
-                    && core_exports.iter().any(|e| e == "actor_deliver_store_update_batch")
-                    && core_exports.iter().any(|e| e == "actor_dispose"),
-                "actor core missing required isolated/hydration ABI exports"
-            );
-
-            let (full_pages, full_exports) = inspect_wasm_binary(&actor_full);
-            assert!(
-                matches!(full_pages, Some(p) if p <= 4),
-                "actor full declared memory pages unexpected (expected <=4, got {full_pages:?})"
+                actor_exports.iter().any(|e| e == "actor_bind_isolated_actor")
+                    && actor_exports.iter().any(|e| e == "actor_hydrate")
+                    && actor_exports.iter().any(|e| e == "actor_capabilities_flags")
+                    && actor_exports.iter().any(|e| e == "actor_deliver_store_update_batch")
+                    && actor_exports.iter().any(|e| e == "actor_dispose"),
+                "actor missing required isolated/hydration ABI exports"
             );
             assert!(
-                full_exports.iter().any(|e| e == "actor_bind_isolated_actor")
-                    && full_exports.iter().any(|e| e == "actor_hydrate")
-                    && full_exports.iter().any(|e| e == "actor_capabilities_flags")
-                    && full_exports.iter().any(|e| e == "actor_deliver_store_update_batch")
-                    && full_exports.iter().any(|e| e == "actor_dispose"),
-                "actor full missing required isolated/hydration ABI exports"
-            );
-            assert!(
-                actor_core.len() < actor_full.len(),
-                "expected core actor runtime (--no-default-features, {} bytes) to be smaller than full doc-engine runtime ({} bytes)",
-                actor_core.len(),
-                actor_full.len()
+                !actor_exports.iter().any(|e| e == "actor_doc_call"),
+                "unified actor runtime must not export retired actor_doc_call"
             );
 
             let (broker_pages, broker_exports) = inspect_wasm_binary(&broker);
@@ -236,10 +214,8 @@ fn stage_wasm_runtime_dir() -> PathBuf {
                 "fetch broker missing isolated relay exports"
             );
 
-            fs::write(dir.join("actor_wasm_runtime.wasm"), &actor_full)
+            fs::write(dir.join("actor_wasm_runtime.wasm"), &actor)
                 .expect("stage actor_wasm_runtime.wasm");
-            fs::write(dir.join("actor_wasm_runtime_core.wasm"), &actor_core)
-                .expect("stage actor_wasm_runtime_core.wasm");
             fs::write(dir.join("fetch_broker_wasm.wasm"), &broker)
                 .expect("stage fetch_broker_wasm.wasm");
             dir

@@ -21,9 +21,6 @@ pub(crate) fn type_name(ty: &Type, names: &BTreeMap<String, String>) -> String {
         Type::Record(name) => preferred(name, names),
         Type::Text => "text".into(),
         Type::Anchor => "anchor".into(),
-        Type::Document => "document".into(),
-        Type::DocumentValue => "document_value".into(),
-        Type::DocText => "doc_text".into(),
         Type::Number => "number".into(),
         Type::Bool => "bool".into(),
         Type::ElementRef(kind) => format!(

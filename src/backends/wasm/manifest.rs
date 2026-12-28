@@ -32,7 +32,7 @@ use fetch_boundary_checked::{
     effect_plan::{Effect, Grant, Policy as BrokerPolicy, Verdict, check_plan},
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Schema version for `manifest.json` emitted by the first-class WASM backend.
 pub const MANIFEST_SCHEMA_VERSION: u32 = 1;
@@ -42,7 +42,6 @@ pub const MANIFEST_SCHEMA_VERSION: u32 = 1;
 pub const ACTOR_CAP_NEEDS_WIR: u32 = 1 << 0;
 pub const ACTOR_CAP_SSR_HTML: u32 = 1 << 1;
 pub const ACTOR_CAP_HYDRATE: u32 = 1 << 2;
-pub const ACTOR_CAP_DOC_ENGINE: u32 = 1 << 3;
 pub const ACTOR_CAP_ISOLATED_BIND: u32 = 1 << 4;
 
 /// Computes the exact runtime capability bitmask required for an actor or
@@ -51,7 +50,6 @@ pub const ACTOR_CAP_ISOLATED_BIND: u32 = 1 << 4;
 pub const fn compute_required_capabilities(
     needs_wir: bool,
     enable_ssr: bool,
-    needs_doc_engine: bool,
     per_actor_isolation: bool,
 ) -> u32 {
     let mut caps = 0u32;
@@ -60,9 +58,6 @@ pub const fn compute_required_capabilities(
     }
     if enable_ssr {
         caps |= ACTOR_CAP_HYDRATE;
-    }
-    if needs_doc_engine {
-        caps |= ACTOR_CAP_DOC_ENGINE;
     }
     if per_actor_isolation {
         caps |= ACTOR_CAP_ISOLATED_BIND;
@@ -120,16 +115,6 @@ const RELAY_STORE_READ_WIRE_BYTES: usize = 8;
 const RELAY_INVALIDATION_WIRE_BYTES: usize = 21;
 /// Exact wire byte size of one `RelayFlowEdge` (`1 * u8 + 4 * u32`).
 const RELAY_FLOW_EDGE_WIRE_BYTES: usize = 17;
-
-const DOC_ENGINE_HOST_ADAPTERS: &[&str] = &[
-    "document_editor",
-    "editor_command",
-    "editor_state",
-    "document_reader",
-    "document_reader_v2",
-    "document_parse",
-    "document_export",
-];
 
 /// Store-write grant matching `actor_broker_checked::relay::StoreWriteGrant` (`AI-05`/`AI-06`).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -528,35 +513,27 @@ pub struct RuntimeCatalogEntry {
 
 /// Versioned runtime identity catalog used to resolve and pin externally hosted
 /// WASM runtimes without filesystem access (`runtime_dir: None`).
+///
+/// One unified core `actor_wasm_runtime.wasm` serves all actors.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimeCatalog {
     pub schema_version: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub actor_core: Option<RuntimeCatalogEntry>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub actor_full: Option<RuntimeCatalogEntry>,
+    pub actor: Option<RuntimeCatalogEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub broker: Option<RuntimeCatalogEntry>,
 }
 
 impl RuntimeCatalog {
-    /// Built-in release WASM runtime identities matching the workspace
-    /// `actor_wasm_runtime_core.wasm`, `actor_wasm_runtime.wasm`, and
-    /// `fetch_broker_wasm.wasm` binaries.
+    /// Built-in release WASM runtime identities matching the unified
+    /// `actor_wasm_runtime.wasm` and `fetch_broker_wasm.wasm` binaries.
     pub fn builtin() -> Self {
         Self {
             schema_version: RUNTIME_CATALOG_SCHEMA_VERSION,
-            actor_core: Some(RuntimeCatalogEntry {
-                filename: "actor_wasm_runtime_core.wasm".to_owned(),
-                bytes: 669_736,
-                sha256: "ef4e6929c82d95202fa6a2bfbe6d34ef95e7cf1810cfbffeb13ef7ea74ee70e6"
-                    .to_owned(),
-                abi_version: RUNTIME_ABI_VERSION,
-            }),
-            actor_full: Some(RuntimeCatalogEntry {
+            actor: Some(RuntimeCatalogEntry {
                 filename: "actor_wasm_runtime.wasm".to_owned(),
-                bytes: 906_054,
-                sha256: "9256553f22e2d31e180a66344703a4334de85e5b5dc8741479f1a7e58d069eae"
+                bytes: 665_697,
+                sha256: "dc7ab6fe3441ee85f86dc752cd0dcd191f09b911611c9e6eb18fb20af0ac5629"
                     .to_owned(),
                 abi_version: RUNTIME_ABI_VERSION,
             }),
@@ -591,7 +568,6 @@ pub struct WasmManifest {
     pub value_profile: super::ValueProfile,
     pub wir_version: u32,
     pub runtime_profile: String,
-    pub needs_doc_engine: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub required_capabilities: Option<u32>,
     pub dom_shell_features: DomShellFeatures,
@@ -3850,651 +3826,6 @@ pub fn verify_relay_ai06_coverage(relays: &RelayManifest) -> Result<(), Diagnost
     Ok(())
 }
 
-const DOC_ENGINE_BUILTINS: &[&str] = &["document_outline", "document_range_valid"];
-
-/// Pre-indexed declaration and transitive-function facts for classifying
-/// whether actors require the full in-WASM document engine
-/// (`actor_wasm_runtime.wasm`).
-///
-/// Built once per `(Checked, DerivedBroker)` program in linear time over global
-/// operations, host-op bindings, and pure helper functions, then reused across
-/// every actor so classification avoids repeated scans of
-/// `checked.program.operations`, `derived.host_ops`, and `checked.ir.functions`.
-pub struct DocEngineIndex<'a> {
-    doc_engine_host_ops: HashSet<&'a str>,
-    doc_engine_ops: HashSet<&'a str>,
-    doc_engine_functions: HashSet<&'a str>,
-    #[cfg(test)]
-    build_declaration_scans: usize,
-    #[cfg(test)]
-    query_lookups: std::cell::Cell<usize>,
-}
-
-fn collect_fn_doc_edges<'a>(
-    expr: &'a crate::ir::Expr,
-    fn_idx_by_name: &HashMap<&'a str, usize>,
-    caller_idx: usize,
-    direct_doc: &mut bool,
-    reverse_callers: &mut [Vec<usize>],
-) {
-    match &expr.kind {
-        crate::ir::ExprKind::Call(name, args) => {
-            if DOC_ENGINE_BUILTINS.contains(&name.as_str()) {
-                *direct_doc = true;
-            }
-            for arg in args {
-                collect_fn_doc_edges(arg, fn_idx_by_name, caller_idx, direct_doc, reverse_callers);
-            }
-        }
-        crate::ir::ExprKind::UserCall { name, arguments } => {
-            if let Some(&callee_idx) = fn_idx_by_name.get(name.as_str()) {
-                reverse_callers[callee_idx].push(caller_idx);
-            }
-            for arg in arguments {
-                collect_fn_doc_edges(arg, fn_idx_by_name, caller_idx, direct_doc, reverse_callers);
-            }
-        }
-        crate::ir::ExprKind::Binary(_, l, r) => {
-            collect_fn_doc_edges(l, fn_idx_by_name, caller_idx, direct_doc, reverse_callers);
-            collect_fn_doc_edges(r, fn_idx_by_name, caller_idx, direct_doc, reverse_callers);
-        }
-        crate::ir::ExprKind::Unary(_, a)
-        | crate::ir::ExprKind::Length(a)
-        | crate::ir::ExprKind::Field(a, _) => {
-            collect_fn_doc_edges(a, fn_idx_by_name, caller_idx, direct_doc, reverse_callers);
-        }
-        crate::ir::ExprKind::If(c, y, n) => {
-            collect_fn_doc_edges(c, fn_idx_by_name, caller_idx, direct_doc, reverse_callers);
-            collect_fn_doc_edges(y, fn_idx_by_name, caller_idx, direct_doc, reverse_callers);
-            collect_fn_doc_edges(n, fn_idx_by_name, caller_idx, direct_doc, reverse_callers);
-        }
-        crate::ir::ExprKind::Record(fields) => {
-            for (_, v) in fields {
-                collect_fn_doc_edges(v, fn_idx_by_name, caller_idx, direct_doc, reverse_callers);
-            }
-        }
-        crate::ir::ExprKind::List(items) => {
-            for v in items {
-                collect_fn_doc_edges(v, fn_idx_by_name, caller_idx, direct_doc, reverse_callers);
-            }
-        }
-        crate::ir::ExprKind::Let { bindings, body } => {
-            for (_, v) in bindings {
-                collect_fn_doc_edges(v, fn_idx_by_name, caller_idx, direct_doc, reverse_callers);
-            }
-            collect_fn_doc_edges(
-                body,
-                fn_idx_by_name,
-                caller_idx,
-                direct_doc,
-                reverse_callers,
-            );
-        }
-        crate::ir::ExprKind::Match { value, arms } => {
-            collect_fn_doc_edges(
-                value,
-                fn_idx_by_name,
-                caller_idx,
-                direct_doc,
-                reverse_callers,
-            );
-            for arm in arms {
-                collect_fn_doc_edges(
-                    &arm.body,
-                    fn_idx_by_name,
-                    caller_idx,
-                    direct_doc,
-                    reverse_callers,
-                );
-            }
-        }
-        crate::ir::ExprKind::Transform { items, body, .. } => {
-            collect_fn_doc_edges(
-                items,
-                fn_idx_by_name,
-                caller_idx,
-                direct_doc,
-                reverse_callers,
-            );
-            collect_fn_doc_edges(
-                body,
-                fn_idx_by_name,
-                caller_idx,
-                direct_doc,
-                reverse_callers,
-            );
-        }
-        crate::ir::ExprKind::PairTransform {
-            items, other, body, ..
-        } => {
-            collect_fn_doc_edges(
-                items,
-                fn_idx_by_name,
-                caller_idx,
-                direct_doc,
-                reverse_callers,
-            );
-            if let Some(o) = other.as_deref() {
-                collect_fn_doc_edges(o, fn_idx_by_name, caller_idx, direct_doc, reverse_callers);
-            }
-            collect_fn_doc_edges(
-                body,
-                fn_idx_by_name,
-                caller_idx,
-                direct_doc,
-                reverse_callers,
-            );
-        }
-        crate::ir::ExprKind::Fold {
-            items,
-            initial,
-            body,
-            ..
-        } => {
-            collect_fn_doc_edges(
-                items,
-                fn_idx_by_name,
-                caller_idx,
-                direct_doc,
-                reverse_callers,
-            );
-            collect_fn_doc_edges(
-                initial,
-                fn_idx_by_name,
-                caller_idx,
-                direct_doc,
-                reverse_callers,
-            );
-            collect_fn_doc_edges(
-                body,
-                fn_idx_by_name,
-                caller_idx,
-                direct_doc,
-                reverse_callers,
-            );
-        }
-        crate::ir::ExprKind::Reference { owner, key, .. } => {
-            if let Some(o) = owner.as_deref() {
-                collect_fn_doc_edges(o, fn_idx_by_name, caller_idx, direct_doc, reverse_callers);
-            }
-            if let Some(k) = key.as_deref() {
-                collect_fn_doc_edges(k, fn_idx_by_name, caller_idx, direct_doc, reverse_callers);
-            }
-        }
-        crate::ir::ExprKind::Literal(_)
-        | crate::ir::ExprKind::Source(_)
-        | crate::ir::ExprKind::Derived { .. } => {}
-    }
-}
-
-#[cfg(test)]
-thread_local! {
-    static DOC_ENGINE_INDEX_BUILD_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-#[cfg(test)]
-pub(crate) fn reset_doc_engine_index_build_count() {
-    DOC_ENGINE_INDEX_BUILD_COUNT.with(|c| c.set(0));
-}
-
-#[cfg(test)]
-pub(crate) fn doc_engine_index_build_count() -> usize {
-    DOC_ENGINE_INDEX_BUILD_COUNT.with(std::cell::Cell::get)
-}
-
-impl<'a> DocEngineIndex<'a> {
-    /// Pre-indexes global host operations, declared operations, and pure helper
-    /// function call reachability once for a checked program.
-    pub fn new(checked: &'a Checked<'_>, derived: &'a DerivedBroker) -> Self {
-        #[cfg(test)]
-        DOC_ENGINE_INDEX_BUILD_COUNT.with(|c| c.set(c.get() + 1));
-
-        let mut doc_engine_host_ops = HashSet::new();
-        let mut doc_engine_ops = HashSet::new();
-        #[cfg(test)]
-        let mut build_declaration_scans = 0usize;
-
-        for (op_name, cfg) in &derived.host_ops {
-            #[cfg(test)]
-            {
-                build_declaration_scans += 1;
-            }
-            if DOC_ENGINE_HOST_ADAPTERS.contains(&cfg.adapter.as_str()) {
-                doc_engine_host_ops.insert(op_name.as_str());
-                doc_engine_ops.insert(op_name.as_str());
-            }
-        }
-        for op in &checked.program.operations {
-            #[cfg(test)]
-            {
-                build_declaration_scans += 1;
-            }
-            if op
-                .host
-                .as_ref()
-                .is_some_and(|h| DOC_ENGINE_HOST_ADAPTERS.contains(&h.adapter.name()))
-            {
-                doc_engine_ops.insert(op.name.as_str());
-            }
-        }
-
-        let functions = &checked.ir.functions;
-        let mut fn_idx_by_name: HashMap<&'a str, usize> = HashMap::with_capacity(functions.len());
-        for (idx, func) in functions.iter().enumerate() {
-            #[cfg(test)]
-            {
-                build_declaration_scans += 1;
-            }
-            fn_idx_by_name.entry(func.name.as_str()).or_insert(idx);
-        }
-
-        let mut fn_needs_doc = vec![false; functions.len()];
-        let mut reverse_callers: Vec<Vec<usize>> = vec![Vec::new(); functions.len()];
-        for (idx, func) in functions.iter().enumerate() {
-            collect_fn_doc_edges(
-                &func.body,
-                &fn_idx_by_name,
-                idx,
-                &mut fn_needs_doc[idx],
-                &mut reverse_callers,
-            );
-        }
-
-        // Propagate doc-engine reachability backwards over the function call graph
-        // in O(V + E), handling arbitrary recursion and mutual-recursion cycles.
-        let mut worklist: Vec<usize> = fn_needs_doc
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, &direct)| direct.then_some(idx))
-            .collect();
-        while let Some(callee) = worklist.pop() {
-            for &caller in &reverse_callers[callee] {
-                if !fn_needs_doc[caller] {
-                    fn_needs_doc[caller] = true;
-                    worklist.push(caller);
-                }
-            }
-        }
-
-        let mut doc_engine_functions = HashSet::new();
-        for (idx, &needs) in fn_needs_doc.iter().enumerate() {
-            if needs {
-                doc_engine_functions.insert(functions[idx].name.as_str());
-            }
-        }
-
-        Self {
-            doc_engine_host_ops,
-            doc_engine_ops,
-            doc_engine_functions,
-            #[cfg(test)]
-            build_declaration_scans,
-            #[cfg(test)]
-            query_lookups: std::cell::Cell::new(0),
-        }
-    }
-
-    #[inline]
-    fn is_doc_host_op(&self, op_name: &str) -> bool {
-        #[cfg(test)]
-        self.query_lookups.set(self.query_lookups.get() + 1);
-        self.doc_engine_host_ops.contains(op_name)
-    }
-
-    #[inline]
-    fn is_doc_op(&self, op_name: &str) -> bool {
-        #[cfg(test)]
-        self.query_lookups.set(self.query_lookups.get() + 1);
-        self.doc_engine_ops.contains(op_name)
-    }
-
-    #[inline]
-    fn is_doc_function(&self, fn_name: &str) -> bool {
-        #[cfg(test)]
-        self.query_lookups.set(self.query_lookups.get() + 1);
-        self.doc_engine_functions.contains(fn_name)
-    }
-
-    /// Classifies whether Actor `actor_idx` requires the full in-WASM document
-    /// engine using pre-indexed O(1) lookups.
-    pub fn actor_needs_doc_engine(
-        &self,
-        checked: &Checked<'_>,
-        derived: &DerivedBroker,
-        actor_idx: usize,
-    ) -> bool {
-        let Some(actor) = checked.ir.actors.get(actor_idx) else {
-            return false;
-        };
-        if let Some(host_op_names) = derived.actor_host_ops.get(actor_idx)
-            && host_op_names
-                .iter()
-                .any(|op_name| self.is_doc_host_op(op_name.as_str()))
-        {
-            return true;
-        }
-        if actor
-            .uses
-            .iter()
-            .any(|op_name| self.is_doc_op(op_name.as_str()))
-        {
-            return true;
-        }
-        if actor
-            .derived
-            .iter()
-            .any(|d| expr_needs_doc_engine(&d.value, self))
-        {
-            return true;
-        }
-        if actor.resources.iter().any(|r| {
-            expr_needs_doc_engine(&r.argument, self)
-                || r.when
-                    .as_ref()
-                    .is_some_and(|w| expr_needs_doc_engine(w, self))
-                || r.watch
-                    .as_ref()
-                    .is_some_and(|w| expr_needs_doc_engine(w, self))
-        }) {
-            return true;
-        }
-        if actor.interactions.iter().any(|i| {
-            expr_needs_doc_engine(&i.accept, self)
-                || i.arguments.iter().any(|a| expr_needs_doc_engine(a, self))
-        }) {
-            return true;
-        }
-        if actor
-            .actions
-            .iter()
-            .any(|a| stmts_need_doc_engine(&a.body, self))
-        {
-            return true;
-        }
-        if nodes_need_doc_engine(&actor.view, self) {
-            return true;
-        }
-        actor
-            .surfaces
-            .iter()
-            .any(|surface| nodes_need_doc_engine(&surface.view, self))
-    }
-}
-
-fn expr_needs_doc_engine(expr: &crate::ir::Expr, index: &DocEngineIndex<'_>) -> bool {
-    match &expr.kind {
-        crate::ir::ExprKind::Call(name, args) => {
-            if DOC_ENGINE_BUILTINS.contains(&name.as_str()) {
-                return true;
-            }
-            args.iter().any(|a| expr_needs_doc_engine(a, index))
-        }
-        crate::ir::ExprKind::UserCall { name, arguments } => {
-            arguments.iter().any(|a| expr_needs_doc_engine(a, index))
-                || index.is_doc_function(name.as_str())
-        }
-        crate::ir::ExprKind::Binary(_, l, r) => {
-            expr_needs_doc_engine(l, index) || expr_needs_doc_engine(r, index)
-        }
-        crate::ir::ExprKind::Unary(_, a)
-        | crate::ir::ExprKind::Length(a)
-        | crate::ir::ExprKind::Field(a, _) => expr_needs_doc_engine(a, index),
-        crate::ir::ExprKind::If(c, y, n) => {
-            expr_needs_doc_engine(c, index)
-                || expr_needs_doc_engine(y, index)
-                || expr_needs_doc_engine(n, index)
-        }
-        crate::ir::ExprKind::Record(fields) => {
-            fields.iter().any(|(_, v)| expr_needs_doc_engine(v, index))
-        }
-        crate::ir::ExprKind::List(items) => items.iter().any(|v| expr_needs_doc_engine(v, index)),
-        crate::ir::ExprKind::Let { bindings, body } => {
-            bindings
-                .iter()
-                .any(|(_, v)| expr_needs_doc_engine(v, index))
-                || expr_needs_doc_engine(body, index)
-        }
-        crate::ir::ExprKind::Match { value, arms } => {
-            expr_needs_doc_engine(value, index)
-                || arms
-                    .iter()
-                    .any(|arm| expr_needs_doc_engine(&arm.body, index))
-        }
-        crate::ir::ExprKind::Transform { items, body, .. } => {
-            expr_needs_doc_engine(items, index) || expr_needs_doc_engine(body, index)
-        }
-        crate::ir::ExprKind::PairTransform {
-            items, other, body, ..
-        } => {
-            expr_needs_doc_engine(items, index)
-                || other
-                    .as_deref()
-                    .is_some_and(|o| expr_needs_doc_engine(o, index))
-                || expr_needs_doc_engine(body, index)
-        }
-        crate::ir::ExprKind::Fold {
-            items,
-            initial,
-            body,
-            ..
-        } => {
-            expr_needs_doc_engine(items, index)
-                || expr_needs_doc_engine(initial, index)
-                || expr_needs_doc_engine(body, index)
-        }
-        crate::ir::ExprKind::Reference { owner, key, .. } => {
-            owner
-                .as_deref()
-                .is_some_and(|o| expr_needs_doc_engine(o, index))
-                || key
-                    .as_deref()
-                    .is_some_and(|k| expr_needs_doc_engine(k, index))
-        }
-        crate::ir::ExprKind::Literal(_)
-        | crate::ir::ExprKind::Source(_)
-        | crate::ir::ExprKind::Derived { .. } => false,
-    }
-}
-
-fn stmts_need_doc_engine(stmts: &[crate::ir::Statement], index: &DocEngineIndex<'_>) -> bool {
-    for stmt in stmts {
-        let hit = match stmt {
-            crate::ir::Statement::Set { value, .. } => expr_needs_doc_engine(value, index),
-            crate::ir::Statement::Update { current, value, .. } => {
-                expr_needs_doc_engine(current, index) || expr_needs_doc_engine(value, index)
-            }
-            crate::ir::Statement::If {
-                condition, yes, no, ..
-            } => {
-                expr_needs_doc_engine(condition, index)
-                    || stmts_need_doc_engine(yes, index)
-                    || stmts_need_doc_engine(no, index)
-            }
-            crate::ir::Statement::Match { value, arms, .. } => {
-                expr_needs_doc_engine(value, index)
-                    || arms
-                        .iter()
-                        .any(|arm| stmts_need_doc_engine(&arm.body, index))
-            }
-            crate::ir::Statement::For { items, body, .. } => {
-                expr_needs_doc_engine(items, index) || stmts_need_doc_engine(body, index)
-            }
-            crate::ir::Statement::Await { argument, .. }
-            | crate::ir::Statement::Invoke { argument, .. } => {
-                expr_needs_doc_engine(argument, index)
-            }
-            crate::ir::Statement::InvokeUpdate { current, value, .. } => {
-                expr_needs_doc_engine(current, index) || expr_needs_doc_engine(value, index)
-            }
-            crate::ir::Statement::Invalidate { predicate, .. } => {
-                expr_needs_doc_engine(predicate, index)
-            }
-            crate::ir::Statement::ResourceCommand { key: Some(k), .. } => {
-                expr_needs_doc_engine(k, index)
-            }
-            crate::ir::Statement::Emit {
-                argument,
-                arguments,
-                ..
-            } => {
-                expr_needs_doc_engine(argument, index)
-                    || arguments.iter().any(|a| expr_needs_doc_engine(a, index))
-            }
-            crate::ir::Statement::ResourceCommand { key: None, .. }
-            | crate::ir::Statement::Refresh(_, _)
-            | crate::ir::Statement::Cancel(_, _)
-            | crate::ir::Statement::CancelAction(_, _) => false,
-        };
-        if hit {
-            return true;
-        }
-    }
-    false
-}
-
-fn nodes_need_doc_engine(nodes: &[crate::ir::Node], index: &DocEngineIndex<'_>) -> bool {
-    for node in nodes {
-        match node {
-            crate::ir::Node::Element {
-                tag,
-                binding,
-                events,
-                dynamic,
-                children,
-                ..
-            } => {
-                if tag.eq_ignore_ascii_case("document")
-                    || binding
-                        .as_ref()
-                        .is_some_and(|b| expr_needs_doc_engine(&b.value, index))
-                    || dynamic.values().any(|e| expr_needs_doc_engine(e, index))
-                    || events.values().any(|ev| {
-                        ev.arguments.iter().any(|a| expr_needs_doc_engine(a, index))
-                            || ev
-                                .policy
-                                .as_ref()
-                                .is_some_and(|p| p.iter().any(|e| expr_needs_doc_engine(e, index)))
-                            || ev
-                                .activation
-                                .as_ref()
-                                .is_some_and(|a| expr_needs_doc_engine(&a.argument, index))
-                    })
-                    || nodes_need_doc_engine(children, index)
-                {
-                    return true;
-                }
-            }
-            crate::ir::Node::Host {
-                operation,
-                argument,
-                event,
-                reference,
-                ..
-            } => {
-                if index.is_doc_host_op(operation.as_str())
-                    || expr_needs_doc_engine(argument, index)
-                    || event
-                        .arguments
-                        .iter()
-                        .any(|a| expr_needs_doc_engine(a, index))
-                    || event
-                        .policy
-                        .as_ref()
-                        .is_some_and(|p| p.iter().any(|e| expr_needs_doc_engine(e, index)))
-                    || event
-                        .activation
-                        .as_ref()
-                        .is_some_and(|a| expr_needs_doc_engine(&a.argument, index))
-                    || reference
-                        .as_ref()
-                        .is_some_and(|r| expr_needs_doc_engine(r, index))
-                {
-                    return true;
-                }
-            }
-            crate::ir::Node::If {
-                condition, yes, no, ..
-            } => {
-                if expr_needs_doc_engine(condition, index)
-                    || nodes_need_doc_engine(yes, index)
-                    || nodes_need_doc_engine(no, index)
-                {
-                    return true;
-                }
-            }
-            crate::ir::Node::Each {
-                items,
-                key,
-                children,
-                ..
-            } => {
-                if expr_needs_doc_engine(items, index)
-                    || expr_needs_doc_engine(key, index)
-                    || nodes_need_doc_engine(children, index)
-                {
-                    return true;
-                }
-            }
-            crate::ir::Node::Fragment { children, .. } => {
-                if nodes_need_doc_engine(children, index) {
-                    return true;
-                }
-            }
-            crate::ir::Node::Scope {
-                props, children, ..
-            } => {
-                if props.values().any(|e| expr_needs_doc_engine(e, index))
-                    || nodes_need_doc_engine(children, index)
-                {
-                    return true;
-                }
-            }
-            crate::ir::Node::Slot {
-                arguments,
-                fallback,
-                ..
-            } => {
-                if arguments.values().any(|e| expr_needs_doc_engine(e, index))
-                    || nodes_need_doc_engine(fallback, index)
-                {
-                    return true;
-                }
-            }
-            crate::ir::Node::Text { value } => {
-                if expr_needs_doc_engine(value, index) {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
-/// Returns `true` when Actor `actor_idx` requires the full in-WASM document
-/// engine (`actor_wasm_runtime.wasm`), checking whether it uses any document
-/// host op (`document_editor`, `editor_command`, `editor_state`,
-/// `document_reader`, `document_reader_v2`, `document_parse`,
-/// `document_export`), renders a `<document>` node, or calls
-/// `document_outline` / `document_range_valid` (directly or via helper functions).
-/// Non-document actors can run on `actor_wasm_runtime_core.wasm`.
-pub fn actor_needs_doc_engine(
-    checked: &Checked<'_>,
-    derived: &DerivedBroker,
-    actor_idx: usize,
-) -> bool {
-    DocEngineIndex::new(checked, derived).actor_needs_doc_engine(checked, derived, actor_idx)
-}
-
-/// Classifies Actor `actor_idx` using a prebuilt [`DocEngineIndex`].
-pub fn actor_needs_doc_engine_with_index(
-    checked: &Checked<'_>,
-    derived: &DerivedBroker,
-    actor_idx: usize,
-    index: &DocEngineIndex<'_>,
-) -> bool {
-    index.actor_needs_doc_engine(checked, derived, actor_idx)
-}
-
 /// Builds a complete [`WasmManifest`] from a checked program, derived broker
 /// configuration, artifact digests, and target options.
 pub fn build_manifest(
@@ -4525,13 +3856,10 @@ pub fn build_manifest(
             .ok()
             .and_then(|bytes| wir_version_from_bytes(&bytes)),
     };
-    let doc_index = DocEngineIndex::new(checked, derived);
     build_manifest_checked(
         None,
         checked,
         derived,
-        &doc_index,
-        None,
         dom_shell_features,
         artifacts,
         runtime,
@@ -4721,8 +4049,6 @@ pub(crate) fn build_manifest_checked(
     provider_checked: Option<&ProviderChecked<'_>>,
     checked: &Checked<'_>,
     derived: &DerivedBroker,
-    doc_index: &DocEngineIndex<'_>,
-    precomputed_any_actor_needs_doc: Option<bool>,
     dom_shell_features: DomShellFeatures,
     artifacts: BTreeMap<String, ArtifactDigest>,
     runtime: RuntimeRefs,
@@ -4789,11 +4115,6 @@ pub(crate) fn build_manifest_checked(
     let layout_tree = lower_layout_nodes(&checked.program.layout_nodes);
     let layout_html = (!layout_tree.is_empty()).then(|| render_layout_html(&layout_tree));
 
-    let any_actor_needs_doc = precomputed_any_actor_needs_doc.unwrap_or_else(|| {
-        (0..checked.ir.actors.len())
-            .any(|idx| doc_index.actor_needs_doc_engine(checked, derived, idx))
-    });
-    let needs_doc_engine = dom_shell_features.needs_doc_engine() || any_actor_needs_doc;
     let enable_ssr = dom_shell_features.has_hydration || runtime.stream_swap.is_some();
     let required_capabilities = match actor_isolation {
         ActorIsolationMode::PerActor => {
@@ -4802,31 +4123,18 @@ pub(crate) fn build_manifest_checked(
                 .as_ref()
                 .map(|mods| mods.iter().any(|m| m.needs_wir))
                 .unwrap_or(true);
-            Some(compute_required_capabilities(
-                needs_wir,
-                enable_ssr,
-                needs_doc_engine,
-                true,
-            ))
+            Some(compute_required_capabilities(needs_wir, enable_ssr, true))
         }
         ActorIsolationMode::Shared => Some(compute_required_capabilities(
             runtime.wir.is_some(),
             enable_ssr,
-            needs_doc_engine,
             false,
         )),
-        ActorIsolationMode::NotApplicable => Some(compute_required_capabilities(
-            true,
-            enable_ssr,
-            needs_doc_engine,
-            false,
-        )),
+        ActorIsolationMode::NotApplicable => {
+            Some(compute_required_capabilities(true, enable_ssr, false))
+        }
     };
-    let runtime_profile = if needs_doc_engine {
-        "full".to_owned()
-    } else {
-        dom_shell_features.runtime_profile().to_owned()
-    };
+    let runtime_profile = dom_shell_features.runtime_profile().to_owned();
 
     WasmManifest {
         schema_version: MANIFEST_SCHEMA_VERSION,
@@ -4849,7 +4157,6 @@ pub(crate) fn build_manifest_checked(
             super::ValueProfile::Complete => super::ir_encode::WIR_PROFILE_VERSION,
         }),
         runtime_profile,
-        needs_doc_engine,
         required_capabilities,
         dom_shell_features,
         ses_required: false,
@@ -5049,80 +4356,6 @@ app "RelayDerivationTest" {
         let decoded: RelayManifest =
             serde_json::from_str(&json).expect("deserialize RelayManifest");
         assert_eq!(decoded, relays);
-    }
-
-    #[test]
-    fn actor_needs_doc_engine_distinguishes_document_and_core_actors() {
-        let source = r#"
-app "DocVsCoreActors" {
-  layout workspace;
-  type Format = enum { values: ["markdown", "plain"]; };
-  type ErrorCode = enum {
-    values: ["denied", "unsupported", "invalid_input", "stale_owner", "stale_handle", "limit_exceeded", "busy", "io_failure", "activation_required", "unknown_completion"];
-  };
-  type Retry = enum { values: ["never", "explicit", "reconcile"]; };
-  type Message = text { max_utf8_bytes: 512; };
-  record Problem { code: ErrorCode; retry: Retry; message: Message; }
-  record ExportInput { document: document; format: Format; }
-  record Exported { text: doc_text; }
-  record Heading { node: text; level: number; text: text; }
-  union ExportReply { Ok(Exported); Error(Problem); }
-  capability export_doc query(ExportInput) -> ExportReply host document_export;
-
-  actor doc_actor {
-    uses export_doc;
-    view { <p>{"doc"}</p> }
-  }
-
-  actor core_actor {
-    view { <p>{"core"}</p> }
-  }
-}
-"#;
-        let policy = Policy::from_json(
-            r#"{
-  "schema_version": 3,
-  "scalars": {
-    "Format": { "kind": "enum", "values": ["markdown", "plain"] },
-    "ErrorCode": { "kind": "enum", "values": ["denied", "unsupported", "invalid_input", "stale_owner", "stale_handle", "limit_exceeded", "busy", "io_failure", "activation_required", "unknown_completion"] },
-    "Retry": { "kind": "enum", "values": ["never", "explicit", "reconcile"] },
-    "Message": { "kind": "text", "max_utf8_bytes": 512 }
-  },
-  "records": {
-    "Problem": { "code": { "record": "ErrorCode" }, "retry": { "record": "Retry" }, "message": { "record": "Message" } },
-    "ExportInput": { "document": "document", "format": { "record": "Format" } },
-    "Exported": { "text": "doc_text" }
-  },
-  "unions": {
-    "ExportReply": { "Ok": { "record": "Exported" }, "Error": { "record": "Problem" } }
-  },
-  "data": {},
-  "capabilities": {},
-  "operations": {
-    "export_doc": {
-      "kind": "query",
-      "input": { "record": "ExportInput" },
-      "output": { "record": "ExportReply" },
-      "binding": "export"
-    }
-  },
-  "providers": {
-    "export": { "transport": "host", "adapter": "document_export" }
-  },
-  "actors": {
-    "doc_actor": { "reads": [], "uses": ["export_doc"] },
-    "core_actor": { "reads": [], "uses": [] }
-  }
-}"#,
-        )
-        .expect("parse policy");
-        let program = parser::parse(source).expect("parse program");
-        let checked = check_profile(&program, &policy, Profile::Uix1).expect("check program");
-        let derived = derive_broker(&checked, Some(&policy)).expect("derive broker");
-
-        assert!(actor_needs_doc_engine(&checked, &derived, 0));
-        assert!(!actor_needs_doc_engine(&checked, &derived, 1));
-        assert!(!actor_needs_doc_engine(&checked, &derived, 99));
     }
 
     #[test]
@@ -5624,195 +4857,16 @@ app "UnusedOpAI06" {
     }
 
     #[test]
-    fn doc_engine_index_matches_classification_and_scales_linearly() {
-        // Build a program with many operations, a chain of pure helper functions
-        // (including one reaching `document_outline` transitively), and 64 actors:
-        // - actor 0 uses a doc host op
-        // - actor 1 calls a transitive helper reaching `document_outline`
-        // - actors 2..64 use non-doc ops and non-doc helpers
-        let num_ops = 96usize;
-        let num_helpers = 48usize;
-        let num_actors = 64usize;
-
-        let mut src = String::from(
-            r#"app "DocIndexScaling" {
-  layout workspace;
-  type Format = enum { values: ["markdown", "plain"]; };
-  type ErrorCode = enum {
-    values: ["denied", "unsupported", "invalid_input", "stale_owner", "stale_handle", "limit_exceeded", "busy", "io_failure", "activation_required", "unknown_completion"];
-  };
-  type Retry = enum { values: ["never", "explicit", "reconcile"]; };
-  type Message = text { max_utf8_bytes: 512; };
-  record Problem { code: ErrorCode; retry: Retry; message: Message; }
-  record ExportInput { document: document; format: Format; }
-  record Exported { text: doc_text; }
-  record Heading { node: text; level: number; text: text; }
-  union ExportReply { Ok(Exported); Error(Problem); }
-  capability export_doc query(ExportInput) -> ExportReply host document_export;
-"#,
-        );
-        let mut ops_json = serde_json::Map::new();
-        ops_json.insert(
-            "export_doc".to_owned(),
-            serde_json::json!({
-                "kind": "query",
-                "input": { "record": "ExportInput" },
-                "output": { "record": "ExportReply" },
-                "binding": "export"
-            }),
-        );
-        for i in 0..num_ops {
-            src.push_str(&format!("  capability op_{i} query(text) -> text;\n"));
-            ops_json.insert(
-                format!("op_{i}"),
-                serde_json::json!({
-                    "kind": "query",
-                    "input": "text",
-                    "output": "text",
-                    "binding": "api"
-                }),
-            );
-        }
-        // 48 pure helper functions organized as 12 shallow chains of depth 4
-        // (respecting Wodget's bounded call-depth limit while exercising many declarations).
-        for i in 0..num_helpers {
-            if i % 4 < 3 && i + 1 < num_helpers {
-                src.push_str(&format!(
-                    "  fn plain_{i}(x: text) -> text = plain_{}(x);\n",
-                    i + 1
-                ));
-            } else {
-                src.push_str(&format!("  fn plain_{i}(x: text) -> text = x;\n"));
-            }
-        }
-        // Transitive doc helper chain: doc_top -> doc_mid -> document_outline
-        src.push_str(
-            "  fn doc_mid(d: document) -> list<Heading> = document_outline::<Heading>(d);\n",
-        );
-        src.push_str("  fn doc_top(d: document) -> number = length(doc_mid(d));\n");
-
-        let mut actors_json = serde_json::Map::new();
-        // Actor 0: doc host op
-        src.push_str("  actor a0 {\n    uses export_doc;\n    view { <p>{\"doc\"}</p> }\n  }\n");
-        actors_json.insert(
-            "a0".to_owned(),
-            serde_json::json!({ "reads": [], "uses": ["export_doc"] }),
-        );
-        // Actor 1: transitive doc builtin via doc_top(d)
-        src.push_str(
-            "  actor a1 {\n    state doc: option<document> = null;\n    derive h: number = match(doc) { Some(d) => doc_top(d); None => 0; };\n    view { <p>{h}</p> }\n  }\n",
-        );
-        actors_json.insert(
-            "a1".to_owned(),
-            serde_json::json!({ "reads": [], "uses": [] }),
-        );
-        // Actors 2..num_actors: each uses 2 non-doc ops and calls one of the 12 helper chains.
-        for a in 2..num_actors {
-            let op_a = format!("op_{}", a % num_ops);
-            let op_b = format!("op_{}", (a + 1) % num_ops);
-            let helper_root = (a % (num_helpers / 4)) * 4;
-            src.push_str(&format!(
-                "  actor a{a} {{\n    uses {op_a};\n    uses {op_b};\n    derive lbl: text = plain_{helper_root}(\"ok\");\n    view {{ <p>{{lbl}}</p> }}\n  }}\n"
-            ));
-            actors_json.insert(
-                format!("a{a}"),
-                serde_json::json!({ "reads": [], "uses": [op_a, op_b] }),
-            );
-        }
-        src.push_str("}\n");
-
-        let policy = Policy::from_json(
-            &serde_json::json!({
-                "schema_version": 3,
-                "scalars": {
-                    "Format": { "kind": "enum", "values": ["markdown", "plain"] },
-                    "ErrorCode": { "kind": "enum", "values": ["denied", "unsupported", "invalid_input", "stale_owner", "stale_handle", "limit_exceeded", "busy", "io_failure", "activation_required", "unknown_completion"] },
-                    "Retry": { "kind": "enum", "values": ["never", "explicit", "reconcile"] },
-                    "Message": { "kind": "text", "max_utf8_bytes": 512 }
-                },
-                "records": {
-                    "Problem": { "code": { "record": "ErrorCode" }, "retry": { "record": "Retry" }, "message": { "record": "Message" } },
-                    "ExportInput": { "document": "document", "format": { "record": "Format" } },
-                    "Exported": { "text": "doc_text" },
-                    "Heading": { "node": "text", "level": "number", "text": "text" }
-                },
-                "unions": {
-                    "ExportReply": { "Ok": { "record": "Exported" }, "Error": { "record": "Problem" } }
-                },
-                "data": {},
-                "capabilities": {},
-                "operations": ops_json,
-                "providers": {
-                    "export": { "transport": "host", "adapter": "document_export" },
-                    "api": { "transport": "json", "path": "/api/items" }
-                },
-                "actors": actors_json,
-            })
-            .to_string(),
-        )
-        .expect("parse scaling policy");
-        let program = parser::parse(&src).expect("parse scaling program");
-        let checked = check_profile(&program, &policy, Profile::Uix1).expect("check scaling");
-        let derived = derive_broker(&checked, Some(&policy)).expect("derive broker");
-
-        let index = DocEngineIndex::new(&checked, &derived);
-        let mut results = Vec::with_capacity(num_actors);
-        for actor_idx in 0..num_actors {
-            let classified =
-                actor_needs_doc_engine_with_index(&checked, &derived, actor_idx, &index);
-            // Must agree identically with the standalone convenience wrapper.
-            assert_eq!(
-                classified,
-                actor_needs_doc_engine(&checked, &derived, actor_idx)
-            );
-            results.push(classified);
-        }
-        assert!(results[0], "actor 0 uses document_export host op");
-        assert!(
-            results[1],
-            "actor 1 calls doc_top -> doc_mid -> document_outline"
-        );
-        for (idx, &needs) in results.iter().enumerate().skip(2) {
-            assert!(!needs, "core actor a{idx} must not require doc engine");
-        }
-        assert!(!index.actor_needs_doc_engine(&checked, &derived, num_actors + 5));
-
-        // Non-quadratic work bound:
-        // - Global declarations (host_ops + operations + functions) are scanned ONCE during build.
-        // - Per-actor queries perform only O(uses + direct calls) O(1) index lookups,
-        //   NOT O(actors * uses * operations + actors * functions^2).
-        let expected_build_scans =
-            derived.host_ops.len() + checked.program.operations.len() + checked.ir.functions.len();
-        assert_eq!(index.build_declaration_scans, expected_build_scans);
-        let total_lookups = index.query_lookups.get();
-        // 62 core actors * (2 uses + 1 UserCall) + actor 0 (1-2) + actor 1 (1) <= ~200 lookups,
-        // whereas naive scanning would exceed 62 * (2 * 97 + 48 * 24) > 80,000 comparisons.
-        assert!(
-            total_lookups <= num_actors * 5,
-            "expected linear O(actors * uses) lookups, got {total_lookups}"
-        );
-    }
-
-    #[test]
-    fn runtime_catalog_builtin_matches_8b560cd_release_digests() {
+    fn runtime_catalog_builtin_uses_unified_actor_runtime_and_broker_digests() {
         let builtin = RuntimeCatalog::builtin();
-        let core = builtin.actor_core.as_ref().expect("builtin actor_core");
-        assert_eq!(core.filename, "actor_wasm_runtime_core.wasm");
-        assert_eq!(core.bytes, 669_736);
+        let actor = builtin.actor.as_ref().expect("builtin actor");
+        assert_eq!(actor.filename, "actor_wasm_runtime.wasm");
+        assert_eq!(actor.bytes, 665_697);
         assert_eq!(
-            core.sha256,
-            "ef4e6929c82d95202fa6a2bfbe6d34ef95e7cf1810cfbffeb13ef7ea74ee70e6"
+            actor.sha256,
+            "dc7ab6fe3441ee85f86dc752cd0dcd191f09b911611c9e6eb18fb20af0ac5629"
         );
-        assert_eq!(core.abi_version, RUNTIME_ABI_VERSION);
-
-        let full = builtin.actor_full.as_ref().expect("builtin actor_full");
-        assert_eq!(full.filename, "actor_wasm_runtime.wasm");
-        assert_eq!(full.bytes, 906_054);
-        assert_eq!(
-            full.sha256,
-            "9256553f22e2d31e180a66344703a4334de85e5b5dc8741479f1a7e58d069eae"
-        );
-        assert_eq!(full.abi_version, RUNTIME_ABI_VERSION);
+        assert_eq!(actor.abi_version, RUNTIME_ABI_VERSION);
 
         let broker = builtin.broker.as_ref().expect("builtin broker");
         assert_eq!(broker.filename, "fetch_broker_wasm.wasm");

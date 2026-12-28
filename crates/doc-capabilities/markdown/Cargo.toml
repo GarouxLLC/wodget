@@ -1,0 +1,18 @@
+[package]
+name = "doc-markdown-v1"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Zero-import local-only ConfinedWasm document capability: platform.doc.markdown.v1"
+
+[lib]
+name = "doc_markdown_v1"
+crate-type = ["cdylib", "rlib"]
+
+[lints.rust]
+unsafe_code = "deny"
+
+[dependencies]
+layout-cap-abi = { path = "../../layout-capabilities/layout-cap-abi" }

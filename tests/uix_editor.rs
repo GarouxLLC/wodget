@@ -11,78 +11,41 @@ fn editor_policy() -> wodget::check::Policy {
     serde_json::from_str(include_str!("../examples/uix-document-editor-policy.json")).unwrap()
 }
 #[test]
-fn editor_source_abi_feature_and_actor_local_boundary() {
+fn editor_source_abi_feature_and_ordinary_record_boundary() {
     use wodget::{
-        ast::Type,
         check, parser,
         web::{self, profile::Profile},
     };
-    // The legacy editor contract remains IR 38; the live demo now opts into anchors.
-    let p = parser::parse(include_str!(
-        "../fixtures/provider-neutral/legacy-sources/uix-document-editor.ifc"
-    ))
-    .unwrap();
+    let p = parser::parse(EDITOR_SOURCE).unwrap();
     let mut policy = editor_policy();
     let checked = check::check_profile(&p, &policy, Profile::Uix1).unwrap();
     let artifacts = web::emit(&checked);
-    let ir: Value = serde_json::from_str(&artifacts.files["ir.json"]).unwrap();
-    assert_eq!(ir["schema_version"], 38);
     assert!(artifacts.files["features.json"].contains("UIX-07.editor"));
-    assert_eq!(
-        check::check_profile(&p, &policy, Profile::Legacy)
-            .err()
-            .unwrap()
-            .code,
-        "UIX_PROFILE"
-    );
+    assert!(!artifacts.files["app.js"].contains("actor_doc_call"));
+    assert!(!artifacts.files["app.js"].contains("createDocumentValueStore"));
+    // Built-in `document` / `document_value` / `doc_text` keywords are retired from core language.
+    let retired = EDITOR_SOURCE.replace("document: DocDocument;", "document: document_value;");
+    let p_retired = parser::parse(&retired).unwrap();
+    assert!(check::check_profile(&p_retired, &policy, Profile::Uix1).is_err());
+    // Wrong adapter binding for EditorInput/EditorEvent fails schema admission.
     policy.providers.get_mut("editor").unwrap().adapter = Some("canvas_points".into());
-    assert_eq!(
-        check::check_profile(&p, &policy, Profile::Uix1)
-            .err()
-            .unwrap()
-            .code,
-        "DOCUMENT_LOCAL_ONLY"
-    );
-    let mut p = parser::parse(EDITOR_SOURCE).unwrap();
-    let mut policy = editor_policy();
-    p.records
-        .iter_mut()
-        .find(|r| r.name == "Loaded")
-        .unwrap()
-        .fields
-        .iter_mut()
-        .find(|f| f.name == "document")
-        .unwrap()
-        .ty = Type::DocumentValue;
-    policy
-        .records
-        .get_mut("Loaded")
-        .unwrap()
-        .insert("document".into(), Type::DocumentValue);
-    assert_eq!(
-        check::check_profile(&p, &policy, Profile::Uix1)
-            .err()
-            .unwrap()
-            .code,
-        "DOCUMENT_LOCAL_ONLY"
-    );
+    assert!(check::check_profile(&p, &policy, Profile::Uix1).is_err());
 }
 #[test]
-fn editor_commands_require_exact_shapes() {
-    use wodget::{check, parser, web::profile::Profile};
-    let mut p = parser::parse(EDITOR_SOURCE).unwrap();
+fn editor_events_require_exact_record_shapes() {
+    use wodget::{ast::Type, check, parser, web::profile::Profile};
+    let mutated = EDITOR_SOURCE.replace(
+        "  record EditorReady {\n    revision: number;\n    blocks: number;\n  }",
+        "  record EditorReady {\n    revision: number;\n    blocks: number;\n    extra: bool;\n  }",
+    );
+    assert_ne!(mutated, EDITOR_SOURCE);
+    let p = parser::parse(&mutated).unwrap();
     let mut policy = editor_policy();
-    p.unions
-        .iter_mut()
-        .find(|u| u.name == "EditorCommand")
-        .unwrap()
-        .variants
-        .push(("unexpected".into(), None));
     policy
-        .unions
-        .get_mut("EditorCommand")
+        .records
+        .get_mut("EditorReady")
         .unwrap()
-        .insert("unexpected".into(), None);
+        .insert("extra".into(), Type::Bool);
     assert_eq!(
         check::check_profile(&p, &policy, Profile::Uix1)
             .err()
@@ -91,10 +54,9 @@ fn editor_commands_require_exact_shapes() {
         "HOST_SCHEMA"
     );
 }
-/// F1 host delivery into an operation, converted: the label veto on the
-/// document handed to the editor is stated as a contract from the loaded
-/// document to the editor's argument. F29 (editor command input within
-/// presentation clearance) is retired with no endpoint.
+/// F1 host delivery into an operation: a loaded document reaching the editor's
+/// argument is tracked as a value dependency, and removing the store eliminates
+/// the dependency cleanly (no hidden global document ledger control channel).
 #[test]
 fn editor_contract_forbids_a_loaded_document_reaching_the_editor() {
     use wodget::{check, flow_contract::RuleStatus, parser, web::profile::Profile};
@@ -114,26 +76,17 @@ fn editor_contract_forbids_a_loaded_document_reaching_the_editor() {
         report.rules[0].dependency,
         Some(wodget::flow_contract::vocabulary::DependencyKind::Value)
     );
-    // Counter-case: the same rule on a program that differs only in that the
-    // load handler no longer stores the loaded document, which then no
-    // longer reaches the editor as a value. Before the coverage reviews of
-    // 2026-11-14 the rule passed. The page retains the arriving document and
-    // counts it against its document ceilings, which decide how the calls
-    // that carry a document end (limit 39 of docs/flow-contract-analysis.md),
-    // so it stays a control dependency.
+    // Counter-case: when `loaded` does not store `v.document`, the loaded document
+    // no longer flows into the editor at all.
     const HANDLER: &str = "action loaded(v: Loaded) {";
-    const STORE: &str = "set current = document_value(v.document);";
+    const STORE: &str = "set current = v.document;";
     let (head, tail) = EDITOR_SOURCE.split_once(HANDLER).unwrap();
     assert!(tail.trim_start().starts_with(STORE));
     let unloaded = format!("{head}{HANDLER}{}", tail.replacen(STORE, "", 1));
     let p = parser::parse(&unloaded).unwrap();
     check::check_profile(&p, &policy, Profile::Uix1).unwrap();
-    let report = flow_contract::violated(&p, &policy, Profile::Uix1, &contract);
-    assert_eq!(flow_contract::status(&report, "r1"), RuleStatus::Violated);
-    assert_eq!(
-        report.rules[0].dependency,
-        Some(wodget::flow_contract::vocabulary::DependencyKind::Control)
-    );
+    let report = flow_contract::passed(&p, &policy, Profile::Uix1, &contract);
+    assert_eq!(flow_contract::status(&report, "r1"), RuleStatus::Passed);
 }
 /// N6 (kept): a host ref is an element or a registered editor reference.
 #[test]
@@ -159,18 +112,14 @@ fn editor_host_ref_requires_an_element_or_editor_reference() {
     );
 }
 #[test]
-fn editor_value_cannot_escape_through_rust_wire_encoding() {
-    use wodget::{
-        ast::{Type, Value as AstValue},
-        parser,
-        values::wire,
-    };
-    let p = parser::parse(EDITOR_SOURCE).unwrap();
-    let value = model("Document").snapshot().unwrap();
-    let local = AstValue::DocumentValue(value);
-    assert!(wire::encode(&p, &Type::DocumentValue, &local).is_err());
-    assert!(wire::encode(&p, &Type::Document, &local).is_err());
-    assert!(wire::decode(&p, &Type::DocumentValue, "{}").is_err());
+fn retired_document_types_are_rejected_from_policy_deserialization() {
+    for retired in ["\"document\"", "\"document_value\"", "\"doc_text\""] {
+        let parsed: Result<wodget::ast::Type, _> = serde_json::from_str(retired);
+        assert!(
+            parsed.is_err(),
+            "retired type {retired} must not deserialize as a built-in ast::Type"
+        );
+    }
 }
 
 fn model(source: &str) -> Model {

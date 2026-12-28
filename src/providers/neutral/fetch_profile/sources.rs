@@ -106,14 +106,6 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
-        "crates/actor-wasm-runtime/src/doc_engine.rs",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/",
-            "crates/actor-wasm-runtime/src/doc_engine.rs"
-        )),
-    ),
-    (
         "crates/actor-wasm-runtime/src/ir_bin.rs",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),

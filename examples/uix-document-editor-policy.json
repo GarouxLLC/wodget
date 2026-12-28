@@ -5,609 +5,180 @@
   "actors": {
     "main": {
       "reads": [],
-      "uses": [
-        "load",
-        "editor",
-        "command",
-        "editor_state",
-        "export_doc",
-        "open_link",
-        "parse"
-      ]
-    }
-  },
-  "scalars": {
-    "AckReason": {
-      "kind": "enum",
-      "values": [
-        "invalid_ack",
-        "ack_expired"
-      ]
-    },
-    "ErrorCode": {
-      "kind": "enum",
-      "values": [
-        "denied",
-        "unsupported",
-        "invalid_input",
-        "stale_owner",
-        "stale_handle",
-        "limit_exceeded",
-        "busy",
-        "io_failure",
-        "activation_required",
-        "unknown_completion"
-      ]
-    },
-    "Format": {
-      "kind": "enum",
-      "values": [
-        "markdown",
-        "plain"
-      ]
-    },
-    "HistoryReason": {
-      "kind": "enum",
-      "values": [
-        "history_budget"
-      ]
-    },
-    "Id": {
-      "kind": "text",
-      "max_utf8_bytes": 128
-    },
-    "Index": {
-      "kind": "integer",
-      "bits": 32,
-      "signed": false
-    },
-    "Mark": {
-      "kind": "enum",
-      "values": [
-        "strong",
-        "emphasis",
-        "strike",
-        "code"
-      ]
-    },
-    "Message": {
-      "kind": "text",
-      "max_utf8_bytes": 512
-    },
-    "NodeKind": {
-      "kind": "enum",
-      "values": [
-        "document",
-        "paragraph",
-        "heading",
-        "blockquote",
-        "bullet_list",
-        "ordered_list",
-        "task_list",
-        "list_item",
-        "task_item",
-        "table",
-        "table_row",
-        "table_cell",
-        "text",
-        "hard_break",
-        "horizontal_rule",
-        "code_block",
-        "image",
-        "reference"
-      ]
-    },
-    "Rejection": {
-      "kind": "enum",
-      "values": [
-        "schema",
-        "limit",
-        "stale_command",
-        "unsupported_context",
-        "paste_rejected",
-        "readonly"
-      ]
-    },
-    "ResetReason": {
-      "kind": "enum",
-      "values": [
-        "initial",
-        "explicit_reset",
-        "session_changed"
-      ]
-    },
-    "Retry": {
-      "kind": "enum",
-      "values": [
-        "never",
-        "explicit",
-        "reconcile"
-      ]
-    },
-    "U64": {
-      "kind": "integer",
-      "bits": 64,
-      "signed": false
-    },
-    "WarningCode": {
-      "kind": "enum",
-      "values": [
-        "unsupported_syntax",
-        "raw_html",
-        "link_rejected",
-        "image_rejected",
-        "reference_invalid",
-        "table_irregular",
-        "depth_flattened"
-      ]
-    },
-    "Pressed": {
-      "kind": "enum",
-      "values": [
-        "true",
-        "false"
-      ]
+      "uses": ["load", "parse", "export_doc", "normalize_cmd", "editor"]
     }
   },
   "records": {
-    "AckRejected": {
-      "latest_sequence": {
-        "record": "U64"
-      },
-      "reason": {
-        "record": "AckReason"
-      }
-    },
-    "Changed": {
-      "base_revision": {
-        "record": "U64"
-      },
-      "document": "document_value",
-      "sequence": {
-        "record": "U64"
-      },
-      "session_id": {
-        "record": "Id"
-      }
-    },
-    "CommandInput": {
-      "command": {
-        "record": "EditorCommand"
-      },
-      "dedup_epoch": {
-        "record": "U64"
-      },
-      "expected_sequence": {
-        "record": "U64"
-      },
-      "incarnation": {
-        "record": "Id"
-      },
-      "request_id": {
-        "record": "Id"
-      },
-      "session_id": {
-        "record": "Id"
-      },
-      "target": {
-        "elementref": "editor"
-      }
-    },
-    "CommandResult": {
-      "changed": "bool",
-      "dedup_epoch": {
-        "record": "U64"
-      },
-      "sequence": {
-        "record": "U64"
-      }
-    },
-    "Conflict": {
-      "incoming_revision": {
-        "record": "U64"
-      },
-      "local_sequence": {
-        "record": "U64"
-      }
-    },
-    "DocumentImage": {
-      "image": {
-        "asset": "image"
-      },
-      "key": "text"
-    },
-    "DocumentReference": {
-      "enabled": "bool",
-      "key": "text",
-      "label": "text"
-    },
-    "DocumentStyle": {
-      "cell": "text",
-      "code": "text",
-      "heading": "text",
-      "image": "text",
-      "list": "text",
-      "paragraph": "text",
-      "reference": "text",
-      "root": "text",
-      "selection": "text",
-      "table": "text"
-    },
-    "EditorInput": {
-      "ack_incarnation": {
-        "option": {
-          "record": "Id"
-        }
-      },
-      "ack_sequence": {
-        "option": {
-          "record": "U64"
-        }
-      },
-      "document": "document_value",
-      "editable": "bool",
-      "images": {
-        "list": {
-          "record": "DocumentImage"
-        }
-      },
-      "references": {
-        "list": {
-          "record": "DocumentReference"
-        }
-      },
-      "reset_epoch": {
-        "record": "U64"
-      },
-      "revision": {
-        "record": "U64"
-      },
-      "session_id": {
-        "record": "Id"
-      },
-      "style": {
-        "record": "DocumentStyle"
-      }
-    },
-    "EditorOutput": {
-      "attachment_generation": {
-        "record": "U64"
-      },
-      "event": {
-        "record": "EditorEvent"
-      },
-      "incarnation": {
-        "record": "Id"
-      },
-      "session_id": {
-        "record": "Id"
-      }
-    },
-    "EditorState": {
-      "incarnation": {
-        "record": "Id"
-      },
-      "reset_epoch": {
-        "record": "U64"
-      },
-      "state": {
-        "record": "ToolbarState"
-      }
-    },
-    "ExportInput": {
-      "document": "document",
-      "format": {
-        "record": "Format"
-      }
-    },
-    "Exported": {
-      "text": "doc_text"
-    },
-    "ExternalLink": {
+    "DocMark": {
+      "kind": "text",
       "href": "text"
     },
-    "Heading": {
-      "level": {
-        "record": "Index"
-      }
+    "DocInline": {
+      "id": "text",
+      "kind": "text",
+      "text": "text",
+      "marks": { "list": { "record": "DocMark" } },
+      "key": "text",
+      "alt": "text"
     },
-    "HistoryReset": {
-      "reason": {
-        "record": "HistoryReason"
-      }
+    "DocListItem": {
+      "id": "text",
+      "text": "text",
+      "checked": "bool"
     },
-    "ImageNode": {
-      "alt": "text",
-      "caption": {
-        "option": "text"
-      },
-      "resource_key": "text"
+    "DocTableRow": {
+      "header": "bool",
+      "cells": { "list": "text" }
     },
-    "LoadInput": {
-      "large": "bool"
+    "DocBlock": {
+      "id": "text",
+      "kind": "text",
+      "level": "number",
+      "start": "number",
+      "language": "text",
+      "text": "text",
+      "inlines": { "list": { "record": "DocInline" } },
+      "items": { "list": { "record": "DocListItem" } },
+      "rows": { "list": { "record": "DocTableRow" } }
     },
-    "Loaded": {
-      "document": "document",
-      "source": "doc_text"
+    "DocHeading": {
+      "node": "text",
+      "level": "number",
+      "text": "text"
     },
-    "Problem": {
-      "code": {
-        "record": "ErrorCode"
-      },
-      "message": {
-        "record": "Message"
-      },
-      "retry": {
-        "record": "Retry"
-      }
+    "DocDocument": {
+      "blocks": { "list": { "record": "DocBlock" } },
+      "outline": { "list": { "record": "DocHeading" } }
     },
-    "ReferenceKey": {
-      "key": "text"
-    },
-    "ReferenceNode": {
-      "label": "text",
-      "reference_key": "text"
-    },
-    "Rejected": {
-      "reason": {
-        "record": "Rejection"
-      }
-    },
-    "Reset": {
-      "reason": {
-        "record": "ResetReason"
-      },
-      "reset_epoch": {
-        "record": "U64"
-      },
-      "sequence": {
-        "record": "U64"
-      }
-    },
-    "RouteLink": {
-      "name": "text",
-      "parameters": {
-        "list": {
-          "record": "RouteParameter"
-        }
-      }
-    },
-    "RouteParameter": {
-      "name": "text",
-      "value": "text"
-    },
-    "StateInput": {
-      "session_id": {
-        "record": "Id"
-      },
-      "target": {
-        "elementref": "editor"
-      }
-    },
-    "TableSize": {
-      "columns": {
-        "record": "Index"
-      },
-      "rows": {
-        "record": "Index"
-      }
-    },
-    "ToolbarState": {
-      "block_kind": {
-        "record": "NodeKind"
-      },
-      "can_redo": "bool",
-      "can_undo": "bool",
-      "dedup_epoch": {
-        "record": "U64"
-      },
-      "in_table": "bool",
-      "link_active": "bool",
-      "marks": {
-        "list": {
-          "record": "Mark"
-        }
-      },
-      "sequence": {
-        "record": "U64"
-      }
-    },
-    "Opened": {},
-    "Warning": {
-      "code": {
-        "record": "WarningCode"
-      },
+    "DocWarning": {
+      "code": "text",
       "line": "number",
       "column": "number"
     },
     "ParseInput": {
-      "source": "doc_text",
-      "format": {
-        "record": "Format"
-      }
+      "source": "text",
+      "format": "text",
+      "references": "bool"
     },
-    "Parsed": {
-      "document": "document",
-      "warnings": {
-        "list": {
-          "record": "Warning"
-        }
-      },
-      "omitted_warnings": {
-        "record": "Index"
-      }
+    "ParseOutput": {
+      "document": { "record": "DocDocument" },
+      "warnings": { "list": { "record": "DocWarning" } },
+      "omitted_warnings": "number"
+    },
+    "ExportInput": {
+      "document": { "record": "DocDocument" },
+      "format": "text"
+    },
+    "ExportOutput": {
+      "text": "text"
+    },
+    "DocEditCommand": {
+      "kind": "text",
+      "block_id": "text",
+      "index": "number",
+      "text": "text",
+      "level": "number",
+      "mark": "text",
+      "href": "text",
+      "language": "text"
+    },
+    "NormalizeInput": {
+      "document": { "record": "DocDocument" },
+      "command": { "record": "DocEditCommand" }
+    },
+    "NormalizeOutput": {
+      "document": { "record": "DocDocument" },
+      "changed": "bool"
+    },
+    "DocumentStyle": {
+      "root": "text",
+      "paragraph": "text",
+      "heading": "text",
+      "list": "text",
+      "table": "text",
+      "cell": "text",
+      "code": "text",
+      "image": "text",
+      "reference": "text",
+      "selection": "text"
+    },
+    "EditorInput": {
+      "document": { "record": "DocDocument" },
+      "revision": "number",
+      "editable": "bool",
+      "style": { "record": "DocumentStyle" },
+      "command": { "option": { "record": "DocEditCommand" } },
+      "command_seq": "number"
+    },
+    "EditorReady": {
+      "revision": "number",
+      "blocks": "number"
+    },
+    "EditorChanged": {
+      "revision": "number",
+      "sequence": "number",
+      "document": { "record": "DocDocument" }
+    },
+    "EditorSelection": {
+      "block_id": "text",
+      "block_kind": "text",
+      "marks": { "list": "text" },
+      "can_undo": "bool",
+      "can_redo": "bool"
+    },
+    "EditorCommandApplied": {
+      "command_seq": "number",
+      "changed": "bool",
+      "sequence": "number"
+    },
+    "EditorRejected": {
+      "reason": "text"
+    },
+    "LoadInput": {},
+    "Loaded": {
+      "document": { "record": "DocDocument" },
+      "source": "text"
     }
   },
   "unions": {
-    "CommandReply": {
-      "Error": {
-        "record": "Problem"
-      },
-      "Ok": {
-        "record": "CommandResult"
-      }
-    },
-    "EditorCommand": {
-      "add_column_after": null,
-      "add_row_after": null,
-      "blockquote": null,
-      "bullet_list": null,
-      "delete_column": null,
-      "delete_row": null,
-      "delete_table": null,
-      "heading": {
-        "record": "Heading"
-      },
-      "insert_image": {
-        "record": "ImageNode"
-      },
-      "insert_reference": {
-        "record": "ReferenceNode"
-      },
-      "insert_table": {
-        "record": "TableSize"
-      },
-      "ordered_list": null,
-      "paragraph": null,
-      "redo": null,
-      "remove_link": null,
-      "set_link": {
-        "record": "LinkTarget"
-      },
-      "task_list": null,
-      "toggle_code": null,
-      "toggle_emphasis": null,
-      "toggle_strike": null,
-      "toggle_strong": null,
-      "undo": null
-    },
     "EditorEvent": {
-      "ack_rejected": {
-        "record": "AckRejected"
-      },
-      "changed": {
-        "record": "Changed"
-      },
-      "conflict": {
-        "record": "Conflict"
-      },
-      "history_reset": {
-        "record": "HistoryReset"
-      },
-      "reference_activated": {
-        "record": "ReferenceKey"
-      },
-      "rejected": {
-        "record": "Rejected"
-      },
-      "reset": {
-        "record": "Reset"
-      },
-      "selection": {
-        "record": "ToolbarState"
-      }
-    },
-    "ExportReply": {
-      "Error": {
-        "record": "Problem"
-      },
-      "Ok": {
-        "record": "Exported"
-      }
-    },
-    "LinkTarget": {
-      "External": {
-        "record": "ExternalLink"
-      },
-      "Route": {
-        "record": "RouteLink"
-      }
-    },
-    "StateReply": {
-      "Error": {
-        "record": "Problem"
-      },
-      "Ok": {
-        "record": "EditorState"
-      }
-    },
-    "ParseReply": {
-      "Ok": {
-        "record": "Parsed"
-      },
-      "Error": {
-        "record": "Problem"
-      }
+      "Ready": { "record": "EditorReady" },
+      "Changed": { "record": "EditorChanged" },
+      "SelectionChanged": { "record": "EditorSelection" },
+      "CommandApplied": { "record": "EditorCommandApplied" },
+      "Rejected": { "record": "EditorRejected" }
     }
   },
   "operations": {
     "load": {
       "kind": "query",
-      "input": {
-        "record": "LoadInput"
-      },
-      "output": {
-        "record": "Loaded"
-      },
+      "input": { "record": "LoadInput" },
+      "output": { "record": "Loaded" },
       "binding": "load"
-    },
-    "export_doc": {
-      "kind": "query",
-      "input": {
-        "record": "ExportInput"
-      },
-      "output": {
-        "record": "ExportReply"
-      },
-      "binding": "export"
-    },
-    "editor": {
-      "output": {
-        "record": "EditorOutput"
-      },
-      "kind": "view",
-      "binding": "editor",
-      "input": {
-        "record": "EditorInput"
-      }
-    },
-    "command": {
-      "output": {
-        "record": "CommandReply"
-      },
-      "kind": "mutation",
-      "binding": "command",
-      "input": {
-        "record": "CommandInput"
-      }
-    },
-    "editor_state": {
-      "output": {
-        "record": "StateReply"
-      },
-      "kind": "query",
-      "binding": "editor_state",
-      "input": {
-        "record": "StateInput"
-      }
-    },
-    "open_link": {
-      "kind": "mutation",
-      "output": {
-        "record": "Opened"
-      },
-      "binding": "open_link",
-      "input": "text"
     },
     "parse": {
       "kind": "query",
-      "input": {
-        "record": "ParseInput"
-      },
-      "output": {
-        "record": "ParseReply"
-      },
+      "input": { "record": "ParseInput" },
+      "output": { "record": "ParseOutput" },
       "binding": "parse"
+    },
+    "export_doc": {
+      "kind": "query",
+      "input": { "record": "ExportInput" },
+      "output": { "record": "ExportOutput" },
+      "binding": "export_doc"
+    },
+    "normalize_cmd": {
+      "kind": "query",
+      "input": { "record": "NormalizeInput" },
+      "output": { "record": "NormalizeOutput" },
+      "binding": "normalize_cmd"
+    },
+    "editor": {
+      "kind": "view",
+      "input": { "record": "EditorInput" },
+      "output": { "record": "EditorEvent" },
+      "binding": "editor"
     }
   },
   "providers": {
@@ -615,40 +186,21 @@
       "transport": "json",
       "path": "/demo-api/document_load"
     },
-    "export": {
-      "transport": "host",
-      "adapter": "document_export",
-      "configuration": {
-        "references": true
-      }
+    "parse": {
+      "transport": "json",
+      "path": "/demo-api/document_parse"
+    },
+    "export_doc": {
+      "transport": "json",
+      "path": "/demo-api/document_export"
+    },
+    "normalize_cmd": {
+      "transport": "json",
+      "path": "/demo-api/document_normalize"
     },
     "editor": {
       "transport": "host",
       "adapter": "document_editor"
-    },
-    "command": {
-      "transport": "host",
-      "adapter": "editor_command"
-    },
-    "editor_state": {
-      "transport": "host",
-      "adapter": "editor_state"
-    },
-    "open_link": {
-      "configuration": {
-        "hosts": [
-          "example.test"
-        ]
-      },
-      "adapter": "external_open",
-      "transport": "host"
-    },
-    "parse": {
-      "transport": "host",
-      "configuration": {
-        "references": true
-      },
-      "adapter": "document_parse"
     }
   }
 }
