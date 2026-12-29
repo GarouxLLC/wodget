@@ -328,6 +328,20 @@ function createDocumentEditorCore(el, emit) {
     return out;
   };
 
+  const isAtomicInline = (inln) => (
+    Boolean(inln) && (inln.kind === 'hard_break' || inln.kind === 'image' || inln.kind === 'reference')
+  );
+
+  const inlineSelectionLen = (inln) => (
+    isAtomicInline(inln) ? 1 : (inln && typeof inln.text === 'string' ? inln.text.length : 0)
+  );
+
+  const totalInlinesSelectionLen = (inlines) => {
+    let total = 0;
+    for (const inln of (inlines || [])) total += inlineSelectionLen(inln);
+    return total;
+  };
+
   const rebuildOutline = (doc) => {
     doc.outline = doc.blocks
       .filter((b) => b.kind === 'heading')
@@ -566,9 +580,7 @@ function createDocumentEditorCore(el, emit) {
     if (changedIdx < 0) return null;
     let baseOffset = 0;
     for (let i = 0; i < changedIdx; i += 1) {
-      const inln = prevInlines[i];
-      if (inln.kind === 'hard_break') baseOffset += 1;
-      else if (inln.kind !== 'image') baseOffset += (inln.text || '').length;
+      baseOffset += inlineSelectionLen(prevInlines[i]);
     }
     const sp = computeStringSplice(prevInlines[changedIdx].text, nextInlines[changedIdx].text);
     return { inlineIdx: changedIdx, baseOffset, ...sp };
@@ -592,6 +604,14 @@ function createDocumentEditorCore(el, emit) {
             found = true;
             return;
           }
+          if (node.nodeType === Node.ELEMENT_NODE) {
+            const ik = node.dataset ? node.dataset.inlineKind : '';
+            if (node.tagName === 'BR' || ik === 'image' || ik === 'reference') {
+              if (targetOffset > 0) total += 1;
+              found = true;
+              return;
+            }
+          }
           const children = node.childNodes;
           const limit = Math.min(targetOffset, children.length);
           for (let i = 0; i < limit; i += 1) {
@@ -606,12 +626,16 @@ function createDocumentEditorCore(el, emit) {
           return;
         }
         if (node.nodeType === Node.ELEMENT_NODE) {
-          if (node.tagName === 'BR') {
+          const ik = node.dataset ? node.dataset.inlineKind : '';
+          if (node.tagName === 'BR' || ik === 'image' || ik === 'reference') {
+            if (node.contains(targetNode)) {
+              if (targetOffset > 0) total += 1;
+              found = true;
+              return;
+            }
             total += 1;
             return;
           }
-          const ik = node.dataset ? node.dataset.inlineKind : '';
-          if (ik === 'image') return;
           for (const ch of Array.from(node.childNodes)) {
             walk(ch);
             if (found) return;
@@ -630,27 +654,23 @@ function createDocumentEditorCore(el, emit) {
     if (!container || !container.isConnected) return;
     const resolvePoint = (targetOff) => {
       let remaining = Math.max(0, Number(targetOff) || 0);
-      let lastText = null;
       const walk = (node) => {
         if (node.nodeType === Node.TEXT_NODE) {
           const len = (node.nodeValue || '').length;
-          lastText = node;
           if (remaining <= len) return [node, remaining];
           remaining -= len;
           return null;
         }
         if (node.nodeType === Node.ELEMENT_NODE) {
-          if (node.tagName === 'BR') {
-            if (remaining === 0) {
-              const p = node.parentNode;
-              const idx = Array.prototype.indexOf.call(p.childNodes, node);
-              return [p, idx];
-            }
-            remaining = Math.max(0, remaining - 1);
+          const ik = node.dataset ? node.dataset.inlineKind : '';
+          if (node.tagName === 'BR' || ik === 'image' || ik === 'reference') {
+            const p = node.parentNode;
+            const idx = Array.prototype.indexOf.call(p.childNodes, node);
+            if (remaining === 0) return [p, idx];
+            remaining -= 1;
+            if (remaining === 0) return [p, idx + 1];
             return null;
           }
-          const ik = node.dataset ? node.dataset.inlineKind : '';
-          if (ik === 'image') return null;
           for (const ch of Array.from(node.childNodes)) {
             const hit = walk(ch);
             if (hit) return hit;
@@ -660,7 +680,6 @@ function createDocumentEditorCore(el, emit) {
       };
       const found = walk(container);
       if (found) return found;
-      if (lastText) return [lastText, (lastText.nodeValue || '').length];
       return [container, container.childNodes.length];
     };
     try {
@@ -680,7 +699,7 @@ function createDocumentEditorCore(el, emit) {
     const baseInlines = (Array.isArray(block.inlines) && block.inlines.length)
       ? block.inlines.map((i, idx) => cloneInline(i, idx))
       : [{ id: `${block.id}-i1`, kind: 'text', text: block.text || '', marks: [], key: '', alt: '' }];
-    const totalLen = flattenInlinesText(baseInlines).length;
+    const totalLen = totalInlinesSelectionLen(baseInlines);
     const s = Math.max(0, Math.min(totalLen, startOff));
     const e = Math.max(s, Math.min(totalLen, endOff));
 
@@ -689,88 +708,98 @@ function createDocumentEditorCore(el, emit) {
     let inserted = false;
     let inheritedMarks = [];
 
-    for (const inln of baseInlines) {
-      if (inln.kind === 'image') {
-        if (pos < s || pos > e) out.push(inln);
-        continue;
+    const pushInserted = (marks) => {
+      if (inserted) return;
+      if (insertedText.length > 0) {
+        out.push({ id: '', kind: 'text', text: insertedText, marks, key: '', alt: '' });
       }
-      const unitLen = inln.kind === 'hard_break' ? 1 : (inln.text || '').length;
+      inserted = true;
+    };
+
+    for (const inln of baseInlines) {
+      const unitLen = inlineSelectionLen(inln);
       const runStart = pos;
       const runEnd = pos + unitLen;
       pos = runEnd;
 
-      if (runEnd < s || (runEnd === s && s < totalLen && unitLen > 0 && inserted)) {
-        out.push(inln);
-        continue;
-      }
-      if (runStart > e) {
-        if (!inserted) {
-          if (insertedText.length > 0) {
-            out.push({ id: '', kind: 'text', text: insertedText, marks: inheritedMarks, key: '', alt: '' });
+      if (isAtomicInline(inln)) {
+        if (s === e) {
+          // Collapsed caret: always preserve atomic inline (image/reference/hard_break).
+          if (s <= runStart) {
+            pushInserted(inheritedMarks);
+            out.push(inln);
+          } else if (s >= runEnd) {
+            out.push(inln);
+            if (s === runEnd) inheritedMarks = [];
           }
-          inserted = true;
+        } else {
+          // Non-collapsed selection [s, e): delete atomic inline ONLY if selection overlaps [runStart, runEnd).
+          if (e <= runStart) {
+            pushInserted(inheritedMarks);
+            out.push(inln);
+          } else if (s >= runEnd) {
+            out.push(inln);
+            if (s === runEnd) inheritedMarks = [];
+          } else {
+            pushInserted(inheritedMarks);
+          }
         }
-        out.push(inln);
         continue;
       }
 
-      if (inln.kind === 'text') {
-        const prefix = s > runStart ? inln.text.slice(0, s - runStart) : '';
-        const suffix = e < runEnd ? inln.text.slice(e - runStart) : '';
-        if (!inserted) {
+      if (s === e) {
+        if (runEnd < s) {
+          out.push(inln);
           inheritedMarks = (inln.marks || []).map((m) => ({ kind: m.kind, href: m.href || '' }));
-          const combined = prefix + insertedText + (e <= runEnd ? suffix : '');
+          continue;
+        }
+        if (runStart > s) {
+          pushInserted(inheritedMarks);
+          out.push(inln);
+          continue;
+        }
+        if (!inserted) {
+          const marks = (inln.marks || []).map((m) => ({ kind: m.kind, href: m.href || '' }));
+          inheritedMarks = marks;
+          const prefix = inln.text.slice(0, s - runStart);
+          const suffix = inln.text.slice(s - runStart);
+          const combined = prefix + insertedText + suffix;
           if (combined.length > 0) {
-            out.push({ id: inln.id, kind: 'text', text: combined, marks: inheritedMarks, key: '', alt: '' });
+            out.push({ id: inln.id, kind: 'text', text: combined, marks, key: '', alt: '' });
           }
           inserted = true;
-        } else if (suffix.length > 0) {
-          out.push({ id: inln.id, kind: 'text', text: suffix, marks: inln.marks, key: '', alt: '' });
-        }
-      } else if (inln.kind === 'hard_break') {
-        if (runStart === s && runStart === e) {
-          if (!inserted) {
-            if (insertedText.length > 0) {
-              out.push({ id: '', kind: 'text', text: insertedText, marks: inheritedMarks, key: '', alt: '' });
-            }
-            inserted = true;
-          }
+        } else {
           out.push(inln);
-        } else if (!inserted) {
-          if (insertedText.length > 0) {
-            out.push({ id: '', kind: 'text', text: insertedText, marks: inheritedMarks, key: '', alt: '' });
-          }
-          inserted = true;
         }
-      } else {
-        if (s === e && runStart === s) {
-          if (!inserted) {
-            if (insertedText.length > 0) {
-              out.push({ id: '', kind: 'text', text: insertedText, marks: [], key: '', alt: '' });
-            }
-            inserted = true;
-          }
-          out.push(inln);
-        } else if (s === e && runEnd === s) {
-          out.push(inln);
-          if (!inserted) {
-            if (insertedText.length > 0) {
-              out.push({ id: '', kind: 'text', text: insertedText, marks: [], key: '', alt: '' });
-            }
-            inserted = true;
-          }
-        } else if (!inserted) {
-          if (insertedText.length > 0) {
-            out.push({ id: '', kind: 'text', text: insertedText, marks: [], key: '', alt: '' });
-          }
-          inserted = true;
+        continue;
+      }
+
+      if (runEnd <= s) {
+        out.push(inln);
+        inheritedMarks = (inln.marks || []).map((m) => ({ kind: m.kind, href: m.href || '' }));
+        continue;
+      }
+      if (runStart >= e) {
+        pushInserted(inheritedMarks);
+        out.push(inln);
+        continue;
+      }
+
+      const prefix = s > runStart ? inln.text.slice(0, s - runStart) : '';
+      const suffix = e < runEnd ? inln.text.slice(e - runStart) : '';
+      if (!inserted) {
+        inheritedMarks = (inln.marks || []).map((m) => ({ kind: m.kind, href: m.href || '' }));
+        const combined = prefix + insertedText + (e <= runEnd ? suffix : '');
+        if (combined.length > 0) {
+          out.push({ id: inln.id, kind: 'text', text: combined, marks: inheritedMarks, key: '', alt: '' });
         }
+        inserted = true;
+      } else if (suffix.length > 0) {
+        out.push({ id: inln.id, kind: 'text', text: suffix, marks: inln.marks, key: '', alt: '' });
       }
     }
 
-    if (!inserted && insertedText.length > 0) {
-      out.push({ id: '', kind: 'text', text: insertedText, marks: inheritedMarks, key: '', alt: '' });
-    }
+    pushInserted(inheritedMarks);
     return normalizeInlines(out, block.id, block.inlines);
   };
 
@@ -1211,8 +1240,8 @@ function createDocumentEditorCore(el, emit) {
           const prevInlines = (Array.isArray(block.inlines) && block.inlines.length)
             ? block.inlines
             : [{ id: `${block.id}-i1`, kind: 'text', text: block.text || '', marks: [], key: '', alt: '' }];
-          const curTextLen = flattenInlinesText(prevInlines).length;
-          const offsets = getElementTextOffsets(blockEl) || { start: curTextLen, end: curTextLen };
+          const curSelLen = totalInlinesSelectionLen(prevInlines);
+          const offsets = getElementTextOffsets(blockEl) || { start: curSelLen, end: curSelLen };
           const nextInlines = spliceInlinesAtRange(block, offsets.start, offsets.end, pasted);
           const nextText = flattenInlinesText(nextInlines);
           if (nextText === block.text && inlinesEqual(prevInlines, nextInlines)) return;
@@ -1286,7 +1315,8 @@ function createDocumentEditorCore(el, emit) {
             });
           } else {
             const before = cloneBlock(block, blockIdx);
-            const afterOffsets = getElementTextOffsets(blockEl) || { start: nextText.length, end: nextText.length };
+            const nextSelLen = totalInlinesSelectionLen(nextInlines);
+            const afterOffsets = getElementTextOffsets(blockEl) || { start: nextSelLen, end: nextSelLen };
             block.inlines = nextInlines;
             block.text = nextText;
             pushUndoEntry({
@@ -1419,28 +1449,43 @@ function createDocumentEditorCore(el, emit) {
       const newId = nextUniqueBlockId();
       const newKind = String(cmd.mark || 'paragraph') || 'paragraph';
       const txt = String(cmd.text || '');
+      const isListKind = newKind === 'bullet_list' || newKind === 'ordered_list' || newKind === 'task_list';
+      const isInlineKind = newKind === 'paragraph' || newKind === 'heading' || newKind === 'blockquote';
+      const isRuleKind = newKind === 'horizontal_rule' || newKind === 'thematic_break';
+      const isTableKind = newKind === 'table';
       const newBlock = {
         id: newId,
         kind: newKind,
         level: newKind === 'heading' ? Math.min(6, Math.max(1, Number(cmd.level) || 2)) : 0,
         start: newKind === 'ordered_list' ? 1 : 0,
-        language: String(cmd.language || ''),
-        text: txt,
-        inlines: [{ id: `${newId}-i1`, kind: 'text', text: txt, marks: [], key: '', alt: '' }],
-        items: (newKind === 'bullet_list' || newKind === 'ordered_list' || newKind === 'task_list')
+        language: newKind === 'code_block' ? String(cmd.language || '') : '',
+        text: isRuleKind ? '' : txt,
+        inlines: isInlineKind
+          ? [{ id: `${newId}-i1`, kind: 'text', text: txt, marks: [], key: '', alt: '' }]
+          : [],
+        items: isListKind
           ? [{ id: `${newId}-i1`, text: txt, checked: false }]
           : [],
-        rows: [],
+        rows: isTableKind
+          ? [{ header: true, cells: [txt] }]
+          : [],
       };
       const insertIdx = docState.blocks.length;
       docState.blocks.push(newBlock);
       activeBlockId = newId;
+      const afterSel = newKind === 'code_block'
+        ? { blockId: newId, subKind: 'code', start: txt.length, end: txt.length }
+        : isListKind
+          ? { blockId: newId, subKind: 'list_item', inlineIdx: 0, start: txt.length, end: txt.length }
+          : isTableKind
+            ? { blockId: newId, subKind: 'table_cell', rowIdx: 0, colIdx: 0, start: txt.length, end: txt.length }
+            : { blockId: newId, subKind: 'inline', start: isRuleKind ? 0 : txt.length, end: isRuleKind ? 0 : txt.length };
       pushUndoEntry({
         kind: 'block_insert',
         index: insertIdx,
         block: cloneBlock(newBlock, insertIdx),
         beforeSel: { blockId: prevActive, subKind: 'inline', start: 0, end: 0 },
-        afterSel: { blockId: newId, subKind: 'inline', start: txt.length, end: txt.length },
+        afterSel,
       });
       renderDoc();
       emitChanged();
@@ -1504,7 +1549,9 @@ function createDocumentEditorCore(el, emit) {
       return false;
     }
 
-    const afterLen = (target.text || '').length;
+    const afterLen = target.kind === 'code_block'
+      ? (target.text || '').length
+      : totalInlinesSelectionLen(target.inlines);
     const afterSel = {
       blockId: target.id,
       subKind: target.kind === 'code_block' ? 'code' : 'inline',

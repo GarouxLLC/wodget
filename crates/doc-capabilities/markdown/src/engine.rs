@@ -1139,7 +1139,7 @@ pub fn export_markdown(doc: &DocDocument, allow_references: bool) -> String {
             "code_block" => {
                 parts.push(format!("```{}\n{}\n```", block.language, block.text));
             }
-            "horizontal_rule" => {
+            "horizontal_rule" | "thematic_break" => {
                 parts.push("---".to_owned());
             }
             "table" => {
@@ -1217,7 +1217,7 @@ pub fn export_plain(doc: &DocDocument) -> String {
     let mut parts = Vec::new();
     for block in &doc.blocks {
         match block.kind.as_str() {
-            "horizontal_rule" => {}
+            "horizontal_rule" | "thematic_break" => {}
             "bullet_list" | "ordered_list" | "task_list" => {
                 let joined = block
                     .items
@@ -1516,9 +1516,48 @@ fn next_unique_block_id(blocks: &[DocBlock]) -> String {
     }
 }
 
+fn is_structured_non_inline_block(kind: &str) -> bool {
+    matches!(
+        kind,
+        "code_block"
+            | "bullet_list"
+            | "ordered_list"
+            | "task_list"
+            | "table"
+            | "horizontal_rule"
+            | "thematic_break"
+    )
+}
+
 fn canonicalize_document(doc: &mut DocDocument) {
     if doc.blocks.is_empty() {
         doc.blocks.push(empty_paragraph("b1"));
+    }
+    // Strip extraneous inlines and mismatched fields on structured non-inline
+    // block kinds before collecting IDs so stale inline IDs never collide with
+    // list items or revert edited structured contents.
+    for block in &mut doc.blocks {
+        if is_structured_non_inline_block(&block.kind) {
+            block.inlines.clear();
+        }
+        match block.kind.as_str() {
+            "code_block" => {
+                block.items.clear();
+                block.rows.clear();
+            }
+            "horizontal_rule" | "thematic_break" => {
+                block.text.clear();
+                block.items.clear();
+                block.rows.clear();
+            }
+            "bullet_list" | "ordered_list" | "task_list" => {
+                block.rows.clear();
+            }
+            "table" => {
+                block.items.clear();
+            }
+            _ => {}
+        }
     }
     let mut used_ids: Vec<String> = Vec::new();
     for block in &doc.blocks {
@@ -1580,22 +1619,50 @@ fn canonicalize_document(doc: &mut DocDocument) {
                 item.id = assigned;
             }
         }
-        if !block.inlines.is_empty() {
-            block.text = flatten_inlines(&block.inlines);
-        } else if !block.items.is_empty() {
-            block.text = block
-                .items
-                .iter()
-                .map(|it| it.text.as_str())
-                .collect::<Vec<_>>()
-                .join(LIST_ITEM_SEPARATOR);
-        } else if !block.rows.is_empty() && block.text.is_empty() {
-            block.text = block
-                .rows
-                .iter()
-                .map(|r| r.cells.join(" | "))
-                .collect::<Vec<_>>()
-                .join(LIST_ITEM_SEPARATOR);
+        match block.kind.as_str() {
+            "code_block" => {
+                // `block.text` is authoritative for `code_block`.
+            }
+            "horizontal_rule" | "thematic_break" => {
+                block.text.clear();
+            }
+            "bullet_list" | "ordered_list" | "task_list" => {
+                block.text = block
+                    .items
+                    .iter()
+                    .map(|it| it.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(LIST_ITEM_SEPARATOR);
+            }
+            "table" => {
+                if !block.rows.is_empty() {
+                    block.text = block
+                        .rows
+                        .iter()
+                        .map(|r| r.cells.join(" | "))
+                        .collect::<Vec<_>>()
+                        .join(LIST_ITEM_SEPARATOR);
+                }
+            }
+            _ => {
+                if !block.inlines.is_empty() {
+                    block.text = flatten_inlines(&block.inlines);
+                } else if !block.items.is_empty() {
+                    block.text = block
+                        .items
+                        .iter()
+                        .map(|it| it.text.as_str())
+                        .collect::<Vec<_>>()
+                        .join(LIST_ITEM_SEPARATOR);
+                } else if !block.rows.is_empty() && block.text.is_empty() {
+                    block.text = block
+                        .rows
+                        .iter()
+                        .map(|r| r.cells.join(" | "))
+                        .collect::<Vec<_>>()
+                        .join(LIST_ITEM_SEPARATOR);
+                }
+            }
         }
         if block.kind == "heading" {
             block.level = block.level.clamp(1, 6);
@@ -1636,7 +1703,7 @@ impl<'a> LogicalDocument<'a> {
                 chars.extend(BLOCK_SEPARATOR.chars());
             }
             let block_start = chars.len();
-            if !block.inlines.is_empty() {
+            if !is_structured_non_inline_block(&block.kind) && !block.inlines.is_empty() {
                 for inln in &block.inlines {
                     let inln_start = chars.len();
                     match inln.kind.as_str() {
@@ -1649,7 +1716,11 @@ impl<'a> LogicalDocument<'a> {
                         spans.push((inln.id.as_str(), (inln_start, inln_end)));
                     }
                 }
-            } else if !block.items.is_empty() {
+            } else if matches!(
+                block.kind.as_str(),
+                "bullet_list" | "ordered_list" | "task_list"
+            ) || (!is_structured_non_inline_block(&block.kind) && !block.items.is_empty())
+            {
                 for (item_idx, item) in block.items.iter().enumerate() {
                     if item_idx > 0 {
                         chars.extend(LIST_ITEM_SEPARATOR.chars());
@@ -2262,5 +2333,175 @@ mod tests {
         let (valid_dup, text_dup, _) = run_validate_range(&dup_doc, "v1", "v1", "b1", 0, "b1", 3);
         assert!(!valid_dup);
         assert!(text_dup.is_empty());
+    }
+
+    #[test]
+    fn canonicalize_structured_blocks_preserves_edited_fields_and_strips_stale_inlines() {
+        let stale_inlines = |id: &str, txt: &str| {
+            vec![DocInline {
+                id: format!("{id}-i1"),
+                kind: "text".to_owned(),
+                text: txt.to_owned(),
+                marks: Vec::new(),
+                key: String::new(),
+                alt: String::new(),
+            }]
+        };
+        let crafted = DocDocument {
+            blocks: vec![
+                DocBlock {
+                    id: "b1".to_owned(),
+                    kind: "code_block".to_owned(),
+                    level: 0,
+                    start: 0,
+                    language: "rust".to_owned(),
+                    text: "fn edited_code() {}".to_owned(),
+                    inlines: stale_inlines("b1", "stale_code"),
+                    items: Vec::new(),
+                    rows: Vec::new(),
+                },
+                DocBlock {
+                    id: "b2".to_owned(),
+                    kind: "bullet_list".to_owned(),
+                    level: 0,
+                    start: 0,
+                    language: String::new(),
+                    text: "edited_bullet".to_owned(),
+                    // Deliberately duplicate ID `b2-i1` with items[0].id!
+                    inlines: stale_inlines("b2", "stale_bullet"),
+                    items: vec![DocListItem {
+                        id: "b2-i1".to_owned(),
+                        text: "edited_bullet".to_owned(),
+                        checked: false,
+                    }],
+                    rows: Vec::new(),
+                },
+                DocBlock {
+                    id: "b3".to_owned(),
+                    kind: "task_list".to_owned(),
+                    level: 0,
+                    start: 0,
+                    language: String::new(),
+                    text: "edited_task".to_owned(),
+                    inlines: stale_inlines("b3", "stale_task"),
+                    items: vec![DocListItem {
+                        id: "b3-i1".to_owned(),
+                        text: "edited_task".to_owned(),
+                        checked: true,
+                    }],
+                    rows: Vec::new(),
+                },
+                DocBlock {
+                    id: "b4".to_owned(),
+                    kind: "table".to_owned(),
+                    level: 0,
+                    start: 0,
+                    language: String::new(),
+                    text: "stale".to_owned(),
+                    inlines: stale_inlines("b4", "stale_table"),
+                    items: Vec::new(),
+                    rows: vec![DocTableRow {
+                        header: true,
+                        cells: vec!["Col1".to_owned(), "Col2".to_owned()],
+                    }],
+                },
+                DocBlock {
+                    id: "b5".to_owned(),
+                    kind: "thematic_break".to_owned(),
+                    level: 0,
+                    start: 0,
+                    language: String::new(),
+                    text: "stale_hr".to_owned(),
+                    inlines: stale_inlines("b5", "stale_hr"),
+                    items: Vec::new(),
+                    rows: Vec::new(),
+                },
+            ],
+            outline: Vec::new(),
+        };
+
+        let norm_in = format!(
+            r#"{{"document":{},"command":{{"kind":"normalize_document"}}}}"#,
+            doc_to_json(&crafted)
+        );
+        let (rc, out) = invoke_json_op(OP_NORMALIZE_COMMAND, &norm_in, handle);
+        assert_eq!(rc, STATUS_COMPLETE_OK, "out={out}");
+        let doc = decode_document(parse(&out).unwrap().get("document").unwrap()).unwrap();
+
+        // Every structured non-inline block must have empty `inlines` and preserve edited text/items/rows!
+        for b in &doc.blocks {
+            assert!(
+                b.inlines.is_empty(),
+                "structured block {} ({}) retained extraneous inlines: {:?}",
+                b.id,
+                b.kind,
+                b.inlines
+            );
+        }
+        assert_eq!(doc.blocks[0].text, "fn edited_code() {}");
+        assert_eq!(doc.blocks[1].text, "edited_bullet");
+        assert_eq!(doc.blocks[1].items[0].text, "edited_bullet");
+        assert_eq!(doc.blocks[2].text, "edited_task");
+        assert_eq!(doc.blocks[2].items[0].text, "edited_task");
+        assert_eq!(doc.blocks[3].text, "Col1 | Col2");
+        assert_eq!(doc.blocks[4].text, "");
+
+        // Zero duplicate IDs across blocks, inlines, and items.
+        let mut seen = Vec::new();
+        for b in &doc.blocks {
+            assert!(!seen.contains(&b.id), "duplicate id {}", b.id);
+            seen.push(b.id.clone());
+            for inln in &b.inlines {
+                assert!(!seen.contains(&inln.id), "duplicate id {}", inln.id);
+                seen.push(inln.id.clone());
+            }
+            for item in &b.items {
+                assert!(!seen.contains(&item.id), "duplicate id {}", item.id);
+                seen.push(item.id.clone());
+            }
+        }
+
+        // validate_range resolves cleanly on edited code_block and list item without ambiguity.
+        let (valid, quote, raw) = run_validate_range(&doc, "v1", "v1", "b1", 3, "b2-i1", 6);
+        assert!(valid, "raw={raw}");
+        assert_eq!(quote, "edited_code() {}\n\nedited");
+
+        // Export preserves edited contents and never reverts to stale inlines.
+        let exp_in = format!(
+            r#"{{"document":{},"format":"markdown","references":true}}"#,
+            doc_to_json(&doc)
+        );
+        let (exp_rc, exp_out) = invoke_json_op(OP_EXPORT_DOCUMENT, &exp_in, handle);
+        assert_eq!(exp_rc, STATUS_COMPLETE_OK, "exp_out={exp_out}");
+        let exported = parse(&exp_out).unwrap().req_str("text").unwrap().to_owned();
+        assert!(
+            exported.contains("```rust\nfn edited_code() {}\n```"),
+            "{exported}"
+        );
+        assert!(exported.contains("- edited_bullet"), "{exported}");
+        assert!(exported.contains("- [x] edited_task"), "{exported}");
+        assert!(exported.contains("| Col1 | Col2 |"), "{exported}");
+        assert!(exported.contains("---"), "{exported}");
+        assert!(!exported.contains("stale_"), "{exported}");
+    }
+
+    #[test]
+    fn export_document_round_trips_references_when_enabled_and_strips_when_disabled() {
+        let parsed = parse_markdown("See [[customer-42|Acme]] now.", true).unwrap();
+        let doc_json = doc_to_json(&parsed.document);
+
+        let with_refs =
+            format!(r#"{{"document":{doc_json},"format":"markdown","references":true}}"#);
+        let (rc1, out1) = invoke_json_op(OP_EXPORT_DOCUMENT, &with_refs, handle);
+        assert_eq!(rc1, STATUS_COMPLETE_OK, "out1={out1}");
+        let text1 = parse(&out1).unwrap().req_str("text").unwrap().to_owned();
+        assert_eq!(text1, "See [[customer-42|Acme]] now.");
+
+        let without_refs =
+            format!(r#"{{"document":{doc_json},"format":"markdown","references":false}}"#);
+        let (rc2, out2) = invoke_json_op(OP_EXPORT_DOCUMENT, &without_refs, handle);
+        assert_eq!(rc2, STATUS_COMPLETE_OK, "out2={out2}");
+        let text2 = parse(&out2).unwrap().req_str("text").unwrap().to_owned();
+        assert_eq!(text2, "See Acme now.");
     }
 }
