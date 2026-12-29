@@ -246,3 +246,28 @@ fn f5_strict_replay_validation_and_o1_deferred_cancellation_lookup() {
         "minified shell must preserve F5 diagnostic errors"
     );
 }
+
+#[test]
+fn strict_hydration_drains_prehydrate_journal_after_preload_and_before_flush_listeners() {
+    for (label, source) in [
+        ("per-actor", super::MOUNT_HYDRATE_PER_ACTOR),
+        ("shared", super::MOUNT_HYDRATE_MID),
+    ] {
+        let confirm = source
+            .find("confirmReplay(receipt)")
+            .expect("confirmReplay");
+        let preload = source
+            .find("await preloadWasmCapabilities();")
+            .expect("preloadWasmCapabilities");
+        let ingest = source
+            .find("ingestPreHydrateJournalIntoStrictQueue();")
+            .expect("ingestPreHydrateJournalIntoStrictQueue");
+        let flush_listeners = source
+            .find("flushPendingListeners();")
+            .expect("flushPendingListeners");
+        assert!(
+            confirm < preload && preload < ingest && ingest < flush_listeners,
+            "{label}: expected confirmReplay < preloadWasmCapabilities < ingestPreHydrateJournalIntoStrictQueue < flushPendingListeners"
+        );
+    }
+}

@@ -3124,6 +3124,27 @@ pub(super) const MOUNT_BROKER_INIT_CLOSE_AND_DELIVER: &str = r#"    disposeOnMou
   }
 
   function assertStrictQueueWithinBounds() {
+    if (!pendingStrictOverflowReason && strictHydrationHold) {
+      const peeked = typeof preHydrateJournal !== 'undefined' && typeof preHydrateJournal.peekEdits === 'function'
+        ? preHydrateJournal.peekEdits(rootEl)
+        : [];
+      if (peeked.length > 0) {
+        if (pendingStrictEvents.length + peeked.length > MAX_PENDING_STRICT_EVENTS) {
+          pendingStrictOverflowReason = `STRICT_HYDRATION_QUEUE_OVERFLOW: strict hydration event queue exceeded ${MAX_PENDING_STRICT_EVENTS} entries`;
+          recordError('strict_hydration_queue_overflow', pendingStrictOverflowReason);
+        } else {
+          let extraBytes = 0;
+          for (let i = 0; i < peeked.length; i++) {
+            extraBytes += measureStrictEventBytes({ kind: 'journal_edit', entry: peeked[i] });
+            if (pendingStrictBytes + extraBytes > MAX_PENDING_STRICT_BYTES) {
+              pendingStrictOverflowReason = `STRICT_HYDRATION_QUEUE_OVERFLOW: strict hydration event queue exceeded ${MAX_PENDING_STRICT_BYTES} bytes`;
+              recordError('strict_hydration_queue_overflow', pendingStrictOverflowReason);
+              break;
+            }
+          }
+        }
+      }
+    }
     if (pendingStrictOverflowReason) {
       const err = new Error(pendingStrictOverflowReason);
       err.code = 'STRICT_HYDRATION_QUEUE_OVERFLOW';

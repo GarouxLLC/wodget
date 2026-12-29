@@ -19,6 +19,7 @@ function ensurePreHydrateJournal() {
       install() {},
       captureFocus() { return null; },
       swapSlot(_root, slot, fragment) { slot.replaceChildren(fragment); },
+      peekEdits() { return []; },
       takeEdits() { return []; },
       replaySingleEdit() {},
       finishStrictReplay() {},
@@ -339,6 +340,12 @@ function ensurePreHydrateJournal() {
     return remaining;
   }
 
+  function peekEdits(root) {
+    const journal = root ? roots.get(root) : null;
+    if (!journal || journal.edits.size === 0) return [];
+    return Array.from(journal.edits.values());
+  }
+
   function takeEdits(root) {
     const journal = root ? roots.get(root) : null;
     if (!journal || journal.edits.size === 0) return [];
@@ -413,6 +420,7 @@ function ensurePreHydrateJournal() {
     swapSlot,
     hasEdits,
     isReplaying: () => replaying,
+    peekEdits,
     takeEdits,
     replaySingleEdit,
     finishStrictReplay,

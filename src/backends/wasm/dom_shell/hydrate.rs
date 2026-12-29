@@ -125,6 +125,9 @@ function registerEarlyBrokerSwapAdmitter(rootEl, earlyEx, config, declaredIsolat
     }
     const payload = bw.out();
     const ptr = earlyEx.broker_wfrm_input_ptr(payload.length >>> 0) >>> 0;
+    if (ptr === 0) {
+      throw new HydrationMismatchError(`SSR_SWAP_REJECTED: broker_wfrm_input_ptr(${payload.length}) failed for slot ${slotId}`);
+    }
     new Uint8Array(earlyEx.memory.buffer, ptr, payload.length).set(payload);
     const rc = earlyEx.broker_adopt_subtree(slotActorIdx >>> 0, payload.length >>> 0) | 0;
     try { earlyEx.broker_reset_actor_dom(slotActorIdx >>> 0); } catch {}
@@ -2089,6 +2092,7 @@ pub(super) const MOUNT_HYDRATE_PER_ACTOR: &str = r#"
       }
       wirBytes = null;
     }
+    let strictSavedFocus = savedFocus;
     if (confirmReplay) {
       if (!anyHydrated || actorSlots.length === 0 || hydratedCount !== actorSlots.length) {
         try { brokerEx.broker_hydration_confirm(0); } catch {}
@@ -2097,10 +2101,10 @@ pub(super) const MOUNT_HYDRATE_PER_ACTOR: &str = r#"
         preHydrateJournal.clearRoot(rootEl);
         throw new Error('SSR hydration unavailable');
       }
-      // Coordinate pre-hydration edits, deferred DOM activations, and post-bind
-      // user events in one bounded causal queue (Finding 3). Fail closed before
-      // confirmation if pre-mount edits + activations already exceed bounds!
-      ingestPreHydrateJournalIntoStrictQueue();
+      // Fail closed before confirmation if pre-mount edits + deferred DOM
+      // activations already exceed bounds, while keeping preHydrateJournal
+      // actively capturing form edits across confirmReplay and async
+      // capability preloading until immediately before flushPendingListeners().
       try {
         assertStrictQueueWithinBounds();
       } catch (boundErr) {
@@ -2140,6 +2144,8 @@ pub(super) const MOUNT_HYDRATE_PER_ACTOR: &str = r#"
           await preloadWasmCapabilities();
         }
         if (stats.disposed) return;
+        strictSavedFocus = preHydrateJournal.captureFocus(rootEl) || savedFocus;
+        ingestPreHydrateJournalIntoStrictQueue();
         assertStrictQueueWithinBounds();
       } catch (postConfirmErr) {
         try { brokerEx.broker_hydration_confirm(0); } catch {}
@@ -2181,7 +2187,7 @@ pub(super) const MOUNT_HYDRATE_PER_ACTOR: &str = r#"
       dispatchEffects(batch, null);
     }
     if (confirmReplay) {
-      flushPendingStrictEvents(savedFocus);
+      flushPendingStrictEvents(strictSavedFocus);
     } else {
       preHydrateJournal.replayEdits(rootEl, getAllListeners(), savedFocus);
       flushPendingStrictEvents();
@@ -2336,10 +2342,12 @@ pub(super) const MOUNT_HYDRATE_MID: &str = r#"        const res = deliverReplayE
         }
       }
       wirBytes = null;
+      let strictSavedFocus = savedFocus;
       if (confirmReplay) {
-        // Coordinate pre-hydration edits, deferred DOM activations, and post-bind
-        // user events in one bounded causal queue (Finding 3).
-        ingestPreHydrateJournalIntoStrictQueue();
+        // Check pre-hydration queue bounds before confirmation without blinding
+        // preHydrateJournal, so form edits typed during confirmReplay and
+        // preloadWasmCapabilities() continue to be captured until immediately
+        // before flushPendingListeners().
         assertStrictQueueWithinBounds();
         // `receipt.pending` counts actor effects deferred from prepare/replay
         // plus effects emitted by `actor_hydrate` awaiting dispatch upon
@@ -2354,12 +2362,14 @@ pub(super) const MOUNT_HYDRATE_MID: &str = r#"        const res = deliverReplayE
           await preloadWasmCapabilities();
         }
         if (stats.disposed) return;
+        strictSavedFocus = preHydrateJournal.captureFocus(rootEl) || savedFocus;
+        ingestPreHydrateJournalIntoStrictQueue();
         assertStrictQueueWithinBounds();
         if (brokerEx.broker_hydration_confirm(1) !== 1 || !brokerHydrationIsLive()) {
           throw new Error('HYDRATION_GATE_FAILED: broker_hydration_confirm(1) rejected');
         }
         strictHydrateCommentSwaps.length = 0;
-      strictSwapRollbacks.length = 0;
+        strictSwapRollbacks.length = 0;
         finalizeHydratedRoot();
         strictHydrationHold = false;
         hydrationGateHold = false;
@@ -2380,7 +2390,7 @@ pub(super) const MOUNT_HYDRATE_MID: &str = r#"        const res = deliverReplayE
       dispatchEffects(deferredEffects, null);
       dispatchEffects(hydrateEffects, null);
       if (confirmReplay) {
-        flushPendingStrictEvents(savedFocus);
+        flushPendingStrictEvents(strictSavedFocus);
       } else {
         preHydrateJournal.replayEdits(rootEl, listeners, savedFocus);
         flushPendingStrictEvents();

@@ -380,17 +380,26 @@ struct StaticServer {
 
 impl StaticServer {
     fn start(routes: BTreeMap<String, (String, Vec<u8>)>) -> Self {
+        Self::start_with_delays(routes, BTreeMap::new())
+    }
+
+    fn start_with_delays(
+        routes: BTreeMap<String, (String, Vec<u8>)>,
+        delays: BTreeMap<String, Duration>,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
         let addr = listener.local_addr().unwrap();
         listener.set_nonblocking(true).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_clone = stop.clone();
         let routes = Arc::new(routes);
+        let delays = Arc::new(delays);
         let handle = thread::spawn(move || {
             while !stop_clone.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
                         let routes_c = routes.clone();
+                        let delays_c = delays.clone();
                         thread::spawn(move || {
                             let _ = stream.set_nonblocking(false);
                             let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
@@ -408,6 +417,9 @@ impl StaticServer {
                                 .split('?')
                                 .next()
                                 .unwrap_or("/");
+                            if let Some(delay) = delays_c.get(path) {
+                                thread::sleep(*delay);
+                            }
                             if let Some((ct, body)) = routes_c.get(path) {
                                 let hdr = format!(
                                     "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
@@ -3873,6 +3885,463 @@ window.__runFinding3 = async function(perActorSsrHtml, sharedSsrHtml) {
     assert!(
         browser.cdp.console_errors.is_empty(),
         "expected zero console errors after recovery: {:?}",
+        browser.cdp.console_errors
+    );
+}
+
+/// PR #35 Finding 1 real Chromium CDP regression test:
+/// During strict hydration with a slow async `preloadWasmCapabilities()` fetch,
+/// user typing into a controlled `<input>` BEFORE `confirmReplay` and AGAIN
+/// DURING capability preloading MUST survive intact (latest typed value wins,
+/// never lost or reverted to the earlier journal entry), while pre-confirm and
+/// pre-Live button clicks are still discarded. Tested in both per-actor and
+/// shared modes.
+#[test]
+#[ignore = "real headless Chromium CDP regression test for PR #35 Finding 1"]
+fn cdp_pr35_finding1_strict_hydration_preserves_typing_during_slow_preload() {
+    use sha2::{Digest, Sha256};
+    use wodget::{providers::neutral::doc_markdown, wasm::compile_wasm_neutral};
+
+    let doc_md_wasm = read_prebuilt_wasm(
+        "crates/doc-capabilities",
+        "wasm32-unknown-unknown",
+        "doc_markdown_v1.wasm",
+    );
+    let doc_md_digest = format!("{:x}", Sha256::digest(&doc_md_wasm));
+
+    let app_src = r#"
+app "Finding1SlowPreload" {
+  layout workspace;
+  record DocMark { kind: text; href: text; }
+  record DocInline { id: text; kind: text; text: text; marks: list<DocMark>; key: text; alt: text; }
+  record DocListItem { id: text; text: text; checked: bool; }
+  record DocTableRow { header: bool; cells: list<text>; }
+  record DocBlock {
+    id: text; kind: text; level: number; start: number; language: text; text: text;
+    inlines: list<DocInline>; items: list<DocListItem>; rows: list<DocTableRow>;
+  }
+  record DocHeading { node: text; level: number; text: text; }
+  record DocDocument { blocks: list<DocBlock>; outline: list<DocHeading>; }
+  record DocWarning { code: text; line: number; column: number; }
+  record ParseInput { source: text; format: text; references: bool; }
+  record ParseOutput { document: DocDocument; warnings: list<DocWarning>; omitted_warnings: number; }
+
+  capability parse_md query(ParseInput) -> ParseOutput;
+
+  actor main {
+    uses parse_md;
+    state draft: text = "";
+    state clicks: number = 0;
+
+    action inc() { set clicks = clicks + 1; }
+
+    view {
+      <section class="f1-panel">
+        <input class="draft-in" type="text" bind:value={draft}>
+        <button class="inc-btn" on:click={inc()}>Inc</button>
+        <span class="draft-out">{draft}</span>
+        <span class="clicks-out">{clicks}</span>
+      </section>
+    }
+  }
+}
+"#;
+    let app_policy = WodgetPolicy::from_json(
+        r#"{
+  "schema_version": 3,
+  "data": {},
+  "capabilities": {},
+  "records": {
+    "DocMark": { "kind": "text", "href": "text" },
+    "DocInline": { "id": "text", "kind": "text", "text": "text", "marks": { "list": { "record": "DocMark" } }, "key": "text", "alt": "text" },
+    "DocListItem": { "id": "text", "text": "text", "checked": "bool" },
+    "DocTableRow": { "header": "bool", "cells": { "list": "text" } },
+    "DocBlock": {
+      "id": "text", "kind": "text", "level": "number", "start": "number", "language": "text", "text": "text",
+      "inlines": { "list": { "record": "DocInline" } },
+      "items": { "list": { "record": "DocListItem" } },
+      "rows": { "list": { "record": "DocTableRow" } }
+    },
+    "DocHeading": { "node": "text", "level": "number", "text": "text" },
+    "DocDocument": { "blocks": { "list": { "record": "DocBlock" } }, "outline": { "list": { "record": "DocHeading" } } },
+    "DocWarning": { "code": "text", "line": "number", "column": "number" },
+    "ParseInput": { "source": "text", "format": "text", "references": "bool" },
+    "ParseOutput": { "document": { "record": "DocDocument" }, "warnings": { "list": { "record": "DocWarning" } }, "omitted_warnings": "number" }
+  },
+  "operations": {
+    "parse_md": { "kind": "query", "input": { "record": "ParseInput" }, "output": { "record": "ParseOutput" }, "binding": "parse_md" }
+  },
+  "providers": {
+    "parse_md": {
+      "transport": "neutral",
+      "configuration": {
+        "binding": "platform.doc.markdown.v1",
+        "export": "parse_document"
+      }
+    }
+  },
+  "actors": { "main": { "reads": [], "uses": ["parse_md"] } }
+}"#,
+    )
+    .unwrap();
+    let (inputs, approval) = doc_markdown::admission_for_policy(&app_policy, &doc_md_digest)
+        .expect("doc_markdown admission");
+    let op_ids = doc_markdown::op_ids_for_policy(&app_policy);
+
+    let mut routes = BTreeMap::new();
+    let mut delays = BTreeMap::new();
+    let mut ssr_by_mode = BTreeMap::new();
+
+    for (prefix, per_actor) in [("pa", true), ("sh", false)] {
+        let mut bundle = compile_wasm_neutral(
+            app_src,
+            &app_policy,
+            Profile::Uix1,
+            &inputs,
+            &approval,
+            &WasmEmitOptions {
+                enable_ssr: true,
+                per_actor_isolation: per_actor,
+                minify_js: false,
+                ..WasmEmitOptions::default()
+            },
+        )
+        .expect("compile Finding 1 bundle");
+        bundle
+            .attach_runtime_dir(&stage_runtime_dir())
+            .expect("attach runtimes");
+        let ssr_html = {
+            let sb = SsrBundle::from_wasm_bundle(&bundle).expect("ssr bundle");
+            let mut ae = InProcessActorEngine::new();
+            let mut be = InProcessBrokerEngine::new();
+            let mut out = Vec::new();
+            let req = SsrRequest {
+                path: "/".to_owned(),
+                host: Some(SsrHostContext::default()),
+                ssr_deadline_ms: 2000,
+                ..SsrRequest::default()
+            };
+            stream_page(
+                &sb,
+                &req,
+                &mut ae,
+                &mut be,
+                Arc::new(OkQueryTransport),
+                &mut out,
+            )
+            .expect("stream Finding 1 page");
+            String::from_utf8(out).unwrap()
+        };
+        let mut sub_routes = BTreeMap::new();
+        add_bundle_routes(&mut sub_routes, &bundle);
+        for (k, v) in sub_routes {
+            routes.insert(format!("/{prefix}{k}"), v);
+        }
+        ssr_by_mode.insert(prefix, ssr_html);
+    }
+
+    routes.insert(
+        "/platform-caps/doc-markdown-v1.wasm".to_owned(),
+        ("application/wasm".to_owned(), doc_md_wasm),
+    );
+    delays.insert(
+        "/platform-caps/doc-markdown-v1.wasm".to_owned(),
+        Duration::from_millis(300),
+    );
+
+    let harness = format!(
+        r#"<!doctype html>
+<html><head><meta charset="utf-8"><title>Finding 1 Slow Preload</title></head>
+<body>
+<div id="host"></div>
+<script type="module">
+const CAP_BINDING = {binding};
+const CAP_OP_IDS = {op_ids};
+window.__runFinding1 = async function(prefix, ssrHtml) {{
+  const host = document.getElementById('host');
+  const d = new DOMParser().parseFromString(ssrHtml, 'text/html');
+  for (const s of d.body.querySelectorAll('script[type="module"]')) s.remove();
+  host.innerHTML = d.body.innerHTML;
+
+  const mod = await import(`/${{prefix}}/dom-shell.mjs`);
+  if (globalThis.__WODGET_PREHYDRATE_JOURNAL__) {{
+    globalThis.__WODGET_PREHYDRATE_JOURNAL__.install();
+  }}
+  const root = host.querySelector('[data-wodget-ssr="true"]');
+  const inp = root.querySelector('.draft-in');
+  const btn = root.querySelector('.inc-btn');
+
+  // 1. User types BEFORE confirmReplay / mount()
+  inp.focus();
+  inp.value = 'typed-before-confirm';
+  inp.dispatchEvent(new Event('input', {{ bubbles: true }}));
+
+  let confirmed = false;
+  let typedDuringPreload = false;
+  const mountPromise = mod.mount(root, {{
+    config: `/${{prefix}}/manifest.json`,
+    assetBase: `/${{prefix}}/`,
+    confirmReplay: () => {{
+      confirmed = true;
+      // Pre-confirm click MUST be discarded!
+      btn.click();
+      // Schedule typing and another pre-Live click DURING slow preloadWasmCapabilities()!
+      setTimeout(() => {{
+        inp.focus();
+        inp.value = 'typed-during-slow-preload';
+        inp.dispatchEvent(new Event('input', {{ bubbles: true }}));
+        btn.click();
+        typedDuringPreload = true;
+      }}, 80);
+      return true;
+    }},
+    capabilities: {{
+      [CAP_BINDING]: {{
+        kind: 'wasm',
+        url: '/platform-caps/doc-markdown-v1.wasm',
+        opIds: CAP_OP_IDS,
+      }},
+    }},
+  }});
+
+  const handle = await mountPromise;
+  await new Promise((r) => setTimeout(r, 30));
+  const stats = handle.getStats();
+  const afterHydrateDraftOut = root.querySelector('.draft-out')?.textContent;
+  const afterHydrateInputVal = root.querySelector('.draft-in')?.value;
+  const afterHydrateClicks = root.querySelector('.clicks-out')?.textContent;
+
+  // Verify live click works cleanly after Live
+  btn.click();
+  await new Promise((r) => setTimeout(r, 30));
+  const afterLiveClick = root.querySelector('.clicks-out')?.textContent;
+  handle.unmount();
+
+  return {{
+    confirmed,
+    typedDuringPreload,
+    hydrated: Boolean(stats.hydrated),
+    fallback: Boolean(stats.hydrationFallback),
+    blockedAttacks: stats.blockedAttacks,
+    errors: stats.lastErrors,
+    afterHydrateDraftOut,
+    afterHydrateInputVal,
+    afterHydrateClicks,
+    afterLiveClick,
+  }};
+}};
+</script>
+</body></html>"#,
+        binding = serde_json::to_string(doc_markdown::BINDING_ID).unwrap(),
+        op_ids = serde_json::to_string(&op_ids).unwrap(),
+    );
+    routes.insert(
+        "/harness.html".to_owned(),
+        ("text/html; charset=utf-8".to_owned(), harness.into_bytes()),
+    );
+
+    let server = StaticServer::start_with_delays(routes, delays);
+    let mut browser = BrowserSession::launch();
+    browser.navigate(&format!("{}/harness.html", server.base_url));
+
+    for prefix in ["pa", "sh"] {
+        let html_json = serde_json::to_string(&ssr_by_mode[prefix]).unwrap();
+        let res = browser
+            .cdp
+            .eval_promise(&format!("window.__runFinding1({:?}, {html_json})", prefix))
+            .expect("eval Finding 1 CDP test");
+        println!(
+            "Finding 1 ({prefix}) CDP result:\n{}",
+            serde_json::to_string_pretty(&res).unwrap()
+        );
+        assert_eq!(res["confirmed"], json!(true), "{prefix}");
+        assert_eq!(res["typedDuringPreload"], json!(true), "{prefix}");
+        assert_eq!(res["hydrated"], json!(true), "{prefix}");
+        assert_eq!(res["fallback"], json!(false), "{prefix}");
+        assert_eq!(res["blockedAttacks"], json!(0), "{prefix}");
+        assert_eq!(res["errors"], json!([]), "{prefix}");
+        assert_eq!(
+            res["afterHydrateDraftOut"],
+            json!("typed-during-slow-preload"),
+            "{prefix}: latest typing during preloadWasmCapabilities must win"
+        );
+        assert_eq!(
+            res["afterHydrateInputVal"],
+            json!("typed-during-slow-preload"),
+            "{prefix}: input element value must match latest typing"
+        );
+        assert_eq!(
+            res["afterHydrateClicks"],
+            json!("0"),
+            "{prefix}: pre-confirm and pre-Live clicks must be discarded"
+        );
+        assert_eq!(
+            res["afterLiveClick"],
+            json!("1"),
+            "{prefix}: live click after hydration must succeed"
+        );
+    }
+    assert!(
+        browser.cdp.console_errors.is_empty(),
+        "expected zero console errors: {:?}",
+        browser.cdp.console_errors
+    );
+}
+
+/// PR #35 Finding 5 real Chromium CDP regression test:
+/// Strict SSR hydration of an `<input>` bound to a 5,000-byte text scalar
+/// hydrates cleanly in place (`hydrated: true, fallback: false`).
+#[test]
+#[ignore = "real headless Chromium CDP regression test for PR #35 Finding 5"]
+fn cdp_pr35_finding5_long_input_value_strict_ssr_hydration() {
+    let long_val = "L".repeat(5_000);
+    let app_src = format!(
+        r#"
+app "Finding5LongInput" {{
+  layout workspace;
+  type LongBody = text {{ max_utf8_bytes: 400000; }};
+  actor main {{
+    state body: LongBody = "{long_val}";
+    view {{
+      <section class="f5-panel">
+        <input class="long-in" type="text" bind:value={{body}}>
+        <span class="len-out">{{length(body)}}</span>
+      </section>
+    }}
+  }}
+}}
+"#
+    );
+    let app_policy = WodgetPolicy::from_json(
+        r#"{
+  "schema_version": 3,
+  "data": {},
+  "capabilities": {},
+  "records": {},
+  "providers": {},
+  "operations": {},
+  "actors": { "main": { "reads": [], "uses": [] } }
+}"#,
+    )
+    .unwrap();
+
+    let mut bundle = compile_wasm(
+        &app_src,
+        &app_policy,
+        Profile::Uix1,
+        &WasmEmitOptions {
+            enable_ssr: true,
+            per_actor_isolation: true,
+            minify_js: false,
+            ..WasmEmitOptions::default()
+        },
+    )
+    .expect("compile Finding 5 bundle");
+    bundle
+        .attach_runtime_dir(&stage_runtime_dir())
+        .expect("attach runtimes");
+
+    let ssr_html = {
+        let sb = SsrBundle::from_wasm_bundle(&bundle).expect("ssr bundle");
+        let mut ae = InProcessActorEngine::new();
+        let mut be = InProcessBrokerEngine::new();
+        let mut out = Vec::new();
+        let req = SsrRequest {
+            path: "/".to_owned(),
+            host: Some(SsrHostContext::default()),
+            ssr_deadline_ms: 2000,
+            ..SsrRequest::default()
+        };
+        stream_page(
+            &sb,
+            &req,
+            &mut ae,
+            &mut be,
+            Arc::new(OkQueryTransport),
+            &mut out,
+        )
+        .expect("stream Finding 5 page");
+        String::from_utf8(out).unwrap()
+    };
+
+    let mut routes = BTreeMap::new();
+    add_bundle_routes(&mut routes, &bundle);
+    let harness = r#"<!doctype html>
+<html><head><meta charset="utf-8"><title>Finding 5 Long Input</title></head>
+<body>
+<div id="host"></div>
+<script type="module">
+window.__runFinding5 = async function(ssrHtml) {
+  const host = document.getElementById('host');
+  const d = new DOMParser().parseFromString(ssrHtml, 'text/html');
+  for (const s of d.body.querySelectorAll('script[type="module"]')) s.remove();
+  host.innerHTML = d.body.innerHTML;
+
+  const mod = await import('/dom-shell.mjs');
+  const root = host.querySelector('[data-wodget-ssr="true"]');
+  const inpBefore = root.querySelector('.long-in');
+  const handle = await mod.mount(root, {
+    config: '/manifest.json',
+    assetBase: '/',
+    confirmReplay: () => true,
+  });
+  const stats = handle.getStats();
+  const inpAfter = root.querySelector('.long-in');
+  const sameNode = inpBefore === inpAfter;
+  const valLen = inpAfter ? inpAfter.value.length : -1;
+  const lenOut = root.querySelector('.len-out')?.textContent;
+
+  // Verify live editing works after strict hydration.
+  inpAfter.value = inpAfter.value + '!';
+  inpAfter.dispatchEvent(new Event('input', { bubbles: true }));
+  await new Promise((r) => setTimeout(r, 20));
+  const lenAfterEdit = root.querySelector('.len-out')?.textContent;
+  handle.unmount();
+
+  return {
+    hydrated: Boolean(stats.hydrated),
+    fallback: Boolean(stats.hydrationFallback),
+    blockedAttacks: stats.blockedAttacks,
+    errors: stats.lastErrors,
+    sameNode,
+    valLen,
+    lenOut,
+    lenAfterEdit,
+  };
+};
+</script>
+</body></html>"#;
+    routes.insert(
+        "/harness.html".to_owned(),
+        (
+            "text/html; charset=utf-8".to_owned(),
+            harness.as_bytes().to_vec(),
+        ),
+    );
+
+    let server = StaticServer::start(routes);
+    let mut browser = BrowserSession::launch();
+    browser.navigate(&format!("{}/harness.html", server.base_url));
+    let html_json = serde_json::to_string(&ssr_html).unwrap();
+    let res = browser
+        .cdp
+        .eval_promise(&format!("window.__runFinding5({html_json})"))
+        .expect("eval Finding 5 CDP test");
+    println!(
+        "Finding 5 CDP result:\n{}",
+        serde_json::to_string_pretty(&res).unwrap()
+    );
+    assert_eq!(res["hydrated"], json!(true));
+    assert_eq!(res["fallback"], json!(false));
+    assert_eq!(res["blockedAttacks"], json!(0));
+    assert_eq!(res["errors"], json!([]));
+    assert_eq!(res["sameNode"], json!(true));
+    assert_eq!(res["valLen"], json!(5000));
+    assert_eq!(res["lenOut"], json!("5000"));
+    assert_eq!(res["lenAfterEdit"], json!("5001"));
+    assert!(
+        browser.cdp.console_errors.is_empty(),
+        "expected zero console errors: {:?}",
         browser.cdp.console_errors
     );
 }
