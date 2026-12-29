@@ -18,6 +18,7 @@ mod drag;
 mod force_graph;
 mod history;
 mod hydrate;
+mod legacy;
 #[cfg(feature = "minify-js")]
 mod precomputed;
 mod services;
@@ -453,190 +454,21 @@ pub fn emit_for_with_options(features: DomShellFeatures, minify: bool) -> String
 
 /// Emits the readable, unminified ES module source for `dom-shell.mjs`
 /// containing ONLY the adapter chunks enabled in `features`.
+///
+/// Default isolated per-actor builds (`has_per_actor_isolation == true`) emit
+/// exclusively through [`emit_isolated_for_unminified`]; explicit
+/// `--no-per-actor-isolation` and 0-actor `not_applicable` builds route to the
+/// isolated legacy emitter in [`legacy::emit_legacy_for_unminified`].
 pub fn emit_for_unminified(features: DomShellFeatures) -> String {
     let features = features.without_lazy_adapters();
-    let mut out = String::with_capacity(32 * 1024);
+    if !features.has_per_actor_isolation {
+        return legacy::emit_legacy_for_unminified(features);
+    }
+    emit_isolated_for_unminified(features)
+}
 
-    // 1. Top-level helpers
-    out.push_str(core::TOP_LEVEL_CORE);
-    if features.has_per_actor_isolation {
-        out.push_str(core::TOP_LEVEL_PER_ACTOR_HELPERS);
-    }
-    if features.has_hydration {
-        out.push_str(stream_swap::SHARED_PREHYDRATE_JOURNAL_JS);
-        out.push_str(hydrate::TOP_LEVEL_HYDRATE);
-    }
-    if features.has_clipboard_print {
-        out.push_str(services::TOP_LEVEL_EXTERNAL_URL);
-        out.push_str(services::TOP_LEVEL_SERVICE_REPLIES);
-    }
-    // Always emit sha256Hex because manifest.runtime.actor_modules verification
-    // runs unconditionally in mount() regardless of capability adapter features.
-    out.push_str(caps::TOP_LEVEL_SHA256);
-    if features.has_wasm_caps {
-        out.push_str(caps::TOP_LEVEL_WASM_CAPS);
-    }
-    if features.has_js_caps {
-        out.push_str(caps::TOP_LEVEL_JS_CAPS);
-    }
-
-    // 2. mount() preamble & broker initialization
-    out.push_str(core::MOUNT_OPEN_PREAMBLE_HEAD);
-    if features.has_hydration {
-        out.push_str(
-            "  if (confirmReplay && !(rootEl.dataset && rootEl.dataset.wodgetSsr === 'true')) {\n    throw new Error('SSR document required');\n  }\n",
-        );
-    } else {
-        out.push_str("  if (confirmReplay) throw new Error('SSR hydration unavailable');\n");
-    }
-    out.push_str(core::MOUNT_OPEN_PREAMBLE_TAIL);
-    if features.has_per_actor_isolation {
-        out.push_str(core::MOUNT_OPEN_ACTORS_PER_ACTOR);
-    } else {
-        out.push_str(core::MOUNT_OPEN_ACTORS_LEGACY);
-    }
-    out.push_str(core::MOUNT_OPEN_STATS_PREFIX);
-    if features.has_per_actor_isolation {
-        out.push_str(core::MOUNT_OPEN_STATS_PER_ACTOR_FIELDS);
-    } else {
-        out.push_str(core::MOUNT_OPEN_STATS_LEGACY_FIELDS);
-    }
-    out.push_str(core::MOUNT_OPEN_STATS_SUFFIX);
-    if features.has_per_actor_isolation {
-        out.push_str(core::MOUNT_PER_ACTOR_STATE_AND_HELPERS);
-    } else {
-        out.push_str(core::MOUNT_LEGACY_ACTOR_SHIMS);
-    }
-    out.push_str(core::MOUNT_BROKER_HELPERS_AND_INIT_OPEN);
-    if features.has_per_actor_isolation {
-        out.push_str(core::MOUNT_BROKER_INIT_RELAYS);
-    }
-    out.push_str(core::MOUNT_BROKER_INIT_CLOSE_AND_DELIVER);
-
-    // 3. Optional feature helpers inside mount()
-    if features.has_history {
-        out.push_str(history::MOUNT_HISTORY_HELPERS);
-        if features.has_per_actor_isolation {
-            out.push_str(history::MOUNT_HISTORY_PER_ACTOR_HELPERS);
-        }
-    } else if features.has_clipboard_print {
-        out.push_str(history::ALLOW_NAV_STUB);
-    }
-
-    out.push_str(core::MOUNT_DOM_HELPERS);
-
-    if features.has_clipboard_print {
-        out.push_str(services::MOUNT_CLIPBOARD_PRINT_HELPERS);
-    }
-
-    // 4. Host views (`OP_SYNC_HOST` — rich views load lazily from manifest.runtime.adapters)
-    out.push_str(core::MOUNT_HOST_VIEW_OPEN);
-    if features.has_timers_shortcuts {
-        out.push_str(timers::HOST_VIEW_TIMERS_SHORTCUTS);
-    }
-    if features.has_history {
-        out.push_str(history::HOST_VIEW_NAVIGATION_GUARD);
-    }
-    out.push_str(core::MOUNT_HOST_VIEW_CLOSE);
-
-    // 5. Event encoder & frame patcher
-    out.push_str(core::MOUNT_EVENT_AND_APPLY_PREFIX);
-    if features.has_per_actor_isolation {
-        out.push_str(core::MOUNT_DISPATCH_AND_RELAYS_PER_ACTOR);
-    } else {
-        out.push_str(core::MOUNT_DISPATCH_LEGACY);
-    }
-    out.push_str(core::MOUNT_APPLY_FRAME_OPEN_HEAD);
-    if features.has_hydration {
-        out.push_str(core::MOUNT_APPLY_FRAME_HYDRATE_MISMATCH);
-    }
-    out.push_str(core::MOUNT_APPLY_FRAME_OPEN);
-    if features.has_clipboard_print {
-        out.push_str(
-            "          } else if (k === 'href' && el.hasAttribute('data-external-op')) {\n            el._rawExternalHref = v;\n            syncExternalLink(el);\n",
-        );
-    }
-    out.push_str(core::MOUNT_APPLY_SET_ATTR_ELSE);
-    if features.has_hydration {
-        // Only attach data-wodget-cid while bounded CSR fallback recovery (or per-actor
-        // hydration fallback mount before replayEdits) is active.
-        let needle = "            el.setAttribute(k, v);\n";
-        if let Some(pos) = out.rfind(needle) {
-            out.replace_range(
-                pos..pos + needle.len(),
-                "            if (k !== 'data-wodget-cid' || fallbackRecovery || (hydrationGateHold && stats.hydrationFallback)) el.setAttribute(k, v);\n",
-            );
-        }
-    }
-    out.push_str(
-        "            if ((k === 'data-drag-source' || k === 'data-drag-target') && config.dom_shell_features && config.dom_shell_features.has_drag === true) bindDrag(el, id);\n",
-    );
-    if features.has_history {
-        out.push_str(
-            "            if (k === 'data-route-op' || k === 'data-route-arg') syncRouteHref(el);\n",
-        );
-    }
-    if features.has_clipboard_print {
-        out.push_str("            if (k === 'data-external-op') syncExternalLink(el);\n");
-    }
-    out.push_str(core::MOUNT_APPLY_REMOVE_ATTR_PREFIX);
-    if features.has_clipboard_print {
-        out.push_str(
-            "          else if (k === 'href') { el._rawExternalHref = null; el.removeAttribute('href'); if (el.hasAttribute('data-external-op')) syncExternalLink(el); }\n          else if (k === 'data-external-op') { el.removeAttribute(k); syncExternalLink(el); }\n",
-        );
-    }
-    out.push_str(core::MOUNT_APPLY_BEFORE_BIND_OPS);
-    if features.has_hydration {
-        out.push_str(hydrate::APPLY_BIND_OPS);
-    }
-    out.push_str(core::MOUNT_APPLY_AFTER_BIND_OPS_PREFIX);
-    if features.has_per_actor_isolation {
-        out.push_str(core::MOUNT_APPLY_EFFECTS_PER_ACTOR);
-    } else {
-        out.push_str(core::MOUNT_APPLY_EFFECTS_LEGACY);
-    }
-    out.push_str(core::MOUNT_APPLY_TELEMETRY_AND_DISPATCH);
-    if features.has_hydration {
-        out.push_str("    if (!deferEffects && fallbackRecovery) advanceFallbackRecovery();\n");
-    }
-    out.push_str(core::MOUNT_APPLY_RETURN_AND_WIRE);
-
-    // 6. Capabilities & direct brokered fetch
+pub(super) fn push_network_effect_dispatch(out: &mut String, features: DomShellFeatures) {
     let has_network_caps = features.has_wasm_caps || features.has_js_caps;
-    if has_network_caps {
-        out.push_str("\n  const capabilities = hostEnv.capabilities || {};\n");
-        out.push_str(caps::MOUNT_DIRECT_BROKER_FETCH);
-    }
-    if features.has_wasm_caps {
-        out.push_str(caps::MOUNT_WASM_CAPS);
-    }
-    if features.has_js_caps {
-        out.push_str(caps::MOUNT_JS_CAPS);
-    }
-
-    // 7. Built-in host operations
-    out.push_str(core::MOUNT_HOST_OP_OPEN);
-    if features.has_history {
-        out.push_str(history::HOST_OP_HISTORY);
-    }
-    if features.has_preferences_session {
-        out.push_str(services::HOST_OP_PREFERENCES_SESSION);
-    }
-    if features.has_clipboard_print {
-        out.push_str(services::HOST_OP_CLIPBOARD_PRINT);
-    }
-    out.push_str(core::MOUNT_HOST_OP_CLOSE);
-
-    // 8. Effect dispatcher
-    out.push_str(core::MOUNT_RUN_EFFECT_OPEN);
-    if features.has_history {
-        out.push_str("      historyWatchers.delete(ef.id);\n");
-    }
-    out.push_str(core::MOUNT_RUN_EFFECT_MID);
-    if features.has_per_actor_isolation {
-        out.push_str(core::MOUNT_RUN_EFFECT_RELAY_DISPATCH);
-    }
-    out.push_str(core::MOUNT_RUN_EFFECT_HOST_OP);
     if has_network_caps {
         out.push_str(
             r#"
@@ -750,6 +582,167 @@ pub fn emit_for_unminified(features: DomShellFeatures) -> String {
             "    stats.blockedAttacks += 1;\n    deliverError(ef.id, 'denied', `undeclared operation ${ef.op}`);\n",
         );
     }
+}
+
+/// Emits the audited default isolated per-actor ES module kernel (`dom-shell.mjs`)
+/// with ZERO legacy shared-VM branches.
+fn emit_isolated_for_unminified(features: DomShellFeatures) -> String {
+    debug_assert!(features.has_per_actor_isolation);
+    let mut out = String::with_capacity(32 * 1024);
+
+    // 1. Top-level helpers
+    out.push_str(core::TOP_LEVEL_CORE);
+    out.push_str(core::TOP_LEVEL_PER_ACTOR_HELPERS);
+    if features.has_hydration {
+        out.push_str(stream_swap::SHARED_PREHYDRATE_JOURNAL_JS);
+        out.push_str(hydrate::TOP_LEVEL_HYDRATE);
+    }
+    if features.has_clipboard_print {
+        out.push_str(services::TOP_LEVEL_EXTERNAL_URL);
+        out.push_str(services::TOP_LEVEL_SERVICE_REPLIES);
+    }
+    // Always emit sha256Hex because manifest.runtime.actor_modules verification
+    // runs unconditionally in mount() regardless of capability adapter features.
+    out.push_str(caps::TOP_LEVEL_SHA256);
+    if features.has_wasm_caps {
+        out.push_str(caps::TOP_LEVEL_WASM_CAPS);
+    }
+    if features.has_js_caps {
+        out.push_str(caps::TOP_LEVEL_JS_CAPS);
+    }
+
+    // 2. mount() preamble & broker initialization (isolated per-actor only)
+    out.push_str(core::MOUNT_OPEN_PREAMBLE_HEAD);
+    if features.has_hydration {
+        out.push_str(
+            "  if (confirmReplay && !(rootEl.dataset && rootEl.dataset.wodgetSsr === 'true')) {\n    throw new Error('SSR document required');\n  }\n",
+        );
+    } else {
+        out.push_str("  if (confirmReplay) throw new Error('SSR hydration unavailable');\n");
+    }
+    out.push_str(core::MOUNT_OPEN_PREAMBLE_TAIL);
+    out.push_str(core::MOUNT_OPEN_ACTORS_PER_ACTOR);
+    out.push_str(core::MOUNT_OPEN_STATS_PREFIX);
+    out.push_str(core::MOUNT_OPEN_STATS_PER_ACTOR_FIELDS);
+    out.push_str(core::MOUNT_OPEN_STATS_SUFFIX);
+    out.push_str(core::MOUNT_PER_ACTOR_STATE_AND_HELPERS);
+    out.push_str(core::MOUNT_BROKER_HELPERS_AND_INIT_OPEN);
+    out.push_str(core::MOUNT_BROKER_INIT_RELAYS);
+    out.push_str(core::MOUNT_BROKER_INIT_CLOSE_AND_DELIVER);
+
+    // 3. Optional feature helpers inside mount()
+    if features.has_history {
+        out.push_str(history::MOUNT_HISTORY_HELPERS);
+        out.push_str(history::MOUNT_HISTORY_PER_ACTOR_HELPERS);
+    } else if features.has_clipboard_print {
+        out.push_str(history::ALLOW_NAV_STUB);
+    }
+
+    out.push_str(core::MOUNT_DOM_HELPERS);
+
+    if features.has_clipboard_print {
+        out.push_str(services::MOUNT_CLIPBOARD_PRINT_HELPERS);
+    }
+
+    // 4. Host views (`OP_SYNC_HOST` — rich views load lazily from manifest.runtime.adapters)
+    out.push_str(core::MOUNT_HOST_VIEW_OPEN);
+    if features.has_timers_shortcuts {
+        out.push_str(timers::HOST_VIEW_TIMERS_SHORTCUTS);
+    }
+    if features.has_history {
+        out.push_str(history::HOST_VIEW_NAVIGATION_GUARD);
+    }
+    out.push_str(core::MOUNT_HOST_VIEW_CLOSE);
+
+    // 5. Event encoder & frame patcher
+    out.push_str(core::MOUNT_EVENT_AND_APPLY_PREFIX);
+    out.push_str(core::MOUNT_DISPATCH_AND_RELAYS_PER_ACTOR);
+    out.push_str(core::MOUNT_APPLY_FRAME_OPEN_HEAD);
+    if features.has_hydration {
+        out.push_str(core::MOUNT_APPLY_FRAME_HYDRATE_MISMATCH);
+    }
+    out.push_str(core::MOUNT_APPLY_FRAME_OPEN);
+    if features.has_clipboard_print {
+        out.push_str(
+            "          } else if (k === 'href' && el.hasAttribute('data-external-op')) {\n            el._rawExternalHref = v;\n            syncExternalLink(el);\n",
+        );
+    }
+    out.push_str(core::MOUNT_APPLY_SET_ATTR_ELSE);
+    if features.has_hydration {
+        // Only attach data-wodget-cid while bounded CSR fallback recovery (or per-actor
+        // hydration fallback mount before replayEdits) is active.
+        let needle = "            el.setAttribute(k, v);\n";
+        if let Some(pos) = out.rfind(needle) {
+            out.replace_range(
+                pos..pos + needle.len(),
+                "            if (k !== 'data-wodget-cid' || fallbackRecovery || (hydrationGateHold && stats.hydrationFallback)) el.setAttribute(k, v);\n",
+            );
+        }
+    }
+    out.push_str(
+        "            if ((k === 'data-drag-source' || k === 'data-drag-target') && config.dom_shell_features && config.dom_shell_features.has_drag === true) bindDrag(el, id);\n",
+    );
+    if features.has_history {
+        out.push_str(
+            "            if (k === 'data-route-op' || k === 'data-route-arg') syncRouteHref(el);\n",
+        );
+    }
+    if features.has_clipboard_print {
+        out.push_str("            if (k === 'data-external-op') syncExternalLink(el);\n");
+    }
+    out.push_str(core::MOUNT_APPLY_REMOVE_ATTR_PREFIX);
+    if features.has_clipboard_print {
+        out.push_str(
+            "          else if (k === 'href') { el._rawExternalHref = null; el.removeAttribute('href'); if (el.hasAttribute('data-external-op')) syncExternalLink(el); }\n          else if (k === 'data-external-op') { el.removeAttribute(k); syncExternalLink(el); }\n",
+        );
+    }
+    out.push_str(core::MOUNT_APPLY_BEFORE_BIND_OPS);
+    if features.has_hydration {
+        out.push_str(hydrate::APPLY_BIND_OPS);
+    }
+    out.push_str(core::MOUNT_APPLY_AFTER_BIND_OPS_PREFIX);
+    out.push_str(core::MOUNT_APPLY_EFFECTS_PER_ACTOR);
+    out.push_str(core::MOUNT_APPLY_TELEMETRY_AND_DISPATCH);
+    if features.has_hydration {
+        out.push_str("    if (!deferEffects && fallbackRecovery) advanceFallbackRecovery();\n");
+    }
+    out.push_str(core::MOUNT_APPLY_RETURN_AND_WIRE);
+
+    // 6. Capabilities & direct brokered fetch
+    let has_network_caps = features.has_wasm_caps || features.has_js_caps;
+    if has_network_caps {
+        out.push_str("\n  const capabilities = hostEnv.capabilities || {};\n");
+        out.push_str(caps::MOUNT_DIRECT_BROKER_FETCH);
+    }
+    if features.has_wasm_caps {
+        out.push_str(caps::MOUNT_WASM_CAPS);
+    }
+    if features.has_js_caps {
+        out.push_str(caps::MOUNT_JS_CAPS);
+    }
+
+    // 7. Built-in host operations
+    out.push_str(core::MOUNT_HOST_OP_OPEN);
+    if features.has_history {
+        out.push_str(history::HOST_OP_HISTORY);
+    }
+    if features.has_preferences_session {
+        out.push_str(services::HOST_OP_PREFERENCES_SESSION);
+    }
+    if features.has_clipboard_print {
+        out.push_str(services::HOST_OP_CLIPBOARD_PRINT);
+    }
+    out.push_str(core::MOUNT_HOST_OP_CLOSE);
+
+    // 8. Effect dispatcher
+    out.push_str(core::MOUNT_RUN_EFFECT_OPEN);
+    if features.has_history {
+        out.push_str("      historyWatchers.delete(ef.id);\n");
+    }
+    out.push_str(core::MOUNT_RUN_EFFECT_MID);
+    out.push_str(core::MOUNT_RUN_EFFECT_RELAY_DISPATCH);
+    out.push_str(core::MOUNT_RUN_EFFECT_HOST_OP);
+    push_network_effect_dispatch(&mut out, features);
     out.push_str(core::MOUNT_RUN_EFFECT_CLOSE);
 
     // 9. Broker security probes, initial mount, and unmount
@@ -761,41 +754,15 @@ pub fn emit_for_unminified(features: DomShellFeatures) -> String {
             out.push_str("\n  await preloadWasmCapabilities();\n");
         }
     }
-    if features.has_per_actor_isolation {
-        out.push_str(core::MOUNT_BOOT_HELPERS_PER_ACTOR);
-    } else {
-        out.push_str(core::MOUNT_BOOT_HELPERS_LEGACY);
-    }
+    out.push_str(core::MOUNT_BOOT_HELPERS_PER_ACTOR);
     if features.has_hydration {
         out.push_str(hydrate::MOUNT_HYDRATE_OPEN);
-        if features.has_per_actor_isolation {
-            out.push_str(hydrate::MOUNT_HYDRATE_PER_ACTOR);
-        } else {
-            out.push_str(hydrate::MOUNT_HYDRATE_LEGACY_DECODE_AND_OPEN);
-        }
-        out.push_str(hydrate::MOUNT_HYDRATE_SSR_BODY);
-        if features.has_history {
-            out.push_str(hydrate::MOUNT_HYDRATE_REPLAY_HISTORY_HOOK);
-        }
-        out.push_str(hydrate::MOUNT_HYDRATE_MID);
-        if features.has_history {
-            out.push_str(hydrate::MOUNT_HYDRATE_FALLBACK_HISTORY_CLEANUP);
-        }
-        out.push_str(hydrate::MOUNT_HYDRATE_CLOSE);
-        if features.has_per_actor_isolation {
-            out.push_str(hydrate::MOUNT_HYDRATE_FALLBACK_MOUNT_PER_ACTOR);
-        } else {
-            out.push_str(hydrate::MOUNT_HYDRATE_FALLBACK_MOUNT_LEGACY);
-        }
+        out.push_str(hydrate::MOUNT_HYDRATE_PER_ACTOR);
         out.push_str(hydrate::MOUNT_HYDRATE_TAIL);
     } else {
         out.push_str("  mountCsrFresh();\n");
     }
-    if features.has_per_actor_isolation {
-        out.push_str(core::MOUNT_READY_AND_UNMOUNT_OPEN_PER_ACTOR);
-    } else {
-        out.push_str(core::MOUNT_READY_AND_UNMOUNT_OPEN_LEGACY);
-    }
+    out.push_str(core::MOUNT_READY_AND_UNMOUNT_OPEN_PER_ACTOR);
     if features.has_hydration {
         out.push_str(
             "    try { endFallbackRecovery(); } catch {}\n    try { preHydrateJournal.clearRoot(rootEl); } catch {}\n",
@@ -810,11 +777,7 @@ pub fn emit_for_unminified(features: DomShellFeatures) -> String {
         out.push_str("    try { preloadedWasmCaps.clear(); compiledWasmCaps.clear(); } catch {}\n");
     }
     out.push_str(core::MOUNT_UNMOUNT_CLOSE_PREFIX);
-    if features.has_per_actor_isolation {
-        out.push_str(core::MOUNT_GET_STATS_ACTOR_MEM_PER_ACTOR);
-    } else {
-        out.push_str(core::MOUNT_GET_STATS_ACTOR_MEM_LEGACY);
-    }
+    out.push_str(core::MOUNT_GET_STATS_ACTOR_MEM_PER_ACTOR);
     out.push_str(core::MOUNT_UNMOUNT_CLOSE_SUFFIX);
 
     out
@@ -951,12 +914,20 @@ mod tests {
                     "missing actor_hydrate_prepare"
                 );
                 assert!(src.contains("actor_hydrate"), "missing actor_hydrate");
-                let disp_idx = src
-                    .find("dispatchEffects(deferredEffects, null)")
-                    .expect("dispatchEffects(deferredEffects)");
-                let restore_idx = src
-                    .find("preHydrateJournal.replayEdits(rootEl, listeners, savedFocus)")
-                    .expect("preHydrateJournal.replayEdits");
+                let disp_idx = if features.has_per_actor_isolation {
+                    src.find("dispatchEffects(batch, null)")
+                        .expect("dispatchEffects(batch, null)")
+                } else {
+                    src.find("dispatchEffects(deferredEffects, null)")
+                        .expect("dispatchEffects(deferredEffects)")
+                };
+                let restore_idx = if features.has_per_actor_isolation {
+                    src.find("preHydrateJournal.replayEdits(rootEl, getAllListeners(), savedFocus)")
+                        .expect("preHydrateJournal.replayEdits per-actor")
+                } else {
+                    src.find("preHydrateJournal.replayEdits(rootEl, listeners, savedFocus)")
+                        .expect("preHydrateJournal.replayEdits")
+                };
                 assert!(
                     disp_idx < restore_idx,
                     "deferred/hydrate effects must be dispatched before replaying pre-hydration edits"
@@ -1118,15 +1089,16 @@ mod tests {
 
             // 1. Option B multi-instance detection, module sharing, disjoint memories, and stats.
             for required in [
-                "const isPerActor = Boolean(actorModuleRefs && actorModuleRefs.length > 0);",
+                "const isPerActor = true;",
                 "const compiledModuleByUrl = new Map();",
                 "const actorSlots = [];",
                 "loadVerifiedWasmModule(",
                 "loadVerifiedBinaryResource(",
                 "actor_set_isolated_actor",
                 "actor_load_program_for_actor",
-                "perActorIsolation: isPerActor",
-                "actorInstanceCount: declaredIsolation === 'not_applicable' ? 0 : (isPerActor ? actorSlots.length : 1)",
+                "perActorIsolation: true",
+                "actorInstanceCount: actorSlots.length",
+                "default per-actor dom-shell rejects",
                 "relayStoreWrites: 0",
                 "relayInvalidations: 0",
                 "isolatedActorFaults: 0",
@@ -1270,8 +1242,8 @@ mod tests {
             .find("async function hydrateSsrPerActor()")
             .expect("hydrateSsrPerActor present");
         let hyd_end = isolated_ssr[hyd_start..]
-            .find("async function hydrateSsr()")
-            .expect("hydrateSsr follows hydrateSsrPerActor");
+            .find("const hydrateSsr = hydrateSsrPerActor;")
+            .expect("hydrateSsr alias follows hydrateSsrPerActor");
         let hyd_body = &isolated_ssr[hyd_start..hyd_start + hyd_end];
         assert!(
             hyd_body.contains("releaseShellEffect(ef.id)"),
@@ -1281,6 +1253,18 @@ mod tests {
             hyd_body.contains("slot.wirBytes = null;"),
             "hydrateSsrPerActor must release actor .wir byte buffers after hydration"
         );
+        for legacy_only in [
+            "async function hydrateSsr()",
+            "async function resetActorInstance()",
+            "function collectReplayEntries(",
+            "function deliverReplayEntry(",
+            "brokerResetActorDom(SHARED_MULTI_ACTOR_SENTINEL)",
+        ] {
+            assert!(
+                !isolated_ssr.contains(legacy_only),
+                "isolated per-actor dom-shell.mjs must NOT emit legacy shared-VM symbol `{legacy_only}`"
+            );
+        }
     }
 
     #[test]
@@ -1387,8 +1371,8 @@ mod tests {
                     .find("function decodeHydrateEffects(bytes, ownerIdx = null)")
                     .expect("per-actor decodeHydrateEffects present");
                 let hyd_end = src[hyd_start..]
-                    .find("async function hydrateSsr()")
-                    .expect("hydrateSsr follows hydrateSsrPerActor");
+                    .find("const hydrateSsr = hydrateSsrPerActor;")
+                    .expect("hydrateSsr alias follows hydrateSsrPerActor");
                 let hyd_section = &src[hyd_start..hyd_start + hyd_end];
 
                 for required_hyd in [
@@ -1513,7 +1497,6 @@ mod tests {
                 "RUNTIME_INCOMPATIBLE",
                 "BROKER_MODULE_DIGEST_MISMATCH",
                 "precompiled WebAssembly.Module override for brokerWasm cannot be sha256-verified",
-                "precompiled WebAssembly.Module override for actorWasm cannot be sha256-verified",
                 "const brokerManifestRef = runtimeRefs.broker_wasm || './fetch_broker_wasm.wasm';",
                 "const brokerPin = resolveRuntimePin(brokerManifestRef, 'broker', declaredIsolation != null);",
                 "loadVerifiedWasmModule(brokerSrc, baseFetch, brokerPin.sha256, brokerPin.sha256, brokerPin.bytes, 'broker')",
@@ -1643,8 +1626,8 @@ mod tests {
                     // Finding 1 (hydration): all actor slices must load/bind before the hydration loop.
                     let hyd_start = batch_key_start + batch_key_end;
                     let hyd_end = src[hyd_start..]
-                        .find("async function hydrateSsr()")
-                        .expect("hydrateSsr follows hydrateSsrPerActor");
+                        .find("const hydrateSsr = hydrateSsrPerActor;")
+                        .expect("hydrateSsr alias follows hydrateSsrPerActor");
                     let hyd_body = &src[hyd_start..hyd_start + hyd_end];
                     let prebind_idx = hyd_body
                         .find("loadActorSlotProgram(slot);")
@@ -1705,7 +1688,6 @@ mod tests {
             for required in [
                 "function parseRequiredCapabilities(raw, label)",
                 "!Number.isSafeInteger(raw) || raw < 0 || raw > 0xffffffff",
-                "const sharedRequiredCaps = parseRequiredCapabilities(config.required_capabilities, 'actor');",
                 "((flags & requiredCaps) >>> 0) !== requiredCaps",
                 "(requiredCaps & CAP_NEEDS_WIR) !== 0",
                 "(requiredCaps & CAP_HYDRATE) !== 0",
@@ -1762,7 +1744,6 @@ mod tests {
                     "requiredCapabilities: slot.requiredCapabilities,",
                     "requireIsolated: explicitPerActor,",
                     "validateIsolated: validateIsolatedActorExports,",
-                    "requiredCapabilities: sharedRequiredCaps,",
                 ] {
                     assert!(
                         src.contains(per_actor_req),
