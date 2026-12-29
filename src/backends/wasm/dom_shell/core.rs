@@ -1327,7 +1327,7 @@ pub(super) const MOUNT_OPEN_ACTORS_PER_ACTOR: &str = r#"  const declaredIsolatio
       let modWirBytes = null;
       let usesSharedWir = false;
       if (modRef.needs_wir) {
-        if (explicitPerActor) {
+        if (explicitPerActor || (modRef.wir && !hostEnv.wir)) {
           if (typeof modRef.wir !== 'string' || !modRef.wir) {
             const err = new Error(`INVALID_ACTOR_MODULES: per_actor module ${modRef.actor_name} requires portable wir slice path`);
             err.code = 'INVALID_ACTOR_MODULES';
@@ -1340,41 +1340,9 @@ pub(super) const MOUNT_OPEN_ACTORS_PER_ACTOR: &str = r#"  const declaredIsolatio
             err.code = 'ACTOR_MODULE_DIGEST_MISMATCH';
             throw err;
           }
-          if (!Number.isInteger(wirArt.bytes) || wirArt.bytes <= 0) {
-            const err = new Error(`ACTOR_MODULE_DIGEST_MISMATCH: missing or invalid wir byte length in manifest.artifacts for ${modRef.actor_name}`);
-            err.code = 'ACTOR_MODULE_DIGEST_MISMATCH';
-            throw err;
-          }
-          modWirSha = wirArt.sha256;
-          modWirBytes = wirArt.bytes;
-          const overrideWir = resolvePerActorOverride(hostEnv.actorWir, modRef, modRef.wir, false);
-          if (overrideWir !== undefined && overrideWir !== null) {
-            if (typeof overrideWir === 'string') {
-              modWirSrc = resolveResourceUrl(overrideWir, assetBase, allowedAssetOrigins);
-              modWirKey = `url:${modWirSrc}#sha256:${modWirSha}`;
-            } else if (overrideWir instanceof Uint8Array || overrideWir instanceof ArrayBuffer) {
-              modWirSrc = overrideWir;
-              modWirKey = `inline:${inlineObjId(overrideWir)}#sha256:${modWirSha}`;
-            } else {
-              const err = new Error(`ACTOR_ISOLATION_MISMATCH: invalid hostEnv.actorWir entry for actor ${modRef.actor_name}`);
-              err.code = 'ACTOR_ISOLATION_MISMATCH';
-              throw err;
-            }
-          } else {
-            modWirSrc = defaultWirUrl;
-            modWirKey = `url:${defaultWirUrl}#sha256:${modWirSha}`;
-          }
-        } else if (modRef.wir && !hostEnv.wir) {
-          const defaultWirUrl = resolveResourceUrl(modRef.wir, assetBase, allowedAssetOrigins);
-          const wirArt = lookupArtifactEntry(modRef.wir);
-          if (!wirArt || typeof wirArt.sha256 !== 'string' || !SHA256_HEX_RE.test(wirArt.sha256)) {
-            const err = new Error(`ACTOR_MODULE_DIGEST_MISMATCH: missing or invalid wir sha256 in manifest.artifacts for ${modRef.actor_name}`);
-            err.code = 'ACTOR_MODULE_DIGEST_MISMATCH';
-            throw err;
-          }
-          if (wirArt.bytes !== undefined && wirArt.bytes !== null) {
+          if (explicitPerActor || (wirArt.bytes !== undefined && wirArt.bytes !== null)) {
             if (!Number.isInteger(wirArt.bytes) || wirArt.bytes <= 0) {
-              const err = new Error(`ACTOR_MODULE_DIGEST_MISMATCH: invalid wir byte length in manifest.artifacts for ${modRef.actor_name}`);
+              const err = new Error(`ACTOR_MODULE_DIGEST_MISMATCH: missing or invalid wir byte length in manifest.artifacts for ${modRef.actor_name}`);
               err.code = 'ACTOR_MODULE_DIGEST_MISMATCH';
               throw err;
             }
@@ -3929,35 +3897,18 @@ pub(super) const MOUNT_HOST_VIEW_OPEN: &str = r#"
               : (Object.prototype.hasOwnProperty.call(hostAdapters, adapterKey) ? hostAdapters[adapterKey] : null)))
       : null;
     const promise = (async () => {
-      if (hostEntry && typeof hostEntry === 'object' && typeof hostEntry.load === 'function') {
-        const rawBytes = typeof hostEntry.source === 'string'
-          ? enc.encode(hostEntry.source)
-          : (hostEntry.bytes instanceof Uint8Array ? hostEntry.bytes : null);
-        if (!rawBytes || rawBytes.byteLength !== ref.bytes) {
-          stats.digestRejections += 1;
-          throw new Error(`ADAPTER_DIGEST_MISMATCH: adapter ${adapterKey} byte length mismatch`);
-        }
-        const actualHex = await sha256Hex(rawBytes);
-        if (actualHex !== ref.sha256) {
-          stats.digestRejections += 1;
-          throw new Error(`ADAPTER_DIGEST_MISMATCH: adapter ${adapterKey} sha256 mismatch`);
-        }
-        const mod = await hostEntry.load();
-        stats.lazyAdaptersLoaded += 1;
-        return mod;
-      }
-      const adapterUrl = resolveResourceUrl(ref.module, assetBase, allowedAssetOrigins);
-      const rawBytes = await loadBinaryResource(adapterUrl, baseFetch, 'default');
-      if (rawBytes.byteLength !== ref.bytes) {
+      const useHost = Boolean(hostEntry && typeof hostEntry === 'object' && typeof hostEntry.load === 'function');
+      const adapterUrl = useHost ? null : resolveResourceUrl(ref.module, assetBase, allowedAssetOrigins);
+      const rawBytes = useHost
+        ? (typeof hostEntry.source === 'string'
+            ? enc.encode(hostEntry.source)
+            : (hostEntry.bytes instanceof Uint8Array ? hostEntry.bytes : null))
+        : await loadBinaryResource(adapterUrl, baseFetch, 'default');
+      if (!rawBytes || rawBytes.byteLength !== ref.bytes || (await sha256Hex(rawBytes)) !== ref.sha256) {
         stats.digestRejections += 1;
-        throw new Error(`ADAPTER_DIGEST_MISMATCH: adapter ${adapterKey} byte length mismatch`);
+        throw new Error(`ADAPTER_DIGEST_MISMATCH: ${adapterKey}`);
       }
-      const actualHex = await sha256Hex(rawBytes);
-      if (actualHex !== ref.sha256) {
-        stats.digestRejections += 1;
-        throw new Error(`ADAPTER_DIGEST_MISMATCH: adapter ${adapterKey} sha256 mismatch`);
-      }
-      const mod = await import(adapterUrl);
+      const mod = useHost ? await hostEntry.load() : await import(adapterUrl);
       stats.lazyAdaptersLoaded += 1;
       return mod;
     })();

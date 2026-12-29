@@ -283,9 +283,10 @@ admission, including denying `print_page`):
   loading only its own sliced `actor-{i}.wir` module with only no-op WASI
   preview1 shims and zero `fetch`/DOM/`window` imports; explicit legacy
   `actor_isolation: "shared"` mode remains supported with per-actor broker
-  grants. The WASM linear-memory isolation boundary separates **Actor VM(s) <->
-  Unified Broker WASM (`fetch_broker_wasm.wasm`, `244,544 B` `wasm32-wasip1` /
-  `223,142 B` `wasm32-unknown-unknown`) <-> Confined Capability WASM
+  grants via an isolated legacy emitter (`src/backends/wasm/dom_shell/legacy.rs`).
+  The WASM linear-memory isolation boundary separates **Actor VM(s) <->
+  Unified Broker WASM (`fetch_broker_wasm.wasm`, `312,275 B` `wasm32-wasip1` /
+  `292,018 B` `wasm32-unknown-unknown`) <-> Confined Capability WASM
   (`gateway_capability_wasm.wasm`, `74,565 B`, fresh per-invocation WASM
   instance)**. `crates/wodget-dom-vocab/` defines the single versioned closed
   DOM/SVG/URL vocabulary (`DOM_VOCAB_ABI_VERSION = 1`, `WFRM_ABI_VERSION = 1`)
@@ -319,6 +320,39 @@ admission, including denying `print_page`):
   falling back to `routes[].grant`). All DOM-broker, SSR `adopt`,
   `HydrationGate`, and `dom-shell.mjs` integration contracts are C1 test
   evidence only (`W-A1..W-A5`).
+- **Pre-Stage 6B DOM shell slimming (`src/backends/wasm/dom_shell/{legacy,documents,canvas,canvas_board,force_graph,tile_map,drag}.rs`, `crates/fetch-broker-wasm/src/transport.rs`, `docs/pre-stage-6b-benchmarks.md`):**
+  - *Lazy content-pinned rich host-view & drag adapters:* `document_editor`
+    (`adapters/documents.mjs`), `canvas_points` (`adapters/canvas.mjs`),
+    `canvas_board` (`adapters/canvas-board.mjs`), `force_graph`
+    (`adapters/force-graph.mjs`), `tile_map` (`adapters/tile-map.mjs`), and
+    `drag` (`adapters/drag.mjs`) are extracted out of `dom-shell.mjs` (zero
+    compile-time JS string splicing in `dom_shell.rs`; apps pay 0 bytes in
+    `dom-shell.mjs` for rich adapters) into standalone ES modules recorded with
+    exact `(module, feature, bytes, sha256)` pins in `manifest.runtime.adapters`
+    and `manifest.artifacts`. `dom-shell.mjs` loads a declared adapter lazily
+    only after `HydrationGate === Live` when mounted behind opaque
+    `OP_SYNC_HOST` or drag attributes, verifying byte length and SHA-256 before
+    ES module import (`ADAPTER_DIGEST_MISMATCH` / `ADAPTER_UNDECLARED` fail
+    closed). Supported across `wodget-ssr`, `wodget serve`, `site` (including
+    offline sandboxed preview via `hostEnv.adapterModules`), and `wodget-wasm`.
+  - *Broker-delegated transport lowering & budgets:* Canonical URL/path/query/header
+    construction, Wire/Neutral plan lowering, value-oblivious request byte
+    budgets (`broker_check_request_budget`), response header count/byte
+    measurement (`broker_measure_response_headers`), and stream-start rule
+    matching (`broker_match_stream_start`) execute in panic-free Rust inside
+    `fetch_broker_wasm.wasm` (`crates/fetch-broker-wasm/src/transport.rs`,
+    `broker_transport_input_ptr` + `broker_lower_transport_request`). The fixed
+    JS kernel marshals broker outputs, injects host `credential_headers` onto
+    cloned outbound headers strictly post-`Issue` (raw credential values never
+    enter WASM), executes `snapshottedFetch`, and streams bounded bytes back.
+  - *Isolated `LEGACY` shared-VM shell path:* All duplicated `--no-per-actor-isolation`
+    and 0-actor `not_applicable` single-VM branches are separated into
+    `src/backends/wasm/dom_shell/legacy.rs`. The audited default per-actor
+    `dom-shell.mjs` kernel covers ONLY isolated per-actor execution and rejects
+    `actor_isolation: "shared"` / `"not_applicable"` fail-closed with
+    `ACTOR_ISOLATION_MISMATCH`, while explicit `--no-per-actor-isolation`
+    retains full compatibility. All Pre-Stage 6B deliverables are C1 test
+    evidence only (formal Verus proofs for `transport.rs` deferred to Stage 7B/7E).
 - **Hardened transport, broker lifecycle, Wire/Neutral lowering, actor-scoped host ops, and runtime settlement:**
   `manifest.origins` assigns distinct `origin_id >= 2` entries to approved
   third-party origins (`ORIGIN_SAME = 1`, `ORIGIN_NONE = 0` fail-closed

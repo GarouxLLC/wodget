@@ -2151,7 +2151,10 @@ mod tests {
             assert_eq!(raw.key, min.key);
             assert_eq!(raw.path, min.path);
             assert!(raw.path.starts_with("adapters/") && raw.path.ends_with(".mjs"));
-            for (label, code) in [("unminified", raw.source.as_str()), ("minified", min.source.as_str())] {
+            for (label, code) in [
+                ("unminified", raw.source.as_str()),
+                ("minified", min.source.as_str()),
+            ] {
                 let allocator = oxc_allocator::Allocator::default();
                 let parsed =
                     oxc_parser::Parser::new(&allocator, code, oxc_span::SourceType::mjs()).parse();

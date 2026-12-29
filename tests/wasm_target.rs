@@ -476,15 +476,28 @@ fn compile_wasm_cli_compiles_real_apps_with_zero_app_js_and_zero_ses_js() {
         let shell = fs::read_to_string(out_dir.join("dom-shell.mjs")).expect("dom-shell.mjs");
         let shell_code = strip_js_comments(&shell);
         assert!(shell_code.contains("export async function mount("));
+        assert!(
+            !shell_code.contains("lab-drag-overlay"),
+            "{name}: dom-shell.mjs must keep drag overlay code out of the fixed kernel"
+        );
         if manifest.dom_shell_features.has_drag {
-            assert!(shell_code.contains("data-drag-over"));
-            assert!(shell_code.contains("data-dragging"));
-            assert!(shell_code.contains("lab-drag-overlay"));
-            assert!(shell_code.contains("setPointerCapture"));
+            let drag_ref = manifest
+                .runtime
+                .adapters
+                .get("drag")
+                .expect("has_drag bundle must declare runtime.adapters.drag");
+            assert_eq!(drag_ref.module, "./adapters/drag.mjs");
+            let drag_js =
+                fs::read_to_string(out_dir.join("adapters/drag.mjs")).expect("adapters/drag.mjs");
+            assert!(drag_js.contains("data-drag-over"));
+            assert!(drag_js.contains("data-dragging"));
+            assert!(drag_js.contains("lab-drag-overlay"));
+            assert!(drag_js.contains("setPointerCapture"));
         } else {
             assert!(
-                !shell_code.contains("lab-drag-overlay"),
-                "{name}: tree-shaken dom-shell.mjs must omit unused drag overlay code"
+                !manifest.runtime.adapters.contains_key("drag")
+                    && !out_dir.join("adapters/drag.mjs").exists(),
+                "{name}: bundle without drag must emit 0 drag adapter files"
             );
         }
         for forbidden in [
@@ -710,19 +723,28 @@ fn dom_shell_tree_shaking_runtime_profile_and_wir_v4_string_table() {
         );
     }
 
-    // 3. Tree-shaking assertions on emitted `dom-shell.mjs`.
+    // 3. Tree-shaking & lazy-adapter assertions on emitted `dom-shell.mjs`.
     let full_shell = wodget::wasm::dom_shell::emit_all();
+    let all_lazy_bytes: usize = wodget::wasm::dom_shell::emit_adapter_modules(
+        wodget::wasm::dom_shell::DomShellFeatures::all(),
+        true,
+    )
+    .iter()
+    .map(|a| a.source.len())
+    .sum();
     assert!(
-        ui_shell.len() * 10 < full_shell.len() * 4,
-        "ui-controls per-actor dom-shell.mjs ({} B) should be <40% of full shell ({} B)",
+        ui_shell.len() * 10 < (full_shell.len() + all_lazy_bytes) * 4,
+        "ui-controls per-actor dom-shell.mjs ({} B) should be <40% of full shell + lazy adapters ({} B)",
         ui_shell.len(),
-        full_shell.len()
+        full_shell.len() + all_lazy_bytes
+    );
+    assert!(
+        ui_manifest.runtime.adapters.is_empty(),
+        "ui-controls must declare 0 lazy adapters"
     );
     for omitted in [
-        "document_editor",
         "document_reader",
         "actor_doc_call",
-        "canvas_points",
         "lab-drag-overlay",
         "history_watch",
         "verifyWasmCapability",
@@ -735,24 +757,53 @@ fn dom_shell_tree_shaking_runtime_profile_and_wir_v4_string_table() {
     }
 
     assert!(map_manifest.dom_shell_features.has_canvas);
-    assert!(map_shell.contains("canvas_points"));
-    assert!(!map_shell.contains("document_editor"));
-    assert!(!map_shell.contains("lab-drag-overlay"));
+    assert!(map_manifest.runtime.adapters.contains_key("canvas_points"));
+    assert!(
+        !map_manifest
+            .runtime
+            .adapters
+            .contains_key("document_editor")
+    );
+    assert!(!map_manifest.runtime.adapters.contains_key("drag"));
+    assert_eq!(
+        map_shell,
+        wodget::wasm::dom_shell::emit_for(map_manifest.dom_shell_features.without_lazy_adapters()),
+        "rich canvas_points app must pay 0 extra bytes in dom-shell.mjs"
+    );
 
     assert!(board_manifest.dom_shell_features.has_drag);
-    assert!(board_shell.contains("lab-drag-overlay"));
-    assert!(!board_shell.contains("document_editor"));
-    assert!(!board_shell.contains("canvas_points"));
+    assert!(board_manifest.runtime.adapters.contains_key("drag"));
+    assert!(
+        !board_manifest
+            .runtime
+            .adapters
+            .contains_key("document_editor")
+    );
+    assert!(
+        !board_manifest
+            .runtime
+            .adapters
+            .contains_key("canvas_points")
+    );
+    assert!(!board_shell.contains("lab-drag-overlay"));
+    let board_drag = fs::read_to_string(out_base.join("crm-board/adapters/drag.mjs"))
+        .expect("crm-board adapters/drag.mjs");
+    assert!(board_drag.contains("lab-drag-overlay"));
 
     assert!(crm_manifest.dom_shell_features.has_history);
     assert!(crm_shell.contains("history_watch"));
-    assert!(!crm_shell.contains("document_editor"));
-    assert!(!crm_shell.contains("canvas_points"));
+    assert!(
+        !crm_manifest
+            .runtime
+            .adapters
+            .contains_key("document_editor")
+    );
+    assert!(!crm_manifest.runtime.adapters.contains_key("canvas_points"));
 
     assert!(!pr_manifest.dom_shell_features.has_document_editor);
     assert!(!pr_shell.contains("document_reader"));
-    assert!(!pr_shell.contains("document_editor"));
-    assert!(!pr_shell.contains("canvas_points"));
+    assert!(!pr_manifest.runtime.adapters.contains_key("document_editor"));
+    assert!(!pr_manifest.runtime.adapters.contains_key("canvas_points"));
     assert!(!pr_shell.contains("lab-drag-overlay"));
 
     let _ = fs::remove_dir_all(&out_base);
@@ -1712,10 +1763,10 @@ app "Wire Query Param" {
             .any(|p| p.location == "query" && p.field == "filter" && p.name == "q")
     );
 
-    // 4. Verify dom-shell.mjs handles Wire lowering without sending `{}` on GET.
+    // 4. Verify dom-shell.mjs delegates Wire lowering to fetch-broker-wasm without sending `{}` on GET.
     let shell_code = strip_js_comments(&bundle.dom_shell_mjs);
     assert!(shell_code.contains("buildDirectCanonicalRequest("));
-    assert!(shell_code.contains("isSafeWirePathSegment("));
+    assert!(shell_code.contains("broker_lower_transport_request"));
     assert!(shell_code.contains("wirePlan.body.field"));
     assert!(shell_code.contains("new Uint8Array(0)"));
 }
@@ -2477,12 +2528,19 @@ app "WIR v5 TypeSpec & AssetBase" {
     assert!(
         shell_code.contains("resolveResourceUrl(overrideWasm, assetBase, allowedAssetOrigins)")
     );
-    assert!(shell_code.contains("const actorWasmRef = snapHostActorWasm || runtimeRefs.actor_wasm || './actor_wasm_runtime.wasm';"));
-    assert!(shell_code.contains(
-        "const actorSrc = resolveResourceUrl(actorWasmRef, assetBase, allowedAssetOrigins);"
-    ));
     assert!(shell_code.contains("resolveResourceUrl(snapHostBrokerWasm || runtimeRefs.broker_wasm || './fetch_broker_wasm.wasm', assetBase, allowedAssetOrigins)"));
     assert!(shell_code.contains("resolveResourceUrl(capUrl, assetBase, allowedAssetOrigins)"));
+    // Legacy shared-VM shell still resolves actorWasmRef via assetBase.
+    let legacy_shell = strip_js_comments(&wodget::wasm::dom_shell::emit_for_unminified(
+        wodget::wasm::dom_shell::DomShellFeatures {
+            has_per_actor_isolation: false,
+            ..iso_bundle.manifest.dom_shell_features
+        },
+    ));
+    assert!(legacy_shell.contains("const actorWasmRef = snapHostActorWasm || (primaryActorModRef && primaryActorModRef.wasm) || runtimeRefs.actor_wasm || './actor_wasm_runtime.wasm';"));
+    assert!(legacy_shell.contains(
+        "const actorSrc = resolveResourceUrl(actorWasmRef, assetBase, allowedAssetOrigins);"
+    ));
 }
 
 // ============================================================================
@@ -3251,19 +3309,17 @@ fn pass2_finding_4_mediated_js_fetch_single_absolute_url_and_strict_path_segment
         .expect("buildWireReq after buildCanonicalFetchRequest");
     let fn_body = &shell_code[fn_start..fn_start + fn_end];
 
-    // Must reject scheme-relative //evil.com/path, empty segments, dot segments, backslashes,
-    // NEVER drop empty segments with .filter(Boolean), and ALWAYS emit absolute parsed.href!
-    assert!(fn_body.contains("noFragQuery.startsWith('//')"));
-    assert!(fn_body.contains("s === '' || s === '.' || s === '..' || s.includes('\\\\')"));
+    // Must delegate URL/path/query/header canonicalization to broker_lower_transport_request
+    // and NEVER drop empty segments with .filter(Boolean) or fall back to pathname+search.
+    assert!(fn_body.contains("broker_lower_transport_request"));
+    assert!(fn_body.contains("decodeLoweredTransportResult("));
     assert!(
         !fn_body.contains(".filter(Boolean)"),
         "buildCanonicalFetchRequest must NOT drop empty path segments with .filter(Boolean)"
     );
-    assert!(fn_body.contains("resolveOriginId(parsed.origin, route)"));
-    assert!(fn_body.contains("const canonicalUrl = parsed ? parsed.href : '';"));
     assert!(
         !fn_body.contains("parsed.pathname + parsed.search"),
-        "buildCanonicalFetchRequest must emit ONE validated absolute URL (parsed.href)"
+        "buildCanonicalFetchRequest must emit ONE validated absolute URL from the broker"
     );
 }
 
@@ -3701,12 +3757,11 @@ app "Pass3 Finding1 Neutral Query" {
         .find("function buildCanonicalCapRequest(")
         .expect("buildCanonicalCapRequest");
     let cap_req_body = &n_shell[cap_req_start..(cap_req_start + 3500).min(n_shell.len())];
-    assert!(cap_req_body.contains("if (qSpec.required)"));
-    assert!(cap_req_body.contains("missing required query parameter"));
-    assert!(cap_req_body.contains(
-        "canonicalQuery.push({ name: qk, present: true, strVal: sv, fieldValue: enc.encode(sv) })"
-    ));
-    assert!(cap_req_body.contains("if (q.present) qsParams.append(q.name, q.strVal);"));
+    assert!(cap_req_body.contains("writeBrokerRouteMeta(w, route, deferBudget);"));
+    assert!(
+        cap_req_body.contains("callBrokerTransport('broker_lower_transport_request', w.out())")
+    );
+    assert!(cap_req_body.contains("decodeLoweredTransportResult(res, body, signal, !deferBudget)"));
 
     // 2. Wire optional query params are `required: false`, broker `FieldRule.max_bytes = 1 + max_bytes`,
     //    and absent (`b"-"`) vs present-empty (`b"="`) vs present (`b"=val"`) are distinct in broker!
@@ -3875,10 +3930,13 @@ app "Pass3 Finding1 Wire Optional Query" {
     assert_eq!(report.observations[14], Observation::Denied);
 
     let w_shell = strip_js_comments(&wire_bundle.dom_shell_mjs);
-    assert!(w_shell.contains("const QUERY_OPT_ABSENT_PREFIX = 0x2d;"));
-    assert!(w_shell.contains("const QUERY_OPT_PRESENT_PREFIX = 0x3d;"));
-    assert!(w_shell.contains("function encodeOptionalQueryValue("));
-    assert!(w_shell.contains("const encodedOpt = encodeOptionalQueryValue(rawVal);"));
+    assert!(w_shell.contains("broker_lower_transport_request"));
+    assert!(w_shell.contains("broker_check_request_budget"));
+    assert!(w_shell.contains("buildCanonicalCapRequest("));
+    assert!(
+        !w_shell.contains("function encodeOptionalQueryValue("),
+        "optional query encoding must live in fetch-broker-wasm, not dom-shell.mjs"
+    );
 }
 
 #[test]
@@ -4070,7 +4128,8 @@ app "Pass3 Finding2 Neutral Evaluator" {
     assert!(shell_code.contains("matched 0 approved evaluator rules"));
     assert!(shell_code.contains("ambiguous evaluator rules"));
     assert!(shell_code.contains("await sha256Hex(rawBytes)"));
-    assert!(shell_code.contains("neutralHeadersMatch(r.headers, resp.headers)"));
+    assert!(shell_code.contains("broker_match_stream_start"));
+    assert!(shell_code.contains("broker_measure_response_headers"));
     assert!(shell_code.contains("function matchesNeutralCompletion(rule, kind, payloadOrCode)"));
     assert!(shell_code.contains("STREAM_CHUNKS_EXCEEDED"));
     assert!(shell_code.contains("STREAM_STAGING_EXCEEDED"));
@@ -5002,7 +5061,8 @@ app "Pass4 Item3 Wire Required And Optional Query" {
     ));
 
     let shell = strip_js_comments(&bundle.dom_shell_mjs);
-    assert!(shell.contains("missing required wire query parameter"));
+    assert!(shell.contains("broker_lower_transport_request"));
+    assert!(shell.contains("buildDirectCanonicalRequest("));
 }
 
 #[test]
@@ -5290,10 +5350,9 @@ app "Pass5 Finding1 Exact Neutral Request And Response Budgets" {
     );
 
     let full_shell = strip_js_comments(&wodget::backends::wasm::dom_shell::emit_all_unminified());
-    // Request byte budget charges serialized absolute URL + headers + body across all 3 paths.
+    // Request byte budget delegates to fetch-broker-wasm (`broker_check_request_budget`, value-oblivious).
     assert!(full_shell.contains("function checkRequestByteBudget(canonical, route)"));
-    assert!(full_shell.contains("enc.encode(canonical.url).byteLength"));
-    assert!(full_shell.contains("if (urlBytes + headerBytes + bodyBytes > route.request_bytes)"));
+    assert!(full_shell.contains("callBrokerTransport('broker_check_request_budget'"));
     assert_eq!(
         full_shell
             .matches("!checkRequestByteBudget(canonical, route)")
@@ -5306,20 +5365,12 @@ app "Pass5 Finding1 Exact Neutral Request And Response Budgets" {
         "legacy wireReq-only request budget call must be removed"
     );
 
-    // Response header count + header byte accounting + remainingBodyBytes subtraction.
+    // Response header count + header byte accounting + remainingBodyBytes subtraction delegated to fetch-broker-wasm.
     assert!(full_shell.contains("const DEFAULT_MAX_RESPONSE_HEADERS = 1024;"));
     assert!(full_shell.contains(
         "function measureResponseHeaders(resp, route, maxRespBytes = getRouteResponseLimit(route))"
     ));
-    assert!(full_shell.contains("if (k === 'set-cookie') continue;"));
-    assert!(full_shell.contains("if (headerCount > maxHeaders)"));
-    assert!(
-        full_shell.contains("headerBytes += enc.encode(k).byteLength + enc.encode(v).byteLength;")
-    );
-    assert!(
-        full_shell
-            .contains("remainingBodyBytes: hasByteLimit ? (maxRespBytes - headerBytes) : null")
-    );
+    assert!(full_shell.contains("callBrokerTransport('broker_measure_response_headers'"));
     assert!(
         full_shell
             .matches("measureResponseHeaders(resp, route, maxRespBytes)")
@@ -5993,14 +6044,11 @@ app "Pass6 Neutral V2 Uncapped" {
         v2_report.observations
     );
 
-    // 3. dom-shell.mjs Wire accounting & rev-2 neutral zero-uncapped checks.
+    // 3. dom-shell.mjs delegates Wire/Neutral request & response budget accounting to fetch-broker-wasm
+    //    while retaining rev-2 neutral zero-uncapped response limit calculation.
     let shell = strip_js_comments(&wodget::backends::wasm::dom_shell::emit_all_unminified());
-    assert!(shell.contains("const WIRE_MAX_ROUTE_URL_BYTES = 8192;"));
-    assert!(shell.contains("if (route.transport === 'wire') {"));
-    assert!(shell.contains("parsedUrl.pathname + parsedUrl.search"));
-    assert!(shell.contains("return relUrlBytes + bodyBytes <= route.request_bytes;"));
-    assert!(shell.contains("if (route && route.transport === 'wire') {"));
-    assert!(shell.contains("route.transport === 'neutral' && !route.local_only && !route.stream_limits && route.request_bytes === 0"));
+    assert!(shell.contains("callBrokerTransport('broker_check_request_budget'"));
+    assert!(shell.contains("callBrokerTransport('broker_measure_response_headers'"));
     assert!(shell.contains("route.transport === 'neutral' && !route.local_only && !route.stream_limits && route.response_bytes === 0"));
 }
 
@@ -6273,7 +6321,7 @@ app "Pass7 Credential Headers Reject" {
         (
             "runJsCapability",
             "async function runJsCapability(",
-            "function encodeOptionalQueryValue(",
+            "function buildCanonicalCapRequest(",
         ),
         (
             "runDirectBrokerFetch",
@@ -8123,6 +8171,14 @@ document.documentElement.dataset.ready = 'true';
             drag_bundle.dom_shell_mjs.as_bytes().to_vec(),
         ),
     );
+    for (name, text) in &drag_bundle.extra_text_files {
+        if name.ends_with(".mjs") {
+            static_files.insert(
+                format!("/drag/{name}"),
+                ("text/javascript; charset=utf-8", text.as_bytes().to_vec()),
+            );
+        }
+    }
     static_files.insert(
         "/drag/manifest.json".to_owned(),
         (
@@ -8419,11 +8475,23 @@ document.documentElement.dataset.ready = 'true';
             after_stats["actorMemoryBytes"],
             after_stats["brokerMemoryBytes"]
         );
+        let _ = cdp.call("Browser.close", json!({}));
         Ok(())
     })();
 
+    for _ in 0..25 {
+        if let Ok(Some(_)) = child.try_wait() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let _ = child.kill();
-    let _ = child.wait();
+    for _ in 0..25 {
+        if let Ok(Some(_)) = child.try_wait() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let _ = fs::remove_dir_all(&work_dir);
     if let Err(err) = test_res {
         panic!("real Chromium WASM target test failed: {err}");
@@ -16086,7 +16154,12 @@ document.documentElement.dataset.ready = 'true';
     let _ = TcpStream::connect(api_addr);
     let _ = api_thread.join();
     let _ = child.kill();
-    let _ = child.wait();
+    for _ in 0..25 {
+        if let Ok(Some(_)) = child.try_wait() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let _ = fs::remove_dir_all(&work_dir);
     let _ = fs::remove_dir_all(&runtime_stage);
     let _ = fs::remove_dir_all(&standalone_dir);
@@ -16661,7 +16734,7 @@ fn sec6_neutral_query_indeterminate_verdict_preserves_typed_variants_and_mutatio
         .find("async function runJsCapability(")
         .expect("runJsCapability");
     let js_end = shell[js_start..]
-        .find("function encodeOptionalQueryValue(")
+        .find("function buildCanonicalCapRequest(")
         .unwrap_or(shell.len() - js_start);
     let js_body = &shell[js_start..js_start + js_end];
     assert!(
@@ -16972,9 +17045,8 @@ fn dom_shell_audit_remediation_guards_host_ops_budgets_origins_credentials_utf8_
         .find("function decodeStrictCapFailure(")
         .expect("end of measureResponseHeaders");
     let measure_fn = &shell[measure_start..measure_start + measure_end];
-    assert!(measure_fn.contains("const seen = new Set();"));
-    assert!(measure_fn.contains("trimHttpWhitespace(rawV)"));
-    assert!(measure_fn.contains("headerBytes += 2 + enc.encode(v).byteLength;"));
+    assert!(measure_fn.contains("callBrokerTransport('broker_measure_response_headers'"));
+    assert!(measure_fn.contains("extractRawHeaderPairs(resp.headers)"));
 }
 
 #[test]
@@ -16985,32 +17057,47 @@ fn dom_shell_round2_audit_remediation_guards_replay_js_cap_urls_headers_limits_a
     let minified = wodget::backends::wasm::dom_shell::emit_all();
     assert!(!minified.is_empty());
 
-    // 1. P1-2: hydration replay historyWatchers registration requires entry.kind === 'ok',
-    //    own-property lookup on config.host_ops, and actorAllowedHostOps(ef.actor).
+    // 1. P1-2: hydration replay historyWatchers registration uses brokerAdmitReplayEffect in per-actor
+    //    mode (and own-property + brokerAdmitHostOp in legacy shared-VM mode).
     let hydrate_start = shell
-        .find("async function hydrateSsr()")
-        .expect("hydrateSsr");
+        .find("async function hydrateSsrPerActor()")
+        .expect("hydrateSsrPerActor");
     let hydrate_end = shell[hydrate_start..]
-        .find("function mountCsrFallback(")
-        .expect("end of hydrateSsr");
+        .find("const hydrateSsr = hydrateSsrPerActor;")
+        .expect("end of hydrateSsrPerActor");
     let hydrate_body = &shell[hydrate_start..hydrate_start + hydrate_end];
     assert!(
-        hydrate_body.contains("Object.prototype.hasOwnProperty.call(config.host_ops, ef.op)"),
-        "hydration replay must use own-property lookup on config.host_ops"
+        hydrate_body.contains("brokerAdmitReplayEffect(r, ef, entry)"),
+        "per-actor hydration replay must mediate entries through brokerAdmitReplayEffect"
+    );
+    let legacy_shell = strip_js_comments(&wodget::backends::wasm::dom_shell::emit_for_unminified(
+        wodget::backends::wasm::dom_shell::DomShellFeatures {
+            has_hydration: true,
+            has_history: true,
+            has_per_actor_isolation: false,
+            ..wodget::backends::wasm::dom_shell::DomShellFeatures::default()
+        },
+    ));
+    let leg_h_start = legacy_shell
+        .find("async function hydrateSsr()")
+        .expect("legacy hydrateSsr");
+    let leg_h_end = legacy_shell[leg_h_start..]
+        .find("function mountCsrFallback(")
+        .expect("end of legacy hydrateSsr");
+    let leg_h_body = &legacy_shell[leg_h_start..leg_h_start + leg_h_end];
+    assert!(
+        leg_h_body.contains("Object.prototype.hasOwnProperty.call(config.host_ops, ef.op)"),
+        "legacy hydration replay must use own-property lookup on config.host_ops"
     );
     assert!(
-        !hydrate_body.contains("(!Array.isArray(config.actor_host_ops) && !hasExplicitGrants)"),
-        "hydration replay must fail closed when actor_host_ops is absent"
+        leg_h_body.contains("brokerAdmitHostOp(ef.actor, ef.op)"),
+        "legacy hydration replay must check brokerAdmitHostOp(ef.actor, ef.op) before registering historyWatchers"
     );
     assert!(
-        hydrate_body.contains("brokerAdmitHostOp(ef.actor, ef.op)"),
-        "hydration replay must check brokerAdmitHostOp(ef.actor, ef.op) before registering historyWatchers"
-    );
-    assert!(
-        hydrate_body.contains(
+        leg_h_body.contains(
             "if (entry.kind === 'ok' && replayHostOp && replayHostOp.adapter === 'history_watch' && replayHostOpAllowed)"
         ),
-        "hydration replay must only register historyWatchers when entry.kind === 'ok' and op is allowed"
+        "legacy hydration replay must only register historyWatchers when entry.kind === 'ok' and op is allowed"
     );
 
     // 2. P2-2: runJsCapability sticky brokerDenied and requestBudgetDenied flags enforced before rawResult.
@@ -17126,25 +17213,22 @@ fn dom_shell_round2_audit_remediation_guards_replay_js_cap_urls_headers_limits_a
         "startRes.rc === 3 must not swallow malformed failure payloads into 'unavailable'"
     );
 
-    // 5. P2-5: neutralHeadersMatch rejects set-cookie across all branches and passes excludeSetCookie = true.
-    let nhm_start = shell
-        .find("function neutralHeadersMatch(ruleHeaders, respHeaders)")
-        .expect("neutralHeadersMatch");
-    let nhm_end = shell[nhm_start..]
-        .find("async function evaluateNeutralResponse(")
-        .expect("end of neutralHeadersMatch");
-    let nhm_fn = &shell[nhm_start..nhm_start + nhm_end];
+    // 5. P2-5: stream-start rule matching (including set-cookie exclusion) is delegated to
+    //    fetch-broker-wasm (`broker_match_stream_start`), with zero JS neutralHeadersMatch fallback.
+    let ssr_start = shell
+        .find("function evaluateNeutralStreamStart(route, resp)")
+        .expect("evaluateNeutralStreamStart");
+    let ssr_end = shell[ssr_start..]
+        .find("function matchesNeutralCompletion(")
+        .expect("end of evaluateNeutralStreamStart");
+    let ssr_fn = &shell[ssr_start..ssr_start + ssr_end];
     assert!(
-        nhm_fn.contains("if (String(hk).toLowerCase() === 'set-cookie') return false;"),
-        "neutralHeadersMatch must reject set-cookie rules across all branches"
+        ssr_fn.contains("broker_match_stream_start"),
+        "evaluateNeutralStreamStart must delegate to broker_match_stream_start"
     );
     assert!(
-        nhm_fn.contains("normalizeResponseHeaders(respHeaders, true)"),
-        "neutralHeadersMatch must pass excludeSetCookie = true to normalizeResponseHeaders"
-    );
-    assert!(
-        !nhm_fn.contains("normalizeResponseHeaders(respHeaders, false)"),
-        "neutralHeadersMatch must never pass excludeSetCookie = false"
+        !shell.contains("function neutralHeadersMatch("),
+        "JS neutralHeadersMatch fallback must be removed in favor of fetch-broker-wasm"
     );
 
     // 6. P3: uppercase credential_headers rejected, direct ERR_LIMIT_EXCEEDED mapped to 'budget',
@@ -17284,7 +17368,7 @@ fn dom_shell_round3_audit_remediation_guards_utf8_userinfo_sticky_denials_origin
         "resp.arrayBuffer() must return raw bytes without UTF-8 decoding"
     );
 
-    // 2. P2 #2: buildCanonicalFetchRequest rejects URL userinfo (raw authority '@' AND parsed.username/password).
+    // 2. P2 #2: buildCanonicalFetchRequest delegates URL/userinfo validation to broker_lower_transport_request.
     let canon_start = shell
         .find("function buildCanonicalFetchRequest(")
         .expect("buildCanonicalFetchRequest");
@@ -17293,20 +17377,9 @@ fn dom_shell_round3_audit_remediation_guards_utf8_userinfo_sticky_denials_origin
         .expect("end of buildCanonicalFetchRequest");
     let canon_body = &shell[canon_start..canon_start + canon_end];
     assert!(
-        canon_body.contains("if (rawAuthority.includes('@'))"),
-        "buildCanonicalFetchRequest must reject '@' in raw URL authority segment (catches empty userinfo like https://@host)"
-    );
-    assert!(
-        canon_body
-            .contains("if (!invalidReason && parsed && (parsed.username || parsed.password))"),
-        "buildCanonicalFetchRequest must reject parsed.username || parsed.password"
-    );
-    assert_eq!(
-        canon_body
-            .matches("invalidReason = 'userinfo not permitted in fetch URL';")
-            .count(),
-        2,
-        "both raw authority '@' and parsed userinfo checks must set the canonical userinfo invalidReason"
+        canon_body.contains("callBrokerTransport('broker_lower_transport_request'")
+            && canon_body.contains("decodeLoweredTransportResult("),
+        "buildCanonicalFetchRequest must delegate URL/userinfo validation to fetch-broker-wasm"
     );
 
     // 3. P2 #4: mediatedFetch short-circuits immediately on any sticky denial BEFORE brokerIssue,
@@ -17467,10 +17540,8 @@ fn dom_shell_round4_audit_remediation_guards_path_smuggling_external_link_base_a
     let minified = wodget::backends::wasm::dom_shell::emit_all();
     assert!(!minified.is_empty());
 
-    // 1. P1 #1: buildCanonicalFetchRequest rejects '%' in path segments (parity with
-    //    is_safe_wire_path_segment) AND checks parsedSegs for empty/dot segments and
-    //    exact segment-by-segment equality so WHATWG normalization (e.g. /v1/%2e -> /v1/)
-    //    cannot smuggle past a GET /v1/{id} broker rule.
+    // 1. P1 #1: buildCanonicalFetchRequest delegates canonical URL/path/query/header validation
+    //    (rejecting empty, dot, backslash, and '%' segments) to broker_lower_transport_request.
     let canon_start = shell
         .find("function buildCanonicalFetchRequest(")
         .expect("buildCanonicalFetchRequest");
@@ -17479,19 +17550,9 @@ fn dom_shell_round4_audit_remediation_guards_path_smuggling_external_link_base_a
         .expect("end of buildCanonicalFetchRequest");
     let canon_body = &shell[canon_start..canon_start + canon_end];
     assert!(
-        canon_body.contains(
-            "s === '' || s === '.' || s === '..' || s.includes('\\\\') || s.includes('%')"
-        ),
-        "buildCanonicalFetchRequest must reject empty, dot, backslash, and '%' path segments"
-    );
-    assert!(
-        canon_body.contains("parsedSegs.length !== segs.length"),
-        "buildCanonicalFetchRequest must compare parsedSegs.length against segs.length"
-    );
-    assert!(
-        canon_body
-            .contains("parsedSegs.some((s, i) => !s || s === '.' || s === '..' || s !== segs[i])"),
-        "buildCanonicalFetchRequest must reject empty/dot segments and any segment-by-segment divergence in parsedSegs"
+        canon_body.contains("callBrokerTransport('broker_lower_transport_request'")
+            && canon_body.contains("decodeLoweredTransportResult("),
+        "buildCanonicalFetchRequest must delegate canonicalization to broker_lower_transport_request"
     );
 
     // 2. P2 #1: syncExternalLink aligns both click and sync call sites with syncHostView,
@@ -17500,7 +17561,7 @@ fn dom_shell_round4_audit_remediation_guards_path_smuggling_external_link_base_a
         .find("function syncExternalLink(el)")
         .expect("syncExternalLink");
     let ext_end = shell[ext_start..]
-        .find("let dragSession = null;")
+        .find("const LAZY_ADAPTER_FEATURES = Object.freeze({")
         .expect("end of syncExternalLink");
     let ext_fn = &shell[ext_start..ext_start + ext_end];
     assert!(
@@ -17557,7 +17618,7 @@ fn dom_shell_round4_audit_remediation_guards_path_smuggling_external_link_base_a
         .find("function clearSwapTemplates(domPrefix)")
         .expect("clearSwapTemplates");
     let clear_swap_end = shell[clear_swap_start..]
-        .find("function collectReplayEntries(domPrefix, preIndexedScripts = null)")
+        .find("function deliverReplayEntryForActor(")
         .expect("end of clearSwapTemplates");
     let clear_swap_fn = &shell[clear_swap_start..clear_swap_start + clear_swap_end];
     assert!(
@@ -17783,14 +17844,14 @@ fn dom_shell_delegates_neutral_response_evaluation_to_unified_broker_and_passes_
     );
 
     // FM-P2-6: empty body_sha256: "" must be treated as an explicit hash requirement (matching
-    // Rust Option<String>::is_some()), never ignored via truthiness checks.
+    // Rust Option<String>::is_some()), never ignored via truthiness checks (and stream-start
+    // delegates to broker_match_stream_start).
     assert!(
         broker_eval_section.contains("const hasRuleHash = typeof r.body_sha256 === 'string';")
             && eval_fallback_section
                 .contains("rules.some((r) => Boolean(r && typeof r.body_sha256 === 'string'))")
-            && stream_start_section.contains(
-                "const hasHashRules = matches.some((r) => typeof r.body_sha256 === 'string');"
-            ),
+            && stream_start_section.contains("callBrokerTransport('broker_match_stream_start'")
+            && stream_start_section.contains("typeof r.body_sha256 === 'string'"),
         "neutral response evaluation and stream start must use typeof r.body_sha256 === 'string' for Rust parity"
     );
     assert!(

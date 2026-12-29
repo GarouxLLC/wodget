@@ -7,8 +7,8 @@
 //! avoidance, and keyboard selection.
 
 pub(super) const ADAPTER_MODULE_JS: &str = r#"// Wodget lazy host-view adapter: canvas_points (OP_SYNC_HOST opaque container).
-export function mountAdapter(el, ctx) {
-      const { getLid, dispatchJsonEvent, stats } = ctx;
+export function mountAdapter(el, hostCtx) {
+      const { getLid, dispatchJsonEvent, stats } = hostCtx;
       const canvas = document.createElement('canvas');
       canvas.tabIndex = 0;
       canvas.className = 'wodget-canvas-points';

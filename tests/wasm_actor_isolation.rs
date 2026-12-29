@@ -233,23 +233,23 @@ fn unmount_and_mount_error_invoke_full_teardown_in_safe_order() {
         .find("hv.inst.dispose();")
         .expect("unmount() must dispose hostViews");
     let actor_dispose_pos = unmount_fn
-        .find("actorEx.actor_dispose();")
-        .expect("unmount() must call actorEx.actor_dispose()");
+        .find("slot.ex.actor_dispose();")
+        .expect("per-actor unmount() must call slot.ex.actor_dispose()");
     let broker_dispose_pos = unmount_fn
         .find("brokerDispose();")
         .expect("unmount() must call brokerDispose()");
     assert!(
         hv_dispose_pos < actor_dispose_pos,
-        "unmount() must dispose hostViews BEFORE calling actorEx.actor_dispose()"
+        "unmount() must dispose hostViews BEFORE calling slot.ex.actor_dispose()"
     );
     assert!(
         actor_dispose_pos < broker_dispose_pos,
-        "unmount() should dispose actor runtime cleanly alongside brokerDispose()"
+        "unmount() should dispose actor runtimes cleanly alongside brokerDispose()"
     );
     for required in [
         "try { cancelBrokerEffect(effectId); } catch {}",
         "try { hv.inst.dispose(); } catch {}",
-        "if (actorEx && typeof actorEx.actor_dispose === 'function') try { actorEx.actor_dispose(); } catch {}",
+        "if (slot.ex && typeof slot.ex.actor_dispose === 'function') try { slot.ex.actor_dispose(); } catch {}",
         "try { brokerDispose(); } catch {}",
         "try { endFallbackRecovery(); } catch {}",
         "try { cancelDragSession(); } catch {}",
@@ -264,9 +264,19 @@ fn unmount_and_mount_error_invoke_full_teardown_in_safe_order() {
     ] {
         assert!(
             unmount_fn.contains(required),
-            "unmount() missing fault-isolated teardown step: {required}"
+            "per-actor unmount() missing fault-isolated teardown step: {required}"
         );
     }
+    let legacy_shell = dom_shell::emit_for_unminified(dom_shell::DomShellFeatures {
+        has_per_actor_isolation: false,
+        has_hydration: true,
+        has_history: true,
+        ..dom_shell::DomShellFeatures::default()
+    });
+    assert!(
+        legacy_shell.contains("if (actorEx && typeof actorEx.actor_dispose === 'function') try { actorEx.actor_dispose(); } catch {}"),
+        "legacy unmount() must call actorEx.actor_dispose()"
+    );
 }
 
 #[test]
@@ -322,7 +332,7 @@ fn actor_host_ops_fails_closed_without_permissive_legacy_fallback() {
     let sync_ext = slice_between(
         &shell,
         "function syncExternalLink(el)",
-        "let dragSession = null;",
+        "const LAZY_ADAPTER_FEATURES = Object.freeze({",
     );
     assert_eq!(
         sync_ext
@@ -348,12 +358,28 @@ fn actor_host_ops_fails_closed_without_permissive_legacy_fallback() {
 
     let hydrate_fn = slice_between(
         &shell,
+        "async function hydrateSsrPerActor()",
+        "const hydrateSsr = hydrateSsrPerActor;",
+    );
+    assert!(
+        hydrate_fn.contains("brokerAdmitReplayEffect(r, ef, entry)"),
+        "per-actor hydration replay must fail closed via brokerAdmitReplayEffect"
+    );
+    let legacy_shell = dom_shell::emit_for_unminified(dom_shell::DomShellFeatures {
+        has_hydration: true,
+        has_history: true,
+        has_per_actor_isolation: false,
+        ..dom_shell::DomShellFeatures::default()
+    });
+    let legacy_hydrate_fn = slice_between(
+        &legacy_shell,
         "async function hydrateSsr()",
         "function mountCsrFallback(",
     );
     assert!(
-        hydrate_fn.contains("const replayHostOpAllowed = brokerAdmitHostOp(ef.actor, ef.op);"),
-        "hydration replay history_watch registration must fail closed via brokerAdmitHostOp"
+        legacy_hydrate_fn
+            .contains("const replayHostOpAllowed = brokerAdmitHostOp(ef.actor, ef.op);"),
+        "legacy hydration replay history_watch registration must fail closed via brokerAdmitHostOp"
     );
 }
 
@@ -589,11 +615,13 @@ fn document_editor_is_isolated_behind_sync_host_with_zero_actor_doc_call() {
         "dom-shell.mjs must not contain CAP_DOC_ENGINE after Pre-Stage 6 decoupling"
     );
 
-    let editor_block = slice_between(
-        &shell,
-        "if (adapter === 'document_editor') {",
-        "return { update() {}, dispose() {} };",
+    let editor_block = dom_shell::emit_adapter_module_by_key("document_editor", false)
+        .expect("standalone document_editor adapter ES module");
+    assert!(
+        !shell.contains("tag: 'CommandApplied'"),
+        "dom-shell.mjs must not inline document_editor implementation"
     );
+    assert!(editor_block.contains("export function mountAdapter("));
     assert!(editor_block.contains("const events = new AbortController();"));
     assert!(editor_block.contains("tag: 'Changed'"));
     assert!(editor_block.contains("tag: 'SelectionChanged'"));
@@ -605,12 +633,14 @@ fn document_editor_is_isolated_behind_sync_host_with_zero_actor_doc_call() {
 #[test]
 fn drag_adapter_scopes_surfaces_targets_and_visual_cleanup_to_source_actor() {
     let shell = dom_shell::emit_all_unminified();
-
-    let drag_block = slice_between(
-        &shell,
-        "let dragSession = null;",
-        "// ---- Closed Host View Adapters",
+    assert!(
+        !shell.contains("function hitTestDragTarget("),
+        "dom-shell.mjs must not inline drag adapter implementation"
     );
+
+    let drag_block = dom_shell::emit_adapter_module_by_key("drag", false)
+        .expect("standalone drag adapter ES module");
+    assert!(drag_block.contains("export function createDragAdapter("));
     assert!(
         !drag_block.contains("|| rootEl"),
         "drag adapter must never fall back to rootEl when [data-drag-surface] is missing"
@@ -637,7 +667,7 @@ fn drag_adapter_scopes_surfaces_targets_and_visual_cleanup_to_source_actor() {
         "keyboard drag allTargets and clearDragVisuals must filter strictly on sourceActor"
     );
     let clear_fn = slice_between(
-        drag_block,
+        &drag_block,
         "function clearDragVisuals(sourceActor)",
         "function setDragTargetOver(",
     );
@@ -777,7 +807,7 @@ app "Actor Isolation Scoped Host Ops" {
             .dom_shell_mjs
             .contains("nodeActorIdx(el) === ef.actor")
     );
-    assert!(bundle.dom_shell_mjs.contains("actorEx.actor_dispose()"));
+    assert!(bundle.dom_shell_mjs.contains("slot.ex.actor_dispose()"));
     assert!(
         !bundle
             .dom_shell_mjs
@@ -834,13 +864,24 @@ fn slot_root_ops_and_set_attr_enforce_stage1_actor_isolation_guards() {
     assert!(op_bind_slot.contains("if (nestsWithAnyActorRoot(cand)) continue;"));
     assert!(op_bind_slot.contains("nestsWithAnyActorRoot(el)"));
 
-    // P1-3: All 4 hydration fallback/error paths clear hostSurfaceElements.
-    let hydrate_catch = slice_between(
+    // P1-3: Hydration fallback/error paths clear hostSurfaceElements in both isolated and legacy shells.
+    let per_actor_swap_catch = slice_between(
         &shell,
-        "if (!(err instanceof HydrationMismatchError)) throw err;",
+        "recordError('hydration_swap_rejected'",
+        "const hydrateSsr = hydrateSsrPerActor;",
+    );
+    assert!(per_actor_swap_catch.contains("clearHostSurfaceElements(false);"));
+    let legacy_shell = dom_shell::emit_for_unminified(dom_shell::DomShellFeatures {
+        has_hydration: true,
+        has_per_actor_isolation: false,
+        ..dom_shell::DomShellFeatures::default()
+    });
+    let legacy_hydrate_catch = slice_between(
+        &legacy_shell,
+        "recordError('hydration_fallback'",
         "function mountCsrFallback(",
     );
-    assert!(hydrate_catch.contains("clearHostSurfaceElements(false);"));
+    assert!(legacy_hydrate_catch.contains("clearHostSurfaceElements(false);"));
 
     let stale_check = slice_between(
         &shell,

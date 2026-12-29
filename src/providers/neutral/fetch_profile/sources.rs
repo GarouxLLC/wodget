@@ -290,6 +290,14 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
+        "crates/fetch-broker-wasm/src/transport.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "crates/fetch-broker-wasm/src/transport.rs"
+        )),
+    ),
+    (
         "crates/fetch-broker-wasm/src/unified.rs",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -647,6 +655,14 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
             env!("CARGO_MANIFEST_DIR"),
             "/",
             "src/backends/wasm/dom_shell/hydrate.rs"
+        )),
+    ),
+    (
+        "src/backends/wasm/dom_shell/legacy.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/wasm/dom_shell/legacy.rs"
         )),
     ),
     (

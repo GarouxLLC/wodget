@@ -792,12 +792,24 @@ app "Tile Map Parity" {
     tile_bundle.write_to(&tile_dir).unwrap();
     let tile_manifest = assert_clean_wasm_bundle_dir("tile-map", &tile_dir);
     assert!(tile_manifest.dom_shell_features.has_tile_map);
-    assert!(contains_js_string(&tile_bundle.dom_shell_mjs, "tile_map"));
+    let tile_adapter_ref = tile_manifest
+        .runtime
+        .adapters
+        .get("tile_map")
+        .expect("tile_map manifest must pin runtime.adapters.tile_map");
+    assert_eq!(tile_adapter_ref.module, "./adapters/tile-map.mjs");
+    assert_eq!(tile_adapter_ref.feature, "has_tile_map");
+    let tile_adapter_js = tile_bundle
+        .extra_text_files
+        .get("adapters/tile-map.mjs")
+        .expect("tile_map bundle must emit standalone adapters/tile-map.mjs");
+    assert!(tile_adapter_js.contains("export function mountAdapter("));
+    assert_eq!(tile_adapter_ref.bytes, tile_adapter_js.len());
     for host_op in tile_manifest.host_ops.values() {
         covered.insert(host_op.adapter.clone());
     }
 
-    // 3. Exhaustively verify ALL 29 HostAdapter variants are covered in `compile-wasm` AND handled in `dom-shell.mjs`!
+    // 3. Exhaustively verify ALL 23 HostAdapter variants are covered in `compile-wasm` AND handled in `dom-shell.mjs` + lazy adapters!
     let expected: BTreeSet<String> = HostAdapter::ALL
         .iter()
         .map(|a| a.name().to_owned())
@@ -809,7 +821,7 @@ app "Tile Map Parity" {
     );
     assert_eq!(covered.len(), 23);
 
-    // Verify the services bundle contains every adapter it declares while tree-shaking unused ones.
+    // Verify the services bundle contains every inline adapter it declares and emits 0 lazy rich adapters.
     let svc_shell = &svc_bundle.dom_shell_mjs;
     for host_op in svc_manifest.host_ops.values() {
         assert!(
@@ -818,14 +830,30 @@ app "Tile Map Parity" {
             host_op.adapter
         );
     }
-    assert!(!contains_js_string(svc_shell, "document_editor"));
-    assert!(!contains_js_string(svc_shell, "canvas_points"));
-    assert!(!contains_js_string(svc_shell, "canvas_board"));
-    assert!(!contains_js_string(svc_shell, "force_graph"));
-    assert!(!contains_js_string(svc_shell, "tile_map"));
+    assert!(
+        svc_manifest.runtime.adapters.is_empty(),
+        "services bundle must declare 0 lazy rich adapters"
+    );
+    assert!(
+        !svc_bundle
+            .extra_text_files
+            .keys()
+            .any(|k| k.starts_with("adapters/")),
+        "services bundle must emit 0 adapters/*.mjs files"
+    );
+    assert_eq!(
+        wodget::wasm::dom_shell::emit_for(tile_manifest.dom_shell_features),
+        wodget::wasm::dom_shell::emit_for(tile_manifest.dom_shell_features.without_lazy_adapters()),
+        "rich host-view feature flags must add 0 bytes to dom-shell.mjs"
+    );
 
-    // Verify full `dom_shell::emit_all()` contains all 29 HostAdapter handlers.
+    // Verify full `dom_shell::emit_all()` + lazy adapter modules cover all 23 HostAdapter handlers.
     let full_shell = wodget::wasm::dom_shell::emit_all();
+    let all_lazy = wodget::wasm::dom_shell::emit_adapter_modules(
+        wodget::wasm::dom_shell::DomShellFeatures::all(),
+        true,
+    );
+    assert_eq!(all_lazy.len(), 6);
     for adapter in HostAdapter::ALL {
         assert!(
             contains_js_string(&full_shell, adapter.name()),
@@ -1293,12 +1321,24 @@ fn with_chromium(
             "Emulation.setDeviceMetricsOverride",
             json!({ "width": 1280, "height": 860, "deviceScaleFactor": 1, "mobile": false }),
         )?;
-        f(&mut cdp)?;
-        Ok(())
+        let run_res = f(&mut cdp);
+        let _ = cdp.call("Browser.close", json!({}));
+        run_res
     })();
 
+    for _ in 0..25 {
+        if let Ok(Some(_)) = child.try_wait() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
     let _ = child.kill();
-    let _ = child.wait();
+    for _ in 0..25 {
+        if let Ok(Some(_)) = child.try_wait() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
     let _ = fs::remove_dir_all(&work_dir);
     if let Err(err) = res {
         panic!("Chromium CDP parity test `{label}` failed: {err}");
@@ -2305,7 +2345,7 @@ fn wait_until(
         if start.elapsed() > Duration::from_secs(12) {
             let diag = cdp
                 .eval_json(
-                    "({ ready: document.documentElement?.dataset?.ready, text: document.body?.innerText?.slice(0, 600) })",
+                    "({ ready: document.documentElement?.dataset?.ready, text: document.body?.innerText?.slice(0, 600), stats: window.__PARITY_HARNESS__?.handle?.getStats?.() || null })",
                 )
                 .unwrap_or_else(|e| json!({ "evalErr": e.to_string() }));
             return Err(format!(

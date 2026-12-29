@@ -552,15 +552,15 @@ impl RuntimeCatalog {
             schema_version: RUNTIME_CATALOG_SCHEMA_VERSION,
             actor: Some(RuntimeCatalogEntry {
                 filename: "actor_wasm_runtime.wasm".to_owned(),
-                bytes: 678_939,
-                sha256: "f73125ff66f631bc5f19abed9e55889f0e5d034d0c1287acfd66558a81f5dc0c"
+                bytes: 683_015,
+                sha256: "f6a9d3a25885d26dd9cb5f793880f41dc6a1839f6f9c066fb4e5e8abf928f313"
                     .to_owned(),
                 abi_version: RUNTIME_ABI_VERSION,
             }),
             broker: Some(RuntimeCatalogEntry {
                 filename: "fetch_broker_wasm.wasm".to_owned(),
-                bytes: 201_211,
-                sha256: "0fb76e9d920d4b155bdee15ec4eb40a6eaa5d23f34de5e4456839f55e54c0f49"
+                bytes: 312_275,
+                sha256: "6bcd68eea5a0a3185a795cdb4e1697d63f137e546fc31a6b48b430ef5424c090"
                     .to_owned(),
                 abi_version: RUNTIME_ABI_VERSION,
             }),
@@ -4887,19 +4887,19 @@ app "UnusedOpAI06" {
         let builtin = RuntimeCatalog::builtin();
         let actor = builtin.actor.as_ref().expect("builtin actor");
         assert_eq!(actor.filename, "actor_wasm_runtime.wasm");
-        assert_eq!(actor.bytes, 678_939);
+        assert_eq!(actor.bytes, 683_015);
         assert_eq!(
             actor.sha256,
-            "f73125ff66f631bc5f19abed9e55889f0e5d034d0c1287acfd66558a81f5dc0c"
+            "f6a9d3a25885d26dd9cb5f793880f41dc6a1839f6f9c066fb4e5e8abf928f313"
         );
         assert_eq!(actor.abi_version, RUNTIME_ABI_VERSION);
 
         let broker = builtin.broker.as_ref().expect("builtin broker");
         assert_eq!(broker.filename, "fetch_broker_wasm.wasm");
-        assert_eq!(broker.bytes, 201_211);
+        assert_eq!(broker.bytes, 312_275);
         assert_eq!(
             broker.sha256,
-            "0fb76e9d920d4b155bdee15ec4eb40a6eaa5d23f34de5e4456839f55e54c0f49"
+            "6bcd68eea5a0a3185a795cdb4e1697d63f137e546fc31a6b48b430ef5424c090"
         );
         assert_eq!(broker.abi_version, RUNTIME_ABI_VERSION);
     }

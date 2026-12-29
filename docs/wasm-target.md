@@ -79,13 +79,15 @@ broker-gated ES module DOM shell (`dom-shell.mjs`):
    - Compiles the unmodified Verus-verified `fetch-boundary-checked` (`FM-01..05`)
      and `actor-broker-checked` (`FM-06..08`, `AI-02..06`) cores together with
      the C1 stateful `WFRM` patch broker (`dom_broker.rs`), SSR `adopt`
-     verifier, `HydrationGate` (`hydration.rs`), and shared
+     verifier, `HydrationGate` (`hydration.rs`), Rust transport request/budget/header/stream-start
+     lowering (`transport.rs`), and shared
      `crates/wodget-dom-vocab/` closed DOM/SVG/URL vocabulary into a separate
-     WASM instance (`244,138 B` `wasm32-wasip1` / `222,736 B`
+     WASM instance (`312,275 B` `wasm32-wasip1` / `292,018 B`
      `wasm32-unknown-unknown`, `-zstack-size=65536` -> `128 KiB` / 2-page
      initial linear memory). See
-     [`docs/pre-stage-6-benchmarks.md`](pre-stage-6-benchmarks.md) for the
-     7-workload comparative benchmark against `b88ebac`.
+     [`docs/pre-stage-6-benchmarks.md`](pre-stage-6-benchmarks.md) and
+     [`docs/pre-stage-6b-benchmarks.md`](pre-stage-6b-benchmarks.md) for
+     comparative Chromium benchmarks.
    - Enforces independent declared vs. operator-approved per-actor grants
      (`actor_id = actor_idx + 1`), one-shot invocation custody,
      lifetime/generation retirement, distinct approved origin IDs
@@ -110,12 +112,25 @@ broker-gated ES module DOM shell (`dom-shell.mjs`):
      and `confirmReplay === true`, and mediating every SSR replay row).
 3. **Modular, Broker-Gated DOM Shell (`dom-shell.mjs`)**:
    - Emitted per-app from focused Rust submodules
-     (`src/backends/wasm/dom_shell/{core,drag,canvas,canvas_board,force_graph,tile_map,timers,history,services,documents,caps,hydrate,stream_swap}.rs`)
-     guided by `DomShellFeatures::from_checked` (`dom_shell::emit_for`),
+     (`src/backends/wasm/dom_shell/{core,caps,history,services,timers,hydrate,stream_swap}.rs`
+     for the audited isolated per-actor kernel, `legacy.rs` for explicit
+     `--no-per-actor-isolation` / `not_applicable` opt-out bundles, and
+     standalone lazy ES adapter modules in
+     `{documents,canvas,canvas_board,force_graph,tile_map,drag}.rs`)
+     guided by `DomShellFeatures::from_checked` (`dom_shell::emit_for` +
+     `dom_shell::emit_adapter_modules`),
      acting strictly as a mechanical browser DOM/fetch adapter that fails
-     closed whenever `fetch_broker_wasm.wasm` or any required broker export or
+     closed whenever `fetch_broker_wasm.wasm` or any required broker export
+     (including `broker_lower_transport_request`, `broker_check_request_budget`,
+     `broker_measure_response_headers`, and `broker_match_stream_start`) or
      ABI version (`dom_vocab_abi_version`, `wfrm_abi_version`) is missing or
-     mismatched.
+     mismatched. Default per-actor `dom-shell.mjs` rejects
+     `actor_isolation: "shared"` and `"not_applicable"` fail-closed with
+     `ACTOR_ISOLATION_MISMATCH`. Rich host-view and drag adapters add 0 bytes
+     to `dom-shell.mjs` and are loaded lazily from SHA-256-verified
+     `adapters/*.mjs` modules recorded in `manifest.runtime.adapters` only when
+     declared in `manifest.dom_shell_features` and mounted behind opaque
+     `OP_SYNC_HOST` containers.
    - Clean ES module exporting `mount(rootEl, hostEnv)` and
      `verifyWasmCapability(spec)` (which takes a private `rawBytes.slice()`
      snapshot before async SHA-256 and `WebAssembly.compile` to eliminate
@@ -237,7 +252,8 @@ Complete mode removes the generic JSON byte, node, record-width and list-length 
 | `app.wir` | Yes | Yes | Deterministic `WIR1` v7/v8 binary IR (`StringTable` deduplication, checked output/stream-item `TypeSpec` schemas, per-parameter `StyleParam` `[min, max]` bounds) |
 | `app.css` | Yes | Yes | Compiled stylesheets (including drag/focus rules & `@font-face`) |
 | `assets/*` | Optional (when declared) | Optional (when declared) | Bundled binary image and font assets, recorded with SHA-256 digests in `manifest.json` (`assets`) |
-| `dom-shell.mjs` | Yes | Yes | Modular, tree-shaken ES module DOM shell (`mount`, `verifyWasmCapability`, feature-gated adapters up to 28/28 parity including `force_graph` `B19` and `tile_map`, optional SSR hydration when `--enable-ssr` sets `has_hydration`, Wire/Neutral/NDJSON lowering, `assetBase` resolution) |
+| `dom-shell.mjs` | Yes | Yes | Slimmed per-actor ES module DOM shell (`mount`, `verifyWasmCapability`, optional SSR hydration when `--enable-ssr` sets `has_hydration`, broker-delegated transport/budget/header/stream-start lowering, `assetBase` resolution; explicit `--no-per-actor-isolation` uses isolated `legacy.rs` path) |
+| `adapters/*.mjs` | Optional (when declared) | Optional (when declared) | Standalone lazy-loaded rich host-view & drag ES modules (`documents.mjs`, `canvas.mjs`, `canvas-board.mjs`, `force-graph.mjs`, `tile-map.mjs`, `drag.mjs`), SHA-256-pinned in `manifest.runtime.adapters` & `manifest.artifacts`, adding 0 bytes to `dom-shell.mjs` |
 | `stream-swap.mjs` | Optional (`--enable-ssr`) | Optional (`--enable-ssr`) | Standalone ~1 KB CSP-safe streaming swapper ES module (`flushPendingSwaps`, `stopStreamSwap`, zero inline scripts / `eval` / `innerHTML`; SHA-256 recorded in `manifest.artifacts` and `manifest.runtime.stream_swap`) |
 | `manifest.json` | Yes | Yes | Schema v1 manifest: SHA-256 digests, `value_profile`, `wir_version` (7 bounded, 8 complete, 9 conversions), `dom_vocab_abi_version` (`1`), `wfrm_abi_version` (`1`), `actor_isolation` (`"per_actor"` default or `"shared"`), `runtime_profile`, `dom_shell_features`, bundled `assets`, `ses_required: false`, checked `fetch_profile` (`pn3.embed.wasm.confined.v1` verified against `verification/actor-fetch/runtime-sources.json`), `origins`, `actor_names`, `actor_host_ops`, `broker_declared` / `broker_approved` / `actor_grants`, verified broker routes/plans, `relays`, authoritative capability pins (`trust`, `source_digest`, `binding_digest`, `allowed_imports`), `op_to_binding`, `flow_contract` digest & status |
 | `flow-contract.evidence.json` | Yes | Yes | Flow-contract canonical identity and `not_requested` / `checked` status |

@@ -459,14 +459,21 @@ app "SurfaceFeatureWalk" {
         wodget::wasm::ir_encode::WIR_STORE_SCHEMA_VERSION
     );
 
-    // DomShellFeatures must detect drag from the named surface view.
+    // DomShellFeatures must detect drag from the named surface view and emit lazy adapters/drag.mjs.
     assert!(
         bundle.manifest.dom_shell_features.has_drag,
         "DomShellFeatures must walk actor.surfaces and enable has_drag"
     );
     assert!(bundle.dom_shell_mjs.contains("findContainingActorRoot("));
-    assert!(bundle.dom_shell_mjs.contains("hitTestDragTarget("));
+    assert!(!bundle.dom_shell_mjs.contains("hitTestDragTarget("));
+    let drag_adapter = bundle
+        .extra_text_files
+        .get("adapters/drag.mjs")
+        .expect("drag surface bundle must emit standalone adapters/drag.mjs");
+    assert!(drag_adapter.contains("hitTestDragTarget("));
+    assert!(bundle.manifest.runtime.adapters.contains_key("drag"));
     assert_valid_es_module("surface drag dom-shell.mjs", &bundle.dom_shell_mjs);
+    assert_valid_es_module("surface drag adapters/drag.mjs", drag_adapter);
 
     // Verify `$decode_json:0` was interned into the string table while staging section 10.
     let wir_str = String::from_utf8_lossy(slice0);

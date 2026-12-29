@@ -15,10 +15,11 @@
       "limitation": "The browser WebAssembly engine and JIT/runtime isolation are trusted and not formally proved."
     },
     "W-A2": {
-      "statement": "Compiler IR encoding (WIR1 per-actor sliced actor-{i}.wir and shared app.wir), the single unified actor_wasm_runtime.wasm (zero built-in doc_engine, per-actor linear-memory isolation in default per_actor mode with shared-VM fallback only when explicitly selected), shared wodget-dom-vocab ABI v1, and per-actor broker policy/plan/relay derivation faithfully implement the admitted program and policy without introducing ambient authority.",
+      "statement": "Compiler IR encoding (WIR1 per-actor sliced actor-{i}.wir and shared app.wir), the single unified actor_wasm_runtime.wasm (zero built-in doc_engine, per-actor linear-memory isolation in default per_actor mode with shared-VM opt-out isolated to dom_shell/legacy.rs only when explicitly selected via --no-per-actor-isolation), shared wodget-dom-vocab ABI v1, content-pinned lazy rich adapter emission (manifest.runtime.adapters), and per-actor broker policy/plan/relay derivation faithfully implement the admitted program and policy without introducing ambient authority.",
       "implementation": [
         "src/backends/wasm/ir_encode.rs",
         "src/backends/wasm/manifest.rs",
+        "src/backends/wasm/bundle.rs",
         "crates/wodget-dom-vocab/src/lib.rs",
         "crates/actor-wasm-runtime/src/vm.rs",
         "crates/actor-wasm-runtime/src/runtime.rs",
@@ -28,18 +29,20 @@
       "limitation": "IR lowering, SSR HTML rendering, and the actor WASM VM are C1 test evidence only, not formally proved."
     },
     "W-A3": {
-      "statement": "The ES-module DOM shell (dom-shell.mjs) acts as a mechanical browser adapter that fails closed without the verified fetch_broker_wasm.wasm module: it validates dom_vocab_abi_version and wfrm_abi_version agreement at startup, initializes broker_validate_slot_table (AI-03) and broker_init_dom_slots, passes every WFRM patch frame through stateful broker_validate_frame before any DOM mutation (preserving opaque OP_SYNC_HOST subtrees distinct from trusted_host JS capabilities), verifies every SSR swap/slot subtree through broker_adopt_subtree before ownership binding, enforces the broker-driven HydrationGate (Hydrating -> AwaitingConfirm -> Live | Failed) blocking listeners/SyncHost/focus/dialog/popover/img/effects until all actors adopt and confirmReplay === true, routes all SSR replay entries through broker_admit_replay_entry, delegates neutral response evaluation (FM-06, zero JS fallback), value-oblivious credential policy/injection checks (FM-07, injecting strictly post-Issue), capability pin admission (FM-08), and host-op checks (AI-02) to fetch_broker_wasm.wasm, enforces single-mount guards, pre-mount TOCTOU-safe capability preloading, canonical request construction, one-shot Observation::Dispatch-gated fetch(), broker Cancel/Dispose, and zero eval/Function/innerHTML.",
+      "statement": "The slimmed default per-actor ES-module DOM shell (dom-shell.mjs, rejecting actor_isolation='shared'/'not_applicable' fail-closed while explicit --no-per-actor-isolation routes to isolated dom_shell/legacy.rs) acts as a mechanical browser adapter that fails closed without the verified fetch_broker_wasm.wasm module: it validates dom_vocab_abi_version and wfrm_abi_version agreement at startup, initializes broker_validate_slot_table (AI-03) and broker_init_dom_slots, passes every WFRM patch frame through stateful broker_validate_frame before any DOM mutation (preserving opaque OP_SYNC_HOST subtrees distinct from trusted_host JS capabilities and lazily loading rich host-view/drag adapters from SHA-256-verified standalone adapters/*.mjs ES modules only when declared in manifest.dom_shell_features and mounted), verifies every SSR swap/slot subtree through broker_adopt_subtree before ownership binding, enforces the broker-driven HydrationGate (Hydrating -> AwaitingConfirm -> Live | Failed) blocking listeners/SyncHost/lazy adapter loads/focus/dialog/popover/img/effects until all actors adopt and confirmReplay === true, routes all SSR replay entries through broker_admit_replay_entry, delegates canonical URL/path/query/header construction and Wire/Neutral plan lowering (broker_lower_transport_request), value-oblivious request byte budgets (broker_check_request_budget), response header measurement (broker_measure_response_headers), stream-start rule matching (broker_match_stream_start), neutral response evaluation (FM-06, zero JS fallback), value-oblivious credential policy/injection checks (FM-07, injecting host credential_headers onto cloned outbound headers strictly post-Issue), capability pin admission (FM-08), and host-op checks (AI-02) to fetch_broker_wasm.wasm, enforces single-mount guards, pre-mount TOCTOU-safe capability preloading, one-shot Observation::Dispatch-gated snapshottedFetch(), broker Cancel/Dispose, and zero eval/Function/innerHTML.",
       "implementation": [
         "src/backends/wasm/dom_shell.rs",
         "src/backends/wasm/dom_shell/core.rs",
         "src/backends/wasm/dom_shell/hydrate.rs",
         "src/backends/wasm/dom_shell/caps.rs",
         "src/backends/wasm/dom_shell/services.rs",
+        "src/backends/wasm/dom_shell/legacy.rs",
         "crates/fetch-broker-wasm/src/dom_broker.rs",
-        "crates/fetch-broker-wasm/src/hydration.rs"
+        "crates/fetch-broker-wasm/src/hydration.rs",
+        "crates/fetch-broker-wasm/src/transport.rs"
       ],
       "identity": "Emitted per-app from pinned Rust modules in src/backends/wasm/ and exercised by C1 unit and real Chromium CDP negative controls.",
-      "limitation": "JavaScript DOM shell mechanical lowering and browser DOM/Trusted Types APIs are C1 test evidence only, not formally verified."
+      "limitation": "JavaScript DOM shell mechanical lowering, lazy rich host-view/drag ES adapter modules, Rust transport/budget lowering in fetch-broker-wasm (formal Verus proofs deferred to Stage 7B/7E), and browser DOM/Trusted Types APIs are C1 test evidence only, not formally verified."
     },
     "W-A4": {
       "statement": "The host authenticates the complete admitted bundle (manifest.json digests and independent approval), enforces strict HTTP CSP (script-src 'self' 'wasm-unsafe-eval', Cache-Control: private, no-store), supplies conforming transport/capabilities, and retains authoritative server-side authorization, authentication, and input validation; browser, Rust, Verus, and Z3 platforms satisfy their specifications.",

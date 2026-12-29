@@ -370,7 +370,9 @@ pub(super) const MOUNT_WASM_CAPS: &str = r#"
     }
 
     const scopeKey = (manifestCap && manifestCap.binding) || bindingName || opName || '';
-    const isConfinedWasm = !manifestCap || manifestCap.trust === 'confined_wasm';
+    const isConfinedWasm = !manifestCap
+      || manifestCap.trust === 'confined_wasm'
+      || (manifestCap.trust === 'direct_broker' && Boolean(expectedDigest));
     return {
       expectedDigest,
       allowedImports,

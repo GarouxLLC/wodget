@@ -4355,3 +4355,450 @@ window.__runFinding5 = async function(ssrHtml) {
         browser.cdp.console_errors
     );
 }
+
+#[test]
+#[ignore = "requires real headless Chromium and release actor_wasm_runtime.wasm + fetch_broker_wasm.wasm"]
+fn cdp_pre_stage6b_lazy_adapters_isolated_shell_and_transport_bench() {
+    let runtime_dir = stage_runtime_dir();
+
+    // 1. Compile a rich app using tile_map (conditionally mounted via toggle so we prove 0 lazy loads until mounted!).
+    let tile_src = r##"
+app "P6bLazyAdapter" {
+  layout stack;
+  record TileMapMarker {
+    id: text;
+    label: text;
+    lat: number;
+    lon: number;
+    color: text;
+    radius: number;
+    dimmed: bool;
+    tier: text;
+  }
+  record TileMapArc {
+    id: text;
+    from_lat: number;
+    from_lon: number;
+    to_lat: number;
+    to_lon: number;
+    color: text;
+    dashed: bool;
+  }
+  record TileMapScene {
+    center_lat: number;
+    center_lon: number;
+    zoom: number;
+    markers: list<TileMapMarker>;
+    arcs: list<TileMapArc>;
+    selected_id: text;
+    show_labels: bool;
+    command: text;
+    command_seq: number;
+  }
+  record TileMapEvent {
+    kind: text;
+    marker_id: text;
+    center_lat: number;
+    center_lon: number;
+    zoom: number;
+  }
+  capability world_map view(TileMapScene) -> TileMapEvent;
+  actor main {
+    uses world_map;
+    state show_map: bool = false;
+    state selected: text = "";
+    action toggle() { set show_map = !show_map; }
+    action on_map(ev: TileMapEvent) { set selected = ev.marker_id; }
+    view {
+      <div>
+        <button class="toggle-map" on:click={toggle()}>Toggle</button>
+        {#if show_map}
+          <host class="map-host" capability="world_map" value={TileMapScene {
+            center_lat: 29.76,
+            center_lon: -95.36,
+            zoom: 5,
+            markers: [TileMapMarker { id: "m1", label: "HQ", lat: 29.76, lon: -95.36, color: "#0ea5e9", radius: 6, dimmed: false, tier: "primary" }],
+            arcs: [],
+            selected_id: selected,
+            show_labels: true,
+            command: "",
+            command_seq: 0
+          }} on:event={on_map(event)}></host>
+        {/if}
+      </div>
+    }
+  }
+}
+"##;
+    let tile_policy = wodget::check::Policy::from_json(
+        r#"{
+  "schema_version": 3,
+  "data": {},
+  "capabilities": {},
+  "records": {
+    "TileMapMarker": {
+      "id": "text", "label": "text", "lat": "number", "lon": "number",
+      "color": "text", "radius": "number", "dimmed": "bool", "tier": "text"
+    },
+    "TileMapArc": {
+      "id": "text", "from_lat": "number", "from_lon": "number",
+      "to_lat": "number", "to_lon": "number", "color": "text", "dashed": "bool"
+    },
+    "TileMapScene": {
+      "center_lat": "number", "center_lon": "number", "zoom": "number",
+      "markers": { "list": { "record": "TileMapMarker" } },
+      "arcs": { "list": { "record": "TileMapArc" } },
+      "selected_id": "text", "show_labels": "bool", "command": "text", "command_seq": "number"
+    },
+    "TileMapEvent": {
+      "kind": "text", "marker_id": "text",
+      "center_lat": "number", "center_lon": "number", "zoom": "number"
+    }
+  },
+  "providers": {
+    "world_map": {
+      "transport": "host",
+      "adapter": "tile_map",
+      "configuration": {
+        "tile_origin": "'self'",
+        "tile_path_template": "/tiles/{z}/{x}/{y}.png",
+        "min_zoom": 1,
+        "max_zoom": 16,
+        "attribution": "Synthetic Tiles"
+      }
+    }
+  },
+  "operations": {
+    "world_map": {
+      "kind": "view",
+      "input": { "record": "TileMapScene" },
+      "output": { "record": "TileMapEvent" },
+      "binding": "world_map"
+    }
+  },
+  "actors": { "main": { "reads": [], "uses": ["world_map"] } }
+}"#,
+    )
+    .expect("parse tile_map policy");
+
+    let tile_program = wodget::parser::parse(tile_src).expect("parse tile_map app");
+    let tile_checked = wodget::check::check_profile(
+        &tile_program,
+        &tile_policy,
+        wodget::web::profile::Profile::Uix1,
+    )
+    .expect("check tile_map app");
+    let tile_bundle = wodget::wasm::emit_bundle(
+        &tile_checked,
+        Some(&tile_policy),
+        &wodget::wasm::WasmEmitOptions {
+            runtime_dir: Some(runtime_dir.clone()),
+            ..wodget::wasm::WasmEmitOptions::default()
+        },
+    )
+    .expect("emit tile_map bundle");
+
+    let mut routes = BTreeMap::new();
+    add_bundle_routes(&mut routes, &tile_bundle);
+
+    let all_adapters = wodget::wasm::dom_shell::emit_adapter_modules(
+        wodget::wasm::dom_shell::DomShellFeatures::all(),
+        true,
+    );
+    let mut adapter_manifest_entries = Vec::new();
+    for a in &all_adapters {
+        routes.insert(
+            format!("/all-{}", a.path),
+            (
+                "application/javascript; charset=utf-8".to_owned(),
+                a.source.as_bytes().to_vec(),
+            ),
+        );
+        adapter_manifest_entries.push(json!({
+            "key": a.key,
+            "path": format!("/all-{}", a.path),
+            "bytes": a.source.len(),
+        }));
+    }
+    let adapters_json = serde_json::to_string(&adapter_manifest_entries).unwrap();
+
+    let tampered_tile = format!(
+        "{}\n/* tampered */",
+        tile_bundle
+            .extra_text_files
+            .get("adapters/tile-map.mjs")
+            .expect("adapters/tile-map.mjs")
+    );
+    routes.insert(
+        "/tampered/adapters/tile-map.mjs".to_owned(),
+        (
+            "application/javascript; charset=utf-8".to_owned(),
+            tampered_tile.into_bytes(),
+        ),
+    );
+    routes.insert(
+        "/tampered/manifest.json".to_owned(),
+        (
+            "application/json; charset=utf-8".to_owned(),
+            tile_bundle.manifest_json.as_bytes().to_vec(),
+        ),
+    );
+
+    let harness = format!(
+        r#"<!doctype html>
+<html><head><meta charset="utf-8"><title>Pre-Stage 6B Browser Bench & Controls</title></head>
+<body>
+<div id="app1"></div>
+<div id="app2"></div>
+<div id="app3"></div>
+<script type="module">
+const ADAPTERS = {adapters_json};
+
+window.__runP6b = async function() {{
+  const shellMod = await import('/dom-shell.mjs');
+
+  // 1. Lazy load proof: mount app with show_map = false -> 0 lazy adapters loaded!
+  const app1 = document.getElementById('app1');
+  const h1 = await shellMod.mount(app1, {{ config: '/manifest.json', assetBase: '/' }});
+  const statsBefore = h1.getStats();
+
+  // Click toggle -> mounts OP_SYNC_HOST tile_map -> lazily loads adapters/tile-map.mjs!
+  const t0 = performance.now();
+  app1.querySelector('.toggle-map').click();
+  let mountedOk = false;
+  for (let i = 0; i < 60; i++) {{
+    await new Promise((r) => setTimeout(r, 10));
+    if (h1.getStats().lazyAdaptersLoaded >= 1 && app1.querySelector('.map-host') && app1.querySelector('.map-host').childNodes.length > 0) {{
+      mountedOk = true;
+      break;
+    }}
+  }}
+  const tileLazyMs = performance.now() - t0;
+  const statsAfter = h1.getStats();
+  h1.unmount();
+
+  // 2. Negative control: tampered lazy adapter fails closed with ADAPTER_DIGEST_MISMATCH!
+  const manifestRes = await fetch('/manifest.json');
+  const manifestObj = await manifestRes.json();
+  const app2 = document.getElementById('app2');
+  const tamperManifest = JSON.parse(JSON.stringify(manifestObj));
+  tamperManifest.runtime.adapters.tile_map.module = './tampered/adapters/tile-map.mjs';
+  tamperManifest.artifacts['tampered/adapters/tile-map.mjs'] = tamperManifest.artifacts['adapters/tile-map.mjs'];
+  const h2 = await shellMod.mount(app2, {{ manifest: tamperManifest, assetBase: '/' }});
+  app2.querySelector('.toggle-map').click();
+  let tamperRejected = false;
+  for (let i = 0; i < 40; i++) {{
+    await new Promise((r) => setTimeout(r, 10));
+    const s2 = h2.getStats();
+    if (s2.digestRejections >= 1 && s2.lastErrors.some((e) => String(e.message).includes('ADAPTER_DIGEST_MISMATCH'))) {{
+      tamperRejected = true;
+      break;
+    }}
+  }}
+  const statsTamper = h2.getStats();
+  h2.unmount();
+
+  // 3. Negative control: default per-actor dom-shell.mjs rejects actor_isolation="shared" fail-closed!
+  const app3 = document.getElementById('app3');
+  const sharedManifest = JSON.parse(JSON.stringify(manifestObj));
+  sharedManifest.actor_isolation = 'shared';
+  sharedManifest.runtime.wir = './app.wir';
+  delete sharedManifest.runtime.actor_modules;
+  let sharedRejectedCode = null;
+  try {{
+    await shellMod.mount(app3, {{ manifest: sharedManifest, assetBase: '/' }});
+  }} catch (err) {{
+    sharedRejectedCode = err && err.code ? err.code : String(err && err.message || err);
+  }}
+
+  // 4. Measure cold dynamic ES import + SHA-256 verify load cost + gzipped size for all 6 standalone lazy adapters.
+  const adapterLoadMs = {{}};
+  const adapterGzipBytes = {{}};
+  for (const a of ADAPTERS) {{
+    const s0 = performance.now();
+    const res = await fetch(a.path);
+    const buf = new Uint8Array(await res.arrayBuffer());
+    await crypto.subtle.digest('SHA-256', buf);
+    await import(a.path);
+    adapterLoadMs[a.key] = Number((performance.now() - s0).toFixed(3));
+    if (typeof CompressionStream === 'function') {{
+      const cs = new CompressionStream('gzip');
+      const writer = cs.writable.getWriter();
+      writer.write(buf);
+      writer.close();
+      const gzBuf = await new Response(cs.readable).arrayBuffer();
+      adapterGzipBytes[a.key] = gzBuf.byteLength;
+    }}
+  }}
+
+  // 5. Release fetch_broker_wasm.wasm linear memory pages + transport lowering/budget latency!
+  const brokerBytes = new Uint8Array(await (await fetch('/fetch_broker_wasm.wasm')).arrayBuffer());
+  const brokerMod = await WebAssembly.compile(brokerBytes);
+  const wasi = {{
+    wasi_snapshot_preview1: {{
+      environ_get: () => 0,
+      environ_sizes_get: () => 0,
+      fd_write: () => 0,
+      fd_close: () => 0,
+      fd_seek: () => 0,
+      proc_exit: () => {{}},
+    }},
+  }};
+  const brokerInst = await WebAssembly.instantiate(brokerMod, wasi);
+  const bex = brokerInst.exports;
+  const initPages = bex.memory.buffer.byteLength / 65536;
+
+  const enc = new TextEncoder();
+  class BW {{
+    constructor(cap = 256) {{ this.b = new Uint8Array(cap); this.n = 0; }}
+    g(x) {{ if (this.n + x <= this.b.length) return; let c = this.b.length; while (c < this.n + x) c *= 2; const nb = new Uint8Array(c); nb.set(this.b.subarray(0, this.n)); this.b = nb; }}
+    u8(v) {{ this.g(1); this.b[this.n++] = v & 255; }}
+    u32(v) {{ this.g(4); const d = new DataView(this.b.buffer); d.setUint32(this.n, v >>> 0, true); this.n += 4; }}
+    str(s) {{ const a = enc.encode(String(s)); this.u32(a.length); this.g(a.length); this.b.set(a, this.n); this.n += a.length; }}
+    out() {{ return this.b.subarray(0, this.n); }}
+  }}
+  const mode0 = (() => {{
+    const w = new BW(256);
+    w.u8(0); // LOWER_MODE_RAW_FETCH
+    // RouteMeta
+    w.u8(0); w.u8(2); w.u8(0); w.u8(1); w.u32(4096);
+    w.u8(1); w.str('https://api.example.test'); w.u32(2);
+    w.str('https://app.example.test'); w.str('https://app.example.test/');
+    w.u32(1); w.str('https://api.example.test'); w.u32(2);
+    // Raw fetch payload
+    w.str('https://api.example.test/v1/items/42?q=hello');
+    w.u8(0); w.u8(0); w.u8(0); w.u32(0); w.u8(1);
+    w.u32(2); w.str('Accept'); w.str('application/json'); w.str('X-Trace'); w.str('abc123');
+    return w.out();
+  }})();
+  const budgetPayload = (() => {{
+    const w = new BW(128);
+    w.u8(2); w.u8(0); w.u8(0); w.u8(1); w.u32(4096);
+    w.str('https://api.example.test/v1/items/42?q=hello');
+    w.u32(35); w.u32(50); w.u32(0);
+    return w.out();
+  }})();
+  const respHdrPayload = (() => {{
+    const w = new BW(256);
+    w.u8(0); w.u8(1); w.u32(65536); w.u32(1024);
+    w.u32(4);
+    w.str('content-type'); w.str('application/json');
+    w.str('x-req-id'); w.str('req-99');
+    w.str('set-cookie'); w.str('sid=secret');
+    w.str('cache-control'); w.str('no-store');
+    return w.out();
+  }})();
+  const callT = (fn, bytes) => {{
+    const ptr = bex.broker_transport_input_ptr(bytes.length) >>> 0;
+    new Uint8Array(bex.memory.buffer, ptr, bytes.length).set(bytes);
+    const rc = bex[fn](bytes.length >>> 0);
+    const outLen = bex.broker_output_len() >>> 0;
+    return {{ rc, outLen }};
+  }};
+  for (let i = 0; i < 100; i++) {{
+    callT('broker_lower_transport_request', mode0);
+    callT('broker_check_request_budget', budgetPayload);
+    callT('broker_measure_response_headers', respHdrPayload);
+  }}
+  const N = 2000;
+  const bench = (fn, payload) => {{
+    const samples = [];
+    const totalStart = performance.now();
+    for (let i = 0; i < N; i++) {{
+      const a = performance.now();
+      const r = callT(fn, payload);
+      if (r.rc !== 1) throw new Error(`${{fn}} rc=${{r.rc}}`);
+      samples.push((performance.now() - a) * 1000);
+    }}
+    const totalUs = (performance.now() - totalStart) * 1000;
+    samples.sort((a, b) => a - b);
+    return {{
+      meanUs: Number((totalUs / N).toFixed(2)),
+      p50Us: Number(samples[Math.floor(N * 0.5)].toFixed(2)),
+      p95Us: Number(samples[Math.floor(N * 0.95)].toFixed(2)),
+    }};
+  }};
+  const lowerBench = bench('broker_lower_transport_request', mode0);
+  const budgetBench = bench('broker_check_request_budget', budgetPayload);
+  const respHdrBench = bench('broker_measure_response_headers', respHdrPayload);
+  const peakPages = bex.memory.buffer.byteLength / 65536;
+
+  // Baseline JS-side URL + header canonicalization microbenchmark in same Chromium V8 session.
+  const jsBaselineStart = performance.now();
+  for (let i = 0; i < N; i++) {{
+    const u = new URL('https://api.example.test/v1/items/42?q=hello', 'https://app.example.test');
+    const segs = u.pathname.slice(1).split('/');
+    const hBytes = enc.encode('accept').byteLength + enc.encode('application/json').byteLength + enc.encode('x-trace').byteLength + enc.encode('abc123').byteLength;
+    const total = enc.encode(u.href).byteLength + hBytes;
+    if (!segs.length || total > 4096) throw new Error('unexpected');
+  }}
+  const jsBaselineMeanUs = Number((((performance.now() - jsBaselineStart) * 1000) / N).toFixed(2));
+
+  const adapterBytes = Object.fromEntries(ADAPTERS.map((a) => [a.key, a.bytes]));
+  return {{
+    statsBeforeLazy: statsBefore.lazyAdaptersLoaded,
+    statsAfterLazy: statsAfter.lazyAdaptersLoaded,
+    mountedOk,
+    tileLazyMs: Number(tileLazyMs.toFixed(2)),
+    tamperRejected,
+    tamperDigestRejections: statsTamper.digestRejections,
+    tamperLoaded: statsTamper.lazyAdaptersLoaded,
+    sharedRejectedCode,
+    adapterBytes,
+    adapterGzipBytes,
+    adapterLoadMs,
+    brokerWasmBytes: brokerBytes.byteLength,
+    brokerInitPages: initPages,
+    brokerPeakPages: peakPages,
+    lowerBench,
+    budgetBench,
+    respHdrBench,
+    jsBaselineMeanUs,
+  }};
+}};
+</script>
+</body></html>"#
+    );
+
+    routes.insert(
+        "/harness.html".to_owned(),
+        (
+            "text/html; charset=utf-8".to_owned(),
+            harness.as_bytes().to_vec(),
+        ),
+    );
+
+    let server = StaticServer::start(routes);
+    let mut browser = BrowserSession::launch();
+    browser.navigate(&format!("{}/harness.html", server.base_url));
+    let res = browser
+        .cdp
+        .eval_promise("window.__runP6b()")
+        .expect("eval Pre-Stage 6B CDP test");
+    println!(
+        "Pre-Stage 6B CDP result:\n{}",
+        serde_json::to_string_pretty(&res).unwrap()
+    );
+
+    assert_eq!(
+        res["statsBeforeLazy"],
+        json!(0),
+        "must load 0 lazy adapters before OP_SYNC_HOST mounts"
+    );
+    assert_eq!(res["mountedOk"], json!(true));
+    assert_eq!(res["statsAfterLazy"], json!(1));
+    assert_eq!(
+        res["tamperRejected"],
+        json!(true),
+        "tampered adapter must fail closed with ADAPTER_DIGEST_MISMATCH"
+    );
+    assert_eq!(res["tamperLoaded"], json!(0));
+    assert_eq!(
+        res["sharedRejectedCode"],
+        json!("ACTOR_ISOLATION_MISMATCH"),
+        "default per-actor dom-shell.mjs must reject shared isolation fail-closed"
+    );
+    assert!(res["lowerBench"]["meanUs"].as_f64().unwrap() < 200.0);
+    assert!(res["budgetBench"]["meanUs"].as_f64().unwrap() < 100.0);
+    assert!(res["respHdrBench"]["meanUs"].as_f64().unwrap() < 150.0);
+}
