@@ -1360,6 +1360,26 @@ fn apply_command(
             if !href.is_empty() && !is_safe_href(href) {
                 return Err(CapError::invalid("disallowed link href"));
             }
+            if block.inlines.is_empty()
+                && !matches!(
+                    block.kind.as_str(),
+                    "code_block"
+                        | "horizontal_rule"
+                        | "bullet_list"
+                        | "ordered_list"
+                        | "task_list"
+                        | "table"
+                )
+            {
+                block.inlines.push(DocInline {
+                    id: format!("{}-i1", block.id),
+                    kind: "text".to_owned(),
+                    text: block.text.clone(),
+                    marks: Vec::new(),
+                    key: String::new(),
+                    alt: String::new(),
+                });
+            }
             for inln in &mut block.inlines {
                 if inln.kind != "text" {
                     continue;
@@ -1396,7 +1416,7 @@ fn apply_command(
                 | "code_block" | "horizontal_rule" => mark,
                 _ => "paragraph",
             };
-            let new_id = format!("b{}", doc.blocks.len() + 1);
+            let new_id = next_unique_block_id(&doc.blocks);
             let new_block = match block_kind {
                 "horizontal_rule" => DocBlock {
                     id: new_id,
@@ -1477,34 +1497,198 @@ fn apply_command(
     }
 }
 
+fn id_is_used(blocks: &[DocBlock], candidate: &str) -> bool {
+    blocks.iter().any(|block| {
+        block.id == candidate
+            || block.inlines.iter().any(|inln| inln.id == candidate)
+            || block.items.iter().any(|item| item.id == candidate)
+    })
+}
+
+fn next_unique_block_id(blocks: &[DocBlock]) -> String {
+    let mut n = blocks.len() + 1;
+    loop {
+        let candidate = format!("b{n}");
+        if !id_is_used(blocks, &candidate) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
 fn canonicalize_document(doc: &mut DocDocument) {
     if doc.blocks.is_empty() {
         doc.blocks.push(empty_paragraph("b1"));
     }
+    let mut used_ids: Vec<String> = Vec::new();
+    for block in &doc.blocks {
+        if !block.id.is_empty() {
+            used_ids.push(block.id.clone());
+        }
+        for inln in &block.inlines {
+            if !inln.id.is_empty() {
+                used_ids.push(inln.id.clone());
+            }
+        }
+        for item in &block.items {
+            if !item.id.is_empty() {
+                used_ids.push(item.id.clone());
+            }
+        }
+    }
     let mut outline = Vec::new();
     for (idx, block) in doc.blocks.iter_mut().enumerate() {
         if block.id.is_empty() {
-            block.id = format!("b{}", idx + 1);
-        }
-        if block.kind == "heading" {
-            block.level = block.level.clamp(1, 6);
-            let title = if block.inlines.is_empty() {
-                block.text.clone()
-            } else {
-                flatten_inlines(&block.inlines)
+            let mut n = idx + 1;
+            let assigned = loop {
+                let candidate = format!("b{n}");
+                if !used_ids.iter().any(|id| id == &candidate) {
+                    used_ids.push(candidate.clone());
+                    break candidate;
+                }
+                n += 1;
             };
-            outline.push(DocHeading {
-                node: block.id.clone(),
-                level: block.level,
-                text: title,
-            });
+            block.id = assigned;
         }
-        for inln in &mut block.inlines {
+        for (i_idx, inln) in block.inlines.iter_mut().enumerate() {
+            if inln.id.is_empty() {
+                let mut n = i_idx + 1;
+                let assigned = loop {
+                    let candidate = format!("{}-i{n}", block.id);
+                    if !used_ids.iter().any(|id| id == &candidate) {
+                        used_ids.push(candidate.clone());
+                        break candidate;
+                    }
+                    n += 1;
+                };
+                inln.id = assigned;
+            }
             inln.marks
                 .retain(|m| m.kind != "link" || is_safe_href(&m.href));
         }
+        for (it_idx, item) in block.items.iter_mut().enumerate() {
+            if item.id.is_empty() {
+                let mut n = it_idx + 1;
+                let assigned = loop {
+                    let candidate = format!("{}-i{n}", block.id);
+                    if !used_ids.iter().any(|id| id == &candidate) {
+                        used_ids.push(candidate.clone());
+                        break candidate;
+                    }
+                    n += 1;
+                };
+                item.id = assigned;
+            }
+        }
+        if !block.inlines.is_empty() {
+            block.text = flatten_inlines(&block.inlines);
+        } else if !block.items.is_empty() {
+            block.text = block
+                .items
+                .iter()
+                .map(|it| it.text.as_str())
+                .collect::<Vec<_>>()
+                .join(LIST_ITEM_SEPARATOR);
+        } else if !block.rows.is_empty() && block.text.is_empty() {
+            block.text = block
+                .rows
+                .iter()
+                .map(|r| r.cells.join(" | "))
+                .collect::<Vec<_>>()
+                .join(LIST_ITEM_SEPARATOR);
+        }
+        if block.kind == "heading" {
+            block.level = block.level.clamp(1, 6);
+            outline.push(DocHeading {
+                node: block.id.clone(),
+                level: block.level,
+                text: block.text.clone(),
+            });
+        }
     }
     doc.outline = outline;
+}
+
+const BLOCK_SEPARATOR: &str = "\n\n";
+const LIST_ITEM_SEPARATOR: &str = "\n";
+
+/// Canonical single-pass logical text traversal over a `DocDocument`.
+///
+/// Every block's text is emitted exactly once in document order, separated by
+/// `BLOCK_SEPARATOR` (`"\n\n"`). Inline nodes (for inline-bearing blocks) and
+/// list-item nodes (for list blocks) record sub-spans within their owning
+/// block's span, while the block itself records the full enclosing span so
+/// block, inline, and list-item addresses resolve against the exact same
+/// Unicode scalar (`char`) coordinate space without double-counting text.
+struct LogicalDocument<'a> {
+    chars: Vec<char>,
+    /// Addressable node spans `(id, (start, end))` in document traversal order.
+    spans: Vec<(&'a str, (usize, usize))>,
+}
+
+impl<'a> LogicalDocument<'a> {
+    fn from_doc(doc: &'a DocDocument) -> Self {
+        let mut chars = Vec::new();
+        let mut spans: Vec<(&'a str, (usize, usize))> = Vec::new();
+
+        for (block_idx, block) in doc.blocks.iter().enumerate() {
+            if block_idx > 0 {
+                chars.extend(BLOCK_SEPARATOR.chars());
+            }
+            let block_start = chars.len();
+            if !block.inlines.is_empty() {
+                for inln in &block.inlines {
+                    let inln_start = chars.len();
+                    match inln.kind.as_str() {
+                        "hard_break" => chars.push('\n'),
+                        "image" => chars.extend(inln.alt.chars()),
+                        _ => chars.extend(inln.text.chars()),
+                    }
+                    let inln_end = chars.len();
+                    if !inln.id.is_empty() {
+                        spans.push((inln.id.as_str(), (inln_start, inln_end)));
+                    }
+                }
+            } else if !block.items.is_empty() {
+                for (item_idx, item) in block.items.iter().enumerate() {
+                    if item_idx > 0 {
+                        chars.extend(LIST_ITEM_SEPARATOR.chars());
+                    }
+                    let item_start = chars.len();
+                    chars.extend(item.text.chars());
+                    let item_end = chars.len();
+                    if !item.id.is_empty() {
+                        spans.push((item.id.as_str(), (item_start, item_end)));
+                    }
+                }
+            } else {
+                chars.extend(block.text.chars());
+            }
+            let block_end = chars.len();
+            if !block.id.is_empty() {
+                spans.push((block.id.as_str(), (block_start, block_end)));
+            }
+        }
+
+        Self { chars, spans }
+    }
+
+    fn resolve_position(&self, node: &str, offset: usize) -> Option<usize> {
+        let mut found: Option<(usize, usize)> = None;
+        for &(id, span) in &self.spans {
+            if id == node {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(span);
+            }
+        }
+        let (start, end) = found?;
+        if offset > end.saturating_sub(start) {
+            return None;
+        }
+        Some(start + offset)
+    }
 }
 
 fn validate_range_in_doc(
@@ -1519,47 +1703,17 @@ fn validate_range_in_doc(
     if !expected_rev.is_empty() && expected_rev != range_rev {
         return (false, String::new());
     }
-    // Flatten addressable text leaves (either block id or inline id).
-    let mut leaves: Vec<(&str, &str)> = Vec::new();
-    for block in &doc.blocks {
-        if !block.inlines.is_empty() {
-            for inln in &block.inlines {
-                if inln.kind == "text" {
-                    leaves.push((inln.id.as_str(), inln.text.as_str()));
-                }
-            }
-            leaves.push((block.id.as_str(), block.text.as_str()));
-        } else {
-            leaves.push((block.id.as_str(), block.text.as_str()));
-        }
-    }
-    let Some(start_idx) = leaves.iter().position(|(id, _)| *id == start_node) else {
+    let logical = LogicalDocument::from_doc(doc);
+    let Some(start_pos) = logical.resolve_position(start_node, start_offset) else {
         return (false, String::new());
     };
-    let Some(end_idx) = leaves.iter().position(|(id, _)| *id == end_node) else {
+    let Some(end_pos) = logical.resolve_position(end_node, end_offset) else {
         return (false, String::new());
     };
-    if start_idx > end_idx {
+    if start_pos >= end_pos {
         return (false, String::new());
     }
-    let start_chars: Vec<char> = leaves[start_idx].1.chars().collect();
-    let end_chars: Vec<char> = leaves[end_idx].1.chars().collect();
-    if start_offset > start_chars.len() || end_offset > end_chars.len() {
-        return (false, String::new());
-    }
-    if start_idx == end_idx {
-        if start_offset >= end_offset {
-            return (false, String::new());
-        }
-        let quote: String = start_chars[start_offset..end_offset].iter().collect();
-        return (true, quote);
-    }
-    let mut quote = String::new();
-    quote.extend(&start_chars[start_offset..]);
-    for leaf in &leaves[(start_idx + 1)..end_idx] {
-        quote.push_str(leaf.1);
-    }
-    quote.extend(&end_chars[..end_offset]);
+    let quote: String = logical.chars[start_pos..end_pos].iter().collect();
     (true, quote)
 }
 
@@ -1847,5 +2001,266 @@ mod tests {
         assert_eq!(rc2, STATUS_COMPLETE_OK);
         let val2 = parse(&out2).unwrap();
         assert_eq!(val2.opt_bool("valid").unwrap(), Some(false));
+    }
+
+    fn doc_to_json(doc: &DocDocument) -> String {
+        let mut w = JsonWriter::new();
+        write_document(doc, &mut w);
+        w.into_string()
+    }
+
+    fn run_validate_range(
+        doc: &DocDocument,
+        expected_rev: &str,
+        range_rev: &str,
+        start_node: &str,
+        start_offset: usize,
+        end_node: &str,
+        end_offset: usize,
+    ) -> (bool, String, String) {
+        let doc_json = doc_to_json(doc);
+        let req = format!(
+            r#"{{"document":{doc_json},"revision":"{expected_rev}","range":{{"revision":"{range_rev}","start":{{"node":"{start_node}","offset":{start_offset}}},"end":{{"node":"{end_node}","offset":{end_offset}}}}}}}"#
+        );
+        let (rc, out) = invoke_json_op(OP_VALIDATE_RANGE, &req, handle);
+        assert_eq!(rc, STATUS_COMPLETE_OK, "out={out}");
+        let val = parse(&out).unwrap();
+        (
+            val.opt_bool("valid").unwrap().unwrap(),
+            val.req_str("text").unwrap().to_owned(),
+            out,
+        )
+    }
+
+    #[test]
+    fn validate_range_cross_block_does_not_duplicate_text() {
+        let parsed = parse_markdown("Alpha\n\nBeta", false).unwrap();
+        let (valid, text, raw) =
+            run_validate_range(&parsed.document, "v1", "v1", "b1-i1", 0, "b2-i1", 4);
+        assert!(valid, "expected valid range, got raw={raw}");
+        assert_eq!(
+            text, "Alpha\n\nBeta",
+            "cross-block range must not duplicate text; raw={raw}"
+        );
+    }
+
+    #[test]
+    fn validate_range_single_multi_inline_and_mixed_block_inline_endpoints() {
+        let parsed = parse_markdown("Hello **bold** world\n\nSecond *italic* line", false).unwrap();
+        // Single-inline range inside formatted text
+        let (valid, text, _) =
+            run_validate_range(&parsed.document, "v1", "v1", "b1-i2", 0, "b1-i2", 4);
+        assert!(valid);
+        assert_eq!(text, "bold");
+
+        // Multi-inline range within a single block
+        let (valid, text, _) =
+            run_validate_range(&parsed.document, "v1", "v1", "b1-i1", 3, "b1-i3", 4);
+        assert!(valid);
+        assert_eq!(text, "lo bold wor");
+
+        // Block-to-block cross-block range
+        let (valid, text, _) = run_validate_range(&parsed.document, "v1", "v1", "b1", 6, "b2", 13);
+        assert!(valid);
+        assert_eq!(text, "bold world\n\nSecond italic");
+
+        // Mixed block start -> inline end (same block)
+        let (valid, text, _) =
+            run_validate_range(&parsed.document, "v1", "v1", "b1", 0, "b1-i2", 4);
+        assert!(valid);
+        assert_eq!(text, "Hello bold");
+
+        // Mixed inline start -> block end (same block)
+        let (valid, text, _) =
+            run_validate_range(&parsed.document, "v1", "v1", "b1-i2", 0, "b1", 16);
+        assert!(valid);
+        assert_eq!(text, "bold world");
+
+        // Mixed block start -> inline end (cross-block)
+        let (valid, text, _) =
+            run_validate_range(&parsed.document, "v1", "v1", "b1", 11, "b2-i2", 6);
+        assert!(valid);
+        assert_eq!(text, "world\n\nSecond italic");
+
+        // Mixed inline start -> block end (cross-block)
+        let (valid, text, _) =
+            run_validate_range(&parsed.document, "v1", "v1", "b1-i2", 2, "b2", 6);
+        assert!(valid);
+        assert_eq!(text, "ld world\n\nSecond");
+    }
+
+    #[test]
+    fn validate_range_handles_hard_breaks_empty_blocks_and_unicode() {
+        // Hard break inside a block
+        let hb_doc = parse_markdown("Line 1  \nLine 2\n\nNext", false).unwrap();
+        let (valid, text, _) =
+            run_validate_range(&hb_doc.document, "v1", "v1", "b1-i1", 0, "b1-i3", 6);
+        assert!(valid);
+        assert_eq!(text, "Line 1\nLine 2");
+
+        let (valid, text, _) =
+            run_validate_range(&hb_doc.document, "v1", "v1", "b1-i2", 0, "b1-i2", 1);
+        assert!(valid);
+        assert_eq!(text, "\n");
+
+        let (valid, text, _) = run_validate_range(&hb_doc.document, "v1", "v1", "b1", 5, "b2", 4);
+        assert!(valid);
+        assert_eq!(text, "1\nLine 2\n\nNext");
+
+        // Empty block between two non-empty blocks
+        let empty_mid = DocDocument {
+            blocks: vec![
+                parse_markdown("Alpha", false).unwrap().document.blocks[0].clone(),
+                empty_paragraph("b2"),
+                {
+                    let mut b = parse_markdown("Beta", false).unwrap().document.blocks[0].clone();
+                    b.id = "b3".to_owned();
+                    b.inlines[0].id = "b3-i1".to_owned();
+                    b
+                },
+            ],
+            outline: Vec::new(),
+        };
+        let (valid, text, _) = run_validate_range(&empty_mid, "v1", "v1", "b1-i1", 0, "b3-i1", 4);
+        assert!(valid);
+        assert_eq!(text, "Alpha\n\n\n\nBeta");
+
+        let (valid, text, _) = run_validate_range(&empty_mid, "v1", "v1", "b1", 0, "b2", 0);
+        assert!(valid);
+        assert_eq!(text, "Alpha\n\n");
+
+        let (valid, _, _) = run_validate_range(&empty_mid, "v1", "v1", "b2", 0, "b2", 0);
+        assert!(!valid, "collapsed empty-block range must be invalid");
+
+        let (valid, _, _) = run_validate_range(&empty_mid, "v1", "v1", "b2", 1, "b3", 1);
+        assert!(
+            !valid,
+            "out-of-bounds offset on empty block must be invalid"
+        );
+
+        // Unicode (multi-byte UTF-8, combining/emoji/CJK scalar offsets)
+        let uni = parse_markdown("Café 🚀\n\n日本語", false).unwrap();
+        let (valid, text, _) =
+            run_validate_range(&uni.document, "v1", "v1", "b1-i1", 3, "b2-i1", 2);
+        assert!(valid);
+        assert_eq!(text, "é 🚀\n\n日本");
+
+        let (valid, text, _) = run_validate_range(&uni.document, "v1", "v1", "b1", 5, "b1", 6);
+        assert!(valid);
+        assert_eq!(text, "🚀");
+    }
+
+    #[test]
+    fn validate_range_rejects_stale_unknown_reversed_collapsed_and_invalid_offsets() {
+        let parsed = parse_markdown("Alpha\n\nBeta", false).unwrap();
+
+        // Stale revision
+        let (valid, text, _) =
+            run_validate_range(&parsed.document, "v2", "v1", "b1-i1", 0, "b2-i1", 4);
+        assert!(!valid);
+        assert!(text.is_empty());
+
+        // Unknown nodes
+        let (valid, text, _) =
+            run_validate_range(&parsed.document, "v1", "v1", "missing", 0, "b2-i1", 4);
+        assert!(!valid);
+        assert!(text.is_empty());
+        let (valid, text, _) =
+            run_validate_range(&parsed.document, "v1", "v1", "b1-i1", 0, "missing", 1);
+        assert!(!valid);
+        assert!(text.is_empty());
+
+        // Reversed cross-block
+        let (valid, text, _) =
+            run_validate_range(&parsed.document, "v1", "v1", "b2-i1", 0, "b1-i1", 5);
+        assert!(!valid);
+        assert!(text.is_empty());
+
+        // Reversed within block (including mixed block/inline equivalent positions)
+        let (valid, text, _) =
+            run_validate_range(&parsed.document, "v1", "v1", "b1-i1", 4, "b1", 2);
+        assert!(!valid);
+        assert!(text.is_empty());
+
+        // Collapsed mixed block/inline position
+        let (valid, text, _) =
+            run_validate_range(&parsed.document, "v1", "v1", "b1", 3, "b1-i1", 3);
+        assert!(!valid);
+        assert!(text.is_empty());
+
+        // Invalid offsets
+        let (valid, text, _) =
+            run_validate_range(&parsed.document, "v1", "v1", "b1-i1", 6, "b2-i1", 4);
+        assert!(!valid);
+        assert!(text.is_empty());
+        let (valid, text, _) =
+            run_validate_range(&parsed.document, "v1", "v1", "b1-i1", 0, "b2-i1", 5);
+        assert!(!valid);
+        assert!(text.is_empty());
+    }
+
+    #[test]
+    fn normalize_command_and_validate_range_agree_after_delete_and_insert() {
+        let parsed = parse_markdown("First\n\nSecond", false).unwrap();
+        let doc_json = doc_to_json(&parsed.document);
+
+        // Delete b1, then insert a new block — IDs must remain unique and addressable!
+        let del_in = format!(
+            r#"{{"document":{doc_json},"command":{{"kind":"delete_block","block_id":"b1"}}}}"#
+        );
+        let (rc1, out1) = invoke_json_op(OP_NORMALIZE_COMMAND, &del_in, handle);
+        assert_eq!(rc1, STATUS_COMPLETE_OK, "out1={out1}");
+        let doc1 = decode_document(parse(&out1).unwrap().get("document").unwrap()).unwrap();
+        assert_eq!(doc1.blocks.len(), 1);
+        assert_eq!(doc1.blocks[0].id, "b2");
+
+        let ins_in = format!(
+            r#"{{"document":{},"command":{{"kind":"insert_block","block_id":"b2","mark":"paragraph","text":"Third **bold**"}}}}"#,
+            doc_to_json(&doc1)
+        );
+        let (rc2, out2) = invoke_json_op(OP_NORMALIZE_COMMAND, &ins_in, handle);
+        assert_eq!(rc2, STATUS_COMPLETE_OK, "out2={out2}");
+        let doc2 = decode_document(parse(&out2).unwrap().get("document").unwrap()).unwrap();
+        assert_eq!(doc2.blocks.len(), 2);
+        assert_ne!(
+            doc2.blocks[0].id, doc2.blocks[1].id,
+            "insert_block must never reuse an existing block id"
+        );
+        let new_id = doc2.blocks[1].id.clone();
+        let new_inln_id = doc2.blocks[1].inlines[1].id.clone();
+
+        let (valid, text, raw) = run_validate_range(&doc2, "v2", "v2", "b2-i1", 0, &new_inln_id, 4);
+        assert!(valid, "raw={raw}");
+        assert_eq!(text, "Second\n\nThird bold");
+
+        let (valid2, text2, raw2) = run_validate_range(&doc2, "v2", "v2", "b2", 0, &new_id, 10);
+        assert!(valid2, "raw2={raw2}");
+        assert_eq!(text2, "Second\n\nThird bold");
+    }
+
+    #[test]
+    fn validate_range_handles_list_items_and_rejects_duplicate_node_ids() {
+        let parsed = parse_markdown("Intro\n\n- [ ] Alpha\n- [x] Beta", false).unwrap();
+        let (valid, text, raw) =
+            run_validate_range(&parsed.document, "v1", "v1", "b1-i1", 0, "b2-t2", 4);
+        assert!(valid, "raw={raw}");
+        assert_eq!(text, "Intro\n\nAlpha\nBeta");
+
+        let (valid_items, text_items, _) =
+            run_validate_range(&parsed.document, "v1", "v1", "b2-t1", 1, "b2-t2", 2);
+        assert!(valid_items);
+        assert_eq!(text_items, "lpha\nBe");
+
+        // Duplicate block IDs in crafted input must be rejected as ambiguous
+        let dup_doc = DocDocument {
+            blocks: vec![
+                parse_markdown("One", false).unwrap().document.blocks[0].clone(),
+                parse_markdown("Two", false).unwrap().document.blocks[0].clone(),
+            ],
+            outline: Vec::new(),
+        };
+        let (valid_dup, text_dup, _) = run_validate_range(&dup_doc, "v1", "v1", "b1", 0, "b1", 3);
+        assert!(!valid_dup);
+        assert!(text_dup.is_empty());
     }
 }
