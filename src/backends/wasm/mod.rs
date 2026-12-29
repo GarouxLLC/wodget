@@ -223,6 +223,25 @@ pub fn compile_wasm_neutral_linked_with_contract(
             }
         })?;
     }
+    if options.require_wcag_aa {
+        let locale = policy
+            .formatting
+            .as_ref()
+            .map(|f| f.locale.as_str())
+            .unwrap_or("en");
+        let (a11y_diags, _) = crate::analysis::a11y::analyse_ir(
+            &checked.checked.program,
+            &checked.checked.ir,
+            locale,
+            true,
+        );
+        if let Some(first) = a11y_diags.into_iter().next() {
+            return Err(ContractFailure {
+                diagnostic: locate_linked_diagnostic(first, linked),
+                report: None,
+            });
+        }
+    }
 
     if let Some(opts) = contract {
         let mut source_for_sites = linked.program.clone();

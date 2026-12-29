@@ -39,6 +39,8 @@ const ARIA_BOOL: &[&str] = &[
     "aria-required",
     "aria-readonly",
     "aria-multiselectable",
+    "aria-hidden",
+    "aria-modal",
 ];
 const ROLES: &[&str] = &[
     "tablist",
@@ -68,6 +70,11 @@ const ROLES: &[&str] = &[
     "tooltip",
     "progressbar",
     "dialog",
+    "alertdialog",
+    "tree",
+    "treeitem",
+    "presentation",
+    "none",
 ];
 const ARIA_NUMBER: &[&str] = &[
     "aria-valuemin",
@@ -79,6 +86,7 @@ const ARIA_NUMBER: &[&str] = &[
     "aria-colindex",
     "aria-setsize",
     "aria-posinset",
+    "aria-level",
 ];
 fn aria_enum(name: &str) -> Option<&'static [&'static str]> {
     Some(match name {

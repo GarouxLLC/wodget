@@ -1,3 +1,4 @@
+pub mod a11y;
 pub mod dependencies;
 pub mod inventory;
 

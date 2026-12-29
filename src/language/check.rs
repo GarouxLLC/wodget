@@ -409,6 +409,7 @@ pub struct Checked<'a> {
     pub(crate) program: Program,
     pub warnings: Vec<crate::Diagnostic>,
     pub(crate) ir: crate::ir::Program,
+    pub(crate) a11y_ledger: crate::analysis::a11y::WcagLedger,
     pub(crate) flow_contract: crate::flow_contract::analysis::Report,
     pub(crate) flow_contract_identity: String,
 }
@@ -487,6 +488,12 @@ impl Checked<'_> {
     /// canonical empty contract's when none was.
     pub fn flow_contract_identity(&self) -> &str {
         &self.flow_contract_identity
+    }
+
+    /// The deterministic 3-tier WCAG 2.2 AA compliance ledger produced for this
+    /// checked program.
+    pub fn a11y_ledger(&self) -> &crate::analysis::a11y::WcagLedger {
+        &self.a11y_ledger
     }
 }
 
@@ -1911,6 +1918,21 @@ fn check_target<'a>(
             report
         }
     };
+    // Static Tier 1 WCAG 2.2 AA analysis across every view branch, layout, and design tokens.
+    let locale = configuration
+        .formatting
+        .as_ref()
+        .map(|f| f.locale.as_str())
+        .unwrap_or("en");
+    let (a11y_diagnostics, a11y_ledger) =
+        crate::analysis::a11y::analyse_ir(program, &ir, locale, options.require_wcag_aa);
+    if options.require_wcag_aa
+        && let Some(first_error) = a11y_diagnostics.first()
+    {
+        return Err(first_error.clone());
+    }
+    warnings.extend(a11y_diagnostics);
+
     // Inlining can encounter the same source arm repeatedly. Warn once per
     // source location and diagnostic, including unused checked definitions.
     let mut warning_sites = BTreeSet::new();
@@ -2002,6 +2024,7 @@ fn check_target<'a>(
         program: source,
         warnings,
         ir,
+        a11y_ledger,
         flow_contract,
         flow_contract_identity,
     })

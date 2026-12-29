@@ -1,0 +1,2111 @@
+//! Static WCAG 2.2 AA accessibility checker (Tier 1) and deterministic
+//! 3-tier WCAG compliance ledger (`wcag-ledger.json`, Tier 1 + Tier 2 browser
+//! results slot + Tier 3 human-review checklist).
+//!
+//! Pure deterministic analysis with zero browser or filesystem IO.
+
+use crate::{
+    Diagnostic, Severity,
+    ast::{self, LayoutNode, RgbColor, Span, Value},
+    backends::web::styles::tokens,
+    check::Checked,
+    ir,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Canonical metadata for each of the 11 Tier 1 static WCAG 2.2 AA rules.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RuleSpec {
+    pub code: &'static str,
+    pub wcag_sc: &'static [&'static str],
+    pub level: &'static str,
+    pub summary: &'static str,
+}
+
+pub const ALL_RULES: &[RuleSpec] = &[
+    RuleSpec {
+        code: "A11Y_IMG_ALT",
+        wcag_sc: &["1.1.1"],
+        level: "A",
+        summary: "<img> must declare alt text or explicit decorative mark (alt=\"\" + aria-hidden=\"true\")",
+    },
+    RuleSpec {
+        code: "A11Y_SVG_LABEL",
+        wcag_sc: &["1.1.1"],
+        level: "A",
+        summary: "<svg> must declare aria-label, aria-labelledby, <title>, or aria-hidden=\"true\"",
+    },
+    RuleSpec {
+        code: "A11Y_CONTROL_LABEL",
+        wcag_sc: &["1.3.1", "3.3.2", "4.1.2"],
+        level: "A",
+        summary: "<input>, <select>, and <textarea> must associate with <label> or aria-label/aria-labelledby",
+    },
+    RuleSpec {
+        code: "A11Y_INTERACTIVE_NAME",
+        wcag_sc: &["2.4.4", "4.1.2"],
+        level: "A",
+        summary: "<button> and <a> must have a statically non-empty accessible name",
+    },
+    RuleSpec {
+        code: "A11Y_TABLE_HEADER",
+        wcag_sc: &["1.3.1"],
+        level: "A",
+        summary: "Data <table> must include <th> elements with valid scope",
+    },
+    RuleSpec {
+        code: "A11Y_HEADING_ORDER",
+        wcag_sc: &["1.3.1"],
+        level: "A",
+        summary: "Static heading hierarchy must not skip levels",
+    },
+    RuleSpec {
+        code: "A11Y_CLICKABLE_NON_INTERACTIVE",
+        wcag_sc: &["2.1.1", "4.1.2"],
+        level: "A",
+        summary: "Non-interactive elements with on:click must use native <button>, <a>, or an accessible composite role",
+    },
+    RuleSpec {
+        code: "A11Y_POSITIVE_TABINDEX",
+        wcag_sc: &["2.4.3"],
+        level: "A",
+        summary: "Positive tabindex values (> 0) disrupt natural keyboard focus order",
+    },
+    RuleSpec {
+        code: "A11Y_ARIA_VOCAB",
+        wcag_sc: &["4.1.2"],
+        level: "A",
+        summary: "role and aria-* names/values must match wodget-dom-vocab without conflicting native semantics",
+    },
+    RuleSpec {
+        code: "A11Y_PAGE_METADATA",
+        wcag_sc: &["2.4.1", "2.4.2", "3.1.1"],
+        level: "A",
+        summary: "Application must declare a non-empty title, document language, and <main> landmark",
+    },
+    RuleSpec {
+        code: "A11Y_TOKEN_CONTRAST",
+        wcag_sc: &["1.4.3", "1.4.11"],
+        level: "AA",
+        summary: "Static design token foreground/background pairs must satisfy >= 4.5:1 (normal text) or >= 3.0:1 (large text / UI borders) across light and dark themes",
+    },
+];
+
+/// Machine-readable 3-tier WCAG 2.2 AA compliance ledger (`wcag-ledger.json`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WcagLedger {
+    pub schema_version: u32,
+    pub standard: String,
+    pub app_title: String,
+    pub locale: String,
+    pub require_wcag_aa: bool,
+    pub tier1_static: Tier1StaticReport,
+    pub tier2_browser: Tier2BrowserReport,
+    pub tier3_human_review: Tier3HumanReviewChecklist,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tier1StaticReport {
+    pub passed: bool,
+    pub violation_count: usize,
+    pub rules: Vec<Tier1RuleSummary>,
+    pub diagnostics: Vec<A11yFinding>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tier1RuleSummary {
+    pub code: String,
+    pub wcag_sc: Vec<String>,
+    pub level: String,
+    pub status: String,
+    pub violations: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct A11yFinding {
+    pub code: String,
+    pub severity: String,
+    pub wcag_sc: Vec<String>,
+    pub message: String,
+    pub quick_fix: String,
+    pub actor: String,
+    pub branch: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    pub line: usize,
+    pub column: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tier2BrowserReport {
+    pub status: String,
+    pub checks: Vec<Tier2BrowserCheck>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tier2BrowserCheck {
+    pub id: String,
+    pub wcag_sc: Vec<String>,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub details: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tier3HumanReviewChecklist {
+    pub alt_texts: Vec<HumanReviewItem>,
+    pub headings: Vec<HumanReviewHeading>,
+    pub link_labels: Vec<HumanReviewItem>,
+    pub error_copy: Vec<HumanReviewItem>,
+    pub composite_widgets: Vec<HumanReviewWidget>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HumanReviewItem {
+    pub actor: String,
+    pub branch: String,
+    pub tag: String,
+    pub text: String,
+    pub dynamic: bool,
+    pub wcag_sc: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HumanReviewHeading {
+    pub actor: String,
+    pub branch: String,
+    pub level: u8,
+    pub text: String,
+    pub dynamic: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HumanReviewWidget {
+    pub actor: String,
+    pub branch: String,
+    pub tag: String,
+    pub role: String,
+    pub label: String,
+}
+
+impl Tier2BrowserReport {
+    pub fn not_run() -> Self {
+        Self {
+            status: "not_run".into(),
+            checks: vec![
+                Tier2BrowserCheck {
+                    id: "WCAG_1_4_4_RESIZE_TEXT_200".into(),
+                    wcag_sc: vec!["1.4.4".into()],
+                    status: "not_run".into(),
+                    details: None,
+                },
+                Tier2BrowserCheck {
+                    id: "WCAG_1_4_10_REFLOW_320".into(),
+                    wcag_sc: vec!["1.4.10".into()],
+                    status: "not_run".into(),
+                    details: None,
+                },
+                Tier2BrowserCheck {
+                    id: "WCAG_1_4_3_COMPUTED_CONTRAST".into(),
+                    wcag_sc: vec!["1.4.3".into()],
+                    status: "not_run".into(),
+                    details: None,
+                },
+                Tier2BrowserCheck {
+                    id: "WCAG_2_4_7_FOCUS_VISIBLE".into(),
+                    wcag_sc: vec!["2.4.7".into()],
+                    status: "not_run".into(),
+                    details: None,
+                },
+                Tier2BrowserCheck {
+                    id: "WCAG_2_4_11_FOCUS_NOT_OBSCURED".into(),
+                    wcag_sc: vec!["2.4.11".into()],
+                    status: "not_run".into(),
+                    details: None,
+                },
+                Tier2BrowserCheck {
+                    id: "WCAG_2_5_8_TARGET_SIZE_24PX".into(),
+                    wcag_sc: vec!["2.5.8".into()],
+                    status: "not_run".into(),
+                    details: None,
+                },
+                Tier2BrowserCheck {
+                    id: "WCAG_4_1_3_STATUS_MESSAGES".into(),
+                    wcag_sc: vec!["4.1.3".into()],
+                    status: "not_run".into(),
+                    details: None,
+                },
+            ],
+        }
+    }
+
+    /// Updates a named Tier 2 check result and recomputes the overall Tier 2 status.
+    pub fn record_check(&mut self, id: &str, passed: bool, details: impl Into<String>) {
+        let status = if passed { "pass" } else { "fail" }.to_owned();
+        let details = Some(details.into());
+        if let Some(entry) = self.checks.iter_mut().find(|c| c.id == id) {
+            entry.status = status;
+            entry.details = details;
+        }
+        if self.checks.iter().any(|c| c.status == "fail") {
+            self.status = "fail".into();
+        } else if self.checks.iter().all(|c| c.status == "pass") {
+            self.status = "pass".into();
+        } else if self.checks.iter().any(|c| c.status == "pass") {
+            self.status = "partial".into();
+        }
+    }
+}
+
+/// Runs all 11 static WCAG 2.2 AA rules against a checked program and returns
+/// its deterministic 3-tier [`WcagLedger`].
+pub fn analyse_checked(checked: &Checked<'_>, locale: &str, require_wcag_aa: bool) -> WcagLedger {
+    let (_, ledger) = analyse_ir(&checked.program, &checked.ir, locale, require_wcag_aa);
+    ledger
+}
+
+/// Runs all 11 static WCAG 2.2 AA rules on lowered typed IR + layout + tokens.
+pub fn analyse_ir(
+    program: &ast::Program,
+    ir_program: &ir::Program,
+    locale: &str,
+    require_wcag_aa: bool,
+) -> (Vec<Diagnostic>, WcagLedger) {
+    let mut ctx = Collector::new(program, require_wcag_aa);
+    let mut has_main = false;
+    let mut heading_level = None;
+
+    // 1. Static layout shell nodes.
+    ctx.walk_layout(&program.layout_nodes, &mut has_main, &mut heading_level);
+
+    // 2. Every actor and every view / surface branch.
+    for actor in &ir_program.actors {
+        let mut actor_heading = heading_level;
+        if !actor.view.is_empty() {
+            let labels = collect_ir_label_targets(&actor.view);
+            ctx.walk_ir_nodes(
+                &actor.view,
+                &actor.name,
+                "view",
+                &labels,
+                false,
+                &mut has_main,
+                &mut actor_heading,
+            );
+        }
+        for surface in &actor.surfaces {
+            let mut surface_heading = heading_level;
+            let labels = collect_ir_label_targets(&surface.view);
+            let branch = format!("surface:{}", surface.slot);
+            ctx.walk_ir_nodes(
+                &surface.view,
+                &actor.name,
+                &branch,
+                &labels,
+                false,
+                &mut has_main,
+                &mut surface_heading,
+            );
+        }
+    }
+
+    // 3. Page metadata (2.4.1, 2.4.2, 3.1.1).
+    ctx.check_page_metadata(program, locale, has_main);
+
+    // 4. Static design token contrast across light & dark themes (1.4.3, 1.4.11).
+    ctx.check_token_contrast(program);
+
+    ctx.finish(program, locale)
+}
+
+/// Runs all 11 static WCAG 2.2 AA rules directly on a parsed AST [`ast::Program`]
+/// (useful for linting before native profile admission rejects invalid HTML/ARIA
+/// or positive tabindex).
+pub fn analyse_ast(
+    program: &ast::Program,
+    locale: &str,
+    require_wcag_aa: bool,
+) -> (Vec<Diagnostic>, WcagLedger) {
+    let mut ctx = Collector::new(program, require_wcag_aa);
+    let mut has_main = false;
+    let mut heading_level = None;
+
+    ctx.walk_layout(&program.layout_nodes, &mut has_main, &mut heading_level);
+
+    for component in &program.components {
+        let mut comp_heading = None;
+        let labels = collect_ast_label_targets(&component.view);
+        let owner = format!("component:{}", component.name);
+        ctx.walk_ast_nodes(
+            &component.view,
+            &owner,
+            "view",
+            &labels,
+            false,
+            &mut has_main,
+            &mut comp_heading,
+        );
+    }
+
+    for actor in &program.actors {
+        let mut actor_heading = heading_level;
+        if !actor.view.is_empty() {
+            let labels = collect_ast_label_targets(&actor.view);
+            ctx.walk_ast_nodes(
+                &actor.view,
+                &actor.name,
+                "view",
+                &labels,
+                false,
+                &mut has_main,
+                &mut actor_heading,
+            );
+        }
+        for surface in &actor.surfaces {
+            let mut surface_heading = heading_level;
+            let labels = collect_ast_label_targets(&surface.view);
+            let branch = format!("surface:{}", surface.slot);
+            ctx.walk_ast_nodes(
+                &surface.view,
+                &actor.name,
+                &branch,
+                &labels,
+                false,
+                &mut has_main,
+                &mut surface_heading,
+            );
+        }
+    }
+
+    ctx.check_page_metadata(program, locale, has_main);
+    ctx.check_token_contrast(program);
+    ctx.finish(program, locale)
+}
+
+#[derive(Default)]
+struct LabelTargets {
+    static_for_ids: BTreeSet<String>,
+    dynamic_for_refs: BTreeSet<String>,
+}
+
+fn expr_ref_key_ir(expr: &ir::Expr) -> Option<String> {
+    match &expr.kind {
+        ir::ExprKind::Reference {
+            owner,
+            declaration,
+            key,
+        } => {
+            let owner_k = owner
+                .as_deref()
+                .and_then(expr_ref_key_ir)
+                .unwrap_or_default();
+            let has_key = if key.is_some() { "[]" } else { "" };
+            Some(format!("ref:{owner_k}:{declaration}{has_key}"))
+        }
+        ir::ExprKind::Source(source_ref) => Some(format!("src:{source_ref:?}")),
+        ir::ExprKind::Field(base, f) => expr_ref_key_ir(base).map(|b| format!("{b}.{f}")),
+        _ => None,
+    }
+}
+
+fn expr_ref_key_ast(expr: &ast::Expr) -> Option<String> {
+    match &expr.kind {
+        ast::ExprKind::Name(n) => Some(n.clone()),
+        ast::ExprKind::Field(base, f) => expr_ref_key_ast(base).map(|b| format!("{b}.{f}")),
+        ast::ExprKind::Index(base, _) => expr_ref_key_ast(base).map(|b| format!("{b}[]")),
+        _ => None,
+    }
+}
+
+fn collect_ir_label_targets(nodes: &[ir::Node]) -> LabelTargets {
+    let mut out = LabelTargets::default();
+    fn walk(nodes: &[ir::Node], out: &mut LabelTargets) {
+        for node in nodes {
+            match node {
+                ir::Node::Element {
+                    tag,
+                    attributes,
+                    dynamic,
+                    children,
+                    ..
+                } => {
+                    if tag == "label" {
+                        if let Some(id) = attributes.get("for")
+                            && !id.is_empty()
+                        {
+                            out.static_for_ids.insert(id.clone());
+                        }
+                        if let Some(expr) = dynamic.get("for")
+                            && let Some(key) = expr_ref_key_ir(expr)
+                        {
+                            out.dynamic_for_refs.insert(key);
+                        }
+                    }
+                    walk(children, out);
+                }
+                ir::Node::Fragment { children, .. }
+                | ir::Node::Scope { children, .. }
+                | ir::Node::Each { children, .. } => walk(children, out),
+                ir::Node::Slot { fallback, .. } => walk(fallback, out),
+                ir::Node::If { yes, no, .. } => {
+                    walk(yes, out);
+                    walk(no, out);
+                }
+                ir::Node::Text { .. } | ir::Node::Host { .. } => {}
+            }
+        }
+    }
+    walk(nodes, &mut out);
+    out
+}
+
+fn collect_ast_label_targets(nodes: &[ast::Node]) -> LabelTargets {
+    let mut out = LabelTargets::default();
+    fn walk(nodes: &[ast::Node], out: &mut LabelTargets) {
+        for node in nodes {
+            match node {
+                ast::Node::Element {
+                    tag,
+                    attributes,
+                    children,
+                    ..
+                } => {
+                    if tag == "label" {
+                        for attr in attributes {
+                            match attr {
+                                ast::Attribute::Static { name, value, .. }
+                                    if name == "for" && !value.is_empty() =>
+                                {
+                                    out.static_for_ids.insert(value.clone());
+                                }
+                                ast::Attribute::Dynamic { name, value, .. } if name == "for" => {
+                                    if let Some(key) = expr_ref_key_ast(value) {
+                                        out.dynamic_for_refs.insert(key);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    walk(children, out);
+                }
+                ast::Node::Outlet { children, .. } | ast::Node::Each { children, .. } => {
+                    walk(children, out);
+                }
+                ast::Node::If { yes, no, .. } => {
+                    walk(yes, out);
+                    walk(no, out);
+                }
+                ast::Node::Text { .. } => {}
+            }
+        }
+    }
+    walk(nodes, &mut out);
+    out
+}
+
+struct Collector<'a> {
+    sources: &'a BTreeMap<usize, crate::language::source::SourceFile>,
+    require_wcag_aa: bool,
+    diagnostics: Vec<Diagnostic>,
+    findings: Vec<A11yFinding>,
+    review: Tier3HumanReviewChecklist,
+}
+
+impl<'a> Collector<'a> {
+    fn new(program: &'a ast::Program, require_wcag_aa: bool) -> Self {
+        Self {
+            sources: &program.sources,
+            require_wcag_aa,
+            diagnostics: Vec::new(),
+            findings: Vec::new(),
+            review: Tier3HumanReviewChecklist::default(),
+        }
+    }
+
+    fn emit(
+        &mut self,
+        code: &'static str,
+        wcag_sc: &'static [&'static str],
+        message: impl Into<String>,
+        quick_fix: impl Into<String>,
+        span: Span,
+        actor: &str,
+        branch: &str,
+    ) {
+        let message = message.into();
+        let quick_fix = quick_fix.into();
+        let mut diag = if self.require_wcag_aa {
+            Diagnostic::new(code, &message, 0, 0).at_span(span)
+        } else {
+            Diagnostic::warning(code, &message, span)
+        };
+        diag = diag
+            .with_wcag(wcag_sc)
+            .with_quick_fix(&quick_fix)
+            .locate(self.sources);
+        let severity = match diag.severity {
+            Severity::Error => "error",
+            Severity::Warning => "warning",
+        }
+        .to_owned();
+        self.findings.push(A11yFinding {
+            code: code.to_owned(),
+            severity,
+            wcag_sc: wcag_sc.iter().map(|s| (*s).to_owned()).collect(),
+            message,
+            quick_fix,
+            actor: actor.to_owned(),
+            branch: branch.to_owned(),
+            source: diag.source.clone(),
+            line: diag.line,
+            column: diag.column,
+        });
+        self.diagnostics.push(diag);
+    }
+
+    fn walk_layout(
+        &mut self,
+        nodes: &[LayoutNode],
+        has_main: &mut bool,
+        last_heading: &mut Option<u8>,
+    ) {
+        for node in nodes {
+            if let LayoutNode::Element {
+                tag,
+                attributes,
+                children,
+                span,
+            } = node
+            {
+                let attrs: BTreeMap<&str, &str> = attributes
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_str()))
+                    .collect();
+                if tag == "main" || attrs.get("role").copied() == Some("main") {
+                    *has_main = true;
+                }
+                self.check_aria_and_tabindex_static(tag, &attrs, *span, "layout", "layout");
+                if let Some(level) = wodget_dom_vocab::heading_level(tag) {
+                    self.check_heading_level(level, *last_heading, *span, "layout", "layout");
+                    *last_heading = Some(level);
+                    let text = collect_layout_text(children);
+                    self.review.headings.push(HumanReviewHeading {
+                        actor: "layout".into(),
+                        branch: "layout".into(),
+                        level,
+                        text,
+                        dynamic: false,
+                    });
+                }
+                if tag == "img" {
+                    let alt = attrs.get("alt").copied();
+                    let hidden = is_decorative_static(&attrs);
+                    match alt {
+                        None => self.emit(
+                            "A11Y_IMG_ALT",
+                            &["1.1.1"],
+                            "<img> is missing an `alt` attribute",
+                            "Add descriptive alt=\"...\" text, or mark decorative images with alt=\"\" and aria-hidden=\"true\".",
+                            *span,
+                            "layout",
+                            "layout",
+                        ),
+                        Some("") if !hidden => self.emit(
+                            "A11Y_IMG_ALT",
+                            &["1.1.1"],
+                            "<img> has empty alt=\"\" without explicit decorative aria-hidden=\"true\" or role=\"presentation\"",
+                            "Add aria-hidden=\"true\" for decorative images, or provide descriptive alt text.",
+                            *span,
+                            "layout",
+                            "layout",
+                        ),
+                        Some(text) if !text.is_empty() => {
+                            self.review.alt_texts.push(HumanReviewItem {
+                                actor: "layout".into(),
+                                branch: "layout".into(),
+                                tag: "img".into(),
+                                text: text.to_owned(),
+                                dynamic: false,
+                                wcag_sc: vec!["1.1.1".into()],
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+                self.walk_layout(children, has_main, last_heading);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn walk_ir_nodes(
+        &mut self,
+        nodes: &[ir::Node],
+        actor: &str,
+        branch: &str,
+        labels: &LabelTargets,
+        in_label: bool,
+        has_main: &mut bool,
+        last_heading: &mut Option<u8>,
+    ) {
+        for node in nodes {
+            match node {
+                ir::Node::Element {
+                    span,
+                    tag,
+                    attributes,
+                    events,
+                    dynamic,
+                    children,
+                    ..
+                } => {
+                    let attrs: BTreeMap<&str, &str> = attributes
+                        .iter()
+                        .map(|(k, v)| (k.as_str(), v.as_str()))
+                        .collect();
+                    if tag == "main" || attrs.get("role").copied() == Some("main") {
+                        *has_main = true;
+                    }
+
+                    // Rule 8: A11Y_POSITIVE_TABINDEX (static + constant dynamic)
+                    // Rule 9: A11Y_ARIA_VOCAB (validated directly against wodget-dom-vocab)
+                    self.check_aria_and_tabindex_static(tag, &attrs, *span, actor, branch);
+                    for (name, expr) in dynamic {
+                        if name == "tabindex"
+                            && let ir::ExprKind::Literal(Value::Number(n)) = &expr.kind
+                            && *n > 0.0
+                        {
+                            self.emit(
+                                "A11Y_POSITIVE_TABINDEX",
+                                &["2.4.3"],
+                                format!(
+                                    "positive tabindex={n} on <{tag}> disrupts natural focus order"
+                                ),
+                                "Change tabindex to 0 or -1, or remove it.",
+                                *span,
+                                actor,
+                                branch,
+                            );
+                        }
+                        if name.starts_with("aria-")
+                            && !wodget_dom_vocab::is_allowed_aria_attr(name)
+                        {
+                            self.emit(
+                                "A11Y_ARIA_VOCAB",
+                                &["4.1.2"],
+                                format!("unknown ARIA attribute `{name}` on <{tag}> (not in wodget-dom-vocab)"),
+                                "Use an admitted aria-* attribute from wodget-dom-vocab or remove it.",
+                                *span,
+                                actor,
+                                branch,
+                            );
+                        }
+                    }
+
+                    // Rule 1: A11Y_IMG_ALT
+                    if tag == "img" {
+                        let static_alt = attrs.get("alt").copied();
+                        let dynamic_alt = dynamic.contains_key("alt");
+                        let decorative = is_decorative_static(&attrs);
+                        if static_alt.is_none() && !dynamic_alt {
+                            self.emit(
+                                "A11Y_IMG_ALT",
+                                &["1.1.1"],
+                                "<img> is missing an `alt` attribute",
+                                "Add descriptive alt=\"...\" text, or mark decorative images with alt=\"\" and aria-hidden=\"true\".",
+                                *span,
+                                actor,
+                                branch,
+                            );
+                        } else if static_alt == Some("") && !decorative {
+                            self.emit(
+                                "A11Y_IMG_ALT",
+                                &["1.1.1"],
+                                "<img> has empty alt=\"\" without explicit decorative aria-hidden=\"true\" or role=\"presentation\"",
+                                "Add aria-hidden=\"true\" for decorative images, or provide descriptive alt text.",
+                                *span,
+                                actor,
+                                branch,
+                            );
+                        } else if !decorative {
+                            self.review.alt_texts.push(HumanReviewItem {
+                                actor: actor.to_owned(),
+                                branch: branch.to_owned(),
+                                tag: "img".into(),
+                                text: static_alt.unwrap_or("{dynamic}").to_owned(),
+                                dynamic: dynamic_alt,
+                                wcag_sc: vec!["1.1.1".into()],
+                            });
+                        }
+                    }
+
+                    // Rule 2: A11Y_SVG_LABEL
+                    if tag == "svg" {
+                        let decorative = is_decorative_static(&attrs);
+                        let has_label = attrs
+                            .get("aria-label")
+                            .is_some_and(|v| !v.trim().is_empty())
+                            || dynamic.contains_key("aria-label")
+                            || attrs.contains_key("aria-labelledby")
+                            || dynamic.contains_key("aria-labelledby")
+                            || ir_has_title_child(children);
+                        if !decorative && !has_label {
+                            self.emit(
+                                "A11Y_SVG_LABEL",
+                                &["1.1.1"],
+                                "<svg> must declare aria-label, aria-labelledby, <title>, or aria-hidden=\"true\"",
+                                "Add aria-hidden=\"true\" for decorative icon SVGs, or add aria-label=\"...\".",
+                                *span,
+                                actor,
+                                branch,
+                            );
+                        } else if !decorative && has_label {
+                            self.review.alt_texts.push(HumanReviewItem {
+                                actor: actor.to_owned(),
+                                branch: branch.to_owned(),
+                                tag: "svg".into(),
+                                text: attrs
+                                    .get("aria-label")
+                                    .copied()
+                                    .unwrap_or("{dynamic}")
+                                    .to_owned(),
+                                dynamic: dynamic.contains_key("aria-label")
+                                    || dynamic.contains_key("aria-labelledby"),
+                                wcag_sc: vec!["1.1.1".into()],
+                            });
+                        }
+                    }
+
+                    // Rule 3: A11Y_CONTROL_LABEL
+                    if wodget_dom_vocab::is_form_control_tag(tag) {
+                        let input_type = attrs.get("type").copied().unwrap_or("text");
+                        let exempt = tag == "input"
+                            && matches!(input_type, "hidden" | "submit" | "button" | "reset");
+                        if !exempt {
+                            let id_matched = attrs
+                                .get("id")
+                                .is_some_and(|id| labels.static_for_ids.contains(*id));
+                            let ref_matched = dynamic
+                                .get("ref")
+                                .and_then(expr_ref_key_ir)
+                                .is_some_and(|k| labels.dynamic_for_refs.contains(&k));
+                            let aria_labeled = attrs
+                                .get("aria-label")
+                                .is_some_and(|v| !v.trim().is_empty())
+                                || dynamic.contains_key("aria-label")
+                                || attrs.contains_key("aria-labelledby")
+                                || dynamic.contains_key("aria-labelledby")
+                                || attrs.get("title").is_some_and(|v| !v.trim().is_empty());
+                            if !(in_label || id_matched || ref_matched || aria_labeled) {
+                                self.emit(
+                                    "A11Y_CONTROL_LABEL",
+                                    &["1.3.1", "3.3.2", "4.1.2"],
+                                    format!("<{tag}> form control has no associated <label>, aria-label, or aria-labelledby"),
+                                    "Insert a <label for=\"...\"> element, wrap the control in <label>, or add aria-label=\"...\".",
+                                    *span,
+                                    actor,
+                                    branch,
+                                );
+                            }
+                        }
+                    }
+
+                    // Rule 4: A11Y_INTERACTIVE_NAME
+                    if matches!(tag.as_str(), "button" | "a") {
+                        let (has_name, name_text, is_dyn) =
+                            ir_accessible_name(&attrs, dynamic, children);
+                        if !has_name {
+                            self.emit(
+                                "A11Y_INTERACTIVE_NAME",
+                                &["2.4.4", "4.1.2"],
+                                format!("<{tag}> has no accessible name (empty text and no aria-label/aria-labelledby)"),
+                                format!("Add visible text content or aria-label=\"...\" on <{tag}>."),
+                                *span,
+                                actor,
+                                branch,
+                            );
+                        } else if tag == "a" {
+                            self.review.link_labels.push(HumanReviewItem {
+                                actor: actor.to_owned(),
+                                branch: branch.to_owned(),
+                                tag: "a".into(),
+                                text: name_text,
+                                dynamic: is_dyn,
+                                wcag_sc: vec!["2.4.4".into()],
+                            });
+                        }
+                    }
+
+                    // Rule 5: A11Y_TABLE_HEADER
+                    if tag == "table"
+                        && !matches!(attrs.get("role").copied(), Some("presentation" | "none"))
+                    {
+                        let mut th_spans = Vec::new();
+                        collect_ir_table_headers(children, &mut th_spans);
+                        if th_spans.is_empty() {
+                            self.emit(
+                                "A11Y_TABLE_HEADER",
+                                &["1.3.1"],
+                                "data <table> has no <th> header cells",
+                                "Add <thead> with <th scope=\"col\"> (or <th scope=\"row\">) headers.",
+                                *span,
+                                actor,
+                                branch,
+                            );
+                        } else {
+                            for (th_span, scope) in th_spans {
+                                let valid_scope = matches!(
+                                    scope.as_deref(),
+                                    Some("col" | "row" | "colgroup" | "rowgroup")
+                                );
+                                if !valid_scope {
+                                    self.emit(
+                                        "A11Y_TABLE_HEADER",
+                                        &["1.3.1"],
+                                        "<th> header cell is missing a valid `scope` attribute (col, row, colgroup, rowgroup)",
+                                        "Add scope=\"col\" or scope=\"row\" to <th>.",
+                                        th_span,
+                                        actor,
+                                        branch,
+                                    );
+                                }
+                            }
+                        }
+                    }
+
+                    // Rule 6: A11Y_HEADING_ORDER
+                    if let Some(level) = wodget_dom_vocab::heading_level(tag) {
+                        self.check_heading_level(level, *last_heading, *span, actor, branch);
+                        *last_heading = Some(level);
+                        let (_, text, is_dyn) = ir_accessible_name(&attrs, dynamic, children);
+                        self.review.headings.push(HumanReviewHeading {
+                            actor: actor.to_owned(),
+                            branch: branch.to_owned(),
+                            level,
+                            text,
+                            dynamic: is_dyn,
+                        });
+                    }
+
+                    // Rule 7: A11Y_CLICKABLE_NON_INTERACTIVE
+                    if events.contains_key("click")
+                        && !wodget_dom_vocab::is_interactive_html_tag(tag)
+                    {
+                        let role = attrs.get("role").copied();
+                        let composite_managed = matches!(
+                            role,
+                            Some(
+                                "option"
+                                    | "treeitem"
+                                    | "menuitem"
+                                    | "menuitemcheckbox"
+                                    | "menuitemradio"
+                                    | "tab"
+                                    | "gridcell"
+                            )
+                        );
+                        let keyboard_accessible_role = matches!(
+                            role,
+                            Some("button" | "link" | "checkbox" | "radio" | "switch" | "row")
+                        ) && (events.contains_key("keydown")
+                            || attrs.contains_key("tabindex")
+                            || dynamic.contains_key("tabindex"));
+                        if !composite_managed && !keyboard_accessible_role {
+                            self.emit(
+                                "A11Y_CLICKABLE_NON_INTERACTIVE",
+                                &["2.1.1", "4.1.2"],
+                                format!("non-interactive <{tag}> handles on:click without native button/link semantics"),
+                                format!("Convert <{tag}> to <button type=\"button\"> or <a>, or use an accessible primitive."),
+                                *span,
+                                actor,
+                                branch,
+                            );
+                        }
+                    }
+
+                    // Collect Tier 3 human-review error/status copy & composite widgets.
+                    self.record_review_signals_ir(tag, &attrs, dynamic, children, actor, branch);
+
+                    self.walk_ir_nodes(
+                        children,
+                        actor,
+                        branch,
+                        labels,
+                        in_label || tag == "label",
+                        has_main,
+                        last_heading,
+                    );
+                }
+                ir::Node::If { yes, no, .. } => {
+                    let mut yes_heading = *last_heading;
+                    let mut no_heading = *last_heading;
+                    let yes_branch = format!("{branch}/if:then");
+                    let no_branch = format!("{branch}/if:else");
+                    self.walk_ir_nodes(
+                        yes,
+                        actor,
+                        &yes_branch,
+                        labels,
+                        in_label,
+                        has_main,
+                        &mut yes_heading,
+                    );
+                    self.walk_ir_nodes(
+                        no,
+                        actor,
+                        &no_branch,
+                        labels,
+                        in_label,
+                        has_main,
+                        &mut no_heading,
+                    );
+                    *last_heading = match (yes_heading, no_heading) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (Some(a), None) | (None, Some(a)) => Some(a),
+                        (None, None) => None,
+                    };
+                }
+                ir::Node::Each { children, .. }
+                | ir::Node::Fragment { children, .. }
+                | ir::Node::Scope { children, .. } => {
+                    self.walk_ir_nodes(
+                        children,
+                        actor,
+                        branch,
+                        labels,
+                        in_label,
+                        has_main,
+                        last_heading,
+                    );
+                }
+                ir::Node::Slot { fallback, .. } => {
+                    self.walk_ir_nodes(
+                        fallback,
+                        actor,
+                        branch,
+                        labels,
+                        in_label,
+                        has_main,
+                        last_heading,
+                    );
+                }
+                ir::Node::Text { .. } | ir::Node::Host { .. } => {}
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn walk_ast_nodes(
+        &mut self,
+        nodes: &[ast::Node],
+        actor: &str,
+        branch: &str,
+        labels: &LabelTargets,
+        in_label: bool,
+        has_main: &mut bool,
+        last_heading: &mut Option<u8>,
+    ) {
+        for node in nodes {
+            match node {
+                ast::Node::Element {
+                    span,
+                    tag,
+                    attributes,
+                    children,
+                    ..
+                } => {
+                    let is_component = tag.chars().next().is_some_and(|c| c.is_ascii_uppercase());
+                    if is_component || tag == "slot" || tag == "fill" {
+                        self.walk_ast_nodes(
+                            children,
+                            actor,
+                            branch,
+                            labels,
+                            in_label,
+                            has_main,
+                            last_heading,
+                        );
+                        continue;
+                    }
+                    let mut attrs: BTreeMap<&str, &str> = BTreeMap::new();
+                    let mut dyn_attrs: BTreeMap<&str, &ast::Expr> = BTreeMap::new();
+                    let mut has_click = false;
+                    let mut has_keydown = false;
+                    for attr in attributes {
+                        match attr {
+                            ast::Attribute::Static { name, value, .. } => {
+                                attrs.insert(name.as_str(), value.as_str());
+                            }
+                            ast::Attribute::Dynamic { name, value, .. } => {
+                                dyn_attrs.insert(name.as_str(), value);
+                            }
+                            ast::Attribute::Event { event, .. } => {
+                                if event == "click" {
+                                    has_click = true;
+                                }
+                                if event == "keydown" || event == "textkeydown" {
+                                    has_keydown = true;
+                                }
+                            }
+                            ast::Attribute::Bind { .. } | ast::Attribute::Types { .. } => {}
+                        }
+                    }
+
+                    if tag == "main" || attrs.get("role").copied() == Some("main") {
+                        *has_main = true;
+                    }
+
+                    self.check_aria_and_tabindex_static(tag, &attrs, *span, actor, branch);
+                    for (name, expr) in &dyn_attrs {
+                        if *name == "tabindex"
+                            && let ast::ExprKind::Literal(Value::Number(n)) = &expr.kind
+                            && *n > 0.0
+                        {
+                            self.emit(
+                                "A11Y_POSITIVE_TABINDEX",
+                                &["2.4.3"],
+                                format!(
+                                    "positive tabindex={n} on <{tag}> disrupts natural focus order"
+                                ),
+                                "Change tabindex to 0 or -1, or remove it.",
+                                *span,
+                                actor,
+                                branch,
+                            );
+                        }
+                        if name.starts_with("aria-")
+                            && !wodget_dom_vocab::is_allowed_aria_attr(name)
+                        {
+                            self.emit(
+                                "A11Y_ARIA_VOCAB",
+                                &["4.1.2"],
+                                format!("unknown ARIA attribute `{name}` on <{tag}> (not in wodget-dom-vocab)"),
+                                "Use an admitted aria-* attribute from wodget-dom-vocab or remove it.",
+                                *span,
+                                actor,
+                                branch,
+                            );
+                        }
+                    }
+
+                    if tag == "img" {
+                        let static_alt = attrs.get("alt").copied();
+                        let dynamic_alt = dyn_attrs.contains_key("alt");
+                        let decorative = is_decorative_static(&attrs);
+                        if static_alt.is_none() && !dynamic_alt {
+                            self.emit(
+                                "A11Y_IMG_ALT",
+                                &["1.1.1"],
+                                "<img> is missing an `alt` attribute",
+                                "Add descriptive alt=\"...\" text, or mark decorative images with alt=\"\" and aria-hidden=\"true\".",
+                                *span,
+                                actor,
+                                branch,
+                            );
+                        } else if static_alt == Some("") && !decorative {
+                            self.emit(
+                                "A11Y_IMG_ALT",
+                                &["1.1.1"],
+                                "<img> has empty alt=\"\" without explicit decorative aria-hidden=\"true\" or role=\"presentation\"",
+                                "Add aria-hidden=\"true\" for decorative images, or provide descriptive alt text.",
+                                *span,
+                                actor,
+                                branch,
+                            );
+                        } else if !decorative {
+                            self.review.alt_texts.push(HumanReviewItem {
+                                actor: actor.to_owned(),
+                                branch: branch.to_owned(),
+                                tag: "img".into(),
+                                text: static_alt.unwrap_or("{dynamic}").to_owned(),
+                                dynamic: dynamic_alt,
+                                wcag_sc: vec!["1.1.1".into()],
+                            });
+                        }
+                    }
+
+                    if tag == "svg" {
+                        let decorative = is_decorative_static(&attrs);
+                        let has_label = attrs
+                            .get("aria-label")
+                            .is_some_and(|v| !v.trim().is_empty())
+                            || dyn_attrs.contains_key("aria-label")
+                            || attrs.contains_key("aria-labelledby")
+                            || dyn_attrs.contains_key("aria-labelledby")
+                            || ast_has_title_child(children);
+                        if !decorative && !has_label {
+                            self.emit(
+                                "A11Y_SVG_LABEL",
+                                &["1.1.1"],
+                                "<svg> must declare aria-label, aria-labelledby, <title>, or aria-hidden=\"true\"",
+                                "Add aria-hidden=\"true\" for decorative icon SVGs, or add aria-label=\"...\".",
+                                *span,
+                                actor,
+                                branch,
+                            );
+                        }
+                    }
+
+                    if wodget_dom_vocab::is_form_control_tag(tag) {
+                        let input_type = attrs.get("type").copied().unwrap_or("text");
+                        let exempt = tag == "input"
+                            && matches!(input_type, "hidden" | "submit" | "button" | "reset");
+                        if !exempt {
+                            let id_matched = attrs
+                                .get("id")
+                                .is_some_and(|id| labels.static_for_ids.contains(*id));
+                            let ref_matched = dyn_attrs
+                                .get("ref")
+                                .and_then(|e| expr_ref_key_ast(e))
+                                .is_some_and(|k| labels.dynamic_for_refs.contains(&k));
+                            let aria_labeled = attrs
+                                .get("aria-label")
+                                .is_some_and(|v| !v.trim().is_empty())
+                                || dyn_attrs.contains_key("aria-label")
+                                || attrs.contains_key("aria-labelledby")
+                                || dyn_attrs.contains_key("aria-labelledby")
+                                || attrs.get("title").is_some_and(|v| !v.trim().is_empty());
+                            if !(in_label || id_matched || ref_matched || aria_labeled) {
+                                self.emit(
+                                    "A11Y_CONTROL_LABEL",
+                                    &["1.3.1", "3.3.2", "4.1.2"],
+                                    format!("<{tag}> form control has no associated <label>, aria-label, or aria-labelledby"),
+                                    "Insert a <label for=\"...\"> element, wrap the control in <label>, or add aria-label=\"...\".",
+                                    *span,
+                                    actor,
+                                    branch,
+                                );
+                            }
+                        }
+                    }
+
+                    if matches!(tag.as_str(), "button" | "a") {
+                        let (has_name, name_text, is_dyn) =
+                            ast_accessible_name(&attrs, &dyn_attrs, children);
+                        if !has_name {
+                            self.emit(
+                                "A11Y_INTERACTIVE_NAME",
+                                &["2.4.4", "4.1.2"],
+                                format!("<{tag}> has no accessible name (empty text and no aria-label/aria-labelledby)"),
+                                format!("Add visible text content or aria-label=\"...\" on <{tag}>."),
+                                *span,
+                                actor,
+                                branch,
+                            );
+                        } else if tag == "a" {
+                            self.review.link_labels.push(HumanReviewItem {
+                                actor: actor.to_owned(),
+                                branch: branch.to_owned(),
+                                tag: "a".into(),
+                                text: name_text,
+                                dynamic: is_dyn,
+                                wcag_sc: vec!["2.4.4".into()],
+                            });
+                        }
+                    }
+
+                    if tag == "table"
+                        && !matches!(attrs.get("role").copied(), Some("presentation" | "none"))
+                    {
+                        let mut th_spans = Vec::new();
+                        collect_ast_table_headers(children, &mut th_spans);
+                        if th_spans.is_empty() {
+                            self.emit(
+                                "A11Y_TABLE_HEADER",
+                                &["1.3.1"],
+                                "data <table> has no <th> header cells",
+                                "Add <thead> with <th scope=\"col\"> (or <th scope=\"row\">) headers.",
+                                *span,
+                                actor,
+                                branch,
+                            );
+                        } else {
+                            for (th_span, scope) in th_spans {
+                                let valid_scope = matches!(
+                                    scope.as_deref(),
+                                    Some("col" | "row" | "colgroup" | "rowgroup")
+                                );
+                                if !valid_scope {
+                                    self.emit(
+                                        "A11Y_TABLE_HEADER",
+                                        &["1.3.1"],
+                                        "<th> header cell is missing a valid `scope` attribute (col, row, colgroup, rowgroup)",
+                                        "Add scope=\"col\" or scope=\"row\" to <th>.",
+                                        th_span,
+                                        actor,
+                                        branch,
+                                    );
+                                }
+                            }
+                        }
+                    }
+
+                    if let Some(level) = wodget_dom_vocab::heading_level(tag) {
+                        self.check_heading_level(level, *last_heading, *span, actor, branch);
+                        *last_heading = Some(level);
+                        let (_, text, is_dyn) = ast_accessible_name(&attrs, &dyn_attrs, children);
+                        self.review.headings.push(HumanReviewHeading {
+                            actor: actor.to_owned(),
+                            branch: branch.to_owned(),
+                            level,
+                            text,
+                            dynamic: is_dyn,
+                        });
+                    }
+
+                    if has_click && !wodget_dom_vocab::is_interactive_html_tag(tag) {
+                        let role = attrs.get("role").copied();
+                        let composite_managed = matches!(
+                            role,
+                            Some(
+                                "option"
+                                    | "treeitem"
+                                    | "menuitem"
+                                    | "menuitemcheckbox"
+                                    | "menuitemradio"
+                                    | "tab"
+                                    | "gridcell"
+                            )
+                        );
+                        let keyboard_accessible_role = matches!(
+                            role,
+                            Some("button" | "link" | "checkbox" | "radio" | "switch" | "row")
+                        ) && (has_keydown
+                            || attrs.contains_key("tabindex")
+                            || dyn_attrs.contains_key("tabindex"));
+                        if !composite_managed && !keyboard_accessible_role {
+                            self.emit(
+                                "A11Y_CLICKABLE_NON_INTERACTIVE",
+                                &["2.1.1", "4.1.2"],
+                                format!("non-interactive <{tag}> handles on:click without native button/link semantics"),
+                                format!("Convert <{tag}> to <button type=\"button\"> or <a>, or use an accessible primitive."),
+                                *span,
+                                actor,
+                                branch,
+                            );
+                        }
+                    }
+
+                    self.walk_ast_nodes(
+                        children,
+                        actor,
+                        branch,
+                        labels,
+                        in_label || tag == "label",
+                        has_main,
+                        last_heading,
+                    );
+                }
+                ast::Node::If { yes, no, .. } => {
+                    let mut yes_heading = *last_heading;
+                    let mut no_heading = *last_heading;
+                    let yes_branch = format!("{branch}/if:then");
+                    let no_branch = format!("{branch}/if:else");
+                    self.walk_ast_nodes(
+                        yes,
+                        actor,
+                        &yes_branch,
+                        labels,
+                        in_label,
+                        has_main,
+                        &mut yes_heading,
+                    );
+                    self.walk_ast_nodes(
+                        no,
+                        actor,
+                        &no_branch,
+                        labels,
+                        in_label,
+                        has_main,
+                        &mut no_heading,
+                    );
+                    *last_heading = match (yes_heading, no_heading) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (Some(a), None) | (None, Some(a)) => Some(a),
+                        (None, None) => None,
+                    };
+                }
+                ast::Node::Each { children, .. } | ast::Node::Outlet { children, .. } => {
+                    self.walk_ast_nodes(
+                        children,
+                        actor,
+                        branch,
+                        labels,
+                        in_label,
+                        has_main,
+                        last_heading,
+                    );
+                }
+                ast::Node::Text { .. } => {}
+            }
+        }
+    }
+
+    fn check_aria_and_tabindex_static(
+        &mut self,
+        tag: &str,
+        attrs: &BTreeMap<&str, &str>,
+        span: Span,
+        actor: &str,
+        branch: &str,
+    ) {
+        // Rule 8: A11Y_POSITIVE_TABINDEX
+        if let Some(&tab) = attrs.get("tabindex")
+            && tab.trim().parse::<i32>().is_ok_and(|n| n > 0)
+        {
+            self.emit(
+                "A11Y_POSITIVE_TABINDEX",
+                &["2.4.3"],
+                format!("positive tabindex=\"{tab}\" on <{tag}> disrupts natural focus order"),
+                "Change tabindex to \"0\" or \"-1\", or remove it.",
+                span,
+                actor,
+                branch,
+            );
+        }
+
+        // Rule 9: A11Y_ARIA_VOCAB (direct validation against crates/wodget-dom-vocab)
+        let input_type = attrs.get("type").copied();
+        if let Some(&role) = attrs.get("role") {
+            if !wodget_dom_vocab::is_valid_aria_role(role) {
+                self.emit(
+                    "A11Y_ARIA_VOCAB",
+                    &["4.1.2"],
+                    format!("invalid ARIA role=\"{role}\" on <{tag}> (not in wodget-dom-vocab)"),
+                    "Use a valid ARIA role from wodget-dom-vocab or remove the role attribute.",
+                    span,
+                    actor,
+                    branch,
+                );
+            } else if wodget_dom_vocab::role_conflicts_with_native_tag(tag, input_type, role) {
+                self.emit(
+                    "A11Y_ARIA_VOCAB",
+                    &["4.1.2"],
+                    format!("role=\"{role}\" conflicts with native <{tag}> semantics"),
+                    format!(
+                        "Remove conflicting role=\"{role}\" or use a matching native HTML element."
+                    ),
+                    span,
+                    actor,
+                    branch,
+                );
+            }
+        }
+        for (&name, &val) in attrs {
+            if !name.starts_with("aria-") {
+                continue;
+            }
+            if !wodget_dom_vocab::is_allowed_aria_attr(name) {
+                self.emit(
+                    "A11Y_ARIA_VOCAB",
+                    &["4.1.2"],
+                    format!("unknown ARIA attribute `{name}` on <{tag}> (not in wodget-dom-vocab)"),
+                    "Remove the invalid ARIA attribute or fix its spelling.",
+                    span,
+                    actor,
+                    branch,
+                );
+            } else if !wodget_dom_vocab::aria_attr_accepts_value(name, val) {
+                self.emit(
+                    "A11Y_ARIA_VOCAB",
+                    &["4.1.2"],
+                    format!("invalid value `{val}` for `{name}` on <{tag}>"),
+                    format!("Set `{name}` to a valid ARIA value per wodget-dom-vocab."),
+                    span,
+                    actor,
+                    branch,
+                );
+            }
+        }
+    }
+
+    fn check_heading_level(
+        &mut self,
+        level: u8,
+        prev: Option<u8>,
+        span: Span,
+        actor: &str,
+        branch: &str,
+    ) {
+        if let Some(prev_level) = prev
+            && level > prev_level + 1
+        {
+            let expected = prev_level + 1;
+            self.emit(
+                "A11Y_HEADING_ORDER",
+                &["1.3.1"],
+                format!("heading <h{level}> skips heading level(s) after <h{prev_level}>"),
+                format!("Change <h{level}> to <h{expected}> so heading levels do not skip."),
+                span,
+                actor,
+                branch,
+            );
+        }
+    }
+
+    fn check_page_metadata(&mut self, program: &ast::Program, locale: &str, has_main: bool) {
+        if program.title.trim().is_empty() {
+            self.emit(
+                "A11Y_PAGE_METADATA",
+                &["2.4.1", "2.4.2", "3.1.1"],
+                "application is missing a non-empty page title",
+                "Provide a descriptive title string in `app \"My Title\" { ... }`.",
+                program.span,
+                "app",
+                "metadata",
+            );
+        }
+        if locale.trim().is_empty() {
+            self.emit(
+                "A11Y_PAGE_METADATA",
+                &["2.4.1", "2.4.2", "3.1.1"],
+                "document language (<html lang>) is empty",
+                "Set a valid BCP-47 locale (e.g. \"en-US\") in the application policy.",
+                program.span,
+                "app",
+                "metadata",
+            );
+        }
+        // When `layout_nodes` is empty, the compiler's own HTML envelope emits
+        // `<main id="app">`. When a custom static layout shell is authored,
+        // require an explicit `<main>` landmark in the layout or views.
+        if !program.layout_nodes.is_empty() && !has_main {
+            self.emit(
+                "A11Y_PAGE_METADATA",
+                &["2.4.1", "2.4.2", "3.1.1"],
+                "custom layout shell is missing a <main> landmark",
+                "Wrap the primary content region in a <main> element.",
+                program.span,
+                "layout",
+                "metadata",
+            );
+        }
+    }
+
+    fn check_token_contrast(&mut self, program: &ast::Program) {
+        if program.tokens.is_empty() {
+            return;
+        }
+        let themes = tokens::resolve_themes(&program.tokens);
+        let mut theme_list: Vec<(&str, &BTreeMap<String, RgbColor>, &BTreeMap<String, Span>)> =
+            vec![("light", &themes.light_colors, &themes.light_spans)];
+        if themes.has_dark {
+            theme_list.push(("dark", &themes.dark_colors, &themes.dark_spans));
+        }
+
+        // 1. Semantic token pairs in each color scheme (`--text` on `--bg`/`--surface`,
+        // `--border` on `--bg`/`--surface`, `--accent` on `--bg`).
+        let semantic_pairs: &[(&str, &str, f64, &str)] = &[
+            ("--text", "--bg", 4.5, "normal text (1.4.3)"),
+            ("--text", "--surface", 4.5, "normal text (1.4.3)"),
+            ("--text-muted", "--bg", 4.5, "normal text (1.4.3)"),
+            ("--text-muted", "--surface", 4.5, "normal text (1.4.3)"),
+            ("--muted", "--bg", 4.5, "normal text (1.4.3)"),
+            ("--muted", "--surface", 4.5, "normal text (1.4.3)"),
+            ("--border", "--bg", 3.0, "UI border (1.4.11)"),
+            ("--border", "--surface", 3.0, "UI border (1.4.11)"),
+            ("--accent", "--bg", 3.0, "UI accent (1.4.11)"),
+            ("--accent-text", "--accent", 4.5, "accent text (1.4.3)"),
+        ];
+
+        for (scheme_name, colors, spans) in &theme_list {
+            for &(fg_name, bg_name, min_ratio, kind) in semantic_pairs {
+                if let (Some(&fg), Some(&bg)) = (colors.get(fg_name), colors.get(bg_name)) {
+                    let ratio = tokens::contrast_ratio(fg, bg);
+                    if ratio + 1e-9 < min_ratio {
+                        let span = spans
+                            .get(fg_name)
+                            .or_else(|| themes.light_spans.get(fg_name))
+                            .copied()
+                            .unwrap_or(program.span);
+                        let hint = suggest_contrast_fix(fg_name, bg, min_ratio, colors);
+                        self.emit(
+                            "A11Y_TOKEN_CONTRAST",
+                            &["1.4.3", "1.4.11"],
+                            format!(
+                                "{scheme_name} theme token `{fg_name}` ({}) on `{bg_name}` ({}) has contrast {ratio:.2}:1, below {min_ratio:.1}:1 for {kind}",
+                                tokens::format_hex(fg),
+                                tokens::format_hex(bg),
+                            ),
+                            hint,
+                            span,
+                            "tokens",
+                            scheme_name,
+                        );
+                    }
+                }
+            }
+
+            // 2. Explicit CSS rules combining foreground `color` (or `border-color`/`border`)
+            //    and `background`/`background-color` that resolve statically via tokens.
+            for style in &program.styles {
+                if style.keyframes.is_some() || style.parameter.is_some() {
+                    continue;
+                }
+                let bg_val = style
+                    .properties
+                    .iter()
+                    .rev()
+                    .find(|(k, _)| matches!(k.as_str(), "background-color" | "background"))
+                    .map(|(_, v)| v.as_str());
+                let fg_val = style
+                    .properties
+                    .iter()
+                    .rev()
+                    .find(|(k, _)| k == "color")
+                    .map(|(_, v)| v.as_str());
+                let border_val = style
+                    .properties
+                    .iter()
+                    .rev()
+                    .find(|(k, _)| matches!(k.as_str(), "border-color" | "border"))
+                    .map(|(_, v)| v.as_str());
+
+                let resolved_bg = bg_val.and_then(|v| resolve_css_color(v, colors));
+                let uses_token = |v: Option<&str>| v.is_some_and(|s| s.contains("var(--"));
+
+                if let (Some(fg_raw), Some(bg_color)) = (fg_val, resolved_bg)
+                    && (uses_token(fg_val) || uses_token(bg_val))
+                    && let Some(fg_color) = resolve_css_color(fg_raw, colors)
+                {
+                    let large = is_large_text_rule(&style.properties);
+                    let min_ratio = if large { 3.0 } else { 4.5 };
+                    let ratio = tokens::contrast_ratio(fg_color, bg_color);
+                    if ratio + 1e-9 < min_ratio {
+                        let hint = suggest_contrast_fix(fg_raw, bg_color, min_ratio, colors);
+                        self.emit(
+                            "A11Y_TOKEN_CONTRAST",
+                            &["1.4.3", "1.4.11"],
+                            format!(
+                                "{scheme_name} theme selector `{}` text ({}) on background ({}) has contrast {ratio:.2}:1, below {min_ratio:.1}:1",
+                                style.selector,
+                                tokens::format_hex(fg_color),
+                                tokens::format_hex(bg_color),
+                            ),
+                            hint,
+                            style.span,
+                            "style",
+                            scheme_name,
+                        );
+                    }
+                }
+
+                if let (Some(b_raw), Some(bg_color)) = (border_val, resolved_bg)
+                    && (uses_token(border_val) || uses_token(bg_val))
+                    && let Some(b_color) = resolve_border_color(b_raw, colors)
+                {
+                    let ratio = tokens::contrast_ratio(b_color, bg_color);
+                    if ratio + 1e-9 < 3.0 {
+                        let hint = suggest_contrast_fix(b_raw, bg_color, 3.0, colors);
+                        self.emit(
+                            "A11Y_TOKEN_CONTRAST",
+                            &["1.4.3", "1.4.11"],
+                            format!(
+                                "{scheme_name} theme selector `{}` border ({}) on background ({}) has contrast {ratio:.2}:1, below 3.0:1 (1.4.11)",
+                                style.selector,
+                                tokens::format_hex(b_color),
+                                tokens::format_hex(bg_color),
+                            ),
+                            hint,
+                            style.span,
+                            "style",
+                            scheme_name,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn record_review_signals_ir(
+        &mut self,
+        tag: &str,
+        attrs: &BTreeMap<&str, &str>,
+        dynamic: &BTreeMap<String, ir::Expr>,
+        children: &[ir::Node],
+        actor: &str,
+        branch: &str,
+    ) {
+        let role = attrs.get("role").copied();
+        let is_live = attrs.get("aria-live").is_some_and(|v| *v != "off")
+            || matches!(role, Some("alert" | "status" | "log"))
+            || attrs.contains_key("aria-errormessage")
+            || dynamic.contains_key("aria-errormessage")
+            || attrs.get("aria-invalid") == Some(&"true");
+        if is_live {
+            let (_, text, is_dyn) = ir_accessible_name(attrs, dynamic, children);
+            self.review.error_copy.push(HumanReviewItem {
+                actor: actor.to_owned(),
+                branch: branch.to_owned(),
+                tag: tag.to_owned(),
+                text,
+                dynamic: is_dyn,
+                wcag_sc: vec!["3.3.1".into(), "3.3.3".into(), "4.1.3".into()],
+            });
+        }
+
+        let composite_role = if tag == "dialog" {
+            Some(role.unwrap_or("dialog"))
+        } else if tag == "details" {
+            Some("disclosure")
+        } else if matches!(
+            role,
+            Some(
+                "dialog"
+                    | "alertdialog"
+                    | "tablist"
+                    | "menu"
+                    | "menubar"
+                    | "combobox"
+                    | "listbox"
+                    | "tree"
+                    | "grid"
+            )
+        ) {
+            role
+        } else {
+            None
+        };
+        if let Some(widget_role) = composite_role {
+            let label = attrs
+                .get("aria-label")
+                .copied()
+                .or_else(|| attrs.get("aria-labelledby").copied())
+                .unwrap_or_else(|| {
+                    if dynamic.contains_key("aria-label") || dynamic.contains_key("aria-labelledby")
+                    {
+                        "{dynamic}"
+                    } else {
+                        "(unlabeled)"
+                    }
+                });
+            self.review.composite_widgets.push(HumanReviewWidget {
+                actor: actor.to_owned(),
+                branch: branch.to_owned(),
+                tag: tag.to_owned(),
+                role: widget_role.to_owned(),
+                label: label.to_owned(),
+            });
+        }
+    }
+
+    fn finish(self, program: &ast::Program, locale: &str) -> (Vec<Diagnostic>, WcagLedger) {
+        let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+        for f in &self.findings {
+            *counts.entry(f.code.as_str()).or_insert(0) += 1;
+        }
+        let rules = ALL_RULES
+            .iter()
+            .map(|spec| {
+                let violations = counts.get(spec.code).copied().unwrap_or(0);
+                Tier1RuleSummary {
+                    code: spec.code.to_owned(),
+                    wcag_sc: spec.wcag_sc.iter().map(|s| (*s).to_owned()).collect(),
+                    level: spec.level.to_owned(),
+                    status: if violations == 0 { "pass" } else { "fail" }.to_owned(),
+                    violations,
+                }
+            })
+            .collect();
+        let violation_count = self.findings.len();
+        let ledger = WcagLedger {
+            schema_version: 1,
+            standard: "WCAG 2.2 AA".into(),
+            app_title: program.title.clone(),
+            locale: locale.to_owned(),
+            require_wcag_aa: self.require_wcag_aa,
+            tier1_static: Tier1StaticReport {
+                passed: violation_count == 0,
+                violation_count,
+                rules,
+                diagnostics: self.findings,
+            },
+            tier2_browser: Tier2BrowserReport::not_run(),
+            tier3_human_review: self.review,
+        };
+        (self.diagnostics, ledger)
+    }
+}
+
+fn is_decorative_static(attrs: &BTreeMap<&str, &str>) -> bool {
+    attrs.get("aria-hidden").copied() == Some("true")
+        || matches!(attrs.get("role").copied(), Some("presentation" | "none"))
+}
+
+fn collect_layout_text(nodes: &[LayoutNode]) -> String {
+    let mut out = String::new();
+    for node in nodes {
+        match node {
+            LayoutNode::Text { value, .. } => out.push_str(value),
+            LayoutNode::Element { children, .. } => out.push_str(&collect_layout_text(children)),
+            LayoutNode::ActorSlot { .. } => {}
+        }
+    }
+    out.trim().to_owned()
+}
+
+fn ir_has_title_child(nodes: &[ir::Node]) -> bool {
+    nodes
+        .iter()
+        .any(|n| matches!(n, ir::Node::Element { tag, .. } if tag == "title"))
+}
+
+fn ast_has_title_child(nodes: &[ast::Node]) -> bool {
+    nodes
+        .iter()
+        .any(|n| matches!(n, ast::Node::Element { tag, .. } if tag == "title"))
+}
+
+fn ir_accessible_name(
+    attrs: &BTreeMap<&str, &str>,
+    dynamic: &BTreeMap<String, ir::Expr>,
+    children: &[ir::Node],
+) -> (bool, String, bool) {
+    if let Some(&label) = attrs.get("aria-label")
+        && !label.trim().is_empty()
+    {
+        return (true, label.trim().to_owned(), false);
+    }
+    if dynamic.contains_key("aria-label") {
+        return (true, "{dynamic aria-label}".into(), true);
+    }
+    if attrs.contains_key("aria-labelledby") || dynamic.contains_key("aria-labelledby") {
+        return (true, "{aria-labelledby}".into(), true);
+    }
+    if let Some(&title) = attrs.get("title")
+        && !title.trim().is_empty()
+    {
+        return (true, title.trim().to_owned(), false);
+    }
+    let mut text = String::new();
+    let mut has_dynamic = false;
+    fn collect(nodes: &[ir::Node], text: &mut String, has_dynamic: &mut bool) {
+        for node in nodes {
+            match node {
+                ir::Node::Text { value } => match &value.kind {
+                    ir::ExprKind::Literal(Value::Text(s)) => {
+                        if !s.trim().is_empty() {
+                            if !text.is_empty() {
+                                text.push(' ');
+                            }
+                            text.push_str(s.trim());
+                        }
+                    }
+                    ir::ExprKind::Literal(Value::Number(n)) => {
+                        if !text.is_empty() {
+                            text.push(' ');
+                        }
+                        text.push_str(&n.to_string());
+                    }
+                    _ => {
+                        *has_dynamic = true;
+                    }
+                },
+                ir::Node::Element {
+                    tag,
+                    attributes,
+                    dynamic,
+                    children,
+                    ..
+                } => {
+                    if attributes.get("aria-hidden").map(String::as_str) == Some("true") {
+                        continue;
+                    }
+                    if tag == "img" {
+                        if let Some(alt) = attributes.get("alt")
+                            && !alt.trim().is_empty()
+                        {
+                            if !text.is_empty() {
+                                text.push(' ');
+                            }
+                            text.push_str(alt.trim());
+                        } else if dynamic.contains_key("alt") {
+                            *has_dynamic = true;
+                        }
+                    } else if let Some(lbl) = attributes.get("aria-label")
+                        && !lbl.trim().is_empty()
+                    {
+                        if !text.is_empty() {
+                            text.push(' ');
+                        }
+                        text.push_str(lbl.trim());
+                    } else if dynamic.contains_key("aria-label") {
+                        *has_dynamic = true;
+                    }
+                    collect(children, text, has_dynamic);
+                }
+                ir::Node::Slot { fallback, .. } => {
+                    *has_dynamic = true;
+                    collect(fallback, text, has_dynamic);
+                }
+                ir::Node::If { yes, no, .. } => {
+                    collect(yes, text, has_dynamic);
+                    collect(no, text, has_dynamic);
+                }
+                ir::Node::Each { children, .. }
+                | ir::Node::Scope { children, .. }
+                | ir::Node::Fragment { children, .. } => collect(children, text, has_dynamic),
+                ir::Node::Host { .. } => *has_dynamic = true,
+            }
+        }
+    }
+    collect(children, &mut text, &mut has_dynamic);
+    let has_name = !text.is_empty() || has_dynamic;
+    if text.is_empty() && has_dynamic {
+        text = "{dynamic}".into();
+    }
+    (has_name, text, has_dynamic)
+}
+
+fn ast_accessible_name(
+    attrs: &BTreeMap<&str, &str>,
+    dynamic: &BTreeMap<&str, &ast::Expr>,
+    children: &[ast::Node],
+) -> (bool, String, bool) {
+    if let Some(&label) = attrs.get("aria-label")
+        && !label.trim().is_empty()
+    {
+        return (true, label.trim().to_owned(), false);
+    }
+    if dynamic.contains_key("aria-label") {
+        return (true, "{dynamic aria-label}".into(), true);
+    }
+    if attrs.contains_key("aria-labelledby") || dynamic.contains_key("aria-labelledby") {
+        return (true, "{aria-labelledby}".into(), true);
+    }
+    if let Some(&title) = attrs.get("title")
+        && !title.trim().is_empty()
+    {
+        return (true, title.trim().to_owned(), false);
+    }
+    let mut text = String::new();
+    let mut has_dynamic = false;
+    fn collect(nodes: &[ast::Node], text: &mut String, has_dynamic: &mut bool) {
+        for node in nodes {
+            match node {
+                ast::Node::Text { value } => match &value.kind {
+                    ast::ExprKind::Literal(Value::Text(s)) => {
+                        if !s.trim().is_empty() {
+                            if !text.is_empty() {
+                                text.push(' ');
+                            }
+                            text.push_str(s.trim());
+                        }
+                    }
+                    ast::ExprKind::Literal(Value::Number(n)) => {
+                        if !text.is_empty() {
+                            text.push(' ');
+                        }
+                        text.push_str(&n.to_string());
+                    }
+                    _ => *has_dynamic = true,
+                },
+                ast::Node::Element {
+                    tag,
+                    attributes,
+                    children,
+                    ..
+                } => {
+                    if tag == "slot" {
+                        *has_dynamic = true;
+                        collect(children, text, has_dynamic);
+                        continue;
+                    }
+                    let hidden = attributes.iter().any(|a| {
+                        matches!(a, ast::Attribute::Static { name, value, .. } if name == "aria-hidden" && value == "true")
+                    });
+                    if hidden {
+                        continue;
+                    }
+                    for a in attributes {
+                        match a {
+                            ast::Attribute::Static { name, value, .. }
+                                if (tag == "img" && name == "alt" || name == "aria-label")
+                                    && !value.trim().is_empty() =>
+                            {
+                                if !text.is_empty() {
+                                    text.push(' ');
+                                }
+                                text.push_str(value.trim());
+                            }
+                            ast::Attribute::Dynamic { name, .. }
+                                if (tag == "img" && name == "alt") || name == "aria-label" =>
+                            {
+                                *has_dynamic = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                    collect(children, text, has_dynamic);
+                }
+                ast::Node::If { yes, no, .. } => {
+                    collect(yes, text, has_dynamic);
+                    collect(no, text, has_dynamic);
+                }
+                ast::Node::Each { children, .. } | ast::Node::Outlet { children, .. } => {
+                    collect(children, text, has_dynamic);
+                }
+            }
+        }
+    }
+    collect(children, &mut text, &mut has_dynamic);
+    let has_name = !text.is_empty() || has_dynamic;
+    if text.is_empty() && has_dynamic {
+        text = "{dynamic}".into();
+    }
+    (has_name, text, has_dynamic)
+}
+
+fn collect_ir_table_headers(nodes: &[ir::Node], out: &mut Vec<(Span, Option<String>)>) {
+    for node in nodes {
+        match node {
+            ir::Node::Element {
+                span,
+                tag,
+                attributes,
+                children,
+                ..
+            } => {
+                if tag == "table" {
+                    continue; // nested table checked on its own visit
+                }
+                if tag == "th" {
+                    out.push((*span, attributes.get("scope").cloned()));
+                }
+                collect_ir_table_headers(children, out);
+            }
+            ir::Node::If { yes, no, .. } => {
+                collect_ir_table_headers(yes, out);
+                collect_ir_table_headers(no, out);
+            }
+            ir::Node::Each { children, .. }
+            | ir::Node::Scope { children, .. }
+            | ir::Node::Fragment { children, .. } => collect_ir_table_headers(children, out),
+            ir::Node::Slot { fallback, .. } => collect_ir_table_headers(fallback, out),
+            ir::Node::Text { .. } | ir::Node::Host { .. } => {}
+        }
+    }
+}
+
+fn collect_ast_table_headers(nodes: &[ast::Node], out: &mut Vec<(Span, Option<String>)>) {
+    for node in nodes {
+        match node {
+            ast::Node::Element {
+                span,
+                tag,
+                attributes,
+                children,
+                ..
+            } => {
+                if tag == "table" {
+                    continue;
+                }
+                if tag == "th" {
+                    let scope = attributes.iter().find_map(|a| match a {
+                        ast::Attribute::Static { name, value, .. } if name == "scope" => {
+                            Some(value.clone())
+                        }
+                        _ => None,
+                    });
+                    out.push((*span, scope));
+                }
+                collect_ast_table_headers(children, out);
+            }
+            ast::Node::If { yes, no, .. } => {
+                collect_ast_table_headers(yes, out);
+                collect_ast_table_headers(no, out);
+            }
+            ast::Node::Each { children, .. } | ast::Node::Outlet { children, .. } => {
+                collect_ast_table_headers(children, out);
+            }
+            ast::Node::Text { .. } => {}
+        }
+    }
+}
+
+fn resolve_css_color(raw: &str, theme: &BTreeMap<String, RgbColor>) -> Option<RgbColor> {
+    let trimmed = raw.trim();
+    if let Some(inner) = trimmed
+        .strip_prefix("var(")
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        let (var_name, fallback) = match inner.split_once(',') {
+            Some((name, fb)) => (name.trim(), Some(fb.trim())),
+            None => (inner.trim(), None),
+        };
+        return theme
+            .get(var_name)
+            .copied()
+            .or_else(|| fallback.and_then(|fb| resolve_css_color(fb, theme)));
+    }
+    tokens::parse_static_color(trimmed)
+}
+
+fn resolve_border_color(raw: &str, theme: &BTreeMap<String, RgbColor>) -> Option<RgbColor> {
+    if let Some(c) = resolve_css_color(raw, theme) {
+        return Some(c);
+    }
+    // `border: 1px solid var(--border)` -> inspect last token
+    raw.split_whitespace()
+        .last()
+        .and_then(|tok| resolve_css_color(tok, theme))
+}
+
+fn is_large_text_rule(props: &[(String, String)]) -> bool {
+    let font_px = props
+        .iter()
+        .rev()
+        .find(|(k, _)| k == "font-size")
+        .and_then(|(_, v)| {
+            let v = v.trim();
+            if let Some(px) = v.strip_suffix("px") {
+                px.parse::<f64>().ok()
+            } else if let Some(rem) = v.strip_suffix("rem") {
+                rem.parse::<f64>().ok().map(|r| r * 16.0)
+            } else if let Some(pt) = v.strip_suffix("pt") {
+                pt.parse::<f64>().ok().map(|p| p * 4.0 / 3.0)
+            } else {
+                None
+            }
+        });
+    let bold = props
+        .iter()
+        .rev()
+        .find(|(k, _)| k == "font-weight")
+        .is_some_and(|(_, v)| {
+            let v = v.trim();
+            v == "bold" || v.parse::<u16>().is_ok_and(|w| w >= 700)
+        });
+    match font_px {
+        Some(px) if px >= 24.0 => true,
+        Some(px) if bold && px >= 18.66 => true,
+        _ => false,
+    }
+}
+
+fn suggest_contrast_fix(
+    fg_label: &str,
+    bg: RgbColor,
+    min_ratio: f64,
+    theme: &BTreeMap<String, RgbColor>,
+) -> String {
+    let best = theme
+        .iter()
+        .filter_map(|(name, &color)| {
+            let r = tokens::contrast_ratio(color, bg);
+            (r + 1e-9 >= min_ratio).then_some((name, color, r))
+        })
+        .min_by(|a, b| a.2.total_cmp(&b.2));
+    if let Some((name, color, ratio)) = best {
+        format!(
+            "Replace `{fg_label}` with compliant token `{name}` ({}, contrast {ratio:.2}:1 >= {min_ratio:.1}:1), or adjust lightness.",
+            tokens::format_hex(color)
+        )
+    } else if tokens::relative_luminance(bg) > 0.5 {
+        format!("Darken `{fg_label}` to achieve at least {min_ratio:.1}:1 contrast.")
+    } else {
+        format!("Lighten `{fg_label}` to achieve at least {min_ratio:.1}:1 contrast.")
+    }
+}
