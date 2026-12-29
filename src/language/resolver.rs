@@ -4287,6 +4287,909 @@ impl<'a> Resolver<'a> {
             computed_fields,
         }))
     }
+
+    /// Error-collecting derived field resolution. Detects cycles without aborting
+    /// and populates declared types in `derived_meta` so downstream references to
+    /// broken derived fields do not produce cascading diagnostics.
+    pub(crate) fn definitions_recovering(&mut self, diagnostics: &mut Vec<Diagnostic>) {
+        let indices: BTreeMap<_, _> = self
+            .actor
+            .derived
+            .iter()
+            .enumerate()
+            .map(|(i, d)| (d.name.as_str(), i))
+            .collect();
+        let edges: Vec<Vec<usize>> = self
+            .actor
+            .derived
+            .iter()
+            .map(|d| {
+                let mut names = BTreeSet::new();
+                super::components::names(&d.value, &mut names);
+                let mut deps: Vec<_> = names
+                    .iter()
+                    .filter_map(|name| indices.get(name.as_str()).copied())
+                    .collect();
+                deps.sort_unstable();
+                deps
+            })
+            .collect();
+        let mut marks = vec![0_u8; edges.len()];
+        let mut order = vec![];
+        let mut cycled = BTreeSet::new();
+        for root in 0..edges.len() {
+            if marks[root] == 2 {
+                continue;
+            }
+            let mut pending = vec![(root, false)];
+            while let Some((index, finish)) = pending.pop() {
+                if finish {
+                    marks[index] = 2;
+                    order.push(index);
+                    continue;
+                }
+                if marks[index] == 2 {
+                    continue;
+                }
+                if marks[index] == 1 {
+                    if cycled.insert(index) {
+                        push_resolver_diag(
+                            diagnostics,
+                            error(
+                                "DERIVE_CYCLE",
+                                "computed field cycle",
+                                self.actor.derived[index].value.span,
+                            ),
+                        );
+                    }
+                    continue;
+                }
+                marks[index] = 1;
+                pending.push((index, true));
+                for next in edges[index].iter().rev() {
+                    pending.push((*next, false));
+                }
+            }
+        }
+        // Pre-populate cycled definitions so referencing them does not cascade.
+        for &index in &cycled {
+            let def = &self.actor.derived[index];
+            self.derived_meta[index] = Some(DerivedMeta {
+                ty: def.ty.clone(),
+                use_dependencies: DepMap::new(),
+                use_computed_fields: NameSet::new(),
+                derived_depth: 0,
+                evaluation_depth: 1,
+            });
+        }
+        for index in order {
+            if cycled.contains(&index) || self.derived_meta[index].is_some() {
+                continue;
+            }
+            let def = &self.actor.derived[index];
+            let def_name = def.name.clone();
+            let def_ty = def.ty.clone();
+            let def_span = def.span;
+            let def_value = def.value.clone();
+            let mut value = self.expression_recovering(&def_value, Some(&def_ty), diagnostics);
+            if !is_error_type(&value.ty) && !crate::types::assignable(&value.ty, &def_ty) {
+                push_resolver_diag(
+                    diagnostics,
+                    error(
+                        "TYPE",
+                        format!(
+                            "derive {} declares {:?}, but its expression is {:?}",
+                            def_name, def_ty, value.ty
+                        ),
+                        value.span,
+                    ),
+                );
+            }
+            value.ty = def_ty.clone();
+            let mut use_computed_fields = value.computed_fields.clone();
+            use_computed_fields.insert(def_name.clone());
+            let mut use_dependencies = value.dependencies.clone();
+            for dep in use_dependencies.values_mut() {
+                dep.via.insert(def_name.clone());
+            }
+            self.derived_meta[index] = Some(DerivedMeta {
+                ty: def_ty,
+                use_dependencies,
+                use_computed_fields,
+                derived_depth: value.derived_depth,
+                evaluation_depth: value.evaluation_depth,
+            });
+            self.derived[index] = Some(Derived {
+                span: def_span,
+                name: def_name,
+                value,
+            });
+        }
+    }
+
+    /// Error-collecting expression resolver. Uses the `$error` sentinel type to
+    /// suppress cascading type/field diagnostics after an unresolved name or
+    /// mismatched subexpression while still checking independent sibling branches.
+    pub(crate) fn expression_recovering(
+        &mut self,
+        source: &ast::Expr,
+        expected: Option<&ast::Type>,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) -> Expr {
+        if let Ok(value) = self.expression_context(source, 0, expected) {
+            return value;
+        }
+        self.resolve_expr_recovering(source, 0, expected, diagnostics)
+    }
+
+    fn resolve_expr_recovering(
+        &mut self,
+        source: &ast::Expr,
+        depth: usize,
+        context: Option<&ast::Type>,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) -> Expr {
+        use ast::{BinaryOp as B, ExprKind as A, Type, UnaryOp as U};
+        let span = source.span;
+        if depth > crate::limits::resolution_depth() {
+            push_resolver_diag(diagnostics, resolution_depth_error(span));
+            return error_expr(span);
+        }
+        match &source.kind {
+            A::Literal(_) | A::Name(_) | A::Data(_, _) => {
+                match self.expression_context(source, depth, context) {
+                    Ok(value) => value,
+                    Err(err) => {
+                        push_resolver_diag(diagnostics, err);
+                        error_expr(span)
+                    }
+                }
+            }
+            A::Field(base, name) => {
+                if let A::Name(root) = &base.kind
+                    && (self.actor.resources.iter().any(|r| &r.name == root)
+                        || self.actor.actions.iter().any(|a| &a.name == root)
+                        || self.program.data.iter().any(|d| &d.name == root))
+                {
+                    return match self.expression_context(source, depth, context) {
+                        Ok(value) => value,
+                        Err(err) => {
+                            push_resolver_diag(diagnostics, err);
+                            error_expr(span)
+                        }
+                    };
+                }
+                let rb = self.resolve_expr_recovering(base, depth + 1, None, diagnostics);
+                if is_error_type(&rb.ty) {
+                    return error_expr(span);
+                }
+                match crate::types::field(self.program, &rb.ty, name) {
+                    Ok(ty) => Expr {
+                        origins: vec![],
+                        kind: ExprKind::Field(Box::new(rb.clone()), name.clone()),
+                        ty,
+                        span,
+                        dependencies: rb.dependencies,
+                        derived_depth: rb.derived_depth,
+                        evaluation_depth: rb.evaluation_depth + 1,
+                        computed_fields: rb.computed_fields,
+                    },
+                    Err(err) => {
+                        push_resolver_diag(diagnostics, err.with_fallback_span(span));
+                        error_expr(span)
+                    }
+                }
+            }
+            A::Length(inner) | A::Unary(_, inner) => {
+                let ri = self.resolve_expr_recovering(inner, depth + 1, None, diagnostics);
+                if is_error_type(&ri.ty) {
+                    return error_expr(span);
+                }
+                let (expected, result) = match &source.kind {
+                    A::Length(_) => (Type::Text, Type::Number),
+                    A::Unary(U::Not, _) => (Type::Bool, Type::Bool),
+                    _ => (Type::Number, Type::Number),
+                };
+                if ri.ty != expected
+                    && !(matches!(&source.kind, A::Length(_))
+                        && (matches!(ri.ty, Type::List(_))
+                            || crate::values::text_type(self.program, &ri.ty)))
+                {
+                    push_resolver_diag(
+                        diagnostics,
+                        error(
+                            "TYPE",
+                            format!("operator expects {expected:?}, got {:?}", ri.ty),
+                            span,
+                        ),
+                    );
+                    return error_expr(span);
+                }
+                let kind = match &source.kind {
+                    A::Length(_) => ExprKind::Length(Box::new(ri.clone())),
+                    A::Unary(op, _) => ExprKind::Unary(*op, Box::new(ri.clone())),
+                    _ => unreachable!(),
+                };
+                Expr {
+                    origins: vec![],
+                    kind,
+                    ty: result,
+                    span,
+                    dependencies: ri.dependencies,
+                    derived_depth: ri.derived_depth,
+                    evaluation_depth: ri.evaluation_depth + 1,
+                    computed_fields: ri.computed_fields,
+                }
+            }
+            A::Binary(op, left, right) => {
+                let rl = self.resolve_expr_recovering(left, depth + 1, None, diagnostics);
+                let rr = self.resolve_expr_recovering(right, depth + 1, None, diagnostics);
+                if is_error_type(&rl.ty) || is_error_type(&rr.ty) {
+                    return error_expr(span);
+                }
+                let result = match op {
+                    B::Add if rl.ty == rr.ty && matches!(rl.ty, Type::Text | Type::Number) => {
+                        rl.ty.clone()
+                    }
+                    B::Subtract | B::Multiply | B::Divide
+                        if rl.ty == Type::Number && rr.ty == Type::Number =>
+                    {
+                        Type::Number
+                    }
+                    B::Equal | B::NotEqual
+                        if (rl.ty == rr.ty
+                            && matches!(
+                                rl.ty,
+                                Type::Text | Type::Number | Type::Bool | Type::Null
+                            ))
+                            || (rl.ty == Type::Null && matches!(rr.ty, Type::Option(_)))
+                            || (rr.ty == Type::Null && matches!(rl.ty, Type::Option(_))) =>
+                    {
+                        Type::Bool
+                    }
+                    B::Less | B::LessEqual | B::Greater | B::GreaterEqual
+                        if rl.ty == Type::Number && rr.ty == Type::Number =>
+                    {
+                        Type::Bool
+                    }
+                    B::And | B::Or if rl.ty == Type::Bool && rr.ty == Type::Bool => Type::Bool,
+                    _ => {
+                        push_resolver_diag(
+                            diagnostics,
+                            error(
+                                "TYPE",
+                                format!("{op:?} cannot combine {:?} and {:?}", rl.ty, rr.ty),
+                                span,
+                            ),
+                        );
+                        return error_expr(span);
+                    }
+                };
+                Expr {
+                    origins: vec![],
+                    kind: ExprKind::Binary(*op, Box::new(rl), Box::new(rr)),
+                    ty: result,
+                    span,
+                    dependencies: DepMap::new(),
+                    derived_depth: 0,
+                    evaluation_depth: 1,
+                    computed_fields: NameSet::new(),
+                }
+            }
+            A::If(cond, yes, no) => {
+                let rc =
+                    self.resolve_expr_recovering(cond, depth + 1, Some(&Type::Bool), diagnostics);
+                let ry = self.resolve_expr_recovering(yes, depth + 1, context, diagnostics);
+                let rn = self.resolve_expr_recovering(no, depth + 1, context, diagnostics);
+                if !is_error_type(&rc.ty) && rc.ty != Type::Bool {
+                    push_resolver_diag(
+                        diagnostics,
+                        error("TYPE", "if condition must be bool", cond.span),
+                    );
+                }
+                if is_error_type(&ry.ty) && is_error_type(&rn.ty) {
+                    return error_expr(span);
+                }
+                if is_error_type(&ry.ty) {
+                    return rn;
+                }
+                if is_error_type(&rn.ty) {
+                    return ry;
+                }
+                let ty = if context == Some(&Type::Anchor)
+                    && crate::types::assignable(&ry.ty, &Type::Anchor)
+                    && crate::types::assignable(&rn.ty, &Type::Anchor)
+                {
+                    Type::Anchor
+                } else if crate::types::assignable(&ry.ty, &rn.ty) {
+                    rn.ty.clone()
+                } else if crate::types::assignable(&rn.ty, &ry.ty) {
+                    ry.ty.clone()
+                } else if ry.ty == Type::Null {
+                    Type::Option(Box::new(rn.ty.clone()))
+                } else if rn.ty == Type::Null {
+                    Type::Option(Box::new(ry.ty.clone()))
+                } else {
+                    push_resolver_diag(
+                        diagnostics,
+                        error(
+                            "TYPE",
+                            format!("if branches differ: {:?} and {:?}", ry.ty, rn.ty),
+                            span,
+                        ),
+                    );
+                    return error_expr(span);
+                };
+                Expr {
+                    origins: vec![],
+                    kind: ExprKind::If(Box::new(rc), Box::new(ry), Box::new(rn)),
+                    ty,
+                    span,
+                    dependencies: DepMap::new(),
+                    derived_depth: 0,
+                    evaluation_depth: 1,
+                    computed_fields: NameSet::new(),
+                }
+            }
+            A::List(items) => {
+                let expected_item = match context {
+                    Some(Type::List(item)) => Some(item.as_ref()),
+                    _ => None,
+                };
+                let mut resolved = Vec::with_capacity(items.len());
+                let mut item_ty: Option<Type> = None;
+                for item in items {
+                    let v =
+                        self.resolve_expr_recovering(item, depth + 1, expected_item, diagnostics);
+                    if !is_error_type(&v.ty) {
+                        if let Some(first) = &item_ty {
+                            if &v.ty != first {
+                                push_resolver_diag(
+                                    diagnostics,
+                                    error("TYPE", "list items must have one type", v.span),
+                                );
+                            }
+                        } else {
+                            item_ty = Some(v.ty.clone());
+                        }
+                    }
+                    resolved.push(v);
+                }
+                Expr {
+                    origins: vec![],
+                    kind: ExprKind::List(resolved),
+                    ty: Type::List(Box::new(item_ty.unwrap_or(Type::Never))),
+                    span,
+                    dependencies: DepMap::new(),
+                    derived_depth: 0,
+                    evaluation_depth: 1,
+                    computed_fields: NameSet::new(),
+                }
+            }
+            A::Record(name, fields) | A::Patch(name, fields) => {
+                let patch = matches!(&source.kind, A::Patch(..));
+                let builtin = crate::language::builtins::record_for(self.program, name);
+                let Some(definition) = self
+                    .program
+                    .records
+                    .iter()
+                    .find(|r| &r.name == name)
+                    .or(builtin.as_ref())
+                else {
+                    push_resolver_diag(diagnostics, error("UNKNOWN_TYPE", name, span));
+                    for (_, value) in fields {
+                        let _ = self.resolve_expr_recovering(value, depth + 1, None, diagnostics);
+                    }
+                    return error_expr(span);
+                };
+                let mut seen = BTreeSet::new();
+                let mut out = Vec::new();
+                let mut had_field_err = false;
+                for (field_name, value) in fields {
+                    if !seen.insert(field_name.as_str()) {
+                        push_resolver_diag(
+                            diagnostics,
+                            error(
+                                "DUPLICATE",
+                                "duplicate record constructor field",
+                                value.span,
+                            ),
+                        );
+                        had_field_err = true;
+                        let _ = self.resolve_expr_recovering(value, depth + 1, None, diagnostics);
+                        continue;
+                    }
+                    let Some(expected) = definition.fields.iter().find(|f| &f.name == field_name)
+                    else {
+                        push_resolver_diag(
+                            diagnostics,
+                            error("UNKNOWN_FIELD", field_name, value.span),
+                        );
+                        had_field_err = true;
+                        let _ = self.resolve_expr_recovering(value, depth + 1, None, diagnostics);
+                        continue;
+                    };
+                    let resolved = self.resolve_expr_recovering(
+                        value,
+                        depth + 1,
+                        Some(&expected.ty),
+                        diagnostics,
+                    );
+                    if !is_error_type(&resolved.ty)
+                        && !crate::types::assignable(&resolved.ty, &expected.ty)
+                    {
+                        push_resolver_diag(
+                            diagnostics,
+                            error(
+                                "TYPE",
+                                format!("wrong type for field {field_name}"),
+                                resolved.span,
+                            ),
+                        );
+                    }
+                    out.push((field_name.clone(), resolved));
+                }
+                if !patch && !had_field_err && fields.len() != definition.fields.len() {
+                    push_resolver_diag(
+                        diagnostics,
+                        error(
+                            "TYPE",
+                            "record constructors must supply every field, including explicit nulls",
+                            span,
+                        ),
+                    );
+                }
+                if patch && !self.program.records.iter().any(|r| &r.name == name) {
+                    push_resolver_diag(
+                        diagnostics,
+                        error(
+                            "TYPE",
+                            "patch requires an editable application record",
+                            span,
+                        ),
+                    );
+                }
+                let ty = Type::Record(name.clone());
+                Expr {
+                    origins: vec![],
+                    kind: ExprKind::Record(out),
+                    ty: if patch { Type::Patch(Box::new(ty)) } else { ty },
+                    span,
+                    dependencies: DepMap::new(),
+                    derived_depth: 0,
+                    evaluation_depth: 1,
+                    computed_fields: NameSet::new(),
+                }
+            }
+            A::Call(name, args) => {
+                if let Some(function) = self.program.functions.iter().find(|f| &f.name == name) {
+                    let result_ty = function.result.clone();
+                    let params = function.parameters.clone();
+                    let body_span = function.body.span;
+                    let mut any_arg_err = false;
+                    let mut resolved = Vec::with_capacity(args.len());
+                    for (idx, arg) in args.iter().enumerate() {
+                        let expected = params.get(idx).map(|p| &p.ty);
+                        let v = self.resolve_expr_recovering(arg, depth + 1, expected, diagnostics);
+                        if is_error_type(&v.ty) {
+                            any_arg_err = true;
+                        } else if let Some(param) = params.get(idx)
+                            && !crate::types::assignable(&v.ty, &param.ty)
+                        {
+                            any_arg_err = true;
+                            push_resolver_diag(
+                                diagnostics,
+                                error("TYPE", "function argument type mismatch", v.span)
+                                    .related_span("function body defined here", body_span),
+                            );
+                        }
+                        resolved.push(v);
+                    }
+                    if args.len() != params.len() {
+                        push_resolver_diag(
+                            diagnostics,
+                            error("TYPE", "function arity mismatch", span)
+                                .related_span("function body defined here", body_span),
+                        );
+                    } else if !any_arg_err
+                        && let Err(err) = self.expression_context(source, depth, context)
+                    {
+                        push_resolver_diag(diagnostics, err);
+                    }
+                    return Expr {
+                        origins: vec![],
+                        kind: ExprKind::Call(name.clone(), resolved),
+                        ty: result_ty,
+                        span,
+                        dependencies: DepMap::new(),
+                        derived_depth: 0,
+                        evaluation_depth: 1,
+                        computed_fields: NameSet::new(),
+                    };
+                }
+                let mut any_arg_err = false;
+                for arg in args {
+                    let v = self.resolve_expr_recovering(arg, depth + 1, None, diagnostics);
+                    if is_error_type(&v.ty) {
+                        any_arg_err = true;
+                    }
+                }
+                if !any_arg_err {
+                    match self.expression_context(source, depth, context) {
+                        Ok(value) => value,
+                        Err(err) => {
+                            push_resolver_diag(diagnostics, err);
+                            error_expr(span)
+                        }
+                    }
+                } else {
+                    if !is_known_builtin_call(self.program, name) {
+                        push_resolver_diag(
+                            diagnostics,
+                            error(
+                                "TYPE",
+                                format!("unknown function or invalid arguments: {name}"),
+                                span,
+                            ),
+                        );
+                    }
+                    error_expr(span)
+                }
+            }
+            A::Match { value, arms } => {
+                let rv = self.resolve_expr_recovering(value, depth + 1, None, diagnostics);
+                let variants = if is_error_type(&rv.ty) {
+                    None
+                } else {
+                    super::builtins::variants(self.program, &rv.ty)
+                };
+                let mut any_err = is_error_type(&rv.ty);
+                for arm in arms {
+                    let payload_ty = variants.as_ref().and_then(|vs| {
+                        vs.iter()
+                            .find(|(n, _)| n == &arm.variant)
+                            .and_then(|(_, p)| p.clone())
+                    });
+                    let saved = arm.binding.as_ref().map(|b| {
+                        let ty = payload_ty.unwrap_or_else(error_type);
+                        let local = crate::actions::local(b, ty, format!("match:{b}"), arm.span);
+                        (b.clone(), self.locals.insert(b.clone(), local))
+                    });
+                    let body =
+                        self.resolve_expr_recovering(&arm.body, depth + 1, context, diagnostics);
+                    if is_error_type(&body.ty) {
+                        any_err = true;
+                    }
+                    if let Some((b, prev)) = saved {
+                        if let Some(prev) = prev {
+                            self.locals.insert(b, prev);
+                        } else {
+                            self.locals.remove(&b);
+                        }
+                    }
+                }
+                if !any_err {
+                    match self.expression_context(source, depth, context) {
+                        Ok(value) => value,
+                        Err(err) => {
+                            push_resolver_diag(diagnostics, err);
+                            error_expr(span)
+                        }
+                    }
+                } else {
+                    error_expr(span)
+                }
+            }
+            A::Transform {
+                items,
+                binding,
+                body,
+                ..
+            } => {
+                let ri = self.resolve_expr_recovering(items, depth + 1, None, diagnostics);
+                let item_ty = match &ri.ty {
+                    Type::List(inner) => (**inner).clone(),
+                    ty if is_error_type(ty) => error_type(),
+                    _ => {
+                        push_resolver_diag(
+                            diagnostics,
+                            error("TYPE", "collection operation requires a list", span),
+                        );
+                        error_type()
+                    }
+                };
+                let prev = self.locals.insert(
+                    binding.clone(),
+                    crate::actions::local(
+                        binding,
+                        item_ty.clone(),
+                        format!("lambda:{binding}"),
+                        span,
+                    ),
+                );
+                let rb = self.resolve_expr_recovering(body, depth + 1, None, diagnostics);
+                if let Some(prev) = prev {
+                    self.locals.insert(binding.clone(), prev);
+                } else {
+                    self.locals.remove(binding);
+                }
+                if !is_error_type(&ri.ty) && !is_error_type(&item_ty) && !is_error_type(&rb.ty) {
+                    match self.expression_context(source, depth, context) {
+                        Ok(value) => value,
+                        Err(err) => {
+                            push_resolver_diag(diagnostics, err);
+                            error_expr(span)
+                        }
+                    }
+                } else {
+                    error_expr(span)
+                }
+            }
+            A::PairTransform {
+                name,
+                items,
+                other,
+                first,
+                second,
+                body,
+            } => {
+                let ri = self.resolve_expr_recovering(items, depth + 1, None, diagnostics);
+                let ro = other
+                    .as_ref()
+                    .map(|o| self.resolve_expr_recovering(o, depth + 1, None, diagnostics));
+                let first_ty = match &ri.ty {
+                    Type::List(inner) => (**inner).clone(),
+                    _ => error_type(),
+                };
+                let second_ty = match (name.as_str(), ro.as_ref()) {
+                    ("map_indexed", None) => Type::Number,
+                    ("zip_with", Some(o)) => match &o.ty {
+                        Type::List(inner) => (**inner).clone(),
+                        _ => error_type(),
+                    },
+                    _ => error_type(),
+                };
+                let p1 = self.locals.insert(
+                    first.clone(),
+                    crate::actions::local(first, first_ty, format!("lambda:{first}"), span),
+                );
+                let p2 = self.locals.insert(
+                    second.clone(),
+                    crate::actions::local(second, second_ty, format!("lambda:{second}"), span),
+                );
+                let rb = self.resolve_expr_recovering(body, depth + 1, None, diagnostics);
+                if let Some(p2) = p2 {
+                    self.locals.insert(second.clone(), p2);
+                } else {
+                    self.locals.remove(second);
+                }
+                if let Some(p1) = p1 {
+                    self.locals.insert(first.clone(), p1);
+                } else {
+                    self.locals.remove(first);
+                }
+                let no_err = !is_error_type(&ri.ty)
+                    && ro.as_ref().is_none_or(|o| !is_error_type(&o.ty))
+                    && !is_error_type(&rb.ty);
+                if no_err {
+                    match self.expression_context(source, depth, context) {
+                        Ok(value) => value,
+                        Err(err) => {
+                            push_resolver_diag(diagnostics, err);
+                            error_expr(span)
+                        }
+                    }
+                } else {
+                    error_expr(span)
+                }
+            }
+            A::Fold {
+                items,
+                initial,
+                accumulator,
+                binding,
+                body,
+            } => {
+                let ri = self.resolve_expr_recovering(items, depth + 1, None, diagnostics);
+                let rinit = self.resolve_expr_recovering(initial, depth + 1, context, diagnostics);
+                let item_ty = match &ri.ty {
+                    Type::List(inner) => (**inner).clone(),
+                    _ => error_type(),
+                };
+                let p_acc = self.locals.insert(
+                    accumulator.clone(),
+                    crate::actions::local(
+                        accumulator,
+                        rinit.ty.clone(),
+                        format!("lambda:{accumulator}"),
+                        span,
+                    ),
+                );
+                let p_bind = self.locals.insert(
+                    binding.clone(),
+                    crate::actions::local(binding, item_ty, format!("lambda:{binding}"), span),
+                );
+                let rb =
+                    self.resolve_expr_recovering(body, depth + 1, Some(&rinit.ty), diagnostics);
+                if let Some(p) = p_bind {
+                    self.locals.insert(binding.clone(), p);
+                } else {
+                    self.locals.remove(binding);
+                }
+                if let Some(p) = p_acc {
+                    self.locals.insert(accumulator.clone(), p);
+                } else {
+                    self.locals.remove(accumulator);
+                }
+                if !is_error_type(&ri.ty) && !is_error_type(&rinit.ty) && !is_error_type(&rb.ty) {
+                    match self.expression_context(source, depth, context) {
+                        Ok(value) => value,
+                        Err(err) => {
+                            push_resolver_diag(diagnostics, err);
+                            error_expr(span)
+                        }
+                    }
+                } else {
+                    error_expr(span)
+                }
+            }
+            A::Variant { value, .. } => {
+                let mut child_err = false;
+                if let Some(v) = value {
+                    let rv = self.resolve_expr_recovering(v, depth + 1, None, diagnostics);
+                    child_err = is_error_type(&rv.ty);
+                }
+                if !child_err {
+                    match self.expression_context(source, depth, context) {
+                        Ok(value) => value,
+                        Err(err) => {
+                            push_resolver_diag(diagnostics, err);
+                            error_expr(span)
+                        }
+                    }
+                } else {
+                    error_expr(span)
+                }
+            }
+            A::AssociatedCall { arguments, .. } => {
+                let mut child_err = false;
+                for arg in arguments {
+                    let rv = self.resolve_expr_recovering(arg, depth + 1, None, diagnostics);
+                    if is_error_type(&rv.ty) {
+                        child_err = true;
+                    }
+                }
+                if !child_err {
+                    match self.expression_context(source, depth, context) {
+                        Ok(value) => value,
+                        Err(err) => {
+                            push_resolver_diag(diagnostics, err);
+                            error_expr(span)
+                        }
+                    }
+                } else {
+                    error_expr(span)
+                }
+            }
+            A::Index(base, key) => {
+                let rk = self.resolve_expr_recovering(key, depth + 1, None, diagnostics);
+                if is_error_type(&rk.ty) {
+                    return error_expr(span);
+                }
+                let _ = base;
+                match self.expression_context(source, depth, context) {
+                    Ok(value) => value,
+                    Err(err) => {
+                        push_resolver_diag(diagnostics, err);
+                        error_expr(span)
+                    }
+                }
+            }
+        }
+    }
+}
+
+const ERROR_SENTINEL_TYPE: &str = "$error";
+
+pub(crate) fn error_type() -> ast::Type {
+    ast::Type::Record(ERROR_SENTINEL_TYPE.into())
+}
+
+pub(crate) fn is_error_type(ty: &ast::Type) -> bool {
+    matches!(ty, ast::Type::Record(name) if name == ERROR_SENTINEL_TYPE)
+}
+
+pub(crate) fn error_expr(span: ast::Span) -> Expr {
+    Expr {
+        origins: vec![],
+        kind: ExprKind::Literal(ast::Value::Null),
+        ty: error_type(),
+        span,
+        dependencies: DepMap::new(),
+        derived_depth: 0,
+        evaluation_depth: 1,
+        computed_fields: NameSet::new(),
+    }
+}
+
+fn push_resolver_diag(diagnostics: &mut Vec<Diagnostic>, diagnostic: Diagnostic) {
+    if diagnostics.len() >= super::parser::MAX_RECOVERY_DIAGNOSTICS {
+        return;
+    }
+    if diagnostics.iter().any(|existing| {
+        existing.code == diagnostic.code
+            && existing.message == diagnostic.message
+            && existing.line == diagnostic.line
+            && existing.column == diagnostic.column
+            && existing.range == diagnostic.range
+    }) {
+        return;
+    }
+    diagnostics.push(diagnostic);
+}
+
+fn is_known_builtin_call(program: &ast::Program, name: &str) -> bool {
+    super::formatting::is_formatting_call(program, name)
+        || crate::forms::language::BUILTINS.contains(&name)
+        || crate::values::scalar(program, &ast::Type::Record(name.into())).is_some()
+        || matches!(
+            name,
+            "changes"
+                | "patch_empty"
+                | "number"
+                | "exact_number"
+                | "approx_number"
+                | "bool"
+                | "trunc"
+                | "to_fixed"
+                | "try_text"
+                | "epoch_ms"
+                | "date_parts"
+                | "format_radix"
+                | "code_point_at"
+                | "from_code_point"
+                | "decode_json"
+                | "checked_add"
+                | "compare"
+                | "trim"
+                | "lower_ascii"
+                | "upper_ascii"
+                | "join"
+                | "split"
+                | "substring"
+                | "take"
+                | "drop"
+                | "item_at"
+                | "chunk"
+                | "value_or"
+                | "reverse"
+                | "flatten"
+                | "append"
+                | "round"
+                | "abs"
+                | "floor"
+                | "ceil"
+                | "sqrt"
+                | "log"
+                | "log10"
+                | "exp"
+                | "sin"
+                | "cos"
+                | "tan"
+                | "min"
+                | "max"
+                | "pow"
+                | "atan2"
+                | "clamp"
+                | "pi"
+                | "has_value"
+                | "selection_anchor"
+                | "range_anchor"
+                | "key_anchor"
+                | "contains"
+                | "text"
+                | "length"
+        )
 }
 
 #[cfg(test)]

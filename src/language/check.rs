@@ -5151,3 +5151,2408 @@ fn validate_layout_and_slots(program: &Program) -> Result<(), Diagnostic> {
     }
     Ok(())
 }
+
+/// Partial type/symbol metadata retained even when recovering checking collects
+/// diagnostics, allowing IDE hover, symbols, and completion on broken programs.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct CheckedSymbols {
+    pub records: BTreeMap<String, BTreeMap<String, Type>>,
+    pub unions: BTreeMap<String, BTreeMap<String, Option<Type>>>,
+    pub data: BTreeMap<String, BTreeMap<String, Type>>,
+    pub operations: BTreeMap<String, (OperationKind, Type, Type)>,
+    pub capabilities: BTreeMap<String, (String, String)>,
+    pub functions: BTreeMap<String, (Vec<(String, Type)>, Type)>,
+    pub actors: BTreeMap<String, CheckedActorSymbols>,
+    pub components: BTreeMap<String, CheckedComponentSymbols>,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct CheckedActorSymbols {
+    pub state: BTreeMap<String, Type>,
+    pub derived: BTreeMap<String, Type>,
+    pub resources: BTreeMap<String, Type>,
+    pub actions: BTreeMap<String, Vec<(String, Type)>>,
+    pub reads: Vec<String>,
+    pub uses: Vec<String>,
+    pub surfaces: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct CheckedComponentSymbols {
+    pub props: BTreeMap<String, Type>,
+    pub events: BTreeMap<String, Type>,
+    pub state: BTreeMap<String, Type>,
+    pub actions: BTreeMap<String, Vec<(String, Type)>>,
+    pub slots: BTreeMap<String, Vec<(String, Type)>>,
+}
+
+/// Result of an error-collecting check pass.
+pub struct RecoveringCheckResult<'a> {
+    pub diagnostics: Vec<Diagnostic>,
+    pub warnings: Vec<Diagnostic>,
+    pub checked: Option<Checked<'a>>,
+    pub symbols: CheckedSymbols,
+}
+
+/// Error-collecting check mode for the default profile.
+pub fn check_recovering<'a>(program: &'a Program, policy: &'a Policy) -> RecoveringCheckResult<'a> {
+    check_profile_recovering(
+        program,
+        policy,
+        crate::backends::web::profile::Profile::default(),
+    )
+}
+
+/// Error-collecting check mode collecting independent semantic, type, policy,
+/// capability, and DOM admission errors in a single pass.
+pub fn check_profile_recovering<'a>(
+    program: &'a Program,
+    policy: &'a Policy,
+    profile: crate::web::profile::Profile,
+) -> RecoveringCheckResult<'a> {
+    let symbols = extract_checked_symbols(program);
+    match check_profile(program, policy, profile) {
+        Ok(checked) => {
+            let warnings = checked.warnings.clone();
+            RecoveringCheckResult {
+                diagnostics: Vec::new(),
+                warnings,
+                checked: Some(checked),
+                symbols,
+            }
+        }
+        Err(first_error) => {
+            let (raw_diags, raw_warnings) = collect_check_diagnostics(program, policy, profile);
+            let mut diagnostics = Vec::new();
+            for diag in raw_diags {
+                push_check_diag(
+                    &mut diagnostics,
+                    diag.with_fallback_span(program.span)
+                        .locate(&program.sources),
+                );
+            }
+            if diagnostics.is_empty() {
+                push_check_diag(&mut diagnostics, first_error);
+            }
+            let warnings = raw_warnings
+                .into_iter()
+                .map(|w| w.locate(&program.sources))
+                .collect();
+            RecoveringCheckResult {
+                diagnostics,
+                warnings,
+                checked: None,
+                symbols,
+            }
+        }
+    }
+}
+
+fn extract_checked_symbols(program: &Program) -> CheckedSymbols {
+    let mut symbols = CheckedSymbols::default();
+    for r in &program.records {
+        symbols.records.insert(
+            r.name.clone(),
+            r.fields
+                .iter()
+                .map(|f| (f.name.clone(), f.ty.clone()))
+                .collect(),
+        );
+    }
+    for u in &program.unions {
+        symbols.unions.insert(
+            u.name.clone(),
+            u.variants
+                .iter()
+                .map(|(n, ty)| (n.clone(), ty.clone()))
+                .collect(),
+        );
+    }
+    for d in &program.data {
+        symbols.data.insert(
+            d.name.clone(),
+            d.fields
+                .iter()
+                .map(|f| (f.name.clone(), f.ty.clone()))
+                .collect(),
+        );
+    }
+    for op in &program.operations {
+        symbols.operations.insert(
+            op.name.clone(),
+            (op.kind, op.input.clone(), op.output.clone()),
+        );
+    }
+    for cap in &program.capabilities {
+        symbols
+            .capabilities
+            .insert(cap.name.clone(), (cap.store.clone(), cap.field.clone()));
+    }
+    for f in &program.functions {
+        symbols.functions.insert(
+            f.name.clone(),
+            (
+                f.parameters
+                    .iter()
+                    .map(|p| (p.name.clone(), p.ty.clone()))
+                    .collect(),
+                f.result.clone(),
+            ),
+        );
+    }
+    for actor in &program.actors {
+        symbols.actors.insert(
+            actor.name.clone(),
+            CheckedActorSymbols {
+                state: actor
+                    .state
+                    .iter()
+                    .map(|s| (s.field.name.clone(), s.field.ty.clone()))
+                    .collect(),
+                derived: actor
+                    .derived
+                    .iter()
+                    .map(|d| (d.name.clone(), d.ty.clone()))
+                    .collect(),
+                resources: actor
+                    .resources
+                    .iter()
+                    .map(|r| (r.name.clone(), r.ty.clone()))
+                    .collect(),
+                actions: actor
+                    .actions
+                    .iter()
+                    .map(|a| {
+                        (
+                            a.name.clone(),
+                            a.parameters
+                                .iter()
+                                .map(|p| (p.name.clone(), p.ty.clone()))
+                                .collect(),
+                        )
+                    })
+                    .collect(),
+                reads: actor.reads.clone(),
+                uses: actor.uses.clone(),
+                surfaces: actor.surfaces.iter().map(|s| s.slot.clone()).collect(),
+            },
+        );
+    }
+    for comp in &program.components {
+        symbols.components.insert(
+            comp.name.clone(),
+            CheckedComponentSymbols {
+                props: comp
+                    .props
+                    .iter()
+                    .map(|p| (p.name.clone(), p.ty.clone()))
+                    .collect(),
+                events: comp
+                    .events
+                    .iter()
+                    .map(|p| (p.name.clone(), p.ty.clone()))
+                    .collect(),
+                state: comp
+                    .state
+                    .iter()
+                    .map(|s| (s.field.name.clone(), s.field.ty.clone()))
+                    .collect(),
+                actions: comp
+                    .actions
+                    .iter()
+                    .map(|a| {
+                        (
+                            a.name.clone(),
+                            a.parameters
+                                .iter()
+                                .map(|p| (p.name.clone(), p.ty.clone()))
+                                .collect(),
+                        )
+                    })
+                    .collect(),
+                slots: comp
+                    .slots
+                    .iter()
+                    .map(|s| {
+                        (
+                            s.name.clone(),
+                            s.parameters
+                                .iter()
+                                .map(|p| (p.name.clone(), p.ty.clone()))
+                                .collect(),
+                        )
+                    })
+                    .collect(),
+            },
+        );
+    }
+    symbols
+}
+
+fn push_check_diag(diagnostics: &mut Vec<Diagnostic>, diagnostic: Diagnostic) {
+    if diagnostics.len() >= super::parser::MAX_RECOVERY_DIAGNOSTICS {
+        return;
+    }
+    if diagnostics.iter().any(|existing| {
+        existing.code == diagnostic.code
+            && existing.message == diagnostic.message
+            && existing.line == diagnostic.line
+            && existing.column == diagnostic.column
+            && existing.range == diagnostic.range
+    }) {
+        return;
+    }
+    diagnostics.push(diagnostic);
+}
+
+fn unique_collect<'a>(
+    items: impl Iterator<Item = (&'a str, Span)>,
+    what: &str,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let mut seen = BTreeSet::new();
+    for (item, span) in items {
+        if !seen.insert(item) {
+            push_check_diag(
+                diagnostics,
+                err("DUPLICATE", format!("duplicate {what}: {item}")).with_fallback_span(span),
+            );
+        }
+    }
+}
+
+fn validate_layout_and_slots_recovering(program: &Program, diagnostics: &mut Vec<Diagnostic>) {
+    fn collect_layout_slots<'a>(
+        nodes: &'a [LayoutNode],
+        declared: &mut BTreeMap<&'a str, Span>,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) {
+        for node in nodes {
+            match node {
+                LayoutNode::Element { children, .. } => {
+                    collect_layout_slots(children, declared, diagnostics);
+                }
+                LayoutNode::Text { .. } => {}
+                LayoutNode::ActorSlot { name, span } => {
+                    if !super::parser::is_valid_slot_name(name) {
+                        push_check_diag(
+                            diagnostics,
+                            Diagnostic::new(
+                                "PARSE",
+                                format!("invalid actor-slot name `{name}`"),
+                                span.line,
+                                span.column,
+                            )
+                            .at_span(*span),
+                        );
+                    } else if declared.insert(name.as_str(), *span).is_some() {
+                        push_check_diag(
+                            diagnostics,
+                            Diagnostic::new(
+                                "DUPLICATE_SLOT",
+                                format!("duplicate actor-slot `{name}` in layout"),
+                                span.line,
+                                span.column,
+                            )
+                            .at_span(*span),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    let mut declared_slots = BTreeMap::new();
+    collect_layout_slots(&program.layout_nodes, &mut declared_slots, diagnostics);
+
+    const MAX_ACTOR_SURFACES: usize = 64;
+    const MAX_TOTAL_SURFACES: usize = 1024;
+    let mut bound_slots: BTreeMap<&str, Span> = BTreeMap::new();
+    let mut seen_slots: BTreeSet<String> = BTreeSet::new();
+    let mut total_surfaces: usize = 0;
+    let mut total_roots: usize = 0;
+    for (actor_idx, actor) in program.actors.iter().enumerate() {
+        if actor.headless
+            && (!actor.view.is_empty()
+                || !actor.surfaces.is_empty()
+                || !actor.references.is_empty()
+                || !actor.interactions.is_empty())
+        {
+            push_check_diag(
+                diagnostics,
+                Diagnostic::new(
+                    "HEADLESS_ACTOR",
+                    format!(
+                        "headless actor `{}` cannot declare views, references or interactions",
+                        actor.name
+                    ),
+                    actor.span.line,
+                    actor.span.column,
+                )
+                .at_span(actor.span),
+            );
+        }
+        if !actor.view.is_empty() && !actor.surfaces.is_empty() {
+            push_check_diag(
+                diagnostics,
+                Diagnostic::new(
+                    "ACTOR_VIEW",
+                    format!(
+                        "actor `{}` cannot mix bare view and named view in the same actor",
+                        actor.name
+                    ),
+                    actor.span.line,
+                    actor.span.column,
+                )
+                .at_span(actor.span),
+            );
+        }
+        if actor.surfaces.len() > MAX_ACTOR_SURFACES {
+            push_check_diag(
+                diagnostics,
+                Diagnostic::new(
+                    "LAYOUT_LIMIT",
+                    format!(
+                        "actor `{}` exceeds maximum of {MAX_ACTOR_SURFACES} surfaces",
+                        actor.name
+                    ),
+                    actor.span.line,
+                    actor.span.column,
+                )
+                .at_span(actor.span),
+            );
+        }
+        total_surfaces = total_surfaces.saturating_add(actor.surfaces.len());
+        if !actor.headless {
+            if actor.surfaces.is_empty() {
+                total_roots = total_roots.saturating_add(1);
+                let synthetic = format!("a{actor_idx}");
+                if !seen_slots.insert(synthetic.clone()) {
+                    push_check_diag(
+                        diagnostics,
+                        Diagnostic::new(
+                            "DUPLICATE_SLOT",
+                            format!(
+                                "actor `{}` bare view collides with reserved slot `{synthetic}`",
+                                actor.name
+                            ),
+                            actor.span.line,
+                            actor.span.column,
+                        )
+                        .at_span(actor.span),
+                    );
+                }
+            } else {
+                total_roots = total_roots.saturating_add(actor.surfaces.len());
+            }
+        }
+        if total_surfaces >= MAX_TOTAL_SURFACES || total_roots >= MAX_TOTAL_SURFACES {
+            push_check_diag(
+                diagnostics,
+                Diagnostic::new(
+                    "LAYOUT_LIMIT",
+                    format!(
+                        "program exceeds maximum of {} surfaces",
+                        MAX_TOTAL_SURFACES - 1
+                    ),
+                    actor.span.line,
+                    actor.span.column,
+                )
+                .at_span(actor.span),
+            );
+        }
+        for surface in &actor.surfaces {
+            if !super::parser::is_valid_slot_name(&surface.slot) {
+                push_check_diag(
+                    diagnostics,
+                    Diagnostic::new(
+                        "PARSE",
+                        format!("invalid actor slot name `{}`", surface.slot),
+                        surface.span.line,
+                        surface.span.column,
+                    )
+                    .at_span(surface.span),
+                );
+            } else if bound_slots
+                .insert(surface.slot.as_str(), surface.span)
+                .is_some()
+                || !seen_slots.insert(surface.slot.clone())
+            {
+                push_check_diag(
+                    diagnostics,
+                    Diagnostic::new(
+                        "DUPLICATE_SLOT",
+                        format!(
+                            "duplicate actor surface binding for slot `{}`",
+                            surface.slot
+                        ),
+                        surface.span.line,
+                        surface.span.column,
+                    )
+                    .at_span(surface.span),
+                );
+            }
+        }
+    }
+    if !program.layout_nodes.is_empty() {
+        for (slot, span) in &bound_slots {
+            if !declared_slots.contains_key(slot) {
+                push_check_diag(
+                    diagnostics,
+                    Diagnostic::new(
+                        "UNKNOWN_SLOT",
+                        format!("actor binds undeclared layout slot `{slot}`"),
+                        span.line,
+                        span.column,
+                    )
+                    .at_span(*span),
+                );
+            }
+        }
+        for (slot, span) in &declared_slots {
+            if !bound_slots.contains_key(slot) {
+                push_check_diag(
+                    diagnostics,
+                    Diagnostic::new(
+                        "UNBOUND_SLOT",
+                        format!("layout slot `{slot}` is not bound by any actor"),
+                        span.line,
+                        span.column,
+                    )
+                    .at_span(*span),
+                );
+            }
+        }
+        for actor in &program.actors {
+            if !actor.headless && actor.surfaces.is_empty() {
+                push_check_diag(
+                    diagnostics,
+                    Diagnostic::new(
+                        "UNBOUND_SLOT",
+                        format!(
+                            "actor `{}` must declare `view in <slot>` when static layout is declared",
+                            actor.name
+                        ),
+                        actor.span.line,
+                        actor.span.column,
+                    )
+                    .at_span(actor.span),
+                );
+            }
+        }
+    }
+}
+
+fn collect_check_diagnostics(
+    program_in: &Program,
+    configuration: &Policy,
+    profile: crate::web::profile::Profile,
+) -> (Vec<Diagnostic>, Vec<Diagnostic>) {
+    let target = match profile {
+        crate::web::profile::Profile::Legacy => &crate::backends::web::admission::TARGET,
+        crate::web::profile::Profile::Uix1 => &crate::backends::web::native::TARGET,
+    };
+    let mut diagnostics = Vec::new();
+    let mut warnings = Vec::new();
+    let mut source = program_in.clone();
+
+    if let Err(e) = crate::flow_contract::sites::collect(&mut source) {
+        push_check_diag(&mut diagnostics, e);
+    }
+    if let Some(contract) = source.host_contract {
+        let rejection = err(
+            "UIX_PROFILE",
+            format!(
+                "browser host contract {} requires neutral mounted web-uix-1 admission",
+                contract.name()
+            ),
+        );
+        push_check_diag(
+            &mut diagnostics,
+            match source.host_contract_span {
+                Some(span) => rejection.at_span(span),
+                None => rejection,
+            },
+        );
+    }
+    if source.actors.is_empty() || source.actors.len() > crate::limits::actors() {
+        push_check_diag(
+            &mut diagnostics,
+            err(
+                "ACTORS",
+                format!("expected 1..{} actors", crate::limits::actors()),
+            ),
+        );
+    }
+    if configuration
+        .providers
+        .values()
+        .any(|b| b.transport == crate::providers::Transport::Neutral)
+    {
+        push_check_diag(
+            &mut diagnostics,
+            Diagnostic::new(
+                "PN_INPUTS",
+                "neutral bindings require separate provider inputs and operator approval",
+                0,
+                0,
+            ),
+        );
+    }
+    source.native_profile = target.profile == crate::web::profile::Profile::Uix1;
+
+    if super::generics::present(&source) {
+        if !source.native_profile {
+            push_check_diag(
+                &mut diagnostics,
+                err("UIX_PROFILE", "generic declarations require web-uix-1"),
+            );
+        } else {
+            match super::generics::expand(&source) {
+                Ok((concrete, mut abstract_bodies)) => {
+                    if let Err(e) = super::formatting::prepare(
+                        &mut abstract_bodies,
+                        configuration.formatting.as_ref(),
+                    ) {
+                        push_check_diag(&mut diagnostics, e);
+                    }
+                    match super::generics::check_bodies(&abstract_bodies, target) {
+                        Ok(w) => warnings.extend(w),
+                        Err(e) => push_check_diag(&mut diagnostics, e),
+                    }
+                    match super::behaviors::lower(concrete) {
+                        Ok(lowered) => source = lowered,
+                        Err(e) => push_check_diag(&mut diagnostics, e),
+                    }
+                }
+                Err(e) => push_check_diag(&mut diagnostics, e),
+            }
+        }
+    }
+    if let Err(e) = super::formatting::prepare(&mut source, configuration.formatting.as_ref()) {
+        push_check_diag(&mut diagnostics, e);
+    }
+    let program = &source;
+
+    if (!program.assets.is_empty() || !program.fonts.is_empty()) && !program.native_profile {
+        push_check_diag(
+            &mut diagnostics,
+            err("UIX_PROFILE", "bundled assets require web-uix-1"),
+        );
+    }
+    if let Err(e) = crate::assets::source::package(program) {
+        push_check_diag(&mut diagnostics, e);
+    }
+    if let Err(e) = super::references::declarations(program) {
+        push_check_diag(&mut diagnostics, e);
+    }
+    let reference_syntax = program.actors.iter().any(|a| !a.references.is_empty())
+        || super::references::uses_syntax(program)
+        || program
+            .components
+            .iter()
+            .any(|c| !c.references.is_empty() || !c.exported_references.is_empty());
+    if reference_syntax && !program.native_profile {
+        push_check_diag(
+            &mut diagnostics,
+            err(
+                "UIX_PROFILE",
+                "element references require the web-uix-1 target profile",
+            ),
+        );
+    }
+    if let Err(e) = super::outputs::validate_source(program) {
+        push_check_diag(&mut diagnostics, e);
+    }
+    if program.actors.iter().any(|a| !a.behavior_uses.is_empty()) {
+        push_check_diag(
+            &mut diagnostics,
+            err(
+                "BEHAVIOR",
+                "behavior instances must be specialized by parser/module linker before checking",
+            ),
+        );
+    }
+
+    let mut authority = super::authority::Authority::from(configuration);
+    if let Err(e) = super::schema_policy::normalize_authority(program, &mut authority) {
+        push_check_diag(&mut diagnostics, e);
+    }
+    let policy = &authority;
+    if let Err(e) = super::schemas::validate_program(program, configuration, &authority, target) {
+        push_check_diag(&mut diagnostics, e);
+    }
+    if policy.schema_version != POLICY_SCHEMA_VERSION {
+        push_check_diag(
+            &mut diagnostics,
+            err("POLICY_VERSION", "unsupported policy schema"),
+        );
+    }
+
+    unique_collect(
+        program.data.iter().map(|s| (s.name.as_str(), s.span)),
+        "data compartment",
+        &mut diagnostics,
+    );
+    unique_collect(
+        program
+            .capabilities
+            .iter()
+            .map(|s| (s.name.as_str(), s.span)),
+        "capability",
+        &mut diagnostics,
+    );
+    unique_collect(
+        program.actors.iter().map(|s| (s.name.as_str(), s.span)),
+        "actor",
+        &mut diagnostics,
+    );
+    validate_layout_and_slots_recovering(program, &mut diagnostics);
+    unique_collect(
+        program.records.iter().map(|r| (r.name.as_str(), r.span)),
+        "record",
+        &mut diagnostics,
+    );
+    unique_collect(
+        program
+            .records
+            .iter()
+            .map(|r| (r.name.as_str(), r.span))
+            .chain(program.unions.iter().map(|u| (u.name.as_str(), u.span))),
+        "type",
+        &mut diagnostics,
+    );
+    let builtin_records = crate::language::builtins::records_for(program);
+    for record in &program.records {
+        if builtin_records.contains_key(&record.name) {
+            push_check_diag(
+                &mut diagnostics,
+                err("TYPE", "interaction record names are reserved").at_span(record.span),
+            );
+        }
+        if ["text", "number", "bool", "list", "option"].contains(&record.name.as_str()) {
+            push_check_diag(
+                &mut diagnostics,
+                err("TYPE", "record name cannot shadow a built-in type").at_span(record.span),
+            );
+        }
+    }
+    for u in &program.unions {
+        if builtin_records.contains_key(&u.name)
+            || ["text", "bool", "number", "list", "option"].contains(&u.name.as_str())
+        {
+            push_check_diag(
+                &mut diagnostics,
+                err("TYPE", "reserved type name").at_span(u.span),
+            );
+        }
+    }
+    unique_collect(
+        program.functions.iter().map(|f| (f.name.as_str(), f.span)),
+        "function",
+        &mut diagnostics,
+    );
+    unique_collect(
+        program
+            .operations
+            .iter()
+            .map(|o| (o.name.as_str(), o.span))
+            .chain(
+                program
+                    .capabilities
+                    .iter()
+                    .map(|c| (c.name.as_str(), c.span)),
+            ),
+        "capability",
+        &mut diagnostics,
+    );
+
+    // Operations policy & schema checks (isolated per operation)
+    let mut approved_schemas = BTreeSet::new();
+    for op in &program.operations {
+        if let Err(e) = schema_authority(program, policy, &op.input, &mut approved_schemas) {
+            push_check_diag(&mut diagnostics, e.with_fallback_span(op.span));
+        }
+        if let Err(e) = schema_authority(program, policy, &op.output, &mut approved_schemas) {
+            push_check_diag(&mut diagnostics, e.with_fallback_span(op.span));
+        }
+        match policy.operations.get(&op.name) {
+            None => push_check_diag(
+                &mut diagnostics,
+                err("CAP_AUTHORITY", format!("unapproved operation {}", op.name)).at_span(op.span),
+            ),
+            Some(p) => {
+                if p.kind != op.kind
+                    || p.input != op.input
+                    || p.output != op.output
+                    || p.invalidates != op.invalidates
+                {
+                    push_check_diag(
+                        &mut diagnostics,
+                        err(
+                            "CAP_AUTHORITY",
+                            "operation signature or invalidation effects differ from policy",
+                        )
+                        .at_span(op.span),
+                    );
+                }
+            }
+        }
+        if let Some(host) = &op.host {
+            match crate::providers::host::source_binding(host) {
+                Ok(expected) => {
+                    let actual = configuration
+                        .operations
+                        .get(&op.name)
+                        .and_then(|operation| configuration.providers.get(&operation.binding));
+                    if actual.is_none_or(|binding| {
+                        binding.transport != expected.transport
+                            || binding.path != expected.path
+                            || binding.adapter != expected.adapter
+                            || binding.configuration != expected.configuration
+                    }) {
+                        push_check_diag(
+                            &mut diagnostics,
+                            err(
+                                "HOST_AUTHORITY",
+                                "source-owned host declaration differs from policy binding",
+                            )
+                            .at_span(host.span),
+                        );
+                    }
+                }
+                Err(e) => push_check_diag(&mut diagnostics, e.with_fallback_span(host.span)),
+            }
+        }
+    }
+    if let Err(e) = super::invalidation::validate(program, policy) {
+        push_check_diag(&mut diagnostics, e);
+    }
+    if let Err(e) = (target.styles)(program) {
+        if program.styles.len() > 1 {
+            let mut single = program.clone();
+            let mut found_any = false;
+            for style in &program.styles {
+                single.styles = vec![style.clone()];
+                if let Err(se) = (target.styles)(&single) {
+                    found_any = true;
+                    push_check_diag(&mut diagnostics, se.with_fallback_span(style.span));
+                }
+            }
+            if !found_any {
+                push_check_diag(&mut diagnostics, e);
+            }
+        } else {
+            push_check_diag(&mut diagnostics, e);
+        }
+    }
+
+    // Data compartments (isolated per store & per field)
+    for store in &program.data {
+        let policy_store = policy.data.get(&store.name);
+        if policy_store.is_none() {
+            push_check_diag(
+                &mut diagnostics,
+                err(
+                    "DATA_AUTHORITY",
+                    format!("unapproved data compartment {}", store.name),
+                )
+                .at_span(store.span),
+            );
+        }
+        unique_collect(
+            store.fields.iter().map(|f| (f.name.as_str(), f.span)),
+            "data field",
+            &mut diagnostics,
+        );
+        for f in &store.fields {
+            if let Err(e) = field_valid(program, f) {
+                push_check_diag(&mut diagnostics, e);
+            }
+            if let Err(e) = schema_authority(program, policy, &f.ty, &mut approved_schemas) {
+                push_check_diag(&mut diagnostics, e.with_fallback_span(f.span));
+            }
+            if let Some(p) = policy_store
+                && p.fields.get(&f.name) != Some(&f.ty)
+            {
+                push_check_diag(
+                    &mut diagnostics,
+                    err(
+                        "DATA_AUTHORITY",
+                        format!("unapproved data field {}.{}", store.name, f.name),
+                    )
+                    .at_span(f.span),
+                );
+            }
+        }
+    }
+
+    // Capabilities (isolated per capability)
+    for cap in &program.capabilities {
+        match policy.capabilities.get(&cap.name) {
+            None => push_check_diag(
+                &mut diagnostics,
+                err("CAP_AUTHORITY", "unapproved capability").at_span(cap.span),
+            ),
+            Some(p) if p.store != cap.store || p.field != cap.field => {
+                push_check_diag(
+                    &mut diagnostics,
+                    err("CAP_AUTHORITY", "capability target differs from policy").at_span(cap.span),
+                );
+            }
+            Some(_) => {}
+        }
+        if let Err(e) = data_type(program, &cap.store, &cap.field) {
+            push_check_diag(&mut diagnostics, e.with_fallback_span(cap.span));
+        }
+    }
+
+    // Functions (isolated per function)
+    for f in &program.functions {
+        if is_reserved_function_name(program, &f.name) {
+            push_check_diag(
+                &mut diagnostics,
+                err("FUNCTION", "reserved function name").at_span(f.span),
+            );
+        }
+        unique_collect(
+            f.parameters.iter().map(|p| (p.name.as_str(), p.span)),
+            "parameter",
+            &mut diagnostics,
+        );
+        if let Ok(mut resolver) = crate::ir::Resolver::in_environment(
+            program,
+            super::environment::Environment::function(f),
+            policy,
+            target,
+        ) {
+            for parameter in &f.parameters {
+                resolver.locals.insert(
+                    parameter.name.clone(),
+                    crate::actions::local(
+                        &parameter.name,
+                        parameter.ty.clone(),
+                        format!("parameter:{}", parameter.name),
+                        parameter.span,
+                    ),
+                );
+            }
+            resolver.function_stack.push(f.name.clone());
+            let body = resolver.expression_recovering(&f.body, Some(&f.result), &mut diagnostics);
+            if !super::resolver::is_error_type(&body.ty)
+                && !crate::types::assignable(&body.ty, &f.result)
+            {
+                push_check_diag(
+                    &mut diagnostics,
+                    err("TYPE", "function result type mismatch").at_span(f.body.span),
+                );
+            }
+            warnings.extend(resolver.warnings);
+        }
+    }
+
+    // Components (isolated per component)
+    for comp in &program.components {
+        check_component_recovering(
+            program,
+            comp,
+            policy,
+            target,
+            &mut diagnostics,
+            &mut warnings,
+        );
+    }
+
+    // Actors (isolated per actor, checking all members even when unapproved)
+    for actor in &program.actors {
+        check_actor_recovering(
+            program,
+            actor,
+            policy,
+            target,
+            &mut diagnostics,
+            &mut warnings,
+        );
+    }
+
+    // Links check
+    if let Err(e) = (target.links)(program, configuration) {
+        push_check_diag(&mut diagnostics, e);
+    }
+
+    (diagnostics, warnings)
+}
+
+fn is_reserved_function_name(program: &Program, name: &str) -> bool {
+    [
+        "changes",
+        "patch_empty",
+        "checked_add",
+        "compare",
+        "trim",
+        "lower_ascii",
+        "upper_ascii",
+        "substring",
+        "split",
+        "take",
+        "chunk",
+        "sort_by",
+        "sort_desc_by",
+        "distinct_by",
+        "length",
+        "value_or",
+        "has_value",
+        "range_anchor",
+        "key_anchor",
+        "selection_anchor",
+        "contains",
+        "reverse",
+        "append",
+        "round",
+        "abs",
+        "floor",
+        "ceil",
+        "min",
+        "max",
+        "clamp",
+        "sqrt",
+        "pow",
+        "log",
+        "log10",
+        "exp",
+        "sin",
+        "cos",
+        "tan",
+        "atan2",
+        "pi",
+        "text",
+        "map",
+        "filter",
+        "take_while",
+        "fold",
+        "join",
+        "drop_while",
+        "any",
+        "all",
+        "find",
+        "match",
+        "if",
+        "true",
+        "false",
+        "null",
+    ]
+    .contains(&name)
+        || crate::forms::language::BUILTINS.contains(&name)
+        || (program.native_profile && super::formatting::FUNCTIONS.contains(&name))
+}
+
+fn check_component_recovering(
+    program: &Program,
+    comp: &Component,
+    policy: &super::authority::Authority<'_>,
+    target: &'static super::target::Target,
+    diagnostics: &mut Vec<Diagnostic>,
+    warnings: &mut Vec<Diagnostic>,
+) {
+    unique_collect(
+        comp.props
+            .iter()
+            .map(|p| (p.name.as_str(), p.span))
+            .chain(comp.events.iter().map(|e| (e.name.as_str(), e.span)))
+            .chain(
+                comp.state
+                    .iter()
+                    .map(|s| (s.field.name.as_str(), s.field.span)),
+            )
+            .chain(comp.actions.iter().map(|a| (a.name.as_str(), a.span))),
+        "component member",
+        diagnostics,
+    );
+    unique_collect(
+        comp.slots.iter().map(|s| (s.name.as_str(), s.span)),
+        "slot",
+        diagnostics,
+    );
+    for state in &comp.state {
+        if let Err(e) = field_valid(program, &state.field) {
+            push_check_diag(diagnostics, e);
+        }
+    }
+    let Ok(mut resolver) = crate::ir::Resolver::in_environment(
+        program,
+        super::environment::Environment::component(comp),
+        policy,
+        target,
+    ) else {
+        return;
+    };
+    for prop in &comp.props {
+        resolver.locals.insert(
+            prop.name.clone(),
+            crate::actions::local(
+                &prop.name,
+                prop.ty.clone(),
+                format!("prop:{}", prop.name),
+                prop.span,
+            ),
+        );
+    }
+    for action in &comp.actions {
+        check_action_recovering(&mut resolver, action, diagnostics);
+    }
+    check_nodes_recovering(&mut resolver, &comp.view, false, diagnostics);
+    if let Err(e) = (target.check_ids)(&comp.view) {
+        push_check_diag(diagnostics, e.with_fallback_span(comp.span));
+    }
+    warnings.extend(resolver.warnings);
+}
+
+fn check_actor_recovering(
+    program: &Program,
+    actor: &Actor,
+    policy: &super::authority::Authority<'_>,
+    target: &'static super::target::Target,
+    diagnostics: &mut Vec<Diagnostic>,
+    warnings: &mut Vec<Diagnostic>,
+) {
+    let policy_actor = policy.actors.get(&actor.name);
+    if policy_actor.is_none() {
+        push_check_diag(
+            diagnostics,
+            err(
+                "ACTOR_AUTHORITY",
+                format!("unapproved actor {}", actor.name),
+            )
+            .at_span(actor.span),
+        );
+    }
+    if actor
+        .resources
+        .iter()
+        .map(|r| r.options.family.as_ref().map_or(1, |f| f.max_instances))
+        .fold(0usize, usize::saturating_add)
+        > crate::limits::resource_instances()
+    {
+        push_check_diag(
+            diagnostics,
+            err("QUERY", "actor resource capacity exceeds 64 instances").at_span(actor.span),
+        );
+    }
+    if actor
+        .resources
+        .iter()
+        .map(|r| r.options.cache.as_ref().map_or(0, |c| c.entries))
+        .fold(0usize, usize::saturating_add)
+        > crate::limits::resource_cache_entries()
+    {
+        push_check_diag(
+            diagnostics,
+            err("QUERY", "actor cache capacity exceeds 64 entries").at_span(actor.span),
+        );
+    }
+    unique_collect(
+        actor.reads.iter().map(|s| (s.as_str(), actor.span)),
+        "read",
+        diagnostics,
+    );
+    unique_collect(
+        actor.uses.iter().map(|s| (s.as_str(), actor.span)),
+        "capability use",
+        diagnostics,
+    );
+    unique_collect(
+        actor
+            .state
+            .iter()
+            .map(|s| (s.field.name.as_str(), s.field.span))
+            .chain(actor.derived.iter().map(|d| (d.name.as_str(), d.span))),
+        "local/computed field",
+        diagnostics,
+    );
+    unique_collect(
+        actor
+            .actions
+            .iter()
+            .map(|s| (s.name.as_str(), s.span))
+            .chain(actor.resources.iter().map(|r| (r.name.as_str(), r.span)))
+            .chain(actor.interactions.iter().map(|r| (r.name.as_str(), r.span)))
+            .chain(
+                actor
+                    .state
+                    .iter()
+                    .map(|s| (s.field.name.as_str(), s.field.span)),
+            )
+            .chain(actor.derived.iter().map(|d| (d.name.as_str(), d.span)))
+            .chain(program.data.iter().map(|d| (d.name.as_str(), actor.span))),
+        "actor member",
+        diagnostics,
+    );
+    for read in &actor.reads {
+        if !program.data.iter().any(|d| &d.name == read) {
+            push_check_diag(diagnostics, err("UNKNOWN_DATA", read).at_span(actor.span));
+        } else if let Some(p) = policy_actor
+            && !p.reads.contains(read)
+        {
+            push_check_diag(
+                diagnostics,
+                err("READ_DENIED", format!("{} cannot read {read}", actor.name))
+                    .at_span(actor.span),
+            );
+        }
+    }
+    for name in &actor.uses {
+        let declared = program.capabilities.iter().any(|c| &c.name == name)
+            || program.operations.iter().any(|o| &o.name == name);
+        if !declared || policy_actor.is_some_and(|p| !p.uses.contains(name)) {
+            push_check_diag(
+                diagnostics,
+                err("CAP_DENIED", format!("{} cannot use {name}", actor.name)).at_span(actor.span),
+            );
+        }
+    }
+    for state in &actor.state {
+        if let Err(e) = field_valid(program, &state.field) {
+            push_check_diag(diagnostics, e);
+        }
+    }
+
+    let Ok(mut resolver) = crate::ir::Resolver::in_environment(
+        program,
+        super::environment::Environment::actor(actor),
+        policy,
+        target,
+    ) else {
+        return;
+    };
+
+    resolver.definitions_recovering(diagnostics);
+    if !actor.resources.is_empty()
+        && let Err(e) = crate::actions::resources(&mut resolver)
+    {
+        // Isolate per-resource errors when whole-actor resource checking fails.
+        let mut found = false;
+        for resource in &actor.resources {
+            let mut arg_ok = true;
+            let resolved_arg =
+                resolver.expression_recovering(&resource.argument, None, diagnostics);
+            if super::resolver::is_error_type(&resolved_arg.ty) {
+                arg_ok = false;
+                found = true;
+            }
+            if let Some(when) = &resource.when {
+                let w = resolver.expression_recovering(when, Some(&Type::Bool), diagnostics);
+                if super::resolver::is_error_type(&w.ty) {
+                    found = true;
+                } else if w.ty != Type::Bool {
+                    found = true;
+                    push_check_diag(
+                        diagnostics,
+                        err("TYPE", "resource when clause must be bool").at_span(when.span),
+                    );
+                }
+            }
+            if let Some(watch) = &resource.watch {
+                let w = resolver.expression_recovering(watch, None, diagnostics);
+                if super::resolver::is_error_type(&w.ty) {
+                    found = true;
+                }
+            }
+            if arg_ok
+                && !program
+                    .operations
+                    .iter()
+                    .any(|o| o.name == resource.operation)
+            {
+                found = true;
+                push_check_diag(
+                    diagnostics,
+                    err(
+                        "CAP_DENIED",
+                        format!("unknown operation {}", resource.operation),
+                    )
+                    .at_span(resource.span),
+                );
+            }
+        }
+        if !found {
+            push_check_diag(diagnostics, e.with_fallback_span(actor.span));
+        }
+    }
+
+    for action in &actor.actions {
+        check_action_recovering(&mut resolver, action, diagnostics);
+    }
+
+    if !actor.view.is_empty() {
+        check_nodes_recovering(&mut resolver, &actor.view, false, diagnostics);
+        if let Err(e) = (target.check_ids)(&actor.view) {
+            push_check_diag(diagnostics, e.with_fallback_span(actor.span));
+        }
+    }
+    for surface in &actor.surfaces {
+        check_nodes_recovering(&mut resolver, &surface.view, false, diagnostics);
+        if let Err(e) = (target.check_ids)(&surface.view) {
+            push_check_diag(diagnostics, e.with_fallback_span(surface.span));
+        }
+    }
+    warnings.extend(resolver.warnings);
+}
+
+fn check_action_recovering(
+    resolver: &mut crate::ir::Resolver<'_>,
+    action: &Action,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let saved_locals = resolver.locals.clone();
+    if crate::actions::compile(resolver, action).is_ok() {
+        resolver.locals = saved_locals;
+        return;
+    }
+    resolver.locals = saved_locals.clone();
+
+    fn check_duplicate_bindings(
+        body: &[Statement],
+        names: &mut BTreeSet<String>,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) {
+        for s in body {
+            match s {
+                Statement::For { body, .. } => check_duplicate_bindings(body, names, diagnostics),
+                Statement::Await {
+                    name: Some(name),
+                    argument,
+                    ..
+                } => {
+                    if !names.insert(name.clone()) {
+                        push_check_diag(
+                            diagnostics,
+                            err(
+                                "DUPLICATE",
+                                "result binding names must be unique throughout an action",
+                            )
+                            .at_span(argument.span),
+                        );
+                    }
+                }
+                Statement::Match { arms, .. } => {
+                    for arm in arms {
+                        check_duplicate_bindings(&arm.body, names, diagnostics);
+                    }
+                }
+                Statement::If { yes, no, .. } => {
+                    check_duplicate_bindings(yes, names, diagnostics);
+                    check_duplicate_bindings(no, names, diagnostics);
+                }
+                _ => {}
+            }
+        }
+    }
+    check_duplicate_bindings(&action.body, &mut BTreeSet::new(), diagnostics);
+
+    for parameter in &action.parameters {
+        if resolver
+            .program
+            .data
+            .iter()
+            .any(|d| d.name == parameter.name)
+            || resolver
+                .actor
+                .actions
+                .iter()
+                .any(|a| a.name == parameter.name)
+            || resolver.locals.contains_key(&parameter.name)
+            || resolver.reference_named(&parameter.name)
+            || resolver
+                .actor
+                .state
+                .iter()
+                .any(|s| s.field.name == parameter.name)
+            || resolver
+                .actor
+                .derived
+                .iter()
+                .any(|d| d.name == parameter.name)
+            || resolver
+                .actor
+                .resources
+                .iter()
+                .any(|r| r.name == parameter.name)
+        {
+            push_check_diag(
+                diagnostics,
+                err("DUPLICATE", "action parameters cannot shadow actor fields")
+                    .at_span(parameter.span),
+            );
+        }
+        resolver.locals.insert(
+            parameter.name.clone(),
+            crate::actions::local(
+                &parameter.name,
+                parameter.ty.clone(),
+                format!("parameter:{}.{}", action.name, parameter.name),
+                parameter.span,
+            ),
+        );
+    }
+
+    let before = diagnostics.len();
+    check_statements_recovering(resolver, &action.body, diagnostics);
+    if diagnostics.len() == before
+        && let Err(e) = crate::actions::compile(resolver, action)
+    {
+        push_check_diag(diagnostics, e.with_fallback_span(action.span));
+    }
+    resolver.locals = saved_locals;
+}
+
+fn check_statements_recovering(
+    resolver: &mut crate::ir::Resolver<'_>,
+    stmts: &[Statement],
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    for stmt in stmts {
+        match stmt {
+            Statement::If {
+                condition, yes, no, ..
+            } => {
+                let c = resolver.expression_recovering(condition, Some(&Type::Bool), diagnostics);
+                if !super::resolver::is_error_type(&c.ty) && c.ty != Type::Bool {
+                    push_check_diag(
+                        diagnostics,
+                        err("TYPE", "if condition must be bool").at_span(condition.span),
+                    );
+                }
+                check_statements_recovering(resolver, yes, diagnostics);
+                check_statements_recovering(resolver, no, diagnostics);
+            }
+            Statement::For {
+                binding,
+                items,
+                body,
+                span,
+                ..
+            } => {
+                let ri = resolver.expression_recovering(items, None, diagnostics);
+                let item_ty = match &ri.ty {
+                    Type::List(inner) => (**inner).clone(),
+                    ty if super::resolver::is_error_type(ty) => super::resolver::error_type(),
+                    _ => {
+                        push_check_diag(
+                            diagnostics,
+                            err("TYPE", "for loop requires list<T>").at_span(items.span),
+                        );
+                        super::resolver::error_type()
+                    }
+                };
+                let prev = resolver.locals.insert(
+                    binding.clone(),
+                    crate::actions::local(binding, item_ty, format!("for:{binding}"), *span),
+                );
+                check_statements_recovering(resolver, body, diagnostics);
+                if let Some(prev) = prev {
+                    resolver.locals.insert(binding.clone(), prev);
+                } else {
+                    resolver.locals.remove(binding);
+                }
+            }
+            Statement::Match { value, arms, .. } => {
+                let rv = resolver.expression_recovering(value, None, diagnostics);
+                let variants = if super::resolver::is_error_type(&rv.ty) {
+                    None
+                } else {
+                    super::builtins::variants(resolver.program, &rv.ty)
+                };
+                for arm in arms {
+                    let payload_ty = variants.as_ref().and_then(|vs| {
+                        vs.iter()
+                            .find(|(n, _)| n == &arm.variant)
+                            .and_then(|(_, p)| p.clone())
+                    });
+                    let saved = arm.binding.as_ref().map(|b| {
+                        let ty = payload_ty.unwrap_or_else(super::resolver::error_type);
+                        let local = crate::actions::local(b, ty, format!("match:{b}"), arm.span);
+                        (b.clone(), resolver.locals.insert(b.clone(), local))
+                    });
+                    check_statements_recovering(resolver, &arm.body, diagnostics);
+                    if let Some((b, prev)) = saved {
+                        if let Some(prev) = prev {
+                            resolver.locals.insert(b, prev);
+                        } else {
+                            resolver.locals.remove(&b);
+                        }
+                    }
+                }
+            }
+            Statement::Set { path, value, span } => {
+                let target_ty = resolve_state_target_type(resolver, path, *span, diagnostics);
+                let rv = resolver.expression_recovering(value, target_ty.as_ref(), diagnostics);
+                if let Some(expected) = target_ty
+                    && !super::resolver::is_error_type(&rv.ty)
+                    && !crate::types::assignable(&rv.ty, &expected)
+                {
+                    push_check_diag(
+                        diagnostics,
+                        err(
+                            "TYPE",
+                            format!(
+                                "cannot assign {:?} to state {} of type {:?}",
+                                rv.ty,
+                                path.join("."),
+                                expected
+                            ),
+                        )
+                        .at_span(value.span),
+                    );
+                }
+            }
+            Statement::Update {
+                path,
+                binding,
+                value,
+                span,
+            } => {
+                let target_ty = resolve_state_target_type(resolver, path, *span, diagnostics);
+                let bind_ty = target_ty
+                    .clone()
+                    .unwrap_or_else(super::resolver::error_type);
+                let prev = resolver.locals.insert(
+                    binding.clone(),
+                    crate::actions::local(binding, bind_ty, format!("update:{binding}"), *span),
+                );
+                let rv = resolver.expression_recovering(value, target_ty.as_ref(), diagnostics);
+                if let Some(prev) = prev {
+                    resolver.locals.insert(binding.clone(), prev);
+                } else {
+                    resolver.locals.remove(binding);
+                }
+                if let Some(expected) = target_ty
+                    && !super::resolver::is_error_type(&rv.ty)
+                    && !crate::types::assignable(&rv.ty, &expected)
+                {
+                    push_check_diag(
+                        diagnostics,
+                        err(
+                            "TYPE",
+                            format!(
+                                "update expression {:?} does not match state {} of type {:?}",
+                                rv.ty,
+                                path.join("."),
+                                expected
+                            ),
+                        )
+                        .at_span(value.span),
+                    );
+                }
+            }
+            Statement::Invoke {
+                capability,
+                argument,
+                span,
+            } => {
+                let expected_input =
+                    check_capability_invoke_target(resolver, capability, *span, diagnostics);
+                let ra =
+                    resolver.expression_recovering(argument, expected_input.as_ref(), diagnostics);
+                if let Some(expected) = expected_input
+                    && !super::resolver::is_error_type(&ra.ty)
+                    && !crate::types::assignable(&ra.ty, &expected)
+                {
+                    push_check_diag(
+                        diagnostics,
+                        err(
+                            "TYPE",
+                            format!("capability {capability} argument type mismatch"),
+                        )
+                        .at_span(argument.span),
+                    );
+                }
+            }
+            Statement::InvokeUpdate {
+                capability,
+                binding,
+                value,
+                span,
+            } => {
+                let expected_input =
+                    check_capability_invoke_target(resolver, capability, *span, diagnostics);
+                let bind_ty = expected_input
+                    .clone()
+                    .unwrap_or_else(super::resolver::error_type);
+                let prev = resolver.locals.insert(
+                    binding.clone(),
+                    crate::actions::local(binding, bind_ty, format!("update:{binding}"), *span),
+                );
+                let rv =
+                    resolver.expression_recovering(value, expected_input.as_ref(), diagnostics);
+                if let Some(prev) = prev {
+                    resolver.locals.insert(binding.clone(), prev);
+                } else {
+                    resolver.locals.remove(binding);
+                }
+                if let Some(expected) = expected_input
+                    && !super::resolver::is_error_type(&rv.ty)
+                    && !crate::types::assignable(&rv.ty, &expected)
+                {
+                    push_check_diag(
+                        diagnostics,
+                        err(
+                            "TYPE",
+                            format!("capability {capability} argument type mismatch"),
+                        )
+                        .at_span(value.span),
+                    );
+                }
+            }
+            Statement::Await {
+                settled,
+                name,
+                capability,
+                argument,
+                span,
+            } => {
+                if !resolver.actor.uses.iter().any(|u| u == capability) {
+                    push_check_diag(
+                        diagnostics,
+                        err(
+                            "CAP_DENIED",
+                            format!("{} cannot use {capability}", resolver.actor.name),
+                        )
+                        .at_span(*span),
+                    );
+                }
+                let op = resolver
+                    .program
+                    .operations
+                    .iter()
+                    .find(|o| o.name == *capability);
+                let expected_in = op.map(|o| o.input.clone());
+                if op.is_none() {
+                    push_check_diag(
+                        diagnostics,
+                        err("UNKNOWN_CAPABILITY", capability).at_span(*span),
+                    );
+                }
+                let ra =
+                    resolver.expression_recovering(argument, expected_in.as_ref(), diagnostics);
+                if let Some(expected) = expected_in
+                    && !super::resolver::is_error_type(&ra.ty)
+                    && !crate::types::assignable(&ra.ty, &expected)
+                {
+                    push_check_diag(
+                        diagnostics,
+                        err(
+                            "TYPE",
+                            format!("operation {capability} argument type mismatch"),
+                        )
+                        .at_span(argument.span),
+                    );
+                }
+                if let Some(binding_name) = name {
+                    let out_ty = match op {
+                        Some(op) if *settled => Type::Outcome(Box::new(op.output.clone())),
+                        Some(op) => op.output.clone(),
+                        None => super::resolver::error_type(),
+                    };
+                    resolver.locals.insert(
+                        binding_name.clone(),
+                        crate::actions::local(
+                            binding_name,
+                            out_ty,
+                            format!("await:{binding_name}"),
+                            *span,
+                        ),
+                    );
+                }
+            }
+            Statement::Emit {
+                event,
+                argument,
+                span,
+            } => {
+                let expected = resolver
+                    .actor
+                    .outputs
+                    .iter()
+                    .find(|e| e.name == *event)
+                    .map(|e| e.ty.clone());
+                if expected.is_none() {
+                    push_check_diag(
+                        diagnostics,
+                        err("COMPONENT", format!("unknown component event {event}")).at_span(*span),
+                    );
+                }
+                let ra = resolver.expression_recovering(argument, expected.as_ref(), diagnostics);
+                if let Some(expected) = expected
+                    && !super::resolver::is_error_type(&ra.ty)
+                    && !crate::types::assignable(&ra.ty, &expected)
+                {
+                    push_check_diag(
+                        diagnostics,
+                        err("TYPE", format!("event {event} argument type mismatch"))
+                            .at_span(argument.span),
+                    );
+                }
+            }
+            Statement::Refresh(name, span) | Statement::Cancel(name, span) => {
+                if !resolver.actor.resources.iter().any(|r| r.name == *name) {
+                    push_check_diag(diagnostics, err("UNKNOWN_RESOURCE", name).at_span(*span));
+                }
+            }
+            Statement::CancelAction(name, span) => {
+                if !resolver.actor.actions.iter().any(|a| a.name == *name) {
+                    push_check_diag(diagnostics, err("UNKNOWN_ACTION", name).at_span(*span));
+                }
+            }
+            Statement::ResourceCommand {
+                name, key, span, ..
+            } => {
+                if !resolver.actor.resources.iter().any(|r| r.name == *name) {
+                    push_check_diag(diagnostics, err("UNKNOWN_RESOURCE", name).at_span(*span));
+                }
+                if let Some(key) = key {
+                    let _ = resolver.expression_recovering(key, None, diagnostics);
+                }
+            }
+            Statement::Invalidate {
+                query,
+                input,
+                result,
+                predicate,
+                span,
+            } => {
+                let op = resolver
+                    .program
+                    .operations
+                    .iter()
+                    .find(|o| o.name == *query && o.kind == OperationKind::Query);
+                let (in_ty, out_ty) = match op {
+                    Some(op) => (op.input.clone(), op.output.clone()),
+                    None => {
+                        push_check_diag(
+                            diagnostics,
+                            err("QUERY", format!("unknown query {query}")).at_span(*span),
+                        );
+                        (super::resolver::error_type(), super::resolver::error_type())
+                    }
+                };
+                let p1 = resolver.locals.insert(
+                    input.clone(),
+                    crate::actions::local(input, in_ty, format!("inv:{input}"), *span),
+                );
+                let p2 = resolver.locals.insert(
+                    result.clone(),
+                    crate::actions::local(result, out_ty, format!("inv:{result}"), *span),
+                );
+                let pred =
+                    resolver.expression_recovering(predicate, Some(&Type::Bool), diagnostics);
+                if !super::resolver::is_error_type(&pred.ty) && pred.ty != Type::Bool {
+                    push_check_diag(
+                        diagnostics,
+                        err("TYPE", "invalidate predicate must be bool").at_span(predicate.span),
+                    );
+                }
+                if let Some(p2) = p2 {
+                    resolver.locals.insert(result.clone(), p2);
+                } else {
+                    resolver.locals.remove(result);
+                }
+                if let Some(p1) = p1 {
+                    resolver.locals.insert(input.clone(), p1);
+                } else {
+                    resolver.locals.remove(input);
+                }
+            }
+            Statement::Deliver {
+                argument,
+                arguments,
+                ..
+            } => {
+                let _ = resolver.expression_recovering(argument, None, diagnostics);
+                for arg in arguments {
+                    let _ = resolver.expression_recovering(arg, None, diagnostics);
+                }
+            }
+        }
+    }
+}
+
+fn resolve_state_target_type(
+    resolver: &crate::ir::Resolver<'_>,
+    path: &[String],
+    span: Span,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Option<Type> {
+    if path.is_empty() {
+        return None;
+    }
+    let root_ty = resolver
+        .scoped_states
+        .get(&path[0])
+        .map(|(_, s)| s.field.ty.clone())
+        .or_else(|| {
+            resolver
+                .actor
+                .state
+                .iter()
+                .find(|s| s.field.name == path[0])
+                .map(|s| s.field.ty.clone())
+        });
+    let Some(mut ty) = root_ty else {
+        let code = if resolver.actor.derived.iter().any(|d| d.name == path[0]) {
+            "DERIVED_READ_ONLY"
+        } else {
+            "UNKNOWN_STATE"
+        };
+        push_check_diag(
+            diagnostics,
+            err(code, format!("cannot mutate {}", path.join("."))).at_span(span),
+        );
+        return None;
+    };
+    if let Err(e) = crate::forms::language::writable(&ty, path) {
+        push_check_diag(diagnostics, e.with_fallback_span(span));
+        return None;
+    }
+    for field in &path[1..] {
+        match crate::types::field(resolver.program, &ty, field) {
+            Ok(next) => ty = next,
+            Err(e) => {
+                push_check_diag(diagnostics, e.with_fallback_span(span));
+                return None;
+            }
+        }
+    }
+    Some(ty)
+}
+
+fn check_capability_invoke_target(
+    resolver: &crate::ir::Resolver<'_>,
+    capability: &str,
+    span: Span,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Option<Type> {
+    if !resolver.actor.uses.iter().any(|u| u == capability) {
+        push_check_diag(
+            diagnostics,
+            err(
+                "CAP_DENIED",
+                format!("{} cannot use {capability}", resolver.actor.name),
+            )
+            .at_span(span),
+        );
+    }
+    if let Some(cap) = resolver
+        .program
+        .capabilities
+        .iter()
+        .find(|c| c.name == capability)
+    {
+        return data_type(resolver.program, &cap.store, &cap.field).ok();
+    }
+    if let Some(op) = resolver
+        .program
+        .operations
+        .iter()
+        .find(|o| o.name == capability)
+    {
+        return Some(op.input.clone());
+    }
+    push_check_diag(
+        diagnostics,
+        err("UNKNOWN_CAPABILITY", capability).at_span(span),
+    );
+    None
+}
+
+fn check_nodes_recovering(
+    resolver: &mut crate::ir::Resolver<'_>,
+    ns: &[Node],
+    in_form: bool,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    for node in ns {
+        match node {
+            Node::Text { value } => {
+                let resolved = resolver.expression_recovering(value, None, diagnostics);
+                if !super::resolver::is_error_type(&resolved.ty)
+                    && !matches!(resolved.ty, Type::Text | Type::Number | Type::Bool)
+                    && crate::values::scalar(resolver.program, &resolved.ty).is_none()
+                {
+                    push_check_diag(
+                        diagnostics,
+                        err(
+                            "TYPE",
+                            "text interpolation requires a scalar; unwrap/format structured values explicitly",
+                        )
+                        .at_span(value.span),
+                    );
+                }
+            }
+            Node::If {
+                condition, yes, no, ..
+            } => {
+                let cond =
+                    resolver.expression_recovering(condition, Some(&Type::Bool), diagnostics);
+                if !super::resolver::is_error_type(&cond.ty) && cond.ty != Type::Bool {
+                    push_check_diag(
+                        diagnostics,
+                        err("TYPE", "view if condition must be bool").at_span(condition.span),
+                    );
+                }
+                check_nodes_recovering(resolver, yes, in_form, diagnostics);
+                check_nodes_recovering(resolver, no, in_form, diagnostics);
+            }
+            Node::Each {
+                items,
+                name,
+                key,
+                children,
+                span,
+                ..
+            } => {
+                if resolver.actor.actions.iter().any(|a| &a.name == name)
+                    || resolver.locals.contains_key(name)
+                    || resolver.actor.state.iter().any(|s| &s.field.name == name)
+                    || resolver.actor.resources.iter().any(|r| &r.name == name)
+                    || resolver.actor.derived.iter().any(|d| &d.name == name)
+                    || resolver.actor.references.iter().any(|r| &r.name == name)
+                    || resolver.scoped_references.contains_key(name)
+                    || resolver.program.data.iter().any(|d| &d.name == name)
+                {
+                    push_check_diag(
+                        diagnostics,
+                        err("DUPLICATE", "each variable cannot shadow a field").at_span(*span),
+                    );
+                }
+                let ri = resolver.expression_recovering(items, None, diagnostics);
+                let item_ty = match &ri.ty {
+                    Type::List(inner) => (**inner).clone(),
+                    ty if super::resolver::is_error_type(ty) => super::resolver::error_type(),
+                    _ => {
+                        push_check_diag(
+                            diagnostics,
+                            err("TYPE", "each requires list<T>").at_span(items.span),
+                        );
+                        super::resolver::error_type()
+                    }
+                };
+                let prev = resolver.locals.insert(
+                    name.clone(),
+                    crate::actions::local(name, item_ty, format!("each:{name}"), *span),
+                );
+                let rk = resolver.expression_recovering(key, None, diagnostics);
+                if !super::resolver::is_error_type(&rk.ty)
+                    && !matches!(
+                        rk.ty,
+                        Type::Text | Type::Number | Type::Abstract(_, Constraint::Key)
+                    )
+                    && crate::values::scalar(resolver.program, &rk.ty).is_none()
+                {
+                    push_check_diag(
+                        diagnostics,
+                        err("TYPE", "each key must be text or number").at_span(key.span),
+                    );
+                }
+                check_nodes_recovering(resolver, children, in_form, diagnostics);
+                if let Some(prev) = prev {
+                    resolver.locals.insert(name.clone(), prev);
+                } else {
+                    resolver.locals.remove(name);
+                }
+            }
+            Node::Outlet {
+                bindings, children, ..
+            } => {
+                let mut old = Vec::new();
+                for (p, e) in bindings {
+                    let v = resolver.expression_recovering(e, Some(&p.ty), diagnostics);
+                    if !super::resolver::is_error_type(&v.ty)
+                        && !crate::types::assignable(&v.ty, &p.ty)
+                    {
+                        push_check_diag(
+                            diagnostics,
+                            super::slots::error("slot argument has wrong type").at_span(e.span),
+                        );
+                    }
+                    let local = crate::actions::local(
+                        &p.name,
+                        p.ty.clone(),
+                        format!("outlet:{}", p.name),
+                        e.span,
+                    );
+                    old.push((
+                        p.name.clone(),
+                        resolver.locals.insert(p.name.clone(), local),
+                    ));
+                }
+                check_nodes_recovering(resolver, children, in_form, diagnostics);
+                for (name, prev) in old {
+                    if let Some(prev) = prev {
+                        resolver.locals.insert(name, prev);
+                    } else {
+                        resolver.locals.remove(&name);
+                    }
+                }
+            }
+            Node::Element {
+                span,
+                tag,
+                attributes,
+                children,
+                ..
+            } => {
+                if tag == "slot" && resolver.actor.component {
+                    let slot_name = static_attr(attributes, "name").unwrap_or("children");
+                    if !resolver.actor.slots.iter().any(|s| s.name == slot_name) {
+                        push_check_diag(
+                            diagnostics,
+                            super::slots::error("unknown slot").at_span(*span),
+                        );
+                    }
+                    for attr in attributes {
+                        if let Attribute::Dynamic { value, .. } = attr {
+                            let _ = resolver.expression_recovering(value, None, diagnostics);
+                        }
+                    }
+                    check_nodes_recovering(resolver, children, in_form, diagnostics);
+                    continue;
+                }
+                if tag.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
+                    if let Some(comp) = resolver.program.components.iter().find(|c| c.name == *tag)
+                    {
+                        let prop_map: BTreeMap<String, Type> = comp
+                            .props
+                            .iter()
+                            .map(|p| (p.name.clone(), p.ty.clone()))
+                            .collect();
+                        let mut any_attr_err = false;
+                        for attr in attributes {
+                            match attr {
+                                Attribute::Dynamic { name, value, .. }
+                                    if !name.starts_with("ref:") =>
+                                {
+                                    let expected = prop_map.get(name);
+                                    if expected.is_none() {
+                                        any_attr_err = true;
+                                        push_check_diag(
+                                            diagnostics,
+                                            err(
+                                                "COMPONENT",
+                                                format!("unknown prop {name} on {tag}"),
+                                            )
+                                            .at_span(attr.span()),
+                                        );
+                                    }
+                                    let v = resolver.expression_recovering(
+                                        value,
+                                        expected,
+                                        diagnostics,
+                                    );
+                                    if super::resolver::is_error_type(&v.ty) {
+                                        any_attr_err = true;
+                                    } else if let Some(exp) = expected
+                                        && !crate::types::assignable(&v.ty, exp)
+                                    {
+                                        any_attr_err = true;
+                                        push_check_diag(
+                                            diagnostics,
+                                            err(
+                                                "TYPE",
+                                                format!("prop {name} on {tag} has wrong type"),
+                                            )
+                                            .at_span(value.span),
+                                        );
+                                    }
+                                }
+                                Attribute::Event {
+                                    action, arguments, ..
+                                } => {
+                                    if resolver.parameters(action).is_none() {
+                                        any_attr_err = true;
+                                        push_check_diag(
+                                            diagnostics,
+                                            err("UNKNOWN_ACTION", action).at_span(attr.span()),
+                                        );
+                                    }
+                                    for arg in arguments {
+                                        let v =
+                                            resolver.expression_recovering(arg, None, diagnostics);
+                                        if super::resolver::is_error_type(&v.ty) {
+                                            any_attr_err = true;
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        if !any_attr_err
+                            && let Err(e) =
+                                super::views::nodes(resolver, std::slice::from_ref(node), in_form)
+                        {
+                            push_check_diag(diagnostics, e.with_fallback_span(*span));
+                        }
+                    } else {
+                        push_check_diag(
+                            diagnostics,
+                            err("COMPONENT", format!("unknown component {tag}")).at_span(*span),
+                        );
+                        for attr in attributes {
+                            if let Attribute::Dynamic { value, .. } = attr {
+                                let _ = resolver.expression_recovering(value, None, diagnostics);
+                            }
+                        }
+                    }
+                    check_nodes_recovering(resolver, children, in_form, diagnostics);
+                    continue;
+                }
+                if tag == "host" {
+                    if let Err(e) =
+                        super::views::nodes(resolver, std::slice::from_ref(node), in_form)
+                    {
+                        push_check_diag(diagnostics, e.with_fallback_span(*span));
+                    }
+                    continue;
+                }
+                if !(resolver.target.tag)(tag) {
+                    push_check_diag(
+                        diagnostics,
+                        err("DOM_TAG", format!("unsupported element {tag}")).at_span(*span),
+                    );
+                    for attr in attributes {
+                        if let Attribute::Dynamic { value, .. } = attr {
+                            let _ = resolver.expression_recovering(value, None, diagnostics);
+                        }
+                    }
+                    check_nodes_recovering(resolver, children, in_form, diagnostics);
+                    continue;
+                }
+                let attr_names: Vec<(String, Span)> =
+                    attributes.iter().map(|a| (a.name(), a.span())).collect();
+                unique_collect(
+                    attr_names.iter().map(|(n, s)| (n.as_str(), *s)),
+                    "attribute",
+                    diagnostics,
+                );
+                let input_type = static_attr(attributes, "type").unwrap_or("text");
+                let button_type = static_attr(attributes, "type").unwrap_or("button");
+                let activation =
+                    match crate::language::activation::binding(resolver, tag, attributes) {
+                        Ok(a) => a,
+                        Err(e) => {
+                            push_check_diag(diagnostics, e.with_fallback_span(*span));
+                            None
+                        }
+                    };
+                for attr in attributes {
+                    check_element_attr_recovering(
+                        resolver,
+                        tag,
+                        input_type,
+                        button_type,
+                        attributes,
+                        activation.as_ref(),
+                        attr,
+                        diagnostics,
+                    );
+                }
+                if let Err(e) =
+                    (resolver.target.structure)(tag, attributes, !children.is_empty(), in_form)
+                {
+                    push_check_diag(diagnostics, e.with_fallback_span(*span));
+                }
+                check_nodes_recovering(resolver, children, in_form || tag == "form", diagnostics);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_element_attr_recovering(
+    resolver: &mut crate::ir::Resolver<'_>,
+    tag: &str,
+    input_type: &str,
+    button_type: &str,
+    attributes: &[Attribute],
+    activation: Option<&crate::ir::Activation>,
+    attr: &Attribute,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    match attr {
+        Attribute::Types { .. } => {
+            push_check_diag(
+                diagnostics,
+                err(
+                    "GENERIC",
+                    "type applications must be specialized before view checking",
+                )
+                .at_span(attr.span()),
+            );
+        }
+        Attribute::Static { name, value, .. } => {
+            if let Err(e) = (resolver.target.static_attribute)(tag, name, value) {
+                push_check_diag(diagnostics, e.with_fallback_span(attr.span()));
+            }
+        }
+        Attribute::Bind {
+            property, state, ..
+        } => {
+            let expected = match (resolver.target.binding_type)(tag, input_type, property) {
+                Ok(ty) => ty,
+                Err(e) => {
+                    push_check_diag(diagnostics, e.with_fallback_span(attr.span()));
+                    return;
+                }
+            };
+            if resolver.actor.derived.iter().any(|d| &d.name == state) {
+                push_check_diag(
+                    diagnostics,
+                    err(
+                        "DERIVED_READ_ONLY",
+                        format!("computed field {state} cannot be an input binding"),
+                    )
+                    .at_span(attr.span()),
+                );
+                return;
+            }
+            let path: Vec<String> = state.split('.').map(str::to_owned).collect();
+            let Some(ty) = resolve_state_target_type(resolver, &path, attr.span(), diagnostics)
+            else {
+                return;
+            };
+            let compatible = ty == expected
+                || expected == Type::Text && crate::values::text_type(resolver.program, &ty);
+            let compatible = if resolver.target.profile == crate::web::profile::Profile::Uix1 {
+                crate::web::native::binding_accepts(
+                    resolver.program,
+                    tag,
+                    input_type,
+                    property,
+                    &ty,
+                    attributes,
+                )
+                .unwrap_or(compatible)
+            } else {
+                compatible
+            };
+            if !compatible {
+                push_check_diag(
+                    diagnostics,
+                    err("TYPE", "binding state type does not match control").at_span(attr.span()),
+                );
+            }
+        }
+        Attribute::Dynamic { name, value, .. } => {
+            if name.starts_with("activate:") {
+                return;
+            }
+            if let Some(event) = name.strip_prefix("event:") {
+                if resolver.target.profile != crate::web::profile::Profile::Uix1
+                    || !["keydown", "textkeydown", "pointerdown"].contains(&event)
+                {
+                    push_check_diag(
+                        diagnostics,
+                        err(
+                            "UIX_EVENT_POLICY",
+                            "event policy requires the native profile and keydown, textkeydown or pointerdown",
+                        )
+                        .at_span(attr.span()),
+                    );
+                }
+                return;
+            }
+            if let Some((kind, operation)) = name.split_once(':')
+                && ["route", "external"].contains(&kind)
+            {
+                let v = resolver.expression_recovering(value, None, diagnostics);
+                if resolver.actor.component
+                    || tag != "a"
+                    || !resolver.actor.uses.iter().any(|n| n == operation)
+                {
+                    push_check_diag(
+                        diagnostics,
+                        err(
+                            "CAP_DENIED",
+                            "native links require the owning actor's explicit operation",
+                        )
+                        .at_span(attr.span()),
+                    );
+                } else if let Some(op) = resolver
+                    .program
+                    .operations
+                    .iter()
+                    .find(|o| o.name == operation)
+                    && !super::resolver::is_error_type(&v.ty)
+                    && v.ty != op.input
+                {
+                    push_check_diag(
+                        diagnostics,
+                        err(
+                            "REFERENCE_TYPE",
+                            "native link requires a destination of its declared type",
+                        )
+                        .at_span(value.span),
+                    );
+                }
+                return;
+            }
+            if name.starts_with("drag:") {
+                if let Err(e) = super::drag::attribute(resolver, tag, attributes, name, value) {
+                    push_check_diag(diagnostics, e.with_fallback_span(attr.span()));
+                }
+                return;
+            }
+            let expected_ctx = (name == "anchor").then_some(&Type::Anchor);
+            let resolved = resolver.expression_recovering(value, expected_ctx, diagnostics);
+            if super::resolver::is_error_type(&resolved.ty) {
+                return;
+            }
+            if resolver.target.profile == crate::web::profile::Profile::Uix1
+                && let Some(accepted) =
+                    crate::web::native::reference_accepts(tag, attributes, name, &resolved.ty)
+            {
+                if !accepted {
+                    push_check_diag(
+                        diagnostics,
+                        err(
+                            "REFERENCE_TYPE",
+                            "reference attachment kind or relationship value shape is incompatible with this element",
+                        )
+                        .at_span(resolved.span),
+                    );
+                }
+                return;
+            }
+            if name.starts_with("style:") {
+                if let Err(e) = crate::web::typed_styles::check_binding(resolver.program, name) {
+                    push_check_diag(diagnostics, e.with_fallback_span(attr.span()));
+                } else if resolved.ty != Type::Number {
+                    push_check_diag(
+                        diagnostics,
+                        err("TYPE", "style parameters require number values")
+                            .at_span(resolved.span),
+                    );
+                }
+                return;
+            }
+            let expected = match (resolver.target.dynamic_type)(tag, input_type, name) {
+                Ok(ty) => ty,
+                Err(e) => {
+                    push_check_diag(diagnostics, e.with_fallback_span(attr.span()));
+                    return;
+                }
+            };
+            let matches = if resolver.target.profile == crate::web::profile::Profile::Uix1 {
+                crate::web::native::dynamic_accepts(resolver.program, tag, name, &resolved.ty)
+                    .unwrap_or(resolved.ty == expected)
+            } else {
+                resolved.ty == expected
+            };
+            if !matches {
+                if resolver.target.profile == crate::web::profile::Profile::Uix1 {
+                    push_check_diag(
+                        diagnostics,
+                        err(
+                            "UIX_ATTRIBUTE_TYPE",
+                            format!(
+                                "{name} requires {expected:?}; change the expression to the declared attribute type"
+                            ),
+                        )
+                        .at_span(resolved.span),
+                    );
+                } else {
+                    push_check_diag(
+                        diagnostics,
+                        err("TYPE", "dynamic attribute type mismatch").at_span(resolved.span),
+                    );
+                }
+            }
+        }
+        Attribute::Event {
+            event,
+            action,
+            arguments,
+            ..
+        } => {
+            let params = resolver.parameters(action).map(|p| p.to_vec());
+            if params.is_none() {
+                push_check_diag(
+                    diagnostics,
+                    err("UNKNOWN_ACTION", action).at_span(attr.span()),
+                );
+            }
+            let payload = if event == "activation" {
+                match activation {
+                    Some(descriptor) => Some(crate::language::events::local_type(
+                        Type::Outcome(Box::new(descriptor.output.clone())),
+                        &format!("activation:{}", descriptor.operation),
+                    )),
+                    None => {
+                        push_check_diag(
+                            diagnostics,
+                            err(
+                                "UIX_ACTIVATION",
+                                "activation result requires an operation binding",
+                            )
+                            .at_span(attr.span()),
+                        );
+                        None
+                    }
+                }
+            } else {
+                if let Err(e) = (resolver.target.event)(tag, button_type, event) {
+                    push_check_diag(diagnostics, e.with_fallback_span(attr.span()));
+                }
+                crate::language::events::local(event).ok()
+            };
+            let old_event = payload.map(|p| resolver.locals.insert("event".into(), p));
+            if let Some(parameters) = params {
+                if parameters.len() != arguments.len() {
+                    push_check_diag(
+                        diagnostics,
+                        err(
+                            if resolver.actor.component {
+                                "COMPONENT"
+                            } else {
+                                "TYPE"
+                            },
+                            "event/action arity mismatch",
+                        )
+                        .at_span(attr.span()),
+                    );
+                }
+                for (index, arg) in arguments.iter().enumerate() {
+                    let expected = parameters.get(index).map(|p| &p.ty);
+                    let v = resolver.expression_recovering(arg, expected, diagnostics);
+                    if let Some(exp) = expected
+                        && !super::resolver::is_error_type(&v.ty)
+                        && !crate::types::assignable(&v.ty, exp)
+                    {
+                        push_check_diag(
+                            diagnostics,
+                            err(
+                                if resolver.actor.component {
+                                    "COMPONENT"
+                                } else {
+                                    "TYPE"
+                                },
+                                "event argument type mismatch",
+                            )
+                            .at_span(v.span),
+                        );
+                    }
+                }
+            } else {
+                for arg in arguments {
+                    let _ = resolver.expression_recovering(arg, None, diagnostics);
+                }
+            }
+            if let Some(prev) = old_event {
+                if let Some(prev) = prev {
+                    resolver.locals.insert("event".into(), prev);
+                } else {
+                    resolver.locals.remove("event");
+                }
+            }
+        }
+    }
+}
