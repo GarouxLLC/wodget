@@ -54,14 +54,16 @@ pub struct FallbackDecl {
     pub span: IdeSpan,
 }
 
-/// Clean internal adapter for parsing a single `.wodget`/`.ifc` file for IDE analysis.
-///
-/// Calls `parser::parse_unit` today; when `ide-recovery` lands
-/// `parser::parse_unit_recovering`, only this adapter needs to be updated.
+/// Clean internal adapter for parsing a single `.wodget`/`.ifc` file for IDE analysis
+/// using the multi-error recovering parser.
 pub(crate) fn parse_file_for_ide(path: &str, source_text: &str) -> ParsedFileData {
     let source = SourceFile::new(path.to_owned(), source_text);
-    match parser::parse_unit(source_text) {
-        Ok(mut unit) => {
+    let (maybe_unit, mut parse_diagnostics) = parser::parse_unit_recovering(source_text);
+    for diag in &mut parse_diagnostics {
+        diag.source = Some(path.to_owned());
+    }
+    match maybe_unit {
+        Some(mut unit) => {
             unit.program.sources.insert(0, source.clone());
             let imports = unit
                 .imports
@@ -73,18 +75,22 @@ pub(crate) fn parse_file_for_ide(path: &str, source_text: &str) -> ParsedFileDat
                     reexport: imp.reexport,
                 })
                 .collect();
+            let fallback_decls = if parse_diagnostics.is_empty() {
+                Vec::new()
+            } else {
+                scan_fallback_declarations(&source)
+            };
             ParsedFileData {
                 path: path.to_owned(),
                 source,
                 library: unit.library,
                 imports,
                 program: Some(unit.program),
-                fallback_decls: Vec::new(),
-                parse_diagnostics: Vec::new(),
+                fallback_decls,
+                parse_diagnostics,
             }
         }
-        Err(mut diag) => {
-            diag.source = Some(path.to_owned());
+        None => {
             let fallback_decls = scan_fallback_declarations(&source);
             ParsedFileData {
                 path: path.to_owned(),
@@ -93,7 +99,7 @@ pub(crate) fn parse_file_for_ide(path: &str, source_text: &str) -> ParsedFileDat
                 imports: Vec::new(),
                 program: None,
                 fallback_decls,
-                parse_diagnostics: vec![diag],
+                parse_diagnostics,
             }
         }
     }
@@ -106,17 +112,24 @@ pub(crate) struct ProgramCheckOutcome<'a> {
     pub diagnostics: Vec<Diagnostic>,
 }
 
-/// Clean internal adapter for checking a linked program (with optional flow contract).
-///
-/// Calls `LinkedProgram::check_profile` / `check_profile_with_contract` today;
-/// when `ide-recovery` lands `check::check_profile_recovering`, only this adapter
-/// needs to be updated.
+/// Clean internal adapter for checking a linked program (with optional flow contract)
+/// using the multi-error recovering checker.
 pub(crate) fn check_program_for_ide<'a>(
     linked: &'a LinkedProgram,
     policy: &'a Policy,
     profile: Profile,
     contract: Option<&Contract>,
 ) -> ProgramCheckOutcome<'a> {
+    let recovering = linked.check_profile_recovering(policy, profile);
+    if !recovering.diagnostics.is_empty() {
+        let mut diagnostics = recovering.diagnostics;
+        diagnostics.extend(recovering.warnings);
+        return ProgramCheckOutcome {
+            checked: None,
+            diagnostics,
+        };
+    }
+
     if let Some(contract) = contract {
         let options = ContractOptions::new(contract);
         match linked.check_profile_with_contract(policy, profile, options) {
@@ -143,18 +156,10 @@ pub(crate) fn check_program_for_ide<'a>(
             }
         }
     } else {
-        match linked.check_profile(policy, profile) {
-            Ok(checked) => {
-                let diagnostics = checked.warnings.clone();
-                ProgramCheckOutcome {
-                    checked: Some(checked),
-                    diagnostics,
-                }
-            }
-            Err(diag) => ProgramCheckOutcome {
-                checked: None,
-                diagnostics: vec![diag],
-            },
+        let diagnostics = recovering.warnings;
+        ProgramCheckOutcome {
+            checked: recovering.checked,
+            diagnostics,
         }
     }
 }
@@ -254,28 +259,37 @@ fn diagnose_uncached(
         None => None,
     };
 
-    // Link and check when entry exists and there are no parse failures in the workspace.
-    if !any_parse_error && let Some(entry_path) = entry {
+    // Link and check using multi-error recovery when an entry exists.
+    if let Some(entry_path) = entry {
         let wodget_sources: BTreeMap<String, String> = effective_files
             .iter()
             .filter(|(p, _)| is_source_path(p))
             .map(|(p, c)| (p.clone(), c.clone()))
             .collect();
-        match modules::link(entry_path, &wodget_sources) {
-            Ok(linked) => {
-                if let Some(policy) = &parsed_policy {
-                    let outcome = check_program_for_ide(
-                        &linked,
-                        policy,
-                        snapshot.profile(),
-                        parsed_contract.as_ref(),
-                    );
-                    raw_diagnostics.extend(outcome.diagnostics);
-                }
-            }
-            Err(diag) => {
+        let (maybe_linked, link_diags) = modules::link_recovering(entry_path, &wodget_sources);
+        for diag in link_diags {
+            let duplicate = raw_diagnostics.iter().any(|existing| {
+                existing.code == diag.code
+                    && existing.source == diag.source
+                    && existing.line == diag.line
+                    && existing.column == diag.column
+                    && existing.message == diag.message
+            });
+            if !duplicate {
                 raw_diagnostics.push(diag);
             }
+        }
+        if let Some(linked) = maybe_linked
+            && let Some(policy) = &parsed_policy
+        {
+            let contract_for_check = if any_parse_error {
+                None
+            } else {
+                parsed_contract.as_ref()
+            };
+            let outcome =
+                check_program_for_ide(&linked, policy, snapshot.profile(), contract_for_check);
+            raw_diagnostics.extend(outcome.diagnostics);
         }
     }
 
