@@ -141,7 +141,6 @@ pub(super) fn location(p: &lower::Place) -> Location {
         P::Scroll => Location::Scroll,
         P::Selection => Location::Selection,
         P::Layout => Location::Layout,
-        P::Attachments => Location::Attachments,
         P::Documents => Location::Documents,
         P::Lost => Location::Lost,
         P::Unknown => Location::Unknown,

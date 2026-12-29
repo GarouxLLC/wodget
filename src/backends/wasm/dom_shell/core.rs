@@ -1324,7 +1324,7 @@ pub(super) const MOUNT_OPEN_ACTORS_LEGACY: &str = r#"  const declaredIsolation =
     ? loadVerifiedWasmModule(brokerSrc, baseFetch, brokerPin.sha256, brokerPin.sha256, brokerPin.bytes, 'broker')
     : loadWasmModule(brokerSrc, baseFetch, artifactBytesHint(brokerManifestRef));
   const brokerReadyPromise = brokerLoadPromise.then(async (bRes) => {
-    if (!mountAborted && rootEl && rootEl.dataset && rootEl.dataset.wodgetSsr === 'true') {
+    if (!confirmReplay && !mountAborted && rootEl && rootEl.dataset && rootEl.dataset.wodgetSsr === 'true') {
       const inst = await WebAssembly.instantiate(bRes.mod, makeWasiImports(() => bMem, null));
       const ex = inst && inst.exports ? inst.exports : null;
       if (!mountAborted && ex) {
@@ -1827,7 +1827,7 @@ pub(super) const MOUNT_OPEN_ACTORS_PER_ACTOR: &str = r#"  const declaredIsolatio
   let totalWirBytes = 0;
   const actorSlots = [];
   const startEarlyBroker = (bLoadPromise, actorCountHint) => bLoadPromise.then(async (bRes) => {
-    if (!mountAborted && rootEl && rootEl.dataset && rootEl.dataset.wodgetSsr === 'true') {
+    if (!confirmReplay && !mountAborted && rootEl && rootEl.dataset && rootEl.dataset.wodgetSsr === 'true') {
       const inst = await WebAssembly.instantiate(bRes.mod, makeWasiImports(() => bMem, null));
       const ex = inst && inst.exports ? inst.exports : null;
       if (!mountAborted && ex) {
@@ -2350,6 +2350,7 @@ pub(super) const MOUNT_OPEN_STATS_SUFFIX: &str = r#"    error: null,
   let pendingStrictOverflowReason = null;
   let pendingStrictHistoryNotify = false;
   const strictHydrateCommentSwaps = [];
+  const strictSwapRollbacks = [];
   let preserveDomOnUnmount = false;
 "#;
 
@@ -6203,8 +6204,31 @@ pub(super) const MOUNT_UNMOUNT_CLOSE_PREFIX: &str = r#"    for (const c of inFli
           }
         } catch {}
       }
+      for (let i = strictSwapRollbacks.length - 1; i >= 0; i--) {
+        const sb = strictSwapRollbacks[i];
+        try {
+          if (sb && sb.slot && Array.isArray(sb.prevNodes)) {
+            sb.slot.replaceChildren(...sb.prevNodes);
+          }
+          if (sb && sb.tplClone && sb.tplParent) {
+            if (sb.tplNext && sb.tplNext.parentNode === sb.tplParent) {
+              sb.tplParent.insertBefore(sb.tplClone, sb.tplNext);
+            } else {
+              sb.tplParent.appendChild(sb.tplClone);
+            }
+          }
+          if (sb && sb.meta && sb.metaParent) {
+            if (sb.metaNext && sb.metaNext.parentNode === sb.metaParent) {
+              sb.metaParent.insertBefore(sb.meta, sb.metaNext);
+            } else {
+              sb.metaParent.appendChild(sb.meta);
+            }
+          }
+        } catch {}
+      }
     }
     strictHydrateCommentSwaps.length = 0;
+    strictSwapRollbacks.length = 0;
     if (!preserveDomOnUnmount) {
       try { rootEl.replaceChildren(); } catch {}
     }

@@ -561,6 +561,9 @@ function applySwap(tpl, rootEl, sentinelMeta = null, throwOnReject = false) {
     if (meta) meta.remove();
     return false;
   }
+  if (typeof admitter.onBeforeSwap === 'function') {
+    try { admitter.onBeforeSwap(slot, tpl, meta); } catch {}
+  }
   preHydrateJournal.swapSlot(root, slot, tpl.content);
   tpl.remove();
   if (meta) meta.remove();

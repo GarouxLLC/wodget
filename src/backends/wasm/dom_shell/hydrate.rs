@@ -773,6 +773,19 @@ pub(super) const MOUNT_HYDRATE_OPEN: &str = r#"
   }
 
   let brokerSwapAdmitter = null;
+  function recordStrictSwapRollback(slot, tpl, meta) {
+    if (!confirmReplay || !slot) return;
+    strictSwapRollbacks.push({
+      slot,
+      prevNodes: Array.from(slot.childNodes),
+      tplParent: tpl ? tpl.parentNode : null,
+      tplNext: tpl ? tpl.nextSibling : null,
+      tplClone: tpl ? tpl.cloneNode(true) : null,
+      metaParent: meta ? meta.parentNode : null,
+      metaNext: meta ? meta.nextSibling : null,
+      meta: meta || null,
+    });
+  }
   function registerBrokerSwapAdmitter() {
     if (!domSlotsInitialized || !brokerEx || typeof brokerEx.broker_adopt_subtree !== 'function') return;
     if (!brokerSwapAdmitter) {
@@ -780,6 +793,11 @@ pub(super) const MOUNT_HYDRATE_OPEN: &str = r#"
         validateSwapFragmentWithBroker(slotId, fragment);
       };
       brokerSwapAdmitter.resolveSlot = (slotId) => hostSurfaceSlots.get(slotId) || null;
+      if (confirmReplay) {
+        brokerSwapAdmitter.onBeforeSwap = (slot, tpl, meta) => {
+          recordStrictSwapRollback(slot, tpl, meta);
+        };
+      }
     }
     if (typeof globalThis !== 'undefined' && typeof globalThis.__WODGET_REGISTER_SWAP_ADMITTER__ === 'function') {
       globalThis.__WODGET_REGISTER_SWAP_ADMITTER__(rootEl, brokerSwapAdmitter);
@@ -832,6 +850,7 @@ pub(super) const MOUNT_HYDRATE_OPEN: &str = r#"
             if (sentinel) sentinel.remove();
             throw swapErr;
           }
+          recordStrictSwapRollback(slot, tpl, sentinel);
           preHydrateJournal.swapSlot(rootEl, slot, tpl.content);
           tpl.remove();
           if (sentinel) sentinel.remove();
@@ -2073,6 +2092,7 @@ pub(super) const MOUNT_HYDRATE_PER_ACTOR: &str = r#"
         throw new Error('HYDRATION_GATE_FAILED: broker_hydration_confirm(1) rejected');
       }
       strictHydrateCommentSwaps.length = 0;
+      strictSwapRollbacks.length = 0;
       finalizeHydratedRoot();
       strictHydrationHold = false;
       hydrationGateHold = false;
@@ -2276,6 +2296,7 @@ pub(super) const MOUNT_HYDRATE_MID: &str = r#"        const res = deliverReplayE
           throw new Error('HYDRATION_GATE_FAILED: broker_hydration_confirm(1) rejected');
         }
         strictHydrateCommentSwaps.length = 0;
+      strictSwapRollbacks.length = 0;
         finalizeHydratedRoot();
         strictHydrationHold = false;
         hydrationGateHold = false;
