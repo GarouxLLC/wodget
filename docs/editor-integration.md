@@ -1,0 +1,197 @@
+# Wodget Editor & AI-Agent Integration (`wodget lsp` & `wodget mcp`)
+
+Wodget ships both its Language Server (`wodget lsp`) and Model Context Protocol server (`wodget mcp`) directly inside the pure-Rust `wodget` binary—with zero Node, TypeScript, or Python runtime dependencies.
+
+Both frontends share the same incremental analysis core (`wodget::ide`) backed by Wodget's own parser, type/authority checker, `wodget-dom-vocab` allowlist, canonical formatter, and flow-contract verifier.
+
+## Prerequisites
+
+Build or install the `wodget` binary so it is available on your `PATH`:
+
+```sh
+cargo install --path . --locked
+```
+
+Verify the installation:
+
+```sh
+wodget limits
+```
+
+---
+
+## Language Server (`wodget lsp`)
+
+Start the stdio LSP server directly:
+
+```sh
+wodget lsp [--workspace <dir>]
+```
+
+- When `--workspace <dir>` is supplied, file access is strictly confined to that directory.
+- When omitted, the server derives the workspace root from LSP `initialize.rootUri` / `workspaceFolders` (falling back to the current working directory).
+- All file URIs are validated against path traversal, out-of-workspace paths, and symlinks/reparse points.
+
+### Supported LSP Capabilities
+
+| Capability | Behavior |
+|---|---|
+| `textDocument/publishDiagnostics` | Multi-error live diagnostics (syntax, types, policy, `wodget-dom-vocab`, capabilities, flow contracts) with UTF-16 ranges |
+| `textDocument/hover` | Resolved types, capability/operation I/O schemas, host-adapter boundaries, layout slot ownership, and active flow-contract rules |
+| `textDocument/definition` | Cross-module jump to actors, components, records, unions, stores, actions, policy operations, and flow-contract node IDs |
+| `textDocument/references` | Workspace-wide references (respecting `includeDeclaration`) |
+| `textDocument/prepareRename` & `textDocument/rename` | Safe workspace-wide `WorkspaceEdit` rename across `.wodget` modules |
+| `textDocument/completion` | Expressions, store/record fields, union variants, `uses` capabilities, `wodget-dom-vocab` HTML/SVG tags & attributes, CSS `--*` properties, and flow-contract endpoints |
+| `textDocument/codeAction` | Compiler quick-fixes (insert missing `uses`, typo replacements, missing match arms, formatting) |
+| `textDocument/documentSymbol` & `workspace/symbol` | Hierarchical outline and workspace symbol search |
+| `textDocument/formatting` | Canonical `wodget fmt` formatting |
+| `textDocument/semanticTokens/full` | Semantic highlighting for actors, stores, capabilities, layout slots, components, and view tags |
+
+---
+
+## VS Code
+
+### 1. LSP Client Configuration
+
+Associate `.wodget` files and point a generic stdio LSP client (or a lightweight local extension using `vscode-languageclient`) at `wodget lsp`:
+
+`.vscode/settings.json`:
+
+```json
+{
+  "files.associations": {
+    "*.wodget": "wodget",
+    "*.ifc": "wodget"
+  },
+  "wodget.server.command": "wodget",
+  "wodget.server.args": ["lsp", "--workspace", "${workspaceFolder}"]
+}
+```
+
+If you are wiring a custom VS Code client extension, configure the stdio server options as:
+
+```json
+{
+  "command": "wodget",
+  "args": ["lsp", "--workspace", "${workspaceFolder}"],
+  "transport": "stdio"
+}
+```
+
+### 2. VS Code MCP Configuration
+
+Add Wodget's deterministic MCP server in `.vscode/mcp.json` for Copilot / MCP-enabled coding agents:
+
+```json
+{
+  "servers": {
+    "wodget": {
+      "type": "stdio",
+      "command": "wodget",
+      "args": [
+        "mcp",
+        "--workspace",
+        "${workspaceFolder}"
+      ]
+    }
+  }
+}
+```
+
+Add `"--readonly"` to `args` when you want strictly read-only/dry-run inspection without allowing quick-fix, format, or rename disk writes.
+
+---
+
+## Neovim
+
+### Neovim 0.11+ (`vim.lsp.config`)
+
+Add to your `init.lua`:
+
+```lua
+vim.filetype.add({
+  extension = {
+    wodget = "wodget",
+    ifc = "wodget",
+  },
+})
+
+vim.lsp.config("wodget", {
+  cmd = { "wodget", "lsp" },
+  filetypes = { "wodget" },
+  root_markers = { "policy.json", "flow.contract.json", ".git" },
+})
+
+vim.lsp.enable("wodget")
+```
+
+### Neovim (`nvim-lspconfig`)
+
+```lua
+local lspconfig = require("lspconfig")
+local configs = require("lspconfig.configs")
+
+if not configs.wodget then
+  configs.wodget = {
+    default_config = {
+      cmd = { "wodget", "lsp" },
+      filetypes = { "wodget" },
+      root_dir = lspconfig.util.root_pattern("policy.json", "flow.contract.json", ".git"),
+      single_file_support = false,
+    },
+  }
+end
+
+lspconfig.wodget.setup({})
+```
+
+---
+
+## Helix
+
+Add to `~/.config/helix/languages.toml` (or `.helix/languages.toml` in your project):
+
+```toml
+[language-server.wodget-lsp]
+command = "wodget"
+args = ["lsp"]
+
+[[language]]
+name = "wodget"
+scope = "source.wodget"
+file-types = ["wodget", "ifc"]
+comment-token = "//"
+indent = { tab-width = 2, unit = "  " }
+language-servers = ["wodget-lsp"]
+auto-format = true
+```
+
+---
+
+## AI-Agent MCP Clients (`wodget mcp`)
+
+Any stdio MCP client (Claude Desktop, Cursor, Windsurf, Goose, Antigravity, custom agent harnesses) can connect to `wodget mcp`:
+
+```json
+{
+  "mcpServers": {
+    "wodget": {
+      "command": "wodget",
+      "args": [
+        "mcp",
+        "--workspace",
+        "/path/to/your/wodget-project",
+        "--readonly"
+      ]
+    }
+  }
+}
+```
+
+Common CLI flags for `wodget mcp`:
+
+- `--workspace <dir>` — required workspace root (all reads/writes are confined inside this directory).
+- `--policy <path>` — optional explicit policy JSON path (relative to workspace).
+- `--flow-contract <path>` — optional explicit `schema_version: 2` flow-contract JSON path.
+- `--readonly` — disables mutating tool modes (`apply_quick_fix`, `format_source(write: true)`, `rename_symbol` writes); read and `dry_run` tools remain available.
+- `--enable-browser-preview` — opt-in flag exposing `verify_synthetic_preview` against local synthetic fixtures only (disabled by default to keep deterministic checks isolated from browser IO).
