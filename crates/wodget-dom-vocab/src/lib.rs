@@ -474,9 +474,9 @@ impl CidSha256 {
 
     fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
         let mut w = [0u32; 64];
-        for i in 0..16 {
+        for (i, slot) in w.iter_mut().enumerate().take(16) {
             let j = i * 4;
-            w[i] = u32::from_be_bytes([block[j], block[j + 1], block[j + 2], block[j + 3]]);
+            *slot = u32::from_be_bytes([block[j], block[j + 1], block[j + 2], block[j + 3]]);
         }
         for i in 16..64 {
             let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
@@ -487,14 +487,14 @@ impl CidSha256 {
                 .wrapping_add(s1);
         }
         let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
-        for i in 0..64 {
+        for (i, &wi) in w.iter().enumerate() {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f) ^ ((!e) & g);
             let temp1 = h
                 .wrapping_add(s1)
                 .wrapping_add(ch)
                 .wrapping_add(Self::K[i])
-                .wrapping_add(w[i]);
+                .wrapping_add(wi);
             let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
             let maj = (a & b) ^ (a & c) ^ (b & c);
             let temp2 = s0.wrapping_add(maj);
@@ -1504,11 +1504,23 @@ mod tests {
             );
             assert!(cid.len() <= MAX_CID_BYTES);
             assert_eq!(
-                validate_attr("input", false, "data-wodget-cid", &cid, AttrContext::SsrAdopt),
+                validate_attr(
+                    "input",
+                    false,
+                    "data-wodget-cid",
+                    &cid,
+                    AttrContext::SsrAdopt
+                ),
                 Ok(())
             );
             assert_eq!(
-                validate_attr("input", false, "data-wodget-cid", &cid, AttrContext::WfrmPatch),
+                validate_attr(
+                    "input",
+                    false,
+                    "data-wodget-cid",
+                    &cid,
+                    AttrContext::WfrmPatch
+                ),
                 Ok(())
             );
         }
@@ -1527,8 +1539,22 @@ mod tests {
         let mut long_b = long_a.clone();
         long_a.push('1');
         long_b.push('2');
-        let cid_a = encode(0, "n0/e0:row", Some("radio"), Some("grp"), Some(&long_a), None);
-        let cid_b = encode(0, "n0/e0:row", Some("radio"), Some("grp"), Some(&long_b), None);
+        let cid_a = encode(
+            0,
+            "n0/e0:row",
+            Some("radio"),
+            Some("grp"),
+            Some(&long_a),
+            None,
+        );
+        let cid_b = encode(
+            0,
+            "n0/e0:row",
+            Some("radio"),
+            Some("grp"),
+            Some(&long_b),
+            None,
+        );
         assert!(cid_a.starts_with("cid1:a0:"));
         assert!(cid_b.starts_with("cid1:a0:"));
         assert!(cid_a.len() <= MAX_CID_BYTES);
@@ -1540,7 +1566,14 @@ mod tests {
         // Deterministic across repeated calls.
         assert_eq!(
             cid_a,
-            encode(0, "n0/e0:row", Some("radio"), Some("grp"), Some(&long_a), None)
+            encode(
+                0,
+                "n0/e0:row",
+                Some("radio"),
+                Some("grp"),
+                Some(&long_a),
+                None
+            )
         );
 
         // Malformed / unsafe CIDs continue to be rejected fail-closed.
@@ -1554,9 +1587,18 @@ mod tests {
             "bad%ZZescape",
             "bad%2",
         ] {
-            assert!(!is_safe_cid_value(bad), "should reject malformed CID: {bad:?}");
+            assert!(
+                !is_safe_cid_value(bad),
+                "should reject malformed CID: {bad:?}"
+            );
             assert_eq!(
-                validate_attr("input", false, "data-wodget-cid", bad, AttrContext::SsrAdopt),
+                validate_attr(
+                    "input",
+                    false,
+                    "data-wodget-cid",
+                    bad,
+                    AttrContext::SsrAdopt
+                ),
                 Err(VocabError::ReservedAttr)
             );
         }

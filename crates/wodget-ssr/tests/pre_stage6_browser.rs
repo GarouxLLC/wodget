@@ -3072,8 +3072,16 @@ window.__runFinding1 = async function(sharedSsrHtml, multiSsrHtml) {
             json!(false),
             "{label}: must NOT fall back to CSR: {obj}"
         );
-        assert_eq!(obj["inPlace"], json!(true), "{label}: must hydrate in place");
-        assert_eq!(obj["blockedAttacks"], json!(0), "{label}: zero blockedAttacks");
+        assert_eq!(
+            obj["inPlace"],
+            json!(true),
+            "{label}: must hydrate in place"
+        );
+        assert_eq!(
+            obj["blockedAttacks"],
+            json!(0),
+            "{label}: zero blockedAttacks"
+        );
         assert_eq!(obj["errors"], json!([]), "{label}: zero errors");
         assert_eq!(obj["alphaVal"], json!("Alpha edited"), "{label}");
         assert_eq!(obj["betaVal"], json!("Beta edited"), "{label}");
@@ -3094,8 +3102,16 @@ window.__runFinding1 = async function(sharedSsrHtml, multiSsrHtml) {
             json!(false),
             "{label}: must NOT fall back to CSR: {obj}"
         );
-        assert_eq!(obj["inPlace"], json!(true), "{label}: must hydrate in place");
-        assert_eq!(obj["blockedAttacks"], json!(0), "{label}: zero blockedAttacks");
+        assert_eq!(
+            obj["inPlace"],
+            json!(true),
+            "{label}: must hydrate in place"
+        );
+        assert_eq!(
+            obj["blockedAttacks"],
+            json!(0),
+            "{label}: zero blockedAttacks"
+        );
         assert_eq!(obj["errors"], json!([]), "{label}: zero errors");
         assert_eq!(obj["aVal"], json!("Slot A updated"), "{label}");
         assert_eq!(obj["bRemoved"], json!(true), "{label}");
@@ -3361,8 +3377,7 @@ window.__runFinding2 = async function(ssrHtml, longB) {
     assert_eq!(res["resA"]["blockedAttacks"], json!(0));
     assert_eq!(res["resA"]["errors"], json!([]));
     assert_eq!(
-        res["resA"]["ssrCidCount"],
-        res["resA"]["uniqueSsrCidCount"],
+        res["resA"]["ssrCidCount"], res["resA"]["uniqueSsrCidCount"],
         "every radio control across keyed rows and repeated components must have a unique CID"
     );
     assert!(
@@ -3755,18 +3770,66 @@ window.__runFinding3 = async function(perActorSsrHtml, sharedSsrHtml) {
             &res["sharedElVsTextFallback"],
         ),
     ] {
-        assert_eq!(obj["fallback"], json!(true), "{label}: must recover via CSR fallback");
-        assert_eq!(obj["targetTagRestored"], json!("DIV"), "{label}: CSR must restore expected <div>");
-        assert_eq!(obj["draftOut"], json!(expected_draft), "{label}: pre-hydration draft must survive");
-        assert_eq!(obj["draftVal"], json!(expected_draft), "{label}: input value must survive");
-        assert_eq!(obj["focusedClassAfterFallback"], json!("draft-in"), "{label}: focus must survive");
-        assert_eq!(obj["clicksOut"], json!("1"), "{label}: exactly 1 click (zero duplicate listeners)");
-        assert_eq!(obj["betaOut"], json!("1"), "{label}: beta actor usable (zero duplicate listeners)");
-        assert_eq!(obj["pingOut"], json!("csr-ping"), "{label}: fallback CSR query must complete");
-        assert_eq!(obj["pingFetches"], json!(1), "{label}: zero duplicate fetch effects");
-        assert_eq!(obj["trackedHostViews"], json!(1), "{label}: exactly 1 host mount (zero duplicates)");
-        assert_eq!(obj["blockedAttacks"], json!(0), "{label}: benign structural mismatch is not an attack");
-        assert_eq!(obj["leftoverCids"], json!(0), "{label}: zero leftover data-wodget-cid");
+        assert_eq!(
+            obj["fallback"],
+            json!(true),
+            "{label}: must recover via CSR fallback"
+        );
+        assert_eq!(
+            obj["targetTagRestored"],
+            json!("DIV"),
+            "{label}: CSR must restore expected <div>"
+        );
+        assert_eq!(
+            obj["draftOut"],
+            json!(expected_draft),
+            "{label}: pre-hydration draft must survive"
+        );
+        assert_eq!(
+            obj["draftVal"],
+            json!(expected_draft),
+            "{label}: input value must survive"
+        );
+        assert_eq!(
+            obj["focusedClassAfterFallback"],
+            json!("draft-in"),
+            "{label}: focus must survive"
+        );
+        assert_eq!(
+            obj["clicksOut"],
+            json!("1"),
+            "{label}: exactly 1 click (zero duplicate listeners)"
+        );
+        assert_eq!(
+            obj["betaOut"],
+            json!("1"),
+            "{label}: beta actor usable (zero duplicate listeners)"
+        );
+        assert_eq!(
+            obj["pingOut"],
+            json!("csr-ping"),
+            "{label}: fallback CSR query must complete"
+        );
+        assert_eq!(
+            obj["pingFetches"],
+            json!(1),
+            "{label}: zero duplicate fetch effects"
+        );
+        assert_eq!(
+            obj["trackedHostViews"],
+            json!(1),
+            "{label}: exactly 1 host mount (zero duplicates)"
+        );
+        assert_eq!(
+            obj["blockedAttacks"],
+            json!(0),
+            "{label}: benign structural mismatch is not an attack"
+        );
+        assert_eq!(
+            obj["leftoverCids"],
+            json!(0),
+            "{label}: zero leftover data-wodget-cid"
+        );
     }
 
     // Strict fail-closed assertions (zero activation, zero CSR fallback)
@@ -3775,12 +3838,36 @@ window.__runFinding3 = async function(perActorSsrHtml, sharedSsrHtml) {
         ("sharedTagStrict", &res["sharedTagStrict"]),
         ("sharedTextVsElStrict", &res["sharedTextVsElStrict"]),
     ] {
-        assert_eq!(obj["strictRejected"], json!(true), "{label}: strict must reject");
-        assert_eq!(obj["thrownName"], json!("HydrationMismatchError"), "{label}: must throw HydrationMismatchError");
-        assert_eq!(obj["confirmCalls"], json!(0), "{label}: confirmReplay must never be called");
-        assert_eq!(obj["pingFetches"], json!(0), "{label}: zero effects dispatched on strict fail");
-        assert_eq!(obj["clicksAfterStrictFail"], json!("0"), "{label}: zero listener activation");
-        assert_eq!(obj["tagStillMutated"], json!(true), "{label}: zero CSR fallback mutation");
+        assert_eq!(
+            obj["strictRejected"],
+            json!(true),
+            "{label}: strict must reject"
+        );
+        assert_eq!(
+            obj["thrownName"],
+            json!("HydrationMismatchError"),
+            "{label}: must throw HydrationMismatchError"
+        );
+        assert_eq!(
+            obj["confirmCalls"],
+            json!(0),
+            "{label}: confirmReplay must never be called"
+        );
+        assert_eq!(
+            obj["pingFetches"],
+            json!(0),
+            "{label}: zero effects dispatched on strict fail"
+        );
+        assert_eq!(
+            obj["clicksAfterStrictFail"],
+            json!("0"),
+            "{label}: zero listener activation"
+        );
+        assert_eq!(
+            obj["tagStillMutated"],
+            json!(true),
+            "{label}: zero CSR fallback mutation"
+        );
     }
 
     assert!(
