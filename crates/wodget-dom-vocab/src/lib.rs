@@ -12,6 +12,10 @@ pub const DOM_VOCAB_ABI_VERSION: u32 = 1;
 pub const MAX_TAG_NAME_BYTES: usize = 64;
 pub const MAX_ATTR_NAME_BYTES: usize = 128;
 pub const MAX_ATTR_VALUE_BYTES: usize = 4096;
+/// Maximum byte length of non-SVG `<input value="...">`, matching Wodget's
+/// named text scalar limit (`400_000` bytes). All other attributes remain
+/// capped at [`MAX_ATTR_VALUE_BYTES`].
+pub const MAX_INPUT_VALUE_ATTR_BYTES: usize = 400_000;
 /// Maximum byte length of a canonical controlled `data-wodget-cid` value.
 pub const MAX_CID_BYTES: usize = 256;
 
@@ -1096,7 +1100,13 @@ pub fn validate_attr(
     if !is_allowed_attr_name_for_tag(tag, is_svg, name, ctx) {
         return Err(VocabError::DisallowedAttr);
     }
-    if value.len() > MAX_ATTR_VALUE_BYTES {
+    let max_attr_value_bytes =
+        if !is_svg && tag.eq_ignore_ascii_case("input") && name.eq_ignore_ascii_case("value") {
+            MAX_INPUT_VALUE_ATTR_BYTES
+        } else {
+            MAX_ATTR_VALUE_BYTES
+        };
+    if value.len() > max_attr_value_bytes {
         return Err(VocabError::AttrValueTooLong);
     }
     if is_url_attr(name) && !is_safe_url_value(value) {
@@ -1607,5 +1617,52 @@ mod tests {
             too_long.push('a');
         }
         assert!(!is_safe_cid_value(&too_long));
+    }
+
+    #[test]
+    fn input_value_attr_allows_up_to_400k_bytes_while_other_attrs_stay_capped_at_4k() {
+        extern crate alloc;
+        use alloc::string::String;
+
+        let val_5k: String = core::iter::repeat_n('v', 5_000).collect();
+        let val_400k: String = core::iter::repeat_n('v', MAX_INPUT_VALUE_ATTR_BYTES).collect();
+        let val_400k_plus_1: String =
+            core::iter::repeat_n('v', MAX_INPUT_VALUE_ATTR_BYTES + 1).collect();
+
+        for ctx in [
+            AttrContext::CompilerStatic,
+            AttrContext::SsrSerialize,
+            AttrContext::SsrAdopt,
+            AttrContext::WfrmPatch,
+        ] {
+            assert_eq!(validate_attr("input", false, "value", &val_5k, ctx), Ok(()));
+            assert_eq!(validate_attr("INPUT", false, "value", &val_5k, ctx), Ok(()));
+            assert_eq!(
+                validate_attr("input", false, "value", &val_400k, ctx),
+                Ok(())
+            );
+            assert_eq!(
+                validate_attr("input", false, "value", &val_400k_plus_1, ctx),
+                Err(VocabError::AttrValueTooLong)
+            );
+            // Non-value attrs on <input> remain strictly capped at MAX_ATTR_VALUE_BYTES (4096 B).
+            assert_eq!(
+                validate_attr("input", false, "title", &val_5k, ctx),
+                Err(VocabError::AttrValueTooLong)
+            );
+            assert_eq!(
+                validate_attr("input", false, "class", &val_5k, ctx),
+                Err(VocabError::AttrValueTooLong)
+            );
+            // `value` on other tags remains strictly capped at MAX_ATTR_VALUE_BYTES (4096 B).
+            assert_eq!(
+                validate_attr("option", false, "value", &val_5k, ctx),
+                Err(VocabError::AttrValueTooLong)
+            );
+            assert_eq!(
+                validate_attr("button", false, "value", &val_5k, ctx),
+                Err(VocabError::AttrValueTooLong)
+            );
+        }
     }
 }

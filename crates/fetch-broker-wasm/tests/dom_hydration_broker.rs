@@ -2452,3 +2452,59 @@ fn finding3_structural_hydration_mismatch_returns_narrow_status_and_preserves_se
         ERR_DOM_OWNERSHIP_VIOLATION
     );
 }
+
+#[test]
+fn adopt_subtree_admits_long_input_value_up_to_400k_and_rejects_oversized_or_non_value_attrs() {
+    let adopt_input_attr = |attr_name: &str, attr_val: String| -> i32 {
+        let mut broker = broker_with_two_actors();
+        let payload = encode_adopt_subtree(&AdoptSubtreeInput {
+            slot_name: "a0".to_owned(),
+            root_node_id: 1,
+            nodes: vec![AdoptNodeInput {
+                node_id: 10,
+                parent_id: 1,
+                kind: BIND_ELEMENT,
+                is_opaque: false,
+                tag: "input".to_owned(),
+                attrs: vec![
+                    ("type".to_owned(), "text".to_owned()),
+                    (attr_name.to_owned(), attr_val),
+                ],
+            }],
+        });
+        // Exercise the exact linear-memory WFRM input buffer path used by WASM hosts.
+        let ptr = broker
+            .reserve_wfrm_input(payload.len())
+            .expect("reserve_wfrm_input must accommodate >= 400 KiB adopt payload");
+        assert!(!ptr.is_null());
+        broker.adopt_subtree_bytes(0, &payload)
+    };
+
+    assert_eq!(
+        adopt_input_attr("value", "a".repeat(5_000)),
+        STATUS_ADMITTED
+    );
+    assert_eq!(
+        adopt_input_attr(
+            "value",
+            "b".repeat(wodget_dom_vocab::MAX_INPUT_VALUE_ATTR_BYTES)
+        ),
+        STATUS_ADMITTED
+    );
+    assert_eq!(
+        adopt_input_attr(
+            "value",
+            "c".repeat(wodget_dom_vocab::MAX_INPUT_VALUE_ATTR_BYTES + 1)
+        ),
+        ERR_DOM_DISALLOWED_ATTR
+    );
+    // Non-value attributes (title, class) remain strictly rejected at 5,000 bytes!
+    assert_eq!(
+        adopt_input_attr("title", "t".repeat(5_000)),
+        ERR_DOM_DISALLOWED_ATTR
+    );
+    assert_eq!(
+        adopt_input_attr("class", "k".repeat(5_000)),
+        ERR_DOM_DISALLOWED_ATTR
+    );
+}
