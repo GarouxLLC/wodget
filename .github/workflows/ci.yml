@@ -76,6 +76,8 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo test --locked --test doc_decouple_regression
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --locked --test document_editor_export
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           foreach ($manifest in @('crates/flow-kernel-checked/Cargo.toml', 'crates/flow-lower-checked/Cargo.toml', 'crates/fetch-boundary-checked/Cargo.toml', 'crates/actor-broker-checked/Cargo.toml', 'crates/wodget-dom-vocab/Cargo.toml', 'crates/actor-wasm-runtime/Cargo.toml', 'crates/fetch-broker-wasm/Cargo.toml', 'crates/gateway-capability-wasm/Cargo.toml', 'crates/doc-capabilities/Cargo.toml', 'crates/layout-capabilities/Cargo.toml', 'crates/wodget-ssr/Cargo.toml', 'harnesses/release-hardening/Cargo.toml', 'crates/wodget-wasm/Cargo.toml', 'site/Cargo.toml')) {
             cargo test --locked --manifest-path $manifest
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -198,6 +200,12 @@ jobs:
           cargo test --locked --test wasm_parity chromium_plan_review_wasm_parity -- --ignored --test-threads=1 --nocapture
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo test --locked --test wasm_parity chromium_document_editor_codecs_wasm_parity -- --ignored --test-threads=1 --nocapture
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --locked --test wasm_parity chromium_document_editor_web_backend_parity -- --ignored --test-threads=1 --nocapture
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --locked --test wasm_parity chromium_document_editor_wasm_backend_parity -- --ignored --test-threads=1 --nocapture
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --locked --test wasm_parity chromium_standalone_document_editor_export -- --ignored --test-threads=1 --nocapture
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo test --locked --manifest-path crates/wodget-ssr/Cargo.toml --test ssr_browser real_chromium_ssr_ -- --ignored --test-threads=1
           if ($LASTEXITCODE) { exit $LASTEXITCODE }

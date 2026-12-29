@@ -363,7 +363,7 @@ fn wfrm_patcher_enforces_per_actor_node_ownership() {
 
     let apply_frame = slice_between(
         &shell,
-        "function applyFrame(bytes, triggerEvent = null, deferEffects = false, expectedActorIdx = null)",
+        "function applyFrame(bytes, triggerEvent = null, deferEffects = false, expectedActorIdx = null, isHydrateFrame = false)",
         "function buildCanonicalFetchRequest(",
     );
 
@@ -790,7 +790,7 @@ fn slot_root_ops_and_set_attr_enforce_stage1_actor_isolation_guards() {
     let shell = dom_shell::emit_all_unminified();
     let apply_frame = slice_between(
         &shell,
-        "function applyFrame(bytes, triggerEvent = null, deferEffects = false, expectedActorIdx = null)",
+        "function applyFrame(bytes, triggerEvent = null, deferEffects = false, expectedActorIdx = null, isHydrateFrame = false)",
         "function buildCanonicalFetchRequest(",
     );
 

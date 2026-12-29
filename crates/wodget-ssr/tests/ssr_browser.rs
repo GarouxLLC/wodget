@@ -1299,7 +1299,7 @@ fn benchmark_ssr_streaming_vs_csr_and_classic() {
             per_actor_isolation: false,
             ..WasmEmitOptions::default()
         };
-        let csr = wodget::wasm::emit_with_options(&checked, Some(&policy), &csr_opts).unwrap();
+        let mut csr = wodget::wasm::emit_with_options(&checked, Some(&policy), &csr_opts).unwrap();
         let csr_app_bytes = csr.app_wir.as_deref().map_or(0, <[u8]>::len)
             + csr.app_css.len()
             + csr.dom_shell_mjs.len()
@@ -1348,6 +1348,7 @@ fn benchmark_ssr_streaming_vs_csr_and_classic() {
             }
             ui_controls_classic_files = Some(c_map);
 
+            attach_validated_wasm_runtimes(&mut csr);
             let mut w_map = std::collections::BTreeMap::new();
             w_map.insert(
                 "/index.html".to_owned(),

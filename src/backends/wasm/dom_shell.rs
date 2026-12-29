@@ -440,6 +440,10 @@ pub fn emit_for_unminified(features: DomShellFeatures) -> String {
     } else {
         out.push_str(core::MOUNT_DISPATCH_LEGACY);
     }
+    out.push_str(core::MOUNT_APPLY_FRAME_OPEN_HEAD);
+    if features.has_hydration {
+        out.push_str(core::MOUNT_APPLY_FRAME_HYDRATE_MISMATCH);
+    }
     out.push_str(core::MOUNT_APPLY_FRAME_OPEN);
     if features.has_clipboard_print {
         out.push_str(
@@ -1091,7 +1095,7 @@ mod tests {
                     "kind === 'store_update'",
                     "Suppress/discard outbound EFFECT_RELAY_STORE",
                     "Suppress/discard outbound EFFECT_RELAY_INVALIDATE",
-                    "applyFrameForActor(r, hydrateRes.out, null, true, true)",
+                    "applyFrameForActor(r, hydrateRes.out, null, true, true, true)",
                     "ingestFallbackEffects(applyFrameForActor(r, mountRes.out, null, true, true))",
                     "for (const snap of orderedSnaps)",
                     "isStoreApprovedForActor(r, snap.store)",

@@ -268,31 +268,40 @@ admission, including denying `print_page`):
 
 - **WASM linear-memory planes, per-actor isolation & Pre-Stage 6 DOM shell boundary freeze:**
   Default Option B (`actor_isolation: "per_actor"`) runs each actor in its own
-  isolated `actor_wasm_runtime.wasm` linear-memory VM instance (`678,939 B`,
+  isolated `actor_wasm_runtime.wasm` linear-memory VM instance (`682,955 B`
+  `wasm32-wasip1` / `652,642 B` `wasm32-unknown-unknown`,
   `#[forbid(unsafe_code)]` core, C1 unproved; zero built-in `doc_engine` or
   `Type::Document*` handles — pure Markdown/text parse, export, and command
   normalization run in standalone `local_only` Tier 1 `ConfinedWasm` capability
-  `crates/doc-capabilities/markdown/` (`doc_markdown_v1.wasm`, `100,263 B`),
+  `crates/doc-capabilities/markdown/` (`doc_markdown_v1.wasm`, `102,091 B`,
+  0 WASM imports),
   while interactive rich editing runs in the Tier 2 policy-bound opaque
   `OP_SYNC_HOST` `document_editor` host `view` adapter over ordinary typed
-  records, explicitly distinct from `trusted_host` JS capabilities which remain
+  records sharing canonical `createDocumentEditorCore` with the classic Web
+  backend, explicitly distinct from `trusted_host` JS capabilities which remain
   classified `ineligible` (`trusted_provider`) under `pn3.embed.wasm.confined.v1`)
   loading only its own sliced `actor-{i}.wir` module with only no-op WASI
   preview1 shims and zero `fetch`/DOM/`window` imports; explicit legacy
   `actor_isolation: "shared"` mode remains supported with per-actor broker
   grants. The WASM linear-memory isolation boundary separates **Actor VM(s) <->
-  Unified Broker WASM (`fetch_broker_wasm.wasm`, `201,211 B` `wasm32-wasip1` /
-  `179,853 B` `wasm32-unknown-unknown`) <-> Confined Capability WASM
+  Unified Broker WASM (`fetch_broker_wasm.wasm`, `244,544 B` `wasm32-wasip1` /
+  `223,142 B` `wasm32-unknown-unknown`) <-> Confined Capability WASM
   (`gateway_capability_wasm.wasm`, `74,565 B`, fresh per-invocation WASM
   instance)**. `crates/wodget-dom-vocab/` defines the single versioned closed
-  DOM/SVG/URL vocabulary (`DOM_VOCAB_ABI_VERSION = 1`, `WFRM_ABI_VERSION = 1`),
-  recorded in `manifest.json` and checked fail-closed at startup in
+  DOM/SVG/URL vocabulary (`DOM_VOCAB_ABI_VERSION = 1`, `WFRM_ABI_VERSION = 1`)
+  and canonical collision-free radio `data-wodget-cid` encoding (injective
+  percent-encoding `<= 256 B` with deterministic `cid1:a{actor}:{sha256}`
+  fallback), recorded in `manifest.json` and checked fail-closed at startup in
   `crates/wodget-ssr/` and `dom-shell.mjs`. In `dom-shell.mjs`, every `WFRM`
   patch frame is validated fail-closed by stateful `broker_validate_frame`
-  before any DOM mutation (zero DOM mutations on rejection; opaque
-  `OP_SYNC_HOST` subtrees protected against child/attr writes;
+  before any DOM mutation (zero DOM mutations on rejection; narrow
+  `ERR_DOM_HYDRATION_MISMATCH (-21)` reserved solely for recoverable structural
+  tag/node-kind mismatches on already-adopted hydration binds so non-strict SSR
+  falls back cleanly to CSR while security/ownership rejections remain fatal;
+  opaque `OP_SYNC_HOST` subtrees protected against child/attr writes;
   `broker_reset_actor_dom` called on reset/fallback/unmount), every SSR swap
-  template and slot subtree is validated by `broker_adopt_subtree` before
+  template and slot subtree is validated by `broker_adopt_subtree` with
+  per-namespace monotonic synthetic adopt IDs (`>= 0x8000_0000`) before
   ownership binding (`HydrationMismatchError`, Trusted Types compatible),
   `HydrationGate` (`Hydrating -> AwaitingConfirm -> Live | Failed`) blocks
   listeners, `SyncHost`, focus/dialog/popover, `syncImgSrc`, and effect

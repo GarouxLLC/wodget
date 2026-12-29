@@ -43,10 +43,40 @@ cargo test --locked --manifest-path crates/wodget-ssr/Cargo.toml `
 
 ## Runtime Binary Sizes (`--release`)
 
-| Artifact | Target | Size |
-|---|---|---|
-| `fetch_broker_wasm.wasm` | `wasm32-unknown-unknown` | `222,736 B` |
-| `fetch_broker_wasm.wasm` | `wasm32-wasip1` | `244,138 B` |
-| `actor_wasm_runtime.wasm` | `wasm32-unknown-unknown` | `648,642 B` |
-| `actor_wasm_runtime.wasm` | `wasm32-wasip1` | `678,939 B` |
-| `doc_markdown_v1.wasm` | `wasm32-unknown-unknown` | `100,263 B` |
+| Artifact | Target | Size (`9bc674f`) | Size (Remediation HEAD) |
+|---|---|---|---|
+| `fetch_broker_wasm.wasm` | `wasm32-unknown-unknown` | `222,736 B` | `223,142 B` |
+| `fetch_broker_wasm.wasm` | `wasm32-wasip1` | `244,138 B` | `244,544 B` |
+| `actor_wasm_runtime.wasm` | `wasm32-unknown-unknown` | `648,642 B` | `652,642 B` |
+| `actor_wasm_runtime.wasm` | `wasm32-wasip1` | `678,939 B` | `682,955 B` |
+| `doc_markdown_v1.wasm` | `wasm32-unknown-unknown` | `100,263 B` | `102,091 B` (0 WASM imports) |
+
+## Post-Remediation Check (6-Finding Remediation vs `9bc674f` / `b88ebac`)
+
+Re-running `pre_stage6_browser::cdp_benchmark_broker_validate_frame_release_wasm`
+and `pre_stage6_bench::cdp_pre_stage6_comparative_7_workloads` after the 6
+remediation fixes confirms zero material regressions:
+
+- **Broker validation (`broker_validate_frame`, isolated release WASM):**
+  10 ops `4.5 µs` (vs `4.3–6.5 µs`), 100 ops `23.8 µs` (vs `24.3–36.3 µs`),
+  1,000 ops `243.33 µs` (vs `265–305 µs`); `OP_SET_TEXT` p50/p95 `100 / 200 µs`
+  at 1,000 ops.
+- **Ordinary patches end-to-end (W1b):** `0.1/0.2` · `0.4/0.6` · `2.9/3.4 ms`
+  (`+0.2 ms` p50 vs `b88ebac` `2.7/3.1 ms` in the same run).
+- **Subtree replacement (W4, 50 cycles = 100 toggles):** Before = After
+  `12/3/1` (On), `6/1/0` (Off); `256 / 128 KiB` actor/broker WASM memory (zero
+  leaks).
+- **SSR adoption (W5, 1 / 8 / 32 / 64 isolated actors):** 100% hydrated across
+  all sizes (`+6.7%` at 1 actor, `+13.2%` at 64 actors vs `b88ebac` in the same
+  run — comparable to `9bc674f`'s `+10.6%` at 64 actors, with `16,384 / 192 KiB`
+  peak actor/broker memory vs `73,728 / 1,152 KiB` in `b88ebac`).
+- **Cached host-view admission (W6):** 64 grants `0.38 µs` (`21.8×`, `0 B/op`),
+  256 grants `0.14 µs` (`199.7×`, `0 B/op`).
+- **Document typing & undo + retained history (W7, 100 edits + 20 undos):**
+  Type p50/p95 `3.3 / 4.9 ms` (faster than `b88ebac` `3.7 / 5.9 ms` in the same
+  run), Undo p50 `< 0.1 ms` (vs `5.7 ms` in `b88ebac`), retained undo history
+  exact match `36,632 B` (`64` deltas, `<= 256 KiB` cap), `896 KiB` actor WASM
+  memory (`93.0%` lower than `b88ebac` `12,864 KiB`). In
+  `chromium_document_editor_codecs_wasm_parity`, the 42-char burst measured
+  `p50=1.37 ms, p95=2.00 ms, max=2.53 ms` with 5×80 KiB paste eviction capped
+  at `240,300 B <= 262,144 B`.

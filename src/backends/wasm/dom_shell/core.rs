@@ -5009,7 +5009,7 @@ pub(super) const MOUNT_DISPATCH_AND_RELAYS_PER_ACTOR: &str = r#"
   }
 "#;
 
-pub(super) const MOUNT_APPLY_FRAME_OPEN: &str = r#"
+pub(super) const MOUNT_APPLY_FRAME_OPEN_HEAD: &str = r#"
   function applyFrame(bytes, triggerEvent = null, deferEffects = false, expectedActorIdx = null, isHydrateFrame = false) {
     const frameActorIdx = resolveDomBrokerNamespace(expectedActorIdx);
     if (!domSlotsInitialized || !brokerEx || typeof brokerEx.broker_validate_frame !== 'function') {
@@ -5027,7 +5027,9 @@ pub(super) const MOUNT_APPLY_FRAME_OPEN: &str = r#"
         const dv = new DataView(vfRes.out.buffer, vfRes.out.byteOffset, vfRes.out.byteLength);
         failIdx = dv.getUint32(5, true);
       }
-      if (
+"#;
+
+pub(super) const MOUNT_APPLY_FRAME_HYDRATE_MISMATCH: &str = r#"      if (
         vfRes.rc === ERR_DOM_HYDRATION_MISMATCH
         && isHydrateFrame
         && hydrationGateActive
@@ -5039,7 +5041,9 @@ pub(super) const MOUNT_APPLY_FRAME_OPEN: &str = r#"
         mismatchErr.failingIndex = failIdx;
         throw mismatchErr;
       }
-      stats.blockedAttacks += 1;
+"#;
+
+pub(super) const MOUNT_APPLY_FRAME_OPEN: &str = r#"      stats.blockedAttacks += 1;
       stats.wfrmRejectedFrames += 1;
       const err = new Error(`WFRM_BROKER_REJECTED: broker_validate_frame denied frame for actor ${frameActorIdx} (rc=${vfRes.rc}, opIdx=${failIdx})`);
       err.code = 'WFRM_BROKER_REJECTED';
