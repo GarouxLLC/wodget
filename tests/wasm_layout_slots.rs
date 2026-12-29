@@ -564,6 +564,7 @@ fn p8_actor_modules_manifest_and_layout_html_sanitization_behave_deterministical
                 required_capabilities: None,
             },
         ]),
+        adapters: std::collections::BTreeMap::new(),
     };
     let json = serde_json::to_string(&refs).expect("serialize RuntimeRefs with actor_modules");
     assert!(json.contains("\"actor_modules\""));

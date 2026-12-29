@@ -1452,6 +1452,21 @@ pub(crate) fn validate_manifest_portable_paths(manifest: &WasmManifest) -> io::R
             }
         }
     }
+    for (key, adapter) in &manifest.runtime.adapters {
+        if key.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "runtime.adapters contains empty adapter key",
+            ));
+        }
+        validate_portable_manifest_path("runtime.adapters.module", &adapter.module)?;
+        if adapter.bytes == 0 || !is_strict_sha256_hex(&adapter.sha256) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("runtime.adapters.{key} has invalid bytes or sha256 pin"),
+            ));
+        }
+    }
     for asset in manifest.assets.values() {
         validate_asset_mime(&asset.mime)?;
         validate_portable_manifest_path("asset.path", &asset.path)?;
@@ -2658,6 +2673,27 @@ impl SsrBundle {
                 }
             }
         }
+        for (key, adapter) in &manifest.runtime.adapters {
+            let clean_mod = clean_rel_ref(&adapter.module);
+            if !assets.contains_key(clean_mod) {
+                let bytes = read_src_bounded(clean_mod, MAX_ASSET_BYTES)?;
+                if bytes.len() != adapter.bytes || sha256_hex(&bytes) != adapter.sha256 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "ADAPTER_DIGEST_MISMATCH: runtime.adapters.{key} (`{clean_mod}`) does not match manifest digest"
+                        ),
+                    ));
+                }
+                assets.insert(
+                    clean_mod.to_owned(),
+                    ServedAsset {
+                        bytes,
+                        mime: "text/javascript; charset=utf-8".to_owned(),
+                    },
+                );
+            }
+        }
         for asset in manifest.assets.values() {
             validate_asset_mime(&asset.mime)?;
             let asset_key = clean_rel_ref(&asset.path).to_owned();
@@ -2771,7 +2807,9 @@ impl SsrBundle {
                 .find(|a| clean_rel_ref(&a.path) == clean)
                 .map(|a| a.mime.clone())
                 .unwrap_or_else(|| {
-                    if clean.ends_with(".json") {
+                    if clean.ends_with(".mjs") || clean.ends_with(".js") {
+                        "text/javascript; charset=utf-8".to_owned()
+                    } else if clean.ends_with(".json") {
                         "application/json; charset=utf-8".to_owned()
                     } else if clean.ends_with(".svg") {
                         "image/svg+xml".to_owned()
@@ -2787,6 +2825,26 @@ impl SsrBundle {
                     mime,
                 },
             );
+        }
+
+        for (key, adapter) in &manifest.runtime.adapters {
+            let clean_mod = clean_rel_ref(&adapter.module);
+            let Some(served) = assets.get(clean_mod) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "ADAPTER_MISSING: runtime.adapters.{key} (`{clean_mod}`) missing from bundle extra_text_files"
+                    ),
+                ));
+            };
+            if served.bytes.len() != adapter.bytes || sha256_hex(&served.bytes) != adapter.sha256 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "ADAPTER_DIGEST_MISMATCH: runtime.adapters.{key} (`{clean_mod}`) does not match manifest digest"
+                    ),
+                ));
+            }
         }
 
         let stream_swap_mjs = bundle

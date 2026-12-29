@@ -2308,6 +2308,7 @@ pub(super) const MOUNT_OPEN_STATS_SUFFIX: &str = r#"    error: null,
     brokerAdmittedHostOps: 0,
     brokerValidatedCredentials: 0,
     brokerAdmittedCapPins: 0,
+    lazyAdaptersLoaded: 0,
     brokerAdmittedReplayEntries: 0,
     inFlight: 0,
     telemetry: [0, 0, 0, 0, 0, 0, 0],
@@ -2580,9 +2581,7 @@ pub(super) const MOUNT_PER_ACTOR_STATE_AND_HELPERS: &str = r#"
     try { brokerResetActorDom(actorIdx); } catch {}
     for (const hv of slot.hostViews.values()) { try { hv.inst.dispose(); } catch {} }
     slot.hostViews.clear();
-    if (typeof dragSession !== 'undefined' && dragSession && dragSession.sourceActor === actorIdx && typeof cancelDragSession === 'function') {
-      try { cancelDragSession(); } catch {}
-    }
+    try { cancelDragForActor(actorIdx); } catch {}
     clearActorEffects(actorIdx);
   }
 
@@ -4368,9 +4367,233 @@ pub(super) const MOUNT_DOM_HELPERS: &str = r#"
 "#;
 
 pub(super) const MOUNT_HOST_VIEW_OPEN: &str = r#"
+  // ---- Lazy Content-Pinned Rich Host-View & Drag Adapter Loader ----
+  const LAZY_ADAPTER_FEATURES = Object.freeze({
+    document_editor: 'has_document_editor',
+    canvas_points: 'has_canvas',
+    canvas_board: 'has_canvas_board',
+    force_graph: 'has_force_graph',
+    tile_map: 'has_tile_map',
+    drag: 'has_drag',
+  });
+  const lazyAdapterPromises = new Map();
+  const pendingAdapterLoads = new Set();
+  function trackAdapterLoad(p) {
+    pendingAdapterLoads.add(p);
+    p.finally(() => pendingAdapterLoads.delete(p));
+    return p;
+  }
+  async function waitForPendingAdapters() {
+    while (pendingAdapterLoads.size > 0) {
+      await Promise.all(Array.from(pendingAdapterLoads));
+    }
+  }
+  function loadLazyAdapter(adapterKey) {
+    const expectedFeature = Object.prototype.hasOwnProperty.call(LAZY_ADAPTER_FEATURES, adapterKey)
+      ? LAZY_ADAPTER_FEATURES[adapterKey]
+      : null;
+    if (!expectedFeature) {
+      return Promise.reject(new Error(`ADAPTER_UNDECLARED: unknown lazy adapter ${adapterKey}`));
+    }
+    if (!config.dom_shell_features || config.dom_shell_features[expectedFeature] !== true) {
+      return Promise.reject(new Error(`ADAPTER_UNDECLARED: feature ${expectedFeature} not enabled in manifest.dom_shell_features`));
+    }
+    if (lazyAdapterPromises.has(adapterKey)) return lazyAdapterPromises.get(adapterKey);
+    const adaptersMap = runtimeRefs && runtimeRefs.adapters && typeof runtimeRefs.adapters === 'object'
+      ? runtimeRefs.adapters
+      : null;
+    const ref = adaptersMap && Object.prototype.hasOwnProperty.call(adaptersMap, adapterKey)
+      ? adaptersMap[adapterKey]
+      : null;
+    if (!ref || typeof ref !== 'object' || typeof ref.module !== 'string' || !ref.module
+        || ref.feature !== expectedFeature
+        || !Number.isInteger(ref.bytes) || ref.bytes <= 0
+        || typeof ref.sha256 !== 'string' || !SHA256_HEX_RE.test(ref.sha256)) {
+      return Promise.reject(new Error(`ADAPTER_MANIFEST_INVALID: invalid manifest.runtime.adapters entry for ${adapterKey}`));
+    }
+    const art = lookupArtifactEntry(ref.module);
+    if (art && (art.sha256 !== ref.sha256 || art.bytes !== ref.bytes)) {
+      return Promise.reject(new Error(`ADAPTER_DIGEST_MISMATCH: manifest.artifacts disagrees with manifest.runtime.adapters for ${adapterKey}`));
+    }
+    const cleanRel = ref.module.replace(/^\.\//, '');
+    const hostAdapters = hostEnv && hostEnv.adapterModules && typeof hostEnv.adapterModules === 'object'
+      ? hostEnv.adapterModules
+      : null;
+    const hostEntry = hostAdapters
+      ? (Object.prototype.hasOwnProperty.call(hostAdapters, cleanRel)
+          ? hostAdapters[cleanRel]
+          : (Object.prototype.hasOwnProperty.call(hostAdapters, ref.module)
+              ? hostAdapters[ref.module]
+              : (Object.prototype.hasOwnProperty.call(hostAdapters, adapterKey) ? hostAdapters[adapterKey] : null)))
+      : null;
+    const promise = (async () => {
+      if (hostEntry && typeof hostEntry === 'object' && typeof hostEntry.load === 'function') {
+        const rawBytes = typeof hostEntry.source === 'string'
+          ? enc.encode(hostEntry.source)
+          : (hostEntry.bytes instanceof Uint8Array ? hostEntry.bytes : null);
+        if (!rawBytes || rawBytes.byteLength !== ref.bytes) {
+          stats.digestRejections += 1;
+          throw new Error(`ADAPTER_DIGEST_MISMATCH: adapter ${adapterKey} byte length mismatch`);
+        }
+        const actualHex = await sha256Hex(rawBytes);
+        if (actualHex !== ref.sha256) {
+          stats.digestRejections += 1;
+          throw new Error(`ADAPTER_DIGEST_MISMATCH: adapter ${adapterKey} sha256 mismatch`);
+        }
+        const mod = await hostEntry.load();
+        stats.lazyAdaptersLoaded += 1;
+        return mod;
+      }
+      const adapterUrl = resolveResourceUrl(ref.module, assetBase, allowedAssetOrigins);
+      const rawBytes = await loadBinaryResource(adapterUrl, baseFetch, 'default');
+      if (rawBytes.byteLength !== ref.bytes) {
+        stats.digestRejections += 1;
+        throw new Error(`ADAPTER_DIGEST_MISMATCH: adapter ${adapterKey} byte length mismatch`);
+      }
+      const actualHex = await sha256Hex(rawBytes);
+      if (actualHex !== ref.sha256) {
+        stats.digestRejections += 1;
+        throw new Error(`ADAPTER_DIGEST_MISMATCH: adapter ${adapterKey} sha256 mismatch`);
+      }
+      const mod = await import(adapterUrl);
+      stats.lazyAdaptersLoaded += 1;
+      return mod;
+    })();
+    const guarded = promise.catch((err) => {
+      lazyAdapterPromises.delete(adapterKey);
+      recordError('adapter_load_failed', String(err && err.message || err));
+      throw err;
+    });
+    lazyAdapterPromises.set(adapterKey, guarded);
+    return guarded;
+  }
+
+  let dragAdapter = null;
+  let dragAdapterLoading = false;
+  const pendingDragBindings = [];
+  function cancelDragSession() {
+    if (dragAdapter && typeof dragAdapter.cancelDragSession === 'function') {
+      dragAdapter.cancelDragSession();
+    }
+  }
+  function cancelDragForActor(actorIdx) {
+    if (dragAdapter && typeof dragAdapter.cancelForActor === 'function') {
+      dragAdapter.cancelForActor(actorIdx);
+    }
+  }
+  function dispatchDragDrop(srcId, tgtId, actorIdx = null) {
+    cancelDragSession();
+    if (stats.disposed || strictHydrationHold) return;
+    if (isHydrationGateBlocked()) return;
+    const ex = getActorExports(actorIdx);
+    if (!ex) return;
+    const w = new BW(16);
+    w.u8(1); w.u32(srcId); w.u32(tgtId);
+    try {
+      const r = callWasm(ex, 'actor', 'actor_dispatch_event', w.out());
+      stats.eventCount += 1;
+      if (r.rc >= 0) applyFrame(r.out, null, false, isPerActor ? actorIdx : null);
+    } catch (err) {
+      if (isPerActor && actorIdx !== null && actorIdx !== undefined) {
+        isolateActorFault(actorIdx, 'actor_dispatch_event', String(err && err.message || err));
+      } else {
+        throw err;
+      }
+    }
+  }
+  function bindDrag(el, id) {
+    if (!config.dom_shell_features || config.dom_shell_features.has_drag !== true) return;
+    if (el._dragBound) return;
+    if (isHydrationGateBlocked()) {
+      stageAuxBinding('drag', nodeActorIdx(el), id, el, (targetEl) => bindDrag(targetEl, id));
+      return;
+    }
+    if (dragAdapter) {
+      dragAdapter.bindDrag(el, id);
+      return;
+    }
+    pendingDragBindings.push([el, id]);
+    if (!dragAdapterLoading) {
+      dragAdapterLoading = true;
+      const p = loadLazyAdapter('drag').then((mod) => {
+        if (stats.disposed) {
+          pendingDragBindings.length = 0;
+          return;
+        }
+        if (!mod || typeof mod.createDragAdapter !== 'function') {
+          throw new Error('ADAPTER_INVALID_EXPORT: drag missing createDragAdapter');
+        }
+        dragAdapter = mod.createDragAdapter({
+          stats,
+          shellDomAbort,
+          isBlocked: () => stats.disposed || strictHydrationHold || isHydrationGateBlocked(),
+          nodeActorIdx,
+          findContainingActorRoot,
+          actorNodesMap,
+          actorRoots,
+          isActiveActorRoot,
+          stageAuxBinding,
+          dispatchDragDrop,
+        });
+        const queued = pendingDragBindings.splice(0, pendingDragBindings.length);
+        for (const [qEl, qId] of queued) {
+          if (!stats.disposed && qEl && !qEl._dragBound) dragAdapter.bindDrag(qEl, qId);
+        }
+      }).catch(() => {
+        dragAdapterLoading = false;
+        pendingDragBindings.length = 0;
+      });
+      trackAdapterLoad(p);
+    }
+  }
+
+  function mountLazyHostView(el, adapterKey, cfg, getLid, dispatchJsonEvent) {
+    let real = null;
+    let disposed = false;
+    let hasPending = false;
+    let pendingScene = null;
+    const loadPromise = loadLazyAdapter(adapterKey).then((mod) => {
+      if (disposed || stats.disposed) return;
+      if (!mod || typeof mod.mountAdapter !== 'function') {
+        throw new Error(`ADAPTER_INVALID_EXPORT: ${adapterKey} missing mountAdapter`);
+      }
+      real = mod.mountAdapter(el, { cfg, getLid, dispatchJsonEvent, recordError, stats });
+      if (hasPending && real && typeof real.update === 'function') {
+        const scene = pendingScene;
+        pendingScene = null;
+        hasPending = false;
+        try { real.update(scene); } catch {}
+      }
+    }).catch(() => {});
+    trackAdapterLoad(loadPromise);
+    return {
+      update(scene) {
+        if (disposed) return;
+        if (real && typeof real.update === 'function') {
+          real.update(scene);
+        } else {
+          hasPending = true;
+          pendingScene = scene;
+        }
+      },
+      dispose() {
+        disposed = true;
+        hasPending = false;
+        pendingScene = null;
+        if (real && typeof real.dispose === 'function') {
+          try { real.dispose(); } catch {}
+        }
+        real = null;
+      },
+    };
+  }
+
   // ---- Closed Host View Adapters (`OP_SYNC_HOST`) ----
   function mountHostView(el, nodeId, adapter, cfg, getLid, hostActorIdx = null) {
     const dispatchJsonEvent = (lid, obj) => dispatchJsonEventForActor(hostActorIdx, lid, obj);
+    if (adapter === 'document_editor' || adapter === 'canvas_points' || adapter === 'canvas_board' || adapter === 'force_graph' || adapter === 'tile_map') {
+      return mountLazyHostView(el, adapter, cfg, getLid, dispatchJsonEvent);
+    }
 "#;
 
 pub(super) const MOUNT_HOST_VIEW_CLOSE: &str = r#"
@@ -6137,7 +6360,8 @@ pub(super) const MOUNT_BOOT_HELPERS_LEGACY: &str = r#"
   initDeclaredSurfaces();
 "#;
 
-pub(super) const MOUNT_READY_AND_UNMOUNT_OPEN_PER_ACTOR: &str = r#"  stats.ready = true;
+pub(super) const MOUNT_READY_AND_UNMOUNT_OPEN_PER_ACTOR: &str = r#"  await waitForPendingAdapters();
+  stats.ready = true;
 
   function clearMountReferences() {
     for (let i = 0; i < actorSlots.length; i++) {
@@ -6227,10 +6451,17 @@ pub(super) const MOUNT_READY_AND_UNMOUNT_OPEN_PER_ACTOR: &str = r#"  stats.ready
       try { brokerResetActorDom(SHARED_MULTI_ACTOR_SENTINEL); } catch {}
     }
     try { brokerDispose(); } catch {}
+    try { cancelDragSession(); } catch {}
+    dragAdapter = null;
+    dragAdapterLoading = false;
+    pendingDragBindings.length = 0;
+    lazyAdapterPromises.clear();
+    pendingAdapterLoads.clear();
     actorApiSlots.clear();
 "#;
 
-pub(super) const MOUNT_READY_AND_UNMOUNT_OPEN_LEGACY: &str = r#"  stats.ready = true;
+pub(super) const MOUNT_READY_AND_UNMOUNT_OPEN_LEGACY: &str = r#"  await waitForPendingAdapters();
+  stats.ready = true;
 
   function clearMountReferences() {
     actorEx = null;
@@ -6269,6 +6500,12 @@ pub(super) const MOUNT_READY_AND_UNMOUNT_OPEN_LEGACY: &str = r#"  stats.ready = 
     try { brokerResetActorDom(SHARED_MULTI_ACTOR_SENTINEL); } catch {}
     wirBytes = null;
     try { brokerDispose(); } catch {}
+    try { cancelDragSession(); } catch {}
+    dragAdapter = null;
+    dragAdapterLoading = false;
+    pendingDragBindings.length = 0;
+    lazyAdapterPromises.clear();
+    pendingAdapterLoads.clear();
     actorApiSlots.clear();
 "#;
 

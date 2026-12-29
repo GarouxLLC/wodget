@@ -232,6 +232,16 @@ pub enum LayoutManifestNode {
     },
 }
 
+/// Content-pinned lazy-loaded ES module adapter reference (`OP_SYNC_HOST`
+/// rich host views and drag interaction adapter).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdapterModuleRef {
+    pub module: String,
+    pub feature: String,
+    pub bytes: usize,
+    pub sha256: String,
+}
+
 /// Relative URLs/paths to the WASM runtime modules and app artifacts.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimeRefs {
@@ -245,6 +255,8 @@ pub struct RuntimeRefs {
     pub stream_swap: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actor_modules: Option<Vec<ActorModuleRef>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub adapters: BTreeMap<String, AdapterModuleRef>,
 }
 
 /// Flow-contract check status and canonical identity recorded in `manifest.json`.

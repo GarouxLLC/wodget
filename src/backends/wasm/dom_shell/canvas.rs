@@ -1,11 +1,14 @@
-//! Canvas host-view adapter chunk (`has_canvas`).
+//! Standalone lazy ES module Canvas host-view adapter (`adapters/canvas.mjs`,
+//! gated by `has_canvas`).
 //!
-//! Confined to boundary B19: zero network access, zero innerHTML/eval, hi-DPI
-//! Canvas 2D scatter plot with cursor-centered wheel zoom, drag pan, hover
-//! crosshair & tooltip, smart label collision avoidance, and keyboard selection.
+//! Confined to boundary B19 behind opaque `OP_SYNC_HOST`: zero network access,
+//! zero innerHTML/eval, hi-DPI Canvas 2D scatter plot with cursor-centered
+//! wheel zoom, drag pan, hover crosshair & tooltip, smart label collision
+//! avoidance, and keyboard selection.
 
-pub(super) const HOST_VIEW_CANVAS: &str = r#"
-    if (adapter === 'canvas_points') {
+pub(super) const ADAPTER_MODULE_JS: &str = r#"// Wodget lazy host-view adapter: canvas_points (OP_SYNC_HOST opaque container).
+export function mountAdapter(el, ctx) {
+      const { getLid, dispatchJsonEvent, stats } = ctx;
       const canvas = document.createElement('canvas');
       canvas.tabIndex = 0;
       canvas.className = 'wodget-canvas-points';
@@ -561,5 +564,5 @@ pub(super) const HOST_VIEW_CANVAS: &str = r#"
           canvas.remove();
         },
       };
-    }
+}
 "#;

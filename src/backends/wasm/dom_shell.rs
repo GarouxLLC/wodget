@@ -139,6 +139,19 @@ impl DomShellFeatures {
         "core"
     }
 
+    /// Clears the six lazy-loaded rich host-view and drag adapter feature flags
+    /// so `dom-shell.mjs` stays byte-identical (0 extra bytes) whether or not an
+    /// application declares rich adapters in `manifest.dom_shell_features`.
+    pub const fn without_lazy_adapters(mut self) -> Self {
+        self.has_drag = false;
+        self.has_canvas = false;
+        self.has_canvas_board = false;
+        self.has_force_graph = false;
+        self.has_tile_map = false;
+        self.has_document_editor = false;
+        self
+    }
+
     /// Computes the exact minimal [`DomShellFeatures`] required by `checked`
     /// and its derived broker configuration.
     pub fn from_checked(checked: &Checked<'_>, derived: &DerivedBroker) -> Self {
@@ -292,20 +305,130 @@ pub fn emit_for(features: DomShellFeatures) -> String {
     emit_for_with_options(features, true)
 }
 
+/// Standalone lazy-loaded ES adapter module emitted into a compiled WASM bundle
+/// alongside `dom-shell.mjs` when declared by `manifest.dom_shell_features`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EmittedAdapterModule {
+    /// Closed adapter key recorded in `manifest.runtime.adapters` (e.g. `"tile_map"`, `"drag"`).
+    pub key: &'static str,
+    /// Corresponding boolean field name in `manifest.dom_shell_features`.
+    pub feature: &'static str,
+    /// Portable bundle-relative path (e.g. `"adapters/tile-map.mjs"`).
+    pub path: &'static str,
+    /// Deterministic ES module JavaScript source (minified when `minify` is enabled).
+    pub source: String,
+}
+
+struct LazyAdapterSpec {
+    key: &'static str,
+    feature: &'static str,
+    path: &'static str,
+    raw_source: &'static str,
+    enabled: fn(DomShellFeatures) -> bool,
+}
+
+const LAZY_ADAPTER_SPECS: &[LazyAdapterSpec] = &[
+    LazyAdapterSpec {
+        key: "document_editor",
+        feature: "has_document_editor",
+        path: "adapters/documents.mjs",
+        raw_source: documents::ADAPTER_MODULE_JS,
+        enabled: |f| f.has_document_editor,
+    },
+    LazyAdapterSpec {
+        key: "canvas_points",
+        feature: "has_canvas",
+        path: "adapters/canvas.mjs",
+        raw_source: canvas::ADAPTER_MODULE_JS,
+        enabled: |f| f.has_canvas,
+    },
+    LazyAdapterSpec {
+        key: "canvas_board",
+        feature: "has_canvas_board",
+        path: "adapters/canvas-board.mjs",
+        raw_source: canvas_board::ADAPTER_MODULE_JS,
+        enabled: |f| f.has_canvas_board,
+    },
+    LazyAdapterSpec {
+        key: "force_graph",
+        feature: "has_force_graph",
+        path: "adapters/force-graph.mjs",
+        raw_source: force_graph::ADAPTER_MODULE_JS,
+        enabled: |f| f.has_force_graph,
+    },
+    LazyAdapterSpec {
+        key: "tile_map",
+        feature: "has_tile_map",
+        path: "adapters/tile-map.mjs",
+        raw_source: tile_map::ADAPTER_MODULE_JS,
+        enabled: |f| f.has_tile_map,
+    },
+    LazyAdapterSpec {
+        key: "drag",
+        feature: "has_drag",
+        path: "adapters/drag.mjs",
+        raw_source: drag::ADAPTER_MODULE_JS,
+        enabled: |f| f.has_drag,
+    },
+];
+
+/// Emits one standalone lazy adapter ES module by closed adapter key.
+pub fn emit_adapter_module_by_key(key: &str, minify: bool) -> Option<String> {
+    let spec = LAZY_ADAPTER_SPECS.iter().find(|s| s.key == key)?;
+    #[cfg(feature = "minify-js")]
+    if minify {
+        static CACHE: OnceLock<Mutex<HashMap<&'static str, String>>> = OnceLock::new();
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Ok(guard) = cache.lock()
+            && let Some(cached) = guard.get(spec.key)
+        {
+            return Some(cached.clone());
+        }
+        let minified = minify_js(spec.raw_source, true);
+        if let Ok(mut guard) = cache.lock() {
+            guard.insert(spec.key, minified.clone());
+        }
+        return Some(minified);
+    }
+    #[cfg(not(feature = "minify-js"))]
+    let _ = minify;
+    Some(spec.raw_source.to_owned())
+}
+
+/// Emits standalone lazy ES adapter modules for ONLY the rich host-view / drag
+/// features declared in `features`. Returns an empty vector when none are used.
+pub fn emit_adapter_modules(features: DomShellFeatures, minify: bool) -> Vec<EmittedAdapterModule> {
+    let mut out = Vec::new();
+    for spec in LAZY_ADAPTER_SPECS {
+        if (spec.enabled)(features)
+            && let Some(source) = emit_adapter_module_by_key(spec.key, minify)
+        {
+            out.push(EmittedAdapterModule {
+                key: spec.key,
+                feature: spec.feature,
+                path: spec.path,
+                source,
+            });
+        }
+    }
+    out
+}
+
 /// Emits the deterministic ES module source for `dom-shell.mjs` containing
 /// ONLY the adapter chunks enabled in `features`, optionally minified.
 pub fn emit_for_with_options(features: DomShellFeatures, minify: bool) -> String {
+    let core_features = features.without_lazy_adapters();
     #[cfg(feature = "minify-js")]
     if minify {
         static CACHE: OnceLock<Mutex<HashMap<DomShellFeatures, String>>> = OnceLock::new();
         let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
         if let Ok(guard) = cache.lock()
-            && let Some(cached) = guard.get(&features)
+            && let Some(cached) = guard.get(&core_features)
         {
             return cached.clone();
         }
-        let raw = emit_for_unminified(features);
-        let mask = features.bitmask();
+        let raw = emit_for_unminified(core_features);
+        let mask = core_features.bitmask();
         if let Some(entry) = precomputed::PRECOMPUTED_SHELL_VARIANTS
             .iter()
             .find(|v| v.bitmask == mask)
@@ -313,24 +436,25 @@ pub fn emit_for_with_options(features: DomShellFeatures, minify: bool) -> String
         {
             let hit = entry.minified.to_owned();
             if let Ok(mut guard) = cache.lock() {
-                guard.insert(features, hit.clone());
+                guard.insert(core_features, hit.clone());
             }
             return hit;
         }
         let minified = minify_js(&raw, true);
         if let Ok(mut guard) = cache.lock() {
-            guard.insert(features, minified.clone());
+            guard.insert(core_features, minified.clone());
         }
         return minified;
     }
     #[cfg(not(feature = "minify-js"))]
     let _ = minify;
-    emit_for_unminified(features)
+    emit_for_unminified(core_features)
 }
 
 /// Emits the readable, unminified ES module source for `dom-shell.mjs`
 /// containing ONLY the adapter chunks enabled in `features`.
 pub fn emit_for_unminified(features: DomShellFeatures) -> String {
+    let features = features.without_lazy_adapters();
     let mut out = String::with_capacity(32 * 1024);
 
     // 1. Top-level helpers
@@ -404,32 +528,14 @@ pub fn emit_for_unminified(features: DomShellFeatures) -> String {
     if features.has_clipboard_print {
         out.push_str(services::MOUNT_CLIPBOARD_PRINT_HELPERS);
     }
-    if features.has_drag {
-        out.push_str(drag::MOUNT_DRAG);
-    }
 
-    // 4. Host views (`OP_SYNC_HOST`)
+    // 4. Host views (`OP_SYNC_HOST` — rich views load lazily from manifest.runtime.adapters)
     out.push_str(core::MOUNT_HOST_VIEW_OPEN);
-    if features.has_canvas {
-        out.push_str(canvas::HOST_VIEW_CANVAS);
-    }
-    if features.has_canvas_board {
-        out.push_str(canvas_board::HOST_VIEW_CANVAS_BOARD);
-    }
-    if features.has_force_graph {
-        out.push_str(force_graph::HOST_VIEW_FORCE_GRAPH);
-    }
-    if features.has_tile_map {
-        out.push_str(tile_map::HOST_VIEW_TILE_MAP);
-    }
     if features.has_timers_shortcuts {
         out.push_str(timers::HOST_VIEW_TIMERS_SHORTCUTS);
     }
     if features.has_history {
         out.push_str(history::HOST_VIEW_NAVIGATION_GUARD);
-    }
-    if features.has_document_editor {
-        out.push_str(documents::HOST_VIEW_DOCUMENT_EDITOR);
     }
     out.push_str(core::MOUNT_HOST_VIEW_CLOSE);
 
@@ -462,11 +568,9 @@ pub fn emit_for_unminified(features: DomShellFeatures) -> String {
             );
         }
     }
-    if features.has_drag {
-        out.push_str(
-            "            if (k === 'data-drag-source' || k === 'data-drag-target') bindDrag(el, id);\n",
-        );
-    }
+    out.push_str(
+        "            if ((k === 'data-drag-source' || k === 'data-drag-target') && config.dom_shell_features && config.dom_shell_features.has_drag === true) bindDrag(el, id);\n",
+    );
     if features.has_history {
         out.push_str(
             "            if (k === 'data-route-op' || k === 'data-route-arg') syncRouteHref(el);\n",
@@ -696,9 +800,6 @@ pub fn emit_for_unminified(features: DomShellFeatures) -> String {
         out.push_str(
             "    try { endFallbackRecovery(); } catch {}\n    try { preHydrateJournal.clearRoot(rootEl); } catch {}\n",
         );
-    }
-    if features.has_drag {
-        out.push_str("    try { cancelDragSession(); } catch {}\n");
     }
     if features.has_history {
         out.push_str(
@@ -1894,15 +1995,8 @@ mod tests {
                     .bitmask(),
                 );
             }
-            // Tier 2 document_editor host view (CSR)
-            masks.insert(
-                DomShellFeatures {
-                    has_per_actor_isolation: per_actor,
-                    has_document_editor: true,
-                    ..DomShellFeatures::default()
-                }
-                .bitmask(),
-            );
+            // Note: lazy rich host-view / drag adapters live in standalone `adapters/*.mjs`
+            // ES modules, so their bits are cleared before precomputing `dom-shell.mjs` masks.
         }
 
         // Exact CSR feature sets of all 6 representative apps (both per-actor and shared).
@@ -1971,7 +2065,13 @@ mod tests {
                     },
                 )
                 .expect("compile example");
-                masks.insert(bundle.manifest.dom_shell_features.bitmask());
+                masks.insert(
+                    bundle
+                        .manifest
+                        .dom_shell_features
+                        .without_lazy_adapters()
+                        .bitmask(),
+                );
             }
         }
         // wodget-site exact feature set (history + clipboard_print + wasm_caps + js_caps)
@@ -2029,5 +2129,85 @@ mod tests {
             out.len(),
             target.display()
         );
+    }
+
+    #[test]
+    fn lazy_adapter_modules_parse_cleanly_and_add_zero_kernel_bytes() {
+        let base_features = DomShellFeatures {
+            has_per_actor_isolation: true,
+            ..DomShellFeatures::default()
+        };
+        let rich_features = DomShellFeatures {
+            has_drag: true,
+            has_canvas: true,
+            has_canvas_board: true,
+            has_force_graph: true,
+            has_tile_map: true,
+            has_document_editor: true,
+            ..base_features
+        };
+        assert_eq!(
+            emit_for_unminified(base_features),
+            emit_for_unminified(rich_features),
+            "rich host-view and drag flags must add 0 bytes to unminified dom-shell.mjs"
+        );
+        assert_eq!(
+            emit_for(base_features),
+            emit_for(rich_features),
+            "rich host-view and drag flags must add 0 bytes to minified dom-shell.mjs"
+        );
+        assert!(
+            emit_adapter_modules(base_features, true).is_empty(),
+            "minimal app must emit 0 lazy adapter modules"
+        );
+
+        let raw_adapters = emit_adapter_modules(rich_features, false);
+        let min_adapters = emit_adapter_modules(rich_features, true);
+        assert_eq!(raw_adapters.len(), 6);
+        assert_eq!(min_adapters.len(), 6);
+
+        for (raw, min) in raw_adapters.iter().zip(min_adapters.iter()) {
+            assert_eq!(raw.key, min.key);
+            assert_eq!(raw.path, min.path);
+            assert!(raw.path.starts_with("adapters/") && raw.path.ends_with(".mjs"));
+            for (label, code) in [("unminified", raw.source.as_str()), ("minified", min.source.as_str())] {
+                let allocator = oxc_allocator::Allocator::default();
+                let parsed =
+                    oxc_parser::Parser::new(&allocator, code, oxc_span::SourceType::mjs()).parse();
+                assert!(
+                    parsed.errors.is_empty(),
+                    "{label} adapter `{}` failed ES module parse: {:?}",
+                    raw.key,
+                    parsed.errors
+                );
+            }
+            if raw.key == "drag" {
+                assert!(raw.source.contains("export function createDragAdapter("));
+                assert!(min.source.contains("export function createDragAdapter("));
+            } else {
+                assert!(raw.source.contains("export function mountAdapter("));
+                assert!(min.source.contains("export function mountAdapter("));
+            }
+            let code_only: String = raw
+                .source
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            for forbidden in [
+                "eval(",
+                "new Function",
+                "innerHTML",
+                "outerHTML",
+                "document.write",
+                "insertAdjacentHTML",
+            ] {
+                assert!(
+                    !code_only.contains(forbidden),
+                    "adapter `{}` must not contain `{forbidden}`",
+                    raw.key
+                );
+            }
+        }
     }
 }

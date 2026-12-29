@@ -11,12 +11,13 @@ use crate::{
             dom_shell::{self, DomShellFeatures},
             ir_encode,
             manifest::{
-                ActorIsolationMode, ActorModuleRef, ArtifactDigest, MANIFEST_SCHEMA_VERSION,
-                MAX_RELAY_TABLE_LEN, RUNTIME_ABI_VERSION, RUNTIME_CATALOG_SCHEMA_VERSION,
-                RuntimeCatalog, RuntimeCatalogEntry, RuntimeRefs, WasmManifest,
-                build_manifest_checked, compute_required_capabilities, derive_broker_with_neutral,
-                derive_relay_manifest_with_lowered, derive_slice_wir_header, parse_wir_header,
-                validate_relay_manifest_budget, verify_relay_ai06_coverage,
+                ActorIsolationMode, ActorModuleRef, AdapterModuleRef, ArtifactDigest,
+                MANIFEST_SCHEMA_VERSION, MAX_RELAY_TABLE_LEN, RUNTIME_ABI_VERSION,
+                RUNTIME_CATALOG_SCHEMA_VERSION, RuntimeCatalog, RuntimeCatalogEntry, RuntimeRefs,
+                WasmManifest, build_manifest_checked, compute_required_capabilities,
+                derive_broker_with_neutral, derive_relay_manifest_with_lowered,
+                derive_slice_wir_header, parse_wir_header, validate_relay_manifest_budget,
+                verify_relay_ai06_coverage,
             },
         },
         web::{ApplicationBase, html, styles::animations},
@@ -2757,6 +2758,9 @@ fn collect_prior_owned_artifacts(prior: &WasmManifest) -> BTreeSet<String> {
             }
         }
     }
+    for adapter in prior.runtime.adapters.values() {
+        insert_non_wasm_local(&adapter.module);
+    }
     for asset in prior.assets.values() {
         insert_non_wasm_local(&asset.path);
     }
@@ -4820,6 +4824,29 @@ fn emit_bundle_scoped(
     );
     extra_text_files.insert("flow-contract.evidence.json".to_owned(), evidence_json);
 
+    let mut adapter_refs: BTreeMap<String, AdapterModuleRef> = BTreeMap::new();
+    for adapter in dom_shell::emit_adapter_modules(dom_shell_features, options.minify_js) {
+        let bytes = adapter.source.len();
+        let sha256 = digest(adapter.source.as_bytes());
+        artifacts_map.insert(
+            adapter.path.to_owned(),
+            ArtifactDigest {
+                bytes,
+                sha256: sha256.clone(),
+            },
+        );
+        adapter_refs.insert(
+            adapter.key.to_owned(),
+            AdapterModuleRef {
+                module: format!("./{}", adapter.path),
+                feature: adapter.feature.to_owned(),
+                bytes,
+                sha256,
+            },
+        );
+        extra_text_files.insert(adapter.path.to_owned(), adapter.source);
+    }
+
     let stream_swap = if options.enable_ssr {
         let swap_mjs = emit_stream_swap_mjs_with_options(options.minify_js);
         artifacts_map.insert(
@@ -4999,6 +5026,7 @@ fn emit_bundle_scoped(
         dom_shell: "./dom-shell.mjs".to_owned(),
         stream_swap,
         actor_modules,
+        adapters: adapter_refs,
     };
 
     let mut manifest = build_manifest_checked(
@@ -5163,6 +5191,7 @@ app "WirV9Alignment" {
                 dom_shell: "./dom-shell.mjs".to_owned(),
                 stream_swap: None,
                 actor_modules: None,
+                adapters: BTreeMap::new(),
             },
             &ApplicationBase::default(),
             false,

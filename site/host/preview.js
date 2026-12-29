@@ -65,6 +65,26 @@
       brokerWasm: brokerWasmBytes,
       disableAmbientFetch: true,
     };
+    if (program.adapterModules && typeof program.adapterModules === 'object') {
+      var adapters = {};
+      var adapterKeys = Object.keys(program.adapterModules);
+      for (var ai = 0; ai < adapterKeys.length; ai += 1) {
+        (function (key, src) {
+          if (typeof src !== 'string') return;
+          adapters[key] = {
+            source: src,
+            load: function () {
+              var modBlob = new Blob([src], { type: 'text/javascript' });
+              var modUrl = URL.createObjectURL(modBlob);
+              return import(modUrl).finally(function () {
+                URL.revokeObjectURL(modUrl);
+              });
+            },
+          };
+        })(adapterKeys[ai], program.adapterModules[adapterKeys[ai]]);
+      }
+      mountOptions.adapterModules = adapters;
+    }
 
     if (isPerActor) {
       var actorWir = toUint8ArrayMap(program.actorWirBytes);

@@ -1,14 +1,17 @@
-//! Interactive Web Mercator (`EPSG:3857`) slippy-tile map host-view adapter chunk (`has_tile_map`).
+//! Standalone lazy ES module Web Mercator (`EPSG:3857`) slippy-tile map
+//! host-view adapter (`adapters/tile-map.mjs`, gated by `has_tile_map`).
 //!
-//! Confined to boundary B19: zero `innerHTML`/`eval`, policy-owned `tile_origin` and
-//! `tile_path_template` URL construction (strictly clamped integer `{z}`, wrapped `{x}`,
-//! clamped `{y}` — never concatenating actor text), bounded 256-entry LRU tile cache
-//! with parent-tile fallback, HiDPI canvas, cursor-centered wheel zoom, drag-to-pan,
-//! double-click zoom, on-canvas `+`/`-` controls, curved Bezier arcs, collision-aware
-//! label placement, and bottom-right attribution pill.
+//! Confined to boundary B19 behind opaque `OP_SYNC_HOST`: zero `innerHTML`/`eval`,
+//! policy-owned `tile_origin` and `tile_path_template` URL construction (strictly
+//! clamped integer `{z}`, wrapped `{x}`, clamped `{y}` — never concatenating
+//! actor text), bounded 256-entry LRU tile cache with parent-tile fallback,
+//! HiDPI canvas, cursor-centered wheel zoom, drag-to-pan, double-click zoom,
+//! on-canvas `+`/`-` controls, curved Bezier arcs, collision-aware label
+//! placement, and bottom-right attribution pill.
 
-pub(super) const HOST_VIEW_TILE_MAP: &str = r#"
-    if (adapter === 'tile_map') {
+pub(super) const ADAPTER_MODULE_JS: &str = r#"// Wodget lazy host-view adapter: tile_map (OP_SYNC_HOST opaque container).
+export function mountAdapter(el, hostCtx) {
+      const { cfg, getLid, dispatchJsonEvent, recordError, stats } = hostCtx;
       const conf = (cfg && typeof cfg === 'object') ? cfg : {};
       const originPrefix = (typeof conf.tile_origin === 'string' && conf.tile_origin !== "'self'")
         ? conf.tile_origin
@@ -724,5 +727,5 @@ pub(super) const HOST_VIEW_TILE_MAP: &str = r#"
           canvas.remove();
         },
       };
-    }
+}
 "#;

@@ -1,15 +1,17 @@
-//! Interactive infinite spatial whiteboard host-view adapter chunk (`has_canvas_board`).
+//! Standalone lazy ES module spatial whiteboard host-view adapter
+//! (`adapters/canvas-board.mjs`, gated by `has_canvas_board`).
 //!
-//! Confined to boundary B19: zero network access, zero innerHTML/eval, hi-DPI
-//! Canvas 2D spatial board with infinite dot grid, cursor-centered wheel zoom,
-//! pan, 60 fps sticky-note/card/frame dragging and 4-corner handle resizing
-//! with optional grid snap, rubber-band edge creation (`connect` tool),
-//! clickable/selectable arrows, seamless transparent in-place editing directly
-//! inside box titles, bodies, frame headers, and arrow pills, and keyboard
-//! navigation/deletion.
+//! Confined to boundary B19 behind opaque `OP_SYNC_HOST`: zero network access,
+//! zero innerHTML/eval, hi-DPI Canvas 2D spatial board with infinite dot grid,
+//! cursor-centered wheel zoom, pan, 60 fps sticky-note/card/frame dragging and
+//! 4-corner handle resizing with optional grid snap, rubber-band edge creation
+//! (`connect` tool), clickable/selectable arrows, seamless transparent in-place
+//! editing directly inside box titles, bodies, frame headers, and arrow pills,
+//! and keyboard navigation/deletion.
 
-pub(super) const HOST_VIEW_CANVAS_BOARD: &str = r#"
-    if (adapter === 'canvas_board') {
+pub(super) const ADAPTER_MODULE_JS: &str = r#"// Wodget lazy host-view adapter: canvas_board (OP_SYNC_HOST opaque container).
+export function mountAdapter(el, hostCtx) {
+      const { getLid, dispatchJsonEvent, recordError, stats } = hostCtx;
       const wrap = document.createElement('div');
       wrap.className = 'wodget-canvas-board-wrap';
       wrap.style.position = 'relative';
@@ -1243,5 +1245,5 @@ pub(super) const HOST_VIEW_CANVAS_BOARD: &str = r#"
           wrap.remove();
         },
       };
-    }
+}
 "#;

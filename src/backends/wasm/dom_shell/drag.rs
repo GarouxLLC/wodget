@@ -1,6 +1,23 @@
-//! Pointer & keyboard drag-and-drop adapter chunk (`has_drag`).
+//! Pointer & keyboard drag-and-drop lazy adapter ES module (`has_drag`).
+//!
+//! Emitted as a standalone ES module (`adapters/drag.mjs`) and loaded lazily
+//! by `dom-shell.mjs` only when declared in `manifest.dom_shell_features` and
+//! a drag source/target attribute is mounted.
 
-pub(super) const MOUNT_DRAG: &str = r#"
+pub(super) const ADAPTER_MODULE_JS: &str = r#"
+export function createDragAdapter(ctx) {
+  const {
+    stats,
+    shellDomAbort,
+    isBlocked,
+    nodeActorIdx,
+    findContainingActorRoot,
+    actorNodesMap,
+    actorRoots,
+    isActiveActorRoot,
+    stageAuxBinding,
+    dispatchDragDrop,
+  } = ctx;
   let dragSession = null;
 
   // ---- Classic-Parity Pointer & Keyboard Drag & Drop (Preview + Column Highlight) ----
@@ -133,25 +150,13 @@ pub(super) const MOUNT_DRAG: &str = r#"
     clearDragVisuals(s.sourceActor);
   }
 
-  function dispatchDragDrop(srcId, tgtId, actorIdx = null) {
+  function cancelForActor(actorIdx) {
+    if (dragSession && dragSession.sourceActor === actorIdx) cancelDragSession();
+  }
+
+  function finishDragDrop(srcId, tgtId, actorIdx) {
     cancelDragSession();
-    if (stats.disposed || strictHydrationHold) return;
-    if (isHydrationGateBlocked()) return;
-    const ex = getActorExports(actorIdx);
-    if (!ex) return;
-    const w = new BW(16);
-    w.u8(1); w.u32(srcId); w.u32(tgtId);
-    try {
-      const r = callWasm(ex, 'actor', 'actor_dispatch_event', w.out());
-      stats.eventCount += 1;
-      if (r.rc >= 0) applyFrame(r.out, null, false, isPerActor ? actorIdx : null);
-    } catch (err) {
-      if (isPerActor && actorIdx !== null && actorIdx !== undefined) {
-        isolateActorFault(actorIdx, 'actor_dispatch_event', String(err && err.message || err));
-      } else {
-        throw err;
-      }
-    }
+    dispatchDragDrop(srcId, tgtId, actorIdx);
   }
 
   function activateDragVisuals(session) {
@@ -190,22 +195,20 @@ pub(super) const MOUNT_DRAG: &str = r#"
 
   function bindDrag(el, id) {
     if (el._dragBound) return;
-    if (isHydrationGateBlocked()) {
+    if (isBlocked()) {
       stageAuxBinding('drag', nodeActorIdx(el), id, el, (targetEl) => bindDrag(targetEl, id));
       return;
     }
     el._dragBound = true;
 
     el.addEventListener('dragstart', (e) => {
-      if (stats.disposed || strictHydrationHold) return;
-      if (isHydrationGateBlocked()) return;
+      if (isBlocked()) return;
       if (!el.hasAttribute('data-drag-source') || el.disabled) return;
       e.preventDefault();
     }, { signal: shellDomAbort.signal });
 
     el.addEventListener('pointerdown', (e) => {
-      if (stats.disposed || strictHydrationHold) return;
-      if (isHydrationGateBlocked()) return;
+      if (isBlocked()) return;
       if (e.button !== 0 || !e.isPrimary) return;
       if (!el.hasAttribute('data-drag-source') || el.disabled) return;
       const resolved = resolveDragSurface(el);
@@ -260,7 +263,7 @@ pub(super) const MOUNT_DRAG: &str = r#"
         if (dragSession !== session || up.pointerId !== session.pointerId) return;
         if (!session.active) { cancelDragSession(); return; }
         const hit = hitTestDragTarget(session, up.clientX, up.clientY) || session.targetEl;
-        if (hit && hit._wid && nodeActorIdx(hit) === session.sourceActor) dispatchDragDrop(session.srcId, hit._wid, session.sourceActor);
+        if (hit && hit._wid && nodeActorIdx(hit) === session.sourceActor) finishDragDrop(session.srcId, hit._wid, session.sourceActor);
         else cancelDragSession();
       }, sig);
       el.addEventListener('pointercancel', (ce) => {
@@ -272,8 +275,7 @@ pub(super) const MOUNT_DRAG: &str = r#"
     }, { signal: shellDomAbort.signal });
 
     el.addEventListener('keydown', (e) => {
-      if (stats.disposed || strictHydrationHold) return;
-      if (isHydrationGateBlocked()) return;
+      if (isBlocked()) return;
       if (!el.hasAttribute('data-drag-source') || el.disabled) return;
       if ((e.key === ' ' || e.code === 'Space') && !dragSession) {
         const resolved = resolveDragSurface(el);
@@ -328,7 +330,7 @@ pub(super) const MOUNT_DRAG: &str = r#"
           cancelDragSession();
         } else if (e.key === 'Enter' || e.key === ' ') {
           const tgt = dragSession.targetEl;
-          if (tgt && tgt._wid && nodeActorIdx(tgt) === dragSession.sourceActor) dispatchDragDrop(dragSession.srcId, tgt._wid, dragSession.sourceActor);
+          if (tgt && tgt._wid && nodeActorIdx(tgt) === dragSession.sourceActor) finishDragDrop(dragSession.srcId, tgt._wid, dragSession.sourceActor);
           else cancelDragSession();
         } else if (dragSession.targets.length) {
           const delta = (e.key === 'ArrowDown' || e.key === 'ArrowRight') ? 1 : -1;
@@ -338,4 +340,7 @@ pub(super) const MOUNT_DRAG: &str = r#"
       }
     }, { signal: shellDomAbort.signal });
   }
+
+  return { bindDrag, cancelDragSession, cancelForActor };
+}
 "#;

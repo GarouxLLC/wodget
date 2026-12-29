@@ -32,14 +32,15 @@ pub use bundle::{
     recover_managed_bundle, resolve_generation_archive_path, resolve_generation_dir,
     unpin_generation, verify_generation_archive_integrity,
 };
-pub use dom_shell::DomShellFeatures;
+pub use dom_shell::{DomShellFeatures, EmittedAdapterModule};
 pub use ir_encode::{
     WIR_LAYOUT_VERSION, WIR_MAGIC, WIR_VERSION, encode_actor_slice, encode_actor_slice_default,
     encode_checked, encode_program, encode_wir,
 };
 pub use manifest::{
     ACTOR_CAP_HYDRATE, ACTOR_CAP_ISOLATED_BIND, ACTOR_CAP_NEEDS_WIR, ACTOR_CAP_SSR_HTML,
-    ActorGrantEntry, ActorIsolationMode, ActorModuleRef, ArtifactDigest, CapabilityBindingEntry,
+    ActorGrantEntry, ActorIsolationMode, ActorModuleRef, AdapterModuleRef, ArtifactDigest,
+    CapabilityBindingEntry,
     CapabilityManifest, DEFAULT_MAX_RELAY_PASSES, DOM_VOCAB_ABI_VERSION, DerivedBroker,
     FlowContractManifest, HostOpConfig, LayoutManifestNode, MANIFEST_SCHEMA_VERSION,
     NeutralResponseCompletion, NeutralResponseRule, NeutralStreamLimits, QueryParamSpec,
