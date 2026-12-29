@@ -1,0 +1,582 @@
+//! Workspace confinement, discovery, and atomic safe disk I/O for `wodget mcp`.
+//!
+//! Security invariants (spec Section 5):
+//! - Every path is normalized and verified via component-wise `symlink_metadata`
+//!   (rejecting symlinks and Windows reparse points) and `fs::canonicalize`
+//!   checked against the canonicalized `--workspace` root.
+//! - Path traversal (`..`), absolute escapes, drive prefixes, backslashes in
+//!   tool paths, NUL/control bytes, and symlinks fail closed.
+//! - `--readonly` strictly forbids all disk writes while allowing read and
+//!   dry-run inspection.
+//! - Disk writes use atomic temp-file + `sync_all` + unchanged verification +
+//!   rename beside the target, rejecting symlinks and read-only files.
+
+use crate::{
+    ide::{
+        IdeError, MAX_OVERLAY_BYTES, MAX_WORKSPACE_FILES, WorkspaceSnapshot,
+        normalize_workspace_path,
+    },
+    language::source::is_source_path,
+    mcp::McpConfig,
+};
+use std::{
+    collections::VecDeque,
+    fs,
+    io::{Read, Write},
+    path::{Component, Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+static TMP_WRITE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Directories skipped during recursive workspace discovery.
+const SKIP_DIRS: &[&str] = &[".git", "target", "node_modules", ".wodget", ".hg", ".svn"];
+
+/// Workspace-confined filesystem boundary for `wodget mcp`.
+#[derive(Clone, Debug)]
+pub struct ConfinedWorkspace {
+    root: PathBuf,
+    readonly: bool,
+    policy_path: Option<String>,
+    flow_contract_path: Option<String>,
+}
+
+impl ConfinedWorkspace {
+    /// Opens and canonicalizes the workspace root and validates optional
+    /// `--policy` and `--flow-contract` paths strictly inside the root.
+    pub fn open(config: &McpConfig) -> Result<Self, IdeError> {
+        let meta = fs::metadata(&config.workspace).map_err(|e| {
+            IdeError::new(
+                "WORKSPACE_IO",
+                format!(
+                    "cannot access workspace `{}`: {e}",
+                    config.workspace.display()
+                ),
+            )
+        })?;
+        if !meta.is_dir() {
+            return Err(IdeError::new(
+                "WORKSPACE_INVALID",
+                format!(
+                    "workspace `{}` is not a directory",
+                    config.workspace.display()
+                ),
+            ));
+        }
+        let root = fs::canonicalize(&config.workspace).map_err(|e| {
+            IdeError::new(
+                "WORKSPACE_IO",
+                format!(
+                    "cannot canonicalize workspace `{}`: {e}",
+                    config.workspace.display()
+                ),
+            )
+        })?;
+
+        let mut ws = Self {
+            root,
+            readonly: config.readonly,
+            policy_path: None,
+            flow_contract_path: None,
+        };
+
+        if let Some(policy) = &config.policy {
+            let rel = ws.resolve_cli_confined_file(policy, "policy")?;
+            ws.policy_path = Some(rel);
+        }
+        if let Some(contract) = &config.flow_contract {
+            let rel = ws.resolve_cli_confined_file(contract, "flow-contract")?;
+            ws.flow_contract_path = Some(rel);
+        }
+
+        Ok(ws)
+    }
+
+    /// Returns the canonicalized workspace root path.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Returns whether `--readonly` mode is active.
+    pub fn is_readonly(&self) -> bool {
+        self.readonly
+    }
+
+    /// Returns the configured `--policy` workspace-relative path, if any.
+    pub fn configured_policy_path(&self) -> Option<&str> {
+        self.policy_path.as_deref()
+    }
+
+    /// Returns the configured `--flow-contract` workspace-relative path, if any.
+    pub fn configured_flow_contract_path(&self) -> Option<&str> {
+        self.flow_contract_path.as_deref()
+    }
+
+    /// Discovers `.wodget`/`.ifc` source files plus configured or default
+    /// `policy.json` and `flow.contract.json` strictly within `--workspace`.
+    pub fn discover_snapshot(&self) -> Result<WorkspaceSnapshot, IdeError> {
+        let mut snapshot = WorkspaceSnapshot::new();
+        let mut queue: VecDeque<(PathBuf, String)> = VecDeque::new();
+        queue.push_back((self.root.clone(), String::new()));
+
+        let mut file_count = 0usize;
+        let max_source_file_bytes = crate::limits::source_file_bytes();
+
+        while let Some((dir_path, rel_prefix)) = queue.pop_front() {
+            let read_dir = fs::read_dir(&dir_path).map_err(|e| {
+                IdeError::new(
+                    "WORKSPACE_IO",
+                    format!("failed to read directory `{}`: {e}", dir_path.display()),
+                )
+            })?;
+
+            let mut entries: Vec<(String, PathBuf)> = Vec::new();
+            for entry_res in read_dir {
+                let Ok(entry) = entry_res else {
+                    continue;
+                };
+                let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                    continue;
+                };
+                entries.push((name, entry.path()));
+            }
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+            for (name, full_path) in entries {
+                let Ok(meta) = fs::symlink_metadata(&full_path) else {
+                    continue;
+                };
+                if is_symlink_or_reparse(&meta) {
+                    continue;
+                }
+                let rel = if rel_prefix.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{rel_prefix}/{name}")
+                };
+
+                if meta.is_dir() {
+                    if SKIP_DIRS.contains(&name.as_str()) {
+                        continue;
+                    }
+                    // Verify canonical subdirectory remains strictly inside root.
+                    let Ok(canon) = fs::canonicalize(&full_path) else {
+                        continue;
+                    };
+                    if canon.starts_with(&self.root) {
+                        queue.push_back((canon, rel));
+                    }
+                } else if meta.is_file() && is_source_path(&rel) {
+                    file_count += 1;
+                    if file_count > MAX_WORKSPACE_FILES {
+                        return Err(IdeError::new(
+                            "WORKSPACE_FILE_LIMIT",
+                            format!("workspace exceeds maximum of {MAX_WORKSPACE_FILES} files"),
+                        ));
+                    }
+                    let normalized = normalize_workspace_path(&rel)?;
+                    let content = self.read_confined_file(&normalized, max_source_file_bytes)?;
+                    snapshot.set_file(&normalized, content)?;
+                }
+            }
+        }
+
+        // Load configured or default `policy.json`.
+        if let Some(policy_rel) = &self.policy_path {
+            let content = self.read_confined_file(policy_rel, MAX_OVERLAY_BYTES)?;
+            snapshot.set_policy(Some(policy_rel), content)?;
+        } else if self.verify_confined_existing_file("policy.json").is_ok() {
+            let content = self.read_confined_file("policy.json", MAX_OVERLAY_BYTES)?;
+            snapshot.set_policy(Some("policy.json"), content)?;
+        }
+
+        // Load configured or default `flow.contract.json`.
+        if let Some(contract_rel) = &self.flow_contract_path {
+            let content = self.read_confined_file(contract_rel, MAX_OVERLAY_BYTES)?;
+            snapshot.set_flow_contract(Some(contract_rel), content)?;
+        } else if self
+            .verify_confined_existing_file("flow.contract.json")
+            .is_ok()
+        {
+            let content = self.read_confined_file("flow.contract.json", MAX_OVERLAY_BYTES)?;
+            snapshot.set_flow_contract(Some("flow.contract.json"), content)?;
+        }
+
+        Ok(snapshot)
+    }
+
+    /// Reads a workspace-confined regular UTF-8 file up to `max_bytes`.
+    pub fn read_confined_file(&self, rel: &str, max_bytes: usize) -> Result<String, IdeError> {
+        let (canonical, meta) = self.verify_confined_existing_file(rel)?;
+        if meta.len() > max_bytes as u64 {
+            return Err(IdeError::new(
+                "FILE_TOO_LARGE",
+                format!(
+                    "file `{rel}` ({} bytes) exceeds {max_bytes}-byte limit",
+                    meta.len()
+                ),
+            ));
+        }
+        let file = fs::File::open(&canonical)
+            .map_err(|e| IdeError::new("WORKSPACE_IO", format!("failed to open `{rel}`: {e}")))?;
+        let mut bytes = Vec::new();
+        file.take(max_bytes as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| IdeError::new("WORKSPACE_IO", format!("failed to read `{rel}`: {e}")))?;
+        if bytes.len() > max_bytes {
+            return Err(IdeError::new(
+                "FILE_TOO_LARGE",
+                format!("file `{rel}` exceeds {max_bytes}-byte limit"),
+            ));
+        }
+        String::from_utf8(bytes).map_err(|e| {
+            IdeError::new(
+                "INVALID_UTF8",
+                format!("file `{rel}` is not valid UTF-8: {e}"),
+            )
+        })
+    }
+
+    /// Verifies that `rel` stays strictly inside `--workspace` and does not
+    /// traverse or target any symlink or Windows reparse point if it exists.
+    pub fn reject_symlink_if_present(&self, rel: &str) -> Result<String, IdeError> {
+        let norm = normalize_workspace_path(rel)?;
+        let mut cur = self.root.clone();
+        let segments: Vec<&str> = norm.split('/').collect();
+        for (idx, seg) in segments.iter().enumerate() {
+            cur.push(seg);
+            match fs::symlink_metadata(&cur) {
+                Ok(meta) => {
+                    if is_symlink_or_reparse(&meta) {
+                        return Err(IdeError::new(
+                            "SYMLINK_DISALLOWED",
+                            format!(
+                                "path `{norm}` traverses or targets a symlink or reparse point"
+                            ),
+                        ));
+                    }
+                    if idx + 1 < segments.len() && !meta.is_dir() {
+                        return Err(IdeError::new(
+                            "INVALID_PATH",
+                            format!("parent segment of `{norm}` is not a directory"),
+                        ));
+                    }
+                    if idx + 1 == segments.len() && !meta.is_file() {
+                        return Err(IdeError::new(
+                            "INVALID_PATH",
+                            format!("path `{norm}` is not a regular file"),
+                        ));
+                    }
+                    let canon = fs::canonicalize(&cur).map_err(|e| {
+                        IdeError::new("WORKSPACE_IO", format!("cannot resolve `{norm}`: {e}"))
+                    })?;
+                    if !canon.starts_with(&self.root) {
+                        return Err(IdeError::new(
+                            "PATH_OUTSIDE_WORKSPACE",
+                            format!("path `{norm}` escapes workspace root"),
+                        ));
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    break;
+                }
+                Err(e) => {
+                    return Err(IdeError::new(
+                        "WORKSPACE_IO",
+                        format!("failed to inspect `{norm}`: {e}"),
+                    ));
+                }
+            }
+        }
+        Ok(norm)
+    }
+
+    /// Verifies that `rel` resolves to an existing regular file strictly inside
+    /// `--workspace` with no symlink or Windows reparse-point segments.
+    pub fn verify_confined_existing_file(
+        &self,
+        rel: &str,
+    ) -> Result<(PathBuf, fs::Metadata), IdeError> {
+        let norm = normalize_workspace_path(rel)?;
+        let mut cur = self.root.clone();
+        let segments: Vec<&str> = norm.split('/').collect();
+        for (idx, seg) in segments.iter().enumerate() {
+            cur.push(seg);
+            let meta = fs::symlink_metadata(&cur).map_err(|e| {
+                let code = if e.kind() == std::io::ErrorKind::NotFound {
+                    "FILE_NOT_FOUND"
+                } else {
+                    "WORKSPACE_IO"
+                };
+                IdeError::new(code, format!("cannot access `{norm}`: {e}"))
+            })?;
+            if is_symlink_or_reparse(&meta) {
+                return Err(IdeError::new(
+                    "SYMLINK_DISALLOWED",
+                    format!("path `{norm}` traverses or targets a symlink or reparse point"),
+                ));
+            }
+            if idx + 1 < segments.len() && !meta.is_dir() {
+                return Err(IdeError::new(
+                    "INVALID_PATH",
+                    format!("path `{norm}` has non-directory parent component"),
+                ));
+            }
+            if idx + 1 == segments.len() && !meta.is_file() {
+                return Err(IdeError::new(
+                    "INVALID_PATH",
+                    format!("path `{norm}` must be a regular file"),
+                ));
+            }
+        }
+        let canonical = fs::canonicalize(&cur).map_err(|e| {
+            IdeError::new("WORKSPACE_IO", format!("cannot canonicalize `{norm}`: {e}"))
+        })?;
+        if !canonical.starts_with(&self.root) {
+            return Err(IdeError::new(
+                "PATH_OUTSIDE_WORKSPACE",
+                format!("path `{norm}` escapes workspace root"),
+            ));
+        }
+        let meta = fs::symlink_metadata(&canonical)
+            .map_err(|e| IdeError::new("WORKSPACE_IO", format!("cannot stat `{norm}`: {e}")))?;
+        if is_symlink_or_reparse(&meta) || !meta.is_file() {
+            return Err(IdeError::new(
+                "SYMLINK_DISALLOWED",
+                format!("path `{norm}` must be a regular non-symlink file"),
+            ));
+        }
+        Ok((canonical, meta))
+    }
+
+    /// Checks that `rel` is writable under `--workspace` confinement and
+    /// `--readonly` policy (without modifying disk).
+    pub fn verify_writable_confined(&self, rel: &str) -> Result<(PathBuf, fs::Metadata), IdeError> {
+        if self.readonly {
+            return Err(IdeError::new(
+                "READONLY_WORKSPACE",
+                "write operations are disabled in --readonly mode",
+            ));
+        }
+        let (canonical, meta) = self.verify_confined_existing_file(rel)?;
+        if meta.permissions().readonly() {
+            return Err(IdeError::new(
+                "FILE_READONLY",
+                format!("cannot overwrite read-only file `{rel}`"),
+            ));
+        }
+        Ok((canonical, meta))
+    }
+
+    /// Atomically replaces an existing confined workspace file using a sibling
+    /// temporary file, `sync_all`, unchanged-content check, and `fs::rename`.
+    pub fn write_confined_file(
+        &self,
+        rel: &str,
+        expected_original: Option<&str>,
+        new_content: &str,
+    ) -> Result<(), IdeError> {
+        if new_content.len() > MAX_OVERLAY_BYTES {
+            return Err(IdeError::new(
+                "FILE_TOO_LARGE",
+                format!(
+                    "content for `{rel}` ({} bytes) exceeds {MAX_OVERLAY_BYTES}-byte limit",
+                    new_content.len()
+                ),
+            ));
+        }
+        let (canonical, meta) = self.verify_writable_confined(rel)?;
+        let parent = canonical.parent().ok_or_else(|| {
+            IdeError::new(
+                "WORKSPACE_IO",
+                format!("file `{rel}` has no parent directory"),
+            )
+        })?;
+        if !parent.starts_with(&self.root) {
+            return Err(IdeError::new(
+                "PATH_OUTSIDE_WORKSPACE",
+                format!("parent directory of `{rel}` escapes workspace root"),
+            ));
+        }
+
+        let seq = TMP_WRITE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let mut tmp_path = PathBuf::new();
+        let mut opened = None;
+        for attempt in 0..100u32 {
+            let candidate = parent.join(format!(".wodget-mcp-{pid}-{seq}-{attempt}.tmp"));
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(file) => {
+                    tmp_path = candidate;
+                    opened = Some(file);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(IdeError::new(
+                        "WORKSPACE_IO",
+                        format!("cannot create temporary file for `{rel}`: {e}"),
+                    ));
+                }
+            }
+        }
+        let mut tmp_file = opened.ok_or_else(|| {
+            IdeError::new(
+                "WORKSPACE_IO",
+                format!("cannot allocate temporary file beside `{rel}`"),
+            )
+        })?;
+
+        let write_result = (|| -> Result<(), IdeError> {
+            tmp_file
+                .write_all(new_content.as_bytes())
+                .map_err(|e| IdeError::new("WORKSPACE_IO", format!("write `{rel}` failed: {e}")))?;
+            tmp_file
+                .sync_all()
+                .map_err(|e| IdeError::new("WORKSPACE_IO", format!("sync `{rel}` failed: {e}")))?;
+            drop(tmp_file);
+
+            fs::set_permissions(&tmp_path, meta.permissions()).map_err(|e| {
+                IdeError::new(
+                    "WORKSPACE_IO",
+                    format!("set permissions for `{rel}` failed: {e}"),
+                )
+            })?;
+
+            // Re-verify confinement and optional unchanged content right before rename.
+            let (rechecked_canonical, rechecked_meta) = self.verify_writable_confined(rel)?;
+            if rechecked_canonical != canonical || is_symlink_or_reparse(&rechecked_meta) {
+                return Err(IdeError::new(
+                    "CONCURRENT_MODIFICATION",
+                    format!("target `{rel}` changed location or became a link before rename"),
+                ));
+            }
+            if let Some(expected) = expected_original {
+                let current = self.read_confined_file(rel, MAX_OVERLAY_BYTES)?;
+                if current != expected {
+                    return Err(IdeError::new(
+                        "CONCURRENT_MODIFICATION",
+                        format!("`{rel}` changed on disk while tool ran; refusing to overwrite"),
+                    ));
+                }
+            }
+
+            fs::rename(&tmp_path, &canonical).map_err(|e| {
+                IdeError::new("WORKSPACE_IO", format!("atomic rename `{rel}` failed: {e}"))
+            })?;
+            Ok(())
+        })();
+
+        if write_result.is_err() {
+            let _ = fs::remove_file(&tmp_path);
+        }
+        write_result
+    }
+
+    fn resolve_cli_confined_file(&self, raw: &Path, label: &str) -> Result<String, IdeError> {
+        let raw_str = raw.to_str().ok_or_else(|| {
+            IdeError::new(
+                "INVALID_PATH",
+                format!("--{label} path must be valid UTF-8"),
+            )
+        })?;
+        if raw_str.is_empty() || raw_str.bytes().any(|b| b == 0) {
+            return Err(IdeError::new(
+                "INVALID_PATH",
+                format!("--{label} path is empty or contains NUL bytes"),
+            ));
+        }
+
+        let rel = if raw.is_absolute() {
+            // Reject symlink directly on the given path before canonicalizing.
+            let meta = fs::symlink_metadata(raw).map_err(|e| {
+                IdeError::new(
+                    "WORKSPACE_IO",
+                    format!("cannot access --{label} `{}`: {e}", raw.display()),
+                )
+            })?;
+            if is_symlink_or_reparse(&meta) || !meta.is_file() {
+                return Err(IdeError::new(
+                    "SYMLINK_DISALLOWED",
+                    format!(
+                        "--{label} `{}` must be a regular non-symlink file",
+                        raw.display()
+                    ),
+                ));
+            }
+            let canon = fs::canonicalize(raw).map_err(|e| {
+                IdeError::new(
+                    "WORKSPACE_IO",
+                    format!("cannot canonicalize --{label} `{}`: {e}", raw.display()),
+                )
+            })?;
+            let stripped = canon.strip_prefix(&self.root).map_err(|_| {
+                IdeError::new(
+                    "PATH_OUTSIDE_WORKSPACE",
+                    format!(
+                        "--{label} `{}` escapes workspace root `{}`",
+                        raw.display(),
+                        self.root.display()
+                    ),
+                )
+            })?;
+            let rel_str = stripped
+                .to_str()
+                .ok_or_else(|| {
+                    IdeError::new(
+                        "INVALID_PATH",
+                        format!("--{label} relative path must be valid UTF-8"),
+                    )
+                })?
+                .replace('\\', "/");
+            normalize_workspace_path(&rel_str)?
+        } else {
+            let mut segments = Vec::new();
+            for comp in raw.components() {
+                match comp {
+                    Component::CurDir => continue,
+                    Component::Normal(os) => {
+                        let s = os.to_str().ok_or_else(|| {
+                            IdeError::new(
+                                "INVALID_PATH",
+                                format!("--{label} path must be valid UTF-8"),
+                            )
+                        })?;
+                        segments.push(s.to_owned());
+                    }
+                    Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                        return Err(IdeError::new(
+                            "PATH_OUTSIDE_WORKSPACE",
+                            format!(
+                                "--{label} `{}` cannot traverse outside workspace",
+                                raw.display()
+                            ),
+                        ));
+                    }
+                }
+            }
+            let joined = segments.join("/");
+            normalize_workspace_path(&joined)?
+        };
+
+        // Walk every segment from canonical root to enforce non-symlink confinement.
+        self.verify_confined_existing_file(&rel)?;
+        Ok(rel)
+    }
+}
+
+/// Returns `true` if `metadata` represents a POSIX symlink or Windows reparse point.
+pub(crate) fn is_symlink_or_reparse(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    let reparse = {
+        use std::os::windows::fs::MetadataExt;
+        metadata.file_attributes() & 0x400 != 0
+    };
+    #[cfg(not(windows))]
+    let reparse = false;
+    metadata.file_type().is_symlink() || reparse
+}
