@@ -73,8 +73,9 @@
           if (typeof src !== 'string') return;
           adapters[key] = {
             source: src,
-            load: function () {
-              var modBlob = new Blob([src], { type: 'text/javascript' });
+            load: function (verifiedBytes) {
+              var payload = verifiedBytes instanceof Uint8Array ? verifiedBytes : src;
+              var modBlob = new Blob([payload], { type: 'text/javascript' });
               var modUrl = URL.createObjectURL(modBlob);
               return import(modUrl).finally(function () {
                 URL.revokeObjectURL(modUrl);

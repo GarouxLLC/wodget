@@ -576,6 +576,26 @@ fn serve_site_asset(
                 &[],
             )
         }
+        p if p.starts_with("adapters/")
+            && p.ends_with(".mjs")
+            && !p.contains("..")
+            && site
+                .bundle
+                .manifest
+                .runtime
+                .adapters
+                .values()
+                .any(|a| a.module.trim_start_matches("./") == p)
+            && site.bundle.extra_text_files.contains_key(p) =>
+        {
+            write_response(
+                stream,
+                "200 OK",
+                "application/javascript; charset=utf-8",
+                site.bundle.extra_text_files[p].as_bytes(),
+                &[],
+            )
+        }
         "actor_wasm_runtime.wasm" | "actor_wasm_runtime_core.wasm" => {
             write_response(stream, "200 OK", "application/wasm", actor_wasm, &[])
         }
@@ -885,4 +905,70 @@ fn main() -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+
+    #[test]
+    fn serve_site_asset_serves_declared_force_graph_lazy_adapter_and_rejects_undeclared() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let force = compile_site(
+            &root,
+            "force",
+            "examples/viz-force-graph",
+            "/force/",
+            "Force Graph",
+            "Verlet Canvas",
+            "Test",
+        )
+        .expect("compile viz-force-graph");
+
+        let adapter_ref = force
+            .bundle
+            .manifest
+            .runtime
+            .adapters
+            .get("force_graph")
+            .expect("force_graph adapter ref in manifest");
+        assert_eq!(adapter_ref.module, "./adapters/force-graph.mjs");
+
+        let fetch_asset = |rel: &str| -> String {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind loopback");
+            let addr = listener.local_addr().unwrap();
+            let rel_owned = rel.to_owned();
+            let client = thread::spawn(move || {
+                let mut conn = TcpStream::connect(addr).expect("connect");
+                let mut buf = Vec::new();
+                conn.read_to_end(&mut buf).expect("read response");
+                String::from_utf8(buf).expect("utf-8 http response")
+            });
+            let (mut server_stream, _) = listener.accept().expect("accept");
+            serve_site_asset(&mut server_stream, &force, &rel_owned, b"", b"")
+                .expect("serve_site_asset");
+            drop(server_stream);
+            client.join().expect("join client")
+        };
+
+        let ok_resp = fetch_asset("adapters/force-graph.mjs");
+        let (headers, body) = ok_resp.split_once("\r\n\r\n").expect("http headers + body");
+        assert!(
+            headers.starts_with("HTTP/1.1 200 OK\r\n"),
+            "expected 200 OK for adapters/force-graph.mjs, got: {headers}"
+        );
+        assert!(headers.contains("Content-Type: application/javascript; charset=utf-8"));
+        assert_eq!(body.len(), adapter_ref.bytes);
+        let mut hasher = Sha256::new();
+        hasher.update(body.as_bytes());
+        let actual_sha = format!("{:x}", hasher.finalize());
+        assert_eq!(actual_sha, adapter_ref.sha256);
+
+        let missing_resp = fetch_asset("adapters/undeclared.mjs");
+        assert!(missing_resp.starts_with("HTTP/1.1 404 Not Found\r\n"));
+
+        let trav_resp = fetch_asset("adapters/../app.css");
+        assert!(trav_resp.starts_with("HTTP/1.1 404 Not Found\r\n"));
+    }
 }

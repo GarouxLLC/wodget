@@ -125,6 +125,30 @@ function createDetachedAppHandle(live) {
 const WFRM = 0x5746524d;
 const DOM_VOCAB_ABI_VERSION = 1;
 const WFRM_ABI_VERSION = 1;
+const TRANSPORT_ABI_VERSION = 1;
+const LAZY_ADAPTER_REG_SYM = Symbol.for('wodget.lazyAdapterRegister.v1');
+const verifiedSriAdapterCache = new Map();
+let sriScriptLoadQueue = Promise.resolve();
+
+function sha256HexToSri(hex) {
+  const bytes = new Uint8Array(32);
+  for (let i = 0; i < 32; i++) {
+    bytes[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  let b64 = '';
+  for (let i = 0; i < 32; i += 3) {
+    const a = bytes[i];
+    const b = i + 1 < 32 ? bytes[i + 1] : 0;
+    const c = i + 2 < 32 ? bytes[i + 2] : 0;
+    const trip = (a << 16) | (b << 8) | c;
+    b64 += alphabet[(trip >>> 18) & 63];
+    b64 += alphabet[(trip >>> 12) & 63];
+    b64 += i + 1 < 32 ? alphabet[(trip >>> 6) & 63] : '=';
+    b64 += i + 2 < 32 ? alphabet[trip & 63] : '=';
+  }
+  return `sha256-${b64}`;
+}
 const SHARED_MULTI_ACTOR_SENTINEL = 0xffffffff;
 const ERR_LIMIT_EXCEEDED = -6;
 const ERR_RUNTIME = -10;
@@ -665,7 +689,7 @@ function validateBrokerInstanceExports(ex, requirePhase45Surface, cfg = null) {
     throw err;
   }
   const requiredBase = [
-    'broker_abi_version', 'broker_dom_vocab_abi_version', 'broker_wfrm_abi_version',
+    'broker_abi_version', 'broker_dom_vocab_abi_version', 'broker_wfrm_abi_version', 'broker_transport_abi_version',
     'broker_input_ptr', 'broker_wfrm_input_ptr', 'broker_neutral_input_ptr', 'broker_replay_input_ptr',
     'broker_transport_input_ptr', 'broker_output_ptr', 'broker_output_len',
     'broker_init', 'broker_check_plan', 'broker_step', 'broker_check_data',
@@ -712,6 +736,19 @@ function validateBrokerInstanceExports(ex, requirePhase45Surface, cfg = null) {
   if (cfg && cfg.wfrm_abi_version !== undefined && cfg.wfrm_abi_version !== null) {
     if (!Number.isInteger(cfg.wfrm_abi_version) || (cfg.wfrm_abi_version >>> 0) !== WFRM_ABI_VERSION) {
       const err = new Error(`WFRM_ABI_MISMATCH: manifest wfrm_abi_version ${String(cfg.wfrm_abi_version)} !== ${WFRM_ABI_VERSION}`);
+      err.code = 'RUNTIME_INCOMPATIBLE';
+      throw err;
+    }
+  }
+  const brokerTransportAbi = ex.broker_transport_abi_version() >>> 0;
+  if (brokerTransportAbi !== TRANSPORT_ABI_VERSION) {
+    const err = new Error(`TRANSPORT_ABI_MISMATCH: broker transport_abi_version ${brokerTransportAbi} !== ${TRANSPORT_ABI_VERSION}`);
+    err.code = 'RUNTIME_INCOMPATIBLE';
+    throw err;
+  }
+  if (cfg && cfg.transport_abi_version !== undefined && cfg.transport_abi_version !== null) {
+    if (!Number.isInteger(cfg.transport_abi_version) || (cfg.transport_abi_version >>> 0) !== TRANSPORT_ABI_VERSION) {
+      const err = new Error(`TRANSPORT_ABI_MISMATCH: manifest transport_abi_version ${String(cfg.transport_abi_version)} !== ${TRANSPORT_ABI_VERSION}`);
       err.code = 'RUNTIME_INCOMPATIBLE';
       throw err;
     }
@@ -1810,6 +1847,7 @@ pub(super) const MOUNT_OPEN_STATS_SUFFIX: &str = r#"    error: null,
     brokerValidatedCredentials: 0,
     brokerAdmittedCapPins: 0,
     lazyAdaptersLoaded: 0,
+    adapterLoadFailures: 0,
     brokerAdmittedReplayEntries: 0,
     inFlight: 0,
     telemetry: [0, 0, 0, 0, 0, 0, 0],
@@ -3847,16 +3885,120 @@ pub(super) const MOUNT_HOST_VIEW_OPEN: &str = r#"
     drag: 'has_drag',
   });
   const lazyAdapterPromises = new Map();
+  const lazyAdapterRetrySeq = new Map();
   const pendingAdapterLoads = new Set();
+  let mountAdapterError = null;
   function trackAdapterLoad(p) {
     pendingAdapterLoads.add(p);
-    p.finally(() => pendingAdapterLoads.delete(p));
+    p.then(
+      () => { pendingAdapterLoads.delete(p); },
+      (err) => {
+        pendingAdapterLoads.delete(p);
+        if (!mountCommitted && mountAdapterError === null) mountAdapterError = err;
+      },
+    );
     return p;
   }
   async function waitForPendingAdapters() {
+    if (mountAdapterError !== null) {
+      const err = mountAdapterError;
+      mountAdapterError = null;
+      throw err;
+    }
     while (pendingAdapterLoads.size > 0) {
       await Promise.all(Array.from(pendingAdapterLoads));
     }
+    if (mountAdapterError !== null) {
+      const err = mountAdapterError;
+      mountAdapterError = null;
+      throw err;
+    }
+  }
+  function loadSriModuleScript(adapterKey, adapterUrl, expectedSha256) {
+    const cacheKey = `${adapterUrl}#sha256:${expectedSha256}`;
+    if (verifiedSriAdapterCache.has(cacheKey)) {
+      return Promise.resolve(verifiedSriAdapterCache.get(cacheKey));
+    }
+    const run = async () => {
+      if (verifiedSriAdapterCache.has(cacheKey)) {
+        return verifiedSriAdapterCache.get(cacheKey);
+      }
+      if (typeof document === 'undefined' || !document.createElement) {
+        throw new Error(`ADAPTER_LOAD_FAILED: browser DOM unavailable for SRI module script ${adapterKey}`);
+      }
+      const attempt = lazyAdapterRetrySeq.get(adapterKey) || 0;
+      const scriptUrl = attempt > 0 ? `${adapterUrl}#wodget-retry=${attempt}` : adapterUrl;
+      const sri = sha256HexToSri(expectedSha256);
+      return await new Promise((resolve, reject) => {
+        let registered = null;
+        let settled = false;
+        const prevReg = globalThis[LAZY_ADAPTER_REG_SYM];
+        globalThis[LAZY_ADAPTER_REG_SYM] = (k, exportsObj) => {
+          if (k === adapterKey && exportsObj && typeof exportsObj === 'object') {
+            registered = Object.freeze({ ...exportsObj });
+          }
+        };
+        const script = document.createElement('script');
+        script.type = 'module';
+        script.src = scriptUrl;
+        script.integrity = sri;
+        script.crossOrigin = 'anonymous';
+        const cleanup = () => {
+          script.onload = null;
+          script.onerror = null;
+          try { script.remove(); } catch {}
+          if (prevReg === undefined) {
+            try { delete globalThis[LAZY_ADAPTER_REG_SYM]; } catch { globalThis[LAZY_ADAPTER_REG_SYM] = undefined; }
+          } else {
+            globalThis[LAZY_ADAPTER_REG_SYM] = prevReg;
+          }
+        };
+        script.onload = () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          if (!registered) {
+            lazyAdapterRetrySeq.set(adapterKey, attempt + 1);
+            stats.digestRejections += 1;
+            reject(new Error(`ADAPTER_DIGEST_MISMATCH: ${adapterKey} did not register verified exports`));
+            return;
+          }
+          verifiedSriAdapterCache.set(cacheKey, registered);
+          resolve(registered);
+        };
+        script.onerror = () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          lazyAdapterRetrySeq.set(adapterKey, attempt + 1);
+          let httpStatus = 0;
+          try {
+            if (typeof performance !== 'undefined' && typeof performance.getEntriesByName === 'function') {
+              const entries = performance.getEntriesByName(scriptUrl);
+              const last = entries && entries.length ? entries[entries.length - 1] : null;
+              if (last && typeof last.responseStatus === 'number') httpStatus = last.responseStatus;
+            }
+          } catch {}
+          if (httpStatus >= 400) {
+            reject(new Error(`ADAPTER_LOAD_FAILED: HTTP ${httpStatus} loading ${adapterKey}`));
+            return;
+          }
+          stats.digestRejections += 1;
+          reject(new Error(`ADAPTER_DIGEST_MISMATCH: ${adapterKey}`));
+        };
+        const parent = document.head || document.documentElement;
+        if (!parent) {
+          settled = true;
+          cleanup();
+          reject(new Error(`ADAPTER_LOAD_FAILED: document head unavailable for ${adapterKey}`));
+          return;
+        }
+        parent.appendChild(script);
+      });
+    };
+    const queued = sriScriptLoadQueue.then(run, run);
+    sriScriptLoadQueue = queued.then(() => {}, () => {});
+    return queued;
   }
   function loadLazyAdapter(adapterKey) {
     const expectedFeature = Object.prototype.hasOwnProperty.call(LAZY_ADAPTER_FEATURES, adapterKey)
@@ -3898,17 +4040,20 @@ pub(super) const MOUNT_HOST_VIEW_OPEN: &str = r#"
       : null;
     const promise = (async () => {
       const useHost = Boolean(hostEntry && typeof hostEntry === 'object' && typeof hostEntry.load === 'function');
-      const adapterUrl = useHost ? null : resolveResourceUrl(ref.module, assetBase, allowedAssetOrigins);
-      const rawBytes = useHost
-        ? (typeof hostEntry.source === 'string'
-            ? enc.encode(hostEntry.source)
-            : (hostEntry.bytes instanceof Uint8Array ? hostEntry.bytes : null))
-        : await loadBinaryResource(adapterUrl, baseFetch, 'default');
-      if (!rawBytes || rawBytes.byteLength !== ref.bytes || (await sha256Hex(rawBytes)) !== ref.sha256) {
-        stats.digestRejections += 1;
-        throw new Error(`ADAPTER_DIGEST_MISMATCH: ${adapterKey}`);
+      let mod;
+      if (useHost) {
+        const rawBytes = typeof hostEntry.source === 'string'
+          ? enc.encode(hostEntry.source)
+          : (hostEntry.bytes instanceof Uint8Array ? copyIntoPrivateUint8Array(hostEntry.bytes) : null);
+        if (!rawBytes || rawBytes.byteLength !== ref.bytes || (await sha256Hex(rawBytes)) !== ref.sha256) {
+          stats.digestRejections += 1;
+          throw new Error(`ADAPTER_DIGEST_MISMATCH: ${adapterKey}`);
+        }
+        mod = await hostEntry.load(rawBytes.slice());
+      } else {
+        const adapterUrl = resolveResourceUrl(ref.module, assetBase, allowedAssetOrigins);
+        mod = await loadSriModuleScript(adapterKey, adapterUrl, ref.sha256);
       }
-      const mod = useHost ? await hostEntry.load() : await import(adapterUrl);
       stats.lazyAdaptersLoaded += 1;
       return mod;
     })();
@@ -3969,32 +4114,45 @@ pub(super) const MOUNT_HOST_VIEW_OPEN: &str = r#"
     if (!dragAdapterLoading) {
       dragAdapterLoading = true;
       const p = loadLazyAdapter('drag').then((mod) => {
+        dragAdapterLoading = false;
         if (stats.disposed) {
           pendingDragBindings.length = 0;
           return;
         }
         if (!mod || typeof mod.createDragAdapter !== 'function') {
-          throw new Error('ADAPTER_INVALID_EXPORT: drag missing createDragAdapter');
+          const expErr = new Error('ADAPTER_INVALID_EXPORT: drag missing createDragAdapter');
+          recordError('adapter_mount_failed', expErr.message);
+          throw expErr;
         }
-        dragAdapter = mod.createDragAdapter({
-          stats,
-          shellDomAbort,
-          isBlocked: () => stats.disposed || strictHydrationHold || isHydrationGateBlocked(),
-          nodeActorIdx,
-          findContainingActorRoot,
-          actorNodesMap,
-          actorRoots,
-          isActiveActorRoot,
-          stageAuxBinding,
-          dispatchDragDrop,
-        });
+        try {
+          dragAdapter = mod.createDragAdapter({
+            stats,
+            shellDomAbort,
+            isBlocked: () => stats.disposed || strictHydrationHold || isHydrationGateBlocked(),
+            nodeActorIdx,
+            findContainingActorRoot,
+            actorNodesMap,
+            actorRoots,
+            isActiveActorRoot,
+            stageAuxBinding,
+            dispatchDragDrop,
+          });
+        } catch (initErr) {
+          recordError('adapter_mount_failed', String(initErr && initErr.message || initErr));
+          throw initErr;
+        }
         const queued = pendingDragBindings.splice(0, pendingDragBindings.length);
         for (const [qEl, qId] of queued) {
-          if (!stats.disposed && qEl && !qEl._dragBound) dragAdapter.bindDrag(qEl, qId);
+          if (!stats.disposed && qEl && qEl.isConnected && !qEl._dragBound) dragAdapter.bindDrag(qEl, qId);
         }
-      }).catch(() => {
+      }).catch((err) => {
         dragAdapterLoading = false;
-        pendingDragBindings.length = 0;
+        stats.adapterLoadFailures += 1;
+        for (let i = pendingDragBindings.length - 1; i >= 0; i--) {
+          const entry = pendingDragBindings[i];
+          if (!entry || !entry[0] || !entry[0].isConnected) pendingDragBindings.splice(i, 1);
+        }
+        throw err;
       });
       trackAdapterLoad(p);
     }
@@ -4003,36 +4161,80 @@ pub(super) const MOUNT_HOST_VIEW_OPEN: &str = r#"
   function mountLazyHostView(el, adapterKey, cfg, getLid, dispatchJsonEvent) {
     let real = null;
     let disposed = false;
+    let loadState = 'idle';
     let hasPending = false;
     let pendingScene = null;
-    const loadPromise = loadLazyAdapter(adapterKey).then((mod) => {
-      if (disposed || stats.disposed) return;
-      if (!mod || typeof mod.mountAdapter !== 'function') {
-        throw new Error(`ADAPTER_INVALID_EXPORT: ${adapterKey} missing mountAdapter`);
+    function startLoad() {
+      if (disposed || stats.disposed || loadState === 'loading' || loadState === 'ready') return;
+      loadState = 'loading';
+      if (el && el.dataset) {
+        el.dataset.wodgetAdapterState = 'loading';
+        delete el.dataset.wodgetAdapterError;
       }
-      real = mod.mountAdapter(el, { cfg, getLid, dispatchJsonEvent, recordError, stats });
-      if (hasPending && real && typeof real.update === 'function') {
-        const scene = pendingScene;
-        pendingScene = null;
-        hasPending = false;
-        try { real.update(scene); } catch {}
-      }
-    }).catch(() => {});
-    trackAdapterLoad(loadPromise);
+      const loadPromise = loadLazyAdapter(adapterKey).then((mod) => {
+        if (disposed || stats.disposed) return;
+        if (!mod || typeof mod.mountAdapter !== 'function') {
+          const expErr = new Error(`ADAPTER_INVALID_EXPORT: ${adapterKey} missing mountAdapter`);
+          recordError('adapter_mount_failed', expErr.message);
+          throw expErr;
+        }
+        try {
+          real = mod.mountAdapter(el, { cfg, getLid, dispatchJsonEvent, recordError, stats });
+        } catch (mountErr) {
+          recordError('adapter_mount_failed', String(mountErr && mountErr.message || mountErr));
+          throw mountErr;
+        }
+        loadState = 'ready';
+        if (el && el.dataset) {
+          el.dataset.wodgetAdapterState = 'ready';
+          delete el.dataset.wodgetAdapterError;
+        }
+        if (hasPending && real && typeof real.update === 'function') {
+          const scene = pendingScene;
+          pendingScene = null;
+          hasPending = false;
+          try {
+            real.update(scene);
+          } catch (updErr) {
+            recordError('adapter_update_failed', String(updErr && updErr.message || updErr));
+            throw updErr;
+          }
+        }
+      }).catch((err) => {
+        loadState = 'failed';
+        stats.adapterLoadFailures += 1;
+        const msg = String(err && err.message || err);
+        if (!disposed && el && el.dataset) {
+          el.dataset.wodgetAdapterState = 'error';
+          el.dataset.wodgetAdapterError = msg;
+        }
+        throw err;
+      });
+      trackAdapterLoad(loadPromise);
+    }
+    startLoad();
     return {
       update(scene) {
         if (disposed) return;
-        if (real && typeof real.update === 'function') {
+        if (loadState === 'ready' && real && typeof real.update === 'function') {
           real.update(scene);
         } else {
           hasPending = true;
           pendingScene = scene;
+          if (loadState === 'failed' || loadState === 'idle') {
+            startLoad();
+          }
         }
       },
       dispose() {
         disposed = true;
+        loadState = 'disposed';
         hasPending = false;
         pendingScene = null;
+        if (el && el.dataset) {
+          delete el.dataset.wodgetAdapterState;
+          delete el.dataset.wodgetAdapterError;
+        }
         if (real && typeof real.dispose === 'function') {
           try { real.dispose(); } catch {}
         }
@@ -5786,7 +5988,9 @@ pub(super) const MOUNT_READY_AND_UNMOUNT_OPEN_PER_ACTOR: &str = r#"  await waitF
     dragAdapterLoading = false;
     pendingDragBindings.length = 0;
     lazyAdapterPromises.clear();
+    lazyAdapterRetrySeq.clear();
     pendingAdapterLoads.clear();
+    mountAdapterError = null;
     actorApiSlots.clear();
 "#;
 

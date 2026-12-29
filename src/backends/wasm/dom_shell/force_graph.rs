@@ -771,4 +771,6 @@ export function mountAdapter(el, hostCtx) {
         },
       };
 }
+const __wReg = globalThis[Symbol.for('wodget.lazyAdapterRegister.v1')];
+if (typeof __wReg === 'function') __wReg('force_graph', { mountAdapter });
 "#;

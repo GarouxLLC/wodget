@@ -490,7 +490,9 @@ pub(super) const MOUNT_READY_AND_UNMOUNT_OPEN_LEGACY: &str = r#"  await waitForP
     dragAdapterLoading = false;
     pendingDragBindings.length = 0;
     lazyAdapterPromises.clear();
+    lazyAdapterRetrySeq.clear();
     pendingAdapterLoads.clear();
+    mountAdapterError = null;
     actorApiSlots.clear();
 "#;
 

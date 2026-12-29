@@ -343,4 +343,6 @@ export function createDragAdapter(ctx) {
 
   return { bindDrag, cancelDragSession, cancelForActor };
 }
+const __wReg = globalThis[Symbol.for('wodget.lazyAdapterRegister.v1')];
+if (typeof __wReg === 'function') __wReg('drag', { createDragAdapter });
 "#;
