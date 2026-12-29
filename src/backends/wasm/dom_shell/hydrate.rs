@@ -80,12 +80,16 @@ function registerEarlyBrokerSwapAdmitter(rootEl, earlyEx, config, declaredIsolat
       throw new HydrationMismatchError(`SSR_SWAP_REJECTED: unknown swap slot ${slotId}`);
     }
     const outNodes = [];
-    let nextSynthId = 0x70000000;
+    let nextSynthId = 0x80000000;
     const walk = (parentEl, parentId) => {
       const list = parentEl && parentEl.childNodes ? parentEl.childNodes : [];
       for (let i = 0; i < list.length; i++) {
         const ch = list[i];
-        const nodeId = nextSynthId++;
+        if (!Number.isSafeInteger(nextSynthId) || nextSynthId < 0x80000000 || nextSynthId > 0xffffffff) {
+          throw new HydrationMismatchError('SSR_ADOPT_REJECTED: synthetic adopt node ID space exhausted');
+        }
+        const nodeId = nextSynthId;
+        nextSynthId = nodeId + 1;
         if (ch.nodeType === 1) {
           const isSvg = ch.namespaceURI === SVG_NS;
           const tag = isSvg ? ch.tagName : ch.tagName.toLowerCase();
@@ -573,9 +577,32 @@ pub(super) const MOUNT_HYDRATE_OPEN: &str = r#"
     stats.brokerAdmittedReplayEntries += 1;
   }
 
-  function serializeAdoptSubtree(slotName, rootNodeId, containerEl, bindByParentAndIndex) {
+  function allocAdoptSynthId(nsKey) {
+    const ns = nsKey >>> 0;
+    const id = adoptSynthIdCounters.has(ns) ? adoptSynthIdCounters.get(ns) : SYNTH_ADOPT_ID_MIN;
+    if (!Number.isSafeInteger(id) || id < SYNTH_ADOPT_ID_MIN || id > SYNTH_ADOPT_ID_MAX) {
+      stats.blockedAttacks += 1;
+      throw new HydrationMismatchError('SSR_ADOPT_REJECTED: synthetic adopt node ID space exhausted');
+    }
+    adoptSynthIdCounters.set(ns, id + 1);
+    return id >>> 0;
+  }
+
+  function makeTransientSynthIdAllocator() {
+    let next = SYNTH_ADOPT_ID_MIN;
+    return () => {
+      if (!Number.isSafeInteger(next) || next < SYNTH_ADOPT_ID_MIN || next > SYNTH_ADOPT_ID_MAX) {
+        stats.blockedAttacks += 1;
+        throw new HydrationMismatchError('SSR_ADOPT_REJECTED: synthetic adopt node ID space exhausted');
+      }
+      const id = next;
+      next = id + 1;
+      return id >>> 0;
+    };
+  }
+
+  function serializeAdoptSubtree(slotName, rootNodeId, containerEl, bindByParentAndIndex, allocSynthId = makeTransientSynthIdAllocator()) {
     const outNodes = [];
-    let nextSynthId = 0x80000000;
     const walk = (parentEl, parentId) => {
       const boundMap = bindByParentAndIndex ? (bindByParentAndIndex.get(parentId) || null) : null;
       const flatChildren = [];
@@ -602,7 +629,7 @@ pub(super) const MOUNT_HYDRATE_OPEN: &str = r#"
       for (let idx = 0; idx < flatChildren.length; idx++) {
         const ch = flatChildren[idx];
         const bound = boundMap ? boundMap.get(idx) : null;
-        const nodeId = bound ? bound.nodeId : (nextSynthId++);
+        const nodeId = bound ? bound.nodeId : allocSynthId();
         if (ch.nodeType === 1) {
           const isSvg = ch.namespaceURI === SVG_NS;
           const kind = isSvg ? 1 : 0;
@@ -662,7 +689,7 @@ pub(super) const MOUNT_HYDRATE_OPEN: &str = r#"
       stats.blockedAttacks += 1;
       throw new HydrationMismatchError(`SSR_SWAP_REJECTED: unknown swap slot ${slotId}`);
     }
-    const payload = serializeAdoptSubtree(slotId, 0x7fffffff, fragment, null);
+    const payload = serializeAdoptSubtree(slotId, 0x7fffffff, fragment, null, makeTransientSynthIdAllocator());
     const res = callBrokerWfrm('broker_adopt_subtree', slotActorIdx, payload);
     try { brokerResetActorDom(slotActorIdx); } catch {}
     if (res.rc !== 1) {
@@ -765,8 +792,9 @@ pub(super) const MOUNT_HYDRATE_OPEN: &str = r#"
       else { throw new HydrationMismatchError(`unsupported opcode ${op} in hydrate frame`); }
     }
     const adoptNs = resolveDomBrokerNamespace(expectedActorIdx);
+    const allocSynthId = () => allocAdoptSynthId(adoptNs);
     for (const root of roots) {
-      const payload = serializeAdoptSubtree(root.slotName, root.rid, root.el, bindByParentAndIndex);
+      const payload = serializeAdoptSubtree(root.slotName, root.rid, root.el, bindByParentAndIndex, allocSynthId);
       const adoptRes = callBrokerWfrm('broker_adopt_subtree', adoptNs, payload);
       if (adoptRes.rc !== 1) {
         stats.blockedAttacks += 1;

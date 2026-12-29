@@ -443,6 +443,9 @@ impl VdomEngine {
 
     fn alloc_node_id(&mut self) -> Result<u32, String> {
         let id = self.next_node_id;
+        if id >= 0x8000_0000 {
+            return Err("COUNTER_OVERFLOW".to_owned());
+        }
         let next = self
             .next_node_id
             .checked_add(1)

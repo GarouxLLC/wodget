@@ -29,6 +29,10 @@ pub const MAX_ADOPT_ATTRS_PER_NODE: usize = 256;
 pub const MAX_TRACKED_NODES: usize = 131_072;
 pub const MAX_SLOT_NAME_BYTES: usize = 64;
 pub const MAX_ANCESTOR_WALK: usize = 256;
+/// Minimum synthetic node ID reserved exclusively for unbound DOM nodes during
+/// SSR `broker_adopt_subtree` walks (`0x8000_0000..=0xFFFF_FFFF`), strictly
+/// disjoint from runtime-allocated VDOM node IDs (`1..=0x7FFF_FFFF`).
+pub const SYNTH_ADOPT_NODE_ID_MIN: u32 = 0x8000_0000;
 
 // Domain admission & rejection status codes.
 pub const STATUS_ADMITTED: i32 = 1;
@@ -519,7 +523,9 @@ impl DomBrokerState {
                 return Err((ERR_DOM_OWNERSHIP_VIOLATION, idx_u32));
             }
             if let Some(existing) = overlay.get_node(node_id)
-                && existing.actor_idx != owner_actor
+                && (existing.actor_idx != owner_actor
+                    || existing.slot_id != Some(slot_id)
+                    || existing.parent_id != Some(parent_id))
             {
                 return Err((ERR_DOM_OWNERSHIP_VIOLATION, idx_u32));
             }
@@ -1058,7 +1064,10 @@ fn validate_patch_op(
             let node_id = dec.read_u32()?;
             let tag = dec.read_str(wodget_dom_vocab::MAX_TAG_NAME_BYTES)?;
             let is_svg = dec.read_bool()?;
-            if node_id == 0 || overlay.get_node(node_id).is_some() {
+            if node_id == 0
+                || node_id >= SYNTH_ADOPT_NODE_ID_MIN
+                || overlay.get_node(node_id).is_some()
+            {
                 return Err(ERR_DOM_OWNERSHIP_VIOLATION);
             }
             if !wodget_dom_vocab::is_allowed_tag(tag, is_svg) {
@@ -1082,7 +1091,10 @@ fn validate_patch_op(
         OP_CREATE_TEXT => {
             let node_id = dec.read_u32()?;
             let _text = dec.read_str(MAX_WFRM_STR_BYTES)?;
-            if node_id == 0 || overlay.get_node(node_id).is_some() {
+            if node_id == 0
+                || node_id >= SYNTH_ADOPT_NODE_ID_MIN
+                || overlay.get_node(node_id).is_some()
+            {
                 return Err(ERR_DOM_OWNERSHIP_VIOLATION);
             }
             overlay.upsert(TrackedNode {

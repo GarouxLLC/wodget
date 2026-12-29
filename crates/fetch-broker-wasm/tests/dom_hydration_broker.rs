@@ -1940,3 +1940,247 @@ fn extern_c_ffi_exports_cover_cached_host_grants_replay_input_ptr_and_shared_ado
     assert_eq!(broker_hydration_mark_actor_bound(1), STATUS_ADMITTED);
     assert_eq!(broker_hydration_confirm(1), STATUS_ADMITTED);
 }
+
+// ===========================================================================
+// PR #35 Finding 1: Shared SSR & multi-slot synthetic node ID collisions
+// ===========================================================================
+
+#[test]
+fn finding1_shared_ssr_and_multi_slot_synth_id_isolation_and_removal() {
+    // 1. Two actors in SHARED_MULTI_ACTOR_SENTINEL: colliding synth ID 0x8000_0000
+    //    across actors returns ERR_DOM_OWNERSHIP_VIOLATION (-16), while distinct
+    //    monotonic synth IDs succeed and survive subtree removal & reset.
+    let mut broker = broker_with_two_actors();
+    assert_eq!(broker.hydration_begin(2), STATUS_ADMITTED);
+
+    let adopt_a0 = encode_adopt_subtree(&AdoptSubtreeInput {
+        slot_name: "a0".to_owned(),
+        root_node_id: 1,
+        nodes: vec![
+            AdoptNodeInput {
+                node_id: 10,
+                parent_id: 1,
+                kind: BIND_ELEMENT,
+                is_opaque: false,
+                tag: "textarea".to_owned(),
+                attrs: Vec::new(),
+            },
+            AdoptNodeInput {
+                node_id: 0x8000_0000,
+                parent_id: 10,
+                kind: BIND_TEXT,
+                is_opaque: false,
+                tag: String::new(),
+                attrs: Vec::new(),
+            },
+        ],
+    });
+    assert_eq!(
+        broker.adopt_subtree_bytes(SHARED_MULTI_ACTOR_SENTINEL, &adopt_a0),
+        STATUS_ADMITTED
+    );
+
+    // Colliding synthetic ID 0x8000_0000 for actor 1 must fail closed (-16).
+    let adopt_a1_collide = encode_adopt_subtree(&AdoptSubtreeInput {
+        slot_name: "a1".to_owned(),
+        root_node_id: 2,
+        nodes: vec![
+            AdoptNodeInput {
+                node_id: 20,
+                parent_id: 2,
+                kind: BIND_ELEMENT,
+                is_opaque: false,
+                tag: "textarea".to_owned(),
+                attrs: Vec::new(),
+            },
+            AdoptNodeInput {
+                node_id: 0x8000_0000,
+                parent_id: 20,
+                kind: BIND_TEXT,
+                is_opaque: false,
+                tag: String::new(),
+                attrs: Vec::new(),
+            },
+        ],
+    });
+    assert_eq!(
+        broker.adopt_subtree_bytes(SHARED_MULTI_ACTOR_SENTINEL, &adopt_a1_collide),
+        ERR_DOM_OWNERSHIP_VIOLATION
+    );
+
+    // Distinct monotonic synthetic ID 0x8000_0001 for actor 1 succeeds.
+    let adopt_a1_distinct = encode_adopt_subtree(&AdoptSubtreeInput {
+        slot_name: "a1".to_owned(),
+        root_node_id: 2,
+        nodes: vec![
+            AdoptNodeInput {
+                node_id: 20,
+                parent_id: 2,
+                kind: BIND_ELEMENT,
+                is_opaque: false,
+                tag: "textarea".to_owned(),
+                attrs: Vec::new(),
+            },
+            AdoptNodeInput {
+                node_id: 0x8000_0001,
+                parent_id: 20,
+                kind: BIND_TEXT,
+                is_opaque: false,
+                tag: String::new(),
+                attrs: Vec::new(),
+            },
+        ],
+    });
+    assert_eq!(
+        broker.adopt_subtree_bytes(SHARED_MULTI_ACTOR_SENTINEL, &adopt_a1_distinct),
+        STATUS_ADMITTED
+    );
+    assert_eq!(broker.dom_state().unwrap().node_count(), 6);
+
+    // Bind both actors and remove actor 0's textarea -> must remove synth child 0x8000_0000
+    // while leaving actor 1's synth child 0x8000_0001 intact!
+    let mut bind_and_remove = FrameBuilder::new();
+    bind_and_remove
+        .bind_root(1, 0, "a0", 1)
+        .bind_node(10, 1, 0, BIND_ELEMENT, "textarea", u32::MAX)
+        .bind_root(2, 1, "a1", 1)
+        .bind_node(20, 2, 0, BIND_ELEMENT, "textarea", u32::MAX)
+        .remove_node(10);
+    assert_eq!(
+        broker.validate_frame_bytes(SHARED_MULTI_ACTOR_SENTINEL, &bind_and_remove.build()),
+        STATUS_ADMITTED
+    );
+    assert!(
+        broker
+            .dom_state()
+            .unwrap()
+            .get_node_in_actor(SHARED_MULTI_ACTOR_SENTINEL, 0x8000_0000)
+            .is_none()
+    );
+    assert!(
+        broker
+            .dom_state()
+            .unwrap()
+            .get_node_in_actor(SHARED_MULTI_ACTOR_SENTINEL, 0x8000_0001)
+            .is_some()
+    );
+
+    // 2. Same actor owning TWO layout slots ("topbar" and "sidebar"):
+    //    colliding synthetic ID 0x8000_0000 across the two slots MUST be rejected
+    //    (not silently overwrite slot 1's synthetic child!).
+    let mut multi_slot_broker = Broker::new();
+    let multi_slots = encode_init_dom_slots(&InitDomSlotsInput {
+        actor_count: 1,
+        slots: vec![
+            DomSlotDecl {
+                slot_id: 1,
+                actor_idx: 0,
+                parent_slot: None,
+                slot_name: "topbar".to_owned(),
+            },
+            DomSlotDecl {
+                slot_id: 2,
+                actor_idx: 0,
+                parent_slot: None,
+                slot_name: "sidebar".to_owned(),
+            },
+        ],
+        nested_pairs: Vec::new(),
+    });
+    assert_eq!(
+        multi_slot_broker.init_dom_slots_bytes(&multi_slots),
+        STATUS_ADMITTED
+    );
+    assert_eq!(multi_slot_broker.hydration_begin(1), STATUS_ADMITTED);
+
+    let adopt_topbar = encode_adopt_subtree(&AdoptSubtreeInput {
+        slot_name: "topbar".to_owned(),
+        root_node_id: 1,
+        nodes: vec![
+            AdoptNodeInput {
+                node_id: 10,
+                parent_id: 1,
+                kind: BIND_ELEMENT,
+                is_opaque: false,
+                tag: "textarea".to_owned(),
+                attrs: Vec::new(),
+            },
+            AdoptNodeInput {
+                node_id: 0x8000_0000,
+                parent_id: 10,
+                kind: BIND_TEXT,
+                is_opaque: false,
+                tag: String::new(),
+                attrs: Vec::new(),
+            },
+        ],
+    });
+    assert_eq!(
+        multi_slot_broker.adopt_subtree_bytes(0, &adopt_topbar),
+        STATUS_ADMITTED
+    );
+
+    let adopt_sidebar_collide = encode_adopt_subtree(&AdoptSubtreeInput {
+        slot_name: "sidebar".to_owned(),
+        root_node_id: 2,
+        nodes: vec![
+            AdoptNodeInput {
+                node_id: 20,
+                parent_id: 2,
+                kind: BIND_ELEMENT,
+                is_opaque: false,
+                tag: "textarea".to_owned(),
+                attrs: Vec::new(),
+            },
+            AdoptNodeInput {
+                node_id: 0x8000_0000,
+                parent_id: 20,
+                kind: BIND_TEXT,
+                is_opaque: false,
+                tag: String::new(),
+                attrs: Vec::new(),
+            },
+        ],
+    });
+    assert_eq!(
+        multi_slot_broker.adopt_subtree_bytes(0, &adopt_sidebar_collide),
+        ERR_DOM_OWNERSHIP_VIOLATION,
+        "colliding synthetic ID across two slots of the same actor must be rejected fail-closed"
+    );
+
+    let adopt_sidebar_ok = encode_adopt_subtree(&AdoptSubtreeInput {
+        slot_name: "sidebar".to_owned(),
+        root_node_id: 2,
+        nodes: vec![
+            AdoptNodeInput {
+                node_id: 20,
+                parent_id: 2,
+                kind: BIND_ELEMENT,
+                is_opaque: false,
+                tag: "textarea".to_owned(),
+                attrs: Vec::new(),
+            },
+            AdoptNodeInput {
+                node_id: 0x8000_0001,
+                parent_id: 20,
+                kind: BIND_TEXT,
+                is_opaque: false,
+                tag: String::new(),
+                attrs: Vec::new(),
+            },
+        ],
+    });
+    assert_eq!(
+        multi_slot_broker.adopt_subtree_bytes(0, &adopt_sidebar_ok),
+        STATUS_ADMITTED
+    );
+    assert_eq!(multi_slot_broker.dom_state().unwrap().node_count(), 6);
+
+    // Reset actor 0 clears all nodes cleanly so re-adoption with 0x8000_0000 succeeds again.
+    assert_eq!(multi_slot_broker.reset_actor_dom(0), STATUS_ADMITTED);
+    assert_eq!(multi_slot_broker.dom_state().unwrap().node_count(), 0);
+    assert_eq!(
+        multi_slot_broker.adopt_subtree_bytes(0, &adopt_topbar),
+        STATUS_ADMITTED
+    );
+}

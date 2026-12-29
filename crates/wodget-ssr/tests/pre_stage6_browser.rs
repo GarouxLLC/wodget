@@ -2675,3 +2675,435 @@ window.__runFindings568 = async function(sharedSsrHtml, bigSsrHtml) {
         "cached host-grant admission must serve repeated host view updates"
     );
 }
+
+/// PR #35 Finding 1 real Chromium CDP regression test:
+/// 1. Shared SSR (`per_actor_isolation: false`) with two actors containing populated
+///    `<textarea>`s AND adjacent text `<!--wt-->` separators hydrates in-place
+///    under BOTH strict (`confirmReplay`) and non-strict modes WITHOUT CSR fallback.
+/// 2. Multiple layout slots owned by the same actor containing populated `<textarea>`s
+///    and adjacent text hydrate in-place under both strict and non-strict modes.
+/// 3. Subsequent patches (edits, adjacent text updates), subtree removal (`#if` toggle),
+///    transient swap validation (`<template data-wodget-swap>`), reset, and unmount
+///    all succeed with zero ownership violations or uncaught errors.
+#[test]
+#[ignore = "real headless Chromium CDP regression test for PR #35 Finding 1"]
+fn cdp_p6r2_finding1_shared_ssr_synth_id_allocation() {
+    let shared_src = r#"
+app "Finding1SharedTextarea" {
+  layout workspace;
+
+  actor alpha {
+    state note: text = "Alpha initial draft";
+    state left: text = "AlphaPrefix-";
+    state right: text = "One";
+    state show_extra: bool = true;
+    state extra_note: text = "Alpha extra body";
+
+    action set_note(v: text) { set note = v; }
+    action bump() { set right = "Two"; }
+    action toggle_extra() { set show_extra = !show_extra; }
+
+    view {
+      <section class="alpha-box">
+        <textarea class="alpha-ta" bind:value={note}></textarea>
+        <p class="alpha-adj">{left}{right}</p>
+        <button class="alpha-bump" on:click={bump()}>BumpAlpha</button>
+        <button class="alpha-toggle" on:click={toggle_extra()}>ToggleAlpha</button>
+        {#if show_extra}
+          <div class="alpha-extra">
+            <textarea class="alpha-extra-ta" bind:value={extra_note}></textarea>
+          </div>
+        {/if}
+      </section>
+    }
+  }
+
+  actor beta {
+    state note: text = "Beta initial draft";
+    state left: text = "BetaPrefix-";
+    state right: text = "First";
+    state show_extra: bool = true;
+    state extra_note: text = "Beta extra body";
+
+    action set_note(v: text) { set note = v; }
+    action bump() { set right = "Second"; }
+    action toggle_extra() { set show_extra = !show_extra; }
+
+    view {
+      <section class="beta-box">
+        <textarea class="beta-ta" bind:value={note}></textarea>
+        <p class="beta-adj">{left}{right}</p>
+        <button class="beta-bump" on:click={bump()}>BumpBeta</button>
+        <button class="beta-toggle" on:click={toggle_extra()}>ToggleBeta</button>
+        {#if show_extra}
+          <div class="beta-extra">
+            <textarea class="beta-extra-ta" bind:value={extra_note}></textarea>
+          </div>
+        {/if}
+      </section>
+    }
+  }
+}
+"#;
+    let shared_policy = WodgetPolicy::from_json(
+        r#"{
+  "schema_version": 3,
+  "data": {},
+  "capabilities": {},
+  "records": {},
+  "providers": {},
+  "operations": {},
+  "actors": {
+    "alpha": { "reads": [], "uses": [] },
+    "beta": { "reads": [], "uses": [] }
+  }
+}"#,
+    )
+    .unwrap();
+
+    let mut shared_bundle = compile_wasm(
+        shared_src,
+        &shared_policy,
+        Profile::Uix1,
+        &WasmEmitOptions {
+            enable_ssr: true,
+            per_actor_isolation: false,
+            minify_js: false,
+            ..WasmEmitOptions::default()
+        },
+    )
+    .expect("compile Finding 1 shared bundle");
+    shared_bundle
+        .attach_runtime_dir(&stage_runtime_dir())
+        .expect("attach runtimes");
+
+    let shared_ssr_html = {
+        let sb = SsrBundle::from_wasm_bundle(&shared_bundle).expect("shared ssr bundle");
+        let mut ae = InProcessActorEngine::new();
+        let mut be = InProcessBrokerEngine::new();
+        let mut out = Vec::new();
+        let req = SsrRequest {
+            path: "/".to_owned(),
+            host: Some(SsrHostContext::default()),
+            ssr_deadline_ms: 2000,
+            ..SsrRequest::default()
+        };
+        stream_page(
+            &sb,
+            &req,
+            &mut ae,
+            &mut be,
+            Arc::new(OkQueryTransport),
+            &mut out,
+        )
+        .expect("stream shared page");
+        String::from_utf8(out).unwrap()
+    };
+    assert!(
+        shared_ssr_html.contains("<!--wt-->"),
+        "expected adjacent text separator <!--wt--> in shared SSR HTML: {shared_ssr_html}"
+    );
+    assert!(
+        shared_ssr_html.contains("Alpha initial draft")
+            && shared_ssr_html.contains("Beta initial draft"),
+        "expected populated textareas in shared SSR HTML"
+    );
+
+    // Multi-slot single-actor app (two layout slots owned by one actor, both with
+    // populated textareas and adjacent text separators).
+    let multi_slot_src = r#"
+app "Finding1MultiSlot" {
+  layout workspace {
+    <div class="multi-shell">
+      <div class="slot-a"><actor-slot name="slot_a" /></div>
+      <div class="slot-b"><actor-slot name="slot_b" /></div>
+    </div>
+  }
+
+  actor main {
+    state note_a: text = "Slot A draft";
+    state note_b: text = "Slot B draft";
+    state p1: text = "L1-";
+    state p2: text = "R1";
+    state q1: text = "L2-";
+    state q2: text = "R2";
+    state show_b: bool = true;
+
+    action set_a(v: text) { set note_a = v; }
+    action set_b(v: text) { set note_b = v; }
+    action toggle_b() { set show_b = !show_b; }
+
+    view in slot_a {
+      <section class="panel-a">
+        <textarea class="ta-a" bind:value={note_a}></textarea>
+        <p class="adj-a">{p1}{p2}</p>
+      </section>
+    }
+
+    view in slot_b {
+      <section class="panel-b">
+        <button class="toggle-b" on:click={toggle_b()}>ToggleB</button>
+        {#if show_b}
+          <textarea class="ta-b" bind:value={note_b}></textarea>
+        {/if}
+        <p class="adj-b">{q1}{q2}</p>
+      </section>
+    }
+  }
+}
+"#;
+    let multi_slot_policy = WodgetPolicy::from_json(
+        r#"{
+  "schema_version": 3,
+  "data": {},
+  "capabilities": {},
+  "records": {},
+  "providers": {},
+  "operations": {},
+  "actors": { "main": { "reads": [], "uses": [] } }
+}"#,
+    )
+    .unwrap();
+
+    let mut multi_bundle = compile_wasm(
+        multi_slot_src,
+        &multi_slot_policy,
+        Profile::Uix1,
+        &WasmEmitOptions {
+            enable_ssr: true,
+            per_actor_isolation: true,
+            minify_js: false,
+            ..WasmEmitOptions::default()
+        },
+    )
+    .expect("compile multi-slot bundle");
+    multi_bundle
+        .attach_runtime_dir(&stage_runtime_dir())
+        .expect("attach runtimes");
+
+    let multi_ssr_html = {
+        let sb = SsrBundle::from_wasm_bundle(&multi_bundle).expect("multi ssr bundle");
+        let mut ae = InProcessActorEngine::new();
+        let mut be = InProcessBrokerEngine::new();
+        let mut out = Vec::new();
+        let req = SsrRequest {
+            path: "/".to_owned(),
+            host: Some(SsrHostContext::default()),
+            ssr_deadline_ms: 2000,
+            ..SsrRequest::default()
+        };
+        stream_page(
+            &sb,
+            &req,
+            &mut ae,
+            &mut be,
+            Arc::new(OkQueryTransport),
+            &mut out,
+        )
+        .expect("stream multi-slot page");
+        String::from_utf8(out).unwrap()
+    };
+
+    let mut routes = BTreeMap::new();
+    let insert_prefixed = |routes: &mut BTreeMap<String, (String, Vec<u8>)>,
+                           prefix: &str,
+                           b: &wodget::wasm::WasmBundle| {
+        let mut tmp = BTreeMap::new();
+        add_bundle_routes(&mut tmp, b);
+        for (k, v) in tmp {
+            routes.insert(format!("{prefix}{k}"), v);
+        }
+    };
+    insert_prefixed(&mut routes, "/shared", &shared_bundle);
+    insert_prefixed(&mut routes, "/multi", &multi_bundle);
+
+    let harness = r#"<!doctype html>
+<html><head><meta charset="utf-8"><title>Finding 1 Synth IDs</title></head>
+<body>
+<div id="host"></div>
+<script type="module">
+window.__runFinding1 = async function(sharedSsrHtml, multiSsrHtml) {
+  const host = document.getElementById('host');
+  const stripMod = (html) => {
+    const d = new DOMParser().parseFromString(html, 'text/html');
+    for (const s of d.body.querySelectorAll('script[type="module"]')) s.remove();
+    return d.body.innerHTML;
+  };
+  const sharedMod = await import('/shared/dom-shell.mjs');
+  const multiMod = await import('/multi/dom-shell.mjs');
+
+  const runShared = async (strict, withSwap) => {
+    host.innerHTML = stripMod(sharedSsrHtml);
+    const root = host.querySelector('[data-wodget-ssr="true"]');
+    if (withSwap) {
+      // Simulate a streaming swap template for a0 before hydration so
+      // validateSwapFragmentWithBroker runs right before adoptSubtreeBeforeHydrateFrame.
+      const slotA0 = root.querySelector('[data-wodget-slot="a0"]');
+      const tpl = document.createElement('template');
+      tpl.setAttribute('data-wodget-swap', 'a0');
+      const domPrefix = root.dataset.wodgetDomPrefix || '';
+      if (domPrefix) tpl.setAttribute('data-wodget-prefix', domPrefix);
+      while (slotA0.firstChild) tpl.content.appendChild(slotA0.firstChild);
+      slotA0.innerHTML = '<div class="pending">Loading...</div>';
+      const meta = document.createElement('meta');
+      meta.setAttribute('data-wodget-swap-end', 'a0');
+      if (domPrefix) meta.setAttribute('data-wodget-prefix', domPrefix);
+      host.appendChild(tpl);
+      host.appendChild(meta);
+    }
+    const alphaTaBefore = root.querySelector('.alpha-ta');
+    const betaTaBefore = root.querySelector('.beta-ta');
+    const opts = { config: '/shared/manifest.json', assetBase: '/shared/' };
+    if (strict) opts.confirmReplay = () => true;
+    const handle = await sharedMod.mount(root, opts);
+    const stats = handle.getStats();
+    const alphaTaAfter = root.querySelector('.alpha-ta');
+    const betaTaAfter = root.querySelector('.beta-ta');
+    const inPlace = withSwap
+      ? (betaTaAfter === betaTaBefore)
+      : (alphaTaAfter === alphaTaBefore && betaTaAfter === betaTaBefore);
+
+    // Subsequent patches + subtree removal + re-add
+    alphaTaAfter.value = 'Alpha edited';
+    alphaTaAfter.dispatchEvent(new Event('input', { bubbles: true }));
+    betaTaAfter.value = 'Beta edited';
+    betaTaAfter.dispatchEvent(new Event('input', { bubbles: true }));
+    root.querySelector('.alpha-bump').click();
+    root.querySelector('.beta-bump').click();
+    root.querySelector('.alpha-toggle').click(); // remove subtree containing textarea
+    const alphaExtraRemoved = !root.querySelector('.alpha-extra');
+    root.querySelector('.beta-toggle').click(); // remove subtree containing textarea
+    const betaExtraRemoved = !root.querySelector('.beta-extra');
+    root.querySelector('.alpha-toggle').click(); // re-add subtree
+    const alphaExtraRestored = Boolean(root.querySelector('.alpha-extra-ta'));
+    const afterStats = handle.getStats();
+    const result = {
+      hydrated: Boolean(stats.hydrated),
+      fallback: Boolean(stats.hydrationFallback),
+      inPlace,
+      adoptedSubtrees: stats.adoptedSubtrees,
+      blockedAttacks: afterStats.blockedAttacks,
+      errors: afterStats.lastErrors,
+      alphaVal: root.querySelector('.alpha-ta')?.value,
+      betaVal: root.querySelector('.beta-ta')?.value,
+      alphaAdj: root.querySelector('.alpha-adj')?.textContent,
+      betaAdj: root.querySelector('.beta-adj')?.textContent,
+      alphaExtraRemoved,
+      betaExtraRemoved,
+      alphaExtraRestored,
+    };
+    handle.unmount();
+    return result;
+  };
+
+  const runMultiSlot = async (strict) => {
+    host.innerHTML = stripMod(multiSsrHtml);
+    const root = host.querySelector('[data-wodget-ssr="true"]');
+    const taABefore = root.querySelector('.ta-a');
+    const taBBefore = root.querySelector('.ta-b');
+    const opts = { config: '/multi/manifest.json', assetBase: '/multi/' };
+    if (strict) opts.confirmReplay = () => true;
+    const handle = await multiMod.mount(root, opts);
+    const stats = handle.getStats();
+    const taAAfter = root.querySelector('.ta-a');
+    const taBAfter = root.querySelector('.ta-b');
+    const inPlace = taAAfter === taABefore && taBAfter === taBBefore;
+    taAAfter.value = 'Slot A updated';
+    taAAfter.dispatchEvent(new Event('input', { bubbles: true }));
+    root.querySelector('.toggle-b').click();
+    const bRemoved = !root.querySelector('.ta-b');
+    root.querySelector('.toggle-b').click();
+    const bRestored = root.querySelector('.ta-b')?.value === 'Slot B draft';
+    const afterStats = handle.getStats();
+    const result = {
+      hydrated: Boolean(stats.hydrated),
+      fallback: Boolean(stats.hydrationFallback),
+      inPlace,
+      adoptedSubtrees: stats.adoptedSubtrees,
+      blockedAttacks: afterStats.blockedAttacks,
+      errors: afterStats.lastErrors,
+      aVal: root.querySelector('.ta-a')?.value,
+      bRemoved,
+      bRestored,
+    };
+    handle.unmount();
+    return result;
+  };
+
+  const sharedNonStrict = await runShared(false, false);
+  const sharedStrict = await runShared(true, false);
+  const sharedWithSwap = await runShared(true, true);
+  const multiNonStrict = await runMultiSlot(false);
+  const multiStrict = await runMultiSlot(true);
+
+  return { sharedNonStrict, sharedStrict, sharedWithSwap, multiNonStrict, multiStrict };
+};
+</script>
+</body></html>"#;
+    routes.insert(
+        "/harness.html".to_owned(),
+        (
+            "text/html; charset=utf-8".to_owned(),
+            harness.as_bytes().to_vec(),
+        ),
+    );
+    let server = StaticServer::start(routes);
+    let mut browser = BrowserSession::launch();
+    browser.navigate(&format!("{}/harness.html", server.base_url));
+    let a1 = serde_json::to_string(&shared_ssr_html).unwrap();
+    let a2 = serde_json::to_string(&multi_ssr_html).unwrap();
+    let res = browser
+        .cdp
+        .eval_promise(&format!("window.__runFinding1({a1}, {a2})"))
+        .expect("eval Finding 1 CDP suite");
+    println!(
+        "Finding 1 CDP result:\n{}",
+        serde_json::to_string_pretty(&res).unwrap()
+    );
+
+    for (label, obj) in [
+        ("sharedNonStrict", &res["sharedNonStrict"]),
+        ("sharedStrict", &res["sharedStrict"]),
+        ("sharedWithSwap", &res["sharedWithSwap"]),
+    ] {
+        assert_eq!(obj["hydrated"], json!(true), "{label}: must hydrate");
+        assert_eq!(
+            obj["fallback"],
+            json!(false),
+            "{label}: must NOT fall back to CSR: {obj}"
+        );
+        assert_eq!(obj["inPlace"], json!(true), "{label}: must hydrate in place");
+        assert_eq!(obj["blockedAttacks"], json!(0), "{label}: zero blockedAttacks");
+        assert_eq!(obj["errors"], json!([]), "{label}: zero errors");
+        assert_eq!(obj["alphaVal"], json!("Alpha edited"), "{label}");
+        assert_eq!(obj["betaVal"], json!("Beta edited"), "{label}");
+        assert_eq!(obj["alphaAdj"], json!("AlphaPrefix-Two"), "{label}");
+        assert_eq!(obj["betaAdj"], json!("BetaPrefix-Second"), "{label}");
+        assert_eq!(obj["alphaExtraRemoved"], json!(true), "{label}");
+        assert_eq!(obj["betaExtraRemoved"], json!(true), "{label}");
+        assert_eq!(obj["alphaExtraRestored"], json!(true), "{label}");
+    }
+
+    for (label, obj) in [
+        ("multiNonStrict", &res["multiNonStrict"]),
+        ("multiStrict", &res["multiStrict"]),
+    ] {
+        assert_eq!(obj["hydrated"], json!(true), "{label}: must hydrate");
+        assert_eq!(
+            obj["fallback"],
+            json!(false),
+            "{label}: must NOT fall back to CSR: {obj}"
+        );
+        assert_eq!(obj["inPlace"], json!(true), "{label}: must hydrate in place");
+        assert_eq!(obj["blockedAttacks"], json!(0), "{label}: zero blockedAttacks");
+        assert_eq!(obj["errors"], json!([]), "{label}: zero errors");
+        assert_eq!(obj["aVal"], json!("Slot A updated"), "{label}");
+        assert_eq!(obj["bRemoved"], json!(true), "{label}");
+        assert_eq!(obj["bRestored"], json!(true), "{label}");
+    }
+    assert!(
+        browser.cdp.console_errors.is_empty(),
+        "expected zero console errors: {:?}",
+        browser.cdp.console_errors
+    );
+}

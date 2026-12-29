@@ -2761,12 +2761,26 @@ pub(super) const MOUNT_BROKER_HELPERS_AND_INIT_OPEN: &str = r#"
     return { rc, out };
   }
 
+  const SYNTH_ADOPT_ID_MIN = 0x80000000;
+  const SYNTH_ADOPT_ID_MAX = 0xffffffff;
+  const adoptSynthIdCounters = new Map();
+
+  function resetAdoptSynthIdCounter(actorIdx) {
+    const ns = actorIdx >>> 0;
+    if (ns === SHARED_MULTI_ACTOR_SENTINEL) {
+      adoptSynthIdCounters.clear();
+    } else {
+      adoptSynthIdCounters.delete(ns);
+    }
+  }
+
   function resolveDomBrokerNamespace(expectedActorIdx) {
     if (expectedActorIdx !== null && expectedActorIdx !== undefined) return expectedActorIdx;
     return isPerActor ? 0 : ((Number(config.actor_count) || 1) > 1 ? SHARED_MULTI_ACTOR_SENTINEL : 0);
   }
 
   function brokerResetActorDom(actorIdx) {
+    resetAdoptSynthIdCounter(actorIdx);
     if (!domSlotsInitialized || !brokerEx || typeof brokerEx.broker_reset_actor_dom !== 'function') return;
     try { brokerEx.broker_reset_actor_dom(actorIdx >>> 0); } catch {}
   }
