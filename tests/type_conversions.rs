@@ -482,9 +482,6 @@ fn json_codec_rejects_non_wire_types() {
     let base_types = r#"
         type Payload = json;
         record Item { title: text; }
-        record InnerDoc { d: document; }
-        record OuterDoc { inner: InnerDoc; }
-        union OuterDocUnion { Wrapped(InnerDoc); Empty; }
         record InnerRef { r: element_ref<focusable>; }
         record OuterRef { inner: InnerRef; }
         union OuterRefUnion { Wrapped(InnerRef); Empty; }
@@ -506,25 +503,10 @@ fn json_codec_rejects_non_wire_types() {
         ("anchor", "Anchor", Profile::Uix1, false),
         ("element_ref<focusable>", "ElementRef", Profile::Uix1, true),
         ("asset<image>", "Asset", Profile::Uix1, true),
-        ("document", "Document", Profile::Uix1, true),
-        ("document_value", "DocumentValue", Profile::Uix1, true),
-        ("doc_text", "DocText", Profile::Uix1, true),
         ("Zone", "Zone", Profile::Uix1, true),
         ("CurrencyCode", "CurrencyCode", Profile::Uix1, true),
         ("WithZone", "RecordWithZone", Profile::Uix1, true),
         ("WithCurrency", "RecordWithCurrency", Profile::Uix1, true),
-        (
-            "OuterDoc",
-            "TransitiveRecordWithDocument",
-            Profile::Uix1,
-            true,
-        ),
-        (
-            "OuterDocUnion",
-            "TransitiveUnionWithDocument",
-            Profile::Uix1,
-            true,
-        ),
         (
             "OuterRef",
             "TransitiveRecordWithElementRef",
@@ -869,78 +851,6 @@ fn json_codec_rejects_non_wire_types() {
             Profile::Uix1,
             "encode requires a Wire value type",
         ),
-        (
-            "Document",
-            r#"app "BadEncodeDoc" {
-                layout workspace;
-                type Payload = json;
-                actor main {
-                    state d: option<document> = null;
-                    derive bad: option<Payload> = match (d) { Some(doc) => Payload::encode(doc); None => null; };
-                    view { <p>{text(has_value(bad))}</p> }
-                }
-            }"#,
-            Profile::Uix1,
-            "encode requires a Wire value type",
-        ),
-        (
-            "TransitiveRecordWithDocument",
-            r#"app "BadEncodeTransitiveDoc" {
-                layout workspace;
-                type Payload = json;
-                record InnerDoc { d: document; }
-                record OuterDoc { inner: InnerDoc; }
-                fn enc(w: OuterDoc) -> option<Payload> = Payload::encode(w);
-                actor main {
-                    view { <p>ok</p> }
-                }
-            }"#,
-            Profile::Uix1,
-            "encode requires a Wire value type",
-        ),
-        (
-            "TransitiveUnionWithDocument",
-            r#"app "BadEncodeTransitiveDocUnion" {
-                layout workspace;
-                type Payload = json;
-                record InnerDoc { d: document; }
-                union OuterDocUnion { Wrapped(InnerDoc); Empty; }
-                fn enc(w: OuterDocUnion) -> option<Payload> = Payload::encode(w);
-                actor main {
-                    view { <p>ok</p> }
-                }
-            }"#,
-            Profile::Uix1,
-            "encode requires a Wire value type",
-        ),
-        (
-            "DocumentValue",
-            r#"app "BadEncodeDocVal" {
-                layout workspace;
-                type Payload = json;
-                actor main {
-                    state d: option<document> = null;
-                    derive bad: option<Payload> = match (d) { Some(doc) => Payload::encode(document_value(doc)); None => null; };
-                    view { <p>{text(has_value(bad))}</p> }
-                }
-            }"#,
-            Profile::Uix1,
-            "encode requires a Wire value type",
-        ),
-        (
-            "DocText",
-            r#"app "BadEncodeDocText" {
-                layout workspace;
-                type Payload = json;
-                actor main {
-                    state d: option<doc_text> = null;
-                    derive bad: option<Payload> = match (d) { Some(dt) => Payload::encode(dt); None => null; };
-                    view { <p>{text(has_value(bad))}</p> }
-                }
-            }"#,
-            Profile::Uix1,
-            "encode requires a Wire value type",
-        ),
     ];
 
     for (label, src, profile, expected_msg) in bad_encode_programs {
@@ -982,19 +892,19 @@ fn json_codec_rejects_non_wire_types() {
             "decode_json target type must be a non-option Wire type",
         ),
         (
-            "GenericWireInstantiatedWithDocument",
-            r#"app "BadGenericWireDoc" {
+            "GenericWireInstantiatedWithElementRef",
+            r#"app "BadGenericWireRef" {
                 layout workspace;
                 type Payload = json;
                 fn g<T: Wire>(j: Payload) -> option<T> = decode_json::<T>(j);
                 actor main {
                     state raw: Payload = "{}";
-                    derive ok: bool = has_value(g::<document>(raw));
+                    derive ok: bool = has_value(g::<element_ref<focusable>>(raw));
                     view { <p>{text(ok)}</p> }
                 }
             }"#,
-            &["TYPE"],
-            "decode_json target type must be a non-option Wire type",
+            &["GENERIC", "TYPE"],
+            "Wire",
         ),
         (
             "GenericWireInstantiatedWithOption",
@@ -1027,22 +937,19 @@ fn json_codec_rejects_non_wire_types() {
             "decode_json target type must be a non-option Wire type",
         ),
         (
-            "GenericWireEncodeInstantiatedWithDocument",
-            r#"app "BadGenericEncodeDoc" {
+            "GenericWireEncodeInstantiatedWithElementRef",
+            r#"app "BadGenericEncodeRef" {
                 layout workspace;
                 type Payload = json;
                 fn g<T: Wire>(v: T) -> option<Payload> = Payload::encode(v);
                 actor main {
-                    state d: option<document> = null;
-                    derive ok: bool = match (d) {
-                        Some(doc) => has_value(g::<document>(doc));
-                        None => false;
-                    };
-                    view { <p>{text(ok)}</p> }
+                    ref btn: element_ref<focusable>;
+                    derive ok: bool = has_value(g::<element_ref<focusable>>(btn));
+                    view { <button ref={btn}>ok</button><p>{text(ok)}</p> }
                 }
             }"#,
-            &["TYPE"],
-            "Payload::encode requires a Wire value type",
+            &["GENERIC", "TYPE"],
+            "Wire",
         ),
         (
             "GenericWireEncodeInstantiatedWithOutcome",

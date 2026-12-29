@@ -90,11 +90,26 @@ fn unused_runtime_subsystems_are_omitted_while_used_ones_stay_enabled() {
     println!("crm app.js bytes: {}", crm_js.len());
     assert!(crm_js.contains("const dragSurfaces=new Set()"));
 
-    let editor_js = compile_example(
-        "examples/uix-document-editor.wodget",
-        "examples/uix-document-editor-policy.json",
-        Profile::Uix1,
-    );
+    let editor_js = {
+        let linked =
+            source_files::load(Path::new("examples/uix-document-editor.wodget"), None).unwrap();
+        let policy =
+            Policy::from_json(include_str!("../examples/uix-document-editor-policy.json")).unwrap();
+        let (inputs, approval) = wodget::providers::neutral::doc_markdown::admission_for_policy(
+            &policy,
+            "0000000000000000000000000000000000000000000000000000000000000000",
+        )
+        .unwrap();
+        let checked = wodget::providers::neutral::admission::check(
+            &linked.program,
+            &policy,
+            Profile::Uix1,
+            &inputs,
+            &approval,
+        )
+        .unwrap();
+        web::emit(checked.checked()).files.remove("app.js").unwrap()
+    };
     assert!(!editor_js.contains("createDocumentValueStore"));
     assert!(editor_js.contains("hostAdapters.document_editor"));
 

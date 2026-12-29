@@ -123,37 +123,36 @@ pub(super) const MOUNT_HISTORY_HELPERS: &str = r#"
     return true;
   }
 
-  function attachRouteClick(el) {
-    if (!el || el._routeClickBound) return;
-    el._routeClickBound = true;
-    const onRouteClick = (e) => {
-      if (stats.disposed || strictHydrationHold) return;
-      if (isHydrationGateBlocked()) return;
-      if (actorListenersMap(nodeActorIdx(el)).has(`${el._wid}:click`)) return;
-      const clickOp = el.dataset.routeOp;
-      if (!clickOp) return;
-      e.preventDefault();
-      stats.syncPreventCount += 1;
-      const opAllowed = brokerAdmitHostOp(nodeActorIdx(el), clickOp);
-      const hOp = opAllowed && config.host_ops && Object.prototype.hasOwnProperty.call(config.host_ops, clickOp)
-        ? config.host_ops[clickOp]
-        : null;
-      if (!hOp || (hOp.adapter !== 'history_push' && hOp.adapter !== 'history_replace') || !el.dataset.routeArg) return;
-      void (async () => {
-        if (!(await allowNavigation())) return;
-        let parsedArg;
-        try { parsedArg = JSON.parse(el.dataset.routeArg); } catch { return; }
-        const url = formatRouteUrl(hOp.configuration, parsedArg);
-        if (hOp.adapter === 'history_replace') historyApi.replaceState(url);
-        else historyApi.pushState(url);
-        notifyHistoryWatchers();
-      })();
-    };
-    el._routeClickFn = onRouteClick;
-    el.addEventListener('click', onRouteClick, { signal: shellDomAbort.signal });
-  }
-
   function syncRouteHref(el) {
+    const attachRouteClick = (el) => {
+      if (!el || el._routeClickBound) return;
+      el._routeClickBound = true;
+      const onRouteClick = (e) => {
+        if (stats.disposed || strictHydrationHold) return;
+        if (isHydrationGateBlocked()) return;
+        if (actorListenersMap(nodeActorIdx(el)).has(`${el._wid}:click`)) return;
+        const clickOp = el.dataset.routeOp;
+        if (!clickOp) return;
+        e.preventDefault();
+        stats.syncPreventCount += 1;
+        const opAllowed = brokerAdmitHostOp(nodeActorIdx(el), clickOp);
+        const hOp = opAllowed && config.host_ops && Object.prototype.hasOwnProperty.call(config.host_ops, clickOp)
+          ? config.host_ops[clickOp]
+          : null;
+        if (!hOp || (hOp.adapter !== 'history_push' && hOp.adapter !== 'history_replace') || !el.dataset.routeArg) return;
+        void (async () => {
+          if (!(await allowNavigation())) return;
+          let parsedArg;
+          try { parsedArg = JSON.parse(el.dataset.routeArg); } catch { return; }
+          const url = formatRouteUrl(hOp.configuration, parsedArg);
+          if (hOp.adapter === 'history_replace') historyApi.replaceState(url);
+          else historyApi.pushState(url);
+          notifyHistoryWatchers();
+        })();
+      };
+      el._routeClickFn = onRouteClick;
+      el.addEventListener('click', onRouteClick, { signal: shellDomAbort.signal });
+    };
     const op = el.dataset.routeOp;
     const arg = el.dataset.routeArg;
     if (!el._routeClickBound && op) {

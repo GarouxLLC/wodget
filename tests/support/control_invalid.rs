@@ -24,13 +24,13 @@ actor main {
 "#.replace("CONTROL", &control)
 }
 
-pub fn wide_source(document: bool) -> String {
-    let state = if document {
-        "state draft:option<doc_text>=null;derive size:number=match(draft){Some(v)=>length(v);None=>0;};"
+pub fn wide_source(extra_wide: bool) -> String {
+    let state = if extra_wide {
+        "state draft:VeryWide=\"\";derive size:number=length(draft);"
     } else {
         "state draft:Wide=\"\";derive size:number=length(draft);"
     };
-    r#"app "Atomic control admission" {layout workspace;type Wide=text{max_utf8_bytes:10000;};
+    r#"app "Atomic control admission" {layout workspace;type Wide=text{max_utf8_bytes:10000;};type VeryWide=text{max_utf8_bytes:20000;};
 actor main {STATE
  state accepted:text="";state refused:number=0;
  action accept(value:text){set accepted=value;}

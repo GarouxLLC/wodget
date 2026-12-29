@@ -5,19 +5,33 @@ use wodget::{
     check,
     flow_contract::{RuleStatus, vocabulary::DependencyKind},
     parser,
+    providers::neutral::{admission, doc_markdown},
     web::profile::Profile,
 };
+
+const TEST_DOC_MARKDOWN_DIGEST: &str =
+    "0000000000000000000000000000000000000000000000000000000000000000";
+
+fn values_policy() -> check::Policy {
+    serde_json::from_str(include_str!("../examples/uix-document-values-policy.json")).unwrap()
+}
+
+fn values_neutral(
+    policy: &check::Policy,
+) -> (admission::Inputs, wodget::boundary::admission::Policy) {
+    doc_markdown::admission_for_policy(policy, TEST_DOC_MARKDOWN_DIGEST)
+        .expect("build doc_markdown_v1 neutral admission")
+}
 
 fn check_source(
     source: &str,
     profile: Profile,
 ) -> Result<wodget::artifacts::Artifacts, wodget::Diagnostic> {
     let p = parser::parse(source)?;
-    let policy =
-        serde_json::from_str(include_str!("../examples/uix-document-values-policy.json")).unwrap();
-    Ok(wodget::web::emit(&check::check_profile(
-        &p, &policy, profile,
-    )?))
+    let policy = values_policy();
+    let (inputs, approval) = values_neutral(&policy);
+    let checked = admission::check(&p, &policy, profile, &inputs, &approval)?;
+    Ok(wodget::web::emit(checked.checked()))
 }
 const SOURCE: &str = include_str!("../examples/uix-document-values.wodget");
 
@@ -46,9 +60,9 @@ fn retired_builtin_doc_types_are_rejected_in_source() {
 #[test]
 fn content_contract_tracks_loaded_source_reaching_confined_parse_capability() {
     let p = parser::parse(SOURCE).unwrap();
-    let policy: check::Policy =
-        serde_json::from_str(include_str!("../examples/uix-document-values-policy.json")).unwrap();
-    check::check_profile(&p, &policy, Profile::Uix1).unwrap();
+    let policy = values_policy();
+    let (inputs, approval) = values_neutral(&policy);
+    admission::check(&p, &policy, Profile::Uix1, &inputs, &approval).unwrap();
     let contract = flow_contract::contract(
         vec![
             flow_contract::result("loaded", "load", json!(["source"])),
@@ -56,15 +70,17 @@ fn content_contract_tracks_loaded_source_reaching_confined_parse_capability() {
         ],
         &[("r1", "loaded", "parsed")],
     );
-    let report = flow_contract::violated(&p, &policy, Profile::Uix1, &contract);
+    let report =
+        flow_contract::violated_neutral(&p, &policy, Profile::Uix1, &inputs, &approval, &contract);
     assert_eq!(flow_contract::status(&report, "r1"), RuleStatus::Violated);
     assert_eq!(dependency(&report, "r1"), Some(DependencyKind::Value));
 
     let unloaded = SOURCE.replace("set source = v.source;", "");
     assert_ne!(unloaded, SOURCE);
     let p = parser::parse(&unloaded).unwrap();
-    check::check_profile(&p, &policy, Profile::Uix1).unwrap();
-    let report = flow_contract::passed(&p, &policy, Profile::Uix1, &contract);
+    admission::check(&p, &policy, Profile::Uix1, &inputs, &approval).unwrap();
+    let report =
+        flow_contract::passed_neutral(&p, &policy, Profile::Uix1, &inputs, &approval, &contract);
     assert_eq!(flow_contract::status(&report, "r1"), RuleStatus::Passed);
 }
 

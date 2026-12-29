@@ -1008,16 +1008,12 @@ app "MultiSurfaceBudgets" {
         "refreshSurfaces must not reset render budget per surface"
     );
     assert!(
-        rs_body.contains(
-            "const dragBudget={surfaces:0},readerBudget={count:0,total:0},editorBudget={count:0};"
-        ),
-        "refreshSurfaces must allocate shared drag/reader/editor budgets before surface loop"
+        rs_body.contains("const dragBudget={surfaces:0};"),
+        "refreshSurfaces must allocate shared drag budget before surface loop"
     );
     assert!(
-        rs_body.contains(
-            "validateDragPlan(a,s.template,v,dragBudget);validateDocumentReaders(a,s.template,v,readerBudget);validateDocumentEditors(a,s.template,v,editorBudget);"
-        ),
-        "refreshSurfaces must pass shared budgets to all per-surface validators"
+        rs_body.contains("validateDragPlan(a,s.template,v,dragBudget);"),
+        "refreshSurfaces must pass shared drag budget to per-surface drag validator"
     );
 
     // P1 #3: contentRetain runs ONCE over the full `vs` array outside the surface loop.
@@ -1041,36 +1037,32 @@ app "MultiSurfaceBudgets" {
         "contentRetain(a,preparation,vs) must run before the per-surface loop"
     );
 
-    // 2. Document editor + reader (v1) + reader v2 shared budget signatures.
+    // 2. Document editor compiles via neutral doc_markdown admission without
+    // retired built-in validateDocumentReaders / validateDocumentEditors runtime hooks.
     let editor_src = include_str!("../examples/uix-document-editor.wodget");
     let editor_policy: Policy =
         serde_json::from_str(include_str!("../examples/uix-document-editor-policy.json"))
             .expect("editor policy");
     let editor_prog = parser::parse(editor_src).expect("parse editor example");
-    let editor_checked =
-        check::check_profile(&editor_prog, &editor_policy, web::profile::Profile::Uix1)
-            .expect("check editor example");
-    let editor_js = &web::emit(&editor_checked).files["app.js"];
-    assert!(
-        editor_js
-            .contains("function validateDocumentReaders(a,nodes,values,budget={count:0,total:0})"),
-        "validateDocumentReaders must accept optional shared budget"
-    );
-    assert!(
-        editor_js.contains("if(++budget.count>")
-            && editor_js.contains("(budget.total+=snapshot.node_count)>"),
-        "validateDocumentReaders must accumulate into budget.count and budget.total"
-    );
-    assert!(
-        editor_js.contains("function validateDocumentEditors(a,nodes,values,budget={count:0})"),
-        "validateDocumentEditors must accept optional shared budget"
-    );
-    assert!(
-        editor_js.contains("if(++budget.count>8)fail('DOCUMENT_EDITOR_LIMIT')"),
-        "validateDocumentEditors must increment budget.count"
-    );
+    let (editor_inputs, editor_approval) =
+        wodget::providers::neutral::doc_markdown::admission_for_policy(
+            &editor_policy,
+            "0000000000000000000000000000000000000000000000000000000000000000",
+        )
+        .expect("build doc_markdown admission");
+    let editor_checked = wodget::providers::neutral::admission::check(
+        &editor_prog,
+        &editor_policy,
+        web::profile::Profile::Uix1,
+        &editor_inputs,
+        &editor_approval,
+    )
+    .expect("check editor example");
+    let editor_js = &web::emit(editor_checked.checked()).files["app.js"];
+    assert!(!editor_js.contains("function validateDocumentReaders("));
+    assert!(!editor_js.contains("function validateDocumentEditors("));
 
-    // 3. Document reader v2 with multi-surface layout shares readerBudget across surfaces.
+    // 3. Multi-surface document-interaction compiles cleanly without retired reader v2 hooks.
     let v2_src = include_str!("../examples/document-interaction.wodget").replacen(
         "    view {\n      <section class=\"documents\">",
         "    view in doc_slot {\n      <section class=\"documents\">",
@@ -1094,21 +1086,7 @@ app "MultiSurfaceBudgets" {
     let v2_checked = check::check_profile(&v2_prog, &v2_policy, web::profile::Profile::Uix1)
         .expect("check multi-surface v2 reader");
     let v2_js = &web::emit(&v2_checked).files["app.js"];
-    assert!(
-        v2_js.contains("validateDocumentReaderV2Plan(a,nodes,values,budget);"),
-        "multi-surface v2 reader must forward shared budget object"
-    );
-    assert!(
-        v2_js.contains(
-            "function validateDocumentReaderV2Plan(actor,nodes,values,budget={count:0,total:0})"
-        ),
-        "multi-surface validateDocumentReaderV2Plan must accept shared budget"
-    );
-    assert!(
-        v2_js.contains("if(++budget.count>")
-            && v2_js.contains("(budget.total+=plan.snapshot.node_count)>"),
-        "multi-surface validateDocumentReaderV2Plan must accumulate into budget.count and budget.total"
-    );
+    assert!(!v2_js.contains("validateDocumentReaderV2Plan"));
 }
 
 #[test]

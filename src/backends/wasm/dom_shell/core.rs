@@ -2784,7 +2784,7 @@ pub(super) const MOUNT_BROKER_HELPERS_AND_INIT_OPEN: &str = r#"
       hostOpNameToId.set(opName, opId);
       const spec = config.host_ops[opName];
       const adapter = spec && typeof spec === 'object' ? spec.adapter : '';
-      const replayClass = adapter === 'history_watch' ? 1 : (adapter === 'session_info' ? 2 : 0);
+      const replayClass = typeof classifyReplayHostAdapter === 'function' ? classifyReplayHostAdapter(adapter) : 0;
       hostOpMetaList.push({ opKind: opId, replayClass, opName });
     }
   }

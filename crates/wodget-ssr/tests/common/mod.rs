@@ -179,6 +179,7 @@ pub fn synthetic_broker_runtime_wasm(tag: &[u8]) -> Vec<u8> {
     const P0: &[u8] = &[];
     const P1: &[u8] = &[0x7F];
     const P2: &[u8] = &[0x7F, 0x7F];
+    const P3: &[u8] = &[0x7F, 0x7F, 0x7F];
     const R1: &[u8] = &[0x7F];
     let exports: &[(&str, &[u8], &[u8], i32)] = &[
         ("broker_abi_version", P0, R1, 1),
@@ -187,6 +188,7 @@ pub fn synthetic_broker_runtime_wasm(tag: &[u8]) -> Vec<u8> {
         ("broker_input_ptr", P1, R1, 0),
         ("broker_neutral_input_ptr", P1, R1, 0),
         ("broker_wfrm_input_ptr", P1, R1, 0),
+        ("broker_replay_input_ptr", P1, R1, 0),
         ("broker_output_ptr", P0, R1, 0),
         ("broker_output_len", P0, R1, 0),
         ("broker_frame_count", P0, R1, 0),
@@ -200,6 +202,9 @@ pub fn synthetic_broker_runtime_wasm(tag: &[u8]) -> Vec<u8> {
         ("broker_evaluate_neutral_response", P1, R1, 0),
         ("broker_validate_credentials", P1, R1, 0),
         ("broker_admit_host_op", P1, R1, 0),
+        ("broker_init_host_grants", P1, R1, 0),
+        ("broker_admit_host_op_cached", P3, R1, 1),
+        ("broker_init_replay_ops", P1, R1, 0),
         ("broker_validate_slot_table", P1, R1, 0),
         ("broker_admit_dom_op", P1, R1, 0),
         ("broker_admit_capability_pin", P1, R1, 0),

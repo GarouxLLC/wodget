@@ -2363,8 +2363,7 @@ fn a_guard_and_a_navigation_in_different_actors_decide_each_other() {
 #[test]
 fn an_editor_command_is_followed_into_what_the_editor_reports() {
     let mut source = include_str!("../examples/uix-document-editor.wodget").to_owned();
-    let anchor =
-        r#"<button type="button" class="tool" on:click={apply_normalized_heading(2)}>H2</button>"#;
+    let anchor = r#"<button type="button" class="tool heading" on:click={apply_normalized_heading(2)}>H2</button>"#;
     assert_eq!(source.matches(anchor).count(), 1);
     source = source.replace(
         "    state status: text = \"Loading\";\n",
@@ -2372,7 +2371,7 @@ fn an_editor_command_is_followed_into_what_the_editor_reports() {
     );
     source = source.replace(
         anchor,
-        r#"<input input="link_address" class="link-address" bind:value={link_address}><button type="button" class="tool" on:click={apply_normalized_heading(2)}>H2</button>"#,
+        r#"<input input="link_address" class="link-address" bind:value={link_address}><button type="button" class="tool heading" on:click={apply_normalized_heading(2)}>H2</button>"#,
     );
     source = source.replace(
         "          text: \"\",\n          level: level,",
@@ -2390,7 +2389,7 @@ fn an_editor_command_is_followed_into_what_the_editor_reports() {
         &[("r1", "link", "norm"), ("r2", "link", "exported")],
     );
     let contract = Contract::from_boundary(Some(&text)).unwrap_or_else(|error| panic!("{error:?}"));
-    let failure = check::check_profile_with_contract(
+    let failure = check_profile_or_doc_neutral_with_contract(
         &program,
         &policy,
         Profile::Uix1,
@@ -2399,7 +2398,6 @@ fn an_editor_command_is_followed_into_what_the_editor_reports() {
             limits: Limits::default(),
         },
     )
-    .map(|_| ())
     .expect_err("the contract fails");
     let report = *failure
         .report
@@ -2439,8 +2437,8 @@ fn a_command_reaches_the_editor_it_names_and_no_other() {
         "          text: link_address,\n          level: level,",
     );
     source = source.replace(
-        r#"<button type="button" class="tool" on:click={apply_normalized_heading(2)}>H2</button>"#,
-        r#"<input input="link_address" class="link-address" bind:value={link_address}><button type="button" class="tool" on:click={apply_normalized_heading(2)}>H2</button>"#,
+        r#"<button type="button" class="tool heading" on:click={apply_normalized_heading(2)}>H2</button>"#,
+        r#"<input input="link_address" class="link-address" bind:value={link_address}><button type="button" class="tool heading" on:click={apply_normalized_heading(2)}>H2</button>"#,
     );
     source = source.replace(
         r#"<p class="status">{status}</p>"#,
@@ -2675,11 +2673,40 @@ fn reader_with_navigation(actor: &str) -> (String, Policy) {
     (source, serde_json::from_value(policy).unwrap())
 }
 
+const TEST_DOC_MARKDOWN_DIGEST: &str =
+    "0000000000000000000000000000000000000000000000000000000000000000";
+
+fn check_profile_or_doc_neutral_with_contract(
+    program: &wodget::ast::Program,
+    policy: &Policy,
+    profile: Profile,
+    options: ContractOptions<'_>,
+) -> Result<Report, wodget::check::ContractFailure> {
+    let has_neutral = policy
+        .providers
+        .values()
+        .any(|p| p.transport == wodget::providers::Transport::Neutral);
+    if has_neutral {
+        let (inputs, approval) = wodget::providers::neutral::doc_markdown::admission_for_policy(
+            policy,
+            TEST_DOC_MARKDOWN_DIGEST,
+        )
+        .expect("build doc_markdown_v1 neutral admission");
+        wodget::providers::neutral::admission::check_with_contract(
+            program, policy, profile, &inputs, &approval, options,
+        )
+        .map(|checked| checked.checked().flow_contract().clone())
+    } else {
+        check::check_profile_with_contract(program, policy, profile, options)
+            .map(|checked| checked.flow_contract().clone())
+    }
+}
+
 fn checked_report(source: &str, policy: &Policy, contract: &str) -> Report {
     let program = parser::parse(source).unwrap_or_else(|error| panic!("{error}"));
     let contract =
         Contract::from_boundary(Some(contract)).unwrap_or_else(|error| panic!("{error:?}"));
-    match check::check_profile_with_contract(
+    match check_profile_or_doc_neutral_with_contract(
         &program,
         policy,
         Profile::Uix1,
@@ -2688,7 +2715,7 @@ fn checked_report(source: &str, policy: &Policy, contract: &str) -> Report {
             limits: Limits::default(),
         },
     ) {
-        Ok(checked) => checked.flow_contract().clone(),
+        Ok(report) => report,
         Err(failure) => *failure
             .report
             .unwrap_or_else(|| panic!("not a contract failure: {}", failure.diagnostic)),
@@ -4237,7 +4264,7 @@ fn an_open_dialog_decides_what_a_command_leaves_in_an_editor() {
         let program = parser::parse(source).unwrap_or_else(|error| panic!("{error}"));
         let contract =
             Contract::from_boundary(Some(&text)).unwrap_or_else(|error| panic!("{error:?}"));
-        check::check_profile_with_contract(
+        check_profile_or_doc_neutral_with_contract(
             &program,
             &policy,
             Profile::Uix1,
@@ -4246,7 +4273,6 @@ fn an_open_dialog_decides_what_a_command_leaves_in_an_editor() {
                 limits: Limits::default(),
             },
         )
-        .map(|checked| checked.flow_contract().clone())
     };
     let failure = check(&variant(r#"cover=="x""#)).expect_err("the contract fails");
     let report = *failure

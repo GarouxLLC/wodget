@@ -11,6 +11,10 @@ class HydrationMismatchError extends Error {
   }
 }
 
+function classifyReplayHostAdapter(adapter) {
+  return adapter === 'history_watch' ? 1 : (adapter === 'session_info' ? 2 : 0);
+}
+
 function registerEarlyBrokerSwapAdmitter(rootEl, earlyEx, config, declaredIsolation, actorCountHint) {
   if (
     !rootEl

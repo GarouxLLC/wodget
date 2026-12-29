@@ -165,23 +165,42 @@ fn contract(nodes: Vec<Value>, edges: &[(&str, &str, &str)]) -> String {
     .to_string()
 }
 
+const TEST_DOC_MARKDOWN_DIGEST: &str =
+    "0000000000000000000000000000000000000000000000000000000000000000";
+
 fn checked(policy: &Policy, profile: Profile, source: &str, contract: &str) -> Report {
     let program = parser::parse(source).unwrap_or_else(|error| panic!("{error}"));
     let contract =
         Contract::from_boundary(Some(contract)).unwrap_or_else(|error| panic!("{error:?}"));
-    match check::check_profile_with_contract(
-        &program,
-        policy,
-        profile,
-        ContractOptions {
-            contract: &contract,
-            limits: Limits::default(),
-        },
-    ) {
-        Ok(checked) => checked.flow_contract().clone(),
-        Err(failure) => *failure
-            .report
-            .unwrap_or_else(|| panic!("not a contract failure: {}", failure.diagnostic)),
+    let options = ContractOptions {
+        contract: &contract,
+        limits: Limits::default(),
+    };
+    let has_neutral = policy
+        .providers
+        .values()
+        .any(|p| p.transport == wodget::providers::Transport::Neutral);
+    if has_neutral {
+        let (inputs, approval) = wodget::providers::neutral::doc_markdown::admission_for_policy(
+            policy,
+            TEST_DOC_MARKDOWN_DIGEST,
+        )
+        .expect("build doc_markdown_v1 neutral admission");
+        match wodget::providers::neutral::admission::check_with_contract(
+            &program, policy, profile, &inputs, &approval, options,
+        ) {
+            Ok(checked) => checked.checked().flow_contract().clone(),
+            Err(failure) => *failure
+                .report
+                .unwrap_or_else(|| panic!("not a contract failure: {}", failure.diagnostic)),
+        }
+    } else {
+        match check::check_profile_with_contract(&program, policy, profile, options) {
+            Ok(checked) => checked.flow_contract().clone(),
+            Err(failure) => *failure
+                .report
+                .unwrap_or_else(|| panic!("not a contract failure: {}", failure.diagnostic)),
+        }
     }
 }
 

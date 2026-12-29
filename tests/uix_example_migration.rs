@@ -106,11 +106,8 @@ fn expected_profiles(entry: &str) -> [&'static str; 2] {
         | "examples/uix-slots.wodget"
         // The document examples, added after this list was first written,
         // use document values and host views that only web-uix-1 has.
-        | "examples/uix-document-editor.wodget"
-        | "examples/uix-document-reader.wodget"
         | "examples/document-interaction.wodget"
         | "examples/plan-review/app.wodget"
-        | "examples/uix-document-values.wodget"
         | "examples/canvas-board/app.wodget"
         | "examples/document-editor/app.wodget"
         | "examples/tier1-charts/app.wodget"
@@ -124,7 +121,11 @@ fn expected_profiles(entry: &str) -> [&'static str; 2] {
         "examples/uix-events.wodget" => ["UIX_EVENT_POLICY", "ok"],
         // Neutral bindings are admitted only with provider inputs and an
         // operator approval; an ordinary profile check refuses them.
-        PROVIDER_NEUTRAL | "examples/sankey-wasm-layout/app.wodget" => ["PN_INPUTS", "PN_INPUTS"],
+        PROVIDER_NEUTRAL
+        | "examples/sankey-wasm-layout/app.wodget"
+        | "examples/uix-document-editor.wodget"
+        | "examples/uix-document-reader.wodget"
+        | "examples/uix-document-values.wodget" => ["PN_INPUTS", "PN_INPUTS"],
         // Visualization and WASM-actor examples that compile cleanly under both profiles.
         "examples/viz-force-graph/app.wodget"
         | "examples/viz-plotly/app.wodget"

@@ -229,12 +229,6 @@ fn source_host_scope_and_literal_configuration_are_closed() {
 #[test]
 fn crm_browser_service_names_are_source_owned_and_preserved() {
     for adapter in [
-        "document_reader",
-        "document_editor",
-        "editor_command",
-        "editor_state",
-        "document_parse",
-        "document_export",
         "scroll_to",
         "focus",
         "relative_clock",
