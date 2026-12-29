@@ -97,7 +97,8 @@ fn stamp_slot_fills(children: &mut [Node], token: &str) {
 /// and `isolated_style` actor styles), and stamps `data-w-s` onto owned AST
 /// elements before component expansion and IR lowering.
 pub(crate) fn lower_program(program: &mut Program) -> Result<(), Diagnostic> {
-    let mut lowered_styles = Vec::new();
+    let mut actor_lowered_styles = Vec::new();
+    let mut component_lowered_styles = Vec::new();
 
     for component in &mut program.components {
         if component.styles.is_empty() {
@@ -110,7 +111,7 @@ pub(crate) fn lower_program(program: &mut Program) -> Result<(), Diagnostic> {
         for rule in &mut scoped_rules {
             rule.scope = Some(StyleScope::Token(token.clone()));
         }
-        lowered_styles.extend(scoped_rules);
+        component_lowered_styles.extend(scoped_rules);
     }
 
     for actor in &mut program.actors {
@@ -145,7 +146,7 @@ pub(crate) fn lower_program(program: &mut Program) -> Result<(), Diagnostic> {
             } else {
                 format!("[data-compartment=\"{}\"]", actor.name)
             };
-            lowered_styles.push(Style {
+            actor_lowered_styles.push(Style {
                 span: actor.span,
                 selector_span: actor.span,
                 property_spans: vec![actor.span],
@@ -179,11 +180,15 @@ pub(crate) fn lower_program(program: &mut Program) -> Result<(), Diagnostic> {
                     StyleScope::Token(actor_token.clone())
                 });
             }
-            lowered_styles.extend(actor_rules);
+            actor_lowered_styles.extend(actor_rules);
         }
     }
 
-    program.styles.extend(lowered_styles);
+    // Cascade order: global styles -> actor containment/slot styles -> component scoped styles.
+    // This ensures an enclosing actor's unscoped `isolated_style` slot rule does not clobber
+    // an embedded child component's equal-specificity `scoped style` rule.
+    program.styles.extend(actor_lowered_styles);
+    program.styles.extend(component_lowered_styles);
     Ok(())
 }
 

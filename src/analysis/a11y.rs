@@ -524,6 +524,7 @@ impl<'a> Collector<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn emit(
         &mut self,
         code: &'static str,
@@ -1489,7 +1490,12 @@ impl<'a> Collector<'a> {
             return;
         }
         let themes = tokens::resolve_themes(&program.tokens);
-        let mut theme_list: Vec<(&str, &BTreeMap<String, RgbColor>, &BTreeMap<String, Span>)> =
+        type ThemeEntry<'b> = (
+            &'static str,
+            &'b BTreeMap<String, RgbColor>,
+            &'b BTreeMap<String, Span>,
+        );
+        let mut theme_list: Vec<ThemeEntry<'_>> =
             vec![("light", &themes.light_colors, &themes.light_spans)];
         if themes.has_dark {
             theme_list.push(("dark", &themes.dark_colors, &themes.dark_spans));

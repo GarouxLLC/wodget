@@ -261,6 +261,7 @@ impl Locations<'_> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn rules(
     mut rest: &str,
     conditions: &[(String, crate::ast::Span)],

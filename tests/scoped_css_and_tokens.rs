@@ -347,5 +347,5 @@ fn wcag_relative_luminance_and_contrast_math_matches_spec() {
 
     let mid = css::tokens::parse_static_color("#767676").unwrap();
     let r_mid = css::tokens::contrast_ratio(mid, white);
-    assert!(r_mid >= 4.5 && r_mid < 4.6, "#767676 on #fff = {r_mid}");
+    assert!((4.5..4.6).contains(&r_mid), "#767676 on #fff = {r_mid}");
 }

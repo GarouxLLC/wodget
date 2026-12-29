@@ -1827,7 +1827,11 @@ fn emit_environment_scoped(
         super::controls::SOURCE,
         super::native_runtime::SOURCE,
         super::native_dates::SOURCE,
-        super::dialogs::SOURCE,
+        if is_uix {
+            super::dialogs::SOURCE
+        } else {
+            super::dialogs::LEGACY_SOURCE
+        },
         drag.as_str(),
         if embedded.is_some() {
             super::dom::EMBEDDED
