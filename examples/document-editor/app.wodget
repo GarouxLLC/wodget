@@ -295,11 +295,92 @@ app "Document Editor" {
     selection: ""
   };
 
+  record OrderedListAcc {
+    index: number;
+    out: text;
+  }
+  record TableAcc {
+    row_index: number;
+    out: text;
+  }
+
+  fn heading_prefix(level: number) -> text =
+    if level <= 1 then "# "
+    else if level == 2 then "## "
+    else if level == 3 then "### "
+    else if level == 4 then "#### "
+    else if level == 5 then "##### "
+    else "###### ";
+
+  fn is_safe_href(href: text) -> bool =
+    if trim(href) == "" then false
+    else if substring(trim(href), 0, 2) == "//" then false
+    else if substring(trim(href), 0, 8) == "https://" then true
+    else if substring(trim(href), 0, 7) == "http://" then true
+    else if substring(trim(href), 0, 1) == "/" then true
+    else if substring(trim(href), 0, 1) == "#" then true
+    else false;
+
+  fn wrap_mark(seg: text, mark: DocMark) -> text =
+    if mark.kind == "code" then "`" + seg + "`"
+    else if mark.kind == "strong" then "**" + seg + "**"
+    else if mark.kind == "emphasis" then "*" + seg + "*"
+    else if mark.kind == "strike" then "~~" + seg + "~~"
+    else if mark.kind == "link" && is_safe_href(mark.href) then "[" + seg + "](" + trim(mark.href) + ")"
+    else seg;
+
+  fn render_inline_markdown(inln: DocInline) -> text =
+    if inln.kind == "hard_break" then "  \n"
+    else if inln.kind == "image" then "![" + inln.alt + "](" + inln.key + ")"
+    else if inln.kind == "reference" then
+      if inln.key != "" then
+        if inln.text == "" || inln.text == inln.key then "[[" + inln.key + "]]"
+        else "[[" + inln.key + "|" + inln.text + "]]"
+      else inln.text
+    else fold(inln.marks, inln.text, (seg, mark) => wrap_mark(seg, mark));
+
+  fn render_inlines_markdown(inlines: list<DocInline>, fallback: text) -> text =
+    if length(inlines) == 0 then fallback
+    else join(map(inlines, inln => render_inline_markdown(inln)), "");
+
+  fn render_blockquote_markdown(body: text) -> text =
+    join(map(split(body, "\n"), line => "> " + line), "\n");
+
+  fn render_ordered_list_markdown(items: list<DocListItem>, start: number) -> text =
+    fold(
+      items,
+      OrderedListAcc { index: if start > 0 then start else 1, out: "" },
+      (acc, item) => OrderedListAcc {
+        index: acc.index + 1,
+        out: (if acc.out == "" then "" else acc.out + "\n") + text(acc.index) + ". " + item.text
+      }
+    ).out;
+
+  fn render_table_row(cells: list<text>) -> text =
+    "| " + join(cells, " | ") + " |";
+
+  fn render_table_sep(cells: list<text>) -> text =
+    "| " + join(map(cells, cell => "---"), " | ") + " |";
+
+  fn render_table_markdown(rows: list<DocTableRow>) -> text =
+    fold(
+      rows,
+      TableAcc { row_index: 0, out: "" },
+      (acc, row) => TableAcc {
+        row_index: acc.row_index + 1,
+        out: (if acc.out == "" then "" else acc.out + "\n")
+          + render_table_row(row.cells)
+          + (if acc.row_index == 0 then "\n" + render_table_sep(row.cells) else "")
+      }
+    ).out;
+
   fn render_block_markdown(block: DocBlock) -> text =
     if block.kind == "heading" then
-      (if block.level == 1 then "# " else if block.level == 2 then "## " else "### ") + block.text
+      heading_prefix(block.level) + render_inlines_markdown(block.inlines, block.text)
+    else if block.kind == "paragraph" then
+      render_inlines_markdown(block.inlines, block.text)
     else if block.kind == "blockquote" then
-      "> " + block.text
+      render_blockquote_markdown(render_inlines_markdown(block.inlines, block.text))
     else if block.kind == "code_block" then
       "```" + block.language + "\n" + block.text + "\n```"
     else if block.kind == "horizontal_rule" then
@@ -309,9 +390,11 @@ app "Document Editor" {
     else if block.kind == "bullet_list" then
       join(map(block.items, item => "- " + item.text), "\n")
     else if block.kind == "ordered_list" then
-      join(map(block.items, item => "1. " + item.text), "\n")
+      render_ordered_list_markdown(block.items, block.start)
+    else if block.kind == "table" then
+      render_table_markdown(block.rows)
     else
-      block.text;
+      render_inlines_markdown(block.inlines, block.text);
 
   fn export_markdown_text(doc: DocDocument) -> text =
     join(map(doc.blocks, b => render_block_markdown(b)), "\n\n");

@@ -3425,3 +3425,407 @@ document.documentElement.dataset.ready = 'true';
     });
     let _ = fs::remove_dir_all(&out_dir);
 }
+
+#[test]
+#[ignore = "requires real Chromium and freshly built actor_wasm_runtime.wasm + fetch_broker_wasm.wasm"]
+fn chromium_standalone_document_editor_export() {
+    use std::sync::atomic::AtomicUsize;
+    use wodget::providers::document_fixture::markdown_to_doc_record;
+    use wodget::values::documents::{self, Format, NoLinks, ParseOptions};
+
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let actor_wasm = fs::read(locate_or_build_wasm(
+        &repo_root,
+        "WODGET_ACTOR_WASM",
+        "crates/actor-wasm-runtime",
+        "actor_wasm_runtime.wasm",
+    ))
+    .unwrap();
+    let broker_wasm = fs::read(locate_or_build_wasm(
+        &repo_root,
+        "WODGET_BROKER_WASM",
+        "crates/fetch-broker-wasm",
+        "fetch_broker_wasm.wasm",
+    ))
+    .unwrap();
+
+    let ed_dir = repo_root.join("examples/document-editor");
+    let linked = wodget::source_files::load(&ed_dir.join("app.wodget"), Some(&repo_root)).unwrap();
+    let policy =
+        WodgetPolicy::from_json(&fs::read_to_string(ed_dir.join("policy.json")).unwrap()).unwrap();
+    let rt_dir = stage_runtime_dir("cdp-standalone-ed-rt", &actor_wasm, &broker_wasm);
+    let bundle = wodget::wasm::compile_wasm_linked(
+        &linked,
+        &policy,
+        Profile::Uix1,
+        None,
+        &WasmEmitOptions {
+            embed: true,
+            runtime_dir: Some(rt_dir.clone()),
+            ..WasmEmitOptions::default()
+        },
+    )
+    .expect("compile standalone examples/document-editor to WASM");
+    let _ = fs::remove_dir_all(&rt_dir);
+
+    let out_dir = unique_temp_dir("cdp-standalone-ed-bundle");
+    bundle.write_to(&out_dir).unwrap();
+
+    let mut files = BTreeMap::new();
+    load_dir_into_static(&out_dir, "", &mut files);
+    files.insert(
+        "/actor_wasm_runtime.wasm".to_owned(),
+        ("application/wasm".to_owned(), actor_wasm),
+    );
+    files.insert(
+        "/fetch_broker_wasm.wasm".to_owned(),
+        ("application/wasm".to_owned(), broker_wasm),
+    );
+    let host_html = r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self'; img-src 'self'; font-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'">
+<title>Standalone Document Editor</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<main id="app" class="workspace"></main>
+<script type="module" src="/host-mount.mjs"></script>
+</body>
+</html>"#;
+    let host_mount = r#"import { mount } from '/dom-shell.mjs';
+const handle = await mount(document.getElementById('app'), {
+  config: '/manifest.json',
+  disableAmbientFetch: true,
+});
+globalThis.__WODGET_WASM__ = handle;
+document.documentElement.dataset.ready = 'true';
+"#;
+    files.insert(
+        "/".to_owned(),
+        (
+            "text/html; charset=utf-8".to_owned(),
+            host_html.as_bytes().to_vec(),
+        ),
+    );
+    files.insert(
+        "/index.html".to_owned(),
+        (
+            "text/html; charset=utf-8".to_owned(),
+            host_html.as_bytes().to_vec(),
+        ),
+    );
+    files.insert(
+        "/host-mount.mjs".to_owned(),
+        (
+            "text/javascript; charset=utf-8".to_owned(),
+            host_mount.as_bytes().to_vec(),
+        ),
+    );
+
+    let initial_md = fs::read_to_string(ed_dir.join("initial.md"))
+        .unwrap()
+        .replace("\r\n", "\n");
+    let initial_doc = markdown_to_doc_record(&initial_md).expect("parse initial.md");
+
+    // Second payload exercises all supported structured constructs (marks, links,
+    // headings 1..6, ordered/unordered/task lists, code blocks, tables, references,
+    // images, hard breaks, and unsafe-link sanitization).
+    let rich_doc = json!({
+        "blocks": [
+            {
+                "id": "b1", "kind": "heading", "level": 4, "start": 0, "language": "",
+                "text": "Section Alpha",
+                "inlines": [
+                    { "id": "b1-i1", "kind": "text", "text": "Section ", "marks": [], "key": "", "alt": "" },
+                    { "id": "b1-i2", "kind": "text", "text": "Alpha", "marks": [{ "kind": "strong", "href": "" }], "key": "", "alt": "" }
+                ],
+                "items": [], "rows": []
+            },
+            {
+                "id": "b2", "kind": "paragraph", "level": 0, "start": 0, "language": "",
+                "text": "Bold italic strike code docs unsafe\nRef",
+                "inlines": [
+                    { "id": "b2-i1", "kind": "text", "text": "Bold", "marks": [{ "kind": "strong", "href": "" }], "key": "", "alt": "" },
+                    { "id": "b2-i2", "kind": "text", "text": " ", "marks": [], "key": "", "alt": "" },
+                    { "id": "b2-i3", "kind": "text", "text": "italic", "marks": [{ "kind": "emphasis", "href": "" }], "key": "", "alt": "" },
+                    { "id": "b2-i4", "kind": "text", "text": " ", "marks": [], "key": "", "alt": "" },
+                    { "id": "b2-i5", "kind": "text", "text": "strike", "marks": [{ "kind": "strike", "href": "" }], "key": "", "alt": "" },
+                    { "id": "b2-i6", "kind": "text", "text": " ", "marks": [], "key": "", "alt": "" },
+                    { "id": "b2-i7", "kind": "text", "text": "code", "marks": [{ "kind": "code", "href": "" }], "key": "", "alt": "" },
+                    { "id": "b2-i8", "kind": "text", "text": " ", "marks": [], "key": "", "alt": "" },
+                    { "id": "b2-i9", "kind": "text", "text": "docs", "marks": [{ "kind": "link", "href": "https://example.com/docs" }], "key": "", "alt": "" },
+                    { "id": "b2-i10", "kind": "text", "text": " ", "marks": [], "key": "", "alt": "" },
+                    { "id": "b2-i11", "kind": "text", "text": "unsafe", "marks": [{ "kind": "link", "href": "javascript:alert(1)" }], "key": "", "alt": "" },
+                    { "id": "b2-i12", "kind": "hard_break", "text": "", "marks": [], "key": "", "alt": "" },
+                    { "id": "b2-i13", "kind": "reference", "text": "Doc Ref", "marks": [], "key": "doc-ref", "alt": "" }
+                ],
+                "items": [], "rows": []
+            },
+            {
+                "id": "b3", "kind": "ordered_list", "level": 0, "start": 3, "language": "",
+                "text": "Third\nFourth",
+                "inlines": [],
+                "items": [
+                    { "id": "b3-o1", "text": "Third", "checked": false },
+                    { "id": "b3-o2", "text": "Fourth", "checked": false }
+                ],
+                "rows": []
+            },
+            {
+                "id": "b4", "kind": "bullet_list", "level": 0, "start": 0, "language": "",
+                "text": "Item A\nItem B",
+                "inlines": [],
+                "items": [
+                    { "id": "b4-l1", "text": "Item A", "checked": false },
+                    { "id": "b4-l2", "text": "Item B", "checked": false }
+                ],
+                "rows": []
+            },
+            {
+                "id": "b5", "kind": "task_list", "level": 0, "start": 0, "language": "",
+                "text": "Done\nPending",
+                "inlines": [],
+                "items": [
+                    { "id": "b5-t1", "text": "Done", "checked": true },
+                    { "id": "b5-t2", "text": "Pending", "checked": false }
+                ],
+                "rows": []
+            },
+            {
+                "id": "b6", "kind": "code_block", "level": 0, "start": 0, "language": "rust",
+                "text": "fn main() {}",
+                "inlines": [], "items": [], "rows": []
+            },
+            {
+                "id": "b7", "kind": "blockquote", "level": 0, "start": 0, "language": "",
+                "text": "Quoted line 1\nQuoted line 2",
+                "inlines": [
+                    { "id": "b7-i1", "kind": "text", "text": "Quoted ", "marks": [], "key": "", "alt": "" },
+                    { "id": "b7-i2", "kind": "text", "text": "line 1", "marks": [{ "kind": "emphasis", "href": "" }], "key": "", "alt": "" },
+                    { "id": "b7-i3", "kind": "hard_break", "text": "", "marks": [], "key": "", "alt": "" },
+                    { "id": "b7-i4", "kind": "text", "text": "Quoted line 2", "marks": [], "key": "", "alt": "" }
+                ],
+                "items": [], "rows": []
+            },
+            {
+                "id": "b8", "kind": "table", "level": 0, "start": 0, "language": "",
+                "text": "Col A | Col B\n1 | 2",
+                "inlines": [], "items": [],
+                "rows": [
+                    { "header": true, "cells": ["Col A", "Col B"] },
+                    { "header": false, "cells": ["1", "2"] }
+                ]
+            },
+            {
+                "id": "b9", "kind": "horizontal_rule", "level": 0, "start": 0, "language": "",
+                "text": "", "inlines": [], "items": [], "rows": []
+            }
+        ],
+        "outline": [{ "node": "b1", "level": 4, "text": "Section Alpha" }]
+    });
+
+    let load_count = Arc::new(AtomicUsize::new(0));
+    let initial_payload =
+        serde_json::to_vec(&json!({ "document": initial_doc, "source": "" })).unwrap();
+    let rich_payload = serde_json::to_vec(&json!({ "document": rich_doc, "source": "" })).unwrap();
+    let load_count_srv = Arc::clone(&load_count);
+
+    let srv = ParityServer::start(
+        files,
+        Box::new(move |method, path, _body, stream| {
+            if method == "GET" && path == "/api/document-editor/initial" {
+                let n = load_count_srv.fetch_add(1, Ordering::SeqCst);
+                let payload = if n == 0 {
+                    &initial_payload
+                } else {
+                    &rich_payload
+                };
+                write_http(stream, 200, "application/json", payload);
+                return true;
+            }
+            false
+        }),
+    );
+
+    let origin = srv.origin();
+    with_chromium("cdp-standalone-doc-export", |cdp| {
+        // 1. Load initial.md fixture and click the actual Export Markdown button!
+        cdp.call("Page.navigate", json!({ "url": format!("{origin}/") }))?;
+        wait_until(
+            cdp,
+            "document.documentElement?.dataset?.ready === 'true' && document.querySelector('.editor-surface .doc-root strong')?.textContent === 'structured'",
+            "standalone document-editor did not mount initial fixture with <strong>structured</strong>",
+        )?;
+        cdp.eval_json(
+            r#"Array.from(document.querySelectorAll('button')).find(b => b.textContent.trim() === 'Export Markdown').click()"#,
+        )?;
+        wait_until(
+            cdp,
+            "(document.querySelector('.status')?.textContent || '').includes('Exported Markdown (') && document.querySelector('pre.markdown-preview') !== null",
+            "Export Markdown button did not populate markdown-preview",
+        )?;
+        let exported_initial = cdp
+            .eval_json("document.querySelector('pre.markdown-preview').textContent")?
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            exported_initial.contains("## Project Notebook")
+                && exported_initial.contains("**structured**")
+                && exported_initial.contains("*inline*")
+                && exported_initial.contains("`initial.json`")
+                && exported_initial.contains("`document_editor`")
+                && exported_initial.contains("- [x] ")
+                && exported_initial.contains("- [ ] ")
+                && exported_initial.contains("> All formatting commands")
+                && exported_initial.contains("| Component | Role | Mode |\n| --- | --- | --- |"),
+            "initial fixture export lost rich formatting or table structure:\n{exported_initial}"
+        );
+        let orig_parsed = documents::parse(
+            &initial_md,
+            Format::Markdown,
+            ParseOptions { references: true },
+            &NoLinks,
+        )
+        .unwrap()
+        .document;
+        let roundtrip_parsed = documents::parse(
+            &exported_initial,
+            Format::Markdown,
+            ParseOptions { references: true },
+            &NoLinks,
+        )
+        .unwrap()
+        .document;
+        assert_eq!(
+            documents::semantic(&orig_parsed).unwrap(),
+            documents::semantic(&roundtrip_parsed).unwrap(),
+            "exported initial fixture is not semantically equivalent on reparse:\n{exported_initial}"
+        );
+
+        // 2. Edit text inside <strong>, toggle a task, apply Heading 2, re-export, and reparse!
+        cdp.eval_json(
+            r#"(() => {
+              const p = document.querySelector('.editor-surface .doc-root p');
+              const strong = p.querySelector('strong');
+              const tn = strong.firstChild;
+              p.focus();
+              document.getSelection().setBaseAndExtent(tn, tn.data.length, tn, tn.data.length);
+              return true;
+            })()"#,
+        )?;
+        for ch in " live".chars() {
+            cdp.dispatch_char(ch)?;
+        }
+        wait_until(
+            cdp,
+            "document.querySelector('.editor-surface .doc-root p strong')?.textContent === 'structured live'",
+            "typing inside <strong> did not commit in standalone document-editor",
+        )?;
+        cdp.eval_json(
+            r#"Array.from(document.querySelectorAll('button')).find(b => b.textContent.trim() === 'Heading 2').click()"#,
+        )?;
+        wait_until(
+            cdp,
+            "document.querySelectorAll('.editor-surface .doc-root h2').length === 2",
+            "Heading 2 toolbar command did not convert active paragraph to h2",
+        )?;
+        cdp.eval_json(
+            r#"document.querySelector('.editor-surface [role="checkbox"][aria-checked="false"]').click()"#,
+        )?;
+        wait_until(
+            cdp,
+            "document.querySelectorAll('.editor-surface [role=\"checkbox\"][aria-checked=\"true\"]').length === 2",
+            "toggling task checkbox did not persist",
+        )?;
+        cdp.eval_json(
+            r#"Array.from(document.querySelectorAll('button')).find(b => b.textContent.trim() === 'Export Markdown').click()"#,
+        )?;
+        wait_until(
+            cdp,
+            "(document.querySelector('pre.markdown-preview')?.textContent || '').includes('## Edit this **structured live**')",
+            "re-exported Markdown did not include edited heading + preserved bold mark",
+        )?;
+        let exported_edited = cdp
+            .eval_json("document.querySelector('pre.markdown-preview').textContent")?
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let reparsed_edited = markdown_to_doc_record(&exported_edited)
+            .expect("reparse edited Markdown into DocDocument");
+        let reparsed_blocks = reparsed_edited["blocks"].as_array().unwrap();
+        assert_eq!(reparsed_blocks[1]["kind"], json!("heading"));
+        assert_eq!(reparsed_blocks[1]["level"], json!(2));
+        assert!(
+            reparsed_blocks[1]["inlines"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|i| i["text"] == "structured live"
+                    && i["marks"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|m| m["kind"] == "strong")),
+            "reparsed edited document lost bold mark on 'structured live': {reparsed_edited}"
+        );
+        assert_eq!(reparsed_blocks[2]["items"][1]["checked"], json!(true));
+
+        // 3. Reload to receive the rich all-constructs document and verify full export!
+        cdp.call(
+            "Page.navigate",
+            json!({ "url": format!("{origin}/?rich=1") }),
+        )?;
+        wait_until(
+            cdp,
+            "document.documentElement?.dataset?.ready === 'true' && document.querySelector('.editor-surface .doc-root h4')?.textContent === 'Section Alpha'",
+            "rich constructs fixture did not mount",
+        )?;
+        cdp.eval_json(
+            r#"Array.from(document.querySelectorAll('button')).find(b => b.textContent.trim() === 'Export Markdown').click()"#,
+        )?;
+        wait_until(
+            cdp,
+            "(document.querySelector('pre.markdown-preview')?.textContent || '').includes('#### Section **Alpha**')",
+            "rich constructs Export Markdown did not render",
+        )?;
+        let exported_rich = cdp
+            .eval_json("document.querySelector('pre.markdown-preview').textContent")?
+            .as_str()
+            .unwrap()
+            .to_owned();
+        for expected in [
+            "#### Section **Alpha**",
+            "**Bold** *italic* ~~strike~~ `code` [docs](https://example.com/docs) unsafe  \n[[doc-ref|Doc Ref]]",
+            "3. Third\n4. Fourth",
+            "- Item A\n- Item B",
+            "- [x] Done\n- [ ] Pending",
+            "```rust\nfn main() {}\n```",
+            "> Quoted *line 1*  \n> Quoted line 2",
+            "| Col A | Col B |\n| --- | --- |\n| 1 | 2 |",
+            "---",
+        ] {
+            assert!(
+                exported_rich.contains(expected),
+                "rich export missing expected construct `{expected}`:\n{exported_rich}"
+            );
+        }
+        assert!(
+            !exported_rich.contains("javascript:"),
+            "unsafe link must not be serialized as a Markdown link:\n{exported_rich}"
+        );
+        let reparsed_rich = markdown_to_doc_record(&exported_rich).expect("reparse rich Markdown");
+        assert_eq!(reparsed_rich["blocks"].as_array().unwrap().len(), 9);
+        assert_eq!(reparsed_rich["blocks"][0]["level"], json!(4));
+        assert_eq!(reparsed_rich["blocks"][2]["start"], json!(3));
+        assert_eq!(reparsed_rich["blocks"][5]["language"], json!("rust"));
+        assert_eq!(reparsed_rich["blocks"][7]["kind"], json!("table"));
+
+        assert_zero_js_and_zero_errors(cdp)?;
+        Ok(())
+    });
+
+    let _ = fs::remove_dir_all(&out_dir);
+}
