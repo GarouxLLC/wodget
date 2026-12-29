@@ -285,11 +285,12 @@ admission, including denying `print_page`):
   `actor_isolation: "shared"` mode remains supported with per-actor broker
   grants via an isolated legacy emitter (`src/backends/wasm/dom_shell/legacy.rs`).
   The WASM linear-memory isolation boundary separates **Actor VM(s) <->
-  Unified Broker WASM (`fetch_broker_wasm.wasm`, `312,275 B` `wasm32-wasip1` /
-  `292,018 B` `wasm32-unknown-unknown`) <-> Confined Capability WASM
+  Unified Broker WASM (`fetch_broker_wasm.wasm`, `312,317 B` `wasm32-wasip1` /
+  `292,050 B` `wasm32-unknown-unknown`) <-> Confined Capability WASM
   (`gateway_capability_wasm.wasm`, `74,565 B`, fresh per-invocation WASM
   instance)**. `crates/wodget-dom-vocab/` defines the single versioned closed
-  DOM/SVG/URL vocabulary (`DOM_VOCAB_ABI_VERSION = 1`, `WFRM_ABI_VERSION = 1`)
+  DOM/SVG/URL vocabulary (`DOM_VOCAB_ABI_VERSION = 1`, `WFRM_ABI_VERSION = 1`,
+  `TRANSPORT_ABI_VERSION = 1`)
   and canonical collision-free radio `data-wodget-cid` encoding (injective
   percent-encoding `<= 256 B` with deterministic `cid1:a{actor}:{sha256}`
   fallback), recorded in `manifest.json` and checked fail-closed at startup in
@@ -341,7 +342,10 @@ admission, including denying `print_page`):
     measurement (`broker_measure_response_headers`), and stream-start rule
     matching (`broker_match_stream_start`) execute in panic-free Rust inside
     `fetch_broker_wasm.wasm` (`crates/fetch-broker-wasm/src/transport.rs`,
-    `broker_transport_input_ptr` + `broker_lower_transport_request`). The fixed
+    versioned by `broker_transport_abi_version() -> 1` and validated at compile
+    time in `RuntimeCatalog` + `wasmparser` packaging and at startup in
+    `dom-shell.mjs`, `broker_transport_input_ptr` +
+    `broker_lower_transport_request`). The fixed
     JS kernel marshals broker outputs, injects host `credential_headers` onto
     cloned outbound headers strictly post-`Issue` (raw credential values never
     enter WASM), executes `snapshottedFetch`, and streams bounded bytes back.

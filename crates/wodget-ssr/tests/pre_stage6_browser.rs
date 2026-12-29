@@ -1208,6 +1208,7 @@ window.__runPreStage6Controls = async function(cleanSsrHtml) {
       'broker_init_replay_ops',
       'broker_admit_capability_pin',
       'broker_validate_slot_table',
+      'broker_transport_abi_version',
       'broker_transport_input_ptr',
       'broker_lower_transport_request',
       'broker_check_request_budget',
@@ -1489,6 +1490,7 @@ window.__runPreStage6Controls = async function(cleanSsrHtml) {
         "broker_init_replay_ops",
         "broker_admit_capability_pin",
         "broker_validate_slot_table",
+        "broker_transport_abi_version",
         "broker_transport_input_ptr",
         "broker_lower_transport_request",
         "broker_check_request_budget",
@@ -4801,4 +4803,524 @@ window.__runP6b = async function() {{
     assert!(res["lowerBench"]["meanUs"].as_f64().unwrap() < 200.0);
     assert!(res["budgetBench"]["meanUs"].as_f64().unwrap() < 100.0);
     assert!(res["respHdrBench"]["meanUs"].as_f64().unwrap() < 150.0);
+}
+
+/// Pre-Stage 6B real headless Chromium CDP test under production strict CSP
+/// (`script-src 'self' 'wasm-unsafe-eval'`, zero inline scripts, zero `blob:`/`data:`):
+/// 1. TOCTOU / tampered lazy adapter negative control: browser SRI rejects tampered
+///    `window.__TOCTOU_TAMPERED_RAN = true` bytes before any JS executes!
+/// 2. Initial-mount failure propagation: an app whose initial frame mounts a failing
+///    lazy adapter rejects `mount()` instead of resolving with a permanently blank view.
+/// 3. Transient HTTP 503 failure + deterministic recovery on subsequent `update(scene)`:
+///    attempt 1 fails with `ADAPTER_LOAD_FAILED: HTTP 503` (0 false `digestRejections`),
+///    sets `data-wodget-adapter-state="error"`, and the next `update(scene)` retries
+///    cleanly, passes SRI on the 200 OK response, and mounts the live canvas!
+/// 4. Verifies `broker_transport_abi_version() === 1` and exact 15-byte
+///    `broker_measure_response_headers` decoding for BOTH `errCode === 1` (header count
+///    exceeded with `hasRemaining === false`) AND `errCode === 2` (header bytes exceeded).
+#[test]
+#[ignore = "requires real headless Chromium and release actor_wasm_runtime.wasm + fetch_broker_wasm.wasm"]
+fn cdp_pre_stage6b_sri_toctou_retry_and_header_budget_decoding() {
+    let runtime_dir = stage_runtime_dir();
+
+    let make_tile_bundle = |show_initially: bool| {
+        let init_flag = if show_initially { "true" } else { "false" };
+        let src = format!(
+            r##"
+app "P6bSriRetry" {{
+  layout stack;
+  record TileMapMarker {{
+    id: text; label: text; lat: number; lon: number;
+    color: text; radius: number; dimmed: bool; tier: text;
+  }}
+  record TileMapArc {{
+    id: text; from_lat: number; from_lon: number;
+    to_lat: number; to_lon: number; color: text; dashed: bool;
+  }}
+  record TileMapScene {{
+    center_lat: number; center_lon: number; zoom: number;
+    markers: list<TileMapMarker>; arcs: list<TileMapArc>;
+    selected_id: text; show_labels: bool; command: text; command_seq: number;
+  }}
+  record TileMapEvent {{
+    kind: text; marker_id: text; center_lat: number; center_lon: number; zoom: number;
+  }}
+  capability world_map view(TileMapScene) -> TileMapEvent;
+  actor main {{
+    uses world_map;
+    state show_map: bool = {init_flag};
+    state seq: number = 0;
+    state selected: text = "";
+    action toggle() {{ set show_map = !show_map; }}
+    action bump() {{ set seq = seq + 1; }}
+    action on_map(ev: TileMapEvent) {{ set selected = ev.marker_id; }}
+    view {{
+      <div>
+        <button class="toggle-map" on:click={{toggle()}}>Toggle</button>
+        <button class="bump-scene" on:click={{bump()}}>Bump</button>
+        {{#if show_map}}
+          <host class="map-host" capability="world_map" value={{TileMapScene {{
+            center_lat: 29.76,
+            center_lon: -95.36,
+            zoom: 5 + seq,
+            markers: [TileMapMarker {{ id: "m1", label: "HQ", lat: 29.76, lon: -95.36, color: "#0ea5e9", radius: 6, dimmed: false, tier: "primary" }}],
+            arcs: [],
+            selected_id: selected,
+            show_labels: true,
+            command: "",
+            command_seq: seq
+          }}}} on:event={{on_map(event)}}></host>
+        {{/if}}
+      </div>
+    }}
+  }}
+}}
+"##
+        );
+        let pol = wodget::check::Policy::from_json(
+            r#"{
+  "schema_version": 3,
+  "data": {},
+  "capabilities": {},
+  "records": {
+    "TileMapMarker": {
+      "id": "text", "label": "text", "lat": "number", "lon": "number",
+      "color": "text", "radius": "number", "dimmed": "bool", "tier": "text"
+    },
+    "TileMapArc": {
+      "id": "text", "from_lat": "number", "from_lon": "number",
+      "to_lat": "number", "to_lon": "number", "color": "text", "dashed": "bool"
+    },
+    "TileMapScene": {
+      "center_lat": "number", "center_lon": "number", "zoom": "number",
+      "markers": { "list": { "record": "TileMapMarker" } },
+      "arcs": { "list": { "record": "TileMapArc" } },
+      "selected_id": "text", "show_labels": "bool", "command": "text", "command_seq": "number"
+    },
+    "TileMapEvent": {
+      "kind": "text", "marker_id": "text",
+      "center_lat": "number", "center_lon": "number", "zoom": "number"
+    }
+  },
+  "providers": {
+    "world_map": {
+      "transport": "host",
+      "adapter": "tile_map",
+      "configuration": {
+        "tile_origin": "'self'",
+        "tile_path_template": "/tiles/{z}/{x}/{y}.png",
+        "min_zoom": 1,
+        "max_zoom": 16,
+        "attribution": "Synthetic Tiles"
+      }
+    }
+  },
+  "operations": {
+    "world_map": {
+      "kind": "view",
+      "input": { "record": "TileMapScene" },
+      "output": { "record": "TileMapEvent" },
+      "binding": "world_map"
+    }
+  },
+  "actors": { "main": { "reads": [], "uses": ["world_map"] } }
+}"#,
+        )
+        .expect("parse policy");
+        let prog = wodget::parser::parse(&src).expect("parse src");
+        let checked =
+            wodget::check::check_profile(&prog, &pol, wodget::web::profile::Profile::Uix1)
+                .expect("check src");
+        wodget::wasm::emit_bundle(
+            &checked,
+            Some(&pol),
+            &wodget::wasm::WasmEmitOptions {
+                runtime_dir: Some(runtime_dir.clone()),
+                ..wodget::wasm::WasmEmitOptions::default()
+            },
+        )
+        .expect("emit bundle")
+    };
+
+    let deferred_bundle = make_tile_bundle(false);
+    let eager_bundle = make_tile_bundle(true);
+    let valid_tile_js = deferred_bundle
+        .extra_text_files
+        .get("adapters/tile-map.mjs")
+        .expect("adapters/tile-map.mjs")
+        .as_bytes()
+        .to_vec();
+    let tampered_tile_js =
+        b"globalThis.__TOCTOU_TAMPERED_RAN = true;\nexport function mountAdapter() { return { update() {}, dispose() {} }; }\nconst __wReg = globalThis[Symbol.for('wodget.lazyAdapterRegister.v1')]; if (typeof __wReg === 'function') __wReg('tile_map', { mountAdapter });\n".to_vec();
+
+    let mut static_routes = BTreeMap::new();
+    add_bundle_routes(&mut static_routes, &deferred_bundle);
+    // Add eager bundle manifest & actor slice under /eager/
+    static_routes.insert(
+        "/eager/manifest.json".to_owned(),
+        (
+            "application/json; charset=utf-8".to_owned(),
+            eager_bundle.manifest_json.as_bytes().to_vec(),
+        ),
+    );
+    for (name, bytes) in &eager_bundle.binary_files {
+        static_routes.insert(
+            format!("/eager/{name}"),
+            (
+                if name.ends_with(".wasm") {
+                    "application/wasm"
+                } else {
+                    "application/octet-stream"
+                }
+                .to_owned(),
+                bytes.clone(),
+            ),
+        );
+    }
+
+    let strict_csp = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self'; img-src 'self'; font-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'";
+    let strict_html = format!(
+        r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="{strict_csp}">
+<title>Pre-Stage 6B Strict CSP SRI & Retry</title>
+</head>
+<body>
+<div id="app-toctou"></div>
+<div id="app-eager"></div>
+<div id="app-flaky"></div>
+<script type="module" src="/p6b-strict-harness.mjs"></script>
+</body>
+</html>"#
+    );
+    let harness_mjs = r#"import { mount } from '/dom-shell.mjs';
+
+window.__runP6bStrict = async function() {
+  const baseManifest = await (await fetch('/manifest.json')).json();
+
+  // 1. TOCTOU / tampered bytes under strict CSP: SRI blocks tampered module BEFORE execution!
+  const toctouManifest = JSON.parse(JSON.stringify(baseManifest));
+  toctouManifest.runtime.adapters.tile_map.module = './toctou/adapters/tile-map.mjs';
+  toctouManifest.artifacts['toctou/adapters/tile-map.mjs'] = toctouManifest.artifacts['adapters/tile-map.mjs'];
+  const elToctou = document.getElementById('app-toctou');
+  const hToctou = await mount(elToctou, { manifest: toctouManifest, assetBase: '/' });
+  elToctou.querySelector('.toggle-map').click();
+  let toctouState = null;
+  for (let i = 0; i < 60; i++) {
+    await new Promise((r) => setTimeout(r, 15));
+    const hostEl = elToctou.querySelector('.map-host');
+    const st = hToctou.getStats();
+    if (st.adapterLoadFailures >= 1 && hostEl && hostEl.dataset.wodgetAdapterState === 'error') {
+      toctouState = {
+        tamperedExecuted: globalThis.__TOCTOU_TAMPERED_RAN === true,
+        digestRejections: st.digestRejections,
+        adapterLoadFailures: st.adapterLoadFailures,
+        lazyAdaptersLoaded: st.lazyAdaptersLoaded,
+        domState: hostEl.dataset.wodgetAdapterState,
+        domError: hostEl.dataset.wodgetAdapterError || '',
+        hasDigestErr: st.lastErrors.some((e) => String(e.message).includes('ADAPTER_DIGEST_MISMATCH')),
+      };
+      break;
+    }
+  }
+  hToctou.unmount();
+
+  // 2. Initial-mount permanent failure propagation: mount() itself MUST reject!
+  const eagerBase = await (await fetch('/eager/manifest.json')).json();
+  const eagerTamper = JSON.parse(JSON.stringify(eagerBase));
+  eagerTamper.runtime.adapters.tile_map.module = './toctou/adapters/tile-map.mjs';
+  eagerTamper.artifacts['toctou/adapters/tile-map.mjs'] = eagerTamper.artifacts['adapters/tile-map.mjs'];
+  const elEager = document.getElementById('app-eager');
+  let eagerMountErr = null;
+  try {
+    await mount(elEager, { manifest: eagerTamper, assetBase: '/eager/' });
+  } catch (err) {
+    eagerMountErr = String(err && err.message || err);
+  }
+
+  // 3. Transient HTTP 503 failure -> deterministic retry recovery on subsequent update(scene)!
+  const flakyManifest = JSON.parse(JSON.stringify(baseManifest));
+  flakyManifest.runtime.adapters.tile_map.module = './flaky/adapters/tile-map.mjs';
+  flakyManifest.artifacts['flaky/adapters/tile-map.mjs'] = flakyManifest.artifacts['adapters/tile-map.mjs'];
+  const elFlaky = document.getElementById('app-flaky');
+  const hFlaky = await mount(elFlaky, { manifest: flakyManifest, assetBase: '/' });
+  elFlaky.querySelector('.toggle-map').click();
+  let afterTransientErr = null;
+  for (let i = 0; i < 60; i++) {
+    await new Promise((r) => setTimeout(r, 15));
+    const hostEl = elFlaky.querySelector('.map-host');
+    const st = hFlaky.getStats();
+    if (st.adapterLoadFailures >= 1 && hostEl && hostEl.dataset.wodgetAdapterState === 'error') {
+      afterTransientErr = {
+        domState: hostEl.dataset.wodgetAdapterState,
+        domError: hostEl.dataset.wodgetAdapterError || '',
+        adapterLoadFailures: st.adapterLoadFailures,
+        digestRejections: st.digestRejections,
+        lazyAdaptersLoaded: st.lazyAdaptersLoaded,
+        canvasCount: hostEl.querySelectorAll('canvas').length,
+      };
+      break;
+    }
+  }
+  // Trigger update(scene) -> retries with #wodget-retry=1 -> server returns 200 OK -> SRI passes -> canvas mounts!
+  elFlaky.querySelector('.bump-scene').click();
+  let afterRetryRecovery = null;
+  for (let i = 0; i < 80; i++) {
+    await new Promise((r) => setTimeout(r, 15));
+    const hostEl = elFlaky.querySelector('.map-host');
+    const st = hFlaky.getStats();
+    if (st.lazyAdaptersLoaded >= 1 && hostEl && hostEl.dataset.wodgetAdapterState === 'ready' && hostEl.querySelectorAll('canvas').length > 0) {
+      afterRetryRecovery = {
+        domState: hostEl.dataset.wodgetAdapterState,
+        domError: hostEl.dataset.wodgetAdapterError || null,
+        lazyAdaptersLoaded: st.lazyAdaptersLoaded,
+        digestRejections: st.digestRejections,
+        canvasCount: hostEl.querySelectorAll('canvas').length,
+      };
+      break;
+    }
+  }
+  hFlaky.unmount();
+
+  // 4. Broker transport ABI v1 & 15-byte response-header budget error decoding (count vs bytes)!
+  const brokerBytes = new Uint8Array(await (await fetch('/fetch_broker_wasm.wasm')).arrayBuffer());
+  const brokerMod = await WebAssembly.compile(brokerBytes);
+  const brokerInst = await WebAssembly.instantiate(brokerMod, {
+    wasi_snapshot_preview1: {
+      environ_get: () => 0, environ_sizes_get: () => 0,
+      fd_write: () => 0, fd_close: () => 0, fd_seek: () => 0, proc_exit: () => {},
+    },
+  });
+  const bex = brokerInst.exports;
+  const transportAbi = bex.broker_transport_abi_version() >>> 0;
+  const enc = new TextEncoder();
+  class BW {
+    constructor(cap = 256) { this.b = new Uint8Array(cap); this.n = 0; }
+    g(x) { if (this.n + x <= this.b.length) return; let c = this.b.length; while (c < this.n + x) c *= 2; const nb = new Uint8Array(c); nb.set(this.b.subarray(0, this.n)); this.b = nb; }
+    u8(v) { this.g(1); this.b[this.n++] = v & 255; }
+    u32(v) { this.g(4); new DataView(this.b.buffer).setUint32(this.n, v >>> 0, true); this.n += 4; }
+    str(s) { const a = enc.encode(String(s)); this.u32(a.length); this.g(a.length); this.b.set(a, this.n); this.n += a.length; }
+    out() { return this.b.subarray(0, this.n); }
+  }
+  const measureHdrs = (hasByteLimit, maxBytes, maxHeaders, pairs) => {
+    const w = new BW(256);
+    w.u8(0); w.u8(hasByteLimit ? 1 : 0); w.u32(maxBytes >>> 0); w.u32(maxHeaders >>> 0); w.u32(pairs.length);
+    for (const [k, v] of pairs) { w.str(k); w.str(v); }
+    const payload = w.out();
+    const ptr = bex.broker_transport_input_ptr(payload.length) >>> 0;
+    new Uint8Array(bex.memory.buffer, ptr, payload.length).set(payload);
+    const rc = bex.broker_measure_response_headers(payload.length >>> 0);
+    const op = bex.broker_output_ptr() >>> 0;
+    const ol = bex.broker_output_len() >>> 0;
+    const out = new Uint8Array(ol);
+    out.set(new Uint8Array(bex.memory.buffer, op, ol));
+    const dv = new DataView(out.buffer);
+    const ok = out[0] === 1;
+    const headerCount = dv.getUint32(1, true);
+    const headerBytes = dv.getUint32(5, true);
+    const hasRemaining = out[9] === 1;
+    const rawRemaining = dv.getUint32(10, true);
+    const errCode = out[14];
+    return { rc, ol, ok, headerCount, headerBytes, hasRemaining, rawRemaining, errCode };
+  };
+  const hdrCountExceeded = measureHdrs(false, 0, 2, [['x-a', '1'], ['x-b', '2'], ['x-c', '3']]);
+  const hdrBytesExceeded = measureHdrs(true, 8, 16, [['x-big', '1234567890']]);
+
+  return {
+    toctouState,
+    eagerMountErr,
+    afterTransientErr,
+    afterRetryRecovery,
+    transportAbi,
+    hdrCountExceeded,
+    hdrBytesExceeded,
+  };
+};
+"#;
+    static_routes.insert(
+        "/strict.html".to_owned(),
+        (
+            "text/html; charset=utf-8".to_owned(),
+            strict_html.as_bytes().to_vec(),
+        ),
+    );
+    static_routes.insert(
+        "/p6b-strict-harness.mjs".to_owned(),
+        (
+            "application/javascript; charset=utf-8".to_owned(),
+            harness_mjs.as_bytes().to_vec(),
+        ),
+    );
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind strict p6b server");
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = stop.clone();
+    let flaky_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let flaky_hits_bg = flaky_hits.clone();
+    let toctou_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let toctou_hits_bg = toctou_hits.clone();
+    let routes_arc = Arc::new(static_routes);
+    let valid_arc = Arc::new(valid_tile_js);
+    let tampered_arc = Arc::new(tampered_tile_js);
+    let csp_owned = strict_csp.to_owned();
+
+    let srv_handle = thread::spawn(move || {
+        while !stop_bg.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let routes_c = routes_arc.clone();
+                    let valid_c = valid_arc.clone();
+                    let tampered_c = tampered_arc.clone();
+                    let flaky_c = flaky_hits_bg.clone();
+                    let toctou_c = toctou_hits_bg.clone();
+                    let csp_c = csp_owned.clone();
+                    thread::spawn(move || {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                        let mut buf = [0u8; 4096];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("/")
+                            .split('?')
+                            .next()
+                            .unwrap_or("/");
+                        if path == "/toctou/adapters/tile-map.mjs"
+                            || path == "/eager/toctou/adapters/tile-map.mjs"
+                        {
+                            toctou_c.fetch_add(1, Ordering::SeqCst);
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/javascript; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                                tampered_c.len()
+                            );
+                            let _ = stream.write_all(hdr.as_bytes());
+                            let _ = stream.write_all(&tampered_c);
+                            let _ = stream.flush();
+                            return;
+                        }
+                        if path == "/flaky/adapters/tile-map.mjs" {
+                            let hit = flaky_c.fetch_add(1, Ordering::SeqCst);
+                            if hit == 0 {
+                                let _ = stream.write_all(
+                                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\nContent-Length: 11\r\nCache-Control: no-store\r\nConnection: close\r\n\r\nunavailable",
+                                );
+                            } else {
+                                let hdr = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/javascript; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                                    valid_c.len()
+                                );
+                                let _ = stream.write_all(hdr.as_bytes());
+                                let _ = stream.write_all(&valid_c);
+                            }
+                            let _ = stream.flush();
+                            return;
+                        }
+                        if let Some((ct, body)) = routes_c.get(path) {
+                            let extra_csp = if path.ends_with(".html") {
+                                format!("Content-Security-Policy: {csp_c}\r\n")
+                            } else {
+                                String::new()
+                            };
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\n{extra_csp}Content-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = stream.write_all(hdr.as_bytes());
+                            let _ = stream.write_all(body);
+                        } else {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                        }
+                        let _ = stream.flush();
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let base_url = format!("http://127.0.0.1:{}", addr.port());
+    let mut browser = BrowserSession::launch();
+    browser.navigate(&format!("{base_url}/strict.html"));
+    let res = browser
+        .cdp
+        .eval_promise("window.__runP6bStrict()")
+        .expect("eval strict CSP Pre-Stage 6B test");
+    stop.store(true, Ordering::Relaxed);
+    let _ = srv_handle.join();
+
+    println!(
+        "Pre-Stage 6B Strict CSP SRI/Retry/HeaderBudget CDP result:\n{}",
+        serde_json::to_string_pretty(&res).unwrap()
+    );
+
+    // 1. TOCTOU negative control under strict CSP
+    assert_eq!(
+        res["toctouState"]["tamperedExecuted"],
+        json!(false),
+        "tampered adapter script MUST NOT execute under SRI: {res}"
+    );
+    assert_eq!(res["toctouState"]["hasDigestErr"], json!(true), "{res}");
+    assert_eq!(res["toctouState"]["domState"], json!("error"), "{res}");
+    assert!(res["toctouState"]["digestRejections"].as_u64().unwrap() >= 1);
+    assert_eq!(res["toctouState"]["lazyAdaptersLoaded"], json!(0));
+    assert!(toctou_hits.load(Ordering::SeqCst) >= 2);
+
+    // 2. Initial mount failure propagation (must reject mount() instead of resolving blank)
+    let eager_err = res["eagerMountErr"]
+        .as_str()
+        .expect("eager mount must reject");
+    assert!(
+        eager_err.contains("ADAPTER_DIGEST_MISMATCH"),
+        "expected ADAPTER_DIGEST_MISMATCH from failing initial mount, got: {eager_err}"
+    );
+
+    // 3. Transient HTTP 503 -> error state -> deterministic retry recovery on update(scene)
+    assert_eq!(
+        res["afterTransientErr"]["domState"],
+        json!("error"),
+        "{res}"
+    );
+    assert!(
+        res["afterTransientErr"]["domError"]
+            .as_str()
+            .unwrap_or("")
+            .contains("ADAPTER_LOAD_FAILED: HTTP 503"),
+        "expected HTTP 503 ADAPTER_LOAD_FAILED on transient failure: {res}"
+    );
+    assert_eq!(res["afterTransientErr"]["digestRejections"], json!(0));
+    assert_eq!(res["afterTransientErr"]["lazyAdaptersLoaded"], json!(0));
+    assert_eq!(
+        res["afterRetryRecovery"]["domState"],
+        json!("ready"),
+        "{res}"
+    );
+    assert_eq!(res["afterRetryRecovery"]["lazyAdaptersLoaded"], json!(1));
+    assert_eq!(res["afterRetryRecovery"]["digestRejections"], json!(0));
+    assert_eq!(res["afterRetryRecovery"]["canvasCount"], json!(1));
+    assert_eq!(flaky_hits.load(Ordering::SeqCst), 2);
+
+    // 4. Broker transport ABI v1 & 15-byte response-header budget error decoding
+    assert_eq!(res["transportAbi"], json!(1));
+    assert_eq!(res["hdrCountExceeded"]["ol"], json!(15));
+    assert_eq!(res["hdrCountExceeded"]["ok"], json!(false));
+    assert_eq!(res["hdrCountExceeded"]["hasRemaining"], json!(false));
+    assert_eq!(res["hdrCountExceeded"]["errCode"], json!(1));
+    assert_eq!(res["hdrBytesExceeded"]["ol"], json!(15));
+    assert_eq!(res["hdrBytesExceeded"]["ok"], json!(false));
+    assert_eq!(res["hdrBytesExceeded"]["errCode"], json!(2));
 }
