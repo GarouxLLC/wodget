@@ -5155,7 +5155,25 @@ pub(super) const MOUNT_APPLY_FRAME_OPEN: &str = r#"      stats.blockedAttacks +=
             stats.blockedAttacks += 1;
             recordError('denied', 'cross-actor SetText denied');
           } else {
-            n.nodeValue = t;
+            const liveParent = n.parentElement && typeof n.parentElement.closest === 'function'
+              ? n.parentElement.closest('[aria-live]')
+              : null;
+            const liveMode = liveParent ? String(liveParent.getAttribute('aria-live') || '').toLowerCase() : '';
+            const isLiveRegion = liveMode === 'polite' || liveMode === 'assertive';
+            if (isLiveRegion && (strictHydrationHold || isHydrationGateBlocked())) {
+              const applyLiveText = () => {
+                if (canMutatePatchNode(n, expectedActorIdx)) {
+                  n.nodeValue = t;
+                }
+              };
+              if (strictHydrationHold) {
+                queueStrictEvent({ kind: 'dom_activation', run: applyLiveText });
+              } else {
+                pendingDomActivations.push({ actorIdx: expectedActorIdx, run: applyLiveText });
+              }
+            } else {
+              n.nodeValue = t;
+            }
           }
         }
       } else if (op === 4) {
@@ -5424,7 +5442,20 @@ pub(super) const MOUNT_APPLY_BEFORE_BIND_OPS: &str = r#"          else el.remove
               return;
             }
             if (el.open !== open) {
-              try { open ? (modal ? el.showModal() : el.show()) : el.close(); } catch {}
+              if (open) {
+                if (modal && document.activeElement && document.activeElement !== document.body && !el.contains(document.activeElement)) {
+                  el._returnFocus = document.activeElement;
+                }
+                try { modal ? el.showModal() : el.show(); } catch {}
+              } else {
+                const hadFocus = el.contains(document.activeElement);
+                const returnTarget = el._returnFocus || null;
+                el._returnFocus = null;
+                try { el.close(); } catch {}
+                if (hadFocus && returnTarget && returnTarget.isConnected && typeof returnTarget.focus === 'function' && canMutateActorNode(returnTarget, expectedActorIdx)) {
+                  try { returnTarget.focus({ preventScroll: true }); } catch {}
+                }
+              }
             }
           };
           if (strictHydrationHold) {

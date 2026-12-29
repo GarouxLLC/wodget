@@ -5,8 +5,10 @@ let dialogSyncing=false,modalHostRetryQueued=false;
 function retryModalHostEvents(){if(modalHostRetryQueued)return;modalHostRetryQueued=true;queueMicrotask(()=>{modalHostRetryQueued=false;for(const a of actors.values())retryHostEvents(a);});}
 function closeDialog(r){
  const wasSyncing=dialogSyncing;dialogSyncing=true;
+ const hadFocus=r.el.contains(document.activeElement),ret=r.returnFocus;r.returnFocus=null;
  try{if(r.el.open)r.el.close();}
  finally{const i=modalStack.indexOf(r);if(i>=0){modalStack.splice(i,1);retryModalHostEvents();}dialogSyncing=wasSyncing;}
+ if(hadFocus&&ret&&ret.isConnected&&typeof ret.focus==='function'){try{ret.focus({preventScroll:true});}catch{}}
 }
 function dialogWanted(r){
  if(!r.live||!r.lifetime.live||!r.el.isConnected||!r.dialog.desired)return false;
@@ -17,7 +19,7 @@ function syncDialogs(){
  const wasSyncing=dialogSyncing;dialogSyncing=true;
  try{
    for(const r of [...modalStack].reverse())if(!dialogWanted(r))closeDialog(r);
-   for(const r of dialogs)if(dialogWanted(r)&&!r.el.open){r.el.showModal();modalStack.push(r);retryModalHostEvents();}
+   for(const r of dialogs)if(dialogWanted(r)&&!r.el.open){if(document.activeElement&&document.activeElement!==document.body&&!r.el.contains(document.activeElement))r.returnFocus=document.activeElement;r.el.showModal();modalStack.push(r);retryModalHostEvents();}
  }finally{dialogSyncing=wasSyncing;}
 }
 function installDialog(r,listen,deliver){

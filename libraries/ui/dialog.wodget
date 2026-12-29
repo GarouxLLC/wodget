@@ -1,0 +1,184 @@
+module {
+  export component Dialog {
+    prop open: bool;
+    prop title: text;
+    prop close_label: text = "Close dialog";
+    prop return_to: option<element_ref<focusable>> = null;
+    event dismissed: text;
+    event focus_requested ? : element_ref<focusable>;
+    slot body;
+    slot footer;
+    ref heading: element_ref<element>;
+    scoped style {
+      dialog.ui-dialog {
+        border: 1px solid #4a554a;
+        border-radius: 10px;
+        padding-inline: 20px;
+        padding-block: 18px;
+        max-inline-size: min(560px, calc(100vw - 24px));
+        max-block-size: 85vh;
+        background: #ffffff;
+        color: #1a1f1a;
+      }
+      dialog.ui-dialog::backdrop {
+        background: rgba(0, 0, 0, 0.45);
+      }
+      .ui-dialog-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        margin-block-end: 12px;
+      }
+      .ui-dialog-title {
+        margin: 0;
+        font-size: 18px;
+        font-weight: 600;
+      }
+      .ui-dialog-close {
+        min-inline-size: 32px;
+        min-block-size: 32px;
+        padding-inline: 10px;
+        padding-block: 6px;
+        border: 1px solid #4a554a;
+        border-radius: 6px;
+        background: #ffffff;
+        color: #1a1f1a;
+        cursor: pointer;
+      }
+      .ui-dialog-close:focus-visible {
+        outline: 3px solid #0f5f54;
+        outline-offset: 2px;
+      }
+    }
+    action request_close(reason: text) {
+      emit dismissed(reason);
+      match (return_to) {
+        Some(target) => {
+          emit focus_requested(target);
+        }
+        None => {}
+      }
+    }
+    view {
+      <dialog
+        class="ui-dialog"
+        open={open}
+        aria-modal="true"
+        aria-label={title}
+        aria-labelledby={[heading]}
+        closedby="any"
+        on:cancel={request_close(event.reason)}
+      >
+        <div class="ui-dialog-header">
+          <h2 class="ui-dialog-title" ref={heading}>{title}</h2>
+          <button
+            type="button"
+            class="ui-dialog-close"
+            aria-label={close_label}
+            on:click={request_close("close")}
+          >Close</button>
+        </div>
+        <div class="ui-dialog-body">
+          <slot name="body"></slot>
+        </div>
+        <div class="ui-dialog-footer">
+          <slot name="footer"></slot>
+        </div>
+      </dialog>
+    }
+  }
+  export component Drawer {
+    prop open: bool;
+    prop title: text;
+    prop close_label: text = "Close drawer";
+    prop return_to: option<element_ref<focusable>> = null;
+    event dismissed: text;
+    event focus_requested ? : element_ref<focusable>;
+    slot body;
+    slot footer;
+    ref heading: element_ref<element>;
+    scoped style {
+      dialog.ui-drawer {
+        margin: 0;
+        margin-inline-start: auto;
+        block-size: 100vh;
+        max-block-size: 100vh;
+        inline-size: min(420px, 100vw);
+        max-inline-size: 100vw;
+        border: 0;
+        border-inline-start: 1px solid #4a554a;
+        padding-inline: 20px;
+        padding-block: 18px;
+        background: #ffffff;
+        color: #1a1f1a;
+      }
+      dialog.ui-drawer::backdrop {
+        background: rgba(0, 0, 0, 0.45);
+      }
+      .ui-drawer-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        margin-block-end: 12px;
+      }
+      .ui-drawer-title {
+        margin: 0;
+        font-size: 18px;
+        font-weight: 600;
+      }
+      .ui-drawer-close {
+        min-inline-size: 32px;
+        min-block-size: 32px;
+        padding-inline: 10px;
+        padding-block: 6px;
+        border: 1px solid #4a554a;
+        border-radius: 6px;
+        background: #ffffff;
+        color: #1a1f1a;
+        cursor: pointer;
+      }
+      .ui-drawer-close:focus-visible {
+        outline: 3px solid #0f5f54;
+        outline-offset: 2px;
+      }
+    }
+    action request_close(reason: text) {
+      emit dismissed(reason);
+      match (return_to) {
+        Some(target) => {
+          emit focus_requested(target);
+        }
+        None => {}
+      }
+    }
+    view {
+      <dialog
+        class="ui-drawer"
+        open={open}
+        aria-modal="true"
+        aria-label={title}
+        aria-labelledby={[heading]}
+        closedby="any"
+        on:cancel={request_close(event.reason)}
+      >
+        <div class="ui-drawer-header">
+          <h2 class="ui-drawer-title" ref={heading}>{title}</h2>
+          <button
+            type="button"
+            class="ui-drawer-close"
+            aria-label={close_label}
+            on:click={request_close("close")}
+          >Close</button>
+        </div>
+        <div class="ui-drawer-body">
+          <slot name="body"></slot>
+        </div>
+        <div class="ui-drawer-footer">
+          <slot name="footer"></slot>
+        </div>
+      </dialog>
+    }
+  }
+}
