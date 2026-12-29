@@ -45,6 +45,14 @@ fn run_with_args(
     {
         return Err(wodget::removed::error_text("the `--flow-enforcement` option").into());
     }
+    if let Some(command) = args.first().map(String::as_str) {
+        if command == "lsp" {
+            return wodget::lsp::run_cli(&args[1..]);
+        }
+        if command == "mcp" {
+            return wodget::mcp::run_cli(&args[1..]);
+        }
+    }
     let contract_flags: Vec<_> = args
         .iter()
         .filter(|a| a.starts_with("--flow-contract="))
@@ -683,7 +691,7 @@ fn run_with_args(
                 coverage_summary.flow_paths
             );
         }
-        _ => return Err("Usage: wodget [--root DIRECTORY] [--limit=NAME=VALUE] [--target-profile=web-legacy|web-uix-1] [--target=web|wasm] [--embed] [--enable-ssr] [--minify-js|--no-minify-js] [--per-actor-isolation|--no-per-actor-isolation] [--runtime-dir=DIR] [--value-profile=bounded|complete] [--provider-package=FILE --provider-approval=FILE] [--provider-plan=FILE] [--flow-contract=FILE] [--require-flow-contract] [--application-base=/apps/name/] fmt [--check|--write] FILE... | check SOURCE POLICY | migrate-labels [--check|--write] FILE... | ir SOURCE POLICY | ast SOURCE | schema-policy SOURCE | providers-compile --experimental SOURCE POLICY PACKAGE APPROVAL BUILD MATERIAL_ROOT OUT | providers-check SOURCE POLICY PACKAGE APPROVAL OUT | providers-report REQUIREMENTS APPROVAL | compile SOURCE POLICY OUT | compile-wasm SOURCE POLICY OUT | compile-wasm-embed SOURCE POLICY OUT | compile-web-static SOURCE POLICY ADAPTER_OR_DASH OUT | serve OUT PORT | limits | registry-check | format-data OUT [ZONE...]".into()),
+        _ => return Err("Usage: wodget [--root DIRECTORY] [--limit=NAME=VALUE] [--target-profile=web-legacy|web-uix-1] [--target=web|wasm] [--embed] [--enable-ssr] [--minify-js|--no-minify-js] [--per-actor-isolation|--no-per-actor-isolation] [--runtime-dir=DIR] [--value-profile=bounded|complete] [--provider-package=FILE --provider-approval=FILE] [--provider-plan=FILE] [--flow-contract=FILE] [--require-flow-contract] [--application-base=/apps/name/] fmt [--check|--write] FILE... | check SOURCE POLICY | migrate-labels [--check|--write] FILE... | ir SOURCE POLICY | ast SOURCE | schema-policy SOURCE | providers-compile --experimental SOURCE POLICY PACKAGE APPROVAL BUILD MATERIAL_ROOT OUT | providers-check SOURCE POLICY PACKAGE APPROVAL OUT | providers-report REQUIREMENTS APPROVAL | compile SOURCE POLICY OUT | compile-wasm SOURCE POLICY OUT | compile-wasm-embed SOURCE POLICY OUT | compile-web-static SOURCE POLICY ADAPTER_OR_DASH OUT | serve OUT PORT | lsp [--workspace DIR] | mcp --workspace DIR [--policy FILE] [--flow-contract FILE] [--readonly] [--enable-browser-preview] | limits | registry-check | format-data OUT [ZONE...]".into()),
     }
     Ok(())
 }

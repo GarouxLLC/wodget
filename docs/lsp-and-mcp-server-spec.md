@@ -1,6 +1,6 @@
 # Wodget Language Server (`wodget lsp`) and Agent MCP Server (`wodget mcp`) Specification
 
-**Status:** Proposed specification (open-source Wodget developer and AI-agent tooling).  
+**Status:** Implemented (C1 engineering tooling; open-source Wodget developer and AI-agent tooling).  
 **Implementation language:** 100% Rust (zero Node, TypeScript, or Python build/test/runtime dependencies, consistent with `AGENTS.md`).  
 **Verification scope:** C1 engineering specification. Deterministic compiler/analysis queries are strictly separated from optional browser/IO effects.
 

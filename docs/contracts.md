@@ -1512,6 +1512,47 @@ only; no whole-compiler, whole-browser, or noninterference claim follows):
     `EffectIntent::Timer`); it is **C1 test evidence only**, not a
     whole-runtime or whole-browser proof.
 
+## IDE, Language Server (`wodget lsp`), and Agent MCP Server (`wodget mcp`) Boundary
+
+- **Shared pure-Rust incremental analysis core (`src/ide/`, `crates/wodget-ide/`):**
+  - `wodget::ide` (re-exported by standalone IO-free crate `crates/wodget-ide/`)
+    operates exclusively on in-memory `WorkspaceSnapshot` values with SHA-256
+    content-keyed memoization, multi-error parser/checker/linker recovery
+    (`parser::parse_unit_recovering`, `check::check_profile_recovering`,
+    `modules::link_recovering`), UTF-8/UTF-16 source mapping, deterministic
+    quick-fixes, `wodget-dom-vocab` introspection, policy/capability schema
+    reporting, flow-contract endpoint/witness queries, deterministic
+    in-memory `compile_summary`, and compiler-generated documentation resources.
+  - Batch CLI fail-fast semantics (`parser::parse`, `check::check_profile`,
+    `modules::link`) remain unchanged.
+  - Resource bounds: portable relative paths rejecting `..`, absolute paths,
+    and NUL bytes; overlay total capped at `4 MiB`; workspace file count capped
+    at `1,024`; parser recovery capped at `256` diagnostics per file.
+- **Stdio LSP (`wodget lsp`) and Agent MCP (`wodget mcp`) frontends (`src/lsp/`, `src/mcp/`, `src/main.rs`):**
+  - Core `wodget lsp` and `wodget mcp` are 100% pure Rust (`unsafe_code = "forbid"`),
+    strictly local and offline with zero network sockets and zero credential
+    access.
+  - All filesystem reads and writes are canonicalized and verified per path
+    segment (rejecting symlinks, Windows reparse points, and `..` escapes) to
+    remain strictly inside `--workspace`. Atomic writes use sibling temp files
+    with `sync_all`, unchanged verification, and rename.
+  - `--readonly` disables write modes for `apply_quick_fix`, `format_source`,
+    and `rename_symbol` while preserving read/dry-run queries.
+  - Stdio JSON-RPC framing validates `<= 8 MiB` frame limits before allocation
+    and isolates internal panics at the request boundary (`-32603`) without
+    corrupting session state.
+- **Opt-in synthetic browser preview (`src/mcp/browser_preview.rs`, `--enable-browser-preview`):**
+  - `verify_synthetic_preview` is hidden from `tools/list` and rejected on call
+    unless `wodget mcp` is explicitly launched with `--enable-browser-preview`.
+  - Compiles in-memory, serves only ephemeral loopback (`127.0.0.1:0`) assets
+    and local synthetic fixture responses with strict `self`-only CSP, blocks
+    all non-loopback requests via Chromium host resolver rules and CDP
+    `Fetch.enable` interception (`BlockedByClient`), and enforces bounded
+    timeouts with RAII browser/profile teardown.
+  - All IDE/LSP/MCP/browser-preview guarantees are **C1 test evidence only**;
+    no formal proofs or whole-browser security claims apply.
+
+
 
 
 
