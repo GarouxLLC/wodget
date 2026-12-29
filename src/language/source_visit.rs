@@ -27,6 +27,16 @@ pub(crate) fn program(program: &mut Program, visit: &mut impl Visitor) {
     for font in &mut program.fonts {
         visit.span(&mut font.span);
     }
+    for token_block in &mut program.tokens {
+        visit.span(&mut token_block.span);
+        for tok in token_block
+            .light
+            .iter_mut()
+            .chain(token_block.dark.iter_mut())
+        {
+            visit.span(&mut tok.span);
+        }
+    }
     for style in &mut program.styles {
         visit.span(&mut style.span);
         visit.span(&mut style.selector_span);
@@ -34,6 +44,7 @@ pub(crate) fn program(program: &mut Program, visit: &mut impl Visitor) {
             .property_spans
             .iter_mut()
             .chain(&mut style.media_spans)
+            .chain(&mut style.container_spans)
         {
             visit.span(span);
         }
@@ -173,6 +184,18 @@ pub(crate) fn actor_spans(actor: &mut Actor, visit: &mut impl Visitor) {
         }
     }
     actions(&mut actor.actions, visit);
+    for style in &mut actor.styles {
+        visit.span(&mut style.span);
+        visit.span(&mut style.selector_span);
+        for span in style
+            .property_spans
+            .iter_mut()
+            .chain(&mut style.media_spans)
+            .chain(&mut style.container_spans)
+        {
+            visit.span(span);
+        }
+    }
     nodes(&mut actor.view, visit);
     for surface in &mut actor.surfaces {
         visit.span(&mut surface.span);
@@ -410,5 +433,17 @@ pub(crate) fn component_spans(component: &mut Component, visit: &mut impl Visito
         expression(default, visit);
     }
     actions(&mut component.actions, visit);
+    for style in &mut component.styles {
+        visit.span(&mut style.span);
+        visit.span(&mut style.selector_span);
+        for span in style
+            .property_spans
+            .iter_mut()
+            .chain(&mut style.media_spans)
+            .chain(&mut style.container_spans)
+        {
+            visit.span(span);
+        }
+    }
     nodes(&mut component.view, visit);
 }

@@ -130,6 +130,8 @@ pub struct Program {
     pub layout: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub layout_nodes: Vec<LayoutNode>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tokens: Vec<TokenBlock>,
     pub styles: Vec<Style>,
     pub data: Vec<DataCompartment>,
     pub capabilities: Vec<Capability>,
@@ -200,6 +202,8 @@ pub struct Component {
     pub props: Vec<Parameter>,
     pub events: Vec<Parameter>,
     pub slots: Vec<Slot>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub styles: Vec<Style>,
     pub view: Vec<Node>,
 }
 #[derive(Clone, Debug, Serialize)]
@@ -373,6 +377,45 @@ pub struct QueryDefinition {
     pub hole: String,
     pub span: Span,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct RgbColor {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct DesignToken {
+    pub span: Span,
+    pub name: String,
+    pub value: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color: Option<RgbColor>,
+}
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct TokenBlock {
+    pub span: Span,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub light: Vec<DesignToken>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub dark: Vec<DesignToken>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StyleScope {
+    /// Scoped to elements bearing `data-w-s="<token>"`.
+    Token(String),
+    /// Per-actor visual containment rule (`contain: layout style paint;`).
+    Containment {
+        slots: Vec<String>,
+        compartment: Option<String>,
+    },
+    /// Scoped to an `isolated_style` actor's layout slots or compartment root.
+    ActorIsolated {
+        slots: Vec<String>,
+        compartment: Option<String>,
+        token: Option<String>,
+    },
+}
 #[derive(Clone, Debug, Serialize)]
 pub struct Style {
     pub span: Span,
@@ -381,11 +424,19 @@ pub struct Style {
     pub media_spans: Vec<Span>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub media: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub container_spans: Vec<Span>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub container: Vec<String>,
     /// A keyframe step belongs to this closed, author-defined animation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub keyframes: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parameter: Option<StyleParameter>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope: Option<StyleScope>,
+    #[serde(skip)]
+    pub scope_token_requested: bool,
     pub selector: String,
     pub properties: Vec<(String, String)>,
 }
@@ -461,6 +512,10 @@ pub struct Actor {
     pub derived: Vec<Derived>,
     pub actions: Vec<Action>,
     pub resources: Vec<Resource>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub styles: Vec<Style>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub isolated_style: bool,
     pub view: Vec<Node>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub headless: bool,

@@ -413,6 +413,13 @@ pub struct Checked<'a> {
     pub(crate) flow_contract_identity: String,
 }
 
+/// Optional compile-time CSS security and WCAG 2.2 AA enforcement toggles.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CheckOptions {
+    pub strict_css: bool,
+    pub require_wcag_aa: bool,
+}
+
 /// A flow contract to check in one compilation, with the analysis bounds.
 #[derive(Clone, Copy)]
 pub struct ContractOptions<'c> {
@@ -539,6 +546,15 @@ pub fn check_profile<'a>(
     policy: &'a Policy,
     profile: crate::backends::web::profile::Profile,
 ) -> Result<Checked<'a>, Diagnostic> {
+    check_profile_with_options(program, policy, profile, CheckOptions::default())
+}
+
+pub fn check_profile_with_options<'a>(
+    program: &'a Program,
+    policy: &'a Policy,
+    profile: crate::backends::web::profile::Profile,
+    options: CheckOptions,
+) -> Result<Checked<'a>, Diagnostic> {
     check_target(
         program.clone(),
         policy,
@@ -551,6 +567,7 @@ pub fn check_profile<'a>(
         None,
         crate::web::embed::AssetDelivery::Files,
         None,
+        options,
     )
     .map_err(|error| {
         error
@@ -570,11 +587,28 @@ pub fn check_profile_with_contract<'a>(
     profile: crate::backends::web::profile::Profile,
     contract: ContractOptions<'_>,
 ) -> Result<Checked<'a>, ContractFailure> {
+    check_profile_with_contract_and_options(
+        program,
+        policy,
+        profile,
+        contract,
+        CheckOptions::default(),
+    )
+}
+
+pub fn check_profile_with_contract_and_options<'a>(
+    program: &'a Program,
+    policy: &'a Policy,
+    profile: crate::backends::web::profile::Profile,
+    contract: ContractOptions<'_>,
+    options: CheckOptions,
+) -> Result<Checked<'a>, ContractFailure> {
     check_contract_impl(
         program,
         policy,
         profile,
         contract,
+        options,
         #[cfg(feature = "release-evidence")]
         None,
     )
@@ -589,7 +623,14 @@ pub fn check_profile_with_evidence<'a>(
     contract: ContractOptions<'_>,
     capture: &crate::flow_contract::evidence::Capture,
 ) -> Result<Checked<'a>, ContractFailure> {
-    check_contract_impl(program, policy, profile, contract, Some(capture))
+    check_contract_impl(
+        program,
+        policy,
+        profile,
+        contract,
+        CheckOptions::default(),
+        Some(capture),
+    )
 }
 
 fn check_contract_impl<'a>(
@@ -597,6 +638,7 @@ fn check_contract_impl<'a>(
     policy: &'a Policy,
     profile: crate::backends::web::profile::Profile,
     contract: ContractOptions<'_>,
+    options: CheckOptions,
     #[cfg(feature = "release-evidence")] capture: Option<&crate::flow_contract::evidence::Capture>,
 ) -> Result<Checked<'a>, ContractFailure> {
     #[cfg(feature = "release-evidence")]
@@ -619,6 +661,7 @@ fn check_contract_impl<'a>(
             #[cfg(feature = "release-evidence")]
             capture,
         }),
+        options,
     );
     let result = result.map_err(|error| {
         let place = |diagnostic: Diagnostic| {
@@ -659,6 +702,7 @@ pub(crate) fn check_provider_inputs<'a>(
         Some((inputs, approval)),
         delivery,
         None,
+        CheckOptions::default(),
     )
     .map_err(|error| {
         error
@@ -692,6 +736,7 @@ pub(crate) fn check_provider_inputs_with_contract<'a>(
             #[cfg(feature = "release-evidence")]
             capture: None,
         }),
+        CheckOptions::default(),
     )
     .map_err(|error| {
         let place = |diagnostic: Diagnostic| {
@@ -719,6 +764,7 @@ fn check_target<'a>(
     )>,
     delivery: crate::web::embed::AssetDelivery,
     contract: Option<ContractRequest<'_>>,
+    options: CheckOptions,
 ) -> Result<Checked<'a>, Diagnostic> {
     // Input-site names are validated and removed in every compilation, so
     // that naming a site changes no later check and no emitted artifact.
@@ -784,6 +830,7 @@ fn check_target<'a>(
     }
     let mut folds = Folds(false);
     super::source_visit::program(&mut source, &mut folds);
+    crate::css::scoped::lower_program(&mut source)?;
     let program = &source;
     if (!program.assets.is_empty() || !program.fonts.is_empty()) && !program.native_profile {
         return Err(err("UIX_PROFILE", "bundled assets require web-uix-1"));
@@ -1240,6 +1287,9 @@ fn check_target<'a>(
     }
     super::invalidation::validate(program, policy)?;
     (target.styles)(program)?;
+    if options.strict_css {
+        crate::css::strict::validate_program(program)?;
+    }
     for store in &program.data {
         (|| -> Result<(), Diagnostic> {
             let p = policy.data.get(&store.name).ok_or_else(|| {

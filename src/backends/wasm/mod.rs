@@ -93,7 +93,11 @@ pub fn compile_wasm(
     options: &WasmEmitOptions,
 ) -> Result<WasmBundle, Diagnostic> {
     let program = parser::parse(source)?;
-    let checked = check::check_profile(&program, policy, profile)?;
+    let check_options = check::CheckOptions {
+        strict_css: options.strict_css,
+        require_wcag_aa: options.require_wcag_aa,
+    };
+    let checked = check::check_profile_with_options(&program, policy, profile, check_options)?;
     emit_bundle(&checked, Some(policy), options)
 }
 
@@ -110,14 +114,23 @@ pub fn compile_wasm_with_contract(
         diagnostic,
         report: None,
     })?;
+    let check_options = check::CheckOptions {
+        strict_css: options.strict_css,
+        require_wcag_aa: options.require_wcag_aa,
+    };
     let checked = match contract {
-        Some(opts) => check::check_profile_with_contract(&program, policy, profile, opts)?,
-        None => check::check_profile(&program, policy, profile).map_err(|diagnostic| {
-            ContractFailure {
+        Some(opts) => check::check_profile_with_contract_and_options(
+            &program,
+            policy,
+            profile,
+            opts,
+            check_options,
+        )?,
+        None => check::check_profile_with_options(&program, policy, profile, check_options)
+            .map_err(|diagnostic| ContractFailure {
                 diagnostic,
                 report: None,
-            }
-        })?,
+            })?,
     };
     emit_bundle(&checked, Some(policy), options).map_err(|diagnostic| ContractFailure {
         diagnostic,
@@ -202,6 +215,14 @@ pub fn compile_wasm_neutral_linked_with_contract(
             diagnostic: locate_linked_diagnostic(diagnostic, linked),
             report: None,
         })?;
+    if options.strict_css {
+        crate::css::strict::validate_program(&checked.checked.program).map_err(|diagnostic| {
+            ContractFailure {
+                diagnostic: locate_linked_diagnostic(diagnostic, linked),
+                report: None,
+            }
+        })?;
+    }
 
     if let Some(opts) = contract {
         let mut source_for_sites = linked.program.clone();
@@ -380,10 +401,16 @@ pub fn compile_wasm_linked(
     contract: Option<ContractOptions<'_>>,
     options: &WasmEmitOptions,
 ) -> Result<WasmBundle, ContractFailure> {
+    let check_options = check::CheckOptions {
+        strict_css: options.strict_css,
+        require_wcag_aa: options.require_wcag_aa,
+    };
     let checked = match contract {
-        Some(opts) => linked.check_profile_with_contract(policy, profile, opts)?,
+        Some(opts) => {
+            linked.check_profile_with_contract_and_options(policy, profile, opts, check_options)?
+        }
         None => linked
-            .check_profile(policy, profile)
+            .check_profile_with_options(policy, profile, check_options)
             .map_err(|diagnostic| ContractFailure {
                 diagnostic,
                 report: None,

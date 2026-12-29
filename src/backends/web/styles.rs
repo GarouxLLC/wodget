@@ -12,8 +12,11 @@ pub(crate) mod graphics;
 mod layout;
 mod presentation;
 pub(crate) mod profile;
+pub mod scoped;
 pub(crate) mod selectors;
+pub mod strict;
 mod syntax;
+pub mod tokens;
 mod typography;
 pub(crate) fn font_shorthand_family(value: &str) -> Option<&str> {
     typography::family(value)
@@ -296,9 +299,27 @@ pub(crate) fn parse_at(
 }
 
 pub fn validate(styles: &[Style]) -> Result<(), Diagnostic> {
+    validate_with_tokens(styles, &[])
+}
+
+pub fn validate_with_tokens(
+    styles: &[Style],
+    tokens: &[crate::ast::TokenBlock],
+) -> Result<(), Diagnostic> {
     use std::collections::{BTreeMap, BTreeSet};
     type Definition = (usize, Vec<String>, crate::ast::Span);
     let mut definitions: BTreeMap<String, Vec<Definition>> = BTreeMap::new();
+    for block in tokens {
+        for tok in block.light.iter().chain(block.dark.iter()) {
+            let mut refs = Vec::new();
+            syntax::value(&tok.value, 0, &mut refs).map_err(|e| e.at_span(tok.span))?;
+            definitions.entry(tok.name.clone()).or_default().push((
+                tok.value.len(),
+                refs,
+                tok.span,
+            ));
+        }
+    }
     let mut declarations = Vec::new();
     let mut animation_definitions = BTreeMap::new();
     let animations = styles
@@ -329,7 +350,10 @@ pub fn validate(styles: &[Style]) -> Result<(), Diagnostic> {
         }
         if style.keyframes.is_some() {
             animations::step(&style.selector).map_err(|e| e.at_span(style.selector_span))?;
-        } else {
+        } else if !matches!(
+            style.scope,
+            Some(crate::ast::StyleScope::Containment { .. })
+        ) {
             validate_selector(&style.selector).map_err(|e| e.at_span(style.selector_span))?;
         }
         animations::validate_rule(style, &animations)?;
@@ -345,12 +369,17 @@ pub fn validate(styles: &[Style]) -> Result<(), Diagnostic> {
                     0, 0).at_span(style.selector_span));
             }
         }
-        if style.media.len() > crate::limits::css_media_depth() {
-            return Err(error("media nesting limit").at_span(style.span));
+        if style.media.len() + style.container.len() > crate::limits::css_media_depth() {
+            return Err(error("media/container nesting limit").at_span(style.span));
         }
         for (i, condition) in style.media.iter().enumerate() {
             syntax::media(condition)
                 .map_err(|e| e.at_span(style.media_spans.get(i).copied().unwrap_or(style.span)))?;
+        }
+        for (i, condition) in style.container.iter().enumerate() {
+            syntax::container(condition).map_err(|e| {
+                e.at_span(style.container_spans.get(i).copied().unwrap_or(style.span))
+            })?;
         }
         for (i, (key, value)) in style.properties.iter().enumerate() {
             let span = style.property_spans.get(i).copied().unwrap_or(style.span);

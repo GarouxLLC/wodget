@@ -124,6 +124,76 @@ pub(super) fn media(condition: &str) -> Result<(), Diagnostic> {
     Ok(())
 }
 
+pub(super) fn container(condition: &str) -> Result<(), Diagnostic> {
+    if condition.len() > crate::limits::css_media_bytes() {
+        return Err(error("container condition too long"));
+    }
+    let trimmed = condition.trim();
+    if trimmed.is_empty() {
+        return Err(error("expected container query condition"));
+    }
+    // Optional leading container name identifier before `(`
+    let rest = if let Some(paren) = trimmed.find('(') {
+        let prefix = trimmed[..paren].trim();
+        if !prefix.is_empty() && !identifier(prefix) {
+            return Err(error("invalid container query name"));
+        }
+        &trimmed[paren..]
+    } else {
+        return Err(error("expected container query feature in parentheses"));
+    };
+    for raw_part in rest.split(" and ") {
+        let part = raw_part
+            .trim()
+            .strip_prefix("not ")
+            .unwrap_or(raw_part.trim())
+            .trim();
+        let Some(inner) = part.strip_prefix('(').and_then(|p| p.strip_suffix(')')) else {
+            return Err(error("expected container query feature"));
+        };
+        let inner = inner.trim();
+        let valid = if let Some((name, value)) = inner.split_once(':') {
+            let value = value.trim();
+            matches!(
+                name.trim(),
+                "min-width"
+                    | "max-width"
+                    | "min-height"
+                    | "max-height"
+                    | "min-inline-size"
+                    | "max-inline-size"
+                    | "min-block-size"
+                    | "max-block-size"
+                    | "width"
+                    | "height"
+                    | "inline-size"
+                    | "block-size"
+            ) && length(value, false)
+                && !value.ends_with('%')
+        } else {
+            // Range syntax: e.g. `inline-size >= 320px`, `width < 600px`
+            let mut matched = false;
+            for op in [">=", "<=", ">", "<", "="] {
+                if let Some((lhs, rhs)) = inner.split_once(op) {
+                    let (lhs, rhs) = (lhs.trim(), rhs.trim());
+                    if matches!(lhs, "width" | "height" | "inline-size" | "block-size")
+                        && length(rhs, false)
+                        && !rhs.ends_with('%')
+                    {
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+            matched
+        };
+        if !valid {
+            return Err(error("unsupported container query feature"));
+        }
+    }
+    Ok(())
+}
+
 /// Comment replacement preserves every byte offset, including non-ASCII comments
 /// and CRLF. Spans are always computed against the original source snapshot.
 fn comments(source: &str) -> Result<String, Diagnostic> {
@@ -194,14 +264,15 @@ impl Locations<'_> {
 fn rules(
     mut rest: &str,
     conditions: &[(String, crate::ast::Span)],
+    containers: &[(String, crate::ast::Span)],
     result: &mut Vec<Style>,
     declarations: &mut usize,
     locations: &Locations<'_>,
     keyframes: Option<&str>,
     animations: &mut std::collections::BTreeSet<String>,
 ) -> Result<(), Diagnostic> {
-    if conditions.len() > crate::limits::css_media_alternatives() {
-        return Err(error("media nesting limit").at_span(locations.span(rest)));
+    if conditions.len() + containers.len() > crate::limits::css_media_alternatives() {
+        return Err(error("media/container nesting limit").at_span(locations.span(rest)));
     }
     while !rest.trim().is_empty() {
         rest = rest.trim();
@@ -236,6 +307,7 @@ fn rules(
             rules(
                 body,
                 conditions,
+                containers,
                 result,
                 declarations,
                 locations,
@@ -257,6 +329,25 @@ fn rules(
             nested.push((condition.into(), header_span));
             rules(
                 body,
+                &nested,
+                containers,
+                result,
+                declarations,
+                locations,
+                None,
+                animations,
+            )?;
+            continue;
+        }
+        if keyframes.is_none()
+            && let Some(condition) = header.strip_prefix("@container").map(str::trim_start)
+        {
+            container(condition).map_err(|e| e.at_span(header_span))?;
+            let mut nested = containers.to_vec();
+            nested.push((condition.into(), header_span));
+            rules(
+                body,
+                conditions,
                 &nested,
                 result,
                 declarations,
@@ -306,12 +397,19 @@ fn rules(
                 .iter()
                 .map(|(condition, _)| condition.clone())
                 .collect(),
+            container_spans: containers.iter().map(|(_, span)| *span).collect(),
+            container: containers
+                .iter()
+                .map(|(condition, _)| condition.clone())
+                .collect(),
             selector: header.into(),
             keyframes: keyframes.map(str::to_owned),
             parameter: parameter
                 .map(|name| super::super::typed_styles::declaration(name, &properties))
                 .transpose()
                 .map_err(|e| e.at_span(header_span))?,
+            scope: None,
+            scope_token_requested: false,
             properties,
         });
         if result.len() > crate::limits::css_rules() {
@@ -350,6 +448,7 @@ pub(super) fn parse(
         rules(
             &clean,
             &[],
+            &[],
             &mut result,
             &mut 0,
             &locations,
@@ -367,6 +466,7 @@ pub(super) fn parse(
                     .property_spans
                     .iter_mut()
                     .chain(&mut style.media_spans)
+                    .chain(&mut style.container_spans)
                 {
                     relocate(span, line, column, offset);
                 }

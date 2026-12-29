@@ -71,6 +71,17 @@ fn run_with_args(
         args.remove(index);
         require_flow_contract = true;
     }
+    if args.iter().any(|a| a.starts_with("--strict-css=")) {
+        return Err("--strict-css does not accept a value".into());
+    }
+    let mut strict_css = false;
+    while let Some(index) = args.iter().position(|a| a == "--strict-css") {
+        if strict_css {
+            return Err("--strict-css must be supplied at most once".into());
+        }
+        args.remove(index);
+        strict_css = true;
+    }
     let mut value_profile = None;
     while let Some(index) = args.iter().position(|s| s.starts_with("--value-profile=")) {
         if value_profile.is_some() {
@@ -368,6 +379,15 @@ fn run_with_args(
             "--require-flow-contract applies only to check, compile, compile-web, compile-wasm, compile-wasm-embed, and --target=wasm providers-compile".into(),
         );
     }
+    if strict_css && !supports_flow_contract {
+        return Err(
+            "--strict-css applies only to check, compile, compile-web, compile-wasm, compile-wasm-embed, and --target=wasm providers-compile".into(),
+        );
+    }
+    let check_options = wodget::check::CheckOptions {
+        strict_css,
+        require_wcag_aa: false,
+    };
     if require_flow_contract && flow_contract.is_none() {
         let diagnostic = wodget::flow_contract::require_contract(None)
             .expect_err("missing required flow contract");
@@ -397,6 +417,7 @@ fn run_with_args(
                 enable_ssr,
                 minify_js,
                 per_actor_isolation,
+                strict_css,
                 ..wodget::wasm::WasmEmitOptions::default()
             };
             let bundle = wodget::wasm::compile_wasm_neutral_linked_with_contract(
@@ -504,13 +525,13 @@ fn run_with_args(
             let policy=Policy::from_json(&fs::read_to_string(policy)?)?;
             let linked=source_files::load(std::path::Path::new(source),project_root.as_deref())?;
             let Some(path)=flow_contract else {
-                let checked=linked.check_profile(&policy,profile)?;
+                let checked=linked.check_profile_with_options(&policy,profile,check_options)?;
                 for warning in &checked.warnings { println!("warning: {warning}"); }
                 println!("Admitted program; {}.",contract_status(checked.flow_contract_identity(),checked.flow_contract()));
                 return Ok(());
             };
             let contract=load_flow_contract(Some(path), require_flow_contract)?.expect("contract loaded");
-            let checked=match linked.check_profile_with_contract(&policy,profile,wodget::check::ContractOptions::new(&contract)) {
+            let checked=match linked.check_profile_with_contract_and_options(&policy,profile,wodget::check::ContractOptions::new(&contract),check_options) {
                 Ok(checked) => checked,
                 Err(failure) => {
                     let Some(report)=failure.report else { return Err(failure.diagnostic.into()); };
@@ -564,6 +585,7 @@ fn run_with_args(
                 enable_ssr,
                 minify_js,
                 per_actor_isolation,
+                strict_css,
                 ..wodget::wasm::WasmEmitOptions::default()
             };
             let bundle = if let (Some(pkg_path), Some(app_path)) =
@@ -641,14 +663,15 @@ fn run_with_args(
             let linked=source_files::load(std::path::Path::new(source),project_root.as_deref())?;
             let checked = if let Some(contract) = load_flow_contract(flow_contract, require_flow_contract)? {
                 linked
-                    .check_profile_with_contract(
+                    .check_profile_with_contract_and_options(
                         &policy,
                         profile,
                         wodget::check::ContractOptions::new(&contract),
+                        check_options,
                     )
                     .map_err(report_contract_failure)?
             } else {
-                linked.check_profile(&policy, profile)?
+                linked.check_profile_with_options(&policy, profile, check_options)?
             };
             let artifacts = linked.emit_checked_at(&checked, command == "compile", &application_base);
             artifacts.write_to(&PathBuf::from(out))?;

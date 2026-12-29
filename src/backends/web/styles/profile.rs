@@ -11,15 +11,41 @@ pub(crate) fn dependencies(
 ) -> Result<crate::analysis::StyleDependencies, Diagnostic> {
     let mut result = crate::analysis::StyleDependencies::default();
     for style in &program.styles {
-        if style.keyframes.is_some() || style.parameter.is_some() {
+        if style.keyframes.is_some()
+            || style.parameter.is_some()
+            || matches!(
+                style.scope,
+                Some(crate::ast::StyleScope::Containment { .. })
+            )
+        {
             continue;
         }
+        let is_scoped = style.scope.is_some();
         let facts = super::selectors::parse_uix(&style.selector, &program.layout)
             .map_err(|e| e.at_span(style.selector_span))?;
-        if facts.host_selector {
+        if facts.host_selector && !is_scoped {
             return Err(Diagnostic::new("UIX_STYLE_HOST_SELECTOR", "selector names or qualifies host structure; put an author class on the actor's own root instead", 0,0).at_span(style.selector_span));
         }
-        if super::animations::new_rule(style) {
+        if is_scoped {
+            // Even in scoped styles, reject explicit targeting of host/root structure.
+            let lower = style.selector.to_ascii_lowercase();
+            if lower.contains("lab-")
+                || lower.contains("#app")
+                || lower.contains("#flow-inspector")
+                || lower.contains("data-wodget")
+                || lower.contains("data-actor-root")
+                || lower.contains("data-compartment")
+            {
+                return Err(Diagnostic::new(
+                    "UIX_STYLE_HOST_SELECTOR",
+                    "scoped selector cannot target host or reserved framework attributes",
+                    0,
+                    0,
+                )
+                .at_span(style.selector_span));
+            }
+        }
+        if !is_scoped && super::animations::new_rule(style) {
             for selector in super::syntax::split(&style.selector, ',')? {
                 let facts = super::selectors::parse_uix(selector, &program.layout)?;
                 if facts.page_rule
