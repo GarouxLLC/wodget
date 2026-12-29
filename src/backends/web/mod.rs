@@ -11,7 +11,7 @@ mod controls;
 pub mod countdown;
 mod css;
 mod dialogs;
-mod document_editor;
+pub(crate) mod document_editor;
 mod dom;
 mod drag;
 pub mod embed;

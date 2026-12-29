@@ -2802,3 +2802,626 @@ fn chromium_wodget_site_runs_on_wasm_with_interactive_playground() {
         std::panic::resume_unwind(payload);
     }
 }
+
+const FINDING5_EDITOR_SOURCE: &str = r#"app "Editor Parity Harness" {
+  layout workspace;
+  style {
+    .editor-surface { border: 1px solid #cbd5e1; padding: 12px; min-height: 180px; }
+    .doc-root { line-height: 1.5; }
+    .doc-paragraph { margin: 8px 0; white-space: pre-wrap; }
+    .doc-heading { margin: 10px 0; }
+    .doc-list { padding-left: 20px; }
+    .doc-code { font-family: monospace; }
+  }
+
+  record DocMark { kind: text; href: text; }
+  record DocInline { id: text; kind: text; text: text; marks: list<DocMark>; key: text; alt: text; }
+  record DocListItem { id: text; text: text; checked: bool; }
+  record DocTableRow { header: bool; cells: list<text>; }
+  record DocBlock {
+    id: text; kind: text; level: number; start: number; language: text; text: text;
+    inlines: list<DocInline>; items: list<DocListItem>; rows: list<DocTableRow>;
+  }
+  record DocHeading { node: text; level: number; text: text; }
+  record DocDocument { blocks: list<DocBlock>; outline: list<DocHeading>; }
+  record DocEditCommand {
+    kind: text; block_id: text; index: number; text: text;
+    level: number; mark: text; href: text; language: text;
+  }
+  record DocumentStyle {
+    root: text; paragraph: text; heading: text; list: text; table: text;
+    cell: text; code: text; image: text; reference: text; selection: text;
+  }
+  record EditorInput {
+    document: DocDocument; revision: number; editable: bool;
+    style: DocumentStyle; command: option<DocEditCommand>; command_seq: number;
+  }
+  record EditorReady { revision: number; blocks: number; }
+  record EditorChanged { revision: number; sequence: number; document: DocDocument; }
+  record EditorSelection {
+    block_id: text; block_kind: text; marks: list<text>; can_undo: bool; can_redo: bool;
+  }
+  record EditorCommandApplied { command_seq: number; changed: bool; sequence: number; }
+  record EditorRejected { reason: text; }
+  union EditorEvent {
+    Ready(EditorReady);
+    Changed(EditorChanged);
+    SelectionChanged(EditorSelection);
+    CommandApplied(EditorCommandApplied);
+    Rejected(EditorRejected);
+  }
+
+  capability editor view(EditorInput) -> EditorEvent;
+
+  fn default_style() -> DocumentStyle = DocumentStyle {
+    root: "doc-root", paragraph: "doc-paragraph", heading: "doc-heading",
+    list: "doc-list", table: "doc-table", cell: "doc-cell",
+    code: "doc-code", image: "doc-image", reference: "doc-reference", selection: ""
+  };
+
+  fn replacement_doc() -> DocDocument = DocDocument {
+    blocks: [
+      DocBlock {
+        id: "b1", kind: "paragraph", level: 0, start: 0, language: "", text: "Replaced revision body.",
+        inlines: [DocInline { id: "b1-i1", kind: "text", text: "Replaced revision body.", marks: [], key: "", alt: "" }],
+        items: [], rows: []
+      }
+    ],
+    outline: []
+  };
+
+  actor main {
+    uses editor;
+    state current: DocDocument = {
+      blocks: [
+        {
+          id: "b1", kind: "heading", level: 1, start: 0, language: "", text: "Parity Title",
+          inlines: [{ id: "b1-i1", kind: "text", text: "Parity Title", marks: [], key: "", alt: "" }],
+          items: [], rows: []
+        },
+        {
+          id: "b2", kind: "paragraph", level: 0, start: 0, language: "", text: "A formatted synthetic document.",
+          inlines: [
+            { id: "b2-i1", kind: "text", text: "A ", marks: [], key: "", alt: "" },
+            { id: "b2-i2", kind: "text", text: "formatted", marks: [{ kind: "strong", href: "" }], key: "", alt: "" },
+            { id: "b2-i3", kind: "text", text: " synthetic document.", marks: [], key: "", alt: "" }
+          ],
+          items: [], rows: []
+        },
+        {
+          id: "b3", kind: "task_list", level: 0, start: 0, language: "", text: "Verify parity",
+          inlines: [],
+          items: [{ id: "b3-t1", text: "Verify parity", checked: false }],
+          rows: []
+        }
+      ],
+      outline: [{ node: "b1", level: 1, text: "Parity Title" }]
+    };
+    state revision: number = 1;
+    state editable: bool = true;
+    state mounted: bool = true;
+    state sequence: number = 0;
+    state command: option<DocEditCommand> = null;
+    state command_seq: number = 0;
+    state last_cmd_seq: number = 0;
+    state last_cmd_changed: bool = false;
+    state ready_count: number = 0;
+    state changed_count: number = 0;
+    state selection_count: number = 0;
+    state rejected_count: number = 0;
+    state last_rejected: text = "";
+    state active_block_id: text = "b2";
+    state active_block_kind: text = "paragraph";
+    state can_undo: bool = false;
+    state can_redo: bool = false;
+
+    action send_cmd(kind: text, block_id: text, level: number, mark: text, txt: text) {
+      set command_seq = command_seq + 1;
+      set command = DocEditCommand {
+        kind: kind,
+        block_id: block_id,
+        index: 0,
+        text: txt,
+        level: level,
+        mark: mark,
+        href: "",
+        language: ""
+      };
+    }
+
+    action toggle_editable() {
+      set editable = !editable;
+    }
+
+    action replace_revision() {
+      set current = replacement_doc();
+      set revision = revision + 1;
+      set command = null;
+    }
+
+    action unmount_editor() {
+      set mounted = false;
+    }
+
+    action on_editor(ev: EditorEvent) {
+      match (ev) {
+        Ready(info) => {
+          set ready_count = ready_count + 1;
+        }
+        Changed(ch) => {
+          set current = ch.document;
+          set sequence = ch.sequence;
+          set changed_count = changed_count + 1;
+        }
+        SelectionChanged(sel) => {
+          set active_block_id = sel.block_id;
+          set active_block_kind = sel.block_kind;
+          set can_undo = sel.can_undo;
+          set can_redo = sel.can_redo;
+          set selection_count = selection_count + 1;
+        }
+        CommandApplied(res) => {
+          set last_cmd_seq = res.command_seq;
+          set last_cmd_changed = res.changed;
+          set sequence = res.sequence;
+        }
+        Rejected(rej) => {
+          set rejected_count = rejected_count + 1;
+          set last_rejected = rej.reason;
+        }
+      }
+    }
+
+    view {
+      <main>
+        <div class="controls">
+          <button type="button" class="btn-bold" on:click={send_cmd("toggle_mark", "b2", 0, "strong", "")}>Bold</button>
+          <button type="button" class="btn-h2" on:click={send_cmd("set_heading", "b2", 2, "", "")}>H2</button>
+          <button type="button" class="btn-para" on:click={send_cmd("set_paragraph", "b2", 0, "", "")}>Paragraph</button>
+          <button type="button" class="btn-insert" on:click={send_cmd("insert_block", "b2", 0, "paragraph", "Inserted block")}>Insert</button>
+          <button type="button" class="btn-task" on:click={send_cmd("toggle_task", "b3", 0, "", "")}>ToggleTask</button>
+          <button type="button" class="btn-undo" disabled={!can_undo} on:click={send_cmd("undo", "", 0, "", "")}>Undo</button>
+          <button type="button" class="btn-undo-force" on:click={send_cmd("undo", "", 0, "", "")}>UndoForce</button>
+          <button type="button" class="btn-redo" disabled={!can_redo} on:click={send_cmd("redo", "", 0, "", "")}>Redo</button>
+          <button type="button" class="btn-readonly" on:click={toggle_editable()}>ToggleReadonly</button>
+          <button type="button" class="btn-replace" on:click={replace_revision()}>ReplaceRevision</button>
+          <button type="button" class="btn-unmount" on:click={unmount_editor()}>Unmount</button>
+        </div>
+        <div class="telemetry">
+          <span class="t-ready">{ready_count}</span>
+          <span class="t-changed">{changed_count}</span>
+          <span class="t-selection">{selection_count}</span>
+          <span class="t-cmd-seq">{last_cmd_seq}</span>
+          <span class="t-cmd-changed">{if last_cmd_changed then "true" else "false"}</span>
+          <span class="t-rejected-count">{rejected_count}</span>
+          <span class="t-rejected">{last_rejected}</span>
+          <span class="t-active-id">{active_block_id}</span>
+          <span class="t-active-kind">{active_block_kind}</span>
+          <span class="t-can-undo">{if can_undo then "true" else "false"}</span>
+          <span class="t-can-redo">{if can_redo then "true" else "false"}</span>
+          <span class="t-blocks">{length(current.blocks)}</span>
+          <span class="t-rev">{revision}</span>
+        </div>
+        <section class="editor-surface">
+          {#if mounted}
+            <host
+              capability="editor"
+              value={EditorInput {
+                document: current,
+                revision: revision,
+                editable: editable,
+                style: default_style(),
+                command: command,
+                command_seq: command_seq
+              }}
+              on:event={on_editor(event)}
+              aria-label="Parity document editor"
+            ></host>
+          {/if}
+        </section>
+      </main>
+    }
+  }
+}"#;
+
+const FINDING5_EDITOR_POLICY: &str = r#"{
+  "schema_version": 3,
+  "data": {},
+  "capabilities": {},
+  "actors": { "main": { "reads": [], "uses": ["editor"] } },
+  "records": {
+    "DocMark": { "kind": "text", "href": "text" },
+    "DocInline": { "id": "text", "kind": "text", "text": "text", "marks": { "list": { "record": "DocMark" } }, "key": "text", "alt": "text" },
+    "DocListItem": { "id": "text", "text": "text", "checked": "bool" },
+    "DocTableRow": { "header": "bool", "cells": { "list": "text" } },
+    "DocBlock": {
+      "id": "text", "kind": "text", "level": "number", "start": "number", "language": "text", "text": "text",
+      "inlines": { "list": { "record": "DocInline" } },
+      "items": { "list": { "record": "DocListItem" } },
+      "rows": { "list": { "record": "DocTableRow" } }
+    },
+    "DocHeading": { "node": "text", "level": "number", "text": "text" },
+    "DocDocument": { "blocks": { "list": { "record": "DocBlock" } }, "outline": { "list": { "record": "DocHeading" } } },
+    "DocEditCommand": {
+      "kind": "text", "block_id": "text", "index": "number", "text": "text",
+      "level": "number", "mark": "text", "href": "text", "language": "text"
+    },
+    "DocumentStyle": {
+      "root": "text", "paragraph": "text", "heading": "text", "list": "text", "table": "text",
+      "cell": "text", "code": "text", "image": "text", "reference": "text", "selection": "text"
+    },
+    "EditorInput": {
+      "document": { "record": "DocDocument" }, "revision": "number", "editable": "bool",
+      "style": { "record": "DocumentStyle" }, "command": { "option": { "record": "DocEditCommand" } }, "command_seq": "number"
+    },
+    "EditorReady": { "revision": "number", "blocks": "number" },
+    "EditorChanged": { "revision": "number", "sequence": "number", "document": { "record": "DocDocument" } },
+    "EditorSelection": { "block_id": "text", "block_kind": "text", "marks": { "list": "text" }, "can_undo": "bool", "can_redo": "bool" },
+    "EditorCommandApplied": { "command_seq": "number", "changed": "bool", "sequence": "number" },
+    "EditorRejected": { "reason": "text" }
+  },
+  "unions": {
+    "EditorEvent": {
+      "Ready": { "record": "EditorReady" },
+      "Changed": { "record": "EditorChanged" },
+      "SelectionChanged": { "record": "EditorSelection" },
+      "CommandApplied": { "record": "EditorCommandApplied" },
+      "Rejected": { "record": "EditorRejected" }
+    }
+  },
+  "operations": {
+    "editor": { "kind": "view", "input": { "record": "EditorInput" }, "output": { "record": "EditorEvent" }, "binding": "editor" }
+  },
+  "providers": {
+    "editor": { "transport": "host", "adapter": "document_editor" }
+  }
+}"#;
+
+fn exercise_document_editor_in_chromium(
+    cdp: &mut CdpClient,
+    origin: &str,
+    backend_label: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    cdp.call("Page.navigate", json!({ "url": format!("{origin}/") }))?;
+    wait_until(
+        cdp,
+        "document.querySelector('.editor-surface [role=\"textbox\"] [data-block-id=\"b2\"][contenteditable=\"true\"]') !== null && Number(document.querySelector('.t-ready')?.textContent || 0) >= 1 && Number(document.querySelector('.t-selection')?.textContent || 0) >= 1",
+        &format!(
+            "{backend_label}: document_editor did not mount and emit Ready + SelectionChanged"
+        ),
+    )?;
+
+    // 1. Multi-character typing without focus loss or DOM teardown on round-trip echo.
+    cdp.eval_json(
+        r#"(() => {
+          const p = document.querySelector('.editor-surface [data-block-id="b2"]');
+          const strong = p.querySelector('strong');
+          const tn = strong && strong.firstChild;
+          window.__origP = p;
+          p.focus();
+          const sel = document.getSelection();
+          sel.setBaseAndExtent(tn, tn.data.length, tn, tn.data.length);
+          return true;
+        })()"#,
+    )?;
+    for ch in " live".chars() {
+        cdp.dispatch_char(ch)?;
+    }
+    wait_until(
+        cdp,
+        "document.querySelector('.editor-surface [data-block-id=\"b2\"] strong')?.textContent === 'formatted live' && document.querySelector('.editor-surface [data-block-id=\"b2\"]')?.textContent === 'A formatted live synthetic document.'",
+        &format!("{backend_label}: multi-char typing inside <strong> did not commit cleanly"),
+    )?;
+    let focus_and_node = cdp.eval_json(
+        r#"(() => {
+          const p = document.querySelector('.editor-surface [data-block-id="b2"]');
+          const sel = document.getSelection();
+          return {
+            sameNode: p === window.__origP,
+            stillFocused: document.activeElement === p,
+            caretCollapsed: Boolean(sel && sel.isCollapsed),
+            caretInStrong: Boolean(sel && sel.anchorNode && p.querySelector('strong')?.contains(sel.anchorNode)),
+            caretOffset: sel ? sel.anchorOffset : -1,
+            canUndo: document.querySelector('.t-can-undo')?.textContent === 'true',
+          };
+        })()"#,
+    )?;
+    assert_eq!(
+        focus_and_node["sameNode"],
+        json!(true),
+        "{backend_label}: round-trip echo rebuilt DOM node (state={focus_and_node})"
+    );
+    assert_eq!(
+        focus_and_node["stillFocused"],
+        json!(true),
+        "{backend_label}: multi-character typing lost focus (state={focus_and_node})"
+    );
+    assert_eq!(
+        focus_and_node["caretInStrong"],
+        json!(true),
+        "{backend_label}: caret left <strong> across round trip (state={focus_and_node})"
+    );
+    assert_eq!(
+        focus_and_node["caretOffset"],
+        json!("formatted live".len()),
+        "{backend_label}: caret offset drifted across round trip (state={focus_and_node})"
+    );
+    assert_eq!(
+        focus_and_node["canUndo"],
+        json!(true),
+        "{backend_label}: can_undo was not updated after typing"
+    );
+
+    // 2. Formatting commands with accurate changed: true / changed: false flags.
+    cdp.eval_json("document.querySelector('button.btn-bold').click()")?;
+    wait_until(
+        cdp,
+        "document.querySelector('.t-cmd-seq')?.textContent === '1' && document.querySelector('.t-cmd-changed')?.textContent === 'true'",
+        &format!("{backend_label}: toggle_mark strong did not report changed: true"),
+    )?;
+
+    cdp.eval_json("document.querySelector('button.btn-h2').click()")?;
+    wait_until(
+        cdp,
+        "document.querySelector('.t-cmd-seq')?.textContent === '2' && document.querySelector('.t-cmd-changed')?.textContent === 'true' && document.querySelector('.editor-surface h2[data-block-id=\"b2\"]') !== null",
+        &format!("{backend_label}: set_heading 2 did not convert b2 to h2 with changed: true"),
+    )?;
+
+    // Repeating set_heading 2 is a no-op -> must report changed: false!
+    cdp.eval_json("document.querySelector('button.btn-h2').click()")?;
+    wait_until(
+        cdp,
+        "document.querySelector('.t-cmd-seq')?.textContent === '3' && document.querySelector('.t-cmd-changed')?.textContent === 'false'",
+        &format!("{backend_label}: no-op set_heading 2 did not report changed: false"),
+    )?;
+
+    cdp.eval_json("document.querySelector('button.btn-para').click()")?;
+    wait_until(
+        cdp,
+        "document.querySelector('.t-cmd-seq')?.textContent === '4' && document.querySelector('.t-cmd-changed')?.textContent === 'true' && document.querySelector('.editor-surface p[data-block-id=\"b2\"]') !== null",
+        &format!("{backend_label}: set_paragraph did not convert b2 back to p with changed: true"),
+    )?;
+
+    cdp.eval_json("document.querySelector('button.btn-insert').click()")?;
+    wait_until(
+        cdp,
+        "document.querySelector('.t-cmd-seq')?.textContent === '5' && document.querySelector('.t-cmd-changed')?.textContent === 'true' && document.querySelector('.t-blocks')?.textContent === '4'",
+        &format!("{backend_label}: insert_block did not insert block 4 with changed: true"),
+    )?;
+
+    cdp.eval_json("document.querySelector('button.btn-task').click()")?;
+    wait_until(
+        cdp,
+        "document.querySelector('.t-cmd-seq')?.textContent === '6' && document.querySelector('.t-cmd-changed')?.textContent === 'true' && document.querySelector('.editor-surface [role=\"checkbox\"]')?.getAttribute('aria-checked') === 'true'",
+        &format!("{backend_label}: toggle_task did not check task with changed: true"),
+    )?;
+
+    // 3. Undo and redo with bounded incremental history.
+    cdp.eval_json("document.querySelector('button.btn-undo').click()")?;
+    wait_until(
+        cdp,
+        "document.querySelector('.t-cmd-seq')?.textContent === '7' && document.querySelector('.t-cmd-changed')?.textContent === 'true' && document.querySelector('.editor-surface [role=\"checkbox\"]')?.getAttribute('aria-checked') === 'false'",
+        &format!("{backend_label}: undo did not revert toggle_task"),
+    )?;
+    cdp.eval_json("document.querySelector('button.btn-redo').click()")?;
+    wait_until(
+        cdp,
+        "document.querySelector('.t-cmd-seq')?.textContent === '8' && document.querySelector('.t-cmd-changed')?.textContent === 'true' && document.querySelector('.editor-surface [role=\"checkbox\"]')?.getAttribute('aria-checked') === 'true'",
+        &format!("{backend_label}: redo did not restore toggle_task"),
+    )?;
+    let budget = cdp.eval_json(
+        r#"(() => {
+          const host = document.querySelector('.editor-surface [role="textbox"]');
+          return {
+            undoBytes: Number(host.dataset.undoBytes || -1),
+            budgetBytes: Number(host.dataset.historyBudgetBytes || -1),
+          };
+        })()"#,
+    )?;
+    assert_eq!(budget["budgetBytes"], json!(262_144));
+    assert!(
+        budget["undoBytes"].as_u64().unwrap() > 0
+            && budget["undoBytes"].as_u64().unwrap() <= 262_144,
+        "{backend_label}: unexpected undoBytes={budget}"
+    );
+
+    // 4. Read-only rejection (Rejected event, zero mutation).
+    cdp.eval_json("document.querySelector('button.btn-readonly').click()")?;
+    wait_until(
+        cdp,
+        "document.querySelector('.editor-surface [role=\"textbox\"]')?.getAttribute('aria-readonly') === 'true'",
+        &format!("{backend_label}: editor did not enter readonly mode"),
+    )?;
+    let before_ro_text =
+        cdp.eval_json("document.querySelector('.editor-surface .doc-root')?.textContent || ''")?;
+    cdp.eval_json("document.querySelector('button.btn-h2').click()")?;
+    wait_until(
+        cdp,
+        "document.querySelector('.t-cmd-seq')?.textContent === '9' && document.querySelector('.t-cmd-changed')?.textContent === 'false' && document.querySelector('.t-rejected')?.textContent === 'readonly' && Number(document.querySelector('.t-rejected-count')?.textContent || 0) >= 1",
+        &format!(
+            "{backend_label}: readonly command did not emit Rejected(readonly) + changed: false"
+        ),
+    )?;
+    let after_ro_text =
+        cdp.eval_json("document.querySelector('.editor-surface .doc-root')?.textContent || ''")?;
+    assert_eq!(
+        before_ro_text, after_ro_text,
+        "{backend_label}: readonly command mutated document"
+    );
+    assert_eq!(
+        cdp.eval_json(
+            "document.querySelector('.editor-surface h2[data-block-id=\"b2\"]') !== null"
+        )?,
+        json!(false),
+        "{backend_label}: readonly set_heading mutated block kind"
+    );
+    cdp.eval_json("document.querySelector('button.btn-readonly').click()")?;
+    wait_until(
+        cdp,
+        "document.querySelector('.editor-surface [role=\"textbox\"]')?.getAttribute('aria-readonly') === 'false'",
+        &format!("{backend_label}: editor did not exit readonly mode"),
+    )?;
+
+    // 5. Revision replacement clears history; undo on empty stack reports changed: false.
+    cdp.eval_json("document.querySelector('button.btn-replace').click()")?;
+    wait_until(
+        cdp,
+        "document.querySelector('.t-rev')?.textContent === '2' && (document.querySelector('.editor-surface .doc-root')?.textContent || '').includes('Replaced revision body.') && document.querySelector('.editor-surface [role=\"textbox\"]')?.dataset?.undoEntries === '0' && document.querySelector('.t-can-undo')?.textContent === 'false'",
+        &format!(
+            "{backend_label}: revision replacement did not replace document and clear history"
+        ),
+    )?;
+    cdp.eval_json("document.querySelector('button.btn-undo-force').click()")?;
+    wait_until(
+        cdp,
+        "document.querySelector('.t-cmd-seq')?.textContent === '10' && document.querySelector('.t-cmd-changed')?.textContent === 'false'",
+        &format!("{backend_label}: undo on empty stack did not report changed: false"),
+    )?;
+
+    // 6. Disposal cleanup removes host DOM cleanly.
+    cdp.eval_json("document.querySelector('button.btn-unmount').click()")?;
+    wait_until(
+        cdp,
+        "document.querySelector('.editor-surface [role=\"textbox\"]') === null",
+        &format!("{backend_label}: unmounting editor did not dispose host cleanly"),
+    )?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires real Chromium"]
+fn chromium_document_editor_web_backend_parity() {
+    let program = wodget::parser::parse(FINDING5_EDITOR_SOURCE).expect("parse harness");
+    let policy = WodgetPolicy::from_json(FINDING5_EDITOR_POLICY).expect("parse policy");
+    let checked =
+        wodget::check::check_profile(&program, &policy, Profile::Uix1).expect("check harness");
+    let artifacts = wodget::web::emit(&checked);
+
+    let mut files = BTreeMap::new();
+    for (name, content) in artifacts.files {
+        let mime = match Path::new(&name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+        {
+            "html" => "text/html; charset=utf-8",
+            "css" => "text/css; charset=utf-8",
+            "js" | "mjs" => "text/javascript; charset=utf-8",
+            "json" => "application/json",
+            _ => "application/octet-stream",
+        };
+        let path = if name == "index.html" {
+            "/".to_owned()
+        } else {
+            format!("/{name}")
+        };
+        files.insert(path, (mime.to_owned(), content.into_bytes()));
+    }
+    if let Some((mime, bytes)) = files.get("/").cloned() {
+        files.insert("/index.html".to_owned(), (mime, bytes));
+    }
+
+    let srv = ParityServer::start(files, Box::new(|_, _, _, _| false));
+    let origin = srv.origin();
+    with_chromium("cdp-doc-editor-web", |cdp| {
+        exercise_document_editor_in_chromium(cdp, &origin, "web-backend")
+    });
+}
+
+#[test]
+#[ignore = "requires real Chromium and freshly built actor_wasm_runtime.wasm + fetch_broker_wasm.wasm"]
+fn chromium_document_editor_wasm_backend_parity() {
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let actor_wasm = fs::read(locate_or_build_wasm(
+        &repo_root,
+        "WODGET_ACTOR_WASM",
+        "crates/actor-wasm-runtime",
+        "actor_wasm_runtime.wasm",
+    ))
+    .unwrap();
+    let broker_wasm = fs::read(locate_or_build_wasm(
+        &repo_root,
+        "WODGET_BROKER_WASM",
+        "crates/fetch-broker-wasm",
+        "fetch_broker_wasm.wasm",
+    ))
+    .unwrap();
+    let policy = WodgetPolicy::from_json(FINDING5_EDITOR_POLICY).expect("parse policy");
+    let rt_dir = stage_runtime_dir("cdp-f5-wasm-rt", &actor_wasm, &broker_wasm);
+    let bundle = compile_wasm(
+        FINDING5_EDITOR_SOURCE,
+        &policy,
+        Profile::Uix1,
+        &WasmEmitOptions {
+            embed: true,
+            runtime_dir: Some(rt_dir.clone()),
+            ..WasmEmitOptions::default()
+        },
+    )
+    .expect("compile Finding 5 harness to WASM");
+    let _ = fs::remove_dir_all(&rt_dir);
+
+    let out_dir = unique_temp_dir("cdp-f5-wasm-bundle");
+    bundle.write_to(&out_dir).unwrap();
+    let mut files = BTreeMap::new();
+    load_dir_into_static(&out_dir, "", &mut files);
+    files.insert(
+        "/actor_wasm_runtime.wasm".to_owned(),
+        ("application/wasm".to_owned(), actor_wasm),
+    );
+    files.insert(
+        "/fetch_broker_wasm.wasm".to_owned(),
+        ("application/wasm".to_owned(), broker_wasm),
+    );
+    let host_html = r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self'; img-src 'self'; font-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'">
+<title>Editor Parity Harness (WASM)</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<main id="app" class="workspace"></main>
+<script type="module" src="/host-mount.mjs"></script>
+</body>
+</html>"#;
+    let host_mount = r#"import { mount } from '/dom-shell.mjs';
+const handle = await mount(document.getElementById('app'), {
+  config: '/manifest.json',
+  disableAmbientFetch: true,
+});
+globalThis.__WODGET_WASM__ = handle;
+document.documentElement.dataset.ready = 'true';
+"#;
+    files.insert(
+        "/".to_owned(),
+        (
+            "text/html; charset=utf-8".to_owned(),
+            host_html.as_bytes().to_vec(),
+        ),
+    );
+    files.insert(
+        "/index.html".to_owned(),
+        (
+            "text/html; charset=utf-8".to_owned(),
+            host_html.as_bytes().to_vec(),
+        ),
+    );
+    files.insert(
+        "/host-mount.mjs".to_owned(),
+        (
+            "text/javascript; charset=utf-8".to_owned(),
+            host_mount.as_bytes().to_vec(),
+        ),
+    );
+
+    let srv = ParityServer::start(files, Box::new(|_, _, _, _| false));
+    let origin = srv.origin();
+    with_chromium("cdp-doc-editor-wasm", |cdp| {
+        exercise_document_editor_in_chromium(cdp, &origin, "wasm-backend")?;
+        assert_zero_js_and_zero_errors(cdp)?;
+        Ok(())
+    });
+    let _ = fs::remove_dir_all(&out_dir);
+}
