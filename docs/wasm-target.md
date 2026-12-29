@@ -49,7 +49,7 @@ broker-gated ES module DOM shell (`dom-shell.mjs`):
    - `crates/actor-wasm-runtime/` (`wasm32-wasip1 --release`,
      `#[forbid(unsafe_code)]` core, `-zstack-size=131072` -> `192 KiB` / 3-page
      initial linear memory) builds as **one unified `actor_wasm_runtime.wasm`**
-     (`678,939 B`, sharing `crates/wodget-dom-vocab/` ABI v1 with
+     (`682,969 B`, sharing `crates/wodget-dom-vocab/` ABI v1 with
      `fetch-broker-wasm`). Built-in `doc_engine` and opaque `Type::Document*`
      handles have been removed: pure Markdown/text parse, export, and command
      normalization run in standalone `local_only` Tier 1 `ConfinedWasm`
@@ -481,8 +481,8 @@ memoization cut browser `Event->Patch` latency by **15–67%**:
 
 | Module | Raw Size | Initial Linear Memory | Imports |
 |---|---:|---:|---|
-| `actor_wasm_runtime.wasm` (unified) | 678,939 B (663.03 KiB) | 192 KiB (3 pages, `-zstack-size=131072`) | 4 WASI preview1 shims only (0 DOM/fetch/window; zero built-in `doc_engine`; shared `wodget-dom-vocab`) |
-| `fetch_broker_wasm.wasm` (`wasm32-wasip1`) | 201,211 B (196.50 KiB) | 128 KiB (2 pages, `-zstack-size=65536`) | 4 WASI preview1 shims only (0 DOM/fetch/window; unified fetch + relay + `dom_broker` + `hydration`) |
+| `actor_wasm_runtime.wasm` (unified) | 682,969 B (666.96 KiB) | 192 KiB (3 pages, `-zstack-size=131072`) | 4 WASI preview1 shims only (0 DOM/fetch/window; zero built-in `doc_engine`; shared `wodget-dom-vocab`) |
+| `fetch_broker_wasm.wasm` (`wasm32-wasip1`) | 244,540 B (238.81 KiB) | 128 KiB (2 pages, `-zstack-size=65536`) | 4 WASI preview1 shims only (0 DOM/fetch/window; unified fetch + relay + `dom_broker` + `hydration`) |
 | `fetch_broker_wasm.wasm` (`wasm32-unknown-unknown`) | 179,853 B (175.64 KiB) | 128 KiB (2 pages, `-zstack-size=65536`) | 0 imports (standalone pure WASM broker) |
 | `doc_markdown_v1.wasm` (`wasm32-unknown-unknown`) | 100,263 B (97.91 KiB) | 128 KiB | 0 imports (Tier 1 `local_only` `ConfinedWasm` Markdown capability) |
 | `gateway_capability_wasm.wasm` | 74,565 B (72.82 KiB) | 128 KiB (2 pages, `-zstack-size=65536`) | 4 WASI preview1 shims only (0 DOM/fetch/window) |

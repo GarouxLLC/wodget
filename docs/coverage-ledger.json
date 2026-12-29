@@ -76,8 +76,8 @@
     {
       "id": "B13",
       "disposition": "c1_tested",
-      "reference": "tests/uix_styles.rs, tests/typed_styles.rs",
-      "rationale": "Closed CSS admission and selector rules are C1 tested while cross-root geometry and occlusion remain excluded under W-A5."
+      "reference": "tests/uix_styles.rs, tests/typed_styles.rs, tests/scoped_css_and_tokens.rs, tests/css_wcag_browser.rs",
+      "rationale": "Closed CSS admission, compile-time scoped style tokens, isolated_style containment, typed tokens, --strict-css rules, and multi-actor Chromium zero-bleed isolation are C1 tested while cross-root geometry and occlusion remain excluded under W-A5."
     },
     {
       "id": "B14",

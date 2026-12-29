@@ -1512,6 +1512,65 @@ only; no whole-compiler, whole-browser, or noninterference claim follows):
     `EffectIntent::Timer`); it is **C1 test evidence only**, not a
     whole-runtime or whole-browser proof.
 
+## STATIC-CSS-AND-WCAG-TOOLING
+
+C1 static CSS containment/security tooling and 3-tier WCAG 2.2 AA compliance
+tooling (`docs/css-i18n-a11y-spec.md`, Parts A and C; strictly C1 test evidence
+only, carrying no whole-browser, whole-compiler, or formal accessibility proof
+claim):
+
+- **Compile-time `scoped style { ... }`, `isolated_style`, typed `tokens { ... }`, and `--strict-css` (`crates/wodget-dom-vocab/src/lib.rs`, `src/backends/web/styles/{scoped,tokens,strict}.rs`, `src/backends/web/css.rs`, `src/backends/wasm/bundle.rs`):**
+  - `crates/wodget-dom-vocab` admits the controlled `data-w-s` compile-time
+    scope token attribute under strict ASCII token validation
+    (`is_safe_scope_token_value`, max 32 bytes, lowercase alphanumeric + `-`/`_`),
+    preserving `DOM_VOCAB_ABI_VERSION = 1` and all reserved `data-wodget*`
+    protections.
+  - `scoped style { ... }` inside components and actors stamps deterministic
+    SHA-256 `data-w-s="s<10-hex>"` attributes onto owned AST elements before IR
+    lowering (producing identical DOM attributes in SSR HTML, WASM VDOM, and
+    Classic Web with zero runtime JS cost) and rewrites selectors cleanly across
+    combinators, pseudo-classes, pseudo-elements, `@media`, `@container`, and
+    `@keyframes`.
+  - Actors declaring `isolated_style` emit `contain: layout style paint;` on
+    their static `[data-wodget-slot="..."]` (or `[data-compartment="..."]`) root
+    and confine actor CSS rules to their slot root, ordered before child
+    component `scoped style` rules so parent slot styles cannot clobber child
+    component scoped rules.
+  - Typed `tokens { light { ... } dark { ... } }` blocks statically parse hex
+    (`#rgb`, `#rrggbb`) and `rgb(...)` color tokens, emitting `:root` and
+    `@media (prefers-color-scheme: dark)` CSS custom properties identically in
+    Classic Web and WASM.
+  - Opt-in `--strict-css` rejects attribute-value exfiltration selectors
+    (`[attr^=...]`, `[attr*=...]`, `[attr$=...]`, `[attr~=...]`, etc.),
+    external unapproved `url(...)`, and unconfined `position: fixed` /
+    `z-index` layering outside overlay/dialog selectors while admitting
+    `@keyframes`, `transition`, `@container`, and CSS logical properties.
+- **Tier 1 Static WCAG 2.2 AA Checker, Tier 3 `wcag-ledger.json`, Accessible Primitives, and Tier 2 Real-Chromium Suite (`src/analysis/a11y.rs`, `libraries/ui/{dialog,accordion,menu,tree-view,live-announcer,a11y}.wodget`, `src/backends/wasm/dom_shell/core.rs`, `src/backends/web/dialogs.rs`, `tests/{wcag_a11y,a11y_primitives,css_wcag_browser}.rs`, `crates/wodget-ssr/tests/css_wcag_ssr_browser.rs`):**
+  - Static checker evaluates all 11 WCAG 2.2 AA rules (`A11Y_IMG_ALT`,
+    `A11Y_SVG_LABEL`, `A11Y_CONTROL_LABEL`, `A11Y_INTERACTIVE_NAME`,
+    `A11Y_TABLE_HEADER`, `A11Y_HEADING_ORDER`, `A11Y_CLICKABLE_NON_INTERACTIVE`,
+    `A11Y_POSITIVE_TABINDEX`, `A11Y_ARIA_VOCAB`, `A11Y_PAGE_METADATA`,
+    `A11Y_TOKEN_CONTRAST`) across every view branch with `wcag_sc` and
+    `quick_fix` diagnostic metadata (warnings by default; hard compile errors
+    under `--require-wcag-aa`).
+  - `wodget check --a11y-report <path>` writes deterministic `wcag-ledger.json`
+    combining Tier 1 static results, Tier 2 structured Chromium layout slots,
+    and a Tier 3 human-review checklist of actual app `alt` texts, headings,
+    link names, error copy, and composite widgets.
+  - Standard accessible composite primitives (`<Dialog>`, `<Drawer>`, `<Tabs>`,
+    `<Accordion>`, `<Menu>`, `<Combobox>`, `<TreeView>`, `<LiveAnnouncer>`)
+    compose native `<dialog>`/Popover/`inert`, pure actor state, roving
+    `tabindex`, Arrow/Home/End/Escape/typeahead navigation, focus restoration
+    on modal close, and `<LiveAnnouncer>` updates gated behind
+    `HydrationGate === Live` and `AI-03` ownership in `dom_shell/core.rs`.
+  - Automated headless Chromium tests verify zero cross-actor style bleed,
+    SSR/WASM hydrated computed-style parity, `HydrationGate` live-region
+    deferral, 200% zoom & 320px reflow on `examples/crm` and
+    `examples/document-editor`, computed contrast, visible/unobscured focus,
+    WCAG 2.5.8 target size/spacing, and primitive keyboard/focus restoration
+    (C1 test evidence only).
+
+
 
 
 
