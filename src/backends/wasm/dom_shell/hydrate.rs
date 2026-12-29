@@ -654,6 +654,13 @@ pub(super) const MOUNT_HYDRATE_OPEN: &str = r#"
           throw new HydrationMismatchError(`SSR_ADOPT_REJECTED: unsupported DOM nodeType ${ch.nodeType} in SSR slot subtree`);
         }
       }
+      if (boundMap) {
+        for (const expectedIdx of boundMap.keys()) {
+          if (expectedIdx >= flatChildren.length) {
+            throw new HydrationMismatchError(`SSR_HYDRATION_MISMATCH: missing child[${expectedIdx}] under parent ${parentId} in observed SSR DOM`);
+          }
+        }
+      }
     };
     walk(containerEl, rootNodeId);
     const bw = new BW(128 + outNodes.length * 48);
@@ -1601,6 +1608,21 @@ pub(super) const MOUNT_HYDRATE_PER_ACTOR: &str = r#"
   function resetActorDomSlots(actorIdx) {
     const slot = actorSlots[actorIdx];
     clearPendingListenersForActor(actorIdx);
+    for (let i = deferredHostViewSyncs.length - 1; i >= 0; i--) {
+      if (deferredHostViewSyncs[i][4] === actorIdx) deferredHostViewSyncs.splice(i, 1);
+    }
+    for (let i = deferredImgNotifies.length - 1; i >= 0; i--) {
+      const entry = deferredImgNotifies[i];
+      if (entry && typeof entry === 'object' && entry.actorIdx === actorIdx) {
+        deferredImgNotifies.splice(i, 1);
+      }
+    }
+    for (let i = pendingDomActivations.length - 1; i >= 0; i--) {
+      const entry = pendingDomActivations[i];
+      if (entry && typeof entry === 'object' && entry.actorIdx === actorIdx) {
+        pendingDomActivations.splice(i, 1);
+      }
+    }
     if (slot) {
       try { removeAllDomListeners(slot.nodes, slot.listeners); } catch {}
       for (const hv of slot.hostViews.values()) { try { hv.inst.dispose(); } catch {} }
@@ -1942,7 +1964,7 @@ pub(super) const MOUNT_HYDRATE_PER_ACTOR: &str = r#"
           throw new HydrationMismatchError(`actor_hydrate rc=${hydrateRes.rc} for actor ${slot.name}`);
         }
         adoptSubtreeBeforeHydrateFrame(r, hydrateRes.out);
-        const hydrateEffects = applyFrameForActor(r, hydrateRes.out, null, true, true);
+        const hydrateEffects = applyFrameForActor(r, hydrateRes.out, null, true, true, true);
         if (brokerEx.broker_hydration_mark_actor_bound(r >>> 0) !== 1) {
           throw new HydrationMismatchError(`HYDRATION_GATE_FAILED: broker_hydration_mark_actor_bound rejected actor ${r}`);
         }
@@ -2307,7 +2329,7 @@ pub(super) const MOUNT_HYDRATE_MID: &str = r#"        const res = deliverReplayE
         throw new HydrationMismatchError(`actor_hydrate rc=${hydrateRes.rc}`);
       }
       adoptSubtreeBeforeHydrateFrame(null, hydrateRes.out);
-      const hydrateEffects = applyFrame(hydrateRes.out, null, true);
+      const hydrateEffects = applyFrame(hydrateRes.out, null, true, null, true);
       for (let a = 0; a < sharedActorCount; a++) {
         if (brokerEx.broker_hydration_mark_actor_bound(a >>> 0) !== 1) {
           throw new HydrationMismatchError(`HYDRATION_GATE_FAILED: broker_hydration_mark_actor_bound rejected actor ${a}`);

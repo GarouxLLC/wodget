@@ -140,8 +140,14 @@ fn dom_shell_wires_stateful_wfrm_broker_and_abi_version_checks() {
     // applyFrame validates every WFRM frame via broker_validate_frame BEFORE any DOM mutation.
     let apply_frame = slice_between(
         &shell,
-        "function applyFrame(bytes, triggerEvent = null, deferEffects = false, expectedActorIdx = null)",
+        "function applyFrame(bytes, triggerEvent = null, deferEffects = false, expectedActorIdx = null, isHydrateFrame = false)",
         "function buildCanonicalFetchRequest(",
+    );
+    assert!(
+        apply_frame.contains("vfRes.rc === ERR_DOM_HYDRATION_MISMATCH")
+            && apply_frame.contains("isHydrateFrame")
+            && apply_frame.contains("new HydrationMismatchError("),
+        "applyFrame must narrowly convert ERR_DOM_HYDRATION_MISMATCH (-21) during hydration into HydrationMismatchError"
     );
     let broker_check_pos = apply_frame
         .find("broker_validate_frame")

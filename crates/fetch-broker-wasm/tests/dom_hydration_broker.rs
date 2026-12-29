@@ -12,9 +12,9 @@ use fetch_broker_wasm::{
     dom_broker::{
         AdoptNodeInput, AdoptSubtreeInput, BIND_ELEMENT, BIND_SVG, BIND_TEXT, DomSlotDecl,
         EFFECT_FETCH, ERR_BAD_MAGIC, ERR_DOM_DECOY_SLOT, ERR_DOM_DISALLOWED_ATTR,
-        ERR_DOM_DISALLOWED_TAG, ERR_DOM_EVENT_HANDLER_ATTR, ERR_DOM_OPAQUE_HOST_VIOLATION,
-        ERR_DOM_OWNERSHIP_VIOLATION, ERR_DOM_RESERVED_ATTR, ERR_DOM_UNSAFE_STYLE,
-        ERR_DOM_UNSAFE_URL, ERR_DOM_VOID_CHILD, InitDomSlotsInput, OP_BIND_NODE, OP_BIND_ROOT,
+        ERR_DOM_DISALLOWED_TAG, ERR_DOM_EVENT_HANDLER_ATTR, ERR_DOM_HYDRATION_MISMATCH,
+        ERR_DOM_OPAQUE_HOST_VIOLATION, ERR_DOM_OWNERSHIP_VIOLATION, ERR_DOM_RESERVED_ATTR,
+        ERR_DOM_UNSAFE_STYLE, ERR_DOM_UNSAFE_URL, ERR_DOM_VOID_CHILD, InitDomSlotsInput, OP_BIND_NODE, OP_BIND_ROOT,
         OP_CREATE_ELEMENT, OP_CREATE_TEXT, OP_INSERT_CHILD, OP_MOUNT_ROOT, OP_MOUNT_SLOT_ROOT,
         OP_REMOVE_ATTR, OP_REMOVE_NODE, OP_SET_ATTR, OP_SET_EVENT_LISTENER, OP_SET_PROP,
         OP_SET_TEXT, OP_SYNC_DIALOG, OP_SYNC_HOST, SHARED_MULTI_ACTOR_SENTINEL, STATUS_ADMITTED,
@@ -2305,5 +2305,149 @@ fn finding2_broker_admits_canonical_radio_cids_and_rejects_malformed_or_reserved
     assert_eq!(
         broker.adopt_subtree_bytes(1, &adopt_reserved),
         ERR_DOM_RESERVED_ATTR
+    );
+}
+
+// ===========================================================================
+// PR #35 Finding 3: Narrow ERR_DOM_HYDRATION_MISMATCH for structural drift
+// ===========================================================================
+
+#[test]
+fn finding3_structural_hydration_mismatch_returns_narrow_status_and_preserves_security_codes() {
+    // 1. Per-actor namespace: allowed tag <section> adopted where actor expects <div>
+    //    returns ERR_DOM_HYDRATION_MISMATCH (-21) with atomic rollback.
+    let mut broker = broker_with_two_actors();
+    assert_eq!(broker.hydration_begin(2), STATUS_ADMITTED);
+
+    let adopt_a0 = encode_adopt_subtree(&AdoptSubtreeInput {
+        slot_name: "a0".to_owned(),
+        root_node_id: 1,
+        nodes: vec![
+            AdoptNodeInput {
+                node_id: 10,
+                parent_id: 1,
+                kind: BIND_ELEMENT,
+                is_opaque: false,
+                tag: "section".to_owned(),
+                attrs: Vec::new(),
+            },
+            AdoptNodeInput {
+                node_id: 11,
+                parent_id: 10,
+                kind: BIND_TEXT,
+                is_opaque: false,
+                tag: String::new(),
+                attrs: Vec::new(),
+            },
+        ],
+    });
+    assert_eq!(broker.adopt_subtree_bytes(0, &adopt_a0), STATUS_ADMITTED);
+
+    // Allowed tag mismatch: adopted <section> vs expected <div> -> -21!
+    let mut tag_mismatch = FrameBuilder::new();
+    tag_mismatch
+        .bind_root(1, 0, "a0", 1)
+        .bind_node(10, 1, 0, BIND_ELEMENT, "div", 1)
+        .bind_node(11, 10, 0, BIND_TEXT, "hello", 0);
+    assert_eq!(
+        broker.validate_frame_bytes(0, &tag_mismatch.build()),
+        ERR_DOM_HYDRATION_MISMATCH
+    );
+
+    // Element/text node-kind mismatch: adopted Text (11) vs expected <span> -> -21!
+    let mut text_vs_el = FrameBuilder::new();
+    text_vs_el
+        .bind_root(1, 0, "a0", 1)
+        .bind_node(10, 1, 0, BIND_ELEMENT, "section", 1)
+        .bind_node(11, 10, 0, BIND_ELEMENT, "span", 0);
+    assert_eq!(
+        broker.validate_frame_bytes(0, &text_vs_el.build()),
+        ERR_DOM_HYDRATION_MISMATCH
+    );
+
+    // Element/text reverse mismatch: adopted <section> (10) vs expected Text -> -21!
+    let mut el_vs_text = FrameBuilder::new();
+    el_vs_text
+        .bind_root(1, 0, "a0", 1)
+        .bind_node(10, 1, 0, BIND_TEXT, "hello", 0);
+    assert_eq!(
+        broker.validate_frame_bytes(0, &el_vs_text.build()),
+        ERR_DOM_HYDRATION_MISMATCH
+    );
+
+    // Security violations MUST NEVER map to ERR_DOM_HYDRATION_MISMATCH (-21)!
+    let mut bad_tag = FrameBuilder::new();
+    bad_tag
+        .bind_root(1, 0, "a0", 1)
+        .bind_node(10, 1, 0, BIND_ELEMENT, "script", 0);
+    assert_eq!(
+        broker.validate_frame_bytes(0, &bad_tag.build()),
+        ERR_DOM_DISALLOWED_TAG
+    );
+
+    let mut unadopted = FrameBuilder::new();
+    unadopted
+        .bind_root(1, 0, "a0", 1)
+        .bind_node(999, 1, 0, BIND_ELEMENT, "div", 0);
+    assert_eq!(
+        broker.validate_frame_bytes(0, &unadopted.build()),
+        ERR_DOM_OWNERSHIP_VIOLATION
+    );
+
+    let mut bad_event_attr = FrameBuilder::new();
+    bad_event_attr
+        .bind_root(1, 0, "a0", 1)
+        .bind_node(10, 1, 0, BIND_ELEMENT, "section", 1)
+        .set_attr(10, "onclick", "alert(1)");
+    assert_eq!(
+        broker.validate_frame_bytes(0, &bad_event_attr.build()),
+        ERR_DOM_EVENT_HANDLER_ATTR
+    );
+
+    let mut bad_reserved_attr = FrameBuilder::new();
+    bad_reserved_attr
+        .bind_root(1, 0, "a0", 1)
+        .bind_node(10, 1, 0, BIND_ELEMENT, "section", 1)
+        .set_attr(10, "data-wodget-slot", "a1");
+    assert_eq!(
+        broker.validate_frame_bytes(0, &bad_reserved_attr.build()),
+        ERR_DOM_RESERVED_ATTR
+    );
+
+    // 2. Shared namespace (SHARED_MULTI_ACTOR_SENTINEL): structural mismatch -> -21,
+    //    while cross-actor ownership bind -> -16!
+    let mut shared_broker = broker_with_two_actors();
+    assert_eq!(shared_broker.hydration_begin(2), STATUS_ADMITTED);
+    assert_eq!(
+        shared_broker.adopt_subtree_bytes(SHARED_MULTI_ACTOR_SENTINEL, &adopt_a0),
+        STATUS_ADMITTED
+    );
+    let adopt_a1 = encode_adopt_subtree(&AdoptSubtreeInput {
+        slot_name: "a1".to_owned(),
+        root_node_id: 2,
+        nodes: vec![AdoptNodeInput {
+            node_id: 20,
+            parent_id: 2,
+            kind: BIND_ELEMENT,
+            is_opaque: false,
+            tag: "article".to_owned(),
+            attrs: Vec::new(),
+        }],
+    });
+    assert_eq!(
+        shared_broker.adopt_subtree_bytes(SHARED_MULTI_ACTOR_SENTINEL, &adopt_a1),
+        STATUS_ADMITTED
+    );
+    assert_eq!(
+        shared_broker.validate_frame_bytes(SHARED_MULTI_ACTOR_SENTINEL, &tag_mismatch.build()),
+        ERR_DOM_HYDRATION_MISMATCH
+    );
+    let mut cross_actor_bind = FrameBuilder::new();
+    cross_actor_bind
+        .bind_root(1, 0, "a0", 1)
+        .bind_node(20, 1, 0, BIND_ELEMENT, "div", 0);
+    assert_eq!(
+        shared_broker.validate_frame_bytes(SHARED_MULTI_ACTOR_SENTINEL, &cross_actor_bind.build()),
+        ERR_DOM_OWNERSHIP_VIOLATION
     );
 }

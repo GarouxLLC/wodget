@@ -3388,3 +3388,404 @@ window.__runFinding2 = async function(ssrHtml, longB) {
         browser.cdp.console_errors
     );
 }
+
+/// PR #35 Finding 3 real Chromium CDP regression test:
+/// 1. Allowed tag replaced by another allowed tag (`<section>` vs `<div>`, same child count)
+///    and element/text node-kind mismatches trigger graceful CSR fallback under non-strict
+///    hydration in BOTH shared (`per_actor_isolation: false`) and per-actor
+///    (`per_actor_isolation: true`) modes instead of throwing generic `WFRM_BROKER_REJECTED`.
+/// 2. Strict `confirmReplay` rejects fail-closed with zero activation and zero CSR fallback.
+/// 3. Non-strict CSR fallback preserves pre-hydration edits & focus, keeps controls usable,
+///    and produces zero duplicate effects, listeners, host mounts, or uncaught browser errors.
+#[test]
+#[ignore = "real headless Chromium CDP regression test for PR #35 Finding 3"]
+fn cdp_p6r2_finding3_structural_mismatch_csr_fallback() {
+    let app_src = r#"
+app "Finding3StructuralMismatch" {
+  layout workspace;
+  record PingReq { tag: text; }
+  record PingRes { label: text; }
+  record ScInput { enabled: bool; }
+  record ScEv {}
+  capability load_ping query(PingReq)->PingRes;
+  capability sc_bind view(ScInput)->ScEv;
+
+  actor alpha {
+    uses load_ping;
+    uses sc_bind;
+    state clicks: number = 0;
+    state draft: text = "";
+    state sc_hits: number = 0;
+    resource ping: PingRes = load_ping(PingReq { tag: "f3" });
+
+    action inc() { set clicks = clicks + 1; }
+    action sc_hit() { set sc_hits = sc_hits + 1; }
+
+    view {
+      <article class="alpha-root">
+        <div class="target-box">
+          <p class="target-p"><span class="target-span">hello</span></p>
+        </div>
+        <input class="draft-in" type="text" bind:value={draft}>
+        <button class="inc-btn" on:click={inc()}>Inc</button>
+        <span class="clicks-out">{clicks}</span>
+        <span class="draft-out">{draft}</span>
+        <span class="ping-out">{value_or(ping.data, PingRes { label: "loading" }).label}</span>
+        <host class="alpha-host" capability="sc_bind" value={ScInput { enabled: true }} on:event={sc_hit()}></host>
+      </article>
+    }
+  }
+
+  actor beta {
+    state bcount: number = 0;
+    action bump_beta() { set bcount = bcount + 1; }
+    view {
+      <div class="beta-root">
+        <button class="beta-btn" on:click={bump_beta()}>Beta</button>
+        <span class="beta-out">{bcount}</span>
+      </div>
+    }
+  }
+}
+"#;
+    let app_policy = WodgetPolicy::from_json(
+        r#"{
+  "schema_version": 3,
+  "data": {},
+  "capabilities": {},
+  "records": {
+    "PingReq": { "tag": "text" },
+    "PingRes": { "label": "text" },
+    "ScInput": { "enabled": "bool" },
+    "ScEv": {}
+  },
+  "providers": {
+    "p_ping": { "transport": "json", "path": "/api/ping" },
+    "sc_bind": {
+      "transport": "host",
+      "adapter": "shortcut",
+      "configuration": { "key": "k", "ctrl": true, "alt": false, "shift": false, "meta": false }
+    }
+  },
+  "operations": {
+    "load_ping": {
+      "kind": "query",
+      "input": { "record": "PingReq" },
+      "output": { "record": "PingRes" },
+      "binding": "p_ping"
+    },
+    "sc_bind": {
+      "kind": "view",
+      "input": { "record": "ScInput" },
+      "output": { "record": "ScEv" },
+      "binding": "sc_bind"
+    }
+  },
+  "actors": {
+    "alpha": { "reads": [], "uses": ["load_ping", "sc_bind"] },
+    "beta": { "reads": [], "uses": [] }
+  }
+}"#,
+    )
+    .unwrap();
+
+    struct PingTransport;
+    impl SsrTransport for PingTransport {
+        fn execute_query(&self, _req: &SsrQueryRequest) -> SsrQueryOutcome {
+            SsrQueryOutcome::OkJson(r#"{"label":"ssr-ping"}"#.to_owned())
+        }
+    }
+
+    let build_and_render = |per_actor: bool| -> (wodget::wasm::WasmBundle, String) {
+        let mut b = compile_wasm(
+            app_src,
+            &app_policy,
+            Profile::Uix1,
+            &WasmEmitOptions {
+                enable_ssr: true,
+                per_actor_isolation: per_actor,
+                minify_js: false,
+                ..WasmEmitOptions::default()
+            },
+        )
+        .expect("compile Finding 3 bundle");
+        b.attach_runtime_dir(&stage_runtime_dir())
+            .expect("attach runtimes");
+        let ssr_html = {
+            let sb = SsrBundle::from_wasm_bundle(&b).expect("f3 ssr bundle");
+            let mut ae = InProcessActorEngine::new();
+            let mut be = InProcessBrokerEngine::new();
+            let mut out = Vec::new();
+            let req = SsrRequest {
+                path: "/".to_owned(),
+                host: Some(SsrHostContext::default()),
+                ssr_deadline_ms: 2000,
+                ..SsrRequest::default()
+            };
+            stream_page(
+                &sb,
+                &req,
+                &mut ae,
+                &mut be,
+                Arc::new(PingTransport),
+                &mut out,
+            )
+            .expect("stream f3 page");
+            String::from_utf8(out).unwrap()
+        };
+        (b, ssr_html)
+    };
+
+    let (per_actor_bundle, per_actor_ssr_html) = build_and_render(true);
+    let (shared_bundle, shared_ssr_html) = build_and_render(false);
+
+    let mut routes = BTreeMap::new();
+    let insert_prefixed = |routes: &mut BTreeMap<String, (String, Vec<u8>)>,
+                           prefix: &str,
+                           b: &wodget::wasm::WasmBundle| {
+        let mut tmp = BTreeMap::new();
+        add_bundle_routes(&mut tmp, b);
+        for (k, v) in tmp {
+            routes.insert(format!("{prefix}{k}"), v);
+        }
+    };
+    insert_prefixed(&mut routes, "/per-actor", &per_actor_bundle);
+    insert_prefixed(&mut routes, "/shared", &shared_bundle);
+    routes.insert(
+        "/api/ping".to_owned(),
+        (
+            "application/json".to_owned(),
+            br#"{"label":"csr-ping"}"#.to_vec(),
+        ),
+    );
+
+    let harness = r#"<!doctype html>
+<html><head><meta charset="utf-8"><title>Finding 3 Structural Mismatch</title></head>
+<body>
+<div id="host"></div>
+<script type="module">
+window.__runFinding3 = async function(perActorSsrHtml, sharedSsrHtml) {
+  const host = document.getElementById('host');
+  const stripMod = (html) => {
+    const d = new DOMParser().parseFromString(html, 'text/html');
+    for (const s of d.body.querySelectorAll('script[type="module"]')) s.remove();
+    return d.body.innerHTML;
+  };
+  let pingFetches = 0;
+  const origFetch = globalThis.fetch.bind(globalThis);
+  globalThis.fetch = async (input, init) => {
+    const url = typeof input === 'string' ? input : (input && input.url ? input.url : '');
+    if (url.includes('/api/ping')) pingFetches += 1;
+    return origFetch(input, init);
+  };
+
+  const waitUntil = async (fn, ms = 3000) => {
+    const deadline = Date.now() + ms;
+    while (Date.now() < deadline) {
+      if (fn()) return true;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    return false;
+  };
+
+  // Mutators preserving exact child counts so vocabulary admission succeeds and
+  // the mismatch hits broker_validate_frame OP_BIND_NODE!
+  const applyMutationInContainer = (container, mutKind) => {
+    if (!container) return;
+    if (mutKind === 'tag_section_vs_div') {
+      const box = container.querySelector('.target-box');
+      if (!box) return;
+      const sec = document.createElement('section');
+      sec.className = 'target-box';
+      while (box.firstChild) sec.appendChild(box.firstChild);
+      box.replaceWith(sec);
+    } else if (mutKind === 'text_instead_of_element') {
+      const span = container.querySelector('.target-span');
+      if (!span) return;
+      span.replaceWith(document.createTextNode('hello'));
+    } else if (mutKind === 'element_instead_of_text') {
+      const span = container.querySelector('.target-span');
+      if (!span) return;
+      const em = document.createElement('em');
+      em.textContent = 'hello';
+      span.replaceChildren(em);
+    }
+  };
+  const applyMutation = (root, mutKind) => {
+    applyMutationInContainer(root, mutKind);
+    for (const tpl of host.querySelectorAll('template[data-wodget-swap]')) {
+      applyMutationInContainer(tpl.content, mutKind);
+    }
+  };
+
+  const runCase = async (mode, ssrHtml, mutKind, strict) => {
+    const prefix = mode === 'per-actor' ? '/per-actor' : '/shared';
+    host.innerHTML = stripMod(ssrHtml);
+    const mod = await import(`${prefix}/dom-shell.mjs`);
+    if (globalThis.__WODGET_PREHYDRATE_JOURNAL__) {
+      globalThis.__WODGET_PREHYDRATE_JOURNAL__.install();
+    }
+    const root = host.querySelector('[data-wodget-ssr="true"]');
+    applyMutation(root, mutKind);
+
+    const draftEl = root.querySelector('.draft-in');
+    if (draftEl) {
+      draftEl.focus();
+      draftEl.value = `draft-${mode}-${mutKind}`;
+      draftEl.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+
+    pingFetches = 0;
+    let confirmCalls = 0;
+    const opts = {
+      config: `${prefix}/manifest.json`,
+      assetBase: `${prefix}/`,
+    };
+    if (strict) {
+      opts.confirmReplay = () => { confirmCalls += 1; return true; };
+    }
+
+    if (strict) {
+      let thrownName = null;
+      let thrownMsg = null;
+      let thrownCode = null;
+      try {
+        await mod.mount(root, opts);
+      } catch (err) {
+        thrownName = err && err.name ? err.name : String(err);
+        thrownMsg = err && err.message ? err.message : String(err);
+        thrownCode = err && err.code ? err.code : null;
+      }
+      // Verify zero activation on strict failure: clicking existing button does nothing!
+      const btn = root.querySelector('.inc-btn');
+      if (btn) btn.click();
+      return {
+        strictRejected: thrownName !== null,
+        thrownName,
+        thrownCode,
+        thrownMsg,
+        confirmCalls,
+        pingFetches,
+        clicksAfterStrictFail: root.querySelector('.clicks-out')?.textContent,
+        tagStillMutated: mutKind === 'tag_section_vs_div' ? (root.querySelector('.target-box')?.tagName === 'SECTION') : true,
+      };
+    }
+
+    const handle = await mod.mount(root, opts);
+    await waitUntil(() => root.querySelector('.ping-out')?.textContent === 'csr-ping');
+    const statsAfterMount = handle.getStats();
+    const focusedClassAfterFallback = document.activeElement ? document.activeElement.className : '';
+
+    // Verify controls are usable and have zero duplicate listeners!
+    root.querySelector('.inc-btn').click();
+    root.querySelector('.beta-btn').click();
+    const afterClickStats = handle.getStats();
+    const out = {
+      fallback: Boolean(statsAfterMount.hydrationFallback),
+      targetTagRestored: root.querySelector('.target-box')?.tagName,
+      draftOut: root.querySelector('.draft-out')?.textContent,
+      draftVal: root.querySelector('.draft-in')?.value,
+      focusedClassAfterFallback,
+      clicksOut: root.querySelector('.clicks-out')?.textContent,
+      betaOut: root.querySelector('.beta-out')?.textContent,
+      pingOut: root.querySelector('.ping-out')?.textContent,
+      pingFetches,
+      trackedHostViews: afterClickStats.trackedHostViews,
+      blockedAttacks: afterClickStats.blockedAttacks,
+      leftoverCids: root.querySelectorAll('[data-wodget-cid]').length,
+    };
+    handle.unmount();
+    return out;
+  };
+
+  return {
+    perActorTagFallback: await runCase('per-actor', perActorSsrHtml, 'tag_section_vs_div', false),
+    perActorTagStrict: await runCase('per-actor', perActorSsrHtml, 'tag_section_vs_div', true),
+    sharedTagFallback: await runCase('shared', sharedSsrHtml, 'tag_section_vs_div', false),
+    sharedTagStrict: await runCase('shared', sharedSsrHtml, 'tag_section_vs_div', true),
+    perActorTextVsElFallback: await runCase('per-actor', perActorSsrHtml, 'text_instead_of_element', false),
+    sharedElVsTextFallback: await runCase('shared', sharedSsrHtml, 'element_instead_of_text', false),
+    sharedTextVsElStrict: await runCase('shared', sharedSsrHtml, 'text_instead_of_element', true),
+  };
+};
+</script>
+</body></html>"#;
+    routes.insert(
+        "/harness.html".to_owned(),
+        (
+            "text/html; charset=utf-8".to_owned(),
+            harness.as_bytes().to_vec(),
+        ),
+    );
+
+    let server = StaticServer::start(routes);
+    let mut browser = BrowserSession::launch();
+    browser.navigate(&format!("{}/harness.html", server.base_url));
+    let a1 = serde_json::to_string(&per_actor_ssr_html).unwrap();
+    let a2 = serde_json::to_string(&shared_ssr_html).unwrap();
+    let res = browser
+        .cdp
+        .eval_promise(&format!("window.__runFinding3({a1}, {a2})"))
+        .expect("eval Finding 3 CDP suite");
+    println!(
+        "Finding 3 CDP result:\n{}",
+        serde_json::to_string_pretty(&res).unwrap()
+    );
+
+    // Non-strict fallback assertions (both per-actor and shared, both tag and kind mismatches)
+    for (label, expected_draft, obj) in [
+        (
+            "perActorTagFallback",
+            "draft-per-actor-tag_section_vs_div",
+            &res["perActorTagFallback"],
+        ),
+        (
+            "sharedTagFallback",
+            "draft-shared-tag_section_vs_div",
+            &res["sharedTagFallback"],
+        ),
+        (
+            "perActorTextVsElFallback",
+            "draft-per-actor-text_instead_of_element",
+            &res["perActorTextVsElFallback"],
+        ),
+        (
+            "sharedElVsTextFallback",
+            "draft-shared-element_instead_of_text",
+            &res["sharedElVsTextFallback"],
+        ),
+    ] {
+        assert_eq!(obj["fallback"], json!(true), "{label}: must recover via CSR fallback");
+        assert_eq!(obj["targetTagRestored"], json!("DIV"), "{label}: CSR must restore expected <div>");
+        assert_eq!(obj["draftOut"], json!(expected_draft), "{label}: pre-hydration draft must survive");
+        assert_eq!(obj["draftVal"], json!(expected_draft), "{label}: input value must survive");
+        assert_eq!(obj["focusedClassAfterFallback"], json!("draft-in"), "{label}: focus must survive");
+        assert_eq!(obj["clicksOut"], json!("1"), "{label}: exactly 1 click (zero duplicate listeners)");
+        assert_eq!(obj["betaOut"], json!("1"), "{label}: beta actor usable (zero duplicate listeners)");
+        assert_eq!(obj["pingOut"], json!("csr-ping"), "{label}: fallback CSR query must complete");
+        assert_eq!(obj["pingFetches"], json!(1), "{label}: zero duplicate fetch effects");
+        assert_eq!(obj["trackedHostViews"], json!(1), "{label}: exactly 1 host mount (zero duplicates)");
+        assert_eq!(obj["blockedAttacks"], json!(0), "{label}: benign structural mismatch is not an attack");
+        assert_eq!(obj["leftoverCids"], json!(0), "{label}: zero leftover data-wodget-cid");
+    }
+
+    // Strict fail-closed assertions (zero activation, zero CSR fallback)
+    for (label, obj) in [
+        ("perActorTagStrict", &res["perActorTagStrict"]),
+        ("sharedTagStrict", &res["sharedTagStrict"]),
+        ("sharedTextVsElStrict", &res["sharedTextVsElStrict"]),
+    ] {
+        assert_eq!(obj["strictRejected"], json!(true), "{label}: strict must reject");
+        assert_eq!(obj["thrownName"], json!("HydrationMismatchError"), "{label}: must throw HydrationMismatchError");
+        assert_eq!(obj["confirmCalls"], json!(0), "{label}: confirmReplay must never be called");
+        assert_eq!(obj["pingFetches"], json!(0), "{label}: zero effects dispatched on strict fail");
+        assert_eq!(obj["clicksAfterStrictFail"], json!("0"), "{label}: zero listener activation");
+        assert_eq!(obj["tagStillMutated"], json!(true), "{label}: zero CSR fallback mutation");
+    }
+
+    assert!(
+        browser.cdp.console_errors.is_empty(),
+        "expected zero console errors after recovery: {:?}",
+        browser.cdp.console_errors
+    );
+}

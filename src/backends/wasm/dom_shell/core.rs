@@ -2763,6 +2763,7 @@ pub(super) const MOUNT_BROKER_HELPERS_AND_INIT_OPEN: &str = r#"
 
   const SYNTH_ADOPT_ID_MIN = 0x80000000;
   const SYNTH_ADOPT_ID_MAX = 0xffffffff;
+  const ERR_DOM_HYDRATION_MISMATCH = -21;
   const adoptSynthIdCounters = new Map();
 
   function resetAdoptSynthIdCounter(actorIdx) {
@@ -3414,9 +3415,9 @@ pub(super) const MOUNT_BROKER_INIT_CLOSE_AND_DELIVER: &str = r#"    disposeOnMou
     if (stats.disposed || strictHydrationHold) return;
     if (isHydrationGateBlocked() || deferredImgNotifies.length === 0) return;
     const list = deferredImgNotifies.splice(0, deferredImgNotifies.length);
-    for (const run of list) {
+    for (const entry of list) {
       if (stats.disposed) break;
-      try { run(); } catch {}
+      try { (typeof entry === 'function' ? entry : entry.run)(); } catch {}
     }
   }
 
@@ -3424,9 +3425,9 @@ pub(super) const MOUNT_BROKER_INIT_CLOSE_AND_DELIVER: &str = r#"    disposeOnMou
     if (stats.disposed || strictHydrationHold) return;
     if (isHydrationGateBlocked() || pendingDomActivations.length === 0) return;
     const list = pendingDomActivations.splice(0, pendingDomActivations.length);
-    for (const run of list) {
+    for (const entry of list) {
       if (stats.disposed) break;
-      try { run(); } catch {}
+      try { (typeof entry === 'function' ? entry : entry.run)(); } catch {}
     }
   }
 
@@ -4237,7 +4238,7 @@ pub(super) const MOUNT_DOM_HELPERS: &str = r#"
     const notify = (loaded) => {
       if (stats.disposed || el._imgRev !== rev || !el.isConnected) return;
       if (isHydrationGateBlocked()) {
-        deferredImgNotifies.push(() => notify(loaded));
+        deferredImgNotifies.push({ actorIdx: nodeActorIdx(el), run: () => notify(loaded) });
         return;
       }
       const evName = loaded ? 'load' : 'error';
@@ -4998,10 +4999,10 @@ pub(super) const MOUNT_DISPATCH_AND_RELAYS_PER_ACTOR: &str = r#"
     flushDeferredNonRelays();
   }
 
-  function applyFrameForActor(actorIdx, bytes, triggerEvent = null, deferEffects = false, suppressOutboundRelays = false) {
+  function applyFrameForActor(actorIdx, bytes, triggerEvent = null, deferEffects = false, suppressOutboundRelays = false, isHydrateFrame = false) {
     if (suppressOutboundRelays) suppressOutboundRelaysDepth += 1;
     try {
-      return applyFrame(bytes, triggerEvent, deferEffects, actorIdx);
+      return applyFrame(bytes, triggerEvent, deferEffects, actorIdx, isHydrateFrame);
     } finally {
       if (suppressOutboundRelays) suppressOutboundRelaysDepth -= 1;
     }
@@ -5009,7 +5010,7 @@ pub(super) const MOUNT_DISPATCH_AND_RELAYS_PER_ACTOR: &str = r#"
 "#;
 
 pub(super) const MOUNT_APPLY_FRAME_OPEN: &str = r#"
-  function applyFrame(bytes, triggerEvent = null, deferEffects = false, expectedActorIdx = null) {
+  function applyFrame(bytes, triggerEvent = null, deferEffects = false, expectedActorIdx = null, isHydrateFrame = false) {
     const frameActorIdx = resolveDomBrokerNamespace(expectedActorIdx);
     if (!domSlotsInitialized || !brokerEx || typeof brokerEx.broker_validate_frame !== 'function') {
       stats.blockedAttacks += 1;
@@ -5021,13 +5022,25 @@ pub(super) const MOUNT_APPLY_FRAME_OPEN: &str = r#"
     }
     const vfRes = callBrokerWfrm('broker_validate_frame', frameActorIdx, bytes);
     if (vfRes.rc !== 1) {
-      stats.blockedAttacks += 1;
-      stats.wfrmRejectedFrames += 1;
       let failIdx = 0;
       if (vfRes.out && vfRes.out.length >= 9) {
         const dv = new DataView(vfRes.out.buffer, vfRes.out.byteOffset, vfRes.out.byteLength);
         failIdx = dv.getUint32(5, true);
       }
+      if (
+        vfRes.rc === ERR_DOM_HYDRATION_MISMATCH
+        && isHydrateFrame
+        && hydrationGateActive
+        && hydrationGateHold
+        && typeof HydrationMismatchError === 'function'
+      ) {
+        const mismatchErr = new HydrationMismatchError(`SSR_HYDRATION_MISMATCH: structural DOM mismatch during hydration for actor ${frameActorIdx} (rc=${vfRes.rc}, opIdx=${failIdx})`);
+        mismatchErr.brokerStatus = vfRes.rc;
+        mismatchErr.failingIndex = failIdx;
+        throw mismatchErr;
+      }
+      stats.blockedAttacks += 1;
+      stats.wfrmRejectedFrames += 1;
       const err = new Error(`WFRM_BROKER_REJECTED: broker_validate_frame denied frame for actor ${frameActorIdx} (rc=${vfRes.rc}, opIdx=${failIdx})`);
       err.code = 'WFRM_BROKER_REJECTED';
       err.brokerStatus = vfRes.rc;
@@ -5392,7 +5405,7 @@ pub(super) const MOUNT_APPLY_BEFORE_BIND_OPS: &str = r#"          else el.remove
           if (strictHydrationHold) {
             queueStrictEvent({ kind: 'dom_activation', run: applyDialog });
           } else if (isHydrationGateBlocked()) {
-            pendingDomActivations.push(applyDialog);
+            pendingDomActivations.push({ actorIdx: expectedActorIdx, run: applyDialog });
           } else if (!isWithinAnyMountedRoot(el) && !el.isConnected && (expectedActorIdx === null || nodeActorIdx(el) === expectedActorIdx)) pendingActorOps.push(applyDialog);
           else applyDialog();
         }
@@ -5431,7 +5444,7 @@ pub(super) const MOUNT_APPLY_BEFORE_BIND_OPS: &str = r#"          else el.remove
           if (strictHydrationHold) {
             queueStrictEvent({ kind: 'dom_activation', run: applyPopover });
           } else if (isHydrationGateBlocked()) {
-            pendingDomActivations.push(applyPopover);
+            pendingDomActivations.push({ actorIdx: expectedActorIdx, run: applyPopover });
           } else if (!isWithinAnyMountedRoot(el) && !el.isConnected && (expectedActorIdx === null || nodeActorIdx(el) === expectedActorIdx)) pendingActorOps.push(applyPopover);
           else applyPopover();
         }
@@ -5449,7 +5462,7 @@ pub(super) const MOUNT_APPLY_BEFORE_BIND_OPS: &str = r#"          else el.remove
           if (strictHydrationHold) {
             queueStrictEvent({ kind: 'dom_activation', run: applyFocus });
           } else if (isHydrationGateBlocked()) {
-            pendingDomActivations.push(applyFocus);
+            pendingDomActivations.push({ actorIdx: expectedActorIdx, run: applyFocus });
           } else if (!isWithinAnyMountedRoot(el) && !el.isConnected && (expectedActorIdx === null || nodeActorIdx(el) === expectedActorIdx)) pendingActorOps.push(applyFocus);
           else applyFocus();
         }
