@@ -1208,6 +1208,11 @@ window.__runPreStage6Controls = async function(cleanSsrHtml) {
       'broker_init_replay_ops',
       'broker_admit_capability_pin',
       'broker_validate_slot_table',
+      'broker_transport_input_ptr',
+      'broker_lower_transport_request',
+      'broker_check_request_budget',
+      'broker_measure_response_headers',
+      'broker_match_stream_start',
     ];
     for (const dropName of exportsToDrop) {
       const host = document.getElementById('host');
@@ -1484,6 +1489,11 @@ window.__runPreStage6Controls = async function(cleanSsrHtml) {
         "broker_init_replay_ops",
         "broker_admit_capability_pin",
         "broker_validate_slot_table",
+        "broker_transport_input_ptr",
+        "broker_lower_transport_request",
+        "broker_check_request_budget",
+        "broker_measure_response_headers",
+        "broker_match_stream_start",
     ] {
         assert_eq!(
             res["missingBrokerAndAbi"]["missingExportResults"][drop_name]["failedClosed"], true,

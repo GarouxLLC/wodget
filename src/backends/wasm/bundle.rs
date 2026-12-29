@@ -753,6 +753,7 @@ fn validate_parsed_wasm_role(
                 ("broker_neutral_input_ptr", P1, R1),
                 ("broker_wfrm_input_ptr", P1, R1),
                 ("broker_replay_input_ptr", P1, R1),
+                ("broker_transport_input_ptr", P1, R1),
                 ("broker_output_ptr", P0, R1),
                 ("broker_output_len", P0, R1),
                 ("broker_frame_count", P0, R1),
@@ -782,6 +783,10 @@ fn validate_parsed_wasm_role(
                 ("broker_hydration_is_live", P0, R1),
                 ("broker_hydration_state", P0, R1),
                 ("broker_admit_replay_entry", P2, R1),
+                ("broker_lower_transport_request", P1, R1),
+                ("broker_check_request_budget", P1, R1),
+                ("broker_measure_response_headers", P1, R1),
+                ("broker_match_stream_start", P1, R1),
             ] {
                 require_wasm_func_export(parsed, name, params, results, label)?;
             }
@@ -6358,6 +6363,11 @@ app "Phase45OneActor" {
             ("broker_hydration_is_live", P0, R1, Some(1)),
             ("broker_hydration_state", P0, R1, Some(3)),
             ("broker_admit_replay_entry", P2, R1, Some(1)),
+            ("broker_transport_input_ptr", P1, R1, Some(1024)),
+            ("broker_lower_transport_request", P1, R1, Some(1)),
+            ("broker_check_request_budget", P1, R1, Some(1)),
+            ("broker_measure_response_headers", P1, R1, Some(1)),
+            ("broker_match_stream_start", P1, R1, Some(1)),
         ];
         if include_isolation {
             all_exports.extend([

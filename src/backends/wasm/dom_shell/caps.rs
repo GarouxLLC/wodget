@@ -260,139 +260,61 @@ pub(super) const MOUNT_WASM_CAPS: &str = r#"
     ) || null;
   }
 
-  // Builds ONE canonical request object from a WASM capability's normalized JSON.
-  // Method is derived strictly from broker-checked numeric `method` (`METHOD_NAMES[wireReq.method]`),
-  // never an unchecked `method_name`. Every query parameter binds BOTH name and value via
-  // two consecutive channel=1 `Field` entries; every header binds BOTH lowercase name and
-  // value via two consecutive channel=2 `Field` entries. URL is ALWAYS one validated
-  // absolute `parsed.href` against the route's approved origin (`route.origin || location.origin`).
+  // Delegates WASM capability request canonicalization, path/query/header
+  // encoding, origin verification, and request byte-budget enforcement to
+  // `fetch-broker-wasm::broker_lower_transport_request` (Mode 1).
   function buildCanonicalCapRequest(capReq, route, signal) {
     const rawMethod = Number(capReq.method);
     const methodCode = (Number.isInteger(rawMethod) && rawMethod >= 0 && rawMethod < METHOD_NAMES.length)
       ? rawMethod
       : 99;
-    const method = METHOD_NAMES[methodCode] || 'GET';
     const pathSegs = (capReq.path_segments || []).map((s) => String(s));
     const rawQueryPairs = Array.isArray(capReq.query_pairs) ? capReq.query_pairs : [];
-    const headerPairs = (capReq.header_pairs || []).map(([k, v]) => [String(k).toLowerCase(), String(v)]);
-
-    const fields = [];
-    let idx = 0;
-    let invalidReason = null;
-    if (route && route.local_only) {
-      invalidReason = 'local-only capability has no transport authority';
-    }
-    for (const seg of pathSegs) {
-      if (!isSafeWirePathSegment(seg)) {
-        invalidReason = invalidReason || 'unsafe capability path segment';
-      }
-      fields.push({ name: idx++, channel: 0, value: enc.encode(seg) });
-    }
+    const headerPairs = (capReq.header_pairs || []).map(([k, v]) => [String(k), String(v)]);
     const routeQueryParams = Array.isArray(route && route.query_params) ? route.query_params : [];
-    const canonicalQuery = [];
-    if (routeQueryParams.length > 0) {
-      if (rawQueryPairs.length !== routeQueryParams.length) {
-        invalidReason = invalidReason || 'capability query parameter count mismatch';
-      }
-      const pairCount = Math.min(rawQueryPairs.length, routeQueryParams.length);
-      for (let i = 0; i < pairCount; i++) {
-        const qSpec = routeQueryParams[i];
-        const pair = rawQueryPairs[i];
-        const qk = String(pair && pair[0] !== undefined ? pair[0] : '');
-        const qv = pair ? pair[1] : null;
-        if (qk !== qSpec.name) {
-          invalidReason = invalidReason || `capability query parameter name mismatch: ${qk}`;
-        }
-        if (qSpec.required) {
-          if (qv === null || qv === undefined) {
-            invalidReason = invalidReason || `missing required query parameter ${qk}`;
-          } else {
-            const sv = String(qv);
-            canonicalQuery.push({ name: qk, present: true, strVal: sv, fieldValue: enc.encode(sv) });
-          }
-        } else {
-          const encodedOpt = encodeOptionalQueryValue(qv);
-          canonicalQuery.push({ name: qk, present: encodedOpt.present, strVal: encodedOpt.strVal, fieldValue: encodedOpt.fieldValue });
-        }
-      }
-    } else {
-      for (const pair of rawQueryPairs) {
-        const qk = String(pair && pair[0] !== undefined ? pair[0] : '');
-        const qv = pair ? pair[1] : null;
-        if (qv === null || qv === undefined) {
-          invalidReason = invalidReason || `missing required query parameter ${qk}`;
-        } else {
-          const sv = String(qv);
-          canonicalQuery.push({ name: qk, present: true, strVal: sv, fieldValue: enc.encode(sv) });
-        }
-      }
-    }
-    const qsParams = new URLSearchParams();
-    for (const q of canonicalQuery) {
-      fields.push({ name: idx++, channel: 1, value: enc.encode(q.name) });
-      fields.push({ name: idx++, channel: 1, value: q.fieldValue });
-      if (q.present) qsParams.append(q.name, q.strVal);
-    }
-    const headers = Object.create(null);
-    for (const [k, v] of headerPairs) {
-      fields.push({ name: idx++, channel: 2, value: enc.encode(k) });
-      fields.push({ name: idx++, channel: 2, value: enc.encode(v) });
-      headers[k] = v;
-    }
-
     const hasBody = Boolean(capReq.has_body);
     const body = hasBody ? new Uint8Array(capReq.body_bytes || []) : new Uint8Array(0);
     const credentialsCode = Number(capReq.credentials) & 0xff;
     const rawOriginId = Number(capReq.origin_id);
     const capOriginId = (Number.isInteger(rawOriginId) && rawOriginId >= 0) ? rawOriginId : ORIGIN_NONE;
-    const approvedOrigin = (route && route.origin) ? route.origin : location.origin;
-    const resolvedOrigin = (capOriginId === ORIGIN_SAME && !(route && route.origin))
-      ? location.origin
-      : (idToOrigin.has(capOriginId) ? idToOrigin.get(capOriginId) : null);
+    const hasCapOriginStr = typeof capReq.origin === 'string' && capReq.origin.length > 0;
+    const deferBudget = Boolean(getDeclaredCredentialHeaders(route));
 
-    if (!invalidReason) {
-      if (!resolvedOrigin) {
-        invalidReason = `unapproved capability origin_id ${capOriginId}`;
-      } else if (resolvedOrigin !== approvedOrigin) {
-        invalidReason = `capability origin_id ${capOriginId} (${resolvedOrigin}) does not match approved origin ${approvedOrigin}`;
-      } else if (typeof capReq.origin === 'string' && capReq.origin.length > 0 && capReq.origin !== approvedOrigin) {
-        invalidReason = `capability origin ${capReq.origin} does not match approved origin ${approvedOrigin}`;
+    const w = new BW(256 + pathSegs.length * 32 + rawQueryPairs.length * 48 + headerPairs.length * 48);
+    w.u8(1); // LOWER_MODE_WASM_CAP
+    writeBrokerRouteMeta(w, route, deferBudget);
+    w.u8(methodCode & 0xff);
+    w.u32(capOriginId >>> 0);
+    w.u8(hasCapOriginStr ? 1 : 0);
+    if (hasCapOriginStr) w.str(capReq.origin);
+    w.u8(credentialsCode);
+    w.u8(hasBody ? 1 : 0);
+    w.u32(body.byteLength >>> 0);
+    w.u32(pathSegs.length);
+    for (const seg of pathSegs) w.str(seg);
+    w.u32(rawQueryPairs.length);
+    for (const pair of rawQueryPairs) {
+      w.str(String(pair && pair[0] !== undefined ? pair[0] : ''));
+      const qv = pair ? pair[1] : null;
+      if (qv === null || qv === undefined) {
+        w.u8(0);
+      } else {
+        w.u8(1);
+        w.str(String(qv));
       }
     }
-
-    let relUrl = '/' + pathSegs.map((s) => encodeURIComponent(s)).join('/');
-    const qs = qsParams.toString();
-    if (qs) relUrl += `?${qs}`;
-
-    let parsed = null;
-    if (!invalidReason) {
-      try {
-        parsed = new URL(relUrl, approvedOrigin);
-        if (parsed.origin !== approvedOrigin || resolveOriginId(parsed.origin, route) !== capOriginId) {
-          invalidReason = 'constructed capability URL origin mismatch';
-        }
-      } catch {
-        invalidReason = 'malformed canonical capability URL';
-      }
+    w.u32(headerPairs.length);
+    for (const [hk, hv] of headerPairs) {
+      w.str(hk);
+      w.str(hv);
     }
-
-    const wireReq = {
-      origin: invalidReason ? ORIGIN_NONE : capOriginId,
-      method: methodCode,
-      credentials: credentialsCode,
-      fields,
-      hasBody,
-      body,
-    };
-    const init = {
-      method,
-      headers,
-      body: wireReq.hasBody ? wireReq.body : undefined,
-      credentials: wireReq.credentials === 1 ? 'same-origin' : 'omit',
-      redirect: 'error',
-      signal,
-    };
-    return { wireReq, url: parsed ? parsed.href : '', init, invalidReason };
+    w.u32(routeQueryParams.length);
+    for (const qSpec of routeQueryParams) {
+      w.str(String(qSpec && qSpec.name !== undefined ? qSpec.name : ''));
+      w.u8(qSpec && qSpec.required ? 1 : 0);
+    }
+    const res = callBrokerTransport('broker_lower_transport_request', w.out());
+    return decodeLoweredTransportResult(res, body, signal, !deferBudget);
   }
 
   // Strictly enforces operator-approved manifest `source_digest` and `allowed_imports`
@@ -773,9 +695,9 @@ pub(super) const MOUNT_WASM_CAPS: &str = r#"
         deadline.clear();
         cancelBrokerEffect(ef.id);
         stats.blockedAttacks += 1;
-        const errCode = canonical.invalidReason.startsWith('missing required query parameter')
+        const errCode = canonical.errorCode || (canonical.invalidReason.startsWith('missing required query parameter')
           ? 'protocol'
-          : 'denied';
+          : 'denied');
         deliverError(ef.id, errCode, canonical.invalidReason);
         return;
       }
@@ -1774,10 +1696,18 @@ pub(super) const MOUNT_JS_CAPS: &str = r#"
         : (hasBody ? { 'content-type': 'application/json' } : {});
       const credentialsCode = route && route.plan ? (Number(route.plan.credentials) & 0xff) : 0;
       const deadline = withRouteDeadline(route, ctrl);
-      const canonical = buildCanonicalFetchRequest(urlStr, methodStr, hasBody, bodyBytes, rawHeaders, credentialsCode, deadline.signal, route);
+      const deferBudget = Boolean(getDeclaredCredentialHeaders(route));
+      const canonical = buildCanonicalFetchRequest(urlStr, methodStr, hasBody, bodyBytes, rawHeaders, credentialsCode, deadline.signal, route, !deferBudget);
       if (canonical.invalidReason) {
         deadline.clear();
         stats.blockedAttacks += 1;
+        if (canonical.errorCode === 'budget') {
+          const msg = canonical.invalidReason;
+          if (!requestBudgetDenied) {
+            requestBudgetDenied = { code: 'budget', message: msg };
+          }
+          throw new Error(msg);
+        }
         const msg = `WASM_BROKER_DENIED: ${canonical.invalidReason}`;
         if (!brokerDenied) {
           brokerDenied = { code: 'denied', message: msg };
@@ -2293,21 +2223,6 @@ pub(super) const MOUNT_JS_CAPS: &str = r#"
 "#;
 
 pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
-  const QUERY_OPT_ABSENT_PREFIX = 0x2d;  // '-' (printable ASCII >= 32 for fetch-boundary-checked)
-  const QUERY_OPT_PRESENT_PREFIX = 0x3d; // '=' (printable ASCII >= 32 for fetch-boundary-checked)
-
-  function encodeOptionalQueryValue(rawVal) {
-    if (rawVal === null || rawVal === undefined) {
-      return { present: false, strVal: '', fieldValue: new Uint8Array([QUERY_OPT_ABSENT_PREFIX]) };
-    }
-    const sv = String(rawVal);
-    const valBytes = enc.encode(sv);
-    const tagged = new Uint8Array(1 + valBytes.length);
-    tagged[0] = QUERY_OPT_PRESENT_PREFIX;
-    tagged.set(valBytes, 1);
-    return { present: true, strVal: sv, fieldValue: tagged };
-  }
-
   function withRouteDeadline(route, parentCtrl) {
     const ms = route && typeof route.deadline_ms === 'number' && Number.isFinite(route.deadline_ms) && route.deadline_ms > 0
       ? route.deadline_ms
@@ -2368,42 +2283,6 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
       }
     }
     return map;
-  }
-
-  function neutralHeadersMatch(ruleHeaders, respHeaders) {
-    if (ruleHeaders === undefined || ruleHeaders === null) return true;
-    if (typeof ruleHeaders !== 'object' || Array.isArray(ruleHeaders)) return false;
-    const entries = Object.entries(ruleHeaders);
-    if (entries.length === 0) return true;
-    for (const [hk, hv] of entries) {
-      if (String(hk).toLowerCase() === 'set-cookie') return false;
-      if (typeof hv !== 'string') return false;
-    }
-    if (!respHeaders) return false;
-    if (typeof Headers !== 'undefined' && respHeaders instanceof Headers) {
-      for (const [hk, hv] of entries) {
-        if (respHeaders.get(hk) !== hv) return false;
-      }
-      return true;
-    }
-    const canIterate = Array.isArray(respHeaders)
-      || respHeaders instanceof Map
-      || typeof respHeaders.entries === 'function'
-      || typeof respHeaders[Symbol.iterator] === 'function'
-      || typeof respHeaders.get !== 'function';
-    if (canIterate) {
-      const normalized = normalizeResponseHeaders(respHeaders, true);
-      for (const [hk, hv] of entries) {
-        const actual = normalized.get(String(hk).toLowerCase());
-        if (actual !== hv) return false;
-      }
-      return true;
-    }
-    for (const [hk, hv] of entries) {
-      const actual = respHeaders.get(hk);
-      if (actual === null || actual === undefined || trimHttpWhitespace(actual) !== hv) return false;
-    }
-    return true;
   }
 
   function collectObservedNeutralHeaders(respHeaders, referencedHeaders) {
@@ -2900,27 +2779,96 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
 
   function evaluateNeutralStreamStart(route, resp) {
     const rules = Array.isArray(route && route.neutral_responses) ? route.neutral_responses : [];
-    const matches = [];
-    for (const r of rules) {
-      if (!r || r.status !== resp.status) continue;
-      if (!neutralHeadersMatch(r.headers, resp.headers)) continue;
-      if (
-        !r.completion
-        || typeof r.completion !== 'object'
-        || Array.isArray(r.completion)
-        || typeof r.completion.tag !== 'string'
-        || (r.completion.tag !== 'end' && r.completion.tag !== 'ok')
-      ) continue;
-      matches.push(r);
-    }
-    const hasHashRules = matches.some((r) => typeof r.body_sha256 === 'string');
-    if (matches.length === 0 || (matches.length > 1 && !hasHashRules)) {
+    const status = Number(resp && resp.status);
+    if (!Number.isInteger(status) || status < 0 || status > 65535) {
       return {
         matched: false,
-        reason: `neutral stream response (HTTP ${resp.status}) matched ${matches.length} approved evaluator rules`,
+        reason: `neutral stream response (HTTP ${resp && resp.status}) matched 0 approved evaluator rules`,
       };
     }
-    return { matched: true, rule: matches[0], hasHashRules };
+    let respPairs = [];
+    if (resp && resp.headers) {
+      const canIterate = Array.isArray(resp.headers)
+        || resp.headers instanceof Map
+        || (typeof Headers !== 'undefined' && resp.headers instanceof Headers)
+        || typeof resp.headers.entries === 'function'
+        || typeof resp.headers[Symbol.iterator] === 'function'
+        || typeof resp.headers.get !== 'function';
+      if (canIterate) {
+        respPairs = extractRawHeaderPairs(resp.headers);
+      } else {
+        const seenKeys = new Set();
+        for (const r of rules) {
+          if (!r || !r.headers || typeof r.headers !== 'object' || Array.isArray(r.headers)) continue;
+          for (const hk of Object.keys(r.headers)) {
+            const lk = String(hk).toLowerCase();
+            if (seenKeys.has(lk)) continue;
+            seenKeys.add(lk);
+            let actual = resp.headers.get(hk);
+            if ((actual === null || actual === undefined) && hk !== lk) actual = resp.headers.get(lk);
+            if (actual !== null && actual !== undefined) respPairs.push([lk, String(actual)]);
+          }
+        }
+      }
+    }
+    const compMap = { ok: 0, failed: 1, end: 2 };
+    const w = new BW(256 + respPairs.length * 48 + rules.length * 64);
+    w.u32(status >>> 0);
+    w.u32(respPairs.length);
+    for (const [k, v] of respPairs) {
+      w.str(k);
+      w.str(v);
+    }
+    w.u32(rules.length);
+    for (const r of rules) {
+      const validRule = Boolean(r && Number.isInteger(r.status) && r.status >= 0 && r.status <= 65535);
+      const compTag = (validRule && r.completion && typeof r.completion === 'object' && !Array.isArray(r.completion) && typeof r.completion.tag === 'string' && Object.prototype.hasOwnProperty.call(compMap, r.completion.tag))
+        ? compMap[r.completion.tag]
+        : 255;
+      let headersValid = true;
+      const ruleHdrs = [];
+      if (validRule && r.headers !== undefined && r.headers !== null) {
+        if (typeof r.headers !== 'object' || Array.isArray(r.headers)) {
+          headersValid = false;
+        } else {
+          for (const [hk, hv] of Object.entries(r.headers)) {
+            if (typeof hv !== 'string') { headersValid = false; break; }
+            ruleHdrs.push([String(hk), hv]);
+          }
+        }
+      }
+      w.u8(validRule ? 1 : 0);
+      w.u32(validRule ? (r.status >>> 0) : 0);
+      w.u8(validRule && typeof r.body_sha256 === 'string' ? 1 : 0);
+      w.u8(compTag);
+      w.u8(headersValid ? 1 : 0);
+      w.u32(headersValid ? ruleHdrs.length : 0);
+      if (headersValid) {
+        for (const [hk, hv] of ruleHdrs) {
+          w.str(hk);
+          w.str(hv);
+        }
+      }
+    }
+    const res = callBrokerTransport('broker_match_stream_start', w.out());
+    if (res.rc < 0 || !res.out || res.out.length !== 10) {
+      return {
+        matched: false,
+        reason: `WASM_BROKER_REQUIRED: broker_match_stream_start failed (rc=${res.rc})`,
+      };
+    }
+    const br = new BR(res.out);
+    const matched = br.u8v() === 1;
+    const firstIdx = br.u32();
+    const matchCount = br.u32();
+    const hasHashRules = br.u8v() === 1;
+    if (!matched) {
+      return {
+        matched: false,
+        reason: `neutral stream response (HTTP ${resp.status}) matched ${matchCount} approved evaluator rules`,
+      };
+    }
+    return { matched: true, rule: rules[firstIdx], hasHashRules };
   }
 
   function matchesNeutralCompletion(rule, kind, payloadOrCode) {
@@ -2995,18 +2943,7 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
     releaseShellEffect(id);
   }
 
-  function isSafeWirePathSegment(s) {
-    if (!s || s === '.' || s === '..') return false;
-    for (let i = 0; i < s.length; i++) {
-      const c = s.charCodeAt(i);
-      if (c < 32 || c === 127 || c === 47 || c === 92 || c === 37) return false;
-    }
-    return true;
-  }
-
   const DEFAULT_MAX_RESPONSE_HEADERS = 1024;
-  const NEUTRAL_MAX_TRANSPORT_URL_BYTES = 65536;
-  const WIRE_MAX_ROUTE_URL_BYTES = 8192;
 
   function concatByteChunks(chunks, totalBytes) {
     const out = new Uint8Array(totalBytes);
@@ -3061,65 +2998,43 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
 
   function measureResponseHeaders(resp, route, maxRespBytes = getRouteResponseLimit(route)) {
     const hasByteLimit = typeof maxRespBytes === 'number' && Number.isFinite(maxRespBytes) && maxRespBytes >= 0;
-    if (route && route.transport === 'wire') {
+    const isWire = Boolean(route && route.transport === 'wire');
+    const maxHeaders = getRouteMaxResponseHeaders(route);
+    const pairs = (!isWire && resp && resp.headers) ? extractRawHeaderPairs(resp.headers) : [];
+    const w = new BW(32 + pairs.length * 48);
+    w.u8(isWire ? 1 : 0);
+    w.u8(hasByteLimit ? 1 : 0);
+    w.u32(hasByteLimit ? (maxRespBytes >>> 0) : 0);
+    w.u32(maxHeaders >>> 0);
+    w.u32(pairs.length);
+    for (const [k, v] of pairs) {
+      w.str(k);
+      w.str(v);
+    }
+    const res = callBrokerTransport('broker_measure_response_headers', w.out());
+    if (res.rc < 0 || !res.out || res.out.length !== 15) {
       return {
-        ok: true,
+        ok: false,
         headerCount: 0,
         headerBytes: 0,
-        remainingBodyBytes: hasByteLimit ? maxRespBytes : null,
-        reason: null,
+        remainingBodyBytes: 0,
+        reason: `RESPONSE_BUDGET_EXCEEDED: broker_measure_response_headers failed (rc=${res.rc})`,
       };
     }
-    const maxHeaders = getRouteMaxResponseHeaders(route);
-    const seen = new Set();
-    let headerCount = 0;
-    let headerBytes = 0;
-    if (resp && resp.headers) {
-      const entries = Array.isArray(resp.headers)
-        ? resp.headers
-        : (typeof resp.headers.entries === 'function'
-          ? resp.headers.entries()
-          : (typeof resp.headers[Symbol.iterator] === 'function'
-            ? resp.headers
-            : Object.entries(resp.headers)));
-      for (const [rawK, rawV] of entries) {
-        const k = String(rawK).toLowerCase();
-        if (k === 'set-cookie') continue;
-        const v = trimHttpWhitespace(rawV);
-        if (!seen.has(k)) {
-          seen.add(k);
-          headerCount += 1;
-          if (headerCount > maxHeaders) {
-            return {
-              ok: false,
-              headerCount,
-              headerBytes,
-              remainingBodyBytes: 0,
-              reason: `RESPONSE_BUDGET_EXCEEDED: response header count ${headerCount} exceeded ${maxHeaders}`,
-            };
-          }
-          headerBytes += enc.encode(k).byteLength + enc.encode(v).byteLength;
-        } else {
-          headerBytes += 2 + enc.encode(v).byteLength;
-        }
-        if (hasByteLimit && headerBytes > maxRespBytes) {
-          return {
-            ok: false,
-            headerCount,
-            headerBytes,
-            remainingBodyBytes: 0,
-            reason: `RESPONSE_BUDGET_EXCEEDED: response headers (${headerBytes} bytes) exceeded ${maxRespBytes} bytes`,
-          };
-        }
-      }
+    const br = new BR(res.out);
+    const ok = br.u8v() === 1;
+    const headerCount = br.u32();
+    const headerBytes = br.u32();
+    const hasRemaining = br.u8v() === 1;
+    const remainingBodyBytes = hasRemaining ? br.u32() : null;
+    const errCode = br.u8v();
+    if (!ok) {
+      const reason = errCode === 1
+        ? `RESPONSE_BUDGET_EXCEEDED: response header count ${headerCount} exceeded ${maxHeaders}`
+        : `RESPONSE_BUDGET_EXCEEDED: response headers (${headerBytes} bytes) exceeded ${maxRespBytes} bytes`;
+      return { ok: false, headerCount, headerBytes, remainingBodyBytes: 0, reason };
     }
-    return {
-      ok: true,
-      headerCount,
-      headerBytes,
-      remainingBodyBytes: hasByteLimit ? (maxRespBytes - headerBytes) : null,
-      reason: null,
-    };
+    return { ok: true, headerCount, headerBytes, remainingBodyBytes, reason: null };
   }
 
   function decodeStrictCapFailure(outBytes) {
@@ -3147,54 +3062,39 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
     return { ok: true, code: parsed.code, message };
   }
 
+  // Value-oblivious request byte-budget verification via
+  // `fetch-broker-wasm::broker_check_request_budget` (passes only header byte
+  // lengths, never raw host credential header values).
   function checkRequestByteBudget(canonical, route) {
-    if (!route || typeof route.request_bytes !== 'number' || !Number.isFinite(route.request_bytes) || route.request_bytes < 0) {
-      return true;
-    }
+    if (canonical && canonical._budgetChecked === true) return true;
+    const hasReqBytes = Boolean(route && typeof route.request_bytes === 'number' && Number.isFinite(route.request_bytes) && route.request_bytes >= 0);
+    if (!hasReqBytes) return true;
     const wireReq = canonical && canonical.wireReq ? canonical.wireReq : canonical;
     const bodyBytes = wireReq && wireReq.body ? wireReq.body.byteLength : 0;
-    if (route.transport === 'wire') {
-      let relUrlBytes = 0;
-      if (canonical && typeof canonical.url === 'string' && canonical.url.length > 0) {
-        try {
-          const parsedUrl = new URL(canonical.url);
-          relUrlBytes = enc.encode(parsedUrl.pathname + parsedUrl.search).byteLength;
-        } catch {
-          return false;
-        }
-      }
-      if (relUrlBytes > WIRE_MAX_ROUTE_URL_BYTES) {
-        return false;
-      }
-      return relUrlBytes + bodyBytes <= route.request_bytes;
-    }
-    const urlBytes = canonical && typeof canonical.url === 'string'
-      ? enc.encode(canonical.url).byteLength
-      : 0;
-    if (route.transport === 'neutral' && urlBytes > NEUTRAL_MAX_TRANSPORT_URL_BYTES) {
-      return false;
-    }
-    if (route.transport === 'neutral' && !route.local_only && !route.stream_limits && route.request_bytes === 0) {
-      return true;
-    }
+    const urlStr = canonical && typeof canonical.url === 'string' ? canonical.url : '';
     let headerBytes = 0;
     const hdrs = canonical && canonical.init ? canonical.init.headers : null;
     if (hdrs) {
-      const entries = hdrs instanceof Headers
-        ? Array.from(hdrs.entries())
-        : (Array.isArray(hdrs) ? hdrs : Object.entries(hdrs));
-      for (const [k, v] of entries) {
-        headerBytes += enc.encode(String(k)).byteLength + enc.encode(String(v)).byteLength;
+      for (const [k, v] of extractRawHeaderPairs(hdrs)) {
+        headerBytes += enc.encode(k).byteLength + enc.encode(v).byteLength;
       }
     }
-    if (urlBytes + headerBytes + bodyBytes > route.request_bytes) {
-      return false;
-    }
-    let fieldTotal = bodyBytes;
+    let fieldValueBytes = 0;
     for (const f of (wireReq && wireReq.fields) || []) {
-      fieldTotal += f.value ? f.value.byteLength : 0;
+      fieldValueBytes += f.value ? f.value.byteLength : 0;
     }
-    return fieldTotal <= route.request_bytes;
+    const w = new BW(48 + urlStr.length);
+    w.u8(transportKindCode(route));
+    w.u8(route && route.local_only ? 1 : 0);
+    w.u8(route && route.stream_limits ? 1 : 0);
+    w.u8(1); // has_request_bytes
+    w.u32(route.request_bytes >>> 0);
+    w.str(urlStr);
+    w.u32(headerBytes >>> 0);
+    w.u32(fieldValueBytes >>> 0);
+    w.u32(bodyBytes >>> 0);
+    const res = callBrokerTransport('broker_check_request_budget', w.out());
+    return res.rc === 1 && res.out && res.out.length === 1 && res.out[0] === 1;
   }
 
   function isValidCredentialHeaderValue(val) {
@@ -3772,8 +3672,9 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
     return out;
   }
 
-  // Lowers Wire plan (path `{param}` substitution, 2-field query mappings, body projection)
-  // and JSON/NDJSON routes into ONE canonical `{ wireReq, url, init }` absolute-URL request.
+  // Delegates Wire plan (path `{param}` substitution, 2-field query mappings,
+  // body projection) and Neutral/JSON route lowering to
+  // `fetch-broker-wasm::broker_lower_transport_request` (Mode 2).
   function buildDirectCanonicalRequest(ef, route, signal) {
     if (route.local_only) {
       return { error: { code: 'denied', message: 'local-only capability has no transport authority' } };
@@ -3782,154 +3683,61 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
     const methodCode = (Number.isInteger(rawMethod) && rawMethod >= 0 && rawMethod < METHOD_NAMES.length)
       ? rawMethod
       : 99;
-    const method = METHOD_NAMES[methodCode] || 'GET';
     const wirePlan = route.wire_plan || null;
-    const approvedOrigin = route.origin || location.origin;
-
-    if (wirePlan) {
-      let arg = {};
-      try { arg = JSON.parse(ef.body || '{}'); } catch {
-        return { error: { code: 'protocol', message: 'malformed wire argument JSON' } };
-      }
-      const params = Array.isArray(wirePlan.parameters) ? wirePlan.parameters : [];
-      const templateSegs = String(wirePlan.path_template || route.path).split('/').filter(Boolean);
-      const fields = [];
-      const urlSegs = [];
-      let idx = 0;
-      for (const seg of templateSegs) {
-        if (seg.startsWith('{') && seg.endsWith('}')) {
-          const paramName = seg.slice(1, -1);
-          const mapping = params.find((p) => p.location === 'path' && p.name === paramName);
-          if (!mapping || !arg || !Object.prototype.hasOwnProperty.call(arg, mapping.field)) {
-            return { error: { code: 'protocol', message: `missing wire path parameter ${paramName}` } };
-          }
-          const rawVal = arg[mapping.field];
-          if (rawVal === null || rawVal === undefined || typeof rawVal === 'object') {
-            return { error: { code: 'protocol', message: `invalid wire path parameter ${paramName}` } };
-          }
-          const strVal = String(rawVal);
-          if (!isSafeWirePathSegment(strVal)) {
-            return { error: { code: 'denied', message: `unsafe wire path segment for ${paramName}` } };
-          }
-          fields.push({ name: idx++, channel: 0, value: enc.encode(strVal) });
-          urlSegs.push(encodeURIComponent(strVal));
-        } else {
-          fields.push({ name: idx++, channel: 0, value: enc.encode(seg) });
-          urlSegs.push(encodeURIComponent(seg));
-        }
-      }
-
-      const routeQueryParams = Array.isArray(route && route.query_params) ? route.query_params : [];
-      const canonicalQuery = [];
-      for (const p of params) {
-        if (p.location !== 'query') continue;
-        const qSpec = routeQueryParams.find((q) => q.name === p.name) || null;
-        const required = Boolean(qSpec && qSpec.required);
-        const rawVal = arg && Object.prototype.hasOwnProperty.call(arg, p.field) ? arg[p.field] : null;
-        if (rawVal !== null && rawVal !== undefined && typeof rawVal === 'object') {
-          return { error: { code: 'protocol', message: `invalid wire query parameter ${p.name}` } };
-        }
-        if (required) {
-          if (rawVal === null || rawVal === undefined) {
-            return { error: { code: 'protocol', message: `missing required wire query parameter ${p.name}` } };
-          }
-          const strVal = String(rawVal);
-          canonicalQuery.push({ name: p.name, present: true, strVal, fieldValue: enc.encode(strVal) });
-        } else {
-          const encodedOpt = encodeOptionalQueryValue(rawVal);
-          canonicalQuery.push({ name: p.name, present: encodedOpt.present, strVal: encodedOpt.strVal, fieldValue: encodedOpt.fieldValue });
-        }
-      }
-      const qsParams = new URLSearchParams();
-      for (const q of canonicalQuery) {
-        fields.push({ name: idx++, channel: 1, value: enc.encode(q.name) });
-        fields.push({ name: idx++, channel: 1, value: q.fieldValue });
-        if (q.present) qsParams.append(q.name, q.strVal);
-      }
-
-      let hasBody = false;
-      let bodyBytes = new Uint8Array(0);
-      const headerPairs = [];
-      if (methodCode !== 0 && wirePlan.body) {
-        let bodyVal;
-        if (wirePlan.body.field) {
-          if (!arg || !Object.prototype.hasOwnProperty.call(arg, wirePlan.body.field)) {
-            return { error: { code: 'protocol', message: `missing wire body field ${wirePlan.body.field}` } };
-          }
-          bodyVal = arg[wirePlan.body.field];
-        } else {
-          bodyVal = arg;
-        }
-        if (wirePlan.body.nonempty && (!bodyVal || typeof bodyVal !== 'object' || Object.keys(bodyVal).length === 0)) {
-          return { error: { code: 'budget', message: 'empty wire body rejected' } };
-        }
-        hasBody = true;
-        bodyBytes = enc.encode(JSON.stringify(bodyVal));
-        headerPairs.push(['content-type', 'application/json']);
-      }
-
-      const headers = Object.create(null);
-      for (const [k, v] of headerPairs) {
-        fields.push({ name: idx++, channel: 2, value: enc.encode(k) });
-        fields.push({ name: idx++, channel: 2, value: enc.encode(v) });
-        headers[k] = v;
-      }
-
-      let relUrl = '/' + urlSegs.join('/');
-      const qs = qsParams.toString();
-      if (qs) relUrl += `?${qs}`;
-      let parsed;
-      try { parsed = new URL(relUrl, approvedOrigin); } catch {
-        return { error: { code: 'denied', message: 'invalid canonical wire URL' } };
-      }
-      if (parsed.origin !== approvedOrigin) {
-        return { error: { code: 'denied', message: 'wire URL origin mismatch' } };
-      }
-
-      const wireReq = {
-        origin: resolveOriginId(parsed.origin, route),
-        method: methodCode,
-        credentials: Number(route.plan.credentials) & 0xff,
-        fields,
-        hasBody,
-        body: bodyBytes,
-      };
-      const init = {
-        method,
-        headers,
-        body: wireReq.hasBody ? wireReq.body : undefined,
-        credentials: wireReq.credentials === 1 ? 'same-origin' : 'omit',
-        redirect: 'error',
-        signal,
-      };
-      return { canonical: { wireReq, url: parsed.href, init } };
-    }
-
-    const hasBody = methodCode !== 0;
-    const bodyBytes = hasBody ? enc.encode(ef.body || '{}') : new Uint8Array(0);
-    const emitContentType = hasBody && (
-      route.transport !== 'neutral'
-      || Boolean(
-        route.plan
-        && Array.isArray(route.plan.fields)
-        && route.plan.fields.some((f) => f && Number(f.channel) === 2)
+    const deferBudget = Boolean(getDeclaredCredentialHeaders(route));
+    const emitContentType = Boolean(
+      methodCode !== 0 && (
+        route.transport !== 'neutral'
+        || (
+          route.plan
+          && Array.isArray(route.plan.fields)
+          && route.plan.fields.some((f) => f && Number(f.channel) === 2)
+        )
       )
     );
-    const headers = emitContentType ? { 'content-type': 'application/json' } : {};
-    const canonical = buildCanonicalFetchRequest(
-      route.path,
-      methodCode,
-      hasBody,
-      bodyBytes,
-      headers,
-      route.plan.credentials || 0,
-      signal,
-      route,
-    );
-    if (canonical.invalidReason) {
-      return { error: { code: 'denied', message: canonical.invalidReason } };
+    const argBytes = enc.encode(ef.body || '{}');
+    const w = new BW(256 + argBytes.length);
+    w.u8(2); // LOWER_MODE_DIRECT_ROUTE
+    writeBrokerRouteMeta(w, route, deferBudget);
+    w.u8(methodCode & 0xff);
+    w.u8(Number(route.plan.credentials || 0) & 0xff);
+    w.str(String(route.path || ''));
+    w.bytes(argBytes);
+    w.u8(emitContentType ? 1 : 0);
+    if (wirePlan) {
+      w.u8(1);
+      w.str(String(wirePlan.path_template || route.path || ''));
+      const params = Array.isArray(wirePlan.parameters) ? wirePlan.parameters : [];
+      w.u32(params.length);
+      for (const p of params) {
+        w.str(String(p.field || ''));
+        w.u8(p.location === 'query' ? 1 : 0);
+        w.str(String(p.name || ''));
+      }
+      if (wirePlan.body) {
+        w.u8(1);
+        const hasField = Boolean(wirePlan.body.field);
+        w.u8(hasField ? 1 : 0);
+        if (hasField) w.str(String(wirePlan.body.field));
+        w.u8(wirePlan.body.nonempty ? 1 : 0);
+      } else {
+        w.u8(0);
+      }
+      const rq = Array.isArray(route && route.query_params) ? route.query_params : [];
+      w.u32(rq.length);
+      for (const q of rq) {
+        w.str(String(q && q.name !== undefined ? q.name : ''));
+        w.u8(q && q.required ? 1 : 0);
+      }
+    } else {
+      w.u8(0);
     }
-    return { canonical };
+    const res = callBrokerTransport('broker_lower_transport_request', w.out());
+    const lowered = decodeLoweredTransportResult(res, argBytes, signal, !deferBudget);
+    if (lowered.invalidReason) {
+      return { error: { code: lowered.errorCode || 'denied', message: lowered.invalidReason } };
+    }
+    return { canonical: lowered };
   }
 
   // ---- Provider Kind 3: Default Direct Brokered Fetch ----

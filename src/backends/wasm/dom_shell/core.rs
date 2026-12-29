@@ -238,6 +238,7 @@ class BR {
   constructor(u8) { this.u8 = u8; this.dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength); this.o = 0; }
   u8v() { return this.u8[this.o++]; }
   u32() { const v = this.dv.getUint32(this.o, true); this.o += 4; return v; }
+  bytes() { const n = this.u32(); const b = this.u8.slice(this.o, this.o + n); this.o += n; return b; }
   str() { const n = this.u32(); const s = dec.decode(this.u8.subarray(this.o, this.o + n)); this.o += n; return s; }
   grant() { return { actor: this.u32(), capability: this.u32(), binding: this.u32(), export: this.u32(), plan: this.u32(), kind: this.u8v() }; }
   inv() { return { grant: this.grant(), inst: this.u32(), gen: this.u32(), inv: this.u32(), step: this.u32(), live: !!this.u8v(), issued: !!this.u8v() }; }
@@ -666,7 +667,7 @@ function validateBrokerInstanceExports(ex, requirePhase45Surface, cfg = null) {
   const requiredBase = [
     'broker_abi_version', 'broker_dom_vocab_abi_version', 'broker_wfrm_abi_version',
     'broker_input_ptr', 'broker_wfrm_input_ptr', 'broker_neutral_input_ptr', 'broker_replay_input_ptr',
-    'broker_output_ptr', 'broker_output_len',
+    'broker_transport_input_ptr', 'broker_output_ptr', 'broker_output_len',
     'broker_init', 'broker_check_plan', 'broker_step', 'broker_check_data',
     'broker_evaluate_neutral_response', 'broker_validate_credentials',
     'broker_admit_host_op', 'broker_init_host_grants', 'broker_admit_host_op_cached',
@@ -674,6 +675,8 @@ function validateBrokerInstanceExports(ex, requirePhase45Surface, cfg = null) {
     'broker_init_dom_slots', 'broker_reset_actor_dom', 'broker_validate_frame', 'broker_adopt_subtree',
     'broker_hydration_begin', 'broker_hydration_mark_actor_bound', 'broker_hydration_confirm',
     'broker_hydration_is_live', 'broker_hydration_state', 'broker_admit_replay_entry',
+    'broker_lower_transport_request', 'broker_check_request_budget',
+    'broker_measure_response_headers', 'broker_match_stream_start',
   ];
   for (const fn of requiredBase) {
     if (typeof ex[fn] !== 'function') {
@@ -2761,6 +2764,32 @@ pub(super) const MOUNT_BROKER_HELPERS_AND_INIT_OPEN: &str = r#"
     return { rc, out };
   }
 
+  function callBrokerTransport(fn, payload) {
+    if (!brokerEx || typeof brokerEx.broker_transport_input_ptr !== 'function' || typeof brokerEx[fn] !== 'function') {
+      const err = new Error(`BROKER_MISSING: ${fn} export unavailable`);
+      err.code = 'BROKER_MISSING';
+      throw err;
+    }
+    const len = payload ? payload.length : 0;
+    if (len > 0) {
+      const p = brokerEx.broker_transport_input_ptr(len) >>> 0;
+      if (p === 0) {
+        const err = new Error(`CAP_INPUT_BUDGET_EXCEEDED: broker_transport_input_ptr(${len}) failed`);
+        err.code = 'budget';
+        throw err;
+      }
+      new Uint8Array(brokerEx.memory.buffer, p, len).set(payload);
+    } else {
+      brokerEx.broker_transport_input_ptr(0);
+    }
+    const rc = brokerEx[fn](len >>> 0);
+    const op = brokerEx.broker_output_ptr() >>> 0;
+    const ol = brokerEx.broker_output_len() >>> 0;
+    const out = new Uint8Array(ol);
+    if (ol) out.set(new Uint8Array(brokerEx.memory.buffer, op, ol));
+    return { rc, out };
+  }
+
   const SYNTH_ADOPT_ID_MIN = 0x80000000;
   const SYNTH_ADOPT_ID_MAX = 0xffffffff;
   const ERR_DOM_HYDRATION_MISMATCH = -21;
@@ -2852,20 +2881,6 @@ pub(super) const MOUNT_BROKER_HELPERS_AND_INIT_OPEN: &str = r#"
         idToOrigin.set(idNum, origUrl);
       }
     }
-  }
-  function resolveOriginId(originStr, route = null) {
-    if (route && route.origin) {
-      if (originStr === route.origin) {
-        const expected = Number(route.plan && route.plan.origin);
-        return Number.isInteger(expected) && expected >= 1 ? expected : ORIGIN_NONE;
-      }
-      if (originToId.has(originStr)) return originToId.get(originStr);
-      if (originStr === location.origin) return ORIGIN_SAME;
-      return ORIGIN_NONE;
-    }
-    if (originStr === location.origin) return ORIGIN_SAME;
-    if (originToId.has(originStr)) return originToId.get(originStr);
-    return ORIGIN_NONE;
   }
   const hasExplicitGrants = Array.isArray(config.actor_grants)
     || Array.isArray(config.broker_declared)
@@ -5661,130 +5676,149 @@ pub(super) const MOUNT_APPLY_TELEMETRY_AND_DISPATCH: &str = r#"    const telKey 
 pub(super) const MOUNT_APPLY_RETURN_AND_WIRE: &str = r#"    return effects;
   }
 
-  function buildCanonicalFetchRequest(urlStr, methodInput, hasBody, bodyBytes, headersObj, credentialsCode = 0, signal = undefined, route = null) {
+  function extractRawHeaderPairs(rawHeaders) {
+    const out = [];
+    if (!rawHeaders) return out;
+    const entries = rawHeaders instanceof Headers
+      ? rawHeaders.entries()
+      : (Array.isArray(rawHeaders)
+        ? rawHeaders
+        : (typeof rawHeaders.entries === 'function'
+          ? rawHeaders.entries()
+          : (typeof rawHeaders[Symbol.iterator] === 'function'
+            ? rawHeaders
+            : Object.entries(rawHeaders))));
+    for (const [k, v] of entries) {
+      out.push([String(k), String(v)]);
+    }
+    return out;
+  }
+
+  function transportKindCode(route) {
+    if (!route) return 0;
+    if (route.transport === 'wire') return 1;
+    if (route.transport === 'neutral') return 2;
+    return 0;
+  }
+
+  function writeBrokerRouteMeta(w, route, disableBudget = false) {
+    const hasReqBytes = !disableBudget
+      && Boolean(route && typeof route.request_bytes === 'number' && Number.isFinite(route.request_bytes) && route.request_bytes >= 0);
+    const hasRouteOrigin = Boolean(route && typeof route.origin === 'string' && route.origin.length > 0);
+    const planOrigin = (route && route.plan && Number.isInteger(Number(route.plan.origin)) && Number(route.plan.origin) >= 0)
+      ? (Number(route.plan.origin) >>> 0)
+      : 0;
+    const pageOrigin = (typeof location !== 'undefined' && location.origin && location.origin !== 'null')
+      ? location.origin
+      : 'http://localhost';
+    const pageHref = (typeof location !== 'undefined' && location.href)
+      ? location.href
+      : 'http://localhost/';
+    w.u8(route && route.local_only ? 1 : 0);
+    w.u8(transportKindCode(route));
+    w.u8(route && route.stream_limits ? 1 : 0);
+    w.u8(hasReqBytes ? 1 : 0);
+    w.u32(hasReqBytes ? (route.request_bytes >>> 0) : 0);
+    w.u8(hasRouteOrigin ? 1 : 0);
+    w.str(hasRouteOrigin ? route.origin : '');
+    w.u32(planOrigin);
+    w.str(pageOrigin);
+    w.str(pageHref);
+    w.u32(originToId.size);
+    for (const [origUrl, oid] of originToId.entries()) {
+      w.str(origUrl);
+      w.u32(oid >>> 0);
+    }
+  }
+
+  function decodeLoweredTransportResult(res, fallbackBodyBytes, signal, budgetChecked) {
+    if (res.rc === 1 && res.out && res.out.length > 0 && res.out[0] === 1) {
+      const br = new BR(res.out);
+      br.u8v();
+      const origin = br.u32();
+      const methodCode = br.u8v();
+      const credentialsCode = br.u8v();
+      const url = br.str();
+      const hCount = br.u32();
+      const headers = Object.create(null);
+      for (let i = 0; i < hCount; i++) {
+        const hk = br.str();
+        headers[hk] = br.str();
+      }
+      const fCount = br.u32();
+      const fields = [];
+      for (let i = 0; i < fCount; i++) {
+        fields.push({ name: br.u32(), channel: br.u8v(), value: br.bytes() });
+      }
+      const hasBody = !!br.u8v();
+      const outBody = br.bytes();
+      const body = hasBody
+        ? (outBody.length > 0 ? outBody : (fallbackBodyBytes || new Uint8Array(0)))
+        : new Uint8Array(0);
+      const wireReq = {
+        origin,
+        method: methodCode,
+        credentials: credentialsCode,
+        fields,
+        hasBody,
+        body,
+      };
+      const init = {
+        method: METHOD_NAMES[methodCode] || 'GET',
+        headers,
+        body: hasBody ? body : undefined,
+        credentials: credentialsCode === 1 ? 'same-origin' : 'omit',
+        redirect: 'error',
+        signal,
+      };
+      return { wireReq, url, init, invalidReason: null, errorCode: null, _budgetChecked: budgetChecked };
+    }
+    let errorCode = 'denied';
+    let invalidReason = `BROKER_TRANSPORT_REJECTED: broker_lower_transport_request failed (rc=${res.rc})`;
+    if (res.rc === 0 && res.out && res.out.length >= 6 && res.out[0] === 0) {
+      const br = new BR(res.out);
+      br.u8v();
+      const errKind = br.u8v();
+      errorCode = errKind === 1 ? 'protocol' : (errKind === 2 ? 'budget' : 'denied');
+      invalidReason = br.str() || invalidReason;
+    }
+    return {
+      wireReq: { origin: ORIGIN_NONE, method: 99, credentials: 0, fields: [], hasBody: false, body: new Uint8Array(0) },
+      url: '',
+      init: { method: 'GET', headers: Object.create(null), credentials: 'omit', redirect: 'error', signal },
+      invalidReason,
+      errorCode,
+      _budgetChecked: false,
+    };
+  }
+
+  function buildCanonicalFetchRequest(urlStr, methodInput, hasBody, bodyBytes, headersObj, credentialsCode = 0, signal = undefined, route = null, checkBudget = false) {
     const rawInput = String(urlStr ?? '');
-    const baseHref = (route && route.origin) ? route.origin : location.href;
     const methodCode = typeof methodInput === 'number'
       ? (Number.isInteger(methodInput) && methodInput >= 0 && methodInput <= 4 ? methodInput : 99)
       : (METHODS[String(methodInput || 'GET').toUpperCase()] ?? 99);
-    const method = METHOD_NAMES[methodCode] || 'GET';
     const body = hasBody ? (bodyBytes || new Uint8Array(0)) : new Uint8Array(0);
-
-    let invalidReason = null;
-    const noFragQuery = rawInput.split('#')[0].split('?')[0];
-    if (!rawInput || /[\u0000-\u001f\u007f\\]/.test(rawInput)) {
-      invalidReason = 'invalid control character or backslash in URL';
-    } else if (noFragQuery.startsWith('//')) {
-      invalidReason = 'scheme-relative URL rejected';
+    const headerPairs = extractRawHeaderPairs(headersObj);
+    const w = new BW(256 + rawInput.length + headerPairs.length * 48);
+    w.u8(0); // LOWER_MODE_RAW_FETCH
+    writeBrokerRouteMeta(w, route, !checkBudget);
+    w.str(rawInput);
+    w.u8(methodCode & 0xff);
+    w.u8(Number(credentialsCode) & 0xff);
+    w.u8(hasBody ? 1 : 0);
+    w.u32(body.byteLength >>> 0);
+    w.u8(checkBudget ? 1 : 0);
+    w.u32(headerPairs.length);
+    for (const [hk, hv] of headerPairs) {
+      w.str(hk);
+      w.str(hv);
     }
-
-    let rawPath = noFragQuery;
-    if (!invalidReason) {
-      const schemeMatch = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.exec(noFragQuery);
-      if (schemeMatch) {
-        const pathStart = noFragQuery.indexOf('/', schemeMatch[0].length);
-        const rawAuthority = pathStart === -1
-          ? noFragQuery.slice(schemeMatch[0].length)
-          : noFragQuery.slice(schemeMatch[0].length, pathStart);
-        if (rawAuthority.includes('@')) {
-          invalidReason = 'userinfo not permitted in fetch URL';
-        }
-        rawPath = pathStart === -1 ? '/' : noFragQuery.slice(pathStart);
-      }
-    }
-
-    let parsed = null;
-    if (!invalidReason) {
-      try { parsed = new URL(rawInput, baseHref); } catch {
-        invalidReason = 'malformed URL';
-      }
-    }
-    if (!invalidReason && parsed && parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-      invalidReason = 'disallowed URL protocol';
-    }
-    if (!invalidReason && parsed && (parsed.username || parsed.password)) {
-      invalidReason = 'userinfo not permitted in fetch URL';
-    }
-
-    let segs = [];
-    if (!invalidReason) {
-      if (rawPath === '' || rawPath === '/') {
-        segs = [];
-      } else {
-        const trimmed = rawPath.startsWith('/') ? rawPath.slice(1) : rawPath;
-        segs = trimmed.split('/');
-        for (const s of segs) {
-          if (s === '' || s === '.' || s === '..' || s.includes('\\') || s.includes('%')) {
-            invalidReason = 'empty, dot, percent, or backslash path segment rejected';
-            break;
-          }
-        }
-      }
-    }
-    if (!invalidReason && parsed) {
-      const parsedSegs = parsed.pathname === '/' ? [] : parsed.pathname.slice(1).split('/');
-      if (
-        parsedSegs.length !== segs.length
-        || parsedSegs.some((s, i) => !s || s === '.' || s === '..' || s !== segs[i])
-      ) {
-        invalidReason = 'normalized URL path diverged from raw path segments';
-      }
-    }
-
-    const fields = [];
-    let idx = 0;
-    for (const s of segs) {
-      fields.push({ name: idx++, channel: 0, value: enc.encode(s) });
-    }
-    if (parsed) {
-      for (const [qk, qv] of parsed.searchParams.entries()) {
-        fields.push({ name: idx++, channel: 1, value: enc.encode(qk) });
-        fields.push({ name: idx++, channel: 1, value: enc.encode(qv) });
-      }
-    }
-    const headers = Object.create(null);
-    if (headersObj) {
-      const entries = headersObj instanceof Headers
-        ? Array.from(headersObj.entries())
-        : (Array.isArray(headersObj) ? headersObj : Object.entries(headersObj));
-      for (const [hk, hv] of entries) {
-        const lk = String(hk).toLowerCase();
-        const sv = String(hv);
-        fields.push({ name: idx++, channel: 2, value: enc.encode(lk) });
-        fields.push({ name: idx++, channel: 2, value: enc.encode(sv) });
-        headers[lk] = sv;
-      }
-    }
-
-    const approvedOrigin = (route && route.origin) ? route.origin : location.origin;
-    let originId = (!invalidReason && parsed) ? resolveOriginId(parsed.origin, route) : ORIGIN_NONE;
-    if (!invalidReason && parsed && route && route.origin && parsed.origin !== approvedOrigin) {
-      originId = ORIGIN_NONE;
-      invalidReason = `origin ${parsed.origin} does not match approved origin ${approvedOrigin}`;
-    }
-
-    const wireReq = {
-      origin: invalidReason ? ORIGIN_NONE : originId,
-      method: methodCode,
-      credentials: Number(credentialsCode) & 0xff,
-      fields,
-      hasBody: Boolean(hasBody),
-      body,
-    };
-    const canonicalUrl = parsed ? parsed.href : '';
-    const init = {
-      method,
-      headers,
-      body: wireReq.hasBody ? wireReq.body : undefined,
-      credentials: wireReq.credentials === 1 ? 'same-origin' : 'omit',
-      redirect: 'error',
-      signal,
-    };
-    return { wireReq, url: canonicalUrl, init, invalidReason };
+    const res = callBrokerTransport('broker_lower_transport_request', w.out());
+    return decodeLoweredTransportResult(res, body, signal, checkBudget);
   }
 
   function buildWireReq(urlStr, methodStr, hasBody, bodyBytes, headersObj) {
-    return buildCanonicalFetchRequest(urlStr, methodStr, hasBody, bodyBytes, headersObj).wireReq;
+    return buildCanonicalFetchRequest(urlStr, methodStr, hasBody, bodyBytes, headersObj, 0, undefined, null, false).wireReq;
   }
 "#;
 
