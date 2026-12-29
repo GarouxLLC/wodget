@@ -29,26 +29,7 @@ pub(crate) static TARGET: crate::language::target::Target = crate::language::tar
     structure,
     check_ids: |nodes| legacy::check_ids_mode(nodes, true),
 };
-const CORE_TAGS: &[&str] = &[
-    "img",
-    "fieldset",
-    "legend",
-    "optgroup",
-    "details",
-    "summary",
-    "pre",
-    "code",
-    "blockquote",
-    "mark",
-    "s",
-    "del",
-    "ins",
-    "kbd",
-    "figure",
-    "figcaption",
-    "progress",
-    "meter",
-];
+const CORE_TAGS: &[&str] = wodget_dom_vocab::UIX1_EXTRA_HTML_TAGS;
 const ARIA_BOOL: &[&str] = &[
     "aria-atomic",
     "aria-expanded",
@@ -716,12 +697,6 @@ pub(crate) fn binding_accepts(
     ty: &Type,
     attrs: &[Attribute],
 ) -> Option<bool> {
-    if tag == "textarea"
-        && property == "value"
-        && (ty == &Type::DocText || matches!(ty, Type::Option(t) if **t==Type::DocText))
-    {
-        return Some(true);
-    }
     if tag == "select" && property == "value" {
         return Some(if attrs.iter().any(|a| a.name() == "multiple") {
             matches!(ty,Type::List(key) if key_type(program,key))

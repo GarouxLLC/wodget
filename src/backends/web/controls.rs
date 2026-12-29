@@ -1,8 +1,7 @@
 //! Native edit buffers stay in the host; only validated values cross into actor state.
 pub(crate) const SOURCE: &str = r#"
 const controlStates=new WeakMap();
-const documentTextType=t=>t==='doc_text'||t?.option==='doc_text';
-function controlText(r,value){if(value===null&&documentTextType(r.n.binding?.type))return '';if(contentBranded(value)){contentCheck(r.actor,value,'doc_text');return contentStore.read(contentState(r.actor),value);}return String(value);}
+function controlText(_r,value){return String(value);}
 function writeControl(r,text){
  if(r.el.value===text)return;
  r.el.value=text;const c=controlStates.get(r.el);if(c)c.writes++;
@@ -59,16 +58,15 @@ function installControl(a,r,listen,deliver){
    let value;const contentOwner={};
    try{
     if(uix&&n.tag==='select'){const keys=Array.from(el.selectedOptions).filter(o=>!o.disabled&&!o.closest('optgroup[disabled]')).map(o=>{if(!nativeOptionKeys.has(o))fail('UIX_SELECTION');return nativeOptionKeys.get(o);});value=typed(b.type.list?keys:keys[0],b.type);}
-    else if(documentTextType(b.type))value=contentFromText(a,contentOwner,el.value);
     else value=typed(b.property==='selected'?c.option:b.property==='checked'?el.checked:b.type==='number'?el.valueAsNumber:el.value,b.type);
    }
    catch{contentRelease(a,contentOwner);c.invalid=true;if(overBytes())setStatus(a,'Input rejected: INPUT_REJECTED');return;}
-   if(uix&&(typeof value==='string'||documentTextType(b.type))&&['input','textarea'].includes(n.tag)&&el.maxLength>=0&&el.value.length>el.maxLength){contentRelease(a,contentOwner);c.invalid=true;return;}
+   if(uix&&typeof value==='string'&&['input','textarea'].includes(n.tag)&&el.maxLength>=0&&el.value.length>el.maxLength){contentRelease(a,contentOwner);c.invalid=true;return;}
    if(uix&&el.type==='range'){value=rangeNearest(rangePlan(n),value);el.value=controlText(r,value);}
    try{setState(a,b.state.split('.'),value);c.model=value;c.invalid=false;render(a);schedule();}
    catch{c.invalid=true;setStatus(a,'Input rejected: INPUT_REJECTED');}finally{contentRelease(a,contentOwner);}
  }
- if(n.binding){el.dataset.state=n.binding.state;let limit=n.binding.type==='text'?__IFC_LIMIT_text_bytes__:documentTextType(n.binding.type)?__IFC_LIMIT_document_source_bytes__:null;const scalar=n.binding.type.record&&program.scalars[n.binding.type.record];if(scalar?.kind==='text')limit=scalar.max_utf16_units||scalar.max_utf8_bytes;if(limit!==null)el.maxLength=__IFC_LIMIT_control_maxlength__;}
+ if(n.binding){el.dataset.state=n.binding.state;let limit=n.binding.type==='text'?__IFC_LIMIT_text_bytes__:null;const scalar=n.binding.type.record&&program.scalars[n.binding.type.record];if(scalar?.kind==='text')limit=scalar.max_utf16_units||scalar.max_utf8_bytes;if(limit!==null)el.maxLength=__IFC_LIMIT_control_maxlength__;}
  listen('compositionstart',()=>{if(!live())return;c.composing=true;c.draft=true;c.superseded=false;c.suppress=null;});
  listen('compositionend',e=>{
    if(!live()||!c.composing)return;c.composing=false;

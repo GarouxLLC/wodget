@@ -106,14 +106,6 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
-        "crates/actor-wasm-runtime/src/doc_engine.rs",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/",
-            "crates/actor-wasm-runtime/src/doc_engine.rs"
-        )),
-    ),
-    (
         "crates/actor-wasm-runtime/src/ir_bin.rs",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -274,6 +266,22 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
+        "crates/fetch-broker-wasm/src/dom_broker.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "crates/fetch-broker-wasm/src/dom_broker.rs"
+        )),
+    ),
+    (
+        "crates/fetch-broker-wasm/src/hydration.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "crates/fetch-broker-wasm/src/hydration.rs"
+        )),
+    ),
+    (
         "crates/fetch-broker-wasm/src/lib.rs",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -431,6 +439,30 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
             env!("CARGO_MANIFEST_DIR"),
             "/",
             "crates/gateway-capability-wasm/src/plan.rs"
+        )),
+    ),
+    (
+        "crates/wodget-dom-vocab/Cargo.lock",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "crates/wodget-dom-vocab/Cargo.lock"
+        )),
+    ),
+    (
+        "crates/wodget-dom-vocab/Cargo.toml",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "crates/wodget-dom-vocab/Cargo.toml"
+        )),
+    ),
+    (
+        "crates/wodget-dom-vocab/src/lib.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "crates/wodget-dom-vocab/src/lib.rs"
         )),
     ),
     (
@@ -943,6 +975,14 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
             env!("CARGO_MANIFEST_DIR"),
             "/",
             "src/providers/neutral/contract.rs"
+        )),
+    ),
+    (
+        "src/providers/neutral/doc_markdown.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/providers/neutral/doc_markdown.rs"
         )),
     ),
     (

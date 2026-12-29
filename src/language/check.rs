@@ -667,6 +667,48 @@ pub(crate) fn check_provider_inputs<'a>(
     })
 }
 
+pub(crate) fn check_provider_inputs_with_contract<'a>(
+    program: &Program,
+    policy: &'a Policy,
+    profile: crate::web::profile::Profile,
+    inputs: &crate::providers::neutral::admission::Inputs,
+    approval: &crate::boundary::admission::Policy,
+    contract: ContractOptions<'_>,
+) -> Result<Checked<'a>, ContractFailure> {
+    let target = match profile {
+        crate::web::profile::Profile::Legacy => &crate::backends::web::admission::TARGET,
+        crate::web::profile::Profile::Uix1 => &crate::backends::web::native::TARGET,
+    };
+    let mut failed = None;
+    check_target(
+        program.clone(),
+        policy,
+        target,
+        Some((inputs, approval)),
+        crate::web::embed::AssetDelivery::Files,
+        Some(ContractRequest {
+            options: contract,
+            failed: &mut failed,
+            #[cfg(feature = "release-evidence")]
+            capture: None,
+        }),
+    )
+    .map_err(|error| {
+        let place = |diagnostic: Diagnostic| {
+            diagnostic
+                .with_fallback_span(program.span)
+                .locate(&program.sources)
+        };
+        ContractFailure {
+            diagnostic: place(error),
+            report: failed.map(|mut report| {
+                report.diagnostics = report.diagnostics.into_iter().map(place).collect();
+                Box::new(report)
+            }),
+        }
+    })
+}
+
 fn check_target<'a>(
     mut source: Program,
     policy: &'a Policy,
@@ -771,7 +813,7 @@ fn check_target<'a>(
     let mut authority = super::authority::Authority::from(configuration);
     super::schema_policy::normalize_authority(program, &mut authority)?;
     let policy = &authority;
-    let (references, asset_types, formatting_types, document_feature, editor_feature) =
+    let (references, asset_types, formatting_types, _document_feature, _editor_feature) =
         super::schemas::validate_program(program, configuration, &authority, target)?;
     let references = references || reference_syntax;
     let asset_feature = asset_types || !program.assets.is_empty();
@@ -1520,15 +1562,6 @@ fn check_target<'a>(
                 .get(&op.binding)
                 .is_some_and(|b| (target.countdown_service)(b, op.kind))
         });
-    let reader_feature = program.operations.iter().any(|op| {
-        configuration
-            .operations
-            .get(&op.name)
-            .and_then(|contract| configuration.providers.get(&contract.binding))
-            .is_some_and(|binding| {
-                (target.input_port)(binding, op.kind) == crate::providers::InputPort::BundledView
-            })
-    });
     let editor_operations: BTreeSet<_> = configuration
         .operations
         .iter()
@@ -1536,34 +1569,19 @@ fn check_target<'a>(
             configuration
                 .providers
                 .get(&op.binding)
-                .filter(|binding| {
-                    (target.input_port)(binding, op.kind) == crate::providers::InputPort::EditorView
-                })
+                .filter(|b| b.adapter.as_deref() == Some("document_editor"))
                 .map(|_| name.clone())
         })
         .collect();
+    let editor_feature = !editor_operations.is_empty();
     fn host_references(
         nodes: &[crate::ir::Node],
         editors: &BTreeSet<String>,
-        readers: &BTreeSet<String>,
     ) -> Result<bool, Diagnostic> {
         use crate::ir::Node;
         let mut present = false;
         for node in nodes {
             match node {
-                Node::Host {
-                    operation,
-                    reference: Some(reference),
-                    ..
-                } if reference.ty == Type::ElementRef(crate::values::references::Kind::Reader)
-                    && !readers.contains(operation) =>
-                {
-                    return Err(err(
-                        "REFERENCE_TYPE",
-                        "reader refs attach only to registered document_reader v2 views",
-                    )
-                    .at_span(reference.span));
-                }
                 Node::Host {
                     operation,
                     reference: Some(reference),
@@ -1580,12 +1598,10 @@ fn check_target<'a>(
                 Node::Element { children, .. }
                 | Node::Each { children, .. }
                 | Node::Scope { children, .. }
-                | Node::Fragment { children, .. } => {
-                    present |= host_references(children, editors, readers)?
-                }
+                | Node::Fragment { children, .. } => present |= host_references(children, editors)?,
                 Node::If { yes, no, .. } => {
-                    present |= host_references(yes, editors, readers)?;
-                    present |= host_references(no, editors, readers)?;
+                    present |= host_references(yes, editors)?;
+                    present |= host_references(no, editors)?;
                 }
                 Node::Host {
                     reference: Some(_), ..
@@ -1596,22 +1612,10 @@ fn check_target<'a>(
         Ok(present)
     }
     let mut host_reference_feature = false;
-    let reader_operations: BTreeSet<_> = configuration
-        .operations
-        .iter()
-        .filter_map(|(name, op)| {
-            configuration
-                .providers
-                .get(&op.binding)
-                .filter(|b| b.adapter.as_deref() == Some("document_reader_v2"))
-                .map(|_| name.clone())
-        })
-        .collect();
     for actor in &typed_actors {
         super::anchors::validate_cycles(actor.all_views())?;
         for view in actor.all_views() {
-            host_reference_feature |=
-                host_references(view, &editor_operations, &reader_operations)?;
+            host_reference_feature |= host_references(view, &editor_operations)?;
         }
     }
     fn new_elements(nodes: &[crate::ir::Node]) -> bool {
@@ -1627,27 +1631,16 @@ fn check_target<'a>(
             _ => false,
         })
     }
-    let reader_v2 = configuration
-        .providers
-        .values()
-        .any(|b| b.adapter.as_deref() == Some("document_reader_v2"));
     let motion_feature = crate::web::styles::animations::geometric(&program.styles);
     let anchor_feature = typed_actors
         .iter()
-        .any(|a| a.all_views().any(super::anchors::present))
-        || program
-            .actors
-            .iter()
-            .flat_map(|a| &a.references)
-            .chain(program.components.iter().flat_map(|c| &c.references))
-            .any(|r| r.kind == crate::values::references::Kind::Reader);
+        .any(|a| a.all_views().any(super::anchors::present));
     let refusal_feature = typed_actors
         .iter()
         .any(|a| a.all_views().any(crate::web::control_invalid::present));
-    let interaction_feature = reader_v2
-        || typed_actors
-            .iter()
-            .any(|a| a.all_views().any(crate::web::control_invalid::present))
+    let interaction_feature = typed_actors
+        .iter()
+        .any(|a| a.all_views().any(crate::web::control_invalid::present))
         || program
             .styles
             .iter()
@@ -1913,19 +1906,9 @@ fn check_target<'a>(
         .with_observers(observer_feature)
         .with_pointer_boundaries(pointer_boundary_feature)
         .with_countdown(countdown_feature)
-        .with_documents(document_feature)
-        .with_document_reader(reader_feature)
-        .with_document_interaction(reader_v2)
         .with_motion_and_refusal(motion_feature, refusal_feature)
         .with_graphics(crate::web::styles::graphics::present(&program.styles))
         .with_anchors(anchor_feature)
-        .with_editor_anchors(
-            anchor_feature
-                && ir
-                    .actors
-                    .iter()
-                    .any(|a| a.all_views().any(super::anchors::editor_selection)),
-        )
         .with_document_editor(editor_feature)
         .with_host_references(host_reference_feature)
         .with_trusted_document_host(program.host_contract.is_some())

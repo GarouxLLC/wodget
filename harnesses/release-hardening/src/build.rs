@@ -178,6 +178,8 @@ pub fn snapshot(
     config_free(root)?;
     for path in [
         "build.rs",
+        "crates/wodget-dom-vocab/build.rs",
+        "crates/wodget-dom-vocab/.cargo",
         "harnesses/flow-evidence/build.rs",
         "harnesses/flow-evidence/.cargo",
     ] {
@@ -204,6 +206,9 @@ pub fn snapshot(
         "crates/gateway-capability-wasm/Cargo.toml",
         "crates/gateway-capability-wasm/Cargo.lock",
         "crates/gateway-capability-wasm/src",
+        "crates/wodget-dom-vocab/Cargo.toml",
+        "crates/wodget-dom-vocab/Cargo.lock",
+        "crates/wodget-dom-vocab/src",
         "crates/wodget-ssr/Cargo.toml",
         "crates/wodget-ssr/Cargo.lock",
         "crates/wodget-ssr/src",
@@ -495,6 +500,7 @@ pub fn attest(
     }
     let mut allowed_local = seen_packages;
     allowed_local.insert("wodget");
+    allowed_local.insert("wodget-dom-vocab");
     verify_vstd_and_sources(&metadata, &allowed_local)?;
     let mut command = cargo(snapshot)?;
     command

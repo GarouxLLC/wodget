@@ -21,34 +21,28 @@ mod scheduler;
 mod state;
 mod values;
 pub(crate) use values::TYPE_TABLES;
-pub(crate) fn emit(documents: bool) -> String {
-    emit_parts(
-        Parts {
-            broker: broker::SOURCE,
-            session: "",
-            outcomes: outcomes::SOURCE,
-            resources: resources::SOURCE,
-            queries: queries::SOURCE,
-            authority: authority::SOURCE,
-            invalidation: invalidation::SOURCE,
-        },
-        documents,
-    )
+pub(crate) fn emit() -> String {
+    emit_parts(Parts {
+        broker: broker::SOURCE,
+        session: "",
+        outcomes: outcomes::SOURCE,
+        resources: resources::SOURCE,
+        queries: queries::SOURCE,
+        authority: authority::SOURCE,
+        invalidation: invalidation::SOURCE,
+    })
 }
 
-pub(crate) fn emit_provider(documents: bool) -> String {
-    emit_parts(
-        Parts {
-            broker: provider::BROKER,
-            session: provider::SESSION,
-            outcomes: outcomes::PROVIDER,
-            resources: resources::PROVIDER,
-            queries: queries::PROVIDER,
-            authority: authority::PROVIDER,
-            invalidation: provider_relays::SOURCE,
-        },
-        documents,
-    )
+pub(crate) fn emit_provider() -> String {
+    emit_parts(Parts {
+        broker: provider::BROKER,
+        session: provider::SESSION,
+        outcomes: outcomes::PROVIDER,
+        resources: resources::PROVIDER,
+        queries: queries::PROVIDER,
+        authority: authority::PROVIDER,
+        invalidation: provider_relays::SOURCE,
+    })
 }
 
 struct Parts<'a> {
@@ -60,7 +54,7 @@ struct Parts<'a> {
     authority: &'a str,
     invalidation: &'a str,
 }
-fn emit_parts(parts: Parts<'_>, has_documents: bool) -> String {
+fn emit_parts(parts: Parts<'_>) -> String {
     let Parts {
         broker,
         session,
@@ -70,17 +64,11 @@ fn emit_parts(parts: Parts<'_>, has_documents: bool) -> String {
         authority,
         invalidation,
     } = parts;
-    let store_js = if has_documents {
-        crate::values::documents::store_javascript()
-    } else {
-        "function createDocumentValueStore(){fail('DOCUMENT_TYPE');}".to_owned()
-    };
     [
         resource_state::emit().as_str(),
         crate::execution::outcome::emit().as_str(),
         crate::execution::session::emit().as_str(),
         values::SOURCE,
-        store_js.as_str(),
         documents::SOURCE,
         document_wire::SOURCE,
         crate::forms::javascript::SOURCE,

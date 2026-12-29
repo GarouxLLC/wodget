@@ -34,6 +34,7 @@ version = "0.1.0"
 dependencies = [
  "actor-broker-checked",
  "fetch-boundary-checked",
+ "wodget-dom-vocab",
 ]
 
 [[package]]
@@ -162,3 +163,7 @@ dependencies = [
  "verus_builtin_macros",
  "verus_state_machines_macros",
 ]
+
+[[package]]
+name = "wodget-dom-vocab"
+version = "0.1.0"

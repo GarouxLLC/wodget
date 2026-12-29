@@ -1773,8 +1773,8 @@ mod tests {
     fn root_wasm_filename_validation_accepts_safe_ascii_and_rejects_traversal() {
         for valid in [
             "/actor_wasm_runtime.wasm",
-            "/actor_wasm_runtime_core.wasm",
             "/fetch_broker_wasm.wasm",
+            "/doc_markdown_v1.wasm",
             "/gateway_capability_wasm.wasm",
             "/cap-v1.0.wasm",
             "/A9_z-0.1.wasm",

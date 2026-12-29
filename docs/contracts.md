@@ -266,24 +266,59 @@ in `manifest.json`), a modular tree-shaken ES module DOM shell (`dom-shell.mjs`)
 `app.js` and **zero** `ses.js` (`compile-wasm-embed` enforces shared-document
 admission, including denying `print_page`):
 
-- **WASM linear-memory planes & single-mount multi-actor boundary:** All actors
-  in a single mount currently run inside **one shared
-  `actor_wasm_runtime_core.wasm` / `actor_wasm_runtime.wasm` VM instance**
-  (`418,449 B` core / `634,512 B` full with pure-Rust `doc_engine`,
-  `#[forbid(unsafe_code)]` core, C1 unproved) interpreting `app.wir` bytecode
-  with only no-op WASI preview1 shims and zero `fetch`/DOM/`window` imports.
-  The WASM linear-memory isolation boundary separates **Actor VM <-> Fetch
-  Broker WASM (`fetch_broker_wasm.wasm`, `65,093 B`) <-> Confined Capability
-  WASM (`gateway_capability_wasm.wasm`, `74,565 B`, fresh per-invocation WASM
-  instance)**. Actor-to-actor isolation within a single mount relies on the
-  Rust interpreter's per-actor state/scope tables plus **per-actor broker
-  grants** (`actor_id = actor_idx + 1`, with actor-declared `uses` separated
-  from operator-approved grants in `fetch_broker_wasm.wasm`, compiled from the
-  unmodified Verus-verified `O(1)` `Machine::step` in
-  `crates/fetch-boundary-checked/`, where `FM-01..03` remain verified for the
-  fetch reference machine). `WasmManifest` always serializes `broker_declared`,
-  `broker_approved`, and `actor_grants` (preserving explicitly empty grant
-  arrays at `mount()` without falling back to `routes[].grant`).
+- **WASM linear-memory planes, per-actor isolation & Pre-Stage 6 DOM shell boundary freeze:**
+  Default Option B (`actor_isolation: "per_actor"`) runs each actor in its own
+  isolated `actor_wasm_runtime.wasm` linear-memory VM instance (`682,955 B`
+  `wasm32-wasip1` / `652,642 B` `wasm32-unknown-unknown`,
+  `#[forbid(unsafe_code)]` core, C1 unproved; zero built-in `doc_engine` or
+  `Type::Document*` handles — pure Markdown/text parse, export, and command
+  normalization run in standalone `local_only` Tier 1 `ConfinedWasm` capability
+  `crates/doc-capabilities/markdown/` (`doc_markdown_v1.wasm`, `102,091 B`,
+  0 WASM imports),
+  while interactive rich editing runs in the Tier 2 policy-bound opaque
+  `OP_SYNC_HOST` `document_editor` host `view` adapter over ordinary typed
+  records sharing canonical `createDocumentEditorCore` with the classic Web
+  backend, explicitly distinct from `trusted_host` JS capabilities which remain
+  classified `ineligible` (`trusted_provider`) under `pn3.embed.wasm.confined.v1`)
+  loading only its own sliced `actor-{i}.wir` module with only no-op WASI
+  preview1 shims and zero `fetch`/DOM/`window` imports; explicit legacy
+  `actor_isolation: "shared"` mode remains supported with per-actor broker
+  grants. The WASM linear-memory isolation boundary separates **Actor VM(s) <->
+  Unified Broker WASM (`fetch_broker_wasm.wasm`, `244,544 B` `wasm32-wasip1` /
+  `223,142 B` `wasm32-unknown-unknown`) <-> Confined Capability WASM
+  (`gateway_capability_wasm.wasm`, `74,565 B`, fresh per-invocation WASM
+  instance)**. `crates/wodget-dom-vocab/` defines the single versioned closed
+  DOM/SVG/URL vocabulary (`DOM_VOCAB_ABI_VERSION = 1`, `WFRM_ABI_VERSION = 1`)
+  and canonical collision-free radio `data-wodget-cid` encoding (injective
+  percent-encoding `<= 256 B` with deterministic `cid1:a{actor}:{sha256}`
+  fallback), recorded in `manifest.json` and checked fail-closed at startup in
+  `crates/wodget-ssr/` and `dom-shell.mjs`. In `dom-shell.mjs`, every `WFRM`
+  patch frame is validated fail-closed by stateful `broker_validate_frame`
+  before any DOM mutation (zero DOM mutations on rejection; narrow
+  `ERR_DOM_HYDRATION_MISMATCH (-21)` reserved solely for recoverable structural
+  tag/node-kind mismatches on already-adopted hydration binds so non-strict SSR
+  falls back cleanly to CSR while security/ownership rejections remain fatal;
+  opaque `OP_SYNC_HOST` subtrees protected against child/attr writes;
+  `broker_reset_actor_dom` called on reset/fallback/unmount), every SSR swap
+  template and slot subtree is validated by `broker_adopt_subtree` with
+  per-namespace monotonic synthetic adopt IDs (`>= 0x8000_0000`) before
+  ownership binding (`HydrationMismatchError`, Trusted Types compatible),
+  `HydrationGate` (`Hydrating -> AwaitingConfirm -> Live | Failed`) blocks
+  listeners, `SyncHost`, focus/dialog/popover, `syncImgSrc`, and effect
+  dispatches until every actor adopts and `confirmReplay(receipt) === true`
+  (including across `await resetActorSlot`), SSR replay rows route through
+  `broker_admit_replay_entry`, and `dom-shell.mjs` delegates neutral response
+  evaluation (`broker_evaluate_neutral_response`, zero JS fallback),
+  value-oblivious credential policy/injection checks
+  (`broker_validate_credentials` `FM-07`, injecting strictly post-`Issue`),
+  capability pin admission (`broker_admit_capability_pin` `FM-08`), host-op
+  admission (`broker_admit_host_op` `AI-02`), and slot-table checks
+  (`broker_validate_slot_table` `AI-03`) to `fetch_broker_wasm.wasm`.
+  `WasmManifest` always serializes `broker_declared`, `broker_approved`, and
+  `actor_grants` (preserving explicitly empty grant arrays at `mount()` without
+  falling back to `routes[].grant`). All DOM-broker, SSR `adopt`,
+  `HydrationGate`, and `dom-shell.mjs` integration contracts are C1 test
+  evidence only (`W-A1..W-A5`).
 - **Hardened transport, broker lifecycle, Wire/Neutral lowering, actor-scoped host ops, and runtime settlement:**
   `manifest.origins` assigns distinct `origin_id >= 2` entries to approved
   third-party origins (`ORIGIN_SAME = 1`, `ORIGIN_NONE = 0` fail-closed
@@ -850,7 +885,7 @@ only; does not execute Verus proofs or upgrade any `pending` obligation):
   while failing closed if any file is added or modified inside those scoped
   roots without re-pinning.
 - **WASM actor-runtime, broker wire, and DOM shell isolation hardening (C1):**
-  - `crates/actor-wasm-runtime/src/{ir_bin.rs,vm.rs,vdom.rs,runtime.rs,doc_engine.rs}`
+  - `crates/actor-wasm-runtime/src/{ir_bin.rs,vm.rs,vdom.rs,runtime.rs}`
     & `src/backends/wasm/ir_encode.rs`:
     encodes store capability `(name, store, field)` bindings in backwards-compatible
     `WIR1` v10 (`WIR_CAP_TABLE_VERSION = 10`, emitted when store capabilities
@@ -860,10 +895,9 @@ only; does not execute Verus proofs or upgrade any `pending` obligation):
     `Stmt::Invoke`/`InvokeUpdate` (`CAP_DENIED`); dirties only actors
     explicitly reading a written store; restricts `Stmt::Invalidate` strictly
     to the calling actor (zero cross-actor private query reads, gating
-    mutation marks on actual invalidation); mandates `actor_idx` on all
-    `DocEngine` operations, keys `DocEngine.editors` by `(actor_idx, editor_id)`,
-    and partitions `DOC_MAX_RETAINED_HANDLES` FIFO eviction per actor; replaces
-    wrapping/saturating counters across `Vm`, `VdomEngine`, and `DocEngine`
+    mutation marks on actual invalidation); rejects retired `TypeSpec::Document`
+    (tag 12) fail-closed with zero built-in `doc_engine` or `actor_doc_call`;
+    replaces wrapping/saturating counters across `Vm` and `VdomEngine`
     with pre-checked fail-closed `COUNTER_OVERFLOW` increments and `init_error`
     propagation; and aligns `Expr::Let` to parallel outer-scope evaluation with
     true lazy per-frame memoized `$letlazy` thunks.
@@ -875,8 +909,9 @@ only; does not execute Verus proofs or upgrade any `pending` obligation):
     `src/backends/wasm/dom_shell/{core.rs,documents.rs,drag.rs,services.rs,history.rs,hydrate.rs}`:
     enforces `nodeActorIdx(el) === ef.actor` and actor-root containment on
     `focus`, `scroll_to`, `drag.rs` surfaces/visuals, and anchored
-    popover/fallback resolution; passes mandatory `actor_idx` on every
-    `callDocEngine` call and deactivates `stale_owner` editors; deduplicates
+    popover/fallback resolution; isolates `document_editor` behind the opaque
+    `OP_SYNC_HOST` container boundary over ordinary typed records with zero
+    `actor_doc_call` hooks; deduplicates
     `window` `popstate` listeners and disposes `hostViews` before
     `actor_dispose()` with `try/catch`-guarded teardown reused by
     `disposeOnMountError`; removes all permissive legacy `actor_host_ops`
@@ -921,7 +956,7 @@ noninterference, or production-security claim follows from Stage 1):
     every named surface view alongside legacy views, preserving source/sink
     enforcement, template formatting, and source migration across multi-surface
     actors.
-- **Classic Web parity (`src/backends/web/{bootstrap,dom,document_editor_runtime,document_reader,drag/registry,javascript,lowering,navigation,patch,references,native_runtime,focus_effects,focus_restoration,focus_runtime,interaction_services,recovery,runtime_schemas,control_invalid}.rs`):**
+- **Classic Web parity (`src/backends/web/{bootstrap,dom,document_editor,drag/registry,javascript,lowering,navigation,patch,references,native_runtime,focus_effects,focus_restoration,focus_runtime,interaction_services,recovery,runtime_schemas,control_invalid}.rs`):**
   - Emits `LAYOUT_SCHEMA_VERSION = 60` (and `PN_LAYOUT_SCHEMA_VERSION = 61`
     with provider-neutral bindings) only when Stage 1 layout/surfaces/headless
     features are used, keeping legacy apps byte-identical on prior schema
@@ -1176,8 +1211,7 @@ emission; all guarantees remain conditional on `W-A1..W-A5`):
     (never peer actors' code, peer query names in `op.invalidates`, peer
     capabilities, or write-only sibling store initializers), along with
     per-field `store_field_types` schemas. `manifest.runtime.actor_modules`
-    records per-actor runtime `.wasm` (`actor_wasm_runtime_core.wasm` for
-    non-document actors when available, pre-indexed via `DocEngineIndex`),
+    records the unified per-actor runtime `.wasm` (`actor_wasm_runtime.wasm`),
     SHA-256 digests, explicit `required_capabilities` bitmasks, and `headless`
     flags; `manifest.published_files` records the exact local artifacts
     physically materialized by the compiler so independently provisioned files
@@ -1233,8 +1267,7 @@ emission; all guarantees remain conditional on `W-A1..W-A5`):
     `state.json` (`pending_cleanup` with prior SHA-256 and byte size) so
     subsequent rebuilds—including identical restarts—safely retry deletion only
     when the file remains unreferenced and matches its recorded compiler-owned
-    digest. `DocEngineIndex::new` is constructed once per bundle emission and
-    shared with manifest derivation; frequent exact minified `dom-shell.mjs`
+    digest. Frequent exact minified `dom-shell.mjs`
     feature masks use `(bitmask, raw_sha256)`-verified precomputed entries
     (`dom_shell/precomputed.rs`, byte-parity tested against live Oxc
     minification with automatic fallback). In `dom_shell/core.rs`,
@@ -1245,9 +1278,9 @@ emission; all guarantees remain conditional on `W-A1..W-A5`):
     `Uint8Array`/`ArrayBuffer` inputs into private storage before asynchronous
     SHA-256 verification and `WebAssembly.compile`, and cache only verified
     `WebAssembly.Module` instances.
-  - `actor-wasm-runtime` preserves `ABI_VERSION = 1`, exports capability bits
-    `CAP_DOC_ENGINE = 1 << 3` (doc-engine builds only) and
-    `CAP_ISOLATED_BIND = 1 << 4` in `actor_capabilities_flags()`, and adds
+  - `actor-wasm-runtime` preserves `ABI_VERSION = 1`, exports capability bit
+    `CAP_ISOLATED_BIND = 1 << 4` in `actor_capabilities_flags()` (with zero
+    `CAP_DOC_ENGINE` or `actor_doc_call`), and adds
     additive C-ABI exports (`actor_set_isolated_actor`,
     `actor_bind_isolated_actor(actor_idx, name_len)` verifying single-actor
     slice identity `actors.len() == 1 && actors[0].name == expected_name`
@@ -1266,8 +1299,7 @@ emission; all guarantees remain conditional on `W-A1..W-A5`):
     single recipient reconciliation. Inbound batch and single deliveries
     validate store read grants, monotonic `relay_seq` (with hydration-to-live
     epoch reset), exact per-field `TypeSpec` schemas via
-    `parse_and_validate_json_with_profile`, and isolated `actor_idx` ownership
-    on `actor_doc_call`, using delta journals (`run_store_update_transactional`
+    `parse_and_validate_json_with_profile`, using delta journals (`run_store_update_transactional`
     with `StoreBatchJournal`, `ResourceFlushJournal`, and `precheck_staged_commit`,
     falling back to a bounded commit snapshot only for `on:observe`, dead-scope
     pruning, or near-`u32::MAX` ID headroom) to commit multi-field batches

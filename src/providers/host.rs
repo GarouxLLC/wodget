@@ -23,7 +23,6 @@ pub(crate) fn source_binding(
                     .map(|(key, value)| Ok((key.clone(), literal(value)?)))
                     .collect::<Result<_, ()>>()?,
             ),
-            _ => return Err(()),
         })
     }
     let configuration = declaration
@@ -66,13 +65,7 @@ macro_rules! adapters {
     }
 }
 adapters! {
-    DocumentEditor => "document_editor", ["B21","B23"];
-    EditorCommand => "editor_command", ["B21","B23"];
-    EditorState => "editor_state", ["B21","B23"];
-    DocumentReader => "document_reader", ["B22"];
-    DocumentReaderV2 => "document_reader_v2", ["B22"];
-    DocumentParse => "document_parse", ["B23"];
-    DocumentExport => "document_export", ["B23"];
+    DocumentEditor => "document_editor", ["B21"];
     ClipboardWrite => "clipboard_write", ["B24"];
     PrintPage => "print_page", ["B24"];
     Focus => "focus", ["B15"];
@@ -126,7 +119,6 @@ impl AnchorTarget {
 impl HostAdapter {
     pub fn anchor_targets(self) -> &'static [AnchorTarget] {
         match self {
-            Self::DocumentReaderV2 => &[AnchorTarget::DocumentRange, AnchorTarget::TextKey],
             Self::DocumentEditor => &[AnchorTarget::EditorSelection],
             _ => &[],
         }
@@ -134,7 +126,6 @@ impl HostAdapter {
     pub fn anchor_reference(self) -> Option<crate::values::references::Kind> {
         use crate::values::references::Kind;
         match self {
-            Self::DocumentReaderV2 => Some(Kind::Reader),
             Self::DocumentEditor => Some(Kind::Editor),
             _ => None,
         }

@@ -9,7 +9,7 @@
 //!
 //! - **Option A (bytecode interpreter, `CAP_NEEDS_WIR != 0`)**:
 //!   A Wasmtime or edge-worker adapter instantiates a fresh per-request
-//!   `actor_wasm_runtime.wasm` (or `actor_wasm_runtime_core.wasm`) instance.
+//!   `actor_wasm_runtime.wasm` instance.
 //!   `capabilities_flags()` calls `exports.actor_capabilities_flags()`, which
 //!   has [`CAP_NEEDS_WIR`] set. The streaming host detects that bit and calls
 //!   `load_program(wir_bytes)`, copying `app.wir` into linear memory via

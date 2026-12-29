@@ -143,25 +143,27 @@ export async function verifyWasmCapability(spec) {
   // hashing so concurrent mutation during async SHA-256 cannot alter compiled bytes (TOCTOU).
   const snapshot = rawBytes.slice();
 
+  const actualDigest = await sha256Hex(snapshot);
   if (spec.expectedDigest) {
-    const actual = await sha256Hex(snapshot);
     const expected = String(spec.expectedDigest).toLowerCase();
-    if (actual !== expected) {
-      throw new Error(`CAP_DIGEST_MISMATCH: expected ${expected}, got ${actual}`);
+    if (actualDigest !== expected) {
+      throw new Error(`CAP_DIGEST_MISMATCH: expected ${expected}, got ${actualDigest}`);
     }
   }
 
   const mod = await WebAssembly.compile(snapshot);
   const allowedSet = normalizeAllowedImports(spec.allowedImports);
   const imports = WebAssembly.Module.imports(mod);
+  const observedImports = [];
   for (const imp of imports) {
     const keyDot = `${imp.module}.${imp.name}`;
     const keyColon = `${imp.module}:${imp.name}`;
+    observedImports.push(keyDot);
     if (!allowedSet.has(keyDot) && !allowedSet.has(keyColon)) {
       throw new Error(`CAP_FORBIDDEN_IMPORT: ${keyDot}`);
     }
   }
-  return { mod, allowedSet };
+  return { mod, allowedSet, actualDigest, observedImports };
 }
 
 function encodePlanBytes(plan) {
@@ -446,13 +448,47 @@ pub(super) const MOUNT_WASM_CAPS: &str = r#"
     }
 
     const scopeKey = (manifestCap && manifestCap.binding) || bindingName || opName || '';
+    const isConfinedWasm = !manifestCap || manifestCap.trust === 'confined_wasm';
     return {
       expectedDigest,
       allowedImports,
+      hasManifestCap: Boolean(manifestCap),
+      isConfinedWasm,
       capUrl: typeof capUrl === 'string' && capUrl ? capUrl : null,
       inMemoryBytes,
       cacheKey: `${scopeKey}:${expectedDigest || ''}:${Array.isArray(allowedImports) ? allowedImports.join(',') : 'default'}`,
     };
+  }
+
+  // Verified FM-08 capability digest & import-pin admission via fetch-broker-wasm.
+  // Fails closed if broker export is missing or denies the pin.
+  function brokerAdmitCapabilityPin(resolved, compiled) {
+    if (!brokerEx || typeof brokerEx.broker_admit_capability_pin !== 'function') {
+      throw new Error('WASM_BROKER_REQUIRED: broker_admit_capability_pin export is missing');
+    }
+    const expectedDigest = resolved.expectedDigest
+      ? String(resolved.expectedDigest).toLowerCase()
+      : (resolved.hasManifestCap ? '' : String(compiled.actualDigest || '').toLowerCase());
+    const actualDigest = String(compiled.actualDigest || '').toLowerCase();
+    const observedImports = Array.isArray(compiled.observedImports) ? compiled.observedImports : [];
+    const allowedList = Array.from(compiled.allowedSet || []);
+    const w = new BW(256 + observedImports.length * 48 + allowedList.length * 48);
+    w.bytes(enc.encode(expectedDigest));
+    w.bytes(enc.encode(actualDigest));
+    w.u8(resolved.isConfinedWasm ? 1 : 0);
+    w.u32(observedImports.length);
+    for (const imp of observedImports) {
+      w.bytes(enc.encode(String(imp)));
+    }
+    w.u32(allowedList.length);
+    for (const imp of allowedList) {
+      w.bytes(enc.encode(String(imp)));
+    }
+    const r = callWasm(brokerEx, 'broker', 'broker_admit_capability_pin', w.out());
+    if (r.rc !== 1 || !r.out || r.out.length !== 1 || r.out[0] !== 1) {
+      throw new Error('CAP_PIN_DENIED: fetch-broker rejected WASM capability pin (FM-08)');
+    }
+    stats.brokerAdmittedCapPins += 1;
   }
 
   // Preloads, digest-verifies (using private `bytes.slice()` snapshots inside
@@ -488,6 +524,7 @@ pub(super) const MOUNT_WASM_CAPS: &str = r#"
           expectedDigest: resolved.expectedDigest,
           allowedImports: resolved.allowedImports,
         });
+        brokerAdmitCapabilityPin(resolved, compiled);
         preloadedWasmCaps.set(capSpec, {
           ok: true,
           cacheKey: resolved.cacheKey,
@@ -584,6 +621,7 @@ pub(super) const MOUNT_WASM_CAPS: &str = r#"
             expectedDigest: resolved.expectedDigest,
             allowedImports: resolved.allowedImports,
           });
+          brokerAdmitCapabilityPin(resolved, compiled);
           compiledWasmCaps.set(capSpec, { cacheKey: resolved.cacheKey, compiled });
         }
       } else {
@@ -598,7 +636,7 @@ pub(super) const MOUNT_WASM_CAPS: &str = r#"
       return;
     }
 
-    if (stats.disposed || strictHydrationHold || brokerDisposed || ctrl.signal.aborted) return;
+    if (stats.disposed || strictHydrationHold || isHydrationGateBlocked() || brokerDisposed || ctrl.signal.aborted) return;
 
     const grantEntry = findActorGrant(actorId, ef.op, route);
     const opened = grantEntry ? brokerOpenCall(actorId, grantEntry) : null;
@@ -610,7 +648,7 @@ pub(super) const MOUNT_WASM_CAPS: &str = r#"
     if (opened && opened.ok) {
       liveBrokerCalls.set(ef.id, { opened, cancelled: false });
     }
-    const effectStillLive = () => (opened ? isEffectLive(ef.id, ctrl) : (!stats.disposed && !strictHydrationHold && !brokerDisposed && !ctrl.signal.aborted));
+    const effectStillLive = () => (opened ? isEffectLive(ef.id, ctrl) : (!stats.disposed && !strictHydrationHold && !isHydrationGateBlocked() && !brokerDisposed && !ctrl.signal.aborted));
 
     let capMem = null;
     let capEx = null;
@@ -1686,7 +1724,7 @@ pub(super) const MOUNT_JS_CAPS: &str = r#"
     if (opened && opened.ok) {
       liveBrokerCalls.set(ef.id, { opened, cancelled: false });
     }
-    const effectStillLive = () => (opened ? isEffectLive(ef.id, ctrl) : (!stats.disposed && !strictHydrationHold && !brokerDisposed && !ctrl.signal.aborted));
+    const effectStillLive = () => (opened ? isEffectLive(ef.id, ctrl) : (!stats.disposed && !strictHydrationHold && !isHydrationGateBlocked() && !brokerDisposed && !ctrl.signal.aborted));
 
     let decodedArg = {};
     try { decodedArg = JSON.parse(ef.body || '{}'); } catch {}
@@ -2822,117 +2860,42 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
   }
 
   async function evaluateNeutralResponse(route, resp, rawBytes, completionKind = null, completionPayload = null) {
-    const rules = Array.isArray(route && route.neutral_responses) ? route.neutral_responses : [];
-    const needsBodyHash = rules.some((r) => Boolean(r && typeof r.body_sha256 === 'string'));
-    const bodyHash = needsBodyHash ? await sha256Hex(rawBytes) : null;
-    if (brokerEx && typeof brokerEx.broker_evaluate_neutral_response === 'function') {
-      const delegated = evaluateNeutralResponseViaBroker(
-        route,
-        rules,
-        resp,
-        bodyHash,
-        completionKind,
-        completionPayload,
-      );
-      if (delegated !== null) return delegated;
-    }
     const opKind = (route && route.kind === 'mutation') ? 1 : ((route && route.kind === 'stream') ? 2 : 0);
     const uncertainSettled = opKind === 1 ? 2 : 1;
-    const compPresent = completionKind !== null && completionKind !== undefined;
-    if (compPresent && (typeof completionKind !== 'string' || (completionKind !== 'ok' && completionKind !== 'failed' && completionKind !== 'end'))) {
+    if (
+      !brokerEx
+      || typeof brokerEx.broker_evaluate_neutral_response !== 'function'
+      || typeof brokerEx.broker_input_ptr !== 'function'
+    ) {
       return {
         matched: false,
         count: 0,
         evalTag: 2,
         verdictCode: 255,
         settledOutcome: uncertainSettled,
-        reason: `capability completion (${String(completionKind)}) violates approved neutral evaluator rule`,
+        reason: 'WASM_BROKER_REQUIRED: broker_evaluate_neutral_response export is missing',
       };
     }
-    const matches = [];
-    for (const r of rules) {
-      if (!r || r.status !== resp.status) continue;
-      if (typeof r.body_sha256 === 'string' && bodyHash !== r.body_sha256.toLowerCase()) continue;
-      if (!neutralHeadersMatch(r.headers, resp.headers)) continue;
-      matches.push(r);
-    }
-    if (matches.length !== 1) {
-      return {
-        matched: false,
-        count: matches.length,
-        evalTag: 2,
-        verdictCode: 255,
-        settledOutcome: uncertainSettled,
-        reason: matches.length === 0
-          ? `neutral response (HTTP ${resp.status}) matched 0 approved evaluator rules`
-          : `neutral response (HTTP ${resp.status}) matched ${matches.length} ambiguous evaluator rules`,
-      };
-    }
-    const rule = matches[0];
-    const validVerdict = typeof rule.verdict === 'string'
-      && (rule.verdict === 'applied' || rule.verdict === 'not_applied' || rule.verdict === 'indeterminate');
-    const validCompObj = Boolean(
-      rule.completion
-      && typeof rule.completion === 'object'
-      && !Array.isArray(rule.completion)
-      && typeof rule.completion.tag === 'string'
-      && (rule.completion.tag === 'ok' || rule.completion.tag === 'failed' || rule.completion.tag === 'end')
+    const rules = Array.isArray(route && route.neutral_responses) ? route.neutral_responses : [];
+    const needsBodyHash = rules.some((r) => Boolean(r && typeof r.body_sha256 === 'string'));
+    const bodyHash = needsBodyHash ? await sha256Hex(rawBytes) : null;
+    const delegated = evaluateNeutralResponseViaBroker(
+      route,
+      rules,
+      resp,
+      bodyHash,
+      completionKind,
+      completionPayload,
     );
-    const validCompVariant = !validCompObj
-      || rule.completion.variant === undefined
-      || rule.completion.variant === null
-      || typeof rule.completion.variant === 'string';
-    const validCompCode = !validCompObj
-      || rule.completion.code === undefined
-      || rule.completion.code === null
-      || typeof rule.completion.code === 'string';
-    const validBodyHash = rule.body_sha256 === undefined || rule.body_sha256 === null || typeof rule.body_sha256 === 'string';
-    const validCompTag = validCompObj && validCompVariant && validCompCode && validBodyHash;
-    if (!validVerdict || !validCompTag) {
-      return {
-        matched: false,
-        count: 1,
-        rule,
-        evalTag: 2,
-        verdictCode: 255,
-        settledOutcome: uncertainSettled,
-        reason: 'neutral evaluator rule has invalid verdict or completion tag',
-      };
-    }
-    if (rule.verdict === 'applied' && (rule.completion.tag === 'failed' || completionKind === 'failed')) {
-      return {
-        matched: false,
-        count: 1,
-        rule,
-        evalTag: 2,
-        verdictCode: 255,
-        settledOutcome: uncertainSettled,
-        reason: 'neutral failed completion cannot carry applied verdict',
-      };
-    }
-    if (compPresent && !matchesNeutralCompletion(rule, completionKind, completionPayload)) {
-      return {
-        matched: false,
-        count: 1,
-        rule,
-        evalTag: 2,
-        verdictCode: 255,
-        settledOutcome: uncertainSettled,
-        reason: `capability completion (${completionKind}) violates approved neutral evaluator rule`,
-      };
-    }
-    const hasFailureCode = (completionKind === 'failed' && typeof completionPayload === 'string' && completionPayload.length > 0)
-      || (!compPresent && typeof rule.completion.code === 'string' && rule.completion.code.length > 0)
-      || httpRefusalCode(resp.status) !== null;
-    const evalTag = rule.verdict === 'indeterminate' ? 1 : 0;
-    const verdictCode = rule.verdict === 'applied' ? 0 : (rule.verdict === 'not_applied' ? 1 : 2);
-    const canonicalVerdict = rule.verdict;
-    const settledOutcome = rule.verdict === 'applied'
-      ? 0
-      : (rule.verdict === 'not_applied'
-        ? (hasFailureCode ? 1 : uncertainSettled)
-        : uncertainSettled);
-    return { matched: true, rule, verdict: canonicalVerdict, evalTag, verdictCode, settledOutcome };
+    if (delegated !== null) return delegated;
+    return {
+      matched: false,
+      count: 0,
+      evalTag: 2,
+      verdictCode: 255,
+      settledOutcome: uncertainSettled,
+      reason: 'WASM_BROKER_REQUIRED: broker_evaluate_neutral_response failed closed',
+    };
   }
 
   function evaluateNeutralStreamStart(route, resp) {
@@ -3295,6 +3258,101 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
     return names;
   }
 
+  // Produces a value-oblivious byte mask of identical length and printable-ASCII
+  // validity (`FM-07` `supplied_value_equivalent`) so raw secret credential bytes
+  // are never copied into WASM broker linear memory.
+  function redactCredentialValueMask(val) {
+    const raw = enc.encode(String(val));
+    const mask = new Uint8Array(raw.length);
+    for (let i = 0; i < raw.length; i++) {
+      const b = raw[i];
+      mask[i] = (b >= 0x20 && b <= 0x7e) ? 0x41 : 0x00;
+    }
+    return mask;
+  }
+
+  function mapBrokerCredError(code) {
+    switch (code) {
+      case 0:
+        return { code: 'denied', message: 'CREDENTIAL_ORIGIN_MISMATCH: resolved request origin does not match approved credential origin/destination', blocked: true };
+      case 1:
+        return { code: 'denied', message: 'CREDENTIAL_ORIGIN_MISMATCH: resolved request transport is not canonical HTTPS or loopback', blocked: true };
+      case 2:
+        return { code: 'denied', message: 'CREDENTIAL_ORIGIN_INVALID: route missing valid 64-hex plan_digest', blocked: true };
+      case 3:
+        return { code: 'denied', message: 'CREDENTIAL_HEADERS_INVALID: malformed credential header name', blocked: true };
+      case 4:
+        return { code: 'denied', message: 'CREDENTIAL_DUPLICATE_HEADER: duplicate or case-conflicting credential header', blocked: true };
+      case 5:
+        return { code: 'denied', message: 'CREDENTIAL_UNDECLARED_HEADER: undeclared host credential header rejected', blocked: true };
+      case 6:
+        return { code: 'denied', message: 'CREDENTIAL_HEADER_CONFLICT: credential header conflicts with fixed or provider header', blocked: true };
+      case 7:
+        return { code: 'denied', message: 'CREDENTIAL_INVALID_VALUE: malformed credential header value', blocked: true };
+      case 8:
+        return { code: 'budget', message: 'CREDENTIAL_HEADER_TOO_LARGE: credential header exceeds max_bytes', blocked: true };
+      case 9:
+        return { code: 'auth_required', message: 'CREDENTIAL_MISSING: missing required host credential header', blocked: true };
+      case 10:
+        return { code: 'budget', message: 'REQUEST_BUDGET_EXCEEDED: request including host credential headers exceeds route request_bytes', blocked: true };
+      default:
+        return { code: 'denied', message: 'CREDENTIAL_BROKER_REJECTED: broker_validate_credentials failed closed', blocked: true };
+    }
+  }
+
+  // Verified FM-07 credential policy & post-Issue injection validation via fetch-broker-wasm.
+  function brokerValidateCredentials(opts) {
+    if (!brokerEx || typeof brokerEx.broker_validate_credentials !== 'function') {
+      return {
+        ok: false,
+        code: 'denied',
+        message: 'WASM_BROKER_REQUIRED: broker_validate_credentials export is missing',
+        blocked: true,
+      };
+    }
+    const declared = opts.declared || [];
+    const existing = opts.existingHeaderNames || [];
+    const supplied = opts.suppliedPairs || [];
+    const w = new BW(256 + declared.length * 40 + existing.length * 32 + supplied.length * 64);
+    w.u8(opts.originMatchesDest ? 1 : 0);
+    w.u8(opts.isCanonicalTransport ? 1 : 0);
+    w.bytes(enc.encode(String(opts.planDigest || '')));
+    w.u32(declared.length);
+    for (const [name, maxBytes] of declared) {
+      w.bytes(enc.encode(String(name)));
+      w.u32(Number(maxBytes) >>> 0);
+    }
+    w.u32(existing.length);
+    for (const h of existing) {
+      w.bytes(enc.encode(String(h)));
+    }
+    w.u8(opts.checkInjection ? 1 : 0);
+    w.u32(supplied.length);
+    for (const [name, maskBytes] of supplied) {
+      w.bytes(enc.encode(String(name)));
+      w.bytes(maskBytes);
+    }
+    w.u32(Number(opts.baseRequestBytes || 0) >>> 0);
+    w.u32(Number(opts.maxRequestBytes || 0) >>> 0);
+    w.u8(opts.unboundedCompleteNeutral ? 1 : 0);
+    const r = callWasm(brokerEx, 'broker', 'broker_validate_credentials', w.out());
+    if (r.rc === 1 && r.out && r.out.length === 5 && r.out[0] === 1) {
+      const totalBytes = new DataView(r.out.buffer, r.out.byteOffset, r.out.byteLength).getUint32(1, true);
+      stats.brokerValidatedCredentials += 1;
+      return { ok: true, totalBytes };
+    }
+    if (r.rc === 0 && r.out && r.out.length === 5 && r.out[0] === 0) {
+      const errCode = new DataView(r.out.buffer, r.out.byteOffset, r.out.byteLength).getUint32(1, true);
+      return { ok: false, ...mapBrokerCredError(errCode) };
+    }
+    return {
+      ok: false,
+      code: 'denied',
+      message: 'CREDENTIAL_BROKER_REJECTED: broker_validate_credentials wire error',
+      blocked: true,
+    };
+  }
+
   function checkProviderCredentialHeaderOverride(canonical, route) {
     const spec = getDeclaredCredentialHeaders(route);
     if (!spec) return null;
@@ -3306,6 +3364,7 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
       };
     }
     const declared = spec.declared;
+    const existingNames = [];
     const hdrs = canonical && canonical.init ? canonical.init.headers : null;
     if (hdrs) {
       const entries = hdrs instanceof Headers
@@ -3313,6 +3372,7 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
         : (Array.isArray(hdrs) ? hdrs : Object.entries(hdrs));
       for (const [k] of entries) {
         const lk = String(k).toLowerCase();
+        existingNames.push(lk);
         if (Object.prototype.hasOwnProperty.call(declared, lk)) {
           return {
             code: 'denied',
@@ -3321,6 +3381,37 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
           };
         }
       }
+    }
+    let parsedUrl = null;
+    try {
+      parsedUrl = new URL(canonical.url);
+    } catch {}
+    const originMatchesDest = Boolean(
+      typeof route.origin === 'string' && route.origin
+      && typeof route.destination === 'string' && route.destination
+      && route.origin === route.destination
+      && parsedUrl
+      && parsedUrl.origin === route.origin
+    );
+    const isCanonicalTransport = Boolean(parsedUrl && isAllowedCredentialOrigin(parsedUrl));
+    const brokerCheck = brokerValidateCredentials({
+      originMatchesDest,
+      isCanonicalTransport,
+      planDigest: typeof route.plan_digest === 'string' ? route.plan_digest : '',
+      declared: Object.entries(declared),
+      existingHeaderNames: existingNames,
+      checkInjection: false,
+      suppliedPairs: [],
+      baseRequestBytes: 0,
+      maxRequestBytes: 0,
+      unboundedCompleteNeutral: true,
+    });
+    if (!brokerCheck.ok) {
+      return {
+        code: brokerCheck.code,
+        message: brokerCheck.message,
+        blocked: brokerCheck.blocked,
+      };
     }
     return null;
   }
@@ -3343,7 +3434,6 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
       };
     }
     const declared = spec.declared;
-    const declaredKeys = Object.keys(declared);
 
     const overrideErr = checkProviderCredentialHeaderOverride(canonical, route);
     if (overrideErr) {
@@ -3460,7 +3550,7 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
     }
 
     const injected = Object.create(null);
-    let credHeaderBytes = 0;
+    const suppliedPairs = [];
     for (const rawKey of Reflect.ownKeys(supplied)) {
       if (typeof rawKey !== 'string') {
         return {
@@ -3480,6 +3570,14 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
         };
       }
       const lk = rawKey.toLowerCase();
+      if (typeof desc.value !== 'string') {
+        return {
+          ok: false,
+          code: 'denied',
+          message: `CREDENTIAL_INVALID_VALUE: malformed credential header value for ${lk}`,
+          blocked: true,
+        };
+      }
       if (Object.prototype.hasOwnProperty.call(injected, lk)) {
         return {
           ok: false,
@@ -3488,53 +3586,39 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
           blocked: true,
         };
       }
-      if (!Object.prototype.hasOwnProperty.call(declared, lk)) {
-        return {
-          ok: false,
-          code: 'denied',
-          message: `CREDENTIAL_UNDECLARED_HEADER: undeclared host credential header ${lk} rejected`,
-          blocked: true,
-        };
-      }
-      if (fixedRouteHeaders.has(lk) || Object.prototype.hasOwnProperty.call(existingHeaders, lk)) {
-        return {
-          ok: false,
-          code: 'denied',
-          message: `CREDENTIAL_HEADER_CONFLICT: credential header ${lk} conflicts with fixed or provider header`,
-          blocked: true,
-        };
-      }
-      const val = desc.value;
-      if (!isValidCredentialHeaderValue(val)) {
-        return {
-          ok: false,
-          code: 'denied',
-          message: `CREDENTIAL_INVALID_VALUE: malformed credential header value for ${lk}`,
-          blocked: true,
-        };
-      }
-      const valByteLen = enc.encode(val).byteLength;
-      if (valByteLen > declared[lk]) {
-        return {
-          ok: false,
-          code: 'budget',
-          message: `CREDENTIAL_HEADER_TOO_LARGE: credential header ${lk} exceeds max_bytes`,
-          blocked: true,
-        };
-      }
-      credHeaderBytes += enc.encode(lk).byteLength + valByteLen;
-      injected[lk] = val;
+      suppliedPairs.push([lk, redactCredentialValueMask(desc.value)]);
+      injected[lk] = desc.value;
     }
 
-    for (const reqKey of declaredKeys) {
-      if (!Object.prototype.hasOwnProperty.call(injected, reqKey)) {
-        return {
-          ok: false,
-          code: 'auth_required',
-          message: `CREDENTIAL_MISSING: missing required host credential header ${reqKey}`,
-          blocked: true,
-        };
-      }
+    const boundedNeutral = route && typeof route.request_bytes === 'number'
+      && Number.isFinite(route.request_bytes)
+      && route.request_bytes > 0;
+    const baseBodyBytes = (canonical.wireReq && canonical.wireReq.body ? canonical.wireReq.body.byteLength : 0);
+    const baseUrlBytes = enc.encode(canonical.url || '').byteLength;
+    let baseHeaderBytes = 0;
+    for (const [hk, hv] of Object.entries(existingHeaders)) {
+      baseHeaderBytes += enc.encode(hk).byteLength + enc.encode(hv).byteLength;
+    }
+    let baseFieldBytes = baseBodyBytes;
+    for (const f of (canonical.wireReq && canonical.wireReq.fields) || []) {
+      baseFieldBytes += f.value ? f.value.byteLength : 0;
+    }
+    const baseRequestBytes = Math.max(baseUrlBytes + baseHeaderBytes + baseBodyBytes, baseFieldBytes);
+    const combinedExistingNames = Array.from(new Set([...fixedRouteHeaders, ...Object.keys(existingHeaders)]));
+    const brokerCredRes = brokerValidateCredentials({
+      originMatchesDest: parsedUrl.origin === route.origin && parsedUrl.origin === route.destination,
+      isCanonicalTransport: isAllowedCredentialOrigin(parsedUrl),
+      planDigest: route.plan_digest,
+      declared: Object.entries(declared),
+      existingHeaderNames: combinedExistingNames,
+      checkInjection: true,
+      suppliedPairs,
+      baseRequestBytes,
+      maxRequestBytes: boundedNeutral ? route.request_bytes : 0,
+      unboundedCompleteNeutral: !boundedNeutral,
+    });
+    if (!brokerCredRes.ok) {
+      return brokerCredRes;
     }
 
     const outboundHeaders = Object.create(null);
@@ -3553,14 +3637,7 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
       url: canonical.url,
       init: outboundInit,
     };
-    const boundedNeutral = route && typeof route.request_bytes === 'number'
-      && Number.isFinite(route.request_bytes)
-      && route.request_bytes > 0;
-    let totalFieldAndCred = (canonical.wireReq && canonical.wireReq.body ? canonical.wireReq.body.byteLength : 0) + credHeaderBytes;
-    for (const f of (canonical.wireReq && canonical.wireReq.fields) || []) {
-      totalFieldAndCred += f.value ? f.value.byteLength : 0;
-    }
-    if (!checkRequestByteBudget(outboundCanonical, route) || (boundedNeutral && totalFieldAndCred > route.request_bytes)) {
+    if (!checkRequestByteBudget(outboundCanonical, route)) {
       return {
         ok: false,
         code: 'budget',

@@ -692,24 +692,23 @@ fn dom_shell_tree_shaking_runtime_profile_and_wir_v4_string_table() {
         "expected WIR1 StringTable to shrink crm total per-actor .wir well below v3 (380,758 B), got {crm_total_wir} B"
     );
 
-    // 2. Runtime profile (`core` vs `full` / `needs_doc_engine`).
+    // 2. Unified actor runtime (`runtime_profile == "core"` for all bundles, including plan-review).
     for (name, m) in [
         ("ui-controls", &ui_manifest),
         ("interactive-map", &map_manifest),
         ("crm-board", &board_manifest),
         ("crm", &crm_manifest),
+        ("plan-review", &pr_manifest),
     ] {
-        assert!(
-            !m.needs_doc_engine,
-            "{name}: needs_doc_engine must be false"
-        );
         assert_eq!(
             m.runtime_profile, "core",
             "{name}: runtime_profile must be core"
         );
+        assert_eq!(
+            m.runtime.actor_wasm, "./actor_wasm_runtime.wasm",
+            "{name}: must select unified actor_wasm_runtime.wasm"
+        );
     }
-    assert!(pr_manifest.needs_doc_engine);
-    assert_eq!(pr_manifest.runtime_profile, "full");
 
     // 3. Tree-shaking assertions on emitted `dom-shell.mjs`.
     let full_shell = wodget::wasm::dom_shell::emit_all();
@@ -719,15 +718,10 @@ fn dom_shell_tree_shaking_runtime_profile_and_wir_v4_string_table() {
         ui_shell.len(),
         full_shell.len()
     );
-    assert!(
-        ui_shell.len() * 100 < pr_shell.len() * 55,
-        "ui-controls dom-shell.mjs ({} B) should be <55% of plan-review ({} B)",
-        ui_shell.len(),
-        pr_shell.len()
-    );
     for omitted in [
         "document_editor",
         "document_reader",
+        "actor_doc_call",
         "canvas_points",
         "lab-drag-overlay",
         "history_watch",
@@ -755,8 +749,9 @@ fn dom_shell_tree_shaking_runtime_profile_and_wir_v4_string_table() {
     assert!(!crm_shell.contains("document_editor"));
     assert!(!crm_shell.contains("canvas_points"));
 
-    assert!(pr_manifest.dom_shell_features.has_documents);
-    assert!(pr_shell.contains("document_reader_v2"));
+    assert!(!pr_manifest.dom_shell_features.has_document_editor);
+    assert!(!pr_shell.contains("document_reader"));
+    assert!(!pr_shell.contains("document_editor"));
     assert!(!pr_shell.contains("canvas_points"));
     assert!(!pr_shell.contains("lab-drag-overlay"));
 
@@ -4067,14 +4062,16 @@ app "Pass3 Finding2 Neutral Evaluator" {
     assert!(shell_code.contains("DEADLINE_EXCEEDED"));
     assert!(shell_code.contains("deadline.clear();"));
     assert!(shell_code.contains("async function evaluateNeutralResponse(route, resp, rawBytes, completionKind = null, completionPayload = null)"));
-    assert!(shell_code.contains("if (matches.length !== 1)"));
+    assert!(
+        shell_code
+            .contains("WASM_BROKER_REQUIRED: broker_evaluate_neutral_response export is missing")
+    );
+    assert!(shell_code.contains("if (totalMatches === 1 && firstMatch && firstMatch.valid && firstMatch.globalIdx < encodedRules.length)"));
     assert!(shell_code.contains("matched 0 approved evaluator rules"));
     assert!(shell_code.contains("ambiguous evaluator rules"));
     assert!(shell_code.contains("await sha256Hex(rawBytes)"));
     assert!(shell_code.contains("neutralHeadersMatch(r.headers, resp.headers)"));
-    assert!(
-        shell_code.contains("matchesNeutralCompletion(rule, completionKind, completionPayload)")
-    );
+    assert!(shell_code.contains("function matchesNeutralCompletion(rule, kind, payloadOrCode)"));
     assert!(shell_code.contains("STREAM_CHUNKS_EXCEEDED"));
     assert!(shell_code.contains("STREAM_STAGING_EXCEEDED"));
     assert!(shell_code.contains("STREAM_ITEMS_EXCEEDED"));
@@ -4161,23 +4158,16 @@ app "Pass3 Finding3 Actor Scoped Links" {
         vec!["go_page".to_owned(), "open_docs".to_owned()]
     );
 
-    // Inspect full dom-shell.mjs document link policy & resolution wiring.
+    // Inspect full dom-shell.mjs actor-scoped external link isolation wiring (native `external:*`
+    // in `services.rs` — zero built-in `document_reader` / `buildLinkPolicy` / `actor_doc_call`).
     let full_shell = strip_js_comments(&dom_shell::emit_all_unminified());
     assert!(full_shell.contains("function actorAllowedHostOps(actorIdx)"));
-    assert!(full_shell.contains("function buildLinkPolicy(actorIdx)"));
-    assert!(full_shell.contains("const allowedOps = actorAllowedHostOps(actorIdx);"));
-    assert!(full_shell.contains("function resolveDocumentLink(target, actorIdx)"));
-    assert!(full_shell.contains("link_policy: buildLinkPolicy(actorIdx)"));
-    assert!(full_shell.contains("resolveDocumentLink(mark.value, actorIdx)"));
-    assert!(full_shell.contains("link_policy: buildLinkPolicy(ef.actor)"));
-    assert!(
-        !full_shell.contains("buildLinkPolicy()"),
-        "all buildLinkPolicy callers must pass explicit actorIdx"
-    );
-    assert!(
-        !full_shell.contains("resolveDocumentLink(mark.value)"),
-        "all resolveDocumentLink callers must pass explicit actorIdx"
-    );
+    assert!(full_shell.contains("function brokerAdmitHostOp(actorIdx, opName)"));
+    assert!(full_shell.contains("const opAllowed = brokerAdmitHostOp(actorIdx, op);"));
+    assert!(full_shell.contains("const opAllowed = brokerAdmitHostOp(nodeActorIdx(el), op);"));
+    assert!(!full_shell.contains("buildLinkPolicy"));
+    assert!(!full_shell.contains("resolveDocumentLink"));
+    assert!(!full_shell.contains("actor_doc_call"));
 }
 
 #[test]
@@ -8441,7 +8431,7 @@ document.documentElement.dataset.ready = 'true';
 }
 
 #[test]
-#[ignore = "requires real Chromium and built actor_wasm_runtime.wasm + actor_wasm_runtime_core.wasm + fetch_broker_wasm.wasm + gateway_capability_wasm.wasm"]
+#[ignore = "requires real Chromium and built actor_wasm_runtime.wasm + fetch_broker_wasm.wasm + gateway_capability_wasm.wasm"]
 fn real_chromium_remediation_all_ten_findings_live_in_browser() {
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let actor_wasm_path = locate_or_build_wasm(
@@ -8449,12 +8439,6 @@ fn real_chromium_remediation_all_ten_findings_live_in_browser() {
         "WODGET_ACTOR_WASM",
         "crates/actor-wasm-runtime",
         "actor_wasm_runtime.wasm",
-    );
-    let actor_core_wasm_path = actor_wasm_path.with_file_name("actor_wasm_runtime_core.wasm");
-    assert!(
-        actor_core_wasm_path.is_file(),
-        "missing built actor_wasm_runtime_core.wasm at {}",
-        actor_core_wasm_path.display()
     );
     let broker_wasm_path = locate_or_build_wasm(
         &repo_root,
@@ -8470,7 +8454,6 @@ fn real_chromium_remediation_all_ten_findings_live_in_browser() {
     );
 
     let actor_wasm = fs::read(&actor_wasm_path).unwrap();
-    let actor_core_wasm = fs::read(&actor_core_wasm_path).unwrap();
     let broker_wasm = fs::read(&broker_wasm_path).unwrap();
     let cap_wasm = fs::read(&cap_wasm_path).unwrap();
     let cap_digest = sha256_hex(&cap_wasm);
@@ -9415,11 +9398,6 @@ app "Neutral Subpath App" {
     }))
     .unwrap();
     let runtime_stage = unique_temp_dir("rem-runtimes");
-    fs::write(
-        runtime_stage.join("actor_wasm_runtime_core.wasm"),
-        &actor_core_wasm,
-    )
-    .unwrap();
     fs::write(runtime_stage.join("actor_wasm_runtime.wasm"), &actor_wasm).unwrap();
     fs::write(runtime_stage.join("fetch_broker_wasm.wasm"), &broker_wasm).unwrap();
 
@@ -9444,7 +9422,7 @@ app "Neutral Subpath App" {
     .expect("compile neutral subpath bundle");
     assert_eq!(
         neutral_bundle.manifest.runtime.actor_wasm,
-        "./actor_wasm_runtime_core.wasm"
+        "./actor_wasm_runtime.wasm"
     );
     let neutral_origin_id = neutral_bundle
         .manifest
@@ -12195,87 +12173,36 @@ app "Served Standalone WASM" {
     // ------------------------------------------------------------------------
     // Bundle E (Pass 3 #3): Actor-scoped document link isolation!
     // `actor_a` has NO `external_open` grant; `actor_b` has `open_beta` for
-    // `beta.example.test`. Both render the SAME document containing a link to
+    // `beta.example.test`. Both render the SAME document record containing a link to
     // `https://beta.example.test/secret`. Only `actor_b` may render/open it!
     // ------------------------------------------------------------------------
     let doc_iso_source = r#"
 app "Actor Scoped Doc Links" {
   layout main;
   record Empty {}
-  record SharedDoc { id: text; document: document; }
-  record DocStyle {
-    root: text; paragraph: text; heading: text; list: text; table: text;
-    cell: text; code: text; image: text; reference: text; selection: text;
-  }
-  record DocImg { key: text; image: asset<image>; }
-  record DocRef { key: text; label: text; enabled: bool; }
-  record ReaderIn {
-    document: document;
-    images: list<DocImg>;
-    references: list<DocRef>;
-    style: DocStyle;
-    interactive: bool;
-  }
-  record ReadyEvt { nodes: number; }
-  record KeyEvt { key: text; }
-  record LinkEvt { href: text; }
-  union ReaderEv {
-    Ready(ReadyEvt);
-    ReferenceActivated(KeyEvt);
-    LinkActivated(LinkEvt);
-    MediaFailed(KeyEvt);
-  }
+  record SharedDoc { id: text; label: text; href: text; }
   capability fetch_doc query(Empty) -> list<SharedDoc>;
-  capability doc_view view(ReaderIn) -> ReaderEv;
   capability open_beta mutation(text) -> Empty;
 
   actor actor_a {
-    uses fetch_doc, doc_view;
+    uses fetch_doc;
     resource doc: list<SharedDoc> = fetch_doc(Empty {});
-    action on_reader(ev: ReaderEv) {
-      match (ev) {
-        Ready(_) => {}
-        ReferenceActivated(_) => {}
-        LinkActivated(_) => {}
-        MediaFailed(_) => {}
-      }
-    }
     view {
       <section class="doc-actor-a">
         {#each value_or(doc.data, []) as item key item.id}
-          <host class="reader-a" capability="doc_view" value={ReaderIn {
-            document: item.document,
-            images: [],
-            references: [],
-            style: DocStyle { root: "r", paragraph: "p", heading: "h", list: "l", table: "t", cell: "c", code: "k", image: "i", reference: "f", selection: "s" },
-            interactive: true
-          }} on:event={on_reader(event)}></host>
+          <div class="reader-a"><p><span>{item.label}</span></p></div>
         {/each}
       </section>
     }
   }
 
   actor actor_b {
-    uses fetch_doc, doc_view, open_beta;
+    uses fetch_doc, open_beta;
     resource doc: list<SharedDoc> = fetch_doc(Empty {});
-    action on_reader(ev: ReaderEv) {
-      match (ev) {
-        Ready(_) => {}
-        ReferenceActivated(_) => {}
-        LinkActivated(_) => {}
-        MediaFailed(_) => {}
-      }
-    }
     view {
       <section class="doc-actor-b">
         {#each value_or(doc.data, []) as item key item.id}
-          <host class="reader-b" capability="doc_view" value={ReaderIn {
-            document: item.document,
-            images: [],
-            references: [],
-            style: DocStyle { root: "r", paragraph: "p", heading: "h", list: "l", table: "t", cell: "c", code: "k", image: "i", reference: "f", selection: "s" },
-            interactive: true
-          }} on:event={on_reader(event)}></host>
+          <div class="reader-b"><p><a external:open_beta={item.href}>{item.label}</a></p></div>
         {/each}
       </section>
     }
@@ -12289,45 +12216,19 @@ app "Actor Scoped Doc Links" {
   "capabilities": {},
   "records": {
     "Empty": {},
-    "SharedDoc": { "id": "text", "document": "document" },
-    "DocStyle": {
-      "root": "text", "paragraph": "text", "heading": "text", "list": "text", "table": "text",
-      "cell": "text", "code": "text", "image": "text", "reference": "text", "selection": "text"
-    },
-    "DocImg": { "key": "text", "image": { "asset": "image" } },
-    "DocRef": { "key": "text", "label": "text", "enabled": "bool" },
-    "ReaderIn": {
-      "document": "document",
-      "images": { "list": { "record": "DocImg" } },
-      "references": { "list": { "record": "DocRef" } },
-      "style": { "record": "DocStyle" },
-      "interactive": "bool"
-    },
-    "ReadyEvt": { "nodes": "number" },
-    "KeyEvt": { "key": "text" },
-    "LinkEvt": { "href": "text" }
-  },
-  "unions": {
-    "ReaderEv": {
-      "Ready": { "record": "ReadyEvt" },
-      "ReferenceActivated": { "record": "KeyEvt" },
-      "LinkActivated": { "record": "LinkEvt" },
-      "MediaFailed": { "record": "KeyEvt" }
-    }
+    "SharedDoc": { "id": "text", "label": "text", "href": "text" }
   },
   "providers": {
     "fetch_doc": { "transport": "json", "path": "/api/rem/shared-doc" },
-    "doc_view": { "transport": "host", "adapter": "document_reader" },
     "open_beta": { "transport": "host", "adapter": "external_open", "configuration": { "hosts": ["beta.example.test"] } }
   },
   "operations": {
     "fetch_doc": { "kind": "query", "input": { "record": "Empty" }, "output": { "list": { "record": "SharedDoc" } }, "binding": "fetch_doc" },
-    "doc_view": { "kind": "view", "input": { "record": "ReaderIn" }, "output": { "record": "ReaderEv" }, "binding": "doc_view" },
     "open_beta": { "kind": "mutation", "input": "text", "output": { "record": "Empty" }, "binding": "open_beta" }
   },
   "actors": {
-    "actor_a": { "reads": [], "uses": ["fetch_doc", "doc_view"] },
-    "actor_b": { "reads": [], "uses": ["fetch_doc", "doc_view", "open_beta"] }
+    "actor_a": { "reads": [], "uses": ["fetch_doc"] },
+    "actor_b": { "reads": [], "uses": ["fetch_doc", "open_beta"] }
   }
 }"#,
     )
@@ -13122,7 +13023,7 @@ async function runPass5LiveChecks() {{
     const h = await mountP5Budget(host, {{
       config: manifestOverride || '/p5-budget/manifest.json',
       wir: '/p5-budget/app.wir',
-      actorWasm: '/p5-budget/actor_wasm_runtime_core.wasm',
+      actorWasm: '/p5-budget/actor_wasm_runtime.wasm',
       brokerWasm: '/p5-budget/fetch_broker_wasm.wasm',
       transport: {{
         fetch: async (url, init) => {{
@@ -13472,7 +13373,7 @@ async function runPass6LiveChecks() {{
   const mountJsProfile = (config) => mountP6Js(jHost, {{
     config,
     wir: config.replace('manifest.json', 'app.wir'),
-    actorWasm: '/runtime/actor_wasm_runtime_core.wasm',
+    actorWasm: '/runtime/actor_wasm_runtime.wasm',
     brokerWasm: '/runtime/fetch_broker_wasm.wasm',
     transport: {{
       fetch: async (url, init) => {{
@@ -13549,7 +13450,7 @@ async function runPass6LiveChecks() {{
   try {{
     const unexpected = await mountP6Js(jHost, {{
       config: '/p6-js/manifest.json', wir: '/complete-js/app.wir',
-      actorWasm: '/runtime/actor_wasm_runtime_core.wasm', brokerWasm: '/runtime/fetch_broker_wasm.wasm',
+      actorWasm: '/runtime/actor_wasm_runtime.wasm', brokerWasm: '/runtime/fetch_broker_wasm.wasm',
     }});
     unexpected.unmount();
   }} catch (e) {{
@@ -13559,7 +13460,7 @@ async function runPass6LiveChecks() {{
   try {{
     const trunc = await mountP6Js(jHost, {{
       config: '/p6-js/manifest.json', wir: new Uint8Array([0x57, 0x49, 0x52, 0x31, 6, 0, 0, 0]),
-      actorWasm: '/runtime/actor_wasm_runtime_core.wasm', brokerWasm: '/runtime/fetch_broker_wasm.wasm',
+      actorWasm: '/runtime/actor_wasm_runtime.wasm', brokerWasm: '/runtime/fetch_broker_wasm.wasm',
     }});
     trunc.unmount();
   }} catch (e) {{
@@ -13583,7 +13484,7 @@ async function runPass6LiveChecks() {{
   const wH = await mountP6Wire(wHost, {{
     config: '/p6-wire/manifest.json',
     wir: '/p6-wire/app.wir',
-    actorWasm: '/runtime/actor_wasm_runtime_core.wasm',
+    actorWasm: '/runtime/actor_wasm_runtime.wasm',
     brokerWasm: '/runtime/fetch_broker_wasm.wasm',
     transport: {{
       fetch: async (url, init) => {{
@@ -13863,7 +13764,7 @@ async function runPass7LiveChecks() {{
   const lwH = await mountP7WireLong(lwHost, {{
     config: '/p7-wire-long/manifest.json',
     wir: '/p7-wire-long/app.wir',
-    actorWasm: '/runtime/actor_wasm_runtime_core.wasm',
+    actorWasm: '/runtime/actor_wasm_runtime.wasm',
     brokerWasm: '/runtime/fetch_broker_wasm.wasm',
     transport: {{
       fetch: async (url, init) => {{
@@ -14154,8 +14055,8 @@ document.documentElement.dataset.ready = 'true';
         ),
     );
     static_files.insert(
-        "/nested/sub/app/actor_wasm_runtime_core.wasm".to_owned(),
-        ("application/wasm", actor_core_wasm.clone()),
+        "/nested/sub/app/actor_wasm_runtime.wasm".to_owned(),
+        ("application/wasm", actor_wasm.clone()),
     );
     static_files.insert(
         "/nested/sub/app/fetch_broker_wasm.wasm".to_owned(),
@@ -14211,8 +14112,8 @@ document.documentElement.dataset.ready = 'true';
         ),
     );
     static_files.insert(
-        "/stream-p4/actor_wasm_runtime_core.wasm".to_owned(),
-        ("application/wasm", actor_core_wasm.clone()),
+        "/stream-p4/actor_wasm_runtime.wasm".to_owned(),
+        ("application/wasm", actor_wasm.clone()),
     );
     static_files.insert(
         "/stream-p4/fetch_broker_wasm.wasm".to_owned(),
@@ -14234,8 +14135,8 @@ document.documentElement.dataset.ready = 'true';
         ),
     );
     static_files.insert(
-        "/p5-budget/actor_wasm_runtime_core.wasm".to_owned(),
-        ("application/wasm", actor_core_wasm.clone()),
+        "/p5-budget/actor_wasm_runtime.wasm".to_owned(),
+        ("application/wasm", actor_wasm.clone()),
     );
     static_files.insert(
         "/p5-budget/fetch_broker_wasm.wasm".to_owned(),
@@ -14257,8 +14158,8 @@ document.documentElement.dataset.ready = 'true';
         ),
     );
     static_files.insert(
-        "/p5-stream/actor_wasm_runtime_core.wasm".to_owned(),
-        ("application/wasm", actor_core_wasm.clone()),
+        "/p5-stream/actor_wasm_runtime.wasm".to_owned(),
+        ("application/wasm", actor_wasm.clone()),
     );
     static_files.insert(
         "/p5-stream/fetch_broker_wasm.wasm".to_owned(),
@@ -14280,8 +14181,8 @@ document.documentElement.dataset.ready = 'true';
         ),
     );
     static_files.insert(
-        "/p5-early-eof/actor_wasm_runtime_core.wasm".to_owned(),
-        ("application/wasm", actor_core_wasm.clone()),
+        "/p5-early-eof/actor_wasm_runtime.wasm".to_owned(),
+        ("application/wasm", actor_wasm.clone()),
     );
     static_files.insert(
         "/p5-early-eof/fetch_broker_wasm.wasm".to_owned(),
@@ -14307,8 +14208,8 @@ document.documentElement.dataset.ready = 'true';
         ),
     );
     static_files.insert(
-        "/p5-strict-err/actor_wasm_runtime_core.wasm".to_owned(),
-        ("application/wasm", actor_core_wasm.clone()),
+        "/p5-strict-err/actor_wasm_runtime.wasm".to_owned(),
+        ("application/wasm", actor_wasm.clone()),
     );
     static_files.insert(
         "/p5-strict-err/fetch_broker_wasm.wasm".to_owned(),
@@ -14338,8 +14239,8 @@ document.documentElement.dataset.ready = 'true';
         ),
     );
     static_files.insert(
-        "/p6-stream/actor_wasm_runtime_core.wasm".to_owned(),
-        ("application/wasm", actor_core_wasm.clone()),
+        "/p6-stream/actor_wasm_runtime.wasm".to_owned(),
+        ("application/wasm", actor_wasm.clone()),
     );
     static_files.insert(
         "/p6-stream/fetch_broker_wasm.wasm".to_owned(),
@@ -14377,8 +14278,8 @@ document.documentElement.dataset.ready = 'true';
         ),
     );
     static_files.insert(
-        "/p6-js/actor_wasm_runtime_core.wasm".to_owned(),
-        ("application/wasm", actor_core_wasm.clone()),
+        "/p6-js/actor_wasm_runtime.wasm".to_owned(),
+        ("application/wasm", actor_wasm.clone()),
     );
     static_files.insert(
         "/p6-js/fetch_broker_wasm.wasm".to_owned(),
@@ -14400,8 +14301,8 @@ document.documentElement.dataset.ready = 'true';
         ),
     );
     static_files.insert(
-        "/runtime/actor_wasm_runtime_core.wasm".to_owned(),
-        ("application/wasm", actor_core_wasm.clone()),
+        "/runtime/actor_wasm_runtime.wasm".to_owned(),
+        ("application/wasm", actor_wasm.clone()),
     );
     insert_wir(&mut static_files, "/p6-v2", &p6_v2_bundle);
     static_files.insert(
@@ -14419,8 +14320,8 @@ document.documentElement.dataset.ready = 'true';
         ),
     );
     static_files.insert(
-        "/p6-v2/actor_wasm_runtime_core.wasm".to_owned(),
-        ("application/wasm", actor_core_wasm.clone()),
+        "/p6-v2/actor_wasm_runtime.wasm".to_owned(),
+        ("application/wasm", actor_wasm.clone()),
     );
     static_files.insert(
         "/p6-v2/fetch_broker_wasm.wasm".to_owned(),
@@ -14442,8 +14343,8 @@ document.documentElement.dataset.ready = 'true';
         ),
     );
     static_files.insert(
-        "/p7-wasm-stream/actor_wasm_runtime_core.wasm".to_owned(),
-        ("application/wasm", actor_core_wasm.clone()),
+        "/p7-wasm-stream/actor_wasm_runtime.wasm".to_owned(),
+        ("application/wasm", actor_wasm.clone()),
     );
     static_files.insert(
         "/p7-wasm-stream/fetch_broker_wasm.wasm".to_owned(),
@@ -14469,8 +14370,8 @@ document.documentElement.dataset.ready = 'true';
         ),
     );
     static_files.insert(
-        "/p7-js-stream/actor_wasm_runtime_core.wasm".to_owned(),
-        ("application/wasm", actor_core_wasm.clone()),
+        "/p7-js-stream/actor_wasm_runtime.wasm".to_owned(),
+        ("application/wasm", actor_wasm.clone()),
     );
     static_files.insert(
         "/p7-js-stream/fetch_broker_wasm.wasm".to_owned(),
@@ -14511,8 +14412,8 @@ document.documentElement.dataset.ready = 'true';
         ),
     );
     static_files.insert(
-        "/p8-stream-query/actor_wasm_runtime_core.wasm".to_owned(),
-        ("application/wasm", actor_core_wasm.clone()),
+        "/p8-stream-query/actor_wasm_runtime.wasm".to_owned(),
+        ("application/wasm", actor_wasm.clone()),
     );
     static_files.insert(
         "/p8-stream-query/fetch_broker_wasm.wasm".to_owned(),
@@ -14542,8 +14443,8 @@ document.documentElement.dataset.ready = 'true';
         ),
     );
     static_files.insert(
-        "/p8-path-cap/actor_wasm_runtime_core.wasm".to_owned(),
-        ("application/wasm", actor_core_wasm.clone()),
+        "/p8-path-cap/actor_wasm_runtime.wasm".to_owned(),
+        ("application/wasm", actor_wasm.clone()),
     );
     static_files.insert(
         "/p8-path-cap/fetch_broker_wasm.wasm".to_owned(),
@@ -14818,30 +14719,8 @@ document.documentElement.dataset.ready = 'true';
                         if method == "POST" && path == "/api/rem/shared-doc" {
                             let doc_payload = serde_json::to_vec(&json!([{
                                 "id": "shared-1",
-                                "document": {
-                                    "version": 1,
-                                    "root": "n0",
-                                    "nodes": [
-                                        { "id": "n0", "content": { "tag": "document", "value": { "children": ["n1"] } } },
-                                        { "id": "n1", "content": { "tag": "paragraph", "value": { "children": ["n2"] } } },
-                                        {
-                                            "id": "n2",
-                                            "content": {
-                                                "tag": "text",
-                                                "value": {
-                                                    "text": "Beta Link",
-                                                    "marks": [{
-                                                        "tag": "link",
-                                                        "value": {
-                                                            "tag": "External",
-                                                            "value": { "href": "https://beta.example.test/secret" }
-                                                        }
-                                                    }]
-                                                }
-                                            }
-                                        }
-                                    ]
-                                }
+                                "label": "Beta Link",
+                                "href": "https://beta.example.test/secret"
                             }]))
                             .unwrap();
                             write_http(&mut stream, 200, "application/json", &doc_payload);
@@ -16910,8 +16789,8 @@ fn dom_shell_audit_remediation_guards_host_ops_budgets_origins_credentials_utf8_
         .expect("end of runEffect");
     let run_eff = &shell[run_eff_start..run_eff_start + run_eff_end];
     let check_pos = run_eff
-        .find("actorAllowedHostOps(ef.actor).includes(ef.op)")
-        .expect("runEffect must check actorAllowedHostOps(ef.actor)");
+        .find("brokerAdmitHostOp(ef.actor, ef.op)")
+        .expect("runEffect must check brokerAdmitHostOp(ef.actor, ef.op)");
     let denied_pos = run_eff
         .find("deliverError(ef.id, 'denied', 'host operation denied for actor')")
         .expect("runEffect must fail closed with denied on unauthorized host op");
@@ -17124,8 +17003,8 @@ fn dom_shell_round2_audit_remediation_guards_replay_js_cap_urls_headers_limits_a
         "hydration replay must fail closed when actor_host_ops is absent"
     );
     assert!(
-        hydrate_body.contains("actorAllowedHostOps(ef.actor).includes(ef.op)"),
-        "hydration replay must check actorAllowedHostOps(ef.actor) before registering historyWatchers"
+        hydrate_body.contains("brokerAdmitHostOp(ef.actor, ef.op)"),
+        "hydration replay must check brokerAdmitHostOp(ef.actor, ef.op) before registering historyWatchers"
     );
     assert!(
         hydrate_body.contains(
@@ -17333,12 +17212,12 @@ fn dom_shell_round2_audit_remediation_guards_replay_js_cap_urls_headers_limits_a
         "syncRouteHref must fail closed when actor_host_ops is absent"
     );
     assert!(
-        route_href_fn.contains("actorAllowedHostOps(nodeActorIdx(el)).includes(clickOp)"),
-        "syncRouteHref click handler must check actorAllowedHostOps"
+        route_href_fn.contains("brokerAdmitHostOp(nodeActorIdx(el), clickOp)"),
+        "syncRouteHref click handler must check brokerAdmitHostOp"
     );
     assert!(
-        route_href_fn.contains("actorAllowedHostOps(actorIdx).includes(op)"),
-        "syncRouteHref href sync must check actorAllowedHostOps"
+        route_href_fn.contains("brokerAdmitHostOp(actorIdx, op)"),
+        "syncRouteHref href sync must check brokerAdmitHostOp"
     );
     assert!(
         route_href_fn.contains("activePendingDomSync.set(el, syncRouteHref)"),
@@ -17567,8 +17446,8 @@ fn dom_shell_round3_audit_remediation_guards_utf8_userinfo_sticky_denials_origin
         "syncHostView must fail closed when actor_host_ops is absent"
     );
     assert!(
-        sync_hv_fn.contains("actorAllowedHostOps(authActorIdx).includes(op)"),
-        "syncHostView must check actorAllowedHostOps(authActorIdx).includes(op)"
+        sync_hv_fn.contains("brokerAdmitHostOp(authActorIdx, op)"),
+        "syncHostView must check brokerAdmitHostOp(authActorIdx, op)"
     );
     assert!(
         sync_hv_fn.contains("Object.prototype.hasOwnProperty.call(config.host_ops, op)"),
@@ -17628,12 +17507,10 @@ fn dom_shell_round4_audit_remediation_guards_path_smuggling_external_link_base_a
         !ext_fn.contains("(!Array.isArray(config.actor_host_ops) && !hasExplicitGrants)"),
         "syncExternalLink must fail closed when actor_host_ops is absent"
     );
-    assert_eq!(
-        ext_fn
-            .matches("const opAllowed = actorOps.includes(op);")
-            .count(),
-        2,
-        "syncExternalLink must gate both click and sync paths on actorOps.includes(op)"
+    assert!(
+        ext_fn.contains("const opAllowed = brokerAdmitHostOp(nodeActorIdx(el), op);")
+            && ext_fn.contains("const opAllowed = brokerAdmitHostOp(actorIdx, op);"),
+        "syncExternalLink must gate both click and sync paths on brokerAdmitHostOp"
     );
     assert_eq!(
         ext_fn
@@ -17780,8 +17657,11 @@ fn dom_shell_delegates_neutral_response_evaluation_to_unified_broker_and_passes_
 
     assert!(
         eval_fallback_section
-            .contains("typeof brokerEx.broker_evaluate_neutral_response === 'function'"),
-        "evaluateNeutralResponse must feature-detect brokerEx.broker_evaluate_neutral_response"
+            .contains("typeof brokerEx.broker_evaluate_neutral_response !== 'function'")
+            && eval_fallback_section.contains(
+                "WASM_BROKER_REQUIRED: broker_evaluate_neutral_response export is missing"
+            ),
+        "evaluateNeutralResponse must require brokerEx.broker_evaluate_neutral_response and fail closed when absent"
     );
     assert!(
         broker_eval_section.contains(
@@ -17844,20 +17724,11 @@ fn dom_shell_delegates_neutral_response_evaluation_to_unified_broker_and_passes_
         "evaluateNeutralResponseViaBroker must skip unmatchable malformed headers, encode malformed metadata rules for ambiguity counting, fail closed on unique match, and emit broker-verified canonicalVerdict"
     );
     assert!(
-        eval_fallback_section.contains("if (matches.length !== 1)")
-            && eval_fallback_section.contains("typeof completionKind !== 'string'")
-            && eval_fallback_section.contains("typeof rule.verdict === 'string'")
-            && eval_fallback_section.contains("typeof rule.completion.tag === 'string'")
-            && eval_fallback_section.contains("typeof rule.completion.variant === 'string'")
-            && eval_fallback_section.contains("typeof rule.completion.code === 'string'")
+        !eval_fallback_section.contains("if (matches.length !== 1)")
+            && eval_fallback_section.contains("evaluateNeutralResponseViaBroker(")
             && eval_fallback_section
-                .contains("matchesNeutralCompletion(rule, completionKind, completionPayload)")
-            && eval_fallback_section.contains("if (!validVerdict || !validCompTag)")
-            && eval_fallback_section.contains(
-                "if (rule.verdict === 'applied' && (rule.completion.tag === 'failed' || completionKind === 'failed'))"
-            )
-            && eval_fallback_section.contains("verdict: canonicalVerdict, evalTag, verdictCode, settledOutcome"),
-        "legacy JS fallback in evaluateNeutralResponse must enforce primitive-string validation, reject applied+failed even when completionKind is null, and return canonical verdict/evalTag/verdictCode/settledOutcome"
+                .contains("WASM_BROKER_REQUIRED: broker_evaluate_neutral_response failed closed"),
+        "evaluateNeutralResponse must NOT retain a duplicate JS evaluator fallback and must fail closed if broker delegation returns null"
     );
     assert!(
         matches_comp_section.contains("if (typeof kind !== 'string') return false;")
@@ -17917,11 +17788,9 @@ fn dom_shell_delegates_neutral_response_evaluation_to_unified_broker_and_passes_
         broker_eval_section.contains("const hasRuleHash = typeof r.body_sha256 === 'string';")
             && eval_fallback_section
                 .contains("rules.some((r) => Boolean(r && typeof r.body_sha256 === 'string'))")
-            && eval_fallback_section.contains(
-                "if (typeof r.body_sha256 === 'string' && bodyHash !== r.body_sha256.toLowerCase()) continue;"
-            )
-            && stream_start_section
-                .contains("const hasHashRules = matches.some((r) => typeof r.body_sha256 === 'string');"),
+            && stream_start_section.contains(
+                "const hasHashRules = matches.some((r) => typeof r.body_sha256 === 'string');"
+            ),
         "neutral response evaluation and stream start must use typeof r.body_sha256 === 'string' for Rust parity"
     );
     assert!(

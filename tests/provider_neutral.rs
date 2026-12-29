@@ -419,9 +419,6 @@ fn pn1_contract_is_a_version_error_and_pn2_port_has_no_classification() {
 #[test]
 fn unsupported_handles_nested_options_and_recursive_schemas_reject() {
     for ty in [
-        ast::Type::Document,
-        ast::Type::DocumentValue,
-        ast::Type::DocText,
         ast::Type::Null,
         ast::Type::Never,
         ast::Type::Option(Box::new(ast::Type::Option(Box::new(ast::Type::Text)))),

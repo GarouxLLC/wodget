@@ -2,37 +2,53 @@
   "schema_version": 3,
   "data": {},
   "capabilities": {},
-  "actors": {"main": {"reads": [], "uses": ["load", "parse", "export_doc"]}},
-  "scalars": {
-    "Format": {"kind":"enum","values":["markdown","plain"]},
-    "U32": {"kind":"integer","bits":32,"signed":false},
-    "WarningCode": {"kind":"enum","values":["unsupported_syntax","raw_html","link_rejected","image_rejected","reference_invalid","table_irregular","depth_flattened"]},
-    "ErrorCode": {"kind":"enum","values":["denied","unsupported","invalid_input","stale_owner","stale_handle","limit_exceeded","busy","io_failure","activation_required","unknown_completion"]},
-    "Retry": {"kind":"enum","values":["never","explicit","reconcile"]},
-    "Message": {"kind":"text","max_utf8_bytes":512}
+  "actors": {
+    "main": {
+      "reads": [],
+      "uses": ["load", "parse", "export_doc"]
+    }
   },
   "records": {
-    "LoadInput": {"large":"bool"},
-    "Loaded": {"document":"document","source":"doc_text"},
-    "Problem": {"code":{"record":"ErrorCode"},"retry":{"record":"Retry"},"message":{"record":"Message"}},
-    "Warning": {"code":{"record":"WarningCode"},"line":"number","column":"number"},
-    "ParseInput": {"source":"doc_text","format":{"record":"Format"}},
-    "Parsed": {"document":"document","warnings":{"list":{"record":"Warning"}},"omitted_warnings":{"record":"U32"}},
-    "ExportInput": {"document":"document","format":{"record":"Format"}},
-    "Exported": {"text":"doc_text"}
-  },
-  "unions": {
-    "ParseReply": {"Ok":{"record":"Parsed"},"Error":{"record":"Problem"}},
-    "ExportReply": {"Ok":{"record":"Exported"},"Error":{"record":"Problem"}}
+    "DocMark": { "kind": "text", "href": "text" },
+    "DocInline": { "id": "text", "kind": "text", "text": "text", "marks": { "list": { "record": "DocMark" } }, "key": "text", "alt": "text" },
+    "DocListItem": { "id": "text", "text": "text", "checked": "bool" },
+    "DocTableRow": { "header": "bool", "cells": { "list": "text" } },
+    "DocBlock": {
+      "id": "text", "kind": "text", "level": "number", "start": "number", "language": "text", "text": "text",
+      "inlines": { "list": { "record": "DocInline" } },
+      "items": { "list": { "record": "DocListItem" } },
+      "rows": { "list": { "record": "DocTableRow" } }
+    },
+    "DocHeading": { "node": "text", "level": "number", "text": "text" },
+    "DocDocument": { "blocks": { "list": { "record": "DocBlock" } }, "outline": { "list": { "record": "DocHeading" } } },
+    "DocWarning": { "code": "text", "line": "number", "column": "number" },
+    "LoadInput": { "large": "bool" },
+    "Loaded": { "document": { "record": "DocDocument" }, "source": "text" },
+    "ParseInput": { "source": "text", "format": "text", "references": "bool" },
+    "ParseOutput": { "document": { "record": "DocDocument" }, "warnings": { "list": { "record": "DocWarning" } }, "omitted_warnings": "number" },
+    "ExportInput": { "document": { "record": "DocDocument" }, "format": "text", "references": "bool" },
+    "ExportOutput": { "text": "text" }
   },
   "operations": {
-    "load": {"kind":"query","input":{"record":"LoadInput"},"output":{"record":"Loaded"},"binding":"load"},
-    "parse": {"kind":"query","input":{"record":"ParseInput"},"output":{"record":"ParseReply"},"binding":"parse"},
-    "export_doc": {"kind":"query","input":{"record":"ExportInput"},"output":{"record":"ExportReply"},"binding":"export"}
+    "load": { "kind": "query", "input": { "record": "LoadInput" }, "output": { "record": "Loaded" }, "binding": "load" },
+    "parse": { "kind": "query", "input": { "record": "ParseInput" }, "output": { "record": "ParseOutput" }, "binding": "parse" },
+    "export_doc": { "kind": "query", "input": { "record": "ExportInput" }, "output": { "record": "ExportOutput" }, "binding": "export_doc" }
   },
   "providers": {
-    "load": {"transport":"json","path":"/demo-api/document_load"},
-    "parse": {"transport":"host","adapter":"document_parse"},
-    "export": {"transport":"host","adapter":"document_export"}
+    "load": { "transport": "json", "path": "/demo-api/document" },
+    "parse": {
+      "transport": "neutral",
+      "configuration": {
+        "binding": "platform.doc.markdown.v1",
+        "export": "parse_document"
+      }
+    },
+    "export_doc": {
+      "transport": "neutral",
+      "configuration": {
+        "binding": "platform.doc.markdown.v1",
+        "export": "export_document"
+      }
+    }
   }
 }

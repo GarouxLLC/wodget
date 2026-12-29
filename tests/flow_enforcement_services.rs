@@ -181,9 +181,9 @@ fn a_disclosure_setting_is_label_removed_and_the_guard_admits_no_configuration()
         (activation::SOURCE, "copy", "clipboard_write"),
         (activation::SOURCE, "print", "print_page"),
         (
-            include_str!("../examples/uix-document-reader.wodget"),
-            "reader",
-            "document_reader",
+            include_str!("../examples/uix-document-editor.wodget"),
+            "editor",
+            "document_editor",
         ),
     ] {
         let (program, policy) = service(
@@ -554,30 +554,12 @@ fn contract_rules_replace_the_guard_navigation_and_preference_label_vetoes() {
 /// port exists only for a binding without configuration, so type admission
 /// rejects the configured editor and scroll bindings before the adapter's own
 /// no-configuration check (`HOST_SCHEMA`) is reached.
-const ABI_CASES: [(&str, &str, &str, &str); 7] = [
-    (
-        include_str!("../examples/uix-document-reader.wodget"),
-        "reader",
-        "document_reader",
-        "HOST_SCHEMA",
-    ),
+const ABI_CASES: [(&str, &str, &str, &str); 4] = [
     (
         include_str!("../examples/uix-document-editor.wodget"),
         "editor",
         "document_editor",
-        "DOCUMENT_LOCAL_ONLY",
-    ),
-    (
-        include_str!("../examples/uix-document-editor.wodget"),
-        "command",
-        "editor_command",
-        "REFERENCE_LOCAL_ONLY",
-    ),
-    (
-        include_str!("../examples/uix-document-editor.wodget"),
-        "editor_state",
-        "editor_state",
-        "REFERENCE_LOCAL_ONLY",
+        "PROVIDER_BINDING",
     ),
     (
         scroll::SOURCE,

@@ -34,7 +34,6 @@ use wodget::{
     assets::bundle::AssetKind,
     check::Policy as WodgetPolicy,
     providers::host::HostAdapter,
-    values::documents::{self as doc_codec, Format as DocFormat, NoLinks, ParseOptions},
     wasm::{
         WIR_MAGIC, WIR_VERSION, WasmEmitOptions, WasmManifest, compile_wasm, compile_wasm_embed,
     },
@@ -502,11 +501,11 @@ const SERVICES_CONTROLS_STREAM_POLICY: &str = r#"{
 // ============================================================================
 
 #[test]
-fn all_29_host_adapters_compile_cleanly_through_compile_wasm_without_app_js_or_ses_js() {
+fn all_23_host_adapters_compile_cleanly_through_compile_wasm_without_app_js_or_ses_js() {
     assert_eq!(
         HostAdapter::ALL.len(),
-        29,
-        "expected exactly 29 closed HostAdapter variants"
+        23,
+        "expected exactly 23 closed HostAdapter variants after Pre-Stage 6 decoupling"
     );
 
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -584,6 +583,17 @@ fn all_29_host_adapters_compile_cleanly_through_compile_wasm_without_app_js_or_s
 
     for (name, source, policy, profile, use_root) in cli_apps {
         let out_dir = out_base.join(name);
+        let policy_path = repo_root.join(policy);
+        let policy_text = fs::read_to_string(&policy_path).expect("read example policy");
+        let parsed_policy = WodgetPolicy::from_json(&policy_text).expect("parse example policy");
+        let uses_doc_md = parsed_policy.providers.values().any(|p| {
+            p.transport == wodget::providers::Transport::Neutral
+                && p.configuration
+                    .as_ref()
+                    .and_then(|c| c.get("binding"))
+                    .and_then(Value::as_str)
+                    == Some(wodget::providers::neutral::doc_markdown::BINDING_ID)
+        });
         let mut cmd = ProcessCommand::new(&wodget_bin);
         cmd.current_dir(&repo_root);
         if let Some(p) = profile {
@@ -592,9 +602,25 @@ fn all_29_host_adapters_compile_cleanly_through_compile_wasm_without_app_js_or_s
         if use_root {
             cmd.arg("--root").arg(&repo_root);
         }
+        if uses_doc_md {
+            let doc_wasm_bytes = fs::read(locate_or_build_doc_markdown_wasm(&repo_root)).unwrap();
+            let doc_digest = sha256_hex(&doc_wasm_bytes);
+            let (pkg, approval) =
+                wodget::providers::neutral::doc_markdown::package_and_approval_for_policy(
+                    &parsed_policy,
+                    &doc_digest,
+                )
+                .expect("doc_markdown package & approval");
+            let pkg_path = out_base.join(format!("{name}-package.json"));
+            let app_path = out_base.join(format!("{name}-approval.json"));
+            fs::write(&pkg_path, serde_json::to_string_pretty(&pkg).unwrap()).unwrap();
+            fs::write(&app_path, serde_json::to_string_pretty(&approval).unwrap()).unwrap();
+            cmd.arg(format!("--provider-package={}", pkg_path.display()));
+            cmd.arg(format!("--provider-approval={}", app_path.display()));
+        }
         cmd.arg("compile-wasm")
             .arg(repo_root.join(source))
-            .arg(repo_root.join(policy))
+            .arg(&policy_path)
             .arg(&out_dir);
         let output = cmd.output().expect("run compile-wasm");
         assert!(
@@ -781,7 +807,7 @@ app "Tile Map Parity" {
         missing.is_empty(),
         "missing HostAdapter variants in compile-wasm parity check: {missing:?}"
     );
-    assert_eq!(covered.len(), 29);
+    assert_eq!(covered.len(), 23);
 
     // Verify the services bundle contains every adapter it declares while tree-shaking unused ones.
     let svc_shell = &svc_bundle.dom_shell_mjs;
@@ -836,13 +862,11 @@ fn plan_review_and_uix_presentation_compile_wasm_with_bundled_assets_and_sha256_
         String::from_utf8_lossy(&pr_out.stderr)
     );
     let pr_manifest = assert_clean_wasm_bundle_dir("plan-review", &pr_dir);
-    assert_eq!(
-        pr_manifest
-            .host_ops
-            .get("reader")
-            .map(|h| h.adapter.as_str()),
-        Some("document_reader_v2")
+    assert!(
+        !pr_manifest.host_ops.contains_key("reader"),
+        "plan-review renders via ordinary .wodget DocumentReaderView without host reader adapter"
     );
+    assert_eq!(pr_manifest.runtime_profile, "core");
     assert_eq!(
         pr_manifest.host_ops.get("copy").map(|h| h.adapter.as_str()),
         Some("clipboard_write")
@@ -1003,6 +1027,55 @@ fn locate_or_build_wasm(
     built
 }
 
+fn locate_or_build_doc_markdown_wasm(repo_root: &Path) -> PathBuf {
+    if let Some(explicit) = env::var_os("WODGET_DOC_MARKDOWN_WASM") {
+        let p = PathBuf::from(explicit);
+        assert!(
+            p.is_file(),
+            "WODGET_DOC_MARKDOWN_WASM points to missing file: {}",
+            p.display()
+        );
+        return p;
+    }
+    let built = repo_root
+        .join("crates/doc-capabilities/target/wasm32-unknown-unknown/release/doc_markdown_v1.wasm");
+    if built.is_file() {
+        return built;
+    }
+    let manifest = repo_root.join("crates/doc-capabilities/Cargo.toml");
+    assert!(
+        manifest.is_file(),
+        "missing doc_markdown_v1.wasm manifest at {}",
+        manifest.display()
+    );
+    let status = ProcessCommand::new("cargo")
+        .args([
+            "build",
+            "--locked",
+            "--release",
+            "--target",
+            "wasm32-unknown-unknown",
+            "--manifest-path",
+        ])
+        .arg(&manifest)
+        .status()
+        .expect("invoke cargo build for doc_markdown_v1.wasm");
+    assert!(status.success(), "failed to build {}", manifest.display());
+    assert!(
+        built.is_file(),
+        "missing doc_markdown_v1.wasm at {}",
+        built.display()
+    );
+    built
+}
+
+fn stage_runtime_dir(label: &str, actor_wasm: &[u8], broker_wasm: &[u8]) -> PathBuf {
+    let dir = unique_temp_dir(label);
+    fs::write(dir.join("actor_wasm_runtime.wasm"), actor_wasm).unwrap();
+    fs::write(dir.join("fetch_broker_wasm.wasm"), broker_wasm).unwrap();
+    dir
+}
+
 fn load_dir_into_static(dir: &Path, prefix: &str, out: &mut BTreeMap<String, (String, Vec<u8>)>) {
     fn walk(base: &Path, cur: &Path, prefix: &str, out: &mut BTreeMap<String, (String, Vec<u8>)>) {
         for entry in fs::read_dir(cur).unwrap() {
@@ -1036,17 +1109,6 @@ fn load_dir_into_static(dir: &Path, prefix: &str, out: &mut BTreeMap<String, (St
         }
     }
     walk(dir, dir, prefix, out);
-}
-
-fn parse_markdown_wire(md: &str) -> Value {
-    let parsed = doc_codec::parse(
-        md,
-        DocFormat::Markdown,
-        ParseOptions { references: true },
-        &NoLinks,
-    )
-    .expect("parse markdown fixture");
-    serde_json::from_str(parsed.document.canonical()).expect("valid wire json")
 }
 
 type DynamicHandler =
@@ -1278,18 +1340,21 @@ fn chromium_plan_review_wasm_parity() {
     ))
     .unwrap();
 
+    let rt_dir = stage_runtime_dir("cdp-plan-review-rt", &actor_wasm, &broker_wasm);
     let out_dir = unique_temp_dir("cdp-plan-review-bundle");
     let output = ProcessCommand::new(&wodget_bin)
         .current_dir(&repo_root)
         .arg("--profile=web-uix-1")
         .arg("--root")
         .arg(&repo_root)
+        .arg(format!("--runtime-dir={}", rt_dir.display()))
         .arg("compile-wasm")
         .arg(repo_root.join("examples/plan-review/app.wodget"))
         .arg(repo_root.join("examples/plan-review/policy.json"))
         .arg(&out_dir)
         .output()
         .expect("compile plan-review");
+    let _ = fs::remove_dir_all(&rt_dir);
     assert!(
         output.status.success(),
         "compile plan-review failed: {}",
@@ -1307,24 +1372,22 @@ fn chromium_plan_review_wasm_parity() {
         ("application/wasm".to_owned(), broker_wasm),
     );
 
-    let v1_doc = parse_markdown_wire(
-        "# Release Plan v1\n\n## Scope\n\nDefine the requirements for the initial milestone.\n\n## Rollout\n\nRelease immediately after smoke testing.\n",
-    );
-    let v2_doc = parse_markdown_wire(
-        "# Release Plan v2\n\n## Scope\n\nDefine the requirements and verify security boundaries.\n\n## Rollout\n\nRun the validation checklist before release.\n\nKeep an audit record of the decision.\n",
-    );
-
+    let fixture = Arc::new(wodget::fixture::Fixture::default());
     let srv = ParityServer::start(
         files,
         Box::new(move |method, path, body, stream| {
             if method == "POST" && path == "/demo-api/review_version" {
-                let req: Value = serde_json::from_slice(body).unwrap_or_else(|_| json!({}));
-                let ver = req["version"].as_u64().unwrap_or(1);
-                let doc = if ver == 2 { &v2_doc } else { &v1_doc };
-                let payload =
-                    serde_json::to_vec(&json!({ "version": ver, "document": doc })).unwrap();
-                write_http(stream, 200, "application/json", &payload);
-                return true;
+                match fixture.query_readonly(path, body) {
+                    Ok(val) => {
+                        let payload = serde_json::to_vec(&val).unwrap();
+                        write_http(stream, 200, "application/json", &payload);
+                        return true;
+                    }
+                    Err(code) => {
+                        write_http(stream, code, "application/json", br#"{"error":"fixture"}"#);
+                        return true;
+                    }
+                }
             }
             false
         }),
@@ -1336,17 +1399,26 @@ fn chromium_plan_review_wasm_parity() {
         cdp.call("Page.navigate", json!({ "url": format!("{origin}/") }))?;
         wait_until(
             cdp,
-            "document.documentElement?.dataset?.ready === 'true' && document.body?.innerText.includes('Release Plan v1') && document.body?.innerText.includes('Version 1 ready')",
-            "plan-review v1 did not load in document_reader_v2",
+            "document.documentElement?.dataset?.ready === 'true' && document.body?.innerText.includes('Release plan') && document.body?.innerText.includes('Release immediately.') && document.body?.innerText.includes('Version 1 ready')",
+            "plan-review v1 did not load from document_fixture::review_version in DocumentReaderView",
         )?;
 
         // Switch to Version 2!
         cdp.eval_json("document.querySelector('button.version-two').click()")?;
         wait_until(
             cdp,
-            "document.body.innerText.includes('Release Plan v2') && document.body.innerText.includes('Version 2 ready') && document.body.innerText.includes('validation checklist')",
-            "plan-review did not switch to v2",
+            "document.body.innerText.includes('Version 2 ready') && document.body.innerText.includes('Run the validation checklist before release.') && document.body.innerText.includes('Keep an audit record of the decision.')",
+            "plan-review did not switch to v2 from document_fixture::review_version",
         )?;
+
+        // Toggle version comparison diff view and verify hunks render!
+        cdp.eval_json("document.querySelector('button.compare').click()")?;
+        wait_until(
+            cdp,
+            "document.body.innerText.includes('Release immediately.') && document.body.innerText.includes('Run the validation checklist before release.')",
+            "plan-review version diff comparison did not render",
+        )?;
+        cdp.eval_json("document.querySelector('button.compare').click()")?;
 
         // Add an overall comment in CommentComposer!
         cdp.eval_json(
@@ -1377,7 +1449,7 @@ fn chromium_plan_review_wasm_parity() {
 
         save_screenshot(cdp, &shot_path)?;
         println!(
-            "Screenshot: {} | Plan review running via WASM document_reader_v2",
+            "Screenshot: {} | Plan review running via WASM DocumentReaderView + document_fixture",
             shot_path.display()
         );
         Ok(())
@@ -1502,10 +1574,12 @@ fn chromium_uix_presentation_bundled_assets_wasm_parity() {
 }
 
 #[test]
-#[ignore = "requires real Chromium and freshly built actor_wasm_runtime.wasm + fetch_broker_wasm.wasm"]
+#[ignore = "requires real Chromium and freshly built actor_wasm_runtime.wasm + fetch_broker_wasm.wasm + doc_markdown_v1.wasm"]
 fn chromium_document_editor_codecs_wasm_parity() {
+    use wodget::providers::neutral::doc_markdown;
+    use wodget::wasm::compile_wasm_neutral;
+
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let wodget_bin = PathBuf::from(env!("CARGO_BIN_EXE_wodget"));
     let actor_wasm = fs::read(locate_or_build_wasm(
         &repo_root,
         "WODGET_ACTOR_WASM",
@@ -1520,22 +1594,35 @@ fn chromium_document_editor_codecs_wasm_parity() {
         "fetch_broker_wasm.wasm",
     ))
     .unwrap();
+    let doc_md_wasm = fs::read(locate_or_build_doc_markdown_wasm(&repo_root)).unwrap();
+    let doc_md_digest = sha256_hex(&doc_md_wasm);
+
+    let source = fs::read_to_string(repo_root.join("examples/uix-document-editor.wodget")).unwrap();
+    let policy_text =
+        fs::read_to_string(repo_root.join("examples/uix-document-editor-policy.json")).unwrap();
+    let policy = WodgetPolicy::from_json(&policy_text).expect("parse editor policy");
+    let (inputs, approval) = doc_markdown::admission_for_policy(&policy, &doc_md_digest)
+        .expect("doc_markdown admission");
+    let op_ids = doc_markdown::op_ids_for_policy(&policy);
+
+    let rt_dir = stage_runtime_dir("cdp-doc-editor-rt", &actor_wasm, &broker_wasm);
+    let bundle = compile_wasm_neutral(
+        &source,
+        &policy,
+        Profile::Uix1,
+        &inputs,
+        &approval,
+        &WasmEmitOptions {
+            embed: true,
+            runtime_dir: Some(rt_dir.clone()),
+            ..WasmEmitOptions::default()
+        },
+    )
+    .expect("compile uix-document-editor with confined doc_markdown_v1.wasm");
+    let _ = fs::remove_dir_all(&rt_dir);
 
     let out_dir = unique_temp_dir("cdp-doc-editor-bundle");
-    let output = ProcessCommand::new(&wodget_bin)
-        .current_dir(&repo_root)
-        .arg("--profile=web-uix-1")
-        .arg("compile-wasm")
-        .arg(repo_root.join("examples/uix-document-editor.wodget"))
-        .arg(repo_root.join("examples/uix-document-editor-policy.json"))
-        .arg(&out_dir)
-        .output()
-        .expect("compile uix-document-editor");
-    assert!(
-        output.status.success(),
-        "compile uix-document-editor failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    bundle.write_to(&out_dir).unwrap();
 
     let mut files = BTreeMap::new();
     load_dir_into_static(&out_dir, "", &mut files);
@@ -1547,23 +1634,73 @@ fn chromium_document_editor_codecs_wasm_parity() {
         "/fetch_broker_wasm.wasm".to_owned(),
         ("application/wasm".to_owned(), broker_wasm),
     );
+    files.insert(
+        "/platform-caps/doc-markdown-v1.wasm".to_owned(),
+        ("application/wasm".to_owned(), doc_md_wasm),
+    );
+    let host_html = r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self'; img-src 'self'; font-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'">
+<title>Visual document editor (ConfinedWasm)</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<main id="app" class="workspace"></main>
+<script type="module" src="/host-mount.mjs"></script>
+</body>
+</html>"#;
+    let host_mount = format!(
+        r#"import {{ mount }} from '/dom-shell.mjs';
+const handle = await mount(document.getElementById('app'), {{
+  config: '/manifest.json',
+  disableAmbientFetch: true,
+  capabilities: {{
+    '{binding}': {{
+      kind: 'wasm',
+      url: '/platform-caps/doc-markdown-v1.wasm',
+      opIds: {op_ids_json},
+    }},
+  }},
+}});
+globalThis.__WODGET_WASM__ = handle;
+document.documentElement.dataset.ready = 'true';
+"#,
+        binding = doc_markdown::BINDING_ID,
+        op_ids_json = serde_json::to_string(&op_ids).unwrap(),
+    );
+    files.insert(
+        "/index.html".to_owned(),
+        (
+            "text/html; charset=utf-8".to_owned(),
+            host_html.as_bytes().to_vec(),
+        ),
+    );
+    files.insert(
+        "/host-mount.mjs".to_owned(),
+        (
+            "text/javascript; charset=utf-8".to_owned(),
+            host_mount.into_bytes(),
+        ),
+    );
 
-    let initial_md =
-        "# Project Notebook\n\nReview the WASM document engine.\n\n- [ ] Verify task toggle\n";
-    let initial_doc = parse_markdown_wire(initial_md);
-    let initial_src = initial_md.to_owned();
-
+    let fixture = Arc::new(wodget::fixture::Fixture::default());
     let srv = ParityServer::start(
         files,
-        Box::new(move |method, path, _body, stream| {
+        Box::new(move |method, path, body, stream| {
             if method == "POST" && path == "/demo-api/document_load" {
-                let payload = serde_json::to_vec(&json!({
-                    "document": initial_doc,
-                    "source": initial_src,
-                }))
-                .unwrap();
-                write_http(stream, 200, "application/json", &payload);
-                return true;
+                match fixture.query_readonly(path, body) {
+                    Ok(val) => {
+                        let payload = serde_json::to_vec(&val).unwrap();
+                        write_http(stream, 200, "application/json", &payload);
+                        return true;
+                    }
+                    Err(code) => {
+                        write_http(stream, code, "application/json", br#"{"error":"fixture"}"#);
+                        return true;
+                    }
+                }
             }
             false
         }),
@@ -1576,81 +1713,216 @@ fn chromium_document_editor_codecs_wasm_parity() {
         cdp.call("Page.navigate", json!({ "url": format!("{origin}/") }))?;
         wait_until(
             cdp,
-            "document.documentElement?.dataset?.ready === 'true' && document.querySelector('.editor-surface[contenteditable=\"true\"]') !== null && document.querySelector('.editor-surface').innerText.includes('Project Notebook')",
-            "document_editor did not mount contenteditable surface",
+            "document.documentElement?.dataset?.ready === 'true' && document.querySelector('.editor-surface [role=\"textbox\"] .doc-root p[contenteditable=\"true\"]') !== null && document.querySelector('.editor-surface .doc-root strong')?.textContent === 'formatted' && (document.querySelector('.doc-outline')?.innerText || '').includes('Project notes')",
+            "document_editor did not mount OP_SYNC_HOST record editor with formatted inline and outline",
         )?;
 
-        // Place caret in paragraph and insert text via real keyboard input (beforeinput -> WASM doc_engine!).
+        // 1. Finding 7b: Typing inside <strong>formatted</strong> preserves bold mark and neighboring runs!
         cdp.eval_json(
             r#"(() => {
-              const p = document.querySelector('.editor-surface p');
-              const tn = p && p.firstChild;
+              const p = document.querySelector('.editor-surface .doc-root p');
+              const strong = p.querySelector('strong');
+              const tn = strong && strong.firstChild;
+              p.focus();
               const sel = document.getSelection();
-              const ed = document.querySelector('.editor-surface');
-              ed.focus();
-              if (tn && tn.nodeType === 3) {
-                sel.setBaseAndExtent(tn, tn.data.length, tn, tn.data.length);
-              }
+              sel.setBaseAndExtent(tn, tn.data.length, tn, tn.data.length);
               return true;
             })()"#,
         )?;
-        for ch in " Updated live.".chars() {
+        for ch in " live".chars() {
             cdp.dispatch_char(ch)?;
         }
         wait_until(
             cdp,
-            "document.querySelector('.editor-surface').innerText.includes('Updated live.')",
-            "typed text did not commit through WASM editor_input",
+            "document.querySelector('.editor-surface .doc-root p strong')?.textContent === 'formatted live' && document.querySelector('.editor-surface .doc-root p')?.textContent === 'A formatted live synthetic document.'",
+            "typing inside <strong> did not preserve structured inline formatting",
         )?;
 
-        // Execute toolbar heading command (`editor_state` + `editor_command` inside WASM!).
-        cdp.eval_json("document.querySelector('button.heading').click()")?;
+        // 2. Finding 7a: Editing heading preserves & updates `outline` in emitted Changed doc!
+        cdp.eval_json(
+            r#"(() => {
+              const h1 = document.querySelector('.editor-surface .doc-root h1');
+              const tn = h1 && h1.firstChild;
+              h1.focus();
+              const sel = document.getSelection();
+              sel.setBaseAndExtent(tn, tn.data.length, tn, tn.data.length);
+              return true;
+            })()"#,
+        )?;
+        for ch in " v2".chars() {
+            cdp.dispatch_char(ch)?;
+        }
         wait_until(
             cdp,
-            "document.querySelectorAll('.editor-surface h2').length >= 1",
-            "editor_command heading did not apply in WASM",
+            "(document.querySelector('.doc-outline')?.innerText || '').includes('Project notes v2')",
+            "emitted Changed record did not preserve updated heading outline",
         )?;
 
-        // Toggle task checkbox inside editor!
-        cdp.eval_json("const cb = document.querySelector('.editor-surface [role=\"checkbox\"]'); if (cb) cb.click(); true")?;
+        // 3. Finding 7c: Selection-aware plain-text paste replaces selected word & preserves <strong>!
+        cdp.eval_json(
+            r#"(() => {
+              const p = document.querySelector('.editor-surface .doc-root p');
+              p.focus();
+              const lastText = Array.from(p.childNodes).find(n => n.nodeType === 3 && n.nodeValue.includes('synthetic'));
+              const idx = lastText.nodeValue.indexOf('synthetic');
+              const sel = document.getSelection();
+              sel.setBaseAndExtent(lastText, idx, lastText, idx + 'synthetic'.length);
+              const dt = new DataTransfer();
+              dt.setData('text/plain', 'verified');
+              p.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+              return true;
+            })()"#,
+        )?;
         wait_until(
             cdp,
-            "document.querySelector('.editor-surface [role=\"checkbox\"]')?.getAttribute('aria-checked') === 'true'",
-            "task checkbox toggle did not apply in WASM",
+            "document.querySelector('.editor-surface .doc-root p')?.textContent === 'A formatted live verified document.' && document.querySelector('.editor-surface .doc-root p strong')?.textContent === 'formatted live'",
+            "selection-aware plain-text paste did not replace selection while preserving <strong>",
         )?;
 
-        // Undo via toolbar button!
+        // HTML paste must still be rejected cleanly!
+        cdp.eval_json(
+            r#"(() => {
+              const p = document.querySelector('.editor-surface .doc-root p');
+              const dt = new DataTransfer();
+              dt.setData('text/plain', 'bad');
+              dt.setData('text/html', '<b>bad</b>');
+              p.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+              return true;
+            })()"#,
+        )?;
+        wait_until(
+            cdp,
+            "(document.querySelector('.status')?.textContent || '') === 'paste_rejected'",
+            "HTML paste was not rejected with paste_rejected",
+        )?;
+
+        // 4. Finding 7e: Incremental Undo & Redo preserve formatting and revert/restore exact paste!
         cdp.eval_json("document.querySelector('button.undo').click()")?;
         wait_until(
             cdp,
-            "document.querySelector('.editor-surface [role=\"checkbox\"]')?.getAttribute('aria-checked') === 'false'",
-            "editor_command undo did not revert task toggle",
+            "document.querySelector('.editor-surface .doc-root p')?.textContent === 'A formatted live synthetic document.' && document.querySelector('.editor-surface .doc-root p strong')?.textContent === 'formatted live'",
+            "incremental undo did not revert plain-text paste with formatting intact",
         )?;
-
-        // Export to Markdown inside WASM (`document_export`)!
-        cdp.eval_json("document.querySelector('button.save').click()")?;
+        cdp.eval_json("document.querySelector('button.redo').click()")?;
         wait_until(
             cdp,
-            "(document.querySelector('.status')?.textContent || '').includes('Saved as Markdown')",
-            "document_export did not succeed in WASM",
+            "document.querySelector('.editor-surface .doc-root p')?.textContent === 'A formatted live verified document.'",
+            "incremental redo did not restore plain-text paste",
         )?;
 
-        // Re-parse saved Markdown inside WASM (`document_parse`)!
-        // Note: `reload()` bumps `reset_epoch`, which triggers `editor_sync`'s `reset` event,
-        // transitioning `.status` from "Saved as Markdown" -> "Reloaded saved document" -> "Ready to edit".
-        cdp.eval_json("document.querySelector('button.reload').click()")?;
+        // 5. Measure typing keystroke latency and retained byte-bounded incremental undo history!
+        cdp.eval_json(
+            r#"(() => {
+              const p = document.querySelector('.editor-surface .doc-root p');
+              p.focus();
+              const lastText = Array.from(p.childNodes).reverse().find(n => n.nodeType === 3);
+              const sel = document.getSelection();
+              sel.setBaseAndExtent(lastText, lastText.nodeValue.length, lastText, lastText.nodeValue.length);
+              return true;
+            })()"#,
+        )?;
+        let mut latencies_ms: Vec<f64> = Vec::new();
+        for ch in " Fast incremental typing check 1234567890.".chars() {
+            let t0 = Instant::now();
+            cdp.dispatch_char(ch)?;
+            latencies_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
         wait_until(
             cdp,
-            "((document.querySelector('.status')?.textContent || '').includes('Reloaded saved document') || (document.querySelector('.status')?.textContent || '').includes('Ready to edit')) && document.querySelector('.editor-surface').innerText.includes('Updated live.')",
-            "document_parse reload did not succeed in WASM",
+            "document.querySelector('.editor-surface .doc-root p')?.textContent.includes('Fast incremental typing check 1234567890.')",
+            "burst typing did not commit cleanly",
         )?;
+        let metrics = cdp.eval_json(
+            r#"(() => {
+              const host = document.querySelector('.editor-surface [role="textbox"]');
+              return {
+                undoEntries: Number(host.dataset.undoEntries || -1),
+                undoBytes: Number(host.dataset.undoBytes || -1),
+                redoEntries: Number(host.dataset.redoEntries || -1),
+                redoBytes: Number(host.dataset.redoBytes || -1),
+                budgetBytes: Number(host.dataset.historyBudgetBytes || -1),
+              };
+            })()"#,
+        )?;
+        let undo_entries = metrics["undoEntries"].as_u64().unwrap();
+        let undo_bytes = metrics["undoBytes"].as_u64().unwrap();
+        let budget_bytes = metrics["budgetBytes"].as_u64().unwrap();
+        assert!(
+            (40..=64).contains(&undo_entries),
+            "expected bounded incremental undo entries (40..=64), got {undo_entries}"
+        );
+        assert!(
+            undo_bytes > 0 && undo_bytes <= budget_bytes && undo_bytes < 16_384,
+            "expected compact incremental undo history (< 16 KiB, <= {budget_bytes} B), got {undo_bytes} B"
+        );
+        latencies_ms.sort_by(|a, b| a.total_cmp(b));
+        let p50 = latencies_ms[latencies_ms.len() / 2];
+        let p95 = latencies_ms[(latencies_ms.len() * 95) / 100];
+        let max_ms = *latencies_ms.last().unwrap();
+        println!(
+            "Editor typing metrics (42 chars): p50={p50:.2}ms p95={p95:.2}ms max={max_ms:.2}ms | undoEntries={undo_entries} undoBytes={undo_bytes}B (budget={budget_bytes}B)"
+        );
+
+        // 6. Finding 2a: ConfinedWasm `export_doc` executes in doc_markdown_v1.wasm (opId=1)!
+        cdp.eval_json("document.querySelector('button.export').click()")?;
+        wait_until(
+            cdp,
+            "(document.querySelector('pre.exported')?.textContent || '').includes('# Project notes v2') && (document.querySelector('pre.exported')?.textContent || '').includes('**formatted live**') && (document.querySelector('pre.exported')?.textContent || '').includes('verified document.')",
+            "ConfinedWasm doc_markdown_v1 export_doc did not produce expected Markdown with preserved bold marks",
+        )?;
+
+        // 7. Finding 2a + 7d: ConfinedWasm `normalize_cmd` (opId=2) bumps revision & resets undo/redo!
+        cdp.eval_json("document.querySelector('button.heading').click()")?;
+        wait_until(
+            cdp,
+            "document.querySelectorAll('.editor-surface .doc-root h2').length >= 1 && document.querySelector('.editor-surface [role=\"textbox\"]')?.dataset?.undoEntries === '0' && document.querySelector('.editor-surface [role=\"textbox\"]')?.dataset?.undoBytes === '0' && document.querySelector('button.undo')?.disabled === true",
+            "normalize_cmd via doc_markdown_v1.wasm did not convert active block to H2 and reset undo/redo on revision change",
+        )?;
+
+        // 8. Finding 2a: ConfinedWasm `parse` executes in doc_markdown_v1.wasm (opId=0)!
+        cdp.eval_json("document.querySelector('button.parse').click()")?;
+        wait_until(
+            cdp,
+            "(document.querySelector('.status')?.textContent || '').includes('Parsed 3 blocks') && document.querySelector('.editor-surface .doc-root h1')?.textContent === 'Project notes' && document.querySelector('.editor-surface .doc-root strong')?.textContent === 'formatted'",
+            "ConfinedWasm doc_markdown_v1 parse did not re-parse source Markdown cleanly",
+        )?;
+
+        // 9. Finding 7e: Verify explicit 256 KiB byte-budget eviction under large pastes!
+        let budget_check = cdp.eval_json(
+            r#"(() => {
+              const p = document.querySelector('.editor-surface .doc-root p');
+              const host = document.querySelector('.editor-surface [role="textbox"]');
+              p.focus();
+              const chunk = 'A'.repeat(40000); // ~80 KiB UTF-16 per text_splice entry
+              for (let i = 0; i < 5; i++) {
+                const dt = new DataTransfer();
+                dt.setData('text/plain', chunk);
+                p.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+              }
+              return {
+                undoEntries: Number(host.dataset.undoEntries || -1),
+                undoBytes: Number(host.dataset.undoBytes || -1),
+                budgetBytes: Number(host.dataset.historyBudgetBytes || -1),
+              };
+            })()"#,
+        )?;
+        let evict_entries = budget_check["undoEntries"].as_u64().unwrap();
+        let evict_bytes = budget_check["undoBytes"].as_u64().unwrap();
+        let evict_budget = budget_check["budgetBytes"].as_u64().unwrap();
+        assert!(
+            evict_entries > 0 && evict_entries < 5 && evict_bytes <= evict_budget,
+            "expected byte-budget eviction (<5 entries, <= {evict_budget} B), got entries={evict_entries} bytes={evict_bytes}"
+        );
+        println!(
+            "Editor byte-budget eviction (5x 80KiB pastes): undoEntries={evict_entries} undoBytes={evict_bytes}B (budget={evict_budget}B)"
+        );
 
         assert_zero_js_and_zero_errors(cdp)?;
         assert_eq!(srv.unauthorized_hits.load(Ordering::SeqCst), 0);
 
         save_screenshot(cdp, &shot_path)?;
         println!(
-            "Screenshot: {} | Document editor with in-WASM parse, commands, undo, export",
+            "Screenshot: {} | Document editor with ConfinedWasm doc_markdown_v1 parse/export/normalize, inline preservation, outline, selection-aware paste, and incremental undo",
             shot_path.display()
         );
         Ok(())
@@ -2529,4 +2801,1694 @@ fn chromium_wodget_site_runs_on_wasm_with_interactive_playground() {
     if let Err(payload) = run_res {
         std::panic::resume_unwind(payload);
     }
+}
+
+const FINDING5_EDITOR_SOURCE: &str = r#"app "Editor Parity Harness" {
+  layout workspace;
+  style {
+    .editor-surface { border: 1px solid #cbd5e1; padding: 12px; min-height: 180px; }
+    .doc-root { line-height: 1.5; }
+    .doc-paragraph { margin: 8px 0; white-space: pre-wrap; }
+    .doc-heading { margin: 10px 0; }
+    .doc-list { padding-left: 20px; }
+    .doc-code { font-family: monospace; }
+  }
+
+  record DocMark { kind: text; href: text; }
+  record DocInline { id: text; kind: text; text: text; marks: list<DocMark>; key: text; alt: text; }
+  record DocListItem { id: text; text: text; checked: bool; }
+  record DocTableRow { header: bool; cells: list<text>; }
+  record DocBlock {
+    id: text; kind: text; level: number; start: number; language: text; text: text;
+    inlines: list<DocInline>; items: list<DocListItem>; rows: list<DocTableRow>;
+  }
+  record DocHeading { node: text; level: number; text: text; }
+  record DocDocument { blocks: list<DocBlock>; outline: list<DocHeading>; }
+  record DocEditCommand {
+    kind: text; block_id: text; index: number; text: text;
+    level: number; mark: text; href: text; language: text;
+  }
+  record DocumentStyle {
+    root: text; paragraph: text; heading: text; list: text; table: text;
+    cell: text; code: text; image: text; reference: text; selection: text;
+  }
+  record EditorInput {
+    document: DocDocument; revision: number; editable: bool;
+    style: DocumentStyle; command: option<DocEditCommand>; command_seq: number;
+  }
+  record EditorReady { revision: number; blocks: number; }
+  record EditorChanged { revision: number; sequence: number; document: DocDocument; }
+  record EditorSelection {
+    block_id: text; block_kind: text; marks: list<text>; can_undo: bool; can_redo: bool;
+  }
+  record EditorCommandApplied { command_seq: number; changed: bool; sequence: number; }
+  record EditorRejected { reason: text; }
+  union EditorEvent {
+    Ready(EditorReady);
+    Changed(EditorChanged);
+    SelectionChanged(EditorSelection);
+    CommandApplied(EditorCommandApplied);
+    Rejected(EditorRejected);
+  }
+
+  capability editor view(EditorInput) -> EditorEvent;
+
+  fn default_style() -> DocumentStyle = DocumentStyle {
+    root: "doc-root", paragraph: "doc-paragraph", heading: "doc-heading",
+    list: "doc-list", table: "doc-table", cell: "doc-cell",
+    code: "doc-code", image: "doc-image", reference: "doc-reference", selection: ""
+  };
+
+  fn replacement_doc() -> DocDocument = DocDocument {
+    blocks: [
+      DocBlock {
+        id: "b1", kind: "paragraph", level: 0, start: 0, language: "", text: "Replaced revision body.",
+        inlines: [DocInline { id: "b1-i1", kind: "text", text: "Replaced revision body.", marks: [], key: "", alt: "" }],
+        items: [], rows: []
+      }
+    ],
+    outline: []
+  };
+
+  actor main {
+    uses editor;
+    state current: DocDocument = {
+      blocks: [
+        {
+          id: "b1", kind: "heading", level: 1, start: 0, language: "", text: "Parity Title",
+          inlines: [{ id: "b1-i1", kind: "text", text: "Parity Title", marks: [], key: "", alt: "" }],
+          items: [], rows: []
+        },
+        {
+          id: "b2", kind: "paragraph", level: 0, start: 0, language: "", text: "A formatted synthetic document.",
+          inlines: [
+            { id: "b2-i1", kind: "text", text: "A ", marks: [], key: "", alt: "" },
+            { id: "b2-i2", kind: "text", text: "formatted", marks: [{ kind: "strong", href: "" }], key: "", alt: "" },
+            { id: "b2-i3", kind: "text", text: " synthetic document.", marks: [], key: "", alt: "" }
+          ],
+          items: [], rows: []
+        },
+        {
+          id: "b3", kind: "task_list", level: 0, start: 0, language: "", text: "Verify parity",
+          inlines: [],
+          items: [{ id: "b3-t1", text: "Verify parity", checked: false }],
+          rows: []
+        }
+      ],
+      outline: [{ node: "b1", level: 1, text: "Parity Title" }]
+    };
+    state revision: number = 1;
+    state editable: bool = true;
+    state mounted: bool = true;
+    state sequence: number = 0;
+    state command: option<DocEditCommand> = null;
+    state command_seq: number = 0;
+    state last_cmd_seq: number = 0;
+    state last_cmd_changed: bool = false;
+    state ready_count: number = 0;
+    state changed_count: number = 0;
+    state selection_count: number = 0;
+    state rejected_count: number = 0;
+    state last_rejected: text = "";
+    state active_block_id: text = "b2";
+    state active_block_kind: text = "paragraph";
+    state can_undo: bool = false;
+    state can_redo: bool = false;
+
+    action send_cmd(kind: text, block_id: text, level: number, mark: text, txt: text) {
+      set command_seq = command_seq + 1;
+      set command = DocEditCommand {
+        kind: kind,
+        block_id: block_id,
+        index: 0,
+        text: txt,
+        level: level,
+        mark: mark,
+        href: "",
+        language: ""
+      };
+    }
+
+    action toggle_editable() {
+      set editable = !editable;
+    }
+
+    action replace_revision() {
+      set current = replacement_doc();
+      set revision = revision + 1;
+      set command = null;
+    }
+
+    action unmount_editor() {
+      set mounted = false;
+    }
+
+    action on_editor(ev: EditorEvent) {
+      match (ev) {
+        Ready(info) => {
+          set ready_count = ready_count + 1;
+        }
+        Changed(ch) => {
+          set current = ch.document;
+          set sequence = ch.sequence;
+          set changed_count = changed_count + 1;
+        }
+        SelectionChanged(sel) => {
+          set active_block_id = sel.block_id;
+          set active_block_kind = sel.block_kind;
+          set can_undo = sel.can_undo;
+          set can_redo = sel.can_redo;
+          set selection_count = selection_count + 1;
+        }
+        CommandApplied(res) => {
+          set last_cmd_seq = res.command_seq;
+          set last_cmd_changed = res.changed;
+          set sequence = res.sequence;
+        }
+        Rejected(rej) => {
+          set rejected_count = rejected_count + 1;
+          set last_rejected = rej.reason;
+        }
+      }
+    }
+
+    view {
+      <main>
+        <div class="controls">
+          <button type="button" class="btn-bold" on:click={send_cmd("toggle_mark", "b2", 0, "strong", "")}>Bold</button>
+          <button type="button" class="btn-h2" on:click={send_cmd("set_heading", "b2", 2, "", "")}>H2</button>
+          <button type="button" class="btn-para" on:click={send_cmd("set_paragraph", "b2", 0, "", "")}>Paragraph</button>
+          <button type="button" class="btn-insert" on:click={send_cmd("insert_block", "b2", 0, "paragraph", "Inserted block")}>Insert</button>
+          <button type="button" class="btn-task" on:click={send_cmd("toggle_task", "b3", 0, "", "")}>ToggleTask</button>
+          <button type="button" class="btn-undo" disabled={!can_undo} on:click={send_cmd("undo", "", 0, "", "")}>Undo</button>
+          <button type="button" class="btn-undo-force" on:click={send_cmd("undo", "", 0, "", "")}>UndoForce</button>
+          <button type="button" class="btn-redo" disabled={!can_redo} on:click={send_cmd("redo", "", 0, "", "")}>Redo</button>
+          <button type="button" class="btn-readonly" on:click={toggle_editable()}>ToggleReadonly</button>
+          <button type="button" class="btn-replace" on:click={replace_revision()}>ReplaceRevision</button>
+          <button type="button" class="btn-unmount" on:click={unmount_editor()}>Unmount</button>
+        </div>
+        <div class="telemetry">
+          <span class="t-ready">{ready_count}</span>
+          <span class="t-changed">{changed_count}</span>
+          <span class="t-selection">{selection_count}</span>
+          <span class="t-cmd-seq">{last_cmd_seq}</span>
+          <span class="t-cmd-changed">{if last_cmd_changed then "true" else "false"}</span>
+          <span class="t-rejected-count">{rejected_count}</span>
+          <span class="t-rejected">{last_rejected}</span>
+          <span class="t-active-id">{active_block_id}</span>
+          <span class="t-active-kind">{active_block_kind}</span>
+          <span class="t-can-undo">{if can_undo then "true" else "false"}</span>
+          <span class="t-can-redo">{if can_redo then "true" else "false"}</span>
+          <span class="t-blocks">{length(current.blocks)}</span>
+          <span class="t-rev">{revision}</span>
+        </div>
+        <section class="editor-surface">
+          {#if mounted}
+            <host
+              capability="editor"
+              value={EditorInput {
+                document: current,
+                revision: revision,
+                editable: editable,
+                style: default_style(),
+                command: command,
+                command_seq: command_seq
+              }}
+              on:event={on_editor(event)}
+              aria-label="Parity document editor"
+            ></host>
+          {/if}
+        </section>
+      </main>
+    }
+  }
+}"#;
+
+const FINDING5_EDITOR_POLICY: &str = r#"{
+  "schema_version": 3,
+  "data": {},
+  "capabilities": {},
+  "actors": { "main": { "reads": [], "uses": ["editor"] } },
+  "records": {
+    "DocMark": { "kind": "text", "href": "text" },
+    "DocInline": { "id": "text", "kind": "text", "text": "text", "marks": { "list": { "record": "DocMark" } }, "key": "text", "alt": "text" },
+    "DocListItem": { "id": "text", "text": "text", "checked": "bool" },
+    "DocTableRow": { "header": "bool", "cells": { "list": "text" } },
+    "DocBlock": {
+      "id": "text", "kind": "text", "level": "number", "start": "number", "language": "text", "text": "text",
+      "inlines": { "list": { "record": "DocInline" } },
+      "items": { "list": { "record": "DocListItem" } },
+      "rows": { "list": { "record": "DocTableRow" } }
+    },
+    "DocHeading": { "node": "text", "level": "number", "text": "text" },
+    "DocDocument": { "blocks": { "list": { "record": "DocBlock" } }, "outline": { "list": { "record": "DocHeading" } } },
+    "DocEditCommand": {
+      "kind": "text", "block_id": "text", "index": "number", "text": "text",
+      "level": "number", "mark": "text", "href": "text", "language": "text"
+    },
+    "DocumentStyle": {
+      "root": "text", "paragraph": "text", "heading": "text", "list": "text", "table": "text",
+      "cell": "text", "code": "text", "image": "text", "reference": "text", "selection": "text"
+    },
+    "EditorInput": {
+      "document": { "record": "DocDocument" }, "revision": "number", "editable": "bool",
+      "style": { "record": "DocumentStyle" }, "command": { "option": { "record": "DocEditCommand" } }, "command_seq": "number"
+    },
+    "EditorReady": { "revision": "number", "blocks": "number" },
+    "EditorChanged": { "revision": "number", "sequence": "number", "document": { "record": "DocDocument" } },
+    "EditorSelection": { "block_id": "text", "block_kind": "text", "marks": { "list": "text" }, "can_undo": "bool", "can_redo": "bool" },
+    "EditorCommandApplied": { "command_seq": "number", "changed": "bool", "sequence": "number" },
+    "EditorRejected": { "reason": "text" }
+  },
+  "unions": {
+    "EditorEvent": {
+      "Ready": { "record": "EditorReady" },
+      "Changed": { "record": "EditorChanged" },
+      "SelectionChanged": { "record": "EditorSelection" },
+      "CommandApplied": { "record": "EditorCommandApplied" },
+      "Rejected": { "record": "EditorRejected" }
+    }
+  },
+  "operations": {
+    "editor": { "kind": "view", "input": { "record": "EditorInput" }, "output": { "record": "EditorEvent" }, "binding": "editor" }
+  },
+  "providers": {
+    "editor": { "transport": "host", "adapter": "document_editor" }
+  }
+}"#;
+
+fn exercise_document_editor_in_chromium(
+    cdp: &mut CdpClient,
+    origin: &str,
+    backend_label: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    cdp.call("Page.navigate", json!({ "url": format!("{origin}/") }))?;
+    wait_until(
+        cdp,
+        "document.querySelector('.editor-surface [role=\"textbox\"] [data-block-id=\"b2\"][contenteditable=\"true\"]') !== null && Number(document.querySelector('.t-ready')?.textContent || 0) >= 1 && Number(document.querySelector('.t-selection')?.textContent || 0) >= 1",
+        &format!(
+            "{backend_label}: document_editor did not mount and emit Ready + SelectionChanged"
+        ),
+    )?;
+
+    // 1. Multi-character typing without focus loss or DOM teardown on round-trip echo.
+    cdp.eval_json(
+        r#"(() => {
+          const p = document.querySelector('.editor-surface [data-block-id="b2"]');
+          const strong = p.querySelector('strong');
+          const tn = strong && strong.firstChild;
+          window.__origP = p;
+          p.focus();
+          const sel = document.getSelection();
+          sel.setBaseAndExtent(tn, tn.data.length, tn, tn.data.length);
+          return true;
+        })()"#,
+    )?;
+    for ch in " live".chars() {
+        cdp.dispatch_char(ch)?;
+    }
+    wait_until(
+        cdp,
+        "document.querySelector('.editor-surface [data-block-id=\"b2\"] strong')?.textContent === 'formatted live' && document.querySelector('.editor-surface [data-block-id=\"b2\"]')?.textContent === 'A formatted live synthetic document.'",
+        &format!("{backend_label}: multi-char typing inside <strong> did not commit cleanly"),
+    )?;
+    let focus_and_node = cdp.eval_json(
+        r#"(() => {
+          const p = document.querySelector('.editor-surface [data-block-id="b2"]');
+          const sel = document.getSelection();
+          return {
+            sameNode: p === window.__origP,
+            stillFocused: document.activeElement === p,
+            caretCollapsed: Boolean(sel && sel.isCollapsed),
+            caretInStrong: Boolean(sel && sel.anchorNode && p.querySelector('strong')?.contains(sel.anchorNode)),
+            caretOffset: sel ? sel.anchorOffset : -1,
+            canUndo: document.querySelector('.t-can-undo')?.textContent === 'true',
+          };
+        })()"#,
+    )?;
+    assert_eq!(
+        focus_and_node["sameNode"],
+        json!(true),
+        "{backend_label}: round-trip echo rebuilt DOM node (state={focus_and_node})"
+    );
+    assert_eq!(
+        focus_and_node["stillFocused"],
+        json!(true),
+        "{backend_label}: multi-character typing lost focus (state={focus_and_node})"
+    );
+    assert_eq!(
+        focus_and_node["caretInStrong"],
+        json!(true),
+        "{backend_label}: caret left <strong> across round trip (state={focus_and_node})"
+    );
+    assert_eq!(
+        focus_and_node["caretOffset"],
+        json!("formatted live".len()),
+        "{backend_label}: caret offset drifted across round trip (state={focus_and_node})"
+    );
+    assert_eq!(
+        focus_and_node["canUndo"],
+        json!(true),
+        "{backend_label}: can_undo was not updated after typing"
+    );
+
+    // 2. Formatting commands with accurate changed: true / changed: false flags.
+    cdp.eval_json("document.querySelector('button.btn-bold').click()")?;
+    wait_until(
+        cdp,
+        "document.querySelector('.t-cmd-seq')?.textContent === '1' && document.querySelector('.t-cmd-changed')?.textContent === 'true'",
+        &format!("{backend_label}: toggle_mark strong did not report changed: true"),
+    )?;
+
+    cdp.eval_json("document.querySelector('button.btn-h2').click()")?;
+    wait_until(
+        cdp,
+        "document.querySelector('.t-cmd-seq')?.textContent === '2' && document.querySelector('.t-cmd-changed')?.textContent === 'true' && document.querySelector('.editor-surface h2[data-block-id=\"b2\"]') !== null",
+        &format!("{backend_label}: set_heading 2 did not convert b2 to h2 with changed: true"),
+    )?;
+
+    // Repeating set_heading 2 is a no-op -> must report changed: false!
+    cdp.eval_json("document.querySelector('button.btn-h2').click()")?;
+    wait_until(
+        cdp,
+        "document.querySelector('.t-cmd-seq')?.textContent === '3' && document.querySelector('.t-cmd-changed')?.textContent === 'false'",
+        &format!("{backend_label}: no-op set_heading 2 did not report changed: false"),
+    )?;
+
+    cdp.eval_json("document.querySelector('button.btn-para').click()")?;
+    wait_until(
+        cdp,
+        "document.querySelector('.t-cmd-seq')?.textContent === '4' && document.querySelector('.t-cmd-changed')?.textContent === 'true' && document.querySelector('.editor-surface p[data-block-id=\"b2\"]') !== null",
+        &format!("{backend_label}: set_paragraph did not convert b2 back to p with changed: true"),
+    )?;
+
+    cdp.eval_json("document.querySelector('button.btn-insert').click()")?;
+    wait_until(
+        cdp,
+        "document.querySelector('.t-cmd-seq')?.textContent === '5' && document.querySelector('.t-cmd-changed')?.textContent === 'true' && document.querySelector('.t-blocks')?.textContent === '4'",
+        &format!("{backend_label}: insert_block did not insert block 4 with changed: true"),
+    )?;
+
+    cdp.eval_json("document.querySelector('button.btn-task').click()")?;
+    wait_until(
+        cdp,
+        "document.querySelector('.t-cmd-seq')?.textContent === '6' && document.querySelector('.t-cmd-changed')?.textContent === 'true' && document.querySelector('.editor-surface [role=\"checkbox\"]')?.getAttribute('aria-checked') === 'true'",
+        &format!("{backend_label}: toggle_task did not check task with changed: true"),
+    )?;
+
+    // 3. Undo and redo with bounded incremental history.
+    cdp.eval_json("document.querySelector('button.btn-undo').click()")?;
+    wait_until(
+        cdp,
+        "document.querySelector('.t-cmd-seq')?.textContent === '7' && document.querySelector('.t-cmd-changed')?.textContent === 'true' && document.querySelector('.editor-surface [role=\"checkbox\"]')?.getAttribute('aria-checked') === 'false'",
+        &format!("{backend_label}: undo did not revert toggle_task"),
+    )?;
+    cdp.eval_json("document.querySelector('button.btn-redo').click()")?;
+    wait_until(
+        cdp,
+        "document.querySelector('.t-cmd-seq')?.textContent === '8' && document.querySelector('.t-cmd-changed')?.textContent === 'true' && document.querySelector('.editor-surface [role=\"checkbox\"]')?.getAttribute('aria-checked') === 'true'",
+        &format!("{backend_label}: redo did not restore toggle_task"),
+    )?;
+    let budget = cdp.eval_json(
+        r#"(() => {
+          const host = document.querySelector('.editor-surface [role="textbox"]');
+          return {
+            undoBytes: Number(host.dataset.undoBytes || -1),
+            budgetBytes: Number(host.dataset.historyBudgetBytes || -1),
+          };
+        })()"#,
+    )?;
+    assert_eq!(budget["budgetBytes"], json!(262_144));
+    assert!(
+        budget["undoBytes"].as_u64().unwrap() > 0
+            && budget["undoBytes"].as_u64().unwrap() <= 262_144,
+        "{backend_label}: unexpected undoBytes={budget}"
+    );
+
+    // 4. Read-only rejection (Rejected event, zero mutation).
+    cdp.eval_json("document.querySelector('button.btn-readonly').click()")?;
+    wait_until(
+        cdp,
+        "document.querySelector('.editor-surface [role=\"textbox\"]')?.getAttribute('aria-readonly') === 'true'",
+        &format!("{backend_label}: editor did not enter readonly mode"),
+    )?;
+    let before_ro_text =
+        cdp.eval_json("document.querySelector('.editor-surface .doc-root')?.textContent || ''")?;
+    cdp.eval_json("document.querySelector('button.btn-h2').click()")?;
+    wait_until(
+        cdp,
+        "document.querySelector('.t-cmd-seq')?.textContent === '9' && document.querySelector('.t-cmd-changed')?.textContent === 'false' && document.querySelector('.t-rejected')?.textContent === 'readonly' && Number(document.querySelector('.t-rejected-count')?.textContent || 0) >= 1",
+        &format!(
+            "{backend_label}: readonly command did not emit Rejected(readonly) + changed: false"
+        ),
+    )?;
+    let after_ro_text =
+        cdp.eval_json("document.querySelector('.editor-surface .doc-root')?.textContent || ''")?;
+    assert_eq!(
+        before_ro_text, after_ro_text,
+        "{backend_label}: readonly command mutated document"
+    );
+    assert_eq!(
+        cdp.eval_json(
+            "document.querySelector('.editor-surface h2[data-block-id=\"b2\"]') !== null"
+        )?,
+        json!(false),
+        "{backend_label}: readonly set_heading mutated block kind"
+    );
+    cdp.eval_json("document.querySelector('button.btn-readonly').click()")?;
+    wait_until(
+        cdp,
+        "document.querySelector('.editor-surface [role=\"textbox\"]')?.getAttribute('aria-readonly') === 'false'",
+        &format!("{backend_label}: editor did not exit readonly mode"),
+    )?;
+
+    // 5. Revision replacement clears history; undo on empty stack reports changed: false.
+    cdp.eval_json("document.querySelector('button.btn-replace').click()")?;
+    wait_until(
+        cdp,
+        "document.querySelector('.t-rev')?.textContent === '2' && (document.querySelector('.editor-surface .doc-root')?.textContent || '').includes('Replaced revision body.') && document.querySelector('.editor-surface [role=\"textbox\"]')?.dataset?.undoEntries === '0' && document.querySelector('.t-can-undo')?.textContent === 'false'",
+        &format!(
+            "{backend_label}: revision replacement did not replace document and clear history"
+        ),
+    )?;
+    cdp.eval_json("document.querySelector('button.btn-undo-force').click()")?;
+    wait_until(
+        cdp,
+        "document.querySelector('.t-cmd-seq')?.textContent === '10' && document.querySelector('.t-cmd-changed')?.textContent === 'false'",
+        &format!("{backend_label}: undo on empty stack did not report changed: false"),
+    )?;
+
+    // 6. Disposal cleanup removes host DOM cleanly.
+    cdp.eval_json("document.querySelector('button.btn-unmount').click()")?;
+    wait_until(
+        cdp,
+        "document.querySelector('.editor-surface [role=\"textbox\"]') === null",
+        &format!("{backend_label}: unmounting editor did not dispose host cleanly"),
+    )?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires real Chromium"]
+fn chromium_document_editor_web_backend_parity() {
+    let program = wodget::parser::parse(FINDING5_EDITOR_SOURCE).expect("parse harness");
+    let policy = WodgetPolicy::from_json(FINDING5_EDITOR_POLICY).expect("parse policy");
+    let checked =
+        wodget::check::check_profile(&program, &policy, Profile::Uix1).expect("check harness");
+    let artifacts = wodget::web::emit(&checked);
+
+    let mut files = BTreeMap::new();
+    for (name, content) in artifacts.files {
+        let mime = match Path::new(&name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+        {
+            "html" => "text/html; charset=utf-8",
+            "css" => "text/css; charset=utf-8",
+            "js" | "mjs" => "text/javascript; charset=utf-8",
+            "json" => "application/json",
+            _ => "application/octet-stream",
+        };
+        let path = if name == "index.html" {
+            "/".to_owned()
+        } else {
+            format!("/{name}")
+        };
+        files.insert(path, (mime.to_owned(), content.into_bytes()));
+    }
+    if let Some((mime, bytes)) = files.get("/").cloned() {
+        files.insert("/index.html".to_owned(), (mime, bytes));
+    }
+
+    let srv = ParityServer::start(files, Box::new(|_, _, _, _| false));
+    let origin = srv.origin();
+    with_chromium("cdp-doc-editor-web", |cdp| {
+        exercise_document_editor_in_chromium(cdp, &origin, "web-backend")
+    });
+}
+
+#[test]
+#[ignore = "requires real Chromium and freshly built actor_wasm_runtime.wasm + fetch_broker_wasm.wasm"]
+fn chromium_document_editor_wasm_backend_parity() {
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let actor_wasm = fs::read(locate_or_build_wasm(
+        &repo_root,
+        "WODGET_ACTOR_WASM",
+        "crates/actor-wasm-runtime",
+        "actor_wasm_runtime.wasm",
+    ))
+    .unwrap();
+    let broker_wasm = fs::read(locate_or_build_wasm(
+        &repo_root,
+        "WODGET_BROKER_WASM",
+        "crates/fetch-broker-wasm",
+        "fetch_broker_wasm.wasm",
+    ))
+    .unwrap();
+    let policy = WodgetPolicy::from_json(FINDING5_EDITOR_POLICY).expect("parse policy");
+    let rt_dir = stage_runtime_dir("cdp-f5-wasm-rt", &actor_wasm, &broker_wasm);
+    let bundle = compile_wasm(
+        FINDING5_EDITOR_SOURCE,
+        &policy,
+        Profile::Uix1,
+        &WasmEmitOptions {
+            embed: true,
+            runtime_dir: Some(rt_dir.clone()),
+            ..WasmEmitOptions::default()
+        },
+    )
+    .expect("compile Finding 5 harness to WASM");
+    let _ = fs::remove_dir_all(&rt_dir);
+
+    let out_dir = unique_temp_dir("cdp-f5-wasm-bundle");
+    bundle.write_to(&out_dir).unwrap();
+    let mut files = BTreeMap::new();
+    load_dir_into_static(&out_dir, "", &mut files);
+    files.insert(
+        "/actor_wasm_runtime.wasm".to_owned(),
+        ("application/wasm".to_owned(), actor_wasm),
+    );
+    files.insert(
+        "/fetch_broker_wasm.wasm".to_owned(),
+        ("application/wasm".to_owned(), broker_wasm),
+    );
+    let host_html = r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self'; img-src 'self'; font-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'">
+<title>Editor Parity Harness (WASM)</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<main id="app" class="workspace"></main>
+<script type="module" src="/host-mount.mjs"></script>
+</body>
+</html>"#;
+    let host_mount = r#"import { mount } from '/dom-shell.mjs';
+const handle = await mount(document.getElementById('app'), {
+  config: '/manifest.json',
+  disableAmbientFetch: true,
+});
+globalThis.__WODGET_WASM__ = handle;
+document.documentElement.dataset.ready = 'true';
+"#;
+    files.insert(
+        "/".to_owned(),
+        (
+            "text/html; charset=utf-8".to_owned(),
+            host_html.as_bytes().to_vec(),
+        ),
+    );
+    files.insert(
+        "/index.html".to_owned(),
+        (
+            "text/html; charset=utf-8".to_owned(),
+            host_html.as_bytes().to_vec(),
+        ),
+    );
+    files.insert(
+        "/host-mount.mjs".to_owned(),
+        (
+            "text/javascript; charset=utf-8".to_owned(),
+            host_mount.as_bytes().to_vec(),
+        ),
+    );
+
+    let srv = ParityServer::start(files, Box::new(|_, _, _, _| false));
+    let origin = srv.origin();
+    with_chromium("cdp-doc-editor-wasm", |cdp| {
+        exercise_document_editor_in_chromium(cdp, &origin, "wasm-backend")?;
+        assert_zero_js_and_zero_errors(cdp)?;
+        Ok(())
+    });
+    let _ = fs::remove_dir_all(&out_dir);
+}
+
+#[test]
+#[ignore = "requires real Chromium and freshly built actor_wasm_runtime.wasm + fetch_broker_wasm.wasm"]
+fn chromium_standalone_document_editor_export() {
+    use std::sync::atomic::AtomicUsize;
+    use wodget::providers::document_fixture::markdown_to_doc_record;
+    use wodget::values::documents::{self, Format, NoLinks, ParseOptions};
+
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let actor_wasm = fs::read(locate_or_build_wasm(
+        &repo_root,
+        "WODGET_ACTOR_WASM",
+        "crates/actor-wasm-runtime",
+        "actor_wasm_runtime.wasm",
+    ))
+    .unwrap();
+    let broker_wasm = fs::read(locate_or_build_wasm(
+        &repo_root,
+        "WODGET_BROKER_WASM",
+        "crates/fetch-broker-wasm",
+        "fetch_broker_wasm.wasm",
+    ))
+    .unwrap();
+
+    let ed_dir = repo_root.join("examples/document-editor");
+    let linked = wodget::source_files::load(&ed_dir.join("app.wodget"), Some(&repo_root)).unwrap();
+    let policy =
+        WodgetPolicy::from_json(&fs::read_to_string(ed_dir.join("policy.json")).unwrap()).unwrap();
+    let rt_dir = stage_runtime_dir("cdp-standalone-ed-rt", &actor_wasm, &broker_wasm);
+    let bundle = wodget::wasm::compile_wasm_linked(
+        &linked,
+        &policy,
+        Profile::Uix1,
+        None,
+        &WasmEmitOptions {
+            embed: true,
+            runtime_dir: Some(rt_dir.clone()),
+            ..WasmEmitOptions::default()
+        },
+    )
+    .expect("compile standalone examples/document-editor to WASM");
+    let _ = fs::remove_dir_all(&rt_dir);
+
+    let out_dir = unique_temp_dir("cdp-standalone-ed-bundle");
+    bundle.write_to(&out_dir).unwrap();
+
+    let mut files = BTreeMap::new();
+    load_dir_into_static(&out_dir, "", &mut files);
+    files.insert(
+        "/actor_wasm_runtime.wasm".to_owned(),
+        ("application/wasm".to_owned(), actor_wasm),
+    );
+    files.insert(
+        "/fetch_broker_wasm.wasm".to_owned(),
+        ("application/wasm".to_owned(), broker_wasm),
+    );
+    let host_html = r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self'; img-src 'self'; font-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'">
+<title>Standalone Document Editor</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<main id="app" class="workspace"></main>
+<script type="module" src="/host-mount.mjs"></script>
+</body>
+</html>"#;
+    let host_mount = r#"import { mount } from '/dom-shell.mjs';
+const handle = await mount(document.getElementById('app'), {
+  config: '/manifest.json',
+  disableAmbientFetch: true,
+});
+globalThis.__WODGET_WASM__ = handle;
+document.documentElement.dataset.ready = 'true';
+"#;
+    files.insert(
+        "/".to_owned(),
+        (
+            "text/html; charset=utf-8".to_owned(),
+            host_html.as_bytes().to_vec(),
+        ),
+    );
+    files.insert(
+        "/index.html".to_owned(),
+        (
+            "text/html; charset=utf-8".to_owned(),
+            host_html.as_bytes().to_vec(),
+        ),
+    );
+    files.insert(
+        "/host-mount.mjs".to_owned(),
+        (
+            "text/javascript; charset=utf-8".to_owned(),
+            host_mount.as_bytes().to_vec(),
+        ),
+    );
+
+    let initial_md = fs::read_to_string(ed_dir.join("initial.md"))
+        .unwrap()
+        .replace("\r\n", "\n");
+    let initial_doc = markdown_to_doc_record(&initial_md).expect("parse initial.md");
+
+    // Second payload exercises all supported structured constructs (marks, links,
+    // headings 1..6, ordered/unordered/task lists, code blocks, tables, references,
+    // images, hard breaks, and unsafe-link sanitization).
+    let rich_doc = json!({
+        "blocks": [
+            {
+                "id": "b1", "kind": "heading", "level": 4, "start": 0, "language": "",
+                "text": "Section Alpha",
+                "inlines": [
+                    { "id": "b1-i1", "kind": "text", "text": "Section ", "marks": [], "key": "", "alt": "" },
+                    { "id": "b1-i2", "kind": "text", "text": "Alpha", "marks": [{ "kind": "strong", "href": "" }], "key": "", "alt": "" }
+                ],
+                "items": [], "rows": []
+            },
+            {
+                "id": "b2", "kind": "paragraph", "level": 0, "start": 0, "language": "",
+                "text": "Bold italic strike code docs unsafe\nRef",
+                "inlines": [
+                    { "id": "b2-i1", "kind": "text", "text": "Bold", "marks": [{ "kind": "strong", "href": "" }], "key": "", "alt": "" },
+                    { "id": "b2-i2", "kind": "text", "text": " ", "marks": [], "key": "", "alt": "" },
+                    { "id": "b2-i3", "kind": "text", "text": "italic", "marks": [{ "kind": "emphasis", "href": "" }], "key": "", "alt": "" },
+                    { "id": "b2-i4", "kind": "text", "text": " ", "marks": [], "key": "", "alt": "" },
+                    { "id": "b2-i5", "kind": "text", "text": "strike", "marks": [{ "kind": "strike", "href": "" }], "key": "", "alt": "" },
+                    { "id": "b2-i6", "kind": "text", "text": " ", "marks": [], "key": "", "alt": "" },
+                    { "id": "b2-i7", "kind": "text", "text": "code", "marks": [{ "kind": "code", "href": "" }], "key": "", "alt": "" },
+                    { "id": "b2-i8", "kind": "text", "text": " ", "marks": [], "key": "", "alt": "" },
+                    { "id": "b2-i9", "kind": "text", "text": "docs", "marks": [{ "kind": "link", "href": "https://example.com/docs" }], "key": "", "alt": "" },
+                    { "id": "b2-i10", "kind": "text", "text": " ", "marks": [], "key": "", "alt": "" },
+                    { "id": "b2-i11", "kind": "text", "text": "unsafe", "marks": [{ "kind": "link", "href": "javascript:alert(1)" }], "key": "", "alt": "" },
+                    { "id": "b2-i12", "kind": "hard_break", "text": "", "marks": [], "key": "", "alt": "" },
+                    { "id": "b2-i13", "kind": "reference", "text": "Doc Ref", "marks": [], "key": "doc-ref", "alt": "" }
+                ],
+                "items": [], "rows": []
+            },
+            {
+                "id": "b3", "kind": "ordered_list", "level": 0, "start": 3, "language": "",
+                "text": "Third\nFourth",
+                "inlines": [],
+                "items": [
+                    { "id": "b3-o1", "text": "Third", "checked": false },
+                    { "id": "b3-o2", "text": "Fourth", "checked": false }
+                ],
+                "rows": []
+            },
+            {
+                "id": "b4", "kind": "bullet_list", "level": 0, "start": 0, "language": "",
+                "text": "Item A\nItem B",
+                "inlines": [],
+                "items": [
+                    { "id": "b4-l1", "text": "Item A", "checked": false },
+                    { "id": "b4-l2", "text": "Item B", "checked": false }
+                ],
+                "rows": []
+            },
+            {
+                "id": "b5", "kind": "task_list", "level": 0, "start": 0, "language": "",
+                "text": "Done\nPending",
+                "inlines": [],
+                "items": [
+                    { "id": "b5-t1", "text": "Done", "checked": true },
+                    { "id": "b5-t2", "text": "Pending", "checked": false }
+                ],
+                "rows": []
+            },
+            {
+                "id": "b6", "kind": "code_block", "level": 0, "start": 0, "language": "rust",
+                "text": "fn main() {}",
+                "inlines": [], "items": [], "rows": []
+            },
+            {
+                "id": "b7", "kind": "blockquote", "level": 0, "start": 0, "language": "",
+                "text": "Quoted line 1\nQuoted line 2",
+                "inlines": [
+                    { "id": "b7-i1", "kind": "text", "text": "Quoted ", "marks": [], "key": "", "alt": "" },
+                    { "id": "b7-i2", "kind": "text", "text": "line 1", "marks": [{ "kind": "emphasis", "href": "" }], "key": "", "alt": "" },
+                    { "id": "b7-i3", "kind": "hard_break", "text": "", "marks": [], "key": "", "alt": "" },
+                    { "id": "b7-i4", "kind": "text", "text": "Quoted line 2", "marks": [], "key": "", "alt": "" }
+                ],
+                "items": [], "rows": []
+            },
+            {
+                "id": "b8", "kind": "table", "level": 0, "start": 0, "language": "",
+                "text": "Col A | Col B\n1 | 2",
+                "inlines": [], "items": [],
+                "rows": [
+                    { "header": true, "cells": ["Col A", "Col B"] },
+                    { "header": false, "cells": ["1", "2"] }
+                ]
+            },
+            {
+                "id": "b9", "kind": "horizontal_rule", "level": 0, "start": 0, "language": "",
+                "text": "", "inlines": [], "items": [], "rows": []
+            }
+        ],
+        "outline": [{ "node": "b1", "level": 4, "text": "Section Alpha" }]
+    });
+
+    let load_count = Arc::new(AtomicUsize::new(0));
+    let initial_payload =
+        serde_json::to_vec(&json!({ "document": initial_doc, "source": "" })).unwrap();
+    let rich_payload = serde_json::to_vec(&json!({ "document": rich_doc, "source": "" })).unwrap();
+    let load_count_srv = Arc::clone(&load_count);
+
+    let srv = ParityServer::start(
+        files,
+        Box::new(move |method, path, _body, stream| {
+            if method == "GET" && path == "/api/document-editor/initial" {
+                let n = load_count_srv.fetch_add(1, Ordering::SeqCst);
+                let payload = if n == 0 {
+                    &initial_payload
+                } else {
+                    &rich_payload
+                };
+                write_http(stream, 200, "application/json", payload);
+                return true;
+            }
+            false
+        }),
+    );
+
+    let origin = srv.origin();
+    with_chromium("cdp-standalone-doc-export", |cdp| {
+        // 1. Load initial.md fixture and click the actual Export Markdown button!
+        cdp.call("Page.navigate", json!({ "url": format!("{origin}/") }))?;
+        wait_until(
+            cdp,
+            "document.documentElement?.dataset?.ready === 'true' && document.querySelector('.editor-surface .doc-root strong')?.textContent === 'structured'",
+            "standalone document-editor did not mount initial fixture with <strong>structured</strong>",
+        )?;
+        cdp.eval_json(
+            r#"Array.from(document.querySelectorAll('button')).find(b => b.textContent.trim() === 'Export Markdown').click()"#,
+        )?;
+        wait_until(
+            cdp,
+            "(document.querySelector('.status')?.textContent || '').includes('Exported Markdown (') && document.querySelector('pre.markdown-preview') !== null",
+            "Export Markdown button did not populate markdown-preview",
+        )?;
+        let exported_initial = cdp
+            .eval_json("document.querySelector('pre.markdown-preview').textContent")?
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            exported_initial.contains("## Project Notebook")
+                && exported_initial.contains("**structured**")
+                && exported_initial.contains("*inline*")
+                && exported_initial.contains("`initial.json`")
+                && exported_initial.contains("`document_editor`")
+                && exported_initial.contains("- [x] ")
+                && exported_initial.contains("- [ ] ")
+                && exported_initial.contains("> All formatting commands")
+                && exported_initial.contains("| Component | Role | Mode |\n| --- | --- | --- |"),
+            "initial fixture export lost rich formatting or table structure:\n{exported_initial}"
+        );
+        let orig_parsed = documents::parse(
+            &initial_md,
+            Format::Markdown,
+            ParseOptions { references: true },
+            &NoLinks,
+        )
+        .unwrap()
+        .document;
+        let roundtrip_parsed = documents::parse(
+            &exported_initial,
+            Format::Markdown,
+            ParseOptions { references: true },
+            &NoLinks,
+        )
+        .unwrap()
+        .document;
+        assert_eq!(
+            documents::semantic(&orig_parsed).unwrap(),
+            documents::semantic(&roundtrip_parsed).unwrap(),
+            "exported initial fixture is not semantically equivalent on reparse:\n{exported_initial}"
+        );
+
+        // 2. Edit text inside <strong>, toggle a task, apply Heading 2, re-export, and reparse!
+        cdp.eval_json(
+            r#"(() => {
+              const p = document.querySelector('.editor-surface .doc-root p');
+              const strong = p.querySelector('strong');
+              const tn = strong.firstChild;
+              p.focus();
+              document.getSelection().setBaseAndExtent(tn, tn.data.length, tn, tn.data.length);
+              return true;
+            })()"#,
+        )?;
+        for ch in " live".chars() {
+            cdp.dispatch_char(ch)?;
+        }
+        wait_until(
+            cdp,
+            "document.querySelector('.editor-surface .doc-root p strong')?.textContent === 'structured live'",
+            "typing inside <strong> did not commit in standalone document-editor",
+        )?;
+        cdp.eval_json(
+            r#"Array.from(document.querySelectorAll('button')).find(b => b.textContent.trim() === 'Heading 2').click()"#,
+        )?;
+        wait_until(
+            cdp,
+            "document.querySelectorAll('.editor-surface .doc-root h2').length === 2",
+            "Heading 2 toolbar command did not convert active paragraph to h2",
+        )?;
+        cdp.eval_json(
+            r#"document.querySelector('.editor-surface [role="checkbox"][aria-checked="false"]').click()"#,
+        )?;
+        wait_until(
+            cdp,
+            "document.querySelectorAll('.editor-surface [role=\"checkbox\"][aria-checked=\"true\"]').length === 2",
+            "toggling task checkbox did not persist",
+        )?;
+        cdp.eval_json(
+            r#"Array.from(document.querySelectorAll('button')).find(b => b.textContent.trim() === 'Export Markdown').click()"#,
+        )?;
+        wait_until(
+            cdp,
+            "(document.querySelector('pre.markdown-preview')?.textContent || '').includes('## Edit this **structured live**')",
+            "re-exported Markdown did not include edited heading + preserved bold mark",
+        )?;
+        let exported_edited = cdp
+            .eval_json("document.querySelector('pre.markdown-preview').textContent")?
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let reparsed_edited = markdown_to_doc_record(&exported_edited)
+            .expect("reparse edited Markdown into DocDocument");
+        let reparsed_blocks = reparsed_edited["blocks"].as_array().unwrap();
+        assert_eq!(reparsed_blocks[1]["kind"], json!("heading"));
+        assert_eq!(reparsed_blocks[1]["level"], json!(2));
+        assert!(
+            reparsed_blocks[1]["inlines"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|i| i["text"] == "structured live"
+                    && i["marks"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|m| m["kind"] == "strong")),
+            "reparsed edited document lost bold mark on 'structured live': {reparsed_edited}"
+        );
+        assert_eq!(reparsed_blocks[2]["items"][1]["checked"], json!(true));
+
+        // 3. Reload to receive the rich all-constructs document and verify full export!
+        cdp.call(
+            "Page.navigate",
+            json!({ "url": format!("{origin}/?rich=1") }),
+        )?;
+        wait_until(
+            cdp,
+            "document.documentElement?.dataset?.ready === 'true' && document.querySelector('.editor-surface .doc-root h4')?.textContent === 'Section Alpha'",
+            "rich constructs fixture did not mount",
+        )?;
+        cdp.eval_json(
+            r#"Array.from(document.querySelectorAll('button')).find(b => b.textContent.trim() === 'Export Markdown').click()"#,
+        )?;
+        wait_until(
+            cdp,
+            "(document.querySelector('pre.markdown-preview')?.textContent || '').includes('#### Section **Alpha**')",
+            "rich constructs Export Markdown did not render",
+        )?;
+        let exported_rich = cdp
+            .eval_json("document.querySelector('pre.markdown-preview').textContent")?
+            .as_str()
+            .unwrap()
+            .to_owned();
+        for expected in [
+            "#### Section **Alpha**",
+            "**Bold** *italic* ~~strike~~ `code` [docs](https://example.com/docs) unsafe  \n[[doc-ref|Doc Ref]]",
+            "3. Third\n4. Fourth",
+            "- Item A\n- Item B",
+            "- [x] Done\n- [ ] Pending",
+            "```rust\nfn main() {}\n```",
+            "> Quoted *line 1*  \n> Quoted line 2",
+            "| Col A | Col B |\n| --- | --- |\n| 1 | 2 |",
+            "---",
+        ] {
+            assert!(
+                exported_rich.contains(expected),
+                "rich export missing expected construct `{expected}`:\n{exported_rich}"
+            );
+        }
+        assert!(
+            !exported_rich.contains("javascript:"),
+            "unsafe link must not be serialized as a Markdown link:\n{exported_rich}"
+        );
+        let reparsed_rich = markdown_to_doc_record(&exported_rich).expect("reparse rich Markdown");
+        assert_eq!(reparsed_rich["blocks"].as_array().unwrap().len(), 9);
+        assert_eq!(reparsed_rich["blocks"][0]["level"], json!(4));
+        assert_eq!(reparsed_rich["blocks"][2]["start"], json!(3));
+        assert_eq!(reparsed_rich["blocks"][5]["language"], json!("rust"));
+        assert_eq!(reparsed_rich["blocks"][7]["kind"], json!("table"));
+
+        assert_zero_js_and_zero_errors(cdp)?;
+        Ok(())
+    });
+
+    let _ = fs::remove_dir_all(&out_dir);
+}
+
+#[test]
+#[ignore = "requires real Chromium and freshly built actor_wasm_runtime.wasm + fetch_broker_wasm.wasm + doc_markdown_v1.wasm"]
+fn chromium_document_editor_pr35_findings_2_3_4_web_and_wasm_parity() {
+    use wodget::providers::neutral::doc_markdown;
+    use wodget::wasm::compile_wasm_neutral;
+
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let actor_wasm = fs::read(locate_or_build_wasm(
+        &repo_root,
+        "WODGET_ACTOR_WASM",
+        "crates/actor-wasm-runtime",
+        "actor_wasm_runtime.wasm",
+    ))
+    .unwrap();
+    let broker_wasm = fs::read(locate_or_build_wasm(
+        &repo_root,
+        "WODGET_BROKER_WASM",
+        "crates/fetch-broker-wasm",
+        "fetch_broker_wasm.wasm",
+    ))
+    .unwrap();
+    let doc_md_wasm = fs::read(locate_or_build_doc_markdown_wasm(&repo_root)).unwrap();
+    let doc_md_digest = sha256_hex(&doc_md_wasm);
+
+    // Extended editor app supporting:
+    // - Finding 2: pasting beside & over an inline image
+    // - Finding 3: insert_block for code_block / bullet_list / task_list + normalize_document + export
+    // - Finding 4: export_doc with references: true AND references: false
+    let app_src = r#"
+app "DocEditorPR35Parity" {
+  layout workspace;
+  record DocMark { kind: text; href: text; }
+  record DocInline { id: text; kind: text; text: text; marks: list<DocMark>; key: text; alt: text; }
+  record DocListItem { id: text; text: text; checked: bool; }
+  record DocTableRow { header: bool; cells: list<text>; }
+  record DocBlock {
+    id: text; kind: text; level: number; start: number; language: text; text: text;
+    inlines: list<DocInline>; items: list<DocListItem>; rows: list<DocTableRow>;
+  }
+  record DocHeading { node: text; level: number; text: text; }
+  record DocDocument { blocks: list<DocBlock>; outline: list<DocHeading>; }
+  record DocWarning { code: text; line: number; column: number; }
+  record ParseInput { source: text; format: text; references: bool; }
+  record ParseOutput { document: DocDocument; warnings: list<DocWarning>; omitted_warnings: number; }
+  record ExportInput { document: DocDocument; format: text; references: bool; }
+  record ExportOutput { text: text; }
+  record DocEditCommand {
+    kind: text; block_id: text; index: number; text: text;
+    level: number; mark: text; href: text; language: text;
+  }
+  record NormalizeInput { document: DocDocument; command: DocEditCommand; }
+  record NormalizeOutput { document: DocDocument; changed: bool; normalized_kind: text; }
+  record DocumentStyle {
+    root: text; paragraph: text; heading: text; list: text; table: text;
+    cell: text; code: text; image: text; reference: text; selection: text;
+  }
+  record EditorInput {
+    document: DocDocument; revision: number; editable: bool;
+    style: DocumentStyle; command: option<DocEditCommand>; command_seq: number;
+  }
+  record EditorReady { revision: number; blocks: number; }
+  record EditorChanged { revision: number; sequence: number; document: DocDocument; }
+  record EditorSelection {
+    block_id: text; block_kind: text; marks: list<text>; can_undo: bool; can_redo: bool;
+  }
+  record EditorCommandApplied { command_seq: number; changed: bool; sequence: number; }
+  record EditorRejected { reason: text; }
+  union EditorEvent {
+    Ready(EditorReady);
+    Changed(EditorChanged);
+    SelectionChanged(EditorSelection);
+    CommandApplied(EditorCommandApplied);
+    Rejected(EditorRejected);
+  }
+  record LoadInput { large: bool; }
+  record Loaded { document: DocDocument; source: text; }
+
+  capability load query(LoadInput) -> Loaded;
+  capability parse query(ParseInput) -> ParseOutput;
+  capability export_doc query(ExportInput) -> ExportOutput;
+  capability normalize_cmd query(NormalizeInput) -> NormalizeOutput;
+  capability editor view(EditorInput) -> EditorEvent;
+
+  fn default_style() -> DocumentStyle = DocumentStyle {
+    root: "doc-root", paragraph: "doc-paragraph", heading: "doc-heading",
+    list: "doc-list", table: "doc-table", cell: "doc-cell", code: "doc-code",
+    image: "doc-image", reference: "doc-reference", selection: ""
+  };
+
+  actor main {
+    uses load, parse, export_doc, normalize_cmd, editor;
+    ref edit: element_ref<editor>;
+    state current: DocDocument = { blocks: [], outline: [] };
+    state revision: number = 1;
+    state sequence: number = 0;
+    state command: option<DocEditCommand> = null;
+    state command_seq: number = 0;
+    state active_block_id: text = "";
+    state exported_refs: text = "";
+    state exported_plain_refs: text = "";
+
+    resource initial: Loaded = load(LoadInput { large: false }) ready loaded;
+
+    action loaded(v: Loaded) {
+      set current = v.document;
+      set revision = revision + 1;
+    }
+
+    action insert_code() {
+      set command_seq = command_seq + 1;
+      set command = DocEditCommand {
+        kind: "insert_block", block_id: active_block_id, index: 0,
+        text: "initial_code", level: 0, mark: "code_block", href: "", language: "rust"
+      };
+    }
+
+    action insert_bullet() {
+      set command_seq = command_seq + 1;
+      set command = DocEditCommand {
+        kind: "insert_block", block_id: active_block_id, index: 0,
+        text: "initial_bullet", level: 0, mark: "bullet_list", href: "", language: ""
+      };
+    }
+
+    action insert_task() {
+      set command_seq = command_seq + 1;
+      set command = DocEditCommand {
+        kind: "insert_block", block_id: active_block_id, index: 0,
+        text: "initial_task", level: 0, mark: "task_list", href: "", language: ""
+      };
+    }
+
+    action normalize_and_export() {
+      await settled nres = normalize_cmd(NormalizeInput {
+        document: current,
+        command: DocEditCommand {
+          kind: "normalize_document", block_id: "", index: 0,
+          text: "", level: 0, mark: "", href: "", language: ""
+        }
+      });
+      match (nres) {
+        Returned(nout) => {
+          set current = nout.document;
+          set revision = revision + 1;
+          await settled eres1 = export_doc(ExportInput {
+            document: nout.document, format: "markdown", references: true
+          });
+          match (eres1) {
+            Returned(o1) => { set exported_refs = o1.text; }
+            Failed(e) => {}
+            Unknown(e) => {}
+            Cancelled => {}
+          }
+          await settled eres2 = export_doc(ExportInput {
+            document: nout.document, format: "markdown", references: false
+          });
+          match (eres2) {
+            Returned(o2) => { set exported_plain_refs = o2.text; }
+            Failed(e) => {}
+            Unknown(e) => {}
+            Cancelled => {}
+          }
+        }
+        Failed(e) => {}
+        Unknown(e) => {}
+        Cancelled => {}
+      }
+    }
+
+    action on_editor(ev: EditorEvent) {
+      match (ev) {
+        Ready(info) => {}
+        Changed(ch) => {
+          set current = ch.document;
+          set sequence = ch.sequence;
+        }
+        SelectionChanged(sel) => { set active_block_id = sel.block_id; }
+        CommandApplied(res) => { set sequence = res.sequence; }
+        Rejected(rej) => {}
+      }
+    }
+
+    view {
+      <main class="editor-page">
+        <div class="toolbar">
+          <button type="button" class="ins-code" on:click={insert_code()}>Code</button>
+          <button type="button" class="ins-bullet" on:click={insert_bullet()}>Bullet</button>
+          <button type="button" class="ins-task" on:click={insert_task()}>Task</button>
+          <button type="button" class="norm-export" on:click={normalize_and_export()}>NormalizeExport</button>
+        </div>
+        <section class="editor-surface">
+          <host
+            ref={edit}
+            capability="editor"
+            value={EditorInput {
+              document: current, revision: revision, editable: true,
+              style: default_style(), command: command, command_seq: command_seq
+            }}
+            on:event={on_editor(event)}
+          ></host>
+        </section>
+        <pre class="doc-summary">{#each current.blocks as b key b.id}{b.id}:{b.kind}|inlines={#each b.inlines as i key i.id}{i.id},{/each}|items={#each b.items as it key it.id}{it.id},{/each};{/each}</pre>
+        <pre class="exported-refs">{exported_refs}</pre>
+        <pre class="exported-no-refs">{exported_plain_refs}</pre>
+      </main>
+    }
+  }
+}
+"#;
+    let policy_text =
+        fs::read_to_string(repo_root.join("examples/uix-document-editor-policy.json")).unwrap();
+    let policy = WodgetPolicy::from_json(&policy_text).expect("parse editor policy");
+    let (inputs, approval) = doc_markdown::admission_for_policy(&policy, &doc_md_digest)
+        .expect("doc_markdown admission");
+    let op_ids = doc_markdown::op_ids_for_policy(&policy);
+
+    // 1. Compile BOTH WASM bundle (with ConfinedWasm doc_markdown_v1.wasm) AND legacy web bundle!
+    let rt_dir = stage_runtime_dir("cdp-pr35-doc-rt", &actor_wasm, &broker_wasm);
+    let wasm_bundle = compile_wasm_neutral(
+        app_src,
+        &policy,
+        Profile::Uix1,
+        &inputs,
+        &approval,
+        &WasmEmitOptions {
+            embed: true,
+            runtime_dir: Some(rt_dir.clone()),
+            ..WasmEmitOptions::default()
+        },
+    )
+    .expect("compile PR35 doc parity WASM bundle");
+    let _ = fs::remove_dir_all(&rt_dir);
+
+    let web_app_src = app_src
+        .replace(
+            "capability parse query(ParseInput) -> ParseOutput;\n  capability export_doc query(ExportInput) -> ExportOutput;\n  capability normalize_cmd query(NormalizeInput) -> NormalizeOutput;\n",
+            "",
+        )
+        .replace("uses load, parse, export_doc, normalize_cmd, editor;", "uses load, editor;")
+        .replace(
+            "    action normalize_and_export() {\n      await settled nres = normalize_cmd(NormalizeInput {\n        document: current,\n        command: DocEditCommand {\n          kind: \"normalize_document\", block_id: \"\", index: 0,\n          text: \"\", level: 0, mark: \"\", href: \"\", language: \"\"\n        }\n      });\n      match (nres) {\n        Returned(nout) => {\n          set current = nout.document;\n          set revision = revision + 1;\n          await settled eres1 = export_doc(ExportInput {\n            document: nout.document, format: \"markdown\", references: true\n          });\n          match (eres1) {\n            Returned(o1) => { set exported_refs = o1.text; }\n            Failed(e) => {}\n            Unknown(e) => {}\n            Cancelled => {}\n          }\n          await settled eres2 = export_doc(ExportInput {\n            document: nout.document, format: \"markdown\", references: false\n          });\n          match (eres2) {\n            Returned(o2) => { set exported_plain_refs = o2.text; }\n            Failed(e) => {}\n            Unknown(e) => {}\n            Cancelled => {}\n          }\n        }\n        Failed(e) => {}\n        Unknown(e) => {}\n        Cancelled => {}\n      }\n    }\n",
+            "",
+        )
+        .replace(
+            r#"          <button type="button" class="norm-export" on:click={normalize_and_export()}>NormalizeExport</button>"#,
+            "",
+        );
+    let mut web_pol_val: Value = serde_json::from_str(&policy_text).unwrap();
+    web_pol_val["actors"]["main"]["uses"] = json!(["load", "editor"]);
+    for k in ["parse", "export_doc", "normalize_cmd"] {
+        web_pol_val["operations"].as_object_mut().unwrap().remove(k);
+        web_pol_val["providers"].as_object_mut().unwrap().remove(k);
+    }
+    let web_policy: WodgetPolicy = serde_json::from_value(web_pol_val).unwrap();
+    let web_program = wodget::parser::parse(&web_app_src).expect("parse web parity app");
+    let web_checked = wodget::check::check_profile(&web_program, &web_policy, Profile::Uix1)
+        .expect("check web parity app");
+    let web_artifacts = wodget::web::emit(&web_checked);
+
+    let wasm_dir = unique_temp_dir("cdp-pr35-doc-wasm");
+    wasm_bundle.write_to(&wasm_dir).unwrap();
+
+    let mut web_files = BTreeMap::new();
+    for (name, content) in web_artifacts.files {
+        let mime = match Path::new(&name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+        {
+            "html" => "text/html; charset=utf-8",
+            "css" => "text/css; charset=utf-8",
+            "js" | "mjs" => "text/javascript; charset=utf-8",
+            "json" => "application/json",
+            _ => "application/octet-stream",
+        };
+        let path = if name == "index.html" {
+            "/".to_owned()
+        } else {
+            format!("/{name}")
+        };
+        web_files.insert(path, (mime.to_owned(), content.into_bytes()));
+    }
+    if let Some((mime, bytes)) = web_files.get("/").cloned() {
+        web_files.insert("/index.html".to_owned(), (mime, bytes));
+    }
+
+    let mut wasm_files = BTreeMap::new();
+    load_dir_into_static(&wasm_dir, "", &mut wasm_files);
+    wasm_files.insert(
+        "/actor_wasm_runtime.wasm".to_owned(),
+        ("application/wasm".to_owned(), actor_wasm),
+    );
+    wasm_files.insert(
+        "/fetch_broker_wasm.wasm".to_owned(),
+        ("application/wasm".to_owned(), broker_wasm),
+    );
+    wasm_files.insert(
+        "/platform-caps/doc-markdown-v1.wasm".to_owned(),
+        ("application/wasm".to_owned(), doc_md_wasm),
+    );
+    let wasm_html = r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>PR35 Doc Parity (WASM)</title>
+</head>
+<body>
+<main id="app" class="workspace"></main>
+<script type="module" src="/host-mount.mjs"></script>
+</body>
+</html>"#;
+    let wasm_mount = format!(
+        r#"import {{ mount }} from '/dom-shell.mjs';
+const handle = await mount(document.getElementById('app'), {{
+  config: '/manifest.json',
+  disableAmbientFetch: true,
+  capabilities: {{
+    '{binding}': {{
+      kind: 'wasm',
+      url: '/platform-caps/doc-markdown-v1.wasm',
+      opIds: {op_ids_json},
+    }},
+  }},
+}});
+globalThis.__WODGET_WASM__ = handle;
+document.documentElement.dataset.ready = 'true';
+"#,
+        binding = doc_markdown::BINDING_ID,
+        op_ids_json = serde_json::to_string(&op_ids).unwrap(),
+    );
+    wasm_files.insert(
+        "/".to_owned(),
+        (
+            "text/html; charset=utf-8".to_owned(),
+            wasm_html.as_bytes().to_vec(),
+        ),
+    );
+    wasm_files.insert(
+        "/index.html".to_owned(),
+        (
+            "text/html; charset=utf-8".to_owned(),
+            wasm_html.as_bytes().to_vec(),
+        ),
+    );
+    wasm_files.insert(
+        "/host-mount.mjs".to_owned(),
+        (
+            "text/javascript; charset=utf-8".to_owned(),
+            wasm_mount.into_bytes(),
+        ),
+    );
+
+    let initial_payload = serde_json::to_vec(&json!({
+        "source": "Before ![Diagram](img-1) after [[customer-42|Acme]]",
+        "document": {
+            "blocks": [
+                {
+                    "id": "b1",
+                    "kind": "paragraph",
+                    "level": 0,
+                    "start": 0,
+                    "language": "",
+                    "text": "Before  after Acme",
+                    "inlines": [
+                        { "id": "b1-i1", "kind": "text", "text": "Before ", "marks": [], "key": "", "alt": "" },
+                        { "id": "b1-i2", "kind": "image", "text": "", "marks": [], "key": "img-1", "alt": "Diagram" },
+                        { "id": "b1-i3", "kind": "text", "text": " after ", "marks": [], "key": "", "alt": "" },
+                        { "id": "b1-i4", "kind": "reference", "text": "Acme", "marks": [], "key": "customer-42", "alt": "" }
+                    ],
+                    "items": [],
+                    "rows": []
+                }
+            ],
+            "outline": []
+        }
+    }))
+    .unwrap();
+
+    let payload_web = Arc::new(initial_payload.clone());
+    let web_srv = ParityServer::start(
+        web_files,
+        Box::new(move |method, path, _body, stream| {
+            if method == "POST" && path == "/demo-api/document_load" {
+                write_http(stream, 200, "application/json", &payload_web);
+                return true;
+            }
+            false
+        }),
+    );
+    let payload_wasm = Arc::new(initial_payload);
+    let wasm_srv = ParityServer::start(
+        wasm_files,
+        Box::new(move |method, path, _body, stream| {
+            if method == "POST" && path == "/demo-api/document_load" {
+                write_http(stream, 200, "application/json", &payload_wasm);
+                return true;
+            }
+            false
+        }),
+    );
+
+    let web_origin = web_srv.origin();
+    let wasm_origin = wasm_srv.origin();
+    with_chromium("cdp-pr35-doc-parity", |cdp| {
+        for (mode, url) in [
+            ("web", format!("{web_origin}/")),
+            ("wasm", format!("{wasm_origin}/")),
+        ] {
+            cdp.call("Page.navigate", json!({ "url": url }))?;
+            wait_until(
+                cdp,
+                "document.querySelector('.editor-surface .doc-root p [data-inline-kind=\"image\"]') !== null && document.querySelector('.editor-surface .doc-root p [data-inline-kind=\"reference\"]') !== null",
+                &format!("{mode}: editor with inline image and reference did not mount"),
+            )?;
+
+            // --- Finding 2A: Collapsed paste immediately BEFORE inline image -> image MUST survive! ---
+            let before_paste = cdp.eval_json(
+                r#"(() => {
+                  const p = document.querySelector('.editor-surface .doc-root p');
+                  const img = p.querySelector('[data-inline-kind="image"]');
+                  p.focus();
+                  const idx = Array.prototype.indexOf.call(p.childNodes, img);
+                  const sel = document.getSelection();
+                  const r = document.createRange();
+                  r.setStart(p, idx);
+                  r.setEnd(p, idx);
+                  sel.removeAllRanges();
+                  sel.addRange(r);
+                  const dt = new DataTransfer();
+                  dt.setData('text/plain', 'PRE ');
+                  p.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+                  return {
+                    imgCount: p.querySelectorAll('[data-inline-kind="image"]').length,
+                    refCount: p.querySelectorAll('[data-inline-kind="reference"]').length,
+                    text: p.textContent,
+                  };
+                })()"#,
+            )?;
+            assert_eq!(
+                before_paste["imgCount"],
+                json!(1),
+                "{mode}: pasting immediately BEFORE image must NOT delete it: {before_paste}"
+            );
+            assert_eq!(before_paste["refCount"], json!(1), "{mode}");
+            assert_eq!(
+                before_paste["text"],
+                json!("Before PRE Diagram after Acme"),
+                "{mode}: text after pre-image paste"
+            );
+
+            // --- Finding 2B: Collapsed paste immediately AFTER inline image -> image MUST survive! ---
+            let after_paste = cdp.eval_json(
+                r#"(() => {
+                  const p = document.querySelector('.editor-surface .doc-root p');
+                  const img = p.querySelector('[data-inline-kind="image"]');
+                  p.focus();
+                  const idx = Array.prototype.indexOf.call(p.childNodes, img);
+                  const sel = document.getSelection();
+                  const r = document.createRange();
+                  r.setStart(p, idx + 1);
+                  r.setEnd(p, idx + 1);
+                  sel.removeAllRanges();
+                  sel.addRange(r);
+                  const dt = new DataTransfer();
+                  dt.setData('text/plain', ' POST');
+                  p.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+                  return {
+                    imgCount: p.querySelectorAll('[data-inline-kind="image"]').length,
+                    refCount: p.querySelectorAll('[data-inline-kind="reference"]').length,
+                    text: p.textContent,
+                  };
+                })()"#,
+            )?;
+            assert_eq!(
+                after_paste["imgCount"],
+                json!(1),
+                "{mode}: pasting immediately AFTER image must NOT delete it: {after_paste}"
+            );
+            assert_eq!(after_paste["refCount"], json!(1), "{mode}");
+            assert_eq!(
+                after_paste["text"],
+                json!("Before PRE Diagram POST after Acme"),
+                "{mode}: text after post-image paste"
+            );
+
+            // --- Finding 2C: Non-collapsed paste covering the inline image -> image MUST be replaced! ---
+            let cover_paste = cdp.eval_json(
+                r#"(() => {
+                  const p = document.querySelector('.editor-surface .doc-root p');
+                  const img = p.querySelector('[data-inline-kind="image"]');
+                  p.focus();
+                  const idx = Array.prototype.indexOf.call(p.childNodes, img);
+                  const sel = document.getSelection();
+                  const r = document.createRange();
+                  r.setStart(p, idx);
+                  r.setEnd(p, idx + 1);
+                  sel.removeAllRanges();
+                  sel.addRange(r);
+                  const dt = new DataTransfer();
+                  dt.setData('text/plain', 'REPLACED');
+                  p.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+                  return {
+                    imgCount: p.querySelectorAll('[data-inline-kind="image"]').length,
+                    refCount: p.querySelectorAll('[data-inline-kind="reference"]').length,
+                    text: p.textContent,
+                  };
+                })()"#,
+            )?;
+            assert_eq!(
+                cover_paste["imgCount"],
+                json!(0),
+                "{mode}: non-collapsed selection covering image must replace it: {cover_paste}"
+            );
+            assert_eq!(cover_paste["refCount"], json!(1), "{mode}");
+            assert_eq!(
+                cover_paste["text"],
+                json!("Before PRE REPLACED POST after Acme"),
+                "{mode}: text after replacing image"
+            );
+
+            // --- Finding 3: Insert code_block, bullet_list, task_list; edit them; verify zero stale inlines / duplicate IDs ---
+            cdp.eval_json("document.querySelector('button.ins-code').click()")?;
+            wait_until(
+                cdp,
+                "document.querySelector('.editor-surface .doc-root pre code') !== null",
+                &format!("{mode}: code_block not inserted"),
+            )?;
+            cdp.eval_json(
+                r#"(() => {
+                  const code = document.querySelector('.editor-surface .doc-root pre code');
+                  code.focus();
+                  code.textContent = 'fn updated_rust() {}';
+                  code.dispatchEvent(new Event('input', { bubbles: true }));
+                  return true;
+                })()"#,
+            )?;
+            cdp.eval_json("document.querySelector('button.ins-bullet').click()")?;
+            wait_until(
+                cdp,
+                "document.querySelector('.editor-surface .doc-root ul:not([aria-label]) li span') !== null",
+                &format!("{mode}: bullet_list not inserted"),
+            )?;
+            cdp.eval_json(
+                r#"(() => {
+                  const sp = document.querySelector('.editor-surface .doc-root ul:not([aria-label]) li span');
+                  sp.focus();
+                  sp.textContent = 'updated_bullet_item';
+                  sp.dispatchEvent(new Event('input', { bubbles: true }));
+                  return true;
+                })()"#,
+            )?;
+            cdp.eval_json("document.querySelector('button.ins-task').click()")?;
+            wait_until(
+                cdp,
+                "document.querySelector('.editor-surface .doc-root ul[aria-label=\"Tasks\"] li span') !== null",
+                &format!("{mode}: task_list not inserted"),
+            )?;
+            cdp.eval_json(
+                r#"(() => {
+                  const sp = document.querySelector('.editor-surface .doc-root ul[aria-label="Tasks"] li span');
+                  sp.focus();
+                  sp.textContent = 'updated_task_item';
+                  sp.dispatchEvent(new Event('input', { bubbles: true }));
+                  return true;
+                })()"#,
+            )?;
+            wait_until(
+                cdp,
+                "(document.querySelector('pre.doc-summary')?.textContent || '').includes(':task_list|inlines=|items=')",
+                &format!(
+                    "{mode}: doc-summary did not reflect structured blocks with empty inlines"
+                ),
+            )?;
+            let summary = cdp
+                .eval_json("document.querySelector('pre.doc-summary').textContent")?
+                .as_str()
+                .unwrap()
+                .to_owned();
+            // Verify zero inlines on code_block / bullet_list / task_list and zero duplicate IDs!
+            let mut all_ids = Vec::new();
+            for part in summary.split(';').filter(|s| !s.is_empty()) {
+                let segs: Vec<&str> = part.split('|').collect();
+                let (bid, bkind) = segs[0].split_once(':').unwrap();
+                all_ids.push(bid.to_owned());
+                let inl = segs[1].strip_prefix("inlines=").unwrap();
+                let itm = segs[2].strip_prefix("items=").unwrap();
+                if matches!(bkind, "code_block" | "bullet_list" | "task_list") {
+                    assert!(
+                        inl.is_empty(),
+                        "{mode}: structured block {bid} ({bkind}) must have empty inlines, got `{inl}`"
+                    );
+                }
+                for id in inl
+                    .split(',')
+                    .chain(itm.split(','))
+                    .filter(|s| !s.is_empty())
+                {
+                    assert!(
+                        !all_ids.contains(&id.to_owned()),
+                        "{mode}: duplicate node ID `{id}` in summary `{summary}`"
+                    );
+                    all_ids.push(id.to_owned());
+                }
+            }
+
+            if mode == "wasm" {
+                // --- Finding 3 + Finding 4 via real ConfinedWasm doc_markdown_v1.wasm ---
+                cdp.eval_json("document.querySelector('button.norm-export').click()")?;
+                wait_until(
+                    cdp,
+                    "(document.querySelector('pre.exported-refs')?.textContent || '').includes('updated_task_item') && (document.querySelector('pre.exported-no-refs')?.textContent || '').includes('updated_task_item')",
+                    "doc_markdown_v1.wasm normalize + export did not complete",
+                )?;
+                let exported_refs = cdp
+                    .eval_json("document.querySelector('pre.exported-refs').textContent")?
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                let exported_no_refs = cdp
+                    .eval_json("document.querySelector('pre.exported-no-refs').textContent")?
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+
+                // Finding 3: edited code_block, bullet_list, task_list survive normalize + export!
+                assert!(
+                    exported_refs.contains("```rust\nfn updated_rust() {}\n```"),
+                    "code_block edit reverted or lost:\n{exported_refs}"
+                );
+                assert!(
+                    exported_refs.contains("- updated_bullet_item"),
+                    "bullet_list edit reverted or lost:\n{exported_refs}"
+                );
+                assert!(
+                    exported_refs.contains("- [ ] updated_task_item"),
+                    "task_list edit reverted or lost:\n{exported_refs}"
+                );
+                assert!(
+                    !exported_refs.contains("initial_code")
+                        && !exported_refs.contains("initial_bullet")
+                        && !exported_refs.contains("initial_task"),
+                    "stale initial text leaked after normalize/export:\n{exported_refs}"
+                );
+
+                // Finding 4: references: true preserves `[[customer-42|Acme]]`, references: false strips to `Acme`!
+                assert!(
+                    exported_refs.contains("[[customer-42|Acme]]"),
+                    "export with references: true lost reference syntax:\n{exported_refs}"
+                );
+                assert!(
+                    exported_no_refs.contains("Acme")
+                        && !exported_no_refs.contains("[[customer-42|Acme]]"),
+                    "export with references: false did not strip reference syntax:\n{exported_no_refs}"
+                );
+            }
+        }
+        assert_zero_js_and_zero_errors(cdp)?;
+        Ok(())
+    });
+
+    let _ = fs::remove_dir_all(&wasm_dir);
 }

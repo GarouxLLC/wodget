@@ -38,17 +38,17 @@ pub use ir_encode::{
     encode_checked, encode_program, encode_wir,
 };
 pub use manifest::{
-    ACTOR_CAP_DOC_ENGINE, ACTOR_CAP_HYDRATE, ACTOR_CAP_ISOLATED_BIND, ACTOR_CAP_NEEDS_WIR,
-    ACTOR_CAP_SSR_HTML, ActorGrantEntry, ActorIsolationMode, ActorModuleRef, ArtifactDigest,
-    CapabilityBindingEntry, CapabilityManifest, DEFAULT_MAX_RELAY_PASSES, DerivedBroker,
+    ACTOR_CAP_HYDRATE, ACTOR_CAP_ISOLATED_BIND, ACTOR_CAP_NEEDS_WIR, ACTOR_CAP_SSR_HTML,
+    ActorGrantEntry, ActorIsolationMode, ActorModuleRef, ArtifactDigest, CapabilityBindingEntry,
+    CapabilityManifest, DEFAULT_MAX_RELAY_PASSES, DOM_VOCAB_ABI_VERSION, DerivedBroker,
     FlowContractManifest, HostOpConfig, LayoutManifestNode, MANIFEST_SCHEMA_VERSION,
     NeutralResponseCompletion, NeutralResponseRule, NeutralStreamLimits, QueryParamSpec,
     RELAY_KIND_INVALIDATION, RELAY_KIND_STORE, RUNTIME_ABI_VERSION, RUNTIME_CATALOG_SCHEMA_VERSION,
     RelayFlowEdge, RelayInvalidationEdge, RelayManifest, RelayStoreReadGrant, RelayStoreWriteGrant,
     RouteRule, RuntimeCatalog, RuntimeCatalogEntry, RuntimeRefs, SurfaceManifestEntry,
-    WasmManifest, WireBodyPlan, WireFieldRule, WireGrant, WireParamMapping, WirePlan,
-    WireRequestPlan, WireResponseRule, actor_needs_doc_engine, compute_required_capabilities,
-    derive_broker, derive_broker_with_neutral, derive_relay_manifest, render_layout_html,
+    WFRM_ABI_VERSION, WasmManifest, WireBodyPlan, WireFieldRule, WireGrant, WireParamMapping,
+    WirePlan, WireRequestPlan, WireResponseRule, compute_required_capabilities, derive_broker,
+    derive_broker_with_neutral, derive_relay_manifest, render_layout_html,
 };
 
 use crate::{

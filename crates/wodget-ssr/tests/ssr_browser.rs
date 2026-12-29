@@ -296,13 +296,7 @@ fn build_wasm_artifact(crate_rel: &str, artifact_name: &str, extra_args: &[&str]
     }
 
     let root = repo_root();
-    let is_actor_core =
-        crate_rel == "crates/actor-wasm-runtime" && extra_args.contains(&"--no-default-features");
-    let prebuilt_name = if is_actor_core {
-        "actor_wasm_runtime_core.wasm"
-    } else {
-        artifact_name
-    };
+    let prebuilt_name = artifact_name;
     let wasm_target = if crate_rel.contains("gateway-capability-wasm") {
         "wasm32-unknown-unknown"
     } else {
@@ -358,19 +352,12 @@ fn stage_wasm_runtime_dir() -> PathBuf {
     STAGED
         .get_or_init(|| {
             let dir = unique_temp_dir("validated-rt");
-            let actor_full =
+            let actor =
                 build_wasm_artifact("crates/actor-wasm-runtime", "actor_wasm_runtime.wasm", &[]);
-            let actor_core = build_wasm_artifact(
-                "crates/actor-wasm-runtime",
-                "actor_wasm_runtime.wasm",
-                &["--no-default-features"],
-            );
             let broker =
                 build_wasm_artifact("crates/fetch-broker-wasm", "fetch_broker_wasm.wasm", &[]);
-            fs::write(dir.join("actor_wasm_runtime.wasm"), &actor_full)
+            fs::write(dir.join("actor_wasm_runtime.wasm"), &actor)
                 .expect("stage actor_wasm_runtime.wasm");
-            fs::write(dir.join("actor_wasm_runtime_core.wasm"), &actor_core)
-                .expect("stage actor_wasm_runtime_core.wasm");
             fs::write(dir.join("fetch_broker_wasm.wasm"), &broker)
                 .expect("stage fetch_broker_wasm.wasm");
             dir
@@ -791,12 +778,6 @@ fn spawn_tampered_mismatch_server(
                         assert_ne!(tampered, html, "tamper replacement must apply");
                         ("200 OK", "text/html; charset=utf-8", tampered.into_bytes())
                     } else if path == "/dom-shell.mjs" {
-                        let start = Instant::now();
-                        while !release_dom_shell.load(Ordering::SeqCst)
-                            && start.elapsed() < Duration::from_secs(5)
-                        {
-                            thread::sleep(Duration::from_millis(15));
-                        }
                         (
                             "200 OK",
                             "text/javascript; charset=utf-8",
@@ -834,6 +815,14 @@ fn spawn_tampered_mismatch_server(
                     } else if let Some(name) = path.strip_prefix('/')
                         && let Some(bytes) = bundle.wasm_files.get(name)
                     {
+                        if name == "actor_wasm_runtime.wasm" {
+                            let start = Instant::now();
+                            while !release_dom_shell.load(Ordering::SeqCst)
+                                && start.elapsed() < Duration::from_secs(5)
+                            {
+                                thread::sleep(Duration::from_millis(15));
+                            }
+                        }
                         ("200 OK", "application/wasm", bytes.clone())
                     } else {
                         ("404 Not Found", "text/plain", b"Not found".to_vec())
@@ -871,7 +860,7 @@ fn real_chromium_ssr_streaming_hydration_zero_double_fetch_and_fallback() {
         Profile::Uix1,
         &WasmEmitOptions {
             enable_ssr: true,
-            actor_wasm_url: "./actor_wasm_runtime_core.wasm".to_owned(),
+            actor_wasm_url: "./actor_wasm_runtime.wasm".to_owned(),
             broker_wasm_url: "./fetch_broker_wasm.wasm".to_owned(),
             per_actor_isolation: false,
             ..WasmEmitOptions::default()
@@ -1251,11 +1240,8 @@ fn measure_navigation(
 #[ignore = "local benchmark requiring real Chromium and wasm32-unknown-unknown toolchain"]
 fn benchmark_ssr_streaming_vs_csr_and_classic() {
     let root = repo_root();
-    let actor_core_wasm = build_wasm_artifact(
-        "crates/actor-wasm-runtime",
-        "actor_wasm_runtime.wasm",
-        &["--no-default-features"],
-    );
+    let actor_core_wasm =
+        build_wasm_artifact("crates/actor-wasm-runtime", "actor_wasm_runtime.wasm", &[]);
     let broker_wasm =
         build_wasm_artifact("crates/fetch-broker-wasm", "fetch_broker_wasm.wasm", &[]);
 
@@ -1307,13 +1293,13 @@ fn benchmark_ssr_streaming_vs_csr_and_classic() {
             .sum();
 
         let csr_opts = WasmEmitOptions {
-            actor_wasm_url: "./actor_wasm_runtime_core.wasm".to_owned(),
+            actor_wasm_url: "./actor_wasm_runtime.wasm".to_owned(),
             broker_wasm_url: "./fetch_broker_wasm.wasm".to_owned(),
             enable_ssr: false,
             per_actor_isolation: false,
             ..WasmEmitOptions::default()
         };
-        let csr = wodget::wasm::emit_with_options(&checked, Some(&policy), &csr_opts).unwrap();
+        let mut csr = wodget::wasm::emit_with_options(&checked, Some(&policy), &csr_opts).unwrap();
         let csr_app_bytes = csr.app_wir.as_deref().map_or(0, <[u8]>::len)
             + csr.app_css.len()
             + csr.dom_shell_mjs.len()
@@ -1321,7 +1307,7 @@ fn benchmark_ssr_streaming_vs_csr_and_classic() {
             + csr.manifest_json.len();
 
         let ssr_opts = WasmEmitOptions {
-            actor_wasm_url: "./actor_wasm_runtime_core.wasm".to_owned(),
+            actor_wasm_url: "./actor_wasm_runtime.wasm".to_owned(),
             broker_wasm_url: "./fetch_broker_wasm.wasm".to_owned(),
             enable_ssr: true,
             per_actor_isolation: false,
@@ -1362,6 +1348,7 @@ fn benchmark_ssr_streaming_vs_csr_and_classic() {
             }
             ui_controls_classic_files = Some(c_map);
 
+            attach_validated_wasm_runtimes(&mut csr);
             let mut w_map = std::collections::BTreeMap::new();
             w_map.insert(
                 "/index.html".to_owned(),
@@ -1399,7 +1386,7 @@ fn benchmark_ssr_streaming_vs_csr_and_classic() {
                 ),
             );
             w_map.insert(
-                "/actor_wasm_runtime_core.wasm".to_owned(),
+                "/actor_wasm_runtime.wasm".to_owned(),
                 ("application/wasm".to_owned(), actor_core_wasm.clone()),
             );
             w_map.insert(
@@ -1413,7 +1400,7 @@ fn benchmark_ssr_streaming_vs_csr_and_classic() {
         }
     }
     println!(
-        "Shared cacheable WASM runtimes: actor_wasm_runtime_core.wasm = {} B, fetch_broker_wasm.wasm = {} B (total {} B)",
+        "Shared cacheable WASM runtimes: actor_wasm_runtime.wasm = {} B, fetch_broker_wasm.wasm = {} B (total {} B)",
         actor_core_wasm.len(),
         broker_wasm.len(),
         actor_core_wasm.len() + broker_wasm.len()
@@ -1424,12 +1411,12 @@ fn benchmark_ssr_streaming_vs_csr_and_classic() {
     let st_prog = wodget::parser::parse(E2E_APP_SOURCE).unwrap();
     let st_checked = wodget::check::check_profile(&st_prog, &st_policy, Profile::Legacy).unwrap();
     let st_classic = wodget::web::emit(&st_checked);
-    let st_csr = compile_wasm(
+    let mut st_csr = compile_wasm(
         E2E_APP_SOURCE,
         &st_policy,
         Profile::Legacy,
         &WasmEmitOptions {
-            actor_wasm_url: "./actor_wasm_runtime_core.wasm".to_owned(),
+            actor_wasm_url: "./actor_wasm_runtime.wasm".to_owned(),
             broker_wasm_url: "./fetch_broker_wasm.wasm".to_owned(),
             enable_ssr: false,
             per_actor_isolation: false,
@@ -1437,12 +1424,13 @@ fn benchmark_ssr_streaming_vs_csr_and_classic() {
         },
     )
     .unwrap();
+    attach_validated_wasm_runtimes(&mut st_csr);
     let mut st_ssr = compile_wasm(
         E2E_APP_SOURCE,
         &st_policy,
         Profile::Legacy,
         &WasmEmitOptions {
-            actor_wasm_url: "./actor_wasm_runtime_core.wasm".to_owned(),
+            actor_wasm_url: "./actor_wasm_runtime.wasm".to_owned(),
             broker_wasm_url: "./fetch_broker_wasm.wasm".to_owned(),
             enable_ssr: true,
             per_actor_isolation: false,
@@ -1503,7 +1491,7 @@ fn benchmark_ssr_streaming_vs_csr_and_classic() {
         ),
     );
     st_csr_files.insert(
-        "/actor_wasm_runtime_core.wasm".to_owned(),
+        "/actor_wasm_runtime.wasm".to_owned(),
         ("application/wasm".to_owned(), actor_core_wasm.clone()),
     );
     st_csr_files.insert(
@@ -1816,7 +1804,7 @@ fn real_chromium_ssr_preserves_input_across_swap_skips_untouched_select_and_repl
         Profile::Uix1,
         &WasmEmitOptions {
             enable_ssr: true,
-            actor_wasm_url: "./actor_wasm_runtime_core.wasm".to_owned(),
+            actor_wasm_url: "./actor_wasm_runtime.wasm".to_owned(),
             broker_wasm_url: "./fetch_broker_wasm.wasm".to_owned(),
             per_actor_isolation: false,
             ..WasmEmitOptions::default()
@@ -1883,7 +1871,7 @@ app "Untouched Select Hydration" {
         Profile::Uix1,
         &WasmEmitOptions {
             enable_ssr: true,
-            actor_wasm_url: "./actor_wasm_runtime_core.wasm".to_owned(),
+            actor_wasm_url: "./actor_wasm_runtime.wasm".to_owned(),
             broker_wasm_url: "./fetch_broker_wasm.wasm".to_owned(),
             per_actor_isolation: false,
             ..WasmEmitOptions::default()
@@ -1967,7 +1955,7 @@ app "Concurrent Out-Of-Order Replay" {
         Profile::Uix1,
         &WasmEmitOptions {
             enable_ssr: true,
-            actor_wasm_url: "./actor_wasm_runtime_core.wasm".to_owned(),
+            actor_wasm_url: "./actor_wasm_runtime.wasm".to_owned(),
             broker_wasm_url: "./fetch_broker_wasm.wasm".to_owned(),
             per_actor_isolation: false,
             ..WasmEmitOptions::default()
@@ -2308,7 +2296,7 @@ app "Hardening Swap Controls" {
         Profile::Uix1,
         &WasmEmitOptions {
             enable_ssr: true,
-            actor_wasm_url: "./actor_wasm_runtime_core.wasm".to_owned(),
+            actor_wasm_url: "./actor_wasm_runtime.wasm".to_owned(),
             broker_wasm_url: "./fetch_broker_wasm.wasm".to_owned(),
             per_actor_isolation: false,
             ..WasmEmitOptions::default()
@@ -2381,7 +2369,7 @@ app "Hardening Range and Table" {
         Profile::Uix1,
         &WasmEmitOptions {
             enable_ssr: true,
-            actor_wasm_url: "./actor_wasm_runtime_core.wasm".to_owned(),
+            actor_wasm_url: "./actor_wasm_runtime.wasm".to_owned(),
             broker_wasm_url: "./fetch_broker_wasm.wasm".to_owned(),
             per_actor_isolation: false,
             ..WasmEmitOptions::default()
@@ -2692,7 +2680,7 @@ fn real_chromium_ssr_delayed_swap_script_and_keyed_each_radio_group() {
         Profile::Uix1,
         &WasmEmitOptions {
             enable_ssr: true,
-            actor_wasm_url: "./actor_wasm_runtime_core.wasm".to_owned(),
+            actor_wasm_url: "./actor_wasm_runtime.wasm".to_owned(),
             broker_wasm_url: "./fetch_broker_wasm.wasm".to_owned(),
             per_actor_isolation: false,
             ..WasmEmitOptions::default()
@@ -2786,7 +2774,7 @@ app "Keyed Each Radio Exclusion" {
         Profile::Uix1,
         &WasmEmitOptions {
             enable_ssr: true,
-            actor_wasm_url: "./actor_wasm_runtime_core.wasm".to_owned(),
+            actor_wasm_url: "./actor_wasm_runtime.wasm".to_owned(),
             broker_wasm_url: "./fetch_broker_wasm.wasm".to_owned(),
             per_actor_isolation: false,
             ..WasmEmitOptions::default()
@@ -3046,7 +3034,7 @@ app "QueryGatedFallback" {
         Profile::Uix1,
         &WasmEmitOptions {
             enable_ssr: true,
-            actor_wasm_url: "./actor_wasm_runtime_core.wasm".to_owned(),
+            actor_wasm_url: "./actor_wasm_runtime.wasm".to_owned(),
             broker_wasm_url: "./fetch_broker_wasm.wasm".to_owned(),
             per_actor_isolation: false,
             ..WasmEmitOptions::default()
@@ -3251,7 +3239,7 @@ app "Fallback Per-Control Recovery" {
         Profile::Uix1,
         &WasmEmitOptions {
             enable_ssr: true,
-            actor_wasm_url: "./actor_wasm_runtime_core.wasm".to_owned(),
+            actor_wasm_url: "./actor_wasm_runtime.wasm".to_owned(),
             broker_wasm_url: "./fetch_broker_wasm.wasm".to_owned(),
             per_actor_isolation: false,
             ..WasmEmitOptions::default()
@@ -4101,7 +4089,7 @@ app "Neutral SSR E2E" {
 
     let rt_dir = unique_temp_dir("neutral-rt");
     fs::create_dir_all(&rt_dir).unwrap();
-    fs::write(rt_dir.join("actor_wasm_runtime_core.wasm"), &actor_wasm).unwrap();
+    fs::write(rt_dir.join("actor_wasm_runtime.wasm"), &actor_wasm).unwrap();
     fs::write(rt_dir.join("fetch_broker_wasm.wasm"), &broker_wasm).unwrap();
 
     let mut wasm_bundle = compile_wasm_neutral(
@@ -4114,7 +4102,7 @@ app "Neutral SSR E2E" {
             enable_ssr: true,
             neutral_plans: checked_plans,
             runtime_dir: Some(rt_dir.clone()),
-            actor_wasm_url: "./actor_wasm_runtime_core.wasm".to_owned(),
+            actor_wasm_url: "./actor_wasm_runtime.wasm".to_owned(),
             broker_wasm_url: "./fetch_broker_wasm.wasm".to_owned(),
             per_actor_isolation: false,
             ..WasmEmitOptions::default()
@@ -5350,7 +5338,7 @@ app "Orders & Inventory {revision_tag}" {{
             enable_ssr: true,
             value_profile: Some(ValueProfile::Complete),
             neutral_plans: checked_plans,
-            actor_wasm_url: "./actor_wasm_runtime_core.wasm".to_owned(),
+            actor_wasm_url: "./actor_wasm_runtime.wasm".to_owned(),
             broker_wasm_url: "./fetch_broker_wasm.wasm".to_owned(),
             per_actor_isolation: false,
             ..WasmEmitOptions::default()
@@ -6204,10 +6192,10 @@ try {
                         st.slow_query_gate.release();
                     }
 
-                    // Assertion 5: hold `actor_wasm_runtime_core.wasm` behind gate until CDP verifies
+                    // Assertion 5: hold `actor_wasm_runtime.wasm` behind gate until CDP verifies
                     // streamed query results are ALREADY visible in the DOM before WASM finishes!
                     if is_deploy_a
-                        && rel == "actor_wasm_runtime_core.wasm"
+                        && rel == "actor_wasm_runtime.wasm"
                         && st.wasm_hold.load(Ordering::SeqCst)
                     {
                         let (lock, cv) = &st.wasm_cv;
@@ -6438,7 +6426,7 @@ try {
             "streamed Orders & Inventory query results did not render progressively before WASM download",
         )?;
 
-        // Assertion 5 check: app MUST NOT be hydrated yet because `actor_wasm_runtime_core.wasm` is still held!
+        // Assertion 5 check: app MUST NOT be hydrated yet because `actor_wasm_runtime.wasm` is still held!
         assert!(
             state.wasm_hold.load(Ordering::SeqCst),
             "WASM download gate must still be held when streamed DOM is already visible"
@@ -7238,7 +7226,7 @@ app "Orders 4-Query Benchmark" {
         Profile::Uix1,
         &WasmEmitOptions {
             enable_ssr: false,
-            actor_wasm_url: "./actor_wasm_runtime_core.wasm".to_owned(),
+            actor_wasm_url: "./actor_wasm_runtime.wasm".to_owned(),
             broker_wasm_url: "./fetch_broker_wasm.wasm".to_owned(),
             per_actor_isolation: false,
             ..WasmEmitOptions::default()
@@ -7254,7 +7242,7 @@ app "Orders 4-Query Benchmark" {
         Profile::Uix1,
         &WasmEmitOptions {
             enable_ssr: true,
-            actor_wasm_url: "./actor_wasm_runtime_core.wasm".to_owned(),
+            actor_wasm_url: "./actor_wasm_runtime.wasm".to_owned(),
             broker_wasm_url: "./fetch_broker_wasm.wasm".to_owned(),
             per_actor_isolation: false,
             ..WasmEmitOptions::default()
@@ -7431,7 +7419,7 @@ app "Orders 4-Query Benchmark" {
                     return;
                 }
 
-                if path == "/actor_wasm_runtime_core.wasm" {
+                if path == "/actor_wasm_runtime.wasm" {
                     thread::sleep(Duration::from_millis(WASM_DOWNLOAD_DELAY_MS));
                 }
                 let lookup = if path == "/" { "/index.html" } else { path };
@@ -7533,7 +7521,7 @@ app "Orders 4-Query Benchmark" {
                     return;
                 }
 
-                if path == "/actor_wasm_runtime_core.wasm" {
+                if path == "/actor_wasm_runtime.wasm" {
                     thread::sleep(Duration::from_millis(WASM_DOWNLOAD_DELAY_MS));
                 }
                 let bundle = prep.bundle();
@@ -8879,72 +8867,114 @@ app "Finding4TwoWriters" {
                     const snapBtn = () => root.querySelector('.snap-btn');
                     const draftIn = () => root.querySelector('.draft-in');
 
-                    // 1. Finding 3 COUNT OVERFLOW (257 reentrant clicks inside confirmReplay -> fail closed, 0 dispatches!)
-                    let countOverflowErr = null;
-                    try {
-                        await mod.mount(root, {
-                            config: './manifest.json',
-                            confirmReplay: () => {
-                                const btn = snapBtn();
-                                for (let i = 0; i < 257; i++) btn.click();
-                                return true;
-                            },
-                        });
-                    } catch (e) {
-                        countOverflowErr = { code: e && e.code || null, msg: String(e && e.message || e) };
-                    }
-                    const clicksAfterCountOverflow = root.querySelector('.out-clicks')?.textContent;
-
-                    // 2. Finding 3 BYTE OVERFLOW (>65,536 bytes input inside confirmReplay -> fail closed, 0 dispatches!)
-                    let byteOverflowErr = null;
-                    try {
-                        await mod.mount(root, {
-                            config: './manifest.json',
-                            confirmReplay: () => {
-                                const inp = draftIn();
-                                inp.value = 'X'.repeat(70000);
-                                inp.dispatchEvent(new Event('input', { bubbles: true }));
-                                snapBtn().click();
-                                return true;
-                            },
-                        });
-                    } catch (e) {
-                        byteOverflowErr = { code: e && e.code || null, msg: String(e && e.message || e) };
-                    }
-                    const clicksAfterByteOverflow = root.querySelector('.out-clicks')?.textContent;
-                    draftIn().value = '';
-
-                    // 3. Finding 3 EXACT BOUND (256 clicks) + CAUSAL INTERLEAVED EDITS & CLICKS!
-                    // Reset root dataset hydrated if any, mount cleanly with causal mixed edit/click sequence inside confirmReplay:
-                    const handle = await mod.mount(root, {
+                    // 1. Pre-confirm clicks inside confirmReplay MUST be discarded (Finding 3: listeners staged until Live!)
+                    let preConfirmClicksCount = null;
+                    const hDiscard = await mod.mount(root, {
                         config: './manifest.json',
                         confirmReplay: () => {
-                            const inp = draftIn();
                             const btn = snapBtn();
-                            inp.value = 'first';
-                            inp.dispatchEvent(new Event('input', { bubbles: true }));
-                            btn.click();
-                            inp.value = 'second';
-                            inp.dispatchEvent(new Event('input', { bubbles: true }));
-                            btn.click();
-                            // Plus 252 more clicks = 256 total queued entries (exact MAX_PENDING_STRICT_EVENTS bound!)
-                            for (let i = 0; i < 252; i++) btn.click();
+                            for (let i = 0; i < 10; i++) btn.click();
+                            preConfirmClicksCount = root.querySelector('.out-clicks')?.textContent;
                             return true;
                         },
                     });
                     await new Promise((r) => setTimeout(r, 40));
-                    const exactClicks = root.querySelector('.out-clicks')?.textContent;
-                    const exactLog = root.querySelector('.out-log')?.textContent || '';
+                    const clicksAfterDiscardMount = root.querySelector('.out-clicks')?.textContent;
+                    snapBtn().click();
+                    await new Promise((r) => setTimeout(r, 40));
+                    const clicksAfterSingleLiveClick = root.querySelector('.out-clicks')?.textContent;
+                    hDiscard.unmount();
+
+                    return {
+                        preConfirmClicksCount,
+                        clicksAfterDiscardMount,
+                        clicksAfterSingleLiveClick,
+                    };
+                })()"#,
+            )?;
+
+            // Reload fresh page so stream-swap.mjs preHydrateJournal is active for byte-overflow test
+            cdp.call(
+                "Page.navigate",
+                json!({ "url": format!("http://127.0.0.1:{port}/") }),
+            )?;
+            wait_until(
+                &mut cdp,
+                "document.readyState === 'complete' && Boolean(document.querySelector('#app .draft-in'))",
+                &format!("{mode}: reload for byte overflow"),
+            )?;
+            let overflow_out = cdp.eval_promise(
+                r#"(async () => {
+                    const mod = await import('/dom-shell.mjs');
+                    const root2 = document.getElementById('app');
+                    const draftIn2 = () => root2.querySelector('.draft-in');
+
+                    // 2. Pre-hydration journal BYTE OVERFLOW (>65,536 bytes edit before mount -> fail closed, 0 dispatches!)
+                    let byteOverflowErr = null;
+                    {
+                        const inp = draftIn2();
+                        inp.value = 'X'.repeat(70000);
+                        inp.dispatchEvent(new Event('input', { bubbles: true }));
+                        try {
+                            await mod.mount(root2, {
+                                config: './manifest.json',
+                                confirmReplay: () => true,
+                            });
+                        } catch (e) {
+                            byteOverflowErr = { code: e && e.code || null, msg: String(e && e.message || e) };
+                        }
+                    }
+                    const clicksAfterByteOverflow = root2.querySelector('.out-clicks')?.textContent;
+                    return { byteOverflowErr, clicksAfterByteOverflow };
+                })()"#,
+            )?;
+
+            // Reload fresh page for pre-hydration journal edit preservation + pre-confirm click discard test
+            cdp.call(
+                "Page.navigate",
+                json!({ "url": format!("http://127.0.0.1:{port}/") }),
+            )?;
+            wait_until(
+                &mut cdp,
+                "document.readyState === 'complete' && Boolean(document.querySelector('#app .draft-in'))",
+                &format!("{mode}: reload for preserved edit"),
+            )?;
+            let edit_out = cdp.eval_promise(
+                r#"(async () => {
+                    const mod = await import('/dom-shell.mjs');
+                    const root2 = document.getElementById('app');
+                    const snapBtn2 = () => root2.querySelector('.snap-btn');
+                    const draftIn2 = () => root2.querySelector('.draft-in');
+
+                    // 3. Pre-hydration form edit IS preserved via preHydrateJournal while pre-confirm clicks are discarded!
+                    {
+                        const inp = draftIn2();
+                        inp.value = 'preserved-edit';
+                        inp.dispatchEvent(new Event('input', { bubbles: true }));
+                    }
+                    const handle = await mod.mount(root2, {
+                        config: './manifest.json',
+                        confirmReplay: () => {
+                            // Pre-confirm click MUST be discarded (not queued/replayed after Live)
+                            snapBtn2().click();
+                            return true;
+                        },
+                    });
+                    await new Promise((r) => setTimeout(r, 40));
+                    const clicksRightAfterConfirm = root2.querySelector('.out-clicks')?.textContent;
+                    const draftRightAfterConfirm = root2.querySelector('.out-draft')?.textContent;
+                    snapBtn2().click();
+                    await new Promise((r) => setTimeout(r, 40));
+                    const exactClicks = root2.querySelector('.out-clicks')?.textContent;
+                    const exactLog = root2.querySelector('.out-log')?.textContent || '';
                     const exactStats = handle.getStats();
                     handle.unmount();
 
                     return {
-                        countOverflowErr,
-                        clicksAfterCountOverflow,
-                        byteOverflowErr,
-                        clicksAfterByteOverflow,
+                        clicksRightAfterConfirm,
+                        draftRightAfterConfirm,
                         exactClicks,
-                        exactLogPrefix: exactLog.slice(0, 20),
+                        exactLogPrefix: exactLog,
                         exactStats,
                     };
                 })()"#,
@@ -9035,36 +9065,51 @@ app "Finding4TwoWriters" {
             let _ = TcpStream::connect(("127.0.0.1", port));
 
             assert_eq!(
-                out["countOverflowErr"]["code"],
-                json!("STRICT_HYDRATION_QUEUE_OVERFLOW"),
-                "{mode}: 257 queued events must fail closed: {out}"
-            );
-            assert_eq!(
-                out["clicksAfterCountOverflow"],
+                out["preConfirmClicksCount"],
                 json!("0"),
-                "{mode}: count overflow must perform zero partial dispatch: {out}"
+                "{mode}: pre-confirm clicks must not execute: {out}"
             );
             assert_eq!(
-                out["byteOverflowErr"]["code"],
-                json!("STRICT_HYDRATION_QUEUE_OVERFLOW"),
-                "{mode}: >65536 bytes must fail closed: {out}"
-            );
-            assert_eq!(
-                out["clicksAfterByteOverflow"],
+                out["clicksAfterDiscardMount"],
                 json!("0"),
-                "{mode}: byte overflow must perform zero partial dispatch: {out}"
+                "{mode}: pre-confirm clicks must be discarded (not replayed after Live): {out}"
             );
             assert_eq!(
-                out["exactClicks"],
-                json!("254"),
-                "{mode}: exact 256-entry queue (2 inputs + 254 clicks) must all replay in order: {out}"
+                out["clicksAfterSingleLiveClick"],
+                json!("1"),
+                "{mode}: exactly one click after Live must yield exact count 1: {out}"
             );
             assert_eq!(
-                out["exactLogPrefix"],
-                json!("|first|second|second"),
-                "{mode}: causal order MUST preserve click#1 seeing 'first' before input 'second': {out}"
+                overflow_out["byteOverflowErr"]["code"],
+                json!("STRICT_HYDRATION_QUEUE_OVERFLOW"),
+                "{mode}: >65536 bytes pre-hydration journal edit must fail closed: {overflow_out}"
             );
-            assert_eq!(out["exactStats"]["hydrated"], json!(true), "{mode}");
+            assert_eq!(
+                overflow_out["clicksAfterByteOverflow"],
+                json!("0"),
+                "{mode}: byte overflow must perform zero partial dispatch: {overflow_out}"
+            );
+            assert_eq!(
+                edit_out["clicksRightAfterConfirm"],
+                json!("0"),
+                "{mode}: pre-confirm click must be discarded while journal edit replays: {edit_out}"
+            );
+            assert_eq!(
+                edit_out["draftRightAfterConfirm"],
+                json!("preserved-edit"),
+                "{mode}: pre-hydration journal edit must replay after Live: {edit_out}"
+            );
+            assert_eq!(
+                edit_out["exactClicks"],
+                json!("1"),
+                "{mode}: single post-Live click must yield exact count 1: {edit_out}"
+            );
+            assert_eq!(
+                edit_out["exactLogPrefix"],
+                json!("|preserved-edit"),
+                "{mode}: post-Live click must see preserved pre-hydration form edit: {edit_out}"
+            );
+            assert_eq!(edit_out["exactStats"]["hydrated"], json!(true), "{mode}");
             assert_eq!(
                 api_hits.load(Ordering::SeqCst),
                 0,

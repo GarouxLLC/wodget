@@ -1172,7 +1172,12 @@ dependencies = [
  "serde_json",
  "sha2",
  "toml",
+ "wodget-dom-vocab",
 ]
+
+[[package]]
+name = "wodget-dom-vocab"
+version = "0.1.0"
 
 [[package]]
 name = "wodget-wasm"

@@ -176,6 +176,14 @@ impl Fixture {
         if path == "/demo-api/document_load" {
             return super::document_fixture::call(body);
         }
+        if path == "/demo-api/document" {
+            if let Ok(val) = serde_json::from_slice::<Value>(body)
+                && val.get("revision").is_some()
+            {
+                return super::document_fixture::interaction_document(body);
+            }
+            return super::document_fixture::call(body);
+        }
         if path == "/demo-api/review_version" {
             return super::document_fixture::review_version(body);
         }
@@ -294,6 +302,7 @@ impl Fixture {
         if matches!(
             path,
             "/demo-api/document_load"
+                | "/demo-api/document"
                 | "/demo-api/review_version"
                 | "/demo-api/person_choices"
                 | "/demo-api/person_labels"

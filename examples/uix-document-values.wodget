@@ -1,72 +1,38 @@
 app "Document value integration" {
   layout workspace;
-  type Format = enum {
-    values: ["markdown", "plain"];
-  };
-  type U32 = integer {
-    bits: 32;
-    signed: false;
-  };
-  type WarningCode = enum {
-    values: ["unsupported_syntax", "raw_html", "link_rejected", "image_rejected", "reference_invalid", "table_irregular", "depth_flattened"];
-  };
-  type ErrorCode = enum {
-    values: ["denied", "unsupported", "invalid_input", "stale_owner", "stale_handle", "limit_exceeded", "busy", "io_failure", "activation_required", "unknown_completion"];
-  };
-  type Retry = enum {
-    values: ["never", "explicit", "reconcile"];
-  };
-  type Message = text {
-    max_utf8_bytes: 512;
-  };
-  record LoadInput {
-    large: bool;
+  record DocMark { kind: text; href: text; }
+  record DocInline { id: text; kind: text; text: text; marks: list<DocMark>; key: text; alt: text; }
+  record DocListItem { id: text; text: text; checked: bool; }
+  record DocTableRow { header: bool; cells: list<text>; }
+  record DocBlock {
+    id: text;
+    kind: text;
+    level: number;
+    start: number;
+    language: text;
+    text: text;
+    inlines: list<DocInline>;
+    items: list<DocListItem>;
+    rows: list<DocTableRow>;
   }
-  record Loaded {
-    document: document;
-    source: doc_text;
-  }
-  record Problem {
-    code: ErrorCode;
-    retry: Retry;
-    message: Message;
-  }
-  record Warning {
-    code: WarningCode;
-    line: number;
-    column: number;
-  }
-  record ParseInput {
-    source: doc_text;
-    format: Format;
-  }
-  record Parsed {
-    document: document;
-    warnings: list<Warning>;
-    omitted_warnings: U32;
-  }
-  record ExportInput {
-    document: document;
-    format: Format;
-  }
-  record Exported {
-    text: doc_text;
-  }
-  union ParseReply {
-    Ok(Parsed);
-    Error(Problem);
-  }
-  union ExportReply {
-    Ok(Exported);
-    Error(Problem);
-  }
+  record DocHeading { node: text; level: number; text: text; }
+  record DocDocument { blocks: list<DocBlock>; outline: list<DocHeading>; }
+  record DocWarning { code: text; line: number; column: number; }
+  record LoadInput { large: bool; }
+  record Loaded { document: DocDocument; source: text; }
+  record ParseInput { source: text; format: text; references: bool; }
+  record ParseOutput { document: DocDocument; warnings: list<DocWarning>; omitted_warnings: number; }
+  record ExportInput { document: DocDocument; format: text; references: bool; }
+  record ExportOutput { text: text; }
+
   capability load query(LoadInput) -> Loaded;
-  capability parse query(ParseInput) -> ParseReply;
-  capability export_doc query(ExportInput) -> ExportReply;
+  capability parse query(ParseInput) -> ParseOutput;
+  capability export_doc query(ExportInput) -> ExportOutput;
+
   component Snapshot {
-    prop value: option<document>;
-    event chosen: document;
-    state retained: option<document> = null;
+    prop value: option<DocDocument>;
+    event chosen: DocDocument;
+    state retained: option<DocDocument> = null;
     action capture() {
       match (value) {
         Some(v) => {
@@ -91,141 +57,83 @@ app "Document value integration" {
       </div>
     }
   }
+
   actor main {
-    uses load,
-    parse,
-    export_doc;
-    state format: Format = "markdown";
+    uses load, parse, export_doc;
+    state format: text = "markdown";
     state large: bool = false;
     state loading: bool = true;
-    state source: option<doc_text> = null;
-    state current: option<document> = null;
-    state copied: option<document> = null;
-    state exported: option<doc_text> = null;
+    state source: option<text> = null;
+    state current: option<DocDocument> = null;
+    state copied: option<DocDocument> = null;
+    state exported: option<text> = null;
     state message: text = "Loading";
-    state show: bool = true;
+
     derive characters: number = match (source) {
       Some(v) => length(v);
       None => 0;
     };
-    derive same: bool = match (current) {
-      Some(v) => match (copied) {
-        Some(c) => v == c;
-        None => false;
-      };
-      None => false;
-    };
-    resource initial: Loaded = load(LoadInput {
-      large: large
-    }) when loading ready loaded;
-    action loaded(value: Loaded) {
-      set source = value.source;
-      set current = value.document;
+
+    resource initial: Loaded = load(LoadInput { large: large }) ready loaded;
+
+    action loaded(v: Loaded) {
+      set current = v.document;
+      set source = v.source;
+      set loading = false;
       set message = "Loaded";
     }
-    action load_large() {
-      set large = true;
+
+    action on_chosen(doc: DocDocument) {
+      set copied = doc;
+      set message = "Snapshot captured";
     }
-    action choose(value: document) {
-      set copied = value;
-      set message = "Copied";
-    }
-    action clear() {
-      set loading = false;
-      set current = null;
-      set copied = null;
-      set source = null;
-      set exported = null;
-    }
-    action remove_snapshot() {
-      set show = false;
-    }
-    action parse_source() {
-      match (source) {
-        Some(value) => {
-          await settled result = parse(ParseInput {
-            source: value,
-            format: format
-          });
-          match (result) {
-            Returned(reply) => {
-              match (reply) {
-                Ok(parsed) => {
-                  set current = parsed.document;
-                  set message = "Parsed";
-                }
-                Error(problem) => {
-                  set message = text(problem.message);
-                }
-              }
-            }
-            Failed(problem) => {
-              set message = "Parse failed";
-            }
-            Unknown(receipt) => {
-              set message = "Parse uncertain";
-            }
-            Cancelled => {
-              set message = "Parse cancelled";
-            }
-          }
+
+    action run_parse() {
+      await settled res = parse(ParseInput {
+        source: value_or(source, ""),
+        format: format,
+        references: true
+      });
+      match (res) {
+        Returned(out) => {
+          set current = out.document;
+          set message = "Parsed";
         }
-        None => {}
+        Failed(e) => {}
+        Unknown(e) => {}
+        Cancelled => {}
       }
     }
-    action export_source() {
+
+    action run_export() {
       match (current) {
-        Some(value) => {
-          await settled result = export_doc(ExportInput {
-            document: value,
-            format: format
-          });
-          match (result) {
-            Returned(reply) => {
-              match (reply) {
-                Ok(exported_value) => {
-                  set exported = exported_value.text;
-                  set message = "Exported";
-                }
-                Error(problem) => {
-                  set message = text(problem.message);
-                }
-              }
+        Some(doc) => {
+          await settled res = export_doc(ExportInput { document: doc, format: format, references: true });
+          match (res) {
+            Returned(out) => {
+              set exported = out.text;
+              set message = "Exported";
             }
-            Failed(problem) => {
-              set message = "Export failed";
-            }
-            Unknown(receipt) => {
-              set message = "Export uncertain";
-            }
-            Cancelled => {
-              set message = "Export cancelled";
-            }
+            Failed(e) => {}
+            Unknown(e) => {}
+            Cancelled => {}
           }
         }
         None => {}
       }
     }
+
     view {
-      <section class="documents">
-        <h1>Document value integration</h1>
-        <p>This developer fixture exercises storage and typed bindings. The visual editor is a separate component.</p>
-        <label>Source storage<textarea class="source" bind:value={source}></textarea>
-        </label>
-        <p class="characters">{characters}</p>
-        <button class="parse" on:click={parse_source()}>Parse stored source</button>
-        <button class="export" on:click={export_source()}>Export snapshot</button>
-        <button class="large" on:click={load_large()}>Load large fixture</button>
-        <button class="clear" on:click={clear()}>Clear actor values</button>
-        <button class="remove" on:click={remove_snapshot()}>Remove snapshot component</button>
-        {#if show}
-          <Snapshot value={current} on:chosen={choose(event)}></Snapshot>
+      <main>
+        <p class="status">{message}</p>
+        <p class="chars">{characters}</p>
+        <Snapshot value={current} on:chosen={on_chosen(event)}></Snapshot>
+        <button on:click={run_parse()}>Parse</button>
+        <button on:click={run_export()}>Export</button>
+        {#if has_value(exported)}
+          <pre>{value_or(exported, "")}</pre>
         {/if}
-        <p class="same">{same}</p>
-        <p class="message">{message}</p>
-        <label>Exported storage<textarea class="exported" readonly="true" bind:value={exported}></textarea>
-        </label>
-      </section>
+      </main>
     }
   }
 }

@@ -7,6 +7,7 @@ pub mod binding;
 pub mod build;
 pub mod codec;
 pub mod contract;
+pub mod doc_markdown;
 mod fetch_effects;
 pub mod fetch_profile;
 pub mod files;

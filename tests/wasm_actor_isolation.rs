@@ -48,7 +48,7 @@ fn dom_shell_actor_isolation_parses_and_minifies_across_feature_matrix() {
             has_hydration: true,
             has_history: true,
             has_clipboard_print: true,
-            has_documents: true,
+            has_document_editor: true,
             ..dom_shell::DomShellFeatures::default()
         },
     ];
@@ -305,8 +305,8 @@ fn actor_host_ops_fails_closed_without_permissive_legacy_fallback() {
         "syncHostView must derive authoritative actor index from expectedActorIdx when supplied"
     );
     assert!(
-        sync_hv.contains("const opAllowed = actorAllowedHostOps(authActorIdx).includes(op);"),
-        "syncHostView must gate strictly on actorAllowedHostOps(authActorIdx)"
+        sync_hv.contains("const opAllowed = brokerAdmitHostOp(authActorIdx, op);"),
+        "syncHostView must gate strictly on brokerAdmitHostOp(authActorIdx, op)"
     );
 
     let run_effect = slice_between(
@@ -315,8 +315,8 @@ fn actor_host_ops_fails_closed_without_permissive_legacy_fallback() {
         "function runAmbient()",
     );
     assert!(
-        run_effect.contains("const hostOpAllowed = actorAllowedHostOps(ef.actor).includes(ef.op);"),
-        "runEffect must gate strictly on actorAllowedHostOps(ef.actor)"
+        run_effect.contains("const hostOpAllowed = brokerAdmitHostOp(ef.actor, ef.op);"),
+        "runEffect must gate strictly on brokerAdmitHostOp(ef.actor, ef.op)"
     );
 
     let sync_ext = slice_between(
@@ -326,10 +326,10 @@ fn actor_host_ops_fails_closed_without_permissive_legacy_fallback() {
     );
     assert_eq!(
         sync_ext
-            .matches("const opAllowed = actorOps.includes(op);")
+            .matches("const opAllowed = brokerAdmitHostOp(")
             .count(),
         2,
-        "syncExternalLink must fail closed on both click and sync paths"
+        "syncExternalLink must fail closed via brokerAdmitHostOp on both click and sync paths"
     );
 
     let sync_route = slice_between(
@@ -338,13 +338,12 @@ fn actor_host_ops_fails_closed_without_permissive_legacy_fallback() {
         "let activePendingDomSync = null;",
     );
     assert!(
-        sync_route
-            .contains("const opAllowed = actorAllowedHostOps(nodeActorIdx(el)).includes(clickOp);"),
-        "syncRouteHref click handler must fail closed via actorAllowedHostOps"
+        sync_route.contains("const opAllowed = brokerAdmitHostOp(nodeActorIdx(el), clickOp);"),
+        "syncRouteHref click handler must fail closed via brokerAdmitHostOp"
     );
     assert!(
-        sync_route.contains("const opAllowed = actorAllowedHostOps(actorIdx).includes(op);"),
-        "syncRouteHref sync path must fail closed via actorAllowedHostOps"
+        sync_route.contains("const opAllowed = brokerAdmitHostOp(actorIdx, op);"),
+        "syncRouteHref sync path must fail closed via brokerAdmitHostOp"
     );
 
     let hydrate_fn = slice_between(
@@ -353,9 +352,8 @@ fn actor_host_ops_fails_closed_without_permissive_legacy_fallback() {
         "function mountCsrFallback(",
     );
     assert!(
-        hydrate_fn
-            .contains("const replayHostOpAllowed = actorAllowedHostOps(ef.actor).includes(ef.op);"),
-        "hydration replay history_watch registration must fail closed via actorAllowedHostOps"
+        hydrate_fn.contains("const replayHostOpAllowed = brokerAdmitHostOp(ef.actor, ef.op);"),
+        "hydration replay history_watch registration must fail closed via brokerAdmitHostOp"
     );
 }
 
@@ -365,7 +363,7 @@ fn wfrm_patcher_enforces_per_actor_node_ownership() {
 
     let apply_frame = slice_between(
         &shell,
-        "function applyFrame(bytes, triggerEvent = null, deferEffects = false, expectedActorIdx = null)",
+        "function applyFrame(bytes, triggerEvent = null, deferEffects = false, expectedActorIdx = null, isHydrateFrame = false)",
         "function buildCanonicalFetchRequest(",
     );
 
@@ -575,29 +573,20 @@ fn wfrm_patcher_enforces_per_actor_node_ownership() {
 }
 
 #[test]
-fn document_editor_calls_pass_actor_idx_and_deactivate_on_stale_owner() {
+fn document_editor_is_isolated_behind_sync_host_with_zero_actor_doc_call() {
     let shell = dom_shell::emit_all_unminified();
 
-    // Every single callDocEngine({...}) invocation in the emitted shell must supply actor_idx.
-    let mut call_sites = 0usize;
-    let mut rest = shell.as_str();
-    while let Some(idx) = rest.find("callDocEngine({") {
-        call_sites += 1;
-        let after = &rest[idx + "callDocEngine({".len()..];
-        let close = after
-            .find("});")
-            .or_else(|| after.find("})"))
-            .expect("closing brace for callDocEngine");
-        let payload = &after[..close];
-        assert!(
-            payload.contains("actor_idx:"),
-            "callDocEngine call #{call_sites} omits mandatory actor_idx: {payload}"
-        );
-        rest = &after[close..];
-    }
     assert!(
-        call_sites >= 12,
-        "expected at least 12 callDocEngine call sites across reader/editor/host ops, found {call_sites}"
+        !shell.contains("callDocEngine"),
+        "dom-shell.mjs must not contain callDocEngine after Pre-Stage 6 decoupling"
+    );
+    assert!(
+        !shell.contains("actor_doc_call"),
+        "dom-shell.mjs must not contain actor_doc_call after Pre-Stage 6 decoupling"
+    );
+    assert!(
+        !shell.contains("CAP_DOC_ENGINE"),
+        "dom-shell.mjs must not contain CAP_DOC_ENGINE after Pre-Stage 6 decoupling"
     );
 
     let editor_block = slice_between(
@@ -605,16 +594,12 @@ fn document_editor_calls_pass_actor_idx_and_deactivate_on_stale_owner() {
         "if (adapter === 'document_editor') {",
         "return { update() {}, dispose() {} };",
     );
-    assert!(editor_block.contains("const ownerActor = nodeActorIdx(el);"));
-    assert!(editor_block.contains("const deactivateEditor = () => {"));
-    assert!(editor_block.contains("res.error === 'stale_owner'"));
-    assert!(editor_block.contains("if (!live || !owned || ownerActor < 0 || !editable) return;"));
-    assert!(editor_block.contains("if (!live || !owned || ownerActor < 0 || composition) return;"));
-    assert!(editor_block.contains("const shouldDisposeEngine = live && owned && ownerActor >= 0;"));
-    assert!(editor_block.contains("if (shouldDisposeEngine) {"));
-    assert!(
-        editor_block.contains("op: 'editor_dispose', actor_idx: ownerActor, editor_id: editorId")
-    );
+    assert!(editor_block.contains("const events = new AbortController();"));
+    assert!(editor_block.contains("tag: 'Changed'"));
+    assert!(editor_block.contains("tag: 'SelectionChanged'"));
+    assert!(editor_block.contains("tag: 'CommandApplied'"));
+    assert!(editor_block.contains("events.abort();"));
+    assert!(editor_block.contains("el.replaceChildren();"));
 }
 
 #[test]
@@ -805,7 +790,7 @@ fn slot_root_ops_and_set_attr_enforce_stage1_actor_isolation_guards() {
     let shell = dom_shell::emit_all_unminified();
     let apply_frame = slice_between(
         &shell,
-        "function applyFrame(bytes, triggerEvent = null, deferEffects = false, expectedActorIdx = null)",
+        "function applyFrame(bytes, triggerEvent = null, deferEffects = false, expectedActorIdx = null, isHydrateFrame = false)",
         "function buildCanonicalFetchRequest(",
     );
 

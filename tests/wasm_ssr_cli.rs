@@ -1036,11 +1036,7 @@ fn cli_compile_wasm_runtime_dir_rejects_malformed_wasm_without_touching_live_bun
     let prior_wir = fs::read(out.join("actor-0.wir")).unwrap();
 
     // Provide malformed (header-only) WASM binaries in --runtime-dir.
-    fs::write(
-        bad_rt.join("actor_wasm_runtime_core.wasm"),
-        b"\0asm\x01\0\0\0",
-    )
-    .unwrap();
+    fs::write(bad_rt.join("actor_wasm_runtime.wasm"), b"\0asm\x01\0\0\0").unwrap();
     fs::write(bad_rt.join("fetch_broker_wasm.wasm"), b"\0asm\x01\0\0\0").unwrap();
 
     let bad_res = Command::new(env!("CARGO_BIN_EXE_wodget"))

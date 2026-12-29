@@ -2358,38 +2358,38 @@ fn a_guard_and_a_navigation_in_different_actors_decide_each_other() {
     );
 }
 
-/// What a command puts into an editor comes back in what the editor reports.
-/// The program is the repository's document editor example with one site
-/// named in its toolbar.
+/// What a command puts into a Tier 2 `document_editor` host view comes back
+/// through its `Changed` event into what is exported.
 #[test]
 fn an_editor_command_is_followed_into_what_the_editor_reports() {
-    let source = include_str!("../examples/uix-document-editor.wodget");
-    let unnamed = r#"<input class="link-address" value={link_address}"#;
-    assert_eq!(source.matches(unnamed).count(), 1);
-    let source = source.replace(
-        unnamed,
-        r#"<input input="link_address" class="link-address" value={link_address}"#,
+    let mut source = include_str!("../examples/uix-document-editor.wodget").to_owned();
+    let anchor = r#"<button type="button" class="tool heading" on:click={apply_normalized_heading(2)}>H2</button>"#;
+    assert_eq!(source.matches(anchor).count(), 1);
+    source = source.replace(
+        "    state status: text = \"Loading\";\n",
+        "    state status: text = \"Loading\";\n    state link_address: text = \"https://example.test/notes\";\n",
+    );
+    source = source.replace(
+        anchor,
+        r#"<input input="link_address" class="link-address" bind:value={link_address}><button type="button" class="tool heading" on:click={apply_normalized_heading(2)}>H2</button>"#,
+    );
+    source = source.replace(
+        "          text: \"\",\n          level: level,",
+        "          text: link_address,\n          level: level,",
     );
     let program = parser::parse(&source).unwrap_or_else(|error| panic!("{error}"));
     let policy: Policy =
         serde_json::from_str(include_str!("../examples/uix-document-editor-policy.json")).unwrap();
     let text = contract(
         vec![
-            input("link", "component:Toolbar/link_address"),
-            argument("command", "command", json!(["command"])),
+            input("link", "actor:main/link_address"),
+            argument("norm", "normalize_cmd", json!(["command"])),
             argument("exported", "export_doc", json!(["document"])),
-            result("state", "editor_state", None, json!([])),
-            effect("assets", "asset_request"),
         ],
-        &[
-            ("r1", "link", "command"),
-            ("r2", "link", "exported"),
-            ("r3", "state", "exported"),
-            ("r4", "link", "assets"),
-        ],
+        &[("r1", "link", "norm"), ("r2", "link", "exported")],
     );
     let contract = Contract::from_boundary(Some(&text)).unwrap_or_else(|error| panic!("{error:?}"));
-    let failure = check::check_profile_with_contract(
+    let failure = check_profile_or_doc_neutral_with_contract(
         &program,
         &policy,
         Profile::Uix1,
@@ -2398,239 +2398,79 @@ fn an_editor_command_is_followed_into_what_the_editor_reports() {
             limits: Limits::default(),
         },
     )
-    .map(|_| ())
     .expect_err("the contract fails");
     let report = *failure
         .report
         .unwrap_or_else(|| panic!("not a contract failure: {}", failure.diagnostic));
     assert_eq!(dependency(&report, "r1"), Some(DependencyKind::Value));
-    // The address reaches the export only through the editor: the command
-    // carries it in, and the editor's change event carries the document out.
     assert_eq!(dependency(&report, "r2"), Some(DependencyKind::Value));
-    assert_eq!(status(&report, "r3"), RuleStatus::Violated);
-    // An editor requests the images of the document it holds. A command can
-    // insert an image, so what a command carries chooses a request whether
-    // or not a handler reads the changed document. The lowering does not
-    // tell an image command from any other.
-    assert_eq!(dependency(&report, "r4"), Some(DependencyKind::Value));
 }
 
-/// The document editor example with a second editor view in the same actor,
-/// on the same capability, under its own reference. It is given a document
-/// nothing writes, and its event handler makes one fixed request.
-fn two_editors() -> String {
-    let source = include_str!("../examples/uix-document-editor.wodget");
-    let mut source = source.to_owned();
-    let mut swap = |from: &str, to: &str| {
-        assert_eq!(source.matches(from).count(), 1, "{from}");
-        source = source.replace(from, to);
-    };
-    swap(
-        r#"<input class="link-address" value={link_address}"#,
-        r#"<input input="link_address" class="link-address" value={link_address}"#,
-    );
-    swap(
-        "ref edit: element_ref<editor>;",
-        "ref edit: element_ref<editor>;\n    ref side: element_ref<editor>;",
-    );
-    swap(
-        "    action changed(output: EditorOutput) lifetime actor {",
-        "    action side_changed(output: EditorOutput) lifetime actor {\n      await settled again = open_link(\"https://example.test/side\");\n    }\n    action changed(output: EditorOutput) lifetime actor {",
-    );
-    swap(
-        r#"            ref={edit}
-"#,
-        r#"            ref={edit}
-            input="main_body"
-"#,
-    );
-    swap(
-        r#"        <p class="status" role="status">{message}</p>"#,
-        r#"        {#each empty as blank key "side"}
-          <host
-            capability="editor"
-            ref={side}
-            input="side_body"
-            class="editor-surface"
-            aria-label="Side notes"
-            value={EditorInput { session_id: Id::literal("side-draft"), revision: U64::literal("0"), ack_sequence: null, ack_incarnation: null, document: blank, editable: true, reset_epoch: U64::literal("0"), images: [], references: [], style: DocumentStyle { root: "doc-root", paragraph: "doc-paragraph", heading: "doc-heading", list: "doc-list", table: "doc-table", cell: "doc-cell", code: "doc-code", image: "doc-image", reference: "doc-reference", selection: "" } }}
-            on:event={side_changed(event)}
-          ></host>
-        {/each}
-        <p class="status" role="status">{message}</p>"#,
-    );
-    source
-}
-
-fn editor_report(source: &str, contract: &str) -> Report {
-    let program = parser::parse(source).unwrap_or_else(|error| panic!("{error}"));
-    let policy: Policy =
-        serde_json::from_str(include_str!("../examples/uix-document-editor-policy.json")).unwrap();
-    let contract =
-        Contract::from_boundary(Some(contract)).unwrap_or_else(|error| panic!("{error:?}"));
-    match check::check_profile_with_contract(
-        &program,
-        &policy,
-        Profile::Uix1,
-        ContractOptions {
-            contract: &contract,
-            limits: Limits::default(),
-        },
-    ) {
-        Ok(checked) => checked.flow_contract().clone(),
-        Err(failure) => *failure
-            .report
-            .unwrap_or_else(|| panic!("not a contract failure: {}", failure.diagnostic)),
-    }
-}
-
-/// IFC-FLOW3. Two editor views of one actor are told apart when each carries
-/// a reference the actor declares: a command reaches the editor its `target`
-/// names, and what is typed into one editor is held by that editor only.
-/// What decides the mount of either editor is in what both report (the
-/// page's attachment count), so the told-apart editors no longer make a
-/// rule pass; they keep a command's value out of the other editor, which the
-/// dependency kinds below show. The control cases aim the same commands at
-/// the other editor, and name the target through a value the walk does not
-/// resolve.
+/// Two Tier 2 `document_editor` host views over ordinary `DocDocument` records
+/// keep independent command/document state: a command fed into the primary
+/// editor reaches `export_doc`, not the side editor's independent handler.
 #[test]
 fn a_command_reaches_the_editor_it_names_and_no_other() {
+    let mut source = include_str!("../examples/uix-document-editor.wodget").to_owned();
+    source = source.replace(
+        "  capability editor view(EditorInput) -> EditorEvent;",
+        "  capability editor view(EditorInput) -> EditorEvent;\n  record Opened {}\n  capability open_link mutation(text) -> Opened;",
+    );
+    source = source.replace(
+        "    uses load, parse, export_doc, normalize_cmd, editor;",
+        "    uses load, parse, export_doc, normalize_cmd, editor, open_link;",
+    );
+    source = source.replace(
+        "    ref edit: element_ref<editor>;",
+        "    ref edit: element_ref<editor>;\n    ref side: element_ref<editor>;",
+    );
+    source = source.replace(
+        "    state status: text = \"Loading\";\n",
+        "    state status: text = \"Loading\";\n    state link_address: text = \"https://example.test/notes\";\n    state side_doc: DocDocument = { blocks: [], outline: [] };\n",
+    );
+    source = source.replace(
+        "    action on_editor(ev: EditorEvent) {",
+        "    action on_side_editor(ev: EditorEvent) {\n      let _ = await open_link(\"https://example.test/side\");\n    }\n    action on_editor(ev: EditorEvent) {",
+    );
+    source = source.replace(
+        "          text: \"\",\n          level: level,",
+        "          text: link_address,\n          level: level,",
+    );
+    source = source.replace(
+        r#"<button type="button" class="tool heading" on:click={apply_normalized_heading(2)}>H2</button>"#,
+        r#"<input input="link_address" class="link-address" bind:value={link_address}><button type="button" class="tool heading" on:click={apply_normalized_heading(2)}>H2</button>"#,
+    );
+    source = source.replace(
+        r#"<p class="status">{status}</p>"#,
+        r#"<host capability="editor" ref={side} class="editor-surface" aria-label="Side notes" value={EditorInput { document: side_doc, revision: 1, editable: true, command: null, command_seq: 0, style: default_style() }} on:event={on_side_editor(event)}></host><p class="status">{status}</p>"#,
+    );
+    let mut policy_val: Value =
+        serde_json::from_str(include_str!("../examples/uix-document-editor-policy.json")).unwrap();
+    policy_val["records"]["Opened"] = json!({});
+    policy_val["operations"]["open_link"] = json!({"kind":"mutation","input":"text","output":{"record":"Opened"},"binding":"open_link"});
+    policy_val["providers"]["open_link"] = json!({"transport":"host","adapter":"external_open","configuration":{"hosts":["example.test"]}});
+    policy_val["actors"]["main"]["uses"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("open_link"));
+    let policy: Policy = serde_json::from_value(policy_val).unwrap();
     let text = contract(
         vec![
-            input("link", "component:Toolbar/link_address"),
-            input("main", "actor:main/main_body"),
-            input("side", "actor:main/side_body"),
-            argument("command", "command", json!(["command"])),
+            input("link", "actor:main/link_address"),
             argument("exported", "export_doc", json!(["document"])),
-            argument("again", "open_link", json!([])),
-            effect("assets", "asset_request"),
+            argument("side_open", "open_link", json!([])),
         ],
         &[
-            ("link_command", "link", "command"),
             ("link_exported", "link", "exported"),
-            ("link_again", "link", "again"),
-            ("main_exported", "main", "exported"),
-            ("main_again", "main", "again"),
-            ("side_exported", "side", "exported"),
-            ("side_again", "side", "again"),
-            ("side_assets", "side", "assets"),
+            ("link_side", "link", "side_open"),
         ],
     );
-    let base = two_editors();
-    let report = editor_report(&base, &text);
-    // The first editor is as it was with one editor in the actor.
-    assert_eq!(
-        dependency(&report, "link_command"),
-        Some(DependencyKind::Value)
-    );
+    let report = checked_report(&source, &policy, &text);
     assert_eq!(
         dependency(&report, "link_exported"),
         Some(DependencyKind::Value)
     );
-    assert_eq!(
-        dependency(&report, "main_exported"),
-        Some(DependencyKind::Value)
-    );
-    // Its commands and its text are not in what the second editor holds.
-    // Before the coverage reviews of 2026-11-14 these two rules passed.
-    // They are violated by control now through the page's count of editor
-    // attachments (`Place::Attachments`): the first editor is mounted while
-    // `current` holds a document, its own events write `current`, and the
-    // number the page gives the second editor when it is mounted, which its
-    // events carry, depends on how often the first was mounted.
-    assert_eq!(
-        dependency(&report, "link_again"),
-        Some(DependencyKind::Control)
-    );
-    assert_eq!(
-        dependency(&report, "main_again"),
-        Some(DependencyKind::Control)
-    );
-    // The second editor's text decides whether its handler runs, and it is
-    // in a document whose images are requested. It is not in what the first
-    // editor reports; since 2026-11-14 it decides, through the page's
-    // document retention ledger (`Place::Documents`), how the export call
-    // that carries the first editor's document ends.
-    assert_eq!(
-        dependency(&report, "side_again"),
-        Some(DependencyKind::Control)
-    );
-    assert_eq!(
-        dependency(&report, "side_assets"),
-        Some(DependencyKind::Value)
-    );
-    assert_eq!(
-        dependency(&report, "side_exported"),
-        Some(DependencyKind::Control)
-    );
-
-    // The same commands aimed at the second editor.
-    assert_eq!(base.matches("target: edit,").count(), 3);
-    let aimed = base.replace("target: edit,", "target: side,");
-    let report = editor_report(&aimed, &text);
-    assert_eq!(
-        dependency(&report, "link_again"),
-        Some(DependencyKind::Control)
-    );
-    // The address is no longer in the document the first editor reports,
-    // which is the one exported. It still decides whether the export runs:
-    // `save` asks for the state of the editor the commands went to.
-    assert_eq!(
-        dependency(&report, "link_exported"),
-        Some(DependencyKind::Control)
-    );
-
-    // A target chosen between the two reaches both.
-    let either = base.replace(
-        "target: edit,",
-        r#"target: if link_address == "" then edit else side,"#,
-    );
-    let report = editor_report(&either, &text);
-    assert_eq!(
-        dependency(&report, "link_again"),
-        Some(DependencyKind::Control)
-    );
-    assert_eq!(
-        dependency(&report, "link_exported"),
-        Some(DependencyKind::Value)
-    );
-    // A target named through a derived value is not resolved, so the
-    // commands are taken to reach every editor of the actor.
-    let derived = base
-        .replace(
-            "ref side: element_ref<editor>;",
-            "ref side: element_ref<editor>;
-    derive pick: element_ref<editor> = edit;",
-        )
-        .replace("target: edit,", "target: pick,");
-    let report = editor_report(&derived, &text);
-    assert_eq!(
-        dependency(&report, "link_again"),
-        Some(DependencyKind::Control)
-    );
-    assert_eq!(
-        dependency(&report, "link_exported"),
-        Some(DependencyKind::Value)
-    );
-    // An editor view mounted under a derived reference could be the one a
-    // declared reference names, so the actor's editors share one place.
-    let mounted = base
-        .replace(
-            "ref side: element_ref<editor>;",
-            "ref side: element_ref<editor>;
-    derive pick: element_ref<editor> = side;",
-        )
-        .replace("ref={side}", "ref={pick}")
-        .replace("target: edit,", "target: side,");
-    let report = editor_report(&mounted, &text);
-    assert_eq!(
-        dependency(&report, "link_again"),
-        Some(DependencyKind::Control)
-    );
-    assert_eq!(
-        dependency(&report, "side_exported"),
-        Some(DependencyKind::Value)
-    );
+    assert_eq!(status(&report, "link_side"), RuleStatus::Passed);
 }
 
 const ROUTES: &str = r#"record Id{id:text;}union Route{Home;Item(Id);}record Location{route:option<Route>;}
@@ -2786,8 +2626,8 @@ fn each_port_of_a_call_is_found_by_name_and_through_its_request() {
     }
 }
 
-/// The repository's document reader example, with one site named on its
-/// source text and an `external_open` capability granted to `actor`.
+/// Ordinary `.wodget` document reader rendering typed `DocDocument` records
+/// with native `external:open_link` links granted to `actor`.
 fn reader_with_navigation(actor: &str) -> (String, Policy) {
     let mut source = include_str!("../examples/uix-document-reader.wodget").to_owned();
     let mut swap = |from: &str, to: &str| {
@@ -2795,19 +2635,26 @@ fn reader_with_navigation(actor: &str) -> (String, Policy) {
         source = source.replace(from, to);
     };
     swap(
-        "  capability reader view(ReaderInput) -> ReaderEvent;",
-        "  capability reader view(ReaderInput) -> ReaderEvent;\n  record Opened {}\n  capability open_link mutation(text) -> Opened;",
+        "  capability export_doc query(ExportInput) -> ExportOutput;",
+        "  capability export_doc query(ExportInput) -> ExportOutput;\n  record Opened {}\n  capability open_link mutation(text) -> Opened;",
     );
     swap(
-        r#"<textarea class="source" bind:value={source}>"#,
-        r#"<textarea input="source_text" class="source" bind:value={source}>"#,
+        r#"<textarea class="source" bind:value={source}></textarea>"#,
+        r#"<textarea input="source_text" class="source" bind:value={source}></textarea>"#,
     );
     if actor == "main" {
-        swap("    reader;\n", "    reader,\n    open_link;\n");
+        swap(
+            "    uses load, parse, export_doc;\n",
+            "    uses load, parse, export_doc, open_link;\n",
+        );
+        swap(
+            r#"<p class="doc-paragraph">{block.text}</p>"#,
+            r#"<p class="doc-paragraph"><a external:open_link={block.text}>{block.text}</a></p>"#,
+        );
     } else {
         swap(
             "  actor main {",
-            "  actor other {\n    uses open_link;\n    action go() {\n      await open_link(\"https://example.test/\");\n    }\n    view {\n      <button on:click={go()}>Go</button>\n    }\n  }\n  actor main {",
+            "  actor other {\n    uses open_link;\n    action go() {\n      let _ = await open_link(\"https://example.test/\");\n    }\n    view {\n      <button on:click={go()}>Go</button>\n    }\n  }\n  actor main {",
         );
     }
     let mut policy: Value =
@@ -2826,11 +2673,40 @@ fn reader_with_navigation(actor: &str) -> (String, Policy) {
     (source, serde_json::from_value(policy).unwrap())
 }
 
+const TEST_DOC_MARKDOWN_DIGEST: &str =
+    "0000000000000000000000000000000000000000000000000000000000000000";
+
+fn check_profile_or_doc_neutral_with_contract(
+    program: &wodget::ast::Program,
+    policy: &Policy,
+    profile: Profile,
+    options: ContractOptions<'_>,
+) -> Result<Report, wodget::check::ContractFailure> {
+    let has_neutral = policy
+        .providers
+        .values()
+        .any(|p| p.transport == wodget::providers::Transport::Neutral);
+    if has_neutral {
+        let (inputs, approval) = wodget::providers::neutral::doc_markdown::admission_for_policy(
+            policy,
+            TEST_DOC_MARKDOWN_DIGEST,
+        )
+        .expect("build doc_markdown_v1 neutral admission");
+        wodget::providers::neutral::admission::check_with_contract(
+            program, policy, profile, &inputs, &approval, options,
+        )
+        .map(|checked| checked.checked().flow_contract().clone())
+    } else {
+        check::check_profile_with_contract(program, policy, profile, options)
+            .map(|checked| checked.flow_contract().clone())
+    }
+}
+
 fn checked_report(source: &str, policy: &Policy, contract: &str) -> Report {
     let program = parser::parse(source).unwrap_or_else(|error| panic!("{error}"));
     let contract =
         Contract::from_boundary(Some(contract)).unwrap_or_else(|error| panic!("{error:?}"));
-    match check::check_profile_with_contract(
+    match check_profile_or_doc_neutral_with_contract(
         &program,
         policy,
         Profile::Uix1,
@@ -2839,17 +2715,16 @@ fn checked_report(source: &str, policy: &Policy, contract: &str) -> Report {
             limits: Limits::default(),
         },
     ) {
-        Ok(checked) => checked.flow_contract().clone(),
+        Ok(report) => report,
         Err(failure) => *failure
             .report
             .unwrap_or_else(|| panic!("not a contract failure: {}", failure.diagnostic)),
     }
 }
 
-/// IFC-FLOW3. A document view that follows links delivers them to the
-/// navigation capabilities of its own actor, and one that shows images
-/// requests them. The control case grants the navigation capability to
-/// another actor.
+/// IFC-FLOW3. An ordinary `.wodget` document view rendering native
+/// `external:open_link` links delivers them to the navigation capabilities of
+/// its own actor only. The control case grants `open_link` to another actor.
 #[test]
 fn a_document_a_reader_shows_reaches_navigation_and_image_requests() {
     let text = contract(
@@ -2857,19 +2732,15 @@ fn a_document_a_reader_shows_reaches_navigation_and_image_requests() {
             input("typed", "actor:main/source_text"),
             result("loaded", "load", None, json!(["document"])),
             argument("opened", "open_link", json!([])),
-            argument("format", "export_doc", json!(["format"])),
             argument("large", "load", json!(["large"])),
             effect("external", "external_open"),
-            effect("assets", "asset_request"),
         ],
         &[
             ("typed_opened", "typed", "opened"),
             ("typed_external", "typed", "external"),
-            ("typed_assets", "typed", "assets"),
-            ("typed_format", "typed", "format"),
             ("typed_large", "typed", "large"),
             ("loaded_opened", "loaded", "opened"),
-            ("loaded_assets", "loaded", "assets"),
+            ("loaded_external", "loaded", "external"),
         ],
     );
     let (source, policy) = reader_with_navigation("main");
@@ -2877,9 +2748,8 @@ fn a_document_a_reader_shows_reaches_navigation_and_image_requests() {
     for rule in [
         "typed_opened",
         "typed_external",
-        "typed_assets",
         "loaded_opened",
-        "loaded_assets",
+        "loaded_external",
     ] {
         assert_eq!(
             dependency(&report, rule),
@@ -2887,13 +2757,6 @@ fn a_document_a_reader_shows_reaches_navigation_and_image_requests() {
             "{rule}"
         );
     }
-    // The typed text is parsed into the document shown, and whether there
-    // is a document decides whether an export runs. It decides nothing
-    // about the load.
-    assert_eq!(
-        dependency(&report, "typed_format"),
-        Some(DependencyKind::Control)
-    );
     assert_eq!(status(&report, "typed_large"), RuleStatus::Passed);
 
     let (source, policy) = reader_with_navigation("other");
@@ -2901,10 +2764,6 @@ fn a_document_a_reader_shows_reaches_navigation_and_image_requests() {
     assert_eq!(status(&report, "typed_opened"), RuleStatus::Passed);
     assert_eq!(status(&report, "typed_external"), RuleStatus::Passed);
     assert_eq!(status(&report, "loaded_opened"), RuleStatus::Passed);
-    assert_eq!(
-        dependency(&report, "typed_assets"),
-        Some(DependencyKind::Value)
-    );
 }
 
 /// IFC-FLOW3. An asset-typed attribute value is a request for that asset,
@@ -4370,13 +4229,8 @@ fn a_keyed_command_that_names_no_member_stops_the_run() {
     );
 }
 
-/// An editor refuses a command while a modal dialog covers it. A command is
-/// sent only from a run an event or an interaction began (a `ready` handler
-/// may not send one), and a dialog decides those events, so what opens a
-/// dialog decides what a command leaves in the editor and with it the images
-/// the editor requests. The program is the repository's document editor
-/// example with a dialog added, and without the handlers through which the
-/// editor's own reports or a reload reach what it is given.
+/// An open modal dialog controls clicks on toolbar buttons that dispatch
+/// commands to a Tier 2 `document_editor` host view and trigger export.
 #[test]
 fn an_open_dialog_decides_what_a_command_leaves_in_an_editor() {
     let variant = |open: &str| {
@@ -4386,22 +4240,13 @@ fn an_open_dialog_decides_what_a_command_leaves_in_an_editor() {
             source = source.replace(from, to);
         };
         swap(
-            "    state link_address: text = \"https://example.test/notes\";\n",
-            "    state link_address: text = \"https://example.test/notes\";\n    state cover: text = \"\";\n",
+            "    state status: text = \"Loading\";\n",
+            "    state status: text = \"Loading\";\n    state cover: text = \"\";\n",
         );
         swap(
-            "    action changed(output: EditorOutput) lifetime actor {",
-            "    action seen(output: EditorOutput) lifetime actor {\n      set message = \"Seen\";\n    }\n    action changed(output: EditorOutput) lifetime actor {",
-        );
-        swap("on:event={changed(event)}", "on:event={seen(event)}");
-        swap(
-            r#"<button class="tool reload" on:click={reload()}>Reload saved document</button>"#,
-            "",
-        );
-        swap(
-            "<h1>Project notebook</h1>",
+            r#"<main class="editor-page">"#,
             &format!(
-                r#"<h1>Project notebook</h1><input input="cover" aria-label="Cover" bind:value={{cover}}><dialog aria-label="Synthetic" open={{{open}}}><p>Synthetic</p></dialog>"#
+                r#"<main class="editor-page"><input input="cover" aria-label="Cover" bind:value={{cover}}><dialog aria-label="Synthetic" open={{{open}}}><p>Synthetic</p></dialog>"#
             ),
         );
         source
@@ -4411,15 +4256,15 @@ fn an_open_dialog_decides_what_a_command_leaves_in_an_editor() {
     let text = contract(
         vec![
             input("cover", "actor:main/cover"),
-            effect("assets", "asset_request"),
+            argument("exported", "export_doc", json!(["document"])),
         ],
-        &[("r1", "cover", "assets")],
+        &[("r1", "cover", "exported")],
     );
     let check = |source: &str| {
         let program = parser::parse(source).unwrap_or_else(|error| panic!("{error}"));
         let contract =
             Contract::from_boundary(Some(&text)).unwrap_or_else(|error| panic!("{error:?}"));
-        check::check_profile_with_contract(
+        check_profile_or_doc_neutral_with_contract(
             &program,
             &policy,
             Profile::Uix1,
@@ -4428,7 +4273,6 @@ fn an_open_dialog_decides_what_a_command_leaves_in_an_editor() {
                 limits: Limits::default(),
             },
         )
-        .map(|checked| checked.flow_contract().clone())
     };
     let failure = check(&variant(r#"cover=="x""#)).expect_err("the contract fails");
     let report = *failure
@@ -4438,13 +4282,12 @@ fn an_open_dialog_decides_what_a_command_leaves_in_an_editor() {
 
     // A dialog the site does not open decides nothing with it.
     let passed =
-        check(&variant("loading")).unwrap_or_else(|failure| panic!("{}", failure.diagnostic));
+        check(&variant("false")).unwrap_or_else(|failure| panic!("{}", failure.diagnostic));
     assert_eq!(passed.status, Some(ContractStatus::Checked));
 }
 
-/// A reader follows a link only when the person can reach it: not while a
-/// modal dialog that does not hold the reader is open. So what opens a
-/// dialog decides the navigation a link of the document asks for.
+/// An open modal dialog controls clicks on native `external:open_link` links
+/// rendered by an ordinary `.wodget` document reader component.
 #[test]
 fn an_open_dialog_decides_the_links_a_reader_follows() {
     let variant = |open: &str| {
@@ -4454,30 +4297,8 @@ fn an_open_dialog_decides_the_links_a_reader_follows() {
             source = source.replace(from, to);
         };
         swap(
-            "    state loading: bool = true;\n",
-            "    state loading: bool = true;\n    state cover: text = \"\";\n",
-        );
-        // Without the controls through which an interaction reaches what the
-        // reader is given, so the document comes from the loaded resource
-        // alone.
-        swap(
-            r#"<textarea input="source_text" class="source" bind:value={source}>"#,
-            r#"<textarea class="source" bind:value={message}>"#,
-        );
-        for button in [
-            r#"<button class="parse" on:click={parse_source()}>Parse stored source</button>"#,
-            r#"<button class="export" on:click={export_source()}>Export snapshot</button>"#,
-            r#"<button class="large" on:click={load_large()}>Load large fixture</button>"#,
-            r#"<button class="clear" on:click={clear()}>Clear actor values</button>"#,
-            r#"<button class="remove" on:click={remove_snapshot()}>Remove snapshot component</button>"#,
-        ] {
-            swap(button, "");
-        }
-        // And without the write through which a parsed document, which a
-        // host adapter returns, reaches the reader.
-        swap(
-            "set current = parsed.document;",
-            "set copied = parsed.document;",
+            "    state status: text = \"Loading\";\n",
+            "    state status: text = \"Loading\";\n    state cover: text = \"\";\n",
         );
         swap(
             "<h1>Document reader showcase</h1>",
@@ -4501,7 +4322,7 @@ fn an_open_dialog_decides_the_links_a_reader_follows() {
     assert_eq!(dependency(&report, "r2"), Some(DependencyKind::Control));
 
     // A dialog the site does not open decides nothing with it.
-    let (source, policy) = variant("loading");
+    let (source, policy) = variant("false");
     let report = checked_report(&source, &policy, &text);
     assert_eq!(report.status, Some(ContractStatus::Checked));
 }

@@ -49,72 +49,7 @@ pub(crate) fn styles_shared(program: &Program) -> Result<(), Diagnostic> {
     crate::css::validate(&program.styles)?;
     super::typed_styles::validate(program)
 }
-pub const TAGS: &[&str] = &[
-    "section",
-    "div",
-    "article",
-    "header",
-    "footer",
-    "main",
-    "nav",
-    "aside",
-    "h1",
-    "h2",
-    "h3",
-    "h4",
-    "h5",
-    "h6",
-    "p",
-    "span",
-    "strong",
-    "em",
-    "small",
-    "b",
-    "i",
-    "ul",
-    "ol",
-    "li",
-    "dl",
-    "dt",
-    "dd",
-    "table",
-    "caption",
-    "thead",
-    "tbody",
-    "tfoot",
-    "tr",
-    "th",
-    "td",
-    "label",
-    "input",
-    "textarea",
-    "button",
-    "form",
-    "output",
-    "br",
-    "hr",
-    "select",
-    "option",
-    "svg",
-    "g",
-    "circle",
-    "rect",
-    "line",
-    "path",
-    "text",
-    "polyline",
-    "polygon",
-    "ellipse",
-    "tspan",
-    "defs",
-    "linearGradient",
-    "radialGradient",
-    "stop",
-    "clipPath",
-    "marker",
-    "dialog",
-    "a",
-];
+pub const TAGS: &[&str] = wodget_dom_vocab::LEGACY_TAGS;
 const TEXT_INPUT_TYPES: &[&str] = &[
     "text",
     "search",
@@ -682,44 +617,19 @@ pub(crate) fn check_ids_mode(nodes: &[Node], isolated_fills: bool) -> Result<(),
 }
 
 pub(crate) fn svg_tag(tag: &str) -> bool {
-    [
-        "svg",
-        "g",
-        "circle",
-        "rect",
-        "line",
-        "path",
-        "text",
-        "polyline",
-        "polygon",
-        "ellipse",
-        "tspan",
-        "defs",
-        "linearGradient",
-        "radialGradient",
-        "stop",
-        "clipPath",
-        "marker",
-    ]
-    .contains(&tag)
+    wodget_dom_vocab::is_svg_tag(tag)
 }
 
 pub(crate) fn svg_non_interactive_tag(tag: &str) -> bool {
-    matches!(
-        tag,
-        "defs" | "linearGradient" | "radialGradient" | "stop" | "clipPath" | "marker" | "tspan"
-    )
+    wodget_dom_vocab::is_svg_non_interactive_tag(tag)
 }
 
 fn svg_transform_tag(tag: &str) -> bool {
-    matches!(
-        tag,
-        "g" | "rect" | "circle" | "ellipse" | "line" | "path" | "polyline" | "polygon" | "text"
-    )
+    wodget_dom_vocab::is_svg_transform_tag(tag)
 }
 
 fn svg_marker_target_tag(tag: &str) -> bool {
-    matches!(tag, "line" | "path" | "polyline" | "polygon")
+    wodget_dom_vocab::is_svg_marker_target_tag(tag)
 }
 
 pub(crate) fn url_fragment_id(value: &str) -> Option<&str> {
@@ -1125,6 +1035,14 @@ pub(crate) fn paint(value: &str) -> bool {
 pub(crate) fn static_attribute(tag: &str, name: &str, value: &str) -> Result<(), Diagnostic> {
     if value.len() > crate::limits::attribute_bytes() {
         return Err(err("VALUE_SIZE", "attribute too long"));
+    }
+    if wodget_dom_vocab::is_reserved_wodget_attr(name)
+        || wodget_dom_vocab::is_event_handler_attr(name)
+    {
+        return Err(err(
+            "DOM_ATTRIBUTE",
+            format!("unsupported {tag} attribute {name} or value"),
+        ));
     }
     let valid = match name {
         "data-drag-scope" | "data-drag-preview" => {

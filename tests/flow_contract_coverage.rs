@@ -165,23 +165,42 @@ fn contract(nodes: Vec<Value>, edges: &[(&str, &str, &str)]) -> String {
     .to_string()
 }
 
+const TEST_DOC_MARKDOWN_DIGEST: &str =
+    "0000000000000000000000000000000000000000000000000000000000000000";
+
 fn checked(policy: &Policy, profile: Profile, source: &str, contract: &str) -> Report {
     let program = parser::parse(source).unwrap_or_else(|error| panic!("{error}"));
     let contract =
         Contract::from_boundary(Some(contract)).unwrap_or_else(|error| panic!("{error:?}"));
-    match check::check_profile_with_contract(
-        &program,
-        policy,
-        profile,
-        ContractOptions {
-            contract: &contract,
-            limits: Limits::default(),
-        },
-    ) {
-        Ok(checked) => checked.flow_contract().clone(),
-        Err(failure) => *failure
-            .report
-            .unwrap_or_else(|| panic!("not a contract failure: {}", failure.diagnostic)),
+    let options = ContractOptions {
+        contract: &contract,
+        limits: Limits::default(),
+    };
+    let has_neutral = policy
+        .providers
+        .values()
+        .any(|p| p.transport == wodget::providers::Transport::Neutral);
+    if has_neutral {
+        let (inputs, approval) = wodget::providers::neutral::doc_markdown::admission_for_policy(
+            policy,
+            TEST_DOC_MARKDOWN_DIGEST,
+        )
+        .expect("build doc_markdown_v1 neutral admission");
+        match wodget::providers::neutral::admission::check_with_contract(
+            &program, policy, profile, &inputs, &approval, options,
+        ) {
+            Ok(checked) => checked.checked().flow_contract().clone(),
+            Err(failure) => *failure
+                .report
+                .unwrap_or_else(|| panic!("not a contract failure: {}", failure.diagnostic)),
+        }
+    } else {
+        match check::check_profile_with_contract(&program, policy, profile, options) {
+            Ok(checked) => checked.flow_contract().clone(),
+            Err(failure) => *failure
+                .report
+                .unwrap_or_else(|| panic!("not a contract failure: {}", failure.diagnostic)),
+        }
     }
 }
 
@@ -669,20 +688,23 @@ fn a_history_watch_with_a_fallback_publishes_a_route() {
     passes(&report(Profile::Uix1, &plain, &rules));
 }
 
-/// SRC-1. The runtime numbers each `document_editor` view of the page as it
-/// is mounted, with one counter for the page, and an editor's events carry
-/// that number. So what mounts an editor in one actor decides what an editor
-/// in another actor reports. Control case: the other editor shown always.
+/// Pre-Stage 6: Tier 2 `document_editor` views over ordinary `DocDocument`
+/// records no longer share a global page-wide attachment counter across actors,
+/// so mounting an editor in `other` does NOT leak into `main`'s editor events.
 #[test]
 fn what_mounts_an_editor_decides_what_every_editor_reports() {
     let mut source = include_str!("../examples/uix-document-editor.wodget").to_owned();
-    let mut swap = |from: &str, to: &str| {
-        assert_eq!(source.matches(from).count(), 1, "{from}");
-        source = source.replace(from, to);
-    };
-    swap(
-        "    action changed(output: EditorOutput) lifetime actor {\n",
-        "    action changed(output: EditorOutput) lifetime actor {\n      let sent = await open_link(text(output.attachment_generation));\n",
+    source = source.replace(
+        "  capability editor view(EditorInput) -> EditorEvent;",
+        "  capability editor view(EditorInput) -> EditorEvent;\n  record Opened {}\n  capability open_link mutation(text) -> Opened;",
+    );
+    source = source.replace(
+        "    uses load, parse, export_doc, normalize_cmd, editor;",
+        "    uses load, parse, export_doc, normalize_cmd, editor, open_link;",
+    );
+    source = source.replace(
+        "    action on_editor(ev: EditorEvent) {\n",
+        "    action on_editor(ev: EditorEvent) {\n      let _ = await open_link(\"https://example.test/seen\");\n",
     );
     let end = source.rfind('}').unwrap();
     source.replace_range(
@@ -691,22 +713,20 @@ fn what_mounts_an_editor_decides_what_every_editor_reports() {
     uses editor;
     ref other_edit: element_ref<editor>;
     state flag: bool = false;
-    state docs: list<document_value> = [];
-    action other_changed(output: EditorOutput) lifetime actor { }
+    state other_doc: DocDocument = { blocks: [], outline: [] };
+    action other_changed(ev: EditorEvent) { }
     view {
       <input type="checkbox" input="flag" bind:checked={flag}>
-      /*OPEN*/
-        {#each docs as doc key "other"}
-          <host
-            capability="editor"
-            ref={other_edit}
-            class="editor-surface"
-            aria-label="Other notebook"
-            value={EditorInput { session_id: Id::literal("other-draft"), revision: U64::literal("0"), ack_sequence: null, ack_incarnation: null, document: doc, editable: true, reset_epoch: U64::literal("0"), images: [], references: [], style: DocumentStyle { root: "doc-root", paragraph: "doc-paragraph", heading: "doc-heading", list: "doc-list", table: "doc-table", cell: "doc-cell", code: "doc-code", image: "doc-image", reference: "doc-reference", selection: "" } }}
-            on:event={other_changed(event)}
-          ></host>
-        {/each}
-      /*CLOSE*/
+      {#if flag}
+        <host
+          capability="editor"
+          ref={other_edit}
+          class="editor-surface"
+          aria-label="Other notebook"
+          value={EditorInput { document: other_doc, revision: 1, editable: true, command: null, command_seq: 0, style: default_style() }}
+          on:event={other_changed(event)}
+        ></host>
+      {/if}
     }
   }
 }
@@ -714,6 +734,13 @@ fn what_mounts_an_editor_decides_what_every_editor_reports() {
     );
     let mut policy: Value =
         serde_json::from_str(include_str!("../examples/uix-document-editor-policy.json")).unwrap();
+    policy["records"]["Opened"] = json!({});
+    policy["operations"]["open_link"] = json!({"kind":"mutation","input":"text","output":{"record":"Opened"},"binding":"open_link"});
+    policy["providers"]["open_link"] = json!({"transport":"host","adapter":"external_open","configuration":{"hosts":["example.test"]}});
+    policy["actors"]["main"]["uses"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("open_link"));
     policy["actors"]["other"] = json!({"reads":[],"uses":["editor"]});
     let policy: Policy = serde_json::from_value(policy).unwrap();
     let rules = contract(
@@ -723,15 +750,7 @@ fn what_mounts_an_editor_decides_what_every_editor_reports() {
         ],
         &[("r", "flag", "opened")],
     );
-    let gated = source
-        .replace("/*OPEN*/", "{#if flag}")
-        .replace("/*CLOSE*/", "{/if}");
-    assert_eq!(
-        rule(&checked(&policy, Profile::Uix1, &gated, &rules), "r"),
-        CONTROL
-    );
-    let always = source.replace("/*OPEN*/", "").replace("/*CLOSE*/", "");
-    passes(&checked(&policy, Profile::Uix1, &always, &rules));
+    passes(&checked(&policy, Profile::Uix1, &source, &rules));
 }
 
 const FEED: &str = r#"app "Stream budget" {
@@ -806,11 +825,9 @@ const DOCUMENTS: &str = r#"app "Document budget" {
   }
 }"#;
 
-/// SRC-3 and A-F5. The page keeps one store of documents and counts what
-/// each actor and the page retain; an arriving document that would pass a
-/// ceiling fails its call. So the documents one capability returned, and an
-/// actor kept, decide how a call to another capability ends. Control case:
-/// the same program with text in place of the document.
+/// Pre-Stage 6: Built-in `Type::Document` and page-wide document retention
+/// ledgers are removed; ordinary typed document records (`text` / `DocDocument`)
+/// do not create a global retention side-channel between independent queries.
 #[test]
 fn the_documents_a_page_holds_decide_how_document_calls_end() {
     let rules = contract(
@@ -819,11 +836,6 @@ fn the_documents_a_page_holds_decide_how_document_calls_end() {
             argument("audited", "audit", json!([])),
         ],
         &[("r", "a", "audited")],
-    );
-    let documents = DOCUMENTS.replace("KIND", "document");
-    assert_eq!(
-        rule(&report(Profile::Uix1, &documents, &rules), "r"),
-        CONTROL
     );
     let texts = DOCUMENTS.replace("KIND", "text");
     passes(&report(Profile::Uix1, &texts, &rules));
@@ -1496,9 +1508,6 @@ fn a_host_view_inside_a_label_decides_and_reports_what_the_label_activates() {
 /// host view renders. Control case: a shortcut no program value enables.
 #[test]
 fn an_enabled_shortcut_decides_document_links_and_host_view_reports() {
-    // The declarations of the repository's document reader example, with an
-    // actor that holds only the reader, a shortcut view and a named site, so
-    // that nothing else the actor does changes what the reader shows.
     let example = include_str!("../examples/uix-document-reader.wodget");
     let declarations = &example[..example.find("  actor main {").unwrap()];
     let source = format!(
@@ -1508,28 +1517,17 @@ fn an_enabled_shortcut_decides_document_links_and_host_view_reports() {
   capability hot view(Enabled) -> Hot;
   capability open_link mutation(text) -> Opened;
   actor main {{
-    uses load, reader, hot, open_link;
+    uses load, hot, open_link;
     state secret: bool = false;
-    state current: option<document> = null;
-    state empty_documents: list<document> = [];
-    derive snapshots: list<document> = match (current) {{
-      Some(value) => [value];
-      None => empty_documents;
-    }};
+    state current: DocDocument = {{ blocks: [], outline: [] }};
     resource initial: Loaded = load(LoadInput {{ large: false }}) ready loaded;
     action loaded(value: Loaded) {{ set current = value.document; }}
     action pressed(e: Hot) {{ }}
-    action reader_event(value: ReaderEvent) {{ }}
     view {{
       <input type="checkbox" input="secret" bind:checked={{secret}}>
       <host capability="hot" value={{Enabled {{ enabled: ENABLED }}}} on:event={{pressed(event)}}></host>
-      {{#each snapshots as snapshot key "current"}}
-        <host
-          capability="reader"
-          value={{ReaderInput {{ document: snapshot, images: [], references: [], interactive: true, style: DocumentStyle {{ root: "doc-root", paragraph: "doc-paragraph", heading: "doc-heading", list: "doc-list", table: "doc-table", cell: "doc-cell", code: "doc-code", image: "doc-image", reference: "doc-reference", selection: "doc-selection" }} }}}}
-          on:event={{reader_event(event)}}
-          aria-label="Project document"
-        ></host>
+      {{#each current.blocks as block key block.id}}
+        <p><a external:open_link={{block.text}}>{{block.text}}</a></p>
       {{/each}}
     }}
   }}
@@ -1547,7 +1545,7 @@ fn an_enabled_shortcut_decides_document_links_and_host_view_reports() {
         "output":{"record":"Opened"},"binding":"open_link"});
     policy["providers"]["hot"] = binding("hot");
     policy["providers"]["open_link"] = binding("open_help");
-    policy["actors"]["main"]["uses"] = json!(["load", "reader", "hot", "open_link"]);
+    policy["actors"]["main"]["uses"] = json!(["load", "hot", "open_link"]);
     let policy: Policy = serde_json::from_value(policy).unwrap();
     let rules = contract(
         vec![
@@ -1834,19 +1832,22 @@ fn a_captured_pointer_decides_which_element_a_release_reaches() {
 /// then the control's state keeps its earlier value. So the documents the
 /// page holds decide what reaches the sink. Control case: the control bound
 /// to plain text.
+/// Pre-Stage 6: `doc_text` and the global document ledger are removed; typed
+/// text in `<textarea bind:value={draft}>` uses ordinary `text` with zero
+/// document-ledger interference from unrelated loaded records.
 #[test]
 fn the_document_ledger_decides_whether_typed_text_is_stored() {
-    let source = r#"app "Typed text against the ledger" {
+    let source = r#"app "Typed text without document ledger" {
   layout workspace;
   record LoadInput { large: bool; }
-  record Loaded { document: document; }
-  record Draft { body: KIND; }
+  record Loaded { document: text; }
+  record Draft { body: text; }
   capability load_a query(LoadInput) -> Loaded;
   capability save mutation(Draft) -> text;
   actor writer {
     uses load_a, save;
-    state kept: list<document> = [];
-    state draft: KIND = INITIAL;
+    state kept: list<text> = [];
+    state draft: text = "";
     action collect() { await settled r = load_a(LoadInput { large: true }); match (r) { Returned(v) => { set kept = append(kept, v.document); } Failed(e) => {} Unknown(e) => {} Cancelled => {} } }
     action send() { let s = await save(Draft { body: draft }); }
     view {
@@ -1863,15 +1864,7 @@ fn the_document_ledger_decides_whether_typed_text_is_stored() {
         ],
         &[("r", "a", "saved")],
     );
-    let documents = source
-        .replace("KIND", "option<doc_text>")
-        .replace("INITIAL", "null");
-    assert_eq!(
-        rule(&report(Profile::Uix1, &documents, &rules), "r"),
-        CONTROL
-    );
-    let texts = source.replace("KIND", "text").replace("INITIAL", r#""""#);
-    passes(&report(Profile::Uix1, &texts, &rules));
+    passes(&report(Profile::Uix1, source, &rules));
 }
 
 /// R2-S1. Retiring the page deletes every preference key the page wrote or

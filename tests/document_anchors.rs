@@ -108,23 +108,7 @@ fn document_anchor_example_compiles() {
 }
 
 #[test]
-fn editor_selection_feature_is_independent_and_local() {
-    let src = include_str!("../examples/uix-document-editor.wodget");
-    let policy =
-        serde_json::from_str(include_str!("../examples/uix-document-editor-policy.json")).unwrap();
-    for source in [
-        src.to_owned(),
-        src.replace(
-            "anchor={selection_anchor(edit)}",
-            "anchor={if bubble_open then selection_anchor(edit) else edit}",
-        ),
-    ] {
-        let p = parser::parse(&source).unwrap();
-        let checked = check::check_profile(&p, &policy, Profile::Uix1).unwrap();
-        let output = web::emit(&checked);
-        assert!(output.files["features.json"].contains("UIX-07.editor.anchors"));
-        assert!(output.files["app.js"].contains("function anchorGeometry"));
-    }
+fn editor_anchor_expressions_are_type_checked_locally() {
     for expression in [
         "selection_anchor(at)",
         "selection_anchor()",
@@ -138,52 +122,25 @@ fn editor_selection_feature_is_independent_and_local() {
             "TYPE"
         );
     }
-    let forwarded=src.replace("selection_anchor(edit)","edit")
-        .replace("  actor main {", "  component Forward { prop target:anchor; state open:bool=false; action toggle(){set open=!open;} view{<aside anchor={target} popover={open}><button on:click={toggle()}>Tools</button></aside>}}\n  actor main {")
-        .replace("<h1>Project notebook</h1>","<Forward target={selection_anchor(edit)}></Forward><h1>Project notebook</h1>");
-    let p = parser::parse(&forwarded).unwrap();
-    let checked = check::check_profile(&p, &policy, Profile::Uix1).unwrap();
-    assert!(web::emit(&checked).files["features.json"].contains("UIX-07.editor.anchors"));
-}
-
-#[test]
-fn editor_only_anchor_loss_tracks_retained_state_but_not_plain_popup_text() {
-    use serde_json::json;
-    for controlled in [false, true] {
-        let mut src=include_str!("../fixtures/provider-neutral/legacy-sources/uix-document-editor.ifc").replace("\r\n","\n")
-            .replace("  actor main {", "  capability post mutation(text)->text;\n  actor main { uses post; state secret:bool=false; action anchor_lost(){let v=await post(\"constant\");}")
-            .replace("        <h1>Project notebook</h1>", "<input type=\"checkbox\" input=\"secret\" bind:checked={secret}><aside anchor={selection_anchor(edit)} popover={true} on:anchorlost={anchor_lost()}><p>{secret}</p><button>Tools</button></aside><h1>Project notebook</h1>");
-        if controlled {
-            src = src.replace(
-                "reset_epoch: reset_epoch, images:",
-                "reset_epoch: if secret then U64::literal(\"1\") else U64::literal(\"0\"), images:",
-            );
-        }
-        let mut policy: serde_json::Value =
-            serde_json::from_str(include_str!("../examples/uix-document-editor-policy.json"))
-                .unwrap();
-        policy["actors"]["main"]["uses"]
-            .as_array_mut()
-            .unwrap()
-            .push(json!("post"));
-        policy["operations"]["post"] =
-            json!({"kind":"mutation","input":"text","output":"text","binding":"post"});
-        policy["providers"]["post"] = json!({"transport":"json","path":"/demo-api/post"});
-        let policy = serde_json::from_value(policy).unwrap();
-        let p = parser::parse(&src).unwrap();
-        let contract = flow_contract::contract(
-            vec![
-                flow_contract::input("s", "actor:main/secret"),
-                flow_contract::argument("p", "post", json!([])),
-            ],
-            &[("retained", "s", "p")],
-        );
-        if controlled {
-            flow_contract::violated(&p, &policy, Profile::Uix1, &contract);
-        } else {
-            flow_contract::passed(&p, &policy, Profile::Uix1, &contract);
-        }
-    }
+    let src = include_str!("../examples/uix-document-editor.wodget");
+    let policy: Policy =
+        serde_json::from_str(include_str!("../examples/uix-document-editor-policy.json")).unwrap();
+    let p = parser::parse(src).unwrap();
+    let (inputs, approval) = wodget::providers::neutral::doc_markdown::admission_for_policy(
+        &policy,
+        "0000000000000000000000000000000000000000000000000000000000000000",
+    )
+    .unwrap();
+    let checked = wodget::providers::neutral::admission::check(
+        &p,
+        &policy,
+        Profile::Uix1,
+        &inputs,
+        &approval,
+    )
+    .unwrap();
+    let output = web::emit(checked.checked());
+    assert!(output.files["features.json"].contains("UIX-07.editor"));
 }
 
 #[test]
@@ -263,63 +220,6 @@ fn anchor_mount_and_popup_keyboard_eligibility_are_control_dependencies() {
 }
 
 #[test]
-fn reader_revision_key_membership_and_target_control_loss_but_css_geometry_does_not() {
-    use serde_json::json;
-    for (kind, controlled) in [
-        ("revision", true),
-        ("key", true),
-        ("target", true),
-        ("paint", false),
-        ("host_paint", false),
-    ] {
-        let original = include_str!("../fixtures/document-anchors/reader-base.ifc");
-        let prefix = &original[..original.find("  actor main {").unwrap()];
-        let mut src = format!(
-            "{prefix}{}",
-            r#"
-        capability post mutation(text)->text;
-        actor main {uses reader,load,post;ref host:element_ref<reader>;state secret:bool=false;state revision:number=0;
-        state current:option<document>=null;state empty:list<document>=[];state decorations:list<Decoration>=[];
-        derive snapshots:list<document>=match(current){Some(v)=>[v];None=>empty;};
-        resource initial:Loaded=load(LoadInput{large:false}) ready loaded;
-        action loaded(v:Loaded){set current=v.document;}action reader_event(v:ReaderEvent){}action lost(){let reply=await post("constant");}
-        view {<input type="checkbox" input="secret" bind:checked={secret}>
-        <aside anchor={key_anchor(host, "selected")} popover={true} on:anchorlost={lost()}><p>Related</p></aside>
-        {#each snapshots as snapshot key "current"}<host ref={host} capability="reader" value={ReaderInput{revision:text(revision), decorations:decorations, scroll:null,document:snapshot,images:[],references:[],interactive:true,style:DocumentStyle{root:"",paragraph:"",heading:"",list:"",table:"",cell:"",code:"",image:"",reference:"",selection:""}}} on:event={reader_event(event)}></host>{/each}}
-        }}"#
-        );
-        src=match kind {
-            "revision"=>src.replace("revision:text(revision), decorations:","revision:if secret then \"a\" else \"b\", decorations:"),
-            "key"=>src.replace("decorations:decorations,", "decorations:map(decorations, d => Decoration{key:if secret then \"a\" else d.key,range:d.range,class:d.class}),"),
-            "host_paint"=>src.replace("  style {", "  style {.a {color:#ff0000;} .b {color:#0000ff;}").replace("{#each snapshots", "<div class={if secret then \"a\" else \"b\"}>{#each snapshots").replace("</host>{/each}", "</host>{/each}</div>"),
-            "target"=>src.replace("key_anchor(host, \"selected\")", "key_anchor(host, if secret then \"a\" else \"b\")"),
-            _=>src.replace("<p>Related</p>", "<p class={if secret then \"a\" else \"b\"}>Related</p>"),
-        };
-        let p = parser::parse(&src).unwrap();
-        let mut policy: serde_json::Value =
-            serde_json::from_str(include_str!("../examples/document-interaction-policy.json"))
-                .unwrap();
-        policy["actors"]["main"]["uses"] = json!(["reader", "load", "post"]);
-        policy["operations"]["post"] =
-            json!({"kind":"mutation","input":"text","output":"text","binding":"post"});
-        policy["providers"]["post"] = json!({"transport":"json","path":"/demo-api/post"});
-        let policy = serde_json::from_value(policy).unwrap();
-        let contract = flow_contract::contract(
-            vec![
-                flow_contract::input("s", "actor:main/secret"),
-                flow_contract::argument("p", "post", json!([])),
-            ],
-            &[("semantic", "s", "p")],
-        );
-        if controlled {
-            flow_contract::violated(&p, &policy, Profile::Uix1, &contract);
-        } else {
-            flow_contract::passed(&p, &policy, Profile::Uix1, &contract);
-        }
-    }
-}
-
-#[test]
 fn anchor_rejection_fixtures_and_wrong_host_diagnostics() {
     for source in [
         include_str!("../fixtures/document-anchors/state.ifc"),
@@ -337,6 +237,5 @@ fn anchor_rejection_fixtures_and_wrong_host_diagnostics() {
     let diagnostic = check::check_profile(&p, &policy, Profile::Uix1)
         .err()
         .unwrap();
-    assert!(diagnostic.message.contains("reader hosts support"));
     assert!(diagnostic.message.contains("editor hosts support"));
 }

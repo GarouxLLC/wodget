@@ -1,6 +1,6 @@
 pub mod board_fixture;
 pub mod crm_app_fixture;
-mod document_fixture;
+pub mod document_fixture;
 pub mod fixture;
 pub mod host;
 pub mod neutral;
@@ -39,8 +39,6 @@ pub enum Transport {
 pub(crate) enum InputPort {
     Portable,
     ActorLocal,
-    /// Registered owned views may resolve bundled images, never arbitrary URLs.
-    BundledView,
     /// Closed editor input/output values remain in their owning actor.
     EditorView,
 }

@@ -770,7 +770,7 @@ fn stage1_remediation_hardens_shell_slots_skeleton_actor_modules_and_surfaces() 
     // P0-1: stream-swap.mjs, flushSwaps, and BindSlotRoot reject nested [data-wodget-slot] decoys.
     assert!(swap_js.contains("function hasSlotAncestorWithin(el, root)"));
     assert!(swap_js.contains("function findTopLevelSlot(root, slotId)"));
-    assert!(swap_js.contains("const slot = findTopLevelSlot(root, slotId);"));
+    assert!(swap_js.contains("|| findTopLevelSlot(root, slotId);"));
     assert!(!swap_js.contains("root.querySelector(`[data-wodget-slot=\"${slotId}\"]`)"));
 
     assert!(shell.contains("function hasSlotAncestorWithin(el, root)"));

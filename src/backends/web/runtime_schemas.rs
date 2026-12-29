@@ -66,9 +66,6 @@ impl<'a> Reachable<'a> {
             | Type::ElementRef(_)
             | Type::Anchor
             | Type::Text
-            | Type::Document
-            | Type::DocumentValue
-            | Type::DocText
             | Type::Number
             | Type::Bool
             | Type::Null

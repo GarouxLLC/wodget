@@ -15,7 +15,7 @@ fn use_case_fixtures_compile() {
 }
 
 #[test]
-fn outline_uses_an_author_named_exact_record_and_an_owned_document() {
+fn retired_document_type_and_outline_builtin_are_rejected() {
     let source = r#"app "Outline" {layout workspace;
       record Heading {node:text;level:number;text:text;}
       actor main {state current:option<document>=null;
@@ -23,30 +23,15 @@ fn outline_uses_an_author_named_exact_record_and_an_owned_document() {
         derive headings:list<Heading>=match(current){Some(doc)=>document_outline::<Heading>(doc);None=>empty;};
         view{<p>{length(headings)}</p>}}
     }"#;
-    let out = fixture::output(source);
-    assert!(out.files["app.js"].contains("contentOutline:"));
-    for changed in [
-        source.replace("level:number", "level:text"),
-        source.replace("node:text", "id:text"),
-        source.replace(
-            "document_outline::<Heading>(doc)",
-            "document_outline::<Heading>(1)",
-        ),
-        source.replace(
-            "document_outline::<Heading>(doc)",
-            "document_outline::<text>(doc)",
-        ),
-    ] {
-        let parsed = parser::parse(&changed).unwrap();
-        let error = check::check_profile(
-            &parsed,
-            &fixture::policy(&changed),
-            web::profile::Profile::Uix1,
-        )
-        .err()
-        .unwrap();
-        assert_eq!(error.code, "TYPE", "{error}");
-    }
+    let parsed = parser::parse(source).unwrap();
+    let error = check::check_profile(
+        &parsed,
+        &fixture::policy(source),
+        web::profile::Profile::Uix1,
+    )
+    .err()
+    .expect("retired built-in document type must be rejected");
+    assert_eq!(error.code, "UNKNOWN_TYPE", "{error}");
 }
 
 #[test]
@@ -257,135 +242,23 @@ fn existing_function_names_and_parenthesized_arguments_keep_precedence() {
 }
 
 #[test]
-fn document_range_valid_is_typed_and_actor_owned() {
+fn retired_document_range_valid_builtin_is_rejected() {
     let source = r#"app "Ranges"{layout workspace;
       record Position{node:text;offset:number;}record Range{revision:text;start:Position;end:Position;}
-      actor main{state doc:option<document>=null;state range:Range={revision:"r",start:{node:"t",offset:0},end:{node:"t",offset:1}};
-      derive valid:bool=match(doc){Some(d)=>document_range_valid(d,"r",range);None=>false;};
+      actor main{state range:Range={revision:"r",start:{node:"t",offset:0},end:{node:"t",offset:1}};
+      derive valid:bool=document_range_valid("doc","r",range);
       view{<p>{valid}</p>}}}"#;
-    let out = fixture::output(source);
-    assert!(out.files["app.js"].contains("api.contentRangeValid("));
-    assert!(!out.files["app.js"].contains("text:selected.toString()"));
-    for changed in [
-        source.replace("offset:number", "offset:text"),
-        source.replace(
-            "document_range_valid(d,\"r\",range)",
-            "document_range_valid(1,\"r\",range)",
-        ),
-        source.replace(
-            "document_range_valid(d,\"r\",range)",
-            "document_range_valid(d,1,range)",
-        ),
-    ] {
-        assert!(
-            parser::parse(&changed)
-                .and_then(|p| check::check_profile(
-                    &p,
-                    &fixture::policy(&changed),
-                    web::profile::Profile::Uix1
-                )
-                .map(|_| ()))
-                .is_err()
-        );
-    }
-}
-
-#[test]
-fn document_range_valid_keeps_argument_dependencies() {
-    for expression in [
-        "document_range_valid(d,secret,range)",
-        "document_range_valid(d,\"r\",Range {revision:secret,start:range.start,end:range.end})",
-        "document_range_valid(d,\"r\",Range {revision:\"r\",start:Position {node:secret,offset:0},end:range.end})",
-        "document_range_valid(d,\"r\",Range {revision:\"r\",start:Position {node:\"t\",offset:if secret==\"yes\" then 0 else 1},end:range.end})",
-    ] {
-        let source = format!(
-            r#"app "Range flow"{{layout workspace;
-        record Position{{node:text;offset:number;}} record Range{{revision:text;start:Position;end:Position;}}
-        data out{{value:text="";}} capability send writes out.value;
-        actor main{{uses send;state secret:text="";state doc:option<document>=null;
-        state range:Range={{revision:"r",start:{{node:"t",offset:0}},end:{{node:"t",offset:1}}}};
-        action go(){{match(doc){{Some(d)=>{{invoke send(text({expression}));}}None=>{{}}}}}}
-        view{{<input input="secret" bind:value={{secret}}><button on:click={{go()}}>Go</button>}}}}}}"#
-        );
-        let mut policy = serde_json::to_value(fixture::policy(&source)).unwrap();
-        policy["data"] = serde_json::json!({"out":{"fields":{"value":"text"}}});
-        policy["capabilities"] = serde_json::json!({"send":{"store":"out","field":"value"}});
-        let policy = serde_json::from_value(policy).unwrap();
-        let contract = flow::contract(
-            vec![
-                flow::input("source", "actor:main/secret"),
-                flow::argument("sink", "send", serde_json::json!([])),
-            ],
-            &[("denied", "source", "sink")],
-        );
-        flow::violated(
-            &parser::parse(&source).unwrap(),
-            &policy,
-            web::profile::Profile::Uix1,
-            &contract,
-        );
-        let safe = source.replace(
-            &format!("text({expression})"),
-            &format!("text({})", expression.replace("secret", "\"constant\"")),
-        );
-        flow::passed(
-            &parser::parse(&safe).unwrap(),
-            &policy,
-            web::profile::Profile::Uix1,
-            &contract,
-        );
-    }
-}
-
-#[test]
-fn outline_infers_context_through_typed_boundaries() {
-    let prefix = r#"app "Outline context"{layout workspace;
-    record Heading{node:text;level:number;text:text;}
-    record Envelope{headings:list<Heading>;}
-    fn use_headings(h:list<Heading>)->number=length(h);
-    fn outline(doc:document)->list<Heading>=document_outline(doc);
-    fn wrap(doc:document)->Envelope=Envelope{headings:document_outline(doc)};
-    actor main{state current:option<document>=null;state empty:list<Heading>=[];
-    "#;
-    for expression in [
-        "document_outline(doc)",
-        "if true then document_outline(doc) else empty",
-        "outline(doc)",
-        "wrap(doc).headings",
-    ] {
-        let source = format!(
-            "{prefix} derive headings:list<Heading>=match(current){{Some(doc)=>{expression};None=>empty;}};view{{<p>{{length(headings)}}</p>}}}}}}"
-        );
-        fixture::output(&source);
-        let formatted = wodget::language::formatter::format(&source).unwrap();
-        fixture::output(&formatted);
-    }
-    let source = format!(
-        "{prefix} derive count:number=match(current){{Some(doc)=>use_headings(document_outline(doc));None=>0;}};view{{<p>{{count}}</p>}}}}}}"
+    let parsed = parser::parse(source).unwrap();
+    let error = check::check_profile(
+        &parsed,
+        &fixture::policy(source),
+        web::profile::Profile::Uix1,
+    )
+    .err()
+    .expect("retired built-in document_range_valid must be rejected");
+    assert_eq!(error.code, "TYPE", "{error}");
+    assert!(
+        error.message.contains("unknown function"),
+        "expected unknown function error, got: {error}"
     );
-    fixture::output(&source);
-    let missing = source.replace(
-        "use_headings(document_outline(doc))",
-        "length(document_outline(doc))",
-    );
-    let p = parser::parse(&missing).unwrap();
-    let e = check::check_profile(&p, &fixture::policy(&missing), web::profile::Profile::Uix1)
-        .err()
-        .unwrap();
-    assert_eq!(e.code, "TYPE");
-    assert!(e.message.contains("context"));
-}
-
-#[test]
-fn contextual_outline_survives_component_scope_and_assignment() {
-    let source = r#"app "Context component"{layout workspace;
-    record Heading{node:text;level:number;text:text;}
-    component Outline{prop headings:list<Heading>;view{<p>{length(headings)}</p>}}
-    actor main{state documents:list<document>=[];state headings:list<Heading>=[];
-      action refresh(doc:document){set headings=document_outline(doc);}
-      view{{#each documents as doc key length(document_outline::<Heading>(doc))}
-        <Outline headings={document_outline(doc)}></Outline>
-      {/each}}
-    }}"#;
-    fixture::output(source);
 }

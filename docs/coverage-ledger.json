@@ -65,7 +65,7 @@
       "id": "B11",
       "disposition": "proved",
       "reference": "AI-03",
-      "rationale": "Owned native DOM enforces verified unique-owner non-nested slot tables, live-actor DOM op admission, and injective scope_local_id encoding."
+      "rationale": "Owned native DOM enforces verified unique-owner non-nested slot tables, live-actor DOM op admission, and injective scope_local_id encoding; C1 stateful WFRM patch validation (broker_validate_frame), opaque OP_SYNC_HOST isolation, SSR adopt verification (broker_adopt_subtree), HydrationGate, and broker_admit_replay_entry are additionally covered by tests/pre_stage6_dom_freeze.rs and crates/wodget-ssr/tests/pre_stage6_browser.rs."
     },
     {
       "id": "B12",
@@ -124,20 +124,20 @@
     {
       "id": "B21",
       "disposition": "c1_tested",
-      "reference": "tests/uix_editor.rs, crates/actor-wasm-runtime/tests/doc_runtime_tests.rs",
-      "rationale": "Owned editor revisions, IME/input handling, plain paste, and actor-keyed DocEngine isolation are verified by C1 suites."
+      "reference": "tests/uix_editor.rs, tests/doc_decouple_regression.rs",
+      "rationale": "Tier 2 OP_SYNC_HOST document_editor over ordinary typed DocDocument records (with zero built-in actor_doc_call/doc_engine) is verified by C1 suites."
     },
     {
       "id": "B22",
       "disposition": "c1_tested",
       "reference": "tests/uix_document_reader.rs, tests/document_interaction.rs",
-      "rationale": "Structured document reader rendering, checked links, and resource references are verified by C1 reader suites."
+      "rationale": "Ordinary .wodget document reader components over typed DocDocument records and checked external:* links are verified by C1 reader suites."
     },
     {
       "id": "B23",
       "disposition": "c1_tested",
-      "reference": "tests/uix_document_wire.rs, tests/uix_document_retention.rs",
-      "rationale": "Bounded document codecs and actor-local retained roots are verified by C1 document wire and retention suites."
+      "reference": "tests/uix_document_wire.rs, tests/uix_document_retention.rs, tests/doc_decouple_regression.rs",
+      "rationale": "Tier 1 ConfinedWasm Markdown parse/export/command normalization (platform.doc.markdown.v1) and ordinary record wire bounds are verified by C1 suites."
     },
     {
       "id": "B24",
@@ -738,8 +738,8 @@
     {
       "id": "F04",
       "disposition": "c1_tested",
-      "reference": "tests/flow_contract_coverage.rs, tests/uix_document_retention.rs",
-      "rationale": "Document retention ledger refusal on arrivals, bound doc_text, and editor snapshots is C1 tested (cross-actor ledgers isolated by Option B)."
+      "reference": "tests/flow_contract_coverage.rs, tests/uix_document_retention.rs, tests/doc_decouple_regression.rs",
+      "rationale": "Built-in document retention ledgers and doc_text handles were decoupled from core/WIR/actor VM in Pre-Stage 6; ordinary record limits and isolated actor memory bounds remain C1 tested."
     },
     {
       "id": "F05",

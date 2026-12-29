@@ -2,102 +2,81 @@
 mod flow_contract;
 use serde_json::json;
 use wodget::{
-    check::{self, Policy},
+    check::Policy,
     flow_contract::RuleStatus,
     parser,
+    providers::neutral::{admission, doc_markdown},
     web::{self, profile::Profile},
 };
 
 const SOURCE: &str = include_str!("../examples/uix-document-reader.wodget");
+const TEST_DOC_MARKDOWN_DIGEST: &str =
+    "0000000000000000000000000000000000000000000000000000000000000000";
+
 fn reader_policy() -> Policy {
     serde_json::from_str(include_str!("../examples/uix-document-reader-policy.json")).unwrap()
 }
 
-#[test]
-fn reader_contract_selects_its_feature_and_closed_asset_port() {
-    let p = parser::parse(SOURCE).unwrap();
-    let mut policy = reader_policy();
-    let artifacts = web::emit(&check::check_profile(&p, &policy, Profile::Uix1).unwrap());
-    let features: serde_json::Value =
-        serde_json::from_str(&artifacts.files["features.json"]).unwrap();
-    assert!(
-        features["required_features"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|f| f == "UIX-07.reader")
-    );
-    let ir: serde_json::Value = serde_json::from_str(&artifacts.files["ir.json"]).unwrap();
-    assert_eq!(ir["schema_version"], 38);
-    assert_eq!(
-        check::check_profile(&p, &policy, Profile::Legacy)
-            .err()
-            .unwrap()
-            .code,
-        "UIX_PROFILE"
-    );
-    policy.providers.get_mut("reader").unwrap().adapter = Some("canvas_points".into());
-    assert_eq!(
-        check::check_profile(&p, &policy, Profile::Uix1)
-            .err()
-            .unwrap()
-            .code,
-        "ASSET_LOCAL_ONLY"
-    );
+fn reader_neutral(policy: &Policy) -> (admission::Inputs, wodget::boundary::admission::Policy) {
+    doc_markdown::admission_for_policy(policy, TEST_DOC_MARKDOWN_DIGEST)
+        .expect("build doc_markdown_v1 neutral admission")
 }
 
 #[test]
-fn interactive_reader_rejects_adapter_configuration() {
-    let p = parser::parse(SOURCE).unwrap();
-    let mut policy = reader_policy();
-    policy.providers.get_mut("reader").unwrap().configuration =
-        Some(serde_json::json!({"html":true}));
-    assert_eq!(
-        check::check_profile(&p, &policy, Profile::Uix1)
-            .err()
-            .unwrap()
-            .code,
-        "HOST_SCHEMA"
-    );
-}
-
-/// F1 host delivery into an operation, converted: the label veto on the
-/// document shown by the reader is stated as a contract from the loaded
-/// document to the reader's argument. F28 (reader input within presentation
-/// clearance) is retired with no endpoint.
-#[test]
-fn reader_contract_forbids_a_loaded_document_reaching_the_reader() {
+fn reader_example_renders_ordinary_records_without_retired_host_adapters() {
     let p = parser::parse(SOURCE).unwrap();
     let policy = reader_policy();
-    check::check_profile(&p, &policy, Profile::Uix1).unwrap();
+    let (inputs, approval) = reader_neutral(&policy);
+    let checked = admission::check(&p, &policy, Profile::Uix1, &inputs, &approval).unwrap();
+    let artifacts = web::emit(checked.checked());
+    assert!(!artifacts.files["app.js"].contains("document_reader"));
+    assert!(!artifacts.files["app.js"].contains("createDocumentValueStore"));
+    assert!(artifacts.files["app.js"].contains("doc-root"));
+}
+
+#[test]
+fn retired_document_reader_host_adapter_is_rejected() {
+    let mut policy = reader_policy();
+    policy.providers.insert(
+        "load".into(),
+        serde_json::from_value(json!({"transport":"host","adapter":"document_reader"})).unwrap(),
+    );
+    let (inputs, approval) = reader_neutral(&policy);
+    let p = parser::parse(SOURCE).unwrap();
+    assert!(admission::check(&p, &policy, Profile::Uix1, &inputs, &approval).is_err());
+}
+
+#[test]
+fn reader_contract_tracks_loaded_document_flowing_to_export() {
+    let p = parser::parse(SOURCE).unwrap();
+    let policy = reader_policy();
+    let (inputs, approval) = reader_neutral(&policy);
+    admission::check(&p, &policy, Profile::Uix1, &inputs, &approval).unwrap();
     let contract = flow_contract::contract(
         vec![
             flow_contract::result("loaded", "load", json!(["document"])),
-            flow_contract::argument("shown", "reader", json!(["document"])),
+            flow_contract::argument("exported", "export_doc", json!(["document"])),
         ],
-        &[("r1", "loaded", "shown")],
+        &[("r1", "loaded", "exported")],
     );
-    let report = flow_contract::violated(&p, &policy, Profile::Uix1, &contract);
+    let report =
+        flow_contract::violated_neutral(&p, &policy, Profile::Uix1, &inputs, &approval, &contract);
     assert_eq!(flow_contract::status(&report, "r1"), RuleStatus::Violated);
     assert_eq!(
         report.rules[0].dependency,
         Some(wodget::flow_contract::vocabulary::DependencyKind::Value)
     );
-    // Counter-case: the same rule on a program that differs only in that the
-    // load handler no longer stores the loaded document, which then no
-    // longer reaches the reader as a value. Before the coverage reviews of
-    // 2026-11-14 the rule passed. The page retains the arriving document and
-    // counts it against its document ceilings, which decide how the calls
-    // that carry a document end (limit 39 of docs/flow-contract-analysis.md),
-    // so it stays a control dependency.
-    let unloaded = SOURCE.replace("set current = value.document;", "");
+
+    // Counter-case: when `loaded` does not read `v.document`, the loaded document
+    // no longer reaches `export_doc` at all.
+    let unloaded = SOURCE.replace("set current = v.document;", "").replace(
+        r#"set status = "Loaded " + text(length(v.document.blocks)) + " blocks";"#,
+        r#"set status = "Loaded";"#,
+    );
     assert_ne!(unloaded, SOURCE);
     let p = parser::parse(&unloaded).unwrap();
-    check::check_profile(&p, &policy, Profile::Uix1).unwrap();
-    let report = flow_contract::violated(&p, &policy, Profile::Uix1, &contract);
-    assert_eq!(flow_contract::status(&report, "r1"), RuleStatus::Violated);
-    assert_eq!(
-        report.rules[0].dependency,
-        Some(wodget::flow_contract::vocabulary::DependencyKind::Control)
-    );
+    admission::check(&p, &policy, Profile::Uix1, &inputs, &approval).unwrap();
+    let report =
+        flow_contract::passed_neutral(&p, &policy, Profile::Uix1, &inputs, &approval, &contract);
+    assert_eq!(flow_contract::status(&report, "r1"), RuleStatus::Passed);
 }

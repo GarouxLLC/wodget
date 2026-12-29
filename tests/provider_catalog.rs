@@ -51,7 +51,7 @@ fn closed_transports_and_real_host_dispatch_have_catalog_entries() {
         assert_eq!(HostAdapter::parse(adapter.name()), Some(*adapter));
         catalog::check_coverage(catalog::ALL, adapter.boundaries()).unwrap();
     }
-    assert_eq!(HostAdapter::ALL.len(), 29);
+    assert_eq!(HostAdapter::ALL.len(), 23);
     assert_eq!(HostAdapter::parse("custom_unapproved"), None);
     assert!(serde_json::from_str::<Transport>("\"unclassified\"").is_err());
 }
@@ -138,13 +138,6 @@ fn legacy_artifacts() -> BTreeMap<&'static str, BTreeMap<String, String>> {
             "examples/map-policy.json",
             web::profile::Profile::Legacy,
             "ses",
-        ),
-        (
-            "editor-static",
-            "fixtures/provider-neutral/legacy-sources/uix-document-editor.ifc",
-            "fixtures/provider-neutral/legacy-sources/uix-document-editor-policy.json",
-            web::profile::Profile::Uix1,
-            "static",
         ),
     ] {
         let acquired = source_files::load(Path::new(source), None).unwrap();

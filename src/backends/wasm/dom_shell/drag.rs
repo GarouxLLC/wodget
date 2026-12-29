@@ -136,6 +136,7 @@ pub(super) const MOUNT_DRAG: &str = r#"
   function dispatchDragDrop(srcId, tgtId, actorIdx = null) {
     cancelDragSession();
     if (stats.disposed || strictHydrationHold) return;
+    if (isHydrationGateBlocked()) return;
     const ex = getActorExports(actorIdx);
     if (!ex) return;
     const w = new BW(16);
@@ -189,16 +190,22 @@ pub(super) const MOUNT_DRAG: &str = r#"
 
   function bindDrag(el, id) {
     if (el._dragBound) return;
+    if (isHydrationGateBlocked()) {
+      stageAuxBinding('drag', nodeActorIdx(el), id, el, (targetEl) => bindDrag(targetEl, id));
+      return;
+    }
     el._dragBound = true;
 
     el.addEventListener('dragstart', (e) => {
       if (stats.disposed || strictHydrationHold) return;
+      if (isHydrationGateBlocked()) return;
       if (!el.hasAttribute('data-drag-source') || el.disabled) return;
       e.preventDefault();
     }, { signal: shellDomAbort.signal });
 
     el.addEventListener('pointerdown', (e) => {
       if (stats.disposed || strictHydrationHold) return;
+      if (isHydrationGateBlocked()) return;
       if (e.button !== 0 || !e.isPrimary) return;
       if (!el.hasAttribute('data-drag-source') || el.disabled) return;
       const resolved = resolveDragSurface(el);
@@ -266,6 +273,7 @@ pub(super) const MOUNT_DRAG: &str = r#"
 
     el.addEventListener('keydown', (e) => {
       if (stats.disposed || strictHydrationHold) return;
+      if (isHydrationGateBlocked()) return;
       if (!el.hasAttribute('data-drag-source') || el.disabled) return;
       if ((e.key === ' ' || e.code === 'Space') && !dragSession) {
         const resolved = resolveDragSurface(el);

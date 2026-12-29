@@ -148,12 +148,6 @@ fn host_fetch_free(adapter: HostAdapter) -> bool {
     match adapter {
         HostAdapter::SessionInfo | HostAdapter::SessionEnd => false,
         HostAdapter::DocumentEditor
-        | HostAdapter::EditorCommand
-        | HostAdapter::EditorState
-        | HostAdapter::DocumentReader
-        | HostAdapter::DocumentReaderV2
-        | HostAdapter::DocumentParse
-        | HostAdapter::DocumentExport
         | HostAdapter::ClipboardWrite
         | HostAdapter::PrintPage
         | HostAdapter::Focus
@@ -576,6 +570,7 @@ mod tests {
             "crates/actor-wasm-runtime/src",
             "crates/fetch-broker-wasm/src",
             "crates/gateway-capability-wasm/src",
+            "crates/wodget-dom-vocab/src",
             "crates/wodget-ssr/src",
             "src/providers/neutral",
             "src/boundary",
@@ -601,6 +596,8 @@ mod tests {
                 "crates/fetch-broker-wasm/Cargo.lock",
                 "crates/gateway-capability-wasm/Cargo.toml",
                 "crates/gateway-capability-wasm/Cargo.lock",
+                "crates/wodget-dom-vocab/Cargo.toml",
+                "crates/wodget-dom-vocab/Cargo.lock",
                 "crates/wodget-ssr/Cargo.toml",
                 "crates/wodget-ssr/Cargo.lock",
                 "vendor/ses-2.3.0.umd.min.js",

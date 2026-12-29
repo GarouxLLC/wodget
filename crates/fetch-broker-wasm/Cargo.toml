@@ -13,6 +13,7 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 actor-broker-checked = { path = "../actor-broker-checked" }
 fetch-boundary-checked = { path = "../fetch-boundary-checked" }
+wodget-dom-vocab = { path = "../wodget-dom-vocab" }
 
 [profile.dev]
 debug = 0

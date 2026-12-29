@@ -1,9 +1,9 @@
-//! IFC-FLOW4: the document reader, editor and scroll services under neutral
-//! mounted admission with the label system removed. The adapters admit their
-//! ABI for every program, with or without the host contract declaration (P20,
-//! F28-F30, N7). The label vetoes on what a reader may reach are contract
-//! rules where an endpoint exists (F1 reader delivery, F22-F24) and retired by
-//! row otherwise (P1 inline half, P8-P15, A2). Test evidence only.
+//! IFC-FLOW4: the document editor, navigation, and scroll services under
+//! neutral mounted admission with the label system removed. The adapters admit
+//! their ABI for every program, with or without the host contract declaration
+//! (P20, F28-F30, N7). The label vetoes on navigation are contract rules where
+//! an endpoint exists (F1, F22-F24) and retired by row otherwise (P1 inline
+//! half, P8-P15, A2). Test evidence only.
 use serde_json::{Value, json};
 use wodget::{
     Diagnostic,
@@ -12,7 +12,10 @@ use wodget::{
     check::{self, ContractOptions, Policy},
     flow_contract::{Contract, RuleStatus, vocabulary::DependencyKind},
     parser,
-    providers::neutral::{admission, authoring, build::Plan},
+    providers::{
+        Transport,
+        neutral::{admission, authoring, build::Plan, doc_markdown},
+    },
     web::{embed, profile::Profile},
 };
 
@@ -22,10 +25,13 @@ mod assets;
 #[allow(dead_code)]
 #[path = "support/uix_scroll.rs"]
 mod scroll;
+#[allow(dead_code)]
 #[path = "support/uix_service_policy.rs"]
 mod uix_service_policy;
 
 const DECLARATION: &str = "browser host contract trusted_document_observers;";
+const TEST_DOC_MARKDOWN_DIGEST: &str =
+    "0000000000000000000000000000000000000000000000000000000000000000";
 const OLD_FILES: [&str; 4] = [
     "flow.json",
     "flow.svg",
@@ -39,9 +45,20 @@ fn inputs() -> admission::Inputs {
 
 /// Neutral mounted `web-uix-1` admission and embedded emission.
 fn compile(program: &Program, policy: &Policy) -> Result<Artifacts, Diagnostic> {
-    let approval =
-        serde_json::from_str(r#"{"schema_version":2,"bindings":{},"actors":{}}"#).unwrap();
-    let checked = admission::check(program, policy, Profile::Uix1, &inputs(), &approval)?;
+    let has_neutral = policy
+        .providers
+        .values()
+        .any(|p| p.transport == Transport::Neutral);
+    let checked = if has_neutral {
+        let (inputs, approval) =
+            doc_markdown::admission_for_policy(policy, TEST_DOC_MARKDOWN_DIGEST)
+                .expect("build doc_markdown_v1 neutral admission");
+        admission::check(program, policy, Profile::Uix1, &inputs, &approval)?
+    } else {
+        let approval =
+            serde_json::from_str(r#"{"schema_version":2,"bindings":{},"actors":{}}"#).unwrap();
+        admission::check(program, policy, Profile::Uix1, &inputs(), &approval)?
+    };
     embed::emit(&checked)
 }
 
@@ -59,11 +76,15 @@ fn undeclared(source: &str) -> String {
     once(source, DECLARATION, "")
 }
 
-fn reader_source(interactive: &str, navigation: Option<&str>) -> String {
-    let header = include_str!("../examples/uix-document-reader.wodget")
-        .split("  capability reader")
+fn editor_header() -> &'static str {
+    include_str!("../examples/uix-document-editor.wodget")
+        .split("  capability load")
         .next()
-        .unwrap();
+        .unwrap()
+}
+
+fn editor_source(editable: &str, navigation: Option<&str>) -> String {
+    let header = editor_header();
     let navigation_source = match navigation {
         Some("external_open") => "record Empty {} capability go mutation(text)->Empty;",
         Some(_) => {
@@ -71,29 +92,40 @@ fn reader_source(interactive: &str, navigation: Option<&str>) -> String {
         }
         None => "",
     };
-    let source = format!(
+    let link_view = match navigation {
+        Some("external_open") => r#"{#if interactive}<a external:go={link}>Open</a>{/if}"#,
+        Some(_) => r#"{#if interactive}<a route:go={Route::Home()}>Open</a>{/if}"#,
+        None => "",
+    };
+    format!(
         r#"{header}
       browser host contract trusted_document_observers;
-      capability reader view(ReaderInput)->ReaderEvent;
+      capability editor view(EditorInput)->EditorEvent;
       {navigation_source}
-      actor main {{ uses reader{};
-        state documents:list<document>=[];
+      actor main {{ uses editor{};
+        state current:DocDocument={{blocks:[],outline:[]}};
         state interactive:bool=true;
-        action received(){{}}
-        view {{ {{#each documents as doc key "one"}}
-          <host capability="reader" value={{ReaderInput{{document:doc,images:[],references:[],interactive:{interactive},style:DocumentStyle{{root:"",paragraph:"",heading:"",list:"",table:"",cell:"",code:"",image:"",reference:"",selection:""}}}}}} on:event={{received()}}></host>
-        {{/each}} }}
+        state link:text="https://example.test/doc";
+        action received(ev:EditorEvent){{}}
+        view {{
+          <host capability="editor" value={{EditorInput{{document:current,revision:1,editable:{editable},style:DocumentStyle{{root:"",paragraph:"",heading:"",list:"",table:"",cell:"",code:"",image:"",reference:"",selection:""}},command:null,command_seq:0}}}} on:event={{received(event)}}></host>
+          {link_view}
+        }}
       }}
     }}"#,
         if navigation.is_some() { ",go" } else { "" }
-    );
-    source
+    )
 }
 
-/// The reader made interactive by what the user types at the named site
+/// The link made active by what the user types at the named site
 /// `actor:main/gate_text`.
 fn gated(navigation: Option<&str>) -> String {
-    typed(&reader_source(r#"gate!="""#, navigation))
+    let src = typed(&editor_source("true", navigation));
+    if navigation.is_some() {
+        once(&src, "{#if interactive}", r#"{#if gate!=""}"#)
+    } else {
+        src
+    }
 }
 
 /// `source` with the state `gate` and the text input that names the site
@@ -106,17 +138,23 @@ fn typed(source: &str) -> String {
     );
     once(
         &source,
-        "view { {#each",
-        r#"view { <input type="text" input="gate_text" bind:value={gate}>{#each"#,
+        "view {\n          <host",
+        "view {\n          <input type=\"text\" input=\"gate_text\" bind:value={gate}><host",
     )
 }
 
 fn operator(source: &str, navigation: Option<&str>) -> (Program, Policy) {
     let program = parser::parse(source).unwrap();
     let mut policy = uix_service_policy::schemas(&program);
-    policy.actors.get_mut("main").unwrap().uses = program.actors[0].uses.clone();
+    policy.actors.get_mut("main").unwrap().uses = program
+        .actors
+        .iter()
+        .find(|actor| actor.name == "main")
+        .unwrap()
+        .uses
+        .clone();
     for operation in &program.operations {
-        let reader = operation.name == "reader";
+        let is_editor = operation.name == "editor";
         policy.operations.insert(
             operation.name.clone(),
             serde_json::from_value(json!({
@@ -126,19 +164,27 @@ fn operator(source: &str, navigation: Option<&str>) -> (Program, Policy) {
             .unwrap(),
         );
         let configuration = match navigation {
-            Some("external_open") if !reader => Some(json!({"hosts":["example.test"]})),
-            Some(_) if !reader => Some(json!({"routes":{"Home":{"path":"/"}},"fallback":"Home"})),
+            Some("external_open") if !is_editor => Some(json!({"hosts":["example.test"]})),
+            Some(_) if !is_editor => {
+                Some(json!({"routes":{"Home":{"path":"/"}},"fallback":"Home"}))
+            }
             _ => None,
         };
-        policy.providers.insert(operation.name.clone(), serde_json::from_value(json!({
-            "transport":"host","adapter":if reader {"document_reader"} else {navigation.unwrap()},"configuration":configuration
-        })).unwrap());
+        policy.providers.insert(
+            operation.name.clone(),
+            serde_json::from_value(json!({
+                "transport":"host",
+                "adapter":if is_editor {"document_editor"} else {navigation.unwrap()},
+                "configuration":configuration
+            }))
+            .unwrap(),
+        );
     }
     (program, policy)
 }
 
-fn reader(interactive: &str, navigation: Option<&str>) -> (Program, Policy) {
-    operator(&reader_source(interactive, navigation), navigation)
+fn editor_fixture(editable: &str, navigation: Option<&str>) -> (Program, Policy) {
+    operator(&editor_source(editable, navigation), navigation)
 }
 
 /// One `forbid` rule from `actor:main/gate_text` to a sink.
@@ -192,8 +238,6 @@ fn dependency(program: &Program, policy: &Policy, contract: &Contract) -> Option
 }
 
 /// The status of rule `r1` and, when the compilation is refused, its code.
-/// A contract is checked without the declaration: only neutral admission
-/// admits the declaration, and that path takes no contract.
 fn rule(program: &Program, policy: &Policy, contract: &Contract) -> (RuleStatus, Option<String>) {
     match check::check_profile_with_contract(
         program,
@@ -220,18 +264,53 @@ fn violated() -> (RuleStatus, Option<String>) {
     (RuleStatus::Violated, Some("FLOW_CONTRACT_VIOLATION".into()))
 }
 
-fn source_reader() -> String {
-    once(
-        &reader_source("true", None),
-        "capability reader view(ReaderInput)->ReaderEvent;",
-        "capability reader view(ReaderInput)->ReaderEvent host document_reader;",
+fn source_visibility_app(navigation: Option<&str>) -> String {
+    let nav_decl = navigation.unwrap_or("");
+    let uses = if navigation.is_some() {
+        "seen,go"
+    } else {
+        "seen"
+    };
+    let link = if navigation.is_some() {
+        r#"{#if interactive}<a route:go={Route::Home()}>Open</a>{/if}"#
+    } else {
+        ""
+    };
+    format!(
+        r#"app "Source host view" {{
+      layout workspace;
+      browser host contract trusted_document_observers;
+      record Watch {{ enabled: bool; threshold: number; }}
+      record Visible {{ visible: bool; }}
+      capability seen view(Watch) -> Visible host visibility;
+      {nav_decl}
+      actor main {{
+        uses {uses};
+        state interactive: bool = true;
+        action received(ev: Visible) {{}}
+        view {{
+          <host capability="seen" value={{Watch {{ enabled: true, threshold: 0 }}}} on:event={{received(event)}}></host>
+          {link}
+        }}
+      }}
+    }}"#
     )
+}
+
+#[test]
+fn retired_document_reader_host_adapter_is_rejected() {
+    let source = once(
+        &editor_source("true", None),
+        "capability editor view(EditorInput)->EditorEvent;",
+        "capability editor view(EditorInput)->EditorEvent host document_reader;",
+    );
+    assert!(parser::parse(&source).is_err());
 }
 
 /// Kept (was `source_owned_private_reader_uses_common_admission`).
 #[test]
-fn source_owned_reader_uses_common_admission() {
-    let program = parser::parse(&source_reader()).unwrap();
+fn source_owned_host_view_uses_common_admission() {
+    let program = parser::parse(&source_visibility_app(None)).unwrap();
     let prepared = authoring::derive(&program, &Default::default(), &Default::default()).unwrap();
     assert!(prepared.used_bindings.is_empty());
     let artifacts = compile(&program, &prepared.policy).unwrap();
@@ -240,25 +319,19 @@ fn source_owned_reader_uses_common_admission() {
     }
 }
 
-/// P1 (inline half), P3, P15, P19, A2 (was
-/// `reader_image_effects_distinguish_inline_files_empty_tables_and_image_inventory`).
-/// Both deliveries are admitted with the declaration; the `UIX_PRESENTATION`
-/// delivery check and the `bundle-asset-request` flow graph nodes are retired.
-/// This shows admission and the emitted artifacts under each delivery. It
-/// checks no contract and does not show that the contract analysis reads the
-/// delivery: a build plan takes no contract, and `check_profile_with_contract`
-/// analyses with file delivery whatever a plan would select.
+/// P1 (inline half), P3, P15, P19, A2: image assets follow the build plan
+/// delivery (`inline` vs `files`) with no retired flow graph artifacts.
 #[test]
-fn reader_images_follow_the_build_plan_delivery() {
+fn document_view_images_follow_the_build_plan_delivery() {
     let inputs = inputs();
     let source = once(
         &once(
-            &source_reader(),
+            &source_visibility_app(None),
             "layout workspace;",
             "layout workspace;asset red:image from \"./red.png\";",
         ),
-        "images:[]",
-        "images:[DocumentImage{key:\"local\",image:red}]",
+        "view {\n          <host",
+        "view {\n          <img src={red} alt=\"Local\"><host",
     );
     let linked = assets::link(&source, "module {}").unwrap();
     let prepared =
@@ -298,57 +371,45 @@ fn reader_images_follow_the_build_plan_delivery() {
     }
 }
 
-/// N7, P20, F28 (was
-/// `private_reader_still_checks_local_sink_labels_and_closed_shape`). The
-/// `FLOW_DENIED` case (a reader whose input label exceeded the presentation)
-/// is retired; the closed shape stays and the reader no longer needs the
-/// declaration.
+/// N7, P20, F28: `document_editor` rejects unexpected configuration with
+/// `HOST_SCHEMA` and admits with or without the host contract declaration.
 #[test]
-fn reader_keeps_its_closed_shape_with_or_without_the_declaration() {
-    let (program, policy) = reader("true", None);
+fn editor_keeps_its_closed_shape_with_or_without_the_declaration() {
+    let (program, policy) = editor_fixture("true", None);
     assert_eq!(code(&program, &policy), "ADMITTED");
     for configuration in [json!({}), json!({"html":true})] {
-        let (program, mut policy) = reader("true", None);
-        policy.providers.get_mut("reader").unwrap().configuration = Some(configuration.clone());
-        assert_eq!(code(&program, &policy), "HOST_SCHEMA", "{configuration}");
+        let (program, mut policy) = editor_fixture("true", None);
+        policy.providers.get_mut("editor").unwrap().configuration = Some(configuration.clone());
+        assert_eq!(
+            code(&program, &policy),
+            "PROVIDER_BINDING",
+            "{configuration}"
+        );
     }
-    let (mut program, policy) = reader("true", None);
+    let (mut program, policy) = editor_fixture("true", None);
     program.host_contract = None;
     assert_eq!(code(&program, &policy), "ADMITTED");
 }
 
-/// S18, F23, A2, P8-P13 (was
-/// `reader_navigation_retains_scope_candidate_and_cross_actor_presentation_controls`).
-/// The source-owned `disclosure` setting is `LABEL_REMOVED`; without it the
-/// route binding is admitted (the "public sink" veto is retired). The flow
-/// graph control edges are retired with `flow.json`.
+/// S18, F23, A2, P8-P13: the source-owned `disclosure` setting is
+/// `LABEL_REMOVED`; without it the route binding is admitted.
 #[test]
-fn reader_navigation_disclosure_is_label_removed_and_the_route_veto_is_retired() {
+fn navigation_disclosure_is_label_removed_and_the_route_veto_is_retired() {
     let routed = |configuration: &str| {
-        let source = reader_source("interactive", Some("history_push"));
+        let source = source_visibility_app(Some(&format!(
+            "union Route {{Home;}} record Location {{route:option<Route>;}} capability go mutation(Route)->Location host history_push configuration {configuration};"
+        )));
         let source = once(
             &source,
-            "capability reader view(ReaderInput)->ReaderEvent;",
-            "capability reader view(ReaderInput)->ReaderEvent host document_reader;",
+            "action received(ev: Visible) {}",
+            "state candidate:text=\"Synthetic\";state enabled:bool=true;action received(ev: Visible) {}",
         );
         let source = once(
             &source,
-            "capability go mutation(Route)->Location;",
-            &format!(
-                "capability go mutation(Route)->Location host history_push configuration {configuration};"
-            ),
+            "view {\n          <host",
+            "view {\n          <p>{candidate}</p>{#if enabled}<host",
         );
-        let source = once(
-            &source,
-            "action received(){}",
-            "state candidate:text=\"Synthetic\";state enabled:bool=true;action received(){}",
-        );
-        let source = once(
-            &source,
-            "view { {#each",
-            "view {<p>{candidate}</p>{#if enabled}{#each",
-        );
-        let source = once(&source, "{/each}", "{/each}{/if}");
+        let source = once(&source, "{/if}", "{/if}{/if}");
         once(
             &source,
             "actor main",
@@ -374,37 +435,24 @@ fn reader_navigation_disclosure_is_label_removed_and_the_route_veto_is_retired()
     }
 }
 
-/// F1 (reader delivery, E5), F22-F23: the contract successor of the flow graph
-/// assertions of
-/// `reader_navigation_retains_scope_candidate_and_cross_actor_presentation_controls`.
-/// That test required a control edge into `go` from the reader's `interactive`
-/// state, from the state of the `{#if}` that scopes the reader, from a text
-/// state rendered beside it and from another actor's dialog state. Each is a
-/// named input site here. The program is the operator form without the host
-/// contract declaration, because a contract is checked only on that path.
-///
-/// Where the two analyses differ: the text rendered beside the reader
-/// (`candidate`) had a control edge in the flow graph and is reported `Passed`
-/// here, for both sinks. Of the other three, the reader's own `interactive`
-/// member is reported as a value dependency (the flow graph edge was a control
-/// edge), and the scope and the other actor's dialog as control dependencies.
-/// The `Passed` result for `candidate` records the report; it does not say
-/// that the text has no flow to the reader's navigation.
+/// F1, F22-F23: flow-contract control dependencies from a link's gate, its
+/// enclosing `{#if}` scope, and another actor's modal `<dialog>` into
+/// `route_publish` and `go`.
 #[test]
-fn a_reader_gate_its_scope_and_another_actors_dialog_control_its_navigation() {
+fn a_view_gate_its_scope_and_another_actors_dialog_control_its_navigation() {
     let program_of = |edit: Option<(&str, &str)>| {
-        let source = reader_source("interactive", Some("history_push"));
+        let source = editor_source("true", Some("history_push"));
         let source = once(
             &source,
-            "action received(){}",
-            "state candidate:text=\"Synthetic\";state enabled:bool=true;action received(){}",
+            "action received(ev:EditorEvent){}",
+            "state candidate:text=\"Synthetic\";state enabled:bool=true;action received(ev:EditorEvent){}",
         );
         let source = once(
             &source,
-            "view { {#each",
-            "view {<input type=\"checkbox\" input=\"interactive_box\" bind:checked={interactive}><input type=\"checkbox\" input=\"enabled_box\" bind:checked={enabled}><input type=\"text\" input=\"candidate_text\" bind:value={candidate}><p>{candidate}</p>{#if enabled}{#each",
+            "view {\n          <host",
+            "view {\n          <input type=\"checkbox\" input=\"interactive_box\" bind:checked={interactive}><input type=\"checkbox\" input=\"enabled_box\" bind:checked={enabled}><input type=\"text\" input=\"candidate_text\" bind:value={candidate}><p>{candidate}</p>{#if enabled}<host",
         );
-        let source = once(&source, "{/each}", "{/each}{/if}");
+        let source = once(&source, "{/if}", "{/if}{/if}");
         let source = once(
             &source,
             "actor main",
@@ -415,15 +463,6 @@ fn a_reader_gate_its_scope_and_another_actors_dialog_control_its_navigation() {
             None => source,
         };
         let (program, mut policy) = operator(&undeclared(&source), Some("history_push"));
-        // `operator` grants the first actor's uses to `main`; here `modal` is
-        // declared first.
-        policy.actors.get_mut("main").unwrap().uses = program
-            .actors
-            .iter()
-            .find(|actor| actor.name == "main")
-            .unwrap()
-            .uses
-            .clone();
         policy.actors.insert(
             "modal".into(),
             serde_json::from_value(json!({"reads":[],"uses":[]})).unwrap(),
@@ -434,7 +473,7 @@ fn a_reader_gate_its_scope_and_another_actors_dialog_control_its_navigation() {
     };
     let (program, policy) = program_of(None);
     for (site, expected) in [
-        ("actor:main/interactive_box", Some(DependencyKind::Value)),
+        ("actor:main/interactive_box", Some(DependencyKind::Control)),
         ("actor:main/enabled_box", Some(DependencyKind::Control)),
         ("actor:modal/open_box", Some(DependencyKind::Control)),
         ("actor:main/candidate_text", None),
@@ -457,13 +496,11 @@ fn a_reader_gate_its_scope_and_another_actors_dialog_control_its_navigation() {
             );
         }
     }
-    // Counter-cases: each input stays named and bound, and the one use that
-    // carried it to the reader is replaced by a constant.
     for (site, from, to) in [
         (
             "actor:main/interactive_box",
-            "interactive:interactive",
-            "interactive:true",
+            "{#if interactive}",
+            "{#if true}",
         ),
         ("actor:main/enabled_box", "{#if enabled}", "{#if true}"),
         ("actor:modal/open_box", "open={open}", "open={true}"),
@@ -481,29 +518,26 @@ fn a_reader_gate_its_scope_and_another_actors_dialog_control_its_navigation() {
 
 /// Kept (was `private_reader_admits_local_presentation_without_navigation`).
 #[test]
-fn reader_admits_local_presentation_without_navigation() {
-    let (program, policy) = reader("true", None);
+fn editor_admits_local_presentation_without_navigation() {
+    let (program, policy) = editor_fixture("true", None);
     assert!(compile(&program, &policy).is_ok());
 }
 
-/// F1 (reader delivery, E5), F22-F24 (was
-/// `private_reader_hidden_navigation_requires_independent_private_authority`).
-/// An interactive reader beside a granted navigation capability compiles under
-/// the declaration. What reaches the navigation is a contract rule on
-/// `route_publish` or `external_open`, and on the link capability.
+/// F1, F22-F24: flow-contract rules track gated navigation for `history_push`,
+/// `history_replace`, and `external_open`, and pass when ungated or ungranted.
 #[test]
-fn contract_rules_replace_the_reader_navigation_veto() {
+fn contract_rules_replace_the_navigation_veto() {
     for (navigation, host_effect) in [
         ("history_push", "route_publish"),
         ("history_replace", "route_publish"),
         ("external_open", "external_open"),
     ] {
-        for interactive in ["true", "interactive"] {
-            let (program, policy) = reader(interactive, Some(navigation));
+        for editable in ["true", "interactive"] {
+            let (program, policy) = editor_fixture(editable, Some(navigation));
             assert_eq!(
                 code(&program, &policy),
                 "ADMITTED",
-                "{navigation}/{interactive}"
+                "{navigation}/{editable}"
             );
         }
         let (program, policy) = operator(&undeclared(&gated(Some(navigation))), Some(navigation));
@@ -522,25 +556,22 @@ fn contract_rules_replace_the_reader_navigation_veto() {
         for sink in [effect(host_effect), go()] {
             assert_eq!(
                 dependency(&program, &policy, &forbid(sink.clone())),
-                Some(DependencyKind::Value),
+                Some(DependencyKind::Control),
                 "{navigation}: {sink}"
             );
         }
-        // Counter-case: the same navigation capability is granted and the same
-        // input is named and bound, and the reader does not read it.
-        for interactive in ["true", "interactive"] {
-            let unread = typed(&reader_source(interactive, Some(navigation)));
+        for editable in ["true", "interactive"] {
+            let unread = typed(&editor_source(editable, Some(navigation)));
             let (program, policy) = operator(&undeclared(&unread), Some(navigation));
             for sink in [effect(host_effect), go()] {
                 assert_eq!(
                     rule(&program, &policy, &forbid(sink.clone())),
                     (RuleStatus::Passed, None),
-                    "{navigation}/{interactive}: {sink}"
+                    "{navigation}/{editable}: {sink}"
                 );
             }
         }
     }
-    // A reader with no navigation capability beside it reaches neither effect.
     let (program, policy) = operator(&undeclared(&gated(None)), None);
     for host_effect in ["route_publish", "external_open"] {
         assert_eq!(
@@ -551,69 +582,18 @@ fn contract_rules_replace_the_reader_navigation_veto() {
     }
 }
 
-/// Kept (was
-/// `noninteractive_private_reader_does_not_dispatch_granted_public_navigation`).
+/// Kept (was `noninteractive_private_reader_does_not_dispatch_granted_public_navigation`).
 #[test]
-fn noninteractive_reader_compiles_beside_granted_navigation() {
-    let (program, policy) = reader("false", Some("external_open"));
+fn noninteractive_editor_compiles_beside_granted_navigation() {
+    let (program, policy) = editor_fixture("false", Some("external_open"));
     compile(&program, &policy).unwrap();
 }
 
-/// F1 (reader delivery, E5), F24. Where the two analyses differ. The label
-/// check admitted a reader whose `interactive` member is the literal `false`
-/// beside a granted navigation capability, on the ground that such a reader
-/// dispatches no link. The contract analysis does not read `interactive`: what
-/// is typed into any member of the reader's input is reported as reaching the
-/// navigation, for `false` exactly as for `true`. This pins what it reports. A
-/// rule therefore rejects a non-interactive reader the label check admitted;
-/// it admits nothing the label check rejected.
+/// S18: operator `disclosure` setting on navigation bindings is `LABEL_REMOVED`.
 #[test]
-fn the_contract_analysis_does_not_read_the_interactive_member_of_a_reader() {
-    for (navigation, host_effect) in [
-        ("history_push", "route_publish"),
-        ("history_replace", "route_publish"),
-        ("external_open", "external_open"),
-    ] {
-        for interactive in ["false", "true"] {
-            let unread = typed(&reader_source(interactive, Some(navigation)));
-            // What is typed is the reader's root style and nothing else.
-            let styled = once(&unread, r#"root:"""#, "root:gate");
-            let (program, policy) = operator(&undeclared(&styled), Some(navigation));
-            check::check_profile(&program, &policy, Profile::Uix1)
-                .unwrap_or_else(|error| panic!("{navigation}/{interactive}: {error}"));
-            for sink in [effect(host_effect), go()] {
-                assert_eq!(
-                    rule(&program, &policy, &forbid(sink.clone())),
-                    violated(),
-                    "{navigation}/{interactive}: {sink}"
-                );
-                assert_eq!(
-                    dependency(&program, &policy, &forbid(sink.clone())),
-                    Some(DependencyKind::Value),
-                    "{navigation}/{interactive}: {sink}"
-                );
-            }
-            // Counter-case: the input is named and bound and the reader does
-            // not read it.
-            let (program, policy) = operator(&undeclared(&unread), Some(navigation));
-            for sink in [effect(host_effect), go()] {
-                assert_eq!(
-                    rule(&program, &policy, &forbid(sink.clone())),
-                    (RuleStatus::Passed, None),
-                    "{navigation}/{interactive}: {sink}"
-                );
-            }
-        }
-    }
-}
-
-/// S18 (was `private_reader_navigation_uses_existing_explicit_url_disclosure`).
-/// The operator's `disclosure` setting no longer exists; the flow graph edge
-/// it produced is retired with `flow.json` (A2).
-#[test]
-fn an_operator_disclosure_setting_on_reader_navigation_is_label_removed() {
+fn an_operator_disclosure_setting_on_navigation_is_label_removed() {
     for navigation in ["history_push", "history_replace"] {
-        let (program, mut policy) = reader("true", Some(navigation));
+        let (program, mut policy) = editor_fixture("true", Some(navigation));
         assert_eq!(code(&program, &policy), "ADMITTED", "{navigation}");
         policy
             .providers

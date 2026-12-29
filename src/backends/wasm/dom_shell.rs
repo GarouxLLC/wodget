@@ -52,7 +52,8 @@ pub struct DomShellFeatures {
     pub has_force_graph: bool,
     #[serde(default)]
     pub has_tile_map: bool,
-    pub has_documents: bool,
+    #[serde(default, alias = "has_documents")]
+    pub has_document_editor: bool,
     pub has_history: bool,
     pub has_timers_shortcuts: bool,
     pub has_clipboard_print: bool,
@@ -74,7 +75,7 @@ impl DomShellFeatures {
             has_canvas_board: true,
             has_force_graph: true,
             has_tile_map: true,
-            has_documents: true,
+            has_document_editor: true,
             has_history: true,
             has_timers_shortcuts: true,
             has_clipboard_print: true,
@@ -92,7 +93,7 @@ impl DomShellFeatures {
             | (if self.has_canvas { 1 << 1 } else { 0 })
             | (if self.has_force_graph { 1 << 2 } else { 0 })
             | (if self.has_tile_map { 1 << 3 } else { 0 })
-            | (if self.has_documents { 1 << 4 } else { 0 })
+            | (if self.has_document_editor { 1 << 4 } else { 0 })
             | (if self.has_history { 1 << 5 } else { 0 })
             | (if self.has_timers_shortcuts { 1 << 6 } else { 0 })
             | (if self.has_clipboard_print { 1 << 7 } else { 0 })
@@ -120,7 +121,7 @@ impl DomShellFeatures {
             has_canvas_board: (mask & (1 << 13)) != 0,
             has_force_graph: (mask & (1 << 2)) != 0,
             has_tile_map: (mask & (1 << 3)) != 0,
-            has_documents: (mask & (1 << 4)) != 0,
+            has_document_editor: (mask & (1 << 4)) != 0,
             has_history: (mask & (1 << 5)) != 0,
             has_timers_shortcuts: (mask & (1 << 6)) != 0,
             has_clipboard_print: (mask & (1 << 7)) != 0,
@@ -132,16 +133,10 @@ impl DomShellFeatures {
         }
     }
 
-    /// Returns `true` when the app requires the full `actor_wasm_runtime.wasm`
-    /// with the in-WASM document engine (`doc-engine` feature).
-    pub const fn needs_doc_engine(self) -> bool {
-        self.has_documents
-    }
-
-    /// Returns `"full"` when the app requires the document engine, or `"core"`
-    /// when it can run on the slim `actor_wasm_runtime_core.wasm`.
+    /// Returns `"core"` because one single unified `actor_wasm_runtime.wasm`
+    /// serves all actors (built-in `doc_engine` is retired).
     pub const fn runtime_profile(self) -> &'static str {
-        if self.has_documents { "full" } else { "core" }
+        "core"
     }
 
     /// Computes the exact minimal [`DomShellFeatures`] required by `checked`
@@ -151,10 +146,7 @@ impl DomShellFeatures {
 
         for host_op in derived.host_ops.values() {
             match host_op.adapter.as_str() {
-                "document_editor" | "editor_command" | "editor_state" | "document_reader"
-                | "document_reader_v2" | "document_parse" | "document_export" => {
-                    features.has_documents = true
-                }
+                "document_editor" => features.has_document_editor = true,
                 "canvas_points" => features.has_canvas = true,
                 "canvas_board" => features.has_canvas_board = true,
                 "force_graph" => features.has_force_graph = true,
@@ -343,13 +335,6 @@ pub fn emit_for_unminified(features: DomShellFeatures) -> String {
 
     // 1. Top-level helpers
     out.push_str(core::TOP_LEVEL_CORE);
-    if features.has_documents {
-        out.push_str(
-            "const DOC_ENGINE_ADAPTERS = new Set(['document_editor','editor_command','editor_state','document_reader','document_reader_v2','document_parse','document_export']);\n",
-        );
-    } else {
-        out.push_str("const DOC_ENGINE_ADAPTERS = null;\n");
-    }
     if features.has_per_actor_isolation {
         out.push_str(core::TOP_LEVEL_PER_ACTOR_HELPERS);
     }
@@ -357,7 +342,7 @@ pub fn emit_for_unminified(features: DomShellFeatures) -> String {
         out.push_str(stream_swap::SHARED_PREHYDRATE_JOURNAL_JS);
         out.push_str(hydrate::TOP_LEVEL_HYDRATE);
     }
-    if features.has_clipboard_print || features.has_documents {
+    if features.has_clipboard_print {
         out.push_str(services::TOP_LEVEL_EXTERNAL_URL);
         out.push_str(services::TOP_LEVEL_SERVICE_REPLIES);
     }
@@ -405,15 +390,12 @@ pub fn emit_for_unminified(features: DomShellFeatures) -> String {
     out.push_str(core::MOUNT_BROKER_INIT_CLOSE_AND_DELIVER);
 
     // 3. Optional feature helpers inside mount()
-    if features.has_documents {
-        out.push_str(documents::MOUNT_DOC_HELPERS);
-    }
     if features.has_history {
         out.push_str(history::MOUNT_HISTORY_HELPERS);
         if features.has_per_actor_isolation {
             out.push_str(history::MOUNT_HISTORY_PER_ACTOR_HELPERS);
         }
-    } else if features.has_clipboard_print || features.has_documents {
+    } else if features.has_clipboard_print {
         out.push_str(history::ALLOW_NAV_STUB);
     }
 
@@ -446,8 +428,8 @@ pub fn emit_for_unminified(features: DomShellFeatures) -> String {
     if features.has_history {
         out.push_str(history::HOST_VIEW_NAVIGATION_GUARD);
     }
-    if features.has_documents {
-        out.push_str(documents::HOST_VIEW_DOCUMENTS);
+    if features.has_document_editor {
+        out.push_str(documents::HOST_VIEW_DOCUMENT_EDITOR);
     }
     out.push_str(core::MOUNT_HOST_VIEW_CLOSE);
 
@@ -458,6 +440,10 @@ pub fn emit_for_unminified(features: DomShellFeatures) -> String {
     } else {
         out.push_str(core::MOUNT_DISPATCH_LEGACY);
     }
+    out.push_str(core::MOUNT_APPLY_FRAME_OPEN_HEAD);
+    if features.has_hydration {
+        out.push_str(core::MOUNT_APPLY_FRAME_HYDRATE_MISMATCH);
+    }
     out.push_str(core::MOUNT_APPLY_FRAME_OPEN);
     if features.has_clipboard_print {
         out.push_str(
@@ -466,12 +452,13 @@ pub fn emit_for_unminified(features: DomShellFeatures) -> String {
     }
     out.push_str(core::MOUNT_APPLY_SET_ATTR_ELSE);
     if features.has_hydration {
-        // Only attach data-wodget-cid while bounded CSR fallback recovery is active.
+        // Only attach data-wodget-cid while bounded CSR fallback recovery (or per-actor
+        // hydration fallback mount before replayEdits) is active.
         let needle = "            el.setAttribute(k, v);\n";
         if let Some(pos) = out.rfind(needle) {
             out.replace_range(
                 pos..pos + needle.len(),
-                "            if (k !== 'data-wodget-cid' || fallbackRecovery) el.setAttribute(k, v);\n",
+                "            if (k !== 'data-wodget-cid' || fallbackRecovery || (hydrationGateHold && stats.hydrationFallback)) el.setAttribute(k, v);\n",
             );
         }
     }
@@ -533,9 +520,6 @@ pub fn emit_for_unminified(features: DomShellFeatures) -> String {
     }
     if features.has_clipboard_print {
         out.push_str(services::HOST_OP_CLIPBOARD_PRINT);
-    }
-    if features.has_documents {
-        out.push_str(documents::HOST_OP_DOCUMENTS);
     }
     out.push_str(core::MOUNT_HOST_OP_CLOSE);
 
@@ -998,7 +982,7 @@ mod tests {
                 has_hydration: true,
                 has_history: true,
                 has_drag: true,
-                has_documents: true,
+                has_document_editor: true,
                 has_wasm_caps: true,
                 has_js_caps: true,
                 has_per_actor_isolation: true,
@@ -1111,7 +1095,7 @@ mod tests {
                     "kind === 'store_update'",
                     "Suppress/discard outbound EFFECT_RELAY_STORE",
                     "Suppress/discard outbound EFFECT_RELAY_INVALIDATE",
-                    "applyFrameForActor(r, hydrateRes.out, null, true, true)",
+                    "applyFrameForActor(r, hydrateRes.out, null, true, true, true)",
                     "ingestFallbackEffects(applyFrameForActor(r, mountRes.out, null, true, true))",
                     "for (const snap of orderedSnaps)",
                     "isStoreApprovedForActor(r, snap.store)",
@@ -1355,19 +1339,20 @@ mod tests {
                     "block.entries loop must charge unified replaySteps"
                 );
 
-                // Fail-closed snapshot sync isolation MUST precede offset advancement and dispatchEffects.
+                // Fail-closed snapshot sync isolation MUST precede offset advancement and deferred fallback batching
+                // (Deliverable 5: HydrationGate defers fallback effects until confirmReplay succeeds).
                 let sync_iso_idx = hyd_section
                     .find("isolateActorFault(r, 'hydration_snapshot_sync', snapSyncErr);")
                     .expect("hydration_snapshot_sync isolation present");
                 let offset_idx = hyd_section
                     .find("slot.storeRelaySeqOffset = seedSeq;")
                     .expect("slot.storeRelaySeqOffset assignment present");
-                let fb_dispatch_idx = hyd_section
-                    .find("dispatchEffects([...fbActive.values(), ...fbOther], null);")
-                    .expect("fallback dispatchEffects present");
+                let fb_defer_idx = hyd_section
+                    .find("hydratedDeferredBatches.push([...fbActive.values(), ...fbOther]);")
+                    .expect("fallback deferred batch push present");
                 assert!(
-                    sync_iso_idx < offset_idx && offset_idx < fb_dispatch_idx,
-                    "hydration_snapshot_sync fail-closed isolation must precede storeRelaySeqOffset advance and fallback dispatchEffects"
+                    sync_iso_idx < offset_idx && offset_idx < fb_defer_idx,
+                    "hydration_snapshot_sync fail-closed isolation must precede storeRelaySeqOffset advance and deferred fallback batching"
                 );
             }
         }
@@ -1391,7 +1376,7 @@ mod tests {
                 ..DomShellFeatures::default()
             },
             DomShellFeatures {
-                has_documents: true,
+                has_document_editor: true,
                 has_per_actor_isolation: true,
                 ..DomShellFeatures::default()
             },
@@ -1421,7 +1406,6 @@ mod tests {
             for required in [
                 "const CAP_NEEDS_WIR = 1;",
                 "const CAP_HYDRATE = 4;",
-                "const CAP_DOC_ENGINE = 8;",
                 "const CAP_ISOLATED_BIND = 16;",
                 "function validateBrokerInstanceExports(",
                 "function validateActorInstanceExports(",
@@ -1433,7 +1417,6 @@ mod tests {
                 "const brokerPin = resolveRuntimePin(brokerManifestRef, 'broker', declaredIsolation != null);",
                 "loadVerifiedWasmModule(brokerSrc, baseFetch, brokerPin.sha256, brokerPin.sha256, brokerPin.bytes, 'broker')",
                 "actor_capabilities_flags",
-                "actor_doc_call",
                 "relaySlotLookups: 0",
                 "relayQueueOps: 0",
             ] {
@@ -1442,15 +1425,10 @@ mod tests {
                     "dom-shell.mjs missing Finding 4/7 guard `{required}` for {features:?}"
                 );
             }
-            if features.has_documents {
+            for retired in ["CAP_DOC_ENGINE", "DOC_ENGINE_ADAPTERS", "actor_doc_call"] {
                 assert!(
-                    src.contains("const DOC_ENGINE_ADAPTERS = new Set(["),
-                    "dom-shell.mjs with has_documents must emit DOC_ENGINE_ADAPTERS set for {features:?}"
-                );
-            } else {
-                assert!(
-                    src.contains("const DOC_ENGINE_ADAPTERS = null;"),
-                    "dom-shell.mjs without has_documents must tree-shake DOC_ENGINE_ADAPTERS for {features:?}"
+                    !src.contains(retired),
+                    "dom-shell.mjs must not emit retired `{retired}` for {features:?}"
                 );
             }
 
@@ -1600,7 +1578,7 @@ mod tests {
                 ..DomShellFeatures::default()
             },
             DomShellFeatures {
-                has_documents: true,
+                has_document_editor: true,
                 has_per_actor_isolation: true,
                 ..DomShellFeatures::default()
             },
@@ -1629,10 +1607,8 @@ mod tests {
                 "const sharedRequiredCaps = parseRequiredCapabilities(config.required_capabilities, 'actor');",
                 "((flags & requiredCaps) >>> 0) !== requiredCaps",
                 "(requiredCaps & CAP_NEEDS_WIR) !== 0",
-                "(requiredCaps & CAP_DOC_ENGINE) !== 0",
                 "(requiredCaps & CAP_HYDRATE) !== 0",
                 "(requiredCaps & CAP_ISOLATED_BIND) !== 0",
-                "typeof ex.actor_doc_call !== 'function'",
                 "typeof ex.actor_hydrate !== 'function'",
                 "typeof ex.actor_hydrate_prepare !== 'function'",
                 "requiredCapabilities:",
@@ -1648,7 +1624,6 @@ mod tests {
                 "RUNTIME_INCOMPATIBLE",
                 "actor_capabilities_flags",
                 "actor_load_program",
-                "actor_doc_call",
                 "actor_hydrate",
                 "actor_hydrate_prepare",
             ] {
@@ -1681,16 +1656,12 @@ mod tests {
                     );
                 }
 
-                // Verify per-actor and shared paths both consume explicit required_capabilities
-                // and gate legacy doc-engine inference strictly on requiredCapabilities === null.
                 for per_actor_req in [
                     "const modRequiredCaps = parseRequiredCapabilities(modRef.required_capabilities, modRef.actor_name);",
                     "requiredCapabilities: slot.requiredCapabilities,",
-                    "needsDocEngine: slot.requiredCapabilities === null && actorNeedsDocEngine(slot.idx),",
                     "requireIsolated: explicitPerActor,",
                     "validateIsolated: validateIsolatedActorExports,",
                     "requiredCapabilities: sharedRequiredCaps,",
-                    "needsDocEngine: declaredIsolation !== 'not_applicable' && sharedRequiredCaps === null && sharedNeedsDocEngine,",
                 ] {
                     assert!(
                         src.contains(per_actor_req),
@@ -1715,7 +1686,6 @@ mod tests {
                 for legacy_req in [
                     "primaryActorModRef.required_capabilities",
                     "requiredCapabilities: explicitRequiredCaps,",
-                    "needsDocEngine: declaredIsolation !== 'not_applicable' && explicitRequiredCaps === null && sharedNeedsDocEngine,",
                     "dom-shell lacks isolated runtime support",
                 ] {
                     assert!(
@@ -1764,7 +1734,7 @@ mod tests {
                 has_hydration: true,
                 has_history: true,
                 has_drag: true,
-                has_documents: true,
+                has_document_editor: true,
                 has_clipboard_print: true,
                 has_wasm_caps: true,
                 has_js_caps: true,
@@ -1924,11 +1894,11 @@ mod tests {
                     .bitmask(),
                 );
             }
-            // Doc-engine core + full mix (CSR)
+            // Tier 2 document_editor host view (CSR)
             masks.insert(
                 DomShellFeatures {
                     has_per_actor_isolation: per_actor,
-                    has_documents: true,
+                    has_document_editor: true,
                     ..DomShellFeatures::default()
                 }
                 .bitmask(),

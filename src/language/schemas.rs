@@ -146,16 +146,6 @@ impl<'a> Validator<'a> {
                     ..Height::default()
                 }
             }
-            Type::Document | Type::DocumentValue | Type::DocText => {
-                if !self.native_profile {
-                    return Err(error("UIX_PROFILE", "document values require web-uix-1"));
-                }
-                Height {
-                    content: true,
-                    editor_value: *ty == Type::DocumentValue,
-                    ..Height::default()
-                }
-            }
             Type::Application(..) => {
                 return Err(error("GENERIC", "type application was not specialized"));
             }
@@ -462,12 +452,7 @@ pub(crate) fn validate_with_ports(
             )
             .at_span(op.span));
         }
-        if height.asset
-            && !matches!(
-                port,
-                crate::providers::InputPort::BundledView | crate::providers::InputPort::EditorView
-            )
-        {
+        if height.asset && port != crate::providers::InputPort::EditorView {
             return Err(error(
                 "ASSET_LOCAL_ONLY",
                 "operation inputs cannot contain bundled assets",

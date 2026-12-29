@@ -316,20 +316,6 @@ impl Features {
         }
         self
     }
-    pub(crate) fn with_documents(mut self, present: bool) -> Self {
-        if present {
-            self.required_features.push("UIX-07.values".into());
-            self.required_features.sort();
-        }
-        self
-    }
-    pub(crate) fn with_document_reader(mut self, present: bool) -> Self {
-        if present {
-            self.required_features.push("UIX-07.reader".into());
-            self.required_features.sort();
-        }
-        self
-    }
     pub(crate) fn with_motion_and_refusal(mut self, motion: bool, refusal: bool) -> Self {
         if motion {
             self.required_features.push("UIX-14.motion".into());
@@ -338,13 +324,6 @@ impl Features {
             self.required_features.push("UIX-02.value-refusal".into());
         }
         self.required_features.sort();
-        self
-    }
-    pub(crate) fn with_editor_anchors(mut self, present: bool) -> Self {
-        if present {
-            self.required_features.push("UIX-07.editor.anchors".into());
-            self.required_features.sort();
-        }
         self
     }
     pub(crate) fn with_anchors(mut self, present: bool) -> Self {
@@ -398,13 +377,6 @@ impl Features {
         source.replacen(anchor, &format!("{anchor}{},", features.join(",")), 1)
     }
 
-    pub(crate) fn with_document_interaction(mut self, present: bool) -> Self {
-        if present {
-            self.required_features.push("UIX-07.reader.v2".into());
-            self.required_features.sort();
-        }
-        self
-    }
     pub(crate) fn with_document_editor(mut self, present: bool) -> Self {
         if present {
             self.required_features.push("UIX-07.editor".into());

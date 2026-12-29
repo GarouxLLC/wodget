@@ -136,15 +136,14 @@ pub fn build_synthetic_runtime_wasm(
     wasm
 }
 
-/// Builds a spec-compliant synthetic actor runtime module (`doc_engine == true`
-/// for `actor_wasm_runtime.wasm`, `false` for `actor_wasm_runtime_core.wasm`).
-pub fn synthetic_actor_runtime_wasm(doc_engine: bool, tag: &[u8]) -> Vec<u8> {
+/// Builds a spec-compliant synthetic actor runtime module (`actor_wasm_runtime.wasm`).
+pub fn synthetic_actor_runtime_wasm(tag: &[u8]) -> Vec<u8> {
     const P0: &[u8] = &[];
     const P1: &[u8] = &[0x7F];
     const P2: &[u8] = &[0x7F, 0x7F];
     const R1: &[u8] = &[0x7F];
-    // CAP_NEEDS_WIR (1) | CAP_SSR_HTML (2) | CAP_HYDRATE (4) | CAP_ISOLATED_BIND (16) [+ CAP_DOC_ENGINE (8)]
-    let caps = 1 | 2 | 4 | 16 | if doc_engine { 8 } else { 0 };
+    // CAP_NEEDS_WIR (1) | CAP_SSR_HTML (2) | CAP_HYDRATE (4) | CAP_ISOLATED_BIND (16)
+    let caps = 1 | 2 | 4 | 16;
     let exports: &[(&str, &[u8], &[u8], i32)] = &[
         ("actor_abi_version", P0, R1, 1),
         ("actor_capabilities_flags", P0, R1, caps),
@@ -170,7 +169,6 @@ pub fn synthetic_actor_runtime_wasm(doc_engine: bool, tag: &[u8]) -> Vec<u8> {
         ("actor_deliver_invalidation", P1, R1, 0),
         ("actor_cancel", P1, R1, 0),
         ("actor_stream_complete", P1, R1, 0),
-        ("actor_doc_call", P1, R1, 0),
         ("actor_dispose", P0, R1, 0),
     ];
     build_synthetic_runtime_wasm(exports, tag)
@@ -180,11 +178,17 @@ pub fn synthetic_actor_runtime_wasm(doc_engine: bool, tag: &[u8]) -> Vec<u8> {
 pub fn synthetic_broker_runtime_wasm(tag: &[u8]) -> Vec<u8> {
     const P0: &[u8] = &[];
     const P1: &[u8] = &[0x7F];
+    const P2: &[u8] = &[0x7F, 0x7F];
+    const P3: &[u8] = &[0x7F, 0x7F, 0x7F];
     const R1: &[u8] = &[0x7F];
     let exports: &[(&str, &[u8], &[u8], i32)] = &[
         ("broker_abi_version", P0, R1, 1),
+        ("broker_dom_vocab_abi_version", P0, R1, 1),
+        ("broker_wfrm_abi_version", P0, R1, 1),
         ("broker_input_ptr", P1, R1, 0),
         ("broker_neutral_input_ptr", P1, R1, 0),
+        ("broker_wfrm_input_ptr", P1, R1, 0),
+        ("broker_replay_input_ptr", P1, R1, 0),
         ("broker_output_ptr", P0, R1, 0),
         ("broker_output_len", P0, R1, 0),
         ("broker_frame_count", P0, R1, 0),
@@ -198,9 +202,22 @@ pub fn synthetic_broker_runtime_wasm(tag: &[u8]) -> Vec<u8> {
         ("broker_evaluate_neutral_response", P1, R1, 0),
         ("broker_validate_credentials", P1, R1, 0),
         ("broker_admit_host_op", P1, R1, 0),
+        ("broker_init_host_grants", P1, R1, 0),
+        ("broker_admit_host_op_cached", P3, R1, 1),
+        ("broker_init_replay_ops", P1, R1, 0),
         ("broker_validate_slot_table", P1, R1, 0),
         ("broker_admit_dom_op", P1, R1, 0),
         ("broker_admit_capability_pin", P1, R1, 0),
+        ("broker_init_dom_slots", P1, R1, 1),
+        ("broker_reset_actor_dom", P1, R1, 1),
+        ("broker_validate_frame", P2, R1, 1),
+        ("broker_adopt_subtree", P2, R1, 1),
+        ("broker_hydration_begin", P1, R1, 1),
+        ("broker_hydration_mark_actor_bound", P1, R1, 1),
+        ("broker_hydration_confirm", P1, R1, 1),
+        ("broker_hydration_is_live", P0, R1, 1),
+        ("broker_hydration_state", P0, R1, 3),
+        ("broker_admit_replay_entry", P2, R1, 1),
         ("broker_check_relay_coverage", P1, R1, 0),
         ("broker_check_routing_tables_covered", P1, R1, 0),
         ("broker_init_relays", P1, R1, 0),
@@ -214,8 +231,7 @@ pub fn synthetic_broker_runtime_wasm(tag: &[u8]) -> Vec<u8> {
 }
 
 /// RAII temporary runtime directory populated with spec-compliant synthetic
-/// `actor_wasm_runtime.wasm`, `actor_wasm_runtime_core.wasm`, and
-/// `fetch_broker_wasm.wasm` binaries.
+/// `actor_wasm_runtime.wasm` and `fetch_broker_wasm.wasm` binaries.
 pub struct SyntheticRuntimeDir {
     dir: PathBuf,
 }
@@ -232,14 +248,9 @@ impl SyntheticRuntimeDir {
         fs::create_dir_all(&dir).expect("mkdir synthetic runtime dir");
         fs::write(
             dir.join("actor_wasm_runtime.wasm"),
-            synthetic_actor_runtime_wasm(true, b"full"),
+            synthetic_actor_runtime_wasm(b"actor"),
         )
         .expect("write actor_wasm_runtime.wasm");
-        fs::write(
-            dir.join("actor_wasm_runtime_core.wasm"),
-            synthetic_actor_runtime_wasm(false, b"core"),
-        )
-        .expect("write actor_wasm_runtime_core.wasm");
         fs::write(
             dir.join("fetch_broker_wasm.wasm"),
             synthetic_broker_runtime_wasm(b"broker"),

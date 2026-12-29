@@ -1,8 +1,10 @@
 # Document Editor (`examples/document-editor`)
 
-Standalone rich-text editor demonstrating the `document_editor`, `document_parse`, `document_export`, `editor_command`, and `editor_state` host adapters with no backend server required.
+Standalone rich-text editor demonstrating the Tier 2 `document_editor` host view adapter operating strictly over ordinary typed `DocDocument` records (`blocks` + `outline`) behind the opaque `OP_SYNC_HOST` boundary.
 
-On mount, the `main` actor parses an initial Markdown document locally through `document_parse` and passes the resulting `document_value` into `<host capability="editor">`. Edits return typed `changed` and `selection` events; **Export Markdown** serializes the current revision via `document_export`, and **Reload exported Markdown** parses it back into the editor.
+On mount, the `main` actor loads the synthetic local `DocDocument` record from `/api/document-editor/initial` and passes it into `<host capability="editor">`. Edits return typed `Changed` and `SelectionChanged` events with preserved inline marks and heading outline; **Export Markdown** serializes the full structured `DocDocument` model (marks, safe links, headings 1–6, ordered/unordered/task lists, blockquotes, code blocks, GFM tables, images, references, and hard breaks) directly in Wodget without requiring neutral provider admission.
+
+For confined-WASM Markdown parsing, export, command normalization, and range validation via `platform.doc.markdown.v1` (`doc_markdown_v1.wasm`), see `examples/uix-document-editor.wodget` and `examples/uix-document-editor-policy.json`.
 
 ## Commands
 
