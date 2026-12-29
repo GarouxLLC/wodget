@@ -18,7 +18,7 @@ use crate::{
     hydration::{
         self, GrantIdentityKey, HostOpReplayContext, HydrationGate, ReplayAdmissionContext,
     },
-    unified,
+    transport, unified,
     wire::{self, ERR_BAD_INPUT_LEN, ERR_LIMIT_EXCEEDED, ERR_UNINITIALIZED, MAX_INPUT_BYTES},
 };
 
@@ -193,6 +193,16 @@ impl Broker {
 
     pub fn reserve_replay_input(&mut self, len: usize) -> Option<*mut u8> {
         if len > hydration::MAX_REPLAY_INPUT_BYTES {
+            return None;
+        }
+        if self.input.len() < len {
+            self.input.resize(len, 0);
+        }
+        Some(self.input.as_mut_ptr())
+    }
+
+    pub fn reserve_transport_input(&mut self, len: usize) -> Option<*mut u8> {
+        if len > transport::MAX_TRANSPORT_INPUT_BYTES {
             return None;
         }
         if self.input.len() < len {
@@ -1295,6 +1305,54 @@ impl Broker {
             self.output.extend_from_slice(&rc.to_le_bytes());
         }
         rc
+    }
+
+    pub fn lower_transport_request_bytes(&mut self, bytes: &[u8]) -> i32 {
+        transport::dispatch_lower_transport_request(bytes, &mut self.output)
+    }
+
+    pub fn lower_transport_request_from_input(&mut self, len: usize) -> i32 {
+        if len > transport::MAX_TRANSPORT_INPUT_BYTES || len > self.input.len() {
+            self.output.clear();
+            return ERR_BAD_INPUT_LEN;
+        }
+        transport::dispatch_lower_transport_request(&self.input[..len], &mut self.output)
+    }
+
+    pub fn check_request_budget_bytes(&mut self, bytes: &[u8]) -> i32 {
+        transport::dispatch_check_request_budget(bytes, &mut self.output)
+    }
+
+    pub fn check_request_budget_from_input(&mut self, len: usize) -> i32 {
+        if len > transport::MAX_TRANSPORT_INPUT_BYTES || len > self.input.len() {
+            self.output.clear();
+            return ERR_BAD_INPUT_LEN;
+        }
+        transport::dispatch_check_request_budget(&self.input[..len], &mut self.output)
+    }
+
+    pub fn measure_response_headers_bytes(&mut self, bytes: &[u8]) -> i32 {
+        transport::dispatch_measure_response_headers(bytes, &mut self.output)
+    }
+
+    pub fn measure_response_headers_from_input(&mut self, len: usize) -> i32 {
+        if len > transport::MAX_TRANSPORT_INPUT_BYTES || len > self.input.len() {
+            self.output.clear();
+            return ERR_BAD_INPUT_LEN;
+        }
+        transport::dispatch_measure_response_headers(&self.input[..len], &mut self.output)
+    }
+
+    pub fn match_stream_start_bytes(&mut self, bytes: &[u8]) -> i32 {
+        transport::dispatch_match_stream_start(bytes, &mut self.output)
+    }
+
+    pub fn match_stream_start_from_input(&mut self, len: usize) -> i32 {
+        if len > transport::MAX_TRANSPORT_INPUT_BYTES || len > self.input.len() {
+            self.output.clear();
+            return ERR_BAD_INPUT_LEN;
+        }
+        transport::dispatch_match_stream_start(&self.input[..len], &mut self.output)
     }
 }
 

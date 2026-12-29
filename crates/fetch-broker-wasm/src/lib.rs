@@ -15,6 +15,8 @@ pub mod dom_broker;
 #[forbid(unsafe_code)]
 pub mod hydration;
 #[forbid(unsafe_code)]
+pub mod transport;
+#[forbid(unsafe_code)]
 pub mod unified;
 #[forbid(unsafe_code)]
 pub mod wire;
@@ -117,6 +119,21 @@ pub extern "C" fn broker_replay_input_ptr(len: u32) -> usize {
         return 0;
     };
     with_broker(0, |broker| match broker.reserve_replay_input(len) {
+        Some(ptr) => ptr as usize,
+        None => 0,
+    })
+}
+
+/// Ensures the broker's linear-memory input buffer holds at least `len` bytes
+/// for Pre-Stage 6B transport lowering, request budget checking, response
+/// header measurement, and stream-start rule matching (capped at
+/// `MAX_TRANSPORT_INPUT_BYTES` = 16 MiB) and returns its pointer, or `0` on failure.
+#[unsafe(no_mangle)]
+pub extern "C" fn broker_transport_input_ptr(len: u32) -> usize {
+    let Ok(len) = usize::try_from(len) else {
+        return 0;
+    };
+    with_broker(0, |broker| match broker.reserve_transport_input(len) {
         Some(ptr) => ptr as usize,
         None => 0,
     })
@@ -563,5 +580,61 @@ pub extern "C" fn broker_admit_replay_entry(actor_idx: u32, len: u32) -> i32 {
     };
     with_broker(wire::ERR_REENTRANT, |broker| {
         broker.admit_replay_entry_from_input(actor_idx, len)
+    })
+}
+
+/// Canonicalizes a raw fetch URL, WASM capability request, or direct Wire/Neutral
+/// route request in `input[..len]`, enforcing origin pinning, path/query/header
+/// canonicalization, Wire/Neutral plan lowering, and request byte budgets.
+/// Returns `1` on admission (canonical request in output buffer), `0` on
+/// structured rejection (`[0, err_kind, msg]`), or `< 0` on wire error.
+#[unsafe(no_mangle)]
+pub extern "C" fn broker_lower_transport_request(len: u32) -> i32 {
+    let Ok(len) = usize::try_from(len) else {
+        return wire::ERR_BAD_INPUT_LEN;
+    };
+    with_broker(wire::ERR_REENTRANT, |broker| {
+        broker.lower_transport_request_from_input(len)
+    })
+}
+
+/// Value-oblivious request byte-budget verification (also used post-`Issue`
+/// after host `credential_headers` injection without copying credential bytes
+/// into WASM linear memory). Returns `1` if within budget, `0` if exceeded,
+/// or `< 0` on wire error.
+#[unsafe(no_mangle)]
+pub extern "C" fn broker_check_request_budget(len: u32) -> i32 {
+    let Ok(len) = usize::try_from(len) else {
+        return wire::ERR_BAD_INPUT_LEN;
+    };
+    with_broker(wire::ERR_REENTRANT, |broker| {
+        broker.check_request_budget_from_input(len)
+    })
+}
+
+/// Measures response header count and byte budget (excluding `set-cookie`,
+/// trimming HTTP whitespace, folding duplicate header bytes) and returns
+/// remaining body bytes. Returns `1` if within budget, `0` if exceeded, or
+/// `< 0` on wire error.
+#[unsafe(no_mangle)]
+pub extern "C" fn broker_measure_response_headers(len: u32) -> i32 {
+    let Ok(len) = usize::try_from(len) else {
+        return wire::ERR_BAD_INPUT_LEN;
+    };
+    with_broker(wire::ERR_REENTRANT, |broker| {
+        broker.measure_response_headers_from_input(len)
+    })
+}
+
+/// Evaluates approved neutral stream-start rules against observed HTTP status
+/// and headers before streaming body chunks. Returns `1` if matched, `0` if
+/// unmatched/ambiguous, or `< 0` on wire error.
+#[unsafe(no_mangle)]
+pub extern "C" fn broker_match_stream_start(len: u32) -> i32 {
+    let Ok(len) = usize::try_from(len) else {
+        return wire::ERR_BAD_INPUT_LEN;
+    };
+    with_broker(wire::ERR_REENTRANT, |broker| {
+        broker.match_stream_start_from_input(len)
     })
 }
