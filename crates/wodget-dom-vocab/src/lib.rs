@@ -12,6 +12,8 @@ pub const DOM_VOCAB_ABI_VERSION: u32 = 1;
 pub const MAX_TAG_NAME_BYTES: usize = 64;
 pub const MAX_ATTR_NAME_BYTES: usize = 128;
 pub const MAX_ATTR_VALUE_BYTES: usize = 4096;
+/// Maximum byte length of a canonical controlled `data-wodget-cid` value.
+pub const MAX_CID_BYTES: usize = 256;
 
 /// Validation context controlling runtime-only exceptions (controlled `data-wodget-cid`,
 /// typed `--*` CSS custom properties on `style`, and `native:range` metadata).
@@ -387,16 +389,314 @@ fn is_ascii_ident(s: &str) -> bool {
         .all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'-' | b'_'))
 }
 
+const CID_HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+const CID_HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+
+fn is_cid_unreserved_byte(b: u8, allow_slash: bool) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(b, b'-' | b'_' | b'.' | b'~')
+        || (allow_slash && b == b'/')
+}
+
+fn decimal_u64_len(mut n: u64) -> usize {
+    let mut digits = 1usize;
+    while n >= 10 {
+        n /= 10;
+        digits += 1;
+    }
+    digits
+}
+
+fn encoded_cid_part_len(s: &str, allow_slash: bool) -> usize {
+    let mut len = 0usize;
+    for &b in s.as_bytes() {
+        len = len.saturating_add(if is_cid_unreserved_byte(b, allow_slash) {
+            1
+        } else {
+            3
+        });
+    }
+    len
+}
+
+fn write_encoded_cid_part<W: core::fmt::Write>(
+    out: &mut W,
+    s: &str,
+    allow_slash: bool,
+) -> core::fmt::Result {
+    for &b in s.as_bytes() {
+        if is_cid_unreserved_byte(b, allow_slash) {
+            out.write_char(b as char)?;
+        } else {
+            out.write_char('%')?;
+            out.write_char(CID_HEX_UPPER[(b >> 4) as usize] as char)?;
+            out.write_char(CID_HEX_UPPER[(b & 0x0F) as usize] as char)?;
+        }
+    }
+    Ok(())
+}
+
+/// Self-contained, `#![no_std]`, zero-dependency SHA-256 (FIPS 180-4) used for
+/// deterministic collision-free fallback encoding of oversized `data-wodget-cid`
+/// control identities.
+struct CidSha256 {
+    state: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_bytes: u64,
+}
+
+impl CidSha256 {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+
+    const fn new() -> Self {
+        Self {
+            state: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+                0x5be0cd19,
+            ],
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_bytes: 0,
+        }
+    }
+
+    fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        for (i, slot) in w.iter_mut().enumerate().take(16) {
+            let j = i * 4;
+            *slot = u32::from_be_bytes([block[j], block[j + 1], block[j + 2], block[j + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+        for (i, &wi) in w.iter().enumerate() {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(Self::K[i])
+                .wrapping_add(wi);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+        state[5] = state[5].wrapping_add(f);
+        state[6] = state[6].wrapping_add(g);
+        state[7] = state[7].wrapping_add(h);
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_bytes = self.total_bytes.wrapping_add(data.len() as u64);
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                let block = self.buf;
+                Self::compress(&mut self.state, &block);
+                self.buf_len = 0;
+            }
+        }
+        while data.len() >= 64 {
+            let mut block = [0u8; 64];
+            block.copy_from_slice(&data[..64]);
+            Self::compress(&mut self.state, &block);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.buf[..data.len()].copy_from_slice(data);
+            self.buf_len = data.len();
+        }
+    }
+
+    fn update_len_prefixed(&mut self, bytes: &[u8]) {
+        self.update(&(bytes.len() as u64).to_le_bytes());
+        self.update(bytes);
+    }
+
+    fn update_opt_str(&mut self, val: Option<&str>) {
+        match val {
+            Some(s) => {
+                self.update(&[1u8]);
+                self.update_len_prefixed(s.as_bytes());
+            }
+            None => {
+                self.update(&[0u8]);
+            }
+        }
+    }
+
+    fn finalize(mut self) -> [u8; 32] {
+        let bit_len = self.total_bytes.wrapping_mul(8);
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+        if self.buf_len > 56 {
+            for b in &mut self.buf[self.buf_len..64] {
+                *b = 0;
+            }
+            let block = self.buf;
+            Self::compress(&mut self.state, &block);
+            self.buf_len = 0;
+        }
+        for b in &mut self.buf[self.buf_len..56] {
+            *b = 0;
+        }
+        self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        let block = self.buf;
+        Self::compress(&mut self.state, &block);
+        let mut out = [0u8; 32];
+        for (i, word) in self.state.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+}
+
+/// Encodes one canonical, deterministic, collision-free `data-wodget-cid` value
+/// guaranteed to satisfy [`is_safe_cid_value`] (`<= MAX_CID_BYTES`) for ALL
+/// admitted UTF-8 control/radio values (including spaces, Unicode, delimiters,
+/// punctuation, HTML metacharacters, and long strings up to `MAX_ATTR_VALUE_BYTES`).
+///
+/// Short identities use an injective uppercase percent-encoded form
+/// (`a{actor}/{path}[|t=...][|n=...][|v=...][|id=...]`). Identities whose
+/// percent-encoded form exceeds [`MAX_CID_BYTES`] deterministically fall back to
+/// a domain-disjoint fixed-length SHA-256 digest (`cid1:a{actor}:{sha256_hex}`)
+/// computed over the exact length-prefixed canonical input tuple.
+pub fn encode_control_id_into<W: core::fmt::Write>(
+    out: &mut W,
+    actor_idx: usize,
+    elem_tree_path: &str,
+    input_type: Option<&str>,
+    radio_name: Option<&str>,
+    radio_value: Option<&str>,
+    elem_id: Option<&str>,
+) -> core::fmt::Result {
+    let norm_id = elem_id.filter(|s| !s.is_empty());
+    let actor_u64 = actor_idx as u64;
+    let mut inline_len = 1usize
+        .saturating_add(decimal_u64_len(actor_u64))
+        .saturating_add(1)
+        .saturating_add(encoded_cid_part_len(elem_tree_path, true));
+    if let Some(t) = input_type {
+        inline_len = inline_len
+            .saturating_add(3)
+            .saturating_add(encoded_cid_part_len(t, false));
+    }
+    if let Some(n) = radio_name {
+        inline_len = inline_len
+            .saturating_add(3)
+            .saturating_add(encoded_cid_part_len(n, false));
+    }
+    if let Some(v) = radio_value {
+        inline_len = inline_len
+            .saturating_add(3)
+            .saturating_add(encoded_cid_part_len(v, false));
+    }
+    if let Some(id) = norm_id {
+        inline_len = inline_len
+            .saturating_add(4)
+            .saturating_add(encoded_cid_part_len(id, false));
+    }
+
+    if inline_len <= MAX_CID_BYTES {
+        core::write!(out, "a{actor_u64}/")?;
+        write_encoded_cid_part(out, elem_tree_path, true)?;
+        if let Some(t) = input_type {
+            out.write_str("|t=")?;
+            write_encoded_cid_part(out, t, false)?;
+        }
+        if let Some(n) = radio_name {
+            out.write_str("|n=")?;
+            write_encoded_cid_part(out, n, false)?;
+        }
+        if let Some(v) = radio_value {
+            out.write_str("|v=")?;
+            write_encoded_cid_part(out, v, false)?;
+        }
+        if let Some(id) = norm_id {
+            out.write_str("|id=")?;
+            write_encoded_cid_part(out, id, false)?;
+        }
+        return Ok(());
+    }
+
+    let mut hasher = CidSha256::new();
+    hasher.update(b"wodget-cid-v1\0");
+    hasher.update(&actor_u64.to_le_bytes());
+    hasher.update_len_prefixed(elem_tree_path.as_bytes());
+    hasher.update_opt_str(input_type);
+    hasher.update_opt_str(radio_name);
+    hasher.update_opt_str(radio_value);
+    hasher.update_opt_str(norm_id);
+    let digest = hasher.finalize();
+    core::write!(out, "cid1:a{actor_u64}:")?;
+    for byte in digest {
+        out.write_char(CID_HEX_LOWER[(byte >> 4) as usize] as char)?;
+        out.write_char(CID_HEX_LOWER[(byte & 0x0F) as usize] as char)?;
+    }
+    Ok(())
+}
+
 /// Validates a controlled pre-hydration `data-wodget-cid` value such as
-/// `a0/0/1|t=text` or `a0/0/1|t=radio|n=grp|v=opt1|id=myid`.
-fn is_safe_cid_value(s: &str) -> bool {
+/// `a0/0/1|t=text`, `a0/0/1|t=radio|n=grp|v=New%20York`, or `cid1:a0:<64-hex>`.
+pub fn is_safe_cid_value(s: &str) -> bool {
     let bytes = s.as_bytes();
-    if bytes.is_empty() || bytes.len() > 256 {
+    if bytes.is_empty() || bytes.len() > MAX_CID_BYTES {
         return false;
     }
-    bytes
-        .iter()
-        .all(|&b| (0x21..=0x7E).contains(&b) && !matches!(b, b'<' | b'>' | b'"' | b'\'' | b'\\'))
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if !(0x21..=0x7E).contains(&b) || matches!(b, b'<' | b'>' | b'"' | b'\'' | b'\\') {
+            return false;
+        }
+        if b == b'%' {
+            if i + 2 >= bytes.len()
+                || !bytes[i + 1].is_ascii_hexdigit()
+                || !bytes[i + 2].is_ascii_hexdigit()
+            {
+                return false;
+            }
+            i += 3;
+            continue;
+        }
+        i += 1;
+    }
+    true
 }
 
 /// Validates that a `style` attribute value emitted in `WFRM` contains ONLY safe
@@ -1141,5 +1441,171 @@ mod tests {
             ),
             Ok(())
         );
+    }
+
+    #[test]
+    fn canonical_cid_sha256_matches_nist_vectors() {
+        extern crate alloc;
+        use alloc::string::String;
+        let hex = |bytes: &[u8]| -> String {
+            let mut h = CidSha256::new();
+            h.update(bytes);
+            let out = h.finalize();
+            let mut s = String::with_capacity(64);
+            for b in out {
+                s.push(CID_HEX_LOWER[(b >> 4) as usize] as char);
+                s.push(CID_HEX_LOWER[(b & 0x0F) as usize] as char);
+            }
+            s
+        };
+        assert_eq!(
+            hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+    }
+
+    #[test]
+    fn canonical_cid_encodes_all_radio_values_deterministically_and_collision_free() {
+        extern crate alloc;
+        use alloc::string::String;
+        let encode = |actor: usize,
+                      path: &str,
+                      ty: Option<&str>,
+                      name: Option<&str>,
+                      val: Option<&str>,
+                      id: Option<&str>| {
+            let mut s = String::new();
+            encode_control_id_into(&mut s, actor, path, ty, name, val, id).unwrap();
+            s
+        };
+
+        // Spaces, Unicode, punctuation, and delimiter characters all encode safely.
+        for opt in [
+            "New York",
+            "東京",
+            "café",
+            "a:b/c?d=e&f#g|h",
+            "100% <quoted> \"a\" 'b' \\c",
+            "  leading and trailing  ",
+            "line1\nline2\ttab",
+        ] {
+            let cid = encode(0, "n0/n1", Some("radio"), Some("city"), Some(opt), None);
+            assert!(
+                is_safe_cid_value(&cid),
+                "encoded CID must pass is_safe_cid_value for {opt:?}: {cid}"
+            );
+            assert!(cid.len() <= MAX_CID_BYTES);
+            assert_eq!(
+                validate_attr(
+                    "input",
+                    false,
+                    "data-wodget-cid",
+                    &cid,
+                    AttrContext::SsrAdopt
+                ),
+                Ok(())
+            );
+            assert_eq!(
+                validate_attr(
+                    "input",
+                    false,
+                    "data-wodget-cid",
+                    &cid,
+                    AttrContext::WfrmPatch
+                ),
+                Ok(())
+            );
+        }
+
+        // Delimiter injection cannot collide distinct (name, value) tuples!
+        let c1 = encode(0, "n0", Some("radio"), Some("a|v=b"), Some("c"), None);
+        let c2 = encode(0, "n0", Some("radio"), Some("a"), Some("b|v=c"), None);
+        assert_ne!(c1, c2);
+
+        // Long valid option values (up to MAX_ATTR_VALUE_BYTES) sharing a 4095-byte
+        // prefix and differing only at the last byte stay <= MAX_CID_BYTES and never collide!
+        let mut long_a = String::with_capacity(MAX_ATTR_VALUE_BYTES);
+        for _ in 0..(MAX_ATTR_VALUE_BYTES - 1) {
+            long_a.push('x');
+        }
+        let mut long_b = long_a.clone();
+        long_a.push('1');
+        long_b.push('2');
+        let cid_a = encode(
+            0,
+            "n0/e0:row",
+            Some("radio"),
+            Some("grp"),
+            Some(&long_a),
+            None,
+        );
+        let cid_b = encode(
+            0,
+            "n0/e0:row",
+            Some("radio"),
+            Some("grp"),
+            Some(&long_b),
+            None,
+        );
+        assert!(cid_a.starts_with("cid1:a0:"));
+        assert!(cid_b.starts_with("cid1:a0:"));
+        assert!(cid_a.len() <= MAX_CID_BYTES);
+        assert!(cid_b.len() <= MAX_CID_BYTES);
+        assert_ne!(cid_a, cid_b);
+        assert!(is_safe_cid_value(&cid_a));
+        assert!(is_safe_cid_value(&cid_b));
+
+        // Deterministic across repeated calls.
+        assert_eq!(
+            cid_a,
+            encode(
+                0,
+                "n0/e0:row",
+                Some("radio"),
+                Some("grp"),
+                Some(&long_a),
+                None
+            )
+        );
+
+        // Malformed / unsafe CIDs continue to be rejected fail-closed.
+        for bad in [
+            "",
+            "has space",
+            "raw東京",
+            "bad<tag>",
+            "bad\"quote",
+            "bad\\slash",
+            "bad%ZZescape",
+            "bad%2",
+        ] {
+            assert!(
+                !is_safe_cid_value(bad),
+                "should reject malformed CID: {bad:?}"
+            );
+            assert_eq!(
+                validate_attr(
+                    "input",
+                    false,
+                    "data-wodget-cid",
+                    bad,
+                    AttrContext::SsrAdopt
+                ),
+                Err(VocabError::ReservedAttr)
+            );
+        }
+        let mut too_long = String::with_capacity(MAX_CID_BYTES + 1);
+        for _ in 0..=MAX_CID_BYTES {
+            too_long.push('a');
+        }
+        assert!(!is_safe_cid_value(&too_long));
     }
 }

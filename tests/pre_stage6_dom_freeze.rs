@@ -140,8 +140,14 @@ fn dom_shell_wires_stateful_wfrm_broker_and_abi_version_checks() {
     // applyFrame validates every WFRM frame via broker_validate_frame BEFORE any DOM mutation.
     let apply_frame = slice_between(
         &shell,
-        "function applyFrame(bytes, triggerEvent = null, deferEffects = false, expectedActorIdx = null)",
+        "function applyFrame(bytes, triggerEvent = null, deferEffects = false, expectedActorIdx = null, isHydrateFrame = false)",
         "function buildCanonicalFetchRequest(",
+    );
+    assert!(
+        apply_frame.contains("vfRes.rc === ERR_DOM_HYDRATION_MISMATCH")
+            && apply_frame.contains("isHydrateFrame")
+            && apply_frame.contains("new HydrationMismatchError("),
+        "applyFrame must narrowly convert ERR_DOM_HYDRATION_MISMATCH (-21) during hydration into HydrationMismatchError"
     );
     let broker_check_pos = apply_frame
         .find("broker_validate_frame")
@@ -239,6 +245,33 @@ fn dom_shell_wires_ssr_adopt_hydration_gate_and_replay_admission() {
     // Finding 6: unified shared-instance namespace across adopt and validate_frame.
     assert!(shell.contains("function resolveDomBrokerNamespace("));
     assert!(shell.contains("const adoptNs = resolveDomBrokerNamespace(expectedActorIdx);"));
+
+    // PR #35 Finding 1: Per-namespace monotonic synthetic adopt IDs with exhaustion guard
+    // and isolated transient swap validation.
+    assert!(shell.contains("const SYNTH_ADOPT_ID_MIN = 0x80000000;"));
+    assert!(shell.contains("const SYNTH_ADOPT_ID_MAX = 0xffffffff;"));
+    assert!(shell.contains("const adoptSynthIdCounters = new Map();"));
+    assert!(shell.contains("function allocAdoptSynthId(nsKey)"));
+    assert!(shell.contains("function makeTransientSynthIdAllocator()"));
+    assert!(shell.contains("synthetic adopt node ID space exhausted"));
+    let reset_fn = slice_between(
+        &shell,
+        "function brokerResetActorDom(actorIdx)",
+        "const hostOpNameToId = new Map();",
+    );
+    assert!(
+        reset_fn.contains("resetAdoptSynthIdCounter(actorIdx)"),
+        "brokerResetActorDom must reset synthetic adopt ID counter for the reset namespace"
+    );
+    let swap_fn = slice_between(
+        &shell,
+        "function validateSwapFragmentWithBroker(slotId, fragment)",
+        "function adoptSubtreeBeforeHydrateFrame(",
+    );
+    assert!(
+        swap_fn.contains("makeTransientSynthIdAllocator()"),
+        "validateSwapFragmentWithBroker must isolate transient swap synthetic IDs"
+    );
 
     // Finding 8: descendant cleanup tracking + cached broker host-grant admission.
     assert!(shell.contains("const nodeChildren = new Map();"));

@@ -29,6 +29,10 @@ pub const MAX_ADOPT_ATTRS_PER_NODE: usize = 256;
 pub const MAX_TRACKED_NODES: usize = 131_072;
 pub const MAX_SLOT_NAME_BYTES: usize = 64;
 pub const MAX_ANCESTOR_WALK: usize = 256;
+/// Minimum synthetic node ID reserved exclusively for unbound DOM nodes during
+/// SSR `broker_adopt_subtree` walks (`0x8000_0000..=0xFFFF_FFFF`), strictly
+/// disjoint from runtime-allocated VDOM node IDs (`1..=0x7FFF_FFFF`).
+pub const SYNTH_ADOPT_NODE_ID_MIN: u32 = 0x8000_0000;
 
 // Domain admission & rejection status codes.
 pub const STATUS_ADMITTED: i32 = 1;
@@ -44,6 +48,11 @@ pub const ERR_DOM_OPAQUE_HOST_VIOLATION: i32 = -17;
 pub const ERR_DOM_DECOY_SLOT: i32 = -18;
 pub const ERR_DOM_VOID_CHILD: i32 = -19;
 pub const ERR_DOM_UNSUPPORTED_OP: i32 = -20;
+/// Recoverable structural hydration mismatch on an already-adopted, ownership-verified
+/// node during `OP_BIND_NODE`/`OP_BIND_ROOT`/`OP_BIND_SLOT_ROOT` (e.g. allowed tag or
+/// element/text node-kind disagreement). NEVER returned for vocabulary, security,
+/// opaque-host, cross-actor, or unadopted-bind violations.
+pub const ERR_DOM_HYDRATION_MISMATCH: i32 = -21;
 
 // WFRM patch opcodes (matching `actor-wasm-runtime/src/ir_bin.rs`).
 pub const OP_MOUNT_ROOT: u8 = 0x00;
@@ -519,7 +528,9 @@ impl DomBrokerState {
                 return Err((ERR_DOM_OWNERSHIP_VIOLATION, idx_u32));
             }
             if let Some(existing) = overlay.get_node(node_id)
-                && existing.actor_idx != owner_actor
+                && (existing.actor_idx != owner_actor
+                    || existing.slot_id != Some(slot_id)
+                    || existing.parent_id != Some(parent_id))
             {
                 return Err((ERR_DOM_OWNERSHIP_VIOLATION, idx_u32));
             }
@@ -1058,7 +1069,10 @@ fn validate_patch_op(
             let node_id = dec.read_u32()?;
             let tag = dec.read_str(wodget_dom_vocab::MAX_TAG_NAME_BYTES)?;
             let is_svg = dec.read_bool()?;
-            if node_id == 0 || overlay.get_node(node_id).is_some() {
+            if node_id == 0
+                || node_id >= SYNTH_ADOPT_NODE_ID_MIN
+                || overlay.get_node(node_id).is_some()
+            {
                 return Err(ERR_DOM_OWNERSHIP_VIOLATION);
             }
             if !wodget_dom_vocab::is_allowed_tag(tag, is_svg) {
@@ -1082,7 +1096,10 @@ fn validate_patch_op(
         OP_CREATE_TEXT => {
             let node_id = dec.read_u32()?;
             let _text = dec.read_str(MAX_WFRM_STR_BYTES)?;
-            if node_id == 0 || overlay.get_node(node_id).is_some() {
+            if node_id == 0
+                || node_id >= SYNTH_ADOPT_NODE_ID_MIN
+                || overlay.get_node(node_id).is_some()
+            {
                 return Err(ERR_DOM_OWNERSHIP_VIOLATION);
             }
             overlay.upsert(TrackedNode {
@@ -1424,14 +1441,25 @@ fn validate_patch_op(
                 _ => return Err(ERR_INVALID_TAG),
             };
             if let Some(existing) = overlay.get_node(node_id) {
-                // Idempotent match when `broker_adopt_subtree` already bound this exact node.
+                // Ownership and adoption integrity checks fail closed as
+                // ERR_DOM_OWNERSHIP_VIOLATION, never as a recoverable mismatch.
                 if existing.actor_idx != owner_actor
                     || existing.parent_id != Some(parent_id)
                     || existing.slot_id != parent.slot_id
-                    || !node_kind_matches(&existing.kind, &desired_kind)
                     || (require_adopted && (!existing.adopted || !parent.adopted))
                 {
                     return Err(ERR_DOM_OWNERSHIP_VIOLATION);
+                }
+                // Idempotent match when `broker_adopt_subtree` already bound this exact node.
+                // When ownership and adoption are verified and ONLY the valid allowed tag or
+                // element/text node kind disagrees during hydration, return the narrow
+                // recoverable `ERR_DOM_HYDRATION_MISMATCH` status.
+                if !node_kind_matches(&existing.kind, &desired_kind) {
+                    return Err(if require_adopted && existing.adopted && parent.adopted {
+                        ERR_DOM_HYDRATION_MISMATCH
+                    } else {
+                        ERR_DOM_OWNERSHIP_VIOLATION
+                    });
                 }
                 return Ok(());
             }
@@ -1463,14 +1491,20 @@ fn register_or_verify_root(
     require_adopted: bool,
 ) -> Result<(), i32> {
     if let Some(existing) = overlay.get_node(root_id) {
-        if existing.actor_idx == actor_idx
-            && existing.slot_id == Some(slot_id)
-            && matches!(existing.kind, TrackedNodeKind::Root)
-            && (!require_adopted || existing.adopted)
+        if existing.actor_idx != actor_idx
+            || existing.slot_id != Some(slot_id)
+            || (require_adopted && !existing.adopted)
         {
-            return Ok(());
+            return Err(ERR_DOM_OWNERSHIP_VIOLATION);
         }
-        return Err(ERR_DOM_OWNERSHIP_VIOLATION);
+        if !matches!(existing.kind, TrackedNodeKind::Root) {
+            return Err(if require_adopted && existing.adopted {
+                ERR_DOM_HYDRATION_MISMATCH
+            } else {
+                ERR_DOM_OWNERSHIP_VIOLATION
+            });
+        }
+        return Ok(());
     }
     if require_adopted {
         return Err(ERR_DOM_OWNERSHIP_VIOLATION);

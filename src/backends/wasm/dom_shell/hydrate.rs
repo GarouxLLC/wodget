@@ -80,12 +80,16 @@ function registerEarlyBrokerSwapAdmitter(rootEl, earlyEx, config, declaredIsolat
       throw new HydrationMismatchError(`SSR_SWAP_REJECTED: unknown swap slot ${slotId}`);
     }
     const outNodes = [];
-    let nextSynthId = 0x70000000;
+    let nextSynthId = 0x80000000;
     const walk = (parentEl, parentId) => {
       const list = parentEl && parentEl.childNodes ? parentEl.childNodes : [];
       for (let i = 0; i < list.length; i++) {
         const ch = list[i];
-        const nodeId = nextSynthId++;
+        if (!Number.isSafeInteger(nextSynthId) || nextSynthId < 0x80000000 || nextSynthId > 0xffffffff) {
+          throw new HydrationMismatchError('SSR_ADOPT_REJECTED: synthetic adopt node ID space exhausted');
+        }
+        const nodeId = nextSynthId;
+        nextSynthId = nodeId + 1;
         if (ch.nodeType === 1) {
           const isSvg = ch.namespaceURI === SVG_NS;
           const tag = isSvg ? ch.tagName : ch.tagName.toLowerCase();
@@ -573,9 +577,32 @@ pub(super) const MOUNT_HYDRATE_OPEN: &str = r#"
     stats.brokerAdmittedReplayEntries += 1;
   }
 
-  function serializeAdoptSubtree(slotName, rootNodeId, containerEl, bindByParentAndIndex) {
+  function allocAdoptSynthId(nsKey) {
+    const ns = nsKey >>> 0;
+    const id = adoptSynthIdCounters.has(ns) ? adoptSynthIdCounters.get(ns) : SYNTH_ADOPT_ID_MIN;
+    if (!Number.isSafeInteger(id) || id < SYNTH_ADOPT_ID_MIN || id > SYNTH_ADOPT_ID_MAX) {
+      stats.blockedAttacks += 1;
+      throw new HydrationMismatchError('SSR_ADOPT_REJECTED: synthetic adopt node ID space exhausted');
+    }
+    adoptSynthIdCounters.set(ns, id + 1);
+    return id >>> 0;
+  }
+
+  function makeTransientSynthIdAllocator() {
+    let next = SYNTH_ADOPT_ID_MIN;
+    return () => {
+      if (!Number.isSafeInteger(next) || next < SYNTH_ADOPT_ID_MIN || next > SYNTH_ADOPT_ID_MAX) {
+        stats.blockedAttacks += 1;
+        throw new HydrationMismatchError('SSR_ADOPT_REJECTED: synthetic adopt node ID space exhausted');
+      }
+      const id = next;
+      next = id + 1;
+      return id >>> 0;
+    };
+  }
+
+  function serializeAdoptSubtree(slotName, rootNodeId, containerEl, bindByParentAndIndex, allocSynthId = makeTransientSynthIdAllocator()) {
     const outNodes = [];
-    let nextSynthId = 0x80000000;
     const walk = (parentEl, parentId) => {
       const boundMap = bindByParentAndIndex ? (bindByParentAndIndex.get(parentId) || null) : null;
       const flatChildren = [];
@@ -602,7 +629,7 @@ pub(super) const MOUNT_HYDRATE_OPEN: &str = r#"
       for (let idx = 0; idx < flatChildren.length; idx++) {
         const ch = flatChildren[idx];
         const bound = boundMap ? boundMap.get(idx) : null;
-        const nodeId = bound ? bound.nodeId : (nextSynthId++);
+        const nodeId = bound ? bound.nodeId : allocSynthId();
         if (ch.nodeType === 1) {
           const isSvg = ch.namespaceURI === SVG_NS;
           const kind = isSvg ? 1 : 0;
@@ -625,6 +652,13 @@ pub(super) const MOUNT_HYDRATE_OPEN: &str = r#"
           }
         } else {
           throw new HydrationMismatchError(`SSR_ADOPT_REJECTED: unsupported DOM nodeType ${ch.nodeType} in SSR slot subtree`);
+        }
+      }
+      if (boundMap) {
+        for (const expectedIdx of boundMap.keys()) {
+          if (expectedIdx >= flatChildren.length) {
+            throw new HydrationMismatchError(`SSR_HYDRATION_MISMATCH: missing child[${expectedIdx}] under parent ${parentId} in observed SSR DOM`);
+          }
         }
       }
     };
@@ -662,7 +696,7 @@ pub(super) const MOUNT_HYDRATE_OPEN: &str = r#"
       stats.blockedAttacks += 1;
       throw new HydrationMismatchError(`SSR_SWAP_REJECTED: unknown swap slot ${slotId}`);
     }
-    const payload = serializeAdoptSubtree(slotId, 0x7fffffff, fragment, null);
+    const payload = serializeAdoptSubtree(slotId, 0x7fffffff, fragment, null, makeTransientSynthIdAllocator());
     const res = callBrokerWfrm('broker_adopt_subtree', slotActorIdx, payload);
     try { brokerResetActorDom(slotActorIdx); } catch {}
     if (res.rc !== 1) {
@@ -765,8 +799,9 @@ pub(super) const MOUNT_HYDRATE_OPEN: &str = r#"
       else { throw new HydrationMismatchError(`unsupported opcode ${op} in hydrate frame`); }
     }
     const adoptNs = resolveDomBrokerNamespace(expectedActorIdx);
+    const allocSynthId = () => allocAdoptSynthId(adoptNs);
     for (const root of roots) {
-      const payload = serializeAdoptSubtree(root.slotName, root.rid, root.el, bindByParentAndIndex);
+      const payload = serializeAdoptSubtree(root.slotName, root.rid, root.el, bindByParentAndIndex, allocSynthId);
       const adoptRes = callBrokerWfrm('broker_adopt_subtree', adoptNs, payload);
       if (adoptRes.rc !== 1) {
         stats.blockedAttacks += 1;
@@ -1573,6 +1608,21 @@ pub(super) const MOUNT_HYDRATE_PER_ACTOR: &str = r#"
   function resetActorDomSlots(actorIdx) {
     const slot = actorSlots[actorIdx];
     clearPendingListenersForActor(actorIdx);
+    for (let i = deferredHostViewSyncs.length - 1; i >= 0; i--) {
+      if (deferredHostViewSyncs[i][4] === actorIdx) deferredHostViewSyncs.splice(i, 1);
+    }
+    for (let i = deferredImgNotifies.length - 1; i >= 0; i--) {
+      const entry = deferredImgNotifies[i];
+      if (entry && typeof entry === 'object' && entry.actorIdx === actorIdx) {
+        deferredImgNotifies.splice(i, 1);
+      }
+    }
+    for (let i = pendingDomActivations.length - 1; i >= 0; i--) {
+      const entry = pendingDomActivations[i];
+      if (entry && typeof entry === 'object' && entry.actorIdx === actorIdx) {
+        pendingDomActivations.splice(i, 1);
+      }
+    }
     if (slot) {
       try { removeAllDomListeners(slot.nodes, slot.listeners); } catch {}
       for (const hv of slot.hostViews.values()) { try { hv.inst.dispose(); } catch {} }
@@ -1914,7 +1964,7 @@ pub(super) const MOUNT_HYDRATE_PER_ACTOR: &str = r#"
           throw new HydrationMismatchError(`actor_hydrate rc=${hydrateRes.rc} for actor ${slot.name}`);
         }
         adoptSubtreeBeforeHydrateFrame(r, hydrateRes.out);
-        const hydrateEffects = applyFrameForActor(r, hydrateRes.out, null, true, true);
+        const hydrateEffects = applyFrameForActor(r, hydrateRes.out, null, true, true, true);
         if (brokerEx.broker_hydration_mark_actor_bound(r >>> 0) !== 1) {
           throw new HydrationMismatchError(`HYDRATION_GATE_FAILED: broker_hydration_mark_actor_bound rejected actor ${r}`);
         }
@@ -1940,6 +1990,15 @@ pub(super) const MOUNT_HYDRATE_PER_ACTOR: &str = r#"
         loadActorSlotProgram(slot);
         slot.wirBytes = null;
         setActorSlotDomPrefix(slot, domPrefix || resolveDomPrefix(null));
+        if (
+          (preHydrateJournal.hasEdits(rootEl) || Boolean(savedFocus && savedFocus.cid))
+          && typeof slot.ex.actor_set_ssr_context === 'function'
+        ) {
+          const ctxRc = callWasm(slot.ex, 'actor', 'actor_set_ssr_context', new Uint8Array(20)).rc;
+          if (ctxRc < 0) {
+            throw new Error(`actor_set_ssr_context rc=${ctxRc} during isolated fallback for actor ${slot.name}`);
+          }
+        }
         const mountRes = callWasm(slot.ex, 'actor', 'actor_mount', null);
         if (mountRes.rc !== 0) {
           throw new Error(`actor_mount rc=${mountRes.rc} during isolated fallback for actor ${slot.name}`);
@@ -2270,7 +2329,7 @@ pub(super) const MOUNT_HYDRATE_MID: &str = r#"        const res = deliverReplayE
         throw new HydrationMismatchError(`actor_hydrate rc=${hydrateRes.rc}`);
       }
       adoptSubtreeBeforeHydrateFrame(null, hydrateRes.out);
-      const hydrateEffects = applyFrame(hydrateRes.out, null, true);
+      const hydrateEffects = applyFrame(hydrateRes.out, null, true, null, true);
       for (let a = 0; a < sharedActorCount; a++) {
         if (brokerEx.broker_hydration_mark_actor_bound(a >>> 0) !== 1) {
           throw new HydrationMismatchError(`HYDRATION_GATE_FAILED: broker_hydration_mark_actor_bound rejected actor ${a}`);
@@ -2372,7 +2431,8 @@ pub(super) const MOUNT_HYDRATE_CLOSE: &str = r#"      rootEl.replaceChildren();
     loadActorProgramIfNeeded();
     setActorDomPrefix(domPrefix || null);
     const hasPendingEdits = preHydrateJournal.hasEdits(rootEl);
-    if (hasPendingEdits) {
+    const hasPendingCidRestore = hasPendingEdits || Boolean(savedFocus && savedFocus.cid);
+    if (hasPendingCidRestore) {
       const onControlEdit = (ev) => {
         if (preHydrateJournal.isReplaying() || !fallbackRecovery) return;
         const target = ev && ev.target;
@@ -2454,7 +2514,7 @@ pub(super) const MOUNT_HYDRATE_FALLBACK_MOUNT_LEGACY: &str = r#"      if (typeof
     wirBytes = null;
 "#;
 
-pub(super) const MOUNT_HYDRATE_TAIL: &str = r#"    if (!hasPendingEdits) {
+pub(super) const MOUNT_HYDRATE_TAIL: &str = r#"    if (!hasPendingCidRestore) {
       preHydrateJournal.clearRoot(rootEl);
     }
   }
