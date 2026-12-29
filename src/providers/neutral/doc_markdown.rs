@@ -155,7 +155,8 @@ pub fn contract() -> Contract {
                 "kind": "record",
                 "fields": {
                     "document": {"kind": "named", "name": "DocDocument"},
-                    "format": {"kind": "text"}
+                    "format": {"kind": "text"},
+                    "references": {"kind": "bool"}
                 }
             },
             "ExportOutput": {

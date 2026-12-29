@@ -22,7 +22,7 @@ app "Document value integration" {
   record Loaded { document: DocDocument; source: text; }
   record ParseInput { source: text; format: text; references: bool; }
   record ParseOutput { document: DocDocument; warnings: list<DocWarning>; omitted_warnings: number; }
-  record ExportInput { document: DocDocument; format: text; }
+  record ExportInput { document: DocDocument; format: text; references: bool; }
   record ExportOutput { text: text; }
 
   capability load query(LoadInput) -> Loaded;
@@ -108,7 +108,7 @@ app "Document value integration" {
     action run_export() {
       match (current) {
         Some(doc) => {
-          await settled res = export_doc(ExportInput { document: doc, format: format });
+          await settled res = export_doc(ExportInput { document: doc, format: format, references: true });
           match (res) {
             Returned(out) => {
               set exported = out.text;

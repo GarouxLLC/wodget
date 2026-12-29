@@ -67,7 +67,8 @@
     },
     "ExportInput": {
       "document": { "record": "DocDocument" },
-      "format": "text"
+      "format": "text",
+      "references": "bool"
     },
     "ExportOutput": {
       "text": "text"

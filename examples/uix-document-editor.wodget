@@ -113,6 +113,7 @@ app "Visual document editor" {
   record ExportInput {
     document: DocDocument;
     format: text;
+    references: bool;
   }
   record ExportOutput {
     text: text;
@@ -264,7 +265,8 @@ app "Visual document editor" {
     action export_markdown() {
       await settled res = export_doc(ExportInput {
         document: current,
-        format: "markdown"
+        format: "markdown",
+        references: true
       });
       match (res) {
         Returned(out) => {

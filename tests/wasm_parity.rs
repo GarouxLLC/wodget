@@ -3829,3 +3829,666 @@ document.documentElement.dataset.ready = 'true';
 
     let _ = fs::remove_dir_all(&out_dir);
 }
+
+#[test]
+#[ignore = "requires real Chromium and freshly built actor_wasm_runtime.wasm + fetch_broker_wasm.wasm + doc_markdown_v1.wasm"]
+fn chromium_document_editor_pr35_findings_2_3_4_web_and_wasm_parity() {
+    use wodget::providers::neutral::doc_markdown;
+    use wodget::wasm::compile_wasm_neutral;
+
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let actor_wasm = fs::read(locate_or_build_wasm(
+        &repo_root,
+        "WODGET_ACTOR_WASM",
+        "crates/actor-wasm-runtime",
+        "actor_wasm_runtime.wasm",
+    ))
+    .unwrap();
+    let broker_wasm = fs::read(locate_or_build_wasm(
+        &repo_root,
+        "WODGET_BROKER_WASM",
+        "crates/fetch-broker-wasm",
+        "fetch_broker_wasm.wasm",
+    ))
+    .unwrap();
+    let doc_md_wasm = fs::read(locate_or_build_doc_markdown_wasm(&repo_root)).unwrap();
+    let doc_md_digest = sha256_hex(&doc_md_wasm);
+
+    // Extended editor app supporting:
+    // - Finding 2: pasting beside & over an inline image
+    // - Finding 3: insert_block for code_block / bullet_list / task_list + normalize_document + export
+    // - Finding 4: export_doc with references: true AND references: false
+    let app_src = r#"
+app "DocEditorPR35Parity" {
+  layout workspace;
+  record DocMark { kind: text; href: text; }
+  record DocInline { id: text; kind: text; text: text; marks: list<DocMark>; key: text; alt: text; }
+  record DocListItem { id: text; text: text; checked: bool; }
+  record DocTableRow { header: bool; cells: list<text>; }
+  record DocBlock {
+    id: text; kind: text; level: number; start: number; language: text; text: text;
+    inlines: list<DocInline>; items: list<DocListItem>; rows: list<DocTableRow>;
+  }
+  record DocHeading { node: text; level: number; text: text; }
+  record DocDocument { blocks: list<DocBlock>; outline: list<DocHeading>; }
+  record DocWarning { code: text; line: number; column: number; }
+  record ParseInput { source: text; format: text; references: bool; }
+  record ParseOutput { document: DocDocument; warnings: list<DocWarning>; omitted_warnings: number; }
+  record ExportInput { document: DocDocument; format: text; references: bool; }
+  record ExportOutput { text: text; }
+  record DocEditCommand {
+    kind: text; block_id: text; index: number; text: text;
+    level: number; mark: text; href: text; language: text;
+  }
+  record NormalizeInput { document: DocDocument; command: DocEditCommand; }
+  record NormalizeOutput { document: DocDocument; changed: bool; normalized_kind: text; }
+  record DocumentStyle {
+    root: text; paragraph: text; heading: text; list: text; table: text;
+    cell: text; code: text; image: text; reference: text; selection: text;
+  }
+  record EditorInput {
+    document: DocDocument; revision: number; editable: bool;
+    style: DocumentStyle; command: option<DocEditCommand>; command_seq: number;
+  }
+  record EditorReady { revision: number; blocks: number; }
+  record EditorChanged { revision: number; sequence: number; document: DocDocument; }
+  record EditorSelection {
+    block_id: text; block_kind: text; marks: list<text>; can_undo: bool; can_redo: bool;
+  }
+  record EditorCommandApplied { command_seq: number; changed: bool; sequence: number; }
+  record EditorRejected { reason: text; }
+  union EditorEvent {
+    Ready(EditorReady);
+    Changed(EditorChanged);
+    SelectionChanged(EditorSelection);
+    CommandApplied(EditorCommandApplied);
+    Rejected(EditorRejected);
+  }
+  record LoadInput { large: bool; }
+  record Loaded { document: DocDocument; source: text; }
+
+  capability load query(LoadInput) -> Loaded;
+  capability parse query(ParseInput) -> ParseOutput;
+  capability export_doc query(ExportInput) -> ExportOutput;
+  capability normalize_cmd query(NormalizeInput) -> NormalizeOutput;
+  capability editor view(EditorInput) -> EditorEvent;
+
+  fn default_style() -> DocumentStyle = DocumentStyle {
+    root: "doc-root", paragraph: "doc-paragraph", heading: "doc-heading",
+    list: "doc-list", table: "doc-table", cell: "doc-cell", code: "doc-code",
+    image: "doc-image", reference: "doc-reference", selection: ""
+  };
+
+  actor main {
+    uses load, parse, export_doc, normalize_cmd, editor;
+    ref edit: element_ref<editor>;
+    state current: DocDocument = { blocks: [], outline: [] };
+    state revision: number = 1;
+    state sequence: number = 0;
+    state command: option<DocEditCommand> = null;
+    state command_seq: number = 0;
+    state active_block_id: text = "";
+    state exported_refs: text = "";
+    state exported_plain_refs: text = "";
+
+    resource initial: Loaded = load(LoadInput { large: false }) ready loaded;
+
+    action loaded(v: Loaded) {
+      set current = v.document;
+      set revision = revision + 1;
+    }
+
+    action insert_code() {
+      set command_seq = command_seq + 1;
+      set command = DocEditCommand {
+        kind: "insert_block", block_id: active_block_id, index: 0,
+        text: "initial_code", level: 0, mark: "code_block", href: "", language: "rust"
+      };
+    }
+
+    action insert_bullet() {
+      set command_seq = command_seq + 1;
+      set command = DocEditCommand {
+        kind: "insert_block", block_id: active_block_id, index: 0,
+        text: "initial_bullet", level: 0, mark: "bullet_list", href: "", language: ""
+      };
+    }
+
+    action insert_task() {
+      set command_seq = command_seq + 1;
+      set command = DocEditCommand {
+        kind: "insert_block", block_id: active_block_id, index: 0,
+        text: "initial_task", level: 0, mark: "task_list", href: "", language: ""
+      };
+    }
+
+    action normalize_and_export() {
+      await settled nres = normalize_cmd(NormalizeInput {
+        document: current,
+        command: DocEditCommand {
+          kind: "normalize_document", block_id: "", index: 0,
+          text: "", level: 0, mark: "", href: "", language: ""
+        }
+      });
+      match (nres) {
+        Returned(nout) => {
+          set current = nout.document;
+          set revision = revision + 1;
+          await settled eres1 = export_doc(ExportInput {
+            document: nout.document, format: "markdown", references: true
+          });
+          match (eres1) {
+            Returned(o1) => { set exported_refs = o1.text; }
+            Failed(e) => {}
+            Unknown(e) => {}
+            Cancelled => {}
+          }
+          await settled eres2 = export_doc(ExportInput {
+            document: nout.document, format: "markdown", references: false
+          });
+          match (eres2) {
+            Returned(o2) => { set exported_plain_refs = o2.text; }
+            Failed(e) => {}
+            Unknown(e) => {}
+            Cancelled => {}
+          }
+        }
+        Failed(e) => {}
+        Unknown(e) => {}
+        Cancelled => {}
+      }
+    }
+
+    action on_editor(ev: EditorEvent) {
+      match (ev) {
+        Ready(info) => {}
+        Changed(ch) => {
+          set current = ch.document;
+          set sequence = ch.sequence;
+        }
+        SelectionChanged(sel) => { set active_block_id = sel.block_id; }
+        CommandApplied(res) => { set sequence = res.sequence; }
+        Rejected(rej) => {}
+      }
+    }
+
+    view {
+      <main class="editor-page">
+        <div class="toolbar">
+          <button type="button" class="ins-code" on:click={insert_code()}>Code</button>
+          <button type="button" class="ins-bullet" on:click={insert_bullet()}>Bullet</button>
+          <button type="button" class="ins-task" on:click={insert_task()}>Task</button>
+          <button type="button" class="norm-export" on:click={normalize_and_export()}>NormalizeExport</button>
+        </div>
+        <section class="editor-surface">
+          <host
+            ref={edit}
+            capability="editor"
+            value={EditorInput {
+              document: current, revision: revision, editable: true,
+              style: default_style(), command: command, command_seq: command_seq
+            }}
+            on:event={on_editor(event)}
+          ></host>
+        </section>
+        <pre class="doc-summary">{#each current.blocks as b key b.id}{b.id}:{b.kind}|inlines={#each b.inlines as i key i.id}{i.id},{/each}|items={#each b.items as it key it.id}{it.id},{/each};{/each}</pre>
+        <pre class="exported-refs">{exported_refs}</pre>
+        <pre class="exported-no-refs">{exported_plain_refs}</pre>
+      </main>
+    }
+  }
+}
+"#;
+    let policy_text =
+        fs::read_to_string(repo_root.join("examples/uix-document-editor-policy.json")).unwrap();
+    let policy = WodgetPolicy::from_json(&policy_text).expect("parse editor policy");
+    let (inputs, approval) = doc_markdown::admission_for_policy(&policy, &doc_md_digest)
+        .expect("doc_markdown admission");
+    let op_ids = doc_markdown::op_ids_for_policy(&policy);
+
+    // 1. Compile BOTH WASM bundle (with ConfinedWasm doc_markdown_v1.wasm) AND legacy web bundle!
+    let rt_dir = stage_runtime_dir("cdp-pr35-doc-rt", &actor_wasm, &broker_wasm);
+    let wasm_bundle = compile_wasm_neutral(
+        app_src,
+        &policy,
+        Profile::Uix1,
+        &inputs,
+        &approval,
+        &WasmEmitOptions {
+            embed: true,
+            runtime_dir: Some(rt_dir.clone()),
+            ..WasmEmitOptions::default()
+        },
+    )
+    .expect("compile PR35 doc parity WASM bundle");
+    let _ = fs::remove_dir_all(&rt_dir);
+
+    let web_app_src = app_src
+        .replace(
+            "capability parse query(ParseInput) -> ParseOutput;\n  capability export_doc query(ExportInput) -> ExportOutput;\n  capability normalize_cmd query(NormalizeInput) -> NormalizeOutput;\n",
+            "",
+        )
+        .replace("uses load, parse, export_doc, normalize_cmd, editor;", "uses load, editor;")
+        .replace(
+            "    action normalize_and_export() {\n      await settled nres = normalize_cmd(NormalizeInput {\n        document: current,\n        command: DocEditCommand {\n          kind: \"normalize_document\", block_id: \"\", index: 0,\n          text: \"\", level: 0, mark: \"\", href: \"\", language: \"\"\n        }\n      });\n      match (nres) {\n        Returned(nout) => {\n          set current = nout.document;\n          set revision = revision + 1;\n          await settled eres1 = export_doc(ExportInput {\n            document: nout.document, format: \"markdown\", references: true\n          });\n          match (eres1) {\n            Returned(o1) => { set exported_refs = o1.text; }\n            Failed(e) => {}\n            Unknown(e) => {}\n            Cancelled => {}\n          }\n          await settled eres2 = export_doc(ExportInput {\n            document: nout.document, format: \"markdown\", references: false\n          });\n          match (eres2) {\n            Returned(o2) => { set exported_plain_refs = o2.text; }\n            Failed(e) => {}\n            Unknown(e) => {}\n            Cancelled => {}\n          }\n        }\n        Failed(e) => {}\n        Unknown(e) => {}\n        Cancelled => {}\n      }\n    }\n",
+            "",
+        )
+        .replace(
+            r#"          <button type="button" class="norm-export" on:click={normalize_and_export()}>NormalizeExport</button>"#,
+            "",
+        );
+    let mut web_pol_val: Value = serde_json::from_str(&policy_text).unwrap();
+    web_pol_val["actors"]["main"]["uses"] = json!(["load", "editor"]);
+    for k in ["parse", "export_doc", "normalize_cmd"] {
+        web_pol_val["operations"].as_object_mut().unwrap().remove(k);
+        web_pol_val["providers"].as_object_mut().unwrap().remove(k);
+    }
+    let web_policy: WodgetPolicy = serde_json::from_value(web_pol_val).unwrap();
+    let web_program = wodget::parser::parse(&web_app_src).expect("parse web parity app");
+    let web_checked = wodget::check::check_profile(&web_program, &web_policy, Profile::Uix1)
+        .expect("check web parity app");
+    let web_artifacts = wodget::web::emit(&web_checked);
+
+    let wasm_dir = unique_temp_dir("cdp-pr35-doc-wasm");
+    wasm_bundle.write_to(&wasm_dir).unwrap();
+
+    let mut web_files = BTreeMap::new();
+    for (name, content) in web_artifacts.files {
+        let mime = match Path::new(&name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+        {
+            "html" => "text/html; charset=utf-8",
+            "css" => "text/css; charset=utf-8",
+            "js" | "mjs" => "text/javascript; charset=utf-8",
+            "json" => "application/json",
+            _ => "application/octet-stream",
+        };
+        let path = if name == "index.html" {
+            "/".to_owned()
+        } else {
+            format!("/{name}")
+        };
+        web_files.insert(path, (mime.to_owned(), content.into_bytes()));
+    }
+    if let Some((mime, bytes)) = web_files.get("/").cloned() {
+        web_files.insert("/index.html".to_owned(), (mime, bytes));
+    }
+
+    let mut wasm_files = BTreeMap::new();
+    load_dir_into_static(&wasm_dir, "", &mut wasm_files);
+    wasm_files.insert(
+        "/actor_wasm_runtime.wasm".to_owned(),
+        ("application/wasm".to_owned(), actor_wasm),
+    );
+    wasm_files.insert(
+        "/fetch_broker_wasm.wasm".to_owned(),
+        ("application/wasm".to_owned(), broker_wasm),
+    );
+    wasm_files.insert(
+        "/platform-caps/doc-markdown-v1.wasm".to_owned(),
+        ("application/wasm".to_owned(), doc_md_wasm),
+    );
+    let wasm_html = r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>PR35 Doc Parity (WASM)</title>
+</head>
+<body>
+<main id="app" class="workspace"></main>
+<script type="module" src="/host-mount.mjs"></script>
+</body>
+</html>"#;
+    let wasm_mount = format!(
+        r#"import {{ mount }} from '/dom-shell.mjs';
+const handle = await mount(document.getElementById('app'), {{
+  config: '/manifest.json',
+  disableAmbientFetch: true,
+  capabilities: {{
+    '{binding}': {{
+      kind: 'wasm',
+      url: '/platform-caps/doc-markdown-v1.wasm',
+      opIds: {op_ids_json},
+    }},
+  }},
+}});
+globalThis.__WODGET_WASM__ = handle;
+document.documentElement.dataset.ready = 'true';
+"#,
+        binding = doc_markdown::BINDING_ID,
+        op_ids_json = serde_json::to_string(&op_ids).unwrap(),
+    );
+    wasm_files.insert(
+        "/".to_owned(),
+        (
+            "text/html; charset=utf-8".to_owned(),
+            wasm_html.as_bytes().to_vec(),
+        ),
+    );
+    wasm_files.insert(
+        "/index.html".to_owned(),
+        (
+            "text/html; charset=utf-8".to_owned(),
+            wasm_html.as_bytes().to_vec(),
+        ),
+    );
+    wasm_files.insert(
+        "/host-mount.mjs".to_owned(),
+        (
+            "text/javascript; charset=utf-8".to_owned(),
+            wasm_mount.into_bytes(),
+        ),
+    );
+
+    let initial_payload = serde_json::to_vec(&json!({
+        "source": "Before ![Diagram](img-1) after [[customer-42|Acme]]",
+        "document": {
+            "blocks": [
+                {
+                    "id": "b1",
+                    "kind": "paragraph",
+                    "level": 0,
+                    "start": 0,
+                    "language": "",
+                    "text": "Before  after Acme",
+                    "inlines": [
+                        { "id": "b1-i1", "kind": "text", "text": "Before ", "marks": [], "key": "", "alt": "" },
+                        { "id": "b1-i2", "kind": "image", "text": "", "marks": [], "key": "img-1", "alt": "Diagram" },
+                        { "id": "b1-i3", "kind": "text", "text": " after ", "marks": [], "key": "", "alt": "" },
+                        { "id": "b1-i4", "kind": "reference", "text": "Acme", "marks": [], "key": "customer-42", "alt": "" }
+                    ],
+                    "items": [],
+                    "rows": []
+                }
+            ],
+            "outline": []
+        }
+    }))
+    .unwrap();
+
+    let payload_web = Arc::new(initial_payload.clone());
+    let web_srv = ParityServer::start(
+        web_files,
+        Box::new(move |method, path, _body, stream| {
+            if method == "POST" && path == "/demo-api/document_load" {
+                write_http(stream, 200, "application/json", &payload_web);
+                return true;
+            }
+            false
+        }),
+    );
+    let payload_wasm = Arc::new(initial_payload);
+    let wasm_srv = ParityServer::start(
+        wasm_files,
+        Box::new(move |method, path, _body, stream| {
+            if method == "POST" && path == "/demo-api/document_load" {
+                write_http(stream, 200, "application/json", &payload_wasm);
+                return true;
+            }
+            false
+        }),
+    );
+
+    let web_origin = web_srv.origin();
+    let wasm_origin = wasm_srv.origin();
+    with_chromium("cdp-pr35-doc-parity", |cdp| {
+        for (mode, url) in [
+            ("web", format!("{web_origin}/")),
+            ("wasm", format!("{wasm_origin}/")),
+        ] {
+            cdp.call("Page.navigate", json!({ "url": url }))?;
+            wait_until(
+                cdp,
+                "document.querySelector('.editor-surface .doc-root p [data-inline-kind=\"image\"]') !== null && document.querySelector('.editor-surface .doc-root p [data-inline-kind=\"reference\"]') !== null",
+                &format!("{mode}: editor with inline image and reference did not mount"),
+            )?;
+
+            // --- Finding 2A: Collapsed paste immediately BEFORE inline image -> image MUST survive! ---
+            let before_paste = cdp.eval_json(
+                r#"(() => {
+                  const p = document.querySelector('.editor-surface .doc-root p');
+                  const img = p.querySelector('[data-inline-kind="image"]');
+                  p.focus();
+                  const idx = Array.prototype.indexOf.call(p.childNodes, img);
+                  const sel = document.getSelection();
+                  const r = document.createRange();
+                  r.setStart(p, idx);
+                  r.setEnd(p, idx);
+                  sel.removeAllRanges();
+                  sel.addRange(r);
+                  const dt = new DataTransfer();
+                  dt.setData('text/plain', 'PRE ');
+                  p.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+                  return {
+                    imgCount: p.querySelectorAll('[data-inline-kind="image"]').length,
+                    refCount: p.querySelectorAll('[data-inline-kind="reference"]').length,
+                    text: p.textContent,
+                  };
+                })()"#,
+            )?;
+            assert_eq!(
+                before_paste["imgCount"],
+                json!(1),
+                "{mode}: pasting immediately BEFORE image must NOT delete it: {before_paste}"
+            );
+            assert_eq!(before_paste["refCount"], json!(1), "{mode}");
+            assert_eq!(
+                before_paste["text"],
+                json!("Before PRE Diagram after Acme"),
+                "{mode}: text after pre-image paste"
+            );
+
+            // --- Finding 2B: Collapsed paste immediately AFTER inline image -> image MUST survive! ---
+            let after_paste = cdp.eval_json(
+                r#"(() => {
+                  const p = document.querySelector('.editor-surface .doc-root p');
+                  const img = p.querySelector('[data-inline-kind="image"]');
+                  p.focus();
+                  const idx = Array.prototype.indexOf.call(p.childNodes, img);
+                  const sel = document.getSelection();
+                  const r = document.createRange();
+                  r.setStart(p, idx + 1);
+                  r.setEnd(p, idx + 1);
+                  sel.removeAllRanges();
+                  sel.addRange(r);
+                  const dt = new DataTransfer();
+                  dt.setData('text/plain', ' POST');
+                  p.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+                  return {
+                    imgCount: p.querySelectorAll('[data-inline-kind="image"]').length,
+                    refCount: p.querySelectorAll('[data-inline-kind="reference"]').length,
+                    text: p.textContent,
+                  };
+                })()"#,
+            )?;
+            assert_eq!(
+                after_paste["imgCount"],
+                json!(1),
+                "{mode}: pasting immediately AFTER image must NOT delete it: {after_paste}"
+            );
+            assert_eq!(after_paste["refCount"], json!(1), "{mode}");
+            assert_eq!(
+                after_paste["text"],
+                json!("Before PRE Diagram POST after Acme"),
+                "{mode}: text after post-image paste"
+            );
+
+            // --- Finding 2C: Non-collapsed paste covering the inline image -> image MUST be replaced! ---
+            let cover_paste = cdp.eval_json(
+                r#"(() => {
+                  const p = document.querySelector('.editor-surface .doc-root p');
+                  const img = p.querySelector('[data-inline-kind="image"]');
+                  p.focus();
+                  const idx = Array.prototype.indexOf.call(p.childNodes, img);
+                  const sel = document.getSelection();
+                  const r = document.createRange();
+                  r.setStart(p, idx);
+                  r.setEnd(p, idx + 1);
+                  sel.removeAllRanges();
+                  sel.addRange(r);
+                  const dt = new DataTransfer();
+                  dt.setData('text/plain', 'REPLACED');
+                  p.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+                  return {
+                    imgCount: p.querySelectorAll('[data-inline-kind="image"]').length,
+                    refCount: p.querySelectorAll('[data-inline-kind="reference"]').length,
+                    text: p.textContent,
+                  };
+                })()"#,
+            )?;
+            assert_eq!(
+                cover_paste["imgCount"],
+                json!(0),
+                "{mode}: non-collapsed selection covering image must replace it: {cover_paste}"
+            );
+            assert_eq!(cover_paste["refCount"], json!(1), "{mode}");
+            assert_eq!(
+                cover_paste["text"],
+                json!("Before PRE REPLACED POST after Acme"),
+                "{mode}: text after replacing image"
+            );
+
+            // --- Finding 3: Insert code_block, bullet_list, task_list; edit them; verify zero stale inlines / duplicate IDs ---
+            cdp.eval_json("document.querySelector('button.ins-code').click()")?;
+            wait_until(
+                cdp,
+                "document.querySelector('.editor-surface .doc-root pre code') !== null",
+                &format!("{mode}: code_block not inserted"),
+            )?;
+            cdp.eval_json(
+                r#"(() => {
+                  const code = document.querySelector('.editor-surface .doc-root pre code');
+                  code.focus();
+                  code.textContent = 'fn updated_rust() {}';
+                  code.dispatchEvent(new Event('input', { bubbles: true }));
+                  return true;
+                })()"#,
+            )?;
+            cdp.eval_json("document.querySelector('button.ins-bullet').click()")?;
+            wait_until(
+                cdp,
+                "document.querySelector('.editor-surface .doc-root ul:not([aria-label]) li span') !== null",
+                &format!("{mode}: bullet_list not inserted"),
+            )?;
+            cdp.eval_json(
+                r#"(() => {
+                  const sp = document.querySelector('.editor-surface .doc-root ul:not([aria-label]) li span');
+                  sp.focus();
+                  sp.textContent = 'updated_bullet_item';
+                  sp.dispatchEvent(new Event('input', { bubbles: true }));
+                  return true;
+                })()"#,
+            )?;
+            cdp.eval_json("document.querySelector('button.ins-task').click()")?;
+            wait_until(
+                cdp,
+                "document.querySelector('.editor-surface .doc-root ul[aria-label=\"Tasks\"] li span') !== null",
+                &format!("{mode}: task_list not inserted"),
+            )?;
+            cdp.eval_json(
+                r#"(() => {
+                  const sp = document.querySelector('.editor-surface .doc-root ul[aria-label="Tasks"] li span');
+                  sp.focus();
+                  sp.textContent = 'updated_task_item';
+                  sp.dispatchEvent(new Event('input', { bubbles: true }));
+                  return true;
+                })()"#,
+            )?;
+            wait_until(
+                cdp,
+                "(document.querySelector('pre.doc-summary')?.textContent || '').includes(':task_list|inlines=|items=')",
+                &format!(
+                    "{mode}: doc-summary did not reflect structured blocks with empty inlines"
+                ),
+            )?;
+            let summary = cdp
+                .eval_json("document.querySelector('pre.doc-summary').textContent")?
+                .as_str()
+                .unwrap()
+                .to_owned();
+            // Verify zero inlines on code_block / bullet_list / task_list and zero duplicate IDs!
+            let mut all_ids = Vec::new();
+            for part in summary.split(';').filter(|s| !s.is_empty()) {
+                let segs: Vec<&str> = part.split('|').collect();
+                let (bid, bkind) = segs[0].split_once(':').unwrap();
+                all_ids.push(bid.to_owned());
+                let inl = segs[1].strip_prefix("inlines=").unwrap();
+                let itm = segs[2].strip_prefix("items=").unwrap();
+                if matches!(bkind, "code_block" | "bullet_list" | "task_list") {
+                    assert!(
+                        inl.is_empty(),
+                        "{mode}: structured block {bid} ({bkind}) must have empty inlines, got `{inl}`"
+                    );
+                }
+                for id in inl
+                    .split(',')
+                    .chain(itm.split(','))
+                    .filter(|s| !s.is_empty())
+                {
+                    assert!(
+                        !all_ids.contains(&id.to_owned()),
+                        "{mode}: duplicate node ID `{id}` in summary `{summary}`"
+                    );
+                    all_ids.push(id.to_owned());
+                }
+            }
+
+            if mode == "wasm" {
+                // --- Finding 3 + Finding 4 via real ConfinedWasm doc_markdown_v1.wasm ---
+                cdp.eval_json("document.querySelector('button.norm-export').click()")?;
+                wait_until(
+                    cdp,
+                    "(document.querySelector('pre.exported-refs')?.textContent || '').includes('updated_task_item') && (document.querySelector('pre.exported-no-refs')?.textContent || '').includes('updated_task_item')",
+                    "doc_markdown_v1.wasm normalize + export did not complete",
+                )?;
+                let exported_refs = cdp
+                    .eval_json("document.querySelector('pre.exported-refs').textContent")?
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                let exported_no_refs = cdp
+                    .eval_json("document.querySelector('pre.exported-no-refs').textContent")?
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+
+                // Finding 3: edited code_block, bullet_list, task_list survive normalize + export!
+                assert!(
+                    exported_refs.contains("```rust\nfn updated_rust() {}\n```"),
+                    "code_block edit reverted or lost:\n{exported_refs}"
+                );
+                assert!(
+                    exported_refs.contains("- updated_bullet_item"),
+                    "bullet_list edit reverted or lost:\n{exported_refs}"
+                );
+                assert!(
+                    exported_refs.contains("- [ ] updated_task_item"),
+                    "task_list edit reverted or lost:\n{exported_refs}"
+                );
+                assert!(
+                    !exported_refs.contains("initial_code")
+                        && !exported_refs.contains("initial_bullet")
+                        && !exported_refs.contains("initial_task"),
+                    "stale initial text leaked after normalize/export:\n{exported_refs}"
+                );
+
+                // Finding 4: references: true preserves `[[customer-42|Acme]]`, references: false strips to `Acme`!
+                assert!(
+                    exported_refs.contains("[[customer-42|Acme]]"),
+                    "export with references: true lost reference syntax:\n{exported_refs}"
+                );
+                assert!(
+                    exported_no_refs.contains("Acme")
+                        && !exported_no_refs.contains("[[customer-42|Acme]]"),
+                    "export with references: false did not strip reference syntax:\n{exported_no_refs}"
+                );
+            }
+        }
+        assert_zero_js_and_zero_errors(cdp)?;
+        Ok(())
+    });
+
+    let _ = fs::remove_dir_all(&wasm_dir);
+}
