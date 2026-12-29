@@ -14,10 +14,10 @@ use crate::{
                 ActorIsolationMode, ActorModuleRef, AdapterModuleRef, ArtifactDigest,
                 MANIFEST_SCHEMA_VERSION, MAX_RELAY_TABLE_LEN, RUNTIME_ABI_VERSION,
                 RUNTIME_CATALOG_SCHEMA_VERSION, RuntimeCatalog, RuntimeCatalogEntry, RuntimeRefs,
-                WasmManifest, build_manifest_checked, compute_required_capabilities,
-                derive_broker_with_neutral, derive_relay_manifest_with_lowered,
-                derive_slice_wir_header, parse_wir_header, validate_relay_manifest_budget,
-                verify_relay_ai06_coverage,
+                TRANSPORT_ABI_VERSION, WasmManifest, build_manifest_checked,
+                compute_required_capabilities, derive_broker_with_neutral,
+                derive_relay_manifest_with_lowered, derive_slice_wir_header, parse_wir_header,
+                validate_relay_manifest_budget, verify_relay_ai06_coverage,
             },
         },
         web::{ApplicationBase, html, styles::animations},
@@ -746,6 +746,19 @@ fn validate_parsed_wasm_role(
                 return Err(format!(
                     "{label}: incompatible `broker_wfrm_abi_version` {wfrm_abi} (expected {})",
                     super::manifest::WFRM_ABI_VERSION
+                ));
+            }
+
+            let transport_abi_idx =
+                require_wasm_func_export(parsed, "broker_transport_abi_version", P0, R1, label)?;
+            let transport_abi = parsed.func_const_i32(transport_abi_idx).ok_or_else(|| {
+                format!(
+                    "{label}: `broker_transport_abi_version` must return a static i32 constant ({TRANSPORT_ABI_VERSION})"
+                )
+            })?;
+            if transport_abi != TRANSPORT_ABI_VERSION {
+                return Err(format!(
+                    "{label}: incompatible `broker_transport_abi_version` {transport_abi} (expected {TRANSPORT_ABI_VERSION})"
                 ));
             }
 
@@ -4070,6 +4083,17 @@ fn validate_runtime_catalog(catalog: &RuntimeCatalog) -> Result<(), Diagnostic> 
                 0,
             ));
         }
+        if role == "broker" && entry.transport_abi_version != Some(TRANSPORT_ABI_VERSION) {
+            return Err(Diagnostic::new(
+                "WASM_RUNTIME_INCOMPATIBLE",
+                format!(
+                    "runtime_catalog `broker` ({}) has incompatible transport_abi_version {:?} (expected Some({TRANSPORT_ABI_VERSION})); upgrade fetch_broker_wasm.wasm to a transport-lowering build",
+                    entry.filename, entry.transport_abi_version
+                ),
+                0,
+                0,
+            ));
+        }
         if entry.filename.is_empty()
             || entry.filename.contains('/')
             || entry.filename.contains('\\')
@@ -5969,12 +5993,14 @@ app "Phase45TwoActor" {
                 bytes: 100,
                 sha256: "a".repeat(64),
                 abi_version: RUNTIME_ABI_VERSION,
+                transport_abi_version: None,
             }),
             broker: Some(RuntimeCatalogEntry {
                 filename: "actor_wasm_runtime.wasm".to_owned(),
                 bytes: 100,
                 sha256: "b".repeat(64),
                 abi_version: RUNTIME_ABI_VERSION,
+                transport_abi_version: Some(TRANSPORT_ABI_VERSION),
             }),
         };
         let err_conflict = emit_bundle(
@@ -6359,6 +6385,7 @@ app "Phase45OneActor" {
             ("broker_abi_version", P0, R1, Some(abi)),
             ("broker_dom_vocab_abi_version", P0, R1, Some(1)),
             ("broker_wfrm_abi_version", P0, R1, Some(1)),
+            ("broker_transport_abi_version", P0, R1, Some(1)),
             ("broker_input_ptr", P1, R1, Some(0)),
             ("broker_neutral_input_ptr", P1, R1, Some(0)),
             ("broker_wfrm_input_ptr", P1, R1, Some(0)),
@@ -7170,12 +7197,14 @@ app "MultiActorValidation" {
                 bytes: valid_actor.len(),
                 sha256: digest(&valid_actor),
                 abi_version: RUNTIME_ABI_VERSION,
+                transport_abi_version: None,
             }),
             broker: Some(RuntimeCatalogEntry {
                 filename: "fetch_broker_wasm.wasm".to_owned(),
                 bytes: valid_broker.len(),
                 sha256: digest(&valid_broker),
                 abi_version: RUNTIME_ABI_VERSION,
+                transport_abi_version: Some(TRANSPORT_ABI_VERSION),
             }),
         };
         let relocated = emit_bundle(
@@ -7190,6 +7219,10 @@ app "MultiActorValidation" {
         )
         .expect("valid relocated catalog runtimes must pass");
         assert_eq!(
+            relocated.manifest.transport_abi_version,
+            Some(TRANSPORT_ABI_VERSION)
+        );
+        assert_eq!(
             relocated.manifest.runtime.actor_wasm,
             "https://cdn.example/rt/actor_wasm_runtime.wasm"
         );
@@ -7200,6 +7233,71 @@ app "MultiActorValidation" {
         assert_eq!(
             relocated.manifest.runtime.actor_modules.as_ref().unwrap()[0].sha256,
             digest(&valid_actor)
+        );
+
+        // 7. Pre-Stage 6B compile-time negative controls:
+        //    (a) Older external RuntimeCatalog lacking `transport_abi_version` fails at compile time.
+        let legacy_catalog = RuntimeCatalog {
+            schema_version: RUNTIME_CATALOG_SCHEMA_VERSION,
+            actor: Some(RuntimeCatalogEntry {
+                filename: "actor_wasm_runtime.wasm".to_owned(),
+                bytes: valid_actor.len(),
+                sha256: digest(&valid_actor),
+                abi_version: RUNTIME_ABI_VERSION,
+                transport_abi_version: None,
+            }),
+            broker: Some(RuntimeCatalogEntry {
+                filename: "fetch_broker_wasm.wasm".to_owned(),
+                bytes: valid_broker.len(),
+                sha256: digest(&valid_broker),
+                abi_version: RUNTIME_ABI_VERSION,
+                transport_abi_version: None,
+            }),
+        };
+        let err_legacy_cat = emit_bundle(
+            &single_checked,
+            Some(&single_pol),
+            &WasmEmitOptions {
+                runtime_catalog: Some(legacy_catalog),
+                ..WasmEmitOptions::default()
+            },
+        )
+        .err()
+        .expect("external catalog missing broker transport_abi_version must fail at compile time");
+        assert_eq!(err_legacy_cat.code, "WASM_RUNTIME_INCOMPATIBLE");
+        assert!(err_legacy_cat.message.contains("transport_abi_version"));
+
+        //    (b) `--runtime-dir` containing an older ABI-v1 broker missing
+        //        `broker_transport_abi_version` / transport exports fails at packaging time.
+        let dir_old_broker = rt_root.join("old-broker");
+        fs::create_dir_all(&dir_old_broker).unwrap();
+        fs::write(dir_old_broker.join("actor_wasm_runtime.wasm"), &valid_actor).unwrap();
+        let old_broker = synthetic_broker_wasm(
+            1,
+            true,
+            &[
+                "broker_transport_abi_version",
+                "broker_lower_transport_request",
+            ],
+            &[],
+            b"OLD_BROKER",
+        );
+        fs::write(dir_old_broker.join("fetch_broker_wasm.wasm"), &old_broker).unwrap();
+        let err_old_broker = emit_bundle(
+            &single_checked,
+            Some(&single_pol),
+            &WasmEmitOptions {
+                runtime_dir: Some(dir_old_broker),
+                ..WasmEmitOptions::default()
+            },
+        )
+        .err()
+        .expect("older ABI-v1 broker without transport exports must fail at packaging time");
+        assert_eq!(err_old_broker.code, "WASM_RUNTIME_INVALID");
+        assert!(
+            err_old_broker
+                .message
+                .contains("broker_transport_abi_version")
         );
 
         let _ = fs::remove_dir_all(&rt_root);

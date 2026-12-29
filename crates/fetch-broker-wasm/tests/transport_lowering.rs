@@ -681,3 +681,57 @@ fn broker_wire_abi_roundtrips_all_four_transport_entrypoints_and_rejects_malform
     dir_buf.push(0); // has_wire_plan
     assert_eq!(broker.lower_transport_request_bytes(&dir_buf), 1);
 }
+
+#[test]
+fn transport_abi_version_and_response_header_error_wire_layout() {
+    assert_eq!(
+        fetch_broker_wasm::broker_transport_abi_version(),
+        fetch_broker_wasm::TRANSPORT_BROKER_ABI_VERSION
+    );
+    assert_eq!(fetch_broker_wasm::TRANSPORT_BROKER_ABI_VERSION, 1);
+
+    let mut broker = Broker::new();
+
+    // Case 1: header count exceeded with NO byte limit (`has_remaining == 0`) —
+    // wire output MUST stay 15 bytes with fixed u32 remaining=0 at bytes 10..14
+    // and err_code = RESP_HDR_COUNT_EXCEEDED (1) at byte 14!
+    let mut count_buf = Vec::new();
+    count_buf.push(0); // is_wire = false
+    count_buf.push(0); // has_byte_limit = false
+    push_u32(&mut count_buf, 0); // max_resp_bytes
+    push_u32(&mut count_buf, 2); // max_headers = 2
+    push_u32(&mut count_buf, 3); // 3 headers -> count exceeded
+    for (k, v) in [
+        (b"x-a".as_slice(), b"1".as_slice()),
+        (b"x-b".as_slice(), b"2".as_slice()),
+        (b"x-c".as_slice(), b"3".as_slice()),
+    ] {
+        push_bytes(&mut count_buf, k);
+        push_bytes(&mut count_buf, v);
+    }
+    assert_eq!(broker.measure_response_headers_bytes(&count_buf), 0);
+    let out = broker.output();
+    assert_eq!(out.len(), 15);
+    assert_eq!(out[0], 0); // ok = false
+    assert_eq!(u32::from_le_bytes(out[1..5].try_into().unwrap()), 3); // header_count = 3
+    assert_eq!(out[9], 0); // has_remaining = false
+    assert_eq!(u32::from_le_bytes(out[10..14].try_into().unwrap()), 0); // fixed u32 padding
+    assert_eq!(out[14], RESP_HDR_COUNT_EXCEEDED);
+
+    // Case 2: header bytes exceeded (`has_byte_limit == true`) -> err_code = RESP_HDR_BYTES_EXCEEDED (2).
+    let mut bytes_buf = Vec::new();
+    bytes_buf.push(0); // is_wire = false
+    bytes_buf.push(1); // has_byte_limit = true
+    push_u32(&mut bytes_buf, 8); // max_resp_bytes = 8
+    push_u32(&mut bytes_buf, 16); // max_headers = 16
+    push_u32(&mut bytes_buf, 1);
+    push_bytes(&mut bytes_buf, b"x-big");
+    push_bytes(&mut bytes_buf, b"1234567890");
+    assert_eq!(broker.measure_response_headers_bytes(&bytes_buf), 0);
+    let out2 = broker.output();
+    assert_eq!(out2.len(), 15);
+    assert_eq!(out2[0], 0); // ok = false
+    assert_eq!(out2[9], 0); // has_remaining = false on failure
+    assert_eq!(u32::from_le_bytes(out2[10..14].try_into().unwrap()), 0);
+    assert_eq!(out2[14], RESP_HDR_BYTES_EXCEEDED);
+}

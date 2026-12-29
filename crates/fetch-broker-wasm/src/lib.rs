@@ -23,6 +23,7 @@ pub mod wire;
 
 pub use broker::Broker;
 pub use dom_broker::{DOM_VOCAB_ABI_VERSION, WFRM_BROKER_ABI_VERSION};
+pub use transport::TRANSPORT_BROKER_ABI_VERSION;
 pub use unified::{
     RouteStoreWriteBatchInput, RouteStoreWriteBatchItem, RouteStoreWriteBatchOutput,
     RoutedStoreWriteEntry, decode_route_store_write_batch_output,
@@ -62,6 +63,13 @@ pub extern "C" fn broker_dom_vocab_abi_version() -> u32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn broker_wfrm_abi_version() -> u32 {
     dom_broker::WFRM_BROKER_ABI_VERSION
+}
+
+/// Returns the versioned ABI identifier for the broker transport lowering,
+/// request/response budget, and stream-start matching exports.
+#[unsafe(no_mangle)]
+pub extern "C" fn broker_transport_abi_version() -> u32 {
+    transport::TRANSPORT_BROKER_ABI_VERSION
 }
 
 /// Ensures the broker's linear-memory input buffer holds at least `len` bytes

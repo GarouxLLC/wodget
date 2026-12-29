@@ -46,9 +46,9 @@ pub use manifest::{
     RELAY_KIND_INVALIDATION, RELAY_KIND_STORE, RUNTIME_ABI_VERSION, RUNTIME_CATALOG_SCHEMA_VERSION,
     RelayFlowEdge, RelayInvalidationEdge, RelayManifest, RelayStoreReadGrant, RelayStoreWriteGrant,
     RouteRule, RuntimeCatalog, RuntimeCatalogEntry, RuntimeRefs, SurfaceManifestEntry,
-    WFRM_ABI_VERSION, WasmManifest, WireBodyPlan, WireFieldRule, WireGrant, WireParamMapping,
-    WirePlan, WireRequestPlan, WireResponseRule, compute_required_capabilities, derive_broker,
-    derive_broker_with_neutral, derive_relay_manifest, render_layout_html,
+    TRANSPORT_ABI_VERSION, WFRM_ABI_VERSION, WasmManifest, WireBodyPlan, WireFieldRule, WireGrant,
+    WireParamMapping, WirePlan, WireRequestPlan, WireResponseRule, compute_required_capabilities,
+    derive_broker, derive_broker_with_neutral, derive_relay_manifest, render_layout_html,
 };
 
 use crate::{

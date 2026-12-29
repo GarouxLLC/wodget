@@ -185,6 +185,7 @@ pub fn synthetic_broker_runtime_wasm(tag: &[u8]) -> Vec<u8> {
         ("broker_abi_version", P0, R1, 1),
         ("broker_dom_vocab_abi_version", P0, R1, 1),
         ("broker_wfrm_abi_version", P0, R1, 1),
+        ("broker_transport_abi_version", P0, R1, 1),
         ("broker_input_ptr", P1, R1, 0),
         ("broker_neutral_input_ptr", P1, R1, 0),
         ("broker_wfrm_input_ptr", P1, R1, 0),

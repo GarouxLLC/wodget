@@ -45,6 +45,13 @@ pub const DOM_VOCAB_ABI_VERSION: u32 = wodget_dom_vocab::DOM_VOCAB_ABI_VERSION;
 /// `fetch-broker-wasm`, and `dom-shell.mjs`.
 pub const WFRM_ABI_VERSION: u32 = 1;
 
+/// Versioned broker transport ABI shared between `fetch-broker-wasm`
+/// (`broker_transport_abi_version`, `broker_transport_input_ptr`,
+/// `broker_lower_transport_request`, `broker_check_request_budget`,
+/// `broker_measure_response_headers`, `broker_match_stream_start`),
+/// `RuntimeCatalog`, `manifest.json`, and `dom-shell.mjs`.
+pub const TRANSPORT_ABI_VERSION: u32 = 1;
+
 /// Actor capability bitflags matching `actor-wasm-runtime/src/ir_bin.rs` and
 /// `dom_shell/core.rs`.
 pub const ACTOR_CAP_NEEDS_WIR: u32 = 1 << 0;
@@ -529,6 +536,8 @@ pub struct RuntimeCatalogEntry {
     pub bytes: usize,
     pub sha256: String,
     pub abi_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport_abi_version: Option<u32>,
 }
 
 /// Versioned runtime identity catalog used to resolve and pin externally hosted
@@ -556,13 +565,15 @@ impl RuntimeCatalog {
                 sha256: "f73125ff66f631bc5f19abed9e55889f0e5d034d0c1287acfd66558a81f5dc0c"
                     .to_owned(),
                 abi_version: RUNTIME_ABI_VERSION,
+                transport_abi_version: None,
             }),
             broker: Some(RuntimeCatalogEntry {
                 filename: "fetch_broker_wasm.wasm".to_owned(),
-                bytes: 312_275,
-                sha256: "6bcd68eea5a0a3185a795cdb4e1697d63f137e546fc31a6b48b430ef5424c090"
+                bytes: 312_317,
+                sha256: "a1188669fb0005c5ed767bd83fb194f1d61168a79cfeb2f49a8e46a9678e1dd7"
                     .to_owned(),
                 abi_version: RUNTIME_ABI_VERSION,
+                transport_abi_version: Some(TRANSPORT_ABI_VERSION),
             }),
         }
     }
@@ -591,6 +602,8 @@ pub struct WasmManifest {
     pub dom_vocab_abi_version: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wfrm_abi_version: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport_abi_version: Option<u32>,
     pub runtime_profile: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub required_capabilities: Option<u32>,
@@ -4182,6 +4195,7 @@ pub(crate) fn build_manifest_checked(
         }),
         dom_vocab_abi_version: Some(DOM_VOCAB_ABI_VERSION),
         wfrm_abi_version: Some(WFRM_ABI_VERSION),
+        transport_abi_version: Some(TRANSPORT_ABI_VERSION),
         runtime_profile,
         required_capabilities,
         dom_shell_features,
@@ -4896,11 +4910,12 @@ app "UnusedOpAI06" {
 
         let broker = builtin.broker.as_ref().expect("builtin broker");
         assert_eq!(broker.filename, "fetch_broker_wasm.wasm");
-        assert_eq!(broker.bytes, 312_275);
+        assert_eq!(broker.bytes, 312_317);
         assert_eq!(
             broker.sha256,
-            "6bcd68eea5a0a3185a795cdb4e1697d63f137e546fc31a6b48b430ef5424c090"
+            "a1188669fb0005c5ed767bd83fb194f1d61168a79cfeb2f49a8e46a9678e1dd7"
         );
         assert_eq!(broker.abi_version, RUNTIME_ABI_VERSION);
+        assert_eq!(broker.transport_abi_version, Some(TRANSPORT_ABI_VERSION));
     }
 }

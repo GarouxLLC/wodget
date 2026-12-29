@@ -21,6 +21,10 @@ use crate::{
     },
 };
 
+/// Versioned ABI identifier for the broker transport lowering, budget,
+/// response-header measurement, and stream-start rule matching exports.
+pub const TRANSPORT_BROKER_ABI_VERSION: u32 = 1;
+
 /// Upper input buffer size for transport lowering / header measurement (16 MiB).
 pub const MAX_TRANSPORT_INPUT_BYTES: usize = 16 * 1024 * 1024;
 /// Upper count of headers accepted in a single transport wire frame so

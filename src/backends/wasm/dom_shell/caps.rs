@@ -3028,7 +3028,8 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
     const headerCount = br.u32();
     const headerBytes = br.u32();
     const hasRemaining = br.u8v() === 1;
-    const remainingBodyBytes = hasRemaining ? br.u32() : null;
+    const rawRemaining = br.u32();
+    const remainingBodyBytes = hasRemaining ? rawRemaining : null;
     const errCode = br.u8v();
     if (!ok) {
       const reason = errCode === 1
