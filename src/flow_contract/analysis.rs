@@ -2897,6 +2897,495 @@ pub fn analyse(inputs: &Inputs<'_>, limits: Limits) -> Result<Report, Diagnostic
     })
 }
 
+/// One replayed flow-graph edge in a witness chain, exposed for IDE/MCP
+/// violation explanation without changing flow-contract verdicts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WitnessHop {
+    pub edge_index: usize,
+    pub from_place: Place,
+    pub to_place: Place,
+    pub steps: Vec<kernel::Step>,
+    pub span: Option<Span>,
+}
+
+/// Classification of the reached sink in a flow-contract violation witness.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WitnessSinkClass {
+    Payload,
+    CapabilityOccurrence,
+    ListStructure,
+    DirectEffect,
+}
+
+/// Exact structured witness explanation for a single flow-contract rule.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WitnessExplanation {
+    pub rule_id: String,
+    pub from: String,
+    pub to: Option<String>,
+    pub rule_kind: &'static str,
+    pub status: RuleStatus,
+    pub dependency: Option<DependencyKind>,
+    pub sink_class: Option<WitnessSinkClass>,
+    pub sink_description: Option<String>,
+    pub sink_capability: Option<String>,
+    pub sink_field_path: Vec<Segment>,
+    pub sink_host_effect: Option<HostEffect>,
+    pub hops: Vec<WitnessHop>,
+    pub message: String,
+}
+
+/// Extracts the exact dependency witness chain for a specific rule (and optional
+/// `from` source node ID for grouped `allow_only` restrictions) using the exact
+/// same lowering, resolution, expansion, and verified decision kernel as
+/// [`analyse`].
+pub(crate) fn explain_rule(
+    inputs: &Inputs<'_>,
+    limits: Limits,
+    rule_id: &str,
+    from_filter: Option<&str>,
+) -> Result<Option<WitnessExplanation>, Diagnostic> {
+    let contract = inputs.contract;
+    if !contract.requests_analysis() {
+        return Ok(None);
+    }
+    let effective_restrictions = contract.effective_restrictions();
+    enum SelectedRule<'a> {
+        Forbid(&'a Edge),
+        AllowOnly(super::contract::EffectiveRestriction<'a>),
+    }
+    let selected = contract
+        .edges()
+        .iter()
+        .find(|edge| edge.id == rule_id && from_filter.is_none_or(|from| edge.from == from))
+        .map(SelectedRule::Forbid)
+        .or_else(|| {
+            effective_restrictions
+                .iter()
+                .copied()
+                .find(|restriction| {
+                    restriction.id == rule_id
+                        && from_filter.is_none_or(|from| restriction.from == from)
+                })
+                .map(SelectedRule::AllowOnly)
+        });
+    let Some(selected) = selected else {
+        return Ok(None);
+    };
+
+    let lowered = lower::lower(inputs, limits.graph_edges);
+    if lowered.overflow {
+        return Err(incomplete("the flow graph exceeds its budget"));
+    }
+    if lowered.list_projection_overflow {
+        return Err(incomplete(
+            "required list-structure projections exceed analysis bounds",
+        ));
+    }
+    if !lowered.ungranted.is_empty() {
+        return Err(incomplete(
+            "the flow graph delivers to a capability the actor is not granted",
+        ));
+    }
+
+    let mut place_by_node: Vec<Option<Place>> = vec![None; lowered.graph.nodes];
+    for (place, &node) in &lowered.places {
+        if let Some(slot) = place_by_node.get_mut(node) {
+            *slot = Some(place.clone());
+        }
+    }
+
+    let mut resolver = Resolver::new(inputs, &lowered);
+    let mut expansion_budget = ExpansionBudget::from_limits(limits);
+
+    let (from_id, to_id, rule_kind, seeds, unseen, probes, probe_roots, origins, inventory) =
+        match selected {
+            SelectedRule::Forbid(edge) => {
+                let Some(from_node) = contract.node(&edge.from) else {
+                    return Err(incomplete("a rule names a node the contract does not hold"));
+                };
+                let Some(to_node) = contract.node(&edge.to) else {
+                    return Err(incomplete("a rule names a node the contract does not hold"));
+                };
+                let from_target = resolver.resolve(&from_node.endpoint);
+                let to_target = resolver.resolve(&to_node.endpoint);
+                match (from_target, to_target) {
+                    (Ok(Target::Source { seeds, unseen }), Ok(Target::Sink { probes })) => (
+                        edge.from.clone(),
+                        Some(edge.to.clone()),
+                        "forbid",
+                        seeds,
+                        unseen,
+                        probes,
+                        None,
+                        None,
+                        None,
+                    ),
+                    (Err(reason), _) => {
+                        return Ok(Some(WitnessExplanation {
+                            rule_id: edge.id.clone(),
+                            from: edge.from.clone(),
+                            to: Some(edge.to.clone()),
+                            rule_kind: "forbid",
+                            status: RuleStatus::Unresolved,
+                            dependency: None,
+                            sink_class: None,
+                            sink_description: None,
+                            sink_capability: None,
+                            sink_field_path: Vec::new(),
+                            sink_host_effect: None,
+                            hops: Vec::new(),
+                            message: format!(
+                                "source node {} is unresolved: {}",
+                                edge.from,
+                                reason.name()
+                            ),
+                        }));
+                    }
+                    (_, Err(reason)) => {
+                        return Ok(Some(WitnessExplanation {
+                            rule_id: edge.id.clone(),
+                            from: edge.from.clone(),
+                            to: Some(edge.to.clone()),
+                            rule_kind: "forbid",
+                            status: RuleStatus::Unresolved,
+                            dependency: None,
+                            sink_class: None,
+                            sink_description: None,
+                            sink_capability: None,
+                            sink_field_path: Vec::new(),
+                            sink_host_effect: None,
+                            hops: Vec::new(),
+                            message: format!(
+                                "sink node {} is unresolved: {}",
+                                edge.to,
+                                reason.name()
+                            ),
+                        }));
+                    }
+                    _ => {
+                        return Err(incomplete(
+                            "a rule's endpoints resolved against its direction",
+                        ));
+                    }
+                }
+            }
+            SelectedRule::AllowOnly(restriction) => {
+                let Some(from_node) = contract.node(restriction.from) else {
+                    return Err(incomplete("a rule names a node the contract does not hold"));
+                };
+                let (seeds, unseen) = match resolver.resolve(&from_node.endpoint) {
+                    Ok(Target::Source { seeds, unseen }) => (seeds, unseen),
+                    Err(reason) => {
+                        return Ok(Some(WitnessExplanation {
+                            rule_id: restriction.id.to_owned(),
+                            from: restriction.from.to_owned(),
+                            to: None,
+                            rule_kind: "allow_only",
+                            status: RuleStatus::Unresolved,
+                            dependency: None,
+                            sink_class: None,
+                            sink_description: None,
+                            sink_capability: None,
+                            sink_field_path: Vec::new(),
+                            sink_host_effect: None,
+                            hops: Vec::new(),
+                            message: format!(
+                                "source node {} is unresolved: {}",
+                                restriction.from,
+                                reason.name()
+                            ),
+                        }));
+                    }
+                    Ok(Target::Sink { .. }) => {
+                        return Err(incomplete(
+                            "a rule's endpoints resolved against its direction",
+                        ));
+                    }
+                };
+                for sink_id in restriction.allow {
+                    let Some(sink_node) = contract.node(sink_id) else {
+                        return Err(incomplete(
+                            "an allow_only restriction names an unknown node",
+                        ));
+                    };
+                    match resolver.resolve(&sink_node.endpoint) {
+                        Ok(Target::Sink { .. }) => {}
+                        Err(reason) => {
+                            return Ok(Some(WitnessExplanation {
+                                rule_id: restriction.id.to_owned(),
+                                from: restriction.from.to_owned(),
+                                to: None,
+                                rule_kind: "allow_only",
+                                status: RuleStatus::Unresolved,
+                                dependency: None,
+                                sink_class: None,
+                                sink_description: None,
+                                sink_capability: None,
+                                sink_field_path: Vec::new(),
+                                sink_host_effect: None,
+                                hops: Vec::new(),
+                                message: format!(
+                                    "allowed sink node {} is unresolved: {}",
+                                    sink_id,
+                                    reason.name()
+                                ),
+                            }));
+                        }
+                        Ok(Target::Source { .. }) => {
+                            return Err(incomplete(
+                                "a rule's endpoints resolved against its direction",
+                            ));
+                        }
+                    }
+                }
+                let inv = OutwardSinkInventory::build(&resolver, &mut expansion_budget)?;
+                let selection = resolver.canonicalize_allow_selection(
+                    contract,
+                    &inv,
+                    restriction.allow,
+                    &mut expansion_budget,
+                )?;
+                let plan =
+                    resolver.build_expansion_plan(&inv, &selection, &mut expansion_budget)?;
+                (
+                    restriction.from.to_owned(),
+                    None,
+                    "allow_only",
+                    seeds,
+                    unseen,
+                    plan.probes,
+                    Some(plan.probe_roots),
+                    Some(plan.origins),
+                    Some(inv),
+                )
+            }
+        };
+
+    let asked = [Asked {
+        seeds: &seeds,
+        unseen,
+        probes: &probes,
+        probe_roots: probe_roots.as_deref(),
+    }];
+    let (verdicts, _) = decide_recorded(
+        &lowered,
+        limits,
+        &asked,
+        #[cfg(feature = "release-evidence")]
+        None,
+    )?;
+    let verdict = &verdicts[0];
+    let build_hops = |step_indices: &[usize]| -> Vec<WitnessHop> {
+        step_indices
+            .iter()
+            .filter_map(|&edge_index| {
+                let edge = lowered.graph.edges.get(edge_index)?;
+                let from_place = place_by_node
+                    .get(edge.from)
+                    .and_then(|p| p.clone())
+                    .unwrap_or(Place::Temp(edge.from));
+                let to_place = place_by_node
+                    .get(edge.to)
+                    .and_then(|p| p.clone())
+                    .unwrap_or(Place::Temp(edge.to));
+                Some(WitnessHop {
+                    edge_index,
+                    from_place,
+                    to_place,
+                    steps: edge.steps.clone(),
+                    span: span_of(&lowered, edge_index),
+                })
+            })
+            .collect()
+    };
+
+    match verdict {
+        Verdict::Passed => Ok(Some(WitnessExplanation {
+            rule_id: rule_id.to_owned(),
+            from: from_id,
+            to: to_id,
+            rule_kind,
+            status: RuleStatus::Passed,
+            dependency: None,
+            sink_class: None,
+            sink_description: None,
+            sink_capability: None,
+            sink_field_path: Vec::new(),
+            sink_host_effect: None,
+            hops: Vec::new(),
+            message: format!("flow contract rule {rule_id} passed"),
+        })),
+        Verdict::Violated {
+            control,
+            steps,
+            probe,
+        } => {
+            let dependency = if *control {
+                DependencyKind::Control
+            } else {
+                DependencyKind::Value
+            };
+            let hops = build_hops(steps);
+            let target_node = probes.get(*probe).map(|(node, _)| *node);
+            let target_place =
+                target_node.and_then(|n| place_by_node.get(n).and_then(|p| p.as_ref()));
+
+            let mut sink_capability = None;
+            let mut sink_field_path = Vec::new();
+            let mut sink_host_effect = None;
+            let mut sink_description = None;
+
+            if let (Some(origins_vec), Some(inv)) = (origins.as_ref(), inventory.as_ref()) {
+                if let Some(origin) = origins_vec.get(*probe) {
+                    sink_description = Some(inv.describe_origin(origin));
+                    match origin {
+                        ProbeOrigin::WholeCap(idx) | ProbeOrigin::CapOccurrence(idx) => {
+                            sink_capability = Some(inv.caps[*idx].name.clone());
+                        }
+                        ProbeOrigin::CapField(idx, path) => {
+                            sink_capability = Some(inv.caps[*idx].name.clone());
+                            sink_field_path = path.clone();
+                        }
+                        ProbeOrigin::HostEffect(effect) => {
+                            sink_host_effect = Some(*effect);
+                        }
+                    }
+                }
+            } else if let Some(to_node) = to_id.as_deref().and_then(|id| contract.node(id)) {
+                sink_description = Some(describe(&to_node.endpoint));
+                match &to_node.endpoint {
+                    Endpoint::CapabilityArgument {
+                        capability,
+                        field_path,
+                    } => {
+                        sink_capability = Some(capability.clone());
+                        sink_field_path = field_path.clone();
+                    }
+                    Endpoint::CapabilityOccurrence { capability } => {
+                        sink_capability = Some(capability.clone());
+                    }
+                    Endpoint::HostEffect { effect } => {
+                        sink_host_effect = Some(*effect);
+                    }
+                    _ => {}
+                }
+            }
+
+            let sink_class = match target_place {
+                Some(Place::RequestOccurrence { .. }) => WitnessSinkClass::CapabilityOccurrence,
+                Some(Place::RequestListStructure { .. }) => WitnessSinkClass::ListStructure,
+                Some(Place::DirectEffect(_)) | Some(Place::Effect(_)) => {
+                    WitnessSinkClass::DirectEffect
+                }
+                _ => {
+                    if matches!(
+                        origins.as_ref().and_then(|o| o.get(*probe)),
+                        Some(ProbeOrigin::CapOccurrence(_))
+                    ) {
+                        WitnessSinkClass::CapabilityOccurrence
+                    } else if matches!(
+                        origins.as_ref().and_then(|o| o.get(*probe)),
+                        Some(ProbeOrigin::HostEffect(_))
+                    ) {
+                        WitnessSinkClass::DirectEffect
+                    } else if let Some(to_node) = to_id.as_deref().and_then(|id| contract.node(id))
+                    {
+                        match to_node.endpoint {
+                            Endpoint::CapabilityOccurrence { .. } => {
+                                WitnessSinkClass::CapabilityOccurrence
+                            }
+                            Endpoint::HostEffect { .. } => WitnessSinkClass::DirectEffect,
+                            _ => WitnessSinkClass::Payload,
+                        }
+                    } else {
+                        WitnessSinkClass::Payload
+                    }
+                }
+            };
+
+            let from_desc = contract
+                .node(&from_id)
+                .map(|n| describe(&n.endpoint))
+                .unwrap_or_else(|| from_id.clone());
+            let sink_label = sink_description
+                .clone()
+                .unwrap_or_else(|| to_id.clone().unwrap_or_else(|| "outward sink".to_owned()));
+            let message = format!(
+                "flow contract rule {rule_id} is violated: {from_id} ({from_desc}) reaches {sink_label} through a {} dependency",
+                dependency.name()
+            );
+
+            Ok(Some(WitnessExplanation {
+                rule_id: rule_id.to_owned(),
+                from: from_id,
+                to: to_id,
+                rule_kind,
+                status: RuleStatus::Violated,
+                dependency: Some(dependency),
+                sink_class: Some(sink_class),
+                sink_description,
+                sink_capability,
+                sink_field_path,
+                sink_host_effect,
+                hops,
+                message,
+            }))
+        }
+        Verdict::Unseen(_) => Ok(Some(WitnessExplanation {
+            rule_id: rule_id.to_owned(),
+            from: from_id,
+            to: to_id,
+            rule_kind,
+            status: RuleStatus::Unsupported,
+            dependency: None,
+            sink_class: None,
+            sink_description: None,
+            sink_capability: None,
+            sink_field_path: Vec::new(),
+            sink_host_effect: None,
+            hops: Vec::new(),
+            message: format!(
+                "flow contract rule {rule_id} cannot be checked: input site element was not found in rendered views"
+            ),
+        })),
+        Verdict::Lost(steps) => Ok(Some(WitnessExplanation {
+            rule_id: rule_id.to_owned(),
+            from: from_id,
+            to: to_id,
+            rule_kind,
+            status: RuleStatus::Unsupported,
+            dependency: None,
+            sink_class: None,
+            sink_description: None,
+            sink_capability: None,
+            sink_field_path: Vec::new(),
+            sink_host_effect: None,
+            hops: build_hops(steps),
+            message: format!(
+                "flow contract rule {rule_id} cannot be checked: source is written where the analysis does not follow it"
+            ),
+        })),
+        Verdict::Untraced(steps) => Ok(Some(WitnessExplanation {
+            rule_id: rule_id.to_owned(),
+            from: from_id,
+            to: to_id,
+            rule_kind,
+            status: RuleStatus::Unsupported,
+            dependency: None,
+            sink_class: None,
+            sink_description: None,
+            sink_capability: None,
+            sink_field_path: Vec::new(),
+            sink_host_effect: None,
+            hops: build_hops(steps),
+            message: format!(
+                "flow contract rule {rule_id} cannot be checked: sink receives a value the analysis cannot trace to its origin"
+            ),
+        })),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     //! The decision of a resolved rule on hand-built graphs. No source

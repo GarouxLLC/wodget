@@ -5,6 +5,7 @@ pub mod execution;
 pub mod flow_contract;
 pub mod format_files;
 pub mod forms;
+pub mod ide;
 pub mod interaction;
 pub mod language;
 pub mod limits;
