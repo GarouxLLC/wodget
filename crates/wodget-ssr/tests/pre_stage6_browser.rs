@@ -3107,3 +3107,284 @@ window.__runFinding1 = async function(sharedSsrHtml, multiSsrHtml) {
         browser.cdp.console_errors
     );
 }
+
+/// PR #35 Finding 2 real Chromium CDP regression test:
+/// 1. Radio options with spaces ("New York"), Unicode ("東京", "café"),
+///    punctuation/delimiters ("a:b/c?d=e&f#g|h"), and long valid values (sharing
+///    a 1500-byte prefix and differing only at the last byte) are admitted during
+///    SSR `broker_adopt_subtree`, hydration, and CSR recovery (`OP_SET_ATTR`).
+/// 2. Keyed `#each` radio groups and repeated component instances retain distinct,
+///    collision-free `data-wodget-cid` identities.
+/// 3. Pre-hydration radio selection changes survive BOTH in-place hydration AND
+///    non-strict CSR fallback, with all `data-wodget-cid` attributes stripped afterward.
+#[test]
+#[ignore = "real headless Chromium CDP regression test for PR #35 Finding 2"]
+fn cdp_p6r2_finding2_radio_cid_encoding_and_journal() {
+    let long_prefix = "L".repeat(1500);
+    let long_a = format!("{long_prefix}-A");
+    let long_b = format!("{long_prefix}-B");
+    let radio_src = format!(
+        r#"
+app "Finding2RadioCid" {{
+  layout workspace;
+
+  component CityPicker {{
+    prop title: text;
+    slot children;
+    view {{
+      <div class="picker-comp">
+        <span class="picker-title">{{title}}</span>
+        <slot></slot>
+      </div>
+    }}
+  }}
+
+  actor main {{
+    state city: option<text> = null;
+    state keyed_opts: list<text> = ["New York", "東京", "café", "a:b/c?d=e&f#g|h"];
+    state keyed_pick: option<text> = null;
+    state long_pick: option<text> = null;
+    state comp1: option<text> = null;
+    state comp2: option<text> = null;
+
+    action noop() {{}}
+
+    view {{
+      <section class="radio-panel">
+        <form class="direct-form" on:submit={{noop()}}>
+          <input class="r-ny" type="radio" group="direct_city" option={{"New York"}} bind:selected={{city}}>
+          <input class="r-tokyo" type="radio" group="direct_city" option={{"東京"}} bind:selected={{city}}>
+          <input class="r-cafe" type="radio" group="direct_city" option={{"café"}} bind:selected={{city}}>
+          <input class="r-delim" type="radio" group="direct_city" option={{"a:b/c?d=e&f#g|h"}} bind:selected={{city}}>
+        </form>
+        <p class="out-city">{{value_or(city, "none")}}</p>
+
+        <form class="keyed-form" on:submit={{noop()}}>
+          {{#each keyed_opts as opt key opt}}
+            <input class="r-keyed" type="radio" group="keyed_city" option={{opt}} bind:selected={{keyed_pick}}>
+          {{/each}}
+        </form>
+        <p class="out-keyed">{{value_or(keyed_pick, "none")}}</p>
+
+        <form class="long-form" on:submit={{noop()}}>
+          <input class="r-long-a" type="radio" group="long_grp" option={{"{long_a}"}} bind:selected={{long_pick}}>
+          <input class="r-long-b" type="radio" group="long_grp" option={{"{long_b}"}} bind:selected={{long_pick}}>
+        </form>
+        <p class="out-long">{{value_or(long_pick, "none")}}</p>
+
+        <div class="comp-slot-1">
+          <CityPicker title="First">
+            <input class="comp-ny" type="radio" group="comp_city" option={{"New York"}} bind:selected={{comp1}}>
+            <input class="comp-tokyo" type="radio" group="comp_city" option={{"東京"}} bind:selected={{comp1}}>
+          </CityPicker>
+        </div>
+        <div class="comp-slot-2">
+          <CityPicker title="Second">
+            <input class="comp-ny" type="radio" group="comp_city" option={{"New York"}} bind:selected={{comp2}}>
+            <input class="comp-tokyo" type="radio" group="comp_city" option={{"東京"}} bind:selected={{comp2}}>
+          </CityPicker>
+        </div>
+        <p class="out-comp1">{{value_or(comp1, "none")}}</p>
+        <p class="out-comp2">{{value_or(comp2, "none")}}</p>
+      </section>
+    }}
+  }}
+}}
+"#
+    );
+    let radio_policy = WodgetPolicy::from_json(
+        r#"{
+  "schema_version": 3,
+  "data": {},
+  "capabilities": {},
+  "records": {},
+  "providers": {},
+  "operations": {},
+  "actors": { "main": { "reads": [], "uses": [] } }
+}"#,
+    )
+    .unwrap();
+
+    let mut bundle = compile_wasm(
+        &radio_src,
+        &radio_policy,
+        Profile::Uix1,
+        &WasmEmitOptions {
+            enable_ssr: true,
+            per_actor_isolation: true,
+            minify_js: false,
+            ..WasmEmitOptions::default()
+        },
+    )
+    .expect("compile Finding 2 radio bundle");
+    bundle
+        .attach_runtime_dir(&stage_runtime_dir())
+        .expect("attach runtimes");
+
+    let ssr_html = {
+        let sb = SsrBundle::from_wasm_bundle(&bundle).expect("radio ssr bundle");
+        let mut ae = InProcessActorEngine::new();
+        let mut be = InProcessBrokerEngine::new();
+        let mut out = Vec::new();
+        let req = SsrRequest {
+            path: "/".to_owned(),
+            host: Some(SsrHostContext::default()),
+            ssr_deadline_ms: 2000,
+            ..SsrRequest::default()
+        };
+        stream_page(
+            &sb,
+            &req,
+            &mut ae,
+            &mut be,
+            Arc::new(OkQueryTransport),
+            &mut out,
+        )
+        .expect("stream radio page");
+        String::from_utf8(out).unwrap()
+    };
+
+    let mut routes = BTreeMap::new();
+    add_bundle_routes(&mut routes, &bundle);
+
+    let harness = r#"<!doctype html>
+<html><head><meta charset="utf-8"><title>Finding 2 Radio CIDs</title></head>
+<body>
+<div id="host"></div>
+<script type="module">
+window.__runFinding2 = async function(ssrHtml, longB) {
+  const host = document.getElementById('host');
+  const stripMod = (html) => {
+    const d = new DOMParser().parseFromString(html, 'text/html');
+    for (const s of d.body.querySelectorAll('script[type="module"]')) s.remove();
+    return d.body.innerHTML;
+  };
+  const selectRadio = (el) => {
+    el.checked = true;
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+  };
+  // --- Scenario A: Strict in-place hydration with pre-hydration radio selections ---
+  // Place SSR HTML in the document BEFORE importing dom-shell.mjs (matching real SSR
+  // page load where SSR HTML arrives before module execution installs preHydrateJournal).
+  host.innerHTML = stripMod(ssrHtml);
+  const mod = await import('/dom-shell.mjs');
+  const rootA = host.querySelector('[data-wodget-ssr="true"]');
+  const ssrCids = Array.from(rootA.querySelectorAll('[data-wodget-cid]')).map((el) => el.getAttribute('data-wodget-cid'));
+  const uniqueSsrCidCount = new Set(ssrCids).size;
+  const maxSsrCidLen = ssrCids.reduce((m, s) => Math.max(m, s.length), 0);
+
+  // Pre-hydration user interactions before mount()!
+  selectRadio(rootA.querySelector('.r-ny'));
+  const keyedRadiosA = rootA.querySelectorAll('.r-keyed');
+  selectRadio(keyedRadiosA[3]); // "a:b/c?d=e&f#g|h"
+  selectRadio(rootA.querySelector('.r-long-b'));
+  selectRadio(rootA.querySelector('.comp-slot-2 .comp-tokyo'));
+
+  const handleA = await mod.mount(rootA, {
+    config: '/manifest.json',
+    assetBase: '/',
+    confirmReplay: () => true,
+  });
+  const statsA = handleA.getStats();
+  const resA = {
+    hydrated: Boolean(statsA.hydrated),
+    fallback: Boolean(statsA.hydrationFallback),
+    blockedAttacks: statsA.blockedAttacks,
+    errors: statsA.lastErrors,
+    ssrCidCount: ssrCids.length,
+    uniqueSsrCidCount,
+    maxSsrCidLen,
+    outCity: rootA.querySelector('.out-city')?.textContent,
+    outKeyed: rootA.querySelector('.out-keyed')?.textContent,
+    outLongMatchesB: rootA.querySelector('.out-long')?.textContent === longB,
+    outComp1: rootA.querySelector('.out-comp1')?.textContent,
+    outComp2: rootA.querySelector('.out-comp2')?.textContent,
+    leftoverCids: rootA.querySelectorAll('[data-wodget-cid]').length,
+  };
+  handleA.unmount();
+
+  // --- Scenario B: Non-strict CSR fallback preserving pre-hydration radio selections ---
+  host.innerHTML = stripMod(ssrHtml);
+  globalThis.__WODGET_PREHYDRATE_JOURNAL__.install();
+  const rootB = host.querySelector('[data-wodget-ssr="true"]');
+  // Inject a benign extra child on actor slot a0 to force clean CSR fallback!
+  const slotB = rootB.querySelector('[data-wodget-slot="a0"]');
+  slotB.appendChild(document.createElement('span'));
+  selectRadio(rootB.querySelector('.r-cafe'));
+  const keyedRadiosB = rootB.querySelectorAll('.r-keyed');
+  selectRadio(keyedRadiosB[1]); // "東京"
+  selectRadio(rootB.querySelector('.r-long-b'));
+  const handleB = await mod.mount(rootB, {
+    config: '/manifest.json',
+    assetBase: '/',
+  });
+  const statsB = handleB.getStats();
+  const resB = {
+    fallback: Boolean(statsB.hydrationFallback),
+    blockedAttacks: statsB.blockedAttacks,
+    outCity: rootB.querySelector('.out-city')?.textContent,
+    outKeyed: rootB.querySelector('.out-keyed')?.textContent,
+    outLongMatchesB: rootB.querySelector('.out-long')?.textContent === longB,
+    leftoverCids: rootB.querySelectorAll('[data-wodget-cid]').length,
+  };
+  handleB.unmount();
+
+  return { resA, resB };
+};
+</script>
+</body></html>"#;
+    routes.insert(
+        "/harness.html".to_owned(),
+        (
+            "text/html; charset=utf-8".to_owned(),
+            harness.as_bytes().to_vec(),
+        ),
+    );
+
+    let server = StaticServer::start(routes);
+    let mut browser = BrowserSession::launch();
+    browser.navigate(&format!("{}/harness.html", server.base_url));
+    let a1 = serde_json::to_string(&ssr_html).unwrap();
+    let a2 = serde_json::to_string(&long_b).unwrap();
+    let res = browser
+        .cdp
+        .eval_promise(&format!("window.__runFinding2({a1}, {a2})"))
+        .expect("eval Finding 2 CDP suite");
+    println!(
+        "Finding 2 CDP result:\n{}",
+        serde_json::to_string_pretty(&res).unwrap()
+    );
+
+    assert_eq!(res["resA"]["hydrated"], json!(true));
+    assert_eq!(res["resA"]["fallback"], json!(false));
+    assert_eq!(res["resA"]["blockedAttacks"], json!(0));
+    assert_eq!(res["resA"]["errors"], json!([]));
+    assert_eq!(
+        res["resA"]["ssrCidCount"],
+        res["resA"]["uniqueSsrCidCount"],
+        "every radio control across keyed rows and repeated components must have a unique CID"
+    );
+    assert!(
+        res["resA"]["maxSsrCidLen"].as_u64().unwrap_or(999) <= 256,
+        "all CIDs must stay within 256-byte bound"
+    );
+    assert_eq!(res["resA"]["outCity"], json!("New York"));
+    assert_eq!(res["resA"]["outKeyed"], json!("a:b/c?d=e&f#g|h"));
+    assert_eq!(res["resA"]["outLongMatchesB"], json!(true));
+    assert_eq!(res["resA"]["outComp1"], json!("none"));
+    assert_eq!(res["resA"]["outComp2"], json!("東京"));
+    assert_eq!(res["resA"]["leftoverCids"], json!(0));
+
+    assert_eq!(res["resB"]["fallback"], json!(true));
+    assert_eq!(res["resB"]["blockedAttacks"], json!(0));
+    assert_eq!(res["resB"]["outCity"], json!("café"));
+    assert_eq!(res["resB"]["outKeyed"], json!("東京"));
+    assert_eq!(res["resB"]["outLongMatchesB"], json!(true));
+    assert_eq!(res["resB"]["leftoverCids"], json!(0));
+    assert!(
+        browser.cdp.console_errors.is_empty(),
+        "expected zero console errors: {:?}",
+        browser.cdp.console_errors
+    );
+}

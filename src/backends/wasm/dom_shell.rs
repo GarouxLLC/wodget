@@ -448,12 +448,13 @@ pub fn emit_for_unminified(features: DomShellFeatures) -> String {
     }
     out.push_str(core::MOUNT_APPLY_SET_ATTR_ELSE);
     if features.has_hydration {
-        // Only attach data-wodget-cid while bounded CSR fallback recovery is active.
+        // Only attach data-wodget-cid while bounded CSR fallback recovery (or per-actor
+        // hydration fallback mount before replayEdits) is active.
         let needle = "            el.setAttribute(k, v);\n";
         if let Some(pos) = out.rfind(needle) {
             out.replace_range(
                 pos..pos + needle.len(),
-                "            if (k !== 'data-wodget-cid' || fallbackRecovery) el.setAttribute(k, v);\n",
+                "            if (k !== 'data-wodget-cid' || fallbackRecovery || (hydrationGateHold && stats.hydrationFallback)) el.setAttribute(k, v);\n",
             );
         }
     }

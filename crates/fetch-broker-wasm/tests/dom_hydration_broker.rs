@@ -2184,3 +2184,126 @@ fn finding1_shared_ssr_and_multi_slot_synth_id_isolation_and_removal() {
         STATUS_ADMITTED
     );
 }
+
+// ===========================================================================
+// PR #35 Finding 2: Canonical radio control-ID admission & reserved blocking
+// ===========================================================================
+
+#[test]
+fn finding2_broker_admits_canonical_radio_cids_and_rejects_malformed_or_reserved() {
+    let mut broker = broker_with_two_actors();
+    assert_eq!(broker.hydration_begin(2), STATUS_ADMITTED);
+
+    let long_opt = format!("{}-end", "Z".repeat(2000));
+    let samples = [
+        ("New York", "n0/n1"),
+        ("東京", "n0/n2"),
+        ("café", "n0/n3"),
+        ("a:b/c?d=e&f#g|h", "n0/n4"),
+        (long_opt.as_str(), "n0/e0:long"),
+    ];
+
+    let mut nodes = Vec::new();
+    for (idx, (opt, path)) in samples.iter().enumerate() {
+        let mut cid = String::new();
+        wodget_dom_vocab::encode_control_id_into(
+            &mut cid,
+            0,
+            path,
+            Some("radio"),
+            Some("w-0--city"),
+            Some(opt),
+            None,
+        )
+        .unwrap();
+        nodes.push(AdoptNodeInput {
+            node_id: 10 + idx as u32,
+            parent_id: 1,
+            kind: BIND_ELEMENT,
+            is_opaque: false,
+            tag: "input".to_owned(),
+            attrs: vec![
+                ("type".to_owned(), "radio".to_owned()),
+                ("name".to_owned(), "w-0--city".to_owned()),
+                ("value".to_owned(), (*opt).to_owned()),
+                ("data-wodget-cid".to_owned(), cid),
+            ],
+        });
+    }
+
+    let adopt_ok = encode_adopt_subtree(&AdoptSubtreeInput {
+        slot_name: "a0".to_owned(),
+        root_node_id: 1,
+        nodes,
+    });
+    assert_eq!(
+        broker.adopt_subtree_bytes(0, &adopt_ok),
+        STATUS_ADMITTED,
+        "broker_adopt_subtree must admit all canonical radio data-wodget-cid values"
+    );
+
+    // CSR recovery OP_SET_ATTR must also admit canonical CIDs (including hashed long values).
+    let mut long_cid = String::new();
+    wodget_dom_vocab::encode_control_id_into(
+        &mut long_cid,
+        1,
+        "n0/n1",
+        Some("radio"),
+        Some("w-1--city"),
+        Some(&long_opt),
+        None,
+    )
+    .unwrap();
+    let mut csr_frame = FrameBuilder::new();
+    csr_frame
+        .mount_root(1, 1, "a1")
+        .create_element(2, "input", false)
+        .set_attr(2, "type", "radio")
+        .set_attr(2, "data-wodget-cid", &long_cid)
+        .insert_child(1, 2, 0);
+    assert_eq!(
+        broker.validate_frame_bytes(1, &csr_frame.build()),
+        STATUS_ADMITTED
+    );
+
+    // Raw unencoded spaces or reserved `data-wodget-*` attributes MUST still be rejected (-12).
+    let adopt_bad_cid = encode_adopt_subtree(&AdoptSubtreeInput {
+        slot_name: "a1".to_owned(),
+        root_node_id: 50,
+        nodes: vec![AdoptNodeInput {
+            node_id: 51,
+            parent_id: 50,
+            kind: BIND_ELEMENT,
+            is_opaque: false,
+            tag: "input".to_owned(),
+            attrs: vec![
+                ("type".to_owned(), "radio".to_owned()),
+                (
+                    "data-wodget-cid".to_owned(),
+                    "a1/n0|t=radio|v=New York".to_owned(),
+                ),
+            ],
+        }],
+    });
+    assert_eq!(
+        broker.adopt_subtree_bytes(1, &adopt_bad_cid),
+        ERR_DOM_RESERVED_ATTR
+    );
+
+    let adopt_reserved = encode_adopt_subtree(&AdoptSubtreeInput {
+        slot_name: "a1".to_owned(),
+        root_node_id: 50,
+        nodes: vec![AdoptNodeInput {
+            node_id: 51,
+            parent_id: 50,
+            kind: BIND_ELEMENT,
+            is_opaque: false,
+            tag: "input".to_owned(),
+            attrs: vec![("data-wodget-ssr".to_owned(), "true".to_owned())],
+        }],
+    });
+    assert_eq!(
+        broker.adopt_subtree_bytes(1, &adopt_reserved),
+        ERR_DOM_RESERVED_ATTR
+    );
+}

@@ -1968,6 +1968,15 @@ pub(super) const MOUNT_HYDRATE_PER_ACTOR: &str = r#"
         loadActorSlotProgram(slot);
         slot.wirBytes = null;
         setActorSlotDomPrefix(slot, domPrefix || resolveDomPrefix(null));
+        if (
+          (preHydrateJournal.hasEdits(rootEl) || Boolean(savedFocus && savedFocus.cid))
+          && typeof slot.ex.actor_set_ssr_context === 'function'
+        ) {
+          const ctxRc = callWasm(slot.ex, 'actor', 'actor_set_ssr_context', new Uint8Array(20)).rc;
+          if (ctxRc < 0) {
+            throw new Error(`actor_set_ssr_context rc=${ctxRc} during isolated fallback for actor ${slot.name}`);
+          }
+        }
         const mountRes = callWasm(slot.ex, 'actor', 'actor_mount', null);
         if (mountRes.rc !== 0) {
           throw new Error(`actor_mount rc=${mountRes.rc} during isolated fallback for actor ${slot.name}`);
@@ -2400,7 +2409,8 @@ pub(super) const MOUNT_HYDRATE_CLOSE: &str = r#"      rootEl.replaceChildren();
     loadActorProgramIfNeeded();
     setActorDomPrefix(domPrefix || null);
     const hasPendingEdits = preHydrateJournal.hasEdits(rootEl);
-    if (hasPendingEdits) {
+    const hasPendingCidRestore = hasPendingEdits || Boolean(savedFocus && savedFocus.cid);
+    if (hasPendingCidRestore) {
       const onControlEdit = (ev) => {
         if (preHydrateJournal.isReplaying() || !fallbackRecovery) return;
         const target = ev && ev.target;
@@ -2482,7 +2492,7 @@ pub(super) const MOUNT_HYDRATE_FALLBACK_MOUNT_LEGACY: &str = r#"      if (typeof
     wirBytes = null;
 "#;
 
-pub(super) const MOUNT_HYDRATE_TAIL: &str = r#"    if (!hasPendingEdits) {
+pub(super) const MOUNT_HYDRATE_TAIL: &str = r#"    if (!hasPendingCidRestore) {
       preHydrateJournal.clearRoot(rootEl);
     }
   }

@@ -3838,42 +3838,56 @@ fn build_control_id(
     if !is_control {
         return None;
     }
-    let mut cid = String::with_capacity(elem_tree_path.len() + 24);
-    cid.push('a');
-    push_u64(&mut cid, actor_idx as u64);
-    cid.push('/');
-    cid.push_str(elem_tree_path);
-    if is_input {
-        let input_type = attrs
+    let input_type_owned = if is_input {
+        Some(
+            attrs
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("type"))
+                .map(|(_, v)| v.to_ascii_lowercase())
+                .unwrap_or_else(|| "text".to_owned()),
+        )
+    } else {
+        None
+    };
+    let is_radio = input_type_owned.as_deref() == Some("radio");
+    let radio_name = if is_radio {
+        attrs
             .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("type"))
-            .map(|(_, v)| v.to_ascii_lowercase())
-            .unwrap_or_else(|| "text".to_owned());
-        cid.push_str("|t=");
-        cid.push_str(&input_type);
-        if input_type == "radio" {
-            if let Some((_, name)) = attrs
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case("name") || k.eq_ignore_ascii_case("group"))
-            {
-                cid.push_str("|n=");
-                cid.push_str(name);
-            }
-            if let Some((_, val)) = attrs
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case("option") || k.eq_ignore_ascii_case("value"))
-            {
-                cid.push_str("|v=");
-                cid.push_str(val);
-            }
-        }
-    }
-    if let Some((_, id)) = attrs.iter().find(|(k, _)| k.eq_ignore_ascii_case("id"))
-        && !id.is_empty()
-    {
-        cid.push_str("|id=");
-        cid.push_str(id);
-    }
+            .find(|(k, _)| k.eq_ignore_ascii_case("group"))
+            .or_else(|| attrs.iter().find(|(k, _)| k.eq_ignore_ascii_case("name")))
+            .map(|(_, v)| v.as_str())
+    } else {
+        None
+    };
+    let radio_value = if is_radio {
+        attrs
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("option"))
+            .or_else(|| attrs.iter().find(|(k, _)| k.eq_ignore_ascii_case("value")))
+            .map(|(_, v)| v.as_str())
+    } else {
+        None
+    };
+    let elem_id = attrs
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("id"))
+        .map(|(_, v)| v.as_str())
+        .filter(|id| !id.is_empty());
+    let mut cid = String::with_capacity(
+        elem_tree_path
+            .len()
+            .min(wodget_dom_vocab::MAX_CID_BYTES)
+            .saturating_add(32),
+    );
+    let _ = wodget_dom_vocab::encode_control_id_into(
+        &mut cid,
+        actor_idx,
+        elem_tree_path,
+        input_type_owned.as_deref(),
+        radio_name,
+        radio_value,
+        elem_id,
+    );
     Some(cid.into_boxed_str())
 }
 
