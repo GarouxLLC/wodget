@@ -4860,7 +4860,6 @@ pub(super) const MOUNT_APPLY_FRAME_OPEN: &str = r#"      stats.blockedAttacks +=
 
 pub(super) const MOUNT_APPLY_SET_ATTR_ELSE: &str = r#"          } else {
             if (el.tagName === 'OPTION' && k === 'value') el._optKey = v;
-            el.setAttribute(k, v);
 "#;
 
 pub(super) const MOUNT_APPLY_REMOVE_ATTR_PREFIX: &str = r#"          }

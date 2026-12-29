@@ -671,13 +671,11 @@ fn emit_isolated_for_unminified(features: DomShellFeatures) -> String {
     if features.has_hydration {
         // Only attach data-wodget-cid while bounded CSR fallback recovery (or per-actor
         // hydration fallback mount before replayEdits) is active.
-        let needle = "            el.setAttribute(k, v);\n";
-        if let Some(pos) = out.rfind(needle) {
-            out.replace_range(
-                pos..pos + needle.len(),
-                "            if (k !== 'data-wodget-cid' || fallbackRecovery || (hydrationGateHold && stats.hydrationFallback)) el.setAttribute(k, v);\n",
-            );
-        }
+        out.push_str(
+            "            if (k !== 'data-wodget-cid' || fallbackRecovery || (hydrationGateHold && stats.hydrationFallback)) el.setAttribute(k, v);\n",
+        );
+    } else {
+        out.push_str("            el.setAttribute(k, v);\n");
     }
     out.push_str(
         "            if ((k === 'data-drag-source' || k === 'data-drag-target') && config.dom_shell_features && config.dom_shell_features.has_drag === true) bindDrag(el, id);\n",

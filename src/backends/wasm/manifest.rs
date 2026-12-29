@@ -552,8 +552,8 @@ impl RuntimeCatalog {
             schema_version: RUNTIME_CATALOG_SCHEMA_VERSION,
             actor: Some(RuntimeCatalogEntry {
                 filename: "actor_wasm_runtime.wasm".to_owned(),
-                bytes: 683_015,
-                sha256: "f6a9d3a25885d26dd9cb5f793880f41dc6a1839f6f9c066fb4e5e8abf928f313"
+                bytes: 678_939,
+                sha256: "f73125ff66f631bc5f19abed9e55889f0e5d034d0c1287acfd66558a81f5dc0c"
                     .to_owned(),
                 abi_version: RUNTIME_ABI_VERSION,
             }),
@@ -4887,10 +4887,10 @@ app "UnusedOpAI06" {
         let builtin = RuntimeCatalog::builtin();
         let actor = builtin.actor.as_ref().expect("builtin actor");
         assert_eq!(actor.filename, "actor_wasm_runtime.wasm");
-        assert_eq!(actor.bytes, 683_015);
+        assert_eq!(actor.bytes, 678_939);
         assert_eq!(
             actor.sha256,
-            "f6a9d3a25885d26dd9cb5f793880f41dc6a1839f6f9c066fb4e5e8abf928f313"
+            "f73125ff66f631bc5f19abed9e55889f0e5d034d0c1287acfd66558a81f5dc0c"
         );
         assert_eq!(actor.abi_version, RUNTIME_ABI_VERSION);
 

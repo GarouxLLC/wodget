@@ -977,13 +977,11 @@ pub(super) fn emit_legacy_for_unminified(features: DomShellFeatures) -> String {
     }
     out.push_str(core::MOUNT_APPLY_SET_ATTR_ELSE);
     if features.has_hydration {
-        let needle = "            el.setAttribute(k, v);\n";
-        if let Some(pos) = out.rfind(needle) {
-            out.replace_range(
-                pos..pos + needle.len(),
-                "            if (k !== 'data-wodget-cid' || fallbackRecovery || (hydrationGateHold && stats.hydrationFallback)) el.setAttribute(k, v);\n",
-            );
-        }
+        out.push_str(
+            "            if (k !== 'data-wodget-cid' || fallbackRecovery || (hydrationGateHold && stats.hydrationFallback)) el.setAttribute(k, v);\n",
+        );
+    } else {
+        out.push_str("            el.setAttribute(k, v);\n");
     }
     out.push_str(
         "            if ((k === 'data-drag-source' || k === 'data-drag-target') && config.dom_shell_features && config.dom_shell_features.has_drag === true) bindDrag(el, id);\n",
