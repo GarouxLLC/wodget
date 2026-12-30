@@ -1,6 +1,7 @@
 pub mod a11y;
 pub(crate) mod a11y_contrast;
 pub(crate) mod a11y_keyboard;
+pub(crate) mod a11y_names;
 pub mod dependencies;
 pub mod inventory;
 

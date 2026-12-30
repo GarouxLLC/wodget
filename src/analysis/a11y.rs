@@ -20,6 +20,13 @@ use super::a11y_keyboard::{
     collect_ir_composite_controllers, evaluate_clickable_non_interactive, ir_click_effects,
     ir_composite_ancestor, ir_has_reachable_focus, ir_key_handler_summary,
 };
+use super::a11y_names::{
+    AstIdTargets, AstNameEnv, IrIdTargets, IrNameEnv, LabelTargets, NameQuality, NameResult,
+    ast_accessible_name, ast_aria_labelledby_name, ast_attr_name, ast_expr_name, ast_label_name,
+    ast_svg_label, collect_ast_id_targets, collect_ast_label_targets, collect_ir_id_targets,
+    collect_ir_label_targets, ir_accessible_name, ir_aria_labelledby_name, ir_attr_name,
+    ir_expr_name, ir_label_name, ir_svg_label,
+};
 
 /// Canonical metadata for each of the 11 Tier 1 static WCAG 2.2 AA rules.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -209,6 +216,22 @@ pub struct Tier3HumanReviewChecklist {
     pub composite_widgets: Vec<HumanReviewWidget>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unresolved_contrast: Vec<UnresolvedContrastReview>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unresolved_names: Vec<UnresolvedNameReview>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnresolvedNameReview {
+    pub code: String,
+    pub wcag_sc: Vec<String>,
+    pub actor: String,
+    pub branch: String,
+    pub tag: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    pub line: usize,
+    pub column: usize,
+    pub reason: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -449,8 +472,24 @@ pub fn analyse_ir_with_contrast_budget(
 
     // 2. Walk default-layout actor views and any surfaces not referenced in layout_nodes.
     for (actor_idx, actor) in ir_program.actors.iter().enumerate() {
+        let env = IrNameEnv::from_actor(actor);
         if !actor.view.is_empty() {
-            let labels = collect_ir_label_targets(&actor.view, &[]);
+            let id_targets = collect_ir_id_targets(
+                &actor.view,
+                &[],
+                &env,
+                &ir_program.functions,
+                true,
+                &expr_ref_key_ir,
+            );
+            let labels = collect_ir_label_targets(
+                &actor.view,
+                &[],
+                &id_targets,
+                &env,
+                &ir_program.functions,
+                &expr_ref_key_ir,
+            );
             let controllers = collect_ir_composite_controllers(
                 &actor.view,
                 &[],
@@ -464,10 +503,12 @@ pub fn analyse_ir_with_contrast_budget(
                 &ir_program.functions,
                 "view",
                 &[],
+                &id_targets,
+                &env,
                 &labels,
                 &controllers,
                 &[],
-                false,
+                None,
                 &mut has_main,
                 &mut heading_mask,
             );
@@ -476,7 +517,22 @@ pub fn analyse_ir_with_contrast_budget(
             if !visited_surfaces.insert((actor_idx, surface_idx)) {
                 continue;
             }
-            let labels = collect_ir_label_targets(&surface.view, &[]);
+            let id_targets = collect_ir_id_targets(
+                &surface.view,
+                &[],
+                &env,
+                &ir_program.functions,
+                true,
+                &expr_ref_key_ir,
+            );
+            let labels = collect_ir_label_targets(
+                &surface.view,
+                &[],
+                &id_targets,
+                &env,
+                &ir_program.functions,
+                &expr_ref_key_ir,
+            );
             let controllers = collect_ir_composite_controllers(
                 &surface.view,
                 &[],
@@ -491,10 +547,12 @@ pub fn analyse_ir_with_contrast_budget(
                 &ir_program.functions,
                 &branch,
                 &[],
+                &id_targets,
+                &env,
                 &labels,
                 &controllers,
                 &[],
-                false,
+                None,
                 &mut has_main,
                 &mut heading_mask,
             );
@@ -553,7 +611,10 @@ pub fn analyse_ast_with_contrast_budget(
 
     for component in &program.components {
         let mut comp_heading = HEADING_NONE_MASK;
-        let labels = collect_ast_label_targets(&component.view);
+        let env = AstNameEnv::from_component(component);
+        let id_targets = collect_ast_id_targets(&component.view, &env, true, &expr_ref_key_ast);
+        let labels =
+            collect_ast_label_targets(&component.view, &id_targets, &env, &expr_ref_key_ast);
         let declared_refs: BTreeSet<String> = component
             .references
             .iter()
@@ -574,10 +635,12 @@ pub fn analyse_ast_with_contrast_budget(
             &program.functions,
             &declared_refs,
             "view",
+            &id_targets,
+            &env,
             &labels,
             &controllers,
             &[],
-            false,
+            None,
             &mut has_main,
             &mut comp_heading,
         );
@@ -586,8 +649,11 @@ pub fn analyse_ast_with_contrast_budget(
     for (actor_idx, actor) in program.actors.iter().enumerate() {
         let declared_refs: BTreeSet<String> =
             actor.references.iter().map(|r| r.name.clone()).collect();
+        let env = AstNameEnv::from_actor(actor);
         if !actor.view.is_empty() {
-            let labels = collect_ast_label_targets(&actor.view);
+            let id_targets = collect_ast_id_targets(&actor.view, &env, true, &expr_ref_key_ast);
+            let labels =
+                collect_ast_label_targets(&actor.view, &id_targets, &env, &expr_ref_key_ast);
             let controllers = collect_ast_composite_controllers(
                 &actor.view,
                 &actor.actions,
@@ -602,10 +668,12 @@ pub fn analyse_ast_with_contrast_budget(
                 &program.functions,
                 &declared_refs,
                 "view",
+                &id_targets,
+                &env,
                 &labels,
                 &controllers,
                 &[],
-                false,
+                None,
                 &mut has_main,
                 &mut heading_mask,
             );
@@ -614,7 +682,9 @@ pub fn analyse_ast_with_contrast_budget(
             if !visited_surfaces.insert((actor_idx, surface_idx)) {
                 continue;
             }
-            let labels = collect_ast_label_targets(&surface.view);
+            let id_targets = collect_ast_id_targets(&surface.view, &env, true, &expr_ref_key_ast);
+            let labels =
+                collect_ast_label_targets(&surface.view, &id_targets, &env, &expr_ref_key_ast);
             let controllers = collect_ast_composite_controllers(
                 &surface.view,
                 &actor.actions,
@@ -630,10 +700,12 @@ pub fn analyse_ast_with_contrast_budget(
                 &program.functions,
                 &declared_refs,
                 &branch,
+                &id_targets,
+                &env,
                 &labels,
                 &controllers,
                 &[],
-                false,
+                None,
                 &mut has_main,
                 &mut heading_mask,
             );
@@ -647,37 +719,7 @@ pub fn analyse_ast_with_contrast_budget(
     (diags, ledger, stats)
 }
 
-#[derive(Clone, Default)]
-struct LabelTargets {
-    static_for_ids: BTreeSet<String>,
-    dynamic_for_refs: BTreeSet<String>,
-}
-
-impl LabelTargets {
-    fn union_with(&self, other: &Self) -> Self {
-        let mut out = self.clone();
-        out.static_for_ids
-            .extend(other.static_for_ids.iter().cloned());
-        out.dynamic_for_refs
-            .extend(other.dynamic_for_refs.iter().cloned());
-        out
-    }
-
-    fn intersect_with(&self, other: &Self) -> Self {
-        Self {
-            static_for_ids: self
-                .static_for_ids
-                .intersection(&other.static_for_ids)
-                .cloned()
-                .collect(),
-            dynamic_for_refs: self
-                .dynamic_for_refs
-                .intersection(&other.dynamic_for_refs)
-                .cloned()
-                .collect(),
-        }
-    }
-}
+// (Scoped `LabelTargets` moved to `src/analysis/a11y_names.rs`.)
 
 fn format_scope_path(scope_path: &[usize]) -> String {
     if scope_path.is_empty() {
@@ -802,154 +844,7 @@ fn expr_ref_key_ast(expr: &ast::Expr) -> Option<String> {
     canonical_ast_expr_key(expr, 0)
 }
 
-fn collect_ir_label_targets_into(nodes: &[ir::Node], scope_path: &[usize], out: &mut LabelTargets) {
-    for node in nodes {
-        match node {
-            ir::Node::Element {
-                tag,
-                attributes,
-                dynamic,
-                children,
-                ..
-            } => {
-                if tag == "label" {
-                    let attrs_ref: BTreeMap<&str, &str> = attributes
-                        .iter()
-                        .map(|(k, v)| (k.as_str(), v.as_str()))
-                        .collect();
-                    if ir_label_guarantees_name(&attrs_ref, dynamic, children) {
-                        if let Some(id) = attributes.get("for")
-                            && !id.is_empty()
-                        {
-                            out.static_for_ids.insert(id.clone());
-                        }
-                        if let Some(expr) = dynamic.get("for")
-                            && let Some(key) = expr_ref_key_ir(expr, scope_path)
-                        {
-                            out.dynamic_for_refs.insert(key);
-                        }
-                    }
-                }
-                collect_ir_label_targets_into(children, scope_path, out);
-            }
-            ir::Node::Fragment { children, .. } => {
-                collect_ir_label_targets_into(children, scope_path, out);
-            }
-            ir::Node::Scope {
-                instance,
-                reference_aliases,
-                children,
-                ..
-            } => {
-                // Keep component-local refs isolated per component instance (`UseId`)
-                // so sibling instances never cross-satisfy each other's `<label for=...>`.
-                // Exported ref aliases are translated explicitly across the boundary.
-                let mut child_scope = scope_path.to_vec();
-                child_scope.push(instance.0);
-                let child_labels = collect_ir_label_targets(children, &child_scope);
-                out.static_for_ids
-                    .extend(child_labels.static_for_ids.iter().cloned());
-                for alias in reference_aliases {
-                    if let (Some(exp_k), Some(cons_k)) = (
-                        expr_ref_key_ir(&alias.exported, &child_scope),
-                        expr_ref_key_ir(&alias.consumer, scope_path),
-                    ) && child_labels.dynamic_for_refs.contains(&exp_k)
-                    {
-                        out.dynamic_for_refs.insert(cons_k);
-                    }
-                }
-            }
-            ir::Node::If {
-                condition, yes, no, ..
-            } => match ir_const_bool(condition) {
-                Some(true) => collect_ir_label_targets_into(yes, scope_path, out),
-                Some(false) => collect_ir_label_targets_into(no, scope_path, out),
-                None => {
-                    let both = collect_ir_label_targets(yes, scope_path)
-                        .intersect_with(&collect_ir_label_targets(no, scope_path));
-                    out.static_for_ids.extend(both.static_for_ids);
-                    out.dynamic_for_refs.extend(both.dynamic_for_refs);
-                }
-            },
-            ir::Node::Each { .. }
-            | ir::Node::Slot { .. }
-            | ir::Node::Text { .. }
-            | ir::Node::Host { .. } => {}
-        }
-    }
-}
-
-fn collect_ir_label_targets(nodes: &[ir::Node], scope_path: &[usize]) -> LabelTargets {
-    let mut out = LabelTargets::default();
-    collect_ir_label_targets_into(nodes, scope_path, &mut out);
-    out
-}
-
-fn collect_ast_label_targets_into(nodes: &[ast::Node], out: &mut LabelTargets) {
-    for node in nodes {
-        match node {
-            ast::Node::Element {
-                tag,
-                attributes,
-                children,
-                ..
-            } => {
-                if tag == "label" {
-                    let mut attrs_ref: BTreeMap<&str, &str> = BTreeMap::new();
-                    let mut dyn_ref: BTreeMap<&str, &ast::Expr> = BTreeMap::new();
-                    for attr in attributes {
-                        match attr {
-                            ast::Attribute::Static { name, value, .. } => {
-                                attrs_ref.insert(name.as_str(), value.as_str());
-                            }
-                            ast::Attribute::Dynamic { name, value, .. } => {
-                                dyn_ref.insert(name.as_str(), value);
-                            }
-                            _ => {}
-                        }
-                    }
-                    if ast_label_guarantees_name(&attrs_ref, &dyn_ref, children) {
-                        if let Some(&id) = attrs_ref.get("for")
-                            && !id.is_empty()
-                        {
-                            out.static_for_ids.insert(id.to_owned());
-                        }
-                        if let Some(&expr) = dyn_ref.get("for")
-                            && let Some(key) = expr_ref_key_ast(expr)
-                        {
-                            out.dynamic_for_refs.insert(key);
-                        }
-                    }
-                }
-                if tag != "slot" {
-                    collect_ast_label_targets_into(children, out);
-                }
-            }
-            ast::Node::Outlet { children, .. } => {
-                collect_ast_label_targets_into(children, out);
-            }
-            ast::Node::If {
-                condition, yes, no, ..
-            } => match ast_const_bool(condition) {
-                Some(true) => collect_ast_label_targets_into(yes, out),
-                Some(false) => collect_ast_label_targets_into(no, out),
-                None => {
-                    let both = collect_ast_label_targets(yes)
-                        .intersect_with(&collect_ast_label_targets(no));
-                    out.static_for_ids.extend(both.static_for_ids);
-                    out.dynamic_for_refs.extend(both.dynamic_for_refs);
-                }
-            },
-            ast::Node::Each { .. } | ast::Node::Text { .. } => {}
-        }
-    }
-}
-
-fn collect_ast_label_targets(nodes: &[ast::Node]) -> LabelTargets {
-    let mut out = LabelTargets::default();
-    collect_ast_label_targets_into(nodes, &mut out);
-    out
-}
+// (`collect_ir_label_targets*` and `collect_ast_label_targets*` moved to `src/analysis/a11y_names.rs`.)
 
 struct Collector<'a> {
     sources: &'a BTreeMap<usize, crate::language::source::SourceFile>,
@@ -957,6 +852,7 @@ struct Collector<'a> {
     diagnostics: Vec<Diagnostic>,
     findings: Vec<A11yFinding>,
     unresolved_contrast_count: usize,
+    unresolved_name_counts: BTreeMap<&'static str, usize>,
     review: Tier3HumanReviewChecklist,
 }
 
@@ -968,8 +864,35 @@ impl<'a> Collector<'a> {
             diagnostics: Vec::new(),
             findings: Vec::new(),
             unresolved_contrast_count: 0,
+            unresolved_name_counts: BTreeMap::new(),
             review: Tier3HumanReviewChecklist::default(),
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_unresolved_name(
+        &mut self,
+        code: &'static str,
+        wcag_sc: &'static [&'static str],
+        tag: &str,
+        reason: impl Into<String>,
+        span: Span,
+        actor: &str,
+        branch: &str,
+    ) {
+        let diag = Diagnostic::warning(code, "", span).locate(self.sources);
+        *self.unresolved_name_counts.entry(code).or_insert(0) += 1;
+        self.review.unresolved_names.push(UnresolvedNameReview {
+            code: code.to_owned(),
+            wcag_sc: wcag_sc.iter().map(|s| (*s).to_owned()).collect(),
+            actor: actor.to_owned(),
+            branch: branch.to_owned(),
+            tag: tag.to_owned(),
+            source: diag.source.clone(),
+            line: diag.line,
+            column: diag.column,
+            reason: reason.into(),
+        });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1114,11 +1037,27 @@ impl<'a> Collector<'a> {
                 }
                 LayoutNode::ActorSlot { name, .. } => {
                     for (actor_idx, actor) in ir_program.actors.iter().enumerate() {
+                        let env = IrNameEnv::from_actor(actor);
                         for (surface_idx, surface) in actor.surfaces.iter().enumerate() {
                             if surface.slot == *name
                                 && visited_surfaces.insert((actor_idx, surface_idx))
                             {
-                                let labels = collect_ir_label_targets(&surface.view, &[]);
+                                let id_targets = collect_ir_id_targets(
+                                    &surface.view,
+                                    &[],
+                                    &env,
+                                    &ir_program.functions,
+                                    true,
+                                    &expr_ref_key_ir,
+                                );
+                                let labels = collect_ir_label_targets(
+                                    &surface.view,
+                                    &[],
+                                    &id_targets,
+                                    &env,
+                                    &ir_program.functions,
+                                    &expr_ref_key_ir,
+                                );
                                 let controllers = collect_ir_composite_controllers(
                                     &surface.view,
                                     &[],
@@ -1133,10 +1072,12 @@ impl<'a> Collector<'a> {
                                     &ir_program.functions,
                                     &branch,
                                     &[],
+                                    &id_targets,
+                                    &env,
                                     &labels,
                                     &controllers,
                                     &[],
-                                    false,
+                                    None,
                                     has_main,
                                     last_heading,
                                 );
@@ -1183,13 +1124,25 @@ impl<'a> Collector<'a> {
                 }
                 LayoutNode::ActorSlot { name, .. } => {
                     for (actor_idx, actor) in program.actors.iter().enumerate() {
+                        let env = AstNameEnv::from_actor(actor);
+                        let declared_refs: BTreeSet<String> =
+                            actor.references.iter().map(|r| r.name.clone()).collect();
                         for (surface_idx, surface) in actor.surfaces.iter().enumerate() {
                             if surface.slot == *name
                                 && visited_surfaces.insert((actor_idx, surface_idx))
                             {
-                                let labels = collect_ast_label_targets(&surface.view);
-                                let declared_refs: BTreeSet<String> =
-                                    actor.references.iter().map(|r| r.name.clone()).collect();
+                                let id_targets = collect_ast_id_targets(
+                                    &surface.view,
+                                    &env,
+                                    true,
+                                    &expr_ref_key_ast,
+                                );
+                                let labels = collect_ast_label_targets(
+                                    &surface.view,
+                                    &id_targets,
+                                    &env,
+                                    &expr_ref_key_ast,
+                                );
                                 let controllers = collect_ast_composite_controllers(
                                     &surface.view,
                                     &actor.actions,
@@ -1205,10 +1158,12 @@ impl<'a> Collector<'a> {
                                     &program.functions,
                                     &declared_refs,
                                     &branch,
+                                    &id_targets,
+                                    &env,
                                     &labels,
                                     &controllers,
                                     &[],
-                                    false,
+                                    None,
                                     has_main,
                                     last_heading,
                                 );
@@ -1229,10 +1184,12 @@ impl<'a> Collector<'a> {
         functions: &[ir::Function],
         branch: &str,
         scope_path: &[usize],
+        id_targets: &IrIdTargets<'_>,
+        env: &IrNameEnv,
         labels: &LabelTargets,
         controllers: &CompositeControllers,
         composite_ancestors: &[CompositeAncestor],
-        in_label: bool,
+        in_label: Option<&NameResult>,
         has_main: &mut bool,
         last_heading: &mut u8,
     ) {
@@ -1294,9 +1251,9 @@ impl<'a> Collector<'a> {
                     // Rule 1: A11Y_IMG_ALT
                     if tag == "img" {
                         let static_alt = attrs.get("alt").copied();
-                        let dynamic_alt = dynamic.contains_key("alt");
+                        let dynamic_alt = dynamic.get("alt");
                         let decorative = is_decorative_static(&attrs);
-                        if static_alt.is_none() && !dynamic_alt {
+                        if static_alt.is_none() && dynamic_alt.is_none() {
                             self.emit(
                                 "A11Y_IMG_ALT",
                                 &["1.1.1"],
@@ -1306,51 +1263,128 @@ impl<'a> Collector<'a> {
                                 actor,
                                 branch,
                             );
-                        } else if static_alt == Some("") && !decorative {
-                            self.emit(
-                                "A11Y_IMG_ALT",
-                                &["1.1.1"],
-                                "<img> has empty alt=\"\" without explicit decorative aria-hidden=\"true\" or role=\"presentation\"",
-                                "Add aria-hidden=\"true\" for decorative images, or provide descriptive alt text.",
-                                *span,
-                                actor,
-                                branch,
-                            );
                         } else if !decorative {
-                            self.review.alt_texts.push(HumanReviewItem {
-                                actor: actor.to_owned(),
-                                branch: branch.to_owned(),
-                                tag: "img".into(),
-                                text: static_alt.unwrap_or("{dynamic}").to_owned(),
-                                dynamic: dynamic_alt,
-                                wcag_sc: vec!["1.1.1".into()],
-                            });
+                            if let Some(s) = static_alt {
+                                if s.trim().is_empty() {
+                                    self.emit(
+                                        "A11Y_IMG_ALT",
+                                        &["1.1.1"],
+                                        "<img> has empty alt=\"\" without explicit decorative aria-hidden=\"true\" or role=\"presentation\"",
+                                        "Add aria-hidden=\"true\" for decorative images, or provide descriptive alt text.",
+                                        *span,
+                                        actor,
+                                        branch,
+                                    );
+                                } else {
+                                    self.review.alt_texts.push(HumanReviewItem {
+                                        actor: actor.to_owned(),
+                                        branch: branch.to_owned(),
+                                        tag: "img".into(),
+                                        text: s.trim().to_owned(),
+                                        dynamic: false,
+                                        wcag_sc: vec!["1.1.1".into()],
+                                    });
+                                }
+                            } else if let Some(expr) = dynamic_alt {
+                                let res = ir_expr_name(expr, env, 0);
+                                match res.quality {
+                                    NameQuality::NonEmpty => {
+                                        self.review.alt_texts.push(HumanReviewItem {
+                                            actor: actor.to_owned(),
+                                            branch: branch.to_owned(),
+                                            tag: "img".into(),
+                                            text: res.text,
+                                            dynamic: true,
+                                            wcag_sc: vec!["1.1.1".into()],
+                                        });
+                                    }
+                                    NameQuality::Empty => {
+                                        self.emit(
+                                            "A11Y_IMG_ALT",
+                                            &["1.1.1"],
+                                            "<img> dynamic `alt` resolves to empty text on a reachable render path without aria-hidden=\"true\"",
+                                            "Provide non-empty alt text on every reachable branch, or mark decorative images with aria-hidden=\"true\".",
+                                            *span,
+                                            actor,
+                                            branch,
+                                        );
+                                    }
+                                    NameQuality::Unresolved => {
+                                        self.record_unresolved_name(
+                                            "A11Y_IMG_ALT",
+                                            &["1.1.1"],
+                                            "img",
+                                            res.reason.unwrap_or_else(|| {
+                                                "dynamic <img> alt expression cannot be statically proven non-empty".into()
+                                            }),
+                                            *span,
+                                            actor,
+                                            branch,
+                                        );
+                                        self.review.alt_texts.push(HumanReviewItem {
+                                            actor: actor.to_owned(),
+                                            branch: branch.to_owned(),
+                                            tag: "img".into(),
+                                            text: res.text,
+                                            dynamic: true,
+                                            wcag_sc: vec!["1.1.1".into()],
+                                        });
+                                    }
+                                }
+                            }
                         }
                     }
 
                     // Rule 2: A11Y_SVG_LABEL
                     if tag == "svg" {
                         let decorative = is_decorative_static(&attrs);
-                        let (lbl_ok, lbl_text, lbl_dyn) = ir_svg_label(&attrs, dynamic, children);
-                        if !decorative && !lbl_ok {
-                            self.emit(
-                                "A11Y_SVG_LABEL",
-                                &["1.1.1"],
-                                "<svg> must declare aria-label, aria-labelledby, <title>, or aria-hidden=\"true\"",
-                                "Add aria-hidden=\"true\" for decorative icon SVGs, or add aria-label=\"...\".",
-                                *span,
-                                actor,
-                                branch,
+                        if !decorative {
+                            let res = ir_svg_label(
+                                &attrs,
+                                dynamic,
+                                children,
+                                scope_path,
+                                id_targets,
+                                env,
+                                &expr_ref_key_ir,
                             );
-                        } else if !decorative && lbl_ok {
-                            self.review.alt_texts.push(HumanReviewItem {
-                                actor: actor.to_owned(),
-                                branch: branch.to_owned(),
-                                tag: "svg".into(),
-                                text: lbl_text,
-                                dynamic: lbl_dyn,
-                                wcag_sc: vec!["1.1.1".into()],
-                            });
+                            match res.quality {
+                                NameQuality::NonEmpty => {
+                                    self.review.alt_texts.push(HumanReviewItem {
+                                        actor: actor.to_owned(),
+                                        branch: branch.to_owned(),
+                                        tag: "svg".into(),
+                                        text: res.text,
+                                        dynamic: res.dynamic,
+                                        wcag_sc: vec!["1.1.1".into()],
+                                    });
+                                }
+                                NameQuality::Empty => {
+                                    self.emit(
+                                        "A11Y_SVG_LABEL",
+                                        &["1.1.1"],
+                                        "<svg> must declare non-empty aria-label, aria-labelledby, <title>, or aria-hidden=\"true\"",
+                                        "Add aria-hidden=\"true\" for decorative icon SVGs, or add aria-label=\"...\".",
+                                        *span,
+                                        actor,
+                                        branch,
+                                    );
+                                }
+                                NameQuality::Unresolved => {
+                                    self.record_unresolved_name(
+                                        "A11Y_SVG_LABEL",
+                                        &["1.1.1"],
+                                        "svg",
+                                        res.reason.unwrap_or_else(|| {
+                                            "<svg> label cannot be statically proven non-empty"
+                                                .into()
+                                        }),
+                                        *span,
+                                        actor,
+                                        branch,
+                                    );
+                                }
+                            }
                         }
                     }
 
@@ -1360,55 +1394,139 @@ impl<'a> Collector<'a> {
                         let exempt = tag == "input"
                             && matches!(input_type, "hidden" | "submit" | "button" | "reset");
                         if !exempt {
-                            let id_matched = attrs
-                                .get("id")
-                                .is_some_and(|id| labels.static_for_ids.contains(*id));
-                            let ref_matched = dynamic
+                            let mut combined = in_label
+                                .cloned()
+                                .unwrap_or_else(|| NameResult::empty(false));
+                            if let Some(&id) = attrs.get("id")
+                                && let Some(lbl) = labels.static_for_ids.get(id)
+                            {
+                                combined = combined.combine_any(lbl);
+                            }
+                            if let Some(ref_key) = dynamic
                                 .get("ref")
                                 .and_then(|e| expr_ref_key_ir(e, scope_path))
-                                .is_some_and(|k| labels.dynamic_for_refs.contains(&k));
-                            let aria_labeled =
-                                ir_attr_guarantees_name(&attrs, dynamic, "aria-label").0
-                                    || ir_attr_guarantees_name(&attrs, dynamic, "aria-labelledby")
-                                        .0
-                                    || ir_attr_guarantees_name(&attrs, dynamic, "title").0;
-                            if !(in_label || id_matched || ref_matched || aria_labeled) {
-                                self.emit(
-                                    "A11Y_CONTROL_LABEL",
-                                    &["1.3.1", "3.3.2", "4.1.2"],
-                                    format!("<{tag}> form control has no associated <label>, aria-label, or aria-labelledby"),
-                                    "Insert a <label for=\"...\"> element, wrap the control in <label>, or add aria-label=\"...\".",
-                                    *span,
-                                    actor,
-                                    branch,
+                                && let Some(lbl) = labels.dynamic_for_refs.get(&ref_key)
+                            {
+                                combined = combined.combine_any(lbl);
+                            }
+                            if combined.quality != NameQuality::NonEmpty {
+                                let mut visited = BTreeSet::new();
+                                if let Some(&id) = attrs.get("id") {
+                                    visited.insert(format!("id:{id}"));
+                                }
+                                if let Some(ref_expr) = dynamic.get("ref")
+                                    && let Some(key) = expr_ref_key_ir(ref_expr, scope_path)
+                                {
+                                    visited.insert(format!("ref:{key}"));
+                                }
+                                let lb = ir_aria_labelledby_name(
+                                    &attrs,
+                                    dynamic,
+                                    scope_path,
+                                    id_targets,
+                                    env,
+                                    &expr_ref_key_ir,
+                                    &mut visited,
+                                    0,
                                 );
+                                combined = combined.combine_any(&lb);
+                            }
+                            if combined.quality != NameQuality::NonEmpty {
+                                let al = ir_attr_name(&attrs, dynamic, "aria-label", env);
+                                combined = combined.combine_any(&al);
+                            }
+                            if combined.quality != NameQuality::NonEmpty {
+                                let title = ir_attr_name(&attrs, dynamic, "title", env);
+                                combined = combined.combine_any(&title);
+                            }
+                            match combined.quality {
+                                NameQuality::NonEmpty => {}
+                                NameQuality::Empty => {
+                                    self.emit(
+                                        "A11Y_CONTROL_LABEL",
+                                        &["1.3.1", "3.3.2", "4.1.2"],
+                                        format!("<{tag}> form control has no associated non-empty <label>, aria-label, or aria-labelledby"),
+                                        "Insert a <label for=\"...\"> element with text, wrap the control in <label>, or add aria-label=\"...\".",
+                                        *span,
+                                        actor,
+                                        branch,
+                                    );
+                                }
+                                NameQuality::Unresolved => {
+                                    self.record_unresolved_name(
+                                        "A11Y_CONTROL_LABEL",
+                                        &["1.3.1", "3.3.2", "4.1.2"],
+                                        tag,
+                                        combined.reason.unwrap_or_else(|| {
+                                            format!("<{tag}> label expression cannot be statically proven non-empty")
+                                        }),
+                                        *span,
+                                        actor,
+                                        branch,
+                                    );
+                                }
                             }
                         }
                     }
 
                     // Rule 4: A11Y_INTERACTIVE_NAME
                     if matches!(tag.as_str(), "button" | "a") {
-                        let (has_name, name_text, is_dyn) =
-                            ir_accessible_name(&attrs, dynamic, children);
-                        if !has_name {
-                            self.emit(
-                                "A11Y_INTERACTIVE_NAME",
-                                &["2.4.4", "4.1.2"],
-                                format!("<{tag}> has no accessible name (empty text and no aria-label/aria-labelledby)"),
-                                format!("Add visible text content or aria-label=\"...\" on <{tag}>."),
-                                *span,
-                                actor,
-                                branch,
-                            );
-                        } else if tag == "a" {
-                            self.review.link_labels.push(HumanReviewItem {
-                                actor: actor.to_owned(),
-                                branch: branch.to_owned(),
-                                tag: "a".into(),
-                                text: name_text,
-                                dynamic: is_dyn,
-                                wcag_sc: vec!["2.4.4".into()],
-                            });
+                        let name_res = ir_accessible_name(
+                            &attrs,
+                            dynamic,
+                            children,
+                            scope_path,
+                            id_targets,
+                            env,
+                            &expr_ref_key_ir,
+                        );
+                        match name_res.quality {
+                            NameQuality::NonEmpty => {
+                                if tag == "a" {
+                                    self.review.link_labels.push(HumanReviewItem {
+                                        actor: actor.to_owned(),
+                                        branch: branch.to_owned(),
+                                        tag: "a".into(),
+                                        text: name_res.text,
+                                        dynamic: name_res.dynamic,
+                                        wcag_sc: vec!["2.4.4".into()],
+                                    });
+                                }
+                            }
+                            NameQuality::Empty => {
+                                self.emit(
+                                    "A11Y_INTERACTIVE_NAME",
+                                    &["2.4.4", "4.1.2"],
+                                    format!("<{tag}> has no accessible name (empty text and no non-empty aria-label/aria-labelledby)"),
+                                    format!("Add visible text content or aria-label=\"...\" on <{tag}>."),
+                                    *span,
+                                    actor,
+                                    branch,
+                                );
+                            }
+                            NameQuality::Unresolved => {
+                                self.record_unresolved_name(
+                                    "A11Y_INTERACTIVE_NAME",
+                                    &["2.4.4", "4.1.2"],
+                                    tag,
+                                    name_res.reason.unwrap_or_else(|| {
+                                        format!("<{tag}> accessible name cannot be statically proven non-empty")
+                                    }),
+                                    *span,
+                                    actor,
+                                    branch,
+                                );
+                                if tag == "a" {
+                                    self.review.link_labels.push(HumanReviewItem {
+                                        actor: actor.to_owned(),
+                                        branch: branch.to_owned(),
+                                        tag: "a".into(),
+                                        text: name_res.text,
+                                        dynamic: true,
+                                        wcag_sc: vec!["2.4.4".into()],
+                                    });
+                                }
+                            }
                         }
                     }
 
@@ -1452,13 +1570,21 @@ impl<'a> Collector<'a> {
                     if let Some(level) = wodget_dom_vocab::heading_level(tag) {
                         self.check_heading_level(level, *last_heading, *span, actor, branch);
                         *last_heading = 1 << level;
-                        let (_, text, is_dyn) = ir_accessible_name(&attrs, dynamic, children);
+                        let h_res = ir_accessible_name(
+                            &attrs,
+                            dynamic,
+                            children,
+                            scope_path,
+                            id_targets,
+                            env,
+                            &expr_ref_key_ir,
+                        );
                         self.review.headings.push(HumanReviewHeading {
                             actor: actor.to_owned(),
                             branch: branch.to_owned(),
                             level,
-                            text,
-                            dynamic: is_dyn,
+                            text: h_res.text,
+                            dynamic: h_res.dynamic,
                         });
                     }
 
@@ -1488,7 +1614,7 @@ impl<'a> Collector<'a> {
                                 branch: branch.to_owned(),
                                 tag: tag.clone(),
                                 role: role.unwrap_or("custom-clickable").to_owned(),
-                                label: "uncertain keyboard handler â€” verify Enter/Space/Arrow activation and focus movement manually".into(),
+                                label: "uncertain keyboard handler Ã¢â‚¬â€ verify Enter/Space/Arrow activation and focus movement manually".into(),
                             });
                         }
                         if let Some(reason) = verdict.error_message {
@@ -1505,10 +1631,27 @@ impl<'a> Collector<'a> {
                     }
 
                     // Collect Tier 3 human-review error/status copy & composite widgets.
-                    self.record_review_signals_ir(tag, &attrs, dynamic, children, actor, branch);
+                    self.record_review_signals_ir(
+                        tag, &attrs, dynamic, children, scope_path, id_targets, env, actor, branch,
+                    );
 
-                    let next_in_label = in_label
-                        || (tag == "label" && ir_label_guarantees_name(&attrs, dynamic, children));
+                    let next_in_label: Option<NameResult> = if tag == "label" {
+                        let own = ir_label_name(
+                            &attrs,
+                            dynamic,
+                            children,
+                            scope_path,
+                            id_targets,
+                            env,
+                            &expr_ref_key_ir,
+                        );
+                        Some(match in_label {
+                            Some(prev) => prev.combine_any(&own),
+                            None => own,
+                        })
+                    } else {
+                        in_label.cloned()
+                    };
 
                     let mut next_ancestors = composite_ancestors.to_vec();
                     if let Some(anc) = ir_composite_ancestor(
@@ -1531,10 +1674,12 @@ impl<'a> Collector<'a> {
                         functions,
                         branch,
                         scope_path,
+                        id_targets,
+                        env,
                         labels,
                         controllers,
                         &next_ancestors,
-                        next_in_label,
+                        next_in_label.as_ref(),
                         has_main,
                         last_heading,
                     );
@@ -1549,6 +1694,8 @@ impl<'a> Collector<'a> {
                             functions,
                             branch,
                             scope_path,
+                            id_targets,
+                            env,
                             labels,
                             controllers,
                             composite_ancestors,
@@ -1564,6 +1711,8 @@ impl<'a> Collector<'a> {
                             functions,
                             branch,
                             scope_path,
+                            id_targets,
+                            env,
                             labels,
                             controllers,
                             composite_ancestors,
@@ -1577,10 +1726,38 @@ impl<'a> Collector<'a> {
                         let mut no_heading = *last_heading;
                         let mut yes_main = *has_main;
                         let mut no_main = *has_main;
-                        let yes_labels =
-                            labels.union_with(&collect_ir_label_targets(yes, scope_path));
-                        let no_labels =
-                            labels.union_with(&collect_ir_label_targets(no, scope_path));
+                        let yes_ids = id_targets.union_with(&collect_ir_id_targets(
+                            yes,
+                            scope_path,
+                            env,
+                            functions,
+                            true,
+                            &expr_ref_key_ir,
+                        ));
+                        let no_ids = id_targets.union_with(&collect_ir_id_targets(
+                            no,
+                            scope_path,
+                            env,
+                            functions,
+                            true,
+                            &expr_ref_key_ir,
+                        ));
+                        let yes_labels = labels.union_with(&collect_ir_label_targets(
+                            yes,
+                            scope_path,
+                            &yes_ids,
+                            env,
+                            functions,
+                            &expr_ref_key_ir,
+                        ));
+                        let no_labels = labels.union_with(&collect_ir_label_targets(
+                            no,
+                            scope_path,
+                            &no_ids,
+                            env,
+                            functions,
+                            &expr_ref_key_ir,
+                        ));
                         let yes_ctrls = controllers.union_with(&collect_ir_composite_controllers(
                             yes,
                             scope_path,
@@ -1603,6 +1780,8 @@ impl<'a> Collector<'a> {
                             functions,
                             &yes_branch,
                             scope_path,
+                            &yes_ids,
+                            env,
                             &yes_labels,
                             &yes_ctrls,
                             composite_ancestors,
@@ -1616,6 +1795,8 @@ impl<'a> Collector<'a> {
                             functions,
                             &no_branch,
                             scope_path,
+                            &no_ids,
+                            env,
                             &no_labels,
                             &no_ctrls,
                             composite_ancestors,
@@ -1627,9 +1808,39 @@ impl<'a> Collector<'a> {
                         *last_heading = yes_heading | no_heading;
                     }
                 },
-                ir::Node::Each { children, .. } => {
-                    let each_labels =
-                        labels.union_with(&collect_ir_label_targets(children, scope_path));
+                ir::Node::Each {
+                    items,
+                    name,
+                    children,
+                    ..
+                } => {
+                    // `Each` allocates a fresh `scopeId` per row in `patch.rs:29`, so static
+                    // `id`/`for`/`aria-labelledby` targets start fresh inside the row (`P2-02`)!
+                    let row_env = env.with_each_binding(name, items, functions);
+                    let row_ids_local = collect_ir_id_targets(
+                        children,
+                        scope_path,
+                        &row_env,
+                        functions,
+                        true,
+                        &expr_ref_key_ir,
+                    );
+                    let mut row_ids = id_targets.with_fresh_static(row_ids_local.static_ids);
+                    for (k, v) in row_ids_local.dynamic_refs {
+                        row_ids.dynamic_refs.entry(k).or_default().extend(v);
+                    }
+                    let row_labels_local = collect_ir_label_targets(
+                        children,
+                        scope_path,
+                        &row_ids,
+                        &row_env,
+                        functions,
+                        &expr_ref_key_ir,
+                    );
+                    let each_labels = labels.with_fresh_static(
+                        row_labels_local.static_for_ids,
+                        &row_labels_local.dynamic_for_refs,
+                    );
                     let each_ctrls = controllers.union_with(&collect_ir_composite_controllers(
                         children,
                         scope_path,
@@ -1658,6 +1869,8 @@ impl<'a> Collector<'a> {
                         functions,
                         &loop_branch,
                         scope_path,
+                        &row_ids,
+                        &row_env,
                         &each_labels,
                         &each_ctrls,
                         composite_ancestors,
@@ -1668,13 +1881,40 @@ impl<'a> Collector<'a> {
                     *last_heading = loop_entry | loop_heading;
                 }
                 ir::Node::Fragment { children, .. } => {
+                    // `Fragment` allocates a fresh `scopeId` in `dom.rs:67`: isolate static IDs!
+                    let frag_ids_local = collect_ir_id_targets(
+                        children,
+                        scope_path,
+                        env,
+                        functions,
+                        true,
+                        &expr_ref_key_ir,
+                    );
+                    let mut frag_ids = id_targets.with_fresh_static(frag_ids_local.static_ids);
+                    for (k, v) in frag_ids_local.dynamic_refs {
+                        frag_ids.dynamic_refs.entry(k).or_default().extend(v);
+                    }
+                    let frag_labels_local = collect_ir_label_targets(
+                        children,
+                        scope_path,
+                        &frag_ids,
+                        env,
+                        functions,
+                        &expr_ref_key_ir,
+                    );
+                    let frag_labels = labels.with_fresh_static(
+                        frag_labels_local.static_for_ids,
+                        &frag_labels_local.dynamic_for_refs,
+                    );
                     self.walk_ir_nodes(
                         children,
                         actor_ir,
                         functions,
                         branch,
                         scope_path,
-                        labels,
+                        &frag_ids,
+                        env,
+                        &frag_labels,
                         controllers,
                         composite_ancestors,
                         in_label,
@@ -1684,24 +1924,58 @@ impl<'a> Collector<'a> {
                 }
                 ir::Node::Scope {
                     instance,
+                    props,
                     reference_aliases,
                     children,
                     ..
                 } => {
+                    // `Node::Scope` allocates a fresh `scopeId` in `dom.rs:67`: static IDs
+                    // NEVER cross component boundaries (`P2-02`)! Only explicitly exported
+                    // `reference_aliases` translate dynamic `ref` targets across the boundary.
                     let mut child_scope = scope_path.to_vec();
                     child_scope.push(instance.0);
-                    let mut scope_labels = collect_ir_label_targets(children, &child_scope);
-                    scope_labels
-                        .static_for_ids
-                        .extend(labels.static_for_ids.iter().cloned());
+                    let child_env = env.with_scope_props(props);
+                    let mut scope_ids = collect_ir_id_targets(
+                        children,
+                        &child_scope,
+                        &child_env,
+                        functions,
+                        true,
+                        &expr_ref_key_ir,
+                    );
+                    for alias in reference_aliases {
+                        if let (Some(cons_k), Some(exp_k)) = (
+                            expr_ref_key_ir(&alias.consumer, scope_path),
+                            expr_ref_key_ir(&alias.exported, &child_scope),
+                        ) && let Some(entries) = id_targets.dynamic_refs.get(&cons_k)
+                        {
+                            scope_ids
+                                .dynamic_refs
+                                .entry(exp_k)
+                                .or_default()
+                                .extend(entries.clone());
+                        }
+                    }
+                    let mut scope_labels = collect_ir_label_targets(
+                        children,
+                        &child_scope,
+                        &scope_ids,
+                        &child_env,
+                        functions,
+                        &expr_ref_key_ir,
+                    );
                     // Translate parent `<label for={child_exported_ref}>` into child scope via alias.
                     for alias in reference_aliases {
                         if let (Some(cons_k), Some(exp_k)) = (
                             expr_ref_key_ir(&alias.consumer, scope_path),
                             expr_ref_key_ir(&alias.exported, &child_scope),
-                        ) && labels.dynamic_for_refs.contains(&cons_k)
+                        ) && let Some(v) = labels.dynamic_for_refs.get(&cons_k)
                         {
-                            scope_labels.dynamic_for_refs.insert(exp_k);
+                            scope_labels
+                                .dynamic_for_refs
+                                .entry(exp_k)
+                                .and_modify(|e| *e = e.combine_any(v))
+                                .or_insert_with(|| v.clone());
                         }
                     }
                     let mut scope_ctrls = collect_ir_composite_controllers(
@@ -1711,13 +1985,6 @@ impl<'a> Collector<'a> {
                         functions,
                         &expr_ref_key_ir,
                     );
-                    for (k, v) in &controllers.static_control_ids {
-                        scope_ctrls
-                            .static_control_ids
-                            .entry(k.clone())
-                            .and_modify(|e| e.merge(v))
-                            .or_insert_with(|| v.clone());
-                    }
                     for alias in reference_aliases {
                         if let (Some(cons_k), Some(exp_k)) = (
                             expr_ref_key_ir(&alias.consumer, scope_path),
@@ -1737,6 +2004,8 @@ impl<'a> Collector<'a> {
                         functions,
                         branch,
                         &child_scope,
+                        &scope_ids,
+                        &child_env,
                         &scope_labels,
                         &scope_ctrls,
                         composite_ancestors,
@@ -1746,8 +2015,22 @@ impl<'a> Collector<'a> {
                     );
                 }
                 ir::Node::Slot { fallback, .. } => {
-                    let fb_labels =
-                        labels.union_with(&collect_ir_label_targets(fallback, scope_path));
+                    let fb_ids = id_targets.union_with(&collect_ir_id_targets(
+                        fallback,
+                        scope_path,
+                        env,
+                        functions,
+                        true,
+                        &expr_ref_key_ir,
+                    ));
+                    let fb_labels = labels.union_with(&collect_ir_label_targets(
+                        fallback,
+                        scope_path,
+                        &fb_ids,
+                        env,
+                        functions,
+                        &expr_ref_key_ir,
+                    ));
                     let fb_ctrls = controllers.union_with(&collect_ir_composite_controllers(
                         fallback,
                         scope_path,
@@ -1764,6 +2047,8 @@ impl<'a> Collector<'a> {
                         functions,
                         &fb_branch,
                         scope_path,
+                        &fb_ids,
+                        env,
                         &fb_labels,
                         &fb_ctrls,
                         composite_ancestors,
@@ -1787,10 +2072,12 @@ impl<'a> Collector<'a> {
         functions: &[ast::Function],
         declared_refs: &BTreeSet<String>,
         branch: &str,
+        id_targets: &AstIdTargets<'_>,
+        env: &AstNameEnv,
         labels: &LabelTargets,
         controllers: &CompositeControllers,
         composite_ancestors: &[CompositeAncestor],
-        in_label: bool,
+        in_label: Option<&NameResult>,
         has_main: &mut bool,
         last_heading: &mut u8,
     ) {
@@ -1812,6 +2099,8 @@ impl<'a> Collector<'a> {
                             functions,
                             declared_refs,
                             branch,
+                            id_targets,
+                            env,
                             labels,
                             controllers,
                             composite_ancestors,
@@ -1893,9 +2182,9 @@ impl<'a> Collector<'a> {
 
                     if tag == "img" {
                         let static_alt = attrs.get("alt").copied();
-                        let dynamic_alt = dyn_attrs.contains_key("alt");
+                        let dynamic_alt = dyn_attrs.get("alt").copied();
                         let decorative = is_decorative_static(&attrs);
-                        if static_alt.is_none() && !dynamic_alt {
+                        if static_alt.is_none() && dynamic_alt.is_none() {
                             self.emit(
                                 "A11Y_IMG_ALT",
                                 &["1.1.1"],
@@ -1905,51 +2194,118 @@ impl<'a> Collector<'a> {
                                 actor,
                                 branch,
                             );
-                        } else if static_alt == Some("") && !decorative {
-                            self.emit(
-                                "A11Y_IMG_ALT",
-                                &["1.1.1"],
-                                "<img> has empty alt=\"\" without explicit decorative aria-hidden=\"true\" or role=\"presentation\"",
-                                "Add aria-hidden=\"true\" for decorative images, or provide descriptive alt text.",
-                                *span,
-                                actor,
-                                branch,
-                            );
                         } else if !decorative {
-                            self.review.alt_texts.push(HumanReviewItem {
-                                actor: actor.to_owned(),
-                                branch: branch.to_owned(),
-                                tag: "img".into(),
-                                text: static_alt.unwrap_or("{dynamic}").to_owned(),
-                                dynamic: dynamic_alt,
-                                wcag_sc: vec!["1.1.1".into()],
-                            });
+                            if let Some(s) = static_alt {
+                                if s.trim().is_empty() {
+                                    self.emit(
+                                        "A11Y_IMG_ALT",
+                                        &["1.1.1"],
+                                        "<img> has empty alt=\"\" without explicit decorative aria-hidden=\"true\" or role=\"presentation\"",
+                                        "Add aria-hidden=\"true\" for decorative images, or provide descriptive alt text.",
+                                        *span,
+                                        actor,
+                                        branch,
+                                    );
+                                } else {
+                                    self.review.alt_texts.push(HumanReviewItem {
+                                        actor: actor.to_owned(),
+                                        branch: branch.to_owned(),
+                                        tag: "img".into(),
+                                        text: s.trim().to_owned(),
+                                        dynamic: false,
+                                        wcag_sc: vec!["1.1.1".into()],
+                                    });
+                                }
+                            } else if let Some(expr) = dynamic_alt {
+                                let res = ast_expr_name(expr, env, 0);
+                                match res.quality {
+                                    NameQuality::NonEmpty => {
+                                        self.review.alt_texts.push(HumanReviewItem {
+                                            actor: actor.to_owned(),
+                                            branch: branch.to_owned(),
+                                            tag: "img".into(),
+                                            text: res.text,
+                                            dynamic: true,
+                                            wcag_sc: vec!["1.1.1".into()],
+                                        });
+                                    }
+                                    NameQuality::Empty => {
+                                        self.emit(
+                                            "A11Y_IMG_ALT",
+                                            &["1.1.1"],
+                                            "<img> dynamic `alt` resolves to empty text on a reachable render path without aria-hidden=\"true\"",
+                                            "Provide non-empty alt text on every reachable branch, or mark decorative images with aria-hidden=\"true\".",
+                                            *span,
+                                            actor,
+                                            branch,
+                                        );
+                                    }
+                                    NameQuality::Unresolved => {
+                                        self.record_unresolved_name(
+                                            "A11Y_IMG_ALT",
+                                            &["1.1.1"],
+                                            "img",
+                                            res.reason.unwrap_or_else(|| {
+                                                "dynamic <img> alt expression cannot be statically proven non-empty".into()
+                                            }),
+                                            *span,
+                                            actor,
+                                            branch,
+                                        );
+                                    }
+                                }
+                            }
                         }
                     }
 
                     if tag == "svg" {
                         let decorative = is_decorative_static(&attrs);
-                        let (lbl_ok, lbl_text, lbl_dyn) =
-                            ast_svg_label(&attrs, &dyn_attrs, children);
-                        if !decorative && !lbl_ok {
-                            self.emit(
-                                "A11Y_SVG_LABEL",
-                                &["1.1.1"],
-                                "<svg> must declare aria-label, aria-labelledby, <title>, or aria-hidden=\"true\"",
-                                "Add aria-hidden=\"true\" for decorative icon SVGs, or add aria-label=\"...\".",
-                                *span,
-                                actor,
-                                branch,
+                        if !decorative {
+                            let res = ast_svg_label(
+                                &attrs,
+                                &dyn_attrs,
+                                children,
+                                id_targets,
+                                env,
+                                &expr_ref_key_ast,
                             );
-                        } else if !decorative && lbl_ok {
-                            self.review.alt_texts.push(HumanReviewItem {
-                                actor: actor.to_owned(),
-                                branch: branch.to_owned(),
-                                tag: "svg".into(),
-                                text: lbl_text,
-                                dynamic: lbl_dyn,
-                                wcag_sc: vec!["1.1.1".into()],
-                            });
+                            match res.quality {
+                                NameQuality::NonEmpty => {
+                                    self.review.alt_texts.push(HumanReviewItem {
+                                        actor: actor.to_owned(),
+                                        branch: branch.to_owned(),
+                                        tag: "svg".into(),
+                                        text: res.text,
+                                        dynamic: res.dynamic,
+                                        wcag_sc: vec!["1.1.1".into()],
+                                    });
+                                }
+                                NameQuality::Empty => {
+                                    self.emit(
+                                        "A11Y_SVG_LABEL",
+                                        &["1.1.1"],
+                                        "<svg> must declare non-empty aria-label, aria-labelledby, <title>, or aria-hidden=\"true\"",
+                                        "Add aria-hidden=\"true\" for decorative icon SVGs, or add aria-label=\"...\".",
+                                        *span,
+                                        actor,
+                                        branch,
+                                    );
+                                }
+                                NameQuality::Unresolved => {
+                                    self.record_unresolved_name(
+                                        "A11Y_SVG_LABEL",
+                                        &["1.1.1"],
+                                        "svg",
+                                        res.reason.unwrap_or_else(|| {
+                                            "<svg> label cannot be statically proven non-empty"
+                                                .into()
+                                        }),
+                                        *span,
+                                        actor,
+                                        branch,
+                                    );
+                                }
+                            }
                         }
                     }
 
@@ -1958,58 +2314,125 @@ impl<'a> Collector<'a> {
                         let exempt = tag == "input"
                             && matches!(input_type, "hidden" | "submit" | "button" | "reset");
                         if !exempt {
-                            let id_matched = attrs
-                                .get("id")
-                                .is_some_and(|id| labels.static_for_ids.contains(*id));
-                            let ref_matched = dyn_attrs
-                                .get("ref")
-                                .and_then(|e| expr_ref_key_ast(e))
-                                .is_some_and(|k| labels.dynamic_for_refs.contains(&k));
-                            let aria_labeled =
-                                ast_attr_guarantees_name(&attrs, &dyn_attrs, "aria-label").0
-                                    || ast_attr_guarantees_name(
-                                        &attrs,
-                                        &dyn_attrs,
-                                        "aria-labelledby",
-                                    )
-                                    .0
-                                    || ast_attr_guarantees_name(&attrs, &dyn_attrs, "title").0;
-                            if !(in_label || id_matched || ref_matched || aria_labeled) {
-                                self.emit(
-                                    "A11Y_CONTROL_LABEL",
-                                    &["1.3.1", "3.3.2", "4.1.2"],
-                                    format!("<{tag}> form control has no associated <label>, aria-label, or aria-labelledby"),
-                                    "Insert a <label for=\"...\"> element, wrap the control in <label>, or add aria-label=\"...\".",
-                                    *span,
-                                    actor,
-                                    branch,
+                            let mut combined = in_label
+                                .cloned()
+                                .unwrap_or_else(|| NameResult::empty(false));
+                            if let Some(&id) = attrs.get("id")
+                                && let Some(lbl) = labels.static_for_ids.get(id)
+                            {
+                                combined = combined.combine_any(lbl);
+                            }
+                            if let Some(ref_key) =
+                                dyn_attrs.get("ref").and_then(|e| expr_ref_key_ast(e))
+                                && let Some(lbl) = labels.dynamic_for_refs.get(&ref_key)
+                            {
+                                combined = combined.combine_any(lbl);
+                            }
+                            if combined.quality != NameQuality::NonEmpty {
+                                let mut visited = BTreeSet::new();
+                                if let Some(&id) = attrs.get("id") {
+                                    visited.insert(format!("id:{id}"));
+                                }
+                                if let Some(&ref_expr) = dyn_attrs.get("ref")
+                                    && let Some(key) = expr_ref_key_ast(ref_expr)
+                                {
+                                    visited.insert(format!("ref:{key}"));
+                                }
+                                let lb = ast_aria_labelledby_name(
+                                    &attrs,
+                                    &dyn_attrs,
+                                    id_targets,
+                                    env,
+                                    &expr_ref_key_ast,
+                                    &mut visited,
+                                    0,
                                 );
+                                combined = combined.combine_any(&lb);
+                            }
+                            if combined.quality != NameQuality::NonEmpty {
+                                let al = ast_attr_name(&attrs, &dyn_attrs, "aria-label", env);
+                                combined = combined.combine_any(&al);
+                            }
+                            if combined.quality != NameQuality::NonEmpty {
+                                let title = ast_attr_name(&attrs, &dyn_attrs, "title", env);
+                                combined = combined.combine_any(&title);
+                            }
+                            match combined.quality {
+                                NameQuality::NonEmpty => {}
+                                NameQuality::Empty => {
+                                    self.emit(
+                                        "A11Y_CONTROL_LABEL",
+                                        &["1.3.1", "3.3.2", "4.1.2"],
+                                        format!("<{tag}> form control has no associated non-empty <label>, aria-label, or aria-labelledby"),
+                                        "Insert a <label for=\"...\"> element with text, wrap the control in <label>, or add aria-label=\"...\".",
+                                        *span,
+                                        actor,
+                                        branch,
+                                    );
+                                }
+                                NameQuality::Unresolved => {
+                                    self.record_unresolved_name(
+                                        "A11Y_CONTROL_LABEL",
+                                        &["1.3.1", "3.3.2", "4.1.2"],
+                                        tag,
+                                        combined.reason.unwrap_or_else(|| {
+                                            format!("<{tag}> label expression cannot be statically proven non-empty")
+                                        }),
+                                        *span,
+                                        actor,
+                                        branch,
+                                    );
+                                }
                             }
                         }
                     }
 
                     if matches!(tag.as_str(), "button" | "a") {
-                        let (has_name, name_text, is_dyn) =
-                            ast_accessible_name(&attrs, &dyn_attrs, children);
-                        if !has_name {
-                            self.emit(
-                                "A11Y_INTERACTIVE_NAME",
-                                &["2.4.4", "4.1.2"],
-                                format!("<{tag}> has no accessible name (empty text and no aria-label/aria-labelledby)"),
-                                format!("Add visible text content or aria-label=\"...\" on <{tag}>."),
-                                *span,
-                                actor,
-                                branch,
-                            );
-                        } else if tag == "a" {
-                            self.review.link_labels.push(HumanReviewItem {
-                                actor: actor.to_owned(),
-                                branch: branch.to_owned(),
-                                tag: "a".into(),
-                                text: name_text,
-                                dynamic: is_dyn,
-                                wcag_sc: vec!["2.4.4".into()],
-                            });
+                        let name_res = ast_accessible_name(
+                            &attrs,
+                            &dyn_attrs,
+                            children,
+                            id_targets,
+                            env,
+                            &expr_ref_key_ast,
+                        );
+                        match name_res.quality {
+                            NameQuality::NonEmpty => {
+                                if tag == "a" {
+                                    self.review.link_labels.push(HumanReviewItem {
+                                        actor: actor.to_owned(),
+                                        branch: branch.to_owned(),
+                                        tag: "a".into(),
+                                        text: name_res.text,
+                                        dynamic: name_res.dynamic,
+                                        wcag_sc: vec!["2.4.4".into()],
+                                    });
+                                }
+                            }
+                            NameQuality::Empty => {
+                                self.emit(
+                                    "A11Y_INTERACTIVE_NAME",
+                                    &["2.4.4", "4.1.2"],
+                                    format!("<{tag}> has no accessible name (empty text and no non-empty aria-label/aria-labelledby)"),
+                                    format!("Add visible text content or aria-label=\"...\" on <{tag}>."),
+                                    *span,
+                                    actor,
+                                    branch,
+                                );
+                            }
+                            NameQuality::Unresolved => {
+                                self.record_unresolved_name(
+                                    "A11Y_INTERACTIVE_NAME",
+                                    &["2.4.4", "4.1.2"],
+                                    tag,
+                                    name_res.reason.unwrap_or_else(|| {
+                                        format!("<{tag}> accessible name cannot be statically proven non-empty")
+                                    }),
+                                    *span,
+                                    actor,
+                                    branch,
+                                );
+                            }
                         }
                     }
 
@@ -2051,13 +2474,20 @@ impl<'a> Collector<'a> {
                     if let Some(level) = wodget_dom_vocab::heading_level(tag) {
                         self.check_heading_level(level, *last_heading, *span, actor, branch);
                         *last_heading = 1 << level;
-                        let (_, text, is_dyn) = ast_accessible_name(&attrs, &dyn_attrs, children);
+                        let h_res = ast_accessible_name(
+                            &attrs,
+                            &dyn_attrs,
+                            children,
+                            id_targets,
+                            env,
+                            &expr_ref_key_ast,
+                        );
                         self.review.headings.push(HumanReviewHeading {
                             actor: actor.to_owned(),
                             branch: branch.to_owned(),
                             level,
-                            text,
-                            dynamic: is_dyn,
+                            text: h_res.text,
+                            dynamic: h_res.dynamic,
                         });
                     }
 
@@ -2081,7 +2511,7 @@ impl<'a> Collector<'a> {
                                 branch: branch.to_owned(),
                                 tag: tag.clone(),
                                 role: role.unwrap_or("custom-clickable").to_owned(),
-                                label: "uncertain keyboard handler â€” verify Enter/Space/Arrow activation and focus movement manually".into(),
+                                label: "uncertain keyboard handler Ã¢â‚¬â€ verify Enter/Space/Arrow activation and focus movement manually".into(),
                             });
                         }
                         if let Some(reason) = verdict.error_message {
@@ -2097,9 +2527,22 @@ impl<'a> Collector<'a> {
                         }
                     }
 
-                    let next_in_label = in_label
-                        || (tag == "label"
-                            && ast_label_guarantees_name(&attrs, &dyn_attrs, children));
+                    let next_in_label: Option<NameResult> = if tag == "label" {
+                        let own = ast_label_name(
+                            &attrs,
+                            &dyn_attrs,
+                            children,
+                            id_targets,
+                            env,
+                            &expr_ref_key_ast,
+                        );
+                        Some(match in_label {
+                            Some(prev) => prev.combine_any(&own),
+                            None => own,
+                        })
+                    } else {
+                        in_label.cloned()
+                    };
 
                     let mut next_ancestors = composite_ancestors.to_vec();
                     if let Some(anc) = ast_composite_ancestor(
@@ -2123,10 +2566,12 @@ impl<'a> Collector<'a> {
                         functions,
                         declared_refs,
                         branch,
+                        id_targets,
+                        env,
                         labels,
                         controllers,
                         &next_ancestors,
-                        next_in_label,
+                        next_in_label.as_ref(),
                         has_main,
                         last_heading,
                     );
@@ -2142,6 +2587,8 @@ impl<'a> Collector<'a> {
                             functions,
                             declared_refs,
                             branch,
+                            id_targets,
+                            env,
                             labels,
                             controllers,
                             composite_ancestors,
@@ -2158,6 +2605,8 @@ impl<'a> Collector<'a> {
                             functions,
                             declared_refs,
                             branch,
+                            id_targets,
+                            env,
                             labels,
                             controllers,
                             composite_ancestors,
@@ -2171,8 +2620,30 @@ impl<'a> Collector<'a> {
                         let mut no_heading = *last_heading;
                         let mut yes_main = *has_main;
                         let mut no_main = *has_main;
-                        let yes_labels = labels.union_with(&collect_ast_label_targets(yes));
-                        let no_labels = labels.union_with(&collect_ast_label_targets(no));
+                        let yes_ids = id_targets.union_with(&collect_ast_id_targets(
+                            yes,
+                            env,
+                            true,
+                            &expr_ref_key_ast,
+                        ));
+                        let no_ids = id_targets.union_with(&collect_ast_id_targets(
+                            no,
+                            env,
+                            true,
+                            &expr_ref_key_ast,
+                        ));
+                        let yes_labels = labels.union_with(&collect_ast_label_targets(
+                            yes,
+                            &yes_ids,
+                            env,
+                            &expr_ref_key_ast,
+                        ));
+                        let no_labels = labels.union_with(&collect_ast_label_targets(
+                            no,
+                            &no_ids,
+                            env,
+                            &expr_ref_key_ast,
+                        ));
                         let yes_ctrls = controllers.union_with(&collect_ast_composite_controllers(
                             yes,
                             actions,
@@ -2196,6 +2667,8 @@ impl<'a> Collector<'a> {
                             functions,
                             declared_refs,
                             &yes_branch,
+                            &yes_ids,
+                            env,
                             &yes_labels,
                             &yes_ctrls,
                             composite_ancestors,
@@ -2210,6 +2683,8 @@ impl<'a> Collector<'a> {
                             functions,
                             declared_refs,
                             &no_branch,
+                            &no_ids,
+                            env,
                             &no_labels,
                             &no_ctrls,
                             composite_ancestors,
@@ -2221,8 +2696,25 @@ impl<'a> Collector<'a> {
                         *last_heading = yes_heading | no_heading;
                     }
                 },
-                ast::Node::Each { children, .. } => {
-                    let each_labels = labels.union_with(&collect_ast_label_targets(children));
+                ast::Node::Each {
+                    items,
+                    name,
+                    children,
+                    ..
+                } => {
+                    let row_env = env.with_each_binding(name, items);
+                    let row_ids_local =
+                        collect_ast_id_targets(children, &row_env, true, &expr_ref_key_ast);
+                    let mut row_ids = id_targets.with_fresh_static(row_ids_local.static_ids);
+                    for (k, v) in row_ids_local.dynamic_refs {
+                        row_ids.dynamic_refs.entry(k).or_default().extend(v);
+                    }
+                    let row_labels_local =
+                        collect_ast_label_targets(children, &row_ids, &row_env, &expr_ref_key_ast);
+                    let each_labels = labels.with_fresh_static(
+                        row_labels_local.static_for_ids,
+                        &row_labels_local.dynamic_for_refs,
+                    );
                     let each_ctrls = controllers.union_with(&collect_ast_composite_controllers(
                         children,
                         actions,
@@ -2249,6 +2741,8 @@ impl<'a> Collector<'a> {
                         functions,
                         declared_refs,
                         &loop_branch,
+                        &row_ids,
+                        &row_env,
                         &each_labels,
                         &each_ctrls,
                         composite_ancestors,
@@ -2266,6 +2760,8 @@ impl<'a> Collector<'a> {
                         functions,
                         declared_refs,
                         branch,
+                        id_targets,
+                        env,
                         labels,
                         controllers,
                         composite_ancestors,
@@ -2442,12 +2938,16 @@ impl<'a> Collector<'a> {
         outcome.stats
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn record_review_signals_ir(
         &mut self,
         tag: &str,
         attrs: &BTreeMap<&str, &str>,
         dynamic: &BTreeMap<String, ir::Expr>,
         children: &[ir::Node],
+        scope_path: &[usize],
+        id_targets: &IrIdTargets<'_>,
+        env: &IrNameEnv,
         actor: &str,
         branch: &str,
     ) {
@@ -2458,13 +2958,21 @@ impl<'a> Collector<'a> {
             || dynamic.contains_key("aria-errormessage")
             || attrs.get("aria-invalid") == Some(&"true");
         if is_live {
-            let (_, text, is_dyn) = ir_accessible_name(attrs, dynamic, children);
+            let name_res = ir_accessible_name(
+                attrs,
+                dynamic,
+                children,
+                scope_path,
+                id_targets,
+                env,
+                &expr_ref_key_ir,
+            );
             self.review.error_copy.push(HumanReviewItem {
                 actor: actor.to_owned(),
                 branch: branch.to_owned(),
                 tag: tag.to_owned(),
-                text,
-                dynamic: is_dyn,
+                text: name_res.text,
+                dynamic: name_res.dynamic,
                 wcag_sc: vec!["3.3.1".into(), "3.3.3".into(), "4.1.3".into()],
             });
         }
@@ -2519,13 +3027,22 @@ impl<'a> Collector<'a> {
         for f in &self.findings {
             *counts.entry(f.code.as_str()).or_insert(0) += 1;
         }
+        let total_unresolved_names: usize = self.unresolved_name_counts.values().sum();
         let rules = ALL_RULES
             .iter()
             .map(|spec| {
                 let violations = counts.get(spec.code).copied().unwrap_or(0);
+                let has_unresolved = (spec.code == "A11Y_TOKEN_CONTRAST"
+                    && self.unresolved_contrast_count > 0)
+                    || self
+                        .unresolved_name_counts
+                        .get(spec.code)
+                        .copied()
+                        .unwrap_or(0)
+                        > 0;
                 let status = if violations > 0 {
                     "fail"
-                } else if spec.code == "A11Y_TOKEN_CONTRAST" && self.unresolved_contrast_count > 0 {
+                } else if has_unresolved {
                     "unresolved"
                 } else {
                     "pass"
@@ -2547,7 +3064,9 @@ impl<'a> Collector<'a> {
             locale: locale.to_owned(),
             require_wcag_aa: self.require_wcag_aa,
             tier1_static: Tier1StaticReport {
-                passed: violation_count == 0 && self.unresolved_contrast_count == 0,
+                passed: violation_count == 0
+                    && self.unresolved_contrast_count == 0
+                    && total_unresolved_names == 0,
                 violation_count,
                 rules,
                 diagnostics: self.findings,
@@ -2574,582 +3093,6 @@ fn collect_layout_text(nodes: &[LayoutNode]) -> String {
         }
     }
     out.trim().to_owned()
-}
-
-fn ir_attr_guarantees_name(
-    attrs: &BTreeMap<&str, &str>,
-    dynamic: &BTreeMap<String, ir::Expr>,
-    attr_name: &str,
-) -> (bool, String, bool) {
-    if let Some(&val) = attrs.get(attr_name)
-        && !val.trim().is_empty()
-    {
-        return (true, val.trim().to_owned(), false);
-    }
-    if let Some(expr) = dynamic.get(attr_name) {
-        let (ok, t, _) = ir_expr_guarantees_name(expr, 0);
-        if ok {
-            let label = if t.is_empty() {
-                format!("{{dynamic {attr_name}}}")
-            } else {
-                t
-            };
-            return (true, label, true);
-        }
-    }
-    (false, String::new(), false)
-}
-
-fn ast_attr_guarantees_name(
-    attrs: &BTreeMap<&str, &str>,
-    dynamic: &BTreeMap<&str, &ast::Expr>,
-    attr_name: &str,
-) -> (bool, String, bool) {
-    if let Some(&val) = attrs.get(attr_name)
-        && !val.trim().is_empty()
-    {
-        return (true, val.trim().to_owned(), false);
-    }
-    if let Some(expr) = dynamic.get(attr_name) {
-        let (ok, t, _) = ast_expr_guarantees_name(expr, 0);
-        if ok {
-            let label = if t.is_empty() {
-                format!("{{dynamic {attr_name}}}")
-            } else {
-                t
-            };
-            return (true, label, true);
-        }
-    }
-    (false, String::new(), false)
-}
-
-fn ir_svg_label(
-    attrs: &BTreeMap<&str, &str>,
-    dynamic: &BTreeMap<String, ir::Expr>,
-    children: &[ir::Node],
-) -> (bool, String, bool) {
-    let aria_label = ir_attr_guarantees_name(attrs, dynamic, "aria-label");
-    if aria_label.0 {
-        return aria_label;
-    }
-    let labelledby = ir_attr_guarantees_name(attrs, dynamic, "aria-labelledby");
-    if labelledby.0 {
-        return (true, "{aria-labelledby}".into(), true);
-    }
-    for n in children {
-        if let ir::Node::Element {
-            tag,
-            children: title_children,
-            ..
-        } = n
-            && tag == "title"
-        {
-            let res = ir_nodes_guarantee_name(title_children, 0);
-            if res.0 {
-                return res;
-            }
-        }
-    }
-    (false, String::new(), false)
-}
-
-fn ast_svg_label(
-    attrs: &BTreeMap<&str, &str>,
-    dynamic: &BTreeMap<&str, &ast::Expr>,
-    children: &[ast::Node],
-) -> (bool, String, bool) {
-    let aria_label = ast_attr_guarantees_name(attrs, dynamic, "aria-label");
-    if aria_label.0 {
-        return aria_label;
-    }
-    let labelledby = ast_attr_guarantees_name(attrs, dynamic, "aria-labelledby");
-    if labelledby.0 {
-        return (true, "{aria-labelledby}".into(), true);
-    }
-    for n in children {
-        if let ast::Node::Element {
-            tag,
-            children: title_children,
-            ..
-        } = n
-            && tag == "title"
-        {
-            let res = ast_nodes_guarantee_name(title_children, 0);
-            if res.0 {
-                return res;
-            }
-        }
-    }
-    (false, String::new(), false)
-}
-
-fn ir_expr_guarantees_name(expr: &ir::Expr, depth: usize) -> (bool, String, bool) {
-    if depth > 32 {
-        return (true, "{dynamic}".into(), true);
-    }
-    match &expr.kind {
-        ir::ExprKind::Literal(Value::Text(s)) => {
-            let trimmed = s.trim();
-            (!trimmed.is_empty(), trimmed.to_owned(), false)
-        }
-        ir::ExprKind::Literal(Value::Number(n)) => (true, n.to_string(), false),
-        ir::ExprKind::Literal(Value::Bool(b)) => (true, b.to_string(), false),
-        ir::ExprKind::Literal(Value::List(items)) => (
-            !items.is_empty(),
-            if items.is_empty() {
-                String::new()
-            } else {
-                "{list}".into()
-            },
-            false,
-        ),
-        ir::ExprKind::Literal(Value::Null) => (false, String::new(), false),
-        ir::ExprKind::List(items) => {
-            let ok = items
-                .iter()
-                .any(|item| ir_expr_guarantees_name(item, depth + 1).0);
-            (ok, if ok { "{list}".into() } else { String::new() }, true)
-        }
-        ir::ExprKind::Let { body, .. } => ir_expr_guarantees_name(body, depth + 1),
-        ir::ExprKind::If(_, yes, no) => {
-            let (y_ok, y_text, _) = ir_expr_guarantees_name(yes, depth + 1);
-            let (n_ok, n_text, _) = ir_expr_guarantees_name(no, depth + 1);
-            let label = match (y_text.is_empty(), n_text.is_empty()) {
-                (false, false) => format!("{y_text} | {n_text}"),
-                (false, true) => y_text,
-                (true, false) => n_text,
-                (true, true) => "{dynamic}".into(),
-            };
-            (y_ok && n_ok, label, true)
-        }
-        ir::ExprKind::Match { arms, .. } => {
-            if arms.is_empty() {
-                return (false, String::new(), true);
-            }
-            let mut all_ok = true;
-            let mut sample = String::new();
-            for arm in arms {
-                let (ok, t, _) = ir_expr_guarantees_name(&arm.body, depth + 1);
-                if !ok {
-                    all_ok = false;
-                }
-                if sample.is_empty() && !t.is_empty() {
-                    sample = t;
-                }
-            }
-            if sample.is_empty() {
-                sample = "{dynamic}".into();
-            }
-            (all_ok, sample, true)
-        }
-        _ => (true, "{dynamic}".into(), true),
-    }
-}
-
-fn ir_nodes_guarantee_name(nodes: &[ir::Node], depth: usize) -> (bool, String, bool) {
-    if depth > 64 {
-        return (false, String::new(), false);
-    }
-    let mut guaranteed = false;
-    let mut parts: Vec<String> = Vec::new();
-    let mut has_dynamic = false;
-    for node in nodes {
-        match node {
-            ir::Node::Text { value } => {
-                let (ok, t, dyn_flag) = ir_expr_guarantees_name(value, 0);
-                if ok {
-                    guaranteed = true;
-                }
-                if !t.is_empty() {
-                    parts.push(t);
-                }
-                if dyn_flag {
-                    has_dynamic = true;
-                }
-            }
-            ir::Node::Element {
-                tag,
-                attributes,
-                dynamic,
-                children,
-                ..
-            } => {
-                if attributes.get("aria-hidden").map(String::as_str) == Some("true") {
-                    continue;
-                }
-                if tag == "img" {
-                    if let Some(alt) = attributes.get("alt")
-                        && !alt.trim().is_empty()
-                    {
-                        guaranteed = true;
-                        parts.push(alt.trim().to_owned());
-                    } else if let Some(expr) = dynamic.get("alt") {
-                        let (ok, t, _) = ir_expr_guarantees_name(expr, 0);
-                        if ok {
-                            guaranteed = true;
-                        }
-                        if !t.is_empty() {
-                            parts.push(t);
-                        }
-                        has_dynamic = true;
-                    }
-                } else if let Some(lbl) = attributes.get("aria-label")
-                    && !lbl.trim().is_empty()
-                {
-                    guaranteed = true;
-                    parts.push(lbl.trim().to_owned());
-                } else if let Some(expr) = dynamic.get("aria-label") {
-                    let (ok, t, _) = ir_expr_guarantees_name(expr, 0);
-                    if ok {
-                        guaranteed = true;
-                    }
-                    if !t.is_empty() {
-                        parts.push(t);
-                    }
-                    has_dynamic = true;
-                }
-                let (c_ok, c_text, c_dyn) = ir_nodes_guarantee_name(children, depth + 1);
-                if c_ok {
-                    guaranteed = true;
-                }
-                if !c_text.is_empty() {
-                    parts.push(c_text);
-                }
-                if c_dyn {
-                    has_dynamic = true;
-                }
-            }
-            ir::Node::If {
-                condition, yes, no, ..
-            } => match ir_const_bool(condition) {
-                Some(true) => {
-                    let (y_ok, y_text, y_dyn) = ir_nodes_guarantee_name(yes, depth + 1);
-                    if y_ok {
-                        guaranteed = true;
-                    }
-                    if !y_text.is_empty() {
-                        parts.push(y_text);
-                    }
-                    if y_dyn {
-                        has_dynamic = true;
-                    }
-                }
-                Some(false) => {
-                    let (n_ok, n_text, n_dyn) = ir_nodes_guarantee_name(no, depth + 1);
-                    if n_ok {
-                        guaranteed = true;
-                    }
-                    if !n_text.is_empty() {
-                        parts.push(n_text);
-                    }
-                    if n_dyn {
-                        has_dynamic = true;
-                    }
-                }
-                None => {
-                    let (y_ok, y_text, y_dyn) = ir_nodes_guarantee_name(yes, depth + 1);
-                    let (n_ok, n_text, n_dyn) = ir_nodes_guarantee_name(no, depth + 1);
-                    // Conditional content guarantees an accessible name ONLY when EVERY
-                    // reachable branch provides one.
-                    if y_ok && n_ok {
-                        guaranteed = true;
-                    }
-                    if !y_text.is_empty() {
-                        parts.push(y_text);
-                    } else if !n_text.is_empty() {
-                        parts.push(n_text);
-                    }
-                    if y_dyn || n_dyn {
-                        has_dynamic = true;
-                    }
-                }
-            },
-            ir::Node::Each { .. } => {
-                // An `#each` loop may render zero items, so it cannot alone guarantee
-                // an accessible name.
-            }
-            ir::Node::Scope { children, .. } | ir::Node::Fragment { children, .. } => {
-                let (c_ok, c_text, c_dyn) = ir_nodes_guarantee_name(children, depth + 1);
-                if c_ok {
-                    guaranteed = true;
-                }
-                if !c_text.is_empty() {
-                    parts.push(c_text);
-                }
-                if c_dyn {
-                    has_dynamic = true;
-                }
-            }
-            ir::Node::Slot { fallback, .. } => {
-                let (f_ok, f_text, _) = ir_nodes_guarantee_name(fallback, depth + 1);
-                if f_ok {
-                    guaranteed = true;
-                }
-                if !f_text.is_empty() {
-                    parts.push(f_text);
-                }
-                has_dynamic = true;
-            }
-            ir::Node::Host { .. } => {
-                guaranteed = true;
-                has_dynamic = true;
-            }
-        }
-    }
-    let mut text = parts.join(" ");
-    if text.is_empty() && guaranteed {
-        text = "{dynamic}".into();
-    }
-    (guaranteed, text, has_dynamic)
-}
-
-fn ir_accessible_name(
-    attrs: &BTreeMap<&str, &str>,
-    dynamic: &BTreeMap<String, ir::Expr>,
-    children: &[ir::Node],
-) -> (bool, String, bool) {
-    let aria_label = ir_attr_guarantees_name(attrs, dynamic, "aria-label");
-    if aria_label.0 {
-        return aria_label;
-    }
-    let labelledby = ir_attr_guarantees_name(attrs, dynamic, "aria-labelledby");
-    if labelledby.0 {
-        return (true, "{aria-labelledby}".into(), true);
-    }
-    let title = ir_attr_guarantees_name(attrs, dynamic, "title");
-    if title.0 {
-        return title;
-    }
-    ir_nodes_guarantee_name(children, 0)
-}
-
-fn ast_expr_guarantees_name(expr: &ast::Expr, depth: usize) -> (bool, String, bool) {
-    if depth > 32 {
-        return (true, "{dynamic}".into(), true);
-    }
-    match &expr.kind {
-        ast::ExprKind::Literal(Value::Text(s)) => {
-            let trimmed = s.trim();
-            (!trimmed.is_empty(), trimmed.to_owned(), false)
-        }
-        ast::ExprKind::Literal(Value::Number(n)) => (true, n.to_string(), false),
-        ast::ExprKind::Literal(Value::Bool(b)) => (true, b.to_string(), false),
-        ast::ExprKind::Literal(Value::List(items)) => (
-            !items.is_empty(),
-            if items.is_empty() {
-                String::new()
-            } else {
-                "{list}".into()
-            },
-            false,
-        ),
-        ast::ExprKind::Literal(Value::Null) => (false, String::new(), false),
-        ast::ExprKind::List(items) => {
-            let ok = items
-                .iter()
-                .any(|item| ast_expr_guarantees_name(item, depth + 1).0);
-            (ok, if ok { "{list}".into() } else { String::new() }, true)
-        }
-        ast::ExprKind::If(_, yes, no) => {
-            let (y_ok, y_text, _) = ast_expr_guarantees_name(yes, depth + 1);
-            let (n_ok, n_text, _) = ast_expr_guarantees_name(no, depth + 1);
-            let label = match (y_text.is_empty(), n_text.is_empty()) {
-                (false, false) => format!("{y_text} | {n_text}"),
-                (false, true) => y_text,
-                (true, false) => n_text,
-                (true, true) => "{dynamic}".into(),
-            };
-            (y_ok && n_ok, label, true)
-        }
-        ast::ExprKind::Match { arms, .. } => {
-            if arms.is_empty() {
-                return (false, String::new(), true);
-            }
-            let mut all_ok = true;
-            let mut sample = String::new();
-            for arm in arms {
-                let (ok, t, _) = ast_expr_guarantees_name(&arm.body, depth + 1);
-                if !ok {
-                    all_ok = false;
-                }
-                if sample.is_empty() && !t.is_empty() {
-                    sample = t;
-                }
-            }
-            if sample.is_empty() {
-                sample = "{dynamic}".into();
-            }
-            (all_ok, sample, true)
-        }
-        _ => (true, "{dynamic}".into(), true),
-    }
-}
-
-fn ast_nodes_guarantee_name(nodes: &[ast::Node], depth: usize) -> (bool, String, bool) {
-    if depth > 64 {
-        return (false, String::new(), false);
-    }
-    let mut guaranteed = false;
-    let mut parts: Vec<String> = Vec::new();
-    let mut has_dynamic = false;
-    for node in nodes {
-        match node {
-            ast::Node::Text { value } => {
-                let (ok, t, dyn_flag) = ast_expr_guarantees_name(value, 0);
-                if ok {
-                    guaranteed = true;
-                }
-                if !t.is_empty() {
-                    parts.push(t);
-                }
-                if dyn_flag {
-                    has_dynamic = true;
-                }
-            }
-            ast::Node::Element {
-                tag,
-                attributes,
-                children,
-                ..
-            } => {
-                if tag == "slot" {
-                    let (f_ok, f_text, _) = ast_nodes_guarantee_name(children, depth + 1);
-                    if f_ok {
-                        guaranteed = true;
-                    }
-                    if !f_text.is_empty() {
-                        parts.push(f_text);
-                    }
-                    has_dynamic = true;
-                    continue;
-                }
-                let hidden = attributes.iter().any(|a| {
-                    matches!(a, ast::Attribute::Static { name, value, .. } if name == "aria-hidden" && value == "true")
-                });
-                if hidden {
-                    continue;
-                }
-                for a in attributes {
-                    match a {
-                        ast::Attribute::Static { name, value, .. }
-                            if (tag == "img" && name == "alt" || name == "aria-label")
-                                && !value.trim().is_empty() =>
-                        {
-                            guaranteed = true;
-                            parts.push(value.trim().to_owned());
-                        }
-                        ast::Attribute::Dynamic { name, value, .. }
-                            if (tag == "img" && name == "alt") || name == "aria-label" =>
-                        {
-                            let (ok, t, _) = ast_expr_guarantees_name(value, 0);
-                            if ok {
-                                guaranteed = true;
-                            }
-                            if !t.is_empty() {
-                                parts.push(t);
-                            }
-                            has_dynamic = true;
-                        }
-                        _ => {}
-                    }
-                }
-                let (c_ok, c_text, c_dyn) = ast_nodes_guarantee_name(children, depth + 1);
-                if c_ok {
-                    guaranteed = true;
-                }
-                if !c_text.is_empty() {
-                    parts.push(c_text);
-                }
-                if c_dyn {
-                    has_dynamic = true;
-                }
-            }
-            ast::Node::If {
-                condition, yes, no, ..
-            } => match ast_const_bool(condition) {
-                Some(true) => {
-                    let (y_ok, y_text, y_dyn) = ast_nodes_guarantee_name(yes, depth + 1);
-                    if y_ok {
-                        guaranteed = true;
-                    }
-                    if !y_text.is_empty() {
-                        parts.push(y_text);
-                    }
-                    if y_dyn {
-                        has_dynamic = true;
-                    }
-                }
-                Some(false) => {
-                    let (n_ok, n_text, n_dyn) = ast_nodes_guarantee_name(no, depth + 1);
-                    if n_ok {
-                        guaranteed = true;
-                    }
-                    if !n_text.is_empty() {
-                        parts.push(n_text);
-                    }
-                    if n_dyn {
-                        has_dynamic = true;
-                    }
-                }
-                None => {
-                    let (y_ok, y_text, y_dyn) = ast_nodes_guarantee_name(yes, depth + 1);
-                    let (n_ok, n_text, n_dyn) = ast_nodes_guarantee_name(no, depth + 1);
-                    if y_ok && n_ok {
-                        guaranteed = true;
-                    }
-                    if !y_text.is_empty() {
-                        parts.push(y_text);
-                    } else if !n_text.is_empty() {
-                        parts.push(n_text);
-                    }
-                    if y_dyn || n_dyn {
-                        has_dynamic = true;
-                    }
-                }
-            },
-            ast::Node::Each { .. } => {
-                // Loop may execute zero times.
-            }
-            ast::Node::Outlet { children, .. } => {
-                let (c_ok, c_text, c_dyn) = ast_nodes_guarantee_name(children, depth + 1);
-                if c_ok {
-                    guaranteed = true;
-                }
-                if !c_text.is_empty() {
-                    parts.push(c_text);
-                }
-                if c_dyn {
-                    has_dynamic = true;
-                }
-            }
-        }
-    }
-    let mut text = parts.join(" ");
-    if text.is_empty() && guaranteed {
-        text = "{dynamic}".into();
-    }
-    (guaranteed, text, has_dynamic)
-}
-
-fn ast_accessible_name(
-    attrs: &BTreeMap<&str, &str>,
-    dynamic: &BTreeMap<&str, &ast::Expr>,
-    children: &[ast::Node],
-) -> (bool, String, bool) {
-    let aria_label = ast_attr_guarantees_name(attrs, dynamic, "aria-label");
-    if aria_label.0 {
-        return aria_label;
-    }
-    let labelledby = ast_attr_guarantees_name(attrs, dynamic, "aria-labelledby");
-    if labelledby.0 {
-        return (true, "{aria-labelledby}".into(), true);
-    }
-    let title = ast_attr_guarantees_name(attrs, dynamic, "title");
-    if title.0 {
-        return title;
-    }
-    ast_nodes_guarantee_name(children, 0)
 }
 
 fn collect_ir_table_headers(nodes: &[ir::Node], out: &mut Vec<(Span, Option<String>)>) -> bool {
@@ -3278,244 +3221,6 @@ fn collect_ast_table_headers(nodes: &[ast::Node], out: &mut Vec<(Span, Option<St
 }
 
 // (Static CSS contrast engine moved to `src/analysis/a11y_contrast.rs`.)
-
-// ============================================================================
-// P2-04: Label accessible-name content verification (excluding wrapped controls)
-// ============================================================================
-
-fn is_hidden_from_label_ir(attrs: &BTreeMap<String, String>) -> bool {
-    if attrs.get("aria-hidden").map(String::as_str) == Some("true") {
-        return true;
-    }
-    if let Some(h) = attrs.get("hidden") {
-        return !h.eq_ignore_ascii_case("false");
-    }
-    false
-}
-
-fn is_hidden_from_label_ast(attributes: &[ast::Attribute]) -> bool {
-    attributes.iter().any(|a| match a {
-        ast::Attribute::Static { name, value, .. } => {
-            (name == "aria-hidden" && value == "true")
-                || (name == "hidden" && !value.eq_ignore_ascii_case("false"))
-        }
-        _ => false,
-    })
-}
-
-fn ir_label_nodes_guarantee_name(nodes: &[ir::Node], depth: usize) -> bool {
-    if depth > 64 {
-        return false;
-    }
-    for node in nodes {
-        match node {
-            ir::Node::Text { value } => {
-                if ir_expr_guarantees_name(value, 0).0 {
-                    return true;
-                }
-            }
-            ir::Node::Element {
-                tag,
-                attributes,
-                dynamic,
-                children,
-                ..
-            } => {
-                if is_hidden_from_label_ir(attributes) {
-                    continue;
-                }
-                // Never count a wrapped form control's own value, placeholder,
-                // aria-label, or `<option>` children as its `<label>` text!
-                if wodget_dom_vocab::is_form_control_tag(tag) {
-                    continue;
-                }
-                if tag == "img" {
-                    if attributes
-                        .get("alt")
-                        .is_some_and(|alt| !alt.trim().is_empty())
-                    {
-                        return true;
-                    }
-                    if let Some(expr) = dynamic.get("alt")
-                        && ir_expr_guarantees_name(expr, 0).0
-                    {
-                        return true;
-                    }
-                } else if attributes
-                    .get("aria-label")
-                    .is_some_and(|lbl| !lbl.trim().is_empty())
-                {
-                    return true;
-                } else if let Some(expr) = dynamic.get("aria-label")
-                    && ir_expr_guarantees_name(expr, 0).0
-                {
-                    return true;
-                }
-                if ir_label_nodes_guarantee_name(children, depth + 1) {
-                    return true;
-                }
-            }
-            ir::Node::If {
-                condition, yes, no, ..
-            } => match ir_const_bool(condition) {
-                Some(true) => {
-                    if ir_label_nodes_guarantee_name(yes, depth + 1) {
-                        return true;
-                    }
-                }
-                Some(false) => {
-                    if ir_label_nodes_guarantee_name(no, depth + 1) {
-                        return true;
-                    }
-                }
-                None => {
-                    if ir_label_nodes_guarantee_name(yes, depth + 1)
-                        && ir_label_nodes_guarantee_name(no, depth + 1)
-                    {
-                        return true;
-                    }
-                }
-            },
-            ir::Node::Each { .. } => {
-                // Loop may render zero items and cannot alone guarantee label content.
-            }
-            ir::Node::Scope { children, .. } | ir::Node::Fragment { children, .. } => {
-                if ir_label_nodes_guarantee_name(children, depth + 1) {
-                    return true;
-                }
-            }
-            ir::Node::Slot { fallback, .. } => {
-                if ir_label_nodes_guarantee_name(fallback, depth + 1) {
-                    return true;
-                }
-            }
-            ir::Node::Host { .. } => {}
-        }
-    }
-    false
-}
-
-fn ir_label_guarantees_name(
-    attrs: &BTreeMap<&str, &str>,
-    dynamic: &BTreeMap<String, ir::Expr>,
-    children: &[ir::Node],
-) -> bool {
-    if attrs.get("aria-hidden").copied() == Some("true")
-        || attrs
-            .get("hidden")
-            .is_some_and(|h| !h.eq_ignore_ascii_case("false"))
-    {
-        return false;
-    }
-    ir_attr_guarantees_name(attrs, dynamic, "aria-label").0
-        || ir_attr_guarantees_name(attrs, dynamic, "aria-labelledby").0
-        || ir_attr_guarantees_name(attrs, dynamic, "title").0
-        || ir_label_nodes_guarantee_name(children, 0)
-}
-
-fn ast_label_nodes_guarantee_name(nodes: &[ast::Node], depth: usize) -> bool {
-    if depth > 64 {
-        return false;
-    }
-    for node in nodes {
-        match node {
-            ast::Node::Text { value } => {
-                if ast_expr_guarantees_name(value, 0).0 {
-                    return true;
-                }
-            }
-            ast::Node::Element {
-                tag,
-                attributes,
-                children,
-                ..
-            } => {
-                if tag == "slot" {
-                    if ast_label_nodes_guarantee_name(children, depth + 1) {
-                        return true;
-                    }
-                    continue;
-                }
-                if is_hidden_from_label_ast(attributes) {
-                    continue;
-                }
-                if wodget_dom_vocab::is_form_control_tag(tag) {
-                    continue;
-                }
-                for a in attributes {
-                    match a {
-                        ast::Attribute::Static { name, value, .. }
-                            if ((tag == "img" && name == "alt") || name == "aria-label")
-                                && !value.trim().is_empty() =>
-                        {
-                            return true;
-                        }
-                        ast::Attribute::Dynamic { name, value, .. }
-                            if ((tag == "img" && name == "alt") || name == "aria-label")
-                                && ast_expr_guarantees_name(value, 0).0 =>
-                        {
-                            return true;
-                        }
-                        _ => {}
-                    }
-                }
-                if ast_label_nodes_guarantee_name(children, depth + 1) {
-                    return true;
-                }
-            }
-            ast::Node::If {
-                condition, yes, no, ..
-            } => match ast_const_bool(condition) {
-                Some(true) => {
-                    if ast_label_nodes_guarantee_name(yes, depth + 1) {
-                        return true;
-                    }
-                }
-                Some(false) => {
-                    if ast_label_nodes_guarantee_name(no, depth + 1) {
-                        return true;
-                    }
-                }
-                None => {
-                    if ast_label_nodes_guarantee_name(yes, depth + 1)
-                        && ast_label_nodes_guarantee_name(no, depth + 1)
-                    {
-                        return true;
-                    }
-                }
-            },
-            ast::Node::Each { .. } => {}
-            ast::Node::Outlet { children, .. } => {
-                if ast_label_nodes_guarantee_name(children, depth + 1) {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
-fn ast_label_guarantees_name(
-    attrs: &BTreeMap<&str, &str>,
-    dynamic: &BTreeMap<&str, &ast::Expr>,
-    children: &[ast::Node],
-) -> bool {
-    if attrs.get("aria-hidden").copied() == Some("true")
-        || attrs
-            .get("hidden")
-            .is_some_and(|h| !h.eq_ignore_ascii_case("false"))
-    {
-        return false;
-    }
-    ast_attr_guarantees_name(attrs, dynamic, "aria-label").0
-        || ast_attr_guarantees_name(attrs, dynamic, "aria-labelledby").0
-        || ast_attr_guarantees_name(attrs, dynamic, "title").0
-        || ast_label_nodes_guarantee_name(children, 0)
-}
-
-// ============================================================================
-// P2-05: Pure finite 7-bit heading-mask transfer for repeated #each iterations
-// ============================================================================
 
 fn heading_mask_transfer_ir(nodes: &[ir::Node], mut mask: u8) -> u8 {
     for node in nodes {

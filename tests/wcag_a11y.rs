@@ -3694,3 +3694,450 @@ app "FakeActivedescendantListbox" {
         "A11Y_CLICKABLE_NON_INTERACTIVE"
     );
 }
+
+#[test]
+fn r2_p2_01_three_way_accessible_names_and_scoped_aria_labelledby() {
+    // 1. Caption initialized to empty string `""` -> known reachable empty name MUST FAIL (IR + AST)!
+    let empty_init_caption = r#"
+app "EmptyInitCaption" {
+  layout workspace;
+  actor main {
+    state caption: text = "";
+    action go() {}
+    view { <button type="button" on:click={go()}>{caption}</button> }
+  }
+}
+"#;
+    assert_eq!(
+        check_strict_wcag(empty_init_caption, &["main"])
+            .expect_err("state caption initialized to empty string must fail A11Y_INTERACTIVE_NAME")
+            .code,
+        "A11Y_INTERACTIVE_NAME"
+    );
+    let (ast_empty_cap, _) = analyse_ast(&parser::parse(empty_init_caption).unwrap(), "en", true);
+    assert!(
+        ast_empty_cap
+            .iter()
+            .any(|d| d.code == "A11Y_INTERACTIVE_NAME"),
+        "AST must also reject state caption initialized to empty string"
+    );
+
+    // 2. Unknown runtime caption (initialized non-empty, mutated by runtime input) -> MUST NOT
+    //    violate and MUST NOT silently pass; must report `"unresolved"` in Tier 1 + Tier 3 checklist!
+    let unknown_runtime_caption = r#"
+app "UnknownRuntimeCaption" {
+  layout workspace;
+  actor main {
+    state caption: text = "Save";
+    action set_caption(next: text) { set caption = next; }
+    action go() {}
+    view { <button type="button" on:click={go()}>{caption}</button> }
+  }
+}
+"#;
+    let (_, ledger_unk) = check_default(unknown_runtime_caption, &["main"]);
+    assert_eq!(
+        ledger_unk.tier1_static.violation_count, 0,
+        "unknown runtime caption must not emit a false violation"
+    );
+    assert!(
+        !ledger_unk.tier1_static.passed,
+        "aggregate tier1_static.passed must NEVER silently pass unresolved names"
+    );
+    let name_rule = ledger_unk
+        .tier1_static
+        .rules
+        .iter()
+        .find(|r| r.code == "A11Y_INTERACTIVE_NAME")
+        .unwrap();
+    assert_eq!(name_rule.status, "unresolved");
+    assert_eq!(ledger_unk.tier3_human_review.unresolved_names.len(), 1);
+    let u = &ledger_unk.tier3_human_review.unresolved_names[0];
+    assert_eq!(u.code, "A11Y_INTERACTIVE_NAME");
+    assert_eq!(u.actor, "main");
+    assert_eq!(u.branch, "view");
+    assert_eq!(u.tag, "button");
+    assert!(u.line > 0);
+    assert!(!u.reason.is_empty());
+
+    // Strict mode (--require-wcag-aa) does not treat unresolved-only runtime names as hard violations,
+    // while keeping tier1_static.passed == false and rule status == "unresolved" (CLI parity).
+    let strict_unk = check_strict_wcag(unknown_runtime_caption, &["main"])
+        .expect("unresolved-only runtime name must not emit a hard false-positive violation");
+    assert_eq!(strict_unk.tier1_static.violation_count, 0);
+    assert!(!strict_unk.tier1_static.passed);
+    assert_eq!(
+        strict_unk
+            .tier1_static
+            .rules
+            .iter()
+            .find(|r| r.code == "A11Y_INTERACTIVE_NAME")
+            .unwrap()
+            .status,
+        "unresolved"
+    );
+    assert_eq!(strict_unk.tier3_human_review.unresolved_names.len(), 1);
+
+    let (_, ast_unk_ledger) = analyse_ast(
+        &parser::parse(unknown_runtime_caption).unwrap(),
+        "en",
+        false,
+    );
+    assert!(!ast_unk_ledger.tier1_static.passed);
+    assert!(
+        !ast_unk_ledger
+            .tier3_human_review
+            .unresolved_names
+            .is_empty()
+    );
+
+    // Backwards-compatible ledger deserialization: older JSON without `unresolved_names` parses cleanly.
+    let mut raw_val: serde_json::Value = serde_json::to_value(&ledger_unk).unwrap();
+    raw_val["tier3_human_review"]
+        .as_object_mut()
+        .unwrap()
+        .remove("unresolved_names");
+    let decoded_old: WcagLedger = serde_json::from_value(raw_val).unwrap();
+    assert!(decoded_old.tier3_human_review.unresolved_names.is_empty());
+
+    // 3. Non-empty `aria-labelledby` reference list pointing to empty text -> MUST FAIL (IR + AST)!
+    let empty_labelledby_ref = r#"
+app "EmptyLabelledByRef" {
+  layout workspace;
+  actor main {
+    ref empty_lbl: element_ref<element>;
+    action go() {}
+    view {
+      <span ref={empty_lbl}></span>
+      <button type="button" aria-labelledby={[empty_lbl]} on:click={go()}></button>
+    }
+  }
+}
+"#;
+    assert_eq!(
+        check_strict_wcag(empty_labelledby_ref, &["main"])
+            .expect_err("aria-labelledby pointing only to empty target must fail")
+            .code,
+        "A11Y_INTERACTIVE_NAME"
+    );
+    let (ast_lb_empty, _) = analyse_ast(&parser::parse(empty_labelledby_ref).unwrap(), "en", true);
+    assert!(
+        ast_lb_empty
+            .iter()
+            .any(|d| d.code == "A11Y_INTERACTIVE_NAME")
+    );
+
+    // 4. Multiple `aria-labelledby` targets with meaningful combined text -> PASS!
+    let multi_labelledby_ok = r#"
+app "MultiLabelledByCombined" {
+  layout workspace;
+  actor main {
+    ref empty_lbl: element_ref<element>;
+    ref good_lbl: element_ref<element>;
+    action go() {}
+    view {
+      <span ref={empty_lbl}></span>
+      <span ref={good_lbl}>Confirm Order</span>
+      <button type="button" aria-labelledby={[empty_lbl, good_lbl]} on:click={go()}></button>
+      <span id="empty-static">   </span>
+      <span id="good-static">Submit Form</span>
+      <button type="button" aria-labelledby="empty-static good-static" on:click={go()}></button>
+    }
+  }
+}
+"#;
+    assert!(
+        check_strict_wcag(multi_labelledby_ok, &["main"])
+            .expect("multiple aria-labelledby targets with meaningful combined text must pass")
+            .tier1_static
+            .passed
+    );
+
+    // 5. Conditionally absent `aria-labelledby` target -> MUST FAIL!
+    let cond_absent_target = r#"
+app "CondAbsentLabelledBy" {
+  layout workspace;
+  actor main {
+    state show: bool = true;
+    action go() {}
+    view {
+      {#if show}<span id="maybe-lbl">Publish</span>{/if}
+      <button type="button" aria-labelledby="maybe-lbl" on:click={go()}></button>
+    }
+  }
+}
+"#;
+    assert_eq!(
+        check_strict_wcag(cond_absent_target, &["main"])
+            .expect_err("conditionally absent aria-labelledby target must fail")
+            .code,
+        "A11Y_INTERACTIVE_NAME"
+    );
+
+    // 6. Cyclic `aria-labelledby` targets -> must terminate cleanly and FAIL!
+    let cyclic_labelledby = r#"
+app "CyclicLabelledBy" {
+  layout workspace;
+  actor main {
+    action go() {}
+    view {
+      <span id="lbl-a" aria-labelledby="lbl-b"></span>
+      <span id="lbl-b" aria-labelledby="lbl-a"></span>
+      <button type="button" aria-labelledby="lbl-a" on:click={go()}></button>
+    }
+  }
+}
+"#;
+    assert_eq!(
+        check_strict_wcag(cyclic_labelledby, &["main"])
+            .expect_err("cyclic empty aria-labelledby must terminate and fail")
+            .code,
+        "A11Y_INTERACTIVE_NAME"
+    );
+
+    // 7. Valid independent fallback (`aria-label`) rescues empty `aria-labelledby` / empty `<label>`!
+    let independent_fallback = r#"
+app "IndependentFallbackLabel" {
+  layout workspace;
+  actor main {
+    state v: text = "";
+    action go() {}
+    view {
+      <span id="empty-lb"></span>
+      <button type="button" aria-labelledby="empty-lb" aria-label="Fallback Action" on:click={go()}></button>
+      <label for="fld"></label>
+      <input id="fld" type="text" aria-label="Independent Email" bind:value={v}>
+    }
+  }
+}
+"#;
+    assert!(
+        check_strict_wcag(independent_fallback, &["main"])
+            .expect("valid independent aria-label fallback must pass")
+            .tier1_static
+            .passed
+    );
+}
+
+#[test]
+fn r2_p2_02_component_scoped_static_label_ids_match_emitted_dom() {
+    // 1. Two sibling components both using local `id="email"`, only one labeled —
+    //    unlabeled input MUST be diagnosed regardless of sibling order!
+    let sibling_order_ab = r#"
+app "SiblingLocalIdsAB" {
+  layout workspace;
+  component LabeledEmail {
+    state v: text = "";
+    action edit(next: text) { set v = next; }
+    view {
+      <div>
+        <label for="email">Work Email</label>
+        <input id="email" type="text" value={v} on:input={edit(event.value)}>
+      </div>
+    }
+  }
+  component UnlabeledEmail {
+    state v: text = "";
+    action edit(next: text) { set v = next; }
+    view {
+      <div>
+        <input id="email" type="text" value={v} on:input={edit(event.value)}>
+      </div>
+    }
+  }
+  actor main {
+    view {
+      <LabeledEmail></LabeledEmail>
+      <UnlabeledEmail></UnlabeledEmail>
+    }
+  }
+}
+"#;
+    assert_eq!(
+        check_strict_wcag(sibling_order_ab, &["main"])
+            .expect_err(
+                "sibling component static label id must NOT satisfy UnlabeledEmail (A then B)"
+            )
+            .code,
+        "A11Y_CONTROL_LABEL"
+    );
+
+    let sibling_order_ba = sibling_order_ab.replace(
+        "<LabeledEmail></LabeledEmail>\n      <UnlabeledEmail></UnlabeledEmail>",
+        "<UnlabeledEmail></UnlabeledEmail>\n      <LabeledEmail></LabeledEmail>",
+    );
+    assert_eq!(
+        check_strict_wcag(&sibling_order_ba, &["main"])
+            .expect_err(
+                "sibling component static label id must NOT satisfy UnlabeledEmail (B then A)"
+            )
+            .code,
+        "A11Y_CONTROL_LABEL"
+    );
+
+    // 2. Parent/child static ID collision (both directions) MUST FAIL!
+    //    Parent has its own valid `<label for="email">` + `<input id="email">` (so DOM_REFERENCE passes),
+    //    while ChildField has an unlabeled `<input id="email">`: parent's label MUST NOT satisfy child!
+    let parent_label_child_input = r#"
+app "ParentLabelChildInput" {
+  layout workspace;
+  component ChildField {
+    state v: text = "";
+    action edit(next: text) { set v = next; }
+    view { <input id="email" type="text" value={v} on:input={edit(event.value)}> }
+  }
+  actor main {
+    state pv: text = "";
+    view {
+      <label for="email">Parent Email</label>
+      <input id="email" type="text" bind:value={pv}>
+      <ChildField></ChildField>
+    }
+  }
+}
+"#;
+    assert_eq!(
+        check_strict_wcag(parent_label_child_input, &["main"])
+            .expect_err("parent static <label for=email> cannot cross component scopeId into child")
+            .code,
+        "A11Y_CONTROL_LABEL"
+    );
+
+    let child_label_parent_input = r#"
+app "ChildLabelParentInput" {
+  layout workspace;
+  component ChildLabel {
+    state cv: text = "";
+    action edit(next: text) { set cv = next; }
+    view {
+      <div>
+        <label for="email">Child Email</label>
+        <input id="email" type="text" value={cv} on:input={edit(event.value)}>
+      </div>
+    }
+  }
+  actor main {
+    state v: text = "";
+    view {
+      <ChildLabel></ChildLabel>
+      <input id="email" type="text" bind:value={v}>
+    }
+  }
+}
+"#;
+    assert_eq!(
+        check_strict_wcag(child_label_parent_input, &["main"])
+            .expect_err(
+                "child static <label for=email> cannot leak out of component scopeId to parent"
+            )
+            .code,
+        "A11Y_CONTROL_LABEL"
+    );
+
+    // 3. Repeated instances of the same component (one labeled, one unlabeled) -> MUST FAIL!
+    let repeated_instances = r#"
+app "RepeatedComponentStaticIds" {
+  layout workspace;
+  component EmailField {
+    prop with_label: bool;
+    state v: text = "";
+    action edit(next: text) { set v = next; }
+    view {
+      <div>
+        {#if with_label}<label for="email">Email</label>{/if}
+        <input id="email" type="text" value={v} on:input={edit(event.value)}>
+      </div>
+    }
+  }
+  actor main {
+    view {
+      <EmailField with_label={true}></EmailField>
+      <EmailField with_label={false}></EmailField>
+    }
+  }
+}
+"#;
+    assert_eq!(
+        check_strict_wcag(repeated_instances, &["main"])
+            .expect_err(
+                "second instance without label must fail despite first instance having id=email"
+            )
+            .code,
+        "A11Y_CONTROL_LABEL"
+    );
+
+    // 4. Keyed rows (`#each`): outer static `<label for="row-val">` CANNOT cross into `#each` row
+    //    (each row allocates fresh `scopeId`), while row-local `<label for="row-val">` and keyed refs PASS!
+    let outer_label_each_row = r#"
+app "OuterLabelEachRow" {
+  layout workspace;
+  record Row { id: text; }
+  actor main {
+    state rows: list<Row> = [{ id: "r1" }];
+    state ov: text = "";
+    state v: text = "";
+    view {
+      <label for="row-val">Outer Row</label>
+      <input id="row-val" type="text" bind:value={ov}>
+      {#each rows as row key row.id}
+        <input id="row-val" type="text" bind:value={v}>
+      {/each}
+    }
+  }
+}
+"#;
+    assert_eq!(
+        check_strict_wcag(outer_label_each_row, &["main"])
+            .expect_err("outer static label for=row-val cannot cross into #each row scopeId")
+            .code,
+        "A11Y_CONTROL_LABEL"
+    );
+
+    let row_local_and_exported_ref = r#"
+app "ValidLocalRowAndExportedRef" {
+  layout workspace;
+  record Row { id: text; }
+  component ExportedInput {
+    ref input_el: element_ref<text_input>;
+    export ref input_el;
+    state v: text = "";
+    action edit(next: text) { set v = next; }
+    view { <input ref={input_el} type="text" value={v} on:input={edit(event.value)}> }
+  }
+  component WrappedChildInput {
+    state v: text = "";
+    action edit(next: text) { set v = next; }
+    view { <input type="text" value={v} on:input={edit(event.value)}> }
+  }
+  actor main {
+    ref exp: element_ref<text_input>;
+    refs row_inputs: element_ref<text_input> keyed text;
+    state rows: list<Row> = [{ id: "r1" }];
+    state v: text = "";
+    view {
+      <label for="local-field">Local Field</label>
+      <input id="local-field" type="text" bind:value={v}>
+      {#each rows as row key row.id}
+        <div>
+          <label for="row-val">Row Value</label>
+          <input id="row-val" type="text" bind:value={v}>
+          <label for={row_inputs[row.id]}>Keyed Row</label>
+          <input ref={row_inputs[row.id]} type="text" bind:value={v}>
+        </div>
+      {/each}
+      <label for={exp}>Exported Input</label>
+      <ExportedInput ref:input_el={exp}></ExportedInput>
+      <label>Wrapped Label <WrappedChildInput></WrappedChildInput></label>
+    }
+  }
+}
+"#;
+    assert!(
+        check_strict_wcag(row_local_and_exported_ref, &["main"])
+            .expect(
+                "valid local pair, row-local pair, keyed-ref row, exported ref, and wrapping label must pass"
+            )
+            .tier1_static
+            .passed
+    );
+}
