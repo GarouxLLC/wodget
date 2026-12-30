@@ -871,6 +871,8 @@ pub(super) fn emit_legacy_for_unminified(features: DomShellFeatures) -> String {
 
     // 1. Top-level helpers
     out.push_str(core::TOP_LEVEL_CORE);
+    out.push_str(core::UNPINNED_WASM);
+    out.push_str(core::MODULE_VALIDATION);
     out.push_str(core::LAZY_GLOBALS);
     out.push_str("const requiredHostAbi=undefined;\n");
     out.push_str(&events::writers());

@@ -557,7 +557,8 @@ async function loadBinaryResource(src, fetcher, cacheMode = 'no-store') {
 
 function copyIntoPrivateUint8Array(rawBytes) {
   const copy = new Uint8Array(rawBytes.byteLength);
-  copy.set(rawBytes);
+  // TypedArray.set needs a view. ArrayBuffer itself has no indexed elements.
+  copy.set(rawBytes instanceof ArrayBuffer ? new Uint8Array(rawBytes) : rawBytes);
   return copy;
 }
 
@@ -571,7 +572,9 @@ function hasExclusiveNativeBufferOwnership(src, fetcher, rawBytes) {
   );
 }
 
-async function loadWasmModule(src, fetcher, artifactBytesHint = 0) {
+"#;
+
+pub(super) const UNPINNED_WASM: &str = r#"async function loadWasmModule(src, fetcher, artifactBytesHint = 0) {
   const hint = Number(artifactBytesHint);
   const fallbackBytes = Number.isFinite(hint) && hint > 0 ? hint : 0;
   if (src instanceof WebAssembly.Module) return { mod: src, bytesLen: fallbackBytes };
@@ -611,7 +614,9 @@ async function loadWasmModule(src, fetcher, artifactBytesHint = 0) {
   return { mod, bytesLen: bytes.length };
 }
 
-const compiledWasmModuleCache = new Map();
+"#;
+
+pub(super) const MODULE_VALIDATION: &str = r#"const compiledWasmModuleCache = new Map();
 const MAX_COMPILED_WASM_CACHE = 8;
 
 async function loadVerifiedWasmModule(src, fetcher, expectedSha256, artifactSha256 = null, expectedBytes = null, role = 'actor') {
@@ -879,7 +884,9 @@ async function runBoundedWork(items, limit, worker) {
   return out;
 }
 
-function callWasmWithArg(ex, pre, fn, payload, extraArg) {
+"#;
+
+pub(super) const SHARED_PROGRAM_CALL: &str = r#"function callWasmWithArg(ex, pre, fn, payload, extraArg) {
   const t0 = performance.now();
   const len = payload ? payload.length : 0;
   if (len) {
@@ -901,7 +908,9 @@ function callWasmWithArg(ex, pre, fn, payload, extraArg) {
   return { rc, out, us: (performance.now() - t0) * 1000 };
 }
 
-async function loadVerifiedBinaryResource(src, fetcher, expectedSha256 = null, cacheMode = 'no-store', expectedBytes = null) {
+"#;
+
+pub(super) const SLICE_VALIDATION: &str = r#"async function loadVerifiedBinaryResource(src, fetcher, expectedSha256 = null, cacheMode = 'no-store', expectedBytes = null) {
   const rawBytes = await loadBinaryResource(src, fetcher, cacheMode);
   const snapshot = new Uint8Array(rawBytes.byteLength);
   snapshot.set(rawBytes);
@@ -4640,7 +4649,7 @@ pub(super) const MOUNT_PROBES: &str = r#"  function testUnauthorizedFetch(path =
   }
 "#;
 
-pub(super) const MOUNT_BOOT_HELPERS_PER_ACTOR: &str = r#"
+pub(super) const IMMEDIATE_BIND: &str = r#"
   function loadActorSlotProgram(slot) {
     if ((slot.capFlags & CAP_NEEDS_WIR) !== 0) {
       if (!slot.wirBytes) throw new Error('actor runtime requires app.wir (CAP_NEEDS_WIR) but wir was omitted');
@@ -4683,7 +4692,9 @@ pub(super) const MOUNT_BOOT_HELPERS_PER_ACTOR: &str = r#"
     }
   }
 
-  function loadActorProgramIfNeeded() {
+"#;
+
+pub(super) const MOUNT_BOOT_HELPERS_PER_ACTOR: &str = r#"  function loadActorProgramIfNeeded() {
     for (const slot of actorSlots) loadActorSlotProgram(slot);
   }
 

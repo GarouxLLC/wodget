@@ -51,6 +51,8 @@
         "docs/contracts.md",
         "docs/pre-stage-6c-dom-shell-spec.md",
         "docs/pre-stage-6c-benchmarks.md",
+        "docs/wasm-target.md",
+        "verification/actor-fetch/runtime-sources.json",
         "crates/actor-wasm-runtime/src/ir_bin.rs",
         "crates/wodget-dom-vocab/src/lib.rs",
         "crates/wodget-dom-vocab/src/host.rs",

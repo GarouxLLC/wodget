@@ -278,6 +278,31 @@ fn prepare(effect: &[u8]) -> Vec<u8> {
 }
 
 #[test]
+fn work_prefix_preserves_every_counter_after_a_truncated_finish() {
+    let mut b = bound();
+    let mut message = prepare(&[3, 42, 0, 0, 0, 10, 0, 0, 0]);
+    // Distinct nonzero bytes catch a shifted, dropped or reversed word.
+    let counters: [u8; 28] = std::array::from_fn(|i| (i as u8) + 1);
+    message
+        .last_chunk_mut::<28>()
+        .unwrap()
+        .copy_from_slice(&counters);
+    assert_eq!(b.host_step_bytes(&message), 1);
+    let mut finish = b.output()[12..48].to_vec();
+    finish.extend([1, 0, 0, 0, 0]);
+    for i in 0..finish.len() {
+        assert!(b.host_step_bytes(&envelope(3, &finish[..i])) < 0);
+        assert!(b.output().is_empty());
+        assert_eq!(b.dom_state().unwrap().node_count(), 0);
+    }
+    assert_eq!(b.host_step_bytes(&envelope(3, &finish)), 1);
+    let mut expected = vec![1, 0, 0, 0];
+    expected.extend(counters);
+    expected.extend([1, 0, 0, 0, 3, 0, 8, 0, 0, 0, 42, 0, 0, 0, 10, 0, 0, 0]);
+    assert_eq!(b.output(), envelope(104, &expected));
+}
+
+#[test]
 fn timer_disclosed_only_on_matching_finish() {
     let mut b = bound();
     assert_eq!(

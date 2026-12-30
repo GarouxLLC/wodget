@@ -1353,6 +1353,48 @@ fn cdp_staged_bundle() {
             catch(err){rejected=err.code==='ACTOR_ISOLATION_MISMATCH';}
             if(!rejected||commits.length||root.childNodes.length)throw Error('host isolation downgrade');
           }
+          const isolationCode='ACTOR_ISOLATION_MISMATCH', actorCode='ACTOR_MODULE_DIGEST_MISMATCH';
+          const emptyModule=await WebAssembly.compile(new Uint8Array([0,97,115,109,1,0,0,0]));
+          const noIO=[
+            ['INVALID_ACTOR_MODULES',c=>delete c.runtime.actor_modules[1]],
+            ['INVALID_ACTOR_MODULES',c=>c.runtime.actor_modules.reverse()],
+            [isolationCode,c=>c.runtime.wir='./app.wir'],
+            [isolationCode,()=>{}, {wir:new Uint8Array()}],
+            [actorCode,()=>{}, {actorWasm:emptyModule}],
+            ['BROKER_MODULE_DIGEST_MISMATCH',()=>{}, {brokerWasm:emptyModule}],
+            ['BROKER_MODULE_DIGEST_MISMATCH',c=>c.artifacts={}],
+            [actorCode,()=>{}, {actorWasm:config.runtime.broker_wasm}],
+            [actorCode,()=>{}, {brokerWasm:'./moved.wasm',actorWasm:config.runtime.broker_wasm}],
+            [actorCode,c=>c.runtime.actor_modules[1].sha256='a'.repeat(64)],
+          ];
+          for(const [code,change,extra] of noIO){
+            const cfg=structuredClone(config);
+            change(cfg);
+            let error=null, reads=0;
+            try{
+              await mount(root,{config:cfg,assetBase:location.origin+'/',...extra,
+                transport:{fetch(){reads++;throw Error('premature loader IO');}},
+                onFrameCommit:r=>commits.push(r)});
+            }catch(err){error=err;}
+            if(error?.code!==code||reads||commits.length||root.childNodes.length)
+              throw Error('loader preflight expected '+code+' got '+error+' reads='+reads);
+          }
+          const modules=config.runtime.actor_modules;
+          const runtime=await (await fetch(modules[0].wasm)).arrayBuffer();
+          const inline={};
+          for(const m of modules)if(m.needs_wir)
+            inline[m.actor_name]=new Uint8Array(await (await fetch(m.wir)).arrayBuffer());
+          const broker=await (await fetch(config.runtime.broker_wasm)).arrayBuffer();
+          const starting=mount(root,{config,assetBase:location.origin+'/',brokerWasm:broker,
+            actorWasm:{0:runtime,1:modules[1].wasm},actorWir:inline});
+          new Uint8Array(runtime).fill(0);
+          new Uint8Array(broker).fill(0);
+          const overrides=await starting;
+          const [first,second]=root.querySelectorAll('button');
+          second.click();
+          if(first.textContent!=='0'||second.textContent!=='11')throw Error('misbound override');
+          overrides.unmount();
+          if(root.childNodes.length)throw Error('override retained children');
           const rich={...config,dom_shell_features:{...config.dom_shell_features,has_canvas:true}};
           let refused=false;
           try{await mount(root,{config:rich,assetBase:location.origin+'/'});}

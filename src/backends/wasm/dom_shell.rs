@@ -714,11 +714,19 @@ fn emit_isolated_variant(features: DomShellFeatures, staged: bool) -> String {
     // 1. Top-level helpers
     let lazy = !staged || features != features.without_lazy_adapters();
     out.push_str(core::TOP_LEVEL_CORE);
+    if !staged {
+        out.push_str(core::UNPINNED_WASM);
+    }
+    out.push_str(core::MODULE_VALIDATION);
     if lazy {
         out.push_str(core::LAZY_GLOBALS);
     }
     out.push_str(&events::writers());
     out.push_str(core::TOP_LEVEL_PER_ACTOR_HELPERS);
+    if !staged {
+        out.push_str(core::SHARED_PROGRAM_CALL);
+    }
+    out.push_str(core::SLICE_VALIDATION);
     if staged {
         out.push_str(&host::codec());
         out.push_str("const requiredHostAbi=ABI;\n");
@@ -754,7 +762,25 @@ fn emit_isolated_variant(features: DomShellFeatures, staged: bool) -> String {
     } else {
         loader::IMMEDIATE_ISOLATION
     });
-    setup.push_str(loader::ISOLATED);
+    if !staged {
+        setup.push_str(loader::IMMEDIATE_VALIDATE_ISOLATION);
+    }
+    setup.push_str(loader::OVERRIDES);
+    if !staged {
+        setup.push_str(loader::IMMEDIATE_PLAN);
+    }
+    setup.push_str(loader::STATE);
+    setup.push_str(if staged {
+        loader::PINNED
+    } else {
+        loader::IMMEDIATE_LOAD
+    });
+    setup.push_str(loader::INSTANTIATE);
+    setup.push_str(if staged {
+        loader::VALIDATE_PINNED
+    } else {
+        loader::IMMEDIATE_VALIDATE
+    });
     setup.push_str(core::MOUNT_OPEN_STATS_PER_ACTOR_FIELDS);
     setup.push_str(core::MOUNT_OPEN_STATS_SUFFIX);
     let mut out = String::new();
@@ -966,6 +992,11 @@ fn emit_isolated_variant(features: DomShellFeatures, staged: bool) -> String {
             boot.push_str("\n  await preloadWasmCapabilities();\n");
         }
     }
+    boot.push_str(if staged {
+        loader::BIND_PINNED
+    } else {
+        core::IMMEDIATE_BIND
+    });
     boot.push_str(core::MOUNT_BOOT_HELPERS_PER_ACTOR);
     if features.has_hydration {
         boot.push_str(hydrate::MOUNT_HYDRATE_OPEN);
@@ -1087,7 +1118,21 @@ mod tests {
             caps::TOP_LEVEL_JS_CAPS,
             loader::STAGED_ISOLATION,
             loader::IMMEDIATE_ISOLATION,
-            loader::ISOLATED,
+            loader::IMMEDIATE_VALIDATE_ISOLATION,
+            loader::OVERRIDES,
+            loader::IMMEDIATE_PLAN,
+            loader::STATE,
+            loader::PINNED,
+            loader::IMMEDIATE_LOAD,
+            loader::INSTANTIATE,
+            loader::VALIDATE_PINNED,
+            loader::IMMEDIATE_VALIDATE,
+            loader::BIND_PINNED,
+            core::UNPINNED_WASM,
+            core::MODULE_VALIDATION,
+            core::SHARED_PROGRAM_CALL,
+            core::SLICE_VALIDATION,
+            core::IMMEDIATE_BIND,
             core::MOUNT_OPEN_STATS_PER_ACTOR_FIELDS,
             core::MOUNT_OPEN_STATS_SUFFIX,
             staged::SESSION,
@@ -1209,6 +1254,11 @@ mod tests {
             }
         }
         for old in [
+            "usesSharedWir",
+            "loadWasmModule(",
+            "actor_load_program_for_actor",
+            "actor_set_isolated_actor",
+            "explicitPerActor",
             "nodeParent",
             "nodeChildren",
             "actorNodeChildrenMap",

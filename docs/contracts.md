@@ -352,6 +352,13 @@ admission, including denying `print_page`):
   A WHST manifest must also declare `actor_isolation: "per_actor"`.
   Missing, null, shared and no-actor modes fail before runtime loads.
   Only the immediate loader accepts older implicit isolation declarations.
+  The staged loader plans contiguous actor descriptors, broker and
+  actor WASM, and per-actor WIR slices before fetching runtime bytes.
+  It checks declared and overridden resource identities for conflicting
+  pins, then shares matching loads within the mount. Actor instances
+  remain distinct. Inline actor and broker WASM buffers, including
+  entries in override maps, are copied before awaiting the manifest.
+  Each byte source still passes the length and digest checks.
   Staged minified sources and their digests share a cache entry keyed by
   normalized isolated features. All six lazy adapter flags share one
   loader shape. A separate staged shell without the loader rejects
