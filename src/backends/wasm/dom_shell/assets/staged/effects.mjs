@@ -25,8 +25,8 @@
   function effectStats(disposed){
     let n=0;
     if(!disposed && hostStep){
-      const [tag,r]=hostStep.counts();
-      guard(tag===WORK);
+      const r=hostStep.counts();
+      guard(r.tag===WORK);
       n=r.u();
       r.end();
     }
@@ -42,8 +42,8 @@
   function hostTarget(id,event,serial=0){
     if(!hostStep || stats.disposed)return null;
     try{
-      const [tag,r]=hostStep.hostResult(id,event,serial);
-      if(tag===STALE)return null;
+      const r=hostStep.hostResult(id,event,serial);
+      if(r.tag===STALE)return null;
       const owner=r.take(20),local=r.u();
       const deliver=event===OBSERVE_TIMER || event===HOST_FAILURE || event===HOST_VALUE || event===HOST_COMPLETE;
       const cursor=deliver?r.wide():0n;
@@ -52,7 +52,7 @@
       const attempt=event===HOST_SEND?r.u():0;
       r.end();
       const slot=actorSlots[new DataView(owner.buffer,owner.byteOffset).getUint32(8,true)];
-      guard(tag===WORK && slot.binding.every((value,i)=>owner[i]===value) && slot.resources.has(id));
+      guard(r.tag===WORK && slot.binding.every((value,i)=>owner[i]===value) && slot.resources.has(id));
       if(deliver){
         guard(cursor!==0n);
         if(!persistent)releaseResource(slot,id);

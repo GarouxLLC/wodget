@@ -780,30 +780,34 @@ mod site;
 #[path = "workloads.rs"]
 mod workloads;
 
+fn update_bundle(grid: bool, n: usize) -> wodget::wasm::WasmBundle {
+    let policy=WodgetPolicy::from_json(r#"{"schema_version":3,"data":{},"capabilities":{},"records":{},"providers":{},"actors":{"main":{"reads":[],"uses":[]}}}"#).unwrap();
+    let src = if grid {
+        workloads::gen_grid_app_source(10, n / 10)
+    } else {
+        workloads::gen_keyed_list_source(n)
+    };
+    compile_wasm(
+        &src,
+        &policy,
+        Profile::Uix1,
+        &WasmEmitOptions {
+            enable_ssr: false,
+            per_actor_isolation: true,
+            minify_js: true,
+            ..Default::default()
+        },
+    )
+    .unwrap()
+}
+
 #[test]
 #[ignore = "paired compiled list and grid workloads in Chromium"]
 fn cdp_staged_large_updates() {
     let mut gates = Gates::default();
-    let policy=WodgetPolicy::from_json(r#"{"schema_version":3,"data":{},"capabilities":{},"records":{},"providers":{},"actors":{"main":{"reads":[],"uses":[]}}}"#).unwrap();
     for (kind, n) in [("grid", 1000), ("list", 100), ("list", 500), ("list", 2000)] {
         let grid = kind == "grid";
-        let src = if grid {
-            workloads::gen_grid_app_source(10, n / 10)
-        } else {
-            workloads::gen_keyed_list_source(n)
-        };
-        let b = compile_wasm(
-            &src,
-            &policy,
-            Profile::Uix1,
-            &WasmEmitOptions {
-                enable_ssr: false,
-                per_actor_isolation: true,
-                minify_js: true,
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        let b = update_bundle(grid, n);
         let (_server, mut browser, _) = paired_bundle(b);
         let mut timings = [Vec::new(), Vec::new()];
         let mut pages = [0; 2];
@@ -846,24 +850,7 @@ fn cdp_staged_large_updates() {
     gates.finish();
 }
 
-const LARGE: &str = r#"async (k,grid)=>{
-  const root=document.querySelector('main');
-  const {mount}=await import(k?'/dom-shell.mjs':'/reference.mjs');
-  const app=await mount(root,{config:k?'/manifest.json':'/reference.json'});
-  const samples=[];
-  if(!grid)root.querySelector('.seed-btn').click();
-  const buttons=(grid?['.bump-btn']:['.ins-btn','.rev-btn','.rem-btn']).map(q=>root.querySelector(q));
-  for(let i=0;i<10;i++){
-    const now=performance.now();
-    for(const b of buttons)b.click();
-    samples.push(performance.now()-now);
-  }
-  const stats=app.getStats(),nodes=root.querySelectorAll(grid?'.cell':'.row-item');
-  const last=grid?root.querySelector('.tick-out').textContent:nodes[0]?.textContent;
-  app.unmount();
-  return {samples,length:nodes.length,last,retained:stats.activeEffectMappings+stats.terminalEffectMappings,
-    children:root.childNodes.length,memory:stats.actorMemoryBytes+stats.brokerMemoryBytes};
-}"#;
+const LARGE: &str = include_str!("large.mjs");
 
 fn scale_bundle(count: usize, dense: bool) -> wodget::wasm::WasmBundle {
     let mut policy = json!({"schema_version":3,"data":{},"capabilities":{},"records":{},"providers":{},"actors":{}});
@@ -979,22 +966,7 @@ fn cdp_staged_scale() {
     gates.finish();
 }
 
-const SCALE: &str = r#"async (k,dense)=>{
-  if(!crossOriginIsolated)throw Error('timing unavailable');
-  const root=document.querySelector('main');
-  const {mount}=await import(k?'/dom-shell.mjs':'/reference.mjs');
-  const t=performance.now(),app=await mount(root,{config:k?'/manifest.json':'/reference.json'});
-  const ms=performance.now()-t,nodes=root.querySelectorAll(dense?'button,span':'button'),clicks=[];
-  const button=root.querySelector('button');
-  for(let i=0;i<10;i++){
-    const start=performance.now();button.click();clicks.push((performance.now()-start)*1000);
-  }
-  const stats=app.getStats(),last=nodes[nodes.length-1].textContent;
-  app.unmount();
-  return {count:nodes.length,last,mount:ms,clicks,live:root.childNodes.length,
-    frames:stats.frameApplyCount,memory:stats.actorMemoryBytes+stats.brokerMemoryBytes,
-    retained:stats.activeEffectMappings+stats.terminalEffectMappings};
-}"#;
+const SCALE: &str = include_str!("scale.mjs");
 
 fn paired_bundle(b: wodget::wasm::WasmBundle) -> (StaticServer, BrowserSession, [usize; 2]) {
     paired_shells(b, true)
@@ -1199,15 +1171,62 @@ fn cdp_staged_boundary_cost() {
     }
 }
 
+#[test]
+#[ignore = "diagnostic only, requires both runtime pairs and real Chromium"]
+fn cdp_staged_click_phases() {
+    profile_fresh_clicks();
+    let (_server, mut browser, _) = paired_bundle(update_bundle(false, 100));
+    report_click_phases(&mut browser, "list100");
+}
+
 // Run after the acceptance samples in an independent page. Wrapping calls
 // adds overhead, so the component timings are diagnostic only.
 fn profile_fresh_clicks() {
     let (_server, mut browser, _) = paired_counters();
+    report_click_phases(&mut browser, "counter");
+}
+
+fn report_click_phases(browser: &mut BrowserSession, workload: &str) {
     let script = include_str!("fresh_clicks.mjs");
-    let data = browser.cdp.eval_promise(script).unwrap();
+    let data = browser
+        .cdp
+        .eval_promise(&format!("({script})({})", workload == "list100"))
+        .unwrap();
+    println!("click phases workload={workload}");
     for k in 0..2 {
         let events = data[k].as_array().unwrap();
         assert_eq!(events.len(), 1000);
+        // Keep phases from the same click together. Sorting each phase
+        // separately cannot tell us which work occurred in slow clicks.
+        let mut ranked: Vec<_> = events.iter().enumerate().collect();
+        ranked.sort_by(|(_, a), (_, b)| {
+            a["total"]
+                .as_f64()
+                .unwrap()
+                .total_cmp(&b["total"].as_f64().unwrap())
+        });
+        for (start, end) in [(0, 900), (900, 950), (950, 990), (990, 1000)] {
+            let band = &ranked[start..end];
+            let first = band.iter().filter(|(i, _)| i % 10 == 0).count();
+            let mean = |key: &str| {
+                band.iter()
+                    .map(|(_, row)| row[key].as_f64().unwrap())
+                    .sum::<f64>()
+                    / band.len() as f64
+            };
+            let input = mean("before") + mean("handoff");
+            let prepare = mean("prepareIO") + mean("validate");
+            let finish = mean("finishIO") + mean("finish");
+            // Immediate publication is included in its apply interval.
+            let browser = mean("apply") + mean("publish");
+            let actor = mean("actor");
+            let total = mean("total");
+            assert!((input + actor + prepare + browser + finish - total).abs() < 0.001);
+            println!(
+                "click band us profile={k} ranks={}-{end} first={first} input={input:.2} actor={actor:.2} prepare={prepare:.2} apply_publish={browser:.2} finish={finish:.2} total={total:.2}",
+                start + 1
+            );
+        }
         for first in [true, false] {
             let group: Vec<_> = events
                 .iter()
@@ -1309,22 +1328,7 @@ fn measure_counters(
     (rows, clicks)
 }
 
-const MEASURE: &str = r#"async (k,alias)=>{
-    if(!crossOriginIsolated)throw Error('high-resolution timing unavailable');
-    const root=document.querySelector('main');
-    const {mount}=await import((k?'/dom-shell.mjs':'/reference.mjs')+alias);
-    const start=performance.now();
-    const app=await mount(root,{config:k?'/manifest.json':'/reference.json'});
-    const ms=performance.now()-start;
-    const [a,b]=root.querySelectorAll('button'),clicks=[];
-    for(let i=0;i<10;i++){
-      const t=performance.now();a.click();clicks.push((performance.now()-t)*1000);
-    }
-    const stats=app.getStats();
-    app.unmount();
-    return {ms,clicks,alpha:a.textContent,beta:b.textContent,frames:stats.frameApplyCount,
-      terminal:stats.terminalEffectMappings,live:root.childNodes.length,brokerBytes:stats.brokerMemoryBytes};
-}"#;
+const MEASURE: &str = include_str!("measure.mjs");
 
 fn check_staged_catalog(dir: &Path, bundle: &wodget::wasm::WasmBundle, minify: bool) {
     let mut catalog = wodget::wasm::RuntimeCatalog::builtin();
@@ -1619,7 +1623,10 @@ fn cdp_staged_click_and_failed_insert() {
     let frames = json!([slots, mount, click, update, remove]);
     let bridge = wodget::wasm::dom_shell::host::emit();
     let body = format!(
-        "<!doctype html><meta charset=utf-8><main></main><script type=module>{bridge}\nconst frames={frames}.map(a=>new Uint8Array(a));\n{EXPERIMENT}</script>"
+        include_str!("frame_fixture.html"),
+        bridge = bridge,
+        frames = frames,
+        experiment = include_str!("frame_fixture.mjs"),
     );
     let server = StaticServer::start(BTreeMap::from([
         (
@@ -1664,87 +1671,6 @@ fn cdp_staged_click_and_failed_insert() {
         assert_eq!(result[key]["live"], 0);
     }
 }
-
-const EXPERIMENT: &str = r#"
-window.runHost=async function(){
-  const owner=new Uint8Array(20).fill(7);
-  function ticket(size){
-    const check=new Read(size);
-    check.bytes.set(owner,12);
-    check.view.setBigUint64(32,1n,true);
-    check.pos=12;
-    return check;
-  }
-  guard(decodeBatch(ticket(52),1024,null,owner,1n).ops.length===0);
-  for(const size of [47,48,51,52]){
-    const check=ticket(size);
-    let invalid=false;
-    try{decodeBatch(check,1024,null,owner,size===52?2n:1n);}catch{invalid=true;}
-    guard(invalid);
-  }
-  const check=ticket(40);
-  check.bytes[31]^=1;
-  let wrongActor=false;
-  try{check.retirement(owner);}catch{wrongActor=true;}
-  guard(wrongActor);
-  for(const value of ['', 'A\0B', '12345678', '123456789', 'abcé', '\uFEFFa', '🙂']){
-    const bytes=new TextEncoder().encode(value);
-    const r=new Read(5+bytes.length);
-    r.view.setUint32(0,bytes.length,true);
-    r.bytes.set(bytes,4);
-    r.bytes[4+bytes.length]=42;
-    guard(r.s()===value && r.y()===42);
-    r.end();
-  }
-  for(const bytes of [[2,0,0,0,65],[2,0,0,0,65,255],[1,0,0,0,195]]){
-    const r=new Read(bytes.length);
-    r.bytes.set(bytes);
-    let invalid=false;
-    try{r.s();}catch{invalid=true;}
-    guard(invalid);
-  }
-  const module=await WebAssembly.compileStreaming(fetch('/broker.wasm'));
-  const [slots,mount,click,update,remove]=frames;
-  const long=new Uint8Array(await (await fetch('/long.frame')).arrayBuffer());
-  async function attempt(fail){
-    const root=document.querySelector('main');
-    const timers=[];
-    let events=0,accepted=null;
-    const ex=(await WebAssembly.instantiate(module,{})).exports;
-    const host=createFixtureHost(ex,root,slots,(id,flags,e)=>{
-      guard(id===17 && e.type==='click');
-      events++;
-      accepted=host.run(click);
-    },(id,delay)=>timers.push([id,delay]));
-    const initial=host.metrics.calls;
-    guard(host.run(mount));
-    const button=root.firstChild;
-    // Removing the anchor externally makes the final insert fail after a text write.
-    if(fail)button.firstChild.remove();
-    button.click();
-    guard(accepted===!fail);
-    const text=root.textContent;
-    const calls=host.metrics.calls-initial;
-    const copied=host.metrics.copied;
-    let meanUs=0,textChars=0,textCopyBytes=0;
-    if(!fail){
-      guard(host.run(long));
-      textCopyBytes=host.metrics.copied-copied;
-      textChars=button.lastChild.data.length;
-      guard(button.lastChild.data==='é'.repeat(131072));
-      for(let i=0;i<100;i++)guard(host.run(update));
-      const start=performance.now();
-      for(let i=0;i<1000;i++)guard(host.run(update));
-      meanUs=performance.now()-start;
-      guard(host.run(remove));
-    }
-    button.click();
-    host.close();
-    return {events,timers,text,calls,copied,live:root.childNodes.length,meanUs,textChars,textCopyBytes};
-  }
-  return {ok:await attempt(false),failed:await attempt(true)};
-};
-"#;
 
 // Run the same one-actor program through the default and staged paths.
 // Synthetic input and a recording sink keep both mounts free of external IO.

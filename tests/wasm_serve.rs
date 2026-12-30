@@ -317,6 +317,7 @@ fn synthetic_broker_for_protocol(tag: &[u8], host: bool) -> Vec<u8> {
     if host {
         entries.extend([
             ("broker_host_abi_version", P0, R1, 1),
+            ("broker_register_host_operations", P1, R1, 1),
             ("broker_host_input_ptr", P1, R1, 1024),
             ("broker_host_step", P1, R1, 1),
         ]);

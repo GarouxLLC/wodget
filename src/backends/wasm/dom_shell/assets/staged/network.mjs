@@ -46,9 +46,9 @@
   function responseStep(ef,event,attempt,bytes){
     if(!hostStep || stats.disposed)throw Error('EFFECT_CANCELLED');
     try{
-      const [reply,r]=hostStep.response(ef.id,event,attempt,bytes);
-      if(reply===STALE)return null;
-      guard(reply===WORK);
+      const r=hostStep.response(ef.id,event,attempt,bytes);
+      if(r.tag===STALE)return null;
+      guard(r.tag===WORK);
       return r;
     }catch(err){hostFrameFault(null,err);throw err;}
   }
@@ -140,8 +140,8 @@
 
   function bodyObservation(id,bytes,eof){
     if(bytes.length>maxHostFrame)throw Object.assign(Error('STREAM_STAGING_EXCEEDED'),{code:'budget'});
-    const [tag,r]=hostStep.body(id,eof,bytes);
-    guard(tag===WORK);
+    const r=hostStep.body(id,eof,bytes);
+    guard(r.tag===WORK);
     const stop=r.y(),count=r.u(),lines=[];
     guard(stop<=6 && count<=bytes.length+1);
     for(let i=0;i<count;i++)lines.push(r.s());

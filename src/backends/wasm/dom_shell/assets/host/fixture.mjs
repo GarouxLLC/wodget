@@ -44,8 +44,8 @@ function executor(root,actor,onEvent){
 function createFixtureHost(ex,root,slots,onEvent,recordTimer){
   const metrics={calls:0,copied:0};
   const step=new HostChannel(ex,metrics);
-  const [result,reply]=step.bind(slots);
-  guard(result===BOUND && reply.u()===1);
+  const reply=step.bind(slots);
+  guard(reply.tag===BOUND && reply.u()===1);
   const owner=reply.take(20).slice(),maxFrame=reply.u(),maxBytes=reply.u();
   reply.end();
   const dom=executor(root,0,onEvent);
@@ -53,16 +53,16 @@ function createFixtureHost(ex,root,slots,onEvent,recordTimer){
   function close(){
     if(closed)return;
     closed=true;
-    try{guard(step.dispose()[0]===CLEANUP);}finally{dom.dispose();}
+    try{guard(step.dispose().tag===CLEANUP);}finally{dom.dispose();}
   }
   function fail(){closed=true;dom.dispose();}
   function run(frame){
     guard(!busy && !closed && frame.length<=maxFrame);
     busy=true;
     try{
-      const [tag,r]=step.prepare(owner,turn,frame);
-      if(tag===RETIRE){r.retirement(owner);fail();return false;}
-      guard(tag===APPLY);
+      const r=step.prepare(owner,turn,frame);
+      if(r.tag===RETIRE){r.retirement(owner);fail();return false;}
+      guard(r.tag===APPLY);
       const {ticket,ops}=decodeBatch(r,maxBytes,frame,owner,turn);
       let i=0,failed=false;
       try{
@@ -70,9 +70,9 @@ function createFixtureHost(ex,root,slots,onEvent,recordTimer){
       }catch{
         failed=true;
       }
-      const [outcome,work]=step.finish(ticket,i,failed);
-      if(outcome===RETIRE){work.retirement(owner);fail();return false;}
-      guard(outcome===WORK && work.u()===ops.length);
+      const work=step.finish(ticket,i,failed);
+      if(work.tag===RETIRE){work.retirement(owner);fail();return false;}
+      guard(work.tag===WORK && work.u()===ops.length);
       work.take(28);
       const count=work.u(),timers=[];
       for(let j=0;j<count;j++){

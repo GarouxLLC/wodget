@@ -65,9 +65,9 @@
     const step=new HostChannel(brokerEx,hostMetrics);
     guard(!relayEnabled || relaySessionReady);
     const flags=confirmReplay?STRICT:0;
-    const [tag,r]=networkEnabled?step.bind(bytes,flags|4,relayNames(),routeTable()):
+    const r=networkEnabled?step.bind(bytes,flags|4,relayNames(),routeTable()):
       relayEnabled?step.bind(bytes,flags|3,relayNames()):step.bind(bytes,flags|2);
-    guard(tag===BOUND && r.u()===actorSlots.length);
+    guard(r.tag===BOUND && r.u()===actorSlots.length);
     for(const slot of actorSlots){
       const owner=r.take(20).slice();
       guard(new DataView(owner.buffer).getUint32(8,true)===slot.idx);
@@ -85,11 +85,11 @@
     slot.binding=null;
     if(!owner || !hostStep)return;
     try{
-      const [tag,r]=hostStep.retire(owner);
-      if(tag===CLEANUP){
+      const r=hostStep.retire(owner);
+      if(r.tag===CLEANUP){
         guard(r.y()===1);
         for(const byte of owner)guard(r.y()===byte);
-      }else guard(tag===STALE);
+      }else guard(r.tag===STALE);
       r.end();
     }catch(err){
       // The slot is already fenced. Stop its siblings before continuing

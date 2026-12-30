@@ -516,6 +516,41 @@ mod staged {
     }
 
     #[test]
+    fn frame_telemetry_requires_exactly_seven_complete_words() {
+        use fetch_broker_wasm::wire::{ERR_TRAILING_BYTES, ERR_TRUNCATED};
+
+        let mut frame = mount(0);
+        frame.truncate(frame.len() - 28);
+        let counters = [0u32, 0x01020304, u32::MAX, 0x80000000, 19, 20, 21];
+        let mut suffix: Vec<_> = counters.into_iter().flat_map(u32::to_le_bytes).collect();
+        suffix.extend([0; 8]);
+        for len in 0..=suffix.len() {
+            let mut input = frame.clone();
+            input.extend_from_slice(&suffix[..len]);
+            let mut reference = broker_with_two_actors();
+            let mut session = HostSession::bind(1, two_actor_slots()).unwrap();
+            let a = session.binding(0).unwrap();
+            let prepared = session.prepare(a, 1, &input);
+            assert_eq!(session.dom().node_count(), 0);
+            if len == 28 {
+                assert_eq!(reference.validate_frame_bytes(0, &input), STATUS_ADMITTED);
+                let batch = prepared.unwrap();
+                let result = session.finish(batch.ticket, success(batch.count)).unwrap();
+                assert_eq!(result.telemetry, counters);
+            } else {
+                let code = if len < 28 {
+                    ERR_TRUNCATED
+                } else {
+                    ERR_TRAILING_BYTES
+                };
+                assert_eq!(reference.validate_frame_bytes(0, &input), code);
+                assert_eq!(prepared, Err(Fault::InvalidFrame { code, index: 0 }));
+                assert!(session.binding(0).is_none());
+            }
+        }
+    }
+
+    #[test]
     fn rejected_frames_match_immediate_error_and_never_publish() {
         let mut truncated = mount(0);
         truncated.pop();

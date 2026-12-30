@@ -17942,24 +17942,40 @@ fn dom_shell_delegates_neutral_response_evaluation_to_unified_broker_and_passes_
             "duplicate browser policy {duplicate}"
         );
     }
-    for code in [&staged, &shell] {
-        for path in [
-            "rawU8)",
-            "errRead.bytes)",
-            "allStreamBytes,'end')",
-            "errBuf,compKind,compPayload)",
-            "rawBuf,'failed',capCode)",
-            "rawBuf,'ok',outText)",
-            "fullBytes,'failed',capCode)",
-            "fullBytes,'ok',singlePayload)",
-            "rawU8,null,null,attempt)",
-        ] {
-            assert!(
-                code.contains(&format!("decideResponse(ef,route,resp,{path}")),
-                "missing settlement for {path}"
-            );
-        }
+    for path in [
+        "rawU8)",
+        "errRead.bytes)",
+        "allStreamBytes,'end')",
+        "errBuf,compKind,compPayload)",
+        "rawBuf,'failed',capCode)",
+        "rawBuf,'ok',outText)",
+        "fullBytes,'failed',capCode)",
+        "fullBytes,'ok',singlePayload)",
+        "rawU8,null,null,attempt)",
+    ] {
+        assert!(
+            shell.contains(&format!("decideResponse(ef,route,resp,{path}")),
+            "missing immediate settlement for {path}"
+        );
     }
+    // The staged drivers share stream completion and pass confined
+    // success and failure through the same settlement point.
+    let staged_paths = [
+        "ef,route,resp,bytes)",
+        "ef,route,resp,bytes,null,null,attempt)",
+        "call.ef,call.route,resp,bytes,'end')",
+        "call.ef,call.route,resp,bytes,kind,payload)",
+    ];
+    for path in staged_paths {
+        assert!(
+            staged.contains(&format!("await decideResponse({path}")),
+            "missing staged settlement for {path}"
+        );
+    }
+    assert_eq!(
+        staged.matches("await decideResponse(").count(),
+        staged_paths.len()
+    );
 
     // FM-P2-6: empty body_sha256: "" must be treated as an explicit hash requirement (matching
     // Rust Option<String>::is_some()), never ignored via truthiness checks (and stream-start

@@ -49,8 +49,8 @@
   }
 
   function inspectHydration(slot,bytes){
-    const [tag,r]=hostStep.prepare(slot.binding,slot.turn,bytes,PREPARE_INSPECT);
-    if(tag!==INSPECT)throw Error('SSR_INSPECT_REJECTED');
+    const r=hostStep.prepare(slot.binding,slot.turn,bytes,PREPARE_INSPECT);
+    if(r.tag!==INSPECT)throw Error('SSR_INSPECT_REJECTED');
     const {ticket,ops}=decodeBatch(r,maxHostCommands,bytes,slot.binding,slot.turn);
     const roots=[],positions=new Map(),handles=new Map(),seen=new Set();
     for(const op of ops){
@@ -75,8 +75,8 @@
     for(const op of ops)if(op[0]===15)checkObservedChild(handles.get(op[1]).el,op);
     // No DOM writes, actor callback or broker call before submitting this ticket.
     const result=hostStep.adopt(ticket,w.out());
-    if(result[0]===REJECT)mismatch('broker rejected observed structure');
-    if(result[0]!==APPLY)throw Error('SSR_ADOPT_REJECTED');
+    if(result.tag===REJECT)mismatch('broker rejected observed structure');
+    if(result.tag!==APPLY)throw Error('SSR_ADOPT_REJECTED');
     stats.adoptedSubtrees+=roots.length;
     slot.observed=handles;
     return result;

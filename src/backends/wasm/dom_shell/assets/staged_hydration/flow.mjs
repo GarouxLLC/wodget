@@ -1,8 +1,8 @@
 
   function ingestReplay(slot,result){
     if(!result || result.rc!==0)mismatch('actor replay failed '+slot.name);
-    const [tag,r]=hostStep.prepare(slot.binding,slot.turn,result.out,PREPARE_REPLAY);
-    if(tag!==WORK)throw Error('SSR_REPLAY_FRAME_REJECTED');
+    const r=hostStep.prepare(slot.binding,slot.turn,result.out,PREPARE_REPLAY);
+    if(r.tag!==WORK)throw Error('SSR_REPLAY_FRAME_REJECTED');
     for(let i=0;i<7;i++)stats.telemetry[i]=r.u();
     r.end();
   }
@@ -17,8 +17,8 @@
     w.str(entry.kind==='error' ? String(entry.code??'') : entry.kind==='tagged' ? String(entry.variant??'') : '');
     w.str(entry.kind==='error' ? String(entry.message??'') :
       typeof entry.payload==='string' ? entry.payload : JSON.stringify(entry.payload??null));
-    const [tag,r]=hostStep.match(slot.binding,slot.turn,w.out());
-    if(tag!==WORK){
+    const r=hostStep.match(slot.binding,slot.turn,w.out());
+    if(r.tag!==WORK){
       stats.blockedAttacks++;
       throw Error('SSR_REPLAY_DENIED: unmatched or denied effect '+entry.op);
     }
@@ -41,8 +41,8 @@
       w.str(item.store);w.str(item.field);w.u32(item.relay_seq);w.str(item.value_json);
     }
     const bytes=w.out();
-    const [tag,r]=hostStep.match(slot.binding,slot.turn,bytes,MATCH_STORES);
-    if(tag!==WORK){
+    const r=hostStep.match(slot.binding,slot.turn,bytes,MATCH_STORES);
+    if(r.tag!==WORK){
       stats.blockedAttacks++;
       throw Error('SSR_REPLAY_DENIED: store update');
     }
@@ -68,14 +68,14 @@
         }
       }
     }
-    const [tag,r]=hostStep.prepare(slot.binding,slot.turn,w.out(),PLAN_REPLAY);
-    if(tag===REJECT){
+    const r=hostStep.prepare(slot.binding,slot.turn,w.out(),PLAN_REPLAY);
+    if(r.tag===REJECT){
       const reason=r.b()?'inconsistent tx_id within relay_batch':'non-contiguous relay_batch';
       const id=r.u();
       r.end();
       throw new HydrationMismatchError(reason+' '+id+' in per-actor replay for a'+slot.idx);
     }
-    guard(tag===WORK);
+    guard(r.tag===WORK);
     const count=r.u();
     guard(count<=storeUpdates.length+entries.length);
     // Consume the entire reply before any nested actor delivery.
@@ -118,8 +118,8 @@
     await resetActorSlot(slot);
     guard(!stats.disposed && !mountAborted && slot.ex && owner===slot.binding && step===hostStep);
     loadActorSlotProgram(slot);
-    const [tag,r]=step.replace(owner,slot.idx);
-    guard(tag===BOUND);
+    const r=step.replace(owner,slot.idx);
+    guard(r.tag===BOUND);
     slot.binding=r.take(20).slice();
     r.end();
     slot.turn=1n;
@@ -129,8 +129,8 @@
     const result=callWasm(slot.ex,'actor','actor_mount',null);
     guard(result.rc===0);
     applyFrame(result.out,null,true,slot.idx);
-    const [reply,snap]=step.snapshots(slot.binding);
-    guard(reply===WORK);
+    const snap=step.snapshots(slot.binding);
+    guard(snap.tag===WORK);
     const payload=snap.take(snap.u()).slice();
     snap.end();
     if(payload.length){
@@ -143,8 +143,8 @@
   function releaseHydration(savedFocus){
     const batches=[];
     for(const slot of actorSlots){
-      const [tag,r]=hostStep.held(slot.binding);
-      guard(tag===WORK);
+      const r=hostStep.held(slot.binding);
+      guard(r.tag===WORK);
       const effects=readResources(r,131072);
       r.end();
       reserveResources(slot,effects);
@@ -166,8 +166,8 @@
 
   async function confirmHydration(prefix,consumed,savedFocus){
     const step=hostStep;
-    const [tag,r]=step.counts();
-    guard(tag===WORK);
+    const r=step.counts();
+    guard(r.tag===WORK);
     const pending=r.u();
     r.end();
     assertStrictQueueWithinBounds();

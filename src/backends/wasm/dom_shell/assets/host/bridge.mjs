@@ -7,6 +7,7 @@ class Read {
     this.source=null;
     this.ticket=null;
     this.pos=0;
+    this.tag=0;
   }
   snapshot(buffer,offset){
     // Broker output can move independently of memory growth. Cache only
@@ -73,12 +74,12 @@ class HostChannel {
   }
   #observation(id,event,n,write){
     const seq=this.#ordinals.get(id);
-    if(seq===undefined)return [STALE,null];
+    if(seq===undefined)return {tag:STALE};
     const reply=this.#call(OBSERVE,13+n,(v,a,p)=>{
       a[p]=event;v.setUint32(p+1,id,true);v.setBigUint64(p+5,seq,true);
       write(v,a,p+13);
     });
-    if(reply[0]===WORK)this.#ordinals.set(id,seq+1n);
+    if(reply.tag===WORK)this.#ordinals.set(id,seq+1n);
     return reply;
   }
   // Refresh the views on growth, including growth inside a broker step.
@@ -121,7 +122,10 @@ class HostChannel {
     const v=r.view;
     guard(v.getUint32(0,true)===0x54534857 && v.getUint16(4,true)===ABI && v.getUint32(8,true)===size-12);
     r.pos=12;
-    return [v.getUint16(6,true),r];
+    // Consume before the next call with this request tag. The reply
+    // and its tag share the lifetime of the checked snapshot.
+    r.tag=v.getUint16(6,true);
+    return r;
   }
   bind(slots,profile=1,names=null,transport=null){
     return this.#call(BIND,13+slots.length+(names?4+names.length:0)+(transport?4+transport.length:0),(v,a,p)=>{
@@ -193,7 +197,7 @@ class HostChannel {
   }
   nested(ticket,target,lid,queued,cancelable,name){
     const bytes=new TextEncoder().encode(name);
-    const [tag,r]=this.#call(OBSERVE,66+bytes.length,(v,a,p)=>{
+    const r=this.#call(OBSERVE,66+bytes.length,(v,a,p)=>{
       a[p]=NESTED_INPUT;
       a.set(ticket,p+1);
       a.set(target,p+37);
@@ -203,7 +207,7 @@ class HostChannel {
       a.set(bytes,p+66);
     });
     r.end();
-    return tag===WORK;
+    return r.tag===WORK;
   }
   counts(){
     return this.#call(OBSERVE,1,(v,a,p)=>{a[p]=EFFECT_COUNTS;});

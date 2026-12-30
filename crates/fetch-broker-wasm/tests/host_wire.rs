@@ -295,6 +295,15 @@ fn work_prefix_preserves_every_counter_after_a_truncated_finish() {
         assert!(b.output().is_empty());
         assert_eq!(b.dom_state().unwrap().node_count(), 0);
     }
+    // Exercise every byte, including the high words of each u64. No
+    // mismatched ticket may consume the pending frame or its timer.
+    for offset in 0..36 {
+        let mut stale = finish.clone();
+        stale[offset] ^= 0x80;
+        assert_eq!(b.host_step_bytes(&envelope(3, &stale)), 1);
+        assert_eq!(b.output(), envelope(106, &[]));
+        assert_eq!(b.dom_state().unwrap().node_count(), 0);
+    }
     assert_eq!(b.host_step_bytes(&envelope(3, &finish)), 1);
     let mut expected = vec![1, 0, 0, 0];
     expected.extend(counters);

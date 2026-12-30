@@ -38,7 +38,9 @@ impl<'a> Reader<'a> {
     }
 
     fn number<const N: usize>(&mut self) -> Result<[u8; N], i32> {
-        self.take(N)?.try_into().map_err(|_| ERR_TRUNCATED)
+        let (bytes, tail) = self.0.split_first_chunk().ok_or(ERR_TRUNCATED)?;
+        self.0 = tail;
+        Ok(*bytes)
     }
 
     fn byte(&mut self) -> Result<u8, i32> {
@@ -54,17 +56,20 @@ impl<'a> Reader<'a> {
         Ok(u64::from_le_bytes(self.number()?))
     }
     fn binding(&mut self) -> Result<Binding, i32> {
+        let bytes = self.take(20)?;
         Ok(Binding {
-            epoch: self.u64()?,
-            actor: self.u32()?,
-            generation: self.u64()?,
+            epoch: u64::from_le_bytes(bytes[..8].try_into().map_err(|_| ERR_TRUNCATED)?),
+            actor: u32::from_le_bytes(bytes[8..12].try_into().map_err(|_| ERR_TRUNCATED)?),
+            generation: u64::from_le_bytes(bytes[12..].try_into().map_err(|_| ERR_TRUNCATED)?),
         })
     }
     fn ticket(&mut self) -> Result<Ticket, i32> {
+        let binding = self.binding()?;
+        let bytes = self.take(16)?;
         Ok(Ticket {
-            binding: self.binding()?,
-            turn: self.u64()?,
-            serial: self.u64()?,
+            binding,
+            turn: u64::from_le_bytes(bytes[..8].try_into().map_err(|_| ERR_TRUNCATED)?),
+            serial: u64::from_le_bytes(bytes[8..].try_into().map_err(|_| ERR_TRUNCATED)?),
         })
     }
     fn end(self) -> Result<(), i32> {
@@ -610,9 +615,7 @@ impl Channel {
             }
             PREPARE_REPLAY if session.holding() => match session.replay_frame(owner, turn, bytes) {
                 Ok(counters) => {
-                    for c in counters {
-                        out.extend(c.to_le_bytes());
-                    }
+                    out.extend_from_slice(counters.map(u32::to_le_bytes).as_flattened());
                     Ok(WORK)
                 }
                 Err(e) => Self::batch(Err(e), owner, WORK, out),
@@ -838,18 +841,14 @@ impl Channel {
         match session.finish(ticket, Ack { applied, failure }) {
             Ok(mut work) => {
                 out.extend(work.count.to_le_bytes());
-                for n in work.telemetry {
-                    out.extend(n.to_le_bytes());
-                }
+                out.extend_from_slice(work.telemetry.map(u32::to_le_bytes).as_flattened());
                 out.extend(work.effect_count.to_le_bytes());
                 if !fixture {
                     let m = work.metrics;
                     out.extend(m.render_delta.to_le_bytes());
                     out.extend(m.commit_delta.to_le_bytes());
                     out.push(u8::from(m.dom_commit) | (u8::from(m.reconcile) << 1));
-                    for n in m.totals {
-                        out.extend(n.to_le_bytes());
-                    }
+                    out.extend_from_slice(m.totals.map(u64::to_le_bytes).as_flattened());
                     if let Some((drain, router)) = relay {
                         let cursor = drain.enqueue(
                             ticket.binding,

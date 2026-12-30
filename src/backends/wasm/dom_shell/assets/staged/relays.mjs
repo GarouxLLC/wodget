@@ -43,8 +43,8 @@
   }
 
   function nextDelivery(cursor){
-    const [tag,r]=hostStep.next(cursor);
-    guard(tag===WORK);
+    const r=hostStep.next(cursor);
+    guard(r.tag===WORK);
     const writes=r.u(),invalidations=r.u();
     stats.relayStoreWrites+=writes;
     stats.relayQueueOps+=r.u();
@@ -92,13 +92,13 @@
     if(res && res.rc<0)recordError(fn,String(res.rc));
     if(!res || res.rc<0 || res.out.length===0){
       const outcome=!res?2:res.rc<0?1:0;
-      const [tag,r]=hostStep.deliveryResult(mode,slot.binding,cursor,outcome);
+      const r=hostStep.deliveryResult(mode,slot.binding,cursor,outcome);
       if(outcome){
-        guard(tag===RETIRE);
+        guard(r.tag===RETIRE);
         r.retirement(slot.binding);
         hostFrameFault(slot,failure||Error(fn+' rc='+res.rc));
       }else{
-        guard(tag===WORK);
+        guard(r.tag===WORK);
         r.end();
       }
       return outcome===0;

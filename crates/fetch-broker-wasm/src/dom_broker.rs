@@ -481,11 +481,7 @@ impl DomBrokerState {
             }
         }
         let effect_end = dec.pos;
-        let mut telemetry = [0; 7];
-        for counter in &mut telemetry {
-            *counter = dec.read_u32().map_err(|c| (c, 0))?;
-        }
-        dec.finish().map_err(|c| (c, 0))?;
+        let telemetry = dec.finish_frame().map_err(|c| (c, 0))?;
 
         let mut intents = Vec::new();
         if projection.is_some_and(|p| !p.csr || p.fixture) {
@@ -1766,11 +1762,20 @@ impl<'a> RawDecoder<'a> {
     }
 
     pub(crate) fn read_u32(&mut self) -> Result<u32, i32> {
-        let end = self.pos.checked_add(4).ok_or(ERR_TRUNCATED)?;
-        let slice = self.bytes.get(self.pos..end).ok_or(ERR_TRUNCATED)?;
-        let arr: [u8; 4] = slice.try_into().map_err(|_| ERR_TRUNCATED)?;
-        self.pos = end;
-        Ok(u32::from_le_bytes(arr))
+        let word = self.bytes[self.pos..].first_chunk().ok_or(ERR_TRUNCATED)?;
+        self.pos += 4;
+        Ok(u32::from_le_bytes(*word))
+    }
+
+    /// Telemetry is the entire remaining frame, seven little-endian words.
+    /// A partial eighth word is trailing data too.
+    fn finish_frame(self) -> Result<[u32; 7], i32> {
+        let (words, tail) = self.bytes[self.pos..].as_chunks::<4>();
+        let (counters, extra) = words.split_first_chunk::<7>().ok_or(ERR_TRUNCATED)?;
+        if !extra.is_empty() || !tail.is_empty() {
+            return Err(ERR_TRAILING_BYTES);
+        }
+        Ok(counters.map(u32::from_le_bytes))
     }
 
     pub(crate) fn read_usize(&mut self) -> Result<usize, i32> {

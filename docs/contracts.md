@@ -382,7 +382,13 @@ admission, including denying `print_page`):
   full applied count publish ownership. Rust computes per-actor counter
   deltas, reconciliation and DOM commit flags, and the four cross-actor
   totals at that same transition. The browser publishes a fully decoded
-  reply and invokes the existing commit hook once. Stale and rejected
+  reply and invokes the existing commit hook once. A WFRM suffix
+  must contain exactly seven complete little-endian words. No prefix
+  or trailing bytes can publish it. Every byte of the 36-byte ticket
+  participates in the acknowledgement. The browser snapshots each
+  response before acting on it. Its tag and byte reader have the same
+  lifetime. Consume both before reusing the same request kind. A nested
+  observation cannot overwrite the pending Prepare snapshot. Stale and rejected
   replies cannot advance published counters. See the
   [counter rules](pre-stage-6c-dom-shell-spec.md#published-counters).
   Failed or inconsistent acknowledgements

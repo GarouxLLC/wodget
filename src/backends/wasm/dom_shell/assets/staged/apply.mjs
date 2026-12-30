@@ -271,15 +271,15 @@
   }
 
   function stagedTurn(slot,bytes,prepared){
-    const [tag,r]=prepared||hostStep.prepare(slot.binding,slot.turn,bytes);
-    if(tag===RETIRE){
+    const r=prepared||hostStep.prepare(slot.binding,slot.turn,bytes);
+    if(r.tag===RETIRE){
       const {status,index}=r.retirement(slot.binding);
       stats.wfrmRejectedFrames++;
       const err=Object.assign(new Error('WFRM_BROKER_REJECTED: '+status+' at '+index),
         {code:'WFRM_BROKER_REJECTED',brokerStatus:status,failingIndex:index});
       return {fault:err};
     }
-    guard(tag===APPLY);
+    guard(r.tag===APPLY);
     const {ticket,ops}=decodeBatch(r,maxHostCommands,bytes,slot.binding,slot.turn);
     const origin=relayEnabled?r.view.getBigUint64(ticket.byteOffset+28,true):0n;
     const previous=activePendingDomSync, sync=frameSync, activations=[];
@@ -300,13 +300,13 @@
       activePendingDomSync=previous;
     }
     if(interrupted || stats.disposed)throw Error('HOST_FRAME_INTERRUPTED');
-    const [result,work]=hostStep.finish(ticket,applied,!!fault);
-    if(result===RETIRE){
+    const work=hostStep.finish(ticket,applied,!!fault);
+    if(work.tag===RETIRE){
       const {index}=work.retirement(slot.binding);
       guard(index===applied);
       return {fault:fault||new Error('Frame acknowledgement denied')};
     }
-    guard(result===WORK && !fault && work.u()===ops.length);
+    guard(work.tag===WORK && !fault && work.u()===ops.length);
     const telemetry=[work.u(),work.u(),work.u(),work.u(),work.u(),work.u(),work.u()];
     const intentCount=work.u(),renderDelta=work.u(),commitDelta=work.u(),flags=work.y();
     guard(flags===0 || flags===2 || flags===3);

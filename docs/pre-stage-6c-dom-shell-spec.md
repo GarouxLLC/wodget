@@ -332,6 +332,15 @@ or invoking the hook. Live stats retain the identity of the seven-word
 telemetry array across frames. Disposal returns detached snapshots.
 The browser retains the most recent totals for disposal.
 
+The host channel copies replies into exact-length readers. For a
+reply of at most 1,024 bytes, it may reuse a reader for the same
+request kind and length. The reader's tag, bytes and position are
+refreshed together. Read them before the next call of that kind.
+Retain a copy of any bytes needed beyond that point. A synchronous
+Observe during a write has separate storage from Prepare and Adopt.
+Recheck the memory buffer after each call and the offset before
+copying, even if the length and request kind match.
+
 ### A worked turn
 
 In 6C.2 run the single-actor subset with a staged timer intent and a recording sink for released work. In 6C.4 extend it to two actors, a real timer driver and the relay path described here. Use a synthetic fixture in which actors A and B both own a local node 7. A click on A toggles text, inserts a child, publishes a store transaction and starts a timer.

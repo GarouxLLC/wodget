@@ -238,15 +238,7 @@ fn paired_click_paint() {
         assert_eq!(n, 200, "trace mark count");
         assert!(active.is_none(), "missing final paint");
     }
-    cdp.eval_promise(
-        r#"Promise.resolve(paintRows.forEach(({app,root})=>{
-        const s=app.getStats();
-        app.unmount();
-        if(s.frameApplyCount!==1002||s.isolatedActorFaults||s.dispatches||s.terminalEffectMappings||
-          s.activeEffectMappings||root.childNodes.length)throw Error('paint fixture cleanup');
-    }))"#,
-    )
-    .unwrap();
+    cdp.eval_promise(include_str!("paint_cleanup.mjs")).unwrap();
     for (k, samples) in times.iter_mut().enumerate() {
         assert_eq!(samples.len(), 1000);
         samples.sort_unstable();
@@ -309,33 +301,6 @@ fn read_paint_trace(cdp: &mut CdpClient) -> Vec<(u64, u64, u64, usize, u64)> {
     events
 }
 
-const PAINT_SETUP: &str = r#"(async()=>{
-    globalThis.paintRows=[];
-    for(const k of [0,1]){
-      const root=document.createElement('main');
-      root.style.cssText='position:fixed;left:0;top:'+(k*100)+'px';
-      document.body.append(root);
-      const {mount}=await import(k?'/dom-shell.mjs':'/reference.mjs');
-      const app=await mount(root,{config:k?'/manifest.json':'/reference.json'});
-      const button=root.querySelector('button');
-      if(button.getBoundingClientRect().height<=0)throw Error('hidden fixture');
-      paintRows.push({app,root,button});
-    }
-    await new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(()=>done())));
-})()"#;
+const PAINT_SETUP: &str = include_str!("paint_setup.mjs");
 
-const PAINT_CLICKS: &str = r#"(async()=>{
-    for(let i=0;i<100;i++){
-      for(const k of [i%2,1-i%2]){
-        await new Promise(resolve=>requestAnimationFrame(()=>{
-          performance.mark('whst'+k);
-          paintRows[k].button.click();
-          resolve();
-        }));
-      }
-    }
-    await new Promise(done=>requestAnimationFrame(()=>done()));
-    performance.clearMarks('whst0');
-    performance.clearMarks('whst1');
-    return paintRows.map(row=>row.button.textContent);
-})()"#;
+const PAINT_CLICKS: &str = include_str!("paint_clicks.mjs");

@@ -138,6 +138,8 @@
         "crates/wodget-ssr/tests/pre_stage6_browser/publication.mjs",
         "crates/wodget-ssr/tests/pre_stage6_browser/host_registration.mjs",
         "crates/wodget-ssr/tests/pre_stage6_browser/boundary_cost.mjs",
+        "crates/wodget-ssr/tests/pre_stage6_browser/frame_fixture.html",
+        "crates/wodget-ssr/tests/pre_stage6_browser/frame_fixture.mjs",
         "crates/wodget-ssr/tests/pre_stage6_browser/fresh_clicks.mjs",
         "crates/wodget-ssr/tests/pre_stage6_browser/reentrant_write.mjs",
         "crates/wodget-ssr/tests/pre_stage6_browser/transport.mjs",
