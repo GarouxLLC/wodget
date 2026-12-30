@@ -730,6 +730,7 @@ impl<'a> SchemeEvaluator<'a> {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn emit_low_contrast(
         &mut self,
         message: String,
@@ -1127,6 +1128,7 @@ impl<'a> SchemeEvaluator<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn evaluate_element_step(
         &mut self,
         stack: &[ElemNode],
@@ -2663,7 +2665,8 @@ fn parse_compound_selector(
             }
             comp.has_pseudo_element = true;
             spec.2 += 1;
-        } else if let Some(after_colon) = rest.strip_prefix(':') {
+        } else {
+            let after_colon = rest.strip_prefix(':')?;
             let end = after_colon
                 .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
                 .unwrap_or(after_colon.len());
@@ -2691,8 +2694,6 @@ fn parse_compound_selector(
                 comp.has_dynamic_pseudo = true;
                 spec.1 += 1;
             }
-        } else {
-            return None;
         }
     }
 

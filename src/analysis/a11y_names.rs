@@ -1528,12 +1528,10 @@ fn eval_ir_target_entries(
     acc.unwrap_or_else(|| NameResult::empty(false))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn eval_ir_labelledby_expr(
     expr: &ir::Expr,
     scope_path: &[usize],
     id_targets: &IrIdTargets<'_>,
-    env: &IrNameEnv,
     expr_ref_key_ir: &dyn Fn(&ir::Expr, &[usize]) -> Option<String>,
     visited: &mut BTreeSet<String>,
     depth: usize,
@@ -1604,7 +1602,6 @@ fn eval_ir_labelledby_expr(
                     item,
                     scope_path,
                     id_targets,
-                    env,
                     expr_ref_key_ir,
                     visited,
                     depth + 1,
@@ -1618,7 +1615,6 @@ fn eval_ir_labelledby_expr(
                 yes,
                 scope_path,
                 id_targets,
-                env,
                 expr_ref_key_ir,
                 visited,
                 depth + 1,
@@ -1627,7 +1623,6 @@ fn eval_ir_labelledby_expr(
                 no,
                 scope_path,
                 id_targets,
-                env,
                 expr_ref_key_ir,
                 visited,
                 depth + 1,
@@ -1637,7 +1632,6 @@ fn eval_ir_labelledby_expr(
                     yes,
                     scope_path,
                     id_targets,
-                    env,
                     expr_ref_key_ir,
                     visited,
                     depth + 1,
@@ -1646,7 +1640,6 @@ fn eval_ir_labelledby_expr(
                     no,
                     scope_path,
                     id_targets,
-                    env,
                     expr_ref_key_ir,
                     visited,
                     depth + 1,
@@ -1663,7 +1656,6 @@ fn eval_ir_labelledby_expr(
                     &a.body,
                     scope_path,
                     id_targets,
-                    env,
                     expr_ref_key_ir,
                     visited,
                     depth + 1,
@@ -1713,7 +1705,6 @@ pub(crate) fn ir_aria_labelledby_name(
     dynamic: &BTreeMap<String, ir::Expr>,
     scope_path: &[usize],
     id_targets: &IrIdTargets<'_>,
-    env: &IrNameEnv,
     expr_ref_key_ir: &dyn Fn(&ir::Expr, &[usize]) -> Option<String>,
     visited: &mut BTreeSet<String>,
     depth: usize,
@@ -1732,7 +1723,6 @@ pub(crate) fn ir_aria_labelledby_name(
             expr,
             scope_path,
             id_targets,
-            env,
             expr_ref_key_ir,
             visited,
             depth + 1,
@@ -1862,7 +1852,6 @@ fn ir_element_name_inner(
         dynamic,
         scope_path,
         id_targets,
-        env,
         expr_ref_key_ir,
         visited,
         depth,
@@ -1968,7 +1957,6 @@ pub(crate) fn ir_svg_label(
         dynamic,
         scope_path,
         id_targets,
-        env,
         expr_ref_key_ir,
         &mut visited,
         0,
@@ -2101,7 +2089,6 @@ fn eval_ast_labelledby_static(
 fn eval_ast_labelledby_expr(
     expr: &ast::Expr,
     id_targets: &AstIdTargets<'_>,
-    env: &AstNameEnv,
     expr_ref_key_ast: &dyn Fn(&ast::Expr) -> Option<String>,
     visited: &mut BTreeSet<String>,
     depth: usize,
@@ -2126,7 +2113,6 @@ fn eval_ast_labelledby_expr(
                 let r = eval_ast_labelledby_expr(
                     item,
                     id_targets,
-                    env,
                     expr_ref_key_ast,
                     visited,
                     depth + 1,
@@ -2137,28 +2123,16 @@ fn eval_ast_labelledby_expr(
         }
         ast::ExprKind::If(cond, yes, no) => match ast_const_bool(cond) {
             Some(true) => {
-                eval_ast_labelledby_expr(yes, id_targets, env, expr_ref_key_ast, visited, depth + 1)
+                eval_ast_labelledby_expr(yes, id_targets, expr_ref_key_ast, visited, depth + 1)
             }
             Some(false) => {
-                eval_ast_labelledby_expr(no, id_targets, env, expr_ref_key_ast, visited, depth + 1)
+                eval_ast_labelledby_expr(no, id_targets, expr_ref_key_ast, visited, depth + 1)
             }
             None => {
-                let y = eval_ast_labelledby_expr(
-                    yes,
-                    id_targets,
-                    env,
-                    expr_ref_key_ast,
-                    visited,
-                    depth + 1,
-                );
-                let n = eval_ast_labelledby_expr(
-                    no,
-                    id_targets,
-                    env,
-                    expr_ref_key_ast,
-                    visited,
-                    depth + 1,
-                );
+                let y =
+                    eval_ast_labelledby_expr(yes, id_targets, expr_ref_key_ast, visited, depth + 1);
+                let n =
+                    eval_ast_labelledby_expr(no, id_targets, expr_ref_key_ast, visited, depth + 1);
                 y.combine_all_branches(&n)
             }
         },
@@ -2167,14 +2141,7 @@ fn eval_ast_labelledby_expr(
                 return NameResult::empty(true);
             }
             let mut iter = arms.iter().map(|a| {
-                eval_ast_labelledby_expr(
-                    &a.body,
-                    id_targets,
-                    env,
-                    expr_ref_key_ast,
-                    visited,
-                    depth + 1,
-                )
+                eval_ast_labelledby_expr(&a.body, id_targets, expr_ref_key_ast, visited, depth + 1)
             });
             let first = iter.next().unwrap();
             iter.fold(first, |acc, r| acc.combine_all_branches(&r))
@@ -2211,7 +2178,6 @@ pub(crate) fn ast_aria_labelledby_name(
     attrs: &BTreeMap<&str, &str>,
     dynamic: &BTreeMap<&str, &ast::Expr>,
     id_targets: &AstIdTargets<'_>,
-    env: &AstNameEnv,
     expr_ref_key_ast: &dyn Fn(&ast::Expr) -> Option<String>,
     visited: &mut BTreeSet<String>,
     depth: usize,
@@ -2226,14 +2192,7 @@ pub(crate) fn ast_aria_labelledby_name(
         return eval_ast_labelledby_static(raw, id_targets, expr_ref_key_ast, visited, depth + 1);
     }
     if let Some(&expr) = dynamic.get("aria-labelledby") {
-        return eval_ast_labelledby_expr(
-            expr,
-            id_targets,
-            env,
-            expr_ref_key_ast,
-            visited,
-            depth + 1,
-        );
+        return eval_ast_labelledby_expr(expr, id_targets, expr_ref_key_ast, visited, depth + 1);
     }
     NameResult::empty(false)
 }
@@ -2336,15 +2295,8 @@ fn ast_element_name_inner(
     exclude_form_controls: bool,
     depth: usize,
 ) -> NameResult {
-    let mut acc = ast_aria_labelledby_name(
-        attrs,
-        dynamic,
-        id_targets,
-        env,
-        expr_ref_key_ast,
-        visited,
-        depth,
-    );
+    let mut acc =
+        ast_aria_labelledby_name(attrs, dynamic, id_targets, expr_ref_key_ast, visited, depth);
     if acc.quality == NameQuality::NonEmpty {
         return acc;
     }
@@ -2437,7 +2389,6 @@ pub(crate) fn ast_svg_label(
         attrs,
         dynamic,
         id_targets,
-        env,
         expr_ref_key_ast,
         &mut visited,
         0,

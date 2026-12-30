@@ -1583,36 +1583,50 @@ claim):
     `isolated_style`, `<actor-slot name="..." overlay="true" />`, and flat or
     nested `tokens { light { ... } dark { ... } }` blocks with semantic
     round-trip and idempotency checks.
-- **Tier 1 Static WCAG 2.2 AA Checker, Tier 3 `wcag-ledger.json`, Accessible Primitives, and Tier 2 Real-Chromium Suite (`src/analysis/a11y.rs`, `src/main.rs`, `libraries/ui/{dialog,accordion,menu,tree-view,live-announcer,a11y}.wodget`, `src/backends/wasm/dom_shell/{core,hydrate}.rs`, `src/backends/web/dialogs.rs`, `tests/{wcag_a11y,a11y_primitives,css_wcag_browser}.rs`, `crates/wodget-ssr/tests/css_wcag_ssr_browser.rs`):**
+- **Tier 1 Static WCAG 2.2 AA Checker, Tier 3 `wcag-ledger.json`, Accessible Primitives, and Tier 2 Real-Chromium Suite (`src/analysis/{a11y,a11y_contrast,a11y_keyboard,a11y_names}.rs`, `src/main.rs`, `libraries/ui/{dialog,accordion,menu,tree-view,live-announcer,a11y}.wodget`, `src/backends/wasm/dom_shell/{core,hydrate}.rs`, `src/backends/web/dialogs.rs`, `tests/{wcag_a11y,a11y_primitives,css_wcag_browser}.rs`, `crates/wodget-ssr/tests/css_wcag_ssr_browser.rs`):**
   - Static checker evaluates all 11 WCAG 2.2 AA rules (`A11Y_IMG_ALT`,
     `A11Y_SVG_LABEL`, `A11Y_CONTROL_LABEL`, `A11Y_INTERACTIVE_NAME`,
     `A11Y_TABLE_HEADER`, `A11Y_HEADING_ORDER`, `A11Y_CLICKABLE_NON_INTERACTIVE`,
     `A11Y_POSITIVE_TABINDEX`, `A11Y_ARIA_VOCAB`, `A11Y_PAGE_METADATA`,
     `A11Y_TOKEN_CONTRAST`) in both AST and lowered IR across `if`, `match`,
     `each`, and `slot` fallbacks:
-    - `A11Y_TOKEN_CONTRAST` parses `var(...)` references (handling whitespace),
-      resolves light/dark `tokens {}` plus `:root`/global, same-rule,
-      same-selector, scoped component/actor, and `prefers-color-scheme` CSS
-      overrides while respecting CSS computed-value inheritance semantics
-      (inherited `:root` aliases retain ancestor-computed values unless
-      redeclared locally) and scope isolation across components/actors, emits
-      source-located diagnostics for statically established failures, and
-      records ambiguous conditional (`@media`/`@container`), cross-selector, or
-      non-opaque/unsupported color combinations honestly as `unresolved` in
-      Tier 3 (never reporting pass from a stale token value).
-    - `A11Y_CLICKABLE_NON_INTERACTIVE` requires interactive semantics, reachable
-      keyboard focus (`tabindex="0"` or non-constant-negative roving `tabindex`),
-      and statically inspected role-appropriate keyboard activation (Enter/Space/Arrow
-      action evidence) — or verified managed composite container focus &
-      keyboard handling (roving `tabindex` or `aria-activedescendant`, including
-      `aria-controls`-linked combobox controllers) with zero unconditional
-      composite-role exemptions and zero component-name/CSS-class heuristics.
-    - `A11Y_CONTROL_LABEL` verifies meaningful accessible content on every
-      reachable branch of explicit `<label for=...>` and wrapping `<label>`
-      elements (excluding wrapped form controls' own values/placeholders and
-      `hidden`/`aria-hidden="true"` subtrees), while preserving exact keyed-ref
-      identity, component-instance `UseId` isolation, exported ref aliases,
-      valid multi-label associations, and independent `aria-label` fallbacks.
+    - `A11Y_TOKEN_CONTRAST` (`src/analysis/a11y_contrast.rs`, UTF-8-safe
+      `var(...)` parsing in `src/backends/web/styles/tokens.rs`) parses real
+      emitted selectors (including `scoped::rewrite_selector` output), evaluates
+      exact CSS specificity `(a, b, c)`, source order, two-layer `:root`/
+      `<html>` vs `<body>` inheritance (never collapsing `body` into `:root`),
+      real DOM-stack element matching across global/scoped/actor-isolated rules,
+      and split foreground/background rules (including ancestor backgrounds),
+      uses memoized and work-budgeted conditional variable resolution
+      (`DEFAULT_CONTRAST_WORK_BUDGET`, never caching active cycles) to avoid
+      exponential blowup, emits source-located diagnostics for statically
+      established failures, and records ambiguous conditional
+      (`@media`/`@container`), over-budget, cross-selector, or non-opaque/
+      unsupported color combinations honestly as `unresolved` in Tier 3 (never
+      reporting pass from a stale token value).
+    - `A11Y_CLICKABLE_NON_INTERACTIVE` (`src/analysis/a11y_keyboard.rs`) uses
+      bounded polarity-, source-, effect-, and focus-aware analysis keyed to
+      actual `event.key` / `KeyEvent` / `TextKeyEvent` sources (following
+      bounded helper calls): custom clickable controls require interactive
+      semantics, reachable keyboard focus (`tabindex="0"` or non-constant-negative
+      roving `tabindex`), and positive-polarity Enter/Space activation whose
+      effects overlap `on:click` (rejecting negated conditions, unconditioned
+      effects, no-ops, and key literals in unrelated data); managed composites
+      require both reachable entry and actual DOM focus movement (`focus_requested`
+      or `focus` host adapter invocation) or Arrow-key updates to a state
+      referenced by dynamic `aria-activedescendant`, with uncertain handlers
+      recorded in Tier 3 `composite_widgets` and never granted a verified pass.
+    - `A11Y_CONTROL_LABEL` & `A11Y_INTERACTIVE_NAME` (`src/analysis/a11y_names.rs`)
+      use three-way accessible-name evaluation (`NonEmpty | Empty | Unresolved`)
+      with scoped `aria-labelledby` target resolution (cycle-guarded, rejecting
+      conditionally-absent targets and empty referenced subtrees) and DOM-aligned
+      `scopeId` boundaries for static `id`/`for` matching (matching
+      `src/backends/web/dom.rs` `localId` scoping across components, fragments,
+      and `#each` rows while preserving exported ref aliases, keyed refs,
+      wrapping labels, and independent `aria-label` fallbacks). Known reachable
+      empty names fail; unknown runtime names appear with `"unresolved"` Tier 1
+      rule status and `tier3_human_review.unresolved_names` entries, preventing
+      `tier1_static.passed` from silently reporting `true`.
     - `A11Y_HEADING_ORDER` and the Tier 3 heading inventory traverse headings in
       composed document order, resolving `<actor-slot name="..." />` to its
       checked actor surface in place and computing a finite 7-bit heading
@@ -1632,8 +1646,8 @@ claim):
     plus `scope`/`conditions` metadata with strict aggregate rollup that never
     claims `"pass"` when any check is `fail`, `unresolved`, `partial`, or
     `not_run`), and a Tier 3 human-review checklist of actual app `alt` texts,
-    headings, link names, error copy, composite widgets, and unresolved static
-    contrast items.
+    headings, link names, error copy, composite widgets, unresolved static
+    contrast items, and unresolved dynamic accessible names (`unresolved_names`).
   - Standard accessible composite primitives (`<Dialog>`, `<Drawer>`, `<Tabs>`,
     `<Accordion>`, `<Menu>`, `<Combobox>`, `<TreeView>`, `<LiveAnnouncer>`)
     compose native `<dialog>`/Popover/`inert`, pure actor state, roving
@@ -1659,23 +1673,29 @@ claim):
     deferral across both batched production and genuine multi-frame pending
     paths (including 80+ bulk siblings, newly inserted live subtrees, interactive
     controls inside deferred subtrees, negative `confirmReplay => false`, and
-    post-disposal controls), 320px reflow (1.4.10) separately from genuine 200%
-    baseline-vs-resized text-resize auditing (1.4.4 — verifying actual rendered
-    text scaling across all text nodes & control labels so fixed-pixel text that
-    remains unscaled cannot pass, plus checking clipping, lost content,
-    horizontal overflow, overlapping/obscured/unreachable controls, and 200%
-    browser page zoom at `640x400@2x`), comprehensive `TreeWalker(SHOW_TEXT)`
-    contrast with layer-by-layer ancestor opacity compositing and explicit
-    `unresolved` reporting for gradients/images/filters/blend modes (1.4.3),
-    genuine unfocused-baseline vs focused delta rejecting unchanged permanent
-    outlines and transparent indicators across full CDP `Tab` sweeps beyond 6
-    stops with honest coverage reporting (2.4.7) separately from
-    `elementFromPoint` focus obstruction (2.4.11), full visible interactive
-    target population via rendered geometry and computed styles including
-    `position: fixed` controls (2.5.8), action-triggered status mutation with
-    explicit Tier 3 AT scope (4.1.3), and 16-level deep `<TreeView>` + primitive
-    keyboard/focus restoration (C1 test evidence only; full WCAG compliance
-    cannot be claimed from static checks or browser fixtures alone).
+    post-disposal controls), independent per-property regression enforcement
+    with explicit coverage thresholds and narrowly documented per-element
+    baselines on `examples/crm` and `examples/document-editor` (allowing
+    improvements and rejecting any newly failing element even at unchanged
+    total counts), 320px reflow (1.4.10) separately from independent-baseline
+    200% root text scaling (1.4.4 — verifying actual rendered text & control
+    scaling with no auto-scaled shortcut) and `640x400@2x` viewport/DPR
+    emulation (switched dynamically via CDP after capturing the 100% baseline
+    and honestly recorded as `partial` because CDP does not expose native
+    browser page zoom), comprehensive `TreeWalker(SHOW_TEXT)` contrast with
+    exact nested stacking-group opacity compositing (applying each opacity
+    boundary once to both background and text samples, excluding disabled
+    incidental controls transparently, and reporting gradients/images/filters/
+    blend modes honestly as `unresolved`, 1.4.3), genuine unfocused-baseline vs
+    focused delta rejecting unchanged permanent outlines and transparent
+    indicators across full CDP `Tab` sweeps beyond 6 stops with honest coverage
+    reporting (2.4.7) separately from `elementFromPoint` focus obstruction
+    (2.4.11), full visible interactive target population via rendered geometry
+    and computed styles including `position: fixed` controls (2.5.8),
+    action-triggered status mutation with explicit Tier 3 AT scope (4.1.3), and
+    16-level deep `<TreeView>` + primitive keyboard/focus restoration (C1 test
+    evidence only; full WCAG compliance cannot be claimed from static checks or
+    browser fixtures alone).
 
 
 
