@@ -3890,7 +3890,10 @@ impl WasmBundle {
                 ),
             ));
         }
-        self.attach_local_runtime(runtime_dir, Some(dom_shell::staged_shell(features, minify)))
+        self.attach_local_runtime(
+            runtime_dir,
+            Some((dom_shell::staged_shell(features, minify), minify)),
+        )
     }
 
     /// Attach a complete staged isolated SSR pair to a development bundle.
@@ -3908,14 +3911,17 @@ impl WasmBundle {
                 "staged SSR requires isolated actors and a relay table",
             ));
         }
-        self.attach_local_runtime(runtime_dir, Some(dom_shell::staged_shell(features, minify)))
+        self.attach_local_runtime(
+            runtime_dir,
+            Some((dom_shell::staged_shell(features, minify), minify)),
+        )
     }
 
     #[cfg(feature = "wasm-validate")]
     fn attach_local_runtime(
         &mut self,
         runtime_dir: &Path,
-        shell: Option<dom_shell::StagedShell>,
+        shell: Option<(dom_shell::StagedShell, bool)>,
     ) -> io::Result<()> {
         let is_per_actor = self.manifest.actor_isolation == Some(ActorIsolationMode::PerActor)
             || self.manifest.dom_shell_features.has_per_actor_isolation;
@@ -3923,7 +3929,27 @@ impl WasmBundle {
             || self.manifest.runtime.stream_swap.is_some();
 
         let mut next_manifest = self.manifest.clone();
-        if let Some(staged) = &shell {
+        let mut replacements = Vec::new();
+        if let Some((staged, minify)) = &shell {
+            for adapter in
+                dom_shell::adapter_modules(next_manifest.dom_shell_features, *minify, true)
+            {
+                let pin = next_manifest
+                    .runtime
+                    .adapters
+                    .get_mut(adapter.key)
+                    .ok_or_else(|| io::Error::other("missing lazy adapter pin"))?;
+                pin.bytes = adapter.source.len();
+                pin.sha256 = digest(adapter.source.as_bytes());
+                next_manifest.artifacts.insert(
+                    adapter.path.to_owned(),
+                    ArtifactDigest {
+                        bytes: pin.bytes,
+                        sha256: pin.sha256.clone(),
+                    },
+                );
+                replacements.push((adapter.path.to_owned(), adapter.source));
+            }
             next_manifest.host_abi_version = Some(u32::from(wodget_dom_vocab::host::VERSION));
             next_manifest.artifacts.insert(
                 "dom-shell.mjs".into(),
@@ -4136,7 +4162,8 @@ impl WasmBundle {
             .map_err(|e| io::Error::other(format!("manifest serialization failed: {e}")))?;
 
         // Commit all updates atomically only after every runtime passed validation.
-        if let Some(shell) = shell {
+        if let Some((shell, _)) = shell {
+            self.extra_text_files.extend(replacements);
             self.dom_shell_mjs = shell.source;
         }
         self.manifest = next_manifest;
@@ -5026,7 +5053,11 @@ fn emit_bundle_scoped(
     extra_text_files.insert("flow-contract.evidence.json".to_owned(), evidence_json);
 
     let mut adapter_refs: BTreeMap<String, AdapterModuleRef> = BTreeMap::new();
-    for adapter in dom_shell::emit_adapter_modules(dom_shell_features, options.minify_js) {
+    for adapter in dom_shell::adapter_modules(
+        dom_shell_features,
+        options.minify_js,
+        host_abi_version.is_some(),
+    ) {
         let bytes = adapter.source.len();
         let sha256 = digest(adapter.source.as_bytes());
         artifacts_map.insert(

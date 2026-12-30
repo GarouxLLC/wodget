@@ -6,4 +6,17 @@
 //! pointer drag-to-pin, double-click unpin, cursor-centered wheel zoom, canvas
 //! pan, hover inspection, and keyboard navigation.
 
-pub(super) const ADAPTER_MODULE_JS: &str = include_str!("assets/adapters/force_graph.mjs");
+pub(super) const ADAPTER_MODULE_JS: &str = concat!(
+    include_str!("assets/adapters/force_graph.mjs"),
+    include_str!("assets/adapters/force_graph_action_immediate.mjs"),
+    include_str!("assets/adapters/force_graph_scene_before.mjs"),
+    include_str!("assets/adapters/force_graph_scene_immediate.mjs"),
+    include_str!("assets/adapters/force_graph_tail.mjs"),
+);
+pub(super) const STAGED_ADAPTER_MODULE_JS: &str = concat!(
+    include_str!("assets/adapters/force_graph.mjs"),
+    include_str!("assets/adapters/force_graph_action_staged.mjs"),
+    include_str!("assets/adapters/force_graph_scene_before.mjs"),
+    include_str!("assets/adapters/force_graph_scene_staged.mjs"),
+    include_str!("assets/adapters/force_graph_tail.mjs"),
+);

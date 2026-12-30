@@ -66,6 +66,7 @@ pub const CHECK_EDITS: u8 = 23;
 pub const INDEX_REPLAY: u8 = 24;
 pub const READ_REPLAY: u8 = 25;
 pub const CONTROL: u8 = 26;
+pub const VIEW: u8 = 31;
 pub const PROVIDER_RESULT: u8 = 28;
 pub const PROVIDER_FAILURE: u8 = 29;
 pub const REQUEST_EXCEPTION: u8 = 30;

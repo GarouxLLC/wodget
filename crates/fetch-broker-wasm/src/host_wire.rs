@@ -19,6 +19,7 @@ mod scripts;
 mod services;
 mod surfaces;
 mod timed;
+pub(crate) mod views;
 
 pub const MAX_REQUEST_BYTES: usize = MAX_WFRM_BYTES + 64;
 pub const ERR_PROTOCOL: i32 = -101;
@@ -448,6 +449,10 @@ impl Channel {
             Some(CONTROL) => {
                 r.byte()?;
                 controls::decide(r, out)
+            }
+            Some(VIEW) => {
+                r.byte()?;
+                views::decide(r, out, session)
             }
             Some(PROVIDER_RESULT | PROVIDER_FAILURE | REQUEST_EXCEPTION) => {
                 let kind = r.byte()?;

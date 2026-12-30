@@ -9,4 +9,17 @@
 //! editing directly inside box titles, bodies, frame headers, and arrow pills,
 //! and keyboard navigation/deletion.
 
-pub(super) const ADAPTER_MODULE_JS: &str = include_str!("assets/adapters/canvas_board.mjs");
+pub(super) const ADAPTER_MODULE_JS: &str = concat!(
+    include_str!("assets/adapters/canvas_board.mjs"),
+    include_str!("assets/adapters/canvas_board_action_immediate.mjs"),
+    include_str!("assets/adapters/canvas_board_scene_before.mjs"),
+    include_str!("assets/adapters/canvas_board_scene_immediate.mjs"),
+    include_str!("assets/adapters/canvas_board_tail.mjs"),
+);
+pub(super) const STAGED_ADAPTER_MODULE_JS: &str = concat!(
+    include_str!("assets/adapters/canvas_board.mjs"),
+    include_str!("assets/adapters/canvas_board_action_staged.mjs"),
+    include_str!("assets/adapters/canvas_board_scene_before.mjs"),
+    include_str!("assets/adapters/canvas_board_scene_staged.mjs"),
+    include_str!("assets/adapters/canvas_board_tail.mjs"),
+);

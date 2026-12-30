@@ -125,6 +125,7 @@ pub struct HostSession {
     pub(crate) strict: bool,
     pub(crate) relay_enabled: bool,
     pub(crate) actor_names: Vec<String>,
+    pub(crate) editors: crate::host_wire::views::editor::Editors,
 }
 
 impl HostSession {
@@ -150,6 +151,7 @@ impl HostSession {
             strict: false,
             relay_enabled: false,
             actor_names: Vec::new(),
+            editors: Default::default(),
         })
     }
 

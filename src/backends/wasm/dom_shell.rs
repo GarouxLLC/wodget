@@ -358,6 +358,7 @@ struct LazyAdapterSpec {
     feature: &'static str,
     path: &'static str,
     raw_source: &'static str,
+    staged_source: &'static str,
     enabled: fn(DomShellFeatures) -> bool,
 }
 
@@ -367,6 +368,7 @@ const LAZY_ADAPTER_SPECS: &[LazyAdapterSpec] = &[
         feature: "has_document_editor",
         path: "adapters/documents.mjs",
         raw_source: documents::ADAPTER_MODULE_JS,
+        staged_source: documents::STAGED_ADAPTER_MODULE_JS,
         enabled: |f| f.has_document_editor,
     },
     LazyAdapterSpec {
@@ -374,6 +376,7 @@ const LAZY_ADAPTER_SPECS: &[LazyAdapterSpec] = &[
         feature: "has_canvas",
         path: "adapters/canvas.mjs",
         raw_source: canvas::ADAPTER_MODULE_JS,
+        staged_source: canvas::STAGED_ADAPTER_MODULE_JS,
         enabled: |f| f.has_canvas,
     },
     LazyAdapterSpec {
@@ -381,6 +384,7 @@ const LAZY_ADAPTER_SPECS: &[LazyAdapterSpec] = &[
         feature: "has_canvas_board",
         path: "adapters/canvas-board.mjs",
         raw_source: canvas_board::ADAPTER_MODULE_JS,
+        staged_source: canvas_board::STAGED_ADAPTER_MODULE_JS,
         enabled: |f| f.has_canvas_board,
     },
     LazyAdapterSpec {
@@ -388,6 +392,7 @@ const LAZY_ADAPTER_SPECS: &[LazyAdapterSpec] = &[
         feature: "has_force_graph",
         path: "adapters/force-graph.mjs",
         raw_source: force_graph::ADAPTER_MODULE_JS,
+        staged_source: force_graph::STAGED_ADAPTER_MODULE_JS,
         enabled: |f| f.has_force_graph,
     },
     LazyAdapterSpec {
@@ -395,6 +400,7 @@ const LAZY_ADAPTER_SPECS: &[LazyAdapterSpec] = &[
         feature: "has_tile_map",
         path: "adapters/tile-map.mjs",
         raw_source: tile_map::ADAPTER_MODULE_JS,
+        staged_source: tile_map::STAGED_ADAPTER_MODULE_JS,
         enabled: |f| f.has_tile_map,
     },
     LazyAdapterSpec {
@@ -402,6 +408,7 @@ const LAZY_ADAPTER_SPECS: &[LazyAdapterSpec] = &[
         feature: "has_drag",
         path: "adapters/drag.mjs",
         raw_source: drag::ADAPTER_MODULE_JS,
+        staged_source: drag::STAGED_ADAPTER_MODULE_JS,
         enabled: |f| f.has_drag,
     },
 ];
@@ -432,11 +439,29 @@ pub fn emit_adapter_module_by_key(key: &str, minify: bool) -> Option<String> {
 /// Emits standalone lazy ES adapter modules for ONLY the rich host-view / drag
 /// features declared in `features`. Returns an empty vector when none are used.
 pub fn emit_adapter_modules(features: DomShellFeatures, minify: bool) -> Vec<EmittedAdapterModule> {
+    adapter_modules(features, minify, false)
+}
+
+pub(super) fn adapter_modules(
+    features: DomShellFeatures,
+    minify: bool,
+    staged: bool,
+) -> Vec<EmittedAdapterModule> {
     let mut out = Vec::new();
     for spec in LAZY_ADAPTER_SPECS {
-        if (spec.enabled)(features)
-            && let Some(source) = emit_adapter_module_by_key(spec.key, minify)
-        {
+        if (spec.enabled)(features) {
+            let source = if staged {
+                #[cfg(feature = "minify-js")]
+                if minify {
+                    minify_js(spec.staged_source, true)
+                } else {
+                    spec.staged_source.to_owned()
+                }
+                #[cfg(not(feature = "minify-js"))]
+                spec.staged_source.to_owned()
+            } else {
+                emit_adapter_module_by_key(spec.key, minify).expect("known adapter")
+            };
             out.push(EmittedAdapterModule {
                 key: spec.key,
                 feature: spec.feature,
@@ -839,7 +864,11 @@ fn emit_isolated_variant(features: DomShellFeatures, staged: bool) -> String {
 
     // 4. Host views (`OP_SYNC_HOST` — rich views load lazily from manifest.runtime.adapters)
     out.push_str(if lazy {
-        core::MOUNT_LAZY
+        if staged {
+            core::staged_lazy()
+        } else {
+            core::MOUNT_LAZY
+        }
     } else {
         core::NO_LAZY
     });

@@ -6,4 +6,17 @@
 //! wheel zoom, drag pan, hover crosshair & tooltip, smart label collision
 //! avoidance, and keyboard selection.
 
-pub(super) const ADAPTER_MODULE_JS: &str = include_str!("assets/adapters/canvas.mjs");
+pub(super) const ADAPTER_MODULE_JS: &str = concat!(
+    include_str!("assets/adapters/canvas.mjs"),
+    include_str!("assets/adapters/canvas_choose_immediate.mjs"),
+    include_str!("assets/adapters/canvas_scene_before.mjs"),
+    include_str!("assets/adapters/canvas_scene_immediate.mjs"),
+    include_str!("assets/adapters/canvas_tail.mjs"),
+);
+pub(super) const STAGED_ADAPTER_MODULE_JS: &str = concat!(
+    include_str!("assets/adapters/canvas.mjs"),
+    include_str!("assets/adapters/canvas_choose_staged.mjs"),
+    include_str!("assets/adapters/canvas_scene_before.mjs"),
+    include_str!("assets/adapters/canvas_scene_staged.mjs"),
+    include_str!("assets/adapters/canvas_tail.mjs"),
+);

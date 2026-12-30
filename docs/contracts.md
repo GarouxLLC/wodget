@@ -376,6 +376,16 @@ admission, including denying `print_page`):
   The staged pair omits the separate unnamed table call and unused
   hydration-state reader. A common browser traversal reports the actual
   subtree for early swaps, held swaps and final adoption.
+  Staged lazy modules and their own digests are selected together with
+  the staged shell. `VIEW` accepts observed scenes, actions and editor
+  samples. Rust checks IDs and action targets, chooses tile addresses,
+  checks final drop ownership and computes document changes. Each open
+  editor receives a monotone handle scoped to this session. Its history
+  has a 64-entry cap per stack and a combined 256 KiB logical budget.
+  UTF-16 offsets count atomic inline runs as one. The host supplies the
+  current document, clipboard, focus, selection and hit tests, renders the
+  reply, and closes the handle on disposal. Session disposal drops all
+  editor histories. The web and immediate emitters keep their own model.
   Before binding, `NETWORK_PLAN` compiles observed operation, capability
   kind and route declarations into driver, limit and evaluator records.
   It returns required header names and body-hash flags for collection.

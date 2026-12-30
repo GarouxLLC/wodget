@@ -47,6 +47,7 @@ pub(super) fn codec() -> String {
         INDEX_REPLAY = INDEX_REPLAY,
         READ_REPLAY = READ_REPLAY,
         CONTROL = CONTROL,
+        VIEW = VIEW,
         NETWORK_PLAN = NETWORK_PLAN,
         PROVIDER_RESULT = PROVIDER_RESULT,
         PROVIDER_FAILURE = PROVIDER_FAILURE,

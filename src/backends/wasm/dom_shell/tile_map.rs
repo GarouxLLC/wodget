@@ -9,4 +9,32 @@
 //! on-canvas `+`/`-` controls, curved Bezier arcs, collision-aware label
 //! placement, and bottom-right attribution pill.
 
-pub(super) const ADAPTER_MODULE_JS: &str = include_str!("assets/adapters/tile_map.mjs");
+pub(super) const ADAPTER_MODULE_JS: &str = concat!(
+    include_str!("assets/adapters/tile_map.mjs"),
+    include_str!("assets/adapters/tile_map_settings_immediate.mjs"),
+    include_str!("assets/adapters/tile_map_source_before.mjs"),
+    include_str!("assets/adapters/tile_map_source_immediate.mjs"),
+    include_str!("assets/adapters/tile_map_key_before.mjs"),
+    include_str!("assets/adapters/tile_map_key_immediate.mjs"),
+    include_str!("assets/adapters/tile_map_load_before.mjs"),
+    include_str!("assets/adapters/tile_map_load_immediate.mjs"),
+    include_str!("assets/adapters/tile_map_event_before.mjs"),
+    include_str!("assets/adapters/tile_map_event_immediate.mjs"),
+    include_str!("assets/adapters/tile_map_update_before.mjs"),
+    include_str!("assets/adapters/tile_map_update_immediate.mjs"),
+    include_str!("assets/adapters/tile_map_tail.mjs"),
+);
+pub(super) const STAGED_ADAPTER_MODULE_JS: &str = concat!(
+    include_str!("assets/adapters/tile_map.mjs"),
+    include_str!("assets/adapters/tile_map_settings_staged.mjs"),
+    include_str!("assets/adapters/tile_map_source_before.mjs"),
+    include_str!("assets/adapters/tile_map_key_before.mjs"),
+    include_str!("assets/adapters/tile_map_key_staged.mjs"),
+    include_str!("assets/adapters/tile_map_load_before.mjs"),
+    include_str!("assets/adapters/tile_map_load_staged.mjs"),
+    include_str!("assets/adapters/tile_map_event_before.mjs"),
+    include_str!("assets/adapters/tile_map_event_staged.mjs"),
+    include_str!("assets/adapters/tile_map_update_before.mjs"),
+    include_str!("assets/adapters/tile_map_update_staged.mjs"),
+    include_str!("assets/adapters/tile_map_tail.mjs"),
+);

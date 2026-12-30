@@ -211,7 +211,40 @@ pub(super) const NAMED_SLOTS: &str = include_str!("assets/staged/named_slots.mjs
 
 pub(super) const LAZY_GLOBALS: &str = include_str!("assets/core/lazy_globals.mjs");
 
-pub(super) const MOUNT_LAZY: &str = include_str!("assets/core/mount_lazy.mjs");
+pub(super) const MOUNT_LAZY: &str = concat!(
+    include_str!("assets/core/mount_lazy.mjs"),
+    include_str!("assets/core/mount_lazy_keys_immediate.mjs"),
+    include_str!("assets/core/mount_lazy_drag_before.mjs"),
+    include_str!("assets/core/mount_lazy_drag_immediate.mjs"),
+    include_str!("assets/core/mount_lazy_view_before.mjs"),
+    include_str!("assets/core/mount_lazy_view_immediate.mjs"),
+    include_str!("assets/core/mount_lazy_tail.mjs"),
+);
+pub(super) const STAGED_MOUNT_LAZY: &str = concat!(
+    include_str!("assets/core/mount_lazy.mjs"),
+    include_str!("assets/core/mount_lazy_keys_staged.mjs"),
+    include_str!("assets/core/mount_lazy_drag_before.mjs"),
+    include_str!("assets/core/mount_lazy_drag_staged.mjs"),
+    include_str!("assets/core/mount_lazy_view_before.mjs"),
+    include_str!("assets/core/mount_lazy_view_staged.mjs"),
+    include_str!("assets/core/mount_lazy_tail.mjs"),
+);
+
+pub(super) fn staged_lazy() -> &'static str {
+    static LAZY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    LAZY.get_or_init(|| {
+        let keys: std::collections::BTreeMap<_, _> = super::LAZY_ADAPTER_SPECS
+            .iter()
+            .map(|s| (s.key, s.feature))
+            .collect();
+        let mut source = format!(
+            include_str!("assets/staged/lazy_features.mjs"),
+            features = serde_json::to_string(&keys).expect("static features")
+        );
+        source.push_str(STAGED_MOUNT_LAZY);
+        source
+    })
+}
 
 // No lazy loader, pending promises or drag session for a static mask.
 // A mismatched manifest fails during setup. A late undeclared request
