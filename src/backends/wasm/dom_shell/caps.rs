@@ -77,6 +77,8 @@ pub(super) fn staged_http() -> String {
         .collect();
     format!(
         include_str!("assets/staged/http.mjs"),
+        WIRE_TABLE = wodget_dom_vocab::host::WIRE_TABLE,
+        MAX_WIRE_RESPONSES = wodget_dom_vocab::host::MAX_WIRE_RESPONSES,
         CAP_PACKET = wodget_dom_vocab::host::CAP_PACKET,
         CAP_NEXT = wodget_dom_vocab::host::CAP_NEXT,
         CAP_EOF = wodget_dom_vocab::host::CAP_EOF,

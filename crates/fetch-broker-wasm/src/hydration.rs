@@ -577,12 +577,32 @@ impl HydrationGate {
     }
 }
 
+/// Scoped registration constructs matching policy vectors and never grants
+/// a target other than zero. Immediate registrations have independent slots.
+pub enum HostGrantIndex {
+    Scoped(BTreeMap<(u32, u32), usize>),
+    Dual(BTreeMap<(usize, usize, usize), (usize, usize)>),
+}
+
+impl HostGrantIndex {
+    pub fn slots(&self, actor: usize, kind: usize, target: usize) -> Option<(usize, usize)> {
+        match self {
+            Self::Scoped(index) if target == 0 => {
+                let key = (u32::try_from(actor).ok()?, u32::try_from(kind).ok()?);
+                index.get(&key).map(|&slot| (slot, slot))
+            }
+            Self::Scoped(_) => None,
+            Self::Dual(index) => index.get(&(actor, kind, target)).copied(),
+        }
+    }
+}
+
 /// Borrowed view of the broker's immutable cached host-operation grant table for
 /// `REPLAY_KIND_HISTORY` and `REPLAY_KIND_SESSION` admission.
 pub struct HostOpReplayContext<'a> {
     pub actor_live: bool,
     pub policy: &'a HostOpPolicy,
-    pub grant_index: &'a BTreeMap<(usize, usize, usize), (usize, usize)>,
+    pub grant_index: &'a HostGrantIndex,
     pub op_meta: &'a BTreeMap<usize, (u8, String)>,
 }
 
@@ -833,8 +853,8 @@ pub(crate) fn admit_source(
                 return ERR_REPLAY_OP_MISMATCH;
             }
             // Verify per-actor dual-approved host-op grant through Verus-verified `admit_host_op`.
-            let Some(&(declared_slot, approved_slot)) =
-                ctx.grant_index.get(&(actor_usize, op_kind, target_id))
+            let Some((declared_slot, approved_slot)) =
+                ctx.grant_index.slots(actor_usize, op_kind, target_id)
             else {
                 return ERR_REPLAY_UNAUTHORIZED_GRANT;
             };

@@ -40,10 +40,25 @@ lists work that remains open or requires a specific host assumption.
 | [Early edit journal](assets/stream_swap/shared_prehydrate_journal_js.mjs) | Capture edits before WASM loads | Review edit reconciliation and the point at which held work becomes visible. |
 | [Trusted provider](assets/staged/trusted.mjs), [data check](assets/caps/check_data.mjs) and [response budgets](assets/caps/mount_response.mjs) | Invoke the provider, capture failures and enforce data-only snapshots | Rust [matches completions](../../../../crates/fetch-broker-wasm/src/host_transport/response.rs) and [classifies uncertain mutations](../../../../crates/fetch-broker-wasm/src/host_transport.rs). The [older provider driver](assets/caps/mount_js_caps.mjs) remains in the immediate and legacy profiles. |
 | [Staged credentials](assets/staged/credentials.mjs), [origin](assets/caps/credential_origin.mjs) and [wire format](assets/caps/credential_wire.mjs) | Acquire host data, inspect descriptors without reading accessors, mask values and build outbound headers after Issue | Rust [checks policy and injection](../../../../crates/fetch-broker-wasm/src/unified.rs). Preserve duplicate names for checking. Compare the [immediate driver](assets/caps/immediate_credentials.mjs) only on a separate mount. |
-| [Direct](assets/staged/direct.mjs), [confined WASM](assets/staged/confined.mjs) and [shared dispatch](assets/staged/one_shot.mjs) | Prepare credentials, materialize headers, call fetch, observe the actual receipt and release the deadline | Check Open, Issue and Return order. The [plain HTTP table](assets/staged/http.mjs) comes from [the Rust vocabulary](../../../../crates/wodget-dom-vocab/src/host.rs). Review wire status effects separately. Only Rust overrides failures for uncertain mutations. |
+| [Direct](assets/staged/direct.mjs), [confined WASM](assets/staged/confined.mjs) and [shared dispatch](assets/staged/one_shot.mjs) | Prepare credentials, materialize headers, call fetch, observe the actual receipt and release the deadline | Check Open, Issue and Return order. The [plain HTTP table](assets/staged/http.mjs) comes from [the Rust vocabulary](../../../../crates/wodget-dom-vocab/src/host.rs). For Wire v2 follow the [status and body observations](#following-one-wire-mutation). Only Rust overrides failures for uncertain mutations. |
 | [Physical reader](assets/staged/packets.mjs), [confined streams](assets/staged/confined_stream.mjs) and [direct NDJSON](assets/staged/direct.mjs) | Read packets, drive the synchronous capability ABI, cancel unread bytes and release the lock | Rust issues direct item credits and confined slice and item credits. It checks buffered packet lengths per dispatch and single-result decoder cardinality after browser EOF. Review [buffered](../../../../crates/wodget-ssr/tests/pre_stage6_browser/transport.mjs) and [live](../../../../crates/wodget-ssr/tests/pre_stage6_browser/transport_stream.mjs) cases separately. |
 | [Shared channel](assets/host/bridge.mjs), [hydration](assets/host/hydration.mjs) and [network](assets/host/network.mjs) | Encode request fields and copy checked replies | The compiler selects whole optional functions at assembly. The channel and its memory stay inside the shell. |
 | [Resource release](assets/staged/effects.mjs) and [relay delivery](assets/staged/relays.mjs) | Clear native handles and deliver bytes to the selected instance | Check cancellation during a batch, stale revisions and exact recipient order against the Rust trace. |
+
+## Following one Wire mutation
+
+The [compiler](../../../providers/wire.rs) and
+[broker](../../../../crates/fetch-broker-wasm/src/host_transport/response.rs)
+use the [same status vocabulary](../../../../crates/wodget-dom-vocab/src/host.rs).
+The [route writer](assets/staged/network.mjs) encodes rows in manifest
+order at Bind. The [direct driver](assets/staged/direct.mjs) submits the
+status before reading a body. A matched refusal resolves uncertainty
+even if the body later fails. The [reader](assets/staged/packets.mjs)
+charges packets to attempt one. After strict UTF-8 decoding the driver
+reports the trimmed-empty flag. Check that the broker returns a one-based
+row only once and that the driver preserves the original JSON bytes
+through the tagged actor call. The actor checks the exact numeric value.
+Compare the [paired receipt cases](../../../../crates/wodget-ssr/tests/pre_stage6_browser/wire_receipts.mjs).
 
 ## Following one confined result
 

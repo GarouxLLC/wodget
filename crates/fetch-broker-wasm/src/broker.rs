@@ -16,7 +16,8 @@ use fetch_boundary_checked::{
 use crate::{
     dom_broker::{self, DomBrokerState},
     hydration::{
-        self, GrantIdentityKey, HostOpReplayContext, HydrationGate, ReplayAdmissionContext,
+        self, GrantIdentityKey, HostGrantIndex, HostOpReplayContext, HydrationGate,
+        ReplayAdmissionContext,
     },
     transport, unified,
     wire::{self, ERR_BAD_INPUT_LEN, ERR_LIMIT_EXCEEDED, ERR_UNINITIALIZED, MAX_INPUT_BYTES},
@@ -40,7 +41,6 @@ pub(crate) struct RelaySession {
 }
 
 pub(crate) type HostOps = BTreeMap<usize, (u8, String)>;
-type HostGrantIndex = BTreeMap<(usize, usize, usize), (usize, usize)>;
 
 struct HostOpSession {
     actor_count: usize,
@@ -61,7 +61,7 @@ impl HostOpSession {
                 .entry((g.actor_id, g.op_kind, g.target_id))
                 .or_insert(slot);
         }
-        let mut grant_index = HostGrantIndex::new();
+        let mut grant_index = BTreeMap::new();
         for (approved_slot, g) in input.approved.iter().enumerate() {
             let key = (g.actor_id, g.op_kind, g.target_id);
             if let Some(&declared_slot) = declared_slots.get(&key) {
@@ -70,15 +70,21 @@ impl HostOpSession {
                     .or_insert((declared_slot, approved_slot));
             }
         }
-        Self::indexed(input, grant_index)
+        Self::indexed(input, HostGrantIndex::Dual(grant_index))
     }
 
     fn from_scoped(input: unified::ScopedHostOperations) -> Option<Self> {
         // The checked admission kernel takes two vectors. Every scoped
         // grant occupies the same slot on both sides by construction.
-        let mut index = HostGrantIndex::new();
+        let mut index = BTreeMap::new();
         for (slot, g) in input.grants.iter().enumerate() {
-            index.insert((g.actor_id, g.op_kind, g.target_id), (slot, slot));
+            let key = (
+                u32::try_from(g.actor_id).ok()?,
+                u32::try_from(g.op_kind).ok()?,
+            );
+            if g.target_id != 0 || index.insert(key, slot).is_some() {
+                return None;
+            }
         }
         Self::indexed(
             unified::InitHostGrantsInput {
@@ -87,7 +93,7 @@ impl HostOpSession {
                 approved: input.grants,
                 op_meta: input.op_meta,
             },
-            index,
+            HostGrantIndex::Scoped(index),
         )
     }
 
@@ -147,8 +153,8 @@ impl HostOpSession {
         if !actor_live {
             return false;
         }
-        let Some(&(declared_slot, approved_slot)) =
-            self.grant_index.get(&(actor_idx, op_kind, target_id))
+        let Some((declared_slot, approved_slot)) =
+            self.grant_index.slots(actor_idx, op_kind, target_id)
         else {
             return false;
         };

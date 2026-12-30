@@ -84,10 +84,10 @@
     if(mode.startsWith('wire-')){
       for(const route of config.routes)if(route.kind==='mutation'){
         route.transport='wire';
-        route.wire_plan={schema_version:2,body:{},responses:[{
-          status:mode==='wire-missing'?201:200,body:'empty',variant:'saved',
-          effect:mode==='wire-negative-invalid'?'not_applied':'applied',
-        }]};
+        route.wire_plan={schema_version:2,body:{},responses:[
+          {status:mode==='wire-missing'?201:200,body:'empty',variant:'saved',effect:'applied'},
+          {status:409,body:'empty',variant:'refused',effect:'not_applied'},
+        ]};
       }
     }
     if(mode.endsWith('-budget')){
@@ -215,7 +215,7 @@
           return new Response(stream,{headers:{'x-test':'local'}});
         }
         if(mode.endsWith('lost'))throw Error('synthetic transport error');
-        if(mode.endsWith('-invalid'))return new Response('{');
+        if(mode.endsWith('-invalid'))return new Response('{',{status:mode==='wire-negative-invalid'?409:200});
         if(mode.endsWith('headers-refused'))return new Response(null,{status:403,headers:{'X-Local':'too large'}});
         if(['cap-neutral-throw','cap-neutral-wrong-code','cap-neutral-thrown-code','cap-neutral-suppressed'].includes(mode))
           return new Response(null,{status:403});

@@ -280,6 +280,89 @@ fn cdp_staged_store_transactions() {
 }
 
 #[test]
+#[ignore = "paired local Chromium wire mutation replies"]
+fn cdp_staged_wire_receipts() {
+    let policy = WodgetPolicy::from_json(
+        r#"{
+      "schema_version":3,"data":{},"capabilities":{},
+      "scalars":{"Sequence":{"kind":"integer","bits":64,"signed":true}},
+      "records":{"Edit":{"v":"number"},"Change":{"body":{"patch":{"record":"Edit"}}},
+                 "Accepted":{"seq":{"record":"Sequence"}}},
+      "unions":{"Receipt":{"Saved":{"record":"Accepted"},"Refused":null}},
+      "providers":{"save_api":{"transport":"wire","path":"/api/edits","configuration":{
+        "schema_version":2,"operation_id":"local.save","method":"PATCH","parameters":[],
+        "body":{"field":"body","nonempty":true},"request_bytes":512,"response_bytes":512,
+        "responses":[{"status":409,"variant":"Refused","body":"empty","effect":"not_applied"},
+                     {"status":200,"variant":"Saved","body":"json","effect":"applied"}]}}},
+      "operations":{"save_edit":{"kind":"mutation","input":{"record":"Change"},
+                      "output":{"record":"Receipt"},"binding":"save_api"}},
+      "actors":{"main":{"reads":[],"uses":["save_edit"]}}
+    }"#,
+    )
+    .unwrap();
+    for minify_js in [false, true] {
+        let b = compile_wasm(
+            r#"app "Receipts" {
+          layout main;
+          type Sequence = integer { bits: 64; signed: true; };
+          record Edit { v: number; }
+          record Change { body: patch<Edit>; }
+          record Accepted { seq: Sequence; }
+          union Receipt { Saved(Accepted); Refused; }
+          capability save_edit mutation(Change) -> Receipt;
+          actor main {
+            uses save_edit;
+            state result: text = "idle";
+            action save() {
+              await settled r = save_edit(Change { body: patch Edit { v: 1 } });
+              match (r) {
+                Returned(receipt) => {
+                  match (receipt) {
+                    Saved(item) => { set result = text(item.seq); }
+                    Refused => { set result = "refused"; }
+                  }
+                }
+                Failed(_) => { set result = "failed"; }
+                Unknown(_) => { set result = "unknown"; }
+                Cancelled => { set result = "cancelled"; }
+              }
+            }
+            view { <button on:click={save()}>{result}</button> }
+          }
+        }"#,
+            &policy,
+            Profile::Legacy,
+            &WasmEmitOptions {
+                per_actor_isolation: true,
+                enable_ssr: false,
+                minify_js,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let (_server, mut browser, _) = paired_shells(b, minify_js);
+        let observations = browser
+            .cdp
+            .eval_promise(include_str!("wire_receipts.mjs"))
+            .unwrap();
+        println!("wire receipts minified={minify_js} {observations}");
+        for profile in 0..2 {
+            assert_eq!(
+                observations[profile],
+                json!([
+                    "9007199254740993",
+                    "refused",
+                    "failed",
+                    "unknown",
+                    "unknown",
+                    "failed"
+                ])
+            );
+        }
+    }
+}
+
+#[test]
 #[ignore = "real Chromium and synthetic provider replies"]
 fn cdp_staged_transport() {
     let mut policy: serde_json::Value = serde_json::from_str(TWO_ACTOR_SSR_POLICY).unwrap();

@@ -351,7 +351,11 @@ admission, including denying `print_page`):
   broker assigns canonical operation IDs, checks each scoped grant and
   derives replay eligibility. Duplicate grants, unknown names or adapters,
   mismatched actor counts and a second installation fail closed. The same
-  cached admission check governs live operations. The effective manifest's
+  cached admission check governs live operations. The scoped index
+  maps (actor, operation) to one position in both identically ordered
+  vectors. It denies every nonzero target for live calls and replay.
+  Immediate grants retain separate positions and explicit targets.
+  The effective manifest's
   authority, accurate encoding and faithful adapter dispatch remain host
   premises. This C1 check cannot authenticate a substituted manifest.
   The staged loader takes its common and isolated broker functions from
@@ -541,7 +545,15 @@ admission, including denying `print_page`):
   plain HTTP, the compiler emits the refusal codes from the same Rust
   function that supplies fallback codes for neutral evaluation. The
   browser reports the actual status and applies that table for plain
-  responses. Wire routes retain their declared status effects. A direct
+  responses. For direct Wire v2 mutations the compiler and staged broker
+  share the allowed status effects. The broker validates the registered
+  rows, selects the unique status before reading the body, and settles
+  a declared refusal at that point. Only a matching attempt at body
+  completion can receive a variant selector. A malformed positive
+  result or an unlisted status leaves the mutation unresolved. The
+  browser supplies the actual status, strict UTF-8 and trimming facts,
+  preserves raw JSON and faithfully maps the selector to the pinned
+  variant name. The actor checks the typed payload. A direct
   neutral response with a typed `not_applied` verdict settles the attempt
   even if the ensuing value fails to decode. A confined capability
   supplies its completion with the HTTP evidence. A mismatch there

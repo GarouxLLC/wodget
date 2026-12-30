@@ -83,7 +83,7 @@ impl Transport {
         {
             return false;
         }
-        if self.receipt != Receipt::Plain {
+        if !matches!(self.receipt, Receipt::Plain | Receipt::WireStatus) {
             self.receipt = Receipt::Waiting;
         }
         self.attempts += 1;
@@ -278,6 +278,9 @@ impl Attempts {
         data: &[u8],
         out: &mut Vec<u8>,
     ) -> bool {
+        if net.receipt == Receipt::WireStatus {
+            return false;
+        }
         let ([serial, allowance, len], []) = data.as_chunks::<4>() else {
             return false;
         };

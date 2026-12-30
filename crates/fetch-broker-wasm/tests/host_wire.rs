@@ -1519,6 +1519,69 @@ fn buffered_budget_failure_stops_the_attempt_without_acknowledging_a_mutation() 
 }
 
 #[test]
+fn direct_wire_matches_headers_once_and_publishes_only_after_body_admission() {
+    // Two independent Wire v2 rows. 200 => Applied(JSON), 409 => Refused(empty).
+    let table = [3, 2, 0, 0, 0, 200, 0, 0, 0, 1, 1, 153, 1, 0, 0, 0, 0];
+    let status =
+        |seq, code: u32| operation(11, seq, &[1u32.to_le_bytes(), code.to_le_bytes()].concat());
+    for (code, empty, expected) in [(200, 0, [1, 1]), (409, 1, [2, 0])] {
+        let mut b = session_with_table(0, 1, &table);
+        assert_eq!(b.host_step_bytes(&status(1, code)), ERR_PROTOCOL);
+        assert_eq!(b.host_step_bytes(&operation(7, 1, &[])), 1);
+        assert_eq!(b.host_step_bytes(&buffered(2, 1, 64, 1)), ERR_PROTOCOL);
+        assert_eq!(
+            b.host_step_bytes(&operation(8, 2, &1u32.to_le_bytes())),
+            ERR_PROTOCOL
+        );
+        assert_eq!(b.host_step_bytes(&completion(2, 1, 1, "")), ERR_PROTOCOL);
+        assert_eq!(b.host_step_bytes(&status(2, code)), 1);
+        assert_eq!(b.output(), envelope(104, &[1]));
+        assert_eq!(b.host_step_bytes(&status(3, code)), ERR_PROTOCOL);
+        assert_eq!(b.host_step_bytes(&operation(3, 3, &[])), ERR_PROTOCOL);
+        assert_eq!(b.host_step_bytes(&buffered(3, 1, 64, 2)), 1);
+        for invalid in [
+            completion(4, 2, empty, ""),
+            completion(4, 1, 2, ""),
+            completion(4, 1, empty, "x"),
+        ] {
+            assert_eq!(b.host_step_bytes(&invalid), ERR_PROTOCOL);
+        }
+        assert_eq!(b.host_step_bytes(&completion(4, 1, empty, "")), 1);
+        assert_eq!(b.output(), envelope(104, &expected));
+        assert_eq!(b.host_step_bytes(&buffered(5, 1, 64, 1)), ERR_PROTOCOL);
+        assert_eq!(
+            b.host_step_bytes(&completion(5, 1, empty, "")),
+            ERR_PROTOCOL
+        );
+        assert_eq!(b.host_step_bytes(&operation(3, 5, &[])), 1);
+        assert_eq!(b.host_step_bytes(&operation(3, 6, &[])), 1);
+        assert_eq!(b.output(), envelope(106, &[]));
+    }
+}
+
+#[test]
+fn wire_unmatched_or_applied_remain_ambiguous_but_a_registered_refusal_survives_bad_body() {
+    let table = [3, 2, 0, 0, 0, 200, 0, 0, 0, 1, 0, 153, 1, 0, 0, 0, 0];
+    for (code, matched, unknown) in [(200u32, true, 1), (409, true, 0), (403, false, 1)] {
+        let mut b = session_with_table(0, 1, &table);
+        assert_eq!(b.host_step_bytes(&operation(7, 1, &[])), 1);
+        let data = [1u32.to_le_bytes(), code.to_le_bytes()].concat();
+        assert_eq!(b.host_step_bytes(&operation(11, 2, &data)), 1);
+        assert_eq!(b.output(), envelope(104, &[u8::from(matched)]));
+        let seq = if matched {
+            assert_eq!(b.host_step_bytes(&completion(3, 1, 0, "")), 1);
+            assert_eq!(b.output(), envelope(104, &[0]));
+            4
+        } else {
+            3
+        };
+        assert_eq!(b.host_step_bytes(&operation(3, seq, &[])), ERR_PROTOCOL);
+        assert_eq!(b.host_step_bytes(&operation(4, seq, &[])), 1);
+        assert_eq!(b.output().last(), Some(&unknown));
+    }
+}
+
+#[test]
 fn dispatched_mutation_accepts_exactly_one_neutral_receipt() {
     let mut b = network_session(0);
     assert_eq!(b.host_step_bytes(&receipt(1, 1, 403, None)), ERR_PROTOCOL);

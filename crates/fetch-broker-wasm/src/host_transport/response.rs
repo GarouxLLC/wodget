@@ -8,7 +8,48 @@ use actor_broker_checked::neutral_response::{
 };
 use wodget_dom_vocab::host::*;
 
-pub(crate) type Tables = Table<u32, RuleTable>;
+pub(crate) type Tables = Table<u32, Evaluator>;
+
+pub(crate) enum Evaluator {
+    Neutral(RuleTable),
+    Wire(Vec<WireRule>),
+}
+
+pub(crate) struct WireRule {
+    status: u16,
+    applied: bool,
+    json: bool,
+}
+
+impl Evaluator {
+    pub fn decode(bytes: &[u8]) -> Result<Self, i32> {
+        let Some((&WIRE_TABLE, rest)) = bytes.split_first() else {
+            return RuleTable::decode(bytes).map(Self::Neutral);
+        };
+        let mut r = crate::dom_broker::RawDecoder::new(rest);
+        let count = r.read_count(MAX_WIRE_RESPONSES)?;
+        let mut rules = Vec::<WireRule>::with_capacity(count);
+        for _ in 0..count {
+            let status = u16::try_from(r.read_u32()?).map_err(|_| ERR_PROTOCOL)?;
+            let applied = r.read_bool()?;
+            let json = r.read_bool()?;
+            if wire_applied(status) != Some(applied) || rules.iter().any(|row| row.status == status)
+            {
+                return Err(ERR_PROTOCOL);
+            }
+            rules.push(WireRule {
+                status,
+                applied,
+                json,
+            });
+        }
+        r.finish()?;
+        if !rules.iter().any(|row| row.applied) {
+            return Err(ERR_PROTOCOL);
+        }
+        Ok(Self::Wire(rules))
+    }
+}
 
 pub(crate) enum Observation<'a> {
     StreamStart(&'a [u8]),
@@ -19,6 +60,7 @@ pub(crate) enum Observation<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Receipt {
     Plain,
+    WireStatus,
     Waiting,
     Streaming,
     Match { attempt: u32, index: u32 },
@@ -40,6 +82,57 @@ impl Transport {
 }
 
 impl Attempts {
+    // Wire v2 decides the mutation effect at headers. Keep this attempt's
+    // byte counters alive until strict UTF-8 decoding and the EOF observation.
+    pub(crate) fn wire_response(
+        &mut self,
+        id: u32,
+        net: &mut Transport,
+        attempt: u32,
+        rules: &[WireRule],
+        seen: Observation<'_>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), i32> {
+        let key = (id, attempt);
+        if attempt != 1 || !self.0.contains_key(&key) {
+            return Err(ERR_PROTOCOL);
+        }
+        match (net.receipt, seen) {
+            (Receipt::WireStatus, Observation::Response(bytes)) => {
+                let status = u32::from_le_bytes(bytes.try_into().map_err(|_| ERR_PROTOCOL)?);
+                let Some(index) = rules.iter().position(|r| u32::from(r.status) == status) else {
+                    self.0.remove(&key);
+                    net.receipt = Receipt::Failed;
+                    out.push(0);
+                    return Ok(());
+                };
+                if !rules[index].applied && !net.refused() {
+                    return Err(ERR_PROTOCOL);
+                }
+                net.receipt = Receipt::Match {
+                    attempt,
+                    index: index as u32,
+                };
+                out.push(1);
+            }
+            (Receipt::Match { index, .. }, Observation::Completion(empty @ 0..=1, [])) => {
+                self.0.remove(&key);
+                let rule = rules.get(index as usize).ok_or(ERR_PROTOCOL)?;
+                if !rule.json && empty == 0 {
+                    net.receipt = Receipt::Failed;
+                    out.push(0);
+                } else {
+                    net.receipt = Receipt::Value;
+                    // One-based variant selector. Only JSON carries the original lexemes.
+                    out.push((index + 1) as u8);
+                    out.push(u8::from(rule.json));
+                }
+            }
+            _ => return Err(ERR_PROTOCOL),
+        }
+        Ok(())
+    }
+
     pub(crate) fn respond(
         &mut self,
         id: u32,
@@ -197,4 +290,50 @@ fn decide<'a>(
         }
     };
     Ok(decision)
+}
+
+#[cfg(test)]
+mod wire_registration {
+    use super::*;
+
+    fn table(rows: &[(u32, u8, u8)]) -> Vec<u8> {
+        let mut bytes = vec![3];
+        bytes.extend((rows.len() as u32).to_le_bytes());
+        for &(status, applied, json) in rows {
+            bytes.extend(status.to_le_bytes());
+            bytes.extend([applied, json]);
+        }
+        bytes
+    }
+
+    #[test]
+    fn wire_tables_are_closed_and_nonempty_even_with_raised_compiler_limits() {
+        let mut rows: Vec<_> = (200..=299).map(|n| (n, 1, 1)).collect();
+        for code in [400, 401, 403, 404, 409, 412, 413, 415, 422, 429] {
+            rows.push((code, 0, 0));
+        }
+        assert_eq!(rows.len(), MAX_WIRE_RESPONSES);
+        let bytes = table(&rows);
+        assert!(matches!(Evaluator::decode(&bytes),Ok(Evaluator::Wire(rules)) if rules.len()==110));
+        for n in 0..bytes.len() {
+            assert!(Evaluator::decode(&bytes[..n]).is_err());
+        }
+        let mut trailing = bytes;
+        trailing.push(0);
+        assert!(Evaluator::decode(&trailing).is_err());
+        assert!(Evaluator::decode(&table(&[])).is_err());
+        assert!(Evaluator::decode(&table(&[(409, 0, 0)])).is_err());
+        for bad in [
+            (200, 1, 0),
+            (201, 0, 1),
+            (409, 1, 0),
+            (405, 0, 0),
+            (500, 0, 1),
+            (65536 + 201, 1, 1),
+            (201, 2, 0),
+            (201, 1, 2),
+        ] {
+            assert!(Evaluator::decode(&table(&[(200, 1, 1), bad])).is_err());
+        }
+    }
 }

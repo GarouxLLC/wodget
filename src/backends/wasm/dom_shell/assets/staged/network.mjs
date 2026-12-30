@@ -2,9 +2,21 @@
   const ruleHeaders=new Map();
   const completionTags=['ok','failed','end'];
   const verdicts=['applied','not_applied','indeterminate'];
-  function registerEvaluators(w){
+  function registerEvaluators(w,wire){
     const declared=routes.filter(hasNeutralEvaluator);
-    w.u32(declared.length);
+    w.u32(declared.length+wire.size);
+    for(const route of wire){
+      const rows=route.wire_plan.responses;
+      guard(Array.isArray(rows) && rows.length<=MAX_WIRE_RESPONSES);
+      const table=new BW();
+      table.u8(WIRE_TABLE);table.u32(rows.length);
+      for(const {status,body,effect} of rows){
+        guard(Number.isInteger(status) && status>=0 && status<=65535);
+        guard((body==='empty' || body==='json') && (effect==='applied' || effect==='not_applied'));
+        table.u32(status);table.u8(effect==='applied');table.u8(body==='json');
+      }
+      w.u32(route.slot);w.bytes(table.out());
+    }
     for(const route of declared){
       const table=new BW(256),headers=new Map();
       const kind=['query','mutation','stream'].indexOf(route.kind);
@@ -108,8 +120,7 @@
   }
 
   function routeTable(){
-    const w=new BW(256);
-    registerEvaluators(w);
+    const w=new BW(256),wire=new Set();
     const entries=Object.entries(config.op_to_slot||{});
     w.u32(entries.length);
     for(const [op,slot] of entries){
@@ -126,6 +137,7 @@
       const kind=['query','mutation','stream'].indexOf(route.kind);
       if(driver<0)driver=DRIVER_DENIED;
       guard(kind>=0);
+      if(driver===0 && route.wire_plan?.schema_version===2)wire.add(route);
       w.str(op);w.u32(slot);w.u8(kind);w.u8(driver);
       const limit=route.stream_limits||{};
       const max=getRouteResponseLimit(route);
@@ -135,7 +147,9 @@
         w.u32(n??0);
       }
     }
-    return w.out();
+    const tables=new BW();
+    registerEvaluators(tables,wire);
+    return concatByteChunks([tables.out(),w.out()],tables.n+w.n);
   }
 
   function checkReader(stop){

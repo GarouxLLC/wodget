@@ -3,7 +3,7 @@
 use crate::host_session::Binding;
 use crate::host_transport::{
     Route, Transport,
-    response::{Observation, Receipt, Tables},
+    response::{Evaluator, Observation, Receipt, Tables},
 };
 use crate::wire::ERR_LIMIT_EXCEEDED;
 use std::collections::BTreeMap;
@@ -84,10 +84,15 @@ impl Effects {
         for (name, route) in crate::host_transport::read_routes(bytes)? {
             let mut net = Transport::new(route);
             if let Some(table) = tables.get(&route.slot) {
-                if crate::unified::op_kind_tag(table.kind) != route.kind {
-                    return Err(crate::host_wire::ERR_PROTOCOL);
-                }
-                net.receipt = Receipt::Waiting;
+                net.receipt = match table {
+                    Evaluator::Neutral(t) if crate::unified::op_kind_tag(t.kind) == route.kind => {
+                        Receipt::Waiting
+                    }
+                    Evaluator::Wire(_) if route.kind == 1 && route.driver == 0 => {
+                        Receipt::WireStatus
+                    }
+                    _ => return Err(crate::host_wire::ERR_PROTOCOL),
+                };
             }
             if self.operations.insert(name, Kind::Network(net)).is_some() {
                 return Err(crate::host_wire::ERR_PROTOCOL);
@@ -114,8 +119,13 @@ impl Effects {
             .tables
             .get(&net.route.slot)
             .ok_or(crate::host_wire::ERR_PROTOCOL)?;
-        self.attempts
-            .respond(id, net, attempt, table, observation, out)
+        match table {
+            Evaluator::Neutral(t) => self.attempts.respond(id, net, attempt, t, observation, out),
+            Evaluator::Wire(rules) => {
+                self.attempts
+                    .wire_response(id, net, attempt, rules, observation, out)
+            }
+        }
     }
     pub fn register(&mut self, ops: &BTreeMap<usize, (u8, String)>) -> bool {
         for (class, name) in ops.values() {

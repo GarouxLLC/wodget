@@ -367,7 +367,7 @@ impl Channel {
             for _ in 0..count {
                 let slot = net.u32()?;
                 let size = net.u32()? as usize;
-                let table = crate::unified::RuleTable::decode(net.take(size)?)?;
+                let table = crate::host_transport::response::Evaluator::decode(net.take(size)?)?;
                 if evaluators.insert(slot, table).is_some() {
                     return Err(ERR_PROTOCOL);
                 }

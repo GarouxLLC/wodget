@@ -240,8 +240,11 @@ Only one installation may succeed and it must precede binding.
 
 Rust maps `history_watch` and `session_info` to their respective replay
 classes. Every other supported adapter requires an explicit no-replay
-classification. The scoped grant index supplies both slots to the existing
-cached checker. This checks consistency within the supplied manifest.
+classification. The scoped grant index stores the actor and operation
+pair with one slot, available only for target zero. The two policy
+vectors have the same order. Both live admission and replay pass that
+slot twice to the existing cached checker. Immediate registration keeps
+the target and the independently located pair of slots. This checks consistency within the supplied manifest.
 The origin of the authority, fidelity of the snapshot and execution of
 the selected adapter are still premises. Exercise these boundaries with
 the native host wire cases and `cdp_staged_host_registration` in readable
@@ -528,6 +531,33 @@ classify that failure. A stale effect receives no delivery.
 | Neutral header limit exceeded before evaluation | Unknown completion, even for HTTP 403 |
 | Confined WASM failure with matching negative rule | Keep the approved failure |
 | Confined WASM failure contradicting the rule | Unknown completion |
+
+#### Wire v2 status and body observations
+
+For direct PATCH mutations, Bind registers a response table per route
+slot. The table starts with kind 3 and a u32 count. Every row has a u32
+status and two boolean bytes for applied and JSON. The broker rejects
+duplicates, unknown statuses, inconsistent effects, missing positive
+rows, non-mutations and trailing data. The closed set has 100 successes
+and ten possible refusals. The normal compiler limit is 64 responses.
+An explicit higher compiler limit can still use the entire status set.
+Injected capability drivers do not use this direct response table.
+
+| Observation for attempt 1 | Rust decision | Browser responsibility |
+| --- | --- | --- |
+| HOST_EVALUATE with u32 HTTP status | Select a registered row once. Clear uncertainty only for a declared refusal. Return a match byte | Stop on a miss before opening a reader |
+| BUFFER_PACKET after a match | Enforce the packet and cumulative limits against that attempt | Keep the original bytes and report packet sizes |
+| HOST_MATCH with a trimmed-empty flag and a zero-length payload | Consume the receipt once. Return zero for unexpected content, otherwise the one-based row and a JSON flag | After EOF and strict UTF-8 decoding, report whether trim leaves no text. Deliver original JSON or the null payload to the selected variant |
+
+A match at headers cannot authorize a value by itself. The actor still
+checks the admitted union payload. An invalid UTF-8 sequence skips
+HOST_MATCH and goes to the ordinary terminal failure path. The Wire
+table and neutral rules share the channel and keep separate decoders.
+The [paired fixture](../crates/wodget-ssr/tests/pre_stage6_browser/wire_receipts.mjs)
+checks the exact 64-bit value, refusals, empty bodies, unlisted statuses
+and invalid UTF-8 on both profiles.
+
+#### Reader observations
 
 The shared reader owns browser backpressure, cancellation, header
 measurement and the optional raw bytes needed for a digest. The direct

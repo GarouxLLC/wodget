@@ -98,6 +98,20 @@ pub const HOST_EVALUATE: u8 = 11;
 /// Match a later direct or trusted capability completion against that receipt.
 pub const HOST_MATCH: u8 = 19;
 pub const HOST_STREAM_START: u8 = 20;
+/// Neutral tables use their operation kind (0..=2). A Wire v2 table
+/// describes only a direct PATCH mutation, with status-only selection.
+pub const WIRE_TABLE: u8 = 3;
+/// All distinct language statuses, even with a raised compiler row limit.
+pub const MAX_WIRE_RESPONSES: usize = 100 + 10;
+
+/// Closed Wire v2 language. A generic HTTP refusal is insufficient.
+pub const fn wire_applied(status: u16) -> Option<bool> {
+    match status {
+        200..=299 => Some(true),
+        400 | 401 | 403 | 404 | 409 | 412 | 413 | 415 | 422 | 429 => Some(false),
+        _ => None,
+    }
+}
 pub const RESPONSE_VALUE: u8 = 0;
 pub const RESPONSE_FAILED: u8 = 1;
 pub const RESPONSE_END: u8 = 2;

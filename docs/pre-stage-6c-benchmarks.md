@@ -1,6 +1,6 @@
 # Pre-Stage 6C implementation evidence
 
-This C1 record tracks the [implementation specification](pre-stage-6c-dom-shell-spec.md). See the [current measurements](#paired-gates-after-decoder-admission) and [promotion ledger](#promotion-ledger) for the release decision. A native state transition, a compiled artifact and an observation in Chromium provide distinct evidence.
+This C1 record tracks the [implementation specification](pre-stage-6c-dom-shell-spec.md). See the [current measurements](#paired-gates-after-wire-receipts) and [promotion ledger](#promotion-ledger) for the release decision. A native state transition, a compiled artifact and an observation in Chromium provide distinct evidence.
 
 ## 6C.0 baseline
 
@@ -3346,6 +3346,122 @@ events is a first click, the pooled p95 samples the overlap of those
 distributions. The short-run gate remains important for newly loaded
 pages. The diagnostic series has no effect on that decision.
 
+## Direct Wire v2 receipts after `4b15128`
+
+The [status vocabulary](../crates/wodget-dom-vocab/src/host.rs) is shared
+by [compiler admission](../src/providers/wire.rs) and the
+[staged response evaluator](../crates/fetch-broker-wasm/src/host_transport/response.rs).
+The direct browser driver reports HTTP status before packet reads and
+trimmed emptiness after strict UTF-8 decoding. Rust decides whether
+the mutation was refused and which variant and body to deliver. Only
+the variant ordinal crosses back. The browser still supplies the
+correct pinned name and raw response text. This is C1 evidence only.
+
+The native broker passed 130 tests with one ignored. Independent
+registration bytes cover all 110 possible statuses, every truncated
+prefix, duplicate rows, conflicting effects and invalid flags. The
+channel tests cover wrong attempt, early or repeated header and body
+observations, blocked delivery and uncertainty after failure.
+A separate registered host index stores one slot per scoped actor
+and operation pair. Live and replay admission both require target
+zero. The Rust `HostOpReplayContext.grant_index` field now borrows
+`HostGrantIndex`. The immediate path uses its dual-slot variant.
+The index reduced the first Wire build by 535 gzip bytes on WASI.
+The final increase from `4b15128` is 48 bytes.
+
+| Broker | Raw bytes | Gzip | SHA-256 |
+| --- | ---: | ---: | --- |
+| WASI | 348990 | 127700 | `78821ecd5563c1282afab1416f6f24f9d670256185bd3adc0f39a6662f7b0d88` |
+| Import-free | 330260 | 120010 | `4cb0edb76a11bb26565646cc6fbdab8f47bbce2750801069f42b00775b032c57` |
+
+| Mask | Raw bytes | Minified bytes | Gzip | Handwritten lines | Minified SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| 1000 | 166773 | 87303 | 29842 | 3895 | `2f00f5afdfa24563c63a689c336f6f9f0955f624afb07e6c8976058c3620e29e` |
+| 1800 | 248824 | 127715 | 41171 | 5864 | `45b52e9b619f7edf0e0df5a37456edc2932f51466551010cf2213a732bde230e` |
+| 17e0 | 294658 | 152063 | 50121 | 6767 | `b11e628d93487452d29c1ac3f70ae934ccd05c5ee4ba6a469055c227c9ca41a6` |
+| 1fe0 | 376729 | 192505 | 61853 | 8736 | `05b321975acfebf5b1bfaa751958a18bd6f596b2515fbdf769ba6324b0ef95cb` |
+
+The minimal CSR/SSR union remains 5,876 handwritten lines. The
+audit counts 3,124 bytes of generated event and command glue per
+staged mask. It includes the formatted HTTP constants and refusal
+table in the handwritten category (362 raw bytes on network masks).
+All 12 immediate digests matched. The 45 focused compiler cases and
+both audits passed, including all 8,192 staged masks.
+
+The [paired Wire test](../crates/wodget-ssr/tests/pre_stage6_browser/wire_receipts.mjs)
+exercised one real PATCH operation on a synthetic route with a local
+fetch adapter. Both readable and minified mounts returned exactly
+`9007199254740993` for JSON and a typed refusal for whitespace.
+Unexpected content on an empty refusal produced failure. An unlisted
+403 and invalid UTF-8 after a positive receipt produced unknown
+completion. Invalid UTF-8 after a declared refusal produced failure.
+Each case made one dispatch and released the mount. The older
+transport fixture now uses a valid 409 refusal in place of a synthetic
+200 refusal that the language prohibits.
+
+### Paired gates after Wire receipts
+
+The staged WASI run passed 20 host and streaming, seven adapter and
+two target cases. The import-free run passed registration, direct
+Wire receipts, transport and stream tests. Eleven serving, rollback,
+Wire and inventory cases passed. All 499 source pins were checked,
+along with formatting, strict Clippy and the C1 registry. Arrows
+compare immediate to staged. Bold marks gate misses.
+
+| Application | Cold gzip, bytes | Mount median, ms | Mount p95, ms | p95 change | Peak WASM, KiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| crm | 499848 → 517461 | 33.7 → 34.7 | 50.6 → 50.1 | -0.99% | 5696 → 5760 |
+| crm-board | 415480 → 433234 | 18.3 → 18.3 | 39.0 → 34.0 | -12.82% | 576 → 576 |
+| interactive-map | 416870 → 434623 | 18.7 → 19.0 | 38.2 → 36.1 | -5.50% | 768 → 768 |
+| plan-review | 418481 → 433925 | 17.6 → 18.8 | 34.6 → 39.0 | **+12.72%** | 768 → 768 |
+| ui-controls | 391873 → 409901 | 15.8 → 16.1 | 31.9 → 31.5 | -1.25% | 448 → 448 |
+| canvas-board | **403050 → 423223** | 18.1 → 16.8 | 37.7 → 38.3 | +1.59% | 576 → 576 |
+| viz-force-graph | 422019 → 439773 | 18.1 → 19.4 | 40.7 → 40.3 | -0.98% | 1024 → 1024 |
+
+| Fixture | Mount p95, ms | Click p95, µs | Click p99, µs | Peak WASM, bytes |
+| --- | ---: | ---: | ---: | ---: |
+| Two actors | 31.815 → 29.94 | **85 → 100** | 180 → 165 | — |
+| One actor | 29.755 → 25.77 | **90 → 95** | 175 → 155 | 393216 → 393216 |
+| 8 actors | 39.155 → 33.305 | **80 → 90** | 125 → 115 | 2228224 → 2228224 |
+| 32 actors | 55.16 → 55.08 | **80 → 100** | **100 → 130** | 8585216 → 8585216 |
+| 64 actors | 107.12 → 106.06 | **100 → 115** | **130 → 175** | 16973824 → 16973824 |
+| 32 actors, dense | 61.885 → 62.33 | 1165 → 895 | 1720 → 1580 | 8585216 → 8585216 |
+| 100,000 sustained | — | 20 → 20 | **35 → 40** | 655360 → 655360 |
+| First Paint end | — | 829 → 869 | 971 → 1001 | — |
+
+| Fixture | Update p95, ms | Update p99, ms | Peak WASM, bytes |
+| --- | ---: | ---: | ---: |
+| Grid 1,000 | 3.945 → 3.88 | 5.315 → 4.915 | 2686976 → 2818048 |
+| List 100 | **1.88 → 2.15** | 3.6 → 3.7 | 655360 → 655360 |
+| List 500 | 6.81 → 6.825 | 8.87 → 7.755 | 1638400 → 1703936 |
+| List 2,000 | 25.615 → 26.005 | **28.385 → 32.72** | 5439488 → 5701632 |
+
+| Fixture | Cold gzip, bytes | Mount p95, ms | Compile median, µs | Compile p95, µs | Peak WASM, bytes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| CSR | 390794 → 408822 | 37.1 → 33.8 | 13907 → 14216 | 16393 → 16387 | 655360 → 655360 |
+| SSR | 427232 → 440151 | 37.8 → 37.5 | 16715 → 16688 | 17582 → 17693 | 655360 → 655360 |
+| Site | 651858 → 665838 | 75.9 → 78.7 | — | — | 2031616 → 2031616 |
+
+The cold Canvas Board transfer exceeded 105% of 403050 bytes by
+20.5 bytes. The Chromium gzip increase from the previous run for
+this application was 117 bytes. Gzip deltas from the standalone
+broker audit cannot predict that exact change. The interactive
+profiles include any loaded adapters. All memory limits passed.
+
+CSR and SSR mount medians in ms were 16.2 → 16.8 and 15.8 → 15.8.
+Warm gzip bytes were 352230 → 379263 and 355590 → 382630.
+The site median was 54.4 → 55.9 ms. The first reference navigation
+took 1,765.2 ms with 1,603 ms to receive the document. The staged
+sample took 155.7 ms with a 2 ms document response. This locates
+the delay for this particular outlier before shell execution.
+The cause of earlier uninstrumented stalls remains unknown.
+
+Sustained mean was 12.246 → 13.258 µs with a 10 µs median, 100,002
+frames and zero retained child nodes on each side. The enforced
+suite returned 101 with four groups passing and five failing
+(applications, lists, two-actor clicks, scaling and sustained p99).
+Keep the immediate default.
+
 ## Promotion ledger
 
 | Increment | Evidence and remaining decision |
@@ -3354,7 +3470,7 @@ pages. The diagnostic series has no effect on that decision.
 | 6C.1 | Native frame validation, staging, failure and handoff cases passed. |
 | 6C.2 | Selected bounded ranges for long text. One acknowledgement per batch. The timer recording fixture now exercises the live CSR protocol. |
 | 6C.3 | Integrated isolated CSR, generated native event writers, named startup and DOM functions, Rust counter publication and ticket-bound nested input. A nested event requiring a new synchronous turn still stops the mount. Retain that compatibility decision for rollout review. The click gate remains open. |
-| 6C.4 | Rust owns live handles, observation ordering, relay drain, direct and confined live stream credits, attempts, actor reply admission and mutation uncertainty. Direct and confined drivers share dispatch, packet reads and the broker's failure disposition. Rust checks credential declarations and supplied masks. Rust charges each buffered packet to the live attempt. Rust authorizes single-result chunk decoding after EOF. Remaining review covers browser measurements for request budgets and wire status decisions. |
+| 6C.4 | Rust owns live handles, observation ordering, relay drain, direct and confined live stream credits, attempts, actor reply admission and mutation uncertainty. Direct and confined drivers share dispatch, packet reads and the broker's failure disposition. Rust checks credential declarations and supplied masks. Rust charges each buffered packet to the live attempt. Rust authorizes single-result chunk decoding after EOF. The broker also selects direct Wire v2 status effects and body directives. Remaining review covers browser measurements for request budgets. |
 | 6C.5 | Staged replay, adoption, rejection and recovery cases passed. Prebind fragment admission now uses the staged channel. The callback fixture covers replacement before asynchronous context validation. Continue checking activation and host adapter behavior. |
 | 6C.6 | **Do not promote.** Retain the immediate default and its caches, pins and rollback path. The 40,000-byte CSR and 4,000-line targets have been retired. The performance gates and decision review still apply. |
 
@@ -3366,7 +3482,7 @@ The following checks remain before replacing the immediate profile.
 2. Close the repeated small-click tail regressions. Separate cold
    function setup from steady-state work. Retain the independent
    renderer trace to distinguish paint timing from handler cost.
-3. Review wire status and budget checks, nested input
+3. Review budget checks, nested input
    and actor failure behavior. Repeat the local corpus and site
    measurements after changing the projection or registration.
 4. Reconcile release build provenance, freeze the version and review
