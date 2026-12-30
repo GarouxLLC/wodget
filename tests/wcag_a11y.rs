@@ -2109,9 +2109,9 @@ app "ValidCustomBtn" {
         );
     }
 
-    // 6. Managed composite pattern (roving tabindex + container keyboard management) -> PASS!
-    let managed_roving = r#"
-app "ManagedRovingMenu" {
+    // 6. Changing roving tabindex / selected index alone WITHOUT moving DOM focus -> MUST FAIL (P1-03)!
+    let index_only_roving = r#"
+app "IndexOnlyRovingMenu" {
   layout workspace;
   actor main {
     state active: number = 0;
@@ -2131,11 +2131,122 @@ app "ManagedRovingMenu" {
   }
 }
 "#;
+    assert_eq!(
+        check_strict_wcag(index_only_roving, &["main"])
+            .expect_err("changing roving tabindex without moving DOM focus must fail P1-03")
+            .code,
+        "A11Y_CLICKABLE_NON_INTERACTIVE"
+    );
+    let (ast_idx_only, _) = analyse_ast(&parser::parse(index_only_roving).unwrap(), "en", true);
     assert!(
-        check_strict_wcag(managed_roving, &["main"])
-            .expect("managed roving-tabindex menu must pass")
-            .tier1_static
-            .passed
+        ast_idx_only
+            .iter()
+            .any(|d| d.code == "A11Y_CLICKABLE_NON_INTERACTIVE")
+    );
+
+    // 6b. Corrected managed composite menu: moves real DOM focus via `focus_input` on Arrow keys
+    //     AND activates `chosen` on Enter/Space -> PASS (IR + AST)!
+    let managed_roving_real_focus = r#"
+app "ManagedRovingMenuRealFocus" {
+  layout workspace;
+  type FocusStatus = enum { values: ["focused", "not_mounted", "not_focusable", "blocked_by_modal"]; };
+  type FocusError = enum { values: ["denied", "unsupported", "invalid_input", "stale_owner", "stale_handle", "limit_exceeded", "busy", "io_failure", "activation_required", "unknown_completion"]; };
+  type FocusRetry = enum { values: ["never", "explicit", "reconcile"]; };
+  type FocusMessage = text { max_utf8_bytes: 512; };
+  record FocusProblem { code: FocusError; retry: FocusRetry; message: FocusMessage; }
+  record FocusInput { target: element_ref<focusable>; prevent_scroll: bool; }
+  union FocusReply { Ok(FocusStatus); Error(FocusProblem); }
+  capability focus_input mutation(FocusInput) -> FocusReply;
+  actor main {
+    uses focus_input;
+    ref item0: element_ref<focusable>;
+    ref item1: element_ref<focusable>;
+    state active: number = 0;
+    state chosen: number = 0;
+    action pick(i: number) { set chosen = i; }
+    action on_menu_key(k: text) concurrency latest lifetime actor {
+      if (k == "ArrowDown") {
+        set active = 1;
+        let ok_down = await focus_input(FocusInput { target: item1, prevent_scroll: true });
+      }
+      if (k == "ArrowUp") {
+        set active = 0;
+        let ok_up = await focus_input(FocusInput { target: item0, prevent_scroll: true });
+      }
+      if (k == "Enter" || k == " ") {
+        set chosen = active;
+      }
+    }
+    view {
+      <div role="menu" aria-label="Actions" on:keydown={on_menu_key(event.key)}>
+        <div ref={item0} role="menuitem" tabindex={if active == 0 then 0 else -1} on:click={pick(0)}>Open</div>
+        <div ref={item1} role="menuitem" tabindex={if active == 1 then 0 else -1} on:click={pick(1)}>Close</div>
+      </div>
+    }
+  }
+}
+"#;
+    let focus_policy = Policy::from_value(serde_json::json!({
+        "schema_version": 3,
+        "data": {},
+        "capabilities": {},
+        "scalars": {
+            "FocusStatus": { "kind": "enum", "values": ["focused", "not_mounted", "not_focusable", "blocked_by_modal"] },
+            "FocusError": { "kind": "enum", "values": ["denied", "unsupported", "invalid_input", "stale_owner", "stale_handle", "limit_exceeded", "busy", "io_failure", "activation_required", "unknown_completion"] },
+            "FocusRetry": { "kind": "enum", "values": ["never", "explicit", "reconcile"] },
+            "FocusMessage": { "kind": "text", "max_utf8_bytes": 512 }
+        },
+        "records": {
+            "FocusProblem": {
+                "code": { "record": "FocusError" },
+                "retry": { "record": "FocusRetry" },
+                "message": { "record": "FocusMessage" }
+            },
+            "FocusInput": {
+                "target": { "elementref": "focusable" },
+                "prevent_scroll": "bool"
+            }
+        },
+        "unions": {
+            "FocusReply": {
+                "Ok": { "record": "FocusStatus" },
+                "Error": { "record": "FocusProblem" }
+            }
+        },
+        "operations": {
+            "focus_input": {
+                "kind": "mutation",
+                "input": { "record": "FocusInput" },
+                "output": { "record": "FocusReply" },
+                "binding": "focus_host"
+            }
+        },
+        "providers": {
+            "focus_host": { "transport": "host", "adapter": "focus", "path": "" }
+        },
+        "actors": {
+            "main": { "reads": [], "uses": ["focus_input"] }
+        }
+    }))
+    .expect("valid focus policy");
+    let parsed_rf = parser::parse(managed_roving_real_focus).expect("parse real-focus menu");
+    let checked_rf = check_profile_with_options(
+        &parsed_rf,
+        &focus_policy,
+        Profile::Uix1,
+        CheckOptions {
+            strict_css: false,
+            require_wcag_aa: true,
+        },
+    )
+    .expect("managed roving-tabindex menu with real DOM focus movement must pass");
+    assert!(checked_rf.a11y_ledger().tier1_static.passed);
+    let (ast_rf, _) = analyse_ast(&parsed_rf, "en", true);
+    assert!(
+        !ast_rf
+            .iter()
+            .any(|d| d.code == "A11Y_CLICKABLE_NON_INTERACTIVE"),
+        "AST must accept managed roving menu with real DOM focus movement: {ast_rf:?}"
     );
 
     // 7. Keyboard support present in ONLY one reachable branch -> MUST FAIL!
@@ -3338,5 +3449,248 @@ app "CyclicAndIndependentSchemes" {
             .any(|u| u.reason.contains("depth")),
         "depth exhaustion must record unresolved: {:?}",
         ledger_deep.tier3_human_review.unresolved_contrast
+    );
+}
+
+#[test]
+fn r2_p1_03_polarity_effect_and_focus_aware_keyboard_operability() {
+    // 1. Exact P1-03 prompt repro: negated key condition (`k != "Enter" && k != " "`) MUST FAIL!
+    let negated_keys = r#"
+app "NegatedKeyHandler" {
+  layout workspace;
+  actor main {
+    state n: number = 0;
+    action save() { set n = n + 1; }
+    action on_key(k: text) {
+      if (k != "Enter" && k != " ") {
+        set n = n + 1;
+      }
+    }
+    view {
+      <div role="button" tabindex={0} on:click={save()} on:keydown={on_key(event.key)}>Save</div>
+    }
+  }
+}
+"#;
+    assert_eq!(
+        check_strict_wcag(negated_keys, &["main"])
+            .expect_err("negated key condition must fail A11Y_CLICKABLE_NON_INTERACTIVE")
+            .code,
+        "A11Y_CLICKABLE_NON_INTERACTIVE"
+    );
+    let (ast_neg, _) = analyse_ast(&parser::parse(negated_keys).unwrap(), "en", true);
+    assert!(
+        ast_neg
+            .iter()
+            .any(|d| d.code == "A11Y_CLICKABLE_NON_INTERACTIVE")
+    );
+
+    // 2. Else-branch activation under negated guard (`if (k != "Enter" && k != " ") {} else { set n = n + 1; }`) -> PASS!
+    let else_activates = r#"
+app "ElseBranchActivates" {
+  layout workspace;
+  actor main {
+    state n: number = 0;
+    action save() { set n = n + 1; }
+    action on_key(k: text) {
+      if (k != "Enter" && k != " ") {
+      } else {
+        set n = n + 1;
+      }
+    }
+    view {
+      <div role="button" tabindex={0} on:click={save()} on:keydown={on_key(event.key)}>Save</div>
+    }
+  }
+}
+"#;
+    assert!(
+        check_strict_wcag(else_activates, &["main"])
+            .expect("else-branch activation for Enter/Space must pass")
+            .tier1_static
+            .passed
+    );
+
+    // 3. Key literal in unrelated data / unconditioned effect -> MUST FAIL and record Tier 3 review!
+    let unrelated_data = r#"
+app "UnrelatedDataKeyLiteral" {
+  layout workspace;
+  actor main {
+    state n: number = 0;
+    state label: text = "";
+    state flag: bool = true;
+    action save() { set n = n + 1; }
+    action on_key(k: text) {
+      if (flag) {
+        set label = "Enter";
+        set n = n + 1;
+      }
+    }
+    view {
+      <div role="button" tabindex={0} on:click={save()} on:keydown={on_key(event.key)}>Save</div>
+    }
+  }
+}
+"#;
+    assert_eq!(
+        check_strict_wcag(unrelated_data, &["main"])
+            .expect_err("unconditioned handler ignoring event.key must fail")
+            .code,
+        "A11Y_CLICKABLE_NON_INTERACTIVE"
+    );
+    let (_, ledger_unc) = check_default(unrelated_data, &["main"]);
+    assert!(
+        ledger_unc
+            .tier3_human_review
+            .composite_widgets
+            .iter()
+            .any(|w| w.label.contains("uncertain keyboard handler")),
+        "uncertain handler must remain visible in Tier 3 checklist: {:?}",
+        ledger_unc.tier3_human_review.composite_widgets
+    );
+
+    // 4. Positive Enter/Space check that mutates UNRELATED state (not click's state `n`) -> MUST FAIL!
+    let unrelated_effect = r#"
+app "UnrelatedEffectKeyHandler" {
+  layout workspace;
+  actor main {
+    state n: number = 0;
+    state hover_count: number = 0;
+    action save() { set n = n + 1; }
+    action on_key(k: text) {
+      if (k == "Enter" || k == " ") {
+        set hover_count = hover_count + 1;
+      }
+    }
+    view {
+      <div role="button" tabindex={0} on:click={save()} on:keydown={on_key(event.key)}>Save</div>
+    }
+  }
+}
+"#;
+    assert_eq!(
+        check_strict_wcag(unrelated_effect, &["main"])
+            .expect_err("keydown modifying unrelated state must fail")
+            .code,
+        "A11Y_CLICKABLE_NON_INTERACTIVE"
+    );
+    let (ast_unrel, _) = analyse_ast(&parser::parse(unrelated_effect).unwrap(), "en", true);
+    assert!(
+        ast_unrel
+            .iter()
+            .any(|d| d.code == "A11Y_CLICKABLE_NON_INTERACTIVE")
+    );
+
+    // 5. Negated helper function (`!(k == "Enter" || k == " ")`) -> MUST FAIL!
+    let negated_helper = r#"
+app "NegatedHelperKeyHandler" {
+  layout workspace;
+  fn not_activate(k: text) -> bool = !(k == "Enter" || k == " ");
+  actor main {
+    state n: number = 0;
+    action save() { set n = n + 1; }
+    action on_key(k: text) {
+      if (not_activate(k)) { set n = n + 1; }
+    }
+    view {
+      <div role="button" tabindex={0} on:click={save()} on:keydown={on_key(event.key)}>Save</div>
+    }
+  }
+}
+"#;
+    assert_eq!(
+        check_strict_wcag(negated_helper, &["main"])
+            .expect_err("negated helper function must fail")
+            .code,
+        "A11Y_CLICKABLE_NON_INTERACTIVE"
+    );
+
+    // 6. No-op handler -> MUST FAIL!
+    let noop_handler = r#"
+app "NoopKeyHandler" {
+  layout workspace;
+  actor main {
+    state n: number = 0;
+    action save() { set n = n + 1; }
+    action on_key(k: text) {
+      if (k == "Enter" || k == " ") {}
+    }
+    view {
+      <div role="button" tabindex={0} on:click={save()} on:keydown={on_key(event.key)}>Save</div>
+    }
+  }
+}
+"#;
+    assert_eq!(
+        check_strict_wcag(noop_handler, &["main"])
+            .expect_err("no-op keydown handler must fail")
+            .code,
+        "A11Y_CLICKABLE_NON_INTERACTIVE"
+    );
+
+    // 7. Genuine dynamic aria-activedescendant listbox (updates `active` referenced by
+    //    `aria-activedescendant` on Arrow keys AND activates `chosen` on Enter/Space) -> PASS!
+    let valid_activedescendant = r#"
+app "ValidActivedescendantListbox" {
+  layout workspace;
+  actor main {
+    ref opt0: element_ref<option>;
+    ref opt1: element_ref<option>;
+    state active: number = 0;
+    state chosen: number = 0;
+    action pick(i: number) { set chosen = i; }
+    action on_list_key(k: text) {
+      if (k == "ArrowDown") { set active = 1; }
+      if (k == "ArrowUp") { set active = 0; }
+      if (k == "Enter" || k == " ") { set chosen = active; }
+    }
+    view {
+      <div role="listbox" aria-label="Choices" tabindex={0} aria-activedescendant={if active == 0 then opt0 else opt1} on:keydown={on_list_key(event.key)}>
+        <div ref={opt0} role="option" aria-selected={active == 0} on:click={pick(0)}>One</div>
+        <div ref={opt1} role="option" aria-selected={active == 1} on:click={pick(1)}>Two</div>
+      </div>
+    }
+  }
+}
+"#;
+    assert!(
+        check_strict_wcag(valid_activedescendant, &["main"])
+            .expect("genuine dynamic aria-activedescendant listbox must pass")
+            .tier1_static
+            .passed
+    );
+
+    // 8. Fake aria-activedescendant listbox whose Arrow handler mutates an UNRELATED state -> FAIL!
+    let fake_activedescendant = r#"
+app "FakeActivedescendantListbox" {
+  layout workspace;
+  actor main {
+    ref opt0: element_ref<option>;
+    ref opt1: element_ref<option>;
+    state active: number = 0;
+    state unrelated: number = 0;
+    state chosen: number = 0;
+    action pick(i: number) { set chosen = i; }
+    action on_list_key(k: text) {
+      if (k == "ArrowDown") { set unrelated = 1; }
+      if (k == "ArrowUp") { set unrelated = 0; }
+      if (k == "Enter" || k == " ") { set chosen = active; }
+    }
+    view {
+      <div role="listbox" aria-label="Choices" tabindex={0} aria-activedescendant={if active == 0 then opt0 else opt1} on:keydown={on_list_key(event.key)}>
+        <div ref={opt0} role="option" aria-selected={active == 0} on:click={pick(0)}>One</div>
+        <div ref={opt1} role="option" aria-selected={active == 1} on:click={pick(1)}>Two</div>
+      </div>
+    }
+  }
+}
+"#;
+    assert_eq!(
+        check_strict_wcag(fake_activedescendant, &["main"])
+            .expect_err(
+                "listbox whose Arrow keys never update aria-activedescendant state must fail"
+            )
+            .code,
+        "A11Y_CLICKABLE_NON_INTERACTIVE"
     );
 }

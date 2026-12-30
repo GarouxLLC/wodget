@@ -14,6 +14,12 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub use super::a11y_contrast::{ContrastWorkStats, DEFAULT_CONTRAST_WORK_BUDGET};
+use super::a11y_keyboard::{
+    CompositeAncestor, CompositeControllers, ast_click_effects, ast_composite_ancestor,
+    ast_has_reachable_focus, ast_key_handler_summary, collect_ast_composite_controllers,
+    collect_ir_composite_controllers, evaluate_clickable_non_interactive, ir_click_effects,
+    ir_composite_ancestor, ir_has_reachable_focus, ir_key_handler_summary,
+};
 
 /// Canonical metadata for each of the 11 Tier 1 static WCAG 2.2 AA rules.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -450,6 +456,7 @@ pub fn analyse_ir_with_contrast_budget(
                 &[],
                 &actor.actions,
                 &ir_program.functions,
+                &expr_ref_key_ir,
             );
             ctx.walk_ir_nodes(
                 &actor.view,
@@ -475,6 +482,7 @@ pub fn analyse_ir_with_contrast_budget(
                 &[],
                 &actor.actions,
                 &ir_program.functions,
+                &expr_ref_key_ir,
             );
             let branch = format!("surface:{}", surface.slot);
             ctx.walk_ir_nodes(
@@ -546,10 +554,17 @@ pub fn analyse_ast_with_contrast_budget(
     for component in &program.components {
         let mut comp_heading = HEADING_NONE_MASK;
         let labels = collect_ast_label_targets(&component.view);
+        let declared_refs: BTreeSet<String> = component
+            .references
+            .iter()
+            .map(|r| r.name.clone())
+            .collect();
         let controllers = collect_ast_composite_controllers(
             &component.view,
             &component.actions,
             &program.functions,
+            &declared_refs,
+            &expr_ref_key_ast,
         );
         let owner = format!("component:{}", component.name);
         ctx.walk_ast_nodes(
@@ -557,6 +572,7 @@ pub fn analyse_ast_with_contrast_budget(
             &owner,
             &component.actions,
             &program.functions,
+            &declared_refs,
             "view",
             &labels,
             &controllers,
@@ -568,15 +584,23 @@ pub fn analyse_ast_with_contrast_budget(
     }
 
     for (actor_idx, actor) in program.actors.iter().enumerate() {
+        let declared_refs: BTreeSet<String> =
+            actor.references.iter().map(|r| r.name.clone()).collect();
         if !actor.view.is_empty() {
             let labels = collect_ast_label_targets(&actor.view);
-            let controllers =
-                collect_ast_composite_controllers(&actor.view, &actor.actions, &program.functions);
+            let controllers = collect_ast_composite_controllers(
+                &actor.view,
+                &actor.actions,
+                &program.functions,
+                &declared_refs,
+                &expr_ref_key_ast,
+            );
             ctx.walk_ast_nodes(
                 &actor.view,
                 &actor.name,
                 &actor.actions,
                 &program.functions,
+                &declared_refs,
                 "view",
                 &labels,
                 &controllers,
@@ -595,6 +619,8 @@ pub fn analyse_ast_with_contrast_budget(
                 &surface.view,
                 &actor.actions,
                 &program.functions,
+                &declared_refs,
+                &expr_ref_key_ast,
             );
             let branch = format!("surface:{}", surface.slot);
             ctx.walk_ast_nodes(
@@ -602,6 +628,7 @@ pub fn analyse_ast_with_contrast_budget(
                 &actor.name,
                 &actor.actions,
                 &program.functions,
+                &declared_refs,
                 &branch,
                 &labels,
                 &controllers,
@@ -1097,6 +1124,7 @@ impl<'a> Collector<'a> {
                                     &[],
                                     &actor.actions,
                                     &ir_program.functions,
+                                    &expr_ref_key_ir,
                                 );
                                 let branch = format!("surface:{}", surface.slot);
                                 self.walk_ir_nodes(
@@ -1160,10 +1188,14 @@ impl<'a> Collector<'a> {
                                 && visited_surfaces.insert((actor_idx, surface_idx))
                             {
                                 let labels = collect_ast_label_targets(&surface.view);
+                                let declared_refs: BTreeSet<String> =
+                                    actor.references.iter().map(|r| r.name.clone()).collect();
                                 let controllers = collect_ast_composite_controllers(
                                     &surface.view,
                                     &actor.actions,
                                     &program.functions,
+                                    &declared_refs,
+                                    &expr_ref_key_ast,
                                 );
                                 let branch = format!("surface:{}", surface.slot);
                                 self.walk_ast_nodes(
@@ -1171,6 +1203,7 @@ impl<'a> Collector<'a> {
                                     &actor.name,
                                     &actor.actions,
                                     &program.functions,
+                                    &declared_refs,
                                     &branch,
                                     &labels,
                                     &controllers,
@@ -1429,28 +1462,41 @@ impl<'a> Collector<'a> {
                         });
                     }
 
-                    // Rule 7: A11Y_CLICKABLE_NON_INTERACTIVE (P1-02: require semantics +
-                    // reachable keyboard focus + role-appropriate keyboard activation, or
-                    // genuine managed composite focus & keyboard handling).
+                    // Rule 7: A11Y_CLICKABLE_NON_INTERACTIVE (P1-03: require semantics +
+                    // reachable keyboard focus + positive-polarity key activation
+                    // matching on:click's effect, or genuine managed composite focus &
+                    // keyboard handling).
                     if events.contains_key("click")
                         && !wodget_dom_vocab::is_interactive_html_tag(tag)
                     {
                         let role = attrs.get("role").copied();
                         let reachable_focus = ir_has_reachable_focus(&attrs, dynamic);
-                        let key_stats =
-                            ir_element_key_handler_stats(events, &actor_ir.actions, functions);
-                        if let Some(reason) = evaluate_clickable_non_interactive(
+                        let click_effects = ir_click_effects(events, &actor_ir.actions);
+                        let key_summary =
+                            ir_key_handler_summary(events, &actor_ir.actions, functions);
+                        let verdict = evaluate_clickable_non_interactive(
                             tag,
                             role,
                             reachable_focus,
-                            key_stats,
+                            &click_effects,
+                            &key_summary,
                             composite_ancestors,
-                        ) {
+                        );
+                        if verdict.uncertain_review {
+                            self.review.composite_widgets.push(HumanReviewWidget {
+                                actor: actor.to_owned(),
+                                branch: branch.to_owned(),
+                                tag: tag.clone(),
+                                role: role.unwrap_or("custom-clickable").to_owned(),
+                                label: "uncertain keyboard handler â€” verify Enter/Space/Arrow activation and focus movement manually".into(),
+                            });
+                        }
+                        if let Some(reason) = verdict.error_message {
                             self.emit(
                                 "A11Y_CLICKABLE_NON_INTERACTIVE",
                                 &["2.1.1", "4.1.2"],
                                 reason,
-                                format!("Convert <{tag}> to native <button type=\"button\"> or <a>, or provide reachable keyboard focus and role-appropriate Enter/Space/Arrow keyboard activation."),
+                                format!("Convert <{tag}> to native <button type=\"button\"> or <a>, or provide reachable keyboard focus and positive Enter/Space/Arrow keyboard activation matching on:click."),
                                 *span,
                                 actor,
                                 branch,
@@ -1474,6 +1520,7 @@ impl<'a> Collector<'a> {
                         &actor_ir.actions,
                         functions,
                         controllers,
+                        &expr_ref_key_ir,
                     ) {
                         next_ancestors.push(anc);
                     }
@@ -1539,12 +1586,14 @@ impl<'a> Collector<'a> {
                             scope_path,
                             &actor_ir.actions,
                             functions,
+                            &expr_ref_key_ir,
                         ));
                         let no_ctrls = controllers.union_with(&collect_ir_composite_controllers(
                             no,
                             scope_path,
                             &actor_ir.actions,
                             functions,
+                            &expr_ref_key_ir,
                         ));
                         let yes_branch = format!("{branch}/if:then");
                         let no_branch = format!("{branch}/if:else");
@@ -1586,6 +1635,7 @@ impl<'a> Collector<'a> {
                         scope_path,
                         &actor_ir.actions,
                         functions,
+                        &expr_ref_key_ir,
                     ));
                     // Compute finite 7-bit heading fixpoint across 0, 1, 2+ iterations
                     // before walking `children` once (catching cross-iteration skips
@@ -1659,17 +1709,26 @@ impl<'a> Collector<'a> {
                         &child_scope,
                         &actor_ir.actions,
                         functions,
+                        &expr_ref_key_ir,
                     );
-                    scope_ctrls
-                        .static_control_ids
-                        .extend(controllers.static_control_ids.iter().cloned());
+                    for (k, v) in &controllers.static_control_ids {
+                        scope_ctrls
+                            .static_control_ids
+                            .entry(k.clone())
+                            .and_modify(|e| e.merge(v))
+                            .or_insert_with(|| v.clone());
+                    }
                     for alias in reference_aliases {
                         if let (Some(cons_k), Some(exp_k)) = (
                             expr_ref_key_ir(&alias.consumer, scope_path),
                             expr_ref_key_ir(&alias.exported, &child_scope),
-                        ) && controllers.dynamic_control_refs.contains(&cons_k)
+                        ) && let Some(v) = controllers.dynamic_control_refs.get(&cons_k)
                         {
-                            scope_ctrls.dynamic_control_refs.insert(exp_k);
+                            scope_ctrls
+                                .dynamic_control_refs
+                                .entry(exp_k)
+                                .and_modify(|e| e.merge(v))
+                                .or_insert_with(|| v.clone());
                         }
                     }
                     self.walk_ir_nodes(
@@ -1694,6 +1753,7 @@ impl<'a> Collector<'a> {
                         scope_path,
                         &actor_ir.actions,
                         functions,
+                        &expr_ref_key_ir,
                     ));
                     let mut fb_main = *has_main;
                     let mut fb_heading = *last_heading;
@@ -1725,6 +1785,7 @@ impl<'a> Collector<'a> {
         actor: &str,
         actions: &[ast::Action],
         functions: &[ast::Function],
+        declared_refs: &BTreeSet<String>,
         branch: &str,
         labels: &LabelTargets,
         controllers: &CompositeControllers,
@@ -1749,6 +1810,7 @@ impl<'a> Collector<'a> {
                             actor,
                             actions,
                             functions,
+                            declared_refs,
                             branch,
                             labels,
                             controllers,
@@ -1761,8 +1823,8 @@ impl<'a> Collector<'a> {
                     }
                     let mut attrs: BTreeMap<&str, &str> = BTreeMap::new();
                     let mut dyn_attrs: BTreeMap<&str, &ast::Expr> = BTreeMap::new();
-                    let mut has_click = false;
-                    let mut key_events: Vec<(&str, &[ast::Expr])> = Vec::new();
+                    let mut click_action: Option<&str> = None;
+                    let mut key_events: Vec<(&str, &str, &[ast::Expr])> = Vec::new();
                     for attr in attributes {
                         match attr {
                             ast::Attribute::Static { name, value, .. } => {
@@ -1778,10 +1840,14 @@ impl<'a> Collector<'a> {
                                 ..
                             } => {
                                 if event == "click" {
-                                    has_click = true;
+                                    click_action = Some(action.as_str());
                                 }
                                 if event == "keydown" || event == "textkeydown" {
-                                    key_events.push((action.as_str(), arguments.as_slice()));
+                                    key_events.push((
+                                        event.as_str(),
+                                        action.as_str(),
+                                        arguments.as_slice(),
+                                    ));
                                 }
                             }
                             ast::Attribute::Bind { .. } | ast::Attribute::Types { .. } => {}
@@ -1995,23 +2061,35 @@ impl<'a> Collector<'a> {
                         });
                     }
 
-                    if has_click && !wodget_dom_vocab::is_interactive_html_tag(tag) {
+                    if click_action.is_some() && !wodget_dom_vocab::is_interactive_html_tag(tag) {
                         let role = attrs.get("role").copied();
                         let reachable_focus = ast_has_reachable_focus(&attrs, &dyn_attrs);
-                        let key_stats =
-                            ast_element_key_handler_stats(&key_events, actions, functions);
-                        if let Some(reason) = evaluate_clickable_non_interactive(
+                        let click_effects = ast_click_effects(click_action, actions, declared_refs);
+                        let key_summary =
+                            ast_key_handler_summary(&key_events, actions, functions, declared_refs);
+                        let verdict = evaluate_clickable_non_interactive(
                             tag,
                             role,
                             reachable_focus,
-                            key_stats,
+                            &click_effects,
+                            &key_summary,
                             composite_ancestors,
-                        ) {
+                        );
+                        if verdict.uncertain_review {
+                            self.review.composite_widgets.push(HumanReviewWidget {
+                                actor: actor.to_owned(),
+                                branch: branch.to_owned(),
+                                tag: tag.clone(),
+                                role: role.unwrap_or("custom-clickable").to_owned(),
+                                label: "uncertain keyboard handler â€” verify Enter/Space/Arrow activation and focus movement manually".into(),
+                            });
+                        }
+                        if let Some(reason) = verdict.error_message {
                             self.emit(
                                 "A11Y_CLICKABLE_NON_INTERACTIVE",
                                 &["2.1.1", "4.1.2"],
                                 reason,
-                                format!("Convert <{tag}> to native <button type=\"button\"> or <a>, or provide reachable keyboard focus and role-appropriate Enter/Space/Arrow keyboard activation."),
+                                format!("Convert <{tag}> to native <button type=\"button\"> or <a>, or provide reachable keyboard focus and positive Enter/Space/Arrow keyboard activation matching on:click."),
                                 *span,
                                 actor,
                                 branch,
@@ -2031,7 +2109,9 @@ impl<'a> Collector<'a> {
                         &key_events,
                         actions,
                         functions,
+                        declared_refs,
                         controllers,
+                        &expr_ref_key_ast,
                     ) {
                         next_ancestors.push(anc);
                     }
@@ -2041,6 +2121,7 @@ impl<'a> Collector<'a> {
                         actor,
                         actions,
                         functions,
+                        declared_refs,
                         branch,
                         labels,
                         controllers,
@@ -2059,6 +2140,7 @@ impl<'a> Collector<'a> {
                             actor,
                             actions,
                             functions,
+                            declared_refs,
                             branch,
                             labels,
                             controllers,
@@ -2074,6 +2156,7 @@ impl<'a> Collector<'a> {
                             actor,
                             actions,
                             functions,
+                            declared_refs,
                             branch,
                             labels,
                             controllers,
@@ -2091,10 +2174,19 @@ impl<'a> Collector<'a> {
                         let yes_labels = labels.union_with(&collect_ast_label_targets(yes));
                         let no_labels = labels.union_with(&collect_ast_label_targets(no));
                         let yes_ctrls = controllers.union_with(&collect_ast_composite_controllers(
-                            yes, actions, functions,
+                            yes,
+                            actions,
+                            functions,
+                            declared_refs,
+                            &expr_ref_key_ast,
                         ));
-                        let no_ctrls = controllers
-                            .union_with(&collect_ast_composite_controllers(no, actions, functions));
+                        let no_ctrls = controllers.union_with(&collect_ast_composite_controllers(
+                            no,
+                            actions,
+                            functions,
+                            declared_refs,
+                            &expr_ref_key_ast,
+                        ));
                         let yes_branch = format!("{branch}/if:then");
                         let no_branch = format!("{branch}/if:else");
                         self.walk_ast_nodes(
@@ -2102,6 +2194,7 @@ impl<'a> Collector<'a> {
                             actor,
                             actions,
                             functions,
+                            declared_refs,
                             &yes_branch,
                             &yes_labels,
                             &yes_ctrls,
@@ -2115,6 +2208,7 @@ impl<'a> Collector<'a> {
                             actor,
                             actions,
                             functions,
+                            declared_refs,
                             &no_branch,
                             &no_labels,
                             &no_ctrls,
@@ -2130,7 +2224,11 @@ impl<'a> Collector<'a> {
                 ast::Node::Each { children, .. } => {
                     let each_labels = labels.union_with(&collect_ast_label_targets(children));
                     let each_ctrls = controllers.union_with(&collect_ast_composite_controllers(
-                        children, actions, functions,
+                        children,
+                        actions,
+                        functions,
+                        declared_refs,
+                        &expr_ref_key_ast,
                     ));
                     let mut loop_entry = *last_heading;
                     for _ in 0..8 {
@@ -2149,6 +2247,7 @@ impl<'a> Collector<'a> {
                         actor,
                         actions,
                         functions,
+                        declared_refs,
                         &loop_branch,
                         &each_labels,
                         &each_ctrls,
@@ -2165,6 +2264,7 @@ impl<'a> Collector<'a> {
                         actor,
                         actions,
                         functions,
+                        declared_refs,
                         branch,
                         labels,
                         controllers,
@@ -3495,964 +3595,4 @@ fn heading_mask_transfer_ast(nodes: &[ast::Node], mut mask: u8) -> u8 {
         }
     }
     mask
-}
-
-// ============================================================================
-// P1-02: Keyboard operability & managed composite evidence (IR + AST)
-// ============================================================================
-
-#[derive(Clone, Copy, Debug, Default)]
-struct KeyHandlerStats {
-    present: bool,
-    has_effect: bool,
-    checks_enter: bool,
-    checks_space: bool,
-    checks_arrows: bool,
-    checks_any_key: bool,
-}
-
-impl KeyHandlerStats {
-    fn merge(&mut self, other: Self) {
-        self.present |= other.present;
-        self.has_effect |= other.has_effect;
-        self.checks_enter |= other.checks_enter;
-        self.checks_space |= other.checks_space;
-        self.checks_arrows |= other.checks_arrows;
-        self.checks_any_key |= other.checks_any_key;
-    }
-
-    fn record_key_literal(&mut self, key: &str) {
-        self.checks_any_key = true;
-        match key {
-            "Enter" => self.checks_enter = true,
-            " " | "Space" | "Spacebar" => self.checks_space = true,
-            "ArrowDown" | "ArrowUp" | "ArrowLeft" | "ArrowRight" | "Home" | "End" => {
-                self.checks_arrows = true;
-            }
-            _ => {}
-        }
-    }
-
-    fn supports_composite_management(self, container_role: &str) -> bool {
-        if !self.present || !self.has_effect {
-            return false;
-        }
-        match container_role {
-            "tablist" => self.checks_arrows,
-            _ => self.checks_arrows && (self.checks_enter || self.checks_space),
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-struct CompositeAncestor {
-    role: String,
-    managed_roving_keyboard: bool,
-    managed_activedescendant: bool,
-    container_key_stats: KeyHandlerStats,
-}
-
-#[derive(Clone, Default)]
-struct CompositeControllers {
-    /// Static `id`s controlled via `aria-controls` by a focusable widget that
-    /// declares `aria-activedescendant` and verified composite keyboard handling.
-    static_control_ids: BTreeSet<String>,
-    /// Canonical `ref` keys controlled via `aria-controls` by such a widget.
-    dynamic_control_refs: BTreeSet<String>,
-}
-
-impl CompositeControllers {
-    fn union_with(&self, other: &Self) -> Self {
-        let mut out = self.clone();
-        out.static_control_ids
-            .extend(other.static_control_ids.iter().cloned());
-        out.dynamic_control_refs
-            .extend(other.dynamic_control_refs.iter().cloned());
-        out
-    }
-
-    fn intersect_with(&self, other: &Self) -> Self {
-        Self {
-            static_control_ids: self
-                .static_control_ids
-                .intersection(&other.static_control_ids)
-                .cloned()
-                .collect(),
-            dynamic_control_refs: self
-                .dynamic_control_refs
-                .intersection(&other.dynamic_control_refs)
-                .cloned()
-                .collect(),
-        }
-    }
-}
-
-fn composite_container_matches_child(container_role: &str, child_role: &str) -> bool {
-    match child_role {
-        "option" => container_role == "listbox",
-        "treeitem" => container_role == "tree",
-        "menuitem" | "menuitemcheckbox" | "menuitemradio" => {
-            matches!(container_role, "menu" | "menubar")
-        }
-        "tab" => container_role == "tablist",
-        "gridcell" => matches!(container_role, "grid" | "treegrid"),
-        _ => false,
-    }
-}
-
-fn is_composite_container_role(role: &str) -> bool {
-    matches!(
-        role,
-        "listbox" | "tree" | "menu" | "menubar" | "tablist" | "grid" | "treegrid"
-    )
-}
-
-fn is_composite_child_role(role: &str) -> bool {
-    matches!(
-        role,
-        "option"
-            | "treeitem"
-            | "menuitem"
-            | "menuitemcheckbox"
-            | "menuitemradio"
-            | "tab"
-            | "gridcell"
-    )
-}
-
-fn ir_const_number(expr: &ir::Expr, depth: usize) -> Option<f64> {
-    if depth > 16 {
-        return None;
-    }
-    match &expr.kind {
-        ir::ExprKind::Literal(Value::Number(n)) => Some(*n),
-        ir::ExprKind::Unary(ast::UnaryOp::Negate, inner) => {
-            ir_const_number(inner, depth + 1).map(|n| -n)
-        }
-        _ => None,
-    }
-}
-
-fn ir_tabindex_definitely_negative(expr: &ir::Expr, depth: usize) -> bool {
-    if depth > 16 {
-        return false;
-    }
-    if let Some(n) = ir_const_number(expr, depth) {
-        return n < 0.0;
-    }
-    match &expr.kind {
-        ir::ExprKind::Literal(Value::Text(s)) => s.trim().parse::<i32>().is_ok_and(|n| n < 0),
-        ir::ExprKind::If(cond, yes, no) => match ir_const_bool(cond) {
-            Some(true) => ir_tabindex_definitely_negative(yes, depth + 1),
-            Some(false) => ir_tabindex_definitely_negative(no, depth + 1),
-            None => {
-                ir_tabindex_definitely_negative(yes, depth + 1)
-                    && ir_tabindex_definitely_negative(no, depth + 1)
-            }
-        },
-        ir::ExprKind::Match { arms, .. } => {
-            !arms.is_empty()
-                && arms
-                    .iter()
-                    .all(|arm| ir_tabindex_definitely_negative(&arm.body, depth + 1))
-        }
-        ir::ExprKind::Let { body, .. } => ir_tabindex_definitely_negative(body, depth + 1),
-        _ => false,
-    }
-}
-
-fn ast_const_number(expr: &ast::Expr, depth: usize) -> Option<f64> {
-    if depth > 16 {
-        return None;
-    }
-    match &expr.kind {
-        ast::ExprKind::Literal(Value::Number(n)) => Some(*n),
-        ast::ExprKind::Unary(ast::UnaryOp::Negate, inner) => {
-            ast_const_number(inner, depth + 1).map(|n| -n)
-        }
-        _ => None,
-    }
-}
-
-fn ast_tabindex_definitely_negative(expr: &ast::Expr, depth: usize) -> bool {
-    if depth > 16 {
-        return false;
-    }
-    if let Some(n) = ast_const_number(expr, depth) {
-        return n < 0.0;
-    }
-    match &expr.kind {
-        ast::ExprKind::Literal(Value::Text(s)) => s.trim().parse::<i32>().is_ok_and(|n| n < 0),
-        ast::ExprKind::If(cond, yes, no) => match ast_const_bool(cond) {
-            Some(true) => ast_tabindex_definitely_negative(yes, depth + 1),
-            Some(false) => ast_tabindex_definitely_negative(no, depth + 1),
-            None => {
-                ast_tabindex_definitely_negative(yes, depth + 1)
-                    && ast_tabindex_definitely_negative(no, depth + 1)
-            }
-        },
-        ast::ExprKind::Match { arms, .. } => {
-            !arms.is_empty()
-                && arms
-                    .iter()
-                    .all(|arm| ast_tabindex_definitely_negative(&arm.body, depth + 1))
-        }
-        _ => false,
-    }
-}
-
-fn ir_has_reachable_focus(
-    attrs: &BTreeMap<&str, &str>,
-    dynamic: &BTreeMap<String, ir::Expr>,
-) -> bool {
-    if let Some(&tab) = attrs.get("tabindex")
-        && tab.trim().parse::<i32>().is_ok_and(|n| n == 0)
-    {
-        return true;
-    }
-    if let Some(expr) = dynamic.get("tabindex") {
-        return !ir_tabindex_definitely_negative(expr, 0);
-    }
-    false
-}
-
-fn ast_has_reachable_focus(
-    attrs: &BTreeMap<&str, &str>,
-    dynamic: &BTreeMap<&str, &ast::Expr>,
-) -> bool {
-    if let Some(&tab) = attrs.get("tabindex")
-        && tab.trim().parse::<i32>().is_ok_and(|n| n == 0)
-    {
-        return true;
-    }
-    if let Some(expr) = dynamic.get("tabindex") {
-        return !ast_tabindex_definitely_negative(expr, 0);
-    }
-    false
-}
-
-fn inspect_ir_expr_keys(
-    expr: &ir::Expr,
-    functions: &[ir::Function],
-    stats: &mut KeyHandlerStats,
-    visited_fns: &mut BTreeSet<String>,
-    depth: usize,
-) {
-    if depth > 24 {
-        return;
-    }
-    match &expr.kind {
-        ir::ExprKind::Binary(op, lhs, rhs) => {
-            if matches!(op, ast::BinaryOp::Equal | ast::BinaryOp::NotEqual) {
-                if let ir::ExprKind::Literal(Value::Text(s)) = &lhs.kind {
-                    stats.record_key_literal(s);
-                }
-                if let ir::ExprKind::Literal(Value::Text(s)) = &rhs.kind {
-                    stats.record_key_literal(s);
-                }
-            }
-            inspect_ir_expr_keys(lhs, functions, stats, visited_fns, depth + 1);
-            inspect_ir_expr_keys(rhs, functions, stats, visited_fns, depth + 1);
-        }
-        ir::ExprKind::Unary(_, inner)
-        | ir::ExprKind::Field(inner, _)
-        | ir::ExprKind::Length(inner) => {
-            inspect_ir_expr_keys(inner, functions, stats, visited_fns, depth + 1);
-        }
-        ir::ExprKind::If(c, y, n) => {
-            inspect_ir_expr_keys(c, functions, stats, visited_fns, depth + 1);
-            inspect_ir_expr_keys(y, functions, stats, visited_fns, depth + 1);
-            inspect_ir_expr_keys(n, functions, stats, visited_fns, depth + 1);
-        }
-        ir::ExprKind::Match { value, arms } => {
-            inspect_ir_expr_keys(value, functions, stats, visited_fns, depth + 1);
-            for arm in arms {
-                inspect_ir_expr_keys(&arm.body, functions, stats, visited_fns, depth + 1);
-            }
-        }
-        ir::ExprKind::Let { bindings, body } => {
-            for (_, v) in bindings {
-                inspect_ir_expr_keys(v, functions, stats, visited_fns, depth + 1);
-            }
-            inspect_ir_expr_keys(body, functions, stats, visited_fns, depth + 1);
-        }
-        ir::ExprKind::Call(_, args) | ir::ExprKind::List(args) => {
-            for a in args {
-                inspect_ir_expr_keys(a, functions, stats, visited_fns, depth + 1);
-            }
-        }
-        ir::ExprKind::UserCall { name, arguments } => {
-            for a in arguments {
-                inspect_ir_expr_keys(a, functions, stats, visited_fns, depth + 1);
-            }
-            if visited_fns.insert(name.clone()) {
-                if let Some(func) = functions.iter().find(|f| f.name == *name) {
-                    inspect_ir_expr_keys(&func.body, functions, stats, visited_fns, depth + 1);
-                }
-                visited_fns.remove(name);
-            }
-        }
-        ir::ExprKind::Record(fields) => {
-            for (_, v) in fields {
-                inspect_ir_expr_keys(v, functions, stats, visited_fns, depth + 1);
-            }
-        }
-        ir::ExprKind::Transform { items, body, .. } => {
-            inspect_ir_expr_keys(items, functions, stats, visited_fns, depth + 1);
-            inspect_ir_expr_keys(body, functions, stats, visited_fns, depth + 1);
-        }
-        ir::ExprKind::Fold {
-            items,
-            initial,
-            body,
-            ..
-        } => {
-            inspect_ir_expr_keys(items, functions, stats, visited_fns, depth + 1);
-            inspect_ir_expr_keys(initial, functions, stats, visited_fns, depth + 1);
-            inspect_ir_expr_keys(body, functions, stats, visited_fns, depth + 1);
-        }
-        ir::ExprKind::PairTransform {
-            items, other, body, ..
-        } => {
-            inspect_ir_expr_keys(items, functions, stats, visited_fns, depth + 1);
-            if let Some(o) = other {
-                inspect_ir_expr_keys(o, functions, stats, visited_fns, depth + 1);
-            }
-            inspect_ir_expr_keys(body, functions, stats, visited_fns, depth + 1);
-        }
-        _ => {}
-    }
-}
-
-fn inspect_ir_stmts_keys(
-    stmts: &[ir::Statement],
-    functions: &[ir::Function],
-    stats: &mut KeyHandlerStats,
-    visited_fns: &mut BTreeSet<String>,
-    depth: usize,
-) {
-    if depth > 24 {
-        return;
-    }
-    for stmt in stmts {
-        match stmt {
-            ir::Statement::Set { value, .. }
-            | ir::Statement::Update { value, .. }
-            | ir::Statement::Invoke {
-                argument: value, ..
-            }
-            | ir::Statement::InvokeUpdate { value, .. }
-            | ir::Statement::Await {
-                argument: value, ..
-            } => {
-                stats.has_effect = true;
-                inspect_ir_expr_keys(value, functions, stats, visited_fns, depth + 1);
-            }
-            ir::Statement::Emit {
-                argument,
-                arguments,
-                ..
-            } => {
-                stats.has_effect = true;
-                inspect_ir_expr_keys(argument, functions, stats, visited_fns, depth + 1);
-                for a in arguments {
-                    inspect_ir_expr_keys(a, functions, stats, visited_fns, depth + 1);
-                }
-            }
-            ir::Statement::ResourceCommand { .. }
-            | ir::Statement::Invalidate { .. }
-            | ir::Statement::Refresh(_, _)
-            | ir::Statement::Cancel(_, _)
-            | ir::Statement::CancelAction(_, _) => {
-                stats.has_effect = true;
-            }
-            ir::Statement::For { items, body, .. } => {
-                inspect_ir_expr_keys(items, functions, stats, visited_fns, depth + 1);
-                inspect_ir_stmts_keys(body, functions, stats, visited_fns, depth + 1);
-            }
-            ir::Statement::If {
-                condition, yes, no, ..
-            } => {
-                inspect_ir_expr_keys(condition, functions, stats, visited_fns, depth + 1);
-                inspect_ir_stmts_keys(yes, functions, stats, visited_fns, depth + 1);
-                inspect_ir_stmts_keys(no, functions, stats, visited_fns, depth + 1);
-            }
-            ir::Statement::Match { value, arms, .. } => {
-                inspect_ir_expr_keys(value, functions, stats, visited_fns, depth + 1);
-                for arm in arms {
-                    inspect_ir_stmts_keys(&arm.body, functions, stats, visited_fns, depth + 1);
-                }
-            }
-        }
-    }
-}
-
-fn ir_element_key_handler_stats(
-    events: &BTreeMap<String, ir::Event>,
-    actions: &[ir::Action],
-    functions: &[ir::Function],
-) -> KeyHandlerStats {
-    let mut total = KeyHandlerStats::default();
-    let mut visited_fns = BTreeSet::new();
-    for key_ev in ["keydown", "textkeydown"] {
-        if let Some(ev) = events.get(key_ev) {
-            total.present = true;
-            for arg in &ev.arguments {
-                inspect_ir_expr_keys(arg, functions, &mut total, &mut visited_fns, 0);
-            }
-            if let Some(action) = actions.iter().find(|a| a.name == ev.action) {
-                inspect_ir_stmts_keys(&action.body, functions, &mut total, &mut visited_fns, 0);
-            }
-        }
-    }
-    total
-}
-
-fn inspect_ast_expr_keys(
-    expr: &ast::Expr,
-    functions: &[ast::Function],
-    stats: &mut KeyHandlerStats,
-    visited_fns: &mut BTreeSet<String>,
-    depth: usize,
-) {
-    if depth > 20 {
-        return;
-    }
-    match &expr.kind {
-        ast::ExprKind::Binary(op, lhs, rhs) => {
-            if matches!(op, ast::BinaryOp::Equal | ast::BinaryOp::NotEqual) {
-                if let ast::ExprKind::Literal(Value::Text(s)) = &lhs.kind {
-                    stats.record_key_literal(s);
-                }
-                if let ast::ExprKind::Literal(Value::Text(s)) = &rhs.kind {
-                    stats.record_key_literal(s);
-                }
-            }
-            inspect_ast_expr_keys(lhs, functions, stats, visited_fns, depth + 1);
-            inspect_ast_expr_keys(rhs, functions, stats, visited_fns, depth + 1);
-        }
-        ast::ExprKind::Unary(_, inner) | ast::ExprKind::Field(inner, _) => {
-            inspect_ast_expr_keys(inner, functions, stats, visited_fns, depth + 1);
-        }
-        ast::ExprKind::Index(base, idx) => {
-            inspect_ast_expr_keys(base, functions, stats, visited_fns, depth + 1);
-            inspect_ast_expr_keys(idx, functions, stats, visited_fns, depth + 1);
-        }
-        ast::ExprKind::If(c, y, n) => {
-            inspect_ast_expr_keys(c, functions, stats, visited_fns, depth + 1);
-            inspect_ast_expr_keys(y, functions, stats, visited_fns, depth + 1);
-            inspect_ast_expr_keys(n, functions, stats, visited_fns, depth + 1);
-        }
-        ast::ExprKind::Match { value, arms } => {
-            inspect_ast_expr_keys(value, functions, stats, visited_fns, depth + 1);
-            for arm in arms {
-                inspect_ast_expr_keys(&arm.body, functions, stats, visited_fns, depth + 1);
-            }
-        }
-        ast::ExprKind::Call(name, args) => {
-            for a in args {
-                inspect_ast_expr_keys(a, functions, stats, visited_fns, depth + 1);
-            }
-            if visited_fns.insert(name.clone()) {
-                if let Some(func) = functions.iter().find(|f| f.name == *name) {
-                    inspect_ast_expr_keys(&func.body, functions, stats, visited_fns, depth + 1);
-                }
-                visited_fns.remove(name);
-            }
-        }
-        ast::ExprKind::List(items) => {
-            for a in items {
-                inspect_ast_expr_keys(a, functions, stats, visited_fns, depth + 1);
-            }
-        }
-        ast::ExprKind::Record(_, fields) | ast::ExprKind::Patch(_, fields) => {
-            for (_, v) in fields {
-                inspect_ast_expr_keys(v, functions, stats, visited_fns, depth + 1);
-            }
-        }
-        ast::ExprKind::Variant { value: Some(v), .. } => {
-            inspect_ast_expr_keys(v, functions, stats, visited_fns, depth + 1);
-        }
-        ast::ExprKind::AssociatedCall { arguments, .. } => {
-            for a in arguments {
-                inspect_ast_expr_keys(a, functions, stats, visited_fns, depth + 1);
-            }
-        }
-        ast::ExprKind::Transform { items, body, .. } => {
-            inspect_ast_expr_keys(items, functions, stats, visited_fns, depth + 1);
-            inspect_ast_expr_keys(body, functions, stats, visited_fns, depth + 1);
-        }
-        ast::ExprKind::Fold {
-            items,
-            initial,
-            body,
-            ..
-        } => {
-            inspect_ast_expr_keys(items, functions, stats, visited_fns, depth + 1);
-            inspect_ast_expr_keys(initial, functions, stats, visited_fns, depth + 1);
-            inspect_ast_expr_keys(body, functions, stats, visited_fns, depth + 1);
-        }
-        ast::ExprKind::PairTransform {
-            items, other, body, ..
-        } => {
-            inspect_ast_expr_keys(items, functions, stats, visited_fns, depth + 1);
-            if let Some(o) = other {
-                inspect_ast_expr_keys(o, functions, stats, visited_fns, depth + 1);
-            }
-            inspect_ast_expr_keys(body, functions, stats, visited_fns, depth + 1);
-        }
-        _ => {}
-    }
-}
-
-fn inspect_ast_stmts_keys(
-    stmts: &[ast::Statement],
-    functions: &[ast::Function],
-    stats: &mut KeyHandlerStats,
-    visited_fns: &mut BTreeSet<String>,
-    depth: usize,
-) {
-    if depth > 20 {
-        return;
-    }
-    for stmt in stmts {
-        match stmt {
-            ast::Statement::Set { value, .. }
-            | ast::Statement::Update { value, .. }
-            | ast::Statement::Invoke {
-                argument: value, ..
-            }
-            | ast::Statement::InvokeUpdate { value, .. }
-            | ast::Statement::Await {
-                argument: value, ..
-            }
-            | ast::Statement::Emit {
-                argument: value, ..
-            } => {
-                stats.has_effect = true;
-                inspect_ast_expr_keys(value, functions, stats, visited_fns, depth + 1);
-            }
-            ast::Statement::Deliver {
-                argument,
-                arguments,
-                ..
-            } => {
-                stats.has_effect = true;
-                inspect_ast_expr_keys(argument, functions, stats, visited_fns, depth + 1);
-                for a in arguments {
-                    inspect_ast_expr_keys(a, functions, stats, visited_fns, depth + 1);
-                }
-            }
-            ast::Statement::ResourceCommand { .. }
-            | ast::Statement::Invalidate { .. }
-            | ast::Statement::Refresh(_, _)
-            | ast::Statement::Cancel(_, _)
-            | ast::Statement::CancelAction(_, _) => {
-                stats.has_effect = true;
-            }
-            ast::Statement::For { items, body, .. } => {
-                inspect_ast_expr_keys(items, functions, stats, visited_fns, depth + 1);
-                inspect_ast_stmts_keys(body, functions, stats, visited_fns, depth + 1);
-            }
-            ast::Statement::If {
-                condition, yes, no, ..
-            } => {
-                inspect_ast_expr_keys(condition, functions, stats, visited_fns, depth + 1);
-                inspect_ast_stmts_keys(yes, functions, stats, visited_fns, depth + 1);
-                inspect_ast_stmts_keys(no, functions, stats, visited_fns, depth + 1);
-            }
-            ast::Statement::Match { value, arms, .. } => {
-                inspect_ast_expr_keys(value, functions, stats, visited_fns, depth + 1);
-                for arm in arms {
-                    inspect_ast_stmts_keys(&arm.body, functions, stats, visited_fns, depth + 1);
-                }
-            }
-        }
-    }
-}
-
-fn ast_element_key_handler_stats(
-    key_events: &[(&str, &[ast::Expr])],
-    actions: &[ast::Action],
-    functions: &[ast::Function],
-) -> KeyHandlerStats {
-    let mut total = KeyHandlerStats::default();
-    let mut visited_fns = BTreeSet::new();
-    for &(action_name, args) in key_events {
-        total.present = true;
-        for arg in args {
-            inspect_ast_expr_keys(arg, functions, &mut total, &mut visited_fns, 0);
-        }
-        if let Some(action) = actions.iter().find(|a| a.name == action_name) {
-            inspect_ast_stmts_keys(&action.body, functions, &mut total, &mut visited_fns, 0);
-        }
-    }
-    total
-}
-
-fn collect_ir_composite_controllers_into(
-    nodes: &[ir::Node],
-    scope_path: &[usize],
-    actions: &[ir::Action],
-    functions: &[ir::Function],
-    out: &mut CompositeControllers,
-) {
-    for node in nodes {
-        match node {
-            ir::Node::Element {
-                tag,
-                attributes,
-                events,
-                dynamic,
-                children,
-                ..
-            } => {
-                let attrs_ref: BTreeMap<&str, &str> = attributes
-                    .iter()
-                    .map(|(k, v)| (k.as_str(), v.as_str()))
-                    .collect();
-                let focusable = wodget_dom_vocab::is_interactive_html_tag(tag)
-                    || ir_has_reachable_focus(&attrs_ref, dynamic);
-                let has_activedescendant = attributes.contains_key("aria-activedescendant")
-                    || dynamic.contains_key("aria-activedescendant");
-                if focusable && has_activedescendant {
-                    let stats = ir_element_key_handler_stats(events, actions, functions);
-                    if stats.supports_composite_management("listbox") {
-                        if let Some(ctrl_id) = attributes.get("aria-controls") {
-                            for id in ctrl_id.split_whitespace() {
-                                if !id.is_empty() {
-                                    out.static_control_ids.insert(id.to_owned());
-                                }
-                            }
-                        }
-                        if let Some(expr) = dynamic.get("aria-controls")
-                            && let Some(key) = expr_ref_key_ir(expr, scope_path)
-                        {
-                            out.dynamic_control_refs.insert(key);
-                        }
-                    }
-                }
-                collect_ir_composite_controllers_into(
-                    children, scope_path, actions, functions, out,
-                );
-            }
-            ir::Node::Fragment { children, .. } => {
-                collect_ir_composite_controllers_into(
-                    children, scope_path, actions, functions, out,
-                );
-            }
-            ir::Node::Scope {
-                instance,
-                reference_aliases,
-                children,
-                ..
-            } => {
-                let mut child_scope = scope_path.to_vec();
-                child_scope.push(instance.0);
-                let child =
-                    collect_ir_composite_controllers(children, &child_scope, actions, functions);
-                out.static_control_ids
-                    .extend(child.static_control_ids.iter().cloned());
-                for alias in reference_aliases {
-                    if let (Some(exp_k), Some(cons_k)) = (
-                        expr_ref_key_ir(&alias.exported, &child_scope),
-                        expr_ref_key_ir(&alias.consumer, scope_path),
-                    ) && child.dynamic_control_refs.contains(&exp_k)
-                    {
-                        out.dynamic_control_refs.insert(cons_k);
-                    }
-                }
-            }
-            ir::Node::If {
-                condition, yes, no, ..
-            } => match ir_const_bool(condition) {
-                Some(true) => {
-                    collect_ir_composite_controllers_into(yes, scope_path, actions, functions, out)
-                }
-                Some(false) => {
-                    collect_ir_composite_controllers_into(no, scope_path, actions, functions, out)
-                }
-                None => {
-                    let both =
-                        collect_ir_composite_controllers(yes, scope_path, actions, functions)
-                            .intersect_with(&collect_ir_composite_controllers(
-                                no, scope_path, actions, functions,
-                            ));
-                    out.static_control_ids.extend(both.static_control_ids);
-                    out.dynamic_control_refs.extend(both.dynamic_control_refs);
-                }
-            },
-            ir::Node::Each { .. }
-            | ir::Node::Slot { .. }
-            | ir::Node::Text { .. }
-            | ir::Node::Host { .. } => {}
-        }
-    }
-}
-
-fn collect_ir_composite_controllers(
-    nodes: &[ir::Node],
-    scope_path: &[usize],
-    actions: &[ir::Action],
-    functions: &[ir::Function],
-) -> CompositeControllers {
-    let mut out = CompositeControllers::default();
-    collect_ir_composite_controllers_into(nodes, scope_path, actions, functions, &mut out);
-    out
-}
-
-fn collect_ast_composite_controllers_into(
-    nodes: &[ast::Node],
-    actions: &[ast::Action],
-    functions: &[ast::Function],
-    out: &mut CompositeControllers,
-) {
-    for node in nodes {
-        match node {
-            ast::Node::Element {
-                tag,
-                attributes,
-                children,
-                ..
-            } => {
-                let mut attrs_ref: BTreeMap<&str, &str> = BTreeMap::new();
-                let mut dyn_ref: BTreeMap<&str, &ast::Expr> = BTreeMap::new();
-                let mut key_events: Vec<(&str, &[ast::Expr])> = Vec::new();
-                for attr in attributes {
-                    match attr {
-                        ast::Attribute::Static { name, value, .. } => {
-                            attrs_ref.insert(name.as_str(), value.as_str());
-                        }
-                        ast::Attribute::Dynamic { name, value, .. } => {
-                            dyn_ref.insert(name.as_str(), value);
-                        }
-                        ast::Attribute::Event {
-                            event,
-                            action,
-                            arguments,
-                            ..
-                        } if event == "keydown" || event == "textkeydown" => {
-                            key_events.push((action.as_str(), arguments.as_slice()));
-                        }
-                        _ => {}
-                    }
-                }
-                let focusable = wodget_dom_vocab::is_interactive_html_tag(tag)
-                    || ast_has_reachable_focus(&attrs_ref, &dyn_ref);
-                let has_activedescendant = attrs_ref.contains_key("aria-activedescendant")
-                    || dyn_ref.contains_key("aria-activedescendant");
-                if focusable && has_activedescendant {
-                    let stats = ast_element_key_handler_stats(&key_events, actions, functions);
-                    if stats.supports_composite_management("listbox") {
-                        if let Some(&ctrl_id) = attrs_ref.get("aria-controls") {
-                            for id in ctrl_id.split_whitespace() {
-                                if !id.is_empty() {
-                                    out.static_control_ids.insert(id.to_owned());
-                                }
-                            }
-                        }
-                        if let Some(&expr) = dyn_ref.get("aria-controls")
-                            && let Some(key) = expr_ref_key_ast(expr)
-                        {
-                            out.dynamic_control_refs.insert(key);
-                        }
-                    }
-                }
-                if tag != "slot" {
-                    collect_ast_composite_controllers_into(children, actions, functions, out);
-                }
-            }
-            ast::Node::Outlet { children, .. } => {
-                collect_ast_composite_controllers_into(children, actions, functions, out);
-            }
-            ast::Node::If {
-                condition, yes, no, ..
-            } => match ast_const_bool(condition) {
-                Some(true) => {
-                    collect_ast_composite_controllers_into(yes, actions, functions, out);
-                }
-                Some(false) => {
-                    collect_ast_composite_controllers_into(no, actions, functions, out);
-                }
-                None => {
-                    let both = collect_ast_composite_controllers(yes, actions, functions)
-                        .intersect_with(&collect_ast_composite_controllers(no, actions, functions));
-                    out.static_control_ids.extend(both.static_control_ids);
-                    out.dynamic_control_refs.extend(both.dynamic_control_refs);
-                }
-            },
-            ast::Node::Each { .. } | ast::Node::Text { .. } => {}
-        }
-    }
-}
-
-fn collect_ast_composite_controllers(
-    nodes: &[ast::Node],
-    actions: &[ast::Action],
-    functions: &[ast::Function],
-) -> CompositeControllers {
-    let mut out = CompositeControllers::default();
-    collect_ast_composite_controllers_into(nodes, actions, functions, &mut out);
-    out
-}
-
-#[allow(clippy::too_many_arguments)]
-fn ir_composite_ancestor(
-    tag: &str,
-    attrs: &BTreeMap<&str, &str>,
-    dynamic: &BTreeMap<String, ir::Expr>,
-    events: &BTreeMap<String, ir::Event>,
-    scope_path: &[usize],
-    actions: &[ir::Action],
-    functions: &[ir::Function],
-    controllers: &CompositeControllers,
-) -> Option<CompositeAncestor> {
-    let role = attrs.get("role").copied()?;
-    if !is_composite_container_role(role) {
-        return None;
-    }
-    let key_stats = ir_element_key_handler_stats(events, actions, functions);
-    let managed_roving_keyboard = key_stats.supports_composite_management(role);
-    let focusable =
-        wodget_dom_vocab::is_interactive_html_tag(tag) || ir_has_reachable_focus(attrs, dynamic);
-    let own_activedescendant = focusable
-        && (attrs.contains_key("aria-activedescendant")
-            || dynamic.contains_key("aria-activedescendant"))
-        && managed_roving_keyboard;
-    let id_controlled = attrs
-        .get("id")
-        .is_some_and(|id| controllers.static_control_ids.contains(*id));
-    let ref_controlled = dynamic
-        .get("ref")
-        .and_then(|e| expr_ref_key_ir(e, scope_path))
-        .is_some_and(|k| controllers.dynamic_control_refs.contains(&k));
-    Some(CompositeAncestor {
-        role: role.to_owned(),
-        managed_roving_keyboard,
-        managed_activedescendant: own_activedescendant || id_controlled || ref_controlled,
-        container_key_stats: key_stats,
-    })
-}
-
-fn ast_composite_ancestor(
-    tag: &str,
-    attrs: &BTreeMap<&str, &str>,
-    dynamic: &BTreeMap<&str, &ast::Expr>,
-    key_events: &[(&str, &[ast::Expr])],
-    actions: &[ast::Action],
-    functions: &[ast::Function],
-    controllers: &CompositeControllers,
-) -> Option<CompositeAncestor> {
-    let role = attrs.get("role").copied()?;
-    if !is_composite_container_role(role) {
-        return None;
-    }
-    let key_stats = ast_element_key_handler_stats(key_events, actions, functions);
-    let managed_roving_keyboard = key_stats.supports_composite_management(role);
-    let focusable =
-        wodget_dom_vocab::is_interactive_html_tag(tag) || ast_has_reachable_focus(attrs, dynamic);
-    let own_activedescendant = focusable
-        && (attrs.contains_key("aria-activedescendant")
-            || dynamic.contains_key("aria-activedescendant"))
-        && managed_roving_keyboard;
-    let id_controlled = attrs
-        .get("id")
-        .is_some_and(|id| controllers.static_control_ids.contains(*id));
-    let ref_controlled = dynamic
-        .get("ref")
-        .and_then(|e| expr_ref_key_ast(e))
-        .is_some_and(|k| controllers.dynamic_control_refs.contains(&k));
-    Some(CompositeAncestor {
-        role: role.to_owned(),
-        managed_roving_keyboard,
-        managed_activedescendant: own_activedescendant || id_controlled || ref_controlled,
-        container_key_stats: key_stats,
-    })
-}
-
-/// Evaluates `A11Y_CLICKABLE_NON_INTERACTIVE` for a non-interactive HTML element
-/// with `on:click`. Returns `None` when keyboard operability is statically
-/// established, or `Some(message)` explaining the specific missing requirement.
-fn evaluate_clickable_non_interactive(
-    tag: &str,
-    role: Option<&str>,
-    reachable_focus: bool,
-    key_stats: KeyHandlerStats,
-    composite_ancestors: &[CompositeAncestor],
-) -> Option<String> {
-    let Some(role) = role else {
-        return Some(format!(
-            "non-interactive <{tag}> handles on:click without native button/link semantics or an interactive ARIA role"
-        ));
-    };
-
-    if is_composite_child_role(role) {
-        let matching = composite_ancestors
-            .iter()
-            .rev()
-            .find(|a| composite_container_matches_child(&a.role, role));
-        let Some(anc) = matching else {
-            return Some(format!(
-                "non-interactive <{tag} role=\"{role}\"> handles on:click outside a keyboard-managed composite container"
-            ));
-        };
-        if anc.managed_activedescendant {
-            return None;
-        }
-        let mut combined_keys = anc.container_key_stats;
-        combined_keys.merge(key_stats);
-        let roving_ok = reachable_focus
-            && (anc.managed_roving_keyboard
-                || combined_keys.supports_composite_management(&anc.role));
-        if roving_ok {
-            return None;
-        }
-        return Some(format!(
-            "non-interactive <{tag} role=\"{role}\"> inside role=\"{}\" lacks verified keyboard focus management (roving tabindex or aria-activedescendant) and composite keyboard handling",
-            anc.role
-        ));
-    }
-
-    if !matches!(
-        role,
-        "button" | "link" | "checkbox" | "radio" | "switch" | "row"
-    ) {
-        return Some(format!(
-            "non-interactive <{tag} role=\"{role}\"> handles on:click without interactive widget semantics"
-        ));
-    }
-
-    if !reachable_focus {
-        return Some(format!(
-            "non-interactive <{tag} role=\"{role}\"> handles on:click without reachable keyboard focus (tabindex=\"0\" or roving tabindex)"
-        ));
-    }
-
-    if !key_stats.present {
-        return Some(format!(
-            "non-interactive <{tag} role=\"{role}\"> handles on:click with focusability but no on:keydown keyboard activation handler"
-        ));
-    }
-
-    if !key_stats.has_effect {
-        return Some(format!(
-            "non-interactive <{tag} role=\"{role}\"> has a no-op on:keydown handler that cannot activate the control"
-        ));
-    }
-
-    let activation_ok = match role {
-        "button" => key_stats.checks_enter && key_stats.checks_space,
-        "link" => key_stats.checks_enter,
-        "checkbox" | "switch" => key_stats.checks_space,
-        "radio" => key_stats.checks_space || key_stats.checks_arrows,
-        "row" => key_stats.checks_enter || key_stats.checks_space || key_stats.checks_arrows,
-        _ => false,
-    };
-    if !activation_ok {
-        return Some(format!(
-            "non-interactive <{tag} role=\"{role}\"> on:keydown handler does not statically verify required keyboard activation keys for role=\"{role}\""
-        ));
-    }
-
-    None
 }
