@@ -516,17 +516,20 @@ fn wfrm_patcher_enforces_per_actor_node_ownership() {
         "applyFrame must flush deferred bottom-up actor DOM operations after InsertChild/SyncHost"
     );
 
-    // SyncHost checks canMutateActorNode and forwards authoritative actor index to syncHostView.
+    // SyncHost rejects actor roots, enforces canMutateActorNode when Live (and canMutatePatchNode
+    // while HydrationGate holds detached live-region subtrees before flushing via syncHostView,
+    // which re-verifies canMutateActorNode once connected), and forwards authoritative actor index.
     let host_flush = slice_between(
         apply_frame,
         "for (const [hid, hop, hlid, harg] of pendingHostViews)",
         "for (const runOp of pendingActorOps)",
     );
     assert!(
-        host_flush.contains(
-            "if (hEl && (hEl._isActorRoot || !canMutateActorNode(hEl, expectedActorIdx)))"
-        )
+        host_flush.contains("const gateHolding = strictHydrationHold || isHydrationGateBlocked();")
     );
+    assert!(host_flush.contains(
+        "(!hEl._isActorRoot && (gateHolding ? canMutatePatchNode(hEl, expectedActorIdx) : canMutateActorNode(hEl, expectedActorIdx)))"
+    ));
     assert!(host_flush.contains("cross-actor SyncHost denied"));
     assert!(
         host_flush.contains(

@@ -1650,6 +1650,191 @@ only; no whole-compiler, whole-browser, or noninterference claim follows):
   - All IDE/LSP/MCP/browser-preview guarantees are **C1 test evidence only**;
     no formal proofs or whole-browser security claims apply.
 
+## STATIC-CSS-AND-WCAG-TOOLING
+
+C1 static CSS containment/security tooling and 3-tier WCAG 2.2 AA compliance
+tooling (`docs/css-i18n-a11y-spec.md`, Parts A and C; strictly C1 test evidence
+only, carrying no whole-browser, whole-compiler, or formal accessibility proof
+claim):
+
+- **Compile-time `scoped style { ... }`, `isolated_style`, typed `tokens { ... }`, and `--strict-css` (`crates/wodget-dom-vocab/src/lib.rs`, `src/backends/web/styles/{scoped,tokens,strict}.rs`, `src/backends/web/styles.rs`, `src/backends/web/admission.rs`, `src/backends/web/css.rs`, `src/backends/wasm/{bundle,mod}.rs`):**
+  - `crates/wodget-dom-vocab` admits the controlled `data-w-s` compile-time
+    scope token attribute under strict ASCII token validation
+    (`is_safe_scope_token_value`, max 32 bytes, lowercase alphanumeric + `-`/`_`),
+    preserving `DOM_VOCAB_ABI_VERSION = 1` and all reserved `data-wodget*`
+    protections. Author-authored `data-w-s` attributes (static or dynamic,
+    ASCII case-insensitive) are rejected fail-closed before compiler scope
+    stamping (`STYLE_SCOPE_RESERVED_ATTR`) and in dynamic admission.
+  - `scoped style { ... }` inside components and actor `style`/`scoped style`
+    blocks (for non-isolated actors) stamp deterministic SHA-256
+    `data-w-s="s<10-hex>"` attributes onto owned AST elements (including
+    component-owned `<slot>` fallback descendants while preserving caller
+    ownership of supplied fills) before IR lowering, producing identical DOM
+    attributes in SSR HTML, WASM VDOM, and Classic Web with zero runtime JS
+    cost. Selectors are rewritten cleanly across combinators, pseudo-classes,
+    pseudo-elements, `@media`, `@container`, and `@keyframes`, while
+    global-targeting selectors (`:root`, `html`, `body`) and `@parameter`
+    declarations inside scoped/actor style blocks are rejected
+    (`SCOPED_STYLE_GLOBAL_SELECTOR`).
+  - Actors declaring `isolated_style` emit `contain: layout style paint;` on
+    their static `[data-wodget-slot="..."]` (or `[data-compartment="..."]`) root
+    and confine actor CSS rules to their slot root, ordered before child
+    component `scoped style` rules so parent slot styles cannot clobber child
+    component scoped rules.
+  - Typed `tokens { light { ... } dark { ... } }` blocks statically parse hex
+    (`#rgb`, `#rrggbb`) and `rgb(...)` color tokens, enforce declaration
+    budgets and validated `var(--...)` resolution (`STYLE_VALUE`), resolve
+    `var(--alias[, fallback])` chains transitively per effective theme (`light`
+    and `dark = light overlaid with dark` in cascade order, clearing inherited
+    light colors whenever dark overrides a token to a non-color/unresolved value
+    and recording unresolved contrast honestly as `"unresolved"` in the WCAG
+    ledger rather than `"pass"`), and emit `:root` and
+    `@media (prefers-color-scheme: dark)` CSS custom properties identically in
+    Classic Web and WASM.
+  - Opt-in `--strict-css` (enforced uniformly across Classic Web and all public
+    WASM emit entry points including `emit_bundle`, `emit_bundle_with_approval`,
+    `emit_neutral`, `emit_wasm_linked_checked`, and `compile_wasm_neutral`)
+    rejects attribute-value exfiltration selectors (`[attr^=...]`, `[attr*=...]`,
+    `[attr$=...]`, `[attr~=...]`, etc.), external unapproved `url(...)`, and
+    unconfined `position: fixed` / non-trivial `z-index` layering outside
+    explicitly declared `<actor-slot name="..." overlay="true" />` slots (with
+    multi-surface actors permitted only when every targeted slot is declared
+    `overlay="true"`, never via slot-name heuristics) or positive top-level
+    native `dialog` / `[popover]` (`[popover]`, `[popover="auto"|"manual"|"hint"]`,
+    admitted through the regular CSS selector grammar across global, scoped, and
+    isolated styles) rightmost target compounds (rejecting `:not(dialog)`,
+    `:not([popover])`, `:has([popover])`, invalid popover values, quoted
+    attribute values, and descendant escapes; evaluating BOTH all case-sensitive
+    custom property definitions AND any `var(--name, fallback)` fallback with
+    fail-closed bounds), while admitting `@keyframes`, `transition`,
+    `@container`, and CSS logical properties.
+  - A shared custom-property definition model (`collect_custom_properties`)
+    unifies light/dark `tokens {}`, ordinary and scoped `style {}` custom
+    properties, and typed `@parameter` declarations across variable-reference
+    validation, `translate` Z-component expansion, typed-parameter alias
+    propagation / redefinition rejection, and `--strict-css` indirection checks.
+    Typed `@parameter` declarations are restricted to top-level global scope
+    and rejected inside `@media`, `@container`, mixed `@media`/`@container`
+    nesting, `@keyframes`, and scoped/actor blocks across Classic Web and WASM.
+  - The syntax-only formatter (`src/language/formatter/mod.rs`) supports global
+    `style`, component `scoped style`, actor `style`/`scoped style`,
+    `isolated_style`, `<actor-slot name="..." overlay="true" />`, and flat or
+    nested `tokens { light { ... } dark { ... } }` blocks with semantic
+    round-trip and idempotency checks.
+- **Tier 1 Static WCAG 2.2 AA Checker, Tier 3 `wcag-ledger.json`, Accessible Primitives, and Tier 2 Real-Chromium Suite (`src/analysis/{a11y,a11y_contrast,a11y_keyboard,a11y_names}.rs`, `src/main.rs`, `libraries/ui/{dialog,accordion,menu,tree-view,live-announcer,a11y}.wodget`, `src/backends/wasm/dom_shell/{core,hydrate}.rs`, `src/backends/web/dialogs.rs`, `tests/{wcag_a11y,a11y_primitives,css_wcag_browser}.rs`, `crates/wodget-ssr/tests/css_wcag_ssr_browser.rs`):**
+  - Static checker evaluates all 11 WCAG 2.2 AA rules (`A11Y_IMG_ALT`,
+    `A11Y_SVG_LABEL`, `A11Y_CONTROL_LABEL`, `A11Y_INTERACTIVE_NAME`,
+    `A11Y_TABLE_HEADER`, `A11Y_HEADING_ORDER`, `A11Y_CLICKABLE_NON_INTERACTIVE`,
+    `A11Y_POSITIVE_TABINDEX`, `A11Y_ARIA_VOCAB`, `A11Y_PAGE_METADATA`,
+    `A11Y_TOKEN_CONTRAST`) in both AST and lowered IR across `if`, `match`,
+    `each`, and `slot` fallbacks:
+    - `A11Y_TOKEN_CONTRAST` (`src/analysis/a11y_contrast.rs`, UTF-8-safe
+      `var(...)` parsing in `src/backends/web/styles/tokens.rs`) parses real
+      emitted selectors (including `scoped::rewrite_selector` output), evaluates
+      exact CSS specificity `(a, b, c)`, source order, two-layer `:root`/
+      `<html>` vs `<body>` inheritance (never collapsing `body` into `:root`),
+      real DOM-stack element matching across global/scoped/actor-isolated rules,
+      and split foreground/background rules (including ancestor backgrounds),
+      uses memoized and work-budgeted conditional variable resolution
+      (`DEFAULT_CONTRAST_WORK_BUDGET`, never caching active cycles) to avoid
+      exponential blowup, emits source-located diagnostics for statically
+      established failures, and records ambiguous conditional
+      (`@media`/`@container`), over-budget, cross-selector, or non-opaque/
+      unsupported color combinations honestly as `unresolved` in Tier 3 (never
+      reporting pass from a stale token value).
+    - `A11Y_CLICKABLE_NON_INTERACTIVE` (`src/analysis/a11y_keyboard.rs`) uses
+      bounded polarity-, source-, effect-, and focus-aware analysis keyed to
+      actual `event.key` / `KeyEvent` / `TextKeyEvent` sources (following
+      bounded helper calls): custom clickable controls require interactive
+      semantics, reachable keyboard focus (`tabindex="0"` or non-constant-negative
+      roving `tabindex`), and positive-polarity Enter/Space activation whose
+      effects overlap `on:click` (rejecting negated conditions, unconditioned
+      effects, no-ops, and key literals in unrelated data); managed composites
+      require both reachable entry and actual DOM focus movement (`focus_requested`
+      or `focus` host adapter invocation) or Arrow-key updates to a state
+      referenced by dynamic `aria-activedescendant`, with uncertain handlers
+      recorded in Tier 3 `composite_widgets` and never granted a verified pass.
+    - `A11Y_CONTROL_LABEL` & `A11Y_INTERACTIVE_NAME` (`src/analysis/a11y_names.rs`)
+      use three-way accessible-name evaluation (`NonEmpty | Empty | Unresolved`)
+      with scoped `aria-labelledby` target resolution (cycle-guarded, rejecting
+      conditionally-absent targets and empty referenced subtrees) and DOM-aligned
+      `scopeId` boundaries for static `id`/`for` matching (matching
+      `src/backends/web/dom.rs` `localId` scoping across components, fragments,
+      and `#each` rows while preserving exported ref aliases, keyed refs,
+      wrapping labels, and independent `aria-label` fallbacks). Known reachable
+      empty names fail; unknown runtime names appear with `"unresolved"` Tier 1
+      rule status and `tier3_human_review.unresolved_names` entries, preventing
+      `tier1_static.passed` from silently reporting `true`.
+    - `A11Y_HEADING_ORDER` and the Tier 3 heading inventory traverse headings in
+      composed document order, resolving `<actor-slot name="..." />` to its
+      checked actor surface in place and computing a finite 7-bit heading
+      fixpoint across repeated `#each` iterations without duplicate diagnostics
+      or duplicate Tier 3 entries.
+    - Every finding attaches `wcag_sc` and `quick_fix` diagnostic metadata
+      (warnings by default; hard compile errors under `--require-wcag-aa`).
+  - `--a11y-report <path>` finalizes the ledger via `WcagLedger::finalize_for_mode`
+    (stamping `severity: "error"` on genuine violations when `--require-wcag-aa`
+    is set and `"warning"` in default mode) and writes deterministic
+    `wcag-ledger.json` before `--require-wcag-aa` rejection (only when
+    `violation_count > 0`, preserving unresolved-only parity) and before
+    publishing output directories across `check`, `compile`, `compile-web`,
+    `compile-wasm`, `compile-wasm-embed`, and `--target=wasm providers-compile`.
+    It combines Tier 1 static results, Tier 2 structured Chromium layout slots
+    (explicit per-check status `pass | fail | partial | unresolved | not_run`
+    plus `scope`/`conditions` metadata with strict aggregate rollup that never
+    claims `"pass"` when any check is `fail`, `unresolved`, `partial`, or
+    `not_run`), and a Tier 3 human-review checklist of actual app `alt` texts,
+    headings, link names, error copy, composite widgets, unresolved static
+    contrast items, and unresolved dynamic accessible names (`unresolved_names`).
+  - Standard accessible composite primitives (`<Dialog>`, `<Drawer>`, `<Tabs>`,
+    `<Accordion>`, `<Menu>`, `<Combobox>`, `<TreeView>`, `<LiveAnnouncer>`)
+    compose native `<dialog>`/Popover/`inert`, pure actor state, roving
+    `tabindex`, Arrow/Home/End/Escape/typeahead navigation, focus restoration
+    on modal close, `[hidden] { display: none; }` collapse guarantees on menu
+    and accordion panels, an input-driven early-stopping ancestor visibility
+    fixpoint with hoisted `visible_rows` in `<TreeView>` (supporting deep
+    16+-level hierarchies without a hardcoded depth cap while deterministically
+    hiding collapsed subtrees, missing parents, non-expandable parents, and
+    cycles and omitting `aria-expanded` on leaf nodes), and live-region updates
+    (`aria-live="polite"|"assertive"` plus implicit `role="status"|"alert"|"log"`)
+    gated across `OP_SET_TEXT`, `OP_SET_ATTR`, `OP_REMOVE_ATTR`, and
+    `OP_INSERT_CHILD` (including newly created live-region roots and ordinary
+    subtrees containing nested live regions) behind `HydrationGate === Live`
+    with bounded per-parent logical pending child tracking
+    (`MAX_PENDING_DEFERRED_NODES = 16384`), unified structural-before-listener/activation
+    hydration flush order in both per-actor and legacy paths, actor-root parent
+    admission via `canInsertIntoParent` (keeping `canMutatePatchNode` rejecting
+    actor roots), disposal, stale-node, and `AI-03` ownership guards in
+    `dom_shell/{core,hydrate}.rs`.
+  - Automated headless Chromium tests verify zero cross-actor style bleed,
+    SSR/WASM hydrated computed-style parity, `HydrationGate` live-region
+    deferral across both batched production and genuine multi-frame pending
+    paths (including 80+ bulk siblings, newly inserted live subtrees, interactive
+    controls inside deferred subtrees, negative `confirmReplay => false`, and
+    post-disposal controls), independent per-property regression enforcement
+    with explicit coverage thresholds and narrowly documented per-element
+    baselines on `examples/crm` and `examples/document-editor` (allowing
+    improvements and rejecting any newly failing element even at unchanged
+    total counts), 320px reflow (1.4.10) separately from independent-baseline
+    200% root text scaling (1.4.4 — verifying actual rendered text & control
+    scaling with no auto-scaled shortcut) and `640x400@2x` viewport/DPR
+    emulation (switched dynamically via CDP after capturing the 100% baseline
+    and honestly recorded as `partial` because CDP does not expose native
+    browser page zoom), comprehensive `TreeWalker(SHOW_TEXT)` contrast with
+    exact nested stacking-group opacity compositing (applying each opacity
+    boundary once to both background and text samples, excluding disabled
+    incidental controls transparently, and reporting gradients/images/filters/
+    blend modes honestly as `unresolved`, 1.4.3), genuine unfocused-baseline vs
+    focused delta rejecting unchanged permanent outlines and transparent
+    indicators across full CDP `Tab` sweeps beyond 6 stops with honest coverage
+    reporting (2.4.7) separately from `elementFromPoint` focus obstruction
+    (2.4.11), full visible interactive target population via rendered geometry
+    and computed styles including `position: fixed` controls (2.5.8),
+    action-triggered status mutation with explicit Tier 3 AT scope (4.1.3), and
+    16-level deep `<TreeView>` + primitive keyboard/focus restoration (C1 test
+    evidence only; full WCAG compliance cannot be claimed from static checks or
+    browser fixtures alone).
+
 
 
 

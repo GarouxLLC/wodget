@@ -367,3 +367,230 @@ fn signed_parameters_admitted_for_offsets_and_translate_only() {
     .expect("expected rejection for multi-token param shifting static % into translate Z");
     assert_eq!(err.code, "STYLE_VALUE");
 }
+
+#[test]
+fn p2_02_design_tokens_participate_in_translate_and_typed_parameter_validation() {
+    use wodget::wasm::{WasmEmitOptions, compile_wasm};
+
+    // 1. Static `%` design tokens reaching translate Z (direct, transitive alias, dark-only,
+    //    multi-token shift, and mixed style+token chains) must ALL be rejected.
+    for (label, tokens_src, style_src) in [
+        (
+            "exact prompt percentage token in translate Z",
+            "tokens { --depth: 50%; }",
+            ".card { translate: 0px 0px var(--depth); }",
+        ),
+        (
+            "transitive token alias to translate Z",
+            "tokens { --raw: 25%; --depth: var(--raw); }",
+            ".card { translate: 0px 0px var(--depth); }",
+        ),
+        (
+            "dark-only invalid percentage token in translate Z",
+            "tokens { light { --depth: 4px; } dark { --depth: 50%; } }",
+            ".card { translate: 0px 0px var(--depth); }",
+        ),
+        (
+            "multi-token expansion in tokens shifting static % into Z",
+            "tokens { --pair: 10px 20px; }",
+            ".card { translate: var(--pair) 5%; }",
+        ),
+        (
+            "mixed style and token chain reaching translate Z",
+            "tokens { --tok-mid: var(--style-pct); }",
+            ":root { --style-pct: 12%; } .card { translate: 0px 0px var(--tok-mid); }",
+        ),
+        (
+            "case-sensitive token match hits uppercase --Depth",
+            "tokens { --Depth: 50%; --depth: 4px; }",
+            ".card { translate: 0px 0px var(--Depth); }",
+        ),
+    ] {
+        let src = format!(
+            r#"app "TokenTranslateBad" {{ layout workspace; {tokens_src} style {{ {style_src} }} actor main {{ view {{ <div class="card">Card</div> }} }} }}"#
+        );
+        let parsed = parser::parse(&src).unwrap();
+        let policy = fixture::policy(&src);
+        let err = check::check_profile(&parsed, &policy, web::profile::Profile::Uix1)
+            .err()
+            .unwrap_or_else(|| panic!("{label}: must reject invalid translate via tokens"));
+        assert_eq!(err.code, "STYLE_VALUE", "{label}: {err}");
+        let wasm_err = compile_wasm(
+            &src,
+            &policy,
+            web::profile::Profile::Uix1,
+            &WasmEmitOptions::default(),
+        )
+        .err()
+        .unwrap_or_else(|| panic!("{label}: WASM must reject invalid translate via tokens"));
+        assert_eq!(wasm_err.code, "STYLE_VALUE", "{label}: {wasm_err}");
+    }
+
+    // 2. Typed @parameter aliased through tokens (light or dark) must preserve
+    //    terminal-property restrictions (opacity, dimension for signed, translate Z for %).
+    for (label, tokens_src, style_src, binding) in [
+        (
+            "light token alias carrying @parameter to disallowed opacity",
+            "tokens { light { --tok-alias: var(--pane-w); } }",
+            "@parameter --pane-w { unit: px; min: 0; max: 400; initial-value: 100; } .card { opacity: var(--tok-alias); }",
+            "style:--pane-w={x}",
+        ),
+        (
+            "dark token alias carrying signed @parameter to disallowed width",
+            "tokens { light { --tok-alias: 10px; } dark { --tok-alias: var(--shift); } }",
+            "@parameter --shift { unit: px; min: -50; max: 50; initial-value: 0; } .card { width: var(--tok-alias); }",
+            "style:--shift={x}",
+        ),
+        (
+            "mixed style->token->style chain carrying % @parameter into translate Z",
+            "tokens { light { --tok-pair: 0 var(--pct); } }",
+            "@parameter --pct { unit: %; min: 0; max: 100; initial-value: 10; } .card { --s: var(--tok-pair); translate: 0 var(--s); }",
+            "style:--pct={x}",
+        ),
+        (
+            "token redefinition of @parameter in light tokens",
+            "tokens { light { --pane-w: 12px; } }",
+            "@parameter --pane-w { unit: px; min: 0; max: 400; initial-value: 100; } .card { width: var(--pane-w); }",
+            "style:--pane-w={x}",
+        ),
+        (
+            "token redefinition of @parameter in dark tokens",
+            "tokens { dark { --pane-w: 12px; } }",
+            "@parameter --pane-w { unit: px; min: 0; max: 400; initial-value: 100; } .card { width: var(--pane-w); }",
+            "style:--pane-w={x}",
+        ),
+    ] {
+        let src = format!(
+            r#"app "TokenParamBad" {{ layout workspace; {tokens_src} style {{ {style_src} }} actor main {{ state x: number = 10; view {{ <div class="card" {binding}>Card</div> }} }} }}"#
+        );
+        let parsed = parser::parse(&src).unwrap();
+        let policy = fixture::policy(&src);
+        let err = check::check_profile(&parsed, &policy, web::profile::Profile::Uix1)
+            .err()
+            .unwrap_or_else(|| panic!("{label}: must reject via STYLE_PARAMETER"));
+        assert_eq!(err.code, "STYLE_PARAMETER", "{label}: {err}");
+        assert!(err.line > 0, "{label}: diagnostic must be source-located");
+    }
+
+    // 3. Valid X/Y percentages, valid Z lengths, case-distinct tokens, and valid
+    //    token aliases of unsigned @parameters reaching allowed dimensions must PASS.
+    let valid_src = r#"
+app "TokenTranslateGood" {
+  layout workspace;
+  tokens {
+    light {
+      --Depth: 50%;
+      --depth: 4px;
+      --shift-x: 10%;
+      --shift-y: 25%;
+      --pane-alias: var(--pane-w);
+    }
+    dark {
+      --depth: 8px;
+    }
+  }
+  style {
+    @parameter --pane-w { unit: px; min: 0; max: 600; initial-value: 200; }
+    .card {
+      width: var(--pane-alias);
+      translate: var(--shift-x) var(--shift-y) var(--depth);
+    }
+  }
+  actor main {
+    state w: number = 240;
+    view { <div class="card" style:--pane-w={w}>Valid</div> }
+  }
+}
+"#;
+    let out = fixture::output(valid_src);
+    assert!(out.files["app.css"].contains("--depth:4px;"));
+    compile_wasm(
+        valid_src,
+        &fixture::policy(valid_src),
+        web::profile::Profile::Uix1,
+        &WasmEmitOptions::default(),
+    )
+    .expect("valid token translate and typed parameter alias must compile to WASM");
+}
+
+#[test]
+fn p2_03_parameter_rejected_inside_container_and_mixed_media_container_nesting() {
+    use wodget::wasm::{WasmEmitOptions, compile_wasm};
+
+    for (label, style_body) in [
+        (
+            "direct @container nesting",
+            "@container (inline-size >= 320px) { @parameter --w { unit: px; min: 0; max: 500; initial-value: 100; } }",
+        ),
+        (
+            "multiple nested @container blocks",
+            "@container card (min-width: 300px) { @container (inline-size >= 200px) { @parameter --w { unit: px; min: 0; max: 500; initial-value: 100; } } }",
+        ),
+        (
+            "@media containing @container",
+            "@media (min-width: 600px) { @container (inline-size >= 320px) { @parameter --w { unit: px; min: 0; max: 500; initial-value: 100; } } }",
+        ),
+        (
+            "@container containing @media",
+            "@container (inline-size >= 320px) { @media (min-width: 600px) { @parameter --w { unit: px; min: 0; max: 500; initial-value: 100; } } }",
+        ),
+        (
+            "direct @media nesting",
+            "@media (min-width: 600px) { @parameter --w { unit: px; min: 0; max: 500; initial-value: 100; } }",
+        ),
+    ] {
+        let src = format!(
+            r#"app "NestedParam" {{ layout workspace; style {{ {style_body} }} actor main {{ view {{ <p>Hi</p> }} }} }}"#
+        );
+        let parsed = parser::parse(&src).unwrap();
+        let policy = fixture::policy(&src);
+        for profile in [web::profile::Profile::Uix1, web::profile::Profile::Legacy] {
+            let err = check::check_profile(&parsed, &policy, profile)
+                .err()
+                .unwrap_or_else(|| panic!("{label} ({profile:?}): must reject nested @parameter"));
+            assert_eq!(err.code, "STYLE_PARAMETER", "{label}: {err}");
+            assert!(
+                err.line > 0,
+                "{label}: diagnostic must carry source location"
+            );
+        }
+        let wasm_err = compile_wasm(
+            &src,
+            &policy,
+            web::profile::Profile::Uix1,
+            &WasmEmitOptions::default(),
+        )
+        .err()
+        .unwrap_or_else(|| panic!("{label}: WASM must reject nested @parameter"));
+        assert_eq!(wasm_err.code, "STYLE_PARAMETER", "{label}: {wasm_err}");
+    }
+
+    // Valid top-level @parameter used inside a @container rule must PASS in Classic Web & WASM.
+    let valid_top_level = r#"
+app "TopLevelParamWithContainer" {
+  layout workspace;
+  style {
+    @parameter --w { unit: px; min: 100; max: 800; initial-value: 320; }
+    .shell { container-type: inline-size; }
+    @container (inline-size >= 320px) {
+      .pane { width: var(--w); }
+    }
+  }
+  actor main {
+    state w: number = 360;
+    view { <div class="shell"><div class="pane" style:--w={w}>Pane</div></div> }
+  }
+}
+"#;
+    let web_out = fixture::output(valid_top_level);
+    assert!(web_out.files["app.css"].contains(":root{--w:320px;}"));
+    assert!(web_out.files["app.css"].contains("@container (inline-size >= 320px)"));
+    let wasm_out = compile_wasm(
+        valid_top_level,
+        &fixture::policy(valid_top_level),
+        web::profile::Profile::Uix1,
+        &WasmEmitOptions::default(),
+    )
+    .expect("top-level @parameter used inside @container must compile to WASM");
+    assert!(wasm_out.app_css.contains(":root{--w:320px;}"));
+}

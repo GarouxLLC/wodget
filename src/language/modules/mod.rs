@@ -104,7 +104,15 @@ impl LinkedProgram {
         policy: &'a Policy,
         profile: crate::web::profile::Profile,
     ) -> Result<Checked<'a>, Diagnostic> {
-        crate::check::check_profile(&self.program, policy, profile)
+        self.check_profile_with_options(policy, profile, crate::check::CheckOptions::default())
+    }
+    pub fn check_profile_with_options<'a>(
+        &'a self,
+        policy: &'a Policy,
+        profile: crate::web::profile::Profile,
+        options: crate::check::CheckOptions,
+    ) -> Result<Checked<'a>, Diagnostic> {
+        crate::check::check_profile_with_options(&self.program, policy, profile, options)
             .map_err(|e| locate(e, &self.manifest.files))
     }
     pub fn check_recovering<'a>(
@@ -138,18 +146,37 @@ impl LinkedProgram {
         profile: crate::web::profile::Profile,
         contract: crate::check::ContractOptions<'_>,
     ) -> Result<Checked<'a>, crate::check::ContractFailure> {
-        crate::check::check_profile_with_contract(&self.program, policy, profile, contract).map_err(
-            |mut failure| {
-                failure.diagnostic = locate(failure.diagnostic, &self.manifest.files);
-                if let Some(report) = &mut failure.report {
-                    report.diagnostics = std::mem::take(&mut report.diagnostics)
-                        .into_iter()
-                        .map(|diagnostic| locate(diagnostic, &self.manifest.files))
-                        .collect();
-                }
-                failure
-            },
+        self.check_profile_with_contract_and_options(
+            policy,
+            profile,
+            contract,
+            crate::check::CheckOptions::default(),
         )
+    }
+    pub fn check_profile_with_contract_and_options<'a>(
+        &'a self,
+        policy: &'a Policy,
+        profile: crate::web::profile::Profile,
+        contract: crate::check::ContractOptions<'_>,
+        options: crate::check::CheckOptions,
+    ) -> Result<Checked<'a>, crate::check::ContractFailure> {
+        crate::check::check_profile_with_contract_and_options(
+            &self.program,
+            policy,
+            profile,
+            contract,
+            options,
+        )
+        .map_err(|mut failure| {
+            failure.diagnostic = locate(failure.diagnostic, &self.manifest.files);
+            if let Some(report) = &mut failure.report {
+                report.diagnostics = std::mem::take(&mut report.diagnostics)
+                    .into_iter()
+                    .map(|diagnostic| locate(diagnostic, &self.manifest.files))
+                    .collect();
+            }
+            failure
+        })
     }
     pub fn compile(
         &self,
@@ -424,6 +451,7 @@ pub fn link(entry: &str, sources: &BTreeMap<String, String>) -> Result<LinkedPro
     .map_err(|e| at(e, &entry))?;
     let mut files = vec![];
     let mut styles = vec![];
+    let mut tokens = vec![];
     for path in &linker.order {
         let (id, line_count) = bases[path];
         let imports = dependencies(&sources[path])?
@@ -451,6 +479,7 @@ pub fn link(entry: &str, sources: &BTreeMap<String, String>) -> Result<LinkedPro
         )
         .map_err(|e| locate(at(e, path), &files))?;
         styles.append(&mut unit.program.styles);
+        tokens.append(&mut unit.program.tokens);
         entry_program
             .components
             .append(&mut unit.program.components);
@@ -468,6 +497,8 @@ pub fn link(entry: &str, sources: &BTreeMap<String, String>) -> Result<LinkedPro
     }
     styles.append(&mut entry_program.styles);
     entry_program.styles = styles;
+    tokens.append(&mut entry_program.tokens);
+    entry_program.tokens = tokens;
     entry_program.sources = files
         .iter()
         .map(|file| (file.id, file.source.clone()))

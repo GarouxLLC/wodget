@@ -831,6 +831,7 @@ impl Parser {
             title,
             layout: String::new(),
             layout_nodes: vec![],
+            tokens: vec![],
             queries: vec![],
             styles: vec![],
             data: vec![],
@@ -953,6 +954,7 @@ impl Parser {
             layout: String::new(),
             layout_nodes: vec![],
             queries: vec![],
+            tokens: vec![],
             styles: vec![],
             data: vec![],
             capabilities: vec![],
@@ -1143,6 +1145,7 @@ impl Parser {
                 "record",
                 "union",
                 "type",
+                "tokens",
                 "style",
                 "querydef",
                 "behavior",
@@ -1151,7 +1154,7 @@ impl Parser {
             ]
             .contains(&declaration.as_str())
         {
-            return Err(self.error("libraries may declare components, pure functions, types, queries, behaviors, assets, fonts, styles and imports/exports"));
+            return Err(self.error("libraries may declare components, pure functions, types, queries, behaviors, assets, fonts, styles, tokens and imports/exports"));
         }
         match declaration.as_str() {
             "asset" => {
@@ -1466,6 +1469,16 @@ impl Parser {
                     self.symbol(';')?;
                 }
             }
+            "tokens" => {
+                let (source, line, column, offset) = self.block()?;
+                p.tokens.push(crate::css::tokens::parse_at(
+                    &source,
+                    line,
+                    column,
+                    offset,
+                    declaration_span.through(self.end()),
+                )?);
+            }
             "style" => {
                 let (source, line, column, offset) = self.block()?;
                 match crate::css::parse_at(&source, line, column, offset) {
@@ -1776,6 +1789,7 @@ impl Parser {
             props: vec![],
             events: vec![],
             slots: vec![],
+            styles: vec![],
             view: vec![],
         };
         let mut seen = false;
@@ -1925,6 +1939,15 @@ impl Parser {
                     required,
                 });
             }
+            "scoped" => {
+                self.keyword("style")?;
+                let (source, line, column, offset) = self.block()?;
+                let mut parsed = crate::css::parse_at(&source, line, column, offset)?;
+                for style in &mut parsed {
+                    style.scope_token_requested = true;
+                }
+                c.styles.extend(parsed);
+            }
             "view" => {
                 if *seen {
                     return Err(self.error("duplicate component view"));
@@ -1994,7 +2017,15 @@ impl Parser {
     fn actor(&mut self) -> Result<Actor, Diagnostic> {
         let span = self.previous_span();
         let name = self.ident()?;
-        self.actor_body(name, None, span, false)
+        let isolated_style = if self.peek() == &Kind::Ident("isolated_style".into()) {
+            self.take();
+            true
+        } else {
+            false
+        };
+        let mut actor = self.actor_body(name, None, span, false)?;
+        actor.isolated_style |= isolated_style;
+        Ok(actor)
     }
     fn behavior(&mut self) -> Result<Behavior, Diagnostic> {
         let t = &self.tokens[self.at];
@@ -2102,6 +2133,8 @@ impl Parser {
             derived: vec![],
             actions: vec![],
             resources: vec![],
+            styles: vec![],
+            isolated_style: false,
             view: vec![],
             headless,
             surfaces: vec![],
@@ -2109,7 +2142,9 @@ impl Parser {
         let mut seen_view = false;
         while !self.eat('}') {
             if self.recover {
-                if self.peek() == &Kind::End || is_top_level_starter(self.peek()) {
+                if self.peek() == &Kind::End
+                    || (is_top_level_starter(self.peek()) && !is_actor_member_starter(self.peek()))
+                {
                     self.push_diagnostic(self.error("expected '}'"));
                     break;
                 }
@@ -2402,6 +2437,33 @@ impl Parser {
                     return Err(self.error("headless actor cannot declare interactions"));
                 }
                 a.interactions.push(self.interaction()?);
+            }
+            "isolated_style" if behavior.is_none() => {
+                if headless {
+                    return Err(self.error("headless actor cannot declare isolated_style"));
+                }
+                self.symbol(';')?;
+                a.isolated_style = true;
+            }
+            "scoped" if behavior.is_none() => {
+                if headless {
+                    return Err(self.error("headless actor cannot declare scoped style"));
+                }
+                self.keyword("style")?;
+                let (source, line, column, offset) = self.block()?;
+                let mut parsed = crate::css::parse_at(&source, line, column, offset)?;
+                for style in &mut parsed {
+                    style.scope_token_requested = true;
+                }
+                a.styles.extend(parsed);
+            }
+            "style" if behavior.is_none() => {
+                if headless {
+                    return Err(self.error("headless actor cannot declare style"));
+                }
+                let (source, line, column, offset) = self.block()?;
+                let parsed = crate::css::parse_at(&source, line, column, offset)?;
+                a.styles.extend(parsed);
             }
             "view" => {
                 if headless {
@@ -3705,10 +3767,15 @@ fn parse_layout_nodes(
                             )));
                         }
                         if tag == "actor-slot" {
-                            if attr_name != "name" {
-                                return Err(
-                                    self.error("actor-slot only permits the `name` attribute")
-                                );
+                            if attr_name != "name" && attr_name != "overlay" {
+                                return Err(self.error(
+                                    "actor-slot only permits the `name` and `overlay` attributes",
+                                ));
+                            }
+                            if attr_name == "overlay" && value != "true" && value != "false" {
+                                return Err(self.error(
+                                    "actor-slot `overlay` attribute must be \"true\" or \"false\"",
+                                ));
                             }
                         } else if !is_allowed_layout_attr(&attr_name) {
                             return Err(self.error(&format!(
@@ -3719,10 +3786,16 @@ fn parse_layout_nodes(
                     }
                     self.charge_node()?;
                     if tag == "actor-slot" {
-                        let name = attrs
-                            .into_iter()
-                            .find(|(k, _)| k == "name")
-                            .map(|(_, v)| v)
+                        let mut name: Option<String> = None;
+                        let mut overlay = false;
+                        for (k, v) in attrs {
+                            if k == "name" {
+                                name = Some(v);
+                            } else if k == "overlay" {
+                                overlay = v == "true";
+                            }
+                        }
+                        let name = name
                             .ok_or_else(|| self.error("actor-slot requires a `name` attribute"))?;
                         if !is_valid_slot_name(&name) {
                             return Err(self.error(
@@ -3745,6 +3818,7 @@ fn parse_layout_nodes(
                         }
                         out.push(LayoutNode::ActorSlot {
                             name,
+                            overlay,
                             span: start_span.through(self.offset + self.at),
                         });
                     } else {
@@ -3834,6 +3908,7 @@ fn is_top_level_starter(kind: &Kind) -> bool {
                     | "query"
                     | "type"
                     | "layout"
+                    | "tokens"
                     | "style"
                     | "asset"
                     | "font"
@@ -3862,6 +3937,9 @@ fn is_actor_member_starter(kind: &Kind) -> bool {
                     | "resource"
                     | "action"
                     | "interaction"
+                    | "style"
+                    | "isolated_style"
+                    | "scoped"
                     | "view"
             )
     )
@@ -3886,6 +3964,7 @@ fn is_component_member_starter(kind: &Kind) -> bool {
                     | "prop"
                     | "event"
                     | "slot"
+                    | "scoped"
                     | "view"
             )
     )
@@ -3958,7 +4037,11 @@ fn lex_recovering(input: &str, diagnostics: &mut Vec<Diagnostic>) -> Vec<Token> 
         };
         let raw_view_or_style = out.len() >= 2
             && is_boundary(out.len() - 2)
-            && matches!(&out[out.len() - 1].kind, Kind::Ident(s) if s == "view" || s == "style");
+            && matches!(&out[out.len() - 1].kind, Kind::Ident(s) if s == "view" || s == "style" || s == "tokens");
+        let raw_scoped_style = out.len() >= 3
+            && is_boundary(out.len() - 3)
+            && matches!(&out[out.len() - 2].kind, Kind::Ident(s) if s == "scoped")
+            && matches!(&out[out.len() - 1].kind, Kind::Ident(s) if s == "style");
         let raw_layout = out.len() >= 3
             && is_boundary(out.len() - 3)
             && matches!(&out[out.len() - 2].kind, Kind::Ident(s) if s == "layout")
@@ -3968,10 +4051,11 @@ fn lex_recovering(input: &str, diagnostics: &mut Vec<Diagnostic>) -> Vec<Token> 
             && matches!(&out[out.len() - 3].kind, Kind::Ident(s) if s == "view")
             && matches!(&out[out.len() - 2].kind, Kind::Ident(s) if s == "in")
             && matches!(&out[out.len() - 1].kind, Kind::Ident(_));
-        let raw = raw_view_or_style || raw_layout || raw_surface_view;
+        let raw = raw_view_or_style || raw_scoped_style || raw_layout || raw_surface_view;
         let kind = if c == '{' && raw {
-            let css = raw_view_or_style
-                && matches!(&out.last().unwrap().kind, Kind::Ident(s) if s == "style");
+            let css = raw_scoped_style
+                || (raw_view_or_style
+                    && matches!(&out.last().unwrap().kind, Kind::Ident(s) if s == "style" || s == "tokens"));
             let mut depth = 1usize;
             let mut quoted = false;
             let mut quote_char = '"';

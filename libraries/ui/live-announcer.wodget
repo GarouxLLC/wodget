@@ -1,0 +1,22 @@
+module {
+  export component LiveAnnouncer {
+    prop polite: text = "";
+    prop assertive: text = "";
+    scoped style {
+      .ui-live-announcer {
+        position: absolute;
+        inline-size: 1px;
+        block-size: 1px;
+        overflow: hidden;
+        opacity: 0;
+        pointer-events: none;
+      }
+    }
+    view {
+      <div class="ui-live-announcer">
+        <p class="ui-live-polite" role="status" aria-live="polite" aria-atomic="true">{polite}</p>
+        <p class="ui-live-assertive" role="alert" aria-live="assertive" aria-atomic="true">{assertive}</p>
+      </div>
+    }
+  }
+}

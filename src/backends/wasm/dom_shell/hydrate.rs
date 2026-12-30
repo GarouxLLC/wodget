@@ -1626,6 +1626,7 @@ pub(super) const MOUNT_HYDRATE_PER_ACTOR: &str = r#"
         pendingDomActivations.splice(i, 1);
       }
     }
+    clearPendingDeferredForActor(actorIdx);
     if (slot) {
       try { removeAllDomListeners(slot.nodes, slot.listeners); } catch {}
       for (const hv of slot.hostViews.values()) { try { hv.inst.dispose(); } catch {} }
@@ -2179,6 +2180,7 @@ pub(super) const MOUNT_HYDRATE_PER_ACTOR: &str = r#"
     if (anyHydrated) {
       stats.hydrated = true;
     }
+    flushPendingDeferredDomOps();
     flushPendingListeners();
     flushDeferredHostViews();
     flushDeferredImgNotifies();
@@ -2383,6 +2385,7 @@ pub(super) const MOUNT_HYDRATE_MID: &str = r#"        const res = deliverReplayE
         hydrationGateHold = false;
       }
       stats.hydrated = true;
+      flushPendingDeferredDomOps();
       flushPendingListeners();
       flushDeferredHostViews();
       flushDeferredImgNotifies();
@@ -2409,6 +2412,7 @@ pub(super) const MOUNT_HYDRATE_MID: &str = r#"        const res = deliverReplayE
       deferredHostViewSyncs.length = 0;
       deferredImgNotifies.length = 0;
       pendingDomActivations.length = 0;
+      clearAllPendingDeferredState();
       brokerResetActorDom(SHARED_MULTI_ACTOR_SENTINEL);
       stats.patchTotal = prevPatchTotal;
       recordError('hydration_fallback', String(err && err.message || err));

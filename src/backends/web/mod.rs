@@ -9,7 +9,7 @@ mod bootstrap;
 pub(crate) mod control_invalid;
 mod controls;
 pub mod countdown;
-mod css;
+pub(crate) mod css;
 mod dialogs;
 pub(crate) mod document_editor;
 mod dom;

@@ -896,7 +896,7 @@ fn scan_fallback_declarations(source: &SourceFile) -> Vec<FallbackDecl> {
 pub(crate) fn collect_layout_slots(nodes: &[LayoutNode], out: &mut Vec<(String, Span)>) {
     for node in nodes {
         match node {
-            LayoutNode::ActorSlot { name, span } => out.push((name.clone(), *span)),
+            LayoutNode::ActorSlot { name, span, .. } => out.push((name.clone(), *span)),
             LayoutNode::Element { children, .. } => collect_layout_slots(children, out),
             LayoutNode::Text { .. } => {}
         }

@@ -54,9 +54,25 @@ fn emit_with_asset_urls(
         };
         css.push_str(&format!("@font-face{{font-family:{};src:url(\"{}\");font-weight:{};font-style:{};font-display:{};}}\n",crate::assets::source::font_family(&font.name),url,font.weight,font.style,font.display));
     }
+    super::styles::tokens::emit_css(&checked.program.tokens, &mut css);
+    emit_program_styles(checked, &mut css);
+    css.push_str(chrome_css);
+    css
+}
+
+/// Emits lowered global, scoped, `@container`, `@media`, `@keyframes`, and
+/// `isolated_style` containment rules identically for Classic Web and WASM.
+pub(crate) fn emit_program_styles(checked: &Checked<'_>, css: &mut String) {
     let mut styles = checked.program.styles.iter().peekable();
     while let Some(style) = styles.next() {
         if let Some(p) = &style.parameter {
+            debug_assert!(
+                style.media.is_empty()
+                    && style.container.is_empty()
+                    && style.keyframes.is_none()
+                    && style.scope.is_none(),
+                "@parameter must be top-level global before CSS emission"
+            );
             css.push_str(&format!(":root{{{}:{}{};}}\n", p.name, p.initial, p.unit));
             continue;
         }
@@ -65,12 +81,22 @@ fn emit_with_asset_urls(
             css.push_str(condition);
             css.push('{');
         }
+        for condition in &style.container {
+            css.push_str("@container ");
+            css.push_str(condition);
+            css.push('{');
+        }
         if let Some(name) = &style.keyframes {
             css.push_str("@keyframes ");
             css.push_str(&super::styles::animations::emitted_name(name));
             css.push('{');
         }
-        css.push_str(&style.selector);
+        let selector = if style.keyframes.is_some() {
+            style.selector.clone()
+        } else {
+            super::styles::scoped::rewrite_selector(&style.selector, style.scope.as_ref())
+        };
+        css.push_str(&selector);
         css.push('{');
         for (key, value) in &style.properties {
             css.push_str(key);
@@ -83,6 +109,7 @@ fn emit_with_asset_urls(
             while styles.peek().is_some_and(|next| {
                 next.keyframes == style.keyframes
                     && next.media == style.media
+                    && next.container == style.container
                     && next.span == style.span
             }) {
                 let next = styles.next().unwrap();
@@ -98,10 +125,11 @@ fn emit_with_asset_urls(
             }
             css.push('}');
         }
+        for _ in &style.container {
+            css.push('}');
+        }
         for _ in &style.media {
             css.push('}');
         }
     }
-    css.push_str(chrome_css);
-    css
 }

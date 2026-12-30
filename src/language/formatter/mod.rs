@@ -135,13 +135,20 @@ fn tokens(
             out.space();
             out.write("{");
             out.depth += 1;
-            let is_style = i >= 2
-                && matches!(
-                    tokens[i - 2].kind,
+            let is_boundary = |idx: usize| {
+                matches!(
+                    tokens[idx].kind,
                     Kind::Symbol('{' | '}' | ';') | Kind::Block(_)
                 )
-                && matches!(&tokens[i - 1].kind, Kind::Ident(s) if s == "style");
-            let indent_close = if is_style {
+            };
+            let is_style_or_tokens = (i >= 2
+                && is_boundary(i - 2)
+                && matches!(&tokens[i - 1].kind, Kind::Ident(s) if s == "style" || s == "tokens"))
+                || (i >= 3
+                    && is_boundary(i - 3)
+                    && matches!(&tokens[i - 2].kind, Kind::Ident(s) if s == "scoped")
+                    && matches!(&tokens[i - 1].kind, Kind::Ident(s) if s == "style"));
+            let indent_close = if is_style_or_tokens {
                 out.newline();
                 style::format(body, out);
                 out.newline();

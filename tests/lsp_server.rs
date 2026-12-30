@@ -167,7 +167,7 @@ fn multi_file_app() -> &'static str {
     view {
       <section class="hello">
         <Badge text={greeting}></Badge>
-        <input id="name" input="name" bind:value={name}>
+        <input id="name" input="name" bind:value={name} aria-label="Name">
         <button on:click={increment()}>Add one</button>
         <button on:click={share()}>Post</button>
       </section>
@@ -1829,8 +1829,8 @@ fn item1_flow_code_action_narrow_fix_occurrence_collision_and_refusals() {
     }
     view {
       <section>
-        <input input="ssn" bind:value={ssn}>
-        <input input="other_in" bind:value={other_in}>
+        <input input="ssn" bind:value={ssn} aria-label="Identifier">
+        <input input="other_in" bind:value={other_in} aria-label="Other value">
         <button on:click={send()}>Send</button>
       </section>
     }
@@ -2050,7 +2050,7 @@ fn item1_flow_code_action_narrow_fix_occurrence_collision_and_refusals() {
     }
     view {
       <section>
-        <input input="ssn" bind:value={ssn}>
+        <input input="ssn" bind:value={ssn} aria-label="Identifier">
         <button on:click={send()}>Go</button>
       </section>
     }
@@ -3712,7 +3712,7 @@ action send() {
 invoke post(ssn);
 }
 view {
-<section><input input="ssn" bind:value={ssn}><button on:click={send()}>Send</button></section>
+<section><input input="ssn" bind:value={ssn} aria-label="Identifier"><button on:click={send()}>Send</button></section>
 }
 }
 }

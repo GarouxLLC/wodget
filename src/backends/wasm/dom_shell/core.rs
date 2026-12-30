@@ -2342,9 +2342,16 @@ pub(super) const MOUNT_OPEN_STATS_SUFFIX: &str = r#"    error: null,
   let hydrationGateHold = false;
   const MAX_PENDING_STRICT_EVENTS = 256;
   const MAX_PENDING_STRICT_BYTES = 65536;
+  const MAX_PENDING_DEFERRED_NODES = 16384;
   const deferredHostViewSyncs = [];
   const deferredImgNotifies = [];
+  const pendingDeferredDomOps = [];
   const pendingDomActivations = [];
+  const pendingDeferredInserts = new Map();
+  const pendingChildrenByParent = new Map();
+  const pendingLogicalOrder = new Map();
+  const pendingDeferredNodes = new Set();
+  let nextDeferredInsertToken = 1;
   const pendingStrictEvents = [];
   let pendingStrictBytes = 0;
   let pendingStrictOverflowReason = null;
@@ -2568,6 +2575,7 @@ pub(super) const MOUNT_PER_ACTOR_STATE_AND_HELPERS: &str = r#"
     slot.faulted = true;
     stats.isolatedActorFaults += 1;
     try { clearPendingListenersForActor(actorIdx); } catch {}
+    try { clearPendingDeferredForActor(actorIdx); } catch {}
     try { removeAllDomListeners(slot.nodes, slot.listeners); } catch {}
     slot.listeners.clear();
     slot.nodeListeners.clear();
@@ -2732,6 +2740,44 @@ pub(super) const MOUNT_BROKER_HELPERS_AND_INIT_OPEN: &str = r#"
   function isHydrationGateBlocked() {
     if (strictHydrationHold || hydrationGateHold) return true;
     if (hydrationGateActive && !brokerHydrationIsLive()) return true;
+    return false;
+  }
+
+  function isOwnLiveRegionEl(el) {
+    if (!el || el.nodeType !== 1) return false;
+    const live = el.getAttribute('aria-live');
+    if (live !== null) {
+      const mode = String(live).trim().toLowerCase();
+      return mode === 'polite' || mode === 'assertive';
+    }
+    const role = el.getAttribute('role');
+    if (role !== null) {
+      const r = String(role).trim().toLowerCase();
+      return r === 'status' || r === 'alert' || r === 'log';
+    }
+    return false;
+  }
+
+  function isLiveRegionEl(el) {
+    if (!el || el.nodeType !== 1 || typeof el.closest !== 'function') return false;
+    const region = el.closest('[aria-live],[role="status"],[role="alert"],[role="log"]');
+    if (!region) return false;
+    const live = region.getAttribute('aria-live');
+    if (live !== null) {
+      const mode = String(live).trim().toLowerCase();
+      return mode === 'polite' || mode === 'assertive';
+    }
+    return true;
+  }
+
+  function subtreeHasLiveRegion(root) {
+    if (!root || root.nodeType !== 1) return false;
+    if (isOwnLiveRegionEl(root)) return true;
+    if (typeof root.querySelectorAll !== 'function') return false;
+    const matches = root.querySelectorAll('[aria-live],[role="status"],[role="alert"],[role="log"]');
+    for (let i = 0; i < matches.length; i++) {
+      if (isOwnLiveRegionEl(matches[i])) return true;
+    }
     return false;
   }
 
@@ -3406,6 +3452,106 @@ pub(super) const MOUNT_BROKER_INIT_CLOSE_AND_DELIVER: &str = r#"    disposeOnMou
     }
   }
 
+  function pendingInsertKey(actorIdx, cid) {
+    return `${actorIdx === null ? -1 : actorIdx}:${cid}`;
+  }
+
+  function isPendingInsertInto(actorIdx, cid, pid) {
+    const rec = pendingDeferredInserts.get(pendingInsertKey(actorIdx, cid));
+    return Boolean(rec && rec.pid === pid);
+  }
+
+  function removeNodeFromLogicalOrder(pKey, node) {
+    const order = pendingLogicalOrder.get(pKey);
+    if (!order) return;
+    const idx = order.indexOf(node);
+    if (idx >= 0) order.splice(idx, 1);
+    const pSet = pendingChildrenByParent.get(pKey);
+    if (!pSet || pSet.size === 0) {
+      pendingLogicalOrder.delete(pKey);
+      if (pSet) pendingChildrenByParent.delete(pKey);
+    }
+  }
+
+  function cancelPendingDeferredInsert(actorIdx, cid) {
+    if (pendingDeferredInserts.size === 0) return;
+    const cKey = pendingInsertKey(actorIdx, cid);
+    const rec = pendingDeferredInserts.get(cKey);
+    if (!rec) return;
+    pendingDeferredInserts.delete(cKey);
+    pendingDeferredNodes.delete(rec.node);
+    const pSet = pendingChildrenByParent.get(rec.pKey);
+    if (pSet) {
+      pSet.delete(cKey);
+      if (pSet.size === 0) pendingChildrenByParent.delete(rec.pKey);
+    }
+    removeNodeFromLogicalOrder(rec.pKey, rec.node);
+  }
+
+  function clearAllPendingDeferredState() {
+    pendingDeferredDomOps.length = 0;
+    pendingDeferredInserts.clear();
+    pendingChildrenByParent.clear();
+    pendingLogicalOrder.clear();
+    pendingDeferredNodes.clear();
+  }
+
+  function clearPendingDeferredForActor(actorIdx) {
+    for (let i = pendingDeferredDomOps.length - 1; i >= 0; i--) {
+      const entry = pendingDeferredDomOps[i];
+      if (entry && entry.actorIdx === actorIdx) {
+        pendingDeferredDomOps.splice(i, 1);
+      }
+    }
+    if (pendingDeferredInserts.size === 0 && pendingLogicalOrder.size === 0) return;
+    const prefix = `${actorIdx === null ? -1 : actorIdx}:`;
+    for (const [k, rec] of Array.from(pendingDeferredInserts.entries())) {
+      if (rec.actorIdx === actorIdx) {
+        pendingDeferredInserts.delete(k);
+        pendingDeferredNodes.delete(rec.node);
+      }
+    }
+    for (const pKey of Array.from(pendingChildrenByParent.keys())) {
+      if (pKey.startsWith(prefix)) pendingChildrenByParent.delete(pKey);
+    }
+    for (const pKey of Array.from(pendingLogicalOrder.keys())) {
+      if (pKey.startsWith(prefix)) pendingLogicalOrder.delete(pKey);
+    }
+  }
+
+  function queueDeferredDomOp(actorIdx, runFn) {
+    if (stats.disposed) return false;
+    if (pendingDeferredDomOps.length >= MAX_PENDING_DEFERRED_NODES) {
+      recordError('budget', `PENDING_DEFERRED_DOM_OPS_OVERFLOW: exceeded ${MAX_PENDING_DEFERRED_NODES} entries`);
+      return false;
+    }
+    if (strictHydrationHold && pendingStrictEvents.length + pendingDeferredDomOps.length >= MAX_PENDING_STRICT_EVENTS) {
+      if (!pendingStrictOverflowReason) {
+        pendingStrictOverflowReason = `STRICT_HYDRATION_QUEUE_OVERFLOW: strict hydration event queue exceeded ${MAX_PENDING_STRICT_EVENTS} entries`;
+        recordError('strict_hydration_queue_overflow', pendingStrictOverflowReason);
+      }
+      return false;
+    }
+    pendingDeferredDomOps.push({ actorIdx, run: runFn });
+    return true;
+  }
+
+  function flushPendingDeferredDomOps() {
+    if (stats.disposed || strictHydrationHold) return;
+    if (isHydrationGateBlocked() || pendingDeferredDomOps.length === 0) return;
+    const list = pendingDeferredDomOps.splice(0, pendingDeferredDomOps.length);
+    for (const entry of list) {
+      if (stats.disposed) break;
+      if (entry.actorIdx !== null && entry.actorIdx >= 0 && isActorFaulted(entry.actorIdx)) continue;
+      try { entry.run(); } catch {}
+    }
+    if (pendingDeferredInserts.size === 0) {
+      pendingChildrenByParent.clear();
+      pendingLogicalOrder.clear();
+      pendingDeferredNodes.clear();
+    }
+  }
+
   function discardStrictHydrationHold() {
     strictHydrationHold = false;
     hydrationGateHold = false;
@@ -3413,6 +3559,7 @@ pub(super) const MOUNT_BROKER_INIT_CLOSE_AND_DELIVER: &str = r#"    disposeOnMou
     deferredHostViewSyncs.length = 0;
     deferredImgNotifies.length = 0;
     pendingDomActivations.length = 0;
+    clearAllPendingDeferredState();
     pendingStrictEvents.length = 0;
     pendingStrictBytes = 0;
     pendingStrictOverflowReason = null;
@@ -4165,6 +4312,14 @@ pub(super) const MOUNT_DOM_HELPERS: &str = r#"
       return canMutateActorNode(el, expectedActor);
     }
     return true;
+  }
+
+  function canInsertIntoParent(p, expectedActor = null) {
+    if (!p) return false;
+    if (p._isActorRoot) {
+      return Boolean((!rootEl.isConnected || p.isConnected) && canMutateActorNode(p, expectedActor));
+    }
+    return canMutatePatchNode(p, expectedActor);
   }
 
   function findActorElementById(actorIdx, id) {
@@ -5149,13 +5304,23 @@ pub(super) const MOUNT_APPLY_FRAME_OPEN: &str = r#"      stats.blockedAttacks +=
           nodes.set(id, tn);
         }
       } else if (op === 3) {
-        const n = nodes.get(r.u32()), t = r.str();
+        const id = r.u32(), n = nodes.get(id), t = r.str();
         if (n) {
           if (!canMutatePatchNode(n, expectedActorIdx)) {
             stats.blockedAttacks += 1;
             recordError('denied', 'cross-actor SetText denied');
           } else {
-            n.nodeValue = t;
+            const gateBlocked = strictHydrationHold || isHydrationGateBlocked();
+            if (gateBlocked && n.isConnected && isLiveRegionEl(n.parentElement)) {
+              const applyLiveText = () => {
+                if (!stats.disposed && nodes.get(id) === n && canMutatePatchNode(n, expectedActorIdx)) {
+                  n.nodeValue = t;
+                }
+              };
+              queueDeferredDomOp(expectedActorIdx, applyLiveText);
+            } else {
+              n.nodeValue = t;
+            }
           }
         }
       } else if (op === 4) {
@@ -5181,6 +5346,13 @@ pub(super) const MOUNT_APPLY_FRAME_OPEN: &str = r#"      stats.blockedAttacks +=
             el.multiple = (v === '' || v === 'true' || v === 'multiple');
             if (el.multiple) el.setAttribute('multiple', '');
             else el.removeAttribute('multiple');
+          } else if ((strictHydrationHold || isHydrationGateBlocked()) && (k === 'aria-live' || k === 'role') && el.isConnected) {
+            const applyLiveAttr = () => {
+              if (!stats.disposed && nodes.get(id) === el && canMutatePatchNode(el, expectedActorIdx)) {
+                el.setAttribute(k, v);
+              }
+            };
+            queueDeferredDomOp(expectedActorIdx, applyLiveAttr);
 "#;
 
 pub(super) const MOUNT_APPLY_SET_ATTR_ELSE: &str = r#"          } else {
@@ -5191,7 +5363,7 @@ pub(super) const MOUNT_APPLY_SET_ATTR_ELSE: &str = r#"          } else {
 pub(super) const MOUNT_APPLY_REMOVE_ATTR_PREFIX: &str = r#"          }
         }
       } else if (op === 5) {
-        const el = nodes.get(r.u32()), k = r.str();
+        const id = r.u32(), el = nodes.get(id), k = r.str();
         if (el) {
           if (!canMutatePatchNode(el, expectedActorIdx)) {
             stats.blockedAttacks += 1;
@@ -5200,6 +5372,14 @@ pub(super) const MOUNT_APPLY_REMOVE_ATTR_PREFIX: &str = r#"          }
           else if (k === 'native:range') el._rangePlan = null;
           else if (k === 'multiple') { el.multiple = false; el.removeAttribute('multiple'); }
           else if (el.tagName === 'IMG' && k === 'src') syncImgSrc(el, null);
+          else if ((strictHydrationHold || isHydrationGateBlocked()) && (k === 'aria-live' || k === 'role') && el.isConnected) {
+            const applyLiveRemoveAttr = () => {
+              if (!stats.disposed && nodes.get(id) === el && canMutatePatchNode(el, expectedActorIdx)) {
+                el.removeAttribute(k);
+              }
+            };
+            queueDeferredDomOp(expectedActorIdx, applyLiveRemoveAttr);
+          }
 "#;
 
 pub(super) const MOUNT_APPLY_BEFORE_BIND_OPS: &str = r#"          else el.removeAttribute(k);
@@ -5261,75 +5441,245 @@ pub(super) const MOUNT_APPLY_BEFORE_BIND_OPS: &str = r#"          else el.remove
         const pid = r.u32(), cid = r.u32(), b = r.u32();
         const p = nodes.get(pid), c = nodes.get(cid);
         if (p && c) {
+          const gateBlocked = strictHydrationHold || isHydrationGateBlocked();
           const pActor = nodeActorIdx(p);
           const cActor = nodeActorIdx(c);
           const beforeNode = b ? (nodes.get(b) || null) : null;
           const bActor = beforeNode ? nodeActorIdx(beforeNode) : -1;
+          const beforeInParent = !beforeNode
+            || beforeNode.parentNode === p
+            || (gateBlocked && pendingDeferredInserts.size > 0 && isPendingInsertInto(expectedActorIdx, b, pid));
           const isPureFreshChild = !c._isActorRoot && c.parentNode === null && c._pureActor !== undefined;
           let crossActor = false;
           let skipStamp = false;
           if (c._isActorRoot) {
             crossActor = true;
-          } else if (expectedActorIdx !== null && (pActor !== expectedActorIdx || cActor !== expectedActorIdx || (beforeNode && bActor !== expectedActorIdx))) {
+          } else if (!canInsertIntoParent(p, expectedActorIdx)) {
             crossActor = true;
-          } else if (p.isConnected && !canMutateActorNode(p, expectedActorIdx)) {
+          } else if (expectedActorIdx !== null && (pActor !== expectedActorIdx || cActor !== expectedActorIdx || (beforeNode && bActor !== expectedActorIdx))) {
             crossActor = true;
           } else if (pActor >= 0) {
             if (isPureFreshChild && c._pureActor === pActor) {
               skipStamp = true;
-              if (beforeNode && (bActor !== pActor || beforeNode.parentNode !== p)) {
+              if (beforeNode && (bActor !== pActor || !beforeInParent)) {
                 crossActor = true;
               }
             } else if (isPureFreshChild && c._pureActor === -2) {
-              if (beforeNode && (bActor !== pActor || beforeNode.parentNode !== p)) {
+              if (beforeNode && (bActor !== pActor || !beforeInParent)) {
                 crossActor = true;
               }
             } else if ((cActor >= 0 && cActor !== pActor) || subtreeHasForeignActor(c, pActor)) {
               crossActor = true;
-            } else if (beforeNode && (bActor !== pActor || beforeNode.parentNode !== p)) {
+            } else if (beforeNode && (bActor !== pActor || !beforeInParent)) {
               crossActor = true;
             }
           } else if (isPureFreshChild && c._pureActor === -2) {
-            if (beforeNode && (bActor >= 0 || beforeNode.parentNode !== p)) {
+            if (beforeNode && (bActor >= 0 || !beforeInParent)) {
               crossActor = true;
             }
           } else if (cActor >= 0 || subtreeHasAnyActor(c)) {
             crossActor = true;
-          } else if (beforeNode && (bActor >= 0 || beforeNode.parentNode !== p)) {
+          } else if (beforeNode && (bActor >= 0 || !beforeInParent)) {
             crossActor = true;
           }
           if (crossActor) {
             stats.blockedAttacks += 1;
             recordError('denied', 'cross-actor InsertChild denied');
           } else {
-            const prevPid = nodeParent.get(cid);
-            if (prevPid !== undefined && prevPid !== pid) {
-              const prevSiblings = nodeChildren.get(prevPid);
-              if (prevSiblings) {
-                prevSiblings.delete(cid);
-                if (prevSiblings.size === 0) nodeChildren.delete(prevPid);
+            const beforeIsPending = Boolean(
+              gateBlocked && beforeNode && beforeNode.parentNode !== p && pendingDeferredInserts.size > 0 && isPendingInsertInto(expectedActorIdx, b, pid)
+            );
+            const insertIntoLive = gateBlocked && p.isConnected && (
+              beforeIsPending
+              || isLiveRegionEl(p)
+              || (c.nodeType === 1 && subtreeHasLiveRegion(c))
+            );
+            if (!insertIntoLive) {
+              if (pendingDeferredInserts.size > 0) {
+                cancelPendingDeferredInsert(expectedActorIdx, cid);
+              }
+              const prevPid = nodeParent.get(cid);
+              if (prevPid !== undefined && prevPid !== pid) {
+                const prevSiblings = nodeChildren.get(prevPid);
+                if (prevSiblings) {
+                  prevSiblings.delete(cid);
+                  if (prevSiblings.size === 0) nodeChildren.delete(prevPid);
+                }
+                if (pendingLogicalOrder.size > 0) {
+                  removeNodeFromLogicalOrder(pendingInsertKey(expectedActorIdx, prevPid), c);
+                }
+              }
+              nodeParent.set(cid, pid);
+              let childSet = nodeChildren.get(pid);
+              if (!childSet) {
+                childSet = new Set();
+                nodeChildren.set(pid, childSet);
+              }
+              childSet.add(cid);
+              p.insertBefore(c, beforeNode);
+              if (pendingLogicalOrder.size > 0) {
+                const immPKey = pendingInsertKey(expectedActorIdx, pid);
+                const immOrder = pendingLogicalOrder.get(immPKey);
+                if (immOrder) {
+                  const oldIdx = immOrder.indexOf(c);
+                  if (oldIdx >= 0) immOrder.splice(oldIdx, 1);
+                  const bIdx = beforeNode ? immOrder.indexOf(beforeNode) : -1;
+                  if (bIdx >= 0) immOrder.splice(bIdx, 0, c);
+                  else immOrder.push(c);
+                }
+              }
+              if (pActor >= 0) {
+                if (!skipStamp) {
+                  stampSubtreeActor(c, pActor);
+                  if (isPureFreshChild && !p.isConnected) c._pureActor = pActor;
+                }
+              }
+              if (!isPureFreshChild) {
+                clearPureAncestors(p);
+              } else if (p.isConnected || p._pureActor === undefined || p._pureActor !== c._pureActor) {
+                delete c._pureActor;
+              }
+              if (p.tagName === 'SELECT' && p._pv !== undefined) syncSelectValue(p, p._pv);
+            } else {
+              const pKey = pendingInsertKey(expectedActorIdx, pid);
+              const cKey = pendingInsertKey(expectedActorIdx, cid);
+              const prevRec = pendingDeferredInserts.get(cKey);
+              const wasDetached = prevRec ? prevRec.wasDetached : (c.parentNode === null);
+              let order = pendingLogicalOrder.get(pKey);
+              if (!order) {
+                const curPhys = Array.from(p.childNodes);
+                if (curPhys.length + 1 > MAX_PENDING_DEFERRED_NODES) {
+                  recordError('budget', `PENDING_DEFERRED_INSERT_LIMIT: parent exceeds ${MAX_PENDING_DEFERRED_NODES} children`);
+                  continue;
+                }
+                order = curPhys;
+              } else if (!order.includes(c) && order.length + 1 > MAX_PENDING_DEFERRED_NODES) {
+                recordError('budget', `PENDING_DEFERRED_INSERT_LIMIT: parent exceeds ${MAX_PENDING_DEFERRED_NODES} children`);
+                continue;
+              }
+              if (beforeNode && !order.includes(beforeNode)) {
+                recordError('denied', 'InsertChild deferred anchor missing from logical parent order');
+                continue;
+              }
+              const token = nextDeferredInsertToken++;
+              const commitDeferredInsert = () => {
+                const rec = pendingDeferredInserts.get(cKey);
+                if (!rec || rec.token !== token) return;
+                pendingDeferredInserts.delete(cKey);
+                pendingDeferredNodes.delete(c);
+                const pSet = pendingChildrenByParent.get(pKey);
+                if (pSet) {
+                  pSet.delete(cKey);
+                  if (pSet.size === 0) pendingChildrenByParent.delete(pKey);
+                }
+                const liveOrder = pendingLogicalOrder.get(pKey);
+                if (stats.disposed || nodes.get(pid) !== p || nodes.get(cid) !== c) {
+                  if (liveOrder) removeNodeFromLogicalOrder(pKey, c);
+                  return;
+                }
+                if (c._isActorRoot || !canInsertIntoParent(p, expectedActorIdx)) {
+                  if (liveOrder) removeNodeFromLogicalOrder(pKey, c);
+                  return;
+                }
+                const curPActor = nodeActorIdx(p);
+                const curCActor = nodeActorIdx(c);
+                if (expectedActorIdx !== null && (curPActor !== expectedActorIdx || curCActor !== expectedActorIdx)) {
+                  if (liveOrder) removeNodeFromLogicalOrder(pKey, c);
+                  return;
+                }
+                if (curPActor >= 0) {
+                  if ((curCActor >= 0 && curCActor !== curPActor) || subtreeHasForeignActor(c, curPActor)) {
+                    if (liveOrder) removeNodeFromLogicalOrder(pKey, c);
+                    return;
+                  }
+                } else if (curCActor >= 0 || subtreeHasAnyActor(c)) {
+                  if (liveOrder) removeNodeFromLogicalOrder(pKey, c);
+                  return;
+                }
+                let resolvedBefore = null;
+                if (liveOrder) {
+                  const pos = liveOrder.indexOf(c);
+                  if (pos >= 0) {
+                    for (let j = pos + 1; j < liveOrder.length; j++) {
+                      const cand = liveOrder[j];
+                      if (cand && cand.parentNode === p && !pendingDeferredNodes.has(cand)) {
+                        const candActor = nodeActorIdx(cand);
+                        const candOk = (expectedActorIdx === null || candActor === expectedActorIdx)
+                          && (curPActor >= 0 ? candActor === curPActor : candActor < 0);
+                        if (candOk) {
+                          resolvedBefore = cand;
+                          break;
+                        }
+                      }
+                    }
+                  }
+                }
+                const prevPid = nodeParent.get(cid);
+                if (prevPid !== undefined && prevPid !== pid) {
+                  const prevSiblings = nodeChildren.get(prevPid);
+                  if (prevSiblings) {
+                    prevSiblings.delete(cid);
+                    if (prevSiblings.size === 0) nodeChildren.delete(prevPid);
+                  }
+                }
+                nodeParent.set(cid, pid);
+                let childSet = nodeChildren.get(pid);
+                if (!childSet) {
+                  childSet = new Set();
+                  nodeChildren.set(pid, childSet);
+                }
+                childSet.add(cid);
+                p.insertBefore(c, resolvedBefore);
+                if (curPActor >= 0) {
+                  stampSubtreeActor(c, curPActor);
+                }
+                clearPureAncestors(p);
+                delete c._pureActor;
+                if (p.tagName === 'SELECT' && p._pv !== undefined) syncSelectValue(p, p._pv);
+                if (!pendingChildrenByParent.has(pKey)) {
+                  pendingLogicalOrder.delete(pKey);
+                }
+              };
+              if (queueDeferredDomOp(expectedActorIdx, commitDeferredInsert)) {
+                if (prevRec) {
+                  const oldPSet = pendingChildrenByParent.get(prevRec.pKey);
+                  if (oldPSet) {
+                    oldPSet.delete(cKey);
+                    if (oldPSet.size === 0) pendingChildrenByParent.delete(prevRec.pKey);
+                  }
+                  if (prevRec.pKey !== pKey) {
+                    removeNodeFromLogicalOrder(prevRec.pKey, c);
+                  }
+                }
+                pendingLogicalOrder.set(pKey, order);
+                const oldIdx = order.indexOf(c);
+                if (oldIdx >= 0) order.splice(oldIdx, 1);
+                if (beforeNode) {
+                  const bIdx = order.indexOf(beforeNode);
+                  order.splice(bIdx >= 0 ? bIdx : order.length, 0, c);
+                } else {
+                  order.push(c);
+                }
+                let pSet = pendingChildrenByParent.get(pKey);
+                if (!pSet) {
+                  pSet = new Set();
+                  pendingChildrenByParent.set(pKey, pSet);
+                }
+                pSet.add(cKey);
+                pendingDeferredNodes.add(c);
+                pendingDeferredInserts.set(cKey, {
+                  actorIdx: expectedActorIdx,
+                  pid,
+                  pKey,
+                  cid,
+                  cKey,
+                  node: c,
+                  parent: p,
+                  wasDetached,
+                  token,
+                });
               }
             }
-            nodeParent.set(cid, pid);
-            let childSet = nodeChildren.get(pid);
-            if (!childSet) {
-              childSet = new Set();
-              nodeChildren.set(pid, childSet);
-            }
-            childSet.add(cid);
-            p.insertBefore(c, beforeNode);
-            if (pActor >= 0) {
-              if (!skipStamp) {
-                stampSubtreeActor(c, pActor);
-                if (isPureFreshChild && !p.isConnected) c._pureActor = pActor;
-              }
-            }
-            if (!isPureFreshChild) {
-              clearPureAncestors(p);
-            } else if (p.isConnected || p._pureActor === undefined || p._pureActor !== c._pureActor) {
-              delete c._pureActor;
-            }
-            if (p.tagName === 'SELECT' && p._pv !== undefined) syncSelectValue(p, p._pv);
           }
         }
       } else if (op === 9) {
@@ -5340,8 +5690,10 @@ pub(super) const MOUNT_APPLY_BEFORE_BIND_OPS: &str = r#"          else el.remove
           const crossActor = Boolean(
             n._isActorRoot
             || (expectedActorIdx !== null && nActor !== expectedActorIdx)
-            || (n.parentNode && (!isWithinAnyMountedRoot(n) || (nActor >= 0 && pActor >= 0 && nActor !== pActor)))
-            || (nActor >= 0 && n.parentNode && !isWithinActorRoots(nActor, n))
+            || (n.parentNode && ((expectedActorIdx !== null && pActor !== expectedActorIdx) || (nActor >= 0 && pActor >= 0 && nActor !== pActor)))
+            || (n.isConnected
+              ? (n.parentNode && (!isWithinAnyMountedRoot(n) || (nActor >= 0 && !isWithinActorRoots(nActor, n))))
+              : !canMutatePatchNode(n, expectedActorIdx))
           );
           if (crossActor) {
             stats.blockedAttacks += 1;
@@ -5355,12 +5707,42 @@ pub(super) const MOUNT_APPLY_BEFORE_BIND_OPS: &str = r#"          else el.remove
                 if (siblings.size === 0) nodeChildren.delete(parentId);
               }
               nodeParent.delete(id);
+              if (pendingLogicalOrder.size > 0) {
+                removeNodeFromLogicalOrder(pendingInsertKey(expectedActorIdx, parentId), n);
+              }
             }
             if (n.parentNode) n.parentNode.removeChild(n);
             let removedPopover = false;
+            const visitedRemove = new Set();
             const stack = [id];
             while (stack.length > 0) {
               const curId = stack.pop();
+              if (visitedRemove.has(curId)) continue;
+              visitedRemove.add(curId);
+              if (pendingDeferredInserts.size > 0 || pendingChildrenByParent.size > 0) {
+                cancelPendingDeferredInsert(expectedActorIdx, curId);
+                const curParentKey = pendingInsertKey(expectedActorIdx, curId);
+                const pendKids = pendingChildrenByParent.get(curParentKey);
+                if (pendKids) {
+                  const kidKeys = Array.from(pendKids);
+                  pendingChildrenByParent.delete(curParentKey);
+                  pendingLogicalOrder.delete(curParentKey);
+                  for (let ki = 0; ki < kidKeys.length; ki++) {
+                    const childKey = kidKeys[ki];
+                    const childRec = pendingDeferredInserts.get(childKey);
+                    if (!childRec) continue;
+                    pendingDeferredInserts.delete(childKey);
+                    pendingDeferredNodes.delete(childRec.node);
+                    // Newly created detached children awaiting insertion into this removed
+                    // parent are recursively torn down; existing mounted children awaiting
+                    // relocation simply have their pending move cancelled, staying intact in
+                    // their original parent with consistent nodeParent/nodeChildren.
+                    if (childRec.wasDetached) {
+                      stack.push(childRec.cid);
+                    }
+                  }
+                }
+              }
               const childrenSet = nodeChildren.get(curId);
               if (childrenSet) {
                 for (const childId of childrenSet) stack.push(childId);
@@ -5424,7 +5806,20 @@ pub(super) const MOUNT_APPLY_BEFORE_BIND_OPS: &str = r#"          else el.remove
               return;
             }
             if (el.open !== open) {
-              try { open ? (modal ? el.showModal() : el.show()) : el.close(); } catch {}
+              if (open) {
+                if (modal && document.activeElement && document.activeElement !== document.body && !el.contains(document.activeElement)) {
+                  el._returnFocus = document.activeElement;
+                }
+                try { modal ? el.showModal() : el.show(); } catch {}
+              } else {
+                const hadFocus = el.contains(document.activeElement);
+                const returnTarget = el._returnFocus || null;
+                el._returnFocus = null;
+                try { el.close(); } catch {}
+                if (hadFocus && returnTarget && returnTarget.isConnected && typeof returnTarget.focus === 'function' && canMutateActorNode(returnTarget, expectedActorIdx)) {
+                  try { returnTarget.focus({ preventScroll: true }); } catch {}
+                }
+              }
             }
           };
           if (strictHydrationHold) {
@@ -5555,13 +5950,17 @@ pub(super) const MOUNT_APPLY_AFTER_BIND_OPS_PREFIX: &str = r#"      }
     }
     for (const [hid, hop, hlid, harg] of pendingHostViews) {
       const hEl = nodes.get(hid);
-      if (hEl && (hEl._isActorRoot || !canMutateActorNode(hEl, expectedActorIdx))) {
+      const gateHolding = strictHydrationHold || isHydrationGateBlocked();
+      const canSync = !hEl
+        ? true
+        : (!hEl._isActorRoot && (gateHolding ? canMutatePatchNode(hEl, expectedActorIdx) : canMutateActorNode(hEl, expectedActorIdx)));
+      if (!canSync) {
         stats.blockedAttacks += 1;
         recordError('denied', 'cross-actor SyncHost denied');
         continue;
       }
       const hActor = expectedActorIdx !== null ? expectedActorIdx : (hEl ? nodeActorIdx(hEl) : -1);
-      if (strictHydrationHold || isHydrationGateBlocked()) {
+      if (gateHolding) {
         deferredHostViewSyncs.push([hid, hop, hlid, harg, hActor >= 0 ? hActor : expectedActorIdx]);
       } else {
         syncHostView(hid, hop, hlid, harg, hActor >= 0 ? hActor : expectedActorIdx);

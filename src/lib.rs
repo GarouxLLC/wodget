@@ -58,6 +58,10 @@ pub struct DiagnosticDetails {
     pub column: usize,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub related: Vec<RelatedDiagnostic>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub wcag_sc: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quick_fix: Option<String>,
 }
 
 impl std::ops::Deref for Diagnostic {
@@ -133,8 +137,18 @@ impl Diagnostic {
                 line,
                 column,
                 related: vec![],
+                wcag_sc: vec![],
+                quick_fix: None,
             }),
         }
+    }
+    pub fn with_wcag(mut self, criteria: &[&str]) -> Self {
+        self.wcag_sc = criteria.iter().map(|s| (*s).to_owned()).collect();
+        self
+    }
+    pub fn with_quick_fix(mut self, hint: impl Into<String>) -> Self {
+        self.quick_fix = Some(hint.into());
+        self
     }
     pub fn at_span(mut self, span: ast::Span) -> Self {
         self.generated = span.generated;

@@ -19,7 +19,7 @@ use crate::{
                 validate_relay_manifest_budget, verify_relay_ai06_coverage,
             },
         },
-        web::{ApplicationBase, html, styles::animations},
+        web::{ApplicationBase, html},
     },
     boundary::admission as boundary,
     check::{Checked, Policy},
@@ -75,6 +75,10 @@ pub struct WasmEmitOptions {
     /// (or pass `--no-per-actor-isolation`) for backwards-compatible legacy
     /// shared-VM bundles.
     pub per_actor_isolation: bool,
+    /// Opt-in `--strict-css` static CSS security admission.
+    pub strict_css: bool,
+    /// Opt-in `--require-wcag-aa` Tier 1 WCAG 2.2 AA hard-error enforcement.
+    pub require_wcag_aa: bool,
 }
 
 impl Default for WasmEmitOptions {
@@ -92,6 +96,8 @@ impl Default for WasmEmitOptions {
             enable_ssr: false,
             minify_js: dom_shell::JS_MINIFICATION_AVAILABLE,
             per_actor_isolation: true,
+            strict_css: false,
+            require_wcag_aa: false,
         }
     }
 }
@@ -120,6 +126,7 @@ pub struct WasmBundle {
     pub broker_policy: BrokerPolicy,
     pub broker_plans: Vec<BrokerPlan>,
     pub warnings: Vec<Diagnostic>,
+    pub a11y_ledger: crate::analysis::a11y::WcagLedger,
 }
 
 fn is_compiler_owned_actor_wir(name: &str) -> bool {
@@ -4322,54 +4329,8 @@ pub fn emit_css(checked: &Checked<'_>) -> String {
             font.display
         ));
     }
-    let mut styles = checked.program.styles.iter().peekable();
-    while let Some(style) = styles.next() {
-        if let Some(p) = &style.parameter {
-            css.push_str(&format!(":root{{{}:{}{};}}\n", p.name, p.initial, p.unit));
-            continue;
-        }
-        for condition in &style.media {
-            css.push_str("@media ");
-            css.push_str(condition);
-            css.push('{');
-        }
-        if let Some(name) = &style.keyframes {
-            css.push_str("@keyframes ");
-            css.push_str(&animations::emitted_name(name));
-            css.push('{');
-        }
-        css.push_str(&style.selector);
-        css.push('{');
-        for (key, value) in &style.properties {
-            css.push_str(key);
-            css.push(':');
-            css.push_str(&animations::emitted_value(key, value));
-            css.push(';');
-        }
-        css.push_str("}\n");
-        if style.keyframes.is_some() {
-            while styles.peek().is_some_and(|next| {
-                next.keyframes == style.keyframes
-                    && next.media == style.media
-                    && next.span == style.span
-            }) {
-                let next = styles.next().unwrap();
-                css.push_str(&next.selector);
-                css.push('{');
-                for (key, value) in &next.properties {
-                    css.push_str(key);
-                    css.push(':');
-                    css.push_str(value);
-                    css.push(';');
-                }
-                css.push_str("}\n");
-            }
-            css.push('}');
-        }
-        for _ in &style.media {
-            css.push('}');
-        }
-    }
+    crate::backends::web::styles::tokens::emit_css(&checked.program.tokens, &mut css);
+    crate::backends::web::css::emit_program_styles(checked, &mut css);
     css
 }
 
@@ -4571,6 +4532,31 @@ fn emit_bundle_scoped(
 ) -> Result<WasmBundle, Diagnostic> {
     #[cfg(test)]
     LAST_ACTOR_SLICE_ENCODE_COUNT.with(|c| c.set(0));
+
+    if options.strict_css && !checked.check_options.strict_css {
+        crate::css::strict::validate_program(&checked.program).map_err(|diagnostic| {
+            diagnostic
+                .with_fallback_span(checked.program.span)
+                .locate(&checked.program.sources)
+        })?;
+    }
+    let enforced_a11y_ledger = if options.require_wcag_aa && !checked.check_options.require_wcag_aa
+    {
+        let locale = policy
+            .and_then(|p| p.formatting.as_ref())
+            .map(|f| f.locale.as_str())
+            .unwrap_or("en");
+        let (a11y_diags, ledger) =
+            crate::analysis::a11y::analyse_ir(&checked.program, &checked.ir, locale, true);
+        if let Some(first) = a11y_diags.into_iter().next() {
+            return Err(first
+                .with_fallback_span(checked.program.span)
+                .locate(&checked.program.sources));
+        }
+        Some(ledger)
+    } else {
+        None
+    };
 
     if options.embed {
         crate::backends::web::embed::admit_shared_document(checked)?;
@@ -5032,6 +5018,7 @@ fn emit_bundle_scoped(
         broker_policy: derived.policy,
         broker_plans: derived.plans,
         warnings,
+        a11y_ledger: enforced_a11y_ledger.unwrap_or_else(|| checked.a11y_ledger().clone()),
     })
 }
 

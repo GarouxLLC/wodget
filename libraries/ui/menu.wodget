@@ -1,0 +1,188 @@
+module {
+  import {
+    key_is,
+    has_key,
+    first_key,
+    last_key,
+    next_key,
+    previous_key
+  } from "./selection.wodget";
+  export record MenuItem<K: Key> {
+    key: K;
+    label: text;
+    disabled: bool;
+  }
+  fn enabled_items<K: Key>(items: list<MenuItem<K>>) -> list<MenuItem<K>> = filter(items, item => !item.disabled);
+  fn enabled_keys<K: Key>(items: list<MenuItem<K>>) -> list<K> = map(enabled_items::<K>(items), item => item.key);
+  fn active_key<K: Key>(items: list<MenuItem<K>>, active: option<K>) -> option<K> = if any(enabled_keys::<K>(items), k => key_is::<K>(k, active)) then active else first_key::<K>(enabled_keys::<K>(items));
+  fn plain(key: KeyEvent) -> bool = !key.composing && !key.alt && !key.ctrl && !key.meta;
+  fn is_typeahead(key: KeyEvent) -> bool = plain(key) && length(key.key) == 1 && key.key != " ";
+  fn nav_key(key: KeyEvent) -> bool = plain(key) && (key.key == "ArrowDown" || key.key == "ArrowUp" || key.key == "Home" || key.key == "End" || key.key == "Escape");
+  fn typeahead_match<K: Key>(items: list<MenuItem<K>>, ch: text) -> option<K> = first_key::<K>(map(filter(enabled_items::<K>(items), item => length(item.label) > 0 && lower_ascii(substring(item.label, 0, 1)) == lower_ascii(ch)), item => item.key));
+  export component Menu<K: Key> {
+    prop items: list<MenuItem<K>>;
+    prop open: bool;
+    prop label: text;
+    prop disabled: bool = false;
+    ref trigger: element_ref<focusable>;
+    ref popup: element_ref<element>;
+    refs options: element_ref<focusable> keyed K;
+    state active: option<K> = null;
+    event changed: bool;
+    event chosen: K;
+    event focus_requested ? : element_ref<focusable>;
+    scoped style {
+      .ui-menu-root {
+        position: relative;
+        display: inline-block;
+      }
+      .ui-menu-trigger {
+        min-inline-size: 32px;
+        min-block-size: 32px;
+        padding-inline: 12px;
+        padding-block: 6px;
+        border: 1px solid #4a554a;
+        border-radius: 6px;
+        background: #ffffff;
+        color: #1a1f1a;
+        cursor: pointer;
+      }
+      .ui-menu-list:not([hidden]) {
+        display: grid;
+        gap: 2px;
+        padding: 4px;
+        margin-block-start: 4px;
+        border: 1px solid #4a554a;
+        border-radius: 6px;
+        background: #ffffff;
+      }
+      .ui-menu-list[hidden] {
+        display: none;
+      }
+      .ui-menu-item {
+        min-block-size: 32px;
+        padding-inline: 12px;
+        padding-block: 6px;
+        text-align: start;
+        border: 0;
+        border-radius: 4px;
+        background: #ffffff;
+        color: #1a1f1a;
+        cursor: pointer;
+      }
+      .ui-menu-item:focus-visible, .ui-menu-trigger:focus-visible {
+        outline: 3px solid #0f5f54;
+        outline-offset: 2px;
+      }
+    }
+    action toggle() {
+      if ( !disabled) {
+        if (open) {
+          set active = null;
+          emit changed(false);
+          emit focus_requested(trigger);
+        } else {
+          set active = first_key::<K>(enabled_keys::<K>(items));
+          emit changed(true);
+          match (active) {
+            Some(target) => {
+              emit focus_requested(options[target]);
+            }
+            None => {}
+          }
+        }
+      }
+    }
+    action trigger_keydown(key: KeyEvent) {
+      if ( !disabled && plain(key) && (key.key == "ArrowDown" || key.key == "ArrowUp")) {
+        set active = if key.key == "ArrowUp" then last_key::<K>(enabled_keys::<K>(items)) else first_key::<K>(enabled_keys::<K>(items));
+        emit changed(true);
+        match (active) {
+          Some(k) => {
+            emit focus_requested(options[k]);
+          }
+          None => {}
+        }
+      }
+    }
+    action pick(key: K) {
+      if ( !disabled && open && has_key::<K>(enabled_keys::<K>(items), key)) {
+        set active = null;
+        emit changed(false);
+        emit focus_requested(trigger);
+        emit chosen(key);
+      }
+    }
+    action list_keydown(key: KeyEvent) {
+      if ( !disabled && open) {
+        if (key.key == "Escape" || key.key == "Tab") {
+          set active = null;
+          emit changed(false);
+          if (key.key == "Escape") {
+            emit focus_requested(trigger);
+          }
+        } else {
+          if (nav_key(key)) {
+            set active = active_key::<K>(items, active);
+            set active = if key.key == "Home" then first_key::<K>(enabled_keys::<K>(items)) else if key.key == "End" then last_key::<K>(enabled_keys::<K>(items)) else if key.key == "ArrowUp" then previous_key::<K>(enabled_keys::<K>(items), active, true) else next_key::<K>(enabled_keys::<K>(items), active, true);
+            match (active) {
+              Some(target) => {
+                emit focus_requested(options[target]);
+              }
+              None => {}
+            }
+          } else {
+            if (is_typeahead(key)) {
+              match (typeahead_match::<K>(items, key.key)) {
+                Some(target) => {
+                  set active = target;
+                  emit focus_requested(options[target]);
+                }
+                None => {}
+              }
+            }
+          }
+        }
+      }
+    }
+    view {
+      <div class="ui-menu-root" focus-fallback={trigger}>
+        <button
+          type="button"
+          class="ui-menu-trigger"
+          ref={trigger}
+          disabled={disabled}
+          aria-haspopup="menu"
+          aria-expanded={open && !disabled}
+          aria-controls={popup}
+          on:click={toggle()}
+          on:keydown={trigger_keydown(event)}
+          event:keydown={prevent: !disabled && plain(event) && (event.key == "ArrowDown" || event.key == "ArrowUp"), stop: false}
+        >{label}</button>
+        <div
+          class="ui-menu-list"
+          ref={popup}
+          role="menu"
+          aria-label={label}
+          aria-orientation="vertical"
+          hidden={!open || disabled}
+          inert={!open || disabled}
+          on:keydown={list_keydown(event)}
+          event:keydown={prevent: !disabled && open && (nav_key(event) || is_typeahead(event)), stop: false}
+        >
+          {#each items as item key item.key}
+            <button
+              type="button"
+              class="ui-menu-item"
+              ref={options[item.key]}
+              role="menuitem"
+              disabled={disabled || item.disabled}
+              tabindex={if open && !disabled && !item.disabled && key_is::<K>(item.key, active_key::<K>(items, active)) then 0 else -1}
+              on:click={pick(item.key)}
+            >{item.label}</button>
+          {/each}
+        </div>
+      </div>
+    }
+  }
+}

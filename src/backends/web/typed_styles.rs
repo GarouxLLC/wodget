@@ -90,10 +90,19 @@ pub(crate) fn validate(program: &Program) -> Result<(), Diagnostic> {
             if !program.native_profile {
                 return Err(error("typed style parameters require web-uix-1").at_span(style.span));
             }
-            if !style.media.is_empty() || style.keyframes.is_some() {
-                return Err(
-                    error("style parameters must be declared at the top level").at_span(style.span)
-                );
+            if !style.media.is_empty()
+                || !style.container.is_empty()
+                || style.keyframes.is_some()
+                || style.scope.is_some()
+            {
+                let msg = if !style.container.is_empty() && !style.media.is_empty() {
+                    "@parameter declarations must be top-level global declarations and cannot appear inside @media or @container blocks"
+                } else if !style.container.is_empty() {
+                    "@parameter declarations must be top-level global declarations and cannot appear inside @container blocks"
+                } else {
+                    "style parameters must be declared at the top level"
+                };
+                return Err(error(msg).at_span(style.selector_span));
             }
             if declared.insert(p.name.as_str(), p).is_some() {
                 return Err(error("duplicate style parameter").at_span(style.span));
@@ -101,9 +110,10 @@ pub(crate) fn validate(program: &Program) -> Result<(), Diagnostic> {
         }
     }
     if declared.is_empty() {
-        return super::styles::validate_translate(&program.styles);
+        return super::styles::validate_translate(&program.styles, &program.tokens);
     }
-    // Follow ordinary static aliases before checking the terminal CSS property.
+    // Follow ordinary static, scoped, and design-token aliases before checking
+    // the terminal CSS property.
     let references = super::styles::variable_references;
     // Grid fractions (1), unsigned lengths (2), and signed lengths (4) have
     // distinct terminal-property policies. Propagating three monotone bits bounds updates.
@@ -124,26 +134,24 @@ pub(crate) fn validate(program: &Program) -> Result<(), Diagnostic> {
         })
         .collect();
     let mut dependents: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for style in &program.styles {
-        if style.parameter.is_some() {
+    for def in super::styles::collect_custom_properties(&program.styles, &program.tokens) {
+        if matches!(
+            def.source,
+            super::styles::CustomPropertySource::Parameter { .. }
+        ) {
             continue;
         }
-        for (name, value) in &style.properties {
-            if !name.starts_with("--") {
-                continue;
-            }
-            if declared.contains_key(name.as_str()) {
-                return Err(error(
-                    "a typed style parameter cannot have additional CSS definitions",
-                )
-                .at_span(style.span));
-            }
-            for referenced in references(value)? {
-                dependents
-                    .entry(referenced)
-                    .or_default()
-                    .insert(name.clone());
-            }
+        if declared.contains_key(def.name.as_str()) {
+            return Err(error(
+                "a typed style parameter cannot have additional CSS or token definitions",
+            )
+            .at_span(def.span));
+        }
+        for referenced in references(&def.value)? {
+            dependents
+                .entry(referenced)
+                .or_default()
+                .insert(def.name.clone());
         }
     }
     let mut pending: std::collections::VecDeque<_> = aliases.keys().cloned().collect();
@@ -243,7 +251,7 @@ pub(crate) fn validate(program: &Program) -> Result<(), Diagnostic> {
             }
         }
     }
-    super::styles::validate_translate(&program.styles)
+    super::styles::validate_translate(&program.styles, &program.tokens)
 }
 
 pub(crate) fn check_binding(program: &Program, name: &str) -> Result<(), Diagnostic> {
