@@ -1653,3 +1653,314 @@ fn p2_5_tier2_ledger_schema_status_rollup_never_claims_pass_when_unresolved_or_p
     let decoded: Tier2BrowserReport = serde_json::from_str(&json).unwrap();
     assert_eq!(decoded, rep);
 }
+
+#[test]
+fn p1_01_static_contrast_respects_css_overrides_scopes_whitespace_and_inheritance() {
+    // 1. Exact prompt example: same-rule CSS override breaks contrast even though tokens pass!
+    let exact_prompt = r#"
+app "SameRuleOverride" {
+  layout workspace;
+  tokens {
+    --ink: #111111;
+    --paper: #ffffff;
+  }
+  style {
+    .card {
+      --ink: #eeeeee;
+      color: var(--ink);
+      background: var(--paper);
+    }
+  }
+  actor main { view { <div class="card">Low contrast</div> } }
+}
+"#;
+    let err1 = check_strict_wcag(exact_prompt, &["main"])
+        .err()
+        .expect("same-rule --ink override must emit A11Y_TOKEN_CONTRAST");
+    assert_eq!(err1.code, "A11Y_TOKEN_CONTRAST");
+    assert_eq!(err1.wcag_sc, vec!["1.4.3", "1.4.11"]);
+    assert!(err1.line > 0, "must preserve source location");
+    assert!(err1.message.contains("#eeeeee") && err1.message.contains("#ffffff"));
+    assert!(err1.quick_fix.is_some());
+
+    // 2. Global `:root` override of high-contrast token default must fail!
+    let global_root_override = r#"
+app "GlobalRootOverride" {
+  layout workspace;
+  tokens {
+    --text: #111111;
+    --bg: #ffffff;
+  }
+  style {
+    :root { --text: #cccccc; }
+  }
+  actor main { view { <p>Overridden root</p> } }
+}
+"#;
+    let err2 = check_strict_wcag(global_root_override, &["main"])
+        .err()
+        .expect("global :root override must be evaluated for semantic tokens");
+    assert_eq!(err2.code, "A11Y_TOKEN_CONTRAST");
+    assert!(err2.message.contains("#cccccc"));
+
+    // 3. Scoped overrides isolated across components and actors:
+    //    Component Bad overrides --ink to #eeeeee (FAIL); Component Good uses --ink from tokens (PASS).
+    let scoped_isolated = r#"
+app "ScopedOverrideIsolation" {
+  layout workspace {
+    <main>
+      <actor-slot name="a_slot" />
+      <actor-slot name="b_slot" />
+    </main>
+  }
+  tokens {
+    --ink: #111111;
+    --paper: #ffffff;
+  }
+  component BadCard {
+    scoped style {
+      .card { --ink: #eeeeee; color: var(--ink); background: var(--paper); }
+    }
+    view { <div class="card">Bad</div> }
+  }
+  component GoodCard {
+    scoped style {
+      .card { color: var(--ink); background: var(--paper); }
+    }
+    view { <div class="card">Good</div> }
+  }
+  actor a isolated_style {
+    style {
+      .box { --ink: #dddddd; color: var(--ink); background: var(--paper); }
+    }
+    view in a_slot { <div class="box"><BadCard></BadCard></div> }
+  }
+  actor b isolated_style {
+    style {
+      .box { color: var(--ink); background: var(--paper); }
+    }
+    view in b_slot { <div class="box"><GoodCard></GoodCard></div> }
+  }
+}
+"#;
+    let (_, ledger_scoped) = check_default(scoped_isolated, &["a", "b"]);
+    let diags = &ledger_scoped.tier1_static.diagnostics;
+    assert_eq!(
+        diags
+            .iter()
+            .filter(|d| d.code == "A11Y_TOKEN_CONTRAST")
+            .count(),
+        2,
+        "only BadCard and actor a should fail; GoodCard and actor b must remain isolated and pass: {diags:?}"
+    );
+    assert!(
+        ledger_scoped
+            .tier3_human_review
+            .unresolved_contrast
+            .is_empty(),
+        "isolated GoodCard and actor b must not be polluted into unresolved"
+    );
+
+    // 4. Transitive alias chain reaching same-rule AND :root overridden values!
+    let alias_override = r#"
+app "AliasOverride" {
+  layout workspace;
+  tokens {
+    --base: #111111;
+    --ink: var(--base);
+    --paper: #ffffff;
+  }
+  style {
+    .card {
+      --base: #eeeeee;
+      --local-ink: var(--base);
+      color: var(--local-ink);
+      background: var(--paper);
+    }
+  }
+  actor main { view { <div class="card">Alias override</div> } }
+}
+"#;
+    assert_eq!(
+        check_strict_wcag(alias_override, &["main"])
+            .unwrap_err()
+            .code,
+        "A11Y_TOKEN_CONTRAST"
+    );
+
+    let root_alias_override = r#"
+app "RootAliasOverride" {
+  layout workspace;
+  tokens {
+    --base: #111111;
+    --ink: var(--base);
+    --paper: #ffffff;
+  }
+  style {
+    :root { --base: #eeeeee; }
+    .card { color: var(--ink); background: var(--paper); }
+  }
+  actor main { view { <div class="card">Root alias override</div> } }
+}
+"#;
+    assert_eq!(
+        check_strict_wcag(root_alias_override, &["main"])
+            .unwrap_err()
+            .code,
+        "A11Y_TOKEN_CONTRAST"
+    );
+
+    // 5. Whitespace inside `var( --ink )` and `var( --paper , #ffffff )`!
+    let whitespace_var = r#"
+app "WhitespaceVar" {
+  layout workspace;
+  tokens {
+    --ink: #111111;
+    --paper: #ffffff;
+  }
+  style {
+    .card {
+      --ink: #eeeeee;
+      color: var(  --ink  );
+      background: var(  --paper  ,  #ffffff  );
+    }
+  }
+  actor main { view { <div class="card">Whitespace var</div> } }
+}
+"#;
+    assert_eq!(
+        check_strict_wcag(whitespace_var, &["main"])
+            .unwrap_err()
+            .code,
+        "A11Y_TOKEN_CONTRAST"
+    );
+
+    // 6. Light-pass/dark-fail AND light-fail/dark-pass via `@media (prefers-color-scheme: ...)`!
+    let light_pass_dark_fail = r#"
+app "LightPassDarkFail" {
+  layout workspace;
+  tokens {
+    --ink: #111111;
+    --paper: #ffffff;
+  }
+  style {
+    .card { color: var(--ink); background: var(--paper); }
+    @media (prefers-color-scheme: dark) {
+      .card { --ink: #eeeeee; }
+    }
+  }
+  actor main { view { <div class="card">Dark fail</div> } }
+}
+"#;
+    let err_dark = check_strict_wcag(light_pass_dark_fail, &["main"])
+        .err()
+        .expect("dark media override must fail contrast");
+    assert_eq!(err_dark.code, "A11Y_TOKEN_CONTRAST");
+    assert!(err_dark.message.contains("dark theme"));
+
+    let light_fail_dark_pass = r#"
+app "LightFailDarkPass" {
+  layout workspace;
+  tokens {
+    light { --ink: #dddddd; --paper: #ffffff; }
+    dark { --ink: #eeeeee; --paper: #111111; }
+  }
+  style {
+    .card { color: var(--ink); background: var(--paper); }
+  }
+  actor main { view { <div class="card">Light fail</div> } }
+}
+"#;
+    let err_light = check_strict_wcag(light_fail_dark_pass, &["main"])
+        .err()
+        .expect("light fail / dark pass must fail on light theme");
+    assert_eq!(err_light.code, "A11Y_TOKEN_CONTRAST");
+    assert!(err_light.message.contains("light theme"));
+
+    // 7. Ambiguous conditional override (`@media (min-width: 600px)` / `@container`) must
+    //    NEVER report pass using the stale token value; must record unresolved in Tier 3!
+    let ambiguous_cond = r#"
+app "AmbiguousConditional" {
+  layout workspace;
+  tokens {
+    --ink: #111111;
+    --paper: #ffffff;
+  }
+  style {
+    .card { color: var(--ink); background: var(--paper); }
+    @media (min-width: 600px) {
+      .card { --ink: #eeeeee; }
+    }
+  }
+  actor main { view { <div class="card">Conditional</div> } }
+}
+"#;
+    let (_, ledger_amb) = check_default(ambiguous_cond, &["main"]);
+    assert!(
+        !ledger_amb.tier1_static.passed,
+        "ambiguous conditional override must NOT report Tier 1 pass from stale token"
+    );
+    let contrast_rule = ledger_amb
+        .tier1_static
+        .rules
+        .iter()
+        .find(|r| r.code == "A11Y_TOKEN_CONTRAST")
+        .unwrap();
+    assert_eq!(contrast_rule.status, "unresolved");
+    assert!(
+        !ledger_amb.tier3_human_review.unresolved_contrast.is_empty(),
+        "ambiguous conditional override must appear in Tier 3 unresolved_contrast"
+    );
+
+    // 8. Non-opaque / unsupported color combinations (`rgba(..., 0.4)`, `linear-gradient(...)`)
+    //    must record unresolved in Tier 3 and never falsely pass.
+    let non_opaque = r#"
+app "NonOpaqueContrast" {
+  layout workspace;
+  tokens {
+    --ink: rgba(17, 17, 17, 0.4);
+    --paper: #ffffff;
+  }
+  style {
+    .card { color: var(--ink); background: var(--paper); }
+  }
+  actor main { view { <div class="card">Translucent</div> } }
+}
+"#;
+    let (_, ledger_alpha) = check_default(non_opaque, &["main"]);
+    assert!(!ledger_alpha.tier1_static.passed);
+    assert!(
+        !ledger_alpha
+            .tier3_human_review
+            .unresolved_contrast
+            .is_empty()
+    );
+
+    // 9. CSS computed-value inheritance semantics:
+    //    `--alias: var(--base)` computed on `:root` retains `#111111` even when descendant
+    //    `.card` locally overrides `--base: #eeeeee` without redeclaring `--alias`!
+    let inherited_alias = r#"
+app "InheritedAliasComputedValue" {
+  layout workspace;
+  tokens {
+    --base: #111111;
+    --alias: var(--base);
+    --paper: #ffffff;
+  }
+  style {
+    .card {
+      --base: #eeeeee;
+      color: var(--alias);
+      background: var(--paper);
+    }
+  }
+  actor main { view { <div class="card">Ancestor-computed alias</div> } }
+}
+"#;
+    let ledger_inh = check_strict_wcag(inherited_alias, &["main"])
+        .expect("inherited :root alias must retain ancestor-computed #111111 and pass contrast");
+    assert!(
+        ledger_inh.tier1_static.passed,
+        "inherited alias must pass cleanly without false positive or unresolved: {ledger_inh:?}"
+    );
+}

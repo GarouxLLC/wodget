@@ -27,6 +27,10 @@ pub(crate) fn variable_references(value: &str) -> Result<Vec<String>, Diagnostic
     Ok(references)
 }
 
+pub(crate) fn balanced_words(value: &str) -> Result<Vec<&str>, Diagnostic> {
+    syntax::words(value)
+}
+
 /// Origin of a CSS custom-property definition across `tokens {}`, ordinary/scoped
 /// `style {}` rules, and typed `@parameter` declarations.
 #[derive(Clone, Debug, PartialEq)]

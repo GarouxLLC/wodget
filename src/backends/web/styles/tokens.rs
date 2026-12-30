@@ -5,7 +5,6 @@ use crate::{
     Diagnostic,
     ast::{DesignToken, RgbColor, Span, TokenBlock},
 };
-use std::collections::{BTreeMap, BTreeSet};
 
 use super::{error, identifier, syntax};
 
@@ -356,44 +355,11 @@ fn strip_comments(source: &str) -> Result<String, Diagnostic> {
     Ok(String::from_utf8(out).expect("comment replacement preserves UTF-8"))
 }
 
-/// Builds effective `(light_colors, dark_colors)` maps across all `tokens { ... }`
-/// blocks with per-theme transitive `var(--alias[, fallback])` resolution.
-///
-/// `dark` starts from the raw `light` declarations and overlays `dark`
-/// declarations in cascade order before resolving each theme independently:
-/// - If `dark` overrides a base token (e.g. `--base: #111`), any alias
-///   `--bg: var(--base)` inherited from `light` resolves to `#111` in `dark`.
-/// - If `dark` overrides a token to a non-color or unresolved expression,
-///   the inherited `light` color is NOT retained in `dark_colors`, while the
-///   token remains present in `dark_raw` so WCAG contrast analysis records it
-///   as unresolved rather than falsely passing.
-pub(crate) struct ResolvedTokenThemes {
-    pub light_colors: BTreeMap<String, RgbColor>,
-    pub dark_colors: BTreeMap<String, RgbColor>,
-    pub light_raw: BTreeMap<String, String>,
-    pub dark_raw: BTreeMap<String, String>,
-    pub has_dark: bool,
-    pub light_spans: BTreeMap<String, Span>,
-    pub dark_spans: BTreeMap<String, Span>,
-}
-
-/// Transitively resolves a CSS color value or `var(--name[, fallback])` against
-/// a single theme's effective raw token map.
-pub(crate) fn resolve_color_in_raw_theme(
-    raw: &str,
-    raw_map: &BTreeMap<String, String>,
-    depth: usize,
-    active: &mut BTreeSet<String>,
-) -> Option<RgbColor> {
-    if depth > crate::limits::css_variable_depth() {
-        return None;
-    }
+/// Parses a single top-level `var( --name [, fallback] )` call, handling
+/// arbitrary whitespace inside parentheses and nested parens inside fallbacks.
+pub(crate) fn parse_single_var_call(raw: &str) -> Option<(&str, Option<&str>)> {
     let trimmed = raw.trim();
-    if let Some(c) = parse_static_color(trimmed) {
-        return Some(c);
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    if !lower.starts_with("var(") {
+    if trimmed.len() < 5 || !trimmed[..4].eq_ignore_ascii_case("var(") {
         return None;
     }
     let after_open = trimmed.get(4..)?;
@@ -407,72 +373,16 @@ pub(crate) fn resolve_color_in_raw_theme(
         None => (inner, None),
     };
     let var_name = var_name_raw.trim();
-    if !var_name.starts_with("--") || var_name.len() <= 2 || !active.insert(var_name.to_owned()) {
+    if !var_name.starts_with("--") || var_name.len() <= 2 {
         return None;
     }
-    let resolved = if let Some(target_raw) = raw_map.get(var_name) {
-        // When `var_name` is defined in this theme, CSS substitutes its value
-        // rather than taking the fallback (even if that value is not a static color).
-        resolve_color_in_raw_theme(target_raw, raw_map, depth + 1, active)
-    } else if let Some(fb) = fallback_raw {
-        resolve_color_in_raw_theme(fb, raw_map, depth + 1, active)
-    } else {
-        None
-    };
-    active.remove(var_name);
-    resolved
+    Some((var_name, fallback_raw))
 }
 
-fn resolve_theme_map(raw_map: &BTreeMap<String, String>) -> BTreeMap<String, RgbColor> {
-    let mut colors = BTreeMap::new();
-    let mut active = BTreeSet::new();
-    for (name, raw_val) in raw_map {
-        active.clear();
-        active.insert(name.clone());
-        if let Some(color) = resolve_color_in_raw_theme(raw_val, raw_map, 0, &mut active) {
-            colors.insert(name.clone(), color);
-        }
-    }
-    colors
-}
-
-pub(crate) fn resolve_themes(blocks: &[TokenBlock]) -> ResolvedTokenThemes {
-    let mut light_raw = BTreeMap::new();
-    let mut light_spans = BTreeMap::new();
-    let mut dark_raw_overrides = BTreeMap::new();
-    let mut dark_spans = BTreeMap::new();
-    let mut has_dark = false;
-
-    for block in blocks {
-        for token in &block.light {
-            light_spans.insert(token.name.clone(), token.span);
-            light_raw.insert(token.name.clone(), token.value.clone());
-        }
-        for token in &block.dark {
-            has_dark = true;
-            dark_spans.insert(token.name.clone(), token.span);
-            dark_raw_overrides.insert(token.name.clone(), token.value.clone());
-        }
-    }
-
-    let light_colors = resolve_theme_map(&light_raw);
-    let mut dark_raw = light_raw.clone();
-    dark_raw.extend(dark_raw_overrides);
-    let dark_colors = if has_dark {
-        resolve_theme_map(&dark_raw)
-    } else {
-        light_colors.clone()
-    };
-
-    ResolvedTokenThemes {
-        light_colors,
-        dark_colors,
-        light_raw,
-        dark_raw,
-        has_dark,
-        light_spans,
-        dark_spans,
-    }
+/// Returns `true` when `raw` contains at least one parsed CSS `var(--...)`
+/// reference (handling arbitrary whitespace such as `var( --ink )`).
+pub(crate) fn has_var_reference(raw: &str) -> bool {
+    super::variable_references(raw).is_ok_and(|refs| !refs.is_empty())
 }
 
 /// Emits `:root{...}` and `@media (prefers-color-scheme: dark){:root{...}}`
