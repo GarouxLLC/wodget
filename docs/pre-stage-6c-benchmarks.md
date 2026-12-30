@@ -3284,6 +3284,68 @@ be used as a constant price per WASM call or subtracted from this
 batch control. The relative cost of the remaining JS and engine
 work on short traces still needs investigation.
 
+### Reply encoding experiments after `e1966c3`
+
+The same replay control compared four ways to write the WHST
+reply on the WASI target. Each preserved the wire format and
+the ticket check. Measurements are paired increases over immediate
+validation. The first run of each variant was exploratory.
+
+| Candidate | Broker gzip bytes | Median increase, ns | p95 increase, ns |
+| --- | ---: | ---: | ---: |
+| Existing encoder | 127652 | 347 | 417 |
+| Finalize header and pack eleven words together | 127850 | 312 | 463.5 |
+| Finalize header and write into fixed offsets | 127973 | 336 | 411.5 |
+| Finalize header only | 127728 | 341 | 428 |
+| Append individual little-endian slices | 127669 | 317.5 | 403 |
+
+Both packed versions exceeded the available cold-transfer headroom.
+The slice version warranted a repeat. Using the same compiled browser
+driver, the order was original, slice, slice, original, then repeated.
+Median paired increases in ns were 349, 331, 326 and 326.5 for the
+original and 338, 331.5, 328.5 and 358 for slices. The change saved
+time in one of four adjacent comparisons. Retain the existing encoder.
+A few tens of nanoseconds in the hot loop would leave the larger
+short-click differences unresolved.
+
+### How prior activity affects fresh mounts
+
+The [click batch control](../crates/wodget-ssr/tests/pre_stage6_browser/click_batches.mjs)
+uses ordinary counter clicks with one clock pair per interval and no
+export wrappers. Run the ignored `cdp_staged_click_batches` case.
+The three series use one page and the same module URLs. Each series
+alternates the profile order across 100 pairs of new mounts. Every
+mount checks both counters, frame count, faults, terminal mappings and
+cleanup. The ten-click series runs once before and once after the
+1,000-click series. All values are medians of interval means in µs
+per click. The paired column takes the median after subtraction.
+
+| Series | Clicks | Immediate | Staged | Paired increase | Staged slower in 100 pairs |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Before | 1 | 75.000 | 80.000 | 5.000 | 68 |
+| Before | 2–10 | 27.222 | 32.778 | 5.000 | 81 |
+| Long | 1 | 50.000 | 50.000 | 5.000 | 54 |
+| Long | 2–10 | 13.889 | 14.167 | 0.556 | 56 |
+| Long | 11–100 | 10.500 | 10.417 | 0.222 | 57 |
+| Long | 101–1,000 | 9.369 | 9.944 | 0.553 | 70 |
+| After | 1 | 45.000 | 50.000 | 5.000 | 67 |
+| After | 2–10 | 13.889 | 15.000 | 1.111 | 60 |
+
+The gap on clicks 2–10 fell from 5.000 to 1.111 µs on new mounts
+after the longer series. Prior page activity matters even when the
+app instance is fresh. Compilation, cache effects and scheduling
+remain confounded. The first-click difference was one browser clock
+increment throughout. A separate long-only run gave a 0.397 µs
+paired increase for clicks 101–1,000. The broker-only replay after
+restoring both original binary digests gave 0.340 and 0.335 µs
+across two runs.
+
+In the unmodified two-actor acceptance run the first-click medians
+were 90 → 95 µs and the later medians 35 → 40 µs. Since one in ten
+events is a first click, the pooled p95 samples the overlap of those
+distributions. The short-run gate remains important for newly loaded
+pages. The diagnostic series has no effect on that decision.
+
 ## Promotion ledger
 
 | Increment | Evidence and remaining decision |

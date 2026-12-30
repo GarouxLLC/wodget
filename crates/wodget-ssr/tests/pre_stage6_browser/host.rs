@@ -1230,6 +1230,49 @@ fn cdp_staged_measure_mounted() {
 }
 
 #[test]
+#[ignore = "counter warm-up diagnostic in a separate local Chromium page"]
+fn cdp_staged_click_batches() {
+    let (_server, mut browser, _) = paired_counters();
+    report_batches::<2>(&mut browser, "before");
+    report_batches::<4>(&mut browser, "long");
+    report_batches::<2>(&mut browser, "after");
+}
+
+fn report_batches<const N: usize>(browser: &mut BrowserSession, series: &str) {
+    let script = include_str!("click_batches.mjs");
+    let mut pairs = Vec::new();
+    for i in 0..100 {
+        let mut pair = [[0.0; N]; 2];
+        for k in [i % 2, 1 - i % 2] {
+            let row = browser
+                .cdp
+                .eval_promise(&format!("({script})({k},{})", N == 4))
+                .unwrap();
+            let values = row.as_array().unwrap();
+            assert_eq!(values.len(), N);
+            pair[k] = std::array::from_fn(|i| values[i].as_f64().unwrap());
+        }
+        pairs.push(pair);
+    }
+    for (i, turns) in ["1", "2-10", "11-100", "101-1000"]
+        .into_iter()
+        .take(N)
+        .enumerate()
+    {
+        let median = |mut v: Vec<f64>| {
+            v.sort_by(f64::total_cmp);
+            (v[49] + v[50]) / 2.0
+        };
+        let [reference, staged] = [0, 1].map(|k| median(pairs.iter().map(|p| p[k][i]).collect()));
+        let delta = median(pairs.iter().map(|p| p[1][i] - p[0][i]).collect());
+        let slower = pairs.iter().filter(|p| p[1][i] > p[0][i]).count();
+        println!(
+            "counter batch {series} {turns}, median us/click {reference:.3} -> {staged:.3}, paired delta {delta:.3}, staged slower in {slower}/100"
+        );
+    }
+}
+
+#[test]
 #[ignore = "broker-only counter replay in a dedicated local Chromium page"]
 fn cdp_staged_broker_replay_cost() {
     let (_server, mut browser, _) = paired_counters();
