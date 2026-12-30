@@ -1354,6 +1354,14 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
+        "src/backends/wasm/dom_shell/assets/core/broker_retire.mjs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/wasm/dom_shell/assets/core/broker_retire.mjs"
+        )),
+    ),
+    (
         "src/backends/wasm/dom_shell/assets/core/composition.mjs",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),

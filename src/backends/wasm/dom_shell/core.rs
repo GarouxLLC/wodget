@@ -60,10 +60,8 @@ pub(super) fn staged_validation() -> &'static str {
         let exports = serde_json::to_string(&names).expect("static broker export names");
         [
             include_str!("assets/core/module_validation.mjs"),
-            &format!(
-                include_str!("assets/core/staged_exports.mjs"),
-                exports = exports
-            ),
+            &include_str!("assets/core/staged_exports.mjs")
+                .replace("__BROKER_FUNCTIONS__", &exports),
             include_str!("assets/core/module_validation_end.mjs"),
             include_str!("assets/core/staged_isolation_check.mjs"),
             include_str!("assets/core/validation_finish.mjs"),
@@ -118,11 +116,12 @@ pub(super) const MOUNT_PER_ACTOR_STATE_AND_HELPERS: &str =
 pub(super) const IMMEDIATE_EFFECTS: &str = include_str!("assets/core/immediate_effects.mjs");
 
 pub(super) const MOUNT_RETIRE: &str = concat!(
-    include_str!("assets/core/mount_retire.mjs"),
+    include_str!("assets/core/broker_retire.mjs"),
     include_str!("assets/core/immediate_fault_reset.mjs"),
     include_str!("assets/core/retire_views.mjs"),
 );
 pub(super) const STAGED_RETIRE: &str = concat!(
+    include_str!("assets/core/broker_retire.mjs"),
     include_str!("assets/core/mount_retire.mjs"),
     include_str!("assets/core/retire_views.mjs"),
 );

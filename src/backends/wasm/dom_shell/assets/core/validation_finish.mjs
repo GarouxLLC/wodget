@@ -1,8 +1,3 @@
-  if (requiredCaps !== null && ((flags & requiredCaps) >>> 0) !== requiredCaps) {
-    incompatibleRuntime(`actor module (${label}) capabilities 0x${flags.toString(16)} do not satisfy required_capabilities 0x${requiredCaps.toString(16)}`);
-  }
-  return flags;
-}
 
 async function loadConfig(src, fetcher, baseHref = undefined) {
   if (src && typeof src === 'object') return src;

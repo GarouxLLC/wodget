@@ -59,16 +59,3 @@ async function loadVerifiedWasmModule(src, fetcher, expectedSha256, artifactSha2
   }
   return { mod, bytesLen: snapshot.length };
 }
-
-function validateBrokerInstanceExports(ex, cfg = null) {
-  if (!ex || !(ex.memory instanceof WebAssembly.Memory)) {
-    incompatibleRuntime('broker module missing WebAssembly.Memory export');
-  }
-  if (requiredHostAbi !== undefined &&
-      (typeof ex.broker_host_abi_version !== 'function' ||
-       typeof ex.broker_host_input_ptr !== 'function' ||
-       typeof ex.broker_host_step !== 'function' ||
-       ex.broker_host_abi_version() !== requiredHostAbi)) {
-    throw Error('HOST_ABI_MISMATCH');
-  }
-  // The selected protocol fixes the required surface before instantiation.

@@ -1,6 +1,6 @@
 # Pre-Stage 6C implementation evidence
 
-This C1 record tracks the [implementation specification](pre-stage-6c-dom-shell-spec.md). See the [current measurements](#paired-gates-with-local-binary-helpers) and [promotion ledger](#promotion-ledger) for the release decision. A native state transition, a compiled artifact and an observation in Chromium provide distinct evidence.
+This C1 record tracks the [implementation specification](pre-stage-6c-dom-shell-spec.md). See the [current measurements](#current-comparison-with-credential-receipts) and [promotion ledger](#promotion-ledger) for the release decision. A native state transition, a compiled artifact and an observation in Chromium provide distinct evidence.
 
 ## 6C.0 baseline
 
@@ -3619,6 +3619,92 @@ outbound request, checks exact admission, withholds a dispatch one
 byte short and excludes credential acquisition on base refusal and an
 oversized limit. Seven adapter and two broader Chromium cases also passed.
 
+### Current comparison with credential receipts
+
+Compare the immediate profile with the candidate from `87d3aef` on
+matched inputs. The subsequent validation and retirement source
+reorganization left all 20 captured artifacts byte-identical.
+The compiler passed 46 focused cases including separate parsing of
+11 source assets. The 507-source inventory, full staged mask audit,
+11 serving and compatibility checks, formatting, lint and registry
+passed. The [preceding section](#credential-request-accounting-after-b93c94e)
+records the broker digests and browser checks.
+
+| Mask | Handwritten JS lines | Minified JS bytes | Standalone gzip bytes |
+| --- | ---: | ---: | ---: |
+| Minimal CSR | 5833 → 3875 (−33.6%) | 126483 → 86408 (−31.7%) | 38890 → 29596 (−23.9%) |
+| Minimal SSR | 8382 → 5844 (−30.3%) | 183437 → 126820 (−30.9%) | 52988 → 40925 (−22.8%) |
+| Rich CSR | 10239 → 6750 (−34.1%) | 211904 → 151516 (−28.5%) | 61815 → 49931 (−19.2%) |
+| Rich SSR | 12789 → 8719 (−31.8%) | 268700 → 191961 (−28.6%) | 76324 → 61678 (−19.2%) |
+
+Line counts exclude blank lines and generated event and command
+code. The minimal CSR and SSR variants share most of their source.
+Together the candidate contains 5,856 handwritten lines. The long
+functions flagged by the audit are the enclosing mount scope
+(2,933 to 7,222 lines including nested declarations) and the
+420-line early edit journal for SSR. The [source guide](../src/backends/wasm/dom_shell/ASSETS.md)
+maps those scopes to the constituent handlers.
+
+The local WASI broker grew from 313,752 to 349,287 raw bytes and
+100,014 to 127,819 gzip bytes. The actor remained at 682,948 raw
+and 252,287 gzip bytes. Standalone gzip uses the local audit
+compressor. The tables below measure whole workload transfer in
+Chromium, including required modules. Bold identifies gate misses.
+
+| Application | Cold gzip, bytes | Mount median, ms | Mount p95, ms | p95 change | Peak WASM, KiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| crm | 499848 → 517419 | 34.4 → 34.4 | 49.9 → 49.0 | -1.80% | 5696 → 5760 |
+| crm-board | 415480 → 433174 | 17.3 → 18.1 | 36.2 → 33.2 | -8.29% | 576 → 576 |
+| interactive-map | 416870 → 434566 | 19.2 → 19.5 | 38.9 → 37.7 | -3.08% | 768 → 768 |
+| plan-review | 418481 → 433895 | 17.1 → 18.4 | 35.8 → 33.9 | -5.31% | 768 → 768 |
+| ui-controls | 391873 → 409802 | 16.1 → 15.7 | 33.6 → 31.5 | -6.25% | 448 → 448 |
+| canvas-board | 403050 → 423126 | 18.1 → 18.4 | 35.2 → 33.4 | -5.11% | 576 → 576 |
+| viz-force-graph | 422019 → 439717 | 19.4 → 18.8 | 37.8 → 32.5 | -14.02% | 1024 → 1024 |
+
+| Fixture | Mount p95, ms | Click p95, µs | Click p99, µs | Peak WASM, bytes |
+| --- | ---: | ---: | ---: | ---: |
+| Two actors | 33.18 → 32.525 | **90 → 100** | **150 → 215** | — |
+| One actor | 31.225 → 31.9 | **85 → 95** | 135 → 145 | 393216 → 393216 |
+| 8 actors | 35.065 → 32.355 | **80 → 85** | 155 → 140 | 2228224 → 2228224 |
+| 32 actors | 56.565 → 56.13 | **85 → 100** | **110 → 130** | 8585216 → 8585216 |
+| 64 actors | 102.285 → 108.69 | **95 → 110** | **115 → 145** | 16973824 → 16973824 |
+| 32 actors, dense | 66.95 → 67.235 | 985 → 790 | 1535 → 1070 | 8585216 → 8585216 |
+| 100,000 sustained | — | **15 → 20** | 35 → 35 | 655360 → 655360 |
+| First Paint end | — | **937 → 1005** | **1045 → 1171** | — |
+
+| Fixture | Update p95, ms | Update p99, ms | Peak WASM, bytes |
+| --- | ---: | ---: | ---: |
+| Grid 1,000 | **3.94 → 4.145** | 5.235 → 5.49 | 2686976 → 2818048 |
+| List 100 | **1.725 → 1.92** | **2.5 → 2.825** | 655360 → 655360 |
+| List 500 | 6.9 → 7.02 | **8.455 → 10.035** | 1638400 → 1703936 |
+| List 2,000 | 29.035 → 29.82 | **32.205 → 35.715** | 5439488 → 5701632 |
+
+| Fixture | Cold gzip, bytes | Mount p95, ms | Compile median, µs | Compile p95, µs | Peak WASM, bytes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| CSR | 390794 → 408723 | 37.3 → 37.1 | 15022 → 15012 | 16701 → 17267 | 655360 → 655360 |
+| SSR | 427232 → 440109 | 36.3 → 37.5 | 17039 → 17097 | 18487 → 18727 | 655360 → 655360 |
+| Site | 651589 → 665814 | **76 → 83.9** | — | — | 2031616 → 2031616 |
+
+The seven application mount p95s improved by 1.8–14.0% in this
+run. Their cold bundles grew by 3.52–4.98%. Canvas Board had 76
+whole compressed bytes of headroom. Timings vary across runs. The
+previous comparison missed the CRM mount limit.
+
+The first two-actor click had median 80 → 85 µs and p95 150 → 195 µs.
+Later clicks had median 30 → 35 µs and p95 65 → 80 µs. The dense
+32-actor case improved at both percentiles while sparse cases missed
+at least one interaction limit. Across 100,000 clicks the mean rose
+from 12.39 to 13.11 µs. Both profiles had median 10 µs, p99 35 µs,
+100,002 frames and zero live mappings. The sustained p95 moved by a
+single 5 µs clock increment. The gate applies to that measurement.
+
+The first site pages hydrated 208 patches with no fallback or faults.
+First readiness was 181.5 → 167.8 ms. Site p95 was 76.0 → 83.9 ms,
+0.3 ms above the allowed 83.6 ms. Three groups passed (applications,
+startup and compilation). Six failed (large updates, two actors,
+scale, sustained clicks, first Paint and site). The enforced command
+returned 101. Retain the immediate default.
+
 ## Promotion ledger
 
 | Increment | Evidence and remaining decision |
@@ -3627,7 +3713,7 @@ oversized limit. Seven adapter and two broader Chromium cases also passed.
 | 6C.1 | Native frame validation, staging, failure and handoff cases passed. |
 | 6C.2 | Selected bounded ranges for long text. One acknowledgement per batch. The timer recording fixture now exercises the live CSR protocol. |
 | 6C.3 | Integrated isolated CSR, generated native event writers, named startup and DOM functions, Rust counter publication and ticket-bound nested input. A nested event requiring a new synchronous turn still stops the mount. Retain that compatibility decision for rollout review. The click gate remains open. |
-| 6C.4 | Rust owns live handles, observation ordering, relay drain, direct and confined live stream credits, attempts, actor reply admission and mutation uncertainty. Direct and confined drivers share dispatch, packet reads and the broker's failure disposition. Rust checks credential declarations and supplied masks. Rust charges each buffered packet to the live attempt. Rust authorizes single-result chunk decoding after EOF. The broker also selects direct Wire v2 status effects and body directives. Remaining review covers browser measurements for request budgets. |
+| 6C.4 | Rust owns live handles, observation ordering, relay drain, direct and confined live stream credits, attempts, actor reply admission and mutation uncertainty. Direct and confined drivers share dispatch, packet reads and the broker's failure disposition. Rust checks credential declarations and supplied masks. Rust charges each buffered packet to the live attempt. Rust authorizes single-result chunk decoding after EOF. The broker also selects direct Wire v2 status effects and body directives. The candidate returns the base charge for credential injection after checking the browser byte measurements. |
 | 6C.5 | Staged replay, adoption, rejection and recovery cases passed. Prebind fragment admission now uses the staged channel. The callback fixture covers replacement before asynchronous context validation. Continue checking activation and host adapter behavior. |
 | 6C.6 | **Do not promote.** Retain the immediate default and its caches, pins and rollback path. The 40,000-byte CSR and 4,000-line targets have been retired. The performance gates and decision review still apply. |
 

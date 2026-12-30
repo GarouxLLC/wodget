@@ -1,11 +1,4 @@
 
-  function brokerRetireActor(actorIdx) {
-    if (brokerDisposed || !brokerEx || typeof brokerEx.broker_retire_actor !== 'function') {
-      return 0;
-    }
-    return brokerEx.broker_retire_actor(actorIdx >>> 0);
-  }
-
   function isolateActorFault(actorIdx, code, message) {
     recordError(code, message);
     const slot = actorSlots[actorIdx];
@@ -18,3 +11,8 @@
     slot.nodeListeners.clear();
     clearFrameState(slot);
     try { brokerRetireActor(actorIdx); } catch {}
+    for (const hv of slot.hostViews.values()) { try { hv.inst.dispose(); } catch {} }
+    slot.hostViews.clear();
+    try { cancelDragForActor(actorIdx); } catch {}
+    clearActorEffects(actorIdx);
+  }

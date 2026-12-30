@@ -363,6 +363,9 @@ admission, including denying `print_page`):
   immediate interpreter. They retain event and grant writers and the
   local observation reader for tags and the actor entry slot. Network
   and immediate profiles keep the full codec.
+  The actor and broker validators and actor fault handlers are complete
+  browser functions selected per profile. Staged broker names are the
+  only data substitution within these checks.
   The staged loader takes its common and isolated broker functions from
   the Rust packaging tables. The staged loader checks each required
   relay export once per validation and always checks the isolated actor

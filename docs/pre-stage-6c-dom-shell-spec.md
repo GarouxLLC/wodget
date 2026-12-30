@@ -728,7 +728,12 @@ The [shell source guide](../src/backends/wasm/dom_shell/ASSETS.md)
 maps compile-time fragments, templates, generated protocol fields and
 cached modules to their Rust selectors. Count browser code after assembly.
 
-`src/backends/wasm/dom_shell.rs::emit_isolated_for_unminified` still assembles partial functions, including branches inside attribute application and teardown. Someone reading an individual fragment cannot see the whole control flow. Split the emitter along actual host responsibilities while migrating each path.
+The immediate interpreter still assembles individual branches inside
+attribute application. The staged path uses complete validation,
+actor retirement and DOM apply functions. Keep the browser operations
+and their failure paths visible together in the source asset. Parse
+each validator and retirement file independently as well as the full
+assembled module.
 
 | Proposed Rust emitter module | Complete browser functions it emits |
 |---|---|

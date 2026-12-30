@@ -1341,6 +1341,35 @@ mod tests {
     }
 
     #[test]
+    fn validation_and_retirement_assets_parse_independently() {
+        macro_rules! core_assets {
+            ($($name:literal),+ $(,)?) => {
+                [$(($name, include_str!(concat!("dom_shell/assets/core/", $name, ".mjs")))),+]
+            };
+        }
+        for (name, js) in core_assets!(
+            "module_validation",
+            "immediate_exports",
+            "staged_exports",
+            "module_validation_end",
+            "immediate_isolation_check",
+            "staged_isolation_check",
+            "validation_finish",
+            "broker_retire",
+            "mount_retire",
+            "immediate_fault_reset",
+            "retire_views",
+        ) {
+            let allocator = oxc_allocator::Allocator::default();
+            let parsed =
+                oxc_parser::Parser::new(&allocator, js, oxc_span::SourceType::mjs()).parse();
+            assert!(parsed.errors.is_empty(), "{name}: {:?}", parsed.errors);
+            assert!(!parsed.program.body.is_empty(), "{name}");
+        }
+        assert!(!core::staged_validation().contains("__BROKER_FUNCTIONS__"));
+    }
+
+    #[test]
     fn emitted_dom_shell_parses_cleanly_as_es_module_across_feature_combinations() {
         let cases = [
             DomShellFeatures::default(),

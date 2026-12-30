@@ -109,6 +109,21 @@ through the [wire writer](../../../../crates/fetch-broker-wasm/src/host_wire.rs)
 [stats snapshot](assets/lifecycle/staged_stats.mjs). The browser reports
 its live node handles. The broker calculates the counter deltas.
 
+## Validation and fault handling
+
+Read the [staged broker validator](assets/core/staged_exports.mjs)
+and [actor validator](assets/core/staged_isolation_check.mjs) as full
+functions. The one identifier `__BROKER_FUNCTIONS__` is replaced with
+the Rust packaging table serialized as JSON. The [ABI helpers](assets/core/module_validation_end.mjs)
+are shared. The immediate profile carries its own complete validators
+until promotion so the pinned reference source remains stable.
+
+Follow [an isolated fault](assets/core/mount_retire.mjs) through the
+[broker retirement call](assets/core/broker_retire.mjs) and local
+resource cleanup. The [immediate profile](assets/core/immediate_fault_reset.mjs)
+also resets the old DOM interpreter. An independent parser test covers
+each of these source files before assembly.
+
 ## Editing
 
 Some files are fragments of a function or document. Read them at the

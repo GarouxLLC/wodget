@@ -1,8 +1,3 @@
-    for (const hv of slot.hostViews.values()) { try { hv.inst.dispose(); } catch {} }
-    slot.hostViews.clear();
-    try { cancelDragForActor(actorIdx); } catch {}
-    clearActorEffects(actorIdx);
-  }
 
   function getAllListeners() {
     return (el, ev) => {
