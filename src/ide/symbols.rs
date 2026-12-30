@@ -152,6 +152,16 @@ pub(crate) struct LocalScopeEntry {
     pub scope_group: String,
 }
 
+/// Bare lexical value identifier read (`ExprKind::Name`) resolved via `resolve_value_name`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LexicalValueRead {
+    pub file: String,
+    pub start_byte: usize,
+    pub end_byte: usize,
+    pub name: String,
+    pub target: Option<SymbolId>,
+}
+
 /// Actor metadata stored in [`WorkspaceIndex`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActorInfo {
@@ -237,6 +247,7 @@ pub struct WorkspaceIndex {
     pub(crate) module_exports: BTreeMap<String, BTreeMap<String, SymbolId>>,
     pub(crate) alias_targets: BTreeMap<SymbolId, SymbolId>,
     pub(crate) local_scopes: Vec<LocalScopeEntry>,
+    pub(crate) lexical_value_reads: Vec<LexicalValueRead>,
 }
 
 /// Query selector for [`inspect_symbol`] and [`find_references`].
@@ -2948,10 +2959,15 @@ fn index_function_references(
     ctx.scope_group = func.name.clone();
     ctx.push_frame();
 
-    let scope_range = func
+    let fallback_range = func
         .span
         .range
         .map_or((0, file.source.text().len()), |r| (r.start, r.end));
+    let scope_range = func
+        .body
+        .span
+        .range
+        .map_or(fallback_range, |r| (r.start, r.end));
     for param in &func.parameters {
         let pspan = decl_ident_span(&file.source, &file.tokens, param.span, &[], &param.name);
         record_type_refs_after_symbol(&ctx, &param.ty, param.span, ':', None, index);
@@ -3128,10 +3144,11 @@ fn index_action_references(
     let prev_group = std::mem::replace(&mut ctx.scope_group, format!("{owner}.{}", act.name));
     ctx.push_frame();
 
-    let scope_range = act
+    let act_range = act
         .span
         .range
         .map_or((0, ctx.file.source.text().len()), |r| (r.start, r.end));
+    let scope_range = find_action_body_range(&ctx.file.tokens, act.span, act_range);
     for param in &act.parameters {
         let pspan = decl_ident_span(
             &ctx.file.source,
@@ -3481,9 +3498,11 @@ fn walk_stmt_refs(
                 .map(|t| token_to_ide_span(&ctx.file.source, t));
             ctx.push_frame();
             if let Some(bspan) = bind_span {
-                let srange = span
+                let stmt_end = span.range.map_or(block_end, |r| r.end);
+                let srange = value
+                    .span
                     .range
-                    .map_or((bspan.start_byte, block_end), |r| (r.start, r.end));
+                    .map_or((bspan.end_byte, stmt_end), |r| (r.start, r.end));
                 ctx.define_local(index, binding, "local", bspan, srange, None, target_ty);
             }
             walk_expr_refs(ctx, value, index);
@@ -3602,13 +3621,14 @@ fn walk_stmt_refs(
                     }
                 });
                 let bspan = token_to_ide_span(&ctx.file.source, bt);
-                let stmt_start = span.range.map_or(bspan.start_byte, |r| r.start);
+                let stmt_end = span.range.map_or(bspan.end_byte, |r| r.end);
+                let lifetime_start = stmt_end.min(block_end);
                 ctx.define_local(
                     index,
                     bind_name,
                     "local",
                     bspan,
-                    (stmt_start, block_end),
+                    (lifetime_start, block_end),
                     op_out_ast.as_ref(),
                     resolved_ty,
                 );
@@ -3656,9 +3676,11 @@ fn walk_stmt_refs(
                 .map(|t| token_to_ide_span(&ctx.file.source, t));
             ctx.push_frame();
             if let Some(bspan) = bind_span {
-                let srange = span
+                let stmt_end = span.range.map_or(block_end, |r| r.end);
+                let srange = value
+                    .span
                     .range
-                    .map_or((bspan.start_byte, block_end), |r| (r.start, r.end));
+                    .map_or((bspan.end_byte, stmt_end), |r| (r.start, r.end));
                 ctx.define_local(index, binding, "local", bspan, srange, None, bind_ty);
             }
             walk_expr_refs(ctx, value, index);
@@ -3672,7 +3694,13 @@ fn walk_stmt_refs(
         } => {
             walk_expr_refs(ctx, condition, index);
             let end = span.range.map_or(block_end, |r| r.end);
-            walk_stmt_block(ctx, yes, end, index);
+            let yes_end = find_if_yes_block_end(&ctx.file.tokens, condition.span, end)
+                .unwrap_or_else(|| {
+                    yes.last()
+                        .and_then(|s| s.span().range.map(|r| r.end))
+                        .unwrap_or(end)
+                });
+            walk_stmt_block(ctx, yes, yes_end, index);
             walk_stmt_block(ctx, no, end, index);
         }
         Statement::Match { value, arms, .. } => {
@@ -3725,7 +3753,16 @@ fn walk_stmt_refs(
                         .filter(|t| matches!(&t.kind, TokKind::Ident(w) if w == binding))
                 {
                     let bspan = token_to_ide_span(&ctx.file.source, btok);
-                    ctx.define_local(index, binding, "local", bspan, arm_range, None, payload_ty);
+                    let binding_range = (bspan.end_byte.min(arm_range.1), arm_range.1);
+                    ctx.define_local(
+                        index,
+                        binding,
+                        "local",
+                        bspan,
+                        binding_range,
+                        None,
+                        payload_ty,
+                    );
                 }
                 walk_stmt_block(ctx, &arm.body, arm_range.1, index);
                 ctx.pop_frame();
@@ -3753,7 +3790,20 @@ fn walk_stmt_refs(
             let loop_range = span.range.map_or((0, block_end), |r| (r.start, r.end));
             ctx.push_frame();
             if let Some(bspan) = bind_span {
-                ctx.define_local(index, binding, "local", bspan, loop_range, None, elem_ty);
+                let body_start = items
+                    .span
+                    .range
+                    .map_or(bspan.end_byte, |r| r.end)
+                    .min(loop_range.1);
+                ctx.define_local(
+                    index,
+                    binding,
+                    "local",
+                    bspan,
+                    (body_start, loop_range.1),
+                    None,
+                    elem_ty,
+                );
             }
             walk_stmt_block(ctx, body, loop_range.1, index);
             ctx.pop_frame();
@@ -3833,7 +3883,11 @@ fn walk_stmt_refs(
                     })
                 })
                 .unwrap_or((None, None));
-            let srange = span.range.map_or((0, block_end), |r| (r.start, r.end));
+            let stmt_range = span.range.map_or((0, block_end), |r| (r.start, r.end));
+            let srange = predicate
+                .span
+                .range
+                .map_or(stmt_range, |r| (r.start, r.end));
             ctx.push_frame();
             if let Some(wpos) = toks
                 .iter()
@@ -4007,6 +4061,13 @@ fn walk_expr_refs(
                     |t| token_to_ide_span(&ctx.file.source, t),
                 );
             let (target, via_alias, owner, rty) = ctx.resolve_value_name(index, name);
+            index.lexical_value_reads.push(LexicalValueRead {
+                file: ctx.file.path.clone(),
+                start_byte: span.start_byte,
+                end_byte: span.end_byte,
+                name: name.clone(),
+                target: target.clone(),
+            });
             index.references.push(SymbolReference {
                 symbol: name.clone(),
                 kind: ReferenceKind::Read,
@@ -4306,6 +4367,7 @@ fn walk_expr_refs(
                 }
                 ctx.push_frame();
                 let arm_range = arm.span.range.map_or((0, 0), |r| (r.start, r.end));
+                let body_range = arm.body.span.range.map_or(arm_range, |r| (r.start, r.end));
                 if let Some(binding) = &arm.binding
                     && let Some(btok) = arm_toks
                         .get(2)
@@ -4316,7 +4378,7 @@ fn walk_expr_refs(
                         binding,
                         "local",
                         token_to_ide_span(&ctx.file.source, btok),
-                        arm_range,
+                        body_range,
                         None,
                         payload_ty,
                     );
@@ -4344,12 +4406,26 @@ fn walk_expr_refs(
                 &ctx.file.source,
                 &ctx.file.tokens,
                 expr.span,
+                items.span.range.map(|r| r.end),
+                body.span.range.map(|r| r.start),
                 binding,
             );
             let erange = expr.span.range.map_or((0, 0), |r| (r.start, r.end));
             ctx.push_frame();
             if let Some(s) = bspan {
-                ctx.define_local(index, binding, "local", s, erange, None, elem_ty.clone());
+                let body_range = body
+                    .span
+                    .range
+                    .map_or((s.end_byte.min(erange.1), erange.1), |r| (r.start, r.end));
+                ctx.define_local(
+                    index,
+                    binding,
+                    "local",
+                    s,
+                    body_range,
+                    None,
+                    elem_ty.clone(),
+                );
             }
             let body_ty = walk_expr_refs(ctx, body, index);
             ctx.pop_frame();
@@ -4384,20 +4460,24 @@ fn walk_expr_refs(
             } else {
                 (first_elem, second_elem)
             };
+            let after_byte = other.as_deref().unwrap_or(items).span.range.map(|r| r.end);
             let (s1, s2) = find_lambda_pair_binding_spans(
                 &ctx.file.source,
                 &ctx.file.tokens,
                 expr.span,
+                after_byte,
+                body.span.range.map(|r| r.start),
                 first,
                 second,
             );
             let erange = expr.span.range.map_or((0, 0), |r| (r.start, r.end));
+            let body_range = body.span.range.map_or(erange, |r| (r.start, r.end));
             ctx.push_frame();
             if let Some(s) = s1 {
-                ctx.define_local(index, first, "local", s, erange, None, t1);
+                ctx.define_local(index, first, "local", s, body_range, None, t1);
             }
             if let Some(s) = s2 {
-                ctx.define_local(index, second, "local", s, erange, None, t2);
+                ctx.define_local(index, second, "local", s, body_range, None, t2);
             }
             let body_ty = walk_expr_refs(ctx, body, index);
             ctx.pop_frame();
@@ -4420,10 +4500,13 @@ fn walk_expr_refs(
                 &ctx.file.source,
                 &ctx.file.tokens,
                 expr.span,
+                initial.span.range.map(|r| r.end),
+                body.span.range.map(|r| r.start),
                 accumulator,
                 binding,
             );
             let erange = expr.span.range.map_or((0, 0), |r| (r.start, r.end));
+            let body_range = body.span.range.map_or(erange, |r| (r.start, r.end));
             ctx.push_frame();
             if let Some(s) = s1 {
                 ctx.define_local(
@@ -4431,13 +4514,13 @@ fn walk_expr_refs(
                     accumulator,
                     "local",
                     s,
-                    erange,
+                    body_range,
                     None,
                     init_ty.clone(),
                 );
             }
             if let Some(s) = s2 {
-                ctx.define_local(index, binding, "local", s, erange, None, elem_ty);
+                ctx.define_local(index, binding, "local", s, body_range, None, elem_ty);
             }
             let body_ty = walk_expr_refs(ctx, body, index);
             ctx.pop_frame();
@@ -4551,19 +4634,84 @@ fn find_token_after_double_colon<'a>(toks: &'a [Token], name: &str) -> Option<&'
     None
 }
 
+fn find_action_body_range(
+    file_tokens: &[Token],
+    act_span: Span,
+    fallback: (usize, usize),
+) -> (usize, usize) {
+    let Some(range) = act_span.range else {
+        return fallback;
+    };
+    let mut paren_depth = 0usize;
+    for tok in file_tokens {
+        if tok.start < range.start {
+            continue;
+        }
+        if tok.start >= range.end {
+            break;
+        }
+        match tok.kind {
+            TokKind::Symbol('(') => paren_depth += 1,
+            TokKind::Symbol(')') => paren_depth = paren_depth.saturating_sub(1),
+            TokKind::Symbol('{') if paren_depth == 0 => {
+                return (tok.start, range.end);
+            }
+            _ => {}
+        }
+    }
+    fallback
+}
+
+fn find_if_yes_block_end(file_tokens: &[Token], cond_span: Span, stmt_end: usize) -> Option<usize> {
+    let cond_end = cond_span.range?.end;
+    let mut depth = 0usize;
+    let mut started = false;
+    for tok in file_tokens {
+        if tok.start < cond_end {
+            continue;
+        }
+        if tok.start >= stmt_end {
+            break;
+        }
+        match tok.kind {
+            TokKind::Symbol('{') => {
+                depth += 1;
+                started = true;
+            }
+            TokKind::Symbol('}') if started => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(tok.end);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 fn find_lambda_single_binding_span(
     sf: &SourceFile,
     file_tokens: &[Token],
     span: Span,
+    after_byte: Option<usize>,
+    before_byte: Option<usize>,
     binding: &str,
 ) -> Option<IdeSpan> {
     let toks = tokens_for_ast_span(sf, file_tokens, span);
     for i in 1..toks.len().saturating_sub(1) {
+        let bind_tok = &toks[i - 1];
+        if after_byte.is_some_and(|a| bind_tok.start < a) {
+            continue;
+        }
+        if before_byte.is_some_and(|b| toks[i + 1].end > b) {
+            break;
+        }
         if toks[i].kind == TokKind::Symbol('=')
             && toks[i + 1].kind == TokKind::Symbol('>')
-            && matches!(&toks[i - 1].kind, TokKind::Ident(w) if w == binding)
+            && matches!(&bind_tok.kind, TokKind::Ident(w) if w == binding)
         {
-            return Some(token_to_ide_span(sf, &toks[i - 1]));
+            return Some(token_to_ide_span(sf, bind_tok));
         }
     }
     None
@@ -4573,11 +4721,19 @@ fn find_lambda_pair_binding_spans(
     sf: &SourceFile,
     file_tokens: &[Token],
     span: Span,
+    after_byte: Option<usize>,
+    before_byte: Option<usize>,
     first: &str,
     second: &str,
 ) -> (Option<IdeSpan>, Option<IdeSpan>) {
     let toks = tokens_for_ast_span(sf, file_tokens, span);
     for i in 5..toks.len().saturating_sub(1) {
+        if after_byte.is_some_and(|a| toks[i - 5].start < a) {
+            continue;
+        }
+        if before_byte.is_some_and(|b| toks[i + 1].end > b) {
+            break;
+        }
         if toks[i].kind == TokKind::Symbol('=')
             && toks[i + 1].kind == TokKind::Symbol('>')
             && toks[i - 1].kind == TokKind::Symbol(')')
@@ -4621,11 +4777,12 @@ fn walk_nodes_refs(ctx: &mut ScopeCtx<'_>, nodes: &[Node], index: &mut Workspace
                     Some(ResolvedType::List(inner)) => Some(*inner),
                     _ => None,
                 };
-                let nspan = extract_each_binding_span(&ctx.file.source, *span, name);
+                let nspan = extract_each_binding_span(&ctx.file.source, *span, items.span, name);
                 let erange = span.range.map_or((0, 0), |r| (r.start, r.end));
                 ctx.push_frame();
                 if let Some(s) = nspan {
-                    ctx.define_local(index, name, "local", s, erange, None, elem_ty);
+                    let body_range = (s.end_byte.min(erange.1), erange.1);
+                    ctx.define_local(index, name, "local", s, body_range, None, elem_ty);
                 }
                 walk_expr_refs(ctx, key, index);
                 walk_nodes_refs(ctx, children, index);
@@ -4803,12 +4960,26 @@ fn walk_nodes_refs(ctx: &mut ScopeCtx<'_>, nodes: &[Node], index: &mut Workspace
     }
 }
 
-fn extract_each_binding_span(sf: &SourceFile, span: Span, name: &str) -> Option<IdeSpan> {
+fn extract_each_binding_span(
+    sf: &SourceFile,
+    span: Span,
+    items_span: Span,
+    name: &str,
+) -> Option<IdeSpan> {
     let range = span.range?;
     let slice = sf.text().get(range.start..range.end)?;
     let close = slice.find('}')?;
-    let header_start = range.start + "{#each ".len();
+    let default_start = if slice.starts_with("{#outlet ") {
+        range.start + "{#outlet ".len()
+    } else {
+        range.start + "{#each ".len()
+    };
     let header_end = range.start + close;
+    let header_start = items_span
+        .range
+        .map(|r| r.end)
+        .filter(|&end| end >= default_start && end <= header_end)
+        .unwrap_or(default_start);
     let toks = lex_range_tokens(sf, header_start, header_end);
     for i in 0..toks.len().saturating_sub(1) {
         if matches!(&toks[i].kind, TokKind::Ident(w) if w == "as")

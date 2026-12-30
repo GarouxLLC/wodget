@@ -5,8 +5,8 @@ use crate::ide::{
     diagnostics::diagnose,
     snapshot::WorkspaceSnapshot,
     symbols::{
-        SymbolDecl, SymbolId, SymbolQuery, WorkspaceIndex, build_workspace_index,
-        resolve_symbol_decl_strict, unwrap_alias_decl,
+        LocalScopeEntry, ReferenceKind, SymbolDecl, SymbolId, SymbolQuery, WorkspaceIndex,
+        build_workspace_index, resolve_symbol_decl_strict, unwrap_alias_decl,
     },
     types::{
         IdeError, IdeSpan, TextEdit, WorkspaceEdit, is_keyword, is_valid_identifier, unified_diff,
@@ -148,6 +148,18 @@ pub fn rename_symbol(
     let workspace_edit = WorkspaceEdit { edits };
     let updated_files = workspace_edit.apply_to_files(&effective)?;
 
+    // Speculatively re-index the edited workspace BEFORE mutating `snapshot` or
+    // returning any `WorkspaceEdit` to guarantee bidirectional capture freedom:
+    // neither any untouched reference nor any renamed reference may change its
+    // resolved declaration identity.
+    let mut preview = snapshot.clone();
+    for (path, new_text) in &updated_files {
+        preview.set_overlay(path, new_text.clone())?;
+    }
+    let mut verify_cache = AnalysisCache::new();
+    let new_index = build_workspace_index(&preview, &mut verify_cache);
+    verify_rename_binding_preservation(&index, &new_index, &workspace_edit, &old_name, new_name)?;
+
     let mut diffs = BTreeMap::new();
     for (path, new_text) in &updated_files {
         if let Some(old_text) = effective.get(path) {
@@ -183,10 +195,6 @@ pub fn rename_symbol(
     }
 
     let post_diag = if dry_run {
-        let mut preview = snapshot.clone();
-        for (path, new_text) in &updated_files {
-            preview.set_overlay(path, new_text.clone())?;
-        }
         diagnose(&preview, cache, true)
     } else {
         for (path, new_text) in &updated_files {
@@ -541,7 +549,7 @@ fn check_rename_collisions(
         }
     }
 
-    // 3. Scoped local / parameter binding collisions.
+    // 3. Scoped local / parameter binding collisions and bidirectional capture checks.
     if matches!(decl.kind.as_str(), "param" | "local") {
         let my_scope = index.local_scopes.iter().find(|s| s.decl_id == decl.id);
         if let Some(scope) = my_scope {
@@ -563,8 +571,13 @@ fn check_rename_collisions(
                     format!("a local binding named `{new_name}` already exists in this scope"),
                 ));
             }
+            // Direction 2: renaming this local/param/lambda/loop/match binding to `new_name`
+            // must not capture any untouched outer read of `new_name` inside its lexical lifetime.
+            check_capture_of_outer_reads(index, decl, scope, new_name)?;
         }
-        check_capture_by_inner_local(index, &decl.id, new_name, &plan.sites)?;
+        // Direction 1: renaming this outer local/param to `new_name` must not cause its
+        // references to be captured by an inner local binding already named `new_name`.
+        check_capture_by_inner_local(index, &decl.id, my_scope, new_name, &plan.sites)?;
         return Ok(());
     }
 
@@ -603,8 +616,14 @@ fn check_rename_collisions(
                     ),
                 ));
             }
-            check_capture_by_inner_local(index, &decl.id, new_name, &plan.sites)?;
+            check_capture_by_inner_local(index, &decl.id, None, new_name, &plan.sites)?;
+        } else if decl.kind == "prop" {
+            check_capture_by_inner_local(index, &decl.id, None, new_name, &plan.sites)?;
         }
+    } else {
+        // Top-level value bindings (e.g., stores, assets, import aliases) can also be
+        // captured by inner local scopes when renamed.
+        check_capture_by_inner_local(index, &decl.id, None, new_name, &plan.sites)?;
     }
 
     Ok(())
@@ -625,31 +644,36 @@ fn ranges_overlap(a_start: usize, a_end: usize, b_start: usize, b_end: usize) ->
 fn check_capture_by_inner_local(
     index: &WorkspaceIndex,
     decl_id: &SymbolId,
+    decl_scope: Option<&LocalScopeEntry>,
     new_name: &str,
     sites: &[(String, IdeSpan)],
 ) -> Result<(), IdeError> {
     for (file, span) in sites {
-        // Check whether any Read/Call reference site would be captured by a shadowing local named `new_name`.
-        let is_read_ref = index.references.iter().any(|r| {
+        // Check whether any lexical value read site would be captured by an inner local named `new_name`.
+        let is_lexical_read = index.lexical_value_reads.iter().any(|r| {
             r.file == *file
-                && r.span.start_byte == span.start_byte
-                && r.span.end_byte == span.end_byte
+                && r.start_byte == span.start_byte
+                && r.end_byte == span.end_byte
                 && r.target.as_ref() == Some(decl_id)
-                && matches!(
-                    r.kind,
-                    crate::ide::symbols::ReferenceKind::Read
-                        | crate::ide::symbols::ReferenceKind::Call
-                )
         });
-        if !is_read_ref {
+        if !is_lexical_read {
             continue;
         }
         let captured = index.local_scopes.iter().any(|scope| {
-            scope.file == *file
-                && scope.decl_id != *decl_id
-                && scope.name == new_name
-                && scope.scope_start <= span.start_byte
-                && span.end_byte <= scope.scope_end
+            if scope.file != *file
+                || scope.decl_id == *decl_id
+                || scope.name != new_name
+                || span.start_byte < scope.scope_start
+                || span.end_byte > scope.scope_end
+            {
+                return false;
+            }
+            if let Some(outer) = decl_scope {
+                // Only an inner scope (not strictly enclosing `outer`) can capture `outer`'s reads.
+                outer.scope_start <= scope.scope_start && scope.scope_end <= outer.scope_end
+            } else {
+                true
+            }
         });
         if captured {
             return Err(IdeError::new(
@@ -660,6 +684,121 @@ fn check_capture_by_inner_local(
             ));
         }
     }
+    Ok(())
+}
+
+fn check_capture_of_outer_reads(
+    index: &WorkspaceIndex,
+    decl: &SymbolDecl,
+    scope: &LocalScopeEntry,
+    new_name: &str,
+) -> Result<(), IdeError> {
+    for read in &index.lexical_value_reads {
+        if read.file != scope.file
+            || read.name != new_name
+            || read.start_byte < scope.scope_start
+            || read.end_byte > scope.scope_end
+            || read.target.as_ref() == Some(&scope.decl_id)
+        {
+            continue;
+        }
+        // If an even-more-inner local binding strictly inside `scope` already binds
+        // `new_name` and encloses `read`, `read` stays bound to that inner local.
+        let shadowed_by_inner = index.local_scopes.iter().any(|inner| {
+            inner.file == scope.file
+                && inner.decl_id != scope.decl_id
+                && inner.name == new_name
+                && scope.scope_start <= inner.scope_start
+                && inner.scope_end <= scope.scope_end
+                && (inner.scope_start > scope.scope_start || inner.scope_end < scope.scope_end)
+                && inner.scope_start <= read.start_byte
+                && read.end_byte <= inner.scope_end
+        });
+        if !shadowed_by_inner {
+            return Err(IdeError::new(
+                "RENAME_COLLISION",
+                format!(
+                    "renaming `{}` to `{new_name}` would capture an existing read of `{new_name}` in `{}`",
+                    decl.name, scope.file
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn verify_rename_binding_preservation(
+    old_index: &WorkspaceIndex,
+    new_index: &WorkspaceIndex,
+    workspace_edit: &WorkspaceEdit,
+    old_name: &str,
+    new_name: &str,
+) -> Result<(), IdeError> {
+    let mut edits_by_file: BTreeMap<&str, Vec<(usize, usize)>> = BTreeMap::new();
+    for edit in &workspace_edit.edits {
+        edits_by_file
+            .entry(edit.file.as_str())
+            .or_default()
+            .push((edit.span.start_byte, edit.span.end_byte));
+    }
+
+    let delta = new_name.len() as isize - old_name.len() as isize;
+    let project_span = |file: &str, start: usize, end: usize| -> (usize, usize) {
+        let Some(file_edits) = edits_by_file.get(file) else {
+            return (start, end);
+        };
+        let before = file_edits.partition_point(|&(_, e)| e <= start);
+        let shift = before as isize * delta;
+        let new_start = (start as isize + shift) as usize;
+        if file_edits
+            .get(before)
+            .is_some_and(|&(es, ee)| es == start && ee == end)
+        {
+            (new_start, new_start + new_name.len())
+        } else {
+            (new_start, (end as isize + shift) as usize)
+        }
+    };
+
+    type DeclKey = (String, String, usize, usize);
+    let decl_key = |id: &SymbolId| -> DeclKey {
+        (id.file.clone(), id.kind.clone(), id.start_byte, id.end_byte)
+    };
+    let project_decl_key = |id: &SymbolId| -> DeclKey {
+        let (ns, ne) = project_span(&id.file, id.start_byte, id.end_byte);
+        (id.file.clone(), id.kind.clone(), ns, ne)
+    };
+
+    type RefKey = (String, usize, usize, ReferenceKind);
+    let mut new_ref_targets: BTreeMap<RefKey, BTreeSet<Option<DeclKey>>> = BTreeMap::new();
+    for r in &new_index.references {
+        new_ref_targets
+            .entry((r.file.clone(), r.span.start_byte, r.span.end_byte, r.kind))
+            .or_default()
+            .insert(r.target.as_ref().map(decl_key));
+    }
+
+    let mut expected_ref_targets: BTreeMap<RefKey, BTreeSet<Option<DeclKey>>> = BTreeMap::new();
+    for r in &old_index.references {
+        let (ns, ne) = project_span(&r.file, r.span.start_byte, r.span.end_byte);
+        expected_ref_targets
+            .entry((r.file.clone(), ns, ne, r.kind))
+            .or_default()
+            .insert(r.target.as_ref().map(project_decl_key));
+    }
+
+    for (ref_key, expected_targets) in &expected_ref_targets {
+        if new_ref_targets.get(ref_key) != Some(expected_targets) {
+            return Err(IdeError::new(
+                "RENAME_COLLISION",
+                format!(
+                    "renaming `{old_name}` to `{new_name}` would change reference resolution in `{}`",
+                    ref_key.0
+                ),
+            ));
+        }
+    }
+
     Ok(())
 }
 
@@ -953,10 +1092,10 @@ mod tests {
     state title: text = "a";
     state item_a: RecordA = { title: "x", existing: "e" };
     state item_b: RecordB = { title: "y" };
-    action run(title: text) {
+    action run(input: text) {
       set item_a = RecordA { title: item_a.title, existing: item_a.existing };
       set item_b = RecordB { title: item_b.title };
-      set title = title;
+      set title = input;
       invoke write_a(store_a.title);
     }
     view {
@@ -968,10 +1107,29 @@ mod tests {
       </section>
     }
   }
+  actor actor_b {
+    state out: text = "";
+    action echo(title: text) {
+      set out = title;
+    }
+    view {
+      <p>{out}</p>
+    }
+  }
 }
 "#;
+        let multi_policy = r#"{
+  "schema_version": 3,
+  "data": { "store_a": { "fields": { "title": "text" } } },
+  "capabilities": { "write_a": { "store": "store_a", "field": "title" } },
+  "actors": {
+    "actor_a": { "reads": ["store_a"], "uses": ["write_a"] },
+    "actor_b": { "reads": [], "uses": [] }
+  }
+}"#;
         let mut snap = WorkspaceSnapshot::new();
         snap.set_file("app.wodget", multi_src).unwrap();
+        snap.set_policy(Some("policy.json"), multi_policy).unwrap();
         snap.set_entry("app.wodget").unwrap();
 
         // Ambiguous short name `title` rejected before edits.
@@ -1003,7 +1161,7 @@ mod tests {
         assert_eq!(snap.effective_file("app.wodget"), Some(multi_src));
 
         // Qualified rename of `RecordA.title` -> `heading` updates ONLY RecordA.title (including state initializer!),
-        // leaving RecordB.title, store_a.title, actor_a.title, and action param `title` untouched!
+        // leaving RecordB.title, store_a.title, actor_a.title, and actor_b's action param `title` untouched!
         let ok = rename_symbol(
             &mut snap,
             &mut cache,
@@ -1027,7 +1185,7 @@ mod tests {
         assert!(updated.contains("data store_a {\n    title: text = \"sa\";"));
         assert!(updated.contains("capability write_a writes store_a.title;"));
         assert!(updated.contains("state title: text = \"a\";"));
-        assert!(updated.contains("action run(title: text)"));
+        assert!(updated.contains("action echo(title: text)"));
         assert!(updated.contains("<p>{item_b.title}</p>"));
         assert!(updated.contains("<p>{store_a.title}</p>"));
         assert!(updated.contains("<p>{title}</p>"));
@@ -1052,8 +1210,30 @@ mod tests {
         assert!(updated_store.contains("<p>{title}</p>"));
 
         // Qualified rename of `actor_a.title` -> `actor_label` does NOT touch shadowed action param `title`!
+        let shadow_src = r#"app "ShadowActor" {
+  layout workspace;
+  actor actor_a {
+    state title: text = "a";
+    action run(title: text) {
+      set title = title;
+    }
+    view {
+      <p>{title}</p>
+    }
+  }
+}
+"#;
+        let mut shadow_snap = WorkspaceSnapshot::new();
+        shadow_snap.set_file("app.wodget", shadow_src).unwrap();
+        shadow_snap
+            .set_policy(
+                Some("policy.json"),
+                r#"{"schema_version":3,"data":{},"capabilities":{},"actors":{"actor_a":{"reads":[],"uses":[]}}}"#,
+            )
+            .unwrap();
+        shadow_snap.set_entry("app.wodget").unwrap();
         let ok_actor = rename_symbol(
-            &mut snap,
+            &mut shadow_snap,
             &mut cache,
             &SymbolQuery::Name {
                 symbol: "actor_a.title".into(),
@@ -1062,6 +1242,7 @@ mod tests {
             true,
         )
         .expect("qualified actor_a.title rename");
+        assert_eq!(ok_actor.post_rename_error_count, 0);
         let updated_actor = &ok_actor.updated_files["app.wodget"];
         assert!(updated_actor.contains("state actor_label: text = \"a\";"));
         assert!(updated_actor.contains("action run(title: text)"));
@@ -1364,5 +1545,519 @@ mod tests {
         );
         assert!(res.updated_files["app.wodget"].contains("Entry { label: current.label }"));
         assert!(res.updated_files["app.wodget"].contains("<p>{current.label}</p>"));
+    }
+
+    #[test]
+    fn rejects_param_rename_capturing_outer_state_read_without_mutating_snapshot() {
+        use crate::ide::symbols::goto_definition;
+
+        let src = r#"app "CaptureReverse" {
+  layout workspace;
+  actor demo {
+    state count: number = 0;
+    action add(step: number) {
+      set count = count + step;
+    }
+    view {
+      <p>{count}</p>
+    }
+  }
+}
+"#;
+        let mut snap = WorkspaceSnapshot::new();
+        snap.set_file("app.wodget", src).unwrap();
+        snap.set_policy(
+            Some("policy.json"),
+            r#"{"schema_version":3,"data":{},"capabilities":{},"actors":{"demo":{"reads":[],"uses":[]}}}"#,
+        )
+        .unwrap();
+        snap.set_entry("app.wodget").unwrap();
+        let mut cache = AnalysisCache::new();
+
+        let (step_l, step_c) = line_col_of(src, "add(step:");
+        let step_query = SymbolQuery::Position {
+            file: "app.wodget".into(),
+            line: step_l,
+            column: step_c + "add(".len(),
+        };
+        let (rhs_l, rhs_c) = line_col_of(src, "= count + step;");
+        let rhs_count_col = rhs_c + "= ".len();
+        let rhs_step_col = rhs_c + "= count + ".len();
+
+        let before_count_def =
+            goto_definition(&snap, &mut cache, "app.wodget", rhs_l, rhs_count_col);
+        let before_step_def = goto_definition(&snap, &mut cache, "app.wodget", rhs_l, rhs_step_col);
+        assert_eq!(before_count_def.len(), 1);
+        assert_eq!(before_step_def.len(), 1);
+        assert_ne!(before_count_def[0].span, before_step_def[0].span);
+
+        // Direction 2 (param -> state): dry_run = true MUST reject with RENAME_COLLISION.
+        let err_dry = rename_symbol(&mut snap, &mut cache, &step_query, "count", true).unwrap_err();
+        assert_eq!(err_dry.code, "RENAME_COLLISION");
+        assert_eq!(snap.effective_file("app.wodget"), Some(src));
+
+        // Direction 2 (param -> state): dry_run = false MUST reject with RENAME_COLLISION and leave snapshot untouched.
+        let err_apply =
+            rename_symbol(&mut snap, &mut cache, &step_query, "count", false).unwrap_err();
+        assert_eq!(err_apply.code, "RENAME_COLLISION");
+        assert_eq!(snap.effective_file("app.wodget"), Some(src));
+
+        // Subsequent goto_definition on both `count` and `step` remains unchanged.
+        assert_eq!(
+            goto_definition(&snap, &mut cache, "app.wodget", rhs_l, rhs_count_col),
+            before_count_def
+        );
+        assert_eq!(
+            goto_definition(&snap, &mut cache, "app.wodget", rhs_l, rhs_step_col),
+            before_step_def
+        );
+
+        // Direction 1 (state -> param): reverse rename `demo.count` -> `step` is STILL rejected.
+        let err_rev = rename_symbol(
+            &mut snap,
+            &mut cache,
+            &SymbolQuery::Name {
+                symbol: "demo.count".into(),
+            },
+            "step",
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err_rev.code, "RENAME_COLLISION");
+        assert_eq!(snap.effective_file("app.wodget"), Some(src));
+    }
+
+    #[test]
+    fn rejects_nested_let_lambda_loop_each_and_match_bindings_capturing_outer_reads() {
+        let src = r#"app "CaptureAllForms" {
+  layout workspace;
+  union MaybeNum {
+    None;
+    Some(number);
+  }
+  capability compute mutation(number) -> number;
+  actor demo {
+    uses compute;
+    state offset: number = 10;
+    state bonus: number = 5;
+    state prefix: text = "item:";
+    state nums: list<number> = [1, 2, 3];
+    state labels: list<text> = ["a", "b"];
+    derive maybe_val: MaybeNum = MaybeNum::None;
+    state total: number = 0;
+
+    derive mapped: list<number> = map(nums, n => n + offset);
+    derive filtered: list<number> = filter(nums, f => f > offset);
+    derive folded: number = fold(nums, 0, (acc, elem) => acc + elem + offset);
+
+    action run_let(base: number) {
+      let outer_val = await compute(base);
+      if (base > 0) {
+        let inner_val = await compute(outer_val);
+        set total = outer_val + inner_val + offset;
+      }
+    }
+
+    action run_for() {
+      for item in nums limit 10 {
+        set total = total + item + bonus;
+      }
+    }
+
+    action run_match() {
+      match(maybe_val) {
+        Some(v) => {
+          set total = v + bonus;
+        }
+        None => {
+          set total = bonus;
+        }
+      }
+    }
+
+    view {
+      <section>
+        {#each labels as entry key entry}
+          <p>{prefix + entry}</p>
+        {/each}
+      </section>
+    }
+  }
+}
+"#;
+        let mut snap = WorkspaceSnapshot::new();
+        snap.set_file("app.wodget", src).unwrap();
+        snap.set_entry("app.wodget").unwrap();
+        let mut cache = AnalysisCache::new();
+
+        // 1. Nested `let inner_val` -> `outer_val` (captures outer `let` read) AND -> `offset` (captures outer `state` read).
+        let (ll, lc) = line_col_of(src, "let inner_val =");
+        let inner_let_q = SymbolQuery::Position {
+            file: "app.wodget".into(),
+            line: ll,
+            column: lc + "let ".len(),
+        };
+        let err_let_outer =
+            rename_symbol(&mut snap, &mut cache, &inner_let_q, "outer_val", false).unwrap_err();
+        assert_eq!(err_let_outer.code, "RENAME_COLLISION");
+        let err_let_state =
+            rename_symbol(&mut snap, &mut cache, &inner_let_q, "offset", false).unwrap_err();
+        assert_eq!(err_let_state.code, "RENAME_COLLISION");
+
+        // 2. `map` lambda param `n` -> `offset` captures outer `state offset`.
+        let (ml, mc) = line_col_of(src, "n => n + offset");
+        let map_q = SymbolQuery::Position {
+            file: "app.wodget".into(),
+            line: ml,
+            column: mc,
+        };
+        let err_map = rename_symbol(&mut snap, &mut cache, &map_q, "offset", false).unwrap_err();
+        assert_eq!(err_map.code, "RENAME_COLLISION");
+
+        // 3. `filter` lambda param `f` -> `offset` captures outer `state offset`.
+        let (fl, fc) = line_col_of(src, "f => f > offset");
+        let filter_q = SymbolQuery::Position {
+            file: "app.wodget".into(),
+            line: fl,
+            column: fc,
+        };
+        let err_filter =
+            rename_symbol(&mut snap, &mut cache, &filter_q, "offset", false).unwrap_err();
+        assert_eq!(err_filter.code, "RENAME_COLLISION");
+
+        // 4. `fold` lambda params `acc` -> `offset` and `elem` -> `offset` capture outer `state offset`.
+        let (fdl, fdc) = line_col_of(src, "(acc, elem) =>");
+        let fold_acc_q = SymbolQuery::Position {
+            file: "app.wodget".into(),
+            line: fdl,
+            column: fdc + 1,
+        };
+        let fold_elem_q = SymbolQuery::Position {
+            file: "app.wodget".into(),
+            line: fdl,
+            column: fdc + "(acc, ".len(),
+        };
+        assert_eq!(
+            rename_symbol(&mut snap, &mut cache, &fold_acc_q, "offset", false)
+                .unwrap_err()
+                .code,
+            "RENAME_COLLISION"
+        );
+        assert_eq!(
+            rename_symbol(&mut snap, &mut cache, &fold_elem_q, "offset", false)
+                .unwrap_err()
+                .code,
+            "RENAME_COLLISION"
+        );
+
+        // 5. `for` loop binding `item` -> `bonus` (and -> `total`) captures outer state read.
+        let (for_l, for_c) = line_col_of(src, "for item in");
+        let for_q = SymbolQuery::Position {
+            file: "app.wodget".into(),
+            line: for_l,
+            column: for_c + "for ".len(),
+        };
+        assert_eq!(
+            rename_symbol(&mut snap, &mut cache, &for_q, "bonus", false)
+                .unwrap_err()
+                .code,
+            "RENAME_COLLISION"
+        );
+        assert_eq!(
+            rename_symbol(&mut snap, &mut cache, &for_q, "total", false)
+                .unwrap_err()
+                .code,
+            "RENAME_COLLISION"
+        );
+
+        // 6. `match` arm binding `v` -> `bonus` captures outer state read.
+        let (mat_l, mat_c) = line_col_of(src, "Some(v) =>");
+        let match_q = SymbolQuery::Position {
+            file: "app.wodget".into(),
+            line: mat_l,
+            column: mat_c + "Some(".len(),
+        };
+        assert_eq!(
+            rename_symbol(&mut snap, &mut cache, &match_q, "bonus", false)
+                .unwrap_err()
+                .code,
+            "RENAME_COLLISION"
+        );
+
+        // 7. `{#each ... as entry}` binding `entry` -> `prefix` captures outer state read.
+        let (each_l, each_c) = line_col_of(src, "as entry key");
+        let each_q = SymbolQuery::Position {
+            file: "app.wodget".into(),
+            line: each_l,
+            column: each_c + "as ".len(),
+        };
+        assert_eq!(
+            rename_symbol(&mut snap, &mut cache, &each_q, "prefix", false)
+                .unwrap_err()
+                .code,
+            "RENAME_COLLISION"
+        );
+
+        // Snapshot was never mutated by any rejected rename.
+        assert_eq!(snap.effective_file("app.wodget"), Some(src));
+    }
+
+    #[test]
+    fn allows_disjoint_scope_reuse_safe_param_rename_and_renaming_away_from_shadowing() {
+        use crate::ide::symbols::goto_definition;
+
+        let src = r#"app "SafeRenames" {
+  layout workspace;
+  record Item {
+    label: text;
+  }
+  union Choice {
+    Left(number);
+    Right(number);
+  }
+  actor demo {
+    state count: number = 0;
+    state current: Item = { label: "ok" };
+    state nums: list<number> = [1, 2];
+    derive choice: Choice = Choice::Left(1);
+    state out: text = "";
+
+    action first(x: number) {
+      set count = count + x;
+    }
+
+    action second(y: number) {
+      set count = count + y;
+    }
+
+    action use_field(raw: text) {
+      set out = current.label + raw;
+    }
+
+    action disjoint_branches(flag: bool) {
+      if (flag) {
+        for a in nums limit 10 {
+          set count = count + a;
+        }
+      } else {
+        for b in nums limit 10 {
+          set count = count + b;
+        }
+      }
+      match(choice) {
+        Left(lv) => {
+          set count = count + lv;
+        }
+        Right(rv) => {
+          set count = count + rv;
+        }
+      }
+    }
+
+    view {
+      <p>{out}</p>
+    }
+  }
+}
+"#;
+        let policy = r#"{"schema_version":3,"data":{},"capabilities":{},"actors":{"demo":{"reads":[],"uses":[]}}}"#;
+        let mut snap = WorkspaceSnapshot::new();
+        snap.set_file("app.wodget", src).unwrap();
+        snap.set_policy(Some("policy.json"), policy).unwrap();
+        snap.set_entry("app.wodget").unwrap();
+        let mut cache = AnalysisCache::new();
+
+        // 1. Legal reuse across sibling actions: rename `second`'s `y` -> `x`.
+        let (yl, yc) = line_col_of(src, "second(y:");
+        let res_sibling = rename_symbol(
+            &mut snap,
+            &mut cache,
+            &SymbolQuery::Position {
+                file: "app.wodget".into(),
+                line: yl,
+                column: yc + "second(".len(),
+            },
+            "x",
+            false,
+        )
+        .expect("sibling action param reuse y -> x");
+        assert_eq!(res_sibling.post_rename_error_count, 0);
+        let cur = snap.effective_file("app.wodget").unwrap().to_owned();
+        assert!(cur.contains("action first(x: number)"));
+        assert!(cur.contains("action second(x: number)"));
+        // Verify `x` in `second` resolves to `second`'s param, NOT `first`'s param!
+        let (s_use_l, s_use_c) = line_col_of(
+            &cur,
+            "action second(x: number) {\n      set count = count + x;",
+        );
+        let (s_decl_l, _) = line_col_of(&cur, "action second(x: number)");
+        let second_x_defs = goto_definition(
+            &snap,
+            &mut cache,
+            "app.wodget",
+            s_use_l + 1,
+            "      set count = count + ".len() + 1,
+        );
+        assert_eq!(second_x_defs.len(), 1);
+        assert_eq!(second_x_defs[0].span.start_line, s_decl_l);
+        let _ = s_use_c;
+
+        // 2. Legal reuse across disjoint `if`/`else` branches: rename `for b` -> `a`.
+        let cur = snap.effective_file("app.wodget").unwrap().to_owned();
+        let (bl, bc) = line_col_of(&cur, "for b in");
+        let res_if = rename_symbol(
+            &mut snap,
+            &mut cache,
+            &SymbolQuery::Position {
+                file: "app.wodget".into(),
+                line: bl,
+                column: bc + "for ".len(),
+            },
+            "a",
+            false,
+        )
+        .expect("disjoint if/else for binding reuse b -> a");
+        assert_eq!(res_if.post_rename_error_count, 0);
+        let cur = snap.effective_file("app.wodget").unwrap().to_owned();
+        let (else_l, _) = line_col_of(&cur, "} else {\n        for a in");
+        let else_a_defs = goto_definition(
+            &snap,
+            &mut cache,
+            "app.wodget",
+            else_l + 2,
+            "          set count = count + ".len() + 1,
+        );
+        assert_eq!(else_a_defs.len(), 1);
+        assert_eq!(else_a_defs[0].span.start_line, else_l + 1);
+
+        // 3. Legal reuse across disjoint `match` arms: rename `Right(rv)` -> `lv`.
+        let cur = snap.effective_file("app.wodget").unwrap().to_owned();
+        let (rl, rc) = line_col_of(&cur, "Right(rv) =>");
+        let res_match = rename_symbol(
+            &mut snap,
+            &mut cache,
+            &SymbolQuery::Position {
+                file: "app.wodget".into(),
+                line: rl,
+                column: rc + "Right(".len(),
+            },
+            "lv",
+            false,
+        )
+        .expect("disjoint match arm binding reuse rv -> lv");
+        assert_eq!(res_match.post_rename_error_count, 0);
+        let cur = snap.effective_file("app.wodget").unwrap().to_owned();
+        let (right_l, _) = line_col_of(&cur, "Right(lv) =>");
+        let right_lv_defs = goto_definition(
+            &snap,
+            &mut cache,
+            "app.wodget",
+            right_l + 1,
+            "          set count = count + ".len() + 1,
+        );
+        assert_eq!(right_lv_defs.len(), 1);
+        assert_eq!(right_lv_defs[0].span.start_line, right_l);
+
+        // 4. Safe parameter rename (including to a name that only appears as a record field `.label`):
+        //    renaming `raw` -> `label` must NOT falsely treat `current.label` as a lexical capture!
+        let cur = snap.effective_file("app.wodget").unwrap().to_owned();
+        let (raw_l, raw_c) = line_col_of(&cur, "use_field(raw:");
+        let res_safe_param = rename_symbol(
+            &mut snap,
+            &mut cache,
+            &SymbolQuery::Position {
+                file: "app.wodget".into(),
+                line: raw_l,
+                column: raw_c + "use_field(".len(),
+            },
+            "label",
+            false,
+        )
+        .expect("safe parameter rename raw -> label");
+        assert_eq!(res_safe_param.post_rename_error_count, 0);
+        let cur = snap.effective_file("app.wodget").unwrap().to_owned();
+        assert!(cur.contains("action use_field(label: text)"));
+        assert!(cur.contains("set out = current.label + label;"));
+        let (field_decl_l, _) = line_col_of(&cur, "label: text;");
+        let (param_decl_l, _) = line_col_of(&cur, "use_field(label: text)");
+        let (use_line, use_col) = line_col_of(&cur, "current.label + label;");
+        let field_defs = goto_definition(
+            &snap,
+            &mut cache,
+            "app.wodget",
+            use_line,
+            use_col + "current.".len(),
+        );
+        let param_defs = goto_definition(
+            &snap,
+            &mut cache,
+            "app.wodget",
+            use_line,
+            use_col + "current.label + ".len(),
+        );
+        assert_eq!(field_defs.len(), 1);
+        assert_eq!(field_defs[0].span.start_line, field_decl_l);
+        assert_eq!(param_defs.len(), 1);
+        assert_eq!(param_defs[0].span.start_line, param_decl_l);
+
+        // 5. Renaming away from existing shadowing succeeds and leaves exact read/write targets.
+        let shadow_src = r#"app "Unshadow" {
+  layout workspace;
+  actor demo {
+    state count: number = 0;
+    action bump(count: number) {
+      set count = count + 1;
+    }
+    view {
+      <p>{count}</p>
+    }
+  }
+}
+"#;
+        let mut shadow_snap = WorkspaceSnapshot::new();
+        shadow_snap.set_file("app.wodget", shadow_src).unwrap();
+        shadow_snap.set_policy(Some("policy.json"), policy).unwrap();
+        shadow_snap.set_entry("app.wodget").unwrap();
+
+        let (p_l, p_c) = line_col_of(shadow_src, "bump(count:");
+        let res_unshadow = rename_symbol(
+            &mut shadow_snap,
+            &mut cache,
+            &SymbolQuery::Position {
+                file: "app.wodget".into(),
+                line: p_l,
+                column: p_c + "bump(".len(),
+            },
+            "delta",
+            false,
+        )
+        .expect("rename shadowed param count -> delta");
+        assert_eq!(res_unshadow.post_rename_error_count, 0);
+        let updated = shadow_snap.effective_file("app.wodget").unwrap();
+        assert!(updated.contains("state count: number = 0;"));
+        assert!(updated.contains("action bump(delta: number)"));
+        assert!(updated.contains("set count = delta + 1;"));
+
+        let (state_l, _) = line_col_of(updated, "state count: number = 0;");
+        let (delta_decl_l, _) = line_col_of(updated, "action bump(delta: number)");
+        let (set_l, set_c) = line_col_of(updated, "set count = delta + 1;");
+        let lhs_defs = goto_definition(
+            &shadow_snap,
+            &mut cache,
+            "app.wodget",
+            set_l,
+            set_c + "set ".len(),
+        );
+        let rhs_defs = goto_definition(
+            &shadow_snap,
+            &mut cache,
+            "app.wodget",
+            set_l,
+            set_c + "set count = ".len(),
+        );
+        assert_eq!(lhs_defs.len(), 1);
+        assert_eq!(lhs_defs[0].span.start_line, state_l);
+        assert_eq!(rhs_defs.len(), 1);
+        assert_eq!(rhs_defs[0].span.start_line, delta_decl_l);
     }
 }

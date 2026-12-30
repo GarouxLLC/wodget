@@ -7,8 +7,8 @@ use crate::{
     flow_contract::{
         self, Contract, HostEffect, LifecyclePort, PortRole, ResultPort, Segment,
         analysis::{
-            Inputs as FlowInputs, Limits as FlowLimits, WitnessExplanation, WitnessSinkClass,
-            explain_rule,
+            Inputs as FlowInputs, Limits as FlowLimits, PreparedFlowAnalysis, WitnessExplanation,
+            WitnessSinkClass, explain_rule, has_matching_rule, record_site_collection,
         },
         kernel::Step,
         lower::{DocumentUse, Place},
@@ -30,6 +30,11 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+
+#[doc(hidden)]
+pub use crate::flow_contract::analysis::{
+    FlowPrepCounts, flow_prep_counts, reset_flow_prep_counts,
+};
 
 /// Filter for [`list_flow_endpoints`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -189,6 +194,7 @@ pub fn list_flow_endpoints(
         .map_err(|d| IdeError::new(d.code, d.message))?;
 
     let mut program_for_sites = linked.program.clone();
+    record_site_collection();
     let collected_sites =
         sites::collect(&mut program_for_sites).map_err(|d| IdeError::new(d.code, d.message))?;
 
@@ -521,8 +527,54 @@ pub fn check_flow_contract(
     })
 }
 
+/// Prepares a single reusable [`PreparedFlowAnalysis`] for an already-checked
+/// program, running `sites::collect` and `lower::lower` exactly once for all
+/// witness explanations in this `(source, policy, contract, profile, limits)` pass.
+pub(crate) fn prepare_flow_analysis_on_checked<'a>(
+    program_for_sites: &crate::ast::Program,
+    checked: &Checked<'_>,
+    policy: &Policy,
+    profile: Profile,
+    contract: &'a Contract,
+) -> Result<PreparedFlowAnalysis<'a>, IdeError> {
+    let mut source_for_sites = program_for_sites.clone();
+    record_site_collection();
+    let collected_sites =
+        sites::collect(&mut source_for_sites).map_err(|d| IdeError::new(d.code, d.message))?;
+
+    let target = match profile {
+        Profile::Legacy => &crate::backends::web::admission::TARGET,
+        Profile::Uix1 => &crate::backends::web::native::TARGET,
+    };
+    let reader = |binding: &crate::providers::Binding, kind: OperationKind| {
+        let effects = (target.document_effects)(binding, kind);
+        DocumentUse {
+            links: effects.reader_links,
+            images: effects.images,
+        }
+    };
+
+    let inputs = FlowInputs {
+        contract,
+        source: &checked.program,
+        ir: &checked.ir,
+        policy,
+        bindings: &checked.deployment.operations,
+        schemas: &checked.schemas,
+        sites: &collected_sites,
+        reader: &reader,
+        asset_files: true,
+        #[cfg(feature = "release-evidence")]
+        capture: None,
+    };
+
+    PreparedFlowAnalysis::prepare(contract, &inputs, FlowLimits::default())
+        .map_err(|d| IdeError::new(d.code, d.message))
+}
+
 /// Extracts the structured [`WitnessExplanation`] for a single rule against an
-/// already-checked program, reusing the exact flow-contract analysis inputs.
+/// already-checked program, using the exact same [`PreparedFlowAnalysis`] code
+/// path as batch IDE diagnostics quick-fixes.
 pub(crate) fn explain_rule_on_checked(
     program_for_sites: &crate::ast::Program,
     checked: &Checked<'_>,
@@ -532,7 +584,11 @@ pub(crate) fn explain_rule_on_checked(
     rule_id: &str,
     from: Option<&str>,
 ) -> Result<Option<WitnessExplanation>, IdeError> {
+    if !contract.requests_analysis() || !has_matching_rule(contract, rule_id, from) {
+        return Ok(None);
+    }
     let mut source_for_sites = program_for_sites.clone();
+    record_site_collection();
     let collected_sites =
         sites::collect(&mut source_for_sites).map_err(|d| IdeError::new(d.code, d.message))?;
 
@@ -926,7 +982,12 @@ fn build_remediations(exp: &flow_contract::analysis::WitnessExplanation) -> Vec<
         json_snippet: None,
     });
 
-    // 2. Narrow schema_version: 2 contract remediation snippet when intentionally permitted.
+    // 2. Narrow schema_version: 2 contract remediation snippet when an exact
+    //    narrow endpoint is established (never emit over-broad `field_path: []`
+    //    under structured-payload ambiguity or list-structure leaks).
+    if !exp.sink_exact_narrow {
+        return out;
+    }
     if let Some(cap) = &exp.sink_capability {
         match exp.sink_class {
             Some(WitnessSinkClass::CapabilityOccurrence) => {

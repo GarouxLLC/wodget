@@ -22,13 +22,16 @@ use crate::{
     },
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 /// Structured flow-contract violation context derived from `flow_contract::Contract`
-/// and `flow_contract::analysis::explain_rule` (never scraped from diagnostic text).
+/// and `flow_contract::analysis::PreparedFlowAnalysis` (never scraped from diagnostic text).
 #[derive(Clone, Debug)]
 pub(crate) struct FlowViolationContext {
-    pub contract: Contract,
+    pub contract: Arc<Contract>,
     pub explanation: WitnessExplanation,
 }
 
@@ -663,9 +666,12 @@ fn suggest_flow_contract_allow_fix(
     let contract = &ctx.contract;
     let exp = &ctx.explanation;
 
-    // Only edit violated single-source inline `allow_only` restrictions; never touch
-    // `forbid` edges, shared `allow_lists` (`allow_ref`), or grouped `from: [...]` rules.
-    if exp.status != RuleStatus::Violated || exp.rule_kind != "allow_only" {
+    // Only edit violated single-source inline `allow_only` restrictions when the
+    // witness established one exact narrow endpoint; never touch `forbid` edges,
+    // shared `allow_lists` (`allow_ref`), grouped `from: [...]` rules, or
+    // ambiguous/opaque structured payloads.
+    if exp.status != RuleStatus::Violated || exp.rule_kind != "allow_only" || !exp.sink_exact_narrow
+    {
         return None;
     }
     if contract.edges().iter().any(|e| e.id == exp.rule_id) {
@@ -1936,6 +1942,363 @@ mod tests {
             final_applied.diagnose.valid,
             "diagnostics: {:?}",
             final_applied.diagnose.diagnostics
+        );
+    }
+
+    #[test]
+    fn occurrence_only_without_existing_allowance_emits_only_capability_occurrence() {
+        let app = r#"app "OccNoAllowance" {
+  layout workspace;
+  record Submission {
+    public_note: text;
+    secret_field: text;
+  }
+  record Ack {
+    ok: bool;
+  }
+  capability submit mutation(Submission) -> Ack;
+  actor intake {
+    uses submit;
+    state ssn: text = "";
+    action send() {
+      if (ssn == "secret") {
+        let _r = await submit(Submission { public_note: "const", secret_field: "const" });
+      }
+    }
+    view {
+      <section>
+        <input input="ssn" bind:value={ssn}>
+        <button on:click={send()}>Send</button>
+      </section>
+    }
+  }
+}
+"#;
+        // NO existing allowance for `submit` (`allow: []`)!
+        let contract = r#"{
+  "schema_version": 2,
+  "nodes": [
+    {
+      "id": "ssn",
+      "kind": "source",
+      "endpoint": { "kind": "user_input", "input": "actor:intake/ssn", "field_path": [] }
+    }
+  ],
+  "edges": [],
+  "restrictions": [
+    {
+      "id": "confine_ssn",
+      "from": "ssn",
+      "label": "allow_only",
+      "allow": []
+    }
+  ]
+}"#;
+        let mut snap = WorkspaceSnapshot::new();
+        snap.set_file("app.wodget", app).unwrap();
+        snap.set_policy(Some("policy.json"), structured_submit_policy())
+            .unwrap();
+        snap.set_flow_contract(Some("flow.contract.json"), contract)
+            .unwrap();
+        let mut cache = AnalysisCache::new();
+
+        // 1. explain_flow_violation must identify CapabilityOccurrence, NOT whole-argument payload.
+        let exp = explain_flow_violation(&snap, &mut cache, "confine_ssn", Some("ssn"))
+            .expect("explain occurrence-only violation without existing allowance");
+        assert_eq!(exp.status, "violated");
+        assert_eq!(exp.dependency.as_deref(), Some("control"));
+        assert_eq!(exp.classification.as_deref(), Some("capability_occurrence"));
+        assert_eq!(
+            exp.sink_description.as_deref(),
+            Some("capability_occurrence submit")
+        );
+        assert!(
+            exp.remediations
+                .iter()
+                .any(|r| r.kind == "contract_allow_occurrence")
+        );
+        assert!(
+            !exp.remediations
+                .iter()
+                .any(|r| r.kind == "contract_allow_only")
+        );
+
+        // 2. diagnose quick fix must emit ONLY `capability_occurrence`, NEVER `field_path: []`.
+        let initial = diagnose(&snap, &mut cache, true);
+        let vio = initial
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "FLOW_CONTRACT_VIOLATION")
+            .expect("expected violation");
+        let fix_idx = vio
+            .quick_fixes
+            .iter()
+            .position(|f| f.kind == "quickfix")
+            .expect("expected occurrence quick fix");
+
+        let applied = apply_quick_fix_targeted(
+            &mut snap,
+            &mut cache,
+            &QuickFixSelector::by_id(&vio.diagnostic_id),
+            fix_idx,
+            false,
+        )
+        .expect("apply occurrence quick fix");
+        let parsed = flow_contract::parse(&applied.updated_files["flow.contract.json"])
+            .expect("mutated contract parses");
+        let occ_node = parsed
+            .node("allow_occ_submit")
+            .expect("expected capability_occurrence node");
+        assert_eq!(
+            occ_node.endpoint,
+            Endpoint::CapabilityOccurrence {
+                capability: "submit".into()
+            }
+        );
+        assert!(!parsed.nodes().iter().any(|n| {
+            matches!(
+                &n.endpoint,
+                Endpoint::CapabilityArgument { field_path, .. } if field_path.is_empty()
+            )
+        }));
+        assert!(
+            applied.diagnose.valid,
+            "diagnostics after occurrence-only fix: {:?}",
+            applied.diagnose.diagnostics
+        );
+
+        // 3. Tainting a payload field afterward must STILL be rejected!
+        let tainted_payload_app = app.replace("secret_field: \"const\"", "secret_field: ssn");
+        snap.set_overlay("app.wodget", tainted_payload_app).unwrap();
+        let after_payload_taint = diagnose(&snap, &mut cache, true);
+        assert!(!after_payload_taint.valid);
+        assert!(
+            after_payload_taint
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "FLOW_CONTRACT_VIOLATION")
+        );
+    }
+
+    #[test]
+    fn structured_single_field_without_existing_allowance_emits_narrow_field_and_rejects_sibling() {
+        // NO existing allowance for `submit` (`allow: []`)!
+        let contract = r#"{
+  "schema_version": 2,
+  "nodes": [
+    {
+      "id": "ssn",
+      "kind": "source",
+      "endpoint": { "kind": "user_input", "input": "actor:intake/ssn", "field_path": [] }
+    }
+  ],
+  "edges": [],
+  "restrictions": [
+    {
+      "id": "confine_ssn",
+      "from": "ssn",
+      "label": "allow_only",
+      "allow": []
+    }
+  ]
+}"#;
+        let mut snap = WorkspaceSnapshot::new();
+        snap.set_file("app.wodget", structured_submit_app())
+            .unwrap();
+        snap.set_policy(Some("policy.json"), structured_submit_policy())
+            .unwrap();
+        snap.set_flow_contract(Some("flow.contract.json"), contract)
+            .unwrap();
+        let mut cache = AnalysisCache::new();
+
+        // 1. explain_flow_violation identifies uniquely tainted `secret_field`.
+        let exp = explain_flow_violation(&snap, &mut cache, "confine_ssn", Some("ssn"))
+            .expect("explain single-field violation without existing allowance");
+        assert_eq!(exp.status, "violated");
+        assert_eq!(exp.dependency.as_deref(), Some("value"));
+        assert_eq!(exp.classification.as_deref(), Some("payload"));
+        assert_eq!(
+            exp.sink_description.as_deref(),
+            Some("capability_argument submit [secret_field]")
+        );
+
+        // 2. diagnose quick fix emits ONLY `field_path: ["secret_field"]`, NEVER `field_path: []`.
+        let initial = diagnose(&snap, &mut cache, true);
+        let vio = initial
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "FLOW_CONTRACT_VIOLATION")
+            .expect("expected violation");
+        let fix_idx = vio
+            .quick_fixes
+            .iter()
+            .position(|f| f.kind == "quickfix")
+            .expect("expected narrow single-field quick fix");
+
+        let applied = apply_quick_fix_targeted(
+            &mut snap,
+            &mut cache,
+            &QuickFixSelector::by_id(&vio.diagnostic_id),
+            fix_idx,
+            false,
+        )
+        .expect("apply narrow single-field quick fix");
+        let parsed = flow_contract::parse(&applied.updated_files["flow.contract.json"])
+            .expect("mutated contract parses");
+        let added = parsed
+            .node("allow_submit_secret_field")
+            .expect("expected narrow field node");
+        assert_eq!(
+            added.endpoint,
+            Endpoint::CapabilityArgument {
+                capability: "submit".into(),
+                field_path: vec![Segment::Field("secret_field".into())],
+            }
+        );
+        assert!(!parsed.nodes().iter().any(|n| {
+            matches!(
+                &n.endpoint,
+                Endpoint::CapabilityArgument { field_path, .. } if field_path.is_empty()
+            )
+        }));
+        assert!(
+            applied.diagnose.valid,
+            "diagnostics after narrow single-field fix: {:?}",
+            applied.diagnose.diagnostics
+        );
+
+        // 3. Tainting the untouched sibling field `public_note` MUST still fail!
+        let sibling_tainted_app =
+            structured_submit_app().replace("public_note: \"safe\"", "public_note: ssn");
+        snap.set_overlay("app.wodget", sibling_tainted_app).unwrap();
+        let after_sibling_taint = diagnose(&snap, &mut cache, true);
+        assert!(
+            !after_sibling_taint.valid,
+            "sibling field `public_note` must still be rejected after narrow `secret_field` fix"
+        );
+        let sib_vio = after_sibling_taint
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "FLOW_CONTRACT_VIOLATION")
+            .expect("expected sibling violation");
+        assert!(
+            sib_vio.message.contains("public_note"),
+            "unexpected sibling diagnostic: {}",
+            sib_vio.message
+        );
+    }
+
+    #[test]
+    fn ambiguous_multi_field_and_opaque_whole_record_without_allowance_suppress_quickfix() {
+        let empty_allow_contract = r#"{
+  "schema_version": 2,
+  "nodes": [
+    {
+      "id": "ssn",
+      "kind": "source",
+      "endpoint": { "kind": "user_input", "input": "actor:intake/ssn", "field_path": [] }
+    }
+  ],
+  "edges": [],
+  "restrictions": [
+    {
+      "id": "confine_ssn",
+      "from": "ssn",
+      "label": "allow_only",
+      "allow": []
+    }
+  ]
+}"#;
+
+        // 1. Multiple sibling fields tainted (`public_note: ssn, secret_field: ssn`) -> suppress!
+        let multi_field_app =
+            structured_submit_app().replace("public_note: \"safe\"", "public_note: ssn");
+        let mut snap = WorkspaceSnapshot::new();
+        snap.set_file("app.wodget", multi_field_app).unwrap();
+        snap.set_policy(Some("policy.json"), structured_submit_policy())
+            .unwrap();
+        snap.set_flow_contract(Some("flow.contract.json"), empty_allow_contract)
+            .unwrap();
+        let mut cache = AnalysisCache::new();
+
+        let d_multi = diagnose(&snap, &mut cache, true);
+        let vio_multi = d_multi
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "FLOW_CONTRACT_VIOLATION")
+            .expect("multi-field violation");
+        assert!(
+            !vio_multi.quick_fixes.iter().any(|f| f.kind == "quickfix"),
+            "multi-field ambiguity must suppress quick fix rather than emitting field_path: [], got: {:?}",
+            vio_multi.quick_fixes
+        );
+        let exp_multi = explain_flow_violation(&snap, &mut cache, "confine_ssn", Some("ssn"))
+            .expect("explain multi-field");
+        assert_eq!(exp_multi.status, "violated");
+        assert!(
+            exp_multi
+                .remediations
+                .iter()
+                .any(|r| r.kind == "code_change")
+        );
+        assert!(
+            !exp_multi
+                .remediations
+                .iter()
+                .any(|r| r.kind == "contract_allow_only"),
+            "ambiguous multi-field explanation must not emit over-broad field_path: [] snippet"
+        );
+
+        // 2. Opaque whole-record flow (`if (ssn == "x") { set draft = Submission { ... }; }`) -> suppress!
+        let opaque_record_app = r#"app "OpaqueRecord" {
+  layout workspace;
+  record Submission {
+    public_note: text;
+    secret_field: text;
+  }
+  record Ack {
+    ok: bool;
+  }
+  capability submit mutation(Submission) -> Ack;
+  actor intake {
+    uses submit;
+    state ssn: text = "";
+    state draft: Submission = { public_note: "a", secret_field: "b" };
+    action send() {
+      if (ssn == "secret") {
+        set draft = Submission { public_note: "c", secret_field: "d" };
+      }
+      let _r = await submit(draft);
+    }
+    view {
+      <section>
+        <input input="ssn" bind:value={ssn}>
+        <button on:click={send()}>Send</button>
+      </section>
+    }
+  }
+}
+"#;
+        snap.set_overlay("app.wodget", opaque_record_app).unwrap();
+        let d_opaque = diagnose(&snap, &mut cache, true);
+        let vio_opaque = d_opaque
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "FLOW_CONTRACT_VIOLATION")
+            .expect("opaque record violation");
+        assert!(
+            !vio_opaque.quick_fixes.iter().any(|f| f.kind == "quickfix"),
+            "opaque whole-record flow must suppress quick fix, got: {:?}",
+            vio_opaque.quick_fixes
+        );
+        let exp_opaque = explain_flow_violation(&snap, &mut cache, "confine_ssn", Some("ssn"))
+            .expect("explain opaque record");
+        assert_eq!(exp_opaque.status, "violated");
+        assert!(
+            !exp_opaque
+                .remediations
+                .iter()
+                .any(|r| r.kind == "contract_allow_only")
         );
     }
 }
