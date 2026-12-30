@@ -8,7 +8,7 @@
 
 use crate::{
     Diagnostic,
-    ast::{Attribute, Node, Program, Style, StyleScope},
+    ast::{Attribute, LayoutNode, Node, Program, Style, StyleScope},
 };
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -50,7 +50,11 @@ pub(crate) fn stamp_nodes(nodes: &mut [Node], token: &str) {
                 ..
             } => {
                 let is_component = tag.chars().next().is_some_and(|c| c.is_ascii_uppercase());
-                if !is_component && tag != "slot" {
+                if tag == "slot" {
+                    // `<slot>` itself is replaced during expansion, but its fallback
+                    // descendants belong to the defining component's scope.
+                    stamp_nodes(children, token);
+                } else if !is_component {
                     let already_stamped = attributes
                         .iter()
                         .any(|a| matches!(a, Attribute::Static { name, .. } if name == "data-w-s"));
@@ -62,7 +66,7 @@ pub(crate) fn stamp_nodes(nodes: &mut [Node], token: &str) {
                         });
                     }
                     stamp_nodes(children, token);
-                } else if is_component {
+                } else {
                     // Caller-supplied `<fill>` / default slot children inside a
                     // component invocation belong to the caller's scope!
                     stamp_slot_fills(children, token);
@@ -93,16 +97,191 @@ fn stamp_slot_fills(children: &mut [Node], token: &str) {
     }
 }
 
+fn reject_author_scope_attr_in_layout(nodes: &[LayoutNode]) -> Result<(), Diagnostic> {
+    for node in nodes {
+        if let LayoutNode::Element {
+            attributes,
+            children,
+            span,
+            ..
+        } = node
+        {
+            for (name, _) in attributes {
+                if name.eq_ignore_ascii_case("data-w-s") {
+                    return Err(Diagnostic::new(
+                        "STYLE_SCOPE_RESERVED_ATTR",
+                        "attribute `data-w-s` is reserved for compiler-generated scoped styles and cannot be authored directly",
+                        0,
+                        0,
+                    )
+                    .at_span(*span));
+                }
+            }
+            reject_author_scope_attr_in_layout(children)?;
+        }
+    }
+    Ok(())
+}
+
+fn reject_author_scope_attr_in_nodes(nodes: &[Node]) -> Result<(), Diagnostic> {
+    for node in nodes {
+        match node {
+            Node::Element {
+                attributes,
+                children,
+                ..
+            } => {
+                for attr in attributes {
+                    match attr {
+                        Attribute::Static { name, span, .. }
+                        | Attribute::Dynamic { name, span, .. }
+                            if name.eq_ignore_ascii_case("data-w-s") =>
+                        {
+                            return Err(Diagnostic::new(
+                                "STYLE_SCOPE_RESERVED_ATTR",
+                                "attribute `data-w-s` is reserved for compiler-generated scoped styles and cannot be authored directly",
+                                0,
+                                0,
+                            )
+                            .at_span(*span));
+                        }
+                        _ => {}
+                    }
+                }
+                reject_author_scope_attr_in_nodes(children)?;
+            }
+            Node::If { yes, no, .. } => {
+                reject_author_scope_attr_in_nodes(yes)?;
+                reject_author_scope_attr_in_nodes(no)?;
+            }
+            Node::Each { children, .. } | Node::Outlet { children, .. } => {
+                reject_author_scope_attr_in_nodes(children)?;
+            }
+            Node::Text { .. } => {}
+        }
+    }
+    Ok(())
+}
+
+fn compound_is_global_document_selector(compound: &str) -> bool {
+    let lower = compound.trim().to_ascii_lowercase();
+    if lower == ":root"
+        || lower.starts_with(":root.")
+        || lower.starts_with(":root#")
+        || lower.starts_with(":root[")
+        || lower.starts_with(":root:")
+    {
+        return true;
+    }
+    let tag_end = lower.find(['.', '#', '[', ':']).unwrap_or(lower.len());
+    matches!(&lower[..tag_end], "html" | "body")
+}
+
+fn reject_global_document_selectors(
+    selector: &str,
+    span: crate::ast::Span,
+) -> Result<(), Diagnostic> {
+    let groups = syntax::split(selector, ',').unwrap_or_else(|_| vec![selector]);
+    for group in groups {
+        let bytes = group.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            while i < bytes.len()
+                && (bytes[i].is_ascii_whitespace() || matches!(bytes[i], b'>' | b'+' | b'~'))
+            {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                break;
+            }
+            let comp_start = i;
+            let mut depth_paren = 0usize;
+            let mut depth_bracket = 0usize;
+            let mut quote: Option<u8> = None;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if let Some(q) = quote {
+                    if b == q {
+                        quote = None;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if b == b'"' || b == b'\'' {
+                    quote = Some(b);
+                    i += 1;
+                    continue;
+                }
+                match b {
+                    b'(' => depth_paren += 1,
+                    b')' => depth_paren = depth_paren.saturating_sub(1),
+                    b'[' => depth_bracket += 1,
+                    b']' => depth_bracket = depth_bracket.saturating_sub(1),
+                    _ if depth_paren == 0
+                        && depth_bracket == 0
+                        && (b.is_ascii_whitespace() || matches!(b, b'>' | b'+' | b'~')) =>
+                    {
+                        break;
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            let compound = &group[comp_start..i];
+            if compound_is_global_document_selector(compound) {
+                return Err(Diagnostic::new(
+                    "SCOPED_STYLE_GLOBAL_SELECTOR",
+                    format!(
+                        "global document selector `{compound}` is forbidden inside scoped or actor-isolated styles; declare theme tokens in `tokens {{ ... }}` or root `style {{ ... }}`"
+                    ),
+                    0,
+                    0,
+                )
+                .at_span(span));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Lowers `component.styles` (`scoped style`), `actor.styles` (`scoped style`
 /// and `isolated_style` actor styles), and stamps `data-w-s` onto owned AST
 /// elements before component expansion and IR lowering.
 pub(crate) fn lower_program(program: &mut Program) -> Result<(), Diagnostic> {
+    // Reject any author-written `data-w-s` attribute (static or dynamic,
+    // case-insensitive) before compiler scope stamping so no component or actor
+    // can spoof another component/actor's scope token.
+    reject_author_scope_attr_in_layout(&program.layout_nodes)?;
+    for component in &program.components {
+        reject_author_scope_attr_in_nodes(&component.view)?;
+    }
+    for actor in &program.actors {
+        reject_author_scope_attr_in_nodes(&actor.view)?;
+        for surface in &actor.surfaces {
+            reject_author_scope_attr_in_nodes(&surface.view)?;
+        }
+    }
+
     let mut actor_lowered_styles = Vec::new();
     let mut component_lowered_styles = Vec::new();
 
     for component in &mut program.components {
         if component.styles.is_empty() {
             continue;
+        }
+        for rule in &component.styles {
+            if rule.parameter.is_some() {
+                return Err(Diagnostic::new(
+                    "SCOPED_STYLE_GLOBAL_SELECTOR",
+                    "`@parameter` declarations emit global `:root` properties and are forbidden inside scoped styles",
+                    0,
+                    0,
+                )
+                .at_span(rule.span));
+            }
+            if rule.keyframes.is_none() {
+                reject_global_document_selectors(&rule.selector, rule.selector_span)?;
+            }
         }
         let token = scope_token("component", &component.name);
         stamp_nodes(&mut component.view, &token);
@@ -119,9 +298,26 @@ pub(crate) fn lower_program(program: &mut Program) -> Result<(), Diagnostic> {
         if !has_styles && !actor.isolated_style {
             continue;
         }
+        for rule in &actor.styles {
+            if rule.parameter.is_some() {
+                return Err(Diagnostic::new(
+                    "SCOPED_STYLE_GLOBAL_SELECTOR",
+                    "`@parameter` declarations emit global `:root` properties and are forbidden inside actor styles",
+                    0,
+                    0,
+                )
+                .at_span(rule.span));
+            }
+            if rule.keyframes.is_none() {
+                reject_global_document_selectors(&rule.selector, rule.selector_span)?;
+            }
+        }
         let actor_token = scope_token("actor", &actor.name);
-        let has_token_scoped = actor.styles.iter().any(|s| s.scope_token_requested);
-        if has_token_scoped {
+        // Non-isolated actor `style { ... }` rules are scoped to `StyleScope::Token(actor_token)`,
+        // and explicit `scoped style { ... }` rules in isolated actors also require `actor_token`.
+        let needs_actor_token = (!actor.isolated_style && has_styles)
+            || actor.styles.iter().any(|s| s.scope_token_requested);
+        if needs_actor_token {
             stamp_nodes(&mut actor.view, &actor_token);
             for surface in &mut actor.surfaces {
                 stamp_nodes(&mut surface.view, &actor_token);
@@ -362,10 +558,6 @@ fn rewrite_complex_selector(selector: &str, attr_selector: &str) -> String {
 }
 
 fn rewrite_compound(compound: &str, attr_selector: &str) -> String {
-    let lower = compound.to_ascii_lowercase();
-    if matches!(lower.as_str(), ":root" | "html" | "body") {
-        return compound.to_owned();
-    }
     // Find first top-level `:` (outside `[...]`) so pseudo-classes and
     // pseudo-elements remain AFTER `[data-w-s="..."]`.
     let bytes = compound.as_bytes();

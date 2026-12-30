@@ -1191,6 +1191,12 @@ pub(crate) fn binding_type(
 }
 
 pub(crate) fn dynamic_type(tag: &str, input_type: &str, name: &str) -> Result<Type, Diagnostic> {
+    if name.eq_ignore_ascii_case("data-w-s") {
+        return Err(err(
+            "STYLE_SCOPE_RESERVED_ATTR",
+            "attribute `data-w-s` is reserved for compiler-generated scoped styles and cannot be dynamic",
+        ));
+    }
     let expected = if name == "data-drag-disabled" {
         Type::Bool
     } else if (name == "data-drag-source" && tag == "button")

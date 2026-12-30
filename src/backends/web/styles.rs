@@ -309,18 +309,22 @@ pub fn validate_with_tokens(
     use std::collections::{BTreeMap, BTreeSet};
     type Definition = (usize, Vec<String>, crate::ast::Span);
     let mut definitions: BTreeMap<String, Vec<Definition>> = BTreeMap::new();
+    let mut declarations = Vec::new();
     for block in tokens {
         for tok in block.light.iter().chain(block.dark.iter()) {
             let mut refs = Vec::new();
             syntax::value(&tok.value, 0, &mut refs).map_err(|e| e.at_span(tok.span))?;
-            definitions.entry(tok.name.clone()).or_default().push((
-                tok.value.len(),
-                refs,
-                tok.span,
-            ));
+            let decl = (tok.value.len(), refs, tok.span);
+            definitions
+                .entry(tok.name.clone())
+                .or_default()
+                .push(decl.clone());
+            declarations.push(decl);
+            if declarations.len() > crate::limits::css_declarations() {
+                return Err(error("too many CSS declarations").at_span(tok.span));
+            }
         }
     }
-    let mut declarations = Vec::new();
     let mut animation_definitions = BTreeMap::new();
     let animations = styles
         .iter()
@@ -432,8 +436,11 @@ pub fn validate_with_tokens(
         if active.len() >= crate::limits::css_variable_depth() || !active.insert(name.into()) {
             return Err(error("cyclic or too-deep CSS variables"));
         }
+        let Some(entries) = defs.get(name) else {
+            return Err(error("CSS variable has no declaration"));
+        };
         let mut result = (0, 1);
-        for (size, refs, span) in &defs[name] {
+        for (size, refs, span) in entries {
             let mut cost = *size;
             let mut depth = 1;
             for next in refs {

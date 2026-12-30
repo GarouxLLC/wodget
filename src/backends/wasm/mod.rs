@@ -170,6 +170,25 @@ pub fn compile_wasm_neutral(
 ) -> Result<WasmBundle, Diagnostic> {
     let program = parser::parse(source)?;
     let checked = neutral_admission::check(&program, policy, profile, inputs, approval)?;
+    if options.strict_css {
+        crate::css::strict::validate_program(&checked.checked.program)?;
+    }
+    if options.require_wcag_aa {
+        let locale = policy
+            .formatting
+            .as_ref()
+            .map(|f| f.locale.as_str())
+            .unwrap_or("en");
+        let (a11y_diags, _) = crate::analysis::a11y::analyse_ir(
+            &checked.checked.program,
+            &checked.checked.ir,
+            locale,
+            true,
+        );
+        if let Some(first) = a11y_diags.into_iter().next() {
+            return Err(first);
+        }
+    }
     bundle::emit_bundle_with_provider_checked(
         Some(&checked),
         &checked.checked,
