@@ -73,6 +73,7 @@ impl Transport {
         // A trusted host capability can use several individually mediated
         // fetches. A direct request or a WASM adapter gets one dispatch.
         if self.route.driver == DRIVER_DENIED
+            || self.receipt == Receipt::Mismatch
             || (self.route.driver != 2 && self.attempts != 0)
             || self.attempts == u32::MAX
         {
@@ -95,7 +96,12 @@ impl Transport {
     }
 
     pub fn unknown_completion(self) -> bool {
-        self.route.kind == 1 && self.unresolved != 0
+        // A trusted provider supplies its result after the HTTP observation.
+        // The last receipt must match even when every attempt was refused.
+        self.route.kind == 1
+            && (self.unresolved != 0
+                || self.route.driver == 2
+                    && matches!(self.receipt, Receipt::Match { .. } | Receipt::Mismatch))
     }
     pub fn streaming(self) -> bool {
         self.route.kind == 2

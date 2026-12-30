@@ -22,6 +22,7 @@ pub(crate) enum Receipt {
     Waiting,
     Streaming,
     Match { attempt: u32, index: u32 },
+    Mismatch,
     Value,
     End,
     Failed,
@@ -59,6 +60,9 @@ impl Attempts {
         seen: Observation<'_>,
         out: &mut Vec<u8>,
     ) -> Result<(), i32> {
+        if net.receipt == Receipt::Mismatch {
+            return Err(ERR_PROTOCOL);
+        }
         match seen {
             Observation::StreamStart(bytes) => {
                 if !net.streaming()
@@ -122,7 +126,9 @@ impl Attempts {
                     variant_or_code: value.to_vec(),
                 };
                 let valid = neutral_response::matches_completion(spec, &completion);
-                net.receipt = if valid && completion.tag == CompletionTag::Ok {
+                net.receipt = if !valid {
+                    Receipt::Mismatch
+                } else if completion.tag == CompletionTag::Ok {
                     Receipt::Value
                 } else {
                     Receipt::Failed

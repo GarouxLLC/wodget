@@ -498,8 +498,13 @@ admission, including denying `print_page`):
   transport, after staged send admission. Closing an unsent request
   cannot decrement another request's count. The broker assigns a serial per
   dispatch within a handle, with at most 65,536 unresolved attempts per
-  mount. A refusal settles only that attempt. Failure with an unresolved
-  mutation reports `unknown_completion`. Abort does not establish a
+  mount. A refusal settles only that attempt. On a neutral trusted-host
+  mutation, a refusal alone does not confirm the provider's completion.
+  A missing or mismatched provider result leaves the outcome uncertain.
+  A mismatch bars another send, response or completion on that handle.
+  The broker reports `unknown_completion` on failure with an unresolved
+  mutation or that unconfirmed trusted result. A matching failure code
+  cannot settle a different attempt. Abort does not establish a
   remote outcome. A direct NDJSON stream receives delivery credits for
   complete nonblank lines, including a valid final line at EOF. Chunks
   fit the 16 MiB input limit. Pending lines are limited to 4 MiB and the

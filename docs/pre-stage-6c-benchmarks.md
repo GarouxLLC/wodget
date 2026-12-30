@@ -2042,6 +2042,127 @@ measurements cannot assign a fraction of the p95 or p99 to any one
 step or explain navigation time. Three of six enforced cases failed.
 Keep the immediate default.
 
+## Trusted provider results after `c5b7f9e`
+
+The [trusted response contract](pre-stage-6c-dom-shell-spec.md#trusted-capability-failure-after-a-neutral-response)
+separates refusal of an HTTP attempt from confirmation of the
+provider's completion. The new wire regression initially failed
+on a 403 response with no provider confirmation. The failure reply
+reported a definitive outcome. Browser logic had compensated for
+some missing and mismatched completions. Rust now requires a
+matching provider result on a trusted neutral mutation, even when
+the attempt itself was refused. An invalid completion also prevents
+a new attempt or a late response from replacing the mismatch before
+terminal failure. The message layout is unchanged.
+
+The [staged trusted driver](../src/backends/wasm/dom_shell/assets/staged/trusted.mjs)
+keeps deadline management, provider invocation, data snapshots, lazy
+UTF-8 conversion and diagnostics. It reports attempt-specific facts
+and no longer tracks mutation kind or infers uncertainty from a
+pair of dispatch and refusal flags. A saved diagnostic survives a
+provider catching a rejected fetch. The driver shares the data
+check with the immediate and legacy versions. The immediate and
+legacy drivers remain available for compatibility. Direct fetch
+and confined WASM still have local error classification to review.
+
+### Native, emitted and browser evidence
+
+The candidate broker passed 116 native checks including 28 wire
+cases, with one unrelated ignored case. The new tests distinguish
+absent, correct, wrong-code and wrong-tag results, reject a repeated
+match, and prevent a late response from clearing an earlier mismatch.
+The existing two-attempt test still requires an unresolved mutation
+when the approved refusal belongs to a different attempt.
+
+The compiler passed 45 focused cases and both artifact checks
+including all 8,192 isolated masks. The source inventory has 463
+entries. All 12 reference digests matched. Formatting, strict
+Clippy and the C1 registry check passed. No proof status changes.
+
+| Mask | Raw bytes | Minified bytes | Gzip | Handwritten lines | Minified SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| 1000 | 170959 | 89552 | 30532 | 3994 | `4a375af5fdc3166a55350b8a6d4073b1539f2bca8f67b4e7ea4d3ebdbd8824a6` |
+| 1800 | 250487 | 129058 | 41563 | 5910 | `76e0d94b4797a292a96bfca6d18e593a033c03cfa76f636e5c1b59f9cfe3a992` |
+| 17e0 | 335832 | 168909 | 53046 | 7851 | `dc58c4302825ad2560eea9b0dd389014afb24e3a65e004e80bbf2bd77c857580` |
+| 1fe0 | 415380 | 208459 | 64594 | 9767 | `3e6a388e5c3715efa490766ffc1e17f0f489cbdef36c423bfde46cff06639ee7` |
+
+The minimal pair still has 5,915 distinct handwritten lines across
+CSR and SSR. Both rich masks lose 273 handwritten lines. The staged
+WASI broker is 349,660 bytes, 127,087 gzip, SHA-256
+`28ca7220372d3038b1e2183b7513fea7de18f0723633839faae5d77819256b48`.
+The import-free build is 330,887 bytes, SHA-256
+`5d2364685daf6a4f3082f7376458d801ede20323fbfeb252b6b10744b018532c`.
+The broker adds 25 gzip bytes. The rich CSR and SSR scripts save
+135 and 151 gzip bytes respectively.
+
+All 17 selected Chromium cases and nine selected adapter and target
+cases passed. The [transport fixture](../crates/wodget-ssr/tests/pre_stage6_browser/transport.mjs)
+covers 20 synthetic configurations and checks deadlines, dispatch
+counts, actor outcomes, isolation faults and retained handles.
+The new scenarios have the following observed results.
+
+| Trusted provider behavior | Physical saves | Reported error |
+| --- | ---: | --- |
+| Catches a local denial and returns success | 0 | `denied` |
+| Throws the matching code after a refusal | 1 | `denied` |
+| Throws without a code after a refusal | 1 | `unknown_completion` |
+| Returns a different code after a refusal | 1 | `unknown_completion` |
+| Reports success after a refusal | 1 | `unknown_completion` |
+| Catches a second denied request after the first mutation | 1 | `unknown_completion` |
+
+### Trusted driver performance and setup recovery
+
+The six enforced cases ran with the same local actor as before.
+Compilation and site navigation passed. The application case
+stopped before Canvas Board could start. Fresh and sustained
+interaction and CSR startup exceeded their limits. A Rust compiler
+process was also active during part of the run. The times cannot
+establish how much that affected either profile.
+
+| Measurement | Immediate | Staged | Result |
+| --- | ---: | ---: | --- |
+| CSR compile and attach median / p95, µs | 28229 / 39339 | 28985 / 36538 | Pass |
+| SSR compile and attach median / p95, µs | 33054 / 47423 | 32912 / 43245 | Pass |
+| CSR cold gzip bytes / startup p95 ms | 390794 / 42.5 | 408800 / 66.8 | Startup **+57.18%** |
+| SSR cold gzip bytes / startup p95 ms | 427232 / 36.8 | 442107 / 38.5 | Pass |
+| Site cold gzip bytes / navigation p95 ms | 651589 / 145.5 | 666407 / 155.8 | Pass |
+| Two actors mount p95 ms | 29.42 | 31.10 | Pass |
+| Fresh click p95 / p99, µs | 100 / 205 | 120 / 190 | p95 **+20.00%** |
+| Sustained click p95 / p99, µs | 30 / 80 | 35 / 95 | **+16.67% / +18.75%** |
+
+On the incomplete application run the first four application mount
+checks passed. UI Controls missed with p95 30.7 → 33.9 ms (+10.42%).
+Both attempts to open the next blank setup document stayed on
+`about:blank`. No Canvas Board or force graph samples were collected
+in that run. The harness now permits a second attempt only on a
+completed `about:blank` with no main element. It drops that browser,
+opens a clean profile and explicitly navigates to the exact expected
+local wrapper. No application code runs in the wrapper before the
+driver starts the samples. This path never retries a timing sample.
+
+Only the incomplete application case was repeated. Each row below
+covers 100 alternating pairs from that full run. All trace, memory,
+transfer and mount checks passed. Canvas Board has just 19 whole
+bytes left at the 5% cold transfer gate.
+
+| Application | Cold gzip, bytes | Mount median, ms | Mount p95, ms | p95 change | Peak WASM, KiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| crm | 499848 → 519689 | 37.1 → 36.0 | 68.3 → 59.4 | -13.03% | 5696 → 5760 |
+| crm-board | 415480 → 435431 | 19.1 → 20.5 | 38.5 → 40.4 | +4.94% | 576 → 576 |
+| interactive-map | 416870 → 436820 | 24.0 → 23.1 | 46.8 → 43.4 | -7.26% | 768 → 768 |
+| plan-review | 418481 → 436167 | 19.3 → 19.2 | 40.3 → 38.7 | -3.97% | 768 → 768 |
+| ui-controls | 391873 → 409879 | 20.9 → 20.3 | 32.8 → 34.7 | +5.79% | 448 → 448 |
+| canvas-board | 403050 → 423183 | 21.8 → 21.2 | 40.7 → 38.4 | -5.65% | 576 → 576 |
+| viz-force-graph | 422019 → 441970 | 23.4 → 21.0 | 41.6 → 42.2 | +1.44% | 1024 → 1024 |
+
+The final harness also passed a separate forced blank recovery test
+and a normal wrapper check using `cdp_staged_boundary_cost`. The hot
+control medians were 3.7 ns for a constant export, 4.7 ns for the
+output length and 78.2 ns for a count observation. The strengthened
+transport assertions check the exact number and code of errors for
+every mode. Both the transport and stream cases passed again.
+Keep the earlier timing misses open and retain the immediate default.
+
 ## Promotion ledger
 
 | Increment | Evidence and remaining decision |
@@ -2050,7 +2171,7 @@ Keep the immediate default.
 | 6C.1 | Native frame validation, staging, failure and handoff cases passed. |
 | 6C.2 | Selected bounded ranges for long text. One acknowledgement per batch. Keep measuring the two broker calls on small events. |
 | 6C.3 | Integrated isolated CSR, generated native event writers, named startup and DOM functions, Rust counter publication and ticket-bound nested input. A nested event requiring a new synchronous turn still stops the mount. Retain that compatibility decision for rollout review. The click gate remains open. |
-| 6C.4 | Rust owns live handles, observation ordering, relay drain, stream credits, attempts and actor reply admission. The broker now owns neutral rule matching and consumption. Review the remaining browser format and error paths before freezing the interface. |
+| 6C.4 | Rust owns live handles, observation ordering, relay drain, stream credits, attempts and actor reply admission. The broker also owns neutral rule matching, consumption and trusted mutation uncertainty. Review direct fetch and confined WASM error classification before freezing the interface. |
 | 6C.5 | Staged replay, adoption, rejection and recovery cases passed. Review activation order and recovery with early streaming and host adapters. |
 | 6C.6 | **Do not promote.** Retain the immediate default and its caches, pins and rollback path. The 40,000-byte CSR and 4,000-line targets have been retired. The performance gates and decision review still apply. |
 

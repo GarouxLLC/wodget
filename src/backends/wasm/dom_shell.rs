@@ -891,7 +891,11 @@ fn emit_isolated_variant(features: DomShellFeatures, staged: bool) -> String {
         out.push_str(caps::MOUNT_WASM_CAPS);
     }
     if features.has_js_caps {
-        out.push_str(caps::MOUNT_JS_CAPS);
+        out.push_str(if staged {
+            caps::STAGED_JS_CAPS
+        } else {
+            caps::MOUNT_JS_CAPS
+        });
     }
 
     // 7. Built-in host operations
@@ -1159,6 +1163,7 @@ mod tests {
             caps::MOUNT_RESPONSE,
             caps::MOUNT_WASM_CAPS,
             caps::MOUNT_JS_CAPS,
+            caps::STAGED_JS_CAPS,
             core::MOUNT_HOST_OP_OPEN,
             history::HOST_OP_HISTORY,
             services::HOST_OP_PREFERENCES_SESSION,

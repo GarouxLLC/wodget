@@ -1340,6 +1340,58 @@ fn capabilities_cannot_substitute_completion_or_forge_refusal() {
 }
 
 #[test]
+fn trusted_refusal_requires_the_matching_provider_result() {
+    // HTTP NotApplied alone cannot authenticate a provider's result.
+    for result in [
+        None,
+        Some((1, "denied")),
+        Some((1, "other")),
+        Some((0, "saved")),
+    ] {
+        let mut b = network_session(2);
+        assert_eq!(b.host_step_bytes(&operation(7, 1, &[])), 1);
+        assert_eq!(b.host_step_bytes(&receipt(2, 1, 403, None)), 1);
+        let matched = result == Some((1, "denied"));
+        let seq = if let Some((tag, code)) = result {
+            assert_eq!(b.host_step_bytes(&completion(3, 1, tag, code)), 1);
+            assert_eq!(b.output(), envelope(104, &[u8::from(matched)]));
+            assert_eq!(
+                b.host_step_bytes(&completion(4, 1, 1, "denied")),
+                ERR_PROTOCOL
+            );
+            4
+        } else {
+            3
+        };
+        assert_eq!(b.host_step_bytes(&operation(4, seq, &[])), 1);
+        assert_eq!(b.output().last(), Some(&u8::from(!matched)), "{result:?}");
+        assert_eq!(b.host_step_bytes(&operation(4, seq + 1, &[])), 1);
+        assert_eq!(b.output(), envelope(106, &[]));
+    }
+}
+
+#[test]
+fn mismatched_completion_cannot_be_replaced_by_another_response() {
+    let mut b = network_session(2);
+    for seq in [1, 2] {
+        assert_eq!(b.host_step_bytes(&operation(7, seq, &[])), 1);
+    }
+    assert_eq!(b.host_step_bytes(&receipt(3, 2, 403, None)), 1);
+    assert_eq!(b.host_step_bytes(&completion(4, 2, 1, "wrong")), 1);
+    assert_eq!(b.output(), envelope(104, &[0]));
+    for late in [
+        receipt(5, 1, 403, None),
+        operation(7, 5, &[]),
+        operation(3, 5, &[]),
+    ] {
+        assert_eq!(b.host_step_bytes(&late), ERR_PROTOCOL);
+        assert!(b.output().is_empty());
+    }
+    assert_eq!(b.host_step_bytes(&operation(4, 5, &[])), 1);
+    assert_eq!(b.output().last(), Some(&1));
+}
+
+#[test]
 fn later_receipt_does_not_clear_an_unrelated_attempt() {
     let mut b = network_session(2);
     for seq in [1, 2] {

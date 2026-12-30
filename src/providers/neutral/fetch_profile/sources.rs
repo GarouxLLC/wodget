@@ -1074,6 +1074,14 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
+        "src/backends/wasm/dom_shell/assets/caps/check_data.mjs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/wasm/dom_shell/assets/caps/check_data.mjs"
+        )),
+    ),
+    (
         "src/backends/wasm/dom_shell/assets/caps/immediate_complete.mjs",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -2799,6 +2807,14 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
             env!("CARGO_MANIFEST_DIR"),
             "/",
             "src/backends/wasm/dom_shell/assets/staged/slots.mjs"
+        )),
+    ),
+    (
+        "src/backends/wasm/dom_shell/assets/staged/trusted.mjs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/wasm/dom_shell/assets/staged/trusted.mjs"
         )),
     ),
     (

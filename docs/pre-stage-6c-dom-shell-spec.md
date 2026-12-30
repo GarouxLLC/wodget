@@ -413,6 +413,33 @@ A host work record must specify its bound operation, command kind, operands, ava
 
 **Implement in order.** Move timer allocation/cancellation first to test cleanup. Then move the direct route path in `runDirectBrokerFetch`, using the existing transport lowering and neutral evaluator. Replace repeated assembly of the static portions of `evaluateNeutralResponseViaBroker` with registered references. Add bounded incremental stream handling, including split UTF-8, total byte and chunk limits, EOF and cancellation. Finally route `runWasmCapability` and `runJsCapability` through those same transitions. Keep fresh WASM instances and existing synchronous import semantics. Model suspended work explicitly at existing asynchronous boundaries. Never turn a synchronous capability import into an implicit promise.
 
+### Trusted capability failure after a neutral response
+
+Keep the dispatch attempt and the provider invocation distinct. An HTTP
+observation can settle an individual attempt as refused. On a trusted
+neutral route the provider still owes a result for its selected receipt.
+The staged driver sends the actual completion tag and variant or failure
+code through `HOST_MATCH`. An exception without a code supplies no
+matching result. The driver must never invent the expected failure code
+on behalf of the provider.
+
+| Observations for a mutation | Broker disposition on failure |
+| --- | --- |
+| No dispatch | Keep the reported local error |
+| A sent attempt lacks a confirmed refusal | Unknown completion |
+| All attempts refused, trusted neutral receipt still awaiting a result | Unknown completion |
+| Trusted result disagrees with its neutral receipt | Unknown completion and no further send or response on that handle |
+| All attempts refused and the trusted failure matches its receipt | Keep the approved failure |
+
+The browser must report the real attempt, snapshot and exception. It
+owns the deadline, the reader, the capability instance and the
+data-only traversal. A provider catching a rejected mediated request
+cannot erase the saved failure. Rust chooses whether to replace its
+code with `unknown_completion` before the actor receives it. A late
+observation on a consumed handle cannot change that result. Ordinary
+queries retain their error codes. The direct and confined drivers
+still need a separate review of their local error classification.
+
 ## 7. Relays and recovery
 
 Move `dispatchEffects`, transaction bucketing, the ordering logic of `drainRelayQueue` and cancellation of deferred non-relays together. The existing broker batch route handles admission. Use the Rust in-process route method inside the broker to avoid serializing an intermediate routing result to JS and reading it back.

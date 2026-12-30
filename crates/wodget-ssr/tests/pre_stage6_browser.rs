@@ -328,13 +328,24 @@ impl BrowserSession {
     #[cfg(feature = "candidate-host")]
     fn measurement_page(server: &StaticServer, page: &str) -> Self {
         let url = format!("{}/{page}", server.base_url);
-        // Only retry a blank setup page. No module import, application
-        // mount, navigation under test or timing sample has begun yet.
+        Self::launch_at(&url).wait_for_wrapper(&url)
+    }
+
+    #[cfg(feature = "candidate-host")]
+    fn wait_for_wrapper(mut self, url: &str) -> Self {
+        // A launch URL can leave Chromium on a completed about:blank.
+        // Only then use explicit navigation on a fresh profile. No module
+        // import, application mount or timing sample has begun.
         for attempt in 1..=2 {
-            let mut browser = Self::launch_at(&url);
+            if attempt == 2 {
+                drop(self);
+                self = Self::launch();
+                let nav = self.cdp.call("Page.navigate", json!({"url": url})).unwrap();
+                assert!(nav["errorText"].is_null(), "{url}: {nav}");
+            }
             let deadline = Instant::now() + Duration::from_secs(10);
             loop {
-                let state = browser.cdp.eval_promise(
+                let state = self.cdp.eval_promise(
                     "Promise.resolve([location.href,document.readyState,!!document.querySelector('main')])"
                 );
                 if let Ok(payload) = &state
@@ -342,10 +353,14 @@ impl BrowserSession {
                     && payload[1] == "complete"
                     && payload[2] == true
                 {
-                    return browser;
+                    return self;
                 }
                 if Instant::now() >= deadline {
-                    eprintln!("measurement wrapper {url} attempt {attempt} timed out: {state:?}");
+                    assert!(
+                        matches!(&state, Ok(page) if *page == json!(["about:blank", "complete", false])),
+                        "unexpected measurement wrapper at {url}: {state:?}"
+                    );
+                    eprintln!("measurement wrapper {url} remained blank on attempt {attempt}");
                     break;
                 }
                 thread::sleep(Duration::from_millis(20));
@@ -410,6 +425,31 @@ impl BrowserSession {
         }
         panic!("timed out waiting for page load of {url}");
     }
+}
+
+#[cfg(feature = "candidate-host")]
+#[test]
+#[ignore = "real Chromium, force the unmeasured about:blank recovery branch"]
+fn cdp_measurement_blank_wrapper_recovery() {
+    let server = StaticServer::start(BTreeMap::from([(
+        "/start.html".into(),
+        (
+            "text/html".into(),
+            b"<!doctype html><main>ready</main>".to_vec(),
+        ),
+    )]));
+    let blank = BrowserSession::launch();
+    let original = blank.user_data_dir.clone();
+    let url = format!("{}/start.html", server.base_url);
+    let mut fresh = blank.wait_for_wrapper(&url);
+    assert_ne!(fresh.user_data_dir, original);
+    assert_eq!(
+        fresh
+            .cdp
+            .eval_promise("document.querySelector('main').textContent")
+            .unwrap(),
+        "ready"
+    );
 }
 
 impl Drop for BrowserSession {

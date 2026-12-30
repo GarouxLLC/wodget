@@ -52,6 +52,20 @@ fn staged_module_globals() {
         assert!(!source.contains("broker_replay_input_ptr"));
         assert!(!source.contains("actorTelemetryByIdx"));
         assert!(source.contains("broker_register_host_operations"));
+        if mask & 0x400 != 0 {
+            assert!(source.contains(caps::STAGED_JS_CAPS));
+            assert!(!source.contains(caps::MOUNT_JS_CAPS));
+            for decision in [
+                "unknown_completion",
+                "isMutation",
+                "hadPriorNonRefusedDispatch",
+            ] {
+                assert!(
+                    !caps::STAGED_JS_CAPS.contains(decision),
+                    "{decision} in trusted driver"
+                );
+            }
+        }
         for removed in [
             "hostOpDeclaredGrants",
             "hostOpApprovedGrants",
