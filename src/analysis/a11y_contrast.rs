@@ -602,7 +602,7 @@ impl<'a> SchemeEvaluator<'a> {
         if depth > crate::limits::css_variable_depth() {
             return (
                 ResolvedColor::Unresolved("CSS variable resolution exceeded depth limit".into()),
-                false,
+                true,
             );
         }
 
@@ -628,14 +628,14 @@ impl<'a> SchemeEvaluator<'a> {
 
         // Not declared locally on this element -> inherit ancestor's ALREADY-COMPUTED value.
         if local_uncond_val.is_none() && local_cond_vals.is_empty() {
-            let (res, hit_cycle) = match parent {
+            let (res, hit_incomplete) = match parent {
                 Some(p) => self.resolve_var(p, var_name, depth, active),
                 None => (ResolvedColor::Undefined(var_name.to_owned()), false),
             };
-            if !hit_cycle && !self.stats.budget_exhausted {
+            if !hit_incomplete && !self.stats.budget_exhausted {
                 self.var_memo.insert(memo_key, res.clone());
             }
-            return (res, hit_cycle);
+            return (res, hit_incomplete);
         }
 
         // Declared locally (unconditionally and/or conditionally) on `env_id`.
@@ -648,8 +648,8 @@ impl<'a> SchemeEvaluator<'a> {
             );
         }
 
-        let (base, mut hit_cycle) = match local_uncond_val {
-            Some(val) => self.resolve_expr(env_id, &val, depth + 1, active),
+        let (base, mut hit_incomplete) = match local_uncond_val {
+            Some(val) => self.resolve_expr(env_id, &val, depth, active),
             None => match parent {
                 Some(p) => self.resolve_var(p, var_name, depth, active),
                 None => (ResolvedColor::Undefined(var_name.to_owned()), false),
@@ -664,8 +664,8 @@ impl<'a> SchemeEvaluator<'a> {
                     final_res = budget_err;
                     break;
                 }
-                let (cand_res, c_cycle) = self.resolve_expr(env_id, cand_val, depth + 1, active);
-                hit_cycle |= c_cycle;
+                let (cand_res, c_incomplete) = self.resolve_expr(env_id, cand_val, depth, active);
+                hit_incomplete |= c_incomplete;
                 if self.stats.budget_exhausted {
                     final_res = cand_res;
                     break;
@@ -683,10 +683,10 @@ impl<'a> SchemeEvaluator<'a> {
         }
 
         active.remove(&memo_key);
-        if !hit_cycle && !self.stats.budget_exhausted {
+        if !hit_incomplete && !self.stats.budget_exhausted {
             self.var_memo.insert(memo_key, final_res.clone());
         }
-        (final_res, hit_cycle)
+        (final_res, hit_incomplete)
     }
 
     fn resolve_expr(
@@ -702,7 +702,7 @@ impl<'a> SchemeEvaluator<'a> {
         if depth > crate::limits::css_variable_depth() {
             return (
                 ResolvedColor::Unresolved("CSS variable resolution exceeded depth limit".into()),
-                false,
+                true,
             );
         }
         let trimmed = raw.trim();
@@ -710,17 +710,17 @@ impl<'a> SchemeEvaluator<'a> {
             return (ResolvedColor::Static(c), false);
         }
         if let Some((var_name, fallback)) = tokens::parse_single_var_call(trimmed) {
-            let (var_res, hit_cycle) = self.resolve_var(env_id, var_name, depth + 1, active);
+            let (var_res, hit_incomplete) = self.resolve_var(env_id, var_name, depth + 1, active);
             if self.stats.budget_exhausted {
-                return (var_res, hit_cycle);
+                return (var_res, hit_incomplete);
             }
             if matches!(var_res, ResolvedColor::Undefined(_))
                 && let Some(fb) = fallback
             {
-                let (fb_res, fb_cycle) = self.resolve_expr(env_id, fb, depth + 1, active);
-                return (fb_res, hit_cycle || fb_cycle);
+                let (fb_res, fb_incomplete) = self.resolve_expr(env_id, fb, depth + 1, active);
+                return (fb_res, hit_incomplete || fb_incomplete);
             }
-            return (var_res, hit_cycle);
+            return (var_res, hit_incomplete);
         }
         (
             ResolvedColor::Unresolved(format!(
@@ -1004,25 +1004,23 @@ impl<'a> SchemeEvaluator<'a> {
         let base_paint = match uncond {
             Some(win) => {
                 let uses_var = tokens::has_var_reference(&win.value);
-                let color = match kind {
-                    PaintKind::Color => self.resolve_color_top(env_id, &win.value),
-                    PaintKind::Background => {
-                        match self.resolve_background_top(env_id, &win.value) {
-                            Some(c) => c,
-                            None => return inherited.cloned(),
-                        }
-                    }
-                    PaintKind::Border => self.resolve_border_top(env_id, &win.value),
+                let resolved_opt = match kind {
+                    PaintKind::Color => Some(self.resolve_color_top(env_id, &win.value)),
+                    PaintKind::Background => self.resolve_background_top(env_id, &win.value),
+                    PaintKind::Border => Some(self.resolve_border_top(env_id, &win.value)),
                 };
-                Some(ResolvedPaint {
-                    color,
-                    raw: win.value.clone(),
-                    span: win.span,
-                    selector: win.selector.clone(),
-                    scope_actor: win.scope_actor.clone(),
-                    uses_var,
-                    is_conditional: false,
-                })
+                match resolved_opt {
+                    Some(color) => Some(ResolvedPaint {
+                        color,
+                        raw: win.value.clone(),
+                        span: win.span,
+                        selector: win.selector.clone(),
+                        scope_actor: win.scope_actor.clone(),
+                        uses_var,
+                        is_conditional: false,
+                    }),
+                    None => inherited.cloned(),
+                }
             }
             None => inherited.cloned(),
         };
@@ -1156,7 +1154,6 @@ impl<'a> SchemeEvaluator<'a> {
         );
 
         let declared_color = matched.color_uncond.is_some() || !matched.color_cond.is_empty();
-        let declared_bg = matched.bg_uncond.is_some() || !matched.bg_cond.is_empty();
         let declared_border = matched.border_uncond.is_some() || !matched.border_cond.is_empty();
 
         let eff_color = self.resolve_paint_with_cond(
@@ -1174,10 +1171,11 @@ impl<'a> SchemeEvaluator<'a> {
             PaintKind::Background,
         );
 
-        // Evaluate text contrast when this element declares `color`, OR declares
-        // `background` and directly renders text, and at least one side uses a
-        // CSS custom property (`var(--...)`).
-        if (declared_color || (declared_bg && has_direct_text))
+        // Evaluate text contrast when this element declares `color` OR directly
+        // renders text (so split ancestor `background` + inherited `color` on
+        // descendant text is always checked), and at least one side uses a CSS
+        // custom property (`var(--...)`). `seen_emissions` deduplicates siblings.
+        if (declared_color || has_direct_text)
             && let (Some(fg), Some(bg)) = (&eff_color, &eff_bg)
             && (fg.uses_var || bg.uses_var)
         {

@@ -337,9 +337,9 @@ impl Tier2BrowserReport {
         }
     }
 
-    /// Updates a named Tier 2 check with an explicit status (`pass`, `fail`,
-    /// `partial`, `unresolved`, or `not_run`) plus scope/conditions metadata
-    /// and recomputes the aggregate Tier 2 status.
+    /// Updates or inserts a named Tier 2 check with an explicit status (`pass`,
+    /// `fail`, `partial`, `unresolved`, or `not_run`) plus scope/conditions
+    /// metadata and recomputes the aggregate Tier 2 status.
     ///
     /// Aggregate rollup never reports `"pass"` when any check is `"fail"`,
     /// `"unresolved"`, `"partial"`, or `"not_run"`.
@@ -351,11 +351,21 @@ impl Tier2BrowserReport {
         conditions: Option<String>,
         details: impl Into<String>,
     ) {
+        let details = Some(details.into());
         if let Some(entry) = self.checks.iter_mut().find(|c| c.id == id) {
             entry.status = status.as_str().to_owned();
             entry.scope = scope;
             entry.conditions = conditions;
-            entry.details = Some(details.into());
+            entry.details = details;
+        } else {
+            self.checks.push(Tier2BrowserCheck {
+                id: id.to_owned(),
+                wcag_sc: infer_tier2_wcag_sc(id),
+                status: status.as_str().to_owned(),
+                scope,
+                conditions,
+                details,
+            });
         }
         self.recompute_status();
     }
@@ -384,6 +394,23 @@ impl Tier2BrowserReport {
             self.status = Tier2CheckStatus::Partial.as_str().into();
         }
     }
+}
+
+fn infer_tier2_wcag_sc(id: &str) -> Vec<String> {
+    if let Some(rest) = id.strip_prefix("WCAG_") {
+        let mut parts = rest.split('_');
+        if let (Some(a), Some(b), Some(c)) = (parts.next(), parts.next(), parts.next())
+            && !a.is_empty()
+            && !b.is_empty()
+            && !c.is_empty()
+            && a.bytes().all(|x| x.is_ascii_digit())
+            && b.bytes().all(|x| x.is_ascii_digit())
+            && c.bytes().all(|x| x.is_ascii_digit())
+        {
+            return vec![format!("{a}.{b}.{c}")];
+        }
+    }
+    Vec::new()
 }
 
 /// Runs all 11 static WCAG 2.2 AA rules against a checked program and returns
@@ -1613,7 +1640,7 @@ impl<'a> Collector<'a> {
                                 branch: branch.to_owned(),
                                 tag: tag.clone(),
                                 role: role.unwrap_or("custom-clickable").to_owned(),
-                                label: "uncertain keyboard handler Ã¢â‚¬â€ verify Enter/Space/Arrow activation and focus movement manually".into(),
+                                label: "uncertain keyboard handler - verify Enter/Space/Arrow activation and focus movement manually".into(),
                             });
                         }
                         if let Some(reason) = verdict.error_message {
@@ -2509,7 +2536,7 @@ impl<'a> Collector<'a> {
                                 branch: branch.to_owned(),
                                 tag: tag.clone(),
                                 role: role.unwrap_or("custom-clickable").to_owned(),
-                                label: "uncertain keyboard handler Ã¢â‚¬â€ verify Enter/Space/Arrow activation and focus movement manually".into(),
+                                label: "uncertain keyboard handler - verify Enter/Space/Arrow activation and focus movement manually".into(),
                             });
                         }
                         if let Some(reason) = verdict.error_message {

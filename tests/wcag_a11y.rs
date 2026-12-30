@@ -3426,16 +3426,16 @@ app "CyclicAndIndependentSchemes" {
         ledger_cyc.tier1_static.diagnostics
     );
 
-    // 6. Depth exhaustion (exceeding css_variable_depth = 16) via AST -> unresolved cleanly!
+    // 6. Depth exhaustion (exceeding css_variable_depth = 32) via AST -> unresolved cleanly!
     let mut deep_tokens = String::from("--d0: #111111; --paper: #ffffff; ");
-    for i in 1..=20 {
+    for i in 1..=36 {
         deep_tokens.push_str(&format!("--d{i}: var(--d{}); ", i - 1));
     }
     let deep_src = format!(
         r#"app "DeepAliasDepth" {{
   layout workspace;
   tokens {{ {deep_tokens} }}
-  style {{ .deep {{ color: var(--d20); background: var(--paper); }} }}
+  style {{ .deep {{ color: var(--d36); background: var(--paper); }} }}
   actor main {{ view {{ <div class="deep">Too deep</div> }} }}
 }}"#
     );
@@ -4139,5 +4139,260 @@ app "ValidLocalRowAndExportedRef" {
             )
             .tier1_static
             .passed
+    );
+}
+
+#[test]
+fn r2_review_r5_regressions_contrast_memo_nested_if_and_tier2_upsert() {
+    // 1. P1-02: Split ancestor `background` + inherited `color` on descendant text MUST FAIL!
+    let split_ancestor_bg_inherited_color = r#"
+app "SplitAncestorBgInheritedColor" {
+  layout workspace;
+  tokens {
+    light {
+      --ink: #eeeeee;
+      --paper: #ffffff;
+    }
+  }
+  style {
+    body { color: var(--ink); background: #000000; }
+    .card { background: var(--paper); }
+  }
+  actor main {
+    view {
+      <div class="card"><p>Low contrast inherited text</p></div>
+    }
+  }
+}
+"#;
+    assert_eq!(
+        check_strict_wcag(split_ancestor_bg_inherited_color, &["main"])
+            .expect_err(
+                "ancestor .card background + inherited body color on <p> must fail contrast"
+            )
+            .code,
+        "A11Y_TOKEN_CONTRAST"
+    );
+    let (ast_split_diags, _) = analyse_ast(
+        &parser::parse(split_ancestor_bg_inherited_color).unwrap(),
+        "en",
+        true,
+    );
+    assert!(
+        ast_split_diags
+            .iter()
+            .any(|d| d.code == "A11Y_TOKEN_CONTRAST"),
+        "AST must also diagnose split ancestor background + inherited color on descendant text"
+    );
+
+    // 2. P1-02: Unconditional `background: transparent` must NOT skip conditional `@media` bg overrides!
+    let transparent_base_with_cond_bg = r#"
+app "TransparentBaseCondBg" {
+  layout workspace;
+  tokens {
+    light {
+      --ink: #111111;
+      --paper: #ffffff;
+      --bad-bg: #181818;
+    }
+  }
+  style {
+    body { background: var(--paper); color: var(--ink); }
+    .chip { background: transparent; color: var(--ink); }
+    @media (min-width: 600px) {
+      .chip { background: var(--bad-bg); }
+    }
+  }
+  actor main {
+    view { <span class="chip">Conditional bg chip</span> }
+  }
+}
+"#;
+    let (_, ledger_trans) = check_default(transparent_base_with_cond_bg, &["main"]);
+    assert!(
+        !ledger_trans.tier1_static.passed,
+        "conditional background override after `background: transparent` must not silently pass"
+    );
+    assert!(
+        !ledger_trans
+            .tier3_human_review
+            .unresolved_contrast
+            .is_empty(),
+        "conditional background override after `background: transparent` must record Tier 3 unresolved contrast"
+    );
+
+    // 3. P1-04: Depth-limit exhaustion must NEVER poison `var_memo` for shorter chains, AND depth
+    //    is incremented once per hop (so a 24-hop chain resolves cleanly while a 35-hop chain hits limit)!
+    let mut chain_decls = String::from("      --d0: #eeeeee;\n      --paper: #ffffff;\n");
+    for i in 1..=35 {
+        chain_decls.push_str(&format!("      --d{i}: var(--d{});\n", i - 1));
+    }
+    let depth_memo_src = format!(
+        r#"
+app "DepthLimitNoMemoPoison" {{
+  layout workspace;
+  tokens {{
+    light {{
+{chain_decls}    }}
+  }}
+  style {{
+    .too-deep {{ color: var(--d35); background: var(--paper); }}
+    .mid-ok-depth {{ color: var(--d24); background: var(--paper); }}
+    .short-bad {{ color: var(--d10); background: var(--paper); }}
+  }}
+  actor main {{
+    view {{
+      <div class="too-deep">Exceeds 32 hops</div>
+      <div class="mid-ok-depth">24 hops resolves to #eeeeee</div>
+      <div class="short-bad">10 hops must not see poisoned cache</div>
+    }}
+  }}
+}}
+"#
+    );
+    let (diags_depth, ledger_depth) =
+        analyse_ast(&parser::parse(&depth_memo_src).unwrap(), "en", true);
+    assert!(
+        diags_depth.iter().any(|d| d.code == "A11Y_TOKEN_CONTRAST"),
+        "short chain --d10 and 24-hop --d24 must still diagnose #eeeeee on #ffffff after --d35 hits depth limit: {diags_depth:?}"
+    );
+    assert!(
+        ledger_depth
+            .tier3_human_review
+            .unresolved_contrast
+            .iter()
+            .any(|u| u.reason.contains("depth limit")),
+        "35-hop --d35 must still record depth-limit unresolved reason in Tier 3"
+    );
+
+    // 4. P2-01: Nested `#if` `aria-labelledby` targets must NOT be falsely promoted to `always_present = true`!
+    //    (Test both dynamic `ref` in IR+AST and static `id` in AST.)
+    let nested_if_ref_labelledby = r#"
+app "NestedIfRefLabelledBy" {
+  layout workspace;
+  actor main {
+    ref lbl: element_ref<element>;
+    state a: bool = true;
+    state b: bool = false;
+    action go() {}
+    view {
+      {#if a}
+        {#if b}<span ref={lbl}>Yes</span>{/if}
+      {:else}
+        <span ref={lbl}>No</span>
+      {/if}
+      <button type="button" aria-labelledby={[lbl]} on:click={go()}></button>
+    }
+  }
+}
+"#;
+    assert_eq!(
+        check_strict_wcag(nested_if_ref_labelledby, &["main"])
+            .expect_err(
+                "nested #if where `a && !b` omits ref={lbl} must fail A11Y_INTERACTIVE_NAME"
+            )
+            .code,
+        "A11Y_INTERACTIVE_NAME"
+    );
+    let (ast_nested_ref_diags, _) = analyse_ast(
+        &parser::parse(nested_if_ref_labelledby).unwrap(),
+        "en",
+        true,
+    );
+    assert!(
+        ast_nested_ref_diags
+            .iter()
+            .any(|d| d.code == "A11Y_INTERACTIVE_NAME"),
+        "AST must also reject nested #if conditionally-absent ref aria-labelledby target"
+    );
+
+    let nested_if_static_labelledby = r#"
+app "NestedIfStaticLabelledBy" {
+  layout workspace;
+  actor main {
+    state a: bool = true;
+    state b: bool = false;
+    action go() {}
+    view {
+      {#if a}
+        {#if b}<span id="lbl">Yes</span>{/if}
+      {:else}
+        <span id="lbl">No</span>
+      {/if}
+      <button type="button" aria-labelledby="lbl" on:click={go()}></button>
+    }
+  }
+}
+"#;
+    let (ast_nested_diags, _) = analyse_ast(
+        &parser::parse(nested_if_static_labelledby).unwrap(),
+        "en",
+        true,
+    );
+    assert!(
+        ast_nested_diags
+            .iter()
+            .any(|d| d.code == "A11Y_INTERACTIVE_NAME"),
+        "AST must reject nested #if conditionally-absent static id aria-labelledby target"
+    );
+
+    // Positive control: both branches unconditionally guarantee ref={lbl} -> PASS!
+    let guaranteed_if_labelledby = r#"
+app "GuaranteedIfLabelledBy" {
+  layout workspace;
+  actor main {
+    ref lbl: element_ref<element>;
+    state a: bool = true;
+    action go() {}
+    view {
+      {#if a}
+        <span ref={lbl}>Yes</span>
+      {:else}
+        <span ref={lbl}>No</span>
+      {/if}
+      <button type="button" aria-labelledby={[lbl]} on:click={go()}></button>
+    }
+  }
+}
+"#;
+    assert!(
+        check_strict_wcag(guaranteed_if_labelledby, &["main"])
+            .expect("both branches unconditionally providing ref={lbl} must pass")
+            .tier1_static
+            .passed
+    );
+
+    // 5. P2-05: `Tier2BrowserReport::record_status` must upsert `WCAG_1_4_4_VIEWPORT_DPR_EMULATION`
+    //    (with wcag_sc ["1.4.4"]) and include it in aggregate rollup!
+    let mut t2 = Tier2BrowserReport::not_run();
+    for id in [
+        "WCAG_1_4_4_RESIZE_TEXT_200",
+        "WCAG_1_4_10_REFLOW_320",
+        "WCAG_1_4_3_COMPUTED_CONTRAST",
+        "WCAG_2_4_7_FOCUS_VISIBLE",
+        "WCAG_2_4_11_FOCUS_NOT_OBSCURED",
+        "WCAG_2_5_8_TARGET_SIZE_24PX",
+        "WCAG_4_1_3_STATUS_MESSAGES",
+    ] {
+        t2.record_status(id, Tier2CheckStatus::Pass, None, None, "ok");
+    }
+    assert_eq!(t2.status, "pass");
+    t2.record_status(
+        "WCAG_1_4_4_VIEWPORT_DPR_EMULATION",
+        Tier2CheckStatus::Partial,
+        Some("640x400@2x emulation".into()),
+        Some("viewport/DPR emulation".into()),
+        "layout ok; real browser zoom unverified",
+    );
+    let dpr_entry = t2
+        .checks
+        .iter()
+        .find(|c| c.id == "WCAG_1_4_4_VIEWPORT_DPR_EMULATION")
+        .expect("record_status must upsert WCAG_1_4_4_VIEWPORT_DPR_EMULATION");
+    assert_eq!(dpr_entry.wcag_sc, vec!["1.4.4".to_owned()]);
+    assert_eq!(dpr_entry.status, "partial");
+    assert_eq!(
+        t2.status, "partial",
+        "upserted partial emulation check must roll up into aggregate status"
     );
 }

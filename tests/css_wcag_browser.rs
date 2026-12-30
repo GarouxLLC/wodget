@@ -1647,6 +1647,14 @@ emitReport({
         "CRM status region present; AT speech verified in Tier 3",
     );
     // Ledger aggregate rolls up honestly from individual checks (never hardcoding that CRM must fail!).
+    let dpr_entry = ledger
+        .tier2_browser
+        .checks
+        .iter()
+        .find(|c| c.id == "WCAG_1_4_4_VIEWPORT_DPR_EMULATION")
+        .expect("CRM ledger must retain upserted WCAG_1_4_4_VIEWPORT_DPR_EMULATION check");
+    assert_eq!(dpr_entry.wcag_sc, vec!["1.4.4".to_owned()]);
+    assert_eq!(dpr_entry.status, "partial");
     let any_fail = ledger
         .tier2_browser
         .checks
@@ -2070,6 +2078,14 @@ emitReport({
             editor_report["afterStatus"].as_str().unwrap_or("")
         ),
     );
+    let dpr_entry = ledger
+        .tier2_browser
+        .checks
+        .iter()
+        .find(|c| c.id == "WCAG_1_4_4_VIEWPORT_DPR_EMULATION")
+        .expect("Editor ledger must retain upserted WCAG_1_4_4_VIEWPORT_DPR_EMULATION check");
+    assert_eq!(dpr_entry.wcag_sc, vec!["1.4.4".to_owned()]);
+    assert_eq!(dpr_entry.status, "partial");
     let any_fail = ledger
         .tier2_browser
         .checks

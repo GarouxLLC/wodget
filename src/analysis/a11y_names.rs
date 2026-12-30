@@ -1151,7 +1151,7 @@ fn collect_ir_id_targets_into<'a>(
                         scope_path,
                         env,
                         functions,
-                        false,
+                        true,
                         expr_ref_key_ir,
                     );
                     let n = collect_ir_id_targets(
@@ -1159,42 +1159,58 @@ fn collect_ir_id_targets_into<'a>(
                         scope_path,
                         env,
                         functions,
-                        false,
+                        true,
                         expr_ref_key_ir,
                     );
+                    let y_guar_static: BTreeSet<String> = y
+                        .static_ids
+                        .iter()
+                        .filter(|(_, es)| es.iter().any(|e| e.always_present))
+                        .map(|(k, _)| k.clone())
+                        .collect();
+                    let n_guar_static: BTreeSet<String> = n
+                        .static_ids
+                        .iter()
+                        .filter(|(_, es)| es.iter().any(|e| e.always_present))
+                        .map(|(k, _)| k.clone())
+                        .collect();
+                    let y_guar_dyn: BTreeSet<String> = y
+                        .dynamic_refs
+                        .iter()
+                        .filter(|(_, es)| es.iter().any(|e| e.always_present))
+                        .map(|(k, _)| k.clone())
+                        .collect();
+                    let n_guar_dyn: BTreeSet<String> = n
+                        .dynamic_refs
+                        .iter()
+                        .filter(|(_, es)| es.iter().any(|e| e.always_present))
+                        .map(|(k, _)| k.clone())
+                        .collect();
                     for (id, mut entries) in y.static_ids {
-                        let both = n.static_ids.contains_key(&id);
-                        if both && always_present {
-                            for e in &mut entries {
-                                e.always_present = true;
-                            }
+                        let both = y_guar_static.contains(&id) && n_guar_static.contains(&id);
+                        for e in &mut entries {
+                            e.always_present = e.always_present && always_present && both;
                         }
                         out.static_ids.entry(id).or_default().extend(entries);
                     }
                     for (id, mut entries) in n.static_ids {
-                        let both = out.static_ids.contains_key(&id);
-                        if both && always_present {
-                            for e in &mut entries {
-                                e.always_present = true;
-                            }
+                        let both = y_guar_static.contains(&id) && n_guar_static.contains(&id);
+                        for e in &mut entries {
+                            e.always_present = e.always_present && always_present && both;
                         }
                         out.static_ids.entry(id).or_default().extend(entries);
                     }
                     for (rk, mut entries) in y.dynamic_refs {
-                        let both = n.dynamic_refs.contains_key(&rk);
-                        if both && always_present {
-                            for e in &mut entries {
-                                e.always_present = true;
-                            }
+                        let both = y_guar_dyn.contains(&rk) && n_guar_dyn.contains(&rk);
+                        for e in &mut entries {
+                            e.always_present = e.always_present && always_present && both;
                         }
                         out.dynamic_refs.entry(rk).or_default().extend(entries);
                     }
                     for (rk, mut entries) in n.dynamic_refs {
-                        let both = out.dynamic_refs.contains_key(&rk);
-                        if both && always_present {
-                            for e in &mut entries {
-                                e.always_present = true;
-                            }
+                        let both = y_guar_dyn.contains(&rk) && n_guar_dyn.contains(&rk);
+                        for e in &mut entries {
+                            e.always_present = e.always_present && always_present && both;
                         }
                         out.dynamic_refs.entry(rk).or_default().extend(entries);
                     }
@@ -1394,37 +1410,57 @@ fn collect_ast_id_targets_into<'a>(
                     collect_ast_id_targets_into(no, env, always_present, expr_ref_key_ast, out);
                 }
                 None => {
-                    let y = collect_ast_id_targets(yes, env, false, expr_ref_key_ast);
-                    let n = collect_ast_id_targets(no, env, false, expr_ref_key_ast);
+                    let y = collect_ast_id_targets(yes, env, true, expr_ref_key_ast);
+                    let n = collect_ast_id_targets(no, env, true, expr_ref_key_ast);
+                    let y_guar_static: BTreeSet<String> = y
+                        .static_ids
+                        .iter()
+                        .filter(|(_, es)| es.iter().any(|e| e.always_present))
+                        .map(|(k, _)| k.clone())
+                        .collect();
+                    let n_guar_static: BTreeSet<String> = n
+                        .static_ids
+                        .iter()
+                        .filter(|(_, es)| es.iter().any(|e| e.always_present))
+                        .map(|(k, _)| k.clone())
+                        .collect();
+                    let y_guar_dyn: BTreeSet<String> = y
+                        .dynamic_refs
+                        .iter()
+                        .filter(|(_, es)| es.iter().any(|e| e.always_present))
+                        .map(|(k, _)| k.clone())
+                        .collect();
+                    let n_guar_dyn: BTreeSet<String> = n
+                        .dynamic_refs
+                        .iter()
+                        .filter(|(_, es)| es.iter().any(|e| e.always_present))
+                        .map(|(k, _)| k.clone())
+                        .collect();
                     for (id, mut entries) in y.static_ids {
-                        if n.static_ids.contains_key(&id) && always_present {
-                            for e in &mut entries {
-                                e.always_present = true;
-                            }
+                        let both = y_guar_static.contains(&id) && n_guar_static.contains(&id);
+                        for e in &mut entries {
+                            e.always_present = e.always_present && always_present && both;
                         }
                         out.static_ids.entry(id).or_default().extend(entries);
                     }
                     for (id, mut entries) in n.static_ids {
-                        if out.static_ids.contains_key(&id) && always_present {
-                            for e in &mut entries {
-                                e.always_present = true;
-                            }
+                        let both = y_guar_static.contains(&id) && n_guar_static.contains(&id);
+                        for e in &mut entries {
+                            e.always_present = e.always_present && always_present && both;
                         }
                         out.static_ids.entry(id).or_default().extend(entries);
                     }
                     for (rk, mut entries) in y.dynamic_refs {
-                        if n.dynamic_refs.contains_key(&rk) && always_present {
-                            for e in &mut entries {
-                                e.always_present = true;
-                            }
+                        let both = y_guar_dyn.contains(&rk) && n_guar_dyn.contains(&rk);
+                        for e in &mut entries {
+                            e.always_present = e.always_present && always_present && both;
                         }
                         out.dynamic_refs.entry(rk).or_default().extend(entries);
                     }
                     for (rk, mut entries) in n.dynamic_refs {
-                        if out.dynamic_refs.contains_key(&rk) && always_present {
-                            for e in &mut entries {
-                                e.always_present = true;
-                            }
+                        let both = y_guar_dyn.contains(&rk) && n_guar_dyn.contains(&rk);
+                        for e in &mut entries {
+                            e.always_present = e.always_present && always_present && both;
                         }
                         out.dynamic_refs.entry(rk).or_default().extend(entries);
                     }
