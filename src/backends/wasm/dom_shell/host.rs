@@ -36,6 +36,7 @@ pub(super) fn codec() -> String {
         "const HOST_VALUE={HOST_VALUE},HOST_FAILURE={HOST_FAILURE},HOST_LIVE={HOST_LIVE};"
     )
     .unwrap();
+    writeln!(out, "const NEXT_RELAY={NEXT_RELAY};").unwrap();
     out.push_str(BRIDGE);
     out
 }
@@ -46,6 +47,7 @@ class Read {
   constructor(bytes){this.bytes=bytes;this.view=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);this.pos=0;}
   take(n){const p=this.pos;if(n>this.bytes.length-p)throw Error('truncated');this.pos+=n;return this.bytes.subarray(p,p+n);}
   end(){if(this.pos!==this.bytes.length)throw Error('trailing bytes');}
+  wide(){const n=this.view.getBigUint64(this.pos,true);this.pos+=8;return n;}
   u(){const n=this.view.getUint32(this.pos,true);this.pos+=4;return n;}
   short(){const n=this.view.getUint16(this.pos,true);this.pos+=2;return n;}
   y(){return this.view.getUint8(this.pos++);}
@@ -82,7 +84,8 @@ function channel(ex,metrics){
     view.setUint16(p+6,tag,true);
     view.setUint32(p+8,bodyLen,true);
     write(view,buffer,p+12);
-    guard(ex.broker_host_step(len)===1);
+    const rc=ex.broker_host_step(len);
+    if(rc!==1)throw Error('host step '+tag+' rejected ('+rc+')');
     const offset=ex.broker_output_ptr()>>>0, size=ex.broker_output_len()>>>0;
     refresh();
     guard(offset<=buffer.length && size<=buffer.length-offset);
@@ -99,10 +102,15 @@ function channel(ex,metrics){
     return [result,r];
   }
   return {
-    bind(slots,profile=1){
-      return call(BIND,13+slots.length,(v,a,p)=>{
-        v.setBigUint64(p,1n,true);a[p+8]=profile;v.setUint32(p+9,slots.length,true);a.set(slots,p+13);
+    bind(slots,profile=1,names=null){
+      return call(BIND,13+slots.length+(names?4+names.length:0),(v,a,p)=>{
+        v.setBigUint64(p,1n,true);a[p+8]=profile;
+        if(names){v.setUint32(p+9,names.length,true);a.set(names,p+13);p+=4+names.length;}
+        v.setUint32(p+9,slots.length,true);a.set(slots,p+13);
       });
+    },
+    next(cursor){
+      return call(OBSERVE,9,(v,a,p)=>{a[p]=NEXT_RELAY;v.setBigUint64(p+1,cursor,true);});
     },
     prepare(owner,turn,frame){
       return call(PREPARE,34+frame.length,(v,a,p)=>{

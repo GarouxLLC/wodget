@@ -336,7 +336,15 @@ admission, including denying `print_page`):
   the latter. It checks local broker signatures and the static ABI version,
   then publishes `host_abi_version`, the shell and artifact digests together.
   Profile 2 allows live DOM commands and rejects adoption. The emitter
-  excludes network routes, relay writes, invalidations and hydration.
+  excludes network routes and hydration at this increment. Profile 3
+  adds static relay dictionaries and a continuation cursor. A single
+  broker drain groups writes within each frame, calls the existing checked
+  router, and releases ordered batches before deferred effects. The
+  browser delivers one recipient batch per continuation. The session
+  charges up to 65,536 items and 32 MiB cumulatively per drain, including
+  repeated deliveries and deferred work. This charge bounds payloads,
+  separately from allocator overhead and the router's pass limit.
+  Overflow stops the mount. A stale cursor cannot consume another item.
   Existing host grants register operation names and history watches before
   binding. A bound session refuses grant and relay reinitialization.
   Every host call still requires cached broker admission before dispatch.

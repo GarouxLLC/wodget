@@ -186,6 +186,9 @@ impl Effects {
         self.handles.retain(|_, h| self.live.contains_key(h));
     }
 
+    pub fn contains(&self, handle: u32) -> bool {
+        self.live.contains_key(&handle)
+    }
     pub fn len(&self) -> usize {
         self.live.len()
     }

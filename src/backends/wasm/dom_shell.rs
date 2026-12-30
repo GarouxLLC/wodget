@@ -658,6 +658,11 @@ fn emit_isolated_variant(features: DomShellFeatures, staged: bool) -> String {
         out.push_str(core::IMMEDIATE_DOM);
         out.push_str(core::IMMEDIATE_ACTOR_STATE);
     }
+    out.push_str(if staged {
+        staged::RELAYS
+    } else {
+        core::IMMEDIATE_RELAY_STATE
+    });
     out.push_str(core::MOUNT_PER_ACTOR_STATE_AND_HELPERS);
     out.push_str(if staged {
         staged::EFFECTS
@@ -876,6 +881,9 @@ mod tests {
             "allocShellEffectId",
             "shellEffectMeta",
             "drainRelayQueue(",
+            "relayTxBuckets",
+            "storeRelaySeqOffset",
+            "pendingNonRelayById",
         ] {
             assert!(
                 !src.contains(old),

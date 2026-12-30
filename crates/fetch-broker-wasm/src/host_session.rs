@@ -48,12 +48,14 @@ pub struct Publication {
     // Only the broker's effect coordinator should consume these bytes.
     pub(crate) intents: Vec<u8>,
     pub(crate) commands: Vec<Command>,
+    pub(crate) relays: Vec<crate::host_relay::Relay>,
 }
 
 struct Pending {
     ticket: Ticket,
     frame: PreparedFrame,
     effects: Delta,
+    relays: Vec<crate::host_relay::Relay>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,6 +77,7 @@ pub struct HostSession {
     dom: DomBrokerState,
     pending: Option<Pending>,
     effects: Effects,
+    pub(crate) relay_enabled: bool,
 }
 
 impl HostSession {
@@ -94,6 +97,7 @@ impl HostSession {
             dom,
             pending: None,
             effects: Effects::default(),
+            relay_enabled: false,
         })
     }
 
@@ -144,6 +148,7 @@ impl HostSession {
             bytes,
             Projection {
                 csr: true,
+                relay_enabled: self.relay_enabled,
                 fixture,
                 ..Projection::default()
             },
@@ -199,6 +204,7 @@ impl HostSession {
             ticket,
             frame,
             effects,
+            relays: projection.relays,
         });
         Ok(Batch {
             ticket,
@@ -221,6 +227,13 @@ impl HostSession {
     }
     pub(crate) fn effect_count(&self) -> usize {
         self.effects.len()
+    }
+
+    pub(crate) fn pending(&self) -> bool {
+        self.pending.is_some()
+    }
+    pub(crate) fn live_effect(&self, id: u32) -> bool {
+        self.effects.contains(id)
     }
 
     pub fn finish(&mut self, ticket: Ticket, result: Ack) -> Result<Publication, Fault> {
@@ -246,6 +259,7 @@ impl HostSession {
             effect_count: frame.effect_count,
             intents: frame.intents,
             commands: self.effects.commit(current.effects),
+            relays: current.relays,
         })
     }
 }
@@ -261,6 +275,8 @@ pub(crate) struct Projection {
     pub(crate) csr: bool,
     pub(crate) fixture: bool,
     pub(crate) intents: Vec<Intent>,
+    pub(crate) relay_enabled: bool,
+    pub(crate) relays: Vec<crate::host_relay::Relay>,
     bytes: Vec<u8>,
 }
 

@@ -17,6 +17,156 @@ fn counted(data: &[u8]) -> Vec<u8> {
     bytes
 }
 
+fn push_name(dst: &mut Vec<u8>, name: &str, id: u32) {
+    dst.extend(1u32.to_le_bytes());
+    dst.extend(counted(name.as_bytes()));
+    dst.extend(id.to_le_bytes());
+}
+
+fn relay_session() -> (Broker, Vec<u8>) {
+    use actor_broker_checked::relay::{
+        RELAY_KIND_STORE, RelayEdge, StoreReadGrant, StoreWriteGrant,
+    };
+    use fetch_broker_wasm::{
+        dom_broker::{DomSlotDecl, InitDomSlotsInput, encode_init_dom_slots},
+        unified::{InitRelaysInput, encode_init_relays},
+    };
+    let mut b = Broker::new();
+    let grant = StoreWriteGrant {
+        writer_actor: 1,
+        cap_id: 1,
+        store_id: 10,
+        field_id: 0,
+    };
+    let input = InitRelaysInput {
+        actor_count: 2,
+        max_relay_passes: 4,
+        declared_writes: vec![grant],
+        approved_writes: vec![grant],
+        approved_reads: vec![StoreReadGrant {
+            reader_actor: 0,
+            store_id: 10,
+        }],
+        declared_invalidations: vec![],
+        approved_invalidations: vec![],
+        flow_graph_relays: vec![RelayEdge {
+            kind: RELAY_KIND_STORE,
+            writer_actor: 1,
+            reader_actor: 0,
+            channel_id: 10,
+            sub_id: 0,
+        }],
+    };
+    assert_eq!(b.init_relays_bytes(&encode_init_relays(&input)), 1);
+    let mut names = Vec::new();
+    push_name(&mut names, "set", 1);
+    push_name(&mut names, "store", 10);
+    names.extend(1u32.to_le_bytes());
+    names.extend(counted(b"store"));
+    push_name(&mut names, "field", 0);
+    names.extend([0; 4]);
+    push_name(&mut names, "", 0);
+    names.extend([0; 4]);
+    let slots = encode_init_dom_slots(&InitDomSlotsInput {
+        actor_count: 2,
+        slots: (0..2)
+            .map(|actor_idx| DomSlotDecl {
+                actor_idx,
+                slot_id: actor_idx + 1,
+                parent_slot: None,
+                slot_name: format!("a{actor_idx}"),
+            })
+            .collect(),
+        nested_pairs: vec![],
+    });
+    let mut body = 1u64.to_le_bytes().to_vec();
+    body.push(3);
+    body.extend(counted(&names));
+    body.extend(counted(&slots));
+    assert_eq!(b.host_step_bytes(&envelope(1, &body)), 1);
+    let writer = b.output()[36..56].to_vec();
+    (b, writer)
+}
+
+fn commit_intents(b: &mut Broker, owner: &[u8], turn: u64, intents: &[Vec<u8>]) -> u64 {
+    let mut body = owner.to_vec();
+    body.extend(turn.to_le_bytes());
+    body.extend([0; 2]);
+    let mut frame = b"MRFW".to_vec();
+    frame.extend([0; 4]);
+    frame.extend((intents.len() as u32).to_le_bytes());
+    frame.extend(intents.concat());
+    frame.extend([0; 28]);
+    body.extend(counted(&frame));
+    assert_eq!(b.host_step_bytes(&envelope(2, &body)), 1);
+    assert_eq!(b.output()[6], 102);
+    let mut finish = b.output()[12..48].to_vec();
+    finish.extend([0; 5]);
+    assert_eq!(b.host_step_bytes(&envelope(3, &finish)), 1);
+    assert_eq!(b.output()[6], 104);
+    assert_eq!(&b.output()[56..], &[0; 4]);
+    u64::from_le_bytes(b.output()[48..56].try_into().unwrap())
+}
+
+fn write(tx: u32, value: &str) -> Vec<u8> {
+    let mut bytes = vec![if tx == 0 { 4 } else { 6 }, 1, 0, 0, 0];
+    if tx != 0 {
+        bytes.extend(tx.to_le_bytes());
+    }
+    for name in ["set", "store", "field", value] {
+        bytes.extend(counted(name.as_bytes()));
+    }
+    bytes
+}
+
+fn next_relay(cursor: u64) -> Vec<u8> {
+    let mut bytes = vec![6];
+    bytes.extend(cursor.to_le_bytes());
+    envelope(4, &bytes)
+}
+
+#[test]
+fn recursive_relay_keeps_atomic_batches_and_cancels_deferred_timer() {
+    for tx in [0, 7] {
+        let (mut b, writer) = relay_session();
+        let timer = vec![3, 42, 0, 0, 0, 5, 0, 0, 0];
+        let cursor = commit_intents(&mut b, &writer, 1, &[write(tx, "1"), timer, write(tx, "2")]);
+        assert_ne!(cursor, 0);
+        assert_eq!(b.host_step_bytes(&next_relay(cursor + 1)), ERR_PROTOCOL);
+        assert_eq!(b.host_step_bytes(&next_relay(cursor)), 1);
+        // Two writes arrive together, including the intermediate value, in frame order.
+        let mut expected = vec![1, 0, 0, 0, 0, 2, 0, 0, 0];
+        for seq in 1u32..=2 {
+            expected.extend(counted(b"store"));
+            expected.extend(counted(b"field"));
+            expected.extend(seq.to_le_bytes());
+            expected.extend(counted(seq.to_string().as_bytes()));
+        }
+        assert_eq!(&b.output()[36..], expected);
+        let cursor = u64::from_le_bytes(b.output()[28..36].try_into().unwrap());
+        let cancel = vec![2, 42, 0, 0, 0];
+        assert_eq!(
+            commit_intents(&mut b, &writer, 2, &[cancel, write(tx, "3")]),
+            0
+        );
+        assert_eq!(b.host_step_bytes(&next_relay(cursor)), 1);
+        assert_eq!(b.output()[36], 1);
+        let cursor = u64::from_le_bytes(b.output()[28..36].try_into().unwrap());
+        assert_eq!(b.host_step_bytes(&next_relay(cursor)), 1);
+        assert_eq!(b.output()[36], 5);
+        assert_eq!(
+            &b.output()[49..],
+            &[1, 0, 0, 0, 2, 0, 4, 0, 0, 0, 1, 0, 0, 0]
+        );
+        let cursor = u64::from_le_bytes(b.output()[28..36].try_into().unwrap());
+        assert_eq!(b.host_step_bytes(&next_relay(cursor)), 1);
+        assert_eq!(&b.output()[28..], &[0; 8]);
+        assert_eq!(b.host_step_bytes(&next_relay(cursor)), ERR_PROTOCOL);
+        assert_eq!(b.host_step_bytes(&envelope(4, &[2])), 1);
+        assert_eq!(b.output(), envelope(104, &[0; 4]));
+    }
+}
+
 fn slots() -> Vec<u8> {
     // Single actor, default slot 1 named a0, no parent or nested pairs.
     vec![

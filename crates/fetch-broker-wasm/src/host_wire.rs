@@ -5,6 +5,11 @@ use crate::host_session::{Ack, Binding, Fault, HostSession, Ticket};
 use crate::wire::{
     ERR_BAD_INPUT_LEN, ERR_INVALID_TAG, ERR_LIMIT_EXCEEDED, ERR_TRAILING_BYTES, ERR_TRUNCATED,
 };
+use crate::{
+    broker::RelaySession,
+    host_effects::Command,
+    host_relay::{Delivery, Drain},
+};
 use wodget_dom_vocab::host::*;
 type HostOps = std::collections::BTreeMap<usize, (u8, String)>;
 
@@ -79,6 +84,7 @@ fn status(out: &mut Vec<u8>, code: i32, index: u32) {
 
 #[derive(Default)]
 pub(crate) struct Channel {
+    drain: Option<Drain>,
     session: Option<HostSession>,
     disposed: bool,
     fixture: bool,
@@ -88,6 +94,7 @@ impl Channel {
     pub(crate) const fn new() -> Self {
         Self {
             session: None,
+            drain: None,
             disposed: false,
             fixture: false,
         }
@@ -99,7 +106,13 @@ impl Channel {
         self.session.as_ref().map(HostSession::dom)
     }
 
-    pub(crate) fn step(&mut self, bytes: &[u8], out: &mut Vec<u8>, ops: Option<&HostOps>) -> i32 {
+    pub(crate) fn step(
+        &mut self,
+        bytes: &[u8],
+        out: &mut Vec<u8>,
+        ops: Option<&HostOps>,
+        router: Option<&mut RelaySession>,
+    ) -> i32 {
         out.clear();
         if bytes.len() > MAX_REQUEST_BYTES {
             return ERR_LIMIT_EXCEEDED;
@@ -107,7 +120,7 @@ impl Channel {
         out.extend(MAGIC);
         out.extend(VERSION.to_le_bytes());
         out.extend([0; 6]);
-        match self.request(Reader(bytes), out, ops) {
+        match self.request(Reader(bytes), out, ops, router) {
             Ok(tag) => {
                 let len = (out.len() - 12) as u32;
                 out[6..8].copy_from_slice(&tag.to_le_bytes());
@@ -126,6 +139,7 @@ impl Channel {
         mut r: Reader<'_>,
         out: &mut Vec<u8>,
         ops: Option<&HostOps>,
+        router: Option<&mut RelaySession>,
     ) -> Result<u16, i32> {
         if r.number::<4>()? != MAGIC || r.u16()? != VERSION {
             return Err(ERR_PROTOCOL);
@@ -139,9 +153,14 @@ impl Channel {
                 return Err(ERR_PROTOCOL);
             }
             let epoch = r.u64()?;
-            let fixture = match r.byte()? {
-                1 => true,
-                2 => false,
+            let profile = r.byte()?;
+            let fixture = profile == 1;
+            let drain = match profile {
+                1 | 2 => None,
+                3 if router.is_some() => {
+                    let n = r.u32()? as usize;
+                    Some(Drain::new(r.take(n)?)?)
+                }
                 _ => return Err(ERR_INVALID_TAG),
             };
             let slots = decode_init_dom_slots(r.payload()?)?;
@@ -157,6 +176,11 @@ impl Channel {
             out.extend((MAX_WFRM_BYTES as u32).to_le_bytes());
             out.extend((crate::host_session::MAX_COMMAND_BYTES as u32).to_le_bytes());
             self.fixture = fixture;
+            if drain.is_some() && router.as_ref().map(|r| r.actor_count) != Some(count as usize) {
+                return Err(ERR_PROTOCOL);
+            }
+            session.relay_enabled = drain.is_some();
+            self.drain = drain;
             self.session = Some(session);
             return Ok(BOUND);
         }
@@ -169,7 +193,31 @@ impl Channel {
         };
         match tag {
             PREPARE => Self::prepare(session, r, out, self.fixture),
-            FINISH => Self::finish(session, r, out, self.fixture),
+            FINISH => Self::finish(
+                session,
+                r,
+                out,
+                self.fixture,
+                self.drain.as_mut().zip(router),
+            ),
+            OBSERVE if r.0.first() == Some(&NEXT_RELAY) => {
+                r.byte()?;
+                let cursor = r.u64()?;
+                r.end()?;
+                let (drain, router) = self.drain.as_mut().zip(router).ok_or(ERR_PROTOCOL)?;
+                let next = drain.next(cursor, session, router)?;
+                out.extend(std::mem::take(&mut drain.writes).to_le_bytes());
+                out.extend(std::mem::take(&mut drain.invalidations).to_le_bytes());
+                out.extend(std::mem::take(&mut drain.queue_ops).to_le_bytes());
+                out.extend(std::mem::take(&mut drain.lookups).to_le_bytes());
+                if let Some((serial, delivery)) = next {
+                    out.extend(serial.to_le_bytes());
+                    Self::delivery(delivery, out);
+                } else {
+                    out.extend(0u64.to_le_bytes());
+                }
+                Ok(WORK)
+            }
             OBSERVE if !self.fixture => Self::observe(session, r, out),
             DISPOSE => {
                 let scope = match r.byte()? {
@@ -187,6 +235,7 @@ impl Channel {
                     binding(out, owner);
                 } else {
                     self.session = None;
+                    self.drain = None;
                     self.disposed = true;
                     out.push(0);
                 }
@@ -266,11 +315,63 @@ impl Channel {
         Ok(WORK)
     }
 
+    fn delivery(delivery: Delivery, out: &mut Vec<u8>) {
+        match delivery {
+            Delivery::Store(actor, data) => {
+                out.push(1);
+                out.extend(actor.to_le_bytes());
+                out.extend(data);
+            }
+            Delivery::Invalidate(actor, data) => {
+                out.push(2);
+                out.extend(actor.to_le_bytes());
+                out.extend(data);
+            }
+            Delivery::Denied(actor, retire) => {
+                out.push(if retire { 3 } else { 4 });
+                out.extend(actor.to_le_bytes());
+            }
+            Delivery::Deferred(owner, serial, commands) => {
+                out.push(5);
+                out.extend(owner.actor.to_le_bytes());
+                out.extend(serial.to_le_bytes());
+                Self::encode_commands(commands, out);
+            }
+        }
+    }
+
+    fn encode_commands(commands: Vec<Command>, out: &mut Vec<u8>) {
+        out.extend((commands.len() as u32).to_le_bytes());
+        for cmd in commands {
+            match cmd {
+                Command::Host { handle, op, body } => {
+                    out.extend(1u16.to_le_bytes());
+                    out.extend(((12 + op.len() + body.len()) as u32).to_le_bytes());
+                    out.extend(handle.to_le_bytes());
+                    for s in [op, body] {
+                        out.extend((s.len() as u32).to_le_bytes());
+                        out.extend(s.as_bytes());
+                    }
+                }
+                Command::Timer { handle, delay } => {
+                    out.extend([3, 0, 8, 0, 0, 0]);
+                    out.extend(handle.to_le_bytes());
+                    out.extend(delay.to_le_bytes());
+                }
+                Command::Cancel(handle) => {
+                    out.extend([2, 0, 4, 0, 0, 0]);
+                    out.extend(handle.to_le_bytes());
+                }
+            }
+        }
+    }
+
     fn finish(
         session: &mut HostSession,
         mut r: Reader<'_>,
         out: &mut Vec<u8>,
         fixture: bool,
+        relay: Option<(&mut Drain, &mut RelaySession)>,
     ) -> Result<u16, i32> {
         let ticket = r.ticket()?;
         let applied = r.u32()?;
@@ -281,37 +382,24 @@ impl Channel {
         };
         r.end()?;
         match session.finish(ticket, Ack { applied, failure }) {
-            Ok(work) => {
+            Ok(mut work) => {
                 out.extend(work.count.to_le_bytes());
                 for n in work.telemetry {
                     out.extend(n.to_le_bytes());
                 }
                 out.extend(work.effect_count.to_le_bytes());
                 if !fixture {
-                    use crate::host_effects::Command;
-                    out.extend((work.commands.len() as u32).to_le_bytes());
-                    for cmd in work.commands {
-                        match cmd {
-                            Command::Host { handle, op, body } => {
-                                out.extend(1u16.to_le_bytes());
-                                out.extend(((12 + op.len() + body.len()) as u32).to_le_bytes());
-                                out.extend(handle.to_le_bytes());
-                                for s in [op, body] {
-                                    out.extend((s.len() as u32).to_le_bytes());
-                                    out.extend(s.as_bytes());
-                                }
-                            }
-                            Command::Timer { handle, delay } => {
-                                out.extend([3, 0, 8, 0, 0, 0]);
-                                out.extend(handle.to_le_bytes());
-                                out.extend(delay.to_le_bytes());
-                            }
-                            Command::Cancel(handle) => {
-                                out.extend([2, 0, 4, 0, 0, 0]);
-                                out.extend(handle.to_le_bytes());
-                            }
-                        }
+                    if let Some((drain, router)) = relay {
+                        let cursor = drain.enqueue(
+                            ticket.binding,
+                            ticket.serial,
+                            work.relays,
+                            &mut work.commands,
+                            router,
+                        )?;
+                        out.extend(cursor.unwrap_or_default().to_le_bytes());
                     }
+                    Self::encode_commands(work.commands, out);
                     return Ok(WORK);
                 }
                 // The fixture sink only records timer releases. Never hand raw

@@ -84,6 +84,83 @@ fn cdp_staged_live_events() {
     }
 }
 
+#[test]
+#[ignore = "real Chromium and local WHST runtimes"]
+fn cdp_staged_store_transactions() {
+    let policy=WodgetPolicy::from_json(r#"{
+      "schema_version":3,
+      "data":{"shared":{"fields":{"count":"number","theme":"text"}}},
+      "capabilities":{"set_theme":{"store":"shared","field":"theme"},"set_count":{"store":"shared","field":"count"}},
+      "records":{},"providers":{},
+      "actors":{"writer":{"reads":["shared"],"uses":["set_theme","set_count"]},
+                "reader":{"reads":["shared"],"uses":[]},"second":{"reads":["shared"],"uses":[]}}
+    }"#).unwrap();
+    let mut bundle=compile_wasm(r#"app "Store updates" {
+      layout workspace {
+        <main><actor-slot name="buttons" /><actor-slot name="first" /><actor-slot name="last" /></main>
+      }
+      data shared { count: number = 0; theme: text = "light"; }
+      capability set_theme writes shared.theme;
+      capability set_count writes shared.count;
+      actor writer {
+        uses set_theme, set_count;
+        reads shared;
+        action bump(){ invoke set_theme("dark"); invoke set_count(shared.count + 1); }
+        view in buttons { <button on:click={bump()}>Bump</button> }
+      }
+      actor reader {
+        reads shared;
+        view in first { <span class="first">{shared.theme} {shared.count}</span> }
+      }
+      actor second {
+        reads shared;
+        view in last { <span class="last">{shared.count}</span> }
+      }
+    }"#,&policy,Profile::Legacy,&WasmEmitOptions{
+      enable_ssr:false,per_actor_isolation:true,minify_js:false,..Default::default()
+    }).unwrap();
+    bundle
+        .attach_staged_csr(&candidate_runtime(), false)
+        .unwrap();
+    let mut routes = BTreeMap::new();
+    add_bundle_routes(&mut routes, &bundle);
+    routes.insert(
+        "/store.html".into(),
+        ("text/html".into(), b"<!doctype html><main></main>".to_vec()),
+    );
+    let server = StaticServer::start(routes);
+    let mut browser = BrowserSession::launch();
+    browser.navigate(&format!("{}/store.html", server.base_url));
+    let result=browser.cdp.eval_promise(r#"(async()=>{
+      const {mount}=await import('/dom-shell.mjs');
+      const root=document.querySelector('main'),trace=[], observed=[];
+      const text=()=>root.querySelector('.first')?.textContent.replace(/\s/g,'');
+      const app=await mount(root,{config:'/manifest.json',onFrameCommit:e=>{
+        trace.push(e.actorIdx);
+        if(e.actorIdx===1)observed.push(text());
+      }});
+      trace.length=observed.length=0;
+      const button=root.querySelector('button');
+      for(let i=0;i<40;i++)button.click();
+      const stats=app.getStats();
+      const summary={observed,trace,first:text(),last:root.querySelector('.last').textContent,
+        faults:stats.isolatedActorFaults,writes:stats.relayStoreWrites,terminal:stats.terminalEffectMappings};
+      app.unmount();
+      return {...summary,live:root.childNodes.length};
+    })()"#).unwrap();
+    println!("store summary {result}");
+    assert_eq!(result["writes"], 80);
+    assert_eq!(result["trace"], json!([0, 1, 2].repeat(40)));
+    assert_eq!(
+        result["observed"],
+        json!((1..=40).map(|n| format!("dark{n}")).collect::<Vec<_>>())
+    );
+    assert_eq!(result["last"], "40");
+    for key in ["faults", "terminal", "live"] {
+        assert_eq!(result[key], 0, "{key}");
+    }
+}
+
 fn counter_bundle() -> wodget::wasm::WasmBundle {
     let policy = WodgetPolicy::from_json(
         r#"{"schema_version":3,"data":{},"capabilities":{},"records":{},"providers":{},

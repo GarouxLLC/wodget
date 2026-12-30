@@ -51,7 +51,8 @@ pub(super) const SESSION: &str = r#"
   function registerFrameSlots(bytes){
     if(config.host_abi_version!==ABI || hostStep)throw Error('HOST_ABI_MISMATCH');
     const step=channel(brokerEx,hostMetrics);
-    const [tag,r]=step.bind(bytes,2);
+    guard(!relayEnabled || relaySessionReady);
+    const [tag,r]=relayEnabled?step.bind(bytes,3,relayNames()):step.bind(bytes,2);
     guard(tag===BOUND && r.u()===actorSlots.length);
     for(const slot of actorSlots){
       const owner=r.take(20).slice();
@@ -221,6 +222,92 @@ pub(super) const EFFECTS: &str = r#"
 
   function applyFrameForActor(actor,bytes,event,defer){
     return applyFrame(bytes,event,defer,actor);
+  }
+"#;
+
+pub(super) const RELAYS: &str = r#"
+  const relayCfg=config.relays;
+  let relaySessionReady=false;
+  const relayEnabled=Boolean(relayCfg?.declared_writes?.length || relayCfg?.declared_invalidations?.length);
+
+  function relayNames(){
+    const w=new BW(256);
+    function dictionary(names){
+      const entries=Object.entries(names||{});
+      w.u32(entries.length);
+      for(const [name,id] of entries){w.str(name);w.u32(id);}
+    }
+    dictionary(relayCfg.cap_ids);
+    dictionary(relayCfg.store_ids);
+    const fields=Object.entries(relayCfg.field_ids||{});
+    w.u32(fields.length);
+    for(const [store,names] of fields){w.str(store);dictionary(names);}
+    dictionary(relayCfg.op_ids);
+    dictionary(relayCfg.when_tag_ids);
+    dictionary(relayCfg.query_ids);
+    return w.out();
+  }
+
+  function readResources(work,limit){
+    const count=work.u(),effects=[];
+    guard(count<=limit);
+    for(let i=0;i<count;i++){
+      const kind=work.short(),len=work.u(),end=work.pos+len;
+      guard(kind>=1 && kind<=3);
+      if(kind===1)effects.push([kind,work.u(),work.s(),work.s()]);
+      else effects.push([kind,work.u(),kind===3?work.u():0]);
+      guard(work.pos===end);
+    }
+    return effects;
+  }
+
+  function nextDelivery(cursor){
+    const [tag,r]=hostStep.next(cursor);
+    guard(tag===WORK);
+    const writes=r.u(),invalidations=r.u();
+    stats.relayStoreWrites+=writes;
+    stats.relayQueueOps+=r.u();
+    stats.relayInvalidations+=invalidations;
+    stats.relaySlotLookups+=r.u();
+    const next=r.wide();
+    if(!next){r.end();return null;}
+    const kind=r.y(),slot=actorSlots[r.u()];
+    guard(slot && kind>=1 && kind<=5);
+    const item={next,kind,slot};
+    if(kind<=2)item.bytes=r.take(r.bytes.length-r.pos);
+    if(kind===5){
+      item.origin=r.wide();
+      item.effects=readResources(r,65536);
+    }
+    r.end();
+    return item;
+  }
+
+  function executeDeliveries(cursor,origin,event){
+    while(cursor && !stats.disposed && hostStep){
+      let item;
+      try{item=nextDelivery(cursor);}
+      catch(err){hostFrameFault(null,err);throw err;}
+      if(!item)return;
+      const {next,kind,slot,bytes,effects}=item;
+      cursor=next;
+      if(slot.faulted || !slot.binding)continue;
+      if(kind===5){
+        reserveResources(slot,effects);
+        startResources(slot,effects,item.origin===origin?event:null);
+      }else if(kind===3 || kind===4){
+        stats.blockedAttacks++;
+        if(kind===3)hostFrameFault(slot,new Error('relay_tx_denied'));
+        else recordError('denied','relay invalidation denied');
+      }else{
+        const fn=kind===1?'actor_deliver_store_update_batch':'actor_deliver_invalidation';
+        try{
+          const res=callWasm(slot.ex,'actor',fn,bytes);
+          if(res.rc<0)throw Error(fn+' rc='+res.rc);
+          if(res.out.length>=8)applyFrame(res.out,null,false,slot.idx);
+        }catch(err){hostFrameFault(slot,err);}
+      }
+    }
   }
 "#;
 
@@ -507,6 +594,7 @@ pub(super) const APPLY: &str = r#"
     const {ticket,ops}=decodeBatch(r,maxHostCommands,bytes);
     for(let i=0;i<slot.binding.length;i++)guard(ticket[i]===slot.binding[i]);
     guard(r.view.getBigUint64(ticket.byteOffset-r.bytes.byteOffset+20,true)===slot.turn);
+    const origin=relayEnabled?r.view.getBigUint64(ticket.byteOffset-r.bytes.byteOffset+28,true):0n;
     const previous=activePendingDomSync, sync=new Map(), activations=[];
     let applied=0,fault=null;
     activePendingDomSync=sync;
@@ -526,18 +614,11 @@ pub(super) const APPLY: &str = r#"
     if(result===RETIRE)return {fault:fault||new Error('Frame acknowledgement denied')};
     guard(result===WORK && !fault && work.u()===ops.length);
     const telemetry=[work.u(),work.u(),work.u(),work.u(),work.u(),work.u(),work.u()];
-    const intentCount=work.u(),count=work.u(),effects=[];
-    guard(count<=2*intentCount);
-    for(let i=0;i<count;i++){
-      const kind=work.short(),len=work.u(),end=work.pos+len;
-      guard(kind>=1 && kind<=3);
-      if(kind===1)effects.push([kind,work.u(),work.s(),work.s()]);
-      else effects.push([kind,work.u(),kind===3?work.u():0]);
-      guard(work.pos===end);
-    }
+    const intentCount=work.u(),cursor=relayEnabled?work.wide():0n;
+    const effects=readResources(work,2*intentCount);
     work.end();
     slot.turn++;
-    return {activations,telemetry,effects,intentCount,count:ops.length};
+    return {activations,telemetry,effects,intentCount,count:ops.length,cursor,origin};
   }
 
   function applyFrame(bytes,triggerEvent=null,deferEffects=false,expectedActorIdx=null){
@@ -567,6 +648,7 @@ pub(super) const APPLY: &str = r#"
     publishFrame(slot.idx,result.count,result.telemetry,result.intentCount);
     if(observations.length)drainObservations();
     if(result.activations.length)for(const [node,op] of result.activations)activateNode(slot,node,op);
+    if(result.cursor)executeDeliveries(result.cursor,result.origin,triggerEvent);
     if(effects.length && !deferEffects && !slot.faulted && !stats.disposed)startResources(slot,effects,triggerEvent);
     return effects;
   }

@@ -31,11 +31,12 @@ struct Session {
     machine: Machine,
 }
 
-struct RelaySession {
-    actor_count: usize,
-    live_actors: Vec<bool>,
+pub(crate) struct RelaySession {
+    pub(crate) actor_count: usize,
+    pub(crate) live_actors: Vec<bool>,
+    pub(crate) write_slots: crate::host_relay::Slots,
     approved_reads: Vec<StoreReadGrant>,
-    router: CheckedRelayRouter,
+    pub(crate) router: CheckedRelayRouter,
 }
 
 struct HostOpSession {
@@ -206,6 +207,7 @@ impl Broker {
             bytes,
             &mut self.output,
             self.host_op_session.as_ref().map(|s| &s.op_meta),
+            self.relay_session.as_mut(),
         )
     }
 
@@ -218,6 +220,7 @@ impl Broker {
             bytes,
             &mut self.output,
             self.host_op_session.as_ref().map(|s| &s.op_meta),
+            self.relay_session.as_mut(),
         )
     }
 
@@ -765,6 +768,7 @@ impl Broker {
     }
 
     fn init_relays_decoded(&mut self, input: unified::InitRelaysInput) -> i32 {
+        let write_slots = crate::host_relay::slots(&input.declared_writes, &input.approved_writes);
         let approved_reads_for_budget = input.approved_reads.clone();
         match CheckedRelayRouter::new(
             input.max_relay_passes,
@@ -777,6 +781,7 @@ impl Broker {
         ) {
             Some(router) => {
                 self.relay_session = Some(RelaySession {
+                    write_slots,
                     actor_count: input.actor_count,
                     live_actors: vec![true; input.actor_count],
                     approved_reads: approved_reads_for_budget,

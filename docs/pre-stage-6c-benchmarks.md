@@ -100,6 +100,12 @@ The first measurement was quantized to 100 µs. The second uses cross-origin iso
 
 The broker now prepares rows and delayed cancellations with the DOM delta. Profile 2 publishes opaque handles. The browser binds timers and host resources to these handles. Native coverage includes duplicate local IDs across actors, cancellation in the creating frame, replacement, late callbacks, observation during prepare, a persistent watcher receiving multiple values and a terminal error, and the exact row and exhaustion limits. These are C1 cases. Browser coverage of asynchronous cancellation and the relay drain is still required.
 
+The follow-up at `d8cb932` reused WASM memory views until growth, avoided array callbacks for telemetry and skipped empty local resource lists. The staged shell was 121,371 minified bytes with the new host operations. The paired reference measured 130,237. Mount median / p95 were 20.495 / 34.435 ms reference and 20.715 / 35.81 ms staged. Click median / p95 / p99 were 50 / 170 / 305 µs reference and 60 / 205 / 330 µs staged. The p95 miss persists. The live event fixture exercised click, composition, keydown, form submission, shortcut interception, history navigation and removal. It ended at eight commits with zero faults and zero terminal mappings.
+
+## 6C.4b relay candidate
+
+The WASI broker measured 382,252 bytes (`8911c6fc64e5bb2910d94e12066767ec146973a9dd61cb317a3c73f608dd2dd0`). A native fixture exercises implicit grouping and explicit transaction 7, two writes to one field, recursive work, deferred timer cancellation, wrong cursors, and an empty final queue. The budget test covers exact and one-over counts and bytes. The initial browser run exposed a reserved dictionary tag and a reference-only cleanup call. After correction, Chromium delivered 40 transactions containing 80 writes. The synthetic actor trace was exactly 40 repetitions of writer 0 then readers 1 and 2. The first reader saw every combined result from dark1 through dark40, with no intermediate value. There were zero faults, terminal mappings or mounted children after cleanup. Snapshot eligibility during SSR recovery and dense fan-out costs remain open.
+
 ## Promotion ledger
 
 | Increment | Status |

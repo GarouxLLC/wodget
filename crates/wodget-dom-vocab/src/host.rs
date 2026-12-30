@@ -25,6 +25,9 @@ pub const HOST_VALUE: u8 = 3;
 pub const HOST_FAILURE: u8 = 4;
 pub const HOST_LIVE: u8 = 5;
 pub const MAX_EFFECT_ROWS: usize = 65_536;
+pub const NEXT_RELAY: u8 = 6;
+pub const MAX_DRAIN_ITEMS: usize = 65_536;
+pub const MAX_DRAIN_BYTES: usize = 32 * 1024 * 1024;
 
 /// Large text uses (node, byte offset, length) into the host-owned input
 /// snapshot. Its lifetime ends at synchronous batch decode.

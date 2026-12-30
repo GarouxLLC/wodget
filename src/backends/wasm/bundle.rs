@@ -3836,10 +3836,7 @@ impl WasmBundle {
                 manifest.actor_isolation == Some(ActorIsolationMode::PerActor)
                     && manifest.runtime.stream_swap.is_none()
                     && manifest.routes.is_empty()
-                    && manifest.relays.as_ref().is_some_and(|r| {
-                        r.declared_writes.is_empty()
-                            && r.declared_invalidations.is_empty()
-                    })
+                    && manifest.relays.is_some()
             })
             .ok_or_else(|| {
                 io::Error::new(io::ErrorKind::Unsupported, format!("unsupported staged CSR profile (mask {:#06x}, routes {}, writes {}, invalidations {})",

@@ -1621,7 +1621,6 @@ pub(super) const MOUNT_OPEN_ACTORS_PER_ACTOR: &str = r#"  const declaredIsolatio
         listeners: new Map(),
         nodeListeners: new Map(),
         hostViews: new Map(),
-        storeRelaySeqOffset: 0,
         faulted: false,
         hydrating: false,
       });
@@ -1906,7 +1905,7 @@ pub(super) const IMMEDIATE_DOM: &str = r#"
 
 pub(super) const IMMEDIATE_ACTOR_STATE: &str = r#"
   function newFrameState() {
-    return { nodeChildren: new Map(), nodeParent: new Map(), localToShellEffect: new Map() };
+    return { nodeChildren: new Map(), nodeParent: new Map(), localToShellEffect: new Map(), storeRelaySeqOffset: 0 };
   }
   function clearFrameState(slot) {
     slot.nodeChildren.clear();
@@ -1926,7 +1925,7 @@ pub(super) const IMMEDIATE_ACTOR_STATE: &str = r#"
   }
 "#;
 
-pub(super) const MOUNT_PER_ACTOR_STATE_AND_HELPERS: &str = r#"
+pub(super) const IMMEDIATE_RELAY_STATE: &str = r#"
   const liveStoreSnapshots = new Map();
   const relayQueue = [];
   let relayQueueHead = 0;
@@ -1993,6 +1992,26 @@ pub(super) const MOUNT_PER_ACTOR_STATE_AND_HELPERS: &str = r#"
     relayTxBuckets.clear();
   }
 
+  function clearRelayState(){
+    relayQueryIdToName.clear();
+    relayStoreIdToName.clear();
+    approvedReaderStores.clear();
+    resetRelayQueue();
+    pendingNonRelayEffects.length = 0;
+    pendingNonRelayHead = 0;
+    pendingNonRelayById.clear();
+    declaredWriteSlotMap.clear();
+    approvedWriteSlotMap.clear();
+    liveStoreSnapshots.clear();
+  }
+  function isStoreApprovedForActor(actorIdx, storeName) {
+    if (!relayCfg) return false;
+    const set = approvedReaderStores.get(actorIdx);
+    return Boolean(set && set.has(storeName));
+  }
+"#;
+
+pub(super) const MOUNT_PER_ACTOR_STATE_AND_HELPERS: &str = r#"
   function actorNodesMap(actorIdx) {
     return (actorIdx !== null && actorIdx !== undefined && actorSlots[actorIdx])
       ? actorSlots[actorIdx].nodes
@@ -2152,12 +2171,6 @@ pub(super) const MOUNT_RETIRE: &str = r#"
     slot.hostViews.clear();
     try { cancelDragForActor(actorIdx); } catch {}
     clearActorEffects(actorIdx);
-  }
-
-  function isStoreApprovedForActor(actorIdx, storeName) {
-    if (!relayCfg) return false;
-    const set = approvedReaderStores.get(actorIdx);
-    return Boolean(set && set.has(storeName));
   }
 
   function getAllListeners() {
@@ -6008,9 +6021,6 @@ pub(super) const MOUNT_READY_AND_UNMOUNT_OPEN_PER_ACTOR: &str = r#"  await waitF
     originToId.clear();
     idToOrigin.clear();
     actorGrantMap.clear();
-    relayQueryIdToName.clear();
-    relayStoreIdToName.clear();
-    approvedReaderStores.clear();
   }
 
   function unmount() {
@@ -6047,13 +6057,7 @@ pub(super) const MOUNT_READY_AND_UNMOUNT_OPEN_PER_ACTOR: &str = r#"  await waitF
     }
     wirBytes = null;
     clearAllEffects();
-    resetRelayQueue();
-    pendingNonRelayEffects.length = 0;
-    pendingNonRelayHead = 0;
-    pendingNonRelayById.clear();
-    declaredWriteSlotMap.clear();
-    approvedWriteSlotMap.clear();
-    liveStoreSnapshots.clear();
+    if(typeof clearRelayState==='function')clearRelayState();
     try { brokerDispose(); } catch {}
     try { cancelDragSession(); } catch {}
     dragAdapter = null;

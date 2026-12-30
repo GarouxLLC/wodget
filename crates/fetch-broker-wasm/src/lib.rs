@@ -15,6 +15,8 @@ pub mod dom_broker;
 #[forbid(unsafe_code)]
 mod host_effects;
 #[forbid(unsafe_code)]
+mod host_relay;
+#[forbid(unsafe_code)]
 pub mod host_session;
 #[forbid(unsafe_code)]
 pub mod host_wire;
