@@ -1157,8 +1157,7 @@ app "DarkAliasLowContrast" {
 }
 "#;
     let err = check_strict_wcag(bad_dark_alias, &["main"])
-        .err()
-        .expect("dark transitive alias low contrast must fail");
+        .expect_err("dark transitive alias low contrast must fail");
     assert_eq!(err.code, "A11Y_TOKEN_CONTRAST");
     assert!(
         err.message.contains("dark theme"),

@@ -1545,55 +1545,89 @@ claim):
     component scoped rules.
   - Typed `tokens { light { ... } dark { ... } }` blocks statically parse hex
     (`#rgb`, `#rrggbb`) and `rgb(...)` color tokens, enforce declaration
-    budgets and validated `var(--...)` resolution (`STYLE_VALUE`), and emit
-    `:root` and `@media (prefers-color-scheme: dark)` CSS custom properties
-    identically in Classic Web and WASM.
-  - Opt-in `--strict-css` (enforced uniformly across Classic Web and all WASM
-    emit paths including `compile_wasm_neutral`) rejects attribute-value
-    exfiltration selectors (`[attr^=...]`, `[attr*=...]`, `[attr$=...]`,
-    `[attr~=...]`, etc.), external unapproved `url(...)`, and unconfined
-    `position: fixed` / non-trivial `z-index` layering outside declared
-    overlay/dialog actor slots or native `dialog` / `[popover]` rightmost
-    target compounds (case-insensitive property/value checks with bounded
-    `var(--...)` resolution failing closed on forbidden or unresolved values),
-    while admitting `@keyframes`, `transition`, `@container`, and CSS logical
-    properties.
-- **Tier 1 Static WCAG 2.2 AA Checker, Tier 3 `wcag-ledger.json`, Accessible Primitives, and Tier 2 Real-Chromium Suite (`src/analysis/a11y.rs`, `src/main.rs`, `libraries/ui/{dialog,accordion,menu,tree-view,live-announcer,a11y}.wodget`, `src/backends/wasm/dom_shell/core.rs`, `src/backends/web/dialogs.rs`, `tests/{wcag_a11y,a11y_primitives,css_wcag_browser}.rs`, `crates/wodget-ssr/tests/css_wcag_ssr_browser.rs`):**
+    budgets and validated `var(--...)` resolution (`STYLE_VALUE`), resolve
+    `var(--alias[, fallback])` chains transitively per effective theme (`light`
+    and `dark = light overlaid with dark` in cascade order, clearing inherited
+    light colors whenever dark overrides a token to a non-color/unresolved value
+    and recording unresolved contrast honestly as `"unresolved"` in the WCAG
+    ledger rather than `"pass"`), and emit `:root` and
+    `@media (prefers-color-scheme: dark)` CSS custom properties identically in
+    Classic Web and WASM.
+  - Opt-in `--strict-css` (enforced uniformly across Classic Web and all public
+    WASM emit entry points including `emit_bundle`, `emit_bundle_with_approval`,
+    `emit_neutral`, `emit_wasm_linked_checked`, and `compile_wasm_neutral`)
+    rejects attribute-value exfiltration selectors (`[attr^=...]`, `[attr*=...]`,
+    `[attr$=...]`, `[attr~=...]`, etc.), external unapproved `url(...)`, and
+    unconfined `position: fixed` / non-trivial `z-index` layering outside
+    explicitly declared `<actor-slot name="..." overlay="true" />` slots (with
+    multi-surface actors permitted only when every targeted slot is declared
+    `overlay="true"`, never via slot-name heuristics) or positive top-level
+    native `dialog` / `[popover]` rightmost target compounds (rejecting
+    `:not(dialog)`, `:not([popover])`, `:has([popover])`, quoted attribute
+    values, and descendant escapes; evaluating BOTH all case-sensitive custom
+    property definitions AND any `var(--name, fallback)` fallback with fail-closed
+    bounds), while admitting `@keyframes`, `transition`, `@container`, and CSS
+    logical properties.
+  - The syntax-only formatter (`src/language/formatter/mod.rs`) supports global
+    `style`, component `scoped style`, actor `style`/`scoped style`,
+    `isolated_style`, `<actor-slot name="..." overlay="true" />`, and flat or
+    nested `tokens { light { ... } dark { ... } }` blocks with semantic
+    round-trip and idempotency checks.
+- **Tier 1 Static WCAG 2.2 AA Checker, Tier 3 `wcag-ledger.json`, Accessible Primitives, and Tier 2 Real-Chromium Suite (`src/analysis/a11y.rs`, `src/main.rs`, `libraries/ui/{dialog,accordion,menu,tree-view,live-announcer,a11y}.wodget`, `src/backends/wasm/dom_shell/{core,hydrate}.rs`, `src/backends/web/dialogs.rs`, `tests/{wcag_a11y,a11y_primitives,css_wcag_browser}.rs`, `crates/wodget-ssr/tests/css_wcag_ssr_browser.rs`):**
   - Static checker evaluates all 11 WCAG 2.2 AA rules (`A11Y_IMG_ALT`,
     `A11Y_SVG_LABEL`, `A11Y_CONTROL_LABEL`, `A11Y_INTERACTIVE_NAME`,
     `A11Y_TABLE_HEADER`, `A11Y_HEADING_ORDER`, `A11Y_CLICKABLE_NON_INTERACTIVE`,
     `A11Y_POSITIVE_TABINDEX`, `A11Y_ARIA_VOCAB`, `A11Y_PAGE_METADATA`,
     `A11Y_TOKEN_CONTRAST`) branch-accurately across `if`, `match`, `each`, and
-    `slot` fallbacks (with path-sensitive heading order and branch-scoped
-    labels, names, table headers, and `<main>` landmarks) attaching `wcag_sc`
-    and `quick_fix` diagnostic metadata (warnings by default; hard compile
-    errors under `--require-wcag-aa`).
+    `slot` fallbacks (with path-sensitive heading order, exact keyed-ref
+    identity and component-instance `UseId` scope isolation for
+    `<label for=...>` matching, and consistent branch-dependent non-empty
+    accessible-name analysis across `<button>`, `<a>`, form controls, and
+    `<svg>` including empty `aria-labelledby` lists) attaching `wcag_sc` and
+    `quick_fix` diagnostic metadata (warnings by default; hard compile errors
+    under `--require-wcag-aa`).
   - `--a11y-report <path>` writes deterministic `wcag-ledger.json` (before
     `--require-wcag-aa` rejection and before emitting output directories) across
     `check`, `compile`, `compile-web`, `compile-wasm`, `compile-wasm-embed`,
     and `--target=wasm providers-compile`, combining Tier 1 static results,
-    Tier 2 structured Chromium layout slots, and a Tier 3 human-review
-    checklist of actual app `alt` texts, headings, link names, error copy, and
-    composite widgets.
+    Tier 2 structured Chromium layout slots (explicit per-check status
+    `pass | fail | partial | unresolved | not_run` plus `scope`/`conditions`
+    metadata with strict aggregate rollup that never claims `"pass"` when any
+    check is `fail`, `unresolved`, `partial`, or `not_run`), and a Tier 3
+    human-review checklist of actual app `alt` texts, headings, link names,
+    error copy, composite widgets, and unresolved static contrast items.
   - Standard accessible composite primitives (`<Dialog>`, `<Drawer>`, `<Tabs>`,
     `<Accordion>`, `<Menu>`, `<Combobox>`, `<TreeView>`, `<LiveAnnouncer>`)
     compose native `<dialog>`/Popover/`inert`, pure actor state, roving
     `tabindex`, Arrow/Home/End/Escape/typeahead navigation, focus restoration
     on modal close, `[hidden] { display: none; }` collapse guarantees on menu
-    and accordion panels, bounded multi-level ancestor visibility fixpoint in
-    `<TreeView>` (hiding collapsed descendants, missing parents, and cycles
-    while omitting `aria-expanded` on leaf nodes), and live-region updates
+    and accordion panels, an input-driven early-stopping ancestor visibility
+    fixpoint with hoisted `visible_rows` in `<TreeView>` (supporting deep
+    16+-level hierarchies without a hardcoded depth cap while deterministically
+    hiding collapsed subtrees, missing parents, non-expandable parents, and
+    cycles and omitting `aria-expanded` on leaf nodes), and live-region updates
     (`aria-live="polite"|"assertive"` plus implicit `role="status"|"alert"|"log"`)
-    gated across `OP_SET_TEXT`, `OP_SET_ATTR`, and `OP_INSERT_CHILD` behind
-    `HydrationGate === Live` with disposal, stale-node, and `AI-03` ownership
-    guards in `dom_shell/core.rs`.
+    gated across `OP_SET_TEXT`, `OP_SET_ATTR`, `OP_REMOVE_ATTR`, and
+    `OP_INSERT_CHILD` (including newly created live-region roots and ordinary
+    subtrees containing nested live regions) behind `HydrationGate === Live`
+    with bounded per-parent logical pending child tracking
+    (`MAX_PENDING_DEFERRED_NODES = 16384`), unified structural-before-listener/activation
+    hydration flush order in both per-actor and legacy paths, actor-root parent
+    admission via `canInsertIntoParent` (keeping `canMutatePatchNode` rejecting
+    actor roots), disposal, stale-node, and `AI-03` ownership guards in
+    `dom_shell/{core,hydrate}.rs`.
   - Automated headless Chromium tests verify zero cross-actor style bleed,
     SSR/WASM hydrated computed-style parity, `HydrationGate` live-region
-    deferral (including negative `confirmReplay => false` and post-disposal
-    controls), 200% zoom & 320px reflow on `examples/crm` and
-    `examples/document-editor`, computed contrast, visible/unobscured focus,
-    WCAG 2.5.8 target size/spacing, and primitive keyboard/focus restoration
-    (C1 test evidence only).
+    deferral across both batched production and genuine multi-frame pending
+    paths (including 80+ bulk siblings, newly inserted live subtrees, interactive
+    controls inside deferred subtrees, negative `confirmReplay => false`, and
+    post-disposal controls), 320px reflow (1.4.10) separately from genuine 200%
+    root text resize (1.4.4), honest full-population contrast with solid/gradient/transparent
+    reporting (1.4.3), unfocused-vs-focused Tab delta (2.4.7) separately from
+    unobscured focus (2.4.11), full interactive target population (2.5.8),
+    action-triggered status mutation with explicit Tier 3 AT scope (4.1.3), and
+    16-level deep `<TreeView>` + primitive keyboard/focus restoration (C1 test
+    evidence only).
 
 
 

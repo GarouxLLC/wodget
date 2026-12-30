@@ -49,7 +49,7 @@ Actors mounted in static layout slots may opt into `isolated_style`:
 - **Static CSS admission (`--strict-css`, opt-in initially):**
   - Rejects attribute-value exfiltration selectors (e.g., `input[value^="a"]`, `[data-secret*="x"]`).
   - Rejects `url(...)` references to external unapproved origins (only bundled local assets or declared font pins are admitted).
-  - Restricts `position: fixed` and arbitrary `z-index` layering to explicitly declared overlay/dialog slots so a confined actor cannot visually cover or impersonate a sibling actor.
+  - Restricts `position: fixed` and arbitrary `z-index` layering to explicitly declared `<actor-slot name="..." overlay="true" />` slots (with multi-surface actors permitted only when every targeted slot is declared `overlay="true"`) or positive top-level native `dialog` / `[popover]` target selectors so a confined actor cannot visually cover or impersonate a sibling actor. Evaluates both all custom property definitions and any `var(--name, fallback)` fallbacks fail-closed.
   - Admits safe `@keyframes`, CSS `transition`, `@container` queries, and CSS logical properties (`margin-inline`, `padding-block`, `inset-inline`).
 
 ---
@@ -120,13 +120,13 @@ Diagnostics map directly to WCAG 2.1/2.2 Success Criteria (warnings by default f
 
 ### 4.2 Tier 2 — Automated Headless Chromium Layout Checks
 
-Layout- and geometry-dependent WCAG criteria run in the real-Chromium harness (never claimed from static AST checks alone):
+Layout- and geometry-dependent WCAG criteria run in the real-Chromium harness (never claimed from static AST checks alone). Each Tier 2 check reports an explicit status (`pass | fail | partial | unresolved | not_run`) with `scope` and `conditions` metadata, and the aggregate Tier 2 status never reports `"pass"` when any check is `fail`, `unresolved`, `partial`, or `not_run`:
 
-- **1.4.4 Resize Text (200%) & 1.4.10 Reflow (320px CSS width):** Assert zero unintentional horizontal scrollbars and zero clipped/unreachable fixed sidebars or controls.
-- **1.4.3 Computed Contrast:** Verify rendered foreground/background contrast across gradients, images, and composed surfaces.
-- **2.4.7 / 2.4.11 Focus Visible & Focus Not Obscured:** Tab through interactive controls and assert visible focus indicators whose bounding boxes are not covered by sticky headers/footers.
-- **2.5.8 Target Size (Minimum 24×24 CSS px, WCAG 2.2 AA):** Verify pointer targets via `getBoundingClientRect()`.
-- **4.1.3 Status Messages:** Verify toast/alert updates populate an `aria-live` region.
+- **1.4.4 Resize Text (200%)** and **1.4.10 Reflow (320px CSS width):** Verified separately — genuine 200% root text scaling (`html.style.fontSize = '200%'`) and 320px CSS viewport reflow — asserting zero unintentional horizontal scrollbars and zero clipped/unreachable fixed sidebars or controls.
+- **1.4.3 Computed Contrast:** Walks opaque ancestor backgrounds across the visible rendered text population; reports non-solid `background-image`/gradients and unresolved transparent roots honestly as `unresolved` (never assumes white) and reports failing text contrasts honestly as `fail`.
+- **2.4.7 Focus Visible** and **2.4.11 Focus Not Obscured:** Verified separately via real CDP `Tab` navigation — comparing unfocused vs. focused computed styles for visible focus indicator deltas (`outline`, `box-shadow`, `border`, `background`, `text-decoration`) and checking `elementFromPoint` unobscured geometry.
+- **2.5.8 Target Size (Minimum 24×24 CSS px, WCAG 2.2 AA):** Evaluates the full visible interactive control population against 24×24 CSS px or the WCAG 2.5.8 spacing rule via `getBoundingClientRect()`.
+- **4.1.3 Status Messages:** Triggers real status-changing app actions to verify live-region DOM mutation without focus shift; explicitly records assistive-technology speech verification as Tier 3 human review (`partial`).
 
 ### 4.3 Tier 3 — Scoped Human-Review Manifest (`wcag-ledger.json`)
 
