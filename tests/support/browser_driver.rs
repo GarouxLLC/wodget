@@ -444,6 +444,41 @@ fn collect_with_options(
                 json!({"expression":"delete document.documentElement.dataset.testMotion"}),
             )?;
         }
+        // Bounded viewport + device-scale emulation switch requested by test pages AFTER capturing
+        // an independent 100% baseline (note: this is viewport/DPR emulation, not browser page zoom).
+        if dom.contains("data-test-metrics=") {
+            key_requests += 1;
+            if key_requests > 64 {
+                return Err("browser metrics request budget".into());
+            }
+            let request = socket.call(
+                "Runtime.evaluate",
+                json!({"expression":"JSON.parse(document.documentElement.dataset.testMetrics)","returnByValue":true}),
+            )?;
+            let p = &request["result"]["value"];
+            let (Some(w), Some(h), Some(dpr)) = (
+                p["width"].as_u64(),
+                p["height"].as_u64(),
+                p["deviceScaleFactor"].as_f64(),
+            ) else {
+                return Err("invalid viewport metrics request".into());
+            };
+            if !(240..=3840).contains(&w)
+                || !(240..=2160).contains(&h)
+                || !dpr.is_finite()
+                || !(0.5..=4.0).contains(&dpr)
+            {
+                return Err("viewport metrics bounds".into());
+            }
+            socket.call(
+                "Emulation.setDeviceMetricsOverride",
+                json!({"width":w,"height":h,"deviceScaleFactor":dpr,"mobile":false}),
+            )?;
+            socket.call(
+                "Runtime.evaluate",
+                json!({"expression":"delete document.documentElement.dataset.testMetrics"}),
+            )?;
+        }
         if dom.contains("data-test-key=") {
             key_requests += 1;
             if key_requests > 128 {
