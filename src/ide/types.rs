@@ -5,6 +5,7 @@ use crate::{
     language::source::{ByteRange, SourceFile},
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 /// Zero-based line and UTF-16 code-unit column for LSP clients.
@@ -243,6 +244,9 @@ pub struct RelatedLocation {
 /// Enriched compiler/IDE diagnostic (spec Sections 2.2 & 4.1A).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IdeDiagnostic {
+    /// Deterministic snapshot-bound diagnostic identifier for unambiguous quick-fix targeting.
+    #[serde(default)]
+    pub diagnostic_id: String,
     pub code: String,
     pub severity: IdeSeverity,
     pub file: String,
@@ -260,10 +264,57 @@ pub struct IdeDiagnostic {
     pub quick_fixes: Vec<QuickFix>,
 }
 
+/// Computes a deterministic, snapshot-bound diagnostic identifier.
+///
+/// The ID binds to `snapshot_fingerprint` (so edits invalidate stale IDs) and
+/// incorporates `(file, severity, code, start_byte, end_byte, message, occurrence_index)`
+/// so diagnostics sharing file/code/line remain uniquely addressable.
+pub(crate) fn compute_diagnostic_id(
+    snapshot_fingerprint: &str,
+    file: &str,
+    severity: IdeSeverity,
+    code: &str,
+    span: IdeSpan,
+    message: &str,
+    occurrence_index: usize,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"wodget-ide-diag-v1\0");
+    hasher.update(snapshot_fingerprint.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(file.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(match severity {
+        IdeSeverity::Error => b"error\0".as_slice(),
+        IdeSeverity::Warning => b"warning\0".as_slice(),
+        IdeSeverity::Info => b"info\0".as_slice(),
+    });
+    hasher.update(code.as_bytes());
+    hasher.update(b"\0");
+    hasher.update((span.start_byte as u64).to_le_bytes());
+    hasher.update((span.end_byte as u64).to_le_bytes());
+    hasher.update(message.as_bytes());
+    hasher.update(b"\0");
+    hasher.update((occurrence_index as u64).to_le_bytes());
+    let digest = format!("{:x}", hasher.finalize());
+    format!("diag_{}", &digest[..16])
+}
+
 /// Output of [`crate::ide::IdeEngine::diagnose`].
+///
+/// For application workspaces, `valid` is `true` only when `error_count == 0`
+/// **and** `semantic_checks_run` is `true`. For standalone library-only
+/// workspaces (every `.wodget`/`.ifc` file is a `module`), parse and link
+/// checks run without requiring `policy.json`; `semantic_checks_run` is `false`
+/// with `"policy_and_app_checks"` in `checks_skipped`, and `valid` reflects
+/// whether parse/link checks succeeded (`error_count == 0`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiagnoseResult {
     pub valid: bool,
+    #[serde(default)]
+    pub semantic_checks_run: bool,
+    #[serde(default)]
+    pub checks_skipped: Vec<String>,
     pub error_count: usize,
     pub warning_count: usize,
     pub diagnostics: Vec<IdeDiagnostic>,

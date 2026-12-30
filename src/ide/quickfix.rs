@@ -1,6 +1,11 @@
 //! Deterministic machine-applicable quick fixes and source formatting (spec Sections 2.2, 2.3 & 4.1A).
 
 use crate::{
+    flow_contract::{
+        self, Contract, Endpoint, NodeKind, RestrictionAllow, RestrictionFrom, RuleStatus, Segment,
+        analysis::{WitnessExplanation, WitnessSinkClass},
+        lower::Place,
+    },
     ide::{
         cache::AnalysisCache,
         diagnostics::{diagnose, extract_mentioned_token},
@@ -17,7 +22,46 @@ use crate::{
     },
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Structured flow-contract violation context derived from `flow_contract::Contract`
+/// and `flow_contract::analysis::explain_rule` (never scraped from diagnostic text).
+#[derive(Clone, Debug)]
+pub(crate) struct FlowViolationContext {
+    pub contract: Contract,
+    pub explanation: WitnessExplanation,
+}
+
+/// Selector identifying a target diagnostic for [`apply_quick_fix_targeted`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuickFixSelector {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostic_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostic_code: Option<String>,
+}
+
+impl QuickFixSelector {
+    /// Targets one exact snapshot-bound diagnostic by `diagnostic_id`.
+    pub fn by_id(diagnostic_id: impl Into<String>) -> Self {
+        Self {
+            diagnostic_id: Some(diagnostic_id.into()),
+            file: None,
+            diagnostic_code: None,
+        }
+    }
+
+    /// Targets a diagnostic by legacy `(file, diagnostic_code)` (rejected if ambiguous).
+    pub fn by_file_and_code(file: impl Into<String>, diagnostic_code: impl Into<String>) -> Self {
+        Self {
+            diagnostic_id: None,
+            file: Some(file.into()),
+            diagnostic_code: Some(diagnostic_code.into()),
+        }
+    }
+}
 
 /// Result of formatting one workspace file.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -108,51 +152,136 @@ pub fn format_source(
 }
 
 /// Applies (or previews when `dry_run` is true) quick fix `fix_index` from the
-/// matching diagnostic `(file, diagnostic_code)`, returning updated file contents,
-/// unified diffs, and re-run diagnostics.
-pub fn apply_quick_fix(
+/// diagnostic matched by `selector`, returning updated file contents, unified
+/// diffs, and re-run diagnostics.
+///
+/// - When `selector.diagnostic_id` is supplied, matches that exact snapshot-bound
+///   diagnostic (rejecting with `STALE_DIAGNOSTIC` if absent or `DIAGNOSTIC_MISMATCH`
+///   if `file`/`diagnostic_code` disagree).
+/// - When `selector.diagnostic_id` is omitted, requires `(file, diagnostic_code)` to
+///   match **exactly one** diagnostic (rejecting with `AMBIGUOUS_DIAGNOSTIC` listing
+///   candidate `diagnostic_id`s when 2+ match).
+pub fn apply_quick_fix_targeted(
     snapshot: &mut WorkspaceSnapshot,
     cache: &mut AnalysisCache,
-    file: &str,
-    diagnostic_code: &str,
+    selector: &QuickFixSelector,
     fix_index: usize,
     dry_run: bool,
 ) -> Result<ApplyQuickFixResult, IdeError> {
-    let norm_file = normalize_workspace_path(file)?;
+    let norm_file = match selector.file.as_deref() {
+        Some(f) => Some(normalize_workspace_path(f)?),
+        None => None,
+    };
+
+    if selector.diagnostic_id.is_none() && norm_file.is_none() && selector.diagnostic_code.is_none()
+    {
+        return Err(IdeError::new(
+            "INVALID_SELECTOR",
+            "quick fix selector must provide `diagnostic_id` or `(file, diagnostic_code)`",
+        ));
+    }
+
     let initial = diagnose(snapshot, cache, true);
-    let diag = initial
-        .diagnostics
-        .iter()
-        .find(|d| d.file == norm_file && d.code == diagnostic_code)
-        .ok_or_else(|| {
-            IdeError::new(
-                "DIAGNOSTIC_NOT_FOUND",
-                format!("no diagnostic `{diagnostic_code}` found in `{norm_file}`"),
-            )
-        })?;
+
+    let diag = if let Some(diag_id) = selector.diagnostic_id.as_deref() {
+        if diag_id.trim().is_empty() {
+            return Err(IdeError::new(
+                "STALE_DIAGNOSTIC",
+                "diagnostic_id cannot be empty; re-run `diagnose` to obtain a fresh diagnostic_id",
+            ));
+        }
+        let found = initial
+            .diagnostics
+            .iter()
+            .find(|d| d.diagnostic_id == diag_id)
+            .ok_or_else(|| {
+                IdeError::new(
+                    "STALE_DIAGNOSTIC",
+                    format!(
+                        "diagnostic `{diag_id}` is not present in the current workspace snapshot; re-run `diagnose` to obtain fresh diagnostic IDs"
+                    ),
+                )
+            })?;
+        if let Some(expected_file) = norm_file.as_deref()
+            && found.file != expected_file
+        {
+            return Err(IdeError::new(
+                "DIAGNOSTIC_MISMATCH",
+                format!(
+                    "diagnostic `{diag_id}` belongs to `{}` rather than `{expected_file}`",
+                    found.file
+                ),
+            ));
+        }
+        if let Some(expected_code) = selector.diagnostic_code.as_deref()
+            && found.code != expected_code
+        {
+            return Err(IdeError::new(
+                "DIAGNOSTIC_MISMATCH",
+                format!(
+                    "diagnostic `{diag_id}` has code `{}` rather than `{expected_code}`",
+                    found.code
+                ),
+            ));
+        }
+        found
+    } else {
+        let matches: Vec<&IdeDiagnostic> = initial
+            .diagnostics
+            .iter()
+            .filter(|d| {
+                norm_file.as_deref().is_none_or(|f| d.file == f)
+                    && selector
+                        .diagnostic_code
+                        .as_deref()
+                        .is_none_or(|c| d.code == c)
+            })
+            .collect();
+        match matches.as_slice() {
+            [] => {
+                let code_desc = selector.diagnostic_code.as_deref().unwrap_or("<any>");
+                let file_desc = norm_file.as_deref().unwrap_or("<any>");
+                return Err(IdeError::new(
+                    "DIAGNOSTIC_NOT_FOUND",
+                    format!("no diagnostic `{code_desc}` found in `{file_desc}`"),
+                ));
+            }
+            [only] => *only,
+            many => {
+                let ids: Vec<&str> = many.iter().map(|d| d.diagnostic_id.as_str()).collect();
+                return Err(IdeError::new(
+                    "AMBIGUOUS_DIAGNOSTIC",
+                    format!(
+                        "selector matched {} diagnostics (candidates: {}); specify `diagnostic_id` to target one exact diagnostic",
+                        many.len(),
+                        ids.join(", ")
+                    ),
+                ));
+            }
+        }
+    };
+
     let fix = diag.quick_fixes.get(fix_index).ok_or_else(|| {
         IdeError::new(
             "QUICK_FIX_NOT_FOUND",
             format!(
-                "quick fix index {fix_index} out of range (available: {})",
+                "quick fix index {fix_index} out of range for diagnostic `{}` (available: {})",
+                diag.diagnostic_id,
                 diag.quick_fixes.len()
             ),
         )
     })?;
 
     let mut effective = snapshot.effective_files();
-    if let (Some(p_path), Some(p_json)) = (snapshot.policy_path(), snapshot.effective_policy()) {
-        effective
-            .entry(p_path.to_owned())
-            .or_insert_with(|| p_json.to_owned());
+    if let Some(p_json) = snapshot.effective_policy() {
+        let p_path = snapshot.policy_path().unwrap_or("policy.json");
+        effective.insert(p_path.to_owned(), p_json.to_owned());
     }
-    if let (Some(c_path), Some(c_json)) = (
-        snapshot.flow_contract_path(),
-        snapshot.effective_flow_contract(),
-    ) {
-        effective
-            .entry(c_path.to_owned())
-            .or_insert_with(|| c_json.to_owned());
+    if let Some(c_json) = snapshot.effective_flow_contract() {
+        let c_path = snapshot
+            .flow_contract_path()
+            .unwrap_or("flow.contract.json");
+        effective.insert(c_path.to_owned(), c_json.to_owned());
     }
 
     let updated_files = fix.edits.apply_to_files(&effective)?;
@@ -163,28 +292,30 @@ pub fn apply_quick_fix(
         }
     }
 
-    let diag_after = if dry_run {
-        let mut preview = snapshot.clone();
-        for (path, new_text) in &updated_files {
-            if preview.flow_contract_path() == Some(path.as_str()) {
-                preview.set_flow_contract_overlay(new_text.clone())?;
-            } else if preview.policy_path() == Some(path.as_str()) {
-                preview.set_policy_overlay(new_text.clone())?;
-            } else {
-                preview.set_overlay(path, new_text.clone())?;
-            }
+    // Apply edits onto a cloned preview first so overlay errors never partially mutate `snapshot`.
+    let mut preview = snapshot.clone();
+    for (path, new_text) in &updated_files {
+        let is_contract = preview.flow_contract_path() == Some(path.as_str())
+            || (preview.flow_contract_path().is_none()
+                && path == "flow.contract.json"
+                && preview.effective_flow_contract().is_some());
+        let is_policy = preview.policy_path() == Some(path.as_str())
+            || (preview.policy_path().is_none()
+                && path == "policy.json"
+                && preview.effective_policy().is_some());
+        if is_contract {
+            preview.set_flow_contract_overlay(new_text.clone())?;
+        } else if is_policy {
+            preview.set_policy_overlay(new_text.clone())?;
+        } else {
+            preview.set_overlay(path, new_text.clone())?;
         }
+    }
+
+    let diag_after = if dry_run {
         diagnose(&preview, cache, true)
     } else {
-        for (path, new_text) in &updated_files {
-            if snapshot.flow_contract_path() == Some(path.as_str()) {
-                snapshot.set_flow_contract_overlay(new_text.clone())?;
-            } else if snapshot.policy_path() == Some(path.as_str()) {
-                snapshot.set_policy_overlay(new_text.clone())?;
-            } else {
-                snapshot.set_overlay(path, new_text.clone())?;
-            }
-        }
+        *snapshot = preview;
         diagnose(snapshot, cache, true)
     };
 
@@ -197,12 +328,37 @@ pub fn apply_quick_fix(
     })
 }
 
+/// Applies (or previews when `dry_run` is true) quick fix `fix_index` from the
+/// matching diagnostic `(file, diagnostic_code)`, returning updated file contents,
+/// unified diffs, and re-run diagnostics.
+///
+/// Rejects ambiguous `(file, diagnostic_code)` matches with `AMBIGUOUS_DIAGNOSTIC`;
+/// callers targeting multi-error files should prefer [`apply_quick_fix_targeted`]
+/// with `QuickFixSelector::by_id(...)`.
+pub fn apply_quick_fix(
+    snapshot: &mut WorkspaceSnapshot,
+    cache: &mut AnalysisCache,
+    file: &str,
+    diagnostic_code: &str,
+    fix_index: usize,
+    dry_run: bool,
+) -> Result<ApplyQuickFixResult, IdeError> {
+    apply_quick_fix_targeted(
+        snapshot,
+        cache,
+        &QuickFixSelector::by_file_and_code(file, diagnostic_code),
+        fix_index,
+        dry_run,
+    )
+}
+
 /// Generates deterministic quick fixes for a single diagnostic.
 pub(crate) fn suggest_quick_fixes(
     diag: &IdeDiagnostic,
     sources: &BTreeMap<String, SourceFile>,
     index: &WorkspaceIndex,
     snapshot: &WorkspaceSnapshot,
+    flow_violation: Option<&FlowViolationContext>,
 ) -> Vec<QuickFix> {
     let mut fixes = Vec::new();
     let lower_msg = diag.message.to_ascii_lowercase();
@@ -240,9 +396,11 @@ pub(crate) fn suggest_quick_fixes(
         fixes.push(fix);
     }
 
-    // 4. Flow-contract violation -> suggest narrow `allow_only` / `capability_occurrence` entry.
+    // 4. Flow-contract violation -> suggest exact narrow `allow_only` entry strictly
+    //    from structured contract + witness data (never scraped from diagnostic text).
     if diag.code == "FLOW_CONTRACT_VIOLATION"
-        && let Some(fix) = suggest_flow_contract_allow_fix(diag, snapshot)
+        && let Some(ctx) = flow_violation
+        && let Some(fix) = suggest_flow_contract_allow_fix(ctx, snapshot)
     {
         fixes.push(fix);
     }
@@ -499,9 +657,72 @@ fn suggest_insert_match_arm(
 }
 
 fn suggest_flow_contract_allow_fix(
-    diag: &IdeDiagnostic,
+    ctx: &FlowViolationContext,
     snapshot: &WorkspaceSnapshot,
 ) -> Option<QuickFix> {
+    let contract = &ctx.contract;
+    let exp = &ctx.explanation;
+
+    // Only edit violated single-source inline `allow_only` restrictions; never touch
+    // `forbid` edges, shared `allow_lists` (`allow_ref`), or grouped `from: [...]` rules.
+    if exp.status != RuleStatus::Violated || exp.rule_kind != "allow_only" {
+        return None;
+    }
+    if contract.edges().iter().any(|e| e.id == exp.rule_id) {
+        return None;
+    }
+    let restriction = contract
+        .restrictions()
+        .iter()
+        .find(|r| r.id == exp.rule_id)?;
+    match &restriction.from {
+        RestrictionFrom::Single(src) if src == &exp.from => {}
+        _ => return None,
+    }
+    let RestrictionAllow::Inline(existing_allow) = &restriction.allow else {
+        return None;
+    };
+
+    // Build the exact narrow sink endpoint from structured witness data.
+    let target_endpoint = match exp.sink_class? {
+        WitnessSinkClass::Payload => {
+            let cap = exp.sink_capability.as_ref()?;
+            if !flow_contract::contract::valid_name(cap) {
+                return None;
+            }
+            Endpoint::CapabilityArgument {
+                capability: cap.clone(),
+                field_path: exp.sink_field_path.clone(),
+            }
+        }
+        WitnessSinkClass::CapabilityOccurrence => {
+            let cap = exp.sink_capability.as_ref()?;
+            if !flow_contract::contract::valid_name(cap) {
+                return None;
+            }
+            Endpoint::CapabilityOccurrence {
+                capability: cap.clone(),
+            }
+        }
+        // RequestListStructure has no exact narrow allow_only endpoint without
+        // over-broadening to the entire list payload: suppress the quick fix.
+        WitnessSinkClass::ListStructure => return None,
+        WitnessSinkClass::DirectEffect => {
+            // DirectEffect is only probed when a Selectable(effect) capability is
+            // already narrowed in `allow`; adding `host_effect` would subsume and
+            // broaden that capability's restriction, so suppress.
+            if exp
+                .hops
+                .last()
+                .is_some_and(|h| matches!(h.to_place, Place::DirectEffect(_)))
+            {
+                return None;
+            }
+            let effect = exp.sink_host_effect?;
+            Endpoint::HostEffect { effect }
+        }
+    };
+
     let contract_path = snapshot
         .flow_contract_path()
         .unwrap_or("flow.contract.json");
@@ -509,101 +730,103 @@ fn suggest_flow_contract_allow_fix(
     let mut doc: serde_json::Value = serde_json::from_str(raw).ok()?;
     let sf = SourceFile::new(contract_path.to_owned(), raw);
 
-    // Extract rule ID and capability name from the violation message.
-    let rest = diag.message.strip_prefix("flow contract rule ")?;
-    let rule_id = rest.split_whitespace().next()?;
-    let cap_name = if let Some(idx) = diag.message.find("capability_argument ") {
-        diag.message[idx + "capability_argument ".len()..]
-            .split_whitespace()
-            .next()
-    } else if let Some(idx) = diag.message.find("capability_occurrence ") {
-        diag.message[idx + "capability_occurrence ".len()..]
-            .split_whitespace()
-            .next()
-    } else {
-        None
-    }?;
-
-    let is_occurrence = diag.message.contains("capability_occurrence ");
-    let node_id = if is_occurrence {
-        format!("allow_occ_{cap_name}")
-    } else {
-        format!("allow_{cap_name}")
-    };
-
     let obj = doc.as_object_mut()?;
-    obj.insert("schema_version".into(), serde_json::json!(2));
+    if obj
+        .get("schema_version")
+        .and_then(serde_json::Value::as_u64)
+        != Some(flow_contract::contract::SCHEMA_VERSION_V2)
+    {
+        return None;
+    }
 
-    let endpoint = if is_occurrence {
-        serde_json::json!({
-            "kind": "capability_occurrence",
-            "capability": cap_name
-        })
+    // Reuse an existing sink node if and only if its endpoint matches the exact
+    // required endpoint; otherwise allocate a deterministic collision-free node ID.
+    let existing_match = contract
+        .nodes()
+        .iter()
+        .find(|n| n.kind == NodeKind::Sink && n.endpoint == target_endpoint);
+
+    let (node_id, insert_new_node) = if let Some(existing) = existing_match {
+        if existing_allow.iter().any(|id| id == &existing.id) {
+            return None;
+        }
+        (existing.id.clone(), false)
     } else {
-        serde_json::json!({
-            "kind": "capability_argument",
-            "capability": cap_name,
-            "field_path": []
-        })
+        let used_ids = collect_contract_ids(contract);
+        let candidate = unique_sink_node_id(&target_endpoint, &used_ids)?;
+        (candidate, true)
     };
 
-    let nodes = obj
-        .entry("nodes")
-        .or_insert_with(|| serde_json::json!([]))
-        .as_array_mut()?;
-    if !nodes
-        .iter()
-        .any(|n| n.get("id").and_then(serde_json::Value::as_str) == Some(node_id.as_str()))
+    // Verify the exact restriction in raw JSON is single-source inline `allow_only`
+    // before mutating `nodes` or `restrictions`.
     {
+        let restrictions = obj
+            .get("restrictions")
+            .and_then(serde_json::Value::as_array)?;
+        let raw_rule = restrictions.iter().find(|r| {
+            r.get("id").and_then(serde_json::Value::as_str) == Some(exp.rule_id.as_str())
+        })?;
+        if raw_rule.get("label").and_then(serde_json::Value::as_str)
+            != Some(flow_contract::contract::ALLOW_ONLY)
+        {
+            return None;
+        }
+        if raw_rule.get("from").and_then(serde_json::Value::as_str) != Some(exp.from.as_str()) {
+            return None;
+        }
+        if raw_rule.get("allow_ref").is_some() {
+            return None;
+        }
+        let allow_arr = raw_rule
+            .get("allow")
+            .and_then(serde_json::Value::as_array)?;
+        if allow_arr
+            .iter()
+            .any(|s| s.as_str() == Some(node_id.as_str()))
+        {
+            return None;
+        }
+    }
+
+    if insert_new_node {
+        let nodes = obj
+            .get_mut("nodes")
+            .and_then(serde_json::Value::as_array_mut)?;
+        if nodes
+            .iter()
+            .any(|n| n.get("id").and_then(serde_json::Value::as_str) == Some(node_id.as_str()))
+        {
+            return None;
+        }
         nodes.push(serde_json::json!({
             "id": node_id,
             "kind": "sink",
-            "endpoint": endpoint
+            "endpoint": endpoint_to_json(&target_endpoint)
         }));
     }
 
-    let mut updated_rule = false;
-    if let Some(restrictions) = obj
+    let restrictions = obj
         .get_mut("restrictions")
-        .and_then(serde_json::Value::as_array_mut)
-    {
-        for r in restrictions {
-            if r.get("id").and_then(serde_json::Value::as_str) == Some(rule_id)
-                && let Some(allow) = r.get_mut("allow").and_then(serde_json::Value::as_array_mut)
-                && !allow.iter().any(|s| s.as_str() == Some(node_id.as_str()))
-            {
-                allow.push(serde_json::json!(node_id));
-                updated_rule = true;
-            }
-        }
-    }
-    if !updated_rule {
-        // For a forbid rule or allow_ref, still offer adding the sink node + restriction suggestion.
-        let restrictions = obj
-            .entry("restrictions")
-            .or_insert_with(|| serde_json::json!([]))
-            .as_array_mut()?;
-        let source_id = rest
-            .split("is violated: ")
-            .nth(1)
-            .and_then(|s| s.split_whitespace().next())
-            .unwrap_or("source");
-        let new_rule_id = format!("{rule_id}_allow_{cap_name}");
-        if !restrictions
-            .iter()
-            .any(|r| r.get("id").and_then(serde_json::Value::as_str) == Some(new_rule_id.as_str()))
-        {
-            restrictions.push(serde_json::json!({
-                "id": new_rule_id,
-                "from": source_id,
-                "label": "allow_only",
-                "allow": [node_id]
-            }));
-        }
-    }
+        .and_then(serde_json::Value::as_array_mut)?;
+    let raw_rule = restrictions
+        .iter_mut()
+        .find(|r| r.get("id").and_then(serde_json::Value::as_str) == Some(exp.rule_id.as_str()))?;
+    let allow_arr = raw_rule
+        .get_mut("allow")
+        .and_then(serde_json::Value::as_array_mut)?;
+    allow_arr.push(serde_json::json!(node_id));
 
     let mut new_text = serde_json::to_string_pretty(&doc).ok()?;
     new_text.push('\n');
+    if new_text == raw {
+        return None;
+    }
+
+    // Validate the resulting JSON parses cleanly under the strict contract parser.
+    if flow_contract::parse(&new_text).is_err() {
+        return None;
+    }
+
     let full_span = IdeSpan::from_byte_range(
         &sf,
         ByteRange {
@@ -611,12 +834,10 @@ fn suggest_flow_contract_allow_fix(
             end: raw.len(),
         },
     );
+    let title = format_flow_fix_title(&target_endpoint, &exp.rule_id);
+
     Some(QuickFix {
-        title: if is_occurrence {
-            format!("Allow capability_occurrence `{cap_name}` in flow contract")
-        } else {
-            format!("Add `{cap_name}` to allow_only in flow contract")
-        },
+        title,
         kind: "quickfix".into(),
         edits: WorkspaceEdit {
             edits: vec![TextEdit {
@@ -626,4 +847,1095 @@ fn suggest_flow_contract_allow_fix(
             }],
         },
     })
+}
+
+fn collect_contract_ids(contract: &Contract) -> BTreeSet<String> {
+    let mut ids = BTreeSet::new();
+    for node in contract.nodes() {
+        ids.insert(node.id.clone());
+    }
+    for list in contract.allow_lists() {
+        ids.insert(list.id.clone());
+    }
+    for edge in contract.edges() {
+        ids.insert(edge.id.clone());
+    }
+    for restriction in contract.restrictions() {
+        ids.insert(restriction.id.clone());
+    }
+    ids
+}
+
+fn unique_sink_node_id(endpoint: &Endpoint, used_ids: &BTreeSet<String>) -> Option<String> {
+    let raw_base = match endpoint {
+        Endpoint::CapabilityOccurrence { capability } => format!("allow_occ_{capability}"),
+        Endpoint::CapabilityArgument {
+            capability,
+            field_path,
+        } => {
+            if field_path.is_empty() {
+                format!("allow_{capability}")
+            } else {
+                let mut parts = Vec::with_capacity(field_path.len());
+                for seg in field_path {
+                    match seg {
+                        Segment::Field(name) => parts.push(name.clone()),
+                        Segment::Each => parts.push("each".to_owned()),
+                        Segment::Variant(name) => parts.push(format!("variant_{name}")),
+                    }
+                }
+                format!("allow_{capability}_{}", parts.join("_"))
+            }
+        }
+        Endpoint::HostEffect { effect } => format!("allow_effect_{}", effect.name()),
+        _ => return None,
+    };
+
+    let max_len = crate::limits::flow_contract_id_bytes();
+    let base = sanitize_contract_node_id(&raw_base, max_len);
+    if !used_ids.contains(&base) && flow_contract::contract::valid_id(&base) {
+        return Some(base);
+    }
+    for n in 2usize..=10_000 {
+        let suffix = format!("_{n}");
+        let prefix_max = max_len.saturating_sub(suffix.len()).max(1);
+        let prefix = sanitize_contract_node_id(&raw_base, prefix_max);
+        let candidate = format!("{prefix}{suffix}");
+        if !used_ids.contains(&candidate) && flow_contract::contract::valid_id(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn sanitize_contract_node_id(raw: &str, max_bytes: usize) -> String {
+    let mut out = String::with_capacity(raw.len().min(max_bytes));
+    for ch in raw.chars() {
+        let mapped = if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+            ch.to_ascii_lowercase()
+        } else {
+            '_'
+        };
+        if out.len() < max_bytes {
+            out.push(mapped);
+        }
+    }
+    if out.is_empty() || !out.as_bytes()[0].is_ascii_alphabetic() {
+        if out.len() >= max_bytes && max_bytes > 0 {
+            out.pop();
+        }
+        out.insert(0, 'n');
+    }
+    out
+}
+
+fn endpoint_to_json(endpoint: &Endpoint) -> serde_json::Value {
+    match endpoint {
+        Endpoint::CapabilityArgument {
+            capability,
+            field_path,
+        } => {
+            let path_json: Vec<serde_json::Value> = field_path
+                .iter()
+                .map(|seg| match seg {
+                    Segment::Field(name) => serde_json::json!(name),
+                    Segment::Each => serde_json::json!({"each": true}),
+                    Segment::Variant(name) => serde_json::json!({"variant": name}),
+                })
+                .collect();
+            serde_json::json!({
+                "kind": "capability_argument",
+                "capability": capability,
+                "field_path": path_json
+            })
+        }
+        Endpoint::CapabilityOccurrence { capability } => {
+            serde_json::json!({
+                "kind": "capability_occurrence",
+                "capability": capability
+            })
+        }
+        Endpoint::HostEffect { effect } => {
+            serde_json::json!({
+                "kind": "host_effect",
+                "effect": effect.name(),
+                "field_path": []
+            })
+        }
+        _ => serde_json::Value::Null,
+    }
+}
+
+fn format_flow_fix_title(endpoint: &Endpoint, rule_id: &str) -> String {
+    match endpoint {
+        Endpoint::CapabilityOccurrence { capability } => {
+            format!("Allow capability_occurrence `{capability}` in rule `{rule_id}`")
+        }
+        Endpoint::CapabilityArgument {
+            capability,
+            field_path,
+        } => {
+            if field_path.is_empty() {
+                format!("Allow capability_argument `{capability}` in rule `{rule_id}`")
+            } else {
+                let path_display: Vec<String> = field_path
+                    .iter()
+                    .map(|seg| match seg {
+                        Segment::Field(name) => name.clone(),
+                        Segment::Each => "each".to_owned(),
+                        Segment::Variant(name) => format!("variant {name}"),
+                    })
+                    .collect();
+                format!(
+                    "Allow capability_argument `{capability}` [{}] in rule `{rule_id}`",
+                    path_display.join(", ")
+                )
+            }
+        }
+        Endpoint::HostEffect { effect } => {
+            format!("Allow host_effect `{}` in rule `{rule_id}`", effect.name())
+        }
+        _ => format!("Update flow contract rule `{rule_id}`"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ide::flow::explain_flow_violation;
+
+    fn structured_submit_app() -> &'static str {
+        r#"app "StructuredFlow" {
+  layout workspace;
+  record Submission {
+    public_note: text;
+    secret_field: text;
+  }
+  record Ack {
+    ok: bool;
+  }
+  capability submit mutation(Submission) -> Ack;
+  actor intake {
+    uses submit;
+    state ssn: text = "";
+    action send() {
+      let _r = await submit(Submission { public_note: "safe", secret_field: ssn });
+    }
+    view {
+      <section>
+        <input input="ssn" bind:value={ssn}>
+        <button on:click={send()}>Send</button>
+      </section>
+    }
+  }
+}
+"#
+    }
+
+    fn structured_submit_policy() -> &'static str {
+        r#"{
+  "schema_version": 3,
+  "records": {
+    "Submission": { "public_note": "text", "secret_field": "text" },
+    "Ack": { "ok": "bool" }
+  },
+  "data": {},
+  "capabilities": {},
+  "operations": {
+    "submit": {
+      "kind": "mutation",
+      "input": { "record": "Submission" },
+      "output": { "record": "Ack" },
+      "binding": "submit_api"
+    }
+  },
+  "providers": {
+    "submit_api": { "transport": "json", "path": "/api/submit" }
+  },
+  "actors": {
+    "intake": { "reads": [], "uses": ["submit"] }
+  }
+}"#
+    }
+
+    #[test]
+    fn flow_quickfix_emits_exact_narrow_field_path_not_empty_fallback() {
+        let contract = r#"{
+  "schema_version": 2,
+  "nodes": [
+    {
+      "id": "ssn",
+      "kind": "source",
+      "endpoint": { "kind": "user_input", "input": "actor:intake/ssn", "field_path": [] }
+    },
+    {
+      "id": "allow_public_note",
+      "kind": "sink",
+      "endpoint": { "kind": "capability_argument", "capability": "submit", "field_path": ["public_note"] }
+    }
+  ],
+  "edges": [],
+  "restrictions": [
+    {
+      "id": "confine_ssn",
+      "from": "ssn",
+      "label": "allow_only",
+      "allow": ["allow_public_note"]
+    }
+  ]
+}"#;
+        let mut snap = WorkspaceSnapshot::new();
+        snap.set_file("app.wodget", structured_submit_app())
+            .unwrap();
+        snap.set_policy(Some("policy.json"), structured_submit_policy())
+            .unwrap();
+        snap.set_flow_contract(Some("flow.contract.json"), contract)
+            .unwrap();
+        let mut cache = AnalysisCache::new();
+
+        let initial = diagnose(&snap, &mut cache, true);
+        assert!(!initial.valid);
+        let vio = initial
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "FLOW_CONTRACT_VIOLATION")
+            .expect("expected flow violation");
+        let fix_idx = vio
+            .quick_fixes
+            .iter()
+            .position(|f| f.kind == "quickfix")
+            .expect("expected narrow flow quick fix");
+
+        let applied = apply_quick_fix_targeted(
+            &mut snap,
+            &mut cache,
+            &QuickFixSelector::by_id(&vio.diagnostic_id),
+            fix_idx,
+            false,
+        )
+        .expect("apply narrow quick fix");
+
+        let new_contract_raw = &applied.updated_files["flow.contract.json"];
+        let parsed = flow_contract::parse(new_contract_raw).expect("mutated contract must parse");
+        let added_node = parsed
+            .nodes()
+            .iter()
+            .find(|n| n.id == "allow_submit_secret_field")
+            .expect("expected narrow field node");
+        assert_eq!(
+            added_node.endpoint,
+            Endpoint::CapabilityArgument {
+                capability: "submit".into(),
+                field_path: vec![Segment::Field("secret_field".into())],
+            }
+        );
+        // Must NEVER have emitted an empty `field_path: []` node.
+        assert!(!parsed.nodes().iter().any(|n| {
+            matches!(
+                &n.endpoint,
+                Endpoint::CapabilityArgument { field_path, .. } if field_path.is_empty()
+            )
+        }));
+        assert!(
+            applied.diagnose.valid,
+            "diagnostics after fix: {:?}",
+            applied.diagnose.diagnostics
+        );
+    }
+
+    #[test]
+    fn flow_quickfix_emits_exact_list_each_field_path() {
+        let app = r#"app "ListFieldFlow" {
+  layout workspace;
+  record Item {
+    label: text;
+    secret: text;
+  }
+  record Batch {
+    items: list<Item>;
+  }
+  record Ack {
+    ok: bool;
+  }
+  capability submit_batch mutation(Batch) -> Ack;
+  actor intake {
+    uses submit_batch;
+    state ssn: text = "";
+    action send() {
+      let _r = await submit_batch(Batch { items: [Item { label: "ok", secret: ssn }] });
+    }
+    view {
+      <section>
+        <input input="ssn" bind:value={ssn}>
+        <button on:click={send()}>Send</button>
+      </section>
+    }
+  }
+}
+"#;
+        let policy = r#"{
+  "schema_version": 3,
+  "records": {
+    "Item": { "label": "text", "secret": "text" },
+    "Batch": { "items": { "list": { "record": "Item" } } },
+    "Ack": { "ok": "bool" }
+  },
+  "data": {},
+  "capabilities": {},
+  "operations": {
+    "submit_batch": {
+      "kind": "mutation",
+      "input": { "record": "Batch" },
+      "output": { "record": "Ack" },
+      "binding": "batch_api"
+    }
+  },
+  "providers": {
+    "batch_api": { "transport": "json", "path": "/api/batch" }
+  },
+  "actors": {
+    "intake": { "reads": [], "uses": ["submit_batch"] }
+  }
+}"#;
+        let contract = r#"{
+  "schema_version": 2,
+  "nodes": [
+    {
+      "id": "ssn",
+      "kind": "source",
+      "endpoint": { "kind": "user_input", "input": "actor:intake/ssn", "field_path": [] }
+    },
+    {
+      "id": "allow_item_label",
+      "kind": "sink",
+      "endpoint": { "kind": "capability_argument", "capability": "submit_batch", "field_path": ["items", { "each": true }, "label"] }
+    }
+  ],
+  "edges": [],
+  "restrictions": [
+    {
+      "id": "confine_ssn",
+      "from": "ssn",
+      "label": "allow_only",
+      "allow": ["allow_item_label"]
+    }
+  ]
+}"#;
+        let mut snap = WorkspaceSnapshot::new();
+        snap.set_file("app.wodget", app).unwrap();
+        snap.set_policy(Some("policy.json"), policy).unwrap();
+        snap.set_flow_contract(Some("flow.contract.json"), contract)
+            .unwrap();
+        let mut cache = AnalysisCache::new();
+
+        let initial = diagnose(&snap, &mut cache, true);
+        let vio = initial
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "FLOW_CONTRACT_VIOLATION")
+            .expect("expected list-element violation");
+        let fix_idx = vio
+            .quick_fixes
+            .iter()
+            .position(|f| f.kind == "quickfix")
+            .expect("expected quick fix for list element path");
+
+        let applied = apply_quick_fix_targeted(
+            &mut snap,
+            &mut cache,
+            &QuickFixSelector::by_id(&vio.diagnostic_id),
+            fix_idx,
+            false,
+        )
+        .expect("apply list-element quick fix");
+
+        let parsed = flow_contract::parse(&applied.updated_files["flow.contract.json"])
+            .expect("mutated contract parses");
+        let added = parsed
+            .nodes()
+            .iter()
+            .find(|n| n.id == "allow_submit_batch_items_each_secret")
+            .expect("expected list-element path node");
+        assert_eq!(
+            added.endpoint,
+            Endpoint::CapabilityArgument {
+                capability: "submit_batch".into(),
+                field_path: vec![
+                    Segment::Field("items".into()),
+                    Segment::Each,
+                    Segment::Field("secret".into()),
+                ],
+            }
+        );
+        assert!(
+            applied.diagnose.valid,
+            "diagnostics after fix: {:?}",
+            applied.diagnose.diagnostics
+        );
+    }
+
+    #[test]
+    fn flow_quickfix_for_capability_occurrence_emits_only_occurrence_not_argument() {
+        let app = r#"app "OccOnly" {
+  layout workspace;
+  record Submission {
+    public_note: text;
+    secret_field: text;
+  }
+  record Ack {
+    ok: bool;
+  }
+  capability submit mutation(Submission) -> Ack;
+  actor intake {
+    uses submit;
+    state ssn: text = "";
+    action send() {
+      if (ssn == "secret") {
+        let _r = await submit(Submission { public_note: "ok", secret_field: "safe" });
+      }
+    }
+    view {
+      <section>
+        <input input="ssn" bind:value={ssn}>
+        <button on:click={send()}>Send</button>
+      </section>
+    }
+  }
+}
+"#;
+        let contract = r#"{
+  "schema_version": 2,
+  "nodes": [
+    {
+      "id": "ssn",
+      "kind": "source",
+      "endpoint": { "kind": "user_input", "input": "actor:intake/ssn", "field_path": [] }
+    },
+    {
+      "id": "allow_public_note",
+      "kind": "sink",
+      "endpoint": { "kind": "capability_argument", "capability": "submit", "field_path": ["public_note"] }
+    }
+  ],
+  "edges": [],
+  "restrictions": [
+    {
+      "id": "confine_ssn",
+      "from": "ssn",
+      "label": "allow_only",
+      "allow": ["allow_public_note"]
+    }
+  ]
+}"#;
+        let mut snap = WorkspaceSnapshot::new();
+        snap.set_file("app.wodget", app).unwrap();
+        snap.set_policy(Some("policy.json"), structured_submit_policy())
+            .unwrap();
+        snap.set_flow_contract(Some("flow.contract.json"), contract)
+            .unwrap();
+        let mut cache = AnalysisCache::new();
+
+        let initial = diagnose(&snap, &mut cache, true);
+        let vio = initial
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "FLOW_CONTRACT_VIOLATION")
+            .expect("expected occurrence violation");
+        let fix_idx = vio
+            .quick_fixes
+            .iter()
+            .position(|f| f.kind == "quickfix")
+            .expect("expected occurrence quick fix");
+
+        let applied = apply_quick_fix_targeted(
+            &mut snap,
+            &mut cache,
+            &QuickFixSelector::by_id(&vio.diagnostic_id),
+            fix_idx,
+            false,
+        )
+        .expect("apply occurrence quick fix");
+
+        let new_raw = &applied.updated_files["flow.contract.json"];
+        let parsed = flow_contract::parse(new_raw).expect("valid contract");
+        let occ_node = parsed
+            .nodes()
+            .iter()
+            .find(|n| n.id == "allow_occ_submit")
+            .expect("expected capability_occurrence node");
+        assert_eq!(
+            occ_node.endpoint,
+            Endpoint::CapabilityOccurrence {
+                capability: "submit".into()
+            }
+        );
+        // Must NOT have added a whole-argument `capability_argument` sink!
+        assert!(!parsed.nodes().iter().any(|n| {
+            matches!(
+                &n.endpoint,
+                Endpoint::CapabilityArgument { field_path, .. } if field_path.is_empty()
+            )
+        }));
+        assert!(
+            applied.diagnose.valid,
+            "diagnostics after occurrence fix: {:?}",
+            applied.diagnose.diagnostics
+        );
+    }
+
+    #[test]
+    fn flow_quickfix_suppresses_list_structure_violation() {
+        let app = r#"app "ListStructureLeak" {
+  layout workspace;
+  record Item {
+    label: text;
+    secret: text;
+  }
+  record Batch {
+    items: list<Item>;
+  }
+  record Ack {
+    ok: bool;
+  }
+  capability submit_batch mutation(Batch) -> Ack;
+  actor intake {
+    uses submit_batch;
+    state ssn: text = "";
+    state rows: list<Item> = [];
+    action send() {
+      if (ssn == "secret") {
+        set rows = [Item { label: "a", secret: "b" }];
+      } else {
+        set rows = [];
+      }
+      let _r = await submit_batch(Batch { items: rows });
+    }
+    view {
+      <section>
+        <input input="ssn" bind:value={ssn}>
+        <button on:click={send()}>Send</button>
+      </section>
+    }
+  }
+}
+"#;
+        let policy = r#"{
+  "schema_version": 3,
+  "records": {
+    "Item": { "label": "text", "secret": "text" },
+    "Batch": { "items": { "list": { "record": "Item" } } },
+    "Ack": { "ok": "bool" }
+  },
+  "data": {},
+  "capabilities": {},
+  "operations": {
+    "submit_batch": {
+      "kind": "mutation",
+      "input": { "record": "Batch" },
+      "output": { "record": "Ack" },
+      "binding": "batch_api"
+    }
+  },
+  "providers": {
+    "batch_api": { "transport": "json", "path": "/api/batch" }
+  },
+  "actors": {
+    "intake": { "reads": [], "uses": ["submit_batch"] }
+  }
+}"#;
+        let contract = r#"{
+  "schema_version": 2,
+  "nodes": [
+    {
+      "id": "ssn",
+      "kind": "source",
+      "endpoint": { "kind": "user_input", "input": "actor:intake/ssn", "field_path": [] }
+    },
+    {
+      "id": "allow_occ",
+      "kind": "sink",
+      "endpoint": { "kind": "capability_occurrence", "capability": "submit_batch" }
+    },
+    {
+      "id": "allow_item_label",
+      "kind": "sink",
+      "endpoint": { "kind": "capability_argument", "capability": "submit_batch", "field_path": ["items", { "each": true }, "label"] }
+    },
+    {
+      "id": "allow_item_secret",
+      "kind": "sink",
+      "endpoint": { "kind": "capability_argument", "capability": "submit_batch", "field_path": ["items", { "each": true }, "secret"] }
+    }
+  ],
+  "edges": [],
+  "restrictions": [
+    {
+      "id": "confine_ssn",
+      "from": "ssn",
+      "label": "allow_only",
+      "allow": ["allow_occ", "allow_item_label", "allow_item_secret"]
+    }
+  ]
+}"#;
+        let mut snap = WorkspaceSnapshot::new();
+        snap.set_file("app.wodget", app).unwrap();
+        snap.set_policy(Some("policy.json"), policy).unwrap();
+        snap.set_flow_contract(Some("flow.contract.json"), contract)
+            .unwrap();
+        let mut cache = AnalysisCache::new();
+
+        let exp = explain_flow_violation(&snap, &mut cache, "confine_ssn", Some("ssn"))
+            .expect("explain list structure violation");
+        assert_eq!(exp.classification.as_deref(), Some("list_structure"));
+
+        let initial = diagnose(&snap, &mut cache, true);
+        let vio = initial
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "FLOW_CONTRACT_VIOLATION")
+            .expect("expected list-structure flow violation");
+        assert!(
+            !vio.quick_fixes.iter().any(|f| f.kind == "quickfix"),
+            "ListStructure quick fix must be suppressed, got: {:?}",
+            vio.quick_fixes
+        );
+    }
+
+    #[test]
+    fn flow_quickfix_suppresses_forbid_allow_ref_and_grouped_from() {
+        // 1. forbid edge -> suppressed
+        let forbid_contract = r#"{
+  "schema_version": 2,
+  "nodes": [
+    {
+      "id": "ssn",
+      "kind": "source",
+      "endpoint": { "kind": "user_input", "input": "actor:intake/ssn", "field_path": [] }
+    },
+    {
+      "id": "submit_secret",
+      "kind": "sink",
+      "endpoint": { "kind": "capability_argument", "capability": "submit", "field_path": ["secret_field"] }
+    }
+  ],
+  "edges": [
+    { "id": "forbid_ssn_submit", "from": "ssn", "to": "submit_secret", "label": "forbid" }
+  ],
+  "restrictions": []
+}"#;
+        let mut snap = WorkspaceSnapshot::new();
+        snap.set_file("app.wodget", structured_submit_app())
+            .unwrap();
+        snap.set_policy(Some("policy.json"), structured_submit_policy())
+            .unwrap();
+        snap.set_flow_contract(Some("flow.contract.json"), forbid_contract)
+            .unwrap();
+        let mut cache = AnalysisCache::new();
+        let res = diagnose(&snap, &mut cache, true);
+        let vio = res
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "FLOW_CONTRACT_VIOLATION")
+            .expect("forbid violation");
+        assert!(!vio.quick_fixes.iter().any(|f| f.kind == "quickfix"));
+
+        // 2. allow_ref -> suppressed
+        let allow_ref_contract = r#"{
+  "schema_version": 2,
+  "nodes": [
+    {
+      "id": "ssn",
+      "kind": "source",
+      "endpoint": { "kind": "user_input", "input": "actor:intake/ssn", "field_path": [] }
+    },
+    {
+      "id": "allow_public_note",
+      "kind": "sink",
+      "endpoint": { "kind": "capability_argument", "capability": "submit", "field_path": ["public_note"] }
+    }
+  ],
+  "allow_lists": [
+    { "id": "shared_public", "allow": ["allow_public_note"] }
+  ],
+  "edges": [],
+  "restrictions": [
+    {
+      "id": "confine_ssn",
+      "from": "ssn",
+      "label": "allow_only",
+      "allow_ref": "shared_public"
+    }
+  ]
+}"#;
+        snap.set_flow_contract_overlay(allow_ref_contract).unwrap();
+        let res_ref = diagnose(&snap, &mut cache, true);
+        let vio_ref = res_ref
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "FLOW_CONTRACT_VIOLATION")
+            .expect("allow_ref violation");
+        assert!(!vio_ref.quick_fixes.iter().any(|f| f.kind == "quickfix"));
+
+        // 3. grouped from: [...] -> suppressed
+        let grouped_app = r#"app "GroupedFlow" {
+  layout workspace;
+  record Submission {
+    public_note: text;
+    secret_field: text;
+  }
+  record Ack {
+    ok: bool;
+  }
+  capability submit mutation(Submission) -> Ack;
+  actor intake {
+    uses submit;
+    state ssn: text = "";
+    state dob: text = "";
+    action send() {
+      let _r = await submit(Submission { public_note: dob, secret_field: ssn });
+    }
+    view {
+      <section>
+        <input input="ssn" bind:value={ssn}>
+        <input input="dob" bind:value={dob}>
+        <button on:click={send()}>Send</button>
+      </section>
+    }
+  }
+}
+"#;
+        let grouped_contract = r#"{
+  "schema_version": 2,
+  "nodes": [
+    {
+      "id": "ssn",
+      "kind": "source",
+      "endpoint": { "kind": "user_input", "input": "actor:intake/ssn", "field_path": [] }
+    },
+    {
+      "id": "dob",
+      "kind": "source",
+      "endpoint": { "kind": "user_input", "input": "actor:intake/dob", "field_path": [] }
+    },
+    {
+      "id": "allow_public_note",
+      "kind": "sink",
+      "endpoint": { "kind": "capability_argument", "capability": "submit", "field_path": ["public_note"] }
+    }
+  ],
+  "edges": [],
+  "restrictions": [
+    {
+      "id": "confine_pii",
+      "from": ["ssn", "dob"],
+      "label": "allow_only",
+      "allow": ["allow_public_note"]
+    }
+  ]
+}"#;
+        snap.set_overlay("app.wodget", grouped_app).unwrap();
+        snap.set_flow_contract_overlay(grouped_contract).unwrap();
+        let res_grp = diagnose(&snap, &mut cache, true);
+        let vio_grp = res_grp
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "FLOW_CONTRACT_VIOLATION")
+            .expect("grouped violation");
+        assert!(!vio_grp.quick_fixes.iter().any(|f| f.kind == "quickfix"));
+    }
+
+    #[test]
+    fn flow_quickfix_handles_node_id_collision_and_exact_node_reuse() {
+        // 1. Collision: `allow_submit_secret_field` already exists with a DIFFERENT endpoint!
+        let colliding_contract = r#"{
+  "schema_version": 2,
+  "nodes": [
+    {
+      "id": "ssn",
+      "kind": "source",
+      "endpoint": { "kind": "user_input", "input": "actor:intake/ssn", "field_path": [] }
+    },
+    {
+      "id": "allow_submit_secret_field",
+      "kind": "sink",
+      "endpoint": { "kind": "capability_argument", "capability": "submit", "field_path": ["public_note"] }
+    }
+  ],
+  "edges": [],
+  "restrictions": [
+    {
+      "id": "confine_ssn",
+      "from": "ssn",
+      "label": "allow_only",
+      "allow": ["allow_submit_secret_field"]
+    }
+  ]
+}"#;
+        let mut snap = WorkspaceSnapshot::new();
+        snap.set_file("app.wodget", structured_submit_app())
+            .unwrap();
+        snap.set_policy(Some("policy.json"), structured_submit_policy())
+            .unwrap();
+        snap.set_flow_contract(Some("flow.contract.json"), colliding_contract)
+            .unwrap();
+        let mut cache = AnalysisCache::new();
+
+        let d1 = diagnose(&snap, &mut cache, true);
+        let vio1 = d1
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "FLOW_CONTRACT_VIOLATION")
+            .expect("violation");
+        let fix_idx = vio1
+            .quick_fixes
+            .iter()
+            .position(|f| f.kind == "quickfix")
+            .expect("quick fix");
+        let applied1 = apply_quick_fix_targeted(
+            &mut snap,
+            &mut cache,
+            &QuickFixSelector::by_id(&vio1.diagnostic_id),
+            fix_idx,
+            true,
+        )
+        .expect("dry-run collision fix");
+        let parsed1 = flow_contract::parse(&applied1.updated_files["flow.contract.json"])
+            .expect("valid contract");
+        assert_eq!(
+            parsed1.node("allow_submit_secret_field").unwrap().endpoint,
+            Endpoint::CapabilityArgument {
+                capability: "submit".into(),
+                field_path: vec![Segment::Field("public_note".into())],
+            },
+            "existing mismatched node must remain intact"
+        );
+        assert_eq!(
+            parsed1
+                .node("allow_submit_secret_field_2")
+                .expect("disambiguated node")
+                .endpoint,
+            Endpoint::CapabilityArgument {
+                capability: "submit".into(),
+                field_path: vec![Segment::Field("secret_field".into())],
+            }
+        );
+        assert!(applied1.diagnose.valid);
+
+        // 2. Exact match reuse: existing sink node `predeclared_secret` already matches exact endpoint!
+        let reuse_contract = r#"{
+  "schema_version": 2,
+  "nodes": [
+    {
+      "id": "ssn",
+      "kind": "source",
+      "endpoint": { "kind": "user_input", "input": "actor:intake/ssn", "field_path": [] }
+    },
+    {
+      "id": "allow_public_note",
+      "kind": "sink",
+      "endpoint": { "kind": "capability_argument", "capability": "submit", "field_path": ["public_note"] }
+    },
+    {
+      "id": "predeclared_secret",
+      "kind": "sink",
+      "endpoint": { "kind": "capability_argument", "capability": "submit", "field_path": ["secret_field"] }
+    }
+  ],
+  "edges": [],
+  "restrictions": [
+    {
+      "id": "confine_ssn",
+      "from": "ssn",
+      "label": "allow_only",
+      "allow": ["allow_public_note"]
+    }
+  ]
+}"#;
+        snap.set_flow_contract_overlay(reuse_contract).unwrap();
+        let d2 = diagnose(&snap, &mut cache, true);
+        let vio2 = d2
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "FLOW_CONTRACT_VIOLATION")
+            .expect("violation");
+        let fix_idx2 = vio2
+            .quick_fixes
+            .iter()
+            .position(|f| f.kind == "quickfix")
+            .expect("quick fix");
+        let applied2 = apply_quick_fix_targeted(
+            &mut snap,
+            &mut cache,
+            &QuickFixSelector::by_id(&vio2.diagnostic_id),
+            fix_idx2,
+            false,
+        )
+        .expect("apply exact-match reuse fix");
+        let parsed2 = flow_contract::parse(&applied2.updated_files["flow.contract.json"])
+            .expect("valid contract");
+        assert_eq!(parsed2.nodes().len(), 3, "should reuse existing sink node");
+        assert!(
+            parsed2.restrictions()[0]
+                .effective_allow(&parsed2)
+                .contains(&"predeclared_secret".to_owned())
+        );
+        assert!(applied2.diagnose.valid);
+    }
+
+    #[test]
+    fn targeted_quickfix_handles_ambiguity_stale_mismatch_and_out_of_range() {
+        let app = r#"app "AmbiguousUses" {
+  layout workspace;
+  data board {
+    a: text = "";
+    b: text = "";
+  }
+  capability write_a writes board.a;
+  capability write_b writes board.b;
+  actor first {
+    action go() {
+      invoke write_a("x");
+    }
+    view { <button on:click={go()}>A</button> }
+  }
+  actor second {
+    action go() {
+      invoke write_b("y");
+    }
+    view { <button on:click={go()}>B</button> }
+  }
+}
+"#;
+        let policy = r#"{
+  "schema_version": 3,
+  "data": { "board": { "fields": { "a": "text", "b": "text" } } },
+  "capabilities": {
+    "write_a": { "store": "board", "field": "a" },
+    "write_b": { "store": "board", "field": "b" }
+  },
+  "actors": {
+    "first": { "reads": [], "uses": ["write_a"] },
+    "second": { "reads": [], "uses": ["write_b"] }
+  }
+}"#;
+        let mut snap = WorkspaceSnapshot::new();
+        snap.set_file("app.wodget", app).unwrap();
+        snap.set_policy(Some("policy.json"), policy).unwrap();
+        let mut cache = AnalysisCache::new();
+
+        let initial = diagnose(&snap, &mut cache, true);
+        let auth_diags: Vec<&IdeDiagnostic> = initial
+            .diagnostics
+            .iter()
+            .filter(|d| d.quick_fixes.iter().any(|f| f.title.contains("uses")))
+            .collect();
+        assert_eq!(auth_diags.len(), 2, "expected 2 missing-uses diagnostics");
+        assert_eq!(auth_diags[0].code, auth_diags[1].code);
+        assert_ne!(auth_diags[0].diagnostic_id, auth_diags[1].diagnostic_id);
+
+        // 1. Legacy `(file, code)` must reject ambiguity with candidate IDs.
+        let ambig_err = apply_quick_fix(
+            &mut snap,
+            &mut cache,
+            "app.wodget",
+            &auth_diags[0].code,
+            0,
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(ambig_err.code, "AMBIGUOUS_DIAGNOSTIC");
+        assert!(ambig_err.message.contains(&auth_diags[0].diagnostic_id));
+        assert!(ambig_err.message.contains(&auth_diags[1].diagnostic_id));
+
+        // 2. Out-of-range `fix_index` returns QUICK_FIX_NOT_FOUND without mutating snapshot.
+        let before_text = snap.effective_file("app.wodget").unwrap().to_owned();
+        let oob_err = apply_quick_fix_targeted(
+            &mut snap,
+            &mut cache,
+            &QuickFixSelector::by_id(&auth_diags[1].diagnostic_id),
+            999,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(oob_err.code, "QUICK_FIX_NOT_FOUND");
+        assert_eq!(snap.effective_file("app.wodget").unwrap(), before_text);
+
+        // 3. Mismatched `file` or `diagnostic_code` with valid `diagnostic_id` is rejected.
+        let mismatch_err = apply_quick_fix_targeted(
+            &mut snap,
+            &mut cache,
+            &QuickFixSelector {
+                diagnostic_id: Some(auth_diags[1].diagnostic_id.clone()),
+                file: Some("other.wodget".into()),
+                diagnostic_code: None,
+            },
+            0,
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(mismatch_err.code, "DIAGNOSTIC_MISMATCH");
+
+        let code_mismatch_err = apply_quick_fix_targeted(
+            &mut snap,
+            &mut cache,
+            &QuickFixSelector {
+                diagnostic_id: Some(auth_diags[1].diagnostic_id.clone()),
+                file: Some("app.wodget".into()),
+                diagnostic_code: Some("OTHER_CODE".into()),
+            },
+            0,
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(code_mismatch_err.code, "DIAGNOSTIC_MISMATCH");
+
+        // 4. Targeting the SECOND diagnostic by `diagnostic_id` applies ONLY `uses write_b;`.
+        let second_fix_idx = auth_diags[1]
+            .quick_fixes
+            .iter()
+            .position(|f| f.title.contains("write_b"))
+            .expect("write_b fix");
+        let applied = apply_quick_fix_targeted(
+            &mut snap,
+            &mut cache,
+            &QuickFixSelector::by_id(&auth_diags[1].diagnostic_id),
+            second_fix_idx,
+            false,
+        )
+        .expect("apply second diagnostic fix");
+        assert!(applied.updated_files["app.wodget"].contains("uses write_b;"));
+        assert!(!applied.updated_files["app.wodget"].contains("uses write_a;"));
+
+        // 5. Reusing an old `diagnostic_id` after snapshot mutation returns STALE_DIAGNOSTIC.
+        let stale_err = apply_quick_fix_targeted(
+            &mut snap,
+            &mut cache,
+            &QuickFixSelector::by_id(&auth_diags[0].diagnostic_id),
+            0,
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(stale_err.code, "STALE_DIAGNOSTIC");
+
+        // 6. Now only 1 diagnostic remains, so legacy `(file, code)` succeeds unambiguously!
+        let remaining_idx = applied.diagnose.diagnostics[0]
+            .quick_fixes
+            .iter()
+            .position(|f| f.title.contains("write_a"))
+            .expect("write_a fix");
+        let final_applied = apply_quick_fix(
+            &mut snap,
+            &mut cache,
+            "app.wodget",
+            &auth_diags[0].code,
+            remaining_idx,
+            false,
+        )
+        .expect("single remaining diagnostic succeeds via legacy selector");
+        assert!(
+            final_applied.diagnose.valid,
+            "diagnostics: {:?}",
+            final_applied.diagnose.diagnostics
+        );
+    }
 }

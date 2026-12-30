@@ -5,15 +5,19 @@ use crate::{
     ast::{LayoutNode, Program, Span},
     backends::web::profile::Profile,
     check::{Checked, ContractOptions, Policy},
-    flow_contract::{self, Contract},
+    flow_contract::{
+        self, Contract, RestrictionAllow, RestrictionFrom, RuleStatus, analysis::RuleReport,
+    },
     ide::{
         cache::{AnalysisCache, ProgramCacheKey},
         dom_vocab::{all_html_tags, all_svg_tags},
-        quickfix,
+        flow::explain_rule_on_checked,
+        quickfix::{self, FlowViolationContext},
         snapshot::WorkspaceSnapshot,
         symbols::collect_symbol_pool,
         types::{
-            DiagnoseResult, IdeDiagnostic, IdeSeverity, IdeSpan, RelatedLocation, rank_candidates,
+            DiagnoseResult, IdeDiagnostic, IdeSeverity, IdeSpan, RelatedLocation,
+            compute_diagnostic_id, rank_candidates,
         },
     },
     language::{
@@ -22,7 +26,7 @@ use crate::{
         source::{SourceFile, is_source_path},
     },
 };
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 /// Per-file parsed representation cached in [`AnalysisCache`].
 #[derive(Clone, Debug)]
@@ -105,11 +109,37 @@ pub(crate) fn parse_file_for_ide(path: &str, source_text: &str) -> ParsedFileDat
     }
 }
 
+/// Raw compiler diagnostic paired with optional structured flow-contract violation witness.
+pub(crate) struct RawDiagnostic {
+    pub diagnostic: Diagnostic,
+    pub flow_violation: Option<FlowViolationContext>,
+}
+
+impl RawDiagnostic {
+    fn plain(diagnostic: Diagnostic) -> Self {
+        Self {
+            diagnostic,
+            flow_violation: None,
+        }
+    }
+}
+
 /// Outcome of [`check_program_for_ide`].
 pub(crate) struct ProgramCheckOutcome<'a> {
     #[allow(dead_code)]
     pub checked: Option<Checked<'a>>,
-    pub diagnostics: Vec<Diagnostic>,
+    pub diagnostics: Vec<RawDiagnostic>,
+    pub flow_contract_checked: bool,
+}
+
+fn is_candidate_inline_single_allow_only(contract: &Contract, rule: &RuleReport) -> bool {
+    rule.allow.is_some()
+        && !rule.grouped
+        && contract.restrictions().iter().any(|r| {
+            r.id == rule.id
+                && matches!(&r.from, RestrictionFrom::Single(src) if src == &rule.from)
+                && matches!(r.allow, RestrictionAllow::Inline(_))
+        })
 }
 
 /// Clean internal adapter for checking a linked program (with optional flow contract)
@@ -122,11 +152,16 @@ pub(crate) fn check_program_for_ide<'a>(
 ) -> ProgramCheckOutcome<'a> {
     let recovering = linked.check_profile_recovering(policy, profile);
     if !recovering.diagnostics.is_empty() {
-        let mut diagnostics = recovering.diagnostics;
-        diagnostics.extend(recovering.warnings);
+        let mut diagnostics: Vec<RawDiagnostic> = recovering
+            .diagnostics
+            .into_iter()
+            .map(RawDiagnostic::plain)
+            .collect();
+        diagnostics.extend(recovering.warnings.into_iter().map(RawDiagnostic::plain));
         return ProgramCheckOutcome {
             checked: None,
             diagnostics,
+            flow_contract_checked: false,
         };
     }
 
@@ -134,32 +169,105 @@ pub(crate) fn check_program_for_ide<'a>(
         let options = ContractOptions::new(contract);
         match linked.check_profile_with_contract(policy, profile, options) {
             Ok(checked) => {
-                let mut diagnostics = checked.warnings.clone();
-                diagnostics.extend(checked.flow_contract().diagnostics.iter().cloned());
+                let mut diagnostics: Vec<RawDiagnostic> = checked
+                    .warnings
+                    .iter()
+                    .cloned()
+                    .map(RawDiagnostic::plain)
+                    .collect();
+                diagnostics.extend(
+                    checked
+                        .flow_contract()
+                        .diagnostics
+                        .iter()
+                        .cloned()
+                        .map(RawDiagnostic::plain),
+                );
                 ProgramCheckOutcome {
                     checked: Some(checked),
                     diagnostics,
+                    flow_contract_checked: true,
                 }
             }
             Err(failure) => {
-                let mut diagnostics = Vec::new();
+                let mut diagnostics: Vec<RawDiagnostic> = recovering
+                    .warnings
+                    .into_iter()
+                    .map(RawDiagnostic::plain)
+                    .collect();
+                let flow_contract_checked = failure.report.is_some();
                 if let Some(report) = failure.report {
-                    diagnostics.extend(report.diagnostics);
+                    // `report.diagnostics` emits one `FLOW_CONTRACT_VIOLATION` per violated
+                    // rule in the exact same sorted `(rule.id, rule.from)` order as `report.rules`.
+                    let violated_rules: Vec<&RuleReport> = report
+                        .rules
+                        .iter()
+                        .filter(|r| r.status == RuleStatus::Violated)
+                        .collect();
+                    let checked_for_explain = recovering
+                        .checked
+                        .or_else(|| linked.check_profile(policy, profile).ok());
+                    let mut violation_idx = 0usize;
+                    for diag in report.diagnostics {
+                        let flow_violation = if diag.code == "FLOW_CONTRACT_VIOLATION" {
+                            let rule_opt = violated_rules.get(violation_idx).copied();
+                            violation_idx += 1;
+                            if let (Some(rule), Some(checked)) =
+                                (rule_opt, checked_for_explain.as_ref())
+                                && is_candidate_inline_single_allow_only(contract, rule)
+                            {
+                                explain_rule_on_checked(
+                                    &linked.program,
+                                    checked,
+                                    policy,
+                                    profile,
+                                    contract,
+                                    &rule.id,
+                                    Some(&rule.from),
+                                )
+                                .ok()
+                                .flatten()
+                                .map(|explanation| {
+                                    FlowViolationContext {
+                                        contract: contract.clone(),
+                                        explanation,
+                                    }
+                                })
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        diagnostics.push(RawDiagnostic {
+                            diagnostic: diag,
+                            flow_violation,
+                        });
+                    }
                 }
-                if diagnostics.is_empty() {
-                    diagnostics.push(failure.diagnostic);
+                if diagnostics
+                    .iter()
+                    .all(|d| d.diagnostic.severity != Severity::Error)
+                {
+                    diagnostics.push(RawDiagnostic::plain(failure.diagnostic));
                 }
                 ProgramCheckOutcome {
                     checked: None,
                     diagnostics,
+                    flow_contract_checked,
                 }
             }
         }
     } else {
-        let diagnostics = recovering.warnings;
+        let diagnostics = recovering
+            .warnings
+            .into_iter()
+            .map(RawDiagnostic::plain)
+            .collect();
         ProgramCheckOutcome {
             checked: recovering.checked,
             diagnostics,
+            flow_contract_checked: false,
         }
     }
 }
@@ -190,6 +298,7 @@ pub fn diagnose(
         diagnose_uncached(
             snapshot,
             cache,
+            &cache_key.fingerprint,
             &effective_files,
             entry.as_deref(),
             policy_raw,
@@ -201,9 +310,11 @@ pub fn diagnose(
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 fn diagnose_uncached(
     snapshot: &WorkspaceSnapshot,
     cache: &mut AnalysisCache,
+    snapshot_fingerprint: &str,
     effective_files: &BTreeMap<String, String>,
     entry: Option<&str>,
     policy_raw: Option<&str>,
@@ -211,7 +322,8 @@ fn diagnose_uncached(
     include_warnings: bool,
 ) -> DiagnoseResult {
     let mut source_map: BTreeMap<String, SourceFile> = BTreeMap::new();
-    let mut raw_diagnostics: Vec<Diagnostic> = Vec::new();
+    let mut parsed_files: BTreeMap<String, Arc<ParsedFileData>> = BTreeMap::new();
+    let mut raw_diagnostics: Vec<RawDiagnostic> = Vec::new();
     let mut any_parse_error = false;
 
     for (path, content) in effective_files {
@@ -220,12 +332,29 @@ fn diagnose_uncached(
             source_map.insert(path.clone(), parsed.source.clone());
             if !parsed.parse_diagnostics.is_empty() {
                 any_parse_error = true;
-                raw_diagnostics.extend(parsed.parse_diagnostics.iter().cloned());
+                raw_diagnostics.extend(
+                    parsed
+                        .parse_diagnostics
+                        .iter()
+                        .cloned()
+                        .map(RawDiagnostic::plain),
+                );
             }
+            parsed_files.insert(path.clone(), parsed);
         } else {
             source_map.insert(path.clone(), SourceFile::new(path.clone(), content));
         }
     }
+
+    let wodget_sources: BTreeMap<String, String> = effective_files
+        .iter()
+        .filter(|(p, _)| is_source_path(p))
+        .map(|(p, c)| (p.clone(), c.clone()))
+        .collect();
+    let has_source_files = !wodget_sources.is_empty();
+    let entry_missing_from_sources = entry.is_some_and(|e| !wodget_sources.contains_key(e));
+    let all_library_files =
+        has_source_files && !entry_missing_from_sources && parsed_files.values().all(|p| p.library);
 
     // Parse policy JSON if present.
     let parsed_policy: Option<Policy> = match policy_raw {
@@ -233,7 +362,7 @@ fn diagnose_uncached(
             Ok(p) => Some(p),
             Err(mut diag) => {
                 diag.source = Some(snapshot.policy_path().unwrap_or("policy.json").to_owned());
-                raw_diagnostics.push(diag);
+                raw_diagnostics.push(RawDiagnostic::plain(diag));
                 None
             }
         },
@@ -252,33 +381,78 @@ fn diagnose_uncached(
                         .unwrap_or("flow.contract.json")
                         .to_owned(),
                 );
-                raw_diagnostics.push(diag);
+                raw_diagnostics.push(RawDiagnostic::plain(diag));
                 None
             }
         },
         None => None,
     };
 
-    // Link and check using multi-error recovery when an entry exists.
-    if let Some(entry_path) = entry {
-        let wodget_sources: BTreeMap<String, String> = effective_files
-            .iter()
-            .filter(|(p, _)| is_source_path(p))
-            .map(|(p, c)| (p.clone(), c.clone()))
-            .collect();
-        let (maybe_linked, link_diags) = modules::link_recovering(entry_path, &wodget_sources);
-        for diag in link_diags {
-            let duplicate = raw_diagnostics.iter().any(|existing| {
-                existing.code == diag.code
-                    && existing.source == diag.source
-                    && existing.line == diag.line
-                    && existing.column == diag.column
-                    && existing.message == diag.message
-            });
-            if !duplicate {
-                raw_diagnostics.push(diag);
+    let push_dedup_diag = |raw_diagnostics: &mut Vec<RawDiagnostic>, diag: Diagnostic| {
+        let duplicate = raw_diagnostics.iter().any(|existing| {
+            existing.diagnostic.code == diag.code
+                && existing.diagnostic.source == diag.source
+                && existing.diagnostic.line == diag.line
+                && existing.diagnostic.column == diag.column
+                && existing.diagnostic.message == diag.message
+        });
+        if !duplicate {
+            raw_diagnostics.push(RawDiagnostic::plain(diag));
+        }
+    };
+
+    let mut semantic_checks_run = false;
+    let mut checks_skipped: Vec<String> = Vec::new();
+
+    if entry.is_none() {
+        // Empty workspace or workspace with no `.wodget`/`.ifc` entry source files.
+        let mut diag = Diagnostic::new(
+            "ENTRY_MISSING",
+            "no `.wodget` or `.ifc` entry source file found in workspace",
+            1,
+            1,
+        );
+        diag.source = Some(String::new());
+        raw_diagnostics.push(RawDiagnostic::plain(diag));
+        checks_skipped.push("module_link".to_owned());
+        checks_skipped.push("semantic_and_policy_checks".to_owned());
+        if contract_raw.is_some() {
+            checks_skipped.push("flow_contract".to_owned());
+        }
+    } else if all_library_files {
+        // Standalone library-only workspace: run parse and module-link checks across all
+        // library modules without emitting a spurious `POLICY_MISSING` or entry-`MODULE_KIND`
+        // error, while explicitly recording that policy/app semantic checks were skipped.
+        for lib_path in wodget_sources.keys() {
+            let (_, link_diags) = modules::link_recovering(lib_path, &wodget_sources);
+            for diag in link_diags {
+                if diag.code == "MODULE_KIND" && diag.source.as_deref() == Some(lib_path.as_str()) {
+                    continue;
+                }
+                push_dedup_diag(&mut raw_diagnostics, diag);
             }
         }
+        checks_skipped.push("policy_and_app_checks".to_owned());
+        if contract_raw.is_some() {
+            checks_skipped.push("flow_contract".to_owned());
+        }
+    } else if let Some(entry_path) = entry {
+        let (maybe_linked, link_diags) = modules::link_recovering(entry_path, &wodget_sources);
+        for diag in link_diags {
+            push_dedup_diag(&mut raw_diagnostics, diag);
+        }
+
+        if policy_raw.is_none() && has_source_files && !entry_missing_from_sources {
+            let mut diag = Diagnostic::new(
+                "POLICY_MISSING",
+                "policy JSON is missing; semantic, type, authority, and flow-contract checks were skipped",
+                1,
+                1,
+            );
+            diag.source = Some(entry_path.to_owned());
+            raw_diagnostics.push(RawDiagnostic::plain(diag));
+        }
+
         if let Some(linked) = maybe_linked
             && let Some(policy) = &parsed_policy
         {
@@ -289,7 +463,16 @@ fn diagnose_uncached(
             };
             let outcome =
                 check_program_for_ide(&linked, policy, snapshot.profile(), contract_for_check);
+            semantic_checks_run = true;
             raw_diagnostics.extend(outcome.diagnostics);
+            if contract_raw.is_some() && !outcome.flow_contract_checked {
+                checks_skipped.push("flow_contract".to_owned());
+            }
+        } else {
+            checks_skipped.push("semantic_and_policy_checks".to_owned());
+            if contract_raw.is_some() {
+                checks_skipped.push("flow_contract".to_owned());
+            }
         }
     }
 
@@ -302,7 +485,8 @@ fn diagnose_uncached(
         .unwrap_or_default();
 
     let mut enriched: Vec<IdeDiagnostic> = Vec::new();
-    for diag in raw_diagnostics {
+    for raw in raw_diagnostics {
+        let diag = raw.diagnostic;
         let severity = match diag.severity {
             Severity::Error => IdeSeverity::Error,
             Severity::Warning => IdeSeverity::Warning,
@@ -354,6 +538,7 @@ fn diagnose_uncached(
         let (expected, actual) = extract_expected_actual(&diag.message);
         let candidates = suggest_candidates(&diag.code, &diag.message, &symbol_pool);
         let mut ide_diag = IdeDiagnostic {
+            diagnostic_id: String::new(),
             code: diag.code,
             severity,
             file,
@@ -365,8 +550,13 @@ fn diagnose_uncached(
             candidates,
             quick_fixes: Vec::new(),
         };
-        ide_diag.quick_fixes =
-            quickfix::suggest_quick_fixes(&ide_diag, &source_map, &index, snapshot);
+        ide_diag.quick_fixes = quickfix::suggest_quick_fixes(
+            &ide_diag,
+            &source_map,
+            &index,
+            snapshot,
+            raw.flow_violation.as_ref(),
+        );
         enriched.push(ide_diag);
     }
 
@@ -375,8 +565,41 @@ fn diagnose_uncached(
             .cmp(&b.file)
             .then(a.span.start_line.cmp(&b.span.start_line))
             .then(a.span.start_col.cmp(&b.span.start_col))
+            .then(a.span.start_byte.cmp(&b.span.start_byte))
+            .then(a.span.end_byte.cmp(&b.span.end_byte))
+            .then(a.severity.cmp(&b.severity))
             .then(a.code.cmp(&b.code))
+            .then(a.message.cmp(&b.message))
     });
+
+    // Assign deterministic, snapshot-bound diagnostic IDs after canonical sorting.
+    let mut occurrence_counts: BTreeMap<
+        (String, IdeSeverity, String, usize, usize, String),
+        usize,
+    > = BTreeMap::new();
+    for diag in &mut enriched {
+        let key = (
+            diag.file.clone(),
+            diag.severity,
+            diag.code.clone(),
+            diag.span.start_byte,
+            diag.span.end_byte,
+            diag.message.clone(),
+        );
+        let occ = *occurrence_counts
+            .entry(key)
+            .and_modify(|c| *c += 1)
+            .or_insert(0);
+        diag.diagnostic_id = compute_diagnostic_id(
+            snapshot_fingerprint,
+            &diag.file,
+            diag.severity,
+            &diag.code,
+            diag.span,
+            &diag.message,
+            occ,
+        );
+    }
 
     let error_count = enriched
         .iter()
@@ -388,7 +611,9 @@ fn diagnose_uncached(
         .count();
 
     DiagnoseResult {
-        valid: error_count == 0,
+        valid: error_count == 0 && (semantic_checks_run || all_library_files),
+        semantic_checks_run,
+        checks_skipped,
         error_count,
         warning_count,
         diagnostics: enriched,
@@ -647,5 +872,298 @@ pub(crate) fn collect_layout_slots(nodes: &[LayoutNode], out: &mut Vec<(String, 
             LayoutNode::Element { children, .. } => collect_layout_slots(children, out),
             LayoutNode::Text { .. } => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn minimal_app() -> &'static str {
+        r#"app "Minimal" {
+  layout workspace;
+  actor main {
+    state label: text = "hello";
+    view {
+      <section><p>{label}</p></section>
+    }
+  }
+}
+"#
+    }
+
+    fn minimal_policy() -> &'static str {
+        r#"{
+  "schema_version": 3,
+  "data": {},
+  "capabilities": {},
+  "actors": {
+    "main": { "reads": [], "uses": [] }
+  }
+}"#
+    }
+
+    #[test]
+    fn empty_workspace_reports_entry_missing_and_never_valid() {
+        let snap = WorkspaceSnapshot::new();
+        let mut cache = AnalysisCache::new();
+        let res = diagnose(&snap, &mut cache, true);
+        assert!(!res.valid);
+        assert!(!res.semantic_checks_run);
+        assert!(res.checks_skipped.contains(&"module_link".to_owned()));
+        assert!(
+            res.checks_skipped
+                .contains(&"semantic_and_policy_checks".to_owned())
+        );
+        assert!(res.diagnostics.iter().any(|d| d.code == "ENTRY_MISSING"));
+        assert!(res.error_count >= 1);
+    }
+
+    #[test]
+    fn policy_only_workspace_without_sources_reports_entry_missing() {
+        let mut snap = WorkspaceSnapshot::new();
+        snap.set_policy(Some("policy.json"), minimal_policy())
+            .unwrap();
+        let mut cache = AnalysisCache::new();
+        let res = diagnose(&snap, &mut cache, true);
+        assert!(!res.valid);
+        assert!(!res.semantic_checks_run);
+        assert!(res.diagnostics.iter().any(|d| d.code == "ENTRY_MISSING"));
+    }
+
+    #[test]
+    fn app_without_policy_emits_policy_missing_and_is_not_valid() {
+        let mut snap = WorkspaceSnapshot::new();
+        snap.set_file("app.wodget", minimal_app()).unwrap();
+        let mut cache = AnalysisCache::new();
+        let res = diagnose(&snap, &mut cache, true);
+        assert!(!res.valid);
+        assert!(!res.semantic_checks_run);
+        assert!(
+            res.checks_skipped
+                .contains(&"semantic_and_policy_checks".to_owned())
+        );
+        let pm = res
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "POLICY_MISSING")
+            .expect("expected POLICY_MISSING diagnostic");
+        assert_eq!(pm.file, "app.wodget");
+        assert_eq!(pm.severity, IdeSeverity::Error);
+    }
+
+    #[test]
+    fn app_without_policy_still_preserves_parse_and_link_diagnostics() {
+        let mut snap = WorkspaceSnapshot::new();
+        snap.set_file(
+            "app.wodget",
+            r#"app "Broken" {
+  import { Ghost } from "./missing.wodget";
+  layout workspace;
+  actor main {
+    view { <section><p>hi</p></section> }
+  }
+}
+"#,
+        )
+        .unwrap();
+        let mut cache = AnalysisCache::new();
+        let res = diagnose(&snap, &mut cache, true);
+        assert!(!res.valid);
+        assert!(!res.semantic_checks_run);
+        assert!(res.diagnostics.iter().any(|d| d.code == "MODULE_NOT_FOUND"));
+        assert!(res.diagnostics.iter().any(|d| d.code == "POLICY_MISSING"));
+    }
+
+    #[test]
+    fn app_with_malformed_policy_marks_semantic_checks_skipped() {
+        let mut snap = WorkspaceSnapshot::new();
+        snap.set_file("app.wodget", minimal_app()).unwrap();
+        snap.set_policy(Some("policy.json"), "{ not valid json")
+            .unwrap();
+        let mut cache = AnalysisCache::new();
+        let res = diagnose(&snap, &mut cache, true);
+        assert!(!res.valid);
+        assert!(!res.semantic_checks_run);
+        assert!(
+            res.checks_skipped
+                .contains(&"semantic_and_policy_checks".to_owned())
+        );
+        assert!(res.diagnostics.iter().any(|d| d.code == "POLICY"));
+        assert!(!res.diagnostics.iter().any(|d| d.code == "POLICY_MISSING"));
+    }
+
+    #[test]
+    fn app_with_valid_policy_runs_semantic_checks_and_reports_valid() {
+        let mut snap = WorkspaceSnapshot::new();
+        snap.set_file("app.wodget", minimal_app()).unwrap();
+        snap.set_policy(Some("policy.json"), minimal_policy())
+            .unwrap();
+        let mut cache = AnalysisCache::new();
+        let res = diagnose(&snap, &mut cache, true);
+        assert!(res.valid, "diagnostics: {:?}", res.diagnostics);
+        assert!(res.semantic_checks_run);
+        assert!(res.checks_skipped.is_empty());
+        assert_eq!(res.error_count, 0);
+    }
+
+    #[test]
+    fn library_only_workspace_validates_parse_and_links_without_policy() {
+        let mut snap = WorkspaceSnapshot::new();
+        snap.set_file(
+            "ui/icon.wodget",
+            r#"module {
+  export component Icon {
+    prop label: text;
+    view { <span>{label}</span> }
+  }
+}
+"#,
+        )
+        .unwrap();
+        snap.set_file(
+            "ui/badge.wodget",
+            r#"module {
+  import { Icon } from "./icon.wodget";
+  export component Badge {
+    prop title: text;
+    view { <div><Icon label={title}></Icon></div> }
+  }
+}
+"#,
+        )
+        .unwrap();
+
+        let mut cache = AnalysisCache::new();
+        let clean = diagnose(&snap, &mut cache, true);
+        assert!(clean.valid, "diagnostics: {:?}", clean.diagnostics);
+        assert!(!clean.semantic_checks_run);
+        assert_eq!(clean.checks_skipped, vec!["policy_and_app_checks"]);
+        assert!(!clean.diagnostics.iter().any(|d| d.code == "POLICY_MISSING"));
+        assert!(!clean.diagnostics.iter().any(|d| d.code == "MODULE_KIND"));
+
+        // Breaking a library import still produces link diagnostics without POLICY_MISSING.
+        snap.set_overlay(
+            "ui/badge.wodget",
+            r#"module {
+  import { Missing } from "./nope.wodget";
+  export component Badge {
+    prop title: text;
+    view { <div><span>{title}</span></div> }
+  }
+}
+"#,
+        )
+        .unwrap();
+        let broken = diagnose(&snap, &mut cache, true);
+        assert!(!broken.valid);
+        assert!(!broken.semantic_checks_run);
+        assert_eq!(broken.checks_skipped, vec!["policy_and_app_checks"]);
+        assert!(
+            broken
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "MODULE_NOT_FOUND")
+        );
+        assert!(
+            !broken
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "POLICY_MISSING")
+        );
+    }
+
+    #[test]
+    fn diagnostic_ids_are_deterministic_unique_and_snapshot_bound() {
+        let mut snap = WorkspaceSnapshot::new();
+        snap.set_file(
+            "app.wodget",
+            r#"app "TwoCaps" {
+  layout workspace;
+  data board {
+    a: text = "";
+    b: text = "";
+  }
+  capability write_a writes board.a;
+  capability write_b writes board.b;
+  actor first {
+    action go() {
+      invoke write_a("x");
+    }
+    view { <button on:click={go()}>A</button> }
+  }
+  actor second {
+    action go() {
+      invoke write_b("y");
+    }
+    view { <button on:click={go()}>B</button> }
+  }
+}
+"#,
+        )
+        .unwrap();
+        snap.set_policy(
+            Some("policy.json"),
+            r#"{
+  "schema_version": 3,
+  "data": { "board": { "fields": { "a": "text", "b": "text" } } },
+  "capabilities": {
+    "write_a": { "store": "board", "field": "a" },
+    "write_b": { "store": "board", "field": "b" }
+  },
+  "actors": {
+    "first": { "reads": [], "uses": ["write_a"] },
+    "second": { "reads": [], "uses": ["write_b"] }
+  }
+}"#,
+        )
+        .unwrap();
+
+        let mut cache = AnalysisCache::new();
+        let d1 = diagnose(&snap, &mut cache, true);
+        let d2 = diagnose(&snap, &mut cache, true);
+        let d_no_warn = diagnose(&snap, &mut cache, false);
+
+        assert!(d1.diagnostics.len() >= 2);
+        assert_eq!(d1.diagnostics, d2.diagnostics);
+
+        let ids: Vec<&str> = d1
+            .diagnostics
+            .iter()
+            .map(|d| d.diagnostic_id.as_str())
+            .collect();
+        assert!(
+            ids.iter()
+                .all(|id| id.starts_with("diag_") && id.len() == 21)
+        );
+        let unique: std::collections::BTreeSet<&str> = ids.iter().copied().collect();
+        assert_eq!(unique.len(), ids.len(), "diagnostic IDs must be unique");
+
+        // Error IDs must match regardless of `include_warnings`.
+        let err_ids_with_warn: Vec<&str> = d1
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == IdeSeverity::Error)
+            .map(|d| d.diagnostic_id.as_str())
+            .collect();
+        let err_ids_no_warn: Vec<&str> = d_no_warn
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == IdeSeverity::Error)
+            .map(|d| d.diagnostic_id.as_str())
+            .collect();
+        assert_eq!(err_ids_with_warn, err_ids_no_warn);
+
+        // Changing any file changes the snapshot fingerprint and diagnostic IDs.
+        snap.set_overlay(
+            "app.wodget",
+            format!("{}\n", snap.effective_file("app.wodget").unwrap()),
+        )
+        .unwrap();
+        let d3 = diagnose(&snap, &mut cache, true);
+        assert_ne!(
+            d3.diagnostics[0].diagnostic_id,
+            d1.diagnostics[0].diagnostic_id
+        );
     }
 }

@@ -34,7 +34,10 @@ pub use policy::{
     ActorGrantSummary, ConfinedWasmCapabilityInfo, HostAdapterInfo, OperationSummary,
     PolicyDescription, SchemaDefinition, StoreCapabilitySummary, describe_policy,
 };
-pub use quickfix::{ApplyQuickFixResult, FormattedFile, apply_quick_fix, format_source};
+pub use quickfix::{
+    ApplyQuickFixResult, FormattedFile, QuickFixSelector, apply_quick_fix,
+    apply_quick_fix_targeted, format_source,
+};
 pub use rename::{FlaggedJsonReference, RenameResult, rename_symbol};
 pub use resources::{
     EXAMPLE_NAMES, PromptArgument, PromptDescriptor, PromptMessage, PromptTemplate,
@@ -130,6 +133,21 @@ impl IdeEngine {
             &mut self.cache,
             file,
             diagnostic_code,
+            fix_index,
+            dry_run,
+        )
+    }
+
+    pub fn apply_quick_fix_targeted(
+        &mut self,
+        selector: &QuickFixSelector,
+        fix_index: usize,
+        dry_run: bool,
+    ) -> Result<ApplyQuickFixResult, IdeError> {
+        apply_quick_fix_targeted(
+            &mut self.snapshot,
+            &mut self.cache,
+            selector,
             fix_index,
             dry_run,
         )

@@ -3,10 +3,13 @@
 use crate::{
     ast::{OperationKind, Type},
     backends::web::profile::Profile,
-    check::{ContractOptions, Policy},
+    check::{Checked, ContractOptions, Policy},
     flow_contract::{
         self, Contract, HostEffect, LifecyclePort, PortRole, ResultPort, Segment,
-        analysis::{Inputs as FlowInputs, Limits as FlowLimits, WitnessSinkClass, explain_rule},
+        analysis::{
+            Inputs as FlowInputs, Limits as FlowLimits, WitnessExplanation, WitnessSinkClass,
+            explain_rule,
+        },
         kernel::Step,
         lower::{DocumentUse, Place},
         sites,
@@ -16,7 +19,9 @@ use crate::{
         cache::AnalysisCache,
         diagnostics::diagnostic_span,
         snapshot::WorkspaceSnapshot,
-        types::{IdeDiagnostic, IdeError, IdeSeverity, IdeSpan, format_type},
+        types::{
+            IdeDiagnostic, IdeError, IdeSeverity, IdeSpan, compute_diagnostic_id, format_type,
+        },
     },
     language::{
         modules,
@@ -516,6 +521,51 @@ pub fn check_flow_contract(
     })
 }
 
+/// Extracts the structured [`WitnessExplanation`] for a single rule against an
+/// already-checked program, reusing the exact flow-contract analysis inputs.
+pub(crate) fn explain_rule_on_checked(
+    program_for_sites: &crate::ast::Program,
+    checked: &Checked<'_>,
+    policy: &Policy,
+    profile: Profile,
+    contract: &Contract,
+    rule_id: &str,
+    from: Option<&str>,
+) -> Result<Option<WitnessExplanation>, IdeError> {
+    let mut source_for_sites = program_for_sites.clone();
+    let collected_sites =
+        sites::collect(&mut source_for_sites).map_err(|d| IdeError::new(d.code, d.message))?;
+
+    let target = match profile {
+        Profile::Legacy => &crate::backends::web::admission::TARGET,
+        Profile::Uix1 => &crate::backends::web::native::TARGET,
+    };
+    let reader = |binding: &crate::providers::Binding, kind: OperationKind| {
+        let effects = (target.document_effects)(binding, kind);
+        DocumentUse {
+            links: effects.reader_links,
+            images: effects.images,
+        }
+    };
+
+    let inputs = FlowInputs {
+        contract,
+        source: &checked.program,
+        ir: &checked.ir,
+        policy,
+        bindings: &checked.deployment.operations,
+        schemas: &checked.schemas,
+        sites: &collected_sites,
+        reader: &reader,
+        asset_files: true,
+        #[cfg(feature = "release-evidence")]
+        capture: None,
+    };
+
+    explain_rule(&inputs, FlowLimits::default(), rule_id, from)
+        .map_err(|d| IdeError::new(d.code, d.message))
+}
+
 /// Extracts the exact dependency witness chain and actionable remediations for
 /// a given `rule_id` (and optional `from` source ID for grouped rules).
 pub fn explain_flow_violation(
@@ -556,44 +606,21 @@ pub fn explain_flow_violation(
             .check_profile(&policy, snapshot.profile())
             .map_err(|d| IdeError::new(d.code, d.message))?;
 
-        let mut source_for_sites = linked.program.clone();
-        let collected_sites =
-            sites::collect(&mut source_for_sites).map_err(|d| IdeError::new(d.code, d.message))?;
-
-        let target = match snapshot.profile() {
-            Profile::Legacy => &crate::backends::web::admission::TARGET,
-            Profile::Uix1 => &crate::backends::web::native::TARGET,
-        };
-        let reader = |binding: &crate::providers::Binding, kind: OperationKind| {
-            let effects = (target.document_effects)(binding, kind);
-            DocumentUse {
-                links: effects.reader_links,
-                images: effects.images,
-            }
-        };
-
-        let inputs = FlowInputs {
-            contract: &contract,
-            source: &checked.program,
-            ir: &checked.ir,
-            policy: &policy,
-            bindings: &checked.deployment.operations,
-            schemas: &checked.schemas,
-            sites: &collected_sites,
-            reader: &reader,
-            asset_files: true,
-            #[cfg(feature = "release-evidence")]
-            capture: None,
-        };
-
-        let explanation = explain_rule(&inputs, FlowLimits::default(), rule_id, from)
-            .map_err(|d| IdeError::new(d.code, d.message))?
-            .ok_or_else(|| {
-                IdeError::new(
-                    "RULE_NOT_FOUND",
-                    format!("flow contract has no rule `{rule_id}` matching the requested source"),
-                )
-            })?;
+        let explanation = explain_rule_on_checked(
+            &linked.program,
+            &checked,
+            &policy,
+            snapshot.profile(),
+            &contract,
+            rule_id,
+            from,
+        )?
+        .ok_or_else(|| {
+            IdeError::new(
+                "RULE_NOT_FOUND",
+                format!("flow contract has no rule `{rule_id}` matching the requested source"),
+            )
+        })?;
 
         let mut files_by_id: BTreeMap<usize, &SourceFile> = BTreeMap::new();
         for info in &linked.manifest.files {
@@ -706,6 +733,8 @@ fn report_to_result(
             dependency: r.dependency.map(|d| d.name().to_owned()),
         })
         .collect();
+    let mut occurrence_counts: BTreeMap<(String, String, usize, usize, String), usize> =
+        BTreeMap::new();
     let diagnostics = report
         .diagnostics
         .iter()
@@ -717,11 +746,33 @@ fn report_to_result(
                 .unwrap_or(default_file)
                 .to_owned();
             let sf = source_map.get(&file);
+            let span = diagnostic_span(d, sf);
+            let key = (
+                file.clone(),
+                d.code.clone(),
+                span.start_byte,
+                span.end_byte,
+                d.message.clone(),
+            );
+            let occ = *occurrence_counts
+                .entry(key)
+                .and_modify(|c| *c += 1)
+                .or_insert(0);
+            let diagnostic_id = compute_diagnostic_id(
+                &contract_identity,
+                &file,
+                IdeSeverity::Error,
+                &d.code,
+                span,
+                &d.message,
+                occ,
+            );
             IdeDiagnostic {
+                diagnostic_id,
                 code: d.code.clone(),
                 severity: IdeSeverity::Error,
                 file,
-                span: diagnostic_span(d, sf),
+                span,
                 message: d.message.clone(),
                 related: Vec::new(),
                 expected: None,
