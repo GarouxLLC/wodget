@@ -1,6 +1,6 @@
 # Pre-Stage 6C implementation evidence
 
-This is an in-progress C1 record for the [implementation specification](pre-stage-6c-dom-shell-spec.md). Promotion is pending. A native state transition, a compiled artifact and an observation in Chromium provide distinct evidence.
+This C1 record tracks the [implementation specification](pre-stage-6c-dom-shell-spec.md). See the [current measurements](#bound-deliveries-and-broker-storage) and [promotion ledger](#promotion-ledger) for the release decision. A native state transition, a compiled artifact and an observation in Chromium provide distinct evidence.
 
 ## 6C.0 baseline
 
@@ -316,14 +316,325 @@ its immutable source brought CSR p50/p95 from 13,481/15,081 to
 Those pairs met both compiler thresholds. The per-file ABI and digest
 checks for runtime inputs still run at attachment.
 
+### Lifecycle and transfer audit at `f6d13c5`
+
+The staged mount now lives in `lifecycle.rs`. The emitter parses its
+component functions independently in the emitter suite. The public mount
+still closes over most helpers. This revision flagged the 151-line
+surface initializer for extraction. The broker now
+tracks the next observation ordinal for each effect. The wire and effect cases
+exercise duplicate, skipped, retired and exhausted observations. The host
+drops its ordinal before calling external abort or release code.
+
+Run the ignored library case `export_shell_audit`. In these masks the
+generated event writers account for 1,286 bytes of unminified source.
+The staged opcode switch and constants bring generated source to 2,773
+bytes. The line count omits generated source and blank lines. Matching
+the ordered lines in the two minimal staged variants once gives **7,297**
+lines, including three unique to CSR. The lazy adapter modules are
+separate from both fixed shells.
+
+| Profile and mask | Raw bytes | Minified | Gzip | Handwritten lines |
+|---|---:|---:|---:|---:|
+| Shared 0000 | 198,355 | 102,624 | 32,151 | 4,639 |
+| Shared 0800 | 285,021 | 148,511 | 43,428 | 6,625 |
+| Immediate 1000 | 251,527 | 127,605 | 38,967 | 5,857 |
+| Staged 1000 | 216,628 | 117,720 | 38,158 | 5,061 |
+| Immediate 1800 | 362,812 | 184,565 | 53,089 | 8,406 |
+| Staged 1800 | 310,363 | 167,360 | 51,779 | 7,294 |
+| Immediate 17e0 | 460,315 | 220,338 | 61,971 | 10,763 |
+| Staged 17e0 | 407,774 | 204,193 | 59,908 | 9,508 |
+| Immediate 1fe0 | 571,658 | 277,142 | 76,540 | 13,311 |
+| Staged 1fe0 | 501,529 | 253,726 | 73,645 | 11,741 |
+
+For matched builds the minimal JS savings are 9,885 bytes (7.7%) in CSR
+and 17,205 (9.3%) in SSR. Gzip savings are 809 and 1,310 bytes.
+Against the historical 6B gzip figures the differences are just 19 and
+372 bytes. None of these differences offsets the larger broker.
+
+| Minified resource | SHA-256 |
+|---|---|
+| Immediate 1000 | `80118c67e5e9e481c18c593a95bc63ab0dcc4ac129b4eb26328bc4e82b2a31ea` |
+| Staged 1000 | `ac4ae0c32db60cb3bd968fc32990b84425542ecdfc4810421aafd3ae13462bef` |
+| Immediate 1800 | `2ac4b70d94fcee1f16aa35e3233a49bd90ced64417150cd1909f811023a568bf` |
+| Staged 1800 | `d72a57e6f3c63e69b873b07b948c2d09c7fe75d985dcaa8fbe9e1fad5d27ad93` |
+
+Oxc source maps attribute each span to the preceding mapped token,
+converting UTF-16 columns to byte offsets. The attribution sums to the
+actual minified module size. Moving a boundary can move punctuation
+between categories. Compressed sizes are meaningful for whole files.
+
+| Staged 1000 emitter | Minified bytes |
+|---|---:|
+| Runtime helpers | 28,932 |
+| Loader | 16,122 |
+| Browser DOM | 14,155 |
+| Lifecycle and shared state | 9,882 |
+| Broker and grants | 8,682 |
+| Adapters | 8,091 |
+| DOM executor | 7,729 |
+| Events | 6,601 |
+| WHST bridge | 5,934 |
+| Wire and probes | 3,856 |
+| Effects | 2,969 |
+| Relay | 2,106 |
+| Session | 1,672 |
+| Event writers | 989 |
+
+The staged WASI broker was 457,262 bytes (140,753 gzip), SHA-256
+`72b20277929844b6156b9d6dd7e15091890ee4578d86bc89a495a1d499b7db42`.
+The unknown-unknown build was 436,962 bytes, SHA-256
+`49d209394f6f7e7a5e70a45302cda275b2e74082df4d1fb088cb9f791123143d`.
+The immediate WASI and actor digests appear in 6C.0.
+
+### Integrated comparison at `f6d13c5`
+
+Rust and Cargo 1.99.1 on Windows, Chrome 159.0.8154.113. Build both
+broker targets with `--features candidate-host --target-dir target/candidate`
+in the broker crate. Keep the immediate builds in its ordinary target
+directory. With the pinned local artifacts above run the following from
+the repository root, keeping other builds and browser tests idle.
+
+```text
+cargo test --locked --manifest-path crates/wodget-ssr/Cargo.toml --features candidate-host --test pre_stage6_browser -- --ignored --test-threads=1 --nocapture
+```
+
+All 27 cases passed. This includes the paired measurements. A test pass
+checks behavior and accounting. Apply the performance thresholds to the
+printed distributions separately. The immediate-only browser suite
+passed all 12 across runs. One initial CDP connection timed out. The
+interactive site and the staged editor codec case also passed separately
+after retries. The local site build produced 380 files and 24 examples.
+
+| Scenario | First / repeat body bytes | First / repeat gzip bytes | Mount p50 / p95 ms | Compile + attach p50 / p95 µs |
+|---|---:|---:|---:|---:|
+| CSR 1000 immediate | 1,128,669 / 1,001,064 | 390,418 / 351,757 | 16.2 / 36.5 | 17,537 / 24,848 |
+| CSR 1000 staged | 1,264,538 / 1,146,818 | 430,571 / 392,709 | 16.7 / 34.0 | 17,499 / 21,642 |
+| Strict SSR 1e00 immediate | 1,281,533 / 1,017,231 | 427,067 / 355,116 | 16.5 / 33.4 | 24,631 / 26,206 |
+| Strict SSR 1e00 staged | 1,404,589 / 1,163,010 | 465,415 / 396,076 | 17.1 / 34.7 | 24,750 / 26,948 |
+
+The driver refetched each distinct local resource after timing, checked
+lengths against Resource Timing and compressed each response body with
+Chromium's gzip stream. Totals count every load, including repeated
+loads of one file. The no-store server transferred uncompressed bodies.
+The eight cold requests added 2,400 bytes of reported HTTP overhead.
+The seven repeat requests added 2,100. Neither fixture loaded a lazy
+adapter. Both used 640 KiB sampled WASM memory. The gzip estimate for
+cold transfer grew 10.3% in CSR and 9.0% in strict SSR, over the 5% gate.
+Mount and compiler p95 stayed within budget across these pairs.
+
+| Workload | Mount p50/p95 ms | Update p50/p95/p99 µs | Peak WASM KiB |
+|---|---|---|---|
+| 1 actor | 15.21/29.82 → 15.74/31.94 | 35/100/165 → 45/110/205 | 384 → 384 |
+| 2 actors | 15.35/27.25 → 15.77/29.13 | 30/80/110 → 35/90/150 | broker 128 → 128 |
+| 8 actors | 20.92/33.34 → 21.28/31.75 | 30/90/140 → 40/105/165 | 2,176 → 2,176 |
+| 32 actors | 52.36/65.16 → 52.83/70.03 | 30/105/130 → 40/125/175 | 8,384 → 8,384 |
+| 64 actors | 99.29/127.41 → 102.86/117.77 | 35/120/155 → 40/140/195 | 16,576 → 16,576 |
+| Dense 32 | 53.85/65.92 → 53.66/67.23 | 800/1125/1660 → 580/965/1220 | 8,384 → 8,384 |
+| 1,000 cells | — | 3020/5660/7795 → 3070/6010/8190 | 2,624 → 2,752 |
+| 100 rows | — | 2285/3630/3900 → 2085/3820/4170 | 640 → 640 |
+| 500 rows | — | 5630/8700/13075 → 5775/8665/13860 | 1,600 → 1,664 |
+| 2,000 rows | — | 24275/32730/37735 → 24705/31560/35495 | 5,312 → 5,632 |
+| 100,000 sustained clicks | — | 10/20/45 → 15/20/45 | 640 → 640 |
+
+Each list sample times insert, reverse and remove together. Dense
+delivery improved and the 2,000-row tail varied across runs. The small
+click tail consistently missed budget after fresh mounts. The sustained
+case alternates 1,000-click blocks across two long-lived mounts. Use the
+paired runs above for the fresh-mount regression. These timings cover
+synchronous work and exclude paint. WASM memory excludes JS heap and DOM.
+
+### Bound deliveries and broker storage
+
+Revision `4e99b1b` binds a timer, value, failure or stream completion to
+one outstanding actor delivery. `executeActorDelivery` and
+`settleActorDelivery` handle host and relay responses. The broker
+checks the binding, mode and cursor before consuming a frame and still
+requires the expected turn and matching finish. Negative actor returns
+now retire the recipient, as for a failed relay. An empty result needs
+an explicit acknowledgement. The wire fixture tries the wrong epoch,
+actor, generation, turn, entry point, cursor, an ordinary event and a
+duplicate before and after the valid timer response. A valid key permits
+exactly one frame. The DOM initializer now passes the same ordered list
+to both slot checks, with names only in the ownership registration.
+
+Dynamic effects, reader bodies and held replay intents now share the
+ordered Rust index implementation. Values are stored densely. Removing
+a row repairs the moved entry without recycling the public handle.
+A native case checks sorted lookup after removal and replacement.
+The index change saved 32,606 bytes of WASI code before adding the
+new delivery checks. The resulting WASI image is 424,926 bytes (134,960
+gzip), SHA-256 `f6bb5b6d073e0140ad2fd2986ead96d826cffbd2b138d005c67f1c5eb124f13a`.
+The unknown-unknown image is 404,630 bytes, SHA-256
+`efdaac421bcb12506b0556e4b0bfaaad6401e1e678b7d924d9cfe9b2013cf253`.
+
+| Profile and mask | Raw | Minified | Gzip | Handwritten lines |
+|---|---:|---:|---:|---:|
+| Shared 0000 | 196,685 | 101,240 | 31,985 | 4,597 |
+| Shared 0800 | 283,324 | 147,119 | 43,273 | 6,583 |
+| Immediate 1000 | 249,857 | 126,215 | 38,800 | 5,815 |
+| Staged 1000 | 215,045 | 116,270 | 38,014 | 5,017 |
+| Immediate 1800 | 361,115 | 183,173 | 52,874 | 8,364 |
+| Staged 1800 | 308,753 | 165,902 | 51,627 | 7,250 |
+| Immediate 17e0 | 458,645 | 218,954 | 61,824 | 10,719 |
+| Staged 17e0 | 405,017 | 202,075 | 59,602 | 9,433 |
+| Immediate 1fe0 | 569,961 | 275,750 | 76,328 | 13,269 |
+| Staged 1fe0 | 498,745 | 251,602 | 73,336 | 11,666 |
+
+The staged union is 7,253 lines. Generated source accounts for 2,793
+raw bytes per staged mask and 1,286 per immediate mask. The reduction
+is 9,945 minified bytes for isolated CSR and 17,271 for SSR. For 1000,
+runtime helpers (27,743), loader (16,113) and browser DOM (13,968)
+alone total 57,824 minified bytes. They already exceed the provisional
+40,000 byte budget. The bridge and DOM executor together cost 13,626.
+A further reduction requires removing startup work and browser helpers
+from minimal deployments. Reformatting the source or splitting modules
+would leave those bytes in the cold path.
+
+| Minimal JS | SHA-256 |
+|---|---|
+| Immediate 1000 | `b5a2458d755b299b2fe3f7303be34ec86478d7bac0ac2e46196fc6dfeb1b2c81` |
+| Staged 1000 | `aab7cf9fd4296f55efd738319d10534513a60bc22d9f61f957baa40c0f98fae8` |
+| Immediate 1800 | `9b350ca349aaf708984b610b259e9632211b2125b3bd6c95f7ac8d1435c6e946` |
+| Staged 1800 | `c4b36030bb6315851f44cadbc81ed6bceb54639753ee8b7378930393471e511d` |
+
+The fresh immediate WASI build for this comparison was 313,605 bytes
+(99,868 gzip), SHA-256
+`b7a5ee6583c6db0b1025523a052d8f70b7b31daa2578fc47f2da8b0a93e518e1`.
+Rebuilding both releases from this revision matters. The 6B local
+binary is 2,072 bytes smaller. The 6B published digest also differs.
+No built-in catalog entries were changed to match local files.
+
+From `crates/fetch-broker-wasm`, run the following with the targets
+installed. The browser suite also expects the existing local release
+actor, document and capability fixtures described above.
+
+```text
+cargo test --locked --features candidate-host --tests
+cargo clippy --locked --features candidate-host --all-targets -- -D warnings
+cargo build --locked --release --target wasm32-wasip1 --target wasm32-unknown-unknown
+cargo build --locked --release --features candidate-host --target-dir target/candidate --target wasm32-wasip1 --target wasm32-unknown-unknown
+```
+
+Run these from the repository root. Generate the immediate variants
+only when the source changes. The normal emitter checks compare cached
+and fresh output. Use the release WASI broker for the chosen protocol
+in the compatibility suite. Keep the opt-in variable unset on the
+immediate run.
+
+```text
+cargo test --locked --lib backends::wasm::dom_shell::tests
+cargo test --locked --lib export_shell_audit -- --ignored --nocapture
+cargo test --locked --lib backends::wasm::bundle::tests -- --include-ignored --test-threads=1
+cargo test --locked --test pre_stage6_dom_freeze --test wasm_target --test wasm_parity --test wasm_serve -- --include-ignored --test-threads=1
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo run --locked -- registry-check
+```
+
+The native broker passed 94 cases with one benchmark ignored. All
+14 regular emitter checks and 21 packaging cases passed. Formatting,
+strict Clippy, the 181-entry source inventory refresh and registry
+validation succeeded. The registry reported 58 C1 obligations,
+34 boundaries and 116 flow-path families.
+
+### Matched comparison at `4e99b1b`
+
+The staged WASI image saved 32,336 raw and 5,793 compressed bytes
+against `f6d13c5`. These 100 alternating pairs use the fresh immediate
+build as the comparator. All four rows peaked at 640 KiB of WASM memory.
+
+| Fixture | First / repeat body bytes | First / repeat gzip bytes | Mount p50 / p95 ms | Compile + attach p50 / p95 µs |
+|---|---:|---:|---:|---:|
+| CSR 1000 immediate | 1,129,351 / 1,003,136 | 390,582 / 352,106 | 20.6 / 38.8 | 18,979 / 21,733 |
+| CSR 1000 staged | 1,230,752 / 1,114,482 | 424,592 / 386,888 | 19.0 / 37.7 | 19,016 / 21,290 |
+| Strict SSR 1e00 immediate | 1,282,213 / 1,019,303 | 427,174 / 355,466 | 15.8 / 36.7 | 22,606 / 28,361 |
+| Strict SSR 1e00 staged | 1,370,129 / 1,130,674 | 459,264 / 390,255 | 16.4 / 36.9 | 22,744 / 27,646 |
+
+Compressed cold bodies grew **8.7%** and **7.5%**. At unchanged baseline
+cost the staged bundles need to shed at least another 14,481 and 10,732
+compressed bytes respectively to reach the 5% limit. Mount and compiler
+comparisons passed their p95 thresholds. In a separate two-actor run
+mount p95 fell from 35.89 to 28.12 ms. Synchronous click p50/p95/p99
+rose from 55/150/215 to 70/175/255 µs. The p95 increase of 16.7% and
+p99 increase of 18.6% exceed both thresholds. In the 100,000-update run
+the corresponding values were 15/30/90 and 15/35/100 µs. Both finished
+at 100,002 frames, with no dispatches, live or terminal mappings.
+
+| Workload | Immediate p50/p95/p99 µs | Staged p50/p95/p99 µs | Peak WASM KiB |
+|---|---:|---:|---:|
+| 1,000 cells | 4495/7720/9440 | 4675/7955/9440 | 2,624 → 2,752 |
+| 100 rows | 2010/3505/4610 | 2095/3750/5280 | 640 → 640 |
+| 500 rows | 7985/10805/13455 | 8215/11650/13885 | 1,600 → 1,664 |
+| 2,000 rows | 29795/39670/48875 | 30495/46135/56460 | 5,312 → 5,632 |
+
+The subsequent `host::measure::paired_click_paint` trace uses the same
+artifacts. It schedules one synthetic click per animation frame, alternating
+the order within each pair. Each of ten trace blocks contains 100 pairs.
+The Rust driver matches the pre-click user timing mark to the end of the
+first Chromium `Paint` event on the same renderer thread. It rejects a
+missing paint, lost trace data or a mismatched count. Both counters
+reached 1,000 and cleaned up. Immediate p50/p95/p99 were 378/641/786 µs,
+staged 399/670/849 µs. The p95 and p99 changes (+4.5% and +8.0%) are
+within the proposed limits for this measure. These timings include
+tracing and exclude hardware input, compositor presentation and display
+latency. They do not supersede the handler measurements.
+
+The browser suite at this revision had 25 passes and two navigation
+timeouts. The compiled counter and the entire scaling case passed
+individually on retry. The new trace brings the total to 28 browser
+cases across runs. The compiled counter reported 2,203 calls and
+299,885 bytes through the channel. In the scaling retry the ordinary
+click p95 exceeded the 5% budget at each actor count. The dense case
+improved, with the writer and each of the 31 readers updating once
+per click. Peak WASM memory was identical within each pair.
+
+| Actors | Mount p95 ms | Click p50/p95/p99 µs | Peak WASM KiB |
+|---|---|---|---:|
+| 1 | 31.010 → 31.825 | 45/110/155 → 50/125/160 | 384 |
+| 8 | 29.605 → 31.325 | 40/105/165 → 50/120/195 | 2,176 |
+| 32 | 87.750 → 93.850 | 40/125/235 → 45/145/270 | 8,384 |
+| 64 | 153.970 → 147.155 | 35/130/195 → 40/150/210 | 16,576 |
+| Dense 32 | 78.810 → 86.255 | 880/1505/2535 → 650/1300/1880 | 8,384 |
+
+The root compatibility run covered 5 DOM freeze, 11 serving, 54 target
+and 12 parity cases. With `WODGET_TEST_STAGED_HOST=1` and
+`WODGET_BROKER_WASM` set to the candidate WASI image, the two target
+browser cases and the five editor and service cases passed. Four
+immediate and two staged cases required retries after CDP socket
+timeouts. Timing out also occurred with serial execution. The cause
+is unresolved. No failed run counts as a successful measurement.
+
 ## Promotion ledger
 
-| Increment | Status |
+| Increment | Evidence and remaining decision |
 |---|---|
-| 6C.0 | Local artifact identities recorded. Matched performance series pending. |
-| 6C.1 | Native handoff and error parity cases passed. |
-| 6C.2 | Proceed with the candidate using range descriptors. Keep the previous default. Revisit tail latency before promotion. |
-| 6C.3 | Integrated minimal isolated mask in progress. Broader event, surface, failure, size and timing gates remain open. |
-| 6C.4 | Timers, relay drain, transport and neutral routing exercised. Capability response ownership and click tails remain open. |
-| 6C.5 | Staged replay, adoption and recovery implemented. Broader coverage and review remain open. |
-| 6C.6 | Blocked by size and interaction tails. The default remains immediate. |
+| 6C.0 | Pinned local 6B artifacts. Preserve the distinction between the local broker and the published catalog. Matched immediate and staged comparisons above. |
+| 6C.1 | Native frame validation, staging, failure and handoff cases passed. |
+| 6C.2 | Selected bounded ranges for long text. One acknowledgement per batch. Keep measuring the two broker calls on small events. |
+| 6C.3 | Integrated isolated CSR, generated native event writers and named startup and DOM functions. Nested cancelable input interrupts the mount and needs compatibility review. The size and click gates remain open. |
+| 6C.4 | Rust owns live handles, observation ordering, relay drain, stream credits, attempts and actor reply admission. The capability drivers still decide some response outcomes in JS. Complete that extraction before freezing the interface. |
+| 6C.5 | Staged replay, adoption, rejection and recovery cases passed. Review activation order and recovery with early streaming and host adapters. |
+| 6C.6 | **Do not promote.** Retain the immediate default and its caches, pins and rollback path. No thresholds were waived. |
+
+The following checks remain before replacing the immediate profile.
+
+1. Reduce the fixed loader and browser cost or agree a revised target
+   after reviewing the attribution. Reduce total compressed transfer
+   including the broker. Moving code to another required file still
+   counts toward the budget.
+2. Close the repeated small-click tail regressions. Separate cold
+   function setup from steady-state work. Retain the independent
+   renderer trace to distinguish paint timing from handler cost.
+3. Finish capability response ownership and review the nested input
+   and actor failure behavior changes. Exercise the full application
+   corpus and rich adapter loads, including their transfer costs.
+   Reconcile the current adapter count with the proposed matrix.
+4. Reconcile release build provenance, freeze the version and review
+   trace differences, activation and recovery together. Only then
+   replace the isolated profile and remove superseded interpreter code.
+
+These measurements cover local synthetic fixtures. C1 evidence retains
+the host, browser, engine, CSP and server assumptions in
+[the contracts](contracts.md), including W-A1 through W-A5 and applicable
+F-A1 through F-A6. No proof status or production acceptance changes.

@@ -182,3 +182,143 @@ const GZIP: &str = r#"(async()=>{
     }
     return totals;
 })()"#;
+
+// Synchronous click timings exclude rendering. Match the marker immediately
+// before each click to the end of the first main-thread Paint in its frame.
+// Trace collection is outside the ordinary throughput and mount samples.
+#[test]
+#[ignore = "paired Chromium renderer traces, 1,000 clicks per profile"]
+fn paired_click_paint() {
+    let (_server, mut browser, _) = paired_counters();
+    let cdp = &mut browser.cdp;
+    cdp.eval_promise(PAINT_SETUP).unwrap();
+    let mut times = [Vec::new(), Vec::new()];
+    for block in 0..10 {
+        cdp.call(
+            "Tracing.start",
+            json!({
+                "categories":"devtools.timeline,blink.user_timing",
+                "transferMode":"ReportEvents",
+            }),
+        )
+        .unwrap();
+        let scores = cdp.eval_promise(PAINT_CLICKS).unwrap();
+        let expected = ((block + 1) * 100).to_string();
+        assert_eq!(scores, json!([expected, expected]));
+        let marks = read_paint_trace(cdp);
+        let mut active = None;
+        let mut n = 0;
+        for (ts, pid, tid, kind, duration) in marks {
+            if kind < 2 {
+                assert!(
+                    active.is_none(),
+                    "missing paint before mark {n} in block {block}"
+                );
+                assert_eq!(kind, [0, 1, 1, 0][n % 4]);
+                active = Some((kind, pid, tid, ts));
+                n += 1;
+            } else if let Some((k, p, t, start)) = active
+                && (pid, tid) == (p, t)
+            {
+                times[k].push(ts - start + duration);
+                active = None;
+            }
+        }
+        assert_eq!(n, 200, "trace mark count");
+        assert!(active.is_none(), "missing final paint");
+    }
+    cdp.eval_promise(
+        r#"Promise.resolve(paintRows.forEach(({app,root})=>{
+        const s=app.getStats();
+        app.unmount();
+        if(s.frameApplyCount!==1002||s.isolatedActorFaults||s.dispatches||s.terminalEffectMappings||
+          s.activeEffectMappings||root.childNodes.length)throw Error('paint fixture cleanup');
+    }))"#,
+    )
+    .unwrap();
+    for (k, mut samples) in times.into_iter().enumerate() {
+        assert_eq!(samples.len(), 1000);
+        samples.sort_unstable();
+        println!(
+            "click to first Paint end profile={k} us={}/{}/{}",
+            samples[499], samples[949], samples[989]
+        );
+    }
+}
+
+// Tracing.end can interleave trace chunks with the response. Consume both
+// before returning the socket to the ordinary request/reply driver.
+fn read_paint_trace(cdp: &mut CdpClient) -> Vec<(u64, u64, u64, usize, u64)> {
+    cdp.next_id += 1;
+    let id = cdp.next_id;
+    let request = json!({"id":id,"method":"Tracing.end","params":{}}).to_string();
+    cdp.send_frame(request.as_bytes()).unwrap();
+    let (mut reply, mut complete) = (false, false);
+    let mut events = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(25);
+    while !reply || !complete {
+        assert!(Instant::now() < deadline, "trace collection timed out");
+        let message = cdp.recv_frame().unwrap();
+        if message["id"] == id {
+            assert!(message["error"].is_null());
+            reply = true;
+        }
+        match message["method"].as_str() {
+            Some("Tracing.tracingComplete") => {
+                assert_ne!(message["params"]["dataLossOccurred"], true);
+                complete = true;
+            }
+            Some("Tracing.dataCollected") => {
+                for e in message["params"]["value"].as_array().unwrap() {
+                    let kind = match e["name"].as_str() {
+                        Some("whst0") => 0,
+                        Some("whst1") => 1,
+                        Some("Paint") if e["ph"] == "X" => 2,
+                        _ => continue,
+                    };
+                    events.push((
+                        e["ts"].as_u64().unwrap(),
+                        e["pid"].as_u64().unwrap(),
+                        e["tid"].as_u64().unwrap(),
+                        kind,
+                        e["dur"].as_u64().unwrap_or(0),
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    events.sort_unstable();
+    events
+}
+
+const PAINT_SETUP: &str = r#"(async()=>{
+    globalThis.paintRows=[];
+    for(const k of [0,1]){
+      const root=document.createElement('main');
+      root.style.cssText='position:fixed;left:0;top:'+(k*100)+'px';
+      document.body.append(root);
+      const {mount}=await import(k?'/dom-shell.mjs':'/reference.mjs');
+      const app=await mount(root,{config:k?'/manifest.json':'/reference.json'});
+      const button=root.querySelector('button');
+      if(button.getBoundingClientRect().height<=0)throw Error('hidden fixture');
+      paintRows.push({app,root,button});
+    }
+    await new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(()=>done())));
+})()"#;
+
+const PAINT_CLICKS: &str = r#"(async()=>{
+    for(let i=0;i<100;i++){
+      for(const k of [i%2,1-i%2]){
+        await new Promise(resolve=>requestAnimationFrame(()=>{
+          performance.mark('whst'+k);
+          paintRows[k].button.click();
+          resolve();
+        }));
+      }
+    }
+    await new Promise(done=>requestAnimationFrame(()=>done()));
+    performance.clearMarks('whst0');
+    performance.clearMarks('whst1');
+    return paintRows.map(row=>row.button.textContent);
+})()"#;
