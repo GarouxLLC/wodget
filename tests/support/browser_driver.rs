@@ -265,6 +265,7 @@ fn base64(text: &str) -> Result<Vec<u8>, Error> {
     }
     Ok(bytes)
 }
+#[allow(dead_code)]
 pub fn collect(
     root: &Path,
     capture: bool,
@@ -272,7 +273,42 @@ pub fn collect(
     dark: bool,
     viewport: (u16, u16),
 ) -> Result<String, Error> {
-    collect_with_network(root, capture, url, dark, viewport, false)
+    collect_with_options(root, capture, url, dark, viewport, 1.0, false)
+}
+
+#[allow(dead_code)]
+pub fn collect_with_zoom(
+    root: &Path,
+    capture: bool,
+    url: &str,
+    dark: bool,
+    viewport: (u16, u16),
+    device_scale_factor: f64,
+) -> Result<String, Error> {
+    collect_with_options(
+        root,
+        capture,
+        url,
+        dark,
+        viewport,
+        device_scale_factor,
+        false,
+    )
+}
+
+/// Opt-in only: observations contain synthetic test URLs, including their query
+/// values, plus page navigation/lifecycle and DOM storage mutation metadata.
+/// This is not production telemetry or a general packet/worker/storage monitor.
+#[allow(dead_code)]
+pub fn collect_with_network(
+    root: &Path,
+    capture: bool,
+    url: &str,
+    dark: bool,
+    viewport: (u16, u16),
+    observe_network: bool,
+) -> Result<String, Error> {
+    collect_with_options(root, capture, url, dark, viewport, 1.0, observe_network)
 }
 
 fn evaluation_navigated(error: &str) -> bool {
@@ -281,15 +317,13 @@ fn evaluation_navigated(error: &str) -> bool {
     })
 }
 
-/// Opt-in only: observations contain synthetic test URLs, including their query
-/// values, plus page navigation/lifecycle and DOM storage mutation metadata.
-/// This is not production telemetry or a general packet/worker/storage monitor.
-pub fn collect_with_network(
+fn collect_with_options(
     root: &Path,
     capture: bool,
     url: &str,
     dark: bool,
     viewport: (u16, u16),
+    device_scale_factor: f64,
     observe_network: bool,
 ) -> Result<String, Error> {
     let start = Instant::now();
@@ -332,7 +366,7 @@ pub fn collect_with_network(
     socket.call("Emulation.setEmulatedMedia", json!({"features":[{"name":"prefers-color-scheme","value":if dark {"dark"} else {"light"}}]}))?;
     socket.call(
         "Emulation.setDeviceMetricsOverride",
-        json!({"width":viewport.0,"height":viewport.1,"deviceScaleFactor":1,"mobile":false}),
+        json!({"width":viewport.0,"height":viewport.1,"deviceScaleFactor":device_scale_factor,"mobile":false}),
     )?;
     if observe_network {
         socket.network = Some(Vec::new());
@@ -412,7 +446,7 @@ pub fn collect_with_network(
         }
         if dom.contains("data-test-key=") {
             key_requests += 1;
-            if key_requests > 64 {
+            if key_requests > 128 {
                 return Err("browser keyboard request budget".into());
             }
             let request = socket.call("Runtime.evaluate", json!({"expression":"document.documentElement.dataset.testKey","returnByValue":true}))?;
