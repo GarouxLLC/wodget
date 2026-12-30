@@ -173,8 +173,8 @@ fn compound(
                 }
                 let name = name.to_ascii_lowercase();
                 if ![
-                    "class", "id", "role", "type", "name", "open", "hidden", "inert", "disabled",
-                    "checked", "readonly", "required", "multiple",
+                    "class", "id", "role", "type", "name", "open", "popover", "hidden", "inert",
+                    "disabled", "checked", "readonly", "required", "multiple",
                 ]
                 .contains(&name.as_str())
                     && !name.starts_with("aria-")
@@ -199,6 +199,16 @@ fn compound(
                     {
                         return Err(error("unsupported attribute selector value"));
                     }
+                    if name == "popover"
+                        && !matches!(
+                            raw.to_ascii_lowercase().as_str(),
+                            "auto" | "manual" | "hint"
+                        )
+                    {
+                        return Err(error(
+                            "unsupported popover attribute value; expected auto, manual, or hint",
+                        ));
+                    }
                     facts.host_selector |= match name.as_str() {
                         "id" => reserved_name("id", raw),
                         "class" => raw
@@ -217,7 +227,7 @@ fn compound(
                         && ["class", "id"].contains(&name.as_str())
                         && !facts.host_selector;
                 }
-                author |= !inner && name == "data-selected";
+                author |= !inner && matches!(name.as_str(), "data-selected" | "popover");
                 facts.host_selector |= name.starts_with("data-") && name != "data-selected";
                 facts.attributes.insert(name);
             }

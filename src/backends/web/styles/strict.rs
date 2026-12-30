@@ -90,30 +90,14 @@ pub fn validate_program(program: &Program) -> Result<(), Diagnostic> {
         .map(|actor| scope_token("actor", &actor.name))
         .collect();
 
-    // Collect all custom property definitions from light/dark tokens, style rules,
-    // and `@parameter` declarations so `position: var(--...)` and `z-index: var(--...)`
-    // cannot bypass strict CSS enforcement via indirection.
+    // Collect all custom property definitions from the shared model (light/dark
+    // tokens, ordinary/scoped style rules, and `@parameter` declarations) so
+    // `position: var(--...)` and `z-index: var(--...)` cannot bypass strict CSS
+    // enforcement via indirection.
     let mut vars: std::collections::BTreeMap<String, Vec<String>> =
         std::collections::BTreeMap::new();
-    for block in &program.tokens {
-        for tok in block.light.iter().chain(block.dark.iter()) {
-            vars.entry(tok.name.clone())
-                .or_default()
-                .push(tok.value.clone());
-        }
-    }
-    for style in &program.styles {
-        if let Some(p) = &style.parameter {
-            vars.entry(p.name.clone())
-                .or_default()
-                .push(format!("{}{}", p.initial, p.unit));
-            continue;
-        }
-        for (key, value) in &style.properties {
-            if key.starts_with("--") {
-                vars.entry(key.clone()).or_default().push(value.clone());
-            }
-        }
+    for def in super::collect_custom_properties(&program.styles, &program.tokens) {
+        vars.entry(def.name).or_default().push(def.value);
     }
 
     for style in &program.styles {
@@ -354,8 +338,26 @@ fn is_positive_popover_attr(attr_inner: &str) -> bool {
         return false;
     }
     let rest = inner[name_end..].trim_start();
-    // Accept `[popover]` presence or exact `[popover=...]` match only.
-    rest.is_empty() || rest.starts_with('=')
+    // Accept `[popover]` presence or exact `[popover="auto"|"manual"|"hint"]` match only.
+    if rest.is_empty() {
+        return true;
+    }
+    let Some(raw_val) = rest.strip_prefix('=') else {
+        return false;
+    };
+    let val = raw_val.trim();
+    let unquoted = if val.starts_with(['"', '\'']) {
+        if val.len() < 2 || !val.ends_with(val.chars().next().unwrap()) {
+            return false;
+        }
+        &val[1..val.len() - 1]
+    } else {
+        val
+    };
+    matches!(
+        unquoted.to_ascii_lowercase().as_str(),
+        "auto" | "manual" | "hint"
+    )
 }
 
 /// Parses a single rightmost compound selector into top-level simple selectors

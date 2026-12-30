@@ -66,6 +66,13 @@ pub(crate) fn emit_program_styles(checked: &Checked<'_>, css: &mut String) {
     let mut styles = checked.program.styles.iter().peekable();
     while let Some(style) = styles.next() {
         if let Some(p) = &style.parameter {
+            debug_assert!(
+                style.media.is_empty()
+                    && style.container.is_empty()
+                    && style.keyframes.is_none()
+                    && style.scope.is_none(),
+                "@parameter must be top-level global before CSS emission"
+            );
             css.push_str(&format!(":root{{{}:{}{};}}\n", p.name, p.initial, p.unit));
             continue;
         }

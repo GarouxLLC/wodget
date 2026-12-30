@@ -593,33 +593,41 @@ app "UpperFixed" {
         "STRICT_CSS_Z_INDEX"
     );
 
-    // 4. Native `dialog` and `[popover]` top-layer targets ARE admitted under `--strict-css`
-    let native_dialog = r#"
-app "NativeDialog" {
+    // 4. Native `dialog` and `[popover]` top-layer targets ARE admitted through full
+    //    source-authored compilation under `--strict-css` (zero AST mutation!).
+    let native_top_layer = r#"
+app "NativeTopLayer" {
   layout workspace;
   style {
     dialog.ui-dialog { position: fixed; z-index: 40; }
+    div[popover] { position: fixed; z-index: 40; }
   }
   actor main {
     state open: bool = false;
+    ref trigger: element_ref<focusable>;
     action close() { set open = false; }
-    view { <dialog class="ui-dialog" open={open} aria-label="Modal" on:cancel={close()}>Modal</dialog> }
+    view {
+      <div>
+        <button type="button" ref={trigger} on:click={close()}>Toggle</button>
+        <dialog class="ui-dialog" open={open} aria-label="Modal" on:cancel={close()}>Modal</dialog>
+        <div popover={open} anchor={trigger} on:cancel={close()}>Popover</div>
+      </div>
+    }
   }
 }
 "#;
-    check_profile_with_options(
-        &parser::parse(native_dialog).unwrap(),
+    let parsed_top = parser::parse(native_top_layer).unwrap();
+    let checked_top = check_profile_with_options(
+        &parsed_top,
         &policy,
-        Profile::Legacy,
+        Profile::Uix1,
         strict_opts,
     )
-    .expect("native dialog selector with position: fixed and z-index admitted");
-    upper_prog.styles[0].selector = "div[popover]".into();
-    upper_prog.styles[0].properties = vec![
-        ("position".into(), "fixed".into()),
-        ("z-index".into(), "40".into()),
-    ];
-    assert!(css::strict::validate_program(&upper_prog).is_ok());
+    .expect(
+        "source-authored native dialog and div[popover] with position: fixed and z-index admitted",
+    );
+    let web_top = web::emit(&checked_top);
+    assert!(web_top.files["app.css"].contains("div[popover]{position:fixed;z-index:40;}"));
 }
 
 #[test]
@@ -1136,22 +1144,59 @@ app "AllOverlaySurfaces" {
     .expect("multi-surface actor targeting only overlay=\"true\" slots must pass");
 
     // 6. Strict top-layer selector parsing: reject :not(dialog), :not([popover]),
-    //    :has([popover]), [data-x="[popover]"], [data-popover="true"], mixed comma lists.
+    //    :has([popover]), [data-x="[popover]"], [data-popover="true"], mixed comma lists,
+    //    and invalid popover values — both via source-authored compilation and direct
+    //    strict helper checks for syntax outside the regular grammar.
+    for bad_source_sel in [
+        ":not(dialog)",
+        ":not([popover])",
+        "div:not([popover])",
+        r#"div[data-popover="true"]"#,
+        "dialog .spoof",
+        "dialog > .spoof",
+        "div[popover] .spoof",
+        "dialog, .spoof",
+        "div[popover], span",
+    ] {
+        let src = format!(
+            r#"app "BadTopLayer" {{ layout workspace; style {{ {bad_source_sel} {{ position: fixed; }} }} actor main {{ view {{ <div class="spoof">X</div> }} }} }}"#
+        );
+        let parsed = parser::parse(&src).unwrap();
+        assert!(
+            check_profile_with_options(
+                &parsed,
+                &empty_policy(&["main"]),
+                Profile::Legacy,
+                strict_opts
+            )
+            .is_err(),
+            "source selector `{bad_source_sel}` must NOT bypass --strict-css position: fixed"
+        );
+    }
+    // Invalid popover values are rejected by regular CSS selector parsing itself.
+    for bad_popover_val in [
+        r#"div[popover="invalid"]"#,
+        r#"div[popover="true"]"#,
+        r#"div[popover=""]"#,
+        r#"div[popover^="a"]"#,
+    ] {
+        let src = format!(
+            r#"app "BadPopoverVal" {{ layout workspace; style {{ {bad_popover_val} {{ color: #111111; }} }} actor main {{ view {{ <div popover="auto">X</div> }} }} }}"#
+        );
+        assert!(
+            parser::parse(&src).is_err(),
+            "invalid popover attribute selector `{bad_popover_val}` must be rejected at parse time"
+        );
+    }
+    // Direct defense-in-depth check on strict helper for syntax outside regular CSS grammar.
     let mut base_prog = parser::parse(
         r#"app "TopLayerSelectors" { layout workspace; style { .x { position: relative; } } actor main { view { <div class="x">X</div> } } }"#,
     )
     .unwrap();
     for bad_sel in [
-        ":not(dialog)",
-        ":not([popover])",
-        "div:not([popover])",
         "div:has([popover])",
         r#"[role="[popover]"]"#,
-        r#"div[data-popover="true"]"#,
-        "dialog .spoof",
-        "dialog > .spoof",
-        "dialog, .spoof",
-        "div[popover], span",
+        r#"div[popover="evil"]"#,
     ] {
         base_prog.styles[0].selector = bad_sel.into();
         base_prog.styles[0].properties = vec![("position".into(), "fixed".into())];
@@ -1160,25 +1205,114 @@ app "AllOverlaySurfaces" {
             "selector `{bad_sel}` must NOT bypass --strict-css position: fixed"
         );
     }
-    for good_sel in [
-        "dialog",
-        "dialog.ui-dialog",
-        "dialog[open]::backdrop",
-        "div[popover]",
-        r#"div[popover="manual"]"#,
-        r#"div.menu[ popover = "auto" ]:hover"#,
-        "dialog[open], div[popover]",
+
+    // 7. P2-01: ALL valid native popover & dialog selectors must pass through full
+    //    source-authored compilation (global, scoped, and isolated_style) in BOTH
+    //    Classic Web and WASM under --strict-css without AST mutation!
+    let popover_source = r#"
+app "SourcePopoverStrict" {
+  layout workspace {
+    <main>
+      <actor-slot name="main_slot" />
+    </main>
+  }
+  style {
+    .menu[popover] { position: fixed; z-index: 40; }
+    div[popover] { position: fixed; z-index: 41; }
+    div[popover="auto"] { position: fixed; z-index: 42; }
+    div[popover="manual"] { position: fixed; z-index: 43; }
+    div[popover="hint"] { position: fixed; z-index: 44; }
+    div.menu[ popover = "auto" ]:hover { position: fixed; z-index: 45; }
+    dialog.ui-dialog[open], div[popover] { position: fixed; z-index: 46; }
+  }
+  component ScopedMenu {
+    prop open: bool;
+    scoped style {
+      .panel[popover="manual"] { position: fixed; z-index: 47; }
+    }
+    view {
+      <div class="panel">Scoped popover</div>
+    }
+  }
+  actor main isolated_style {
+    state open: bool = false;
+    ref trigger: element_ref<focusable>;
+    action toggle() { set open = !open; }
+    style {
+      div[popover="hint"] { position: fixed; z-index: 48; }
+    }
+    view in main_slot {
+      <div>
+        <button type="button" ref={trigger} on:click={toggle()}>Open</button>
+        <div class="menu" popover={open} anchor={trigger} on:cancel={toggle()}>Menu</div>
+        <ScopedMenu open={open}></ScopedMenu>
+      </div>
+    }
+  }
+}
+"#;
+    let main_policy = empty_policy(&["main"]);
+    let parsed_pop = parser::parse(popover_source).expect("source-authored popover CSS must parse");
+    let checked_pop =
+        check_profile_with_options(&parsed_pop, &main_policy, Profile::Uix1, strict_opts)
+            .expect("source-authored popover selectors must pass UIX1 --strict-css");
+    let web_pop = web::emit(&checked_pop);
+    let wasm_pop = compile_wasm(
+        popover_source,
+        &main_policy,
+        Profile::Uix1,
+        &WasmEmitOptions {
+            strict_css: true,
+            ..WasmEmitOptions::default()
+        },
+    )
+    .expect("source-authored popover selectors must compile to WASM under --strict-css");
+    for (target_name, css_out) in [
+        ("classic web", web_pop.files["app.css"].as_str()),
+        ("wasm", wasm_pop.app_css.as_str()),
     ] {
-        base_prog.styles[0].selector = good_sel.into();
-        base_prog.styles[0].properties = vec![
-            ("position".into(), "fixed".into()),
-            ("z-index".into(), "40".into()),
-        ];
+        for expected in [
+            ".menu[popover]{position:fixed;z-index:40;}",
+            "div[popover]{position:fixed;z-index:41;}",
+            r#"div[popover="auto"]{position:fixed;z-index:42;}"#,
+            r#"div[popover="manual"]{position:fixed;z-index:43;}"#,
+            r#"div[popover="hint"]{position:fixed;z-index:44;}"#,
+            r#"div.menu[ popover = "auto" ]:hover{position:fixed;z-index:45;}"#,
+            "dialog.ui-dialog[open], div[popover]{position:fixed;z-index:46;}",
+            r#"[data-wodget-slot="main_slot"] div[popover="hint"]{position:fixed;z-index:48;}"#,
+        ] {
+            assert!(
+                css_out.contains(expected),
+                "{target_name} emitted CSS missing `{expected}`:\n{css_out}"
+            );
+        }
         assert!(
-            css::strict::validate_program(&base_prog).is_ok(),
-            "native top-layer selector `{good_sel}` must be admitted under --strict-css"
+            css_out.contains(r#".panel[popover="manual"][data-w-s="s"#),
+            "{target_name} emitted CSS missing scoped popover rule:\n{css_out}"
         );
     }
+    // Also verify unanchored `dialog[open], div[popover]` under Legacy profile (Classic Web + WASM).
+    let legacy_list = r#"
+app "LegacyTopLayerList" {
+  layout workspace;
+  style {
+    dialog[open], div[popover] { position: fixed; z-index: 46; }
+  }
+  actor main { view { <div>Ok</div> } }
+}
+"#;
+    let parsed_legacy_list = parser::parse(legacy_list).unwrap();
+    let checked_legacy_list = check_profile_with_options(
+        &parsed_legacy_list,
+        &main_policy,
+        Profile::Legacy,
+        strict_opts,
+    )
+    .expect("Legacy profile must admit dialog[open], div[popover]");
+    assert!(
+        web::emit(&checked_legacy_list).files["app.css"]
+            .contains("dialog[open], div[popover]{position:fixed;z-index:46;}")
+    );
 }
 
 #[test]

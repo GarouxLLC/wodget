@@ -49,10 +49,9 @@ pub(crate) fn dependencies(
             for selector in super::syntax::split(&style.selector, ',')? {
                 let facts = super::selectors::parse_uix(selector, &program.layout)?;
                 if facts.page_rule
-                    || !facts
-                        .attributes
-                        .iter()
-                        .any(|a| a == "class" || a == "id" || a == "data-selected")
+                    || !facts.attributes.iter().any(|a| {
+                        a == "class" || a == "id" || a == "data-selected" || a == "popover"
+                    })
                 {
                     return Err(Diagnostic::new("UIX_STYLE_HOST_SELECTOR", "animations and pseudo-elements require an author class, id, or selected-state anchor in every selector", 0, 0).at_span(style.selector_span));
                 }
