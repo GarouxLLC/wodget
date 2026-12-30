@@ -1,6 +1,6 @@
 # Pre-Stage 6C implementation evidence
 
-This C1 record tracks the [implementation specification](pre-stage-6c-dom-shell-spec.md). See the [current measurements](#paired-gates-after-wire-receipts) and [promotion ledger](#promotion-ledger) for the release decision. A native state transition, a compiled artifact and an observation in Chromium provide distinct evidence.
+This C1 record tracks the [implementation specification](pre-stage-6c-dom-shell-spec.md). See the [current measurements](#paired-gates-with-local-binary-helpers) and [promotion ledger](#promotion-ledger) for the release decision. A native state transition, a compiled artifact and an observation in Chromium provide distinct evidence.
 
 ## 6C.0 baseline
 
@@ -3461,6 +3461,87 @@ frames and zero retained child nodes on each side. The enforced
 suite returned 101 with four groups passing and five failing
 (applications, lists, two-actor clicks, scaling and sustained p99).
 Keep the immediate default.
+
+## Local binary helpers after `513dfe4`
+
+The Wire build put Canvas Board just over its cold-transfer limit.
+That application does not use a network driver. The
+[core selector](../src/backends/wasm/dom_shell/core.rs) now chooses
+whole request-writer and response-reader methods for the two binary
+helper classes. Local staged mounts still encode events and grants
+and read broker observations. All 12 reference digests matched and
+the network variants below are byte-identical to `513dfe4`.
+Both brokers and the actor are unchanged.
+
+| Mask | Raw bytes | Minified bytes | Gzip | Handwritten lines | Minified SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| 1000 | 166140 | 86835 | 29708 | 3879 | `e2cf6a57455344e265576ae80205adc4c57f5a7b3164dd54b4cab4d6e9193260` |
+| 1800 | 248191 | 127247 | 41035 | 5848 | `99e0478230f0451533e2e59a979630690a8377e51d5f62be05b1929168aed7af` |
+| 17e0 | 294658 | 152063 | 50121 | 6767 | `b11e628d93487452d29c1ac3f70ae934ccd05c5ee4ba6a469055c227c9ca41a6` |
+| 1fe0 | 376729 | 192505 | 61853 | 8736 | `05b321975acfebf5b1bfaa751958a18bd6f596b2515fbdf769ba6324b0ef95cb` |
+
+The minimal union now contains 5,860 handwritten lines with 12
+CSR-only lines. Each mask has 3,124 generated event and command
+bytes. All 468 minified bytes saved on 1000 are in runtime helpers,
+now 21,806 bytes. Local CSR and SSR saved 134 and 136 gzip bytes
+respectively under the standalone audit compressor.
+
+### Paired gates with local binary helpers
+
+The 45 compiler cases, both source audits (8,192 staged masks and
+503 inventoried sources), 11 serving and compatibility cases,
+formatting, strict Clippy and the registry passed. Chromium passed
+20 host and streaming cases, seven adapter cases and two broader
+browser cases. Arrows compare immediate with staged. Bold marks a
+gate miss.
+
+| Application | Cold gzip, bytes | Mount median, ms | Mount p95, ms | p95 change | Peak WASM, KiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| crm | 499848 → 517461 | 34.8 → 35.6 | 51.2 → 60.2 | **+17.58%** | 5696 → 5760 |
+| crm-board | 415480 → 433234 | 18.0 → 18.4 | 34.2 → 31.9 | -6.73% | 576 → 576 |
+| interactive-map | 416870 → 434623 | 20.2 → 19.2 | 38.3 → 38.5 | +0.52% | 768 → 768 |
+| plan-review | 418481 → 433925 | 16.8 → 17.4 | 39.1 → 37.2 | -4.86% | 768 → 768 |
+| ui-controls | 391873 → 409774 | 17.2 → 16.3 | 32.0 → 31.4 | -1.88% | 448 → 448 |
+| canvas-board | 403050 → 423098 | 17.8 → 18.0 | 35.4 → 36.8 | +3.95% | 576 → 576 |
+| viz-force-graph | 422019 → 439773 | 19.7 → 18.2 | 43.3 → 33.9 | -21.71% | 1024 → 1024 |
+
+| Fixture | Mount p95, ms | Click p95, µs | Click p99, µs | Peak WASM, bytes |
+| --- | ---: | ---: | ---: | ---: |
+| Two actors | 30.57 → 32.81 | **90 → 95** | **125 → 160** | — |
+| One actor | 30.49 → 30.885 | **95 → 110** | **165 → 195** | 393216 → 393216 |
+| 8 actors | 34.05 → 30.995 | **80 → 90** | **115 → 135** | 2228224 → 2228224 |
+| 32 actors | 59.145 → 61.955 | **85 → 95** | **115 → 150** | 8585216 → 8585216 |
+| 64 actors | 100.135 → 105.53 | 100 → 105 | **120 → 140** | 16973824 → 16973824 |
+| 32 actors, dense | 61.565 → 58.775 | 970 → 805 | 1270 → 980 | 8585216 → 8585216 |
+| 100,000 sustained | — | 20 → 20 | 40 → 40 | 655360 → 655360 |
+| First Paint end | — | **702 → 755** | 845 → 905 | — |
+
+| Fixture | Update p95, ms | Update p99, ms | Peak WASM, bytes |
+| --- | ---: | ---: | ---: |
+| Grid 1,000 | 4.195 → 3.89 | 6.255 → 4.79 | 2686976 → 2818048 |
+| List 100 | 1.88 → 1.855 | 3.215 → 2.78 | 655360 → 655360 |
+| List 500 | 6.83 → 6.775 | 9.145 → 9.185 | 1638400 → 1703936 |
+| List 2,000 | 29.89 → 29.92 | 32.645 → 33.77 | 5439488 → 5701632 |
+
+| Fixture | Cold gzip, bytes | Mount p95, ms | Compile median, µs | Compile p95, µs | Peak WASM, bytes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| CSR | 390794 → 408696 | 36.5 → 33.8 | 13886 → 13879 | 15879 → 15754 | 655360 → 655360 |
+| SSR | 427232 → 440151 | 38.2 → 38.8 | 17073 → 17045 | 18400 → 18630 | 655360 → 655360 |
+| Site | 651589 → 665838 | 84.8 → 85.4 | — | — | 2031616 → 2031616 |
+
+All cold-transfer checks passed. Canvas Board has 104 whole bytes
+of headroom at +5%. The first site documents finished at 778 and
+2 ms, with readiness at 916.4 and 158.2 ms. Both hydrated 208
+patches without fallback or faults. The first document accounted
+for much of the difference before the shell started.
+
+Two-actor first clicks had medians of 80 and 85 µs and p95 of
+165 and 155 µs. Later clicks had medians of 30 and 35 µs and p95
+of 70 and 75 µs. Sustained means were 13.14 and 13.74 µs with
+100,002 frames and zero live mappings on each side. Five groups
+passed and four failed (CRM mount, two actors, sparse scale and
+first Paint). The enforced run returned 101. Keep the immediate
+default.
 
 ## Promotion ledger
 

@@ -358,6 +358,10 @@ admission, including denying `print_page`):
   The effective manifest's
   authority, accurate encoding and faithful adapter dispatch remain host
   premises. This C1 check cannot authenticate a substituted manifest.
+  Staged shells without a network driver omit the binary request and
+  variable-length response methods used only by network calls and the
+  immediate interpreter. They retain event and grant writers and the
+  broker observation reader. The immediate profiles keep the full codec.
   The staged loader takes its common and isolated broker functions from
   the Rust packaging tables. The staged loader checks each required
   relay export once per validation and always checks the isolated actor

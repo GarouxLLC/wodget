@@ -58,7 +58,7 @@ pub(super) fn emit_legacy_for_unminified(features: DomShellFeatures) -> String {
     let mut out = String::with_capacity(32 * 1024);
 
     // 1. Top-level helpers
-    out.push_str(core::TOP_LEVEL_CORE);
+    out.push_str(core::top_level_core(true));
     out.push_str(core::UNPINNED_WASM);
     out.push_str(core::MODULE_VALIDATION);
     out.push_str(core::LAZY_GLOBALS);

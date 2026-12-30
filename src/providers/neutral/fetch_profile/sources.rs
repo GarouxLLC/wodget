@@ -1338,6 +1338,14 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
+        "src/backends/wasm/dom_shell/assets/core/binary.mjs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/wasm/dom_shell/assets/core/binary.mjs"
+        )),
+    ),
+    (
         "src/backends/wasm/dom_shell/assets/core/composition.mjs",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -1818,6 +1826,22 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
+        "src/backends/wasm/dom_shell/assets/core/request_writers.mjs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/wasm/dom_shell/assets/core/request_writers.mjs"
+        )),
+    ),
+    (
+        "src/backends/wasm/dom_shell/assets/core/response_readers.mjs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/wasm/dom_shell/assets/core/response_readers.mjs"
+        )),
+    ),
+    (
         "src/backends/wasm/dom_shell/assets/core/retire_views.mjs",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -1895,6 +1919,14 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
             env!("CARGO_MANIFEST_DIR"),
             "/",
             "src/backends/wasm/dom_shell/assets/core/validation_finish.mjs"
+        )),
+    ),
+    (
+        "src/backends/wasm/dom_shell/assets/core/wasm_resources.mjs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/wasm/dom_shell/assets/core/wasm_resources.mjs"
         )),
     ),
     (

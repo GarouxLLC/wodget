@@ -261,7 +261,7 @@ pub(super) fn attribution(raw: &str, min: &str) {
     let mut disabled = String::new();
     bind_absent_host_features(&mut disabled, DomShellFeatures::from_bitmask(0x1000));
     for (name, section) in [
-        ("runtime helpers", core::TOP_LEVEL_CORE),
+        ("runtime helpers", core::top_level_core(false)),
         ("runtime helpers", core::TOP_LEVEL_PER_ACTOR_HELPERS),
         ("runtime helpers", caps::TOP_LEVEL_SHA256),
         ("event writers", &writers),

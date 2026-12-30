@@ -1,7 +1,28 @@
 //! Core ultra-thin DOM patcher, broker bridge, native controls, and boot harness
 //! always included in `dom-shell.mjs`.
 
-pub(super) const TOP_LEVEL_CORE: &str = include_str!("assets/core/top_level_core.mjs");
+/// The local host still writes grants and reads broker observations. Only
+/// network drivers and the immediate interpreter need the full codec.
+pub(super) fn top_level_core(network: bool) -> &'static str {
+    use std::sync::OnceLock;
+    static LOCAL: OnceLock<String> = OnceLock::new();
+    static FULL: OnceLock<String> = OnceLock::new();
+    let source = if network { &FULL } else { &LOCAL };
+    source.get_or_init(|| {
+        let methods = |js: &'static str| if network { js } else { "" };
+        let codec = format!(
+            include_str!("assets/core/binary.mjs"),
+            request_writers = methods(include_str!("assets/core/request_writers.mjs")),
+            response_readers = methods(include_str!("assets/core/response_readers.mjs")),
+        );
+        [
+            include_str!("assets/core/top_level_core.mjs"),
+            &codec,
+            include_str!("assets/core/wasm_resources.mjs"),
+        ]
+        .concat()
+    })
+}
 
 pub(super) const UNPINNED_WASM: &str = include_str!("assets/core/unpinned_wasm.mjs");
 

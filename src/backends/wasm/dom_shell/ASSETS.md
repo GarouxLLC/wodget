@@ -45,6 +45,17 @@ lists work that remains open or requires a specific host assumption.
 | [Shared channel](assets/host/bridge.mjs), [hydration](assets/host/hydration.mjs) and [network](assets/host/network.mjs) | Encode request fields and copy checked replies | The compiler selects whole optional functions at assembly. The channel and its memory stay inside the shell. |
 | [Resource release](assets/staged/effects.mjs) and [relay delivery](assets/staged/relays.mjs) | Clear native handles and deliver bytes to the selected instance | Check cancellation during a batch, stale revisions and exact recipient order against the Rust trace. |
 
+## Binary helpers by feature
+
+[The core selector](core.rs) formats [the two classes](assets/core/binary.mjs)
+with whole [request methods](assets/core/request_writers.mjs) and
+[response methods](assets/core/response_readers.mjs) for network-capable
+or immediate profiles. A staged profile without either network driver
+still writes grants and native events and reads broker observations.
+The [WASM resource helpers](assets/core/wasm_resources.mjs) follow the
+classes on both paths. Review the formatted module in the shell audit.
+The reference build must remain byte-identical.
+
 ## Following one Wire mutation
 
 The [compiler](../../../providers/wire.rs) and

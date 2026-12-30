@@ -633,7 +633,9 @@ fn emit_isolated_variant(features: DomShellFeatures, staged: bool) -> String {
 
     // 1. Top-level helpers
     let lazy = !staged || features != features.without_lazy_adapters();
-    out.push_str(core::TOP_LEVEL_CORE);
+    let has_network_caps = features.has_wasm_caps || features.has_js_caps;
+    let network = !staged || has_network_caps;
+    out.push_str(core::top_level_core(network));
     if !staged {
         out.push_str(core::UNPINNED_WASM);
     }
@@ -655,7 +657,6 @@ fn emit_isolated_variant(features: DomShellFeatures, staged: bool) -> String {
     } else {
         core::SLICE_VALIDATION
     });
-    let has_network_caps = features.has_wasm_caps || features.has_js_caps;
     if staged {
         out.push_str(&host::codec());
         if features.has_hydration {
@@ -759,7 +760,6 @@ fn emit_isolated_variant(features: DomShellFeatures, staged: bool) -> String {
     if !staged {
         out.push_str(core::IMMEDIATE_FRAME_CALLS);
     }
-    let network = !staged || has_network_caps;
     out.push_str(if network {
         core::MOUNT_BROKER_NETWORK
     } else {
@@ -1119,6 +1119,8 @@ mod tests {
                 }
             };
         }
+        let full_core = core::top_level_core(true);
+        let local_core = core::top_level_core(false);
         check!(
             loader::CONFIG,
             loader::STAGED_CONFIG,
@@ -1129,7 +1131,8 @@ mod tests {
             host::HYDRATION,
             host::NETWORK,
             registration::STAGED,
-            core::TOP_LEVEL_CORE,
+            full_core,
+            local_core,
             core::TOP_LEVEL_PER_ACTOR_HELPERS,
             stream_swap::SHARED_PREHYDRATE_JOURNAL_JS,
             hydrate::TOP_LEVEL_HYDRATE,
@@ -1249,6 +1252,12 @@ mod tests {
             assert_eq!(raw.sha256, crate::artifacts::digest(source.as_bytes()));
             assert_eq!(min.sha256, crate::artifacts::digest(expected.as_bytes()));
             let network = features.has_wasm_caps || features.has_js_caps;
+            for methods in [
+                include_str!("dom_shell/assets/core/request_writers.mjs"),
+                include_str!("dom_shell/assets/core/response_readers.mjs"),
+            ] {
+                assert_eq!(source.contains(methods), network, "mask {mask:04x}");
+            }
             assert_eq!(source.contains(registration::NETWORK), network);
             assert_eq!(source.contains(registration::LOCAL), !network);
             assert!(raw.source == source);
