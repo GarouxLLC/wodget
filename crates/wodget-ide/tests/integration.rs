@@ -2,8 +2,8 @@
 
 use std::time::Instant;
 use wodget_ide::{
-    CompileTarget, DomVocabContext, FlowEndpointFilter, IdeEngine, SymbolQuery, WorkspaceSnapshot,
-    list_resources, read_resource,
+    CompileTarget, DomVocabContext, FlowEndpointFilter, IdeEngine, QuickFixSelector, SymbolQuery,
+    WorkspaceSnapshot, list_resources, read_resource,
 };
 
 fn synthetic_workspace(actor_count: usize) -> WorkspaceSnapshot {
@@ -138,5 +138,157 @@ fn warm_cache_queries_meet_interactive_latency_bounds() {
         diag_elapsed.as_millis() < 250,
         "cached diagnose took {}ms",
         diag_elapsed.as_millis()
+    );
+}
+
+#[test]
+fn standalone_crate_covers_targeted_quickfix_skipped_checks_and_fetch_profile_parity() {
+    // 1. `diagnostic_id` targeted quick fix & ambiguity/staleness enforcement.
+    let dup_app = r#"app "CrateDupTypo" {
+  layout workspace;
+  record Req { q: text; }
+  record Res { v: text; }
+  capability fetch_items query(Req) -> Res;
+  actor demo {
+    uses fetch_items;
+    resource r1: Res = fetch_item(Req { q: "a" });
+    resource r2: Res = fetch_item(Req { q: "b" });
+    view {
+      <section>
+        <p>ok</p>
+      </section>
+    }
+  }
+}
+"#;
+    let policy = r#"{
+  "schema_version": 3,
+  "records": {
+    "Req": { "q": "text" },
+    "Res": { "v": "text" }
+  },
+  "data": {},
+  "capabilities": {},
+  "operations": {
+    "fetch_items": {
+      "kind": "query",
+      "input": { "record": "Req" },
+      "output": { "record": "Res" },
+      "binding": "api"
+    }
+  },
+  "providers": { "api": { "transport": "json", "path": "/api/items" } },
+  "actors": { "demo": { "reads": [], "uses": ["fetch_items"] } }
+}"#;
+    let mut snap = WorkspaceSnapshot::new();
+    snap.set_file("app.wodget", dup_app).unwrap();
+    snap.set_policy(Some("policy.json"), policy).unwrap();
+    snap.set_entry("app.wodget").unwrap();
+    let mut eng = IdeEngine::new(snap);
+
+    let diag = eng.diagnose(true);
+    assert!(diag.semantic_checks_run);
+    assert!(diag.checks_skipped.is_empty());
+    let typos: Vec<_> = diag
+        .diagnostics
+        .iter()
+        .filter(|d| {
+            d.quick_fixes
+                .iter()
+                .any(|f| f.title == "Replace `fetch_item` with `fetch_items`")
+        })
+        .collect();
+    assert_eq!(typos.len(), 2, "diagnostics: {:?}", diag.diagnostics);
+
+    assert_eq!(
+        eng.apply_quick_fix("app.wodget", &typos[0].code, 0, true)
+            .unwrap_err()
+            .code,
+        "AMBIGUOUS_DIAGNOSTIC"
+    );
+    let fix_idx = typos[1]
+        .quick_fixes
+        .iter()
+        .position(|f| f.title == "Replace `fetch_item` with `fetch_items`")
+        .unwrap();
+    let applied = eng
+        .apply_quick_fix_targeted(
+            &QuickFixSelector::by_id(&typos[1].diagnostic_id),
+            fix_idx,
+            false,
+        )
+        .expect("targeted second quick fix");
+    assert!(
+        applied.updated_files["app.wodget"]
+            .contains("resource r1: Res = fetch_item(Req { q: \"a\" });")
+    );
+    assert!(
+        applied.updated_files["app.wodget"]
+            .contains("resource r2: Res = fetch_items(Req { q: \"b\" });")
+    );
+    assert_eq!(
+        eng.apply_quick_fix_targeted(&QuickFixSelector::by_id(&typos[0].diagnostic_id), 0, true)
+            .unwrap_err()
+            .code,
+        "STALE_DIAGNOSTIC"
+    );
+
+    // 2. `semantic_checks_run` & `checks_skipped` on missing policy and library-only workspace.
+    let mut missing_pol_snap = WorkspaceSnapshot::new();
+    missing_pol_snap.set_file("app.wodget", dup_app).unwrap();
+    missing_pol_snap.set_entry("app.wodget").unwrap();
+    let missing_pol_res = IdeEngine::new(missing_pol_snap).diagnose(true);
+    assert!(!missing_pol_res.valid);
+    assert!(!missing_pol_res.semantic_checks_run);
+    assert!(
+        missing_pol_res
+            .checks_skipped
+            .contains(&"semantic_and_policy_checks".to_owned())
+    );
+    assert!(
+        missing_pol_res
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "POLICY_MISSING")
+    );
+
+    let mut lib_snap = WorkspaceSnapshot::new();
+    lib_snap
+        .set_file(
+            "ui/chip.wodget",
+            "module {\n  export component Chip {\n    prop text: text;\n    view { <span>{text}</span> }\n  }\n}\n",
+        )
+        .unwrap();
+    let lib_res = IdeEngine::new(lib_snap).diagnose(true);
+    assert!(lib_res.valid);
+    assert!(!lib_res.semantic_checks_run);
+    assert!(
+        lib_res
+            .checks_skipped
+            .contains(&"policy_and_app_checks".to_owned())
+    );
+
+    // 3. `compile_summary` web vs wasm fetch profile parity from standalone `wodget-ide`.
+    let mut parity_eng = IdeEngine::new(synthetic_workspace(2));
+    let wasm_sum = parity_eng
+        .compile_summary(CompileTarget::Wasm, true)
+        .expect("wasm compile_summary");
+    assert_eq!(wasm_sum.fetch_profile.scope, "pn3.embed.wasm.confined.v1");
+    assert_eq!(wasm_sum.fetch_profile.status, "applicable_conditional");
+    assert!(!wasm_sum.fetch_profile.ses_required);
+    assert!(wasm_sum.fetch_profile.reasons.is_empty());
+
+    let web_sum = parity_eng
+        .compile_summary(CompileTarget::Web, false)
+        .expect("web compile_summary");
+    assert_eq!(
+        web_sum.fetch_profile.scope,
+        "pn2.embed.ses.confined.fetch.v1"
+    );
+    assert_eq!(web_sum.fetch_profile.status, "incomplete");
+    assert!(web_sum.fetch_profile.ses_required);
+    assert_eq!(
+        web_sum.fetch_profile.reasons,
+        vec!["provider_admission_unavailable".to_owned()]
     );
 }

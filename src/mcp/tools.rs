@@ -7,17 +7,61 @@
 use crate::{
     ide::{
         CompileTarget, DomVocabContext, FlowEndpointFilter, IdeEngine, IdeError, MAX_OVERLAY_BYTES,
-        SymbolQuery, WorkspaceSnapshot, check_flow_contract, compile_summary,
-        explain_flow_violation, list_flow_endpoints, normalize_workspace_path, workspace_summary,
+        QuickFixSelector, SymbolQuery, WorkspaceSnapshot, check_flow_contract, compile_summary,
+        diagnose, explain_flow_violation, format_source, list_flow_endpoints,
+        normalize_workspace_path, workspace_summary,
     },
     language::source::is_source_path,
     mcp::{
         browser_preview::{PreviewInteraction, PreviewRequest, Viewport, run_synthetic_preview},
-        workspace::ConfinedWorkspace,
+        workspace::{BatchWriteError, ConfinedWorkspace, PendingWrite, WriteFaultHook},
     },
 };
 use serde_json::{Map, Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Internal tool error carrying optional structured details (e.g. transactional
+/// multi-file batch rollback metadata) for `rpc.rs`.
+#[derive(Clone, Debug)]
+pub(crate) struct ToolError {
+    pub code: String,
+    pub message: String,
+    pub details: Option<Value>,
+}
+
+impl ToolError {
+    pub(crate) fn ide(err: IdeError) -> Self {
+        Self {
+            code: err.code,
+            message: err.message,
+            details: None,
+        }
+    }
+
+    pub(crate) fn batch_write(err: BatchWriteError) -> Self {
+        let details = json!({
+            "failed_path": err.failed_path,
+            "rolled_back_paths": err.rolled_back_paths,
+            "rollback_conflicts": err.rollback_conflicts,
+            "unrecovered_paths": err.unrecovered_paths,
+        });
+        Self {
+            code: err.code,
+            message: err.message,
+            details: Some(details),
+        }
+    }
+
+    pub(crate) fn into_ide_error(self) -> IdeError {
+        IdeError::new(self.code, self.message)
+    }
+}
+
+impl From<IdeError> for ToolError {
+    fn from(err: IdeError) -> Self {
+        Self::ide(err)
+    }
+}
 
 /// Tool descriptor returned by `tools/list`.
 pub fn tool_definitions(enable_browser_preview: bool) -> Vec<Value> {
@@ -25,7 +69,7 @@ pub fn tool_definitions(enable_browser_preview: bool) -> Vec<Value> {
         // A. Diagnostics & Incremental Checking
         json!({
             "name": "diagnose",
-            "description": "Run error-recovering workspace diagnostics across .wodget modules, policy, DOM vocabulary, and flow contracts with optional speculative in-memory overlays.",
+            "description": "Run error-recovering workspace diagnostics across .wodget modules, policy, DOM vocabulary, and flow contracts with optional speculative in-memory overlays. Returns snapshot-bound diagnostic_id on each diagnostic plus semantic_checks_run and checks_skipped.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -44,16 +88,17 @@ pub fn tool_definitions(enable_browser_preview: bool) -> Vec<Value> {
         }),
         json!({
             "name": "apply_quick_fix",
-            "description": "Apply (or dry-run preview) a compiler-generated quick fix for a diagnostic and re-run workspace diagnostics. Write mode is disabled under --readonly.",
+            "description": "Apply (or dry-run preview) a compiler-generated quick fix for a specific diagnostic (targeting by snapshot-bound diagnostic_id from diagnose, or unambiguous (file, diagnostic_code)) and re-run workspace diagnostics. Rejects stale/mismatched/ambiguous selectors without writing disk. Multi-file writes are staged transactionally; write mode is disabled under --readonly.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "file": { "type": "string", "description": "Workspace-relative file path reported on the diagnostic." },
-                    "diagnostic_code": { "type": "string", "description": "Stable diagnostic code (e.g. AUTHORITY, TYPE, FLOW_CONTRACT_VIOLATION)." },
+                    "diagnostic_id": { "type": "string", "description": "Snapshot-bound diagnostic_id returned by diagnose (preferred; uniquely targets one diagnostic)." },
+                    "file": { "type": "string", "description": "Optional workspace-relative file path reported on the diagnostic (validated against diagnostic_id if both are supplied, or paired with diagnostic_code when unambiguous)." },
+                    "diagnostic_code": { "type": "string", "description": "Optional stable diagnostic code (e.g. AUTHORITY, TYPE, FLOW_CONTRACT_VIOLATION; validated against diagnostic_id if both are supplied)." },
                     "fix_index": { "type": "integer", "minimum": 0, "description": "Zero-based index into the diagnostic's quick_fixes array." },
                     "dry_run": { "type": "boolean", "description": "Preview unified diff without mutating disk (default: false)." }
                 },
-                "required": ["file", "diagnostic_code", "fix_index"],
+                "required": ["fix_index"],
                 "additionalProperties": false
             }
         }),
@@ -214,7 +259,7 @@ pub fn tool_definitions(enable_browser_preview: bool) -> Vec<Value> {
         // E. Deterministic Compilation & Confinement Preview
         json!({
             "name": "compile_summary",
-            "description": "Run deterministic in-memory compilation preview returning emitted actors, layout slots, relay edges, bundle byte breakdown, ABI versions, and fetch_profile confinement eligibility.",
+            "description": "Run deterministic in-memory compilation preview returning emitted actors, layout slots, relay edges, bundle byte breakdown, ABI versions, and fetch_profile confinement eligibility (web target reports incomplete with provider_admission_unavailable without provider admission evidence, or ineligible on legacy transport / unmapped host).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -296,6 +341,20 @@ pub fn is_tool_enabled(name: &str, enable_browser_preview: bool) -> bool {
     }
 }
 
+/// Refreshes the engine's base [`WorkspaceSnapshot`] coherently from disk while
+/// preserving the persistent SHA-256 [`crate::ide::AnalysisCache`], profile,
+/// and compiler limits.
+pub fn refresh_workspace_snapshot(
+    workspace: &ConfinedWorkspace,
+    engine: &mut IdeEngine,
+) -> Result<(), IdeError> {
+    let mut fresh = workspace.discover_snapshot()?;
+    fresh.set_profile(engine.snapshot().profile());
+    fresh.set_limits(engine.snapshot().limits().clone());
+    *engine.snapshot_mut() = fresh;
+    Ok(())
+}
+
 /// Executes a single enabled MCP tool and returns its structured JSON payload.
 pub fn call_tool(
     name: &str,
@@ -304,33 +363,53 @@ pub fn call_tool(
     engine: &mut IdeEngine,
     enable_browser_preview: bool,
 ) -> Result<Value, IdeError> {
+    call_tool_with_hook(name, args, workspace, engine, enable_browser_preview, None)
+        .map_err(ToolError::into_ide_error)
+}
+
+pub(crate) fn call_tool_with_hook(
+    name: &str,
+    args: &Map<String, Value>,
+    workspace: &ConfinedWorkspace,
+    engine: &mut IdeEngine,
+    enable_browser_preview: bool,
+    fault_hook: Option<&WriteFaultHook>,
+) -> Result<Value, ToolError> {
     match name {
-        "diagnose" => tool_diagnose(args, workspace, engine),
-        "apply_quick_fix" => tool_apply_quick_fix(args, workspace, engine),
-        "format_source" => tool_format_source(args, workspace, engine),
-        "workspace_summary" => tool_workspace_summary(args, workspace, engine),
-        "inspect_symbol" => tool_inspect_symbol(args, workspace, engine),
-        "find_references" => tool_find_references(args, workspace, engine),
-        "rename_symbol" => tool_rename_symbol(args, workspace, engine),
-        "describe_policy" => tool_describe_policy(args, workspace, engine),
-        "query_dom_vocab" => tool_query_dom_vocab(args, engine),
-        "list_flow_endpoints" => tool_list_flow_endpoints(args, workspace, engine),
-        "check_flow_contract" => tool_check_flow_contract(args, workspace, engine),
-        "explain_flow_violation" => tool_explain_flow_violation(args, workspace, engine),
-        "compile_summary" => tool_compile_summary(args, workspace, engine),
+        "diagnose" => tool_diagnose(args, workspace, engine).map_err(ToolError::ide),
+        "apply_quick_fix" => tool_apply_quick_fix(args, workspace, engine, fault_hook),
+        "format_source" => tool_format_source(args, workspace, engine, fault_hook),
+        "workspace_summary" => {
+            tool_workspace_summary(args, workspace, engine).map_err(ToolError::ide)
+        }
+        "inspect_symbol" => tool_inspect_symbol(args, workspace, engine).map_err(ToolError::ide),
+        "find_references" => tool_find_references(args, workspace, engine).map_err(ToolError::ide),
+        "rename_symbol" => tool_rename_symbol(args, workspace, engine, fault_hook),
+        "describe_policy" => tool_describe_policy(args, workspace, engine).map_err(ToolError::ide),
+        "query_dom_vocab" => tool_query_dom_vocab(args, engine).map_err(ToolError::ide),
+        "list_flow_endpoints" => {
+            tool_list_flow_endpoints(args, workspace, engine).map_err(ToolError::ide)
+        }
+        "check_flow_contract" => {
+            tool_check_flow_contract(args, workspace, engine).map_err(ToolError::ide)
+        }
+        "explain_flow_violation" => {
+            tool_explain_flow_violation(args, workspace, engine).map_err(ToolError::ide)
+        }
+        "compile_summary" => tool_compile_summary(args, workspace, engine).map_err(ToolError::ide),
         "verify_synthetic_preview" => {
             if !enable_browser_preview {
-                return Err(IdeError::new(
+                return Err(ToolError::ide(IdeError::new(
                     "TOOL_DISABLED",
                     "verify_synthetic_preview is disabled; launch wodget mcp with --enable-browser-preview",
-                ));
+                )));
             }
-            tool_verify_synthetic_preview(args, workspace, engine)
+            tool_verify_synthetic_preview(args, workspace, engine).map_err(ToolError::ide)
         }
-        other => Err(IdeError::new(
+        other => Err(ToolError::ide(IdeError::new(
             "UNKNOWN_TOOL",
             format!("unknown tool `{other}`"),
-        )),
+        ))),
     }
 }
 
@@ -345,11 +424,11 @@ fn tool_diagnose(
     let include_warnings = optional_bool(args, "include_warnings")?.unwrap_or(true);
     let files_overlay = optional_string_map(args, "files_overlay")?;
 
-    // Check symlink confinement and overlay budget early.
+    // Check symlink confinement and overlay budget early before refreshing disk.
     if let Some(map) = &files_overlay {
         let mut total = policy_overlay.map_or(0, str::len) + contract_overlay.map_or(0, str::len);
         for (path, content) in map {
-            let norm = workspace.reject_symlink_if_present(path)?;
+            let _norm = workspace.reject_symlink_if_present(path)?;
             total = total.saturating_add(content.len());
             if total > MAX_OVERLAY_BYTES {
                 return Err(IdeError::new(
@@ -357,37 +436,49 @@ fn tool_diagnose(
                     format!("overlay total ({total} bytes) exceeds {MAX_OVERLAY_BYTES}-byte cap"),
                 ));
             }
-            let _ = norm;
         }
     }
-    if let Some(entry_path) = entry {
-        let norm_entry = workspace.reject_symlink_if_present(entry_path)?;
-        let in_overlay = files_overlay.as_ref().is_some_and(|m| {
-            m.keys()
-                .any(|k| normalize_workspace_path(k).ok().as_deref() == Some(&norm_entry))
-        });
-        if !in_overlay && engine.snapshot().effective_file(&norm_entry).is_none() {
-            // Confirm on-disk existence & confinement (rejects missing/symlink/escaped files).
-            let content =
-                workspace.read_confined_file(&norm_entry, crate::limits::source_file_bytes())?;
-            engine.snapshot_mut().set_file(&norm_entry, content)?;
-        }
-    }
+    let norm_entry = match entry {
+        Some(entry_path) => Some(workspace.reject_symlink_if_present(entry_path)?),
+        None => None,
+    };
 
-    let result = if entry.is_none()
+    refresh_workspace_snapshot(workspace, engine)?;
+
+    let result = if norm_entry.is_none()
         && files_overlay.is_none()
         && policy_overlay.is_none()
         && contract_overlay.is_none()
     {
         engine.diagnose(include_warnings)
     } else {
-        engine.diagnose_with_overlays(
-            entry,
-            files_overlay.as_ref(),
-            policy_overlay,
-            contract_overlay,
-            include_warnings,
-        )?
+        // Apply transient entry/overlays strictly to a per-request cloned snapshot
+        // so speculative arguments never mutate the server's base snapshot.
+        let mut speculative = engine.snapshot().clone();
+        if let Some(entry_path) = &norm_entry {
+            let in_overlay = files_overlay.as_ref().is_some_and(|m| {
+                m.keys()
+                    .any(|k| normalize_workspace_path(k).ok().as_deref() == Some(entry_path))
+            });
+            if !in_overlay && speculative.effective_file(entry_path).is_none() {
+                let content =
+                    workspace.read_confined_file(entry_path, crate::limits::source_file_bytes())?;
+                speculative.set_file(entry_path, content)?;
+            }
+            speculative.set_entry(entry_path)?;
+        }
+        if let Some(map) = &files_overlay {
+            for (path, content) in map {
+                speculative.set_overlay(path, content.clone())?;
+            }
+        }
+        if let Some(policy) = policy_overlay {
+            speculative.set_policy_overlay(policy)?;
+        }
+        if let Some(contract) = contract_overlay {
+            speculative.set_flow_contract_overlay(contract)?;
+        }
+        diagnose(&speculative, engine.cache_mut(), include_warnings)
     };
     to_json(result)
 }
@@ -396,38 +487,44 @@ fn tool_apply_quick_fix(
     args: &Map<String, Value>,
     workspace: &ConfinedWorkspace,
     engine: &mut IdeEngine,
-) -> Result<Value, IdeError> {
-    let file = required_str(args, "file")?;
-    let diagnostic_code = required_str(args, "diagnostic_code")?;
+    fault_hook: Option<&WriteFaultHook>,
+) -> Result<Value, ToolError> {
+    let diagnostic_id = optional_str(args, "diagnostic_id")?.map(str::to_owned);
+    let file_raw = optional_str(args, "file")?;
+    let diagnostic_code = optional_str(args, "diagnostic_code")?.map(str::to_owned);
     let fix_index = required_usize(args, "fix_index")?;
     let dry_run = optional_bool(args, "dry_run")?.unwrap_or(false);
 
-    let norm_file = workspace.reject_symlink_if_present(file)?;
+    let norm_file = match file_raw {
+        Some(f) => Some(workspace.reject_symlink_if_present(f)?),
+        None => None,
+    };
     if !dry_run && workspace.is_readonly() {
-        return Err(IdeError::new(
+        return Err(ToolError::ide(IdeError::new(
             "READONLY_WORKSPACE",
             "apply_quick_fix with dry_run=false is disabled in --readonly mode; pass dry_run: true to preview",
-        ));
+        )));
     }
 
-    // Always compute the deterministic dry-run preview first so failures never partially mutate disk.
-    let preview = engine.apply_quick_fix(&norm_file, diagnostic_code, fix_index, true)?;
+    refresh_workspace_snapshot(workspace, engine)?;
+
+    let selector = QuickFixSelector {
+        diagnostic_id,
+        file: norm_file,
+        diagnostic_code,
+    };
+
+    // Always compute the deterministic dry-run preview first so invalid/stale/ambiguous
+    // selectors or out-of-range fix_index never touch disk or create temp files.
+    let preview = engine.apply_quick_fix_targeted(&selector, fix_index, true)?;
     if dry_run {
-        return to_json(preview);
+        return to_json(preview).map_err(ToolError::ide);
     }
 
-    // Verify all targets are confined and writable before writing any file.
-    for path in preview.updated_files.keys() {
-        workspace.verify_writable_confined(path)?;
-    }
     let originals = snapshot_originals(engine.snapshot());
-    for (path, new_text) in &preview.updated_files {
-        let expected = originals.get(path).map(String::as_str);
-        workspace.write_confined_file(path, expected, new_text)?;
-    }
+    let pending = build_pending_writes(&preview.updated_files, &originals)?;
+    persist_batch_and_reconcile(workspace, engine, &pending, fault_hook)?;
 
-    // Sync persisted workspace snapshot with disk and re-run diagnostics.
-    apply_persisted_updates(engine.snapshot_mut(), &preview.updated_files)?;
     let diagnose_after = engine.diagnose(true);
     let result = crate::ide::ApplyQuickFixResult {
         applied_title: preview.applied_title,
@@ -436,61 +533,73 @@ fn tool_apply_quick_fix(
         diffs: preview.diffs,
         diagnose: diagnose_after,
     };
-    to_json(result)
+    to_json(result).map_err(ToolError::ide)
 }
 
 fn tool_format_source(
     args: &Map<String, Value>,
     workspace: &ConfinedWorkspace,
     engine: &mut IdeEngine,
-) -> Result<Value, IdeError> {
+    fault_hook: Option<&WriteFaultHook>,
+) -> Result<Value, ToolError> {
     let files = required_string_array(args, "files")?;
     let write = optional_bool(args, "write")?.unwrap_or(false);
 
     if write && workspace.is_readonly() {
-        return Err(IdeError::new(
+        return Err(ToolError::ide(IdeError::new(
             "READONLY_WORKSPACE",
             "format_source with write=true is disabled in --readonly mode; pass write: false to preview",
-        ));
+        )));
     }
 
     let mut normalized_files = Vec::with_capacity(files.len());
     for raw in &files {
-        let norm = workspace.reject_symlink_if_present(raw)?;
-        if engine.snapshot().effective_file(&norm).is_none() {
-            let max_bytes = if is_source_path(&norm) {
+        normalized_files.push(workspace.reject_symlink_if_present(raw)?);
+    }
+
+    refresh_workspace_snapshot(workspace, engine)?;
+
+    // Work on a cloned per-request snapshot so formatting extra non-discovered
+    // JSON files does not mutate the server's base snapshot on dry runs.
+    let mut snap = engine.snapshot().clone();
+    let mut originals = snapshot_originals(&snap);
+    for norm in &normalized_files {
+        if snap.effective_file(norm).is_none() {
+            let max_bytes = if is_source_path(norm) {
                 crate::limits::source_file_bytes()
             } else {
                 MAX_OVERLAY_BYTES
             };
-            let content = workspace.read_confined_file(&norm, max_bytes)?;
-            engine.snapshot_mut().set_file(&norm, content)?;
+            let content = workspace.read_confined_file(norm, max_bytes)?;
+            snap.set_file(norm, content.clone())?;
+            originals.insert(norm.clone(), content);
         }
-        normalized_files.push(norm);
     }
 
-    let formatted = engine.format_source(&normalized_files)?;
+    let formatted = format_source(&snap, &normalized_files)?;
     let mut written_count = 0usize;
 
     if write {
-        // Validate every changed target before mutating any file.
+        let mut seen = BTreeSet::new();
+        let mut pending = Vec::new();
         for item in &formatted {
-            if item.changed {
-                workspace.verify_writable_confined(&item.file)?;
+            if item.changed && seen.insert(item.file.clone()) {
+                let expected = originals.get(&item.file).ok_or_else(|| {
+                    IdeError::new(
+                        "FILE_NOT_FOUND",
+                        format!("original snapshot content missing for `{}`", item.file),
+                    )
+                })?;
+                pending.push(PendingWrite {
+                    rel_path: item.file.clone(),
+                    expected_original: expected.clone(),
+                    new_content: item.formatted.clone(),
+                });
             }
         }
-        let originals = snapshot_originals(engine.snapshot());
-        let mut persisted = BTreeMap::new();
-        for item in &formatted {
-            if item.changed {
-                let expected = originals.get(&item.file).map(String::as_str);
-                workspace.write_confined_file(&item.file, expected, &item.formatted)?;
-                persisted.insert(item.file.clone(), item.formatted.clone());
-                written_count += 1;
-            }
-        }
-        if !persisted.is_empty() {
-            apply_persisted_updates(engine.snapshot_mut(), &persisted)?;
+        if !pending.is_empty() {
+            persist_batch_and_reconcile(workspace, engine, &pending, fault_hook)?;
+            written_count = pending.len();
         }
     }
 
@@ -508,6 +617,10 @@ fn tool_workspace_summary(
 ) -> Result<Value, IdeError> {
     let entry = optional_str(args, "entry")?;
     if let Some(entry_path) = entry {
+        let _ = workspace.reject_symlink_if_present(entry_path)?;
+    }
+    refresh_workspace_snapshot(workspace, engine)?;
+    if let Some(entry_path) = entry {
         let snap =
             build_transient_snapshot(engine.snapshot(), workspace, Some(entry_path), None, None)?;
         let summary = workspace_summary(&snap, engine.cache_mut());
@@ -523,6 +636,7 @@ fn tool_inspect_symbol(
     engine: &mut IdeEngine,
 ) -> Result<Value, IdeError> {
     let query = parse_symbol_query(args, workspace)?;
+    refresh_workspace_snapshot(workspace, engine)?;
     let inspection = engine.inspect_symbol(&query).ok_or_else(|| {
         IdeError::new(
             "SYMBOL_NOT_FOUND",
@@ -538,6 +652,7 @@ fn tool_find_references(
     engine: &mut IdeEngine,
 ) -> Result<Value, IdeError> {
     let query = parse_symbol_query(args, workspace)?;
+    refresh_workspace_snapshot(workspace, engine)?;
     let references = engine.find_references(&query);
     Ok(json!({
         "count": references.len(),
@@ -549,33 +664,31 @@ fn tool_rename_symbol(
     args: &Map<String, Value>,
     workspace: &ConfinedWorkspace,
     engine: &mut IdeEngine,
-) -> Result<Value, IdeError> {
+    fault_hook: Option<&WriteFaultHook>,
+) -> Result<Value, ToolError> {
     let query = parse_symbol_query(args, workspace)?;
     let new_name = required_str(args, "new_name")?;
     let dry_run = optional_bool(args, "dry_run")?.unwrap_or(false);
 
     if !dry_run && workspace.is_readonly() {
-        return Err(IdeError::new(
+        return Err(ToolError::ide(IdeError::new(
             "READONLY_WORKSPACE",
             "rename_symbol with dry_run=false is disabled in --readonly mode; pass dry_run: true to preview",
-        ));
+        )));
     }
 
-    // Always dry-run first so invalid targets/collisions never mutate disk.
+    refresh_workspace_snapshot(workspace, engine)?;
+
+    // Always dry-run first so invalid targets/collisions never mutate disk or create temp files.
     let preview = engine.rename_symbol(&query, new_name, true)?;
     if dry_run {
-        return to_json(preview);
+        return to_json(preview).map_err(ToolError::ide);
     }
 
-    for path in preview.updated_files.keys() {
-        workspace.verify_writable_confined(path)?;
-    }
     let originals = snapshot_originals(engine.snapshot());
-    for (path, new_text) in &preview.updated_files {
-        let expected = originals.get(path).map(String::as_str);
-        workspace.write_confined_file(path, expected, new_text)?;
-    }
-    apply_persisted_updates(engine.snapshot_mut(), &preview.updated_files)?;
+    let pending = build_pending_writes(&preview.updated_files, &originals)?;
+    persist_batch_and_reconcile(workspace, engine, &pending, fault_hook)?;
+
     let diag_after = engine.diagnose(true);
     let result = crate::ide::RenameResult {
         old_name: preview.old_name,
@@ -588,7 +701,7 @@ fn tool_rename_symbol(
         post_rename_error_count: diag_after.error_count,
         post_rename_warning_count: diag_after.warning_count,
     };
-    to_json(result)
+    to_json(result).map_err(ToolError::ide)
 }
 
 fn tool_describe_policy(
@@ -599,6 +712,9 @@ fn tool_describe_policy(
     let policy_arg = optional_str(args, "policy")?;
     let operation = optional_str(args, "operation")?;
     let adapter = optional_str(args, "adapter")?;
+
+    validate_optional_json_arg(policy_arg, workspace)?;
+    refresh_workspace_snapshot(workspace, engine)?;
 
     let loaded_policy = match policy_arg {
         Some(raw) => Some(resolve_json_arg(raw, workspace, engine.snapshot())?),
@@ -632,6 +748,12 @@ fn tool_list_flow_endpoints(
         None => FlowEndpointFilter::All,
     };
 
+    if let Some(entry_path) = entry {
+        let _ = workspace.reject_symlink_if_present(entry_path)?;
+    }
+    validate_optional_json_arg(policy, workspace)?;
+    refresh_workspace_snapshot(workspace, engine)?;
+
     let result = if entry.is_none() && policy.is_none() {
         engine.list_flow_endpoints(filter)?
     } else {
@@ -650,6 +772,13 @@ fn tool_check_flow_contract(
     let policy = optional_str(args, "policy")?;
     let contract_overlay = optional_str(args, "contract_overlay")?;
     let require_contract = optional_bool(args, "require_contract")?.unwrap_or(false);
+
+    if let Some(entry_path) = entry {
+        let _ = workspace.reject_symlink_if_present(entry_path)?;
+    }
+    validate_optional_json_arg(policy, workspace)?;
+    validate_optional_json_arg(contract_overlay, workspace)?;
+    refresh_workspace_snapshot(workspace, engine)?;
 
     let result = if entry.is_none() && policy.is_none() && contract_overlay.is_none() {
         engine.check_flow_contract(require_contract)?
@@ -676,6 +805,13 @@ fn tool_explain_flow_violation(
     let entry = optional_str(args, "entry")?;
     let policy = optional_str(args, "policy")?;
     let contract_overlay = optional_str(args, "contract_overlay")?;
+
+    if let Some(entry_path) = entry {
+        let _ = workspace.reject_symlink_if_present(entry_path)?;
+    }
+    validate_optional_json_arg(policy, workspace)?;
+    validate_optional_json_arg(contract_overlay, workspace)?;
+    refresh_workspace_snapshot(workspace, engine)?;
 
     let result = if entry.is_none() && policy.is_none() && contract_overlay.is_none() {
         engine.explain_flow_violation(rule_id, from)?
@@ -706,6 +842,13 @@ fn tool_compile_summary(
     };
     let per_actor_isolation = optional_bool(args, "per_actor_isolation")?.unwrap_or(true);
 
+    if let Some(entry_path) = entry {
+        let _ = workspace.reject_symlink_if_present(entry_path)?;
+    }
+    validate_optional_json_arg(policy, workspace)?;
+    validate_optional_json_arg(contract, workspace)?;
+    refresh_workspace_snapshot(workspace, engine)?;
+
     let result = if entry.is_none() && policy.is_none() && contract.is_none() {
         engine.compile_summary(target, per_actor_isolation)?
     } else {
@@ -715,11 +858,13 @@ fn tool_compile_summary(
     to_json(result)
 }
 
-fn tool_verify_synthetic_preview(
+/// Refreshes workspace disk state coherently and builds a confined
+/// [`PreviewRequest`] from the current disk sources and policy.
+pub fn build_preview_request(
     args: &Map<String, Value>,
     workspace: &ConfinedWorkspace,
     engine: &mut IdeEngine,
-) -> Result<Value, IdeError> {
+) -> Result<PreviewRequest, IdeError> {
     let entry_raw = required_str(args, "entry")?;
     let policy_raw = required_str(args, "policy")?;
     let include_dom_summary = optional_bool(args, "include_dom_summary")?.unwrap_or(false);
@@ -734,14 +879,6 @@ fn tool_verify_synthetic_preview(
     }
 
     let policy_norm = workspace.reject_symlink_if_present(policy_raw)?;
-    let policy_json = workspace.read_confined_file(&policy_norm, MAX_OVERLAY_BYTES)?;
-
-    // Gather confined workspace source files, ensuring entry is freshly validated.
-    let mut sources = engine.snapshot().effective_source_files();
-    if !sources.contains_key(&entry) {
-        let entry_src = workspace.read_confined_file(&entry, crate::limits::source_file_bytes())?;
-        sources.insert(entry.clone(), entry_src);
-    }
 
     let fixture_responses = match args.get("fixture_responses") {
         None | Some(Value::Null) => None,
@@ -777,7 +914,25 @@ fn tool_verify_synthetic_preview(
         })?,
     };
 
-    let req = PreviewRequest {
+    // Refresh workspace snapshot so sources and policy come from one coherent disk view.
+    refresh_workspace_snapshot(workspace, engine)?;
+
+    let mut sources = engine.snapshot().effective_source_files();
+    if !sources.contains_key(&entry) {
+        let entry_src = workspace.read_confined_file(&entry, crate::limits::source_file_bytes())?;
+        sources.insert(entry.clone(), entry_src);
+    }
+
+    let policy_json = if engine.snapshot().policy_path() == Some(policy_norm.as_str()) {
+        match engine.snapshot().effective_policy() {
+            Some(p) => p.to_owned(),
+            None => workspace.read_confined_file(&policy_norm, MAX_OVERLAY_BYTES)?,
+        }
+    } else {
+        workspace.read_confined_file(&policy_norm, MAX_OVERLAY_BYTES)?
+    };
+
+    Ok(PreviewRequest {
         entry,
         policy: policy_norm,
         sources,
@@ -787,11 +942,69 @@ fn tool_verify_synthetic_preview(
         interactions,
         include_dom_summary,
         target,
-    };
+    })
+}
 
+fn tool_verify_synthetic_preview(
+    args: &Map<String, Value>,
+    workspace: &ConfinedWorkspace,
+    engine: &mut IdeEngine,
+) -> Result<Value, IdeError> {
+    let req = build_preview_request(args, workspace, engine)?;
     let report = run_synthetic_preview(&req)
         .map_err(|e| IdeError::new("BROWSER_PREVIEW_ERROR", e.to_string()))?;
     to_json(report)
+}
+
+fn build_pending_writes(
+    updated_files: &BTreeMap<String, String>,
+    originals: &BTreeMap<String, String>,
+) -> Result<Vec<PendingWrite>, IdeError> {
+    let mut pending = Vec::with_capacity(updated_files.len());
+    for (path, new_text) in updated_files {
+        let expected = originals.get(path).ok_or_else(|| {
+            IdeError::new(
+                "FILE_NOT_FOUND",
+                format!("original snapshot content missing for `{path}`"),
+            )
+        })?;
+        pending.push(PendingWrite {
+            rel_path: path.clone(),
+            expected_original: expected.clone(),
+            new_content: new_text.clone(),
+        });
+    }
+    Ok(pending)
+}
+
+fn persist_batch_and_reconcile(
+    workspace: &ConfinedWorkspace,
+    engine: &mut IdeEngine,
+    pending: &[PendingWrite],
+    fault_hook: Option<&WriteFaultHook>,
+) -> Result<(), ToolError> {
+    let write_res = workspace.write_batch_transactional_with_hook(pending, fault_hook);
+    // Reconcile the engine snapshot with actual disk state after BOTH success and failure.
+    let reconcile_res = refresh_workspace_snapshot(workspace, engine);
+    match write_res {
+        Ok(()) => {
+            reconcile_res.map_err(ToolError::ide)?;
+            Ok(())
+        }
+        Err(batch_err) => Err(ToolError::batch_write(*batch_err)),
+    }
+}
+
+fn validate_optional_json_arg(
+    raw: Option<&str>,
+    workspace: &ConfinedWorkspace,
+) -> Result<(), IdeError> {
+    if let Some(val) = raw
+        && !val.trim_start().starts_with('{')
+    {
+        let _ = workspace.reject_symlink_if_present(val)?;
+    }
+    Ok(())
 }
 
 fn build_transient_snapshot(
@@ -898,27 +1111,6 @@ fn snapshot_originals(snapshot: &WorkspaceSnapshot) -> BTreeMap<String, String> 
         map.entry(c.to_owned()).or_insert_with(|| j.to_owned());
     }
     map
-}
-
-fn apply_persisted_updates(
-    snapshot: &mut WorkspaceSnapshot,
-    updates: &BTreeMap<String, String>,
-) -> Result<(), IdeError> {
-    for (path, content) in updates {
-        if snapshot.policy_path() == Some(path.as_str()) {
-            snapshot.set_policy(Some(path), content.clone())?;
-            snapshot.clear_policy_overlay();
-            let _ = snapshot.clear_overlay(path);
-        } else if snapshot.flow_contract_path() == Some(path.as_str()) {
-            snapshot.set_flow_contract(Some(path), content.clone())?;
-            snapshot.clear_flow_contract_overlay();
-            let _ = snapshot.clear_overlay(path);
-        } else {
-            snapshot.set_file(path, content.clone())?;
-            let _ = snapshot.clear_overlay(path);
-        }
-    }
-    Ok(())
 }
 
 fn required_str<'a>(args: &'a Map<String, Value>, key: &str) -> Result<&'a str, IdeError> {

@@ -21,6 +21,7 @@
         "src/language/resolver.rs",
         "src/language/modules/mod.rs",
         "src/flow_contract/analysis.rs",
+        "src/providers/neutral/fetch_profile.rs",
         "src/ide/mod.rs",
         "src/ide/types.rs",
         "src/ide/snapshot.rs",

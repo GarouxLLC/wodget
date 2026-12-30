@@ -2,7 +2,7 @@
 //! disk discovery, and unsaved LSP document overlay management.
 
 use crate::{
-    ide::{IdeEngine, MAX_WORKSPACE_FILES, WorkspaceSnapshot, normalize_workspace_path},
+    ide::{IdeEngine, IdeError, MAX_WORKSPACE_FILES, WorkspaceSnapshot, normalize_workspace_path},
     language::source::{SourceFile, Utf16Position, is_source_path},
 };
 use serde::Deserialize;
@@ -67,6 +67,7 @@ pub struct LspWorkspace {
     root_posix: String,
     engine: IdeEngine,
     open_documents: BTreeSet<String>,
+    desynced_documents: BTreeSet<String>,
     published_diagnostic_files: BTreeSet<String>,
 }
 
@@ -108,6 +109,7 @@ impl LspWorkspace {
             root_posix,
             engine: IdeEngine::new(snapshot),
             open_documents: BTreeSet::new(),
+            desynced_documents: BTreeSet::new(),
             published_diagnostic_files: BTreeSet::new(),
         })
     }
@@ -141,6 +143,17 @@ impl LspWorkspace {
     /// Updates the set of relative file paths with active published diagnostics.
     pub fn set_published_diagnostic_files(&mut self, files: BTreeSet<String>) {
         self.published_diagnostic_files = files;
+    }
+
+    /// Returns `true` if `rel_path` is currently desynchronized after a rejected
+    /// `didOpen` or `didChange` and requires a full-text sync, save, reopen, or close.
+    pub fn is_desynced(&self, rel_path: &str) -> bool {
+        self.desynced_documents.contains(rel_path)
+    }
+
+    /// Set of relative file paths currently marked desynchronized.
+    pub fn desynced_documents(&self) -> &BTreeSet<String> {
+        &self.desynced_documents
     }
 
     /// Validates and maps an incoming `file://` URI to a normalized workspace-relative
@@ -194,112 +207,199 @@ impl LspWorkspace {
         Ok(posix_path_to_file_uri(&full_posix))
     }
 
-    /// Handles `textDocument/didOpen`, installing the editor buffer as an overlay.
+    /// Handles `textDocument/didOpen`, transactionally installing the editor buffer as a
+    /// single-counted overlay. If rejected (e.g. overlay budget exceeded), leaves the snapshot
+    /// unchanged and marks the document desynchronized.
     pub fn did_open(&mut self, uri: &str, text: String) -> Result<String, WorkspaceError> {
         let rel = self.uri_to_relative_path(uri)?;
-        self.apply_overlay_for_path(&rel, text)?;
-        self.open_documents.insert(rel.clone());
-        Ok(rel)
+        let (is_policy, is_flow_contract) = self.classify_json_roles(&rel);
+        match self.engine.snapshot_mut().set_document_overlay(
+            &rel,
+            text,
+            is_policy,
+            is_flow_contract,
+        ) {
+            Ok(normalized) => {
+                self.open_documents.insert(normalized.clone());
+                self.desynced_documents.remove(&normalized);
+                Ok(normalized)
+            }
+            Err(err) => {
+                self.desynced_documents.insert(rel);
+                Err(ide_error_to_workspace_error(err))
+            }
+        }
     }
 
     /// Handles `textDocument/didChange`, supporting both full and incremental UTF-16 ranged edits.
+    ///
+    /// All-or-nothing: if range validation or single-counted overlay budgeting fails, leaves the
+    /// snapshot completely unchanged and marks the document desynchronized. While desynchronized,
+    /// incremental ranged edits against the stale base are refused until a full-text `didChange`,
+    /// `didOpen`, `didSave`, or `didClose` succeeds.
     pub fn did_change(
         &mut self,
         uri: &str,
         changes: &[TextDocumentContentChangeEvent],
     ) -> Result<String, WorkspaceError> {
         let rel = self.uri_to_relative_path(uri)?;
+        if self.desynced_documents.contains(&rel) {
+            let starts_with_full_sync = changes.first().is_some_and(|c| c.range.is_none());
+            if !starts_with_full_sync {
+                return Err(WorkspaceError::new(
+                    "DOCUMENT_DESYNCED",
+                    format!(
+                        "document `{rel}` is desynchronized after a previously rejected edit; incremental edits are refused until a full-text sync, save, reopen, or close succeeds"
+                    ),
+                ));
+            }
+        }
+
         let current = self
             .engine
             .snapshot()
             .effective_file(&rel)
             .unwrap_or_default()
             .to_owned();
-        let updated = apply_content_changes(&rel, &current, changes)?;
-        self.apply_overlay_for_path(&rel, updated)?;
-        self.open_documents.insert(rel.clone());
-        Ok(rel)
+        let updated = match apply_content_changes(&rel, &current, changes) {
+            Ok(text) => text,
+            Err(err) => {
+                self.desynced_documents.insert(rel);
+                return Err(err);
+            }
+        };
+
+        let (is_policy, is_flow_contract) = self.classify_json_roles(&rel);
+        match self.engine.snapshot_mut().set_document_overlay(
+            &rel,
+            updated,
+            is_policy,
+            is_flow_contract,
+        ) {
+            Ok(normalized) => {
+                self.open_documents.insert(normalized.clone());
+                self.desynced_documents.remove(&normalized);
+                Ok(normalized)
+            }
+            Err(err) => {
+                self.desynced_documents.insert(rel);
+                Err(ide_error_to_workspace_error(err))
+            }
+        }
     }
 
-    /// Handles `textDocument/didSave`, updating persisted file state from payload or confined disk read.
+    /// Handles `textDocument/didSave`, transactionally updating persisted file state from payload
+    /// or confined disk read and keeping any open document overlay synchronized and single-counted.
     pub fn did_save(&mut self, uri: &str, text: Option<String>) -> Result<String, WorkspaceError> {
         let rel = self.uri_to_relative_path(uri)?;
         let saved_text = match text {
             Some(content) => Some(content),
-            None => read_confined_file_if_exists(&self.root, &rel)?,
+            None => match read_confined_file_if_exists(&self.root, &rel) {
+                Ok(content) => content,
+                Err(err) => {
+                    if self.open_documents.contains(&rel) {
+                        self.desynced_documents.insert(rel);
+                    }
+                    return Err(err);
+                }
+            },
         };
-        if let Some(content) = saved_text {
-            self.apply_persisted_file(&rel, content.clone())?;
-            if self.open_documents.contains(&rel) {
-                self.apply_overlay_for_path(&rel, content)?;
+        let Some(content) = saved_text else {
+            return Ok(rel);
+        };
+
+        let (is_policy, is_flow_contract) = self.classify_json_roles(&rel);
+        let keep_overlay =
+            self.open_documents.contains(&rel) || self.desynced_documents.contains(&rel);
+
+        let mut preview = self.engine.snapshot().clone();
+        if let Err(err) = apply_persisted_file_on_snapshot(
+            &mut preview,
+            &rel,
+            content.clone(),
+            is_policy,
+            is_flow_contract,
+        ) {
+            if keep_overlay {
+                self.desynced_documents.insert(rel);
             }
+            return Err(err);
         }
+        if keep_overlay
+            && let Err(err) = preview
+                .set_document_overlay(&rel, content, is_policy, is_flow_contract)
+                .map_err(ide_error_to_workspace_error)
+        {
+            self.desynced_documents.insert(rel);
+            return Err(err);
+        }
+        *self.engine.snapshot_mut() = preview;
+        if keep_overlay {
+            self.open_documents.insert(rel.clone());
+        }
+        self.desynced_documents.remove(&rel);
         Ok(rel)
     }
 
-    /// Handles `textDocument/didClose`, clearing the unsaved overlay and restoring disk contents if present.
+    /// Handles `textDocument/didClose`, transactionally clearing the unsaved overlay and
+    /// reconciling persisted workspace state (including policy and flow-contract JSON) against
+    /// confined disk contents so unsaved or externally deleted JSON never lingers in the snapshot.
     pub fn did_close(&mut self, uri: &str) -> Result<String, WorkspaceError> {
         let rel = self.uri_to_relative_path(uri)?;
+        let disk_content = read_confined_file_if_exists(&self.root, &rel)?;
+        let (is_policy, is_flow_contract) = self.classify_json_roles(&rel);
+        self.engine
+            .snapshot_mut()
+            .clear_document_overlay(&rel, disk_content, is_policy, is_flow_contract)
+            .map_err(ide_error_to_workspace_error)?;
         self.open_documents.remove(&rel);
-        let _ = self.engine.snapshot_mut().clear_overlay(&rel);
-        if self.engine.snapshot().policy_path() == Some(rel.as_str()) {
-            self.engine.snapshot_mut().clear_policy_overlay();
-        }
-        if self.engine.snapshot().flow_contract_path() == Some(rel.as_str()) {
-            self.engine.snapshot_mut().clear_flow_contract_overlay();
-        }
-
-        if let Some(disk_text) = read_confined_file_if_exists(&self.root, &rel)? {
-            self.apply_persisted_file(&rel, disk_text)?;
-        } else {
-            let _ = self.engine.snapshot_mut().remove_file(&rel);
-        }
+        self.desynced_documents.remove(&rel);
         Ok(rel)
     }
 
-    fn apply_overlay_for_path(&mut self, rel: &str, content: String) -> Result<(), WorkspaceError> {
-        let snapshot = self.engine.snapshot_mut();
-        snapshot
-            .set_overlay(rel, content.clone())
-            .map_err(|err| WorkspaceError::new("OVERLAY_FAILED", err.message))?;
-        if snapshot.policy_path() == Some(rel)
-            || (snapshot.policy_path().is_none() && rel == "policy.json")
-        {
-            snapshot
-                .set_policy_overlay(content.clone())
-                .map_err(|err| WorkspaceError::new("OVERLAY_FAILED", err.message))?;
-        }
-        if snapshot.flow_contract_path() == Some(rel)
-            || (snapshot.flow_contract_path().is_none() && is_flow_contract_filename(rel))
-        {
-            snapshot
-                .set_flow_contract_overlay(content)
-                .map_err(|err| WorkspaceError::new("OVERLAY_FAILED", err.message))?;
-        }
-        Ok(())
+    fn classify_json_roles(&self, rel: &str) -> (bool, bool) {
+        let snapshot = self.engine.snapshot();
+        let is_policy = snapshot.policy_path() == Some(rel)
+            || (snapshot.policy_path().is_none() && is_policy_filename(rel));
+        let is_flow_contract = snapshot.flow_contract_path() == Some(rel)
+            || (snapshot.flow_contract_path().is_none() && is_flow_contract_filename(rel));
+        (is_policy, is_flow_contract)
     }
+}
 
-    fn apply_persisted_file(&mut self, rel: &str, content: String) -> Result<(), WorkspaceError> {
-        let snapshot = self.engine.snapshot_mut();
-        if snapshot.policy_path() == Some(rel)
-            || (snapshot.policy_path().is_none() && is_policy_filename(rel))
-        {
-            snapshot
-                .set_policy(Some(rel), content)
-                .map_err(|err| WorkspaceError::new("FILE_UPDATE_FAILED", err.message))?;
-        } else if snapshot.flow_contract_path() == Some(rel)
-            || (snapshot.flow_contract_path().is_none() && is_flow_contract_filename(rel))
-        {
-            snapshot
-                .set_flow_contract(Some(rel), content)
-                .map_err(|err| WorkspaceError::new("FILE_UPDATE_FAILED", err.message))?;
-        } else {
-            snapshot
-                .set_file(rel, content)
-                .map_err(|err| WorkspaceError::new("FILE_UPDATE_FAILED", err.message))?;
-        }
-        Ok(())
+fn ide_error_to_workspace_error(err: IdeError) -> WorkspaceError {
+    let code: &'static str = match err.code.as_str() {
+        "OVERLAY_BUDGET_EXCEEDED" => "OVERLAY_BUDGET_EXCEEDED",
+        "WORKSPACE_FILE_LIMIT" => "WORKSPACE_FILE_LIMIT",
+        "INVALID_PATH" => "URI_INVALID_PATH",
+        _ => "OVERLAY_FAILED",
+    };
+    WorkspaceError::new(code, err.message)
+}
+
+fn apply_persisted_file_on_snapshot(
+    snapshot: &mut WorkspaceSnapshot,
+    rel: &str,
+    content: String,
+    is_policy: bool,
+    is_flow_contract: bool,
+) -> Result<(), WorkspaceError> {
+    if is_policy {
+        snapshot
+            .set_policy(Some(rel), content.clone())
+            .map_err(ide_error_to_workspace_error)?;
     }
+    if is_flow_contract {
+        snapshot
+            .set_flow_contract(Some(rel), content.clone())
+            .map_err(ide_error_to_workspace_error)?;
+    }
+    if !is_policy && !is_flow_contract {
+        snapshot
+            .set_file(rel, content)
+            .map_err(ide_error_to_workspace_error)?;
+    }
+    Ok(())
 }
 
 /// Converts a 0-based UTF-16 LSP position into a UTF-8 byte offset within `sf`,
@@ -338,8 +438,26 @@ pub fn apply_content_changes(
             }
             Some(range) => {
                 let sf = SourceFile::new(rel_path.to_owned(), &text);
-                let start = utf16_position_to_byte_offset(&sf, range.start);
-                let end = utf16_position_to_byte_offset(&sf, range.end);
+                let start = sf.offset_from_utf16_position(Utf16Position {
+                    line: range.start.line,
+                    character: range.start.character,
+                });
+                let end = sf.offset_from_utf16_position(Utf16Position {
+                    line: range.end.line,
+                    character: range.end.character,
+                });
+                let (Some(start), Some(end)) = (start, end) else {
+                    return Err(WorkspaceError::new(
+                        "INVALID_CHANGE_RANGE",
+                        format!(
+                            "invalid UTF-16 incremental edit range ({}:{}..{}:{}) in `{rel_path}`",
+                            range.start.line,
+                            range.start.character,
+                            range.end.line,
+                            range.end.character
+                        ),
+                    ));
+                };
                 if start > end
                     || end > text.len()
                     || !text.is_char_boundary(start)

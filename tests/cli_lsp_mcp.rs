@@ -313,6 +313,346 @@ fn cli_lsp_subcommand_handles_stdio_session() {
 }
 
 #[test]
+fn cli_mcp_wire_diagnostic_id_refresh_and_missing_policy() {
+    let dir = TempDir::new("mcp-wire");
+    let app_path = dir.path().join("app.wodget");
+    let app_two_caps = r#"app "Wire" {
+  layout workspace;
+  data board {
+    a: text = "";
+    b: text = "";
+  }
+  capability write_a writes board.a;
+  capability write_b writes board.b;
+  actor first {
+    action go() {
+      invoke write_a("x");
+    }
+    view { <section><button on:click={go()}>A</button></section> }
+  }
+  actor second {
+    action go() {
+      invoke write_b("y");
+    }
+    view { <section><button on:click={go()}>B</button></section> }
+  }
+}
+"#;
+    let policy_valid = r#"{
+  "schema_version": 3,
+  "data": { "board": { "fields": { "a": "text", "b": "text" } } },
+  "capabilities": {
+    "write_a": { "store": "board", "field": "a" },
+    "write_b": { "store": "board", "field": "b" }
+  },
+  "actors": {
+    "first": { "reads": [], "uses": ["write_a"] },
+    "second": { "reads": [], "uses": ["write_b"] }
+  }
+}"#;
+    fs::write(&app_path, app_two_caps).expect("write app");
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_wodget"))
+        .arg("mcp")
+        .arg("--workspace")
+        .arg(dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn wodget mcp");
+
+    let mut stdin = child.stdin.take().expect("mcp stdin");
+    let stdout = child.stdout.take().expect("mcp stdout");
+    let mut reader = BufReader::new(stdout);
+
+    let send_recv = |stdin: &mut std::process::ChildStdin,
+                     reader: &mut BufReader<std::process::ChildStdout>,
+                     req: &Value|
+     -> Value {
+        writeln!(stdin, "{}", serde_json::to_string(req).unwrap()).expect("write mcp req");
+        stdin.flush().expect("flush mcp req");
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("read mcp resp");
+        serde_json::from_str(line.trim()).expect("parse mcp resp")
+    };
+
+    let init = send_recv(
+        &mut stdin,
+        &mut reader,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": { "name": "cli-test", "version": "1" } }
+        }),
+    );
+    assert_eq!(init["result"]["serverInfo"]["name"], "wodget-mcp");
+
+    // 1. Without policy.json: valid must be false, semantic_checks_run false, POLICY_MISSING reported.
+    let diag1_resp = send_recv(
+        &mut stdin,
+        &mut reader,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "diagnose", "arguments": {} }
+        }),
+    );
+    let diag1: Value =
+        serde_json::from_str(diag1_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(diag1["valid"], false);
+    assert_eq!(diag1["semantic_checks_run"], false);
+    assert!(
+        diag1["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "POLICY_MISSING")
+    );
+
+    // 2. Write policy.json externally + perform a same-length edit on app.wodget in the same running session.
+    fs::write(dir.path().join("policy.json"), policy_valid).expect("write policy");
+    let edited_same_len = app_two_caps.replace("\"x\"", "\"z\"");
+    assert_eq!(edited_same_len.len(), app_two_caps.len());
+    fs::write(&app_path, &edited_same_len).expect("write same-len edit");
+
+    let diag2_resp = send_recv(
+        &mut stdin,
+        &mut reader,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "diagnose", "arguments": {} }
+        }),
+    );
+    let diag2: Value =
+        serde_json::from_str(diag2_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(diag2["semantic_checks_run"], true);
+    let cap_diags: Vec<&Value> = diag2["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| !d["quick_fixes"].as_array().unwrap().is_empty())
+        .collect();
+    assert_eq!(
+        cap_diags.len(),
+        2,
+        "expected 2 missing-uses diagnostics: {diag2}"
+    );
+    let second_id = cap_diags[1]["diagnostic_id"]
+        .as_str()
+        .expect("diagnostic_id")
+        .to_owned();
+    assert!(second_id.starts_with("diag_"));
+    let second_code = cap_diags[1]["code"].as_str().unwrap().to_owned();
+
+    // 3. Omitting diagnostic_id with 2 matching diagnostics must fail as ambiguous.
+    let ambig = send_recv(
+        &mut stdin,
+        &mut reader,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "apply_quick_fix",
+                "arguments": {
+                    "file": "app.wodget",
+                    "diagnostic_code": second_code,
+                    "fix_index": 0,
+                    "dry_run": true
+                }
+            }
+        }),
+    );
+    assert_eq!(ambig["result"]["isError"], true);
+    assert!(
+        ambig["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("AMBIGUOUS_DIAGNOSTIC")
+    );
+
+    // 4. Targeting the second diagnostic by diagnostic_id persists ONLY the second fix on disk.
+    let applied = send_recv(
+        &mut stdin,
+        &mut reader,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "apply_quick_fix",
+                "arguments": {
+                    "diagnostic_id": second_id,
+                    "fix_index": 0,
+                    "dry_run": false
+                }
+            }
+        }),
+    );
+    assert_ne!(
+        applied["result"]["isError"], true,
+        "apply failed: {applied}"
+    );
+    let disk_after = fs::read_to_string(&app_path).expect("read updated app");
+    assert!(disk_after.contains("uses write_b;"));
+    assert!(!disk_after.contains("uses write_a;"));
+    assert!(
+        disk_after.contains("\"z\""),
+        "same-length external edit must be preserved"
+    );
+
+    drop(stdin);
+    let status = child.wait().expect("wait wodget mcp");
+    assert!(status.success(), "wodget mcp exited with {:?}", status);
+}
+
+#[test]
+fn cli_lsp_wire_missing_policy_and_desync_recovery() {
+    let dir = TempDir::new("lsp-wire");
+    let app_path = dir.path().join("app.wodget");
+    fs::write(&app_path, SAMPLE_APP).expect("write app");
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_wodget"))
+        .arg("lsp")
+        .arg("--workspace")
+        .arg(dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn wodget lsp");
+
+    let canonical_root = fs::canonicalize(dir.path()).expect("canonical root");
+    let canonical_app = fs::canonicalize(&app_path).expect("canonical app");
+    let root_uri = path_to_file_uri(&canonical_root);
+    let app_uri = path_to_file_uri(&canonical_app);
+
+    let mut stdin = child.stdin.take().expect("lsp stdin");
+    let stdout = child.stdout.take().expect("lsp stdout");
+    let mut reader = BufReader::new(stdout);
+
+    stdin
+        .write_all(
+            lsp_frame(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "rootUri": root_uri, "capabilities": {} }
+            }))
+            .as_bytes(),
+        )
+        .expect("write init");
+    stdin.flush().expect("flush init");
+    let _ = read_lsp_frame(&mut reader);
+
+    stdin
+        .write_all(
+            lsp_frame(&json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }))
+                .as_bytes(),
+        )
+        .expect("write initialized");
+    // Open app without policy -> expects POLICY_MISSING.
+    stdin
+        .write_all(
+            lsp_frame(&json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {
+                    "textDocument": {
+                        "uri": app_uri,
+                        "languageId": "wodget",
+                        "version": 1,
+                        "text": SAMPLE_APP
+                    }
+                }
+            }))
+            .as_bytes(),
+        )
+        .expect("write didOpen");
+    // Invalid out-of-bounds ranged edit -> triggers window/showMessage & desync state.
+    stdin
+        .write_all(
+            lsp_frame(&json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didChange",
+                "params": {
+                    "textDocument": { "uri": app_uri, "version": 2 },
+                    "contentChanges": [{
+                        "range": { "start": { "line": 999, "character": 0 }, "end": { "line": 999, "character": 1 } },
+                        "text": "x"
+                    }]
+                }
+            }))
+            .as_bytes(),
+        )
+        .expect("write invalid ranged didChange");
+    // Full-text recovery restores sync cleanly.
+    stdin
+        .write_all(
+            lsp_frame(&json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didChange",
+                "params": {
+                    "textDocument": { "uri": app_uri, "version": 3 },
+                    "contentChanges": [{ "text": SAMPLE_APP }]
+                }
+            }))
+            .as_bytes(),
+        )
+        .expect("write full-text recovery");
+    stdin
+        .write_all(
+            lsp_frame(&json!({ "jsonrpc": "2.0", "id": 2, "method": "shutdown", "params": null }))
+                .as_bytes(),
+        )
+        .expect("write shutdown");
+    stdin
+        .write_all(
+            lsp_frame(&json!({ "jsonrpc": "2.0", "method": "exit", "params": null })).as_bytes(),
+        )
+        .expect("write exit");
+    stdin.flush().expect("flush lsp");
+    drop(stdin);
+
+    let mut saw_policy_missing = false;
+    let mut saw_show_message = false;
+    let mut saw_shutdown = false;
+    while !saw_shutdown {
+        let msg = read_lsp_frame(&mut reader);
+        match msg.get("method").and_then(Value::as_str) {
+            Some("textDocument/publishDiagnostics") => {
+                if msg["params"]["diagnostics"]
+                    .as_array()
+                    .is_some_and(|ds| ds.iter().any(|d| d["code"] == "POLICY_MISSING"))
+                {
+                    saw_policy_missing = true;
+                }
+            }
+            Some("window/showMessage") => {
+                saw_show_message = true;
+            }
+            _ => {}
+        }
+        if msg.get("id") == Some(&json!(2)) {
+            saw_shutdown = true;
+        }
+    }
+    assert!(saw_policy_missing, "expected POLICY_MISSING without policy");
+    assert!(
+        saw_show_message,
+        "expected visible window/showMessage on rejected didChange"
+    );
+
+    let status = child.wait().expect("wait wodget lsp");
+    assert!(status.success(), "wodget lsp exited with {:?}", status);
+}
+
+#[test]
 fn formatter_is_idempotent_across_all_valid_examples() {
     let examples_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
     let mut files = Vec::new();

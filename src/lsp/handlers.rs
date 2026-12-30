@@ -221,30 +221,98 @@ struct WorkspaceSymbolParams {
     query: String,
 }
 
-/// Handles `textDocument/didOpen`, returning follow-up diagnostic notifications.
+/// LSP `MessageType` values for `window/showMessage` and `window/logMessage`.
+pub const MESSAGE_TYPE_ERROR: u32 = 1;
+pub const MESSAGE_TYPE_WARNING: u32 = 2;
+
+/// Constructs a `window/showMessage` notification.
+pub fn show_message_notification(message_type: u32, message: impl Into<String>) -> Value {
+    notification(
+        "window/showMessage",
+        json!({
+            "type": message_type,
+            "message": message.into(),
+        }),
+    )
+}
+
+/// Constructs a `window/logMessage` notification.
+pub fn log_message_notification(message_type: u32, message: impl Into<String>) -> Value {
+    notification(
+        "window/logMessage",
+        json!({
+            "type": message_type,
+            "message": message.into(),
+        }),
+    )
+}
+
+fn sync_rejection_notifications(
+    action: &str,
+    err: crate::lsp::workspace::WorkspaceError,
+) -> Result<Vec<Value>, RpcError> {
+    if matches!(
+        err.code,
+        "OVERLAY_BUDGET_EXCEEDED"
+            | "WORKSPACE_FILE_LIMIT"
+            | "INVALID_CHANGE_RANGE"
+            | "DOCUMENT_DESYNCED"
+            | "OVERLAY_FAILED"
+            | "FILE_TOO_LARGE"
+            | "FILE_UPDATE_FAILED"
+            | "IO_ERROR"
+    ) {
+        let msg_type = if err.code == "DOCUMENT_DESYNCED" {
+            MESSAGE_TYPE_WARNING
+        } else {
+            MESSAGE_TYPE_ERROR
+        };
+        let message = if err.code == "DOCUMENT_DESYNCED" {
+            format!(
+                "wodget-lsp {action} refused ({}): {}",
+                err.code, err.message
+            )
+        } else {
+            format!(
+                "wodget-lsp {action} rejected ({}): {}; document is desynchronized until a full-text sync, save, reopen, or close succeeds",
+                err.code, err.message
+            )
+        };
+        Ok(vec![
+            show_message_notification(msg_type, message.clone()),
+            log_message_notification(msg_type, message),
+        ])
+    } else {
+        Err(RpcError::invalid_params(err.to_string()))
+    }
+}
+
+/// Handles `textDocument/didOpen`, returning follow-up diagnostic notifications
+/// (or visible `window/showMessage` + `window/logMessage` notifications on sync rejection).
 pub fn handle_did_open(
     workspace: &mut LspWorkspace,
     params: Value,
 ) -> Result<Vec<Value>, RpcError> {
     let parsed: DidOpenParams = serde_json::from_value(params)
         .map_err(|err| RpcError::invalid_params(format!("invalid didOpen params: {err}")))?;
-    let rel = workspace
-        .did_open(&parsed.text_document.uri, parsed.text_document.text)
-        .map_err(|err| RpcError::invalid_params(err.to_string()))?;
-    Ok(compute_publish_diagnostics(workspace, Some(&rel)))
+    match workspace.did_open(&parsed.text_document.uri, parsed.text_document.text) {
+        Ok(rel) => Ok(compute_publish_diagnostics(workspace, Some(&rel))),
+        Err(err) => sync_rejection_notifications("didOpen", err),
+    }
 }
 
-/// Handles `textDocument/didChange`, returning follow-up diagnostic notifications.
+/// Handles `textDocument/didChange`, returning follow-up diagnostic notifications
+/// (or visible `window/showMessage` + `window/logMessage` notifications on sync rejection).
 pub fn handle_did_change(
     workspace: &mut LspWorkspace,
     params: Value,
 ) -> Result<Vec<Value>, RpcError> {
     let parsed: DidChangeParams = serde_json::from_value(params)
         .map_err(|err| RpcError::invalid_params(format!("invalid didChange params: {err}")))?;
-    let rel = workspace
-        .did_change(&parsed.text_document.uri, &parsed.content_changes)
-        .map_err(|err| RpcError::invalid_params(err.to_string()))?;
-    Ok(compute_publish_diagnostics(workspace, Some(&rel)))
+    match workspace.did_change(&parsed.text_document.uri, &parsed.content_changes) {
+        Ok(rel) => Ok(compute_publish_diagnostics(workspace, Some(&rel))),
+        Err(err) => sync_rejection_notifications("didChange", err),
+    }
 }
 
 /// Handles `textDocument/didSave`, returning follow-up diagnostic notifications.
@@ -254,10 +322,10 @@ pub fn handle_did_save(
 ) -> Result<Vec<Value>, RpcError> {
     let parsed: DidSaveParams = serde_json::from_value(params)
         .map_err(|err| RpcError::invalid_params(format!("invalid didSave params: {err}")))?;
-    let rel = workspace
-        .did_save(&parsed.text_document.uri, parsed.text)
-        .map_err(|err| RpcError::invalid_params(err.to_string()))?;
-    Ok(compute_publish_diagnostics(workspace, Some(&rel)))
+    match workspace.did_save(&parsed.text_document.uri, parsed.text) {
+        Ok(rel) => Ok(compute_publish_diagnostics(workspace, Some(&rel))),
+        Err(err) => sync_rejection_notifications("didSave", err),
+    }
 }
 
 /// Handles `textDocument/didClose`, returning follow-up diagnostic notifications.
@@ -267,10 +335,10 @@ pub fn handle_did_close(
 ) -> Result<Vec<Value>, RpcError> {
     let parsed: DidCloseParams = serde_json::from_value(params)
         .map_err(|err| RpcError::invalid_params(format!("invalid didClose params: {err}")))?;
-    let rel = workspace
-        .did_close(&parsed.text_document.uri)
-        .map_err(|err| RpcError::invalid_params(err.to_string()))?;
-    Ok(compute_publish_diagnostics(workspace, Some(&rel)))
+    match workspace.did_close(&parsed.text_document.uri) {
+        Ok(rel) => Ok(compute_publish_diagnostics(workspace, Some(&rel))),
+        Err(err) => sync_rejection_notifications("didClose", err),
+    }
 }
 
 /// Handles `textDocument/hover`.
@@ -518,7 +586,7 @@ pub fn handle_code_action(workspace: &mut LspWorkspace, params: Value) -> Result
 
     let diag_result = workspace.engine_mut().diagnose(true);
     let mut actions = Vec::new();
-    let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut seen: BTreeSet<CodeActionKey> = BTreeSet::new();
 
     for diag in &diag_result.diagnostics {
         if diag.file != rel || !span_overlaps_lsp_range(diag.span, parsed.range) {
@@ -529,7 +597,12 @@ pub fn handle_code_action(workspace: &mut LspWorkspace, params: Value) -> Result
             if !code_action_kind_allowed(&fix.kind, parsed.context.only.as_deref()) {
                 continue;
             }
-            if !seen.insert((fix.title.clone(), fix.kind.clone())) {
+            let key = (
+                fix.title.clone(),
+                fix.kind.clone(),
+                canonical_edits_key(&fix.edits),
+            );
+            if !seen.insert(key) {
                 continue;
             }
             if let Ok(edit) = workspace_edit_to_lsp(workspace, &fix.edits) {
@@ -544,6 +617,30 @@ pub fn handle_code_action(workspace: &mut LspWorkspace, params: Value) -> Result
     }
 
     Ok(Value::Array(actions))
+}
+
+type CanonicalTextEdit = (String, usize, usize, usize, usize, usize, usize, String);
+type CodeActionKey = (String, String, Vec<CanonicalTextEdit>);
+
+fn canonical_edits_key(edit: &crate::ide::WorkspaceEdit) -> Vec<CanonicalTextEdit> {
+    let mut edits: Vec<CanonicalTextEdit> = edit
+        .edits
+        .iter()
+        .map(|e| {
+            (
+                e.file.clone(),
+                e.span.start_byte,
+                e.span.end_byte,
+                e.span.utf16_start.line,
+                e.span.utf16_start.character,
+                e.span.utf16_end.line,
+                e.span.utf16_end.character,
+                e.new_text.clone(),
+            )
+        })
+        .collect();
+    edits.sort();
+    edits
 }
 
 /// Handles `textDocument/documentSymbol`.

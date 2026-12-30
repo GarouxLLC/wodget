@@ -16,8 +16,9 @@ use crate::{
     },
     mcp::{
         McpConfig,
-        tools::{call_tool, is_tool_enabled, tool_definitions},
-        workspace::ConfinedWorkspace,
+        browser_preview::PreviewRequest,
+        tools::{build_preview_request, call_tool_with_hook, is_tool_enabled, tool_definitions},
+        workspace::{ConfinedWorkspace, WriteFaultHook},
     },
 };
 use serde_json::{Map, Value, json};
@@ -90,6 +91,7 @@ pub struct McpServer {
     enable_browser_preview: bool,
     initialized: bool,
     custom_handlers: BTreeMap<String, CustomMethodHandler>,
+    write_fault_hook: Option<WriteFaultHook>,
 }
 
 impl McpServer {
@@ -105,6 +107,7 @@ impl McpServer {
             enable_browser_preview: config.enable_browser_preview,
             initialized: false,
             custom_handlers: BTreeMap::new(),
+            write_fault_hook: None,
         })
     }
 
@@ -121,6 +124,22 @@ impl McpServer {
     /// Returns a mutable reference to the warm [`IdeEngine`].
     pub fn engine_mut(&mut self) -> &mut IdeEngine {
         &mut self.engine
+    }
+
+    /// Refreshes workspace disk inputs coherently and builds a confined
+    /// [`PreviewRequest`] for `verify_synthetic_preview` without launching a browser.
+    pub fn build_preview_request(
+        &mut self,
+        args: &Map<String, Value>,
+    ) -> Result<PreviewRequest, IdeError> {
+        build_preview_request(args, &self.workspace, &mut self.engine)
+    }
+
+    /// Installs or clears a deterministic write fault-injection hook for Rust
+    /// integration tests of transactional multi-file persistence.
+    #[doc(hidden)]
+    pub fn set_write_fault_hook(&mut self, hook: Option<WriteFaultHook>) {
+        self.write_fault_hook = hook;
     }
 
     /// Registers a programmatic method handler for Rust-level integration tests
@@ -368,12 +387,13 @@ impl McpServer {
             }
         };
 
-        match call_tool(
+        match call_tool_with_hook(
             tool_name,
             arguments,
             &self.workspace,
             &mut self.engine,
             self.enable_browser_preview,
+            self.write_fault_hook.as_ref(),
         ) {
             Ok(payload) => {
                 let text = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_owned());
@@ -384,11 +404,14 @@ impl McpServer {
                 }))
             }
             Err(err) => {
+                let mut err_obj = Map::new();
+                err_obj.insert("code".into(), json!(err.code));
+                err_obj.insert("message".into(), json!(err.message));
+                if let Some(details) = err.details {
+                    err_obj.insert("details".into(), details);
+                }
                 let err_payload = json!({
-                    "error": {
-                        "code": err.code,
-                        "message": err.message
-                    }
+                    "error": Value::Object(err_obj)
                 });
                 let text = serde_json::to_string(&err_payload).unwrap_or_default();
                 Ok(json!({

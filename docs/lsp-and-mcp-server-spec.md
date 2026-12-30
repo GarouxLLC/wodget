@@ -105,8 +105,8 @@ Communicates over standard MCP JSON-RPC (`stdio`). All tools use **flat, minimal
 #### A. Diagnostics and Incremental Checking
 | Tool | Mode | Input | Output |
 |---|---|---|---|
-| `diagnose` | Read | `{ entry?, files_overlay?, policy_overlay?, contract_overlay?, include_warnings?: bool }` | `{ valid, error_count, warning_count, diagnostics: [{ code, severity, file, span, message, expected?, actual?, candidates?, related[], quick_fixes[] }] }` |
-| `apply_quick_fix` | Write *(disabled in `--readonly`)* | `{ file, diagnostic_code, fix_index, dry_run?: bool }` | Applies a compiler-generated fix (or returns unified diff when `dry_run: true`) and re-runs `diagnose`. |
+| `diagnose` | Read | `{ entry?, files_overlay?, policy_overlay?, contract_overlay?, include_warnings?: bool }` | `{ valid, error_count, warning_count, semantic_checks_run, checks_skipped[], diagnostics: [{ diagnostic_id, code, severity, file, span, message, expected?, actual?, candidates?, related[], quick_fixes[] }] }` |
+| `apply_quick_fix` | Write *(disabled in `--readonly`)* | `{ diagnostic_id?, file?, diagnostic_code?, fix_index, dry_run?: bool }` | Applies a specific compiler-generated fix by snapshot-bound `diagnostic_id` (or unique legacy `{ file, diagnostic_code }`; rejects stale/ambiguous selectors), or returns unified diff when `dry_run: true`, and re-runs `diagnose`. |
 | `format_source` | Read / Write | `{ files: string[], write?: bool }` | Returns formatted source or unified diff (never mutates disk unless `write: true` and not `--readonly`). |
 
 #### B. Semantic Introspection and Safe Refactoring
@@ -133,7 +133,7 @@ Communicates over standard MCP JSON-RPC (`stdio`). All tools use **flat, minimal
 #### E. Compilation and Confinement Preview (Deterministic)
 | Tool | Mode | Input | Output |
 |---|---|---|---|
-| `compile_summary` | Read | `{ entry?, policy?, contract?, target?: "wasm" \| "web", per_actor_isolation?: bool }` | Deterministic in-memory compile check returning emitted actor list, layout slots, relay edge count, bundle byte breakdown, `WFRM`/DOM-vocab ABI versions, and `fetch_profile` confinement eligibility (`Applicable` / `ApplicableConditional` / `Ineligible` + exact reasons). No disk writes, no network calls. |
+| `compile_summary` | Read | `{ entry?, policy?, contract?, target?: "wasm" \| "web", per_actor_isolation?: bool }` | Deterministic in-memory compile check returning emitted actor list, layout slots, relay edge count, bundle byte breakdown, `WFRM`/DOM-vocab ABI versions, and compiler-derived `fetch_profile` confinement eligibility (`applicable_conditional` / `ineligible` / `incomplete` + exact reasons, including `provider_admission_unavailable` when independent provider admission evidence is absent on `web`). No disk writes, no network calls. |
 
 ### 4.2 Optional Browser Preview Tool (`--enable-browser-preview` only)
 

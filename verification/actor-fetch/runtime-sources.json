@@ -128,7 +128,7 @@
     "src/providers/neutral/contract.rs": "41f43c8b1fd3767bdb4e9692065838f41f548dc478500dec0884b7bc47064a30",
     "src/providers/neutral/doc_markdown.rs": "1259b1e51de77c9c608413e60141d963c688249a4cdb71b9242a02789a44b140",
     "src/providers/neutral/fetch_effects.rs": "11423ddd327ef0d12515f7bb556a34a8f2907c7984a818aa384ab73d2dd85029",
-    "src/providers/neutral/fetch_profile.rs": "66a7f15f32bf163758f399a3c41966d8d470b3e949026b94a6dc3946168a2a53",
+    "src/providers/neutral/fetch_profile.rs": "a59bf4d8338c6712de840853d3794c09719c3f0b80678d6c95f745c1307fe9a0",
     "src/providers/neutral/fetch_profile/sources.rs": "33033e24c2a3767177868932a53cc81b7cb8afa3f346ebc81fd1423cc107d71f",
     "src/providers/neutral/files.rs": "a7a0c89a0967b092748aa19e8ad7476338b88674d00762380ab20a959833750c",
     "src/providers/neutral/javascript.rs": "c1a9a48031b6cce3a39d65beb9a45d307ad6a302caa0c643b77c46ec597a8dc6",

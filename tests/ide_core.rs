@@ -1,10 +1,35 @@
 //! Comprehensive integration tests for `wodget::ide` incremental analysis core.
 
-use std::collections::BTreeMap;
-use wodget::ide::{
-    CompileTarget, CompletionKind, DomVocabContext, FlowEndpointFilter, IdeEngine, ReferenceKind,
-    SemanticTokenType, SymbolQuery, WorkspaceSnapshot, encode_lsp_delta, get_prompt, list_prompts,
-    list_resources, read_resource,
+use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet};
+use wodget::{
+    artifacts::Artifacts,
+    backends::web::profile::Profile,
+    boundary::admission as boundary,
+    check::Policy,
+    flow_contract::{self, Endpoint, Segment},
+    ide::{
+        CompileTarget, CompletionKind, DomVocabContext, FlowEndpointFilter, IdeEngine,
+        QuickFixSelector, ReferenceKind, SemanticTokenType, SymbolQuery, WorkspaceSnapshot,
+        compile::{
+            PROVIDER_ADMISSION_UNAVAILABLE_REASON, summarize_ses_classification,
+            summarize_web_fetch_profile_from_checked,
+        },
+        encode_lsp_delta,
+        flow::{flow_prep_counts, reset_flow_prep_counts},
+        get_prompt, list_prompts, list_resources, read_resource,
+    },
+    language::parser,
+    providers::neutral::{
+        abi::{Delivery, InstanceScope, Trust},
+        admission::{self, Inputs, Package, ProviderChecked},
+        binding::{Configuration, Export, Manifest},
+        contract::{self, Contract, Direction, EffectFamily, Kind, Limits, Operation, Port, Type},
+        fetch_profile::{
+            self, Execution, Reason, Report, SCOPE_SES, SCOPE_WASM, SES_ASSUMPTIONS, Status,
+            WASM_ASSUMPTIONS, build_ses_report, build_wasm_report, classify_ses_inputs,
+        },
+    },
 };
 
 fn hello_app() -> &'static str {
@@ -899,4 +924,1299 @@ fn compile_summary_and_mcp_resources_work_deterministically() {
             .content
             .contains("explain_flow_violation")
     );
+}
+
+fn line_col_of(source: &str, needle: &str) -> (usize, usize) {
+    let idx = source
+        .find(needle)
+        .unwrap_or_else(|| panic!("needle `{needle}` not found"));
+    let prefix = &source[..idx];
+    let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+    let line_start = prefix.rfind('\n').map_or(0, |p| p + 1);
+    let col = source[line_start..idx].chars().count() + 1;
+    (line, col)
+}
+
+#[test]
+fn item1_and_item_c_flow_prep_counts_bounded_and_witness_parity() {
+    // 1. Compare FlowPrepCounts for 1 vs 6 violated single-source inline allow_only rules:
+    //    site_collections and graph_lowerings must be constant/bounded (not O(V)), and 0 on
+    //    repeated identical diagnose() cache hits.
+    let multi_source_app = r#"app "SixViolations" {
+  layout workspace;
+  record Payload {
+    f1: text;
+    f2: text;
+    f3: text;
+    f4: text;
+    f5: text;
+    f6: text;
+    safe: text;
+  }
+  record Ack { ok: bool; }
+  capability send mutation(Payload) -> Ack;
+  actor intake {
+    uses send;
+    state s1: text = "";
+    state s2: text = "";
+    state s3: text = "";
+    state s4: text = "";
+    state s5: text = "";
+    state s6: text = "";
+    action go() {
+      let _r = await send(Payload { f1: s1, f2: s2, f3: s3, f4: s4, f5: s5, f6: s6, safe: "ok" });
+    }
+    view {
+      <section>
+        <input input="s1" bind:value={s1}>
+        <input input="s2" bind:value={s2}>
+        <input input="s3" bind:value={s3}>
+        <input input="s4" bind:value={s4}>
+        <input input="s5" bind:value={s5}>
+        <input input="s6" bind:value={s6}>
+        <button on:click={go()}>Go</button>
+      </section>
+    }
+  }
+}
+"#;
+    let multi_policy = r#"{
+  "schema_version": 3,
+  "records": {
+    "Payload": {
+      "f1": "text", "f2": "text", "f3": "text",
+      "f4": "text", "f5": "text", "f6": "text", "safe": "text"
+    },
+    "Ack": { "ok": "bool" }
+  },
+  "data": {},
+  "capabilities": {},
+  "operations": {
+    "send": {
+      "kind": "mutation",
+      "input": { "record": "Payload" },
+      "output": { "record": "Ack" },
+      "binding": "api"
+    }
+  },
+  "providers": { "api": { "transport": "json", "path": "/api/send" } },
+  "actors": { "intake": { "reads": [], "uses": ["send"] } }
+}"#;
+
+    let make_contract = |n: usize| -> String {
+        let mut nodes = vec![json!({
+            "id": "allow_safe",
+            "kind": "sink",
+            "endpoint": { "kind": "capability_argument", "capability": "send", "field_path": ["safe"] }
+        })];
+        let mut restrictions = Vec::new();
+        for i in 1..=n {
+            nodes.push(json!({
+                "id": format!("src_{i}"),
+                "kind": "source",
+                "endpoint": { "kind": "user_input", "input": format!("actor:intake/s{i}"), "field_path": [] }
+            }));
+            restrictions.push(json!({
+                "id": format!("rule_{i}"),
+                "from": format!("src_{i}"),
+                "label": "allow_only",
+                "allow": ["allow_safe"]
+            }));
+        }
+        json!({
+            "schema_version": 2,
+            "nodes": nodes,
+            "edges": [],
+            "restrictions": restrictions
+        })
+        .to_string()
+    };
+
+    let mut snap1 = WorkspaceSnapshot::new();
+    snap1.set_file("app.wodget", multi_source_app).unwrap();
+    snap1.set_policy(Some("policy.json"), multi_policy).unwrap();
+    snap1
+        .set_flow_contract(Some("flow.contract.json"), make_contract(1))
+        .unwrap();
+    snap1.set_entry("app.wodget").unwrap();
+    let mut eng1 = IdeEngine::new(snap1);
+
+    reset_flow_prep_counts();
+    let d1 = eng1.diagnose(true);
+    let counts1 = flow_prep_counts();
+    assert_eq!(
+        d1.diagnostics
+            .iter()
+            .filter(|d| d.code == "FLOW_CONTRACT_VIOLATION")
+            .count(),
+        1
+    );
+
+    let mut snap6 = WorkspaceSnapshot::new();
+    snap6.set_file("app.wodget", multi_source_app).unwrap();
+    snap6.set_policy(Some("policy.json"), multi_policy).unwrap();
+    snap6
+        .set_flow_contract(Some("flow.contract.json"), make_contract(6))
+        .unwrap();
+    snap6.set_entry("app.wodget").unwrap();
+    let mut eng6 = IdeEngine::new(snap6);
+
+    reset_flow_prep_counts();
+    let d6 = eng6.diagnose(true);
+    let counts6 = flow_prep_counts();
+    let vio6: Vec<_> = d6
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "FLOW_CONTRACT_VIOLATION")
+        .collect();
+    assert_eq!(vio6.len(), 6);
+    assert!(
+        vio6.iter()
+            .all(|d| d.quick_fixes.iter().any(|f| f.kind == "quickfix")),
+        "every single-source inline violation must still receive its exact narrow quick fix"
+    );
+    assert_eq!(
+        counts6.site_collections, counts1.site_collections,
+        "site_collections must be constant (1 vs 6 violations): 1={counts1:?}, 6={counts6:?}"
+    );
+    assert_eq!(
+        counts6.graph_lowerings, counts1.graph_lowerings,
+        "graph_lowerings must be constant (1 vs 6 violations): 1={counts1:?}, 6={counts6:?}"
+    );
+
+    // Repeated identical diagnose() hits cache with 0 site collections and 0 graph lowerings.
+    reset_flow_prep_counts();
+    let d6_cached = eng6.diagnose(true);
+    let counts_cached = flow_prep_counts();
+    assert_eq!(d6_cached.error_count, d6.error_count);
+    assert_eq!(counts_cached.site_collections, 0);
+    assert_eq!(counts_cached.graph_lowerings, 0);
+
+    // 2. Source/policy/contract edits in one session + transient overlay isolation + mixed
+    //    passed/violated/grouped/unsupported parity with explain_flow_violation.
+    let mixed_contract = json!({
+        "schema_version": 2,
+        "nodes": [
+            { "id": "src_1", "kind": "source", "endpoint": { "kind": "user_input", "input": "actor:intake/s1", "field_path": [] } },
+            { "id": "src_2", "kind": "source", "endpoint": { "kind": "user_input", "input": "actor:intake/s2", "field_path": [] } },
+            { "id": "src_3", "kind": "source", "endpoint": { "kind": "user_input", "input": "actor:intake/s3", "field_path": [] } },
+            { "id": "src_4", "kind": "source", "endpoint": { "kind": "user_input", "input": "actor:intake/s4", "field_path": [] } },
+            { "id": "allow_f1", "kind": "sink", "endpoint": { "kind": "capability_argument", "capability": "send", "field_path": ["f1"] } },
+            { "id": "allow_safe", "kind": "sink", "endpoint": { "kind": "capability_argument", "capability": "send", "field_path": ["safe"] } }
+        ],
+        "edges": [],
+        "restrictions": [
+            { "id": "pass_rule", "from": "src_1", "label": "allow_only", "allow": ["allow_f1"] },
+            { "id": "single_vio", "from": "src_2", "label": "allow_only", "allow": ["allow_safe"] },
+            { "id": "grouped_vio", "from": ["src_3", "src_4"], "label": "allow_only", "allow": ["allow_safe"] }
+        ]
+    })
+    .to_string();
+
+    // Transient overlay does NOT mutate underlying snapshot.
+    let before_contract = eng6
+        .snapshot()
+        .effective_flow_contract()
+        .unwrap()
+        .to_owned();
+    let spec_res = eng6
+        .diagnose_with_overlays(None, None, None, Some(&mixed_contract), true)
+        .expect("transient diagnose_with_overlays");
+    assert_eq!(
+        eng6.snapshot().effective_flow_contract(),
+        Some(before_contract.as_str()),
+        "transient overlay must not mutate session snapshot"
+    );
+    let spec_vios: Vec<_> = spec_res
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "FLOW_CONTRACT_VIOLATION")
+        .collect();
+    assert_eq!(spec_vios.len(), 3, "1 single + 2 grouped = 3 violations");
+    // Only `single_vio` receives a flow quick fix; grouped violations do not!
+    assert_eq!(
+        spec_vios
+            .iter()
+            .filter(|d| d.quick_fixes.iter().any(|f| f.kind == "quickfix"))
+            .count(),
+        1
+    );
+
+    // Commit mixed contract in-session, verify parity with explain_flow_violation.
+    eng6.snapshot_mut()
+        .set_flow_contract_overlay(mixed_contract)
+        .unwrap();
+    let exp_single = eng6
+        .explain_flow_violation("single_vio", Some("src_2"))
+        .unwrap();
+    assert_eq!(exp_single.status, "violated");
+    assert_eq!(exp_single.classification.as_deref(), Some("payload"));
+    let exp_pass = eng6
+        .explain_flow_violation("pass_rule", Some("src_1"))
+        .unwrap();
+    assert_eq!(exp_pass.status, "passed");
+
+    // 3. Apply narrow single-field fix on `single_vio`, confirm sibling `f3` remains disallowed!
+    let single_diag = eng6
+        .diagnose(true)
+        .diagnostics
+        .into_iter()
+        .find(|d| {
+            d.code == "FLOW_CONTRACT_VIOLATION"
+                && d.quick_fixes.iter().any(|f| f.kind == "quickfix")
+        })
+        .expect("single_vio diagnostic");
+    let fix_idx = single_diag
+        .quick_fixes
+        .iter()
+        .position(|f| f.kind == "quickfix")
+        .unwrap();
+    let fixed_single = eng6
+        .apply_quick_fix_targeted(
+            &QuickFixSelector::by_id(&single_diag.diagnostic_id),
+            fix_idx,
+            false,
+        )
+        .expect("apply narrow fix");
+    let parsed_after = flow_contract::parse(&fixed_single.updated_files["flow.contract.json"])
+        .expect("updated contract parses");
+    assert!(parsed_after.nodes().iter().any(|n| {
+        n.endpoint
+            == Endpoint::CapabilityArgument {
+                capability: "send".into(),
+                field_path: vec![Segment::Field("f2".into())],
+            }
+    }));
+    // Route `s2` into untouched sibling `f3` -> `single_vio` MUST violate again!
+    let sibling_src = multi_source_app.replace("f3: s3", "f3: s2");
+    eng6.snapshot_mut()
+        .set_overlay("app.wodget", sibling_src)
+        .unwrap();
+    let exp_sibling = eng6
+        .explain_flow_violation("single_vio", Some("src_2"))
+        .unwrap();
+    assert_eq!(
+        exp_sibling.status, "violated",
+        "untouched sibling field f3 must remain disallowed for src_2"
+    );
+
+    // 4. Occurrence-only with NO existing allowance (`allow: []`).
+    let occ_app = r#"app "OccNoAllow" {
+  layout workspace;
+  data board { flag: text = ""; }
+  capability ping writes board.flag;
+  actor intake {
+    uses ping;
+    state ssn: text = "";
+    action go() {
+      if (ssn == "secret") { invoke ping("hit"); }
+    }
+    view {
+      <section>
+        <input input="ssn" bind:value={ssn}>
+        <button on:click={go()}>Go</button>
+      </section>
+    }
+  }
+}
+"#;
+    let occ_policy = r#"{
+  "schema_version": 3,
+  "data": { "board": { "fields": { "flag": "text" } } },
+  "capabilities": { "ping": { "store": "board", "field": "flag" } },
+  "actors": { "intake": { "reads": [], "uses": ["ping"] } }
+}"#;
+    let occ_contract = r#"{
+  "schema_version": 2,
+  "nodes": [
+    { "id": "ssn", "kind": "source", "endpoint": { "kind": "user_input", "input": "actor:intake/ssn", "field_path": [] } }
+  ],
+  "edges": [],
+  "restrictions": [
+    { "id": "confine_ssn", "from": "ssn", "label": "allow_only", "allow": [] }
+  ]
+}"#;
+    let mut occ_snap = WorkspaceSnapshot::new();
+    occ_snap.set_file("app.wodget", occ_app).unwrap();
+    occ_snap
+        .set_policy(Some("policy.json"), occ_policy)
+        .unwrap();
+    occ_snap
+        .set_flow_contract(Some("flow.contract.json"), occ_contract)
+        .unwrap();
+    occ_snap.set_entry("app.wodget").unwrap();
+    let mut occ_eng = IdeEngine::new(occ_snap);
+    let occ_diag = occ_eng
+        .diagnose(true)
+        .diagnostics
+        .into_iter()
+        .find(|d| d.code == "FLOW_CONTRACT_VIOLATION")
+        .unwrap();
+    let occ_fix_idx = occ_diag
+        .quick_fixes
+        .iter()
+        .position(|f| f.kind == "quickfix")
+        .expect("occurrence-only with allow: [] must get narrow occurrence fix");
+    let occ_applied = occ_eng
+        .apply_quick_fix_targeted(
+            &QuickFixSelector::by_id(&occ_diag.diagnostic_id),
+            occ_fix_idx,
+            false,
+        )
+        .unwrap();
+    assert!(occ_applied.diagnose.valid);
+    let parsed_occ =
+        flow_contract::parse(&occ_applied.updated_files["flow.contract.json"]).unwrap();
+    assert!(parsed_occ.nodes().iter().any(|n| {
+        n.endpoint
+            == Endpoint::CapabilityOccurrence {
+                capability: "ping".into(),
+            }
+    }));
+}
+
+#[test]
+fn item2_item3_and_item_b_cross_module_rename_disambiguation_and_capture() {
+    // 1. Cross-module direct import & re-export rename preserving comments/strings.
+    let mut mod_snap = WorkspaceSnapshot::new();
+    mod_snap
+        .set_file(
+            "ui/badge.wodget",
+            "module {\n  export component Badge {\n    prop text: text;\n    view { <span>{text}</span> }\n  }\n}\n",
+        )
+        .unwrap();
+    mod_snap
+        .set_file(
+            "ui/index.wodget",
+            "module {\n  export { Badge } from \"./badge.wodget\";\n}\n",
+        )
+        .unwrap();
+    mod_snap
+        .set_file(
+            "ui/card.wodget",
+            "module {\n  import { Badge } from \"./badge.wodget\";\n  // </Badge>\n  export component Card {\n    prop label: text;\n    view {\n      <div><Badge text={label}></Badge><p>{\"</Badge>\"}</p></div>\n    }\n  }\n}\n",
+        )
+        .unwrap();
+    mod_snap
+        .set_file(
+            "app.wodget",
+            "app \"CrossMod\" {\n  import { Badge } from \"./ui/index.wodget\";\n  import { Card } from \"./ui/card.wodget\";\n  layout workspace;\n  actor main {\n    state s: text = \"</Badge>\";\n    view { <section><Badge text={s}></Badge><Card label={s}></Card></section> }\n  }\n}\n",
+        )
+        .unwrap();
+    mod_snap
+        .set_policy(
+            Some("policy.json"),
+            r#"{"schema_version":3,"data":{},"capabilities":{},"actors":{"main":{"reads":[],"uses":[]}}}"#,
+        )
+        .unwrap();
+    mod_snap.set_entry("app.wodget").unwrap();
+    let mut mod_eng = IdeEngine::new(mod_snap);
+    let mod_ren = mod_eng
+        .rename_symbol(
+            &SymbolQuery::Name {
+                symbol: "Badge".into(),
+            },
+            "Pill",
+            false,
+        )
+        .expect("cross-module Badge -> Pill");
+    assert_eq!(mod_ren.post_rename_error_count, 0);
+    assert!(mod_ren.updated_files["ui/badge.wodget"].contains("export component Pill"));
+    assert!(mod_ren.updated_files["ui/index.wodget"].contains("export { Pill }"));
+    assert!(mod_ren.updated_files["ui/card.wodget"].contains("<Pill text={label}></Pill>"));
+    assert!(mod_ren.updated_files["ui/card.wodget"].contains("// </Badge>"));
+    assert!(mod_ren.updated_files["app.wodget"].contains("state s: text = \"</Badge>\";"));
+    assert!(mod_ren.updated_files["app.wodget"].contains("<Pill text={s}></Pill>"));
+
+    // 2. Two records / two stores / actor same-name disambiguation, ambiguous short-name, and collision rejection.
+    let disambig_src = r#"app "Disambig" {
+  layout workspace;
+  record RecA { label: text; existing: text; }
+  record RecB { label: text; }
+  data st_a { label: text = "a"; }
+  data st_b { label: text = "b"; }
+  capability w_a writes st_a.label;
+  capability w_b writes st_b.label;
+  actor a1 {
+    reads st_a, st_b;
+    uses w_a, w_b;
+    state ra: RecA = { label: "1", existing: "e" };
+    state rb: RecB = { label: "2" };
+    state label: text = "3";
+    action run() {
+      invoke w_a(st_a.label);
+      invoke w_b(st_b.label);
+    }
+    view {
+      <section>
+        <p>{ra.label}</p>
+        <p>{rb.label}</p>
+        <p>{st_a.label}</p>
+        <p>{st_b.label}</p>
+        <p>{label}</p>
+      </section>
+    }
+  }
+}
+"#;
+    let disambig_pol = r#"{
+  "schema_version": 3,
+  "data": { "st_a": { "fields": { "label": "text" } }, "st_b": { "fields": { "label": "text" } } },
+  "capabilities": {
+    "w_a": { "store": "st_a", "field": "label" },
+    "w_b": { "store": "st_b", "field": "label" }
+  },
+  "actors": { "a1": { "reads": ["st_a", "st_b"], "uses": ["w_a", "w_b"] } }
+}"#;
+    let mut dsnap = WorkspaceSnapshot::new();
+    dsnap.set_file("app.wodget", disambig_src).unwrap();
+    dsnap.set_policy(Some("policy.json"), disambig_pol).unwrap();
+    dsnap.set_entry("app.wodget").unwrap();
+    let mut deng = IdeEngine::new(dsnap);
+
+    assert_eq!(
+        deng.rename_symbol(
+            &SymbolQuery::Name {
+                symbol: "label".into()
+            },
+            "caption",
+            false
+        )
+        .unwrap_err()
+        .code,
+        "AMBIGUOUS_SYMBOL"
+    );
+    assert_eq!(
+        deng.rename_symbol(
+            &SymbolQuery::Name {
+                symbol: "RecA.label".into()
+            },
+            "existing",
+            false
+        )
+        .unwrap_err()
+        .code,
+        "RENAME_COLLISION"
+    );
+    let rec_ren = deng
+        .rename_symbol(
+            &SymbolQuery::Name {
+                symbol: "RecA.label".into(),
+            },
+            "caption",
+            true,
+        )
+        .unwrap();
+    assert_eq!(rec_ren.post_rename_error_count, 0);
+    assert!(rec_ren.updated_files["app.wodget"].contains("<p>{ra.caption}</p>"));
+    assert!(rec_ren.updated_files["app.wodget"].contains("<p>{rb.label}</p>"));
+    assert!(rec_ren.updated_files["app.wodget"].contains("<p>{st_a.label}</p>"));
+    assert!(rec_ren.updated_files["app.wodget"].contains("<p>{label}</p>"));
+
+    // 3. Item B: bidirectional capture (`step -> count` dry_run true/false, `count -> step`,
+    //    nested locals, lambda/loop binding, disjoint scope, safe rename, unshadowing).
+    let cap_src = r#"app "BiCapture" {
+  layout workspace;
+  record Num { val: number; }
+  capability cmp mutation(Num) -> Num;
+  actor demo {
+    uses cmp;
+    state count: number = 0;
+    state offset: number = 10;
+    state nums: list<number> = [1, 2];
+    derive mapped: list<number> = map(nums, n => n + offset);
+    action add(step: number) {
+      set count = count + step;
+    }
+    action nested(base: number) {
+      let outer_v = await cmp(Num { val: base });
+      if (base > 0) {
+        let inner_v = await cmp(outer_v);
+        set count = outer_v.val + inner_v.val;
+      }
+    }
+    action loop_act() {
+      for item in nums limit 10 {
+        set count = count + item + offset;
+      }
+    }
+    action other(y: number) {
+      set count = count + y;
+    }
+    action shadow(count: number) {
+      set count = count + 1;
+    }
+    view { <p>{count}</p> }
+  }
+}
+"#;
+    let cap_pol = r#"{
+  "schema_version": 3,
+  "records": { "Num": { "val": "number" } },
+  "data": {},
+  "capabilities": {},
+  "operations": { "cmp": { "kind": "mutation", "input": { "record": "Num" }, "output": { "record": "Num" }, "binding": "c" } },
+  "providers": { "c": { "transport": "json", "path": "/api/c" } },
+  "actors": { "demo": { "reads": [], "uses": ["cmp"] } }
+}"#;
+    let mut csnap = WorkspaceSnapshot::new();
+    csnap.set_file("app.wodget", cap_src).unwrap();
+    csnap.set_policy(Some("policy.json"), cap_pol).unwrap();
+    csnap.set_entry("app.wodget").unwrap();
+    let mut ceng = IdeEngine::new(csnap);
+    // `action shadow(count: number)` intentionally starts with 1 DUPLICATE shadowing diagnostic
+    // so we can verify unshadowing resolves it cleanly to 0 errors.
+    let pre_diag = ceng.diagnose(true);
+    assert_eq!(
+        pre_diag.error_count, 1,
+        "expected only the shadow error: {:?}",
+        pre_diag.diagnostics
+    );
+
+    let (sl, sc) = line_col_of(cap_src, "add(step:");
+    let step_q = SymbolQuery::Position {
+        file: "app.wodget".into(),
+        line: sl,
+        column: sc + "add(".len(),
+    };
+    assert_eq!(
+        ceng.rename_symbol(&step_q, "count", true).unwrap_err().code,
+        "RENAME_COLLISION"
+    );
+    assert_eq!(
+        ceng.rename_symbol(&step_q, "count", false)
+            .unwrap_err()
+            .code,
+        "RENAME_COLLISION"
+    );
+    assert_eq!(
+        ceng.rename_symbol(
+            &SymbolQuery::Name {
+                symbol: "demo.count".into()
+            },
+            "step",
+            false
+        )
+        .unwrap_err()
+        .code,
+        "RENAME_COLLISION"
+    );
+    let (il, ic) = line_col_of(cap_src, "let inner_v =");
+    assert_eq!(
+        ceng.rename_symbol(
+            &SymbolQuery::Position {
+                file: "app.wodget".into(),
+                line: il,
+                column: ic + "let ".len(),
+            },
+            "outer_v",
+            false
+        )
+        .unwrap_err()
+        .code,
+        "RENAME_COLLISION"
+    );
+    let (ll, lc) = line_col_of(cap_src, "n => n + offset");
+    assert_eq!(
+        ceng.rename_symbol(
+            &SymbolQuery::Position {
+                file: "app.wodget".into(),
+                line: ll,
+                column: lc,
+            },
+            "offset",
+            false
+        )
+        .unwrap_err()
+        .code,
+        "RENAME_COLLISION"
+    );
+    let (fl, fc) = line_col_of(cap_src, "for item in");
+    assert_eq!(
+        ceng.rename_symbol(
+            &SymbolQuery::Position {
+                file: "app.wodget".into(),
+                line: fl,
+                column: fc + "for ".len(),
+            },
+            "offset",
+            false
+        )
+        .unwrap_err()
+        .code,
+        "RENAME_COLLISION"
+    );
+    assert_eq!(ceng.snapshot().effective_file("app.wodget"), Some(cap_src));
+
+    // Unshadowing (`shadow(count)` -> `delta`) resolves the pre-existing shadowing error to 0 errors!
+    let (shl, shc) = line_col_of(cap_src, "shadow(count:");
+    let unshadow = ceng
+        .rename_symbol(
+            &SymbolQuery::Position {
+                file: "app.wodget".into(),
+                line: shl,
+                column: shc + "shadow(".len(),
+            },
+            "delta",
+            false,
+        )
+        .expect("unshadowing rename count -> delta");
+    assert_eq!(unshadow.post_rename_error_count, 0);
+    assert!(unshadow.updated_files["app.wodget"].contains("action shadow(delta: number)"));
+    assert!(unshadow.updated_files["app.wodget"].contains("set count = delta + 1;"));
+
+    // Now disjoint-scope (`other(y)` -> `step`) and safe param (`step` -> `amount`) both keep 0 errors!
+    let cur_cap = ceng
+        .snapshot()
+        .effective_file("app.wodget")
+        .unwrap()
+        .to_owned();
+    let (yl, yc) = line_col_of(&cur_cap, "other(y:");
+    let disjoint = ceng
+        .rename_symbol(
+            &SymbolQuery::Position {
+                file: "app.wodget".into(),
+                line: yl,
+                column: yc + "other(".len(),
+            },
+            "step",
+            true,
+        )
+        .expect("disjoint scope y -> step");
+    assert_eq!(disjoint.post_rename_error_count, 0);
+
+    let safe_param = ceng
+        .rename_symbol(&step_q, "amount", true)
+        .expect("safe rename step -> amount");
+    assert_eq!(safe_param.post_rename_error_count, 0);
+    assert!(safe_param.updated_files["app.wodget"].contains("set count = count + amount;"));
+}
+
+#[test]
+fn item5_skipped_checks_missing_malformed_policy_entry_and_library_only() {
+    // 1. Missing policy
+    let mut snap_no_pol = WorkspaceSnapshot::new();
+    snap_no_pol.set_file("app.wodget", hello_app()).unwrap();
+    snap_no_pol.set_entry("app.wodget").unwrap();
+    let res_no_pol = IdeEngine::new(snap_no_pol).diagnose(true);
+    assert!(!res_no_pol.valid);
+    assert!(!res_no_pol.semantic_checks_run);
+    assert!(
+        res_no_pol
+            .checks_skipped
+            .contains(&"semantic_and_policy_checks".to_owned())
+    );
+    assert!(
+        res_no_pol
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "POLICY_MISSING")
+    );
+
+    // 2. Malformed policy
+    let mut snap_bad_pol = WorkspaceSnapshot::new();
+    snap_bad_pol.set_file("app.wodget", hello_app()).unwrap();
+    snap_bad_pol
+        .set_policy(Some("policy.json"), "{ invalid json")
+        .unwrap();
+    snap_bad_pol.set_entry("app.wodget").unwrap();
+    let res_bad_pol = IdeEngine::new(snap_bad_pol).diagnose(true);
+    assert!(!res_bad_pol.valid);
+    assert!(!res_bad_pol.semantic_checks_run);
+    assert!(
+        res_bad_pol
+            .checks_skipped
+            .contains(&"semantic_and_policy_checks".to_owned())
+    );
+
+    // 3. Missing entry (empty workspace)
+    let res_empty = IdeEngine::new(WorkspaceSnapshot::new()).diagnose(true);
+    assert!(!res_empty.valid);
+    assert!(!res_empty.semantic_checks_run);
+    assert!(
+        res_empty
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "ENTRY_MISSING")
+    );
+    assert!(res_empty.checks_skipped.contains(&"module_link".to_owned()));
+
+    // 4. Library-only workspace
+    let mut snap_lib = WorkspaceSnapshot::new();
+    snap_lib
+        .set_file(
+            "ui/pill.wodget",
+            "module {\n  export component Pill {\n    prop label: text;\n    view { <span>{label}</span> }\n  }\n}\n",
+        )
+        .unwrap();
+    let res_lib = IdeEngine::new(snap_lib).diagnose(true);
+    assert!(res_lib.valid, "library-only workspace should be valid");
+    assert!(!res_lib.semantic_checks_run);
+    assert!(
+        res_lib
+            .checks_skipped
+            .contains(&"policy_and_app_checks".to_owned())
+    );
+    assert!(
+        !res_lib
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "POLICY_MISSING")
+    );
+}
+
+#[test]
+fn item7_targeted_quick_fix_by_diagnostic_id_ambiguity_staleness_and_legacy() {
+    let dup_app = r#"app "DupQuickFix" {
+  layout workspace;
+  record Req { q: text; }
+  record Res { v: text; }
+  capability fetch_items query(Req) -> Res;
+  actor demo {
+    uses fetch_items;
+    resource r1: Res = fetch_item(Req { q: "a" });
+    resource r2: Res = fetch_item(Req { q: "b" });
+    view {
+      <section>
+        <p>ok</p>
+      </section>
+    }
+  }
+}
+"#;
+    let policy = r#"{
+  "schema_version": 3,
+  "records": {
+    "Req": { "q": "text" },
+    "Res": { "v": "text" }
+  },
+  "data": {},
+  "capabilities": {},
+  "operations": {
+    "fetch_items": {
+      "kind": "query",
+      "input": { "record": "Req" },
+      "output": { "record": "Res" },
+      "binding": "api"
+    }
+  },
+  "providers": { "api": { "transport": "json", "path": "/api/items" } },
+  "actors": { "demo": { "reads": [], "uses": ["fetch_items"] } }
+}"#;
+    let mut snap = WorkspaceSnapshot::new();
+    snap.set_file("app.wodget", dup_app).unwrap();
+    snap.set_policy(Some("policy.json"), policy).unwrap();
+    snap.set_entry("app.wodget").unwrap();
+    let mut eng = IdeEngine::new(snap);
+
+    let initial = eng.diagnose(true);
+    let typo_diags: Vec<_> = initial
+        .diagnostics
+        .iter()
+        .filter(|d| {
+            d.quick_fixes
+                .iter()
+                .any(|f| f.title == "Replace `fetch_item` with `fetch_items`")
+        })
+        .collect();
+    assert_eq!(
+        typo_diags.len(),
+        2,
+        "diagnostics: {:?}",
+        initial.diagnostics
+    );
+    assert_eq!(typo_diags[0].code, typo_diags[1].code);
+    assert_ne!(typo_diags[0].diagnostic_id, typo_diags[1].diagnostic_id);
+
+    // 1. Omitted diagnostic_id is rejected as AMBIGUOUS_DIAGNOSTIC listing candidate IDs.
+    let ambig_err = eng
+        .apply_quick_fix("app.wodget", &typo_diags[0].code, 0, true)
+        .unwrap_err();
+    assert_eq!(ambig_err.code, "AMBIGUOUS_DIAGNOSTIC");
+    assert!(ambig_err.message.contains(&typo_diags[0].diagnostic_id));
+    assert!(ambig_err.message.contains(&typo_diags[1].diagnostic_id));
+
+    // 2. Invalid fix_index rejected as QUICK_FIX_NOT_FOUND.
+    let bad_idx = eng
+        .apply_quick_fix_targeted(
+            &QuickFixSelector::by_id(&typo_diags[1].diagnostic_id),
+            99,
+            true,
+        )
+        .unwrap_err();
+    assert_eq!(bad_idx.code, "QUICK_FIX_NOT_FOUND");
+
+    // 3. Target ONLY the second diagnostic by diagnostic_id!
+    let fix_idx = typo_diags[1]
+        .quick_fixes
+        .iter()
+        .position(|f| f.title == "Replace `fetch_item` with `fetch_items`")
+        .unwrap();
+    let second_applied = eng
+        .apply_quick_fix_targeted(
+            &QuickFixSelector::by_id(&typo_diags[1].diagnostic_id),
+            fix_idx,
+            false,
+        )
+        .expect("apply second diagnostic quick fix");
+    assert!(
+        second_applied.updated_files["app.wodget"]
+            .contains("resource r1: Res = fetch_item(Req { q: \"a\" });")
+    );
+    assert!(
+        second_applied.updated_files["app.wodget"]
+            .contains("resource r2: Res = fetch_items(Req { q: \"b\" });")
+    );
+
+    // 4. Stale diagnostic_id after edit is rejected as STALE_DIAGNOSTIC.
+    let stale_err = eng
+        .apply_quick_fix_targeted(
+            &QuickFixSelector::by_id(&typo_diags[0].diagnostic_id),
+            0,
+            true,
+        )
+        .unwrap_err();
+    assert_eq!(stale_err.code, "STALE_DIAGNOSTIC");
+
+    // 5. Now only ONE diagnostic with that code remains -> legacy apply_quick_fix succeeds!
+    let remaining_applied = eng
+        .apply_quick_fix("app.wodget", &typo_diags[0].code, 0, false)
+        .expect("unique legacy apply_quick_fix must succeed");
+    assert!(
+        remaining_applied.diagnose.valid,
+        "diagnostics: {:?}",
+        remaining_applied.diagnose.diagnostics
+    );
+    assert!(
+        remaining_applied.updated_files["app.wodget"]
+            .contains("resource r1: Res = fetch_items(Req { q: \"a\" });")
+    );
+}
+
+#[test]
+fn item_a_and_item9_fetch_profile_compiler_parity_and_negative_inventory() {
+    const NEUTRAL_APP: &str = r#"app "FetchParity" {
+      layout main;
+      capability echo query(text) -> text;
+      actor main {
+        uses echo;
+        state out: text = "";
+        action go() {
+          await settled res = echo("hi");
+          match(res) {
+            Returned(v) => { set out = v; }
+            Failed(e) => { set out = "err"; }
+            Cancelled => { set out = "cancel"; }
+            Unknown(r) => { set out = "unk"; }
+          }
+        }
+        view { <p>{out}</p> }
+      }
+    }"#;
+
+    let neutral_policy: Policy = serde_json::from_value(json!({
+        "schema_version": 3,
+        "data": {},
+        "capabilities": {},
+        "actors": { "main": { "reads": [], "uses": ["echo"] } },
+        "operations": { "echo": { "kind": "query", "input": "text", "output": "text", "binding": "svc" } },
+        "providers": { "svc": { "transport": "neutral", "configuration": { "binding": "local.svc", "export": "echo" } } }
+    }))
+    .unwrap();
+
+    fn build_admitted<'a>(
+        program: &'a wodget::ast::Program,
+        policy: &'a Policy,
+        trust: Trust,
+    ) -> ProviderChecked<'a> {
+        let hash = "a".repeat(64);
+        let ports = vec![
+            Port {
+                id: "pn.identity".into(),
+                direction: Direction::Ingress,
+                family: EffectFamily::Identity,
+                schema: Type::Text,
+            },
+            Port {
+                id: "pn.completion".into(),
+                direction: Direction::Ingress,
+                family: EffectFamily::Completion,
+                schema: Type::Bool,
+            },
+        ];
+        let c = Contract {
+            schema_version: 1,
+            abi: "pn2".into(),
+            codec: "pn_value1".into(),
+            schemas: BTreeMap::new(),
+            operations: BTreeMap::from([(
+                "echo".into(),
+                Operation {
+                    kind: Kind::Query,
+                    input: Type::Text,
+                    output: Type::Text,
+                    ports: ports.clone(),
+                    limits: Limits::default(),
+                    errors: "host_failure1".into(),
+                    retry: "no_automatic_retry".into(),
+                },
+            )]),
+        };
+        let cid = contract::validate(c.clone()).unwrap().digest();
+        let port_grants: BTreeMap<_, _> = ports
+            .into_iter()
+            .map(|p| {
+                (
+                    p.id,
+                    boundary::PortGrant {
+                        direction: p.direction,
+                        family: p.family,
+                        audience: "current_invocation".into(),
+                        destination: "host:invocation".into(),
+                        plan_digest: hash.clone(),
+                    },
+                )
+            })
+            .collect();
+        let manifest = Manifest {
+            schema_version: 1,
+            id: "local.svc".into(),
+            abi: "pn2".into(),
+            codec: "pn_value1".into(),
+            delivery: Delivery::Runtime,
+            trust,
+            instance_scope: InstanceScope::Invocation,
+            implementation_digest: hash.clone(),
+            source_digest: trust.requires_source_digest().then(|| hash.clone()),
+            allowed_imports: vec![],
+            configuration: Configuration {
+                contract_digest: cid.clone(),
+                schema: Type::Bool,
+                custody: json!("browser"),
+                value: json!({"tag": "bool", "value": false}),
+            },
+            exports: BTreeMap::from([(
+                "echo".into(),
+                Export {
+                    contract_digest: cid.clone(),
+                    operation: "echo".into(),
+                    ports: port_grants.clone(),
+                },
+            )]),
+        };
+        let binding_digest = wodget::providers::neutral::binding::validate(
+            manifest.clone(),
+            &BTreeMap::from([(cid.clone(), contract::validate(c.clone()).unwrap())]),
+        )
+        .unwrap()
+        .digest()
+        .to_owned();
+        let approval = boundary::Policy {
+            schema_version: 2,
+            relays: vec![],
+            bindings: BTreeMap::from([(
+                "local.svc".into(),
+                boundary::BindingGrant {
+                    digest: binding_digest,
+                    delivery: Delivery::Runtime,
+                    trust,
+                    exports: BTreeMap::from([(
+                        "echo".into(),
+                        boundary::ExportGrant {
+                            contract_digest: cid.clone(),
+                            operation: "echo".into(),
+                            kind: Kind::Query,
+                            limits: Limits::default(),
+                            ports: port_grants,
+                        },
+                    )]),
+                },
+            )]),
+            actors: BTreeMap::from([(
+                "main".into(),
+                BTreeMap::from([(
+                    "echo".into(),
+                    boundary::UseGrant {
+                        binding: "local.svc".into(),
+                        export: "echo".into(),
+                    },
+                )]),
+            )]),
+        };
+        let pkg = Package {
+            schema_version: 1,
+            contracts: BTreeMap::from([(cid, c)]),
+            bindings: BTreeMap::from([("local.svc".into(), manifest)]),
+        };
+        let inputs = Inputs::validate(pkg).unwrap();
+        admission::check(program, policy, Profile::Uix1, &inputs, &approval).unwrap()
+    }
+
+    let empty_artifacts = || Artifacts {
+        limits: wodget::limits::CompilerLimits::default(),
+        files: BTreeMap::new(),
+        binary_files: BTreeMap::new(),
+        warnings: Vec::new(),
+    };
+    let status_str = |s: Status| match s {
+        Status::ApplicableConditional => "applicable_conditional",
+        Status::Ineligible => "ineligible",
+        Status::Incomplete => "incomplete",
+    };
+    let reason_strs = |reasons: &BTreeSet<Reason>| -> Vec<String> {
+        reasons
+            .iter()
+            .map(|r| {
+                serde_json::to_string(r)
+                    .unwrap()
+                    .trim_matches('"')
+                    .to_owned()
+            })
+            .collect()
+    };
+
+    let program = parser::parse(NEUTRAL_APP).unwrap();
+    let ses_eligible_pc = build_admitted(&program, &neutral_policy, Trust::ConfinedAdapter);
+    let wasm_eligible_pc = build_admitted(&program, &neutral_policy, Trust::ConfinedWasm);
+
+    // 1. Built-in inventory (`source_pins = None`) produces NO spurious `source_inventory`
+    //    on otherwise-eligible admitted SES and WASM fixtures!
+    let builtin_ses_report =
+        build_ses_report(&ses_eligible_pc, false, &empty_artifacts(), None).unwrap();
+    assert_eq!(builtin_ses_report.status, Status::ApplicableConditional);
+    assert!(builtin_ses_report.reasons.is_empty());
+    let builtin_ses_summary =
+        summarize_web_fetch_profile_from_checked(ses_eligible_pc.checked(), false, None);
+    assert_eq!(builtin_ses_summary.status, "applicable_conditional");
+    assert!(builtin_ses_summary.reasons.is_empty());
+    assert_eq!(builtin_ses_summary.scope, SCOPE_SES);
+    assert_eq!(
+        builtin_ses_summary.assumptions,
+        SES_ASSUMPTIONS
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect::<Vec<_>>()
+    );
+
+    let builtin_wasm_report = build_wasm_report(
+        &wasm_eligible_pc,
+        Execution::WasmEmbed,
+        &empty_artifacts(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(builtin_wasm_report.status, Status::ApplicableConditional);
+    assert!(builtin_wasm_report.reasons.is_empty());
+    assert_eq!(builtin_wasm_report.scope, SCOPE_WASM);
+    assert_eq!(
+        builtin_wasm_report.assumptions,
+        WASM_ASSUMPTIONS
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect::<Vec<_>>()
+    );
+
+    // 2. Direct parity across ALL states: ConfinedAdapter, TrustedHost, ConfinedWasm
+    //    (IncompatibleTrust), StaticExecution, SourceInventory, UnmappedHost, LegacyTransport.
+    for (trust, static_exec, pins, expected_status, expected_reasons) in [
+        (
+            Trust::ConfinedAdapter,
+            false,
+            None,
+            "applicable_conditional",
+            vec![],
+        ),
+        (
+            Trust::TrustedHost,
+            false,
+            None,
+            "ineligible",
+            vec!["trusted_provider"],
+        ),
+        (
+            Trust::ConfinedWasm,
+            false,
+            None,
+            "ineligible",
+            vec!["incompatible_trust"],
+        ),
+        (
+            Trust::ConfinedAdapter,
+            true,
+            None,
+            "ineligible",
+            vec!["static_execution"],
+        ),
+        (
+            Trust::ConfinedAdapter,
+            false,
+            Some("{}"),
+            "incomplete",
+            vec!["source_inventory"],
+        ),
+    ] {
+        let pc = build_admitted(&program, &neutral_policy, trust);
+        let summary = summarize_web_fetch_profile_from_checked(pc.checked(), static_exec, pins);
+        let report = build_ses_report(&pc, static_exec, &empty_artifacts(), pins).unwrap();
+        let parsed = Report::parse(&serde_json::to_string(&report).unwrap()).unwrap();
+        assert_eq!(summary.status, expected_status);
+        assert_eq!(
+            summary.reasons,
+            expected_reasons
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(summary.status, status_str(parsed.status));
+        assert_eq!(summary.reasons, reason_strs(&parsed.reasons));
+        assert_eq!(summary.scope, parsed.scope);
+        assert_eq!(summary.assumptions, parsed.assumptions);
+    }
+
+    // UnmappedHost and LegacyTransport via summarize_ses_classification + classify_ses_inputs.
+    let unmapped = summarize_ses_classification(&classify_ses_inputs(
+        false,
+        Some([Trust::ConfinedAdapter]),
+        [Some("session_info")],
+        false,
+        true,
+    ));
+    assert_eq!(unmapped.status, "ineligible");
+    assert_eq!(unmapped.reasons, vec!["unmapped_host".to_owned()]);
+    assert_eq!(unmapped.scope, SCOPE_SES);
+
+    let legacy = summarize_ses_classification(&classify_ses_inputs(
+        false,
+        Some([Trust::ConfinedAdapter]),
+        std::iter::empty::<Option<&str>>(),
+        true,
+        true,
+    ));
+    assert_eq!(legacy.status, "ineligible");
+    assert_eq!(legacy.reasons, vec!["legacy_transport".to_owned()]);
+
+    // 3. Item A negative inventory tests using isolated in-memory pin JSON strings
+    //    (NEVER mutating checked-in `verification/actor-fetch/runtime-sources.json`!):
+    let target_file = "src/providers/neutral/fetch_profile.rs";
+    assert!(
+        builtin_ses_report
+            .compiler_sources
+            .contains_key(target_file),
+        "built-in compiler_sources must pin {target_file}"
+    );
+
+    // 3a. Omit `src/providers/neutral/fetch_profile.rs` -> BOTH SES and WASM become `incomplete`
+    //     with `source_inventory`!
+    let mut omitted_sources = builtin_ses_report.compiler_sources.clone();
+    omitted_sources.remove(target_file);
+    let omitted_pins = json!({
+        "schema_version": 1,
+        "normalization": "utf8-crlf-to-lf",
+        "sources": omitted_sources,
+    })
+    .to_string();
+
+    let ses_omitted_rep = build_ses_report(
+        &ses_eligible_pc,
+        false,
+        &empty_artifacts(),
+        Some(&omitted_pins),
+    )
+    .unwrap();
+    let ses_omitted_sum = summarize_web_fetch_profile_from_checked(
+        ses_eligible_pc.checked(),
+        false,
+        Some(&omitted_pins),
+    );
+    let wasm_omitted_rep = build_wasm_report(
+        &wasm_eligible_pc,
+        Execution::WasmEmbed,
+        &empty_artifacts(),
+        Some(&omitted_pins),
+    )
+    .unwrap();
+    assert_eq!(ses_omitted_rep.status, Status::Incomplete);
+    assert_eq!(
+        ses_omitted_rep.reasons,
+        BTreeSet::from([Reason::SourceInventory])
+    );
+    assert_eq!(ses_omitted_sum.status, "incomplete");
+    assert_eq!(ses_omitted_sum.reasons, vec!["source_inventory".to_owned()]);
+    assert_eq!(wasm_omitted_rep.status, Status::Incomplete);
+    assert_eq!(
+        wasm_omitted_rep.reasons,
+        BTreeSet::from([Reason::SourceInventory])
+    );
+
+    // 3b. Tamper with `src/providers/neutral/fetch_profile.rs` digest -> BOTH SES and WASM
+    //     become `incomplete` with `source_inventory`!
+    let mut tampered_sources = builtin_ses_report.compiler_sources.clone();
+    let real_digest = tampered_sources.get(target_file).unwrap().clone();
+    let fake_digest = if let Some(rest) = real_digest.strip_prefix('0') {
+        format!("1{rest}")
+    } else {
+        format!("0{}", &real_digest[1..])
+    };
+    tampered_sources.insert(target_file.to_owned(), fake_digest);
+    let tampered_pins = json!({
+        "schema_version": 1,
+        "normalization": "utf8-crlf-to-lf",
+        "sources": tampered_sources,
+    })
+    .to_string();
+
+    let ses_tampered_rep = build_ses_report(
+        &ses_eligible_pc,
+        false,
+        &empty_artifacts(),
+        Some(&tampered_pins),
+    )
+    .unwrap();
+    let ses_tampered_sum = summarize_web_fetch_profile_from_checked(
+        ses_eligible_pc.checked(),
+        false,
+        Some(&tampered_pins),
+    );
+    let wasm_tampered_rep = build_wasm_report(
+        &wasm_eligible_pc,
+        Execution::WasmEmbed,
+        &empty_artifacts(),
+        Some(&tampered_pins),
+    )
+    .unwrap();
+    assert_eq!(ses_tampered_rep.status, Status::Incomplete);
+    assert_eq!(
+        ses_tampered_rep.reasons,
+        BTreeSet::from([Reason::SourceInventory])
+    );
+    assert_eq!(ses_tampered_sum.status, "incomplete");
+    assert_eq!(
+        ses_tampered_sum.reasons,
+        vec!["source_inventory".to_owned()]
+    );
+    assert_eq!(wasm_tampered_rep.status, Status::Incomplete);
+    assert_eq!(
+        wasm_tampered_rep.reasons,
+        BTreeSet::from([Reason::SourceInventory])
+    );
+
+    // 4. Unavailable provider admission (`compile_summary` Web) returns `incomplete` with
+    //    `provider_admission_unavailable` (correct built-in pins alone NEVER establish applicability!).
+    let mut snap_web = WorkspaceSnapshot::new();
+    snap_web.set_file("app.wodget", hello_app()).unwrap();
+    snap_web
+        .set_policy(Some("policy.json"), hello_policy())
+        .unwrap();
+    snap_web.set_entry("app.wodget").unwrap();
+    let mut web_eng = IdeEngine::new(snap_web);
+    let web_summary = web_eng
+        .compile_summary(CompileTarget::Web, false)
+        .expect("web compile_summary");
+    assert_eq!(web_summary.fetch_profile.scope, SCOPE_SES);
+    assert_eq!(web_summary.fetch_profile.status, "incomplete");
+    assert_eq!(
+        web_summary.fetch_profile.reasons,
+        vec![PROVIDER_ADMISSION_UNAVAILABLE_REASON.to_owned()]
+    );
+    let _ = fetch_profile::FILE;
 }

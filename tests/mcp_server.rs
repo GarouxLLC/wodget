@@ -16,7 +16,10 @@ use std::{
     fs,
     io::Cursor,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 use wodget::mcp::{
@@ -25,6 +28,7 @@ use wodget::mcp::{
         ERR_INTERNAL, ERR_INVALID_REQUEST, ERR_METHOD_NOT_FOUND, ERR_RESOURCE_NOT_FOUND,
         MAX_RPC_FRAME_BYTES,
     },
+    workspace::{WriteFaultAction, WriteFaultHook, WriteFaultPoint},
 };
 
 static DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -1478,5 +1482,1908 @@ fn warm_incremental_latency_is_fast_for_small_app() {
     assert!(
         exp_ms <= ceiling_ms,
         "warm explain_flow_violation took {exp_ms} ms (ceiling {ceiling_ms} ms)"
+    );
+}
+
+fn call_tool_err_obj(server: &mut McpServer, id: i64, name: &str, arguments: Value) -> Value {
+    let resp = rpc_req(
+        server,
+        id,
+        "tools/call",
+        json!({ "name": name, "arguments": arguments }),
+    );
+    assert!(
+        resp.get("error").is_none(),
+        "expected tool error (isError=true), got protocol error for `{name}`: {resp}"
+    );
+    let result = &resp["result"];
+    assert_eq!(
+        result["isError"],
+        json!(true),
+        "expected isError=true calling `{name}`, got: {result}"
+    );
+    result["structuredContent"]["error"].clone()
+}
+
+fn assert_no_temp_files(root: &Path) {
+    fn walk(dir: &Path) {
+        for entry in fs::read_dir(dir).expect("read dir for temp check") {
+            let entry = entry.expect("dir entry");
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path);
+            } else if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                assert!(
+                    !(name.starts_with(".wodget-mcp-") && name.ends_with(".tmp")),
+                    "stale transactional temp file leaked: {}",
+                    path.display()
+                );
+            }
+        }
+    }
+    walk(root);
+}
+
+fn line_col_of(src: &str, needle: &str) -> (usize, usize) {
+    let byte_idx = src
+        .find(needle)
+        .unwrap_or_else(|| panic!("needle `{needle}` not found in:\n{src}"));
+    let prefix = &src[..byte_idx];
+    let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+    let col = match prefix.rfind('\n') {
+        Some(nl) => prefix[nl + 1..].chars().count() + 1,
+        None => prefix.chars().count() + 1,
+    };
+    (line, col)
+}
+
+#[test]
+fn mcp_refreshes_workspace_inputs_between_requests_and_scopes_overlays() {
+    let ws = TempWorkspace::new("item4-refresh");
+
+    let ui_v1 = r#"module {
+  export component Badge {
+    prop label: text;
+    view {
+      <span class="badge">{label}</span>
+    }
+  }
+}
+"#;
+    let app_v1 = r#"app "RefreshDemo" {
+  import { Badge } from "./ui.wodget";
+  layout workspace {
+    <main>
+      <actor-slot name="main_slot" />
+    </main>
+  }
+  data board {
+    message: text = "";
+  }
+  capability post writes board.message;
+  actor greeter {
+    uses post;
+    state count: number = 10;
+    state note: text = "";
+    action share() {
+      invoke post("v1:" + text(count));
+    }
+    view in main_slot {
+      <section>
+        <Badge label="hello"></Badge>
+        <input input="note" bind:value={note}>
+        <button on:click={share()}>Share</button>
+      </section>
+    }
+  }
+}
+"#;
+    let policy_v1 = r#"{
+  "schema_version": 3,
+  "data": { "board": { "fields": { "message": "text" } } },
+  "capabilities": { "post": { "store": "board", "field": "message" } },
+  "actors": { "greeter": { "reads": [], "uses": ["post"] } }
+}"#;
+    let contract_pass = r#"{
+  "schema_version": 2,
+  "nodes": [
+    {
+      "id": "note",
+      "kind": "source",
+      "endpoint": { "kind": "user_input", "input": "actor:greeter/note", "field_path": [] }
+    },
+    {
+      "id": "board_msg",
+      "kind": "sink",
+      "endpoint": { "kind": "capability_argument", "capability": "post", "field_path": [] }
+    }
+  ],
+  "edges": [
+    { "id": "note_off_board", "from": "note", "to": "board_msg", "label": "forbid" }
+  ],
+  "restrictions": []
+}"#;
+
+    ws.write("ui.wodget", ui_v1);
+    ws.write("app.wodget", app_v1);
+    ws.write("policy.json", policy_v1);
+    ws.write("flow.contract.json", contract_pass);
+
+    let mut server = McpServer::new(McpConfig::new(ws.path())).expect("start MCP server");
+
+    // Baseline checks in one session + verify AnalysisCache stays warm across unchanged refresh.
+    let d1 = call_tool_ok(&mut server, 1, "diagnose", json!({}));
+    assert_eq!(d1["valid"], json!(true));
+    assert_eq!(d1["semantic_checks_run"], json!(true));
+    let stats_after_1 = server.engine().cache_stats();
+
+    let d1_repeat = call_tool_ok(&mut server, 2, "diagnose", json!({}));
+    assert_eq!(d1_repeat["valid"], json!(true));
+    let stats_after_2 = server.engine().cache_stats();
+    assert!(
+        stats_after_2.program_hits > stats_after_1.program_hits
+            || stats_after_2.file_parse_hits > stats_after_1.file_parse_hits,
+        "expected AnalysisCache reuse across unchanged refresh: before={stats_after_1:?} after={stats_after_2:?}"
+    );
+
+    let sym1 = call_tool_ok(
+        &mut server,
+        3,
+        "inspect_symbol",
+        json!({ "symbol": "greeter.count" }),
+    );
+    assert_eq!(sym1["name"], "count");
+
+    let preview_args = json!({ "entry": "app.wodget", "policy": "policy.json" });
+    let prev1 = server
+        .build_preview_request(preview_args.as_object().unwrap())
+        .expect("preview request v1");
+    assert!(prev1.sources["app.wodget"].contains("state count: number = 10;"));
+    assert!(prev1.sources["ui.wodget"].contains("class=\"badge\""));
+
+    // 1. Same-length external edit to `app.wodget`: `count` -> `total` (exact same byte length!).
+    let app_same_len = app_v1.replace("count", "total");
+    assert_eq!(
+        app_same_len.len(),
+        app_v1.len(),
+        "test must exercise a same-length edit"
+    );
+    ws.write("app.wodget", &app_same_len);
+
+    let d_same_len = call_tool_ok(&mut server, 4, "diagnose", json!({}));
+    assert_eq!(d_same_len["valid"], json!(true));
+    let sym_total = call_tool_ok(
+        &mut server,
+        5,
+        "inspect_symbol",
+        json!({ "symbol": "greeter.total" }),
+    );
+    assert_eq!(sym_total["name"], "total");
+    let (old_code, _) = call_tool_err(
+        &mut server,
+        6,
+        "inspect_symbol",
+        json!({ "symbol": "greeter.count" }),
+    );
+    assert_eq!(old_code, "SYMBOL_NOT_FOUND");
+    let refs_total = call_tool_ok(
+        &mut server,
+        7,
+        "find_references",
+        json!({ "symbol": "greeter.total" }),
+    );
+    assert!(refs_total["count"].as_u64().unwrap() >= 2);
+    let prev_same_len = server
+        .build_preview_request(preview_args.as_object().unwrap())
+        .expect("preview request after same-length edit");
+    assert!(prev_same_len.sources["app.wodget"].contains("state total: number = 10;"));
+
+    // 2. Same-length external edit to imported module `ui.wodget` (`label` -> `title`, same length!).
+    let ui_same_len = ui_v1.replace("label", "title");
+    assert_eq!(ui_same_len.len(), ui_v1.len());
+    ws.write("ui.wodget", &ui_same_len);
+    let d_broken_prop = call_tool_ok(&mut server, 8, "diagnose", json!({}));
+    assert_eq!(
+        d_broken_prop["valid"],
+        json!(false),
+        "changing imported component prop name must immediately invalidate app.wodget"
+    );
+    let prev_ui = server
+        .build_preview_request(preview_args.as_object().unwrap())
+        .expect("preview request after ui edit");
+    assert!(prev_ui.sources["ui.wodget"].contains("prop title: text;"));
+    // Restore ui.wodget and verify recovery.
+    ws.write("ui.wodget", ui_v1);
+    assert_eq!(
+        call_tool_ok(&mut server, 9, "diagnose", json!({}))["valid"],
+        json!(true)
+    );
+
+    // 3. Add a new module `extra.wodget` and import it from `app.wodget`.
+    let extra_mod = r#"module {
+  export component Pill {
+    prop text_val: text;
+    view {
+      <em>{text_val}</em>
+    }
+  }
+}
+"#;
+    ws.write("extra.wodget", extra_mod);
+    let app_with_extra = app_same_len
+        .replace(
+            r#"import { Badge } from "./ui.wodget";"#,
+            "import { Badge } from \"./ui.wodget\";\n  import { Pill } from \"./extra.wodget\";",
+        )
+        .replace(
+            r#"<Badge label="hello"></Badge>"#,
+            "<Badge label=\"hello\"></Badge>\n        <Pill text_val=\"added\"></Pill>",
+        );
+    ws.write("app.wodget", &app_with_extra);
+
+    let d_added = call_tool_ok(&mut server, 10, "diagnose", json!({}));
+    assert_eq!(d_added["valid"], json!(true));
+    let cs_added = call_tool_ok(
+        &mut server,
+        11,
+        "compile_summary",
+        json!({ "target": "web", "per_actor_isolation": false }),
+    );
+    assert!(cs_added["total_bundle_bytes"].as_u64().unwrap() > 0);
+    let prev_added = server
+        .build_preview_request(preview_args.as_object().unwrap())
+        .expect("preview request with added module");
+    assert!(prev_added.sources.contains_key("extra.wodget"));
+
+    // 4. Delete `extra.wodget` on disk -> diagnose fails, preview no longer includes it.
+    fs::remove_file(ws.path().join("extra.wodget")).expect("remove extra.wodget");
+    let d_deleted = call_tool_ok(&mut server, 12, "diagnose", json!({}));
+    assert_eq!(d_deleted["valid"], json!(false));
+    let prev_deleted = server
+        .build_preview_request(preview_args.as_object().unwrap())
+        .expect("preview request after deleting extra module");
+    assert!(!prev_deleted.sources.contains_key("extra.wodget"));
+    // Restore app without extra import.
+    ws.write("app.wodget", &app_same_len);
+    assert_eq!(
+        call_tool_ok(&mut server, 13, "diagnose", json!({}))["valid"],
+        json!(true)
+    );
+
+    // 5. Modify `policy.json` on disk (revoke actor grant -> diagnose fails, preview reflects new policy).
+    let policy_revoked = r#"{
+  "schema_version": 3,
+  "data": { "board": { "fields": { "message": "text" } } },
+  "capabilities": { "post": { "store": "board", "field": "message" } },
+  "actors": { "greeter": { "reads": [], "uses": [] } }
+}"#;
+    ws.write("policy.json", policy_revoked);
+    let d_pol_revoked = call_tool_ok(&mut server, 14, "diagnose", json!({}));
+    assert_eq!(d_pol_revoked["valid"], json!(false));
+    let prev_pol = server
+        .build_preview_request(preview_args.as_object().unwrap())
+        .expect("preview request after policy edit");
+    assert!(prev_pol.policy_json.contains("\"uses\": []"));
+    ws.write("policy.json", policy_v1);
+    assert_eq!(
+        call_tool_ok(&mut server, 15, "diagnose", json!({}))["valid"],
+        json!(true)
+    );
+
+    // 6. Modify `flow.contract.json` on disk & check `check_flow_contract`.
+    let app_leaking =
+        app_same_len.replace(r#"invoke post("v1:" + text(total));"#, "invoke post(note);");
+    ws.write("app.wodget", &app_leaking);
+    let fc_violated = call_tool_ok(
+        &mut server,
+        16,
+        "check_flow_contract",
+        json!({ "require_contract": true }),
+    );
+    assert_eq!(fc_violated["passed"], json!(false));
+
+    // Modify contract on disk to allow `note` -> `board_msg` -> passes again.
+    let contract_allow_board = r#"{
+  "schema_version": 2,
+  "nodes": [
+    {
+      "id": "note",
+      "kind": "source",
+      "endpoint": { "kind": "user_input", "input": "actor:greeter/note", "field_path": [] }
+    },
+    {
+      "id": "board_msg",
+      "kind": "sink",
+      "endpoint": { "kind": "capability_argument", "capability": "post", "field_path": [] }
+    }
+  ],
+  "edges": [],
+  "restrictions": [
+    { "id": "note_allowed_on_board", "from": "note", "label": "allow_only", "allow": ["board_msg"] }
+  ]
+}"#;
+    ws.write("flow.contract.json", contract_allow_board);
+    let fc_now_pass = call_tool_ok(
+        &mut server,
+        17,
+        "check_flow_contract",
+        json!({ "require_contract": true }),
+    );
+    assert_eq!(fc_now_pass["passed"], json!(true));
+
+    // 7. Transient overlays (`files_overlay`, `policy_overlay`, `contract_overlay`) apply ONLY for
+    //    that request and expire immediately on the next request without mutating base state.
+    let d_ov = call_tool_ok(
+        &mut server,
+        18,
+        "diagnose",
+        json!({
+            "files_overlay": { "app.wodget": app_leaking },
+            "policy_overlay": policy_revoked,
+            "contract_overlay": contract_pass
+        }),
+    );
+    assert_eq!(d_ov["valid"], json!(false));
+    let d_after_ov = call_tool_ok(&mut server, 19, "diagnose", json!({}));
+    assert_eq!(
+        d_after_ov["valid"],
+        json!(true),
+        "overlays must expire on the next request"
+    );
+
+    let fc_ov = call_tool_ok(
+        &mut server,
+        20,
+        "check_flow_contract",
+        json!({ "contract_overlay": contract_pass, "require_contract": true }),
+    );
+    assert_eq!(fc_ov["passed"], json!(false));
+    let fc_after_ov = call_tool_ok(
+        &mut server,
+        21,
+        "check_flow_contract",
+        json!({ "require_contract": true }),
+    );
+    assert_eq!(fc_after_ov["passed"], json!(true));
+
+    // Remove default `flow.contract.json` -> `require_contract: true` fails cleanly.
+    fs::remove_file(ws.path().join("flow.contract.json")).expect("remove flow.contract.json");
+    let (no_fc_code, _) = call_tool_err(
+        &mut server,
+        22,
+        "check_flow_contract",
+        json!({ "require_contract": true }),
+    );
+    assert!(!no_fc_code.is_empty());
+
+    // 8. Disk refresh error (invalid UTF-8 source file) surfaces cleanly instead of stale cached success!
+    fs::write(ws.path().join("corrupt.wodget"), [0xFFu8, 0xFE, 0x00, 0xFF])
+        .expect("write invalid utf8");
+    let (utf8_code, _) = call_tool_err(&mut server, 23, "diagnose", json!({}));
+    assert_eq!(utf8_code, "INVALID_UTF8");
+    let (utf8_cs_code, _) = call_tool_err(&mut server, 24, "compile_summary", json!({}));
+    assert_eq!(utf8_cs_code, "INVALID_UTF8");
+    fs::remove_file(ws.path().join("corrupt.wodget")).expect("remove corrupt file");
+
+    // 9. Deleting an explicitly configured `--policy` surfaces FILE_NOT_FOUND instead of stale cache.
+    let mut explicit_cfg = McpConfig::new(ws.path());
+    explicit_cfg.policy = Some(PathBuf::from("policy.json"));
+    let mut explicit_server = McpServer::new(explicit_cfg).expect("start explicit policy server");
+    assert_eq!(
+        call_tool_ok(&mut explicit_server, 1, "diagnose", json!({}))["valid"],
+        json!(true)
+    );
+    fs::remove_file(ws.path().join("policy.json")).expect("delete configured policy");
+    let (missing_pol_code, _) = call_tool_err(&mut explicit_server, 2, "diagnose", json!({}));
+    assert_eq!(missing_pol_code, "FILE_NOT_FOUND");
+}
+
+#[test]
+fn mcp_diagnose_reports_missing_malformed_policy_missing_entry_and_library_only() {
+    // 1. Syntactically valid ill-typed app WITHOUT policy -> valid: false, POLICY_MISSING, semantic_checks_run: false.
+    let ws = TempWorkspace::new("item5-policy");
+    let ill_typed_app = r#"app "IllTyped" {
+  layout workspace;
+  actor main {
+    state count: number = "not_a_number";
+    view {
+      <p>{count}</p>
+    }
+  }
+}
+"#;
+    let fixed_app = ill_typed_app.replace("\"not_a_number\"", "42");
+    let valid_policy = r#"{
+  "schema_version": 3,
+  "data": {},
+  "capabilities": {},
+  "actors": { "main": { "reads": [], "uses": [] } }
+}"#;
+    ws.write("app.wodget", ill_typed_app);
+
+    let mut server = McpServer::new(McpConfig::new(ws.path())).expect("start server");
+    let d_missing = call_tool_ok(&mut server, 1, "diagnose", json!({}));
+    assert_eq!(d_missing["valid"], json!(false));
+    assert_eq!(d_missing["semantic_checks_run"], json!(false));
+    assert!(
+        d_missing["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "POLICY_MISSING"),
+        "expected POLICY_MISSING diagnostic: {d_missing}"
+    );
+    assert!(
+        !d_missing["checks_skipped"].as_array().unwrap().is_empty(),
+        "expected checks_skipped when policy is missing: {d_missing}"
+    );
+
+    // 2. Malformed policy -> valid: false, semantic_checks_run: false.
+    ws.write("policy.json", "{ malformed json");
+    let d_malformed = call_tool_ok(&mut server, 2, "diagnose", json!({}));
+    assert_eq!(d_malformed["valid"], json!(false));
+    assert_eq!(d_malformed["semantic_checks_run"], json!(false));
+    assert!(d_malformed["error_count"].as_u64().unwrap() >= 1);
+
+    // 3. Supply valid policy -> type error surfaces, semantic_checks_run: true, valid: false.
+    ws.write("policy.json", valid_policy);
+    let d_typed = call_tool_ok(&mut server, 3, "diagnose", json!({}));
+    assert_eq!(d_typed["valid"], json!(false));
+    assert_eq!(d_typed["semantic_checks_run"], json!(true));
+    assert!(d_typed["error_count"].as_u64().unwrap() >= 1);
+
+    // 4. Fix app -> valid: true, semantic_checks_run: true, checks_skipped: [].
+    ws.write("app.wodget", &fixed_app);
+    let d_ok = call_tool_ok(&mut server, 4, "diagnose", json!({}));
+    assert_eq!(d_ok["valid"], json!(true));
+    assert_eq!(d_ok["semantic_checks_run"], json!(true));
+    assert_eq!(d_ok["error_count"], json!(0));
+    assert_eq!(d_ok["checks_skipped"], json!([]));
+
+    // 5. Missing entry (empty workspace) -> valid: false, ENTRY_MISSING, semantic_checks_run: false.
+    let empty_ws = TempWorkspace::new("item5-empty");
+    let mut empty_server =
+        McpServer::new(McpConfig::new(empty_ws.path())).expect("start empty server");
+    let d_empty = call_tool_ok(&mut empty_server, 1, "diagnose", json!({}));
+    assert_eq!(d_empty["valid"], json!(false));
+    assert_eq!(d_empty["semantic_checks_run"], json!(false));
+    assert!(
+        d_empty["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "ENTRY_MISSING"),
+        "expected ENTRY_MISSING: {d_empty}"
+    );
+
+    // 6. Library-only workspace (no policy.json) -> parse/link succeed, semantic_checks_run: false,
+    //    checks_skipped includes "policy_and_app_checks".
+    let lib_ws = TempWorkspace::new("item5-lib");
+    lib_ws.write(
+        "widgets.wodget",
+        r#"module {
+  export component Chip {
+    prop label: text;
+    view {
+      <span>{label}</span>
+    }
+  }
+}
+"#,
+    );
+    let mut lib_server = McpServer::new(McpConfig::new(lib_ws.path())).expect("start lib server");
+    let d_lib = call_tool_ok(&mut lib_server, 1, "diagnose", json!({}));
+    assert_eq!(d_lib["valid"], json!(true));
+    assert_eq!(d_lib["error_count"], json!(0));
+    assert_eq!(d_lib["semantic_checks_run"], json!(false));
+    assert!(
+        d_lib["checks_skipped"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s == "policy_and_app_checks"),
+        "expected policy_and_app_checks in checks_skipped: {d_lib}"
+    );
+}
+
+#[test]
+fn mcp_transactional_multi_file_writes_handle_faults_conflicts_and_rollback() {
+    let ws = TempWorkspace::new("item6-tx");
+
+    let ui_orig = "module {\n  export component Badge {\n    prop label: text;\n    view {\n      <span>{label}</span>\n    }\n  }\n}\n";
+    // Deliberately unformatted spacing so format_source(write: true) modifies both files!
+    let ui_unformatted = "module {\nexport component Badge {\nprop label: text;\nview { <span>{label}</span> }\n}\n}\n";
+    let app_orig = r#"app "TxDemo" {
+  import { Badge } from "./ui.wodget";
+  layout workspace;
+  data board {
+    message: text = "";
+  }
+  capability post writes board.message;
+  actor sender {
+    uses post;
+    state msg: text = "ok";
+    action send() {
+      invoke post(msg);
+    }
+    view {
+      <section>
+        <Badge label={msg}></Badge>
+        <button on:click={send()}>Send</button>
+      </section>
+    }
+  }
+}
+"#;
+    let app_unformatted = "app \"TxDemo\" {\nimport { Badge } from \"./ui.wodget\";\nlayout workspace;\ndata board { message: text = \"\"; }\ncapability post writes board.message;\nactor sender {\nuses post;\nstate msg: text = \"ok\";\naction send() { invoke post(msg); }\nview { <section><Badge label={msg}></Badge><button on:click={send()}>Send</button></section> }\n}\n}\n";
+    let policy = r#"{
+  "schema_version": 3,
+  "data": { "board": { "fields": { "message": "text" } } },
+  "capabilities": { "post": { "store": "board", "field": "message" } },
+  "actors": { "sender": { "reads": [], "uses": ["post"] } }
+}"#;
+
+    ws.write("app.wodget", app_orig);
+    ws.write("ui.wodget", ui_orig);
+    ws.write("policy.json", policy);
+
+    let mut server = McpServer::new(McpConfig::new(ws.path())).expect("start tx server");
+
+    // 1. Injected staging failure on multi-file rename_symbol -> zero targets modified, zero temp files.
+    server.set_write_fault_hook(Some(WriteFaultHook::FailStageAt(1)));
+    let err_stage = call_tool_err_obj(
+        &mut server,
+        1,
+        "rename_symbol",
+        json!({ "symbol": "Badge", "new_name": "Pill", "dry_run": false }),
+    );
+    assert_eq!(err_stage["code"], "WORKSPACE_IO");
+    assert_eq!(ws.read("app.wodget"), app_orig);
+    assert_eq!(ws.read("ui.wodget"), ui_orig);
+    assert_no_temp_files(ws.path());
+
+    // 2. Injected second replacement failure on multi-file rename_symbol -> first file rolled back cleanly,
+    //    zero temp files left, next query in same session sees original disk state!
+    server.set_write_fault_hook(Some(WriteFaultHook::FailReplaceAt(1)));
+    let err_rep = call_tool_err_obj(
+        &mut server,
+        2,
+        "rename_symbol",
+        json!({ "symbol": "Badge", "new_name": "Pill", "dry_run": false }),
+    );
+    assert_eq!(err_rep["code"], "WORKSPACE_IO");
+    assert_eq!(
+        err_rep["details"]["rolled_back_paths"],
+        json!(["app.wodget"])
+    );
+    assert_eq!(err_rep["details"]["unrecovered_paths"], json!([]));
+    assert_eq!(ws.read("app.wodget"), app_orig);
+    assert_eq!(ws.read("ui.wodget"), ui_orig);
+    assert_no_temp_files(ws.path());
+    server.set_write_fault_hook(None);
+    let sym_after_rb = call_tool_ok(
+        &mut server,
+        3,
+        "inspect_symbol",
+        json!({ "symbol": "Badge" }),
+    );
+    assert_eq!(sym_after_rb["name"], "Badge");
+
+    // 3. Later target changed externally between preflight and replace -> earlier file rolled back,
+    //    external edit on later target preserved byte-for-byte!
+    let ui_external_edit =
+        ui_orig.replace("<span>{label}</span>", "<span class=\"ext\">{label}</span>");
+    let ext_clone = ui_external_edit.clone();
+    server.set_write_fault_hook(Some(WriteFaultHook::Callback(Arc::new(
+        move |point, root| {
+            if let WriteFaultPoint::BeforeReplace { index: 1, rel_path } = point {
+                fs::write(root.join(rel_path), &ext_clone).expect("simulate external edit");
+            }
+            WriteFaultAction::Continue
+        },
+    ))));
+    let err_ext = call_tool_err_obj(
+        &mut server,
+        4,
+        "rename_symbol",
+        json!({ "symbol": "Badge", "new_name": "Pill", "dry_run": false }),
+    );
+    assert_eq!(err_ext["code"], "CONCURRENT_MODIFICATION");
+    assert_eq!(
+        err_ext["details"]["rolled_back_paths"],
+        json!(["app.wodget"])
+    );
+    assert_eq!(err_ext["details"]["unrecovered_paths"], json!([]));
+    assert_eq!(ws.read("app.wodget"), app_orig);
+    assert_eq!(ws.read("ui.wodget"), ui_external_edit);
+    assert_no_temp_files(ws.path());
+    server.set_write_fault_hook(None);
+    // Restore ui.wodget for next test.
+    ws.write("ui.wodget", ui_orig);
+
+    // 4. Rollback conflict: earlier replaced file (`app.wodget`) modified concurrently BEFORE rollback
+    //    while second target (`ui.wodget`) fails replacement -> concurrent edit on `app.wodget`
+    //    PRESERVED, unrecovered path explicitly reported, next query sees reconciled disk state!
+    let app_concurrent_edit = app_orig.replace(
+        "state msg: text = \"ok\";",
+        "state msg: text = \"concurrent\";",
+    );
+    let conc_clone = app_concurrent_edit.clone();
+    server.set_write_fault_hook(Some(WriteFaultHook::Callback(Arc::new(
+        move |point, root| {
+            if let WriteFaultPoint::BeforeReplace { index: 1, rel_path } = point {
+                fs::write(root.join("app.wodget"), &conc_clone)
+                    .expect("simulate concurrent edit on earlier target");
+                return WriteFaultAction::Fail {
+                    code: "WORKSPACE_IO".into(),
+                    message: format!("injected replace failure on `{rel_path}`"),
+                };
+            }
+            WriteFaultAction::Continue
+        },
+    ))));
+    let err_conflict = call_tool_err_obj(
+        &mut server,
+        5,
+        "rename_symbol",
+        json!({ "symbol": "Badge", "new_name": "Pill", "dry_run": false }),
+    );
+    assert_eq!(err_conflict["code"], "BATCH_WRITE_ROLLBACK_CONFLICT");
+    assert_eq!(
+        err_conflict["details"]["rollback_conflicts"],
+        json!(["app.wodget"])
+    );
+    assert_eq!(
+        err_conflict["details"]["unrecovered_paths"],
+        json!(["app.wodget"])
+    );
+    assert!(
+        err_conflict["message"]
+            .as_str()
+            .unwrap()
+            .contains("app.wodget"),
+        "error message must name unrecovered path: {err_conflict}"
+    );
+    assert_eq!(
+        ws.read("app.wodget"),
+        app_concurrent_edit,
+        "concurrent edit on earlier target MUST NOT be clobbered"
+    );
+    assert_eq!(ws.read("ui.wodget"), ui_orig);
+    assert_no_temp_files(ws.path());
+    server.set_write_fault_hook(None);
+    // Next query in the SAME session must reflect reconciled disk state!
+    assert_eq!(
+        server.engine().snapshot().effective_file("app.wodget"),
+        Some(app_concurrent_edit.as_str())
+    );
+    assert_eq!(
+        call_tool_ok(&mut server, 6, "diagnose", json!({}))["valid"],
+        json!(true)
+    );
+
+    // 5. Clean multi-file rename_symbol success -> both files updated, zero temp files left.
+    ws.write("app.wodget", app_orig);
+    let ren_ok = call_tool_ok(
+        &mut server,
+        7,
+        "rename_symbol",
+        json!({ "symbol": "Badge", "new_name": "Pill", "dry_run": false }),
+    );
+    assert_eq!(ren_ok["post_rename_error_count"], 0);
+    assert!(ws.read("app.wodget").contains("<Pill label={msg}></Pill>"));
+    assert!(ws.read("ui.wodget").contains("export component Pill"));
+    assert_no_temp_files(ws.path());
+
+    // 6. Exercise `format_source(write: true)` through the same transactional writer (fault + success).
+    ws.write("app.wodget", app_unformatted);
+    ws.write("ui.wodget", ui_unformatted);
+    server.set_write_fault_hook(Some(WriteFaultHook::FailReplaceAt(1)));
+    let err_fmt = call_tool_err_obj(
+        &mut server,
+        8,
+        "format_source",
+        json!({ "files": ["app.wodget", "ui.wodget"], "write": true }),
+    );
+    assert_eq!(err_fmt["code"], "WORKSPACE_IO");
+    assert_eq!(
+        err_fmt["details"]["rolled_back_paths"],
+        json!(["app.wodget"])
+    );
+    assert_eq!(ws.read("app.wodget"), app_unformatted);
+    assert_eq!(ws.read("ui.wodget"), ui_unformatted);
+    assert_no_temp_files(ws.path());
+
+    server.set_write_fault_hook(None);
+    let fmt_ok = call_tool_ok(
+        &mut server,
+        9,
+        "format_source",
+        json!({ "files": ["app.wodget", "ui.wodget"], "write": true }),
+    );
+    assert_eq!(fmt_ok["written_count"], 2);
+    assert_ne!(ws.read("app.wodget"), app_unformatted);
+    assert_ne!(ws.read("ui.wodget"), ui_unformatted);
+    assert_no_temp_files(ws.path());
+
+    // 7. Exercise `apply_quick_fix(dry_run: false)` through the same transactional writer (fault + success).
+    let app_missing_uses = app_orig.replace("    uses post;\n", "");
+    ws.write("app.wodget", &app_missing_uses);
+    ws.write("ui.wodget", ui_orig);
+    let d_qf = call_tool_ok(&mut server, 10, "diagnose", json!({}));
+    let diag_id = d_qf["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| {
+            d["quick_fixes"].as_array().is_some_and(|fs| {
+                fs.iter()
+                    .any(|f| f["title"].as_str().unwrap_or("").contains("uses post"))
+            })
+        })
+        .expect("missing uses diagnostic")["diagnostic_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    server.set_write_fault_hook(Some(WriteFaultHook::FailStageAt(0)));
+    let err_qf_stage = call_tool_err_obj(
+        &mut server,
+        11,
+        "apply_quick_fix",
+        json!({ "diagnostic_id": diag_id, "fix_index": 0, "dry_run": false }),
+    );
+    assert_eq!(err_qf_stage["code"], "WORKSPACE_IO");
+    assert_eq!(ws.read("app.wodget"), app_missing_uses);
+    assert_no_temp_files(ws.path());
+
+    server.set_write_fault_hook(None);
+    let qf_ok = call_tool_ok(
+        &mut server,
+        12,
+        "apply_quick_fix",
+        json!({ "diagnostic_id": diag_id, "fix_index": 0, "dry_run": false }),
+    );
+    assert_eq!(qf_ok["diagnose"]["valid"], json!(true));
+    assert!(ws.read("app.wodget").contains("uses post;"));
+    assert_no_temp_files(ws.path());
+
+    // 8. Dry runs and `--readonly` NEVER write to disk or invoke the staging writer (zero temp files).
+    let forbidden_hook = WriteFaultHook::Callback(Arc::new(|point, _| {
+        panic!("dry-run / --readonly must never invoke transactional writer: {point:?}");
+    }));
+    server.set_write_fault_hook(Some(forbidden_hook.clone()));
+    let _ = call_tool_ok(
+        &mut server,
+        13,
+        "rename_symbol",
+        json!({ "symbol": "Badge", "new_name": "Tag", "dry_run": true }),
+    );
+    let _ = call_tool_ok(
+        &mut server,
+        14,
+        "format_source",
+        json!({ "files": ["app.wodget"], "write": false }),
+    );
+    assert_no_temp_files(ws.path());
+
+    let mut ro_cfg = McpConfig::new(ws.path());
+    ro_cfg.readonly = true;
+    let mut ro_server = McpServer::new(ro_cfg).expect("start readonly server");
+    ro_server.set_write_fault_hook(Some(forbidden_hook));
+    let (ro1, _) = call_tool_err(
+        &mut ro_server,
+        1,
+        "rename_symbol",
+        json!({ "symbol": "Badge", "new_name": "Tag", "dry_run": false }),
+    );
+    assert_eq!(ro1, "READONLY_WORKSPACE");
+    let (ro2, _) = call_tool_err(
+        &mut ro_server,
+        2,
+        "format_source",
+        json!({ "files": ["app.wodget"], "write": true }),
+    );
+    assert_eq!(ro2, "READONLY_WORKSPACE");
+    let (ro3, _) = call_tool_err(
+        &mut ro_server,
+        3,
+        "apply_quick_fix",
+        json!({ "diagnostic_id": "diag_dummy", "fix_index": 0, "dry_run": false }),
+    );
+    assert_eq!(ro3, "READONLY_WORKSPACE");
+    assert_no_temp_files(ws.path());
+}
+
+#[test]
+fn mcp_apply_quick_fix_targets_specific_diagnostic_id_and_rejects_stale_ambiguous_mismatched() {
+    let ws = TempWorkspace::new("item7-targeted");
+    let two_comp_typos = r#"app "TwoCompTypos" {
+  layout workspace;
+  component Badge {
+    prop label: text;
+    view {
+      <span>{label}</span>
+    }
+  }
+  actor demo {
+    view {
+      <section>
+        <Badg label="first"></Badg>
+        <Badg label="second"></Badg>
+      </section>
+    }
+  }
+}
+"#;
+    let policy = r#"{
+  "schema_version": 3,
+  "data": {},
+  "capabilities": {},
+  "actors": { "demo": { "reads": [], "uses": [] } }
+}"#;
+    ws.write("app.wodget", two_comp_typos);
+    ws.write("policy.json", policy);
+
+    let mut server = McpServer::new(McpConfig::new(ws.path())).expect("start server");
+
+    // Verify `tools/list` schema advertises optional `diagnostic_id` and `required: ["fix_index"]`.
+    let tools = rpc_req(&mut server, 1, "tools/list", json!({}));
+    let qf_tool = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "apply_quick_fix")
+        .expect("apply_quick_fix tool");
+    assert!(qf_tool["inputSchema"]["properties"]["diagnostic_id"].is_object());
+    assert_eq!(qf_tool["inputSchema"]["required"], json!(["fix_index"]));
+
+    // Diagnose yields TWO diagnostics with identical file, code, and fix title (`Replace `Badg` with `Badge``).
+    let diag = call_tool_ok(&mut server, 2, "diagnose", json!({}));
+    assert_eq!(diag["valid"], json!(false));
+    let typo_diags: Vec<&Value> = diag["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| {
+            d["quick_fixes"].as_array().is_some_and(|fs| {
+                fs.iter()
+                    .any(|f| f["title"] == "Replace `Badg` with `Badge`")
+            })
+        })
+        .collect();
+    assert_eq!(
+        typo_diags.len(),
+        2,
+        "expected 2 identical-title component-typo diagnostics: {diag}"
+    );
+    assert_eq!(typo_diags[0]["file"], typo_diags[1]["file"]);
+    assert_eq!(typo_diags[0]["code"], typo_diags[1]["code"]);
+    assert_ne!(
+        typo_diags[0]["diagnostic_id"],
+        typo_diags[1]["diagnostic_id"]
+    );
+
+    let shared_code = typo_diags[0]["code"].as_str().unwrap().to_owned();
+    let first_id = typo_diags[0]["diagnostic_id"].as_str().unwrap().to_owned();
+    let second_id = typo_diags[1]["diagnostic_id"].as_str().unwrap().to_owned();
+    let fix_idx = typo_diags[1]["quick_fixes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|f| f["title"] == "Replace `Badg` with `Badge`")
+        .unwrap();
+
+    // 1. Omitted `diagnostic_id` with ambiguous `(file, diagnostic_code)` -> AMBIGUOUS_DIAGNOSTIC, zero writes.
+    let (amb_code, amb_msg) = call_tool_err(
+        &mut server,
+        3,
+        "apply_quick_fix",
+        json!({ "file": "app.wodget", "diagnostic_code": shared_code, "fix_index": fix_idx, "dry_run": false }),
+    );
+    assert_eq!(amb_code, "AMBIGUOUS_DIAGNOSTIC");
+    assert!(amb_msg.contains(&first_id) && amb_msg.contains(&second_id));
+    assert_eq!(ws.read("app.wodget"), two_comp_typos);
+
+    // 2. Mismatched `(diagnostic_id, file/diagnostic_code)` -> DIAGNOSTIC_MISMATCH, zero writes.
+    let (mis1, _) = call_tool_err(
+        &mut server,
+        4,
+        "apply_quick_fix",
+        json!({ "diagnostic_id": second_id, "file": "other.wodget", "fix_index": fix_idx, "dry_run": false }),
+    );
+    assert_eq!(mis1, "DIAGNOSTIC_MISMATCH");
+    let (mis2, _) = call_tool_err(
+        &mut server,
+        5,
+        "apply_quick_fix",
+        json!({ "diagnostic_id": second_id, "diagnostic_code": "WRONG_CODE", "fix_index": fix_idx, "dry_run": false }),
+    );
+    assert_eq!(mis2, "DIAGNOSTIC_MISMATCH");
+    assert_eq!(ws.read("app.wodget"), two_comp_typos);
+
+    // 3. Invalid `fix_index` -> QUICK_FIX_NOT_FOUND, zero writes.
+    let (oob_code, _) = call_tool_err(
+        &mut server,
+        6,
+        "apply_quick_fix",
+        json!({ "diagnostic_id": second_id, "fix_index": 99, "dry_run": false }),
+    );
+    assert_eq!(oob_code, "QUICK_FIX_NOT_FOUND");
+    assert_eq!(ws.read("app.wodget"), two_comp_typos);
+
+    // 4. Dry-run targeting ONLY the second diagnostic leaves first untouched AND leaves disk untouched.
+    let dry = call_tool_ok(
+        &mut server,
+        7,
+        "apply_quick_fix",
+        json!({ "diagnostic_id": second_id, "fix_index": fix_idx, "dry_run": true }),
+    );
+    let dry_text = dry["updated_files"]["app.wodget"].as_str().unwrap();
+    assert!(
+        dry_text.contains("<Badg label=\"first\"></Badg>"),
+        "first diagnostic site must remain untouched in dry_run: {dry_text}"
+    );
+    assert!(
+        dry_text.contains("<Badge label=\"second\">"),
+        "second diagnostic site must be fixed in dry_run: {dry_text}"
+    );
+    assert_eq!(ws.read("app.wodget"), two_comp_typos);
+
+    // 5. Disk write targeting ONLY the second diagnostic updates ONLY the second site!
+    let applied = call_tool_ok(
+        &mut server,
+        8,
+        "apply_quick_fix",
+        json!({ "diagnostic_id": second_id, "fix_index": fix_idx, "dry_run": false }),
+    );
+    let persisted = ws.read("app.wodget");
+    assert!(persisted.contains("<Badg label=\"first\"></Badg>"));
+    assert!(persisted.contains("<Badge label=\"second\">"));
+    assert_eq!(applied["diagnose"]["valid"], json!(false));
+
+    // 6. Reusing stale `first_id` after disk mutation -> STALE_DIAGNOSTIC, zero writes.
+    let (stale_code, _) = call_tool_err(
+        &mut server,
+        9,
+        "apply_quick_fix",
+        json!({ "diagnostic_id": first_id, "fix_index": fix_idx, "dry_run": false }),
+    );
+    assert_eq!(stale_code, "STALE_DIAGNOSTIC");
+    assert_eq!(ws.read("app.wodget"), persisted);
+
+    // 7. Restore clean single-diagnostic file and verify legacy `(file, diagnostic_code)` succeeds uniquely!
+    let single_missing_uses = r#"app "SingleLegacy" {
+  layout workspace;
+  data board {
+    message: text = "";
+  }
+  capability post writes board.message;
+  actor demo {
+    action send() {
+      invoke post("ok");
+    }
+    view {
+      <button on:click={send()}>Send</button>
+    }
+  }
+}
+"#;
+    let single_policy = r#"{
+  "schema_version": 3,
+  "data": { "board": { "fields": { "message": "text" } } },
+  "capabilities": { "post": { "store": "board", "field": "message" } },
+  "actors": { "demo": { "reads": [], "uses": ["post"] } }
+}"#;
+    ws.write("app.wodget", single_missing_uses);
+    ws.write("policy.json", single_policy);
+    let d_single = call_tool_ok(&mut server, 10, "diagnose", json!({}));
+    let single_code = d_single["diagnostics"][0]["code"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let legacy_ok = call_tool_ok(
+        &mut server,
+        11,
+        "apply_quick_fix",
+        json!({ "file": "app.wodget", "diagnostic_code": single_code, "fix_index": 0, "dry_run": false }),
+    );
+    assert_eq!(
+        legacy_ok["diagnose"]["valid"],
+        json!(true),
+        "unexpected diagnostics after legacy fix: {legacy_ok}"
+    );
+    assert!(ws.read("app.wodget").contains("uses post;"));
+    assert_no_temp_files(ws.path());
+}
+
+#[test]
+fn mcp_flow_quick_fix_narrow_nested_payload_occurrence_collision_and_suppression() {
+    // 1. Nested payload with two sibling fields + list element: narrow fix keeps sibling & unrelated source disallowed!
+    let ws = TempWorkspace::new("item1-flow-qf");
+    let nested_app = r#"app "NestedFlow" {
+  layout workspace;
+  record Item {
+    label: text;
+    secret: text;
+  }
+  record Batch {
+    note: text;
+    items: list<Item>;
+  }
+  record Ack {
+    ok: bool;
+  }
+  capability submit_batch mutation(Batch) -> Ack;
+  actor intake {
+    uses submit_batch;
+    state ssn: text = "";
+    state dob: text = "";
+    action send() {
+      let _r = await submit_batch(Batch {
+        note: "public",
+        items: [Item { label: "safe", secret: ssn }]
+      });
+    }
+    view {
+      <section>
+        <input input="ssn" bind:value={ssn}>
+        <input input="dob" bind:value={dob}>
+        <button on:click={send()}>Send</button>
+      </section>
+    }
+  }
+}
+"#;
+    let nested_policy = r#"{
+  "schema_version": 3,
+  "records": {
+    "Item": { "label": "text", "secret": "text" },
+    "Batch": { "note": "text", "items": { "list": { "record": "Item" } } },
+    "Ack": { "ok": "bool" }
+  },
+  "data": {},
+  "capabilities": {},
+  "operations": {
+    "submit_batch": {
+      "kind": "mutation",
+      "input": { "record": "Batch" },
+      "output": { "record": "Ack" },
+      "binding": "batch_api"
+    }
+  },
+  "providers": {
+    "batch_api": { "transport": "json", "path": "/api/batch" }
+  },
+  "actors": {
+    "intake": { "reads": [], "uses": ["submit_batch"] }
+  }
+}"#;
+    let nested_contract = r#"{
+  "schema_version": 2,
+  "nodes": [
+    {
+      "id": "ssn",
+      "kind": "source",
+      "endpoint": { "kind": "user_input", "input": "actor:intake/ssn", "field_path": [] }
+    },
+    {
+      "id": "dob",
+      "kind": "source",
+      "endpoint": { "kind": "user_input", "input": "actor:intake/dob", "field_path": [] }
+    },
+    {
+      "id": "allow_note",
+      "kind": "sink",
+      "endpoint": { "kind": "capability_argument", "capability": "submit_batch", "field_path": ["note"] }
+    }
+  ],
+  "edges": [],
+  "restrictions": [
+    {
+      "id": "confine_ssn",
+      "from": "ssn",
+      "label": "allow_only",
+      "allow": ["allow_note"]
+    },
+    {
+      "id": "confine_dob",
+      "from": "dob",
+      "label": "allow_only",
+      "allow": []
+    }
+  ]
+}"#;
+    ws.write("app.wodget", nested_app);
+    ws.write("policy.json", nested_policy);
+    ws.write("flow.contract.json", nested_contract);
+
+    let mut server = McpServer::new(McpConfig::new(ws.path())).expect("start flow server");
+    let d1 = call_tool_ok(&mut server, 1, "diagnose", json!({}));
+    let vio1 = d1["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["code"] == "FLOW_CONTRACT_VIOLATION")
+        .expect("expected flow violation");
+    let vio1_id = vio1["diagnostic_id"].as_str().unwrap().to_owned();
+    let fix1_idx = vio1["quick_fixes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|f| f["kind"] == "quickfix")
+        .expect("expected narrow list-element quick fix");
+
+    // Dry-run preview first -> disk untouched.
+    let dry1 = call_tool_ok(
+        &mut server,
+        2,
+        "apply_quick_fix",
+        json!({ "diagnostic_id": vio1_id, "fix_index": fix1_idx, "dry_run": true }),
+    );
+    assert_eq!(dry1["diagnose"]["valid"], json!(true));
+    assert_eq!(ws.read("flow.contract.json"), nested_contract);
+
+    // Disk persistence via MCP.
+    let applied1 = call_tool_ok(
+        &mut server,
+        3,
+        "apply_quick_fix",
+        json!({ "diagnostic_id": vio1_id, "fix_index": fix1_idx, "dry_run": false }),
+    );
+    assert_eq!(applied1["diagnose"]["valid"], json!(true));
+    let persisted_contract: Value =
+        serde_json::from_str(&ws.read("flow.contract.json")).expect("valid contract JSON");
+    assert!(
+        persisted_contract["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| {
+                n["endpoint"]["capability"] == "submit_batch"
+                    && n["endpoint"]["field_path"] == json!(["items", { "each": true }, "secret"])
+            }),
+        "expected narrow items[].secret node: {persisted_contract}"
+    );
+    assert!(
+        !persisted_contract["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| {
+                n["endpoint"]["kind"] == "capability_argument"
+                    && n["endpoint"]["field_path"] == json!([])
+            }),
+        "must not add whole-argument sink: {persisted_contract}"
+    );
+
+    // Recheck sibling element field (`label: ssn`) remains disallowed!
+    let sibling_leak = nested_app.replace("label: \"safe\"", "label: ssn");
+    let d_sib = call_tool_ok(
+        &mut server,
+        4,
+        "diagnose",
+        json!({ "files_overlay": { "app.wodget": sibling_leak } }),
+    );
+    assert_eq!(d_sib["valid"], json!(false));
+
+    // Recheck unrelated source (`dob` flowing to `secret: dob`) remains disallowed!
+    let unrelated_src_leak = nested_app.replace("secret: ssn", "secret: dob");
+    let d_unrel = call_tool_ok(
+        &mut server,
+        5,
+        "diagnose",
+        json!({ "files_overlay": { "app.wodget": unrelated_src_leak } }),
+    );
+    assert_eq!(d_unrel["valid"], json!(false));
+
+    // 2. Occurrence-only without existing allowance (`allow: []`) -> emits `capability_occurrence` only!
+    let occ_app = nested_app.replace(
+        r#"let _r = await submit_batch(Batch {
+        note: "public",
+        items: [Item { label: "safe", secret: ssn }]
+      });"#,
+        r#"if (ssn == "yes") {
+        let _r = await submit_batch(Batch {
+          note: "public",
+          items: [Item { label: "safe", secret: "const" }]
+        });
+      }"#,
+    );
+    let empty_allow_contract = r#"{
+  "schema_version": 2,
+  "nodes": [
+    {
+      "id": "ssn",
+      "kind": "source",
+      "endpoint": { "kind": "user_input", "input": "actor:intake/ssn", "field_path": [] }
+    }
+  ],
+  "edges": [],
+  "restrictions": [
+    { "id": "confine_ssn", "from": "ssn", "label": "allow_only", "allow": [] }
+  ]
+}"#;
+    ws.write("app.wodget", &occ_app);
+    ws.write("flow.contract.json", empty_allow_contract);
+    let d_occ = call_tool_ok(&mut server, 6, "diagnose", json!({}));
+    let vio_occ = d_occ["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["code"] == "FLOW_CONTRACT_VIOLATION")
+        .expect("occ violation");
+    let occ_id = vio_occ["diagnostic_id"].as_str().unwrap().to_owned();
+    let occ_fix_idx = vio_occ["quick_fixes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|f| f["kind"] == "quickfix")
+        .expect("occ quick fix");
+    let applied_occ = call_tool_ok(
+        &mut server,
+        7,
+        "apply_quick_fix",
+        json!({ "diagnostic_id": occ_id, "fix_index": occ_fix_idx, "dry_run": false }),
+    );
+    assert_eq!(applied_occ["diagnose"]["valid"], json!(true));
+    let occ_doc: Value = serde_json::from_str(&ws.read("flow.contract.json")).unwrap();
+    assert!(
+        occ_doc["nodes"].as_array().unwrap().iter().any(|n| {
+            n["endpoint"]["kind"] == "capability_occurrence"
+                && n["endpoint"]["capability"] == "submit_batch"
+        }),
+        "expected capability_occurrence node: {occ_doc}"
+    );
+    assert!(
+        !occ_doc["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["endpoint"]["kind"] == "capability_argument"),
+        "occurrence-only fix must not emit capability_argument: {occ_doc}"
+    );
+
+    // 3. Existing node ID collision -> disambiguated ID created without overwriting existing node!
+    ws.write("app.wodget", nested_app);
+    let colliding_contract = r#"{
+  "schema_version": 2,
+  "nodes": [
+    {
+      "id": "ssn",
+      "kind": "source",
+      "endpoint": { "kind": "user_input", "input": "actor:intake/ssn", "field_path": [] }
+    },
+    {
+      "id": "allow_submit_batch_items_each_secret",
+      "kind": "sink",
+      "endpoint": { "kind": "capability_argument", "capability": "submit_batch", "field_path": ["note"] }
+    }
+  ],
+  "edges": [],
+  "restrictions": [
+    {
+      "id": "confine_ssn",
+      "from": "ssn",
+      "label": "allow_only",
+      "allow": ["allow_submit_batch_items_each_secret"]
+    }
+  ]
+}"#;
+    ws.write("flow.contract.json", colliding_contract);
+    let d_col = call_tool_ok(&mut server, 8, "diagnose", json!({}));
+    let vio_col = d_col["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["code"] == "FLOW_CONTRACT_VIOLATION")
+        .expect("collision violation");
+    let col_id = vio_col["diagnostic_id"].as_str().unwrap().to_owned();
+    let col_fix_idx = vio_col["quick_fixes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|f| f["kind"] == "quickfix")
+        .expect("collision quick fix");
+    let applied_col = call_tool_ok(
+        &mut server,
+        9,
+        "apply_quick_fix",
+        json!({ "diagnostic_id": col_id, "fix_index": col_fix_idx, "dry_run": false }),
+    );
+    assert_eq!(applied_col["diagnose"]["valid"], json!(true));
+    let col_doc: Value = serde_json::from_str(&ws.read("flow.contract.json")).unwrap();
+    let nodes = col_doc["nodes"].as_array().unwrap();
+    assert!(
+        nodes.iter().any(|n| {
+            n["id"] == "allow_submit_batch_items_each_secret"
+                && n["endpoint"]["field_path"] == json!(["note"])
+        }),
+        "existing colliding node must remain intact: {col_doc}"
+    );
+    assert!(
+        nodes.iter().any(|n| {
+            n["id"] == "allow_submit_batch_items_each_secret_2"
+                && n["endpoint"]["field_path"] == json!(["items", { "each": true }, "secret"])
+        }),
+        "expected disambiguated _2 node: {col_doc}"
+    );
+
+    // 4. `forbid`, grouped `from`, and `allow_ref` offer NO misleading quickfix edit!
+    let forbid_contract = r#"{
+  "schema_version": 2,
+  "nodes": [
+    { "id": "ssn", "kind": "source", "endpoint": { "kind": "user_input", "input": "actor:intake/ssn", "field_path": [] } },
+    { "id": "s_secret", "kind": "sink", "endpoint": { "kind": "capability_argument", "capability": "submit_batch", "field_path": ["items", { "each": true }, "secret"] } }
+  ],
+  "edges": [
+    { "id": "forbid_ssn", "from": "ssn", "to": "s_secret", "label": "forbid" }
+  ],
+  "restrictions": []
+}"#;
+    let grouped_contract = r#"{
+  "schema_version": 2,
+  "nodes": [
+    { "id": "ssn", "kind": "source", "endpoint": { "kind": "user_input", "input": "actor:intake/ssn", "field_path": [] } },
+    { "id": "dob", "kind": "source", "endpoint": { "kind": "user_input", "input": "actor:intake/dob", "field_path": [] } },
+    { "id": "allow_note", "kind": "sink", "endpoint": { "kind": "capability_argument", "capability": "submit_batch", "field_path": ["note"] } }
+  ],
+  "edges": [],
+  "restrictions": [
+    { "id": "confine_pii", "from": ["ssn", "dob"], "label": "allow_only", "allow": ["allow_note"] }
+  ]
+}"#;
+    let allow_ref_contract = r#"{
+  "schema_version": 2,
+  "nodes": [
+    { "id": "ssn", "kind": "source", "endpoint": { "kind": "user_input", "input": "actor:intake/ssn", "field_path": [] } },
+    { "id": "allow_note", "kind": "sink", "endpoint": { "kind": "capability_argument", "capability": "submit_batch", "field_path": ["note"] } }
+  ],
+  "allow_lists": [
+    { "id": "shared_notes", "allow": ["allow_note"] }
+  ],
+  "edges": [],
+  "restrictions": [
+    { "id": "confine_ssn", "from": "ssn", "label": "allow_only", "allow_ref": "shared_notes" }
+  ]
+}"#;
+    for (idx, (label, contract_json)) in [
+        ("forbid", forbid_contract),
+        ("grouped_from", grouped_contract),
+        ("allow_ref", allow_ref_contract),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let d = call_tool_ok(
+            &mut server,
+            20 + idx as i64,
+            "diagnose",
+            json!({ "contract_overlay": contract_json }),
+        );
+        let vio = d["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|diag| diag["code"] == "FLOW_CONTRACT_VIOLATION")
+            .unwrap_or_else(|| panic!("expected violation for {label}: {d}"));
+        let has_quickfix = vio["quick_fixes"]
+            .as_array()
+            .is_some_and(|fs| fs.iter().any(|f| f["kind"] == "quickfix"));
+        assert!(
+            !has_quickfix,
+            "{label} must suppress flow quickfix edit, got: {vio}"
+        );
+    }
+}
+
+#[test]
+fn mcp_rename_covers_reexported_component_scoped_members_and_item_b_reverse_capture() {
+    // Part 1: Imported + re-exported `Badge` rename (preview vs persisted agree; comments/strings/unrelated untouched).
+    {
+        let ws = TempWorkspace::new("item2-badge");
+        let base_mod = r#"module {
+  // Badge comment stays unchanged
+  export component Badge {
+    prop label: text;
+    view {
+      <span class="Badge">{label}</span>
+    }
+  }
+}
+"#;
+        let barrel_mod = r#"module {
+  export { Badge } from "./base_ui.wodget";
+}
+"#;
+        let unrelated_mod = r#"module {
+  export component Badge {
+    prop tone: text;
+    view {
+      <b>{tone}</b>
+    }
+  }
+}
+"#;
+        let app_src = r#"app "BadgeApp" {
+  import { Badge } from "./barrel_ui.wodget";
+  layout workspace;
+  actor main {
+    state text_label: text = "Badge";
+    view {
+      <section>
+        // Badge in comment
+        <Badge label={text_label}></Badge>
+      </section>
+    }
+  }
+}
+"#;
+        let policy = r#"{
+  "schema_version": 3,
+  "data": {},
+  "capabilities": {},
+  "actors": { "main": { "reads": [], "uses": [] } }
+}"#;
+        ws.write("base_ui.wodget", base_mod);
+        ws.write("barrel_ui.wodget", barrel_mod);
+        ws.write("unrelated.wodget", unrelated_mod);
+        ws.write("app.wodget", app_src);
+        ws.write("policy.json", policy);
+
+        let mut server = McpServer::new(McpConfig::new(ws.path())).expect("start badge server");
+        let (b_line, b_col) = line_col_of(base_mod, "export component Badge");
+        let pos_args = json!({
+            "file": "base_ui.wodget",
+            "line": b_line,
+            "column": b_col + "export component ".len(),
+            "new_name": "StatusChip",
+            "dry_run": true
+        });
+        let preview = call_tool_ok(&mut server, 1, "rename_symbol", pos_args);
+        assert_eq!(preview["dry_run"], json!(true));
+        assert_eq!(preview["post_rename_error_count"], 0);
+        // Disk still untouched after preview.
+        assert_eq!(ws.read("base_ui.wodget"), base_mod);
+        assert_eq!(ws.read("barrel_ui.wodget"), barrel_mod);
+        assert_eq!(ws.read("app.wodget"), app_src);
+
+        let applied = call_tool_ok(
+            &mut server,
+            2,
+            "rename_symbol",
+            json!({
+                "file": "base_ui.wodget",
+                "line": b_line,
+                "column": b_col + "export component ".len(),
+                "new_name": "StatusChip",
+                "dry_run": false
+            }),
+        );
+        assert_eq!(applied["dry_run"], json!(false));
+        assert_eq!(applied["post_rename_error_count"], 0);
+
+        // Preview and persisted files match byte-for-byte.
+        for file in ["base_ui.wodget", "barrel_ui.wodget", "app.wodget"] {
+            assert_eq!(
+                ws.read(file),
+                preview["updated_files"][file].as_str().unwrap(),
+                "persisted `{file}` must match dry_run preview"
+            );
+        }
+        assert!(
+            ws.read("base_ui.wodget")
+                .contains("export component StatusChip")
+        );
+        assert!(
+            ws.read("base_ui.wodget")
+                .contains("// Badge comment stays unchanged")
+        );
+        assert!(ws.read("base_ui.wodget").contains("class=\"Badge\""));
+        assert!(
+            ws.read("barrel_ui.wodget")
+                .contains("export { StatusChip } from \"./base_ui.wodget\";")
+        );
+        assert!(
+            ws.read("app.wodget")
+                .contains("import { StatusChip } from \"./barrel_ui.wodget\";")
+        );
+        assert!(
+            ws.read("app.wodget")
+                .contains("<StatusChip label={text_label}></StatusChip>")
+        );
+        assert!(ws.read("app.wodget").contains("// Badge in comment"));
+        assert!(
+            ws.read("app.wodget")
+                .contains("state text_label: text = \"Badge\";")
+        );
+        assert_eq!(
+            ws.read("unrelated.wodget"),
+            unrelated_mod,
+            "unrelated module must stay byte-identical"
+        );
+        let d_after = call_tool_ok(&mut server, 3, "diagnose", json!({}));
+        assert_eq!(d_after["valid"], json!(true));
+        assert_no_temp_files(ws.path());
+    }
+
+    // Part 2: Two records + two stores + actor sharing a member name `title` -> scoped rename & rejection.
+    {
+        let ws = TempWorkspace::new("item3-scoped");
+        let scoped_src = r#"app "ScopedMembers" {
+  layout workspace;
+  record Book {
+    title: text;
+  }
+  record Movie {
+    title: text;
+  }
+  data shelf_a {
+    title: text = "A";
+  }
+  data shelf_b {
+    title: text = "B";
+  }
+  capability set_a writes shelf_a.title;
+  capability set_b writes shelf_b.title;
+  actor viewer {
+    reads shelf_a, shelf_b;
+    uses set_a, set_b;
+    state title: text = "ActorTitle";
+    state other: text = "Other";
+    state book: Book = { title: "Dune" };
+    state movie: Movie = { title: "Arrival" };
+    action update_all() {
+      set title = book.title + movie.title + shelf_a.title + shelf_b.title;
+      invoke set_a(title);
+      invoke set_b(movie.title);
+    }
+    view {
+      <p>{title}</p>
+    }
+  }
+}
+"#;
+        let policy = r#"{
+  "schema_version": 3,
+  "records": {
+    "Book": { "title": "text" },
+    "Movie": { "title": "text" }
+  },
+  "data": {
+    "shelf_a": { "fields": { "title": "text" } },
+    "shelf_b": { "fields": { "title": "text" } }
+  },
+  "capabilities": {
+    "set_a": { "store": "shelf_a", "field": "title" },
+    "set_b": { "store": "shelf_b", "field": "title" }
+  },
+  "actors": {
+    "viewer": { "reads": ["shelf_a", "shelf_b"], "uses": ["set_a", "set_b"] }
+  }
+}"#;
+        ws.write("app.wodget", scoped_src);
+        ws.write("policy.json", policy);
+
+        let mut server = McpServer::new(McpConfig::new(ws.path())).expect("start scoped server");
+
+        // Ambiguous short name `title` rejected leaving disk & session unchanged.
+        let (amb_code, _) = call_tool_err(
+            &mut server,
+            1,
+            "rename_symbol",
+            json!({ "symbol": "title", "new_name": "heading", "dry_run": false }),
+        );
+        assert_eq!(amb_code, "AMBIGUOUS_SYMBOL");
+        assert_eq!(ws.read("app.wodget"), scoped_src);
+
+        // Collision (`viewer.title` -> `other`) rejected leaving disk & session unchanged.
+        let (col_code, _) = call_tool_err(
+            &mut server,
+            2,
+            "rename_symbol",
+            json!({ "symbol": "viewer.title", "new_name": "other", "dry_run": false }),
+        );
+        assert_eq!(col_code, "RENAME_COLLISION");
+        assert_eq!(ws.read("app.wodget"), scoped_src);
+
+        // Qualified rename `viewer.title` -> `heading` updates ONLY actor state sites!
+        let dry_q = call_tool_ok(
+            &mut server,
+            3,
+            "rename_symbol",
+            json!({ "symbol": "viewer.title", "new_name": "heading", "dry_run": true }),
+        );
+        let apply_q = call_tool_ok(
+            &mut server,
+            4,
+            "rename_symbol",
+            json!({ "symbol": "viewer.title", "new_name": "heading", "dry_run": false }),
+        );
+        assert_eq!(apply_q["post_rename_error_count"], 0);
+        let updated = ws.read("app.wodget");
+        assert_eq!(
+            updated,
+            dry_q["updated_files"]["app.wodget"].as_str().unwrap()
+        );
+        assert!(updated.contains("state heading: text = \"ActorTitle\";"));
+        assert!(
+            updated.contains(
+                "set heading = book.title + movie.title + shelf_a.title + shelf_b.title;"
+            )
+        );
+        assert!(updated.contains("invoke set_a(heading);"));
+        assert!(updated.contains("<p>{heading}</p>"));
+        // Record & store fields remain untouched!
+        assert!(updated.contains("record Book {\n    title: text;"));
+        assert!(updated.contains("record Movie {\n    title: text;"));
+        assert!(updated.contains("data shelf_a {\n    title: text = \"A\";"));
+        assert!(updated.contains("data shelf_b {\n    title: text = \"B\";"));
+
+        // Position rename on `Book`'s `title` updates ONLY Book field sites!
+        let (bk_line, bk_col) = line_col_of(&updated, "record Book {\n    title: text;");
+        let bk_apply = call_tool_ok(
+            &mut server,
+            5,
+            "rename_symbol",
+            json!({
+                "file": "app.wodget",
+                "line": bk_line + 1,
+                "column": 5,
+                "new_name": "book_title",
+                "dry_run": false
+            }),
+        );
+        let _ = bk_col;
+        let updated2 = ws.read("app.wodget");
+        assert!(updated2.contains("book_title: text;"));
+        assert!(updated2.contains("book.book_title + movie.title + shelf_a.title + shelf_b.title"));
+        assert!(updated2.contains("state book: Book = { book_title: \"Dune\" };"));
+        assert!(updated2.contains("state movie: Movie = { title: \"Arrival\" };"));
+        assert!(
+            !bk_apply["flagged_json_references"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        assert_no_temp_files(ws.path());
+    }
+
+    // Part 3: Item B reverse capture (`state count` + `action add(step: number) { set count = count + step; }`
+    // renaming `step -> count`) rejected with `RENAME_COLLISION` in both preview and write modes!
+    {
+        let ws = TempWorkspace::new("itemb-reverse-capture");
+        let capture_src = r#"app "ReverseCapture" {
+  layout workspace;
+  actor counter {
+    state count: number = 0;
+    action add(step: number) {
+      set count = count + step;
+    }
+    view {
+      <button on:click={add(1)}>{count}</button>
+    }
+  }
+}
+"#;
+        let policy = r#"{
+  "schema_version": 3,
+  "data": {},
+  "capabilities": {},
+  "actors": { "counter": { "reads": [], "uses": [] } }
+}"#;
+        ws.write("app.wodget", capture_src);
+        ws.write("policy.json", policy);
+
+        let mut server = McpServer::new(McpConfig::new(ws.path())).expect("start capture server");
+        let (p_line, p_col) = line_col_of(capture_src, "action add(step: number)");
+        let step_col = p_col + "action add(".len();
+
+        let (dry_code, _) = call_tool_err(
+            &mut server,
+            1,
+            "rename_symbol",
+            json!({
+                "file": "app.wodget",
+                "line": p_line,
+                "column": step_col,
+                "new_name": "count",
+                "dry_run": true
+            }),
+        );
+        assert_eq!(dry_code, "RENAME_COLLISION");
+        assert_eq!(ws.read("app.wodget"), capture_src);
+
+        let (write_code, _) = call_tool_err(
+            &mut server,
+            2,
+            "rename_symbol",
+            json!({
+                "file": "app.wodget",
+                "line": p_line,
+                "column": step_col,
+                "new_name": "count",
+                "dry_run": false
+            }),
+        );
+        assert_eq!(write_code, "RENAME_COLLISION");
+        assert_eq!(ws.read("app.wodget"), capture_src);
+        assert_eq!(
+            server.engine().snapshot().effective_file("app.wodget"),
+            Some(capture_src)
+        );
+        // Subsequent inspect_symbol still sees `step` and `counter.count` cleanly unchanged!
+        let sym_step = call_tool_ok(
+            &mut server,
+            3,
+            "inspect_symbol",
+            json!({ "file": "app.wodget", "line": p_line, "column": step_col }),
+        );
+        assert_eq!(sym_step["name"], "step");
+        let sym_count = call_tool_ok(
+            &mut server,
+            4,
+            "inspect_symbol",
+            json!({ "symbol": "counter.count" }),
+        );
+        assert_eq!(sym_count["name"], "count");
+        assert_no_temp_files(ws.path());
+    }
+}
+
+#[test]
+fn mcp_compile_summary_web_fetch_profile_truthful_incomplete_ineligible_and_wasm_parity() {
+    let ws = TempWorkspace::new("item-a-9-fetch-profile");
+    let plain_app = r#"app "Minimal" {
+  layout main;
+  actor main {
+    state label: text = "ok";
+    view { <p>{label}</p> }
+  }
+}
+"#;
+    let plain_policy = r#"{
+  "schema_version": 3,
+  "data": {},
+  "capabilities": {},
+  "actors": { "main": { "reads": [], "uses": [] } },
+  "operations": {},
+  "providers": {}
+}"#;
+    ws.write("app.wodget", plain_app);
+    ws.write("policy.json", plain_policy);
+
+    let mut server = McpServer::new(McpConfig::new(ws.path())).expect("start compile server");
+
+    // 1. Standard web compile without provider admission evidence -> truthful `incomplete` + `provider_admission_unavailable`.
+    let web_plain = call_tool_ok(
+        &mut server,
+        1,
+        "compile_summary",
+        json!({ "target": "web", "per_actor_isolation": false }),
+    );
+    assert_eq!(web_plain["fetch_profile"]["status"], "incomplete");
+    assert_eq!(web_plain["fetch_profile"]["ses_required"], json!(true));
+    assert!(
+        web_plain["fetch_profile"]["reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r == "provider_admission_unavailable"),
+        "expected provider_admission_unavailable: {web_plain}"
+    );
+
+    // 2. WASM target parity on the exact same workspace.
+    let wasm_plain = call_tool_ok(
+        &mut server,
+        2,
+        "compile_summary",
+        json!({ "target": "wasm", "per_actor_isolation": true }),
+    );
+    assert_eq!(wasm_plain["target"], "wasm");
+    assert_eq!(wasm_plain["fetch_profile"]["ses_required"], json!(false));
+    assert!(
+        wasm_plain["fetch_profile"]["scope"]
+            .as_str()
+            .unwrap()
+            .contains("wasm")
+    );
+
+    // 3. Legacy JSON transport -> `ineligible` with `legacy_transport`.
+    let legacy_app = r#"app "LegacyTransport" {
+  layout main;
+  capability echo query(text) -> text;
+  actor main {
+    uses echo;
+    state out: text = "";
+    action go() {
+      await settled res = echo("hi");
+      match(res) {
+        Returned(v) => { set out = v; }
+        Failed(e) => { set out = "err"; }
+        Cancelled => { set out = "cancel"; }
+        Unknown(r) => { set out = "unk"; }
+      }
+    }
+    view { <p>{out}</p> }
+  }
+}
+"#;
+    let legacy_policy = r#"{
+  "schema_version": 3,
+  "data": {},
+  "capabilities": {},
+  "actors": { "main": { "reads": [], "uses": ["echo"] } },
+  "operations": { "echo": { "kind": "query", "input": "text", "output": "text", "binding": "legacy_api" } },
+  "providers": { "legacy_api": { "transport": "json", "path": "/api/echo" } }
+}"#;
+    ws.write("app.wodget", legacy_app);
+    ws.write("policy.json", legacy_policy);
+    let web_legacy = call_tool_ok(
+        &mut server,
+        3,
+        "compile_summary",
+        json!({ "target": "web", "per_actor_isolation": false }),
+    );
+    assert_eq!(web_legacy["fetch_profile"]["status"], "ineligible");
+    assert!(
+        web_legacy["fetch_profile"]["reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r == "legacy_transport"),
+        "expected legacy_transport: {web_legacy}"
+    );
+
+    // 4. Unmapped host adapter (`session_info`) -> `ineligible` with `unmapped_host`.
+    let host_app = r#"app "HostSession" {
+  layout main;
+  record Empty {}
+  record Session { available: bool; principal: text; name: text; }
+  capability whoami query(Empty) -> Session;
+  actor main {
+    uses whoami;
+    state authed: bool = false;
+    action load() {
+      await settled res = whoami(Empty {});
+      match(res) {
+        Returned(info) => { set authed = info.available; }
+        Failed(e) => {}
+        Cancelled => {}
+        Unknown(r) => {}
+      }
+    }
+    view { <button on:click={load()}>Check</button> }
+  }
+}
+"#;
+    let host_policy = r#"{
+  "schema_version": 3,
+  "data": {},
+  "capabilities": {},
+  "records": {
+    "Empty": {},
+    "Session": { "available": "bool", "principal": "text", "name": "text" }
+  },
+  "actors": { "main": { "reads": [], "uses": ["whoami"] } },
+  "operations": { "whoami": { "kind": "query", "input": { "record": "Empty" }, "output": { "record": "Session" }, "binding": "sess" } },
+  "providers": { "sess": { "transport": "host", "adapter": "session_info", "configuration": { "mode": "synthetic" } } }
+}"#;
+    ws.write("app.wodget", host_app);
+    ws.write("policy.json", host_policy);
+    let web_host = call_tool_ok(
+        &mut server,
+        4,
+        "compile_summary",
+        json!({ "target": "web", "per_actor_isolation": false }),
+    );
+    assert_eq!(web_host["fetch_profile"]["status"], "ineligible");
+    assert!(
+        web_host["fetch_profile"]["reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r == "unmapped_host"),
+        "expected unmapped_host: {web_host}"
     );
 }

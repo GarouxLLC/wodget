@@ -1525,17 +1525,76 @@ only; no whole-compiler, whole-browser, or noninterference claim follows):
     in-memory `compile_summary`, and compiler-generated documentation resources.
   - Batch CLI fail-fast semantics (`parser::parse`, `check::check_profile`,
     `modules::link`) remain unchanged.
+  - **Skipped checks vs. validation:** App workspaces without a valid policy
+    emit `POLICY_MISSING` (`valid: false`, `semantic_checks_run: false`,
+    non-empty `checks_skipped`) while preserving parse and link diagnostics;
+    missing-entry workspaces emit `ENTRY_MISSING` (`valid: false`); standalone
+    library-only workspaces validate syntax and module links without requiring
+    an app policy (`semantic_checks_run: false`, `checks_skipped: ["policy_and_app_checks"]`).
+  - **Declaration-identity symbols, capture-safe rename, and scoped flow fixes:**
+    Reference resolution and workspace-wide rename track module imports,
+    re-exports, aliases, lexical scopes, and exact AST token spans for
+    component opening/closing tags (never raw text replacement); ambiguous
+    short names (`AMBIGUOUS_SYMBOL`), unresolved import chains
+    (`UNRESOLVED_IMPORT`), sibling/module collisions, and bidirectional
+    lexical captures (`RENAME_COLLISION`, verified statically and by
+    speculative post-edit re-indexing) fail closed before producing edits.
+    Flow-contract quick fixes reuse a single `PreparedFlowAnalysis` per
+    failing check pass, emit exact narrow endpoints (`field_path` including
+    list segments or `capability_occurrence`), and suppress unrepresentable,
+    ambiguous, `forbid`, `allow_ref`, grouped `from`, and list-structure cases.
+  - **Snapshot-bound diagnostic selectors:** Every diagnostic carries a
+    deterministic snapshot-bound `diagnostic_id`; `apply_quick_fix_targeted`
+    rejects stale IDs (`STALE_DIAGNOSTIC`), mismatches (`DIAGNOSTIC_MISMATCH`),
+    and ambiguous legacy `(file, diagnostic_code)` calls (`AMBIGUOUS_DIAGNOSTIC`)
+    while retaining unique legacy lookups.
+  - **Compiler-derived web fetch eligibility:** `compile_summary` derives
+    `CompileTarget::Web` fetch-profile eligibility from the shared compiler
+    classifier (`providers::neutral::fetch_profile::classify_ses_checked` /
+    `classify_ses_inputs`). When independent provider-neutral admission
+    evidence is unavailable, `compile_summary` reports `status: "incomplete"`
+    with reason `"provider_admission_unavailable"` (or `"ineligible"` when a
+    disqualifying host adapter or legacy transport is present) and never
+    claims `"applicable_conditional"` from source pins alone.
   - Resource bounds: portable relative paths rejecting `..`, absolute paths,
-    and NUL bytes; overlay total capped at `4 MiB`; workspace file count capped
-    at `1,024`; parser recovery capped at `256` diagnostics per file.
+    and NUL bytes; single-counted active overlay total capped at `4 MiB`;
+    workspace file count capped at `1,024`; parser recovery capped at `256`
+    diagnostics per file.
 - **Stdio LSP (`wodget lsp`) and Agent MCP (`wodget mcp`) frontends (`src/lsp/`, `src/mcp/`, `src/main.rs`):**
   - Core `wodget lsp` and `wodget mcp` are 100% pure Rust (`unsafe_code = "forbid"`),
     strictly local and offline with zero network sockets and zero credential
     access.
   - All filesystem reads and writes are canonicalized and verified per path
     segment (rejecting symlinks, Windows reparse points, and `..` escapes) to
-    remain strictly inside `--workspace`. Atomic writes use sibling temp files
-    with `sync_all`, unchanged verification, and rename.
+    remain strictly inside `--workspace`.
+  - **MCP per-request refresh & transactional multi-file persistence:**
+    `wodget mcp` refreshes a coherent snapshot of workspace sources, policy,
+    and flow contract from disk before every workspace-dependent request
+    (including `verify_synthetic_preview`) while preserving the SHA-256
+    `AnalysisCache` and scoping request overlays strictly to that request.
+    `rename_symbol`, `format_source(write: true)`, and `apply_quick_fix(dry_run: false)`
+    share a staged multi-file persistence path (`write_batch_transactional`):
+    all targets are preflighted for confinement, writability, and expected
+    content, staged into synced sibling temp files before any replacement,
+    checked again immediately before each rename, and cleaned up on failure.
+    **Filesystem durability/atomicity limit:** standard OS filesystems do not
+    provide cross-file atomic commits; if a later replacement fails after
+    earlier files were replaced, `wodget mcp` attempts safe reverse rollback
+    only for files whose disk content still matches what it wrote (never
+    clobbering concurrent external edits), reports any `rollback_conflicts`
+    and `unrecovered_paths` explicitly in the structured error, and reconciles
+    the session snapshot with disk.
+  - **LSP transactional synchronization & desync protection:** Active JSON
+    buffers (`policy.json`, `flow.contract.json`) are single-counted in the
+    `4 MiB` overlay budget and updated all-or-nothing. Rejected `didOpen` or
+    `didChange` notifications emit visible `window/showMessage` and
+    `window/logMessage` notifications, preserve prior consistent state, and
+    mark the document desynchronized so subsequent incremental ranged edits
+    fail closed (`DOCUMENT_DESYNCED`) until full-text `didChange`, `didOpen`,
+    `didSave`, or `didClose` restores synchronization. `didClose` reconciles
+    with disk and clears discarded unsaved or externally deleted policy and
+    flow-contract state. `textDocument/codeAction` deduplicates by canonical
+    edits so identical titles at distinct ranges survive.
   - `--readonly` disables write modes for `apply_quick_fix`, `format_source`,
     and `rename_symbol` while preserving read/dry-run queries.
   - Stdio JSON-RPC framing validates `<= 8 MiB` frame limits before allocation

@@ -253,14 +253,21 @@ impl LspServer {
             return Vec::new();
         };
 
-        match method {
-            "initialized" => handlers::compute_publish_diagnostics(ws, None),
-            "textDocument/didOpen" => handlers::handle_did_open(ws, params).unwrap_or_default(),
-            "textDocument/didChange" => handlers::handle_did_change(ws, params).unwrap_or_default(),
-            "textDocument/didSave" => handlers::handle_did_save(ws, params).unwrap_or_default(),
-            "textDocument/didClose" => handlers::handle_did_close(ws, params).unwrap_or_default(),
+        let outcome = match method {
+            "initialized" => Ok(handlers::compute_publish_diagnostics(ws, None)),
+            "textDocument/didOpen" => handlers::handle_did_open(ws, params),
+            "textDocument/didChange" => handlers::handle_did_change(ws, params),
+            "textDocument/didSave" => handlers::handle_did_save(ws, params),
+            "textDocument/didClose" => handlers::handle_did_close(ws, params),
             // Ignore optional client notifications (`$/cancelRequest`, `$/setTrace`, etc.).
-            _ => Vec::new(),
+            _ => return Vec::new(),
+        };
+        match outcome {
+            Ok(messages) => messages,
+            Err(err) => vec![handlers::log_message_notification(
+                handlers::MESSAGE_TYPE_WARNING,
+                err.message,
+            )],
         }
     }
 }
