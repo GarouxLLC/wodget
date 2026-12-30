@@ -4470,10 +4470,7 @@ fn load_runtime_from_dir(
 /// Emits compiled CSS matching `crate::backends::web::css::emit(checked, "")`
 /// without invoking JS or SES emitters.
 pub fn emit_css(checked: &Checked<'_>) -> String {
-    let mut css = String::from(
-        "*{box-sizing:border-box}body{margin:0}input,textarea,button{font:inherit}button:focus-visible,input:focus-visible,textarea:focus-visible{outline:3px solid #6d73ff;outline-offset:3px}[data-compartment]{min-width:0}\n",
-    );
-    css.push_str("[data-drag-source]{touch-action:none;user-select:none}[data-dragging=true]{opacity:.45}[data-drag-over=true]{outline:2px solid #1961ed;outline-offset:-2px}.lab-drag-overlay{position:fixed!important;z-index:2147483647!important;pointer-events:none!important;opacity:.9;box-shadow:0 8px 24px #0003}.lab-drag-layer{display:contents}.lab-drag-insertion{position:fixed;height:3px;background:#1961ed;z-index:2147483647;pointer-events:none}.lab-drag-fallback{background:#fff;color:#222;padding:8px;border:1px solid #888}.lab-drag-status{position:fixed;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}\n");
+    let mut css = String::from(include_str!("dom_shell/assets/page/base.css"));
     for font in &checked.program.fonts {
         let declaration = checked
             .program
@@ -4490,7 +4487,7 @@ pub fn emit_css(checked: &Checked<'_>) -> String {
             .find(|asset| asset.symbol == symbol)
             .expect("checked font payload");
         css.push_str(&format!(
-            "@font-face{{font-family:{};src:url(\"{}\");font-weight:{};font-style:{};font-display:{};}}\n",
+            include_str!("dom_shell/assets/page/font.css"),
             crate::assets::source::font_family(&font.name),
             asset.path,
             font.weight,
@@ -4501,18 +4498,23 @@ pub fn emit_css(checked: &Checked<'_>) -> String {
     let mut styles = checked.program.styles.iter().peekable();
     while let Some(style) = styles.next() {
         if let Some(p) = &style.parameter {
-            css.push_str(&format!(":root{{{}:{}{};}}\n", p.name, p.initial, p.unit));
+            css.push_str(&format!(
+                include_str!("dom_shell/assets/page/parameter.css"),
+                p.name, p.initial, p.unit
+            ));
             continue;
         }
         for condition in &style.media {
-            css.push_str("@media ");
-            css.push_str(condition);
-            css.push('{');
+            css.push_str(&format!(
+                include_str!("dom_shell/assets/page/media.css"),
+                condition
+            ));
         }
         if let Some(name) = &style.keyframes {
-            css.push_str("@keyframes ");
-            css.push_str(&animations::emitted_name(name));
-            css.push('{');
+            css.push_str(&format!(
+                include_str!("dom_shell/assets/page/keyframes.css"),
+                animations::emitted_name(name)
+            ));
         }
         css.push_str(&style.selector);
         css.push('{');
@@ -4636,7 +4638,10 @@ fn emit_index_html_with_origins(
         .into_iter()
         .map(|(path, mime)| {
             format!(
-                "<link rel=\"preload\" as=\"font\" href=\"{base_str}{path}\" type=\"{mime}\" crossorigin>"
+                include_str!("dom_shell/assets/page/font.html"),
+                base_str = base_str,
+                path = path,
+                mime = mime
             )
         })
         .collect();
@@ -4644,25 +4649,15 @@ fn emit_index_html_with_origins(
         .map(|rel| rel.trim_start_matches("./"))
         .filter(|rel| !rel.is_empty())
         .map(|rel| {
-            format!("<link rel=\"preload\" as=\"fetch\" crossorigin href=\"{base_str}{rel}\">")
+            format!(
+                include_str!("dom_shell/assets/page/fetch.html"),
+                base_str = base_str,
+                rel = rel
+            )
         })
         .unwrap_or_default();
     format!(
-        r#"<!doctype html>
-<html lang="en" data-wodget-autostart="true" data-wodget-manifest="{base}manifest.json" data-app-base="{base}">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="referrer" content="no-referrer">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src {connect_src}; img-src {img_src}; font-src {font_policy}; base-uri 'none'; form-action 'none'; object-src 'none'">
-<title>{title}</title>{fonts}<link rel="modulepreload" href="{base}dom-shell.mjs">{wir_preload}<link rel="stylesheet" href="{base}app.css">
-</head>
-<body>
-<main id="app" class="{layout}"></main>
-<script type="module" src="{base}dom-shell.mjs"></script>
-</body>
-</html>
-"#,
+        include_str!("dom_shell/assets/page/index.html"),
         base = base_str,
         connect_src = connect_src,
         img_src = img_src,

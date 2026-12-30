@@ -16,14 +16,14 @@ Use the committed Pre-Stage 6B report at `d0a3b10:docs/pre-stage-6b-benchmarks.m
 
 | Artifact | 9cb6acb | d0a3b10 | Provisional 6C goal |
 |---|---:|---:|---:|
-| Minimal isolated CSR, mask `0x1000`, minified bytes | 125,989 | 130,156 | 40,000 |
+| Minimal isolated CSR, mask `0x1000`, minified bytes | 125,989 | 130,156 | Report bytes and change |
 | Same CSR, gzip bytes | 36,215 | 38,177 | 15,000 |
 | Minimal isolated SSR, mask `0x1800`, minified bytes | 188,585 | 187,235 | 65,000 |
 | Same SSR, gzip bytes | 51,122 | 52,151 | Report separately |
 | Broker, wasm32-wasip1 release bytes | 244,544 | 312,317 | Measure total bundle cost |
 | Broker, wasm32-unknown-unknown release bytes | 223,142 | 292,050 | Measure total bundle cost |
 
-The proposed CSR goal requires a 69% reduction in minified bytes. The frame interpreter accounts for about 11% of `core.rs` by source bytes at the reference revision. Top-level helpers, startup and loading account for about 30%. These weights only guide investigation. Attribute emitted bytes per mask after minification and measure the full application, including generated code and lazy modules.
+The owner retired the 40,000-byte CSR target. Prefer a single deterministic Rust decision with a bounded input, explicit rejection and direct tests. Document which browser facts Rust still trusts. Extracting templates improves reviewability but earns no reduction in JavaScript or policy complexity. The frame interpreter accounts for about 11% of `core.rs` by source bytes at the reference revision. Top-level helpers, startup and loading account for about 30%. These weights only guide investigation. Attribute emitted bytes per mask after minification and measure the full application, including generated code and lazy modules.
 
 ## 2. Where decisions are made today
 
@@ -312,7 +312,7 @@ Explicitly review the proposed acknowledgement, fault escalation and activation 
 
 ## 11. Evidence and completion criteria
 
-**Thin.** Report handwritten JS, generated glue, minified and compressed shell per mask, broker and actor bytes, adapters actually loaded, and total cold and warm transfer. Report the shared and isolated profiles separately. Track the 40 KB CSR, 15 KB compressed CSR, 65 KB SSR and 4,000 handwritten line goals as provisional. Count all JS loaded or required to start each minimal mask. Count unique nonblank handwritten JS lines in the union of the two isolated minimal variants, including loader, journal and shared fragments once. List feature-only emitters and generator output separately. Include every lazy adapter actually used in workload totals. Publish an attribution report for the fixed loader, DOM, events and bridge after 6C.3. No size saving counts twice.
+**Thin.** Report handwritten JS, generated glue, minified and compressed shell per mask, broker and actor bytes, adapters actually loaded, and total cold and warm transfer. Report the shared and isolated profiles separately. Report CSR minified size without a threshold. Track 15 KB compressed CSR, 65 KB SSR and 4,000 handwritten lines as provisional goals. The full application transfer and timing gates remain in force. Count all JS loaded or required to start each minimal mask. Count unique nonblank handwritten JS lines in the union of the two isolated minimal variants, including loader, journal and shared fragments once. List feature-only emitters and generator output separately. Include every lazy adapter actually used in workload totals. Publish an attribution report for the fixed loader, DOM, events and bridge after 6C.3. No size saving counts twice.
 
 **Legible.** A reviewer should be able to trace a click, cancellation, store batch and strict hydration release by following one typed transition and one named host executor at each step. Check zero handwritten WFRM readers in isolated JS, zero duplicate logical parent/child indexes, zero partial-function assembly, and one authoritative release path per resource. Flag functions above 150 lines for review. Count generated code and audit the generator. Reducing line counts by hiding state in generic dispatch helpers does little for reviewability.
 

@@ -321,6 +321,14 @@ admission, including denying `print_page`):
   falling back to `routes[].grant`). All DOM-broker, SSR `adopt`,
   `HydrationGate`, and `dom-shell.mjs` integration contracts are C1 test
   evidence only (`W-A1..W-A5`).
+- **Shell source boundary (C1).** The compiler embeds reviewed JS, HTML
+  and CSS from `src/backends/wasm/dom_shell/assets/` and streaming HTML
+  from `crates/wodget-ssr/src/shell/` with `include_str!`. Rust selects
+  features, supplies typed wire values and escapes dynamic HTML data.
+  The fetch source inventory includes both trees recursively, including
+  the generated Oxc cache. Cache hits require a matching raw source
+  digest. Executed JS, including generated writers and readers, remains
+  outside the formal scope. Moving a fragment does not move its authority.
 - **Pre-Stage 6C candidate host session (C1).** The development-only
   `candidate-host` broker exports the WHST v1 interface described in
   [the implementation spec](pre-stage-6c-dom-shell-spec.md). One session owns

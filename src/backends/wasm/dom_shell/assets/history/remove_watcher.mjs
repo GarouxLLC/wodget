@@ -1,0 +1,1 @@
+      historyWatchers.delete(ef.id);

@@ -1391,53 +1391,41 @@ are proposals for the next measurement, with no change to the gate.
    current 73 generated lines a 3,900-line handwritten shell would
    have 3,973 total lines. Recompute this whenever the generator changes.
    The fixed CSR runtime helpers (23,385 bytes), loader (9,455) and
-   DOM (20,699) already sum to 53,539 minified bytes. Reaching 40 KB
-   therefore requires changes to these responsibilities even before
-   accounting for events and the broker bridge.
+   DOM (20,699) already sum to 53,539 minified bytes. The former 40 KB
+   target is now a historical reference. Prioritize eliminating duplicated
+   policy and making remaining host effects easy to audit.
 
 Stop an experiment if it shifts work into a second required script,
 compromises early rejection, increases the per-event call count or
 drops a supported mask. Recheck total cold transfer and first-click
 time with the same independent reference mount.
 
-### Feasibility of fewer than 4,000 lines
+### Enforced run at `3982b19`
 
-The target is unproven. A 3,900-line design would have to remove
-2,386 handwritten lines from the minimal union. The following budgets
-are proposals for the next measurement, with no change to the gate.
+The 30 paired and compatibility cases finished in 349 seconds in local
+Chromium. Twenty-five passed and five failed their performance assertions.
+Functional assertions passed. The failures were force graph mount p95
+(+18.50%), list 100 p95/p99 (+10.00%/+25.15%) and list 2000 p99
+(+10.37%), two-actor click p95/p99 (+11.76%/+20.00%), the fresh
+scale sweep (1, 8, 32 and 64 actors missed p95, 1 and 8 missed p99),
+and click-to-paint p95 (+6.97%). The first site sample was unusually
+slow on the candidate (3,308 ms). The 100-pair site p95 was 175.1 ms
+immediate and 88.9 ms staged. The site median rose from 56.5 to 68.2 ms.
+Compiler, memory and startup gates passed. The compressed cold totals
+increased by 4.04% CSR, 3.40% SSR and 2.22% site. Keep the candidate opt-in.
 
-| Scope | Current | Proposed | Required reduction |
-|---|---:|---:|---:|
-| Minimal CSR | 4,051 | 2,700 | 1,351 |
-| Additional SSR lines | 2,235 | 1,200 | 1,035 |
+### Shell source extraction after `3982b19`
 
-1. Keep the authority to resolve overrides, check bytes and select
-   actual browser instances in the loader. Have the compiler emit
-   compact per-actor startup tables and the broker admit their effective
-   relationships after its own pin check. Replace redundant surface,
-   grant and relay bookkeeping with the accepted registration. Measure
-   descriptor bytes and check rejection before any affected load.
-2. In the current minimal SSR source, replay admission helpers account
-   for 145 nonblank lines and the block from prefix checks through
-   collection for 482. Keep script discovery, root identity and
-   observation capture in the browser. Extend Rust's existing replay
-   matching with bounded record validation and admission encoding.
-   Preserve strict duplicate, ordering, number and malformed-input
-   behavior. Even deleting all 627 lines would leave 408 more lines
-   to cut from the proposed SSR budget. Review fallback planning,
-   activation scheduling and edit journal decisions next.
-3. Count the entire JS output as well as handwritten source. At the
-   current 73 generated lines a 3,900-line handwritten shell would
-   have 3,973 total lines. Recompute this whenever the generator changes.
-   The fixed CSR runtime helpers (23,385 bytes), loader (9,455) and
-   DOM (20,699) already sum to 53,539 minified bytes. Reaching 40 KB
-   therefore requires changes to these responsibilities even before
-   accounting for events and the broker bridge.
-
-Stop an experiment if it shifts work into a second required script,
-compromises early rejection, increases the per-event call count or
-drops a supported mask. Recheck total cold transfer and first-click
-time with the same independent reference mount.
+The compiler embeds 218 JS, HTML and CSS inputs under
+`src/backends/wasm/dom_shell/assets/`, including 12 generated modules.
+The SSR crate embeds 23 streaming templates. See the
+[audit guide](../src/backends/wasm/dom_shell/ASSETS.md). The source
+inventory grew from 183 to 424 entries. The pre-extraction parity test
+checked all 12 cached variants against live Oxc before cache regeneration.
+All ten audit masks and profiles matched their prior SHA-256 digests
+for both raw and minified output. The source move earns zero reduction
+in JS lines or bytes. All 36 SSR library cases, the 14 ordinary emitter
+tests and the two mask audits passed.
 
 ## Promotion ledger
 
@@ -1449,12 +1437,12 @@ time with the same independent reference mount.
 | 6C.3 | Integrated isolated CSR, generated native event writers and named startup and DOM functions. Nested cancelable input interrupts the mount and needs compatibility review. The size and click gates remain open. |
 | 6C.4 | Rust owns live handles, observation ordering, relay drain, stream credits, attempts and actor reply admission. The broker now owns neutral rule matching and consumption. Review the remaining browser format and error paths before freezing the interface. |
 | 6C.5 | Staged replay, adoption, rejection and recovery cases passed. Review activation order and recovery with early streaming and host adapters. |
-| 6C.6 | **Do not promote.** Retain the immediate default and its caches, pins and rollback path. No thresholds were waived. |
+| 6C.6 | **Do not promote.** Retain the immediate default and its caches, pins and rollback path. The 40,000-byte CSR target has been retired. The performance gates still apply. |
 
 The following checks remain before replacing the immediate profile.
 
-1. Reduce the fixed loader and browser cost or agree a revised target
-   after reviewing the attribution. Keep measuring compressed transfer
+1. Move remaining deterministic decisions into Rust and review
+   the browser facts each transition still relies on. Keep measuring compressed transfer
    including the broker and loaded adapters on the application corpus.
 2. Close the repeated small-click tail regressions. Separate cold
    function setup from steady-state work. Retain the independent

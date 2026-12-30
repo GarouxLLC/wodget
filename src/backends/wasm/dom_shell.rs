@@ -501,120 +501,40 @@ pub fn emit_for_unminified(features: DomShellFeatures) -> String {
 }
 
 pub(super) fn push_network_effect_dispatch(out: &mut String, features: DomShellFeatures) {
-    let has_network_caps = features.has_wasm_caps || features.has_js_caps;
-    if has_network_caps {
-        out.push_str(
-            r#"
-    const bindingName = config.op_to_binding ? config.op_to_binding[ef.op] : undefined;
-    const slot = config.op_to_slot ? config.op_to_slot[ef.op] : undefined;
-    const route = slot !== undefined ? routes[slot] : null;
-    const capSpec = capabilities[ef.op] || (bindingName ? capabilities[bindingName] : null);
-    const approvedCaps = Array.isArray(config.capabilities && config.capabilities.approved)
-      ? config.capabilities.approved
-      : [];
-    const approvedCap = approvedCaps.find((c) =>
-      (bindingName && c.binding === bindingName)
-      || (Array.isArray(c.operations) && c.operations.includes(ef.op))
-    ) || null;
-    const approvedTrust = approvedCap ? approvedCap.trust : null;
-
-    const ctrl = new AbortController();
-    inFlightCtrl.set(ef.id, ctrl);
-    try {
-      if (approvedTrust === 'confined_wasm') {
-"#,
-        );
-        if features.has_wasm_caps {
-            out.push_str(
-                r#"        if (capSpec && capSpec.kind === 'wasm') {
-          await runWasmCapability(ef, bindingName, capSpec, route, ctrl);
+    let direct = match (features.has_wasm_caps, features.has_js_caps) {
+        (false, false) => {
+            out.push_str(include_str!("dom_shell/assets/dispatch/deny.mjs"));
+            return;
+        }
+        (true, false) => include_str!("dom_shell/assets/dispatch/direct_wasm.mjs"),
+        (false, true) => include_str!("dom_shell/assets/dispatch/direct_js.mjs"),
+        (true, true) => concat!(
+            include_str!("dom_shell/assets/dispatch/direct_wasm.mjs"),
+            include_str!("dom_shell/assets/dispatch/then_js.mjs")
+        ),
+    };
+    use std::fmt::Write;
+    write!(
+        out,
+        include_str!("dom_shell/assets/dispatch/network.mjs"),
+        wasm = if features.has_wasm_caps {
+            include_str!("dom_shell/assets/dispatch/wasm.mjs")
         } else {
-          stats.blockedAttacks += 1;
-          deliverError(ef.id, 'denied', `approved trust confined_wasm requires wasm capability for ${bindingName || ef.op}`);
-        }
-"#,
-            );
+            include_str!("dom_shell/assets/dispatch/deny_wasm.mjs")
+        },
+        js = if features.has_js_caps {
+            include_str!("dom_shell/assets/dispatch/js.mjs")
         } else {
-            out.push_str(
-                r#"        stats.blockedAttacks += 1;
-        deliverError(ef.id, 'denied', `approved trust confined_wasm requires wasm capability for ${bindingName || ef.op}`);
-"#,
-            );
-        }
-        out.push_str(
-            r#"      } else if (approvedTrust === 'confined_adapter') {
-        stats.blockedAttacks += 1;
-        deliverError(ef.id, 'denied', `confined_adapter is unsupported on WASM target (no JS confinement compartment) for ${bindingName || ef.op}`);
-      } else if (approvedTrust === 'trusted_host') {
-"#,
-        );
-        if features.has_js_caps {
-            out.push_str(
-                r#"        if (capSpec && capSpec.kind === 'js') {
-          await runJsCapability(ef, bindingName, capSpec, route, ctrl);
+            include_str!("dom_shell/assets/dispatch/deny_js.mjs")
+        },
+        direct = direct,
+        settle = if features.has_hydration {
+            include_str!("dom_shell/assets/dispatch/settle.mjs")
         } else {
-          stats.blockedAttacks += 1;
-          deliverError(ef.id, 'denied', `approved trust ${approvedTrust} requires js capability for ${bindingName || ef.op}`);
-        }
-"#,
-            );
-        } else {
-            out.push_str(
-                r#"        stats.blockedAttacks += 1;
-        deliverError(ef.id, 'denied', `approved trust ${approvedTrust} requires js capability for ${bindingName || ef.op}`);
-"#,
-            );
-        }
-        out.push_str(
-            "      } else if (approvedTrust === 'direct_broker' || (approvedTrust === null && route)) {\n",
-        );
-        let mut first_branch = true;
-        if features.has_wasm_caps {
-            out.push_str(
-                "        if (capSpec && capSpec.kind === 'wasm') {\n          await runWasmCapability(ef, bindingName, capSpec, route, ctrl);\n        }",
-            );
-            first_branch = false;
-        }
-        if features.has_js_caps {
-            if first_branch {
-                out.push_str("        if");
-            } else {
-                out.push_str(" else if");
-            }
-            out.push_str(
-                " (capSpec && capSpec.kind === 'js') {\n          await runJsCapability(ef, bindingName, capSpec, route, ctrl);\n        }",
-            );
-        }
-        out.push_str(
-            r#" else if (capSpec) {
-          stats.blockedAttacks += 1;
-          deliverError(ef.id, 'denied', `unsupported capability kind for ${bindingName || ef.op}`);
-        } else if (route) {
-          await runDirectBrokerFetch(ef, route, ctrl);
-        } else {
-          stats.blockedAttacks += 1;
-          deliverError(ef.id, 'denied', `undeclared operation ${ef.op}`);
-        }
-      } else {
-        stats.blockedAttacks += 1;
-        deliverError(ef.id, 'denied', `undeclared or unapproved operation ${ef.op}`);
-      }
-    } finally {
-      inFlightCtrl.delete(ef.id);
-"#,
-        );
-        if features.has_hydration {
-            out.push_str("      settleFallbackRecoveryIfIdle();\n");
-        }
-        out.push_str(
-            r#"    }
-"#,
-        );
-    } else {
-        out.push_str(
-            "    stats.blockedAttacks += 1;\n    deliverError(ef.id, 'denied', `undeclared operation ${ef.op}`);\n",
-        );
-    }
+            ""
+        },
+    )
+    .unwrap();
 }
 
 /// Emits the audited default isolated per-actor ES module kernel (`dom-shell.mjs`)
@@ -684,26 +604,26 @@ pub(super) fn staged_shell(features: DomShellFeatures, minify: bool) -> StagedSh
 /// the module even when a feature is absent. Otherwise a same-named page
 /// global can change the branch taken by a typeof check.
 fn bind_absent_host_features(out: &mut String, features: DomShellFeatures) {
-    out.push_str("const clearRelayState=undefined;\n");
+    out.push_str(include_str!("dom_shell/assets/absent/relay.mjs"));
     if !features.has_hydration {
-        out.push_str("const inspectHydration=undefined,registerEarlyBrokerSwapAdmitter=undefined,settleFallbackRecoveryIfIdle=undefined;\n");
-        out.push_str("function bindObserved(){throw Error('HYDRATION_UNAVAILABLE');}\n");
+        out.push_str(include_str!("dom_shell/assets/absent/hydration.mjs"));
+        out.push_str(include_str!("dom_shell/assets/absent/bind.mjs"));
     }
     if !features.has_history {
-        out.push_str("const historyWatchers=undefined,notifyHistoryWatchers=undefined,syncRouteHref=undefined;\n");
+        out.push_str(include_str!("dom_shell/assets/absent/history.mjs"));
     }
     if !features.has_clipboard_print {
-        out.push_str("const syncExternalLink=undefined;\n");
+        out.push_str(include_str!("dom_shell/assets/absent/external.mjs"));
     }
     if !features.has_wasm_caps {
-        out.push_str("const preloadWasmCapabilities=undefined,runWasmCapability=undefined;\n");
+        out.push_str(include_str!("dom_shell/assets/absent/wasm.mjs"));
     }
     if !features.has_js_caps {
-        out.push_str("const runJsCapability=undefined;\n");
+        out.push_str(include_str!("dom_shell/assets/absent/js.mjs"));
     }
     if !features.has_wasm_caps && !features.has_js_caps {
-        out.push_str("const routeTable=undefined;\n");
-        out.push_str("function startTransport(){throw Error('TRANSPORT_UNAVAILABLE');}\n");
+        out.push_str(include_str!("dom_shell/assets/absent/routes.mjs"));
+        out.push_str(include_str!("dom_shell/assets/absent/transport.mjs"));
     }
 }
 
@@ -729,10 +649,10 @@ fn emit_isolated_variant(features: DomShellFeatures, staged: bool) -> String {
     out.push_str(core::SLICE_VALIDATION);
     if staged {
         out.push_str(&host::codec());
-        out.push_str("const requiredHostAbi=ABI;\n");
+        out.push_str(include_str!("dom_shell/assets/loader/staged_abi.mjs"));
         bind_absent_host_features(&mut out, features);
     } else {
-        out.push_str("const requiredHostAbi=undefined;\n");
+        out.push_str(include_str!("dom_shell/assets/loader/immediate_abi.mjs"));
     }
     if features.has_hydration {
         out.push_str(stream_swap::SHARED_PREHYDRATE_JOURNAL_JS);
@@ -872,36 +792,26 @@ fn emit_isolated_variant(features: DomShellFeatures, staged: bool) -> String {
         }
         out.push_str(core::MOUNT_APPLY_FRAME_OPEN);
         if features.has_clipboard_print {
-            out.push_str(
-            "          } else if (k === 'href' && el.hasAttribute('data-external-op')) {\n            el._rawExternalHref = v;\n            syncExternalLink(el);\n",
-        );
+            out.push_str(include_str!("dom_shell/assets/attributes/set_external.mjs"));
         }
         out.push_str(core::MOUNT_APPLY_SET_ATTR_ELSE);
         if features.has_hydration {
             // Only attach data-wodget-cid while bounded CSR fallback recovery (or per-actor
             // hydration fallback mount before replayEdits) is active.
-            out.push_str(
-            "            if (k !== 'data-wodget-cid' || fallbackRecovery || (hydrationGateHold && stats.hydrationFallback)) el.setAttribute(k, v);\n",
-        );
+            out.push_str(include_str!("dom_shell/assets/attributes/set_hydrated.mjs"));
         } else {
-            out.push_str("            el.setAttribute(k, v);\n");
+            out.push_str(include_str!("dom_shell/assets/attributes/set.mjs"));
         }
-        out.push_str(
-        "            if ((k === 'data-drag-source' || k === 'data-drag-target') && config.dom_shell_features && config.dom_shell_features.has_drag === true) bindDrag(el, id);\n",
-    );
+        out.push_str(include_str!("dom_shell/assets/attributes/drag.mjs"));
         if features.has_history {
-            out.push_str(
-            "            if (k === 'data-route-op' || k === 'data-route-arg') syncRouteHref(el);\n",
-        );
+            out.push_str(include_str!("dom_shell/assets/attributes/route.mjs"));
         }
         if features.has_clipboard_print {
-            out.push_str("            if (k === 'data-external-op') syncExternalLink(el);\n");
+            out.push_str(include_str!("dom_shell/assets/attributes/external.mjs"));
         }
         out.push_str(core::MOUNT_APPLY_REMOVE_ATTR_PREFIX);
         if features.has_clipboard_print {
-            out.push_str(
-            "          else if (k === 'href') { el._rawExternalHref = null; el.removeAttribute('href'); if (el.hasAttribute('data-external-op')) syncExternalLink(el); }\n          else if (k === 'data-external-op') { el.removeAttribute(k); syncExternalLink(el); }\n",
-        );
+            out.push_str(include_str!("dom_shell/assets/attributes/remove_href.mjs"));
         }
         out.push_str(core::MOUNT_APPLY_BEFORE_BIND_OPS);
         if features.has_hydration {
@@ -911,7 +821,9 @@ fn emit_isolated_variant(features: DomShellFeatures, staged: bool) -> String {
         out.push_str(core::MOUNT_APPLY_EFFECTS_PER_ACTOR);
         out.push_str(core::MOUNT_APPLY_TELEMETRY_AND_DISPATCH);
         if features.has_hydration {
-            out.push_str("    if (!deferEffects && fallbackRecovery) advanceFallbackRecovery();\n");
+            out.push_str(include_str!(
+                "dom_shell/assets/hydrate/advance_recovery.mjs"
+            ));
         }
         out.push_str(core::MOUNT_APPLY_RETURN_AND_WIRE);
     }
@@ -924,7 +836,7 @@ fn emit_isolated_variant(features: DomShellFeatures, staged: bool) -> String {
         if staged {
             out.push_str(staged::NETWORK);
         }
-        out.push_str("\n  const capabilities = hostEnv.capabilities || {};\n");
+        out.push_str(include_str!("dom_shell/assets/caps/bindings.mjs"));
         if !staged {
             out.push_str(caps::IMMEDIATE_STREAM);
         }
@@ -969,7 +881,7 @@ fn emit_isolated_variant(features: DomShellFeatures, staged: bool) -> String {
         // 8. Effect dispatcher
         out.push_str(core::MOUNT_RUN_EFFECT_OPEN);
         if features.has_history {
-            out.push_str("      historyWatchers.delete(ef.id);\n");
+            out.push_str(include_str!("dom_shell/assets/history/remove_watcher.mjs"));
         }
         out.push_str(core::MOUNT_RUN_EFFECT_MID);
         out.push_str(core::MOUNT_RUN_EFFECT_RELAY_DISPATCH);
@@ -987,9 +899,9 @@ fn emit_isolated_variant(features: DomShellFeatures, staged: bool) -> String {
     }
     if features.has_wasm_caps {
         if features.has_hydration {
-            boot.push_str("\n  if (!confirmReplay) await preloadWasmCapabilities();\n");
+            boot.push_str(include_str!("dom_shell/assets/caps/preload_hydrated.mjs"));
         } else {
-            boot.push_str("\n  await preloadWasmCapabilities();\n");
+            boot.push_str(include_str!("dom_shell/assets/caps/preload.mjs"));
         }
     }
     boot.push_str(if staged {
@@ -1017,7 +929,7 @@ fn emit_isolated_variant(features: DomShellFeatures, staged: bool) -> String {
         boot.push_str(hydrate::FALLBACK);
         boot.push_str(hydrate::MOUNT_HYDRATE_TAIL);
     } else {
-        boot.push_str("  mountCsrFresh();\n");
+        boot.push_str(include_str!("dom_shell/assets/lifecycle/fresh.mjs"));
     }
     lifecycle::mount(
         module,
@@ -2572,16 +2484,19 @@ mod tests {
              }\n\n\
              pub(super) static PRECOMPUTED_SHELL_VARIANTS: &[PrecomputedShellVariant] = &[\n",
         );
+        let cache = repo.join("src/backends/wasm/dom_shell/assets/precomputed");
+        std::fs::create_dir_all(&cache).expect("create shell cache");
         for mask in &masks {
             let features = DomShellFeatures::from_bitmask(*mask);
             let raw = emit_for_unminified(features);
             let sha = crate::artifacts::digest(raw.as_bytes());
             let min = minify_js(&raw, true);
+            std::fs::write(cache.join(format!("{mask:04x}.mjs")), min).expect("write cached shell");
             out.push_str(&format!(
                 "    PrecomputedShellVariant {{\n\
                  \x20       bitmask: 0x{mask:04x},\n\
                  \x20       raw_sha256: {sha:?},\n\
-                 \x20       minified: {min:?},\n\
+                 \x20       minified: include_str!(\"assets/precomputed/{mask:04x}.mjs\"),\n\
                  \x20   }},\n"
             ));
         }

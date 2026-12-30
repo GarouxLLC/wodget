@@ -1,0 +1,2 @@
+
+  const capabilities = hostEnv.capabilities || {};

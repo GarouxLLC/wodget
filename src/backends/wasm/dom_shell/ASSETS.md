@@ -1,0 +1,43 @@
+# Auditing the DOM shell
+
+Start at [the Rust selector](../dom_shell.rs). It selects complete fragments
+by feature mask and protocol before Oxc runs. The compiler embeds the files
+with `include_str!`. No extra fetch, external compiler or runtime template
+loader is involved. These files are inputs to the shipped JavaScript, HTML
+and CSS. Count the assembled output when assessing browser responsibilities.
+
+| Review area | Sources under `assets/` | Rust assembly |
+| --- | --- | --- |
+| Page, CSP, preloads and base CSS | `page/` | [bundle](../bundle.rs) |
+| Mount, disposal and excluded features | `loader/`, `lifecycle/`, `absent/` | [lifecycle](lifecycle.rs) and selector |
+| Isolated host wire, commands and acknowledgements | `host/`, `staged/` | [codec](host.rs), [staged](staged.rs) |
+| DOM, native event sampling and writers | `core/`, `attributes/`, `events/` | [core](core.rs), [events](events.rs) |
+| Adoption, replay and early edits | `hydrate/`, `staged_hydration/`, `stream_swap/` | [hydration](hydrate.rs), [staged hydration](staged_hydration.rs), [journal](stream_swap.rs) |
+| Effect drivers | `registration/`, `dispatch/`, `caps/`, `history/`, `services/`, `timers/` | selector and corresponding Rust modules |
+| Lazy modules including the shared editor | `adapters/` | adapter table in selector |
+| Shared VM | `legacy/` and shared fragments | [legacy](legacy.rs) |
+| Cached Oxc output by mask | `precomputed/` | [cache index](precomputed.rs) |
+
+The streaming renderer has its own [HTML templates](../../../../crates/wodget-ssr/src/shell/)
+and [escaping and replay byte accounting](../../../../crates/wodget-ssr/src/stream.rs).
+Review each insertion in context. Manifest and replay JSON require script-safe
+encoding. Rendered chunk HTML comes from the validated renderer.
+
+## Editing
+
+Some files are fragments of a function or document. Read them at the
+`include_str!` call site. Files passed to Rust formatting macros use
+`{name}` or `{}` for substitutions and double literal braces. Other files
+are inserted verbatim. Leading spaces and final newlines affect source
+digests. Wire tags, payload layouts and limits come from the Rust vocabulary.
+
+1. Change the source fragment and its Rust selector or typed arguments together.
+2. For cached masks, refresh with
+   `cargo test --locked --lib regenerate_precomputed_shell_variants -- --ignored`.
+   The cache parity test checks the raw digest and live Oxc output for each mask.
+3. Review the source diff and regenerate the candidate source inventory with
+   `cargo run --locked --manifest-path harnesses/release-hardening/Cargo.toml -- fetch-inventory .`.
+   Both asset trees are included. A matching digest is evidence of identity only.
+4. Run the emitter, inventory and affected real-browser cases. The ignored
+   `export_shell_audit` test writes assembled modules under `target/6c-audit/`
+   for comparison. Keep browser behavior claims at C1.

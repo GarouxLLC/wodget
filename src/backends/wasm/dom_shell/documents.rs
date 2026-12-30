@@ -7,15 +7,7 @@
 //! `src/backends/web/document_editor.rs`.
 
 pub(super) const ADAPTER_MODULE_JS: &str = concat!(
-    r#"// Wodget lazy host-view adapter: document_editor (OP_SYNC_HOST opaque container).
-export function mountAdapter(el, ctx) {
-  const { getLid, dispatchJsonEvent } = ctx;
-"#,
+    include_str!("assets/adapters/documents_open.mjs"),
     crate::backends::web::document_editor::document_editor_core_js!(),
-    r#"
-  return createDocumentEditorCore(el, (ev) => dispatchJsonEvent(getLid(), ev));
-}
-const __wReg = globalThis[Symbol.for('wodget.lazyAdapterRegister.v1')];
-if (typeof __wReg === 'function') __wReg('document_editor', { mountAdapter });
-"#
+    include_str!("assets/adapters/documents_close.mjs")
 );

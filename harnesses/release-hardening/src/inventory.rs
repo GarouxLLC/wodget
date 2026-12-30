@@ -83,6 +83,14 @@ pub fn collect_scoped_paths(root: &Path) -> Result<Vec<String>, Box<dyn std::err
     for directory in SCOPED_SOURCE_DIRS {
         sources(&root.join(directory), &mut files)?;
     }
+    // Browser compiler inputs must stay pinned even when they move out
+    // of Rust literals. Keep the formal Rust source walker unchanged.
+    for dir in [
+        "src/backends/wasm/dom_shell/assets",
+        "crates/wodget-ssr/src/shell",
+    ] {
+        collect_browser_assets(&root.join(dir), &mut files)?;
+    }
     let mut unique = BTreeSet::new();
     for path in files {
         let rel = path
@@ -99,6 +107,23 @@ pub fn collect_scoped_paths(root: &Path) -> Result<Vec<String>, Box<dyn std::err
         return Err("source inventory table missing".into());
     }
     Ok(unique.into_iter().collect())
+}
+
+fn collect_browser_assets(
+    dir: &Path,
+    files: &mut Vec<std::path::PathBuf>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    gate::ordinary_file(dir)?;
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        gate::ordinary_file(&path)?;
+        if path.is_dir() {
+            collect_browser_assets(&path, files)?;
+        } else {
+            files.push(path);
+        }
+    }
+    Ok(())
 }
 
 struct GeneratedInventory {
@@ -256,6 +281,11 @@ mod tests {
             "src/backends/web/navigation_runtime.rs",
             "src/backends/web/static_execution.rs",
             "src/backends/wasm/mod.rs",
+            "src/backends/wasm/dom_shell/assets/host/bridge.mjs",
+            "src/backends/wasm/dom_shell/assets/page/index.html",
+            "src/backends/wasm/dom_shell/assets/page/base.css",
+            "src/backends/wasm/dom_shell/assets/precomputed/0000.mjs",
+            "crates/wodget-ssr/src/shell/actor_replay.html",
             "src/limits.rs",
             "src/language/check.rs",
             "src/language/authority.rs",
