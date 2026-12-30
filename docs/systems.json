@@ -177,6 +177,8 @@
         "crates/wodget-ssr/tests/pre_stage6_browser/gates.rs",
         "crates/wodget-ssr/tests/pre_stage6_browser/measure.rs",
         "crates/wodget-ssr/tests/pre_stage6_browser/site.rs",
+        "crates/wodget-ssr/tests/pre_stage6_browser/site_ready.mjs",
+        "crates/wodget-ssr/tests/pre_stage6_browser/site_intervals.mjs",
         "tests/pre_stage6_dom_freeze.rs",
         "crates/wodget-ssr/tests/pre_stage6_browser/workloads.rs",
         "crates/wodget-ssr/tests/pre_stage6_bench.rs",

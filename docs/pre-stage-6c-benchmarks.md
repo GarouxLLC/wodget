@@ -3104,6 +3104,37 @@ in this sample, so this comparison cannot isolate every cause. The
 additional acknowledgement prevents publication after a failed write.
 Retain that guarantee when reducing the cost of short traces.
 
+### Cold site diagnostic after `7cfa70a`
+
+The first candidate navigation in the two preceding full runs took
+1,343.9 and 1,406 ms. The standalone `site_cold_intervals` diagnostic
+opens two fresh browsers for each row. It varies the browser launch
+order and the order of requesting the site, keeping the gzip transfer
+observation between visits. Each page must hydrate without fallback.
+
+| First launch | First visit | Reference ready, ms | Candidate ready, ms |
+| --- | --- | ---: | ---: |
+| Reference | Reference | 176.8 | 160.6 |
+| Candidate | Candidate | 167.8 | 180.6 |
+| Reference | Candidate | 151.2 | 182.5 |
+| Candidate | Reference | 185.5 | 182.1 |
+
+The delay did not recur in these eight navigations. The
+[site fixture](../crates/wodget-ssr/tests/pre_stage6_browser/site.rs)
+now records [navigation and resource intervals](../crates/wodget-ssr/tests/pre_stage6_browser/site_intervals.mjs)
+after observing the first sample and before fetching routes for gzip.
+Each slow resource row gives path, start, request, first byte and
+response end, in ms from navigation. A resource can finish after the
+host signal. These intervals cannot be summed to compute host time.
+
+In a separate check of that instrumentation the first reference visit
+took 430.8 ms including 274 ms until the HTML response ended. The first
+candidate took 161.7 ms including 3 ms for the document. Navigation p95
+was 80.9 → 82.4 ms across the 100 pairs. The site checks passed. This
+shows an example of variation before shell execution. It does not
+identify the cause of the earlier candidate outliers or replace any
+of the nine enforced results.
+
 ## Promotion ledger
 
 | Increment | Evidence and remaining decision |

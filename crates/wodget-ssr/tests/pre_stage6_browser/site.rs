@@ -96,29 +96,38 @@ fn open(profile: usize, dir: &Path) -> (StaticServer, BrowserSession) {
 
 // Page setup observes the existing host completion signal. Do not replace
 // its setter, inject a framework or bypass the page's CSP.
-const READY: &str = r#"(async()=>{
-    for(let i=0;i<1000 && !globalThis.__WODGET_SITE__;i++){
-      if(document.getElementById('app')?.textContent.startsWith('This page could not start'))break;
-      await new Promise(resolve=>setTimeout(resolve,5));
+const READY: &str = include_str!("site_ready.mjs");
+
+// Keep the launch and first-navigation order diagnostic outside the gate.
+#[test]
+#[ignore = "fresh Chromium processes and target/ci-site"]
+fn site_cold_intervals() {
+    let dirs = [stage_runtime_dir(), candidate_runtime()];
+    for (launch, visit) in [(0, 0), (1, 1), (0, 1), (1, 0)] {
+        let mut mounts = [launch, 1 - launch].map(|k| open(k, &dirs[k]));
+        for k in [visit, 1 - visit] {
+            let (server, browser) = &mut mounts[k ^ launch];
+            let start = Instant::now();
+            browser.navigate(&format!("{}/index.html", server.base_url));
+            let navigation = start.elapsed().as_millis();
+            let v = browser.cdp.eval_promise(READY).unwrap();
+            let observed = start.elapsed().as_millis();
+            assert_eq!(v["ok"], true, "{v}");
+            assert_eq!(v["hydrated"], true, "{v}");
+            assert_eq!(v["fallback"], false, "{v}");
+            let timing = browser
+                .cdp
+                .eval_promise(include_str!("site_intervals.mjs"))
+                .unwrap();
+            println!(
+                "cold site launch={launch} visit={visit} profile={k} nav={navigation} observed={observed} ready={} {timing}",
+                v["ms"]
+            );
+            // Match the cold transfer observation between navigations.
+            browser.cdp.eval_promise(super::measure::GZIP).unwrap();
+        }
     }
-    const ms=performance.now(), app=globalThis.__WODGET_SITE__;
-    const root=document.getElementById('app');
-    if(!app)throw Error(root?.textContent.slice(0,200)||'site missing');
-    const s=app.getStats();
-    const loads=[...performance.getEntriesByType('navigation'),...performance.getEntriesByType('resource')]
-      .filter(e=>e.encodedBodySize>0)
-      .map(e=>[new URL(e.name).pathname,e.encodedBodySize,e.transferSize]);
-    for(const path of ['/index.html','/host.js','/app/dom-shell.mjs','/app/manifest.json',
-        '/app/actor-0.wir','/runtime/actor_wasm_runtime.wasm','/runtime/fetch_broker_wasm.wasm']){
-        if(!loads.some(e=>e[0]===path))throw Error('missing transfer '+path);
-    }
-    globalThis.startupResources=[loads];
-    const ok=root.textContent.includes('Playground');
-    app.unmount();
-    return {ok,ms,frames:s.frameApplyCount,patches:s.patchTotal,hydrated:s.hydrated,
-      fallback:s.hydrationFallback,faults:s.isolatedActorFaults,terminal:app.getStats().terminalEffectMappings,
-      memory:s.actorMemoryBytes+s.brokerMemoryBytes};
-})()"#;
+}
 
 #[test]
 #[ignore = "requires target/ci-site, local release runtimes and Chromium"]
@@ -137,9 +146,15 @@ fn paired_site() {
                 .eval_promise(READY)
                 .unwrap_or_else(|err| panic!("site profile={k}: {err:?}"));
             if i == 0 {
+                // Collect resource intervals only after the observed sample
+                // and before gzip accounting fetches these routes again.
+                let timing = browser
+                    .cdp
+                    .eval_promise(include_str!("site_intervals.mjs"))
+                    .unwrap();
                 let gzip = browser.cdp.eval_promise(super::measure::GZIP).unwrap();
                 cold[k] = gzip[0].as_u64().unwrap();
-                println!("site profile={k} first={v} gzip={gzip}");
+                println!("site profile={k} first={v} gzip={gzip} timing={timing}");
             }
             assert_eq!(v["ok"], true, "{v}");
             assert_eq!(v["hydrated"], true, "{v}");
