@@ -800,7 +800,7 @@ fn write_and_enforce_a11y_report(
         fs::create_dir_all(parent)?;
     }
     fs::write(report_path, serde_json::to_string_pretty(&out_ledger)?)?;
-    if require_wcag_aa && !out_ledger.tier1_static.passed {
+    if require_wcag_aa && out_ledger.tier1_static.violation_count > 0 {
         for finding in &out_ledger.tier1_static.diagnostics {
             eprintln!(
                 "error: {} [WCAG {}]: {} (fix: {})",

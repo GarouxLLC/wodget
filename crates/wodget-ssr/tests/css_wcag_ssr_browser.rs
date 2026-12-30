@@ -1530,7 +1530,16 @@ fn p0_1_ssr_hydration_gate_actually_defers_live_region_replay_and_sibling_order(
     //   genuinely blocked AFTER `announcer`'s fallback snapshot frames have executed.
     const DEFERRED_LIVE_APP: &str = r#"
 app "DeferredLiveReplay" {
-  layout workspace;
+  layout workspace {
+    <main>
+      <actor-slot name="writer_slot" />
+      <section class="connected-live-wrap" role="status">
+        <actor-slot name="live_slot" />
+      </section>
+      <actor-slot name="ordinary_slot" />
+      <actor-slot name="gate_slot" />
+    </main>
+  }
 
   record NoticePayload {
     status: text;
@@ -1557,7 +1566,8 @@ app "DeferredLiveReplay" {
     tail_items: list<text> = [];
     head_items: list<text> = [];
     bulk_items: list<text> = [];
-    show_dynamic_regions: bool = false;
+    stage_a: bool = false;
+    stage_b: bool = false;
     status: text = "";
     alert: text = "";
   }
@@ -1566,12 +1576,13 @@ app "DeferredLiveReplay" {
   capability set_tail writes Notices.tail_items;
   capability set_head writes Notices.head_items;
   capability set_bulk writes Notices.bulk_items;
-  capability set_dynamic writes Notices.show_dynamic_regions;
+  capability set_stage_a writes Notices.stage_a;
+  capability set_stage_b writes Notices.stage_b;
   capability set_status writes Notices.status;
   capability set_alert writes Notices.alert;
 
   actor writer {
-    uses load_notices, set_tail, set_head, set_bulk, set_dynamic, set_status, set_alert;
+    uses load_notices, set_tail, set_head, set_bulk, set_stage_a, set_stage_b, set_status, set_alert;
     resource boot: NoticePayload = load_notices("init");
     state published: bool = false;
     state empty_bulk: list<text> = [];
@@ -1582,7 +1593,8 @@ app "DeferredLiveReplay" {
         invoke set_tail(["third"]);
         invoke set_head(["first", "second"]);
         invoke set_bulk(bulk);
-        invoke set_dynamic(true);
+        invoke set_stage_a(true);
+        invoke set_stage_b(true);
         invoke set_status(status);
         invoke set_alert(alert);
       }
@@ -1593,7 +1605,7 @@ app "DeferredLiveReplay" {
       invoke set_status("Tail dropped");
     }
 
-    view {
+    view in writer_slot {
       <div class="writer-box" on:observe={sync_from_boot(payload_status(boot.data), payload_alert(boot.data), payload_bulk(boot.data, empty_bulk))}>
         <span class="writer-status">{if payload_status(boot.data) != "" then payload_status(boot.data) else "loading"}</span>
         <button class="drop-tail-btn" type="button" on:click={drop_tail()}>DropTail</button>
@@ -1614,43 +1626,62 @@ app "DeferredLiveReplay" {
       set nested_clicks = nested_clicks + 1;
     }
 
-    view {
+    // Mounted inside already-connected `<section role="status">`, so `live_slot`
+    // has `p.isConnected === true && isLiveRegionEl(p) === true` during fallback
+    // replay — genuinely driving >80 siblings and cross-frame `beforeIsPending`
+    // through `pendingLogicalOrder`!
+    view in live_slot {
+      {#each Notices.head_items as h key h}
+        <span class="live-item">{h}</span>
+      {/each}
+      {#if !local_drop}
+        {#each Notices.tail_items as t key t}
+          <span class="live-item">{t}</span>
+        {/each}
+      {/if}
+      <span class="live-tail">end</span>
+      {#each Notices.bulk_items as b key b}
+        <span class="bulk-item">{b}</span>
+      {/each}
+      <span class="bulk-tail">bulk-end</span>
+    }
+
+    // Mounted in ordinary non-live slot: `.ordinary-host` connects immediately,
+    // while `stage_a` introduces newly created live-region roots/subtrees +
+    // ephemeral detached child & transient pending parent, and `stage_b` removes
+    // them BEFORE `HydrationGate === Live` (exercising OP_REMOVE_NODE inside
+    // detached live subtrees + pending parent recursive teardown!).
+    view in ordinary_slot {
       <div class="ordinary-host">
-        {#if Notices.show_dynamic_regions}
-          <div class="new-live-root" aria-live="polite">Dynamic root</div>
+        {#if Notices.stage_a}
+          <div class="new-live-root" aria-live="polite">
+            <span class="new-live-label">Dynamic root</span>
+            {#if !Notices.stage_b}
+              <span class="ephemeral-child">Temp</span>
+            {/if}
+          </div>
           <article class="ordinary-wrap">
             <div class="nested-live" role="status">Nested live</div>
             <button class="nested-action-btn" type="button" on:click={nested_click()}>NestedBtn</button>
             <span class="nested-clicks">{nested_clicks}</span>
           </article>
         {/if}
+        {#if Notices.stage_a && !Notices.stage_b}
+          <div class="transient-live" role="status">
+            <span class="transient-child">Gone</span>
+          </div>
+        {/if}
+        <span class="mounted-stay">Stay</span>
       </div>
       <div class="live-polite" aria-live="polite">{Notices.status}</div>
       <div class="live-assertive" aria-live="assertive">{Notices.alert}</div>
-      <div class="implicit-status" role="status">
-        {#each Notices.head_items as h key h}
-          <span class="live-item">{h}</span>
-        {/each}
-        {#if !local_drop}
-          {#each Notices.tail_items as t key t}
-            <span class="live-item">{t}</span>
-          {/each}
-        {/if}
-        <span class="live-tail">end</span>
-      </div>
-      <div class="bulk-status" role="status">
-        {#each Notices.bulk_items as b key b}
-          <span class="bulk-item">{b}</span>
-        {/each}
-        <span class="bulk-tail">bulk-end</span>
-      </div>
       <button class="local-drop-btn" type="button" on:click={drop_local()}>DropLocal</button>
     }
   }
 
   actor gatekeeper {
     state ok: text = "Gate Ready";
-    view {
+    view in gate_slot {
       <p class="gate-ok">{ok}</p>
     }
   }
@@ -1666,7 +1697,8 @@ app "DeferredLiveReplay" {
                 "tail_items": { "list": "text" },
                 "head_items": { "list": "text" },
                 "bulk_items": { "list": "text" },
-                "show_dynamic_regions": "bool",
+                "stage_a": "bool",
+                "stage_b": "bool",
                 "status": "text",
                 "alert": "text"
               }
@@ -1676,7 +1708,8 @@ app "DeferredLiveReplay" {
             "set_tail": { "store": "Notices", "field": "tail_items" },
             "set_head": { "store": "Notices", "field": "head_items" },
             "set_bulk": { "store": "Notices", "field": "bulk_items" },
-            "set_dynamic": { "store": "Notices", "field": "show_dynamic_regions" },
+            "set_stage_a": { "store": "Notices", "field": "stage_a" },
+            "set_stage_b": { "store": "Notices", "field": "stage_b" },
             "set_status": { "store": "Notices", "field": "status" },
             "set_alert": { "store": "Notices", "field": "alert" }
           },
@@ -1699,7 +1732,7 @@ app "DeferredLiveReplay" {
             "notices_api": { "transport": "json", "path": "/api/notices" }
           },
           "actors": {
-            "writer": { "reads": [], "uses": ["load_notices", "set_tail", "set_head", "set_bulk", "set_dynamic", "set_status", "set_alert"] },
+            "writer": { "reads": [], "uses": ["load_notices", "set_tail", "set_head", "set_bulk", "set_stage_a", "set_stage_b", "set_status", "set_alert"] },
             "announcer": { "reads": ["Notices"], "uses": [] },
             "gatekeeper": { "reads": [], "uses": [] }
           }
@@ -1852,8 +1885,9 @@ app "DeferredLiveReplay" {
               const origInst = WebAssembly.instantiate;
               const runBlockedScenario = async (omitBatch) => {
                 const root = cloneSsr();
-                tamperSlot(root, 'a1');
-                tamperSlot(root, 'a2');
+                tamperSlot(root, 'live_slot');
+                tamperSlot(root, 'ordinary_slot');
+                tamperSlot(root, 'gate_slot');
                 const counters = { batchStoreUpdates: 0, singleStoreUpdates: 0, validatedFrames: 0 };
                 let actorMounts = 0;
                 let gatePaused = false;
@@ -1876,16 +1910,19 @@ app "DeferredLiveReplay" {
                     }
                     if (actorMounts === 5) {
                       gatePaused = true;
+                      const liveSlotEl = root.querySelector('[data-wodget-slot="live_slot"]');
                       blockedSnap = {
                         polite: (root.querySelector('.live-polite')?.textContent || '').trim(),
                         assertive: (root.querySelector('.live-assertive')?.textContent || '').trim(),
                         hasLivePolite: Boolean(root.querySelector('.live-polite')),
                         hasLiveAssertive: Boolean(root.querySelector('.live-assertive')),
-                        hasImplicitStatus: Boolean(root.querySelector('.implicit-status')),
-                        hasBulkStatus: Boolean(root.querySelector('.bulk-status')),
+                        liveSlotConnected: Boolean(liveSlotEl?.isConnected),
+                        liveSlotChildCount: liveSlotEl ? liveSlotEl.children.length : -1,
                         hasNewLiveRoot: Boolean(root.querySelector('.new-live-root')),
                         hasNestedWrap: Boolean(root.querySelector('.ordinary-wrap')),
+                        hasTransientLive: Boolean(root.querySelector('.transient-live')),
                         ordinaryHostConnected: Boolean(root.querySelector('.ordinary-host')?.isConnected),
+                        mountedStayConnected: Boolean(root.querySelector('.mounted-stay')?.isConnected),
                         countersWhileBlocked: { ...counters },
                       };
                       await gatePromise;
@@ -1898,20 +1935,25 @@ app "DeferredLiveReplay" {
                   for (let i = 0; i < 150 && !gatePaused; i++) await sleep(20);
                   releaseGate();
                   const handle = await mountProm;
+                  const liveSlotEl = root.querySelector('[data-wodget-slot="live_slot"]');
                   const liveSnap = {
                     polite: (root.querySelector('.live-polite')?.textContent || '').trim(),
                     assertive: (root.querySelector('.live-assertive')?.textContent || '').trim(),
-                    items: [...root.querySelectorAll('.implicit-status > *')].map(e => e.textContent),
-                    bulkItems: [...root.querySelectorAll('.bulk-status > *')].map(e => e.textContent),
-                    newLiveRootText: (root.querySelector('.new-live-root')?.textContent || '').trim(),
+                    items: [...root.querySelectorAll('[data-wodget-slot="live_slot"] > .live-item, [data-wodget-slot="live_slot"] > .live-tail')].map(e => e.textContent),
+                    bulkItems: [...root.querySelectorAll('[data-wodget-slot="live_slot"] > .bulk-item, [data-wodget-slot="live_slot"] > .bulk-tail')].map(e => e.textContent),
+                    allLiveSlotItems: liveSlotEl ? [...liveSlotEl.children].map(e => e.textContent) : [],
+                    newLiveRootText: (root.querySelector('.new-live-label')?.textContent || '').trim(),
+                    hasEphemeralChild: Boolean(root.querySelector('.ephemeral-child')),
+                    hasTransientLive: Boolean(root.querySelector('.transient-live')),
                     nestedLiveText: (root.querySelector('.nested-live')?.textContent || '').trim(),
+                    mountedStayConnected: Boolean(root.querySelector('.mounted-stay')?.isConnected),
                   };
                   // R3-01: interactive button inside deferred live subtree activates cleanly once Live!
                   root.querySelector('.nested-action-btn').click();
                   const nestedClicksAfter = (root.querySelector('.nested-clicks')?.textContent || '').trim();
                   // Post-Live OP_REMOVE_NODE of previously-deferred sibling agrees with nodeParent/nodeChildren!
                   root.querySelector('.local-drop-btn').click();
-                  const afterDropItems = [...root.querySelectorAll('.implicit-status > *')].map(e => e.textContent);
+                  const afterDropItems = [...root.querySelectorAll('[data-wodget-slot="live_slot"] > .live-item, [data-wodget-slot="live_slot"] > .live-tail')].map(e => e.textContent);
                   const st = handle.getStats();
                   handle.unmount();
                   return {
@@ -1933,9 +1975,11 @@ app "DeferredLiveReplay" {
               // ---- Subtest 1A: Standard batched production path (batchStoreUpdates === 1) ----
               const batched = await runBlockedScenario(false);
 
-              // ---- Subtest 1B: Genuine multi-frame pending path (singleStoreUpdates === 6,
-              // Frame 2 beforeNode references Frame 1's pending sibling, 80 bulk siblings,
-              // newly created live-region root + nested live-region interactive subtree!) ----
+              // ---- Subtest 1B: Genuine 7-frame multi-frame pending path on ALREADY-CONNECTED
+              // live_slot (p.isConnected === true): 85 pending siblings (>64) in pendingLogicalOrder,
+              // cross-frame beforeIsPending, OP_REMOVE_NODE on child inside detached deferred
+              // live-region subtree (P1 fix), and OP_REMOVE_NODE on pending parent tearing down
+              // detached descendants! ----
               const multiFrame = await runBlockedScenario(true);
 
               // ---- Subtest 2: Clean SSR strict confirmReplay (reject & accept) + live store relay ----
@@ -1957,20 +2001,21 @@ app "DeferredLiveReplay" {
                 confirmReplay: () => { confirmCalls += 1; return true; },
               });
               const acceptPolite = (rootAccept.querySelector('.live-polite')?.textContent || '').trim();
-              const acceptItems = [...rootAccept.querySelectorAll('.implicit-status > *')].map(e => e.textContent);
-              const acceptBulkLen = rootAccept.querySelectorAll('.bulk-status > *').length;
+              const acceptItems = [...rootAccept.querySelectorAll('[data-wodget-slot="live_slot"] > .live-item, [data-wodget-slot="live_slot"] > .live-tail')].map(e => e.textContent);
+              const acceptBulkLen = rootAccept.querySelectorAll('[data-wodget-slot="live_slot"] > .bulk-item, [data-wodget-slot="live_slot"] > .bulk-tail').length;
               rootAccept.querySelector('.drop-tail-btn').click();
               await sleep(60);
               const acceptAfterDropPolite = (rootAccept.querySelector('.live-polite')?.textContent || '').trim();
-              const acceptAfterDropItems = [...rootAccept.querySelectorAll('.implicit-status > *')].map(e => e.textContent);
+              const acceptAfterDropItems = [...rootAccept.querySelectorAll('[data-wodget-slot="live_slot"] > .live-item, [data-wodget-slot="live_slot"] > .live-tail')].map(e => e.textContent);
               const stAccept = handleAccept.getStats();
               handleAccept.unmount();
 
-              // ---- Subtest 3: Disposal/abort while pending deferred live-region updates (incl. 80 bulk
-              // items + newly created live-region subtrees) are queued ----
+              // ---- Subtest 3: Disposal/abort while pending deferred live-region updates (incl. 85 connected
+              // live_slot siblings + newly created live-region subtrees) are queued ----
               const rootDispose = cloneSsr();
-              tamperSlot(rootDispose, 'a1');
-              tamperSlot(rootDispose, 'a2');
+              tamperSlot(rootDispose, 'live_slot');
+              tamperSlot(rootDispose, 'ordinary_slot');
+              tamperSlot(rootDispose, 'gate_slot');
               let dispMounts = 0;
               let dispPaused = false;
               let releaseDisp = null;
@@ -1999,7 +2044,7 @@ app "DeferredLiveReplay" {
                 disposeSnapAfter = {
                   polite: (rootDispose.querySelector('.live-polite')?.textContent || '').trim(),
                   assertive: (rootDispose.querySelector('.live-assertive')?.textContent || '').trim(),
-                  items: [...rootDispose.querySelectorAll('.implicit-status > *')].map(e => e.textContent),
+                  items: [...rootDispose.querySelectorAll('[data-wodget-slot="live_slot"] > *')].map(e => e.textContent),
                   hasNewLiveRoot: Boolean(rootDispose.querySelector('.new-live-root')),
                 };
               } finally {
@@ -2032,11 +2077,20 @@ app "DeferredLiveReplay" {
         )
         .expect("run P0-1/R3 SSR live-region deferral suite");
 
-    // Verify BOTH Subtest 1A (standard batched production path) AND Subtest 1B (genuine 6-frame
-    // single-update path where later frames reference pending siblings from earlier frames!):
+    let mut expected_all_live_slot: Vec<String> = vec![
+        "first".into(),
+        "second".into(),
+        "third".into(),
+        "end".into(),
+    ];
+    expected_all_live_slot.extend(expected_bulk_with_tail.iter().cloned());
+
+    // Verify BOTH Subtest 1A (standard batched production path) AND Subtest 1B (genuine 7-frame
+    // single-update path on ALREADY-CONNECTED `live_slot` with 85 pending siblings, cross-frame
+    // `beforeIsPending`, detached-subtree child `OP_REMOVE_NODE`, and pending-parent teardown!):
     for (label, data, exp_batch, exp_single) in [
         ("batched", &result["batched"], 1i64, 0i64),
-        ("multiFrame", &result["multiFrame"], 0i64, 6i64),
+        ("multiFrame", &result["multiFrame"], 0i64, 7i64),
     ] {
         assert_eq!(data["gatePaused"], true, "{label}: {data}");
         assert_eq!(data["fallback"], true, "{label}: {data}");
@@ -2054,17 +2108,30 @@ app "DeferredLiveReplay" {
             data["blockedSnap"]["countersWhileBlocked"]["validatedFrames"]
                 .as_i64()
                 .unwrap_or(0)
-                >= (if exp_single > 0 { 7 } else { 3 }),
+                >= (if exp_single > 0 { 8 } else { 3 }),
             "{label}: real broker-validated WFRM frames must have executed while blocked: {data}"
         );
         // While HydrationGate is blocked:
-        // - ordinary non-live `.ordinary-host` IS connected,
+        // - `live_slot` IS ALREADY CONNECTED (`p.isConnected === true`), yet ALL 85 children are
+        //   genuinely deferred in `pendingLogicalOrder` (`liveSlotChildCount === 0`)!
+        // - ordinary non-live `.ordinary-host` + `.mounted-stay` ARE connected,
         // - newly introduced `.new-live-root`, `.ordinary-wrap` (nested live region),
-        //   `.live-polite`, `.live-assertive`, `.implicit-status`, and `.bulk-status` (80 items)
-        //   are ALL DEFERRED (R3-03 + R3-02)!
+        //   `.transient-live`, `.live-polite`, and `.live-assertive` are ALL DEFERRED!
+        assert_eq!(
+            data["blockedSnap"]["liveSlotConnected"], true,
+            "{label}: live_slot parent MUST be connected so inserts exercise pendingLogicalOrder: {data}"
+        );
+        assert_eq!(
+            data["blockedSnap"]["liveSlotChildCount"], 0,
+            "{label}: all 85 children of connected live_slot MUST be deferred while blocked: {data}"
+        );
         assert_eq!(
             data["blockedSnap"]["ordinaryHostConnected"], true,
             "{label}: ordinary non-live container mounts immediately: {data}"
+        );
+        assert_eq!(
+            data["blockedSnap"]["mountedStayConnected"], true,
+            "{label}: ordinary mounted sibling stays connected while live siblings defer: {data}"
         );
         assert_eq!(
             data["blockedSnap"]["hasNewLiveRoot"], false,
@@ -2075,19 +2142,15 @@ app "DeferredLiveReplay" {
             "{label}: ordinary subtree containing nested live region MUST be deferred while blocked (R3-03): {data}"
         );
         assert_eq!(
+            data["blockedSnap"]["hasTransientLive"], false,
+            "{label}: transient pending live-region parent MUST be deferred while blocked: {data}"
+        );
+        assert_eq!(
             data["blockedSnap"]["hasLivePolite"], false,
             "{label}: {data}"
         );
         assert_eq!(
             data["blockedSnap"]["hasLiveAssertive"], false,
-            "{label}: {data}"
-        );
-        assert_eq!(
-            data["blockedSnap"]["hasImplicitStatus"], false,
-            "{label}: {data}"
-        );
-        assert_eq!(
-            data["blockedSnap"]["hasBulkStatus"], false,
             "{label}: {data}"
         );
 
@@ -2111,8 +2174,25 @@ app "DeferredLiveReplay" {
             "{label}: all 80 (>64) deferred siblings must flush in exact deterministic order (R3-02): {data}"
         );
         assert_eq!(
+            data["liveSnap"]["allLiveSlotItems"],
+            json!(expected_all_live_slot),
+            "{label}: all 85 connected live_slot children flushed in exact logical order: {data}"
+        );
+        assert_eq!(
             data["liveSnap"]["newLiveRootText"], "Dynamic root",
             "{label}: R3-03 new live root flushed on Live: {data}"
+        );
+        assert_eq!(
+            data["liveSnap"]["hasEphemeralChild"], false,
+            "{label}: Phase H P1 fix — OP_REMOVE_NODE on child inside detached deferred live subtree must succeed without leaking zombie child: {data}"
+        );
+        assert_eq!(
+            data["liveSnap"]["hasTransientLive"], false,
+            "{label}: R3-02 — OP_REMOVE_NODE on pending parent must tear down detached descendants cleanly: {data}"
+        );
+        assert_eq!(
+            data["liveSnap"]["mountedStayConnected"], true,
+            "{label}: ordinary mounted sibling preserved intact on Live: {data}"
         );
         assert_eq!(
             data["liveSnap"]["nestedLiveText"], "Nested live",

@@ -308,8 +308,10 @@ fn dom_shell_gates_aria_live_announcements_behind_hydration_gate_and_restores_di
     assert!(
         shell.contains("function canMutatePatchNode(el, expectedActor = null) {\n    if (!el || el._isActorRoot) return false;")
             && shell.contains("function canInsertIntoParent(p, expectedActor = null)")
-            && shell.contains("!canInsertIntoParent(p, expectedActorIdx)"),
-        "dom_shell must keep canMutatePatchNode rejecting actor roots while validating OP_INSERT_CHILD parents via canInsertIntoParent"
+            && shell.contains("!canInsertIntoParent(p, expectedActorIdx)")
+            && shell.contains(": !canMutatePatchNode(n, expectedActorIdx))")
+            && shell.contains("gateHolding ? canMutatePatchNode(hEl, expectedActorIdx) : canMutateActorNode(hEl, expectedActorIdx)"),
+        "dom_shell must keep canMutatePatchNode rejecting actor roots while admitting detached actor-owned nodes in OP_INSERT_CHILD, OP_REMOVE_NODE, and pre-Live OP_SYNC_HOST"
     );
     assert!(
         shell.contains("el._returnFocus = document.activeElement")

@@ -5690,8 +5690,10 @@ pub(super) const MOUNT_APPLY_BEFORE_BIND_OPS: &str = r#"          else el.remove
           const crossActor = Boolean(
             n._isActorRoot
             || (expectedActorIdx !== null && nActor !== expectedActorIdx)
-            || (n.parentNode && (!isWithinAnyMountedRoot(n) || (nActor >= 0 && pActor >= 0 && nActor !== pActor)))
-            || (nActor >= 0 && n.parentNode && !isWithinActorRoots(nActor, n))
+            || (n.parentNode && ((expectedActorIdx !== null && pActor !== expectedActorIdx) || (nActor >= 0 && pActor >= 0 && nActor !== pActor)))
+            || (n.isConnected
+              ? (n.parentNode && (!isWithinAnyMountedRoot(n) || (nActor >= 0 && !isWithinActorRoots(nActor, n))))
+              : !canMutatePatchNode(n, expectedActorIdx))
           );
           if (crossActor) {
             stats.blockedAttacks += 1;
@@ -5948,13 +5950,17 @@ pub(super) const MOUNT_APPLY_AFTER_BIND_OPS_PREFIX: &str = r#"      }
     }
     for (const [hid, hop, hlid, harg] of pendingHostViews) {
       const hEl = nodes.get(hid);
-      if (hEl && (hEl._isActorRoot || !canMutateActorNode(hEl, expectedActorIdx))) {
+      const gateHolding = strictHydrationHold || isHydrationGateBlocked();
+      const canSync = !hEl
+        ? true
+        : (!hEl._isActorRoot && (gateHolding ? canMutatePatchNode(hEl, expectedActorIdx) : canMutateActorNode(hEl, expectedActorIdx)));
+      if (!canSync) {
         stats.blockedAttacks += 1;
         recordError('denied', 'cross-actor SyncHost denied');
         continue;
       }
       const hActor = expectedActorIdx !== null ? expectedActorIdx : (hEl ? nodeActorIdx(hEl) : -1);
-      if (strictHydrationHold || isHydrationGateBlocked()) {
+      if (gateHolding) {
         deferredHostViewSyncs.push([hid, hop, hlid, harg, hActor >= 0 ? hActor : expectedActorIdx]);
       } else {
         syncHostView(hid, hop, hlid, harg, hActor >= 0 ? hActor : expectedActorIdx);

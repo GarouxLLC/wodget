@@ -1252,6 +1252,71 @@ app "DarkUnresolvedOverride" {
         "ledger must record unresolved dark --text/--bg contrast item"
     );
 
+    // 3b. CLI parity: `wodget check --require-wcag-aa` with and without `--a11y-report`
+    //     must agree on unresolved static contrast (0 violations) and write `"unresolved"` to the ledger!
+    let bin = env!("CARGO_BIN_EXE_wodget");
+    let tmp = std::env::temp_dir().join(format!(
+        "wodget-unresolved-cli-parity-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let app_p = tmp.join("app.wodget");
+    let pol_p = tmp.join("policy.json");
+    let rep_p = tmp.join("wcag-ledger.json");
+    std::fs::write(&app_p, unresolved_dark).unwrap();
+    std::fs::write(
+        &pol_p,
+        r#"{"schema_version":3,"data":{},"capabilities":{},"actors":{"main":{"reads":[],"uses":[]}}}"#,
+    )
+    .unwrap();
+    let no_rep = std::process::Command::new(bin)
+        .args([
+            "check",
+            "--require-wcag-aa",
+            app_p.to_str().unwrap(),
+            pol_p.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let with_rep = std::process::Command::new(bin)
+        .args([
+            "check",
+            "--require-wcag-aa",
+            "--a11y-report",
+            rep_p.to_str().unwrap(),
+            app_p.to_str().unwrap(),
+            pol_p.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        no_rep.status.success(),
+        with_rep.status.success(),
+        "--require-wcag-aa must agree with and without --a11y-report (no_rep stderr={}, with_rep stderr={})",
+        String::from_utf8_lossy(&no_rep.stderr),
+        String::from_utf8_lossy(&with_rep.stderr),
+    );
+    assert!(
+        with_rep.status.success(),
+        "0 static violations must not fail with '0 violation(s)'"
+    );
+    let written: WcagLedger =
+        serde_json::from_str(&std::fs::read_to_string(&rep_p).unwrap()).unwrap();
+    assert!(!written.tier1_static.passed);
+    assert_eq!(written.tier1_static.violation_count, 0);
+    assert_eq!(
+        written
+            .tier1_static
+            .rules
+            .iter()
+            .find(|r| r.code == "A11Y_TOKEN_CONTRAST")
+            .unwrap()
+            .status,
+        "unresolved"
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+
     // 4. Duplicate declaration cascade order: later declaration wins in light theme.
     let cascade_override = r#"
 app "CascadeOverride" {
