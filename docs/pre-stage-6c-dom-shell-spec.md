@@ -40,6 +40,12 @@ Treat producer completion, ownership publication and browser application as dist
 
 ## 3. Target ownership
 
+The [remaining decision audit](pre-stage-6c-dom-shell-audit.md) separates
+browser obligations, Rust decisions and placement experiments for the
+measured candidate. Its [source register](pre-stage-6c-dom-shell-register.md)
+maps mixed responsibilities to the implementing files and distinguishes
+the immediate and shared-VM compatibility paths.
+
 ```text
  Rust compiler ── bundle, pins, feature mask, versioned configuration
                        │

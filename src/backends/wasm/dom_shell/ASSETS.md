@@ -26,6 +26,10 @@ encoding. Rendered chunk HTML comes from the validated renderer.
 
 ## Where to look for remaining decisions
 
+See the [decision audit](../../../../docs/pre-stage-6c-dom-shell-audit.md)
+for migration priorities and the [source register](../../../../docs/pre-stage-6c-dom-shell-register.md)
+for the disposition of each asset, including optional and compatibility code.
+
 Use these entry points when reviewing the staged path. The right column
 lists work that remains open or requires a specific host assumption.
 
