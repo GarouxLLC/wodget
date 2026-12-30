@@ -375,6 +375,22 @@ fn cdp_staged_transport() {
         ("wasm-neutral-refused", Some("forbidden")),
         ("wasm-neutral-wrong-refused", Some("unknown_completion")),
         ("wasm-neutral-headers-refused", Some("unknown_completion")),
+        ("direct-cred-ok", None),
+        ("wasm-cred-ok", None),
+        ("cap-cred-ok", None),
+        ("direct-cred-origin", Some("denied")),
+        ("direct-cred-digest", Some("denied")),
+        ("cap-cred-override", Some("denied")),
+        ("wasm-cred-missing", Some("auth_required")),
+        ("direct-cred-duplicate", Some("denied")),
+        ("direct-cred-invalid", Some("denied")),
+        ("direct-cred-large", Some("budget")),
+        ("cap-cred-accessor", Some("denied")),
+        ("cap-cred-name", Some("denied")),
+        ("direct-cred-late", None),
+        ("direct-cred-declaration", Some("denied")),
+        ("direct-cred-width", Some("denied")),
+        ("direct-cred-rejected", Some("auth_required")),
     ];
     let rows = outcome.as_array().unwrap();
     assert_eq!(rows.len(), expected.len());
@@ -403,15 +419,37 @@ fn cdp_staged_transport() {
         if mode != "disposed" {
             assert_eq!(v["inFlight"], 0, "{v}");
         }
-        let no_save = matches!(
+        let credentials = mode.contains("-cred-");
+        let before_acquisition = matches!(
             mode,
-            "disposed"
-                | "direct-load-unavailable"
-                | "cap-header-throw"
-                | "cap-local-denial"
-                | "direct-budget"
-                | "wasm-budget"
+            "direct-cred-origin"
+                | "direct-cred-digest"
+                | "cap-cred-override"
+                | "direct-cred-declaration"
+                | "direct-cred-width"
         );
+        assert_eq!(
+            v["acquired"],
+            usize::from(credentials && !before_acquisition),
+            "{v}"
+        );
+        let approved = credentials && mode.ends_with("-ok");
+        assert_eq!(v["attached"], usize::from(approved), "{v}");
+        assert_eq!(
+            v["checks"],
+            usize::from(credentials && !before_acquisition) + usize::from(approved),
+            "{v}"
+        );
+        let no_save = (credentials && !approved)
+            || matches!(
+                mode,
+                "disposed"
+                    | "direct-load-unavailable"
+                    | "cap-header-throw"
+                    | "cap-local-denial"
+                    | "direct-budget"
+                    | "wasm-budget"
+            );
         assert_eq!(v["dispatches"], if no_save { 1 } else { 2 }, "{v}");
         assert!(v["error"].is_null(), "{v}");
         if no_save {
@@ -419,7 +457,7 @@ fn cdp_staged_transport() {
         } else {
             assert_eq!(v["calls"], json!(["/api/load", "/api/save"]), "{v}");
         }
-        if mode != "disposed" {
+        if !matches!(mode, "disposed" | "direct-cred-late") {
             assert_eq!(v["clicks"], if error.is_some() { "0" } else { "1" }, "{v}");
         }
     }

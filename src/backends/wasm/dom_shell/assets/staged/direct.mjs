@@ -10,8 +10,9 @@
     try {
       const {canonical,error}=buildDirectCanonicalRequest(ef,route,request.signal);
       if (error) return stopRequest(call,error.code,error.message,error.code==='denied');
-      const prepared=await prepareRequest(call,request,canonical);
-      if (!prepared) return;
+      const preparation=prepareRequest(call,request,canonical);
+      if (!preparation) return;
+      const prepared=await preparation;
       const resp=await sendRequest(call,request,canonical,prepared);
       if (!call.live()) return stopRequest(call);
       const plan=route.wire_plan;

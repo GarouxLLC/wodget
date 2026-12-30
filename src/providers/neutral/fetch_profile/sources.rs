@@ -1082,6 +1082,22 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
+        "src/backends/wasm/dom_shell/assets/caps/credential_origin.mjs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/wasm/dom_shell/assets/caps/credential_origin.mjs"
+        )),
+    ),
+    (
+        "src/backends/wasm/dom_shell/assets/caps/credential_wire.mjs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/wasm/dom_shell/assets/caps/credential_wire.mjs"
+        )),
+    ),
+    (
         "src/backends/wasm/dom_shell/assets/caps/direct_request.mjs",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -1103,6 +1119,30 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
             env!("CARGO_MANIFEST_DIR"),
             "/",
             "src/backends/wasm/dom_shell/assets/caps/immediate_confirm.mjs"
+        )),
+    ),
+    (
+        "src/backends/wasm/dom_shell/assets/caps/immediate_credential_tokens.mjs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/wasm/dom_shell/assets/caps/immediate_credential_tokens.mjs"
+        )),
+    ),
+    (
+        "src/backends/wasm/dom_shell/assets/caps/immediate_credentials.mjs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/wasm/dom_shell/assets/caps/immediate_credentials.mjs"
+        )),
+    ),
+    (
+        "src/backends/wasm/dom_shell/assets/caps/immediate_declarations.mjs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/wasm/dom_shell/assets/caps/immediate_declarations.mjs"
         )),
     ),
     (
@@ -2839,6 +2879,14 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
             env!("CARGO_MANIFEST_DIR"),
             "/",
             "src/backends/wasm/dom_shell/assets/staged/confined_stream.mjs"
+        )),
+    ),
+    (
+        "src/backends/wasm/dom_shell/assets/staged/credentials.mjs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/wasm/dom_shell/assets/staged/credentials.mjs"
         )),
     ),
     (

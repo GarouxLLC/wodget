@@ -17,9 +17,45 @@
       'direct-neutral-headers-refused','direct-neutral-negative-mismatch',
       'wasm-ok','wasm-budget','wasm-lost','wasm-refused','wasm-unknown',
       'wasm-neutral-ok','wasm-neutral-mismatch','wasm-neutral-refused',
-      'wasm-neutral-wrong-refused','wasm-neutral-headers-refused']){
+      'wasm-neutral-wrong-refused','wasm-neutral-headers-refused',
+      'direct-cred-ok','wasm-cred-ok','cap-cred-ok','direct-cred-origin',
+      'direct-cred-digest','cap-cred-override','wasm-cred-missing',
+      'direct-cred-duplicate','direct-cred-invalid','direct-cred-large',
+      'cap-cred-accessor','cap-cred-name','direct-cred-late','direct-cred-declaration',
+      'direct-cred-width','direct-cred-rejected']){
     // Synthetic host metadata exercises WHST independently of policy lowering.
     const config=await (await fetch('/manifest.json')).json();
+    const credential=mode.includes('-cred-');
+    const marker='local-fixture-value';
+    let acquired=0, attached=0, release=null;
+    if(credential){
+      const save=config.routes.find(route=>route.kind==='mutation');
+      Object.assign(save,{
+        origin:location.origin,
+        destination:mode.endsWith('-origin')?'https://example.invalid':location.origin,
+        plan_digest:mode.endsWith('-digest')?'bad':'1'.repeat(64),
+        credential_headers:{'x-local-key':marker.length},
+      });
+      if(mode.endsWith('-declaration'))save.credential_headers={'Bad Header':10};
+      if(mode.endsWith('-width'))save.credential_headers={'x-local-key':2**32+marker.length};
+    }
+    function getCredentials(req){
+      acquired++;
+      if(!credential || !Object.isFrozen(req) || !Object.isFrozen(req.headers) ||
+         req.headers['x-local-key']!==marker.length || req.signal.aborted)
+        throw Error('invalid credential request');
+      if(mode.endsWith('-late'))return new Promise(resolve=>{
+        release=()=>resolve({'x-local-key':marker});
+      });
+      if(mode.endsWith('-rejected'))throw Error(marker);
+      if(mode.endsWith('-missing'))return {};
+      if(mode.endsWith('-duplicate'))return {'x-local-key':marker,'X-Local-Key':marker};
+      if(mode.endsWith('-invalid'))return {'x-local-key':'line\nbreak'};
+      if(mode.endsWith('-large'))return {'x-local-key':marker+'!'};
+      if(mode.endsWith('-accessor'))return {get 'x-local-key'(){badHeaders++;return marker;}};
+      if(mode.endsWith('-name'))return {'x-other':marker};
+      return {'X-Local-Key':marker};
+    }
     if(mode.includes('neutral')){
       for(const route of config.routes){
         route.transport='neutral';
@@ -72,6 +108,7 @@
             const headers=mode==='cap-header-throw'?{
               entries(){badHeaders++;throw Error('synthetic header conversion');}
             }:{'content-type':'application/json'};
+            if(mode==='cap-cred-override')headers['X-Local-Key']='provider';
             const res=await ctx.transport.fetch('/api/save',{method:'POST',
               headers,body:JSON.stringify(arg)});
             if(mode==='cap-neutral-throw')throw Error('no provider completion');
@@ -89,11 +126,12 @@
         p_save:{kind:'wasm',bytes,expectedDigest,opId:0,
           plan:{version:1,ops:[{...plan.ops[0],path_template:'/api/save'}]}},
       }:{};
-      let calls=[],release=null;
+      const calls=[];
       const fetcher=async(url,options)=>{
         const path=new URL(url,location.href).pathname;
         if(!path.startsWith('/api/'))return fetch(url,options);
         calls.push(path);
+        if(new Headers(options.headers).get('x-local-key')===marker)attached++;
         if(path==='/api/load'){
           if(mode==='direct-load-unavailable')return new Response('{}',{status:503});
           if(mode==='disposed')await new Promise(resolve=>{release=resolve;});
@@ -108,7 +146,7 @@
         if(mode.endsWith('unknown'))return new Response(null,{status:502});
         return Response.json(confined?{data:{ok:true}}:{ok:true});
       };
-      const app=await mount(root,{config,assetBase:location.origin+'/',transport:{fetch:fetcher},capabilities});
+      const app=await mount(root,{config,assetBase:location.origin+'/',transport:{fetch:fetcher},capabilities,getCredentials});
       if(mode==='disposed'){
         for(let i=0;i<60 && !release;i++)await pause();
         app.unmount();
@@ -119,10 +157,19 @@
         for(let i=0;i<60 && root.querySelector('.alpha-label')?.textContent!=='loaded';i++)await pause();
         if(root.querySelector('.alpha-label')?.textContent!=='loaded')throw Error(JSON.stringify(app.getStats()));
         root.querySelector('.save').click();
+        if(mode==='direct-cred-late'){
+          if(!release)throw Error('acquisition never started');
+          app.unmount();
+          if(timers.size)throw Error('deadline retained during acquisition');
+          release();
+          await pause();
+        }
         for(let i=0;i<60 && app.getStats().activeEffectMappings;i++)await pause();
       }
       const s=app.getStats();
-      summaries.push({mode,calls,armed,badHeaders,timers:timers.size,inFlight:s.inFlight,
+      if(credential && JSON.stringify(s).includes(marker))throw Error('credential in stats');
+      summaries.push({mode,calls,armed,badHeaders,acquired,attached,checks:s.brokerValidatedCredentials,
+        timers:timers.size,inFlight:s.inFlight,
         clicks:root.querySelector('.alpha-clicks')?.textContent,
         active:s.activeEffectMappings,terminal:s.terminalEffectMappings,faults:s.isolatedActorFaults,
         error:s.error,last:s.lastErrors,dispatches:s.dispatches});

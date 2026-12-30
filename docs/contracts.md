@@ -501,7 +501,11 @@ admission, including denying `print_page`):
   admissions still apply. Acquire
   credentials before Issue, materialize outbound headers only on success
   and recheck the handle immediately before calling the transport. Host
-  credential values stay in the browser. Each direct, WASM or JS driver
+  credential values stay in the browser. For staged requests the
+  existing Rust credential checker admits the public declaration once
+  before acquisition and checks the supplied names and masked values
+  before Issue. Preserve duplicate names until the checker decides.
+  Each direct, WASM or JS driver
   creates a separate browser request for each attempted fetch. One
   `finally` block closes its deadline and parent abort listener, including
   on failures during header conversion, credential resolution or Issue.

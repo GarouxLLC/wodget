@@ -68,8 +68,9 @@
         const code=canonical.errorCode || (canonical.invalidReason.startsWith('missing required query parameter')?'protocol':'denied');
         return stopRequest(call,code,canonical.invalidReason,true);
       }
-      const prepared=await prepareRequest(call,request,canonical);
-      if (!prepared) return;
+      const preparation=prepareRequest(call,request,canonical);
+      if (!preparation) return;
+      const prepared=await preparation;
       const resp=await sendRequest(call,request,canonical,prepared);
       if (!call.live()) return stopRequest(call);
       const head=responseBudget(call,resp);

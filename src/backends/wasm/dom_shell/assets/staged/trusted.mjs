@@ -101,12 +101,12 @@
         if (canonical.errorCode==='budget') rejectTrustedRequest(call,'request','budget',canonical.invalidReason);
         rejectTrustedRequest(call,'denied','denied','WASM_BROKER_DENIED: '+canonical.invalidReason);
       }
-      const override=checkProviderCredentialHeaderOverride(canonical,route);
-      if (override) rejectTrustedRequest(call,'credentials',override.code,override.message,!!override.blocked);
+      const policy=prepareCredentials(route,canonical);
+      if (policy && !policy.ok) rejectTrustedRequest(call,'credentials',policy.code,policy.message,!!policy.blocked);
       if (!checkRequestByteBudget(canonical,route)) rejectTrustedRequest(call,'request','budget',
         'REQUEST_BUDGET_EXCEEDED: JS capability request exceeds route request_bytes');
       if (!live()) throw Error('EFFECT_CANCELLED');
-      const credentials=await resolveAndInjectCredentialHeaders(ef,route,canonical,request.signal,live);
+      const credentials=await resolveCredentials(ef,route,canonical,request.signal,live,policy);
       if (credentials.cancelled || !live()) throw Error('EFFECT_CANCELLED');
       if (!credentials.ok) rejectTrustedRequest(call,'credentials',credentials.code,credentials.message,!!credentials.blocked);
       const concurrent=trustedFailure(call);

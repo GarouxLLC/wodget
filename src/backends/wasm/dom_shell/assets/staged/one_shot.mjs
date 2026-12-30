@@ -34,14 +34,14 @@
   // before a ready transport refusal can reach the actor during mount.
   function prepareRequest(call,request,canonical) {
     const {ef,route,live}=call;
-    const override=checkProviderCredentialHeaderOverride(canonical,route);
-    if (override) return stopRequest(call,override.code,override.message,override.blocked);
+    const policy=prepareCredentials(route,canonical);
+    if (policy && !policy.ok) return stopRequest(call,policy.code,policy.message,policy.blocked);
     if (!checkRequestByteBudget(canonical,route)) {
       const source=ef.driver===1?'WASM capability request':'request';
       return stopRequest(call,'budget','REQUEST_BUDGET_EXCEEDED: '+source+' exceeds route request_bytes',true);
     }
     if (!live()) return stopRequest(call);
-    return resolveAndInjectCredentialHeaders(ef,route,canonical,request.signal,live);
+    return resolveCredentials(ef,route,canonical,request.signal,live,policy);
   }
 
   function sendRequest(call,request,canonical,prepared) {

@@ -464,6 +464,28 @@ code with `unknown_completion` before the actor receives it. A late
 observation on a consumed handle cannot change that result. Ordinary
 queries retain their error codes.
 
+### Staged credential checks
+
+Use the existing Rust credential checker at two points. Before asking
+the host for credentials, send the plan digest, declaration, canonical
+header names and browser URL observations. Only an admitted request
+can reach the host callback. Keep its inputs frozen. Reject accessor
+properties without invoking them and reject symbols, hidden properties
+and non-string values in the host. Preserve duplicate normalized names
+in the ordered input to the second check. Send a printable-byte mask
+of each value, never the raw value. The second Rust check covers
+membership, duplicates, conflicting fixed headers, validity and budgets.
+
+Only a successful Issue permits construction of the outbound headers.
+Recheck liveness after asynchronous acquisition and before dispatch.
+Skip the await on synchronous preparation refusal so that the caller's
+finally block closes the deadline in the same turn. A successful
+credential request increments brokerValidatedCredentials twice, once
+per actual successful validation. The immediate profile repeats the
+preflight and increments it three times. Keep JS responsible for URL
+parsing, the host object boundary, byte measurements and the final
+materialization. Authorization at the remote service is independent.
+
 ### Direct and confined results
 
 For a single dispatch, use the shared browser driver in

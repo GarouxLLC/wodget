@@ -1,6 +1,6 @@
 # Pre-Stage 6C implementation evidence
 
-This C1 record tracks the [implementation specification](pre-stage-6c-dom-shell-spec.md). See the [current measurements](#startup-reply-buffers-and-fault-scope) and [promotion ledger](#promotion-ledger) for the release decision. A native state transition, a compiled artifact and an observation in Chromium provide distinct evidence.
+This C1 record tracks the [implementation specification](pre-stage-6c-dom-shell-spec.md). See the [current measurements](#enforced-paired-gates-after-the-publication-fix) and [credential changes](#credential-decisions-after-72938a2) and [promotion ledger](#promotion-ledger) for the release decision. A native state transition, a compiled artifact and an observation in Chromium provide distinct evidence.
 
 ## 6C.0 baseline
 
@@ -2741,6 +2741,93 @@ The most repeatable remaining interaction cost is on the short,
 sparse traces. Profile the Prepare and Finish transactions there
 without adding a warmup loop to the acceptance fixture.
 
+## Credential decisions after `72938a2`
+
+The staged direct, confined WASM and trusted JS paths share
+[one acquisition path](../src/backends/wasm/dom_shell/assets/staged/credentials.mjs).
+The browser inspects URL facts, JS object descriptors, byte lengths
+and the liveness of the pending call. It passes normalized names in
+order, including duplicates, and value-oblivious masks to the
+[existing Rust checker](../crates/fetch-broker-wasm/src/unified.rs).
+A successful credentialed request previously ran preflight twice
+before the supplied-value check. It now runs preflight once. The
+validation count falls from three to two. This change also rejects
+a declared header limit above u32 before the encoder can narrow it.
+Issue and final send admission still precede fetch.
+
+An initial synthetic test on the previous implementation observed a
+deadline still armed on return from synchronous origin and digest
+denials. The direct and confined paths awaited an already terminal
+null result. Both now run their finally block before returning from
+a synchronous preparation refusal. An asynchronous request still
+checks liveness when the host responds.
+
+The broker, actor, minimal CSR and minimal SSR hashes match
+`72938a2`. All 12 immediate reference digests matched. Both network
+masks lost 205 handwritten lines. The minimal union is unchanged.
+The inventory covers 483 sources. The six additions separate the
+credential-specific assets and keep the immediate bytes intact.
+
+| Mask | Raw bytes | Minified bytes | Gzip | Handwritten lines | Minified SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| 17e0 | 298878 | 154359 | 50703 | 6853 | `8f8c6d2819b00b8370a38fe8a616ea47655f15e432b7635fc9be0554a9e91a3e` |
+| 1fe0 | 378341 | 193899 | 62122 | 8766 | `e46a91ba6561276b8f6fc6b9b9713c273529e54d18a7361c281315a3a88ed06d` |
+
+### Host checks for credential acquisition
+
+The Rust-driven Chromium suite passed 19 selected cases with 55
+transport and 22 stream modes. Sixteen of the transport modes exercise
+host credentials. The three successes cover direct, confined and
+trusted requests. Each acquires once, checks twice and attaches once.
+Five preflight refusals cover origin, digest, provider override,
+declaration syntax and size narrowing. The remaining eight cover
+missing, duplicate, malformed, oversized, accessor and undeclared
+values, late acquisition after unmount and a rejected host promise.
+No refusal or late completion sends the mutation. There were no
+retained timers or terminal mappings. The synthetic marker did not
+appear in the inspected stats or errors.
+
+All 45 focused compiler tests and both shell audits passed. The
+8,192-mask comparison still uses the same immediate reference pins.
+This is C1 integration evidence. The browser supplies URL and byte
+observations and performs the actual injection. No new formal result
+follows from reusing the existing checker.
+
+### Paired runs for the network bundles
+
+The matched browser runs passed seven adapter and two target cases.
+Two serving tests covered standalone bundles and isolated rollback.
+Three target tests covered credential policy, source pins and the DOM
+shell audit. Formatting, strict lint and the 58-obligation registry
+passed.
+
+With `WODGET_ENFORCE_6C_GATES=1` and one test thread,
+`paired_applications`, `paired_compilation`, `paired_startup` and
+`paired_site` passed. The fresh and sparse click misses on the
+unchanged counter bundle above remain open.
+
+| Application | Cold gzip, bytes | Mount median, ms | Mount p95, ms | p95 change | Peak WASM, KiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| crm | 499848 → 517096 | 33.6 → 35.6 | 48.1 → 52.9 | +9.98% | 5696 → 5760 |
+| crm-board | 415480 → 432885 | 18.6 → 18.6 | 38.5 → 37.5 | -2.60% | 576 → 576 |
+| interactive-map | 416870 → 434276 | 19.5 → 20.5 | 38.5 → 36.8 | -4.42% | 768 → 768 |
+| plan-review | 418481 → 433610 | 17.3 → 18.5 | 36.4 → 36.2 | -0.55% | 768 → 768 |
+| ui-controls | 391873 → 409725 | 16.7 → 16.2 | 33.3 → 33.5 | +0.60% | 448 → 448 |
+| canvas-board | 403050 → 423018 | 18.5 → 18.5 | 33.9 → 33.6 | -0.88% | 576 → 576 |
+| viz-force-graph | 422019 → 439424 | 19.5 → 18.8 | 39.0 → 37.4 | -4.10% | 1024 → 1024 |
+
+| Check | Median, ms | p95, ms | Cold gzip, bytes |
+| --- | ---: | ---: | ---: |
+| Compile and attach CSR | 14.520 → 14.527 | 15.859 → 15.891 | — |
+| Compile and attach SSR | 16.918 → 17.064 | 19.719 → 19.562 | — |
+| CSR mount | 15.5 → 15.5 | 36.8 → 38.2 | 390794 → 408647 |
+| SSR mount | 16.2 → 16.1 | 38.6 → 37.8 | 427232 → 439480 |
+| Site ready | 54.9 → 56.1 | 80.9 → 85.3 | 651589 → 665110 |
+
+The CRM mount p95 was close to the limit. No application exceeded
+the peak memory threshold. Both counter profiles peaked at 640 KiB
+and both site profiles at 1,984 KiB.
+
 ## Promotion ledger
 
 | Increment | Evidence and remaining decision |
@@ -2749,7 +2836,7 @@ without adding a warmup loop to the acceptance fixture.
 | 6C.1 | Native frame validation, staging, failure and handoff cases passed. |
 | 6C.2 | Selected bounded ranges for long text. One acknowledgement per batch. The timer recording fixture now exercises the live CSR protocol. |
 | 6C.3 | Integrated isolated CSR, generated native event writers, named startup and DOM functions, Rust counter publication and ticket-bound nested input. A nested event requiring a new synchronous turn still stops the mount. Retain that compatibility decision for rollout review. The click gate remains open. |
-| 6C.4 | Rust owns live handles, observation ordering, relay drain, direct and confined live stream credits, attempts, actor reply admission and mutation uncertainty. Direct and confined drivers share dispatch, packet reads and the broker's failure disposition. Remaining review covers buffered and trusted provider readers, credential checks and the host's wire status observations. |
+| 6C.4 | Rust owns live handles, observation ordering, relay drain, direct and confined live stream credits, attempts, actor reply admission and mutation uncertainty. Direct and confined drivers share dispatch, packet reads and the broker's failure disposition. Rust checks credential declarations and supplied masks. Remaining review covers buffered and trusted readers, the browser measurements used for request budgets and wire status observations. |
 | 6C.5 | Staged replay, adoption, rejection and recovery cases passed. Review activation order and recovery with early streaming and host adapters. |
 | 6C.6 | **Do not promote.** Retain the immediate default and its caches, pins and rollback path. The 40,000-byte CSR and 4,000-line targets have been retired. The performance gates and decision review still apply. |
 
@@ -2761,7 +2848,7 @@ The following checks remain before replacing the immediate profile.
 2. Close the repeated small-click tail regressions. Separate cold
    function setup from steady-state work. Retain the independent
    renderer trace to distinguish paint timing from handler cost.
-3. Review the remaining reader and credential checks, nested input
+3. Review the remaining reader and budget checks, nested input
    and actor failure behavior. Repeat the local corpus and site
    measurements after changing the projection or registration.
 4. Reconcile release build provenance, freeze the version and review
