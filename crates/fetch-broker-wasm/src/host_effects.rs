@@ -271,6 +271,9 @@ impl Effects {
         if phase == BUFFER_PACKET {
             return self.attempts.buffered(id, net, data, out);
         }
+        if net.route.driver == 1 && !net.streaming() {
+            return self.attempts.decode_single(id, net, phase, data, out);
+        }
         let permitted = match net.route.driver {
             0 => phase <= 1,
             1 => (CAP_PACKET..=CAP_END).contains(&phase),

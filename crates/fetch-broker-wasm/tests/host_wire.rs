@@ -1376,6 +1376,89 @@ fn buffered(seq: u64, attempt: u32, allowance: u32, len: u32) -> Vec<u8> {
     operation(10, seq, &data)
 }
 
+fn decoder_step(seq: u64, phase: u8, payload: &[u8]) -> Vec<u8> {
+    let mut body = vec![phase];
+    body.extend(counted(payload));
+    operation(10, seq, &body)
+}
+
+#[test]
+fn confined_single_result_requires_the_joined_length_and_complete_decoder() {
+    let mut b = network_with_limits(1, [9, 3, 2, 3, 1]);
+    let size = 5u32.to_le_bytes();
+    assert_eq!(b.host_step_bytes(&decoder_step(1, 2, &size)), ERR_PROTOCOL);
+    assert_eq!(b.host_step_bytes(&operation(7, 1, &[])), 1);
+    assert_eq!(b.host_step_bytes(&buffered(2, 1, 5, 3)), 1);
+    assert_eq!(b.host_step_bytes(&buffered(3, 1, 5, 2)), 1);
+    assert_eq!(
+        b.host_step_bytes(&decoder_step(4, 2, &[4, 0, 0, 0])),
+        ERR_PROTOCOL
+    );
+    assert_eq!(b.host_step_bytes(&decoder_step(4, 2, &size)), 1);
+    assert_eq!(b.output(), envelope(104, &[0, 2, 0, 0, 0]));
+    assert_eq!(b.host_step_bytes(&decoder_step(5, 2, &size)), ERR_PROTOCOL);
+    assert_eq!(b.host_step_bytes(&buffered(5, 1, 5, 0)), ERR_PROTOCOL);
+    assert_eq!(b.host_step_bytes(&decoder_step(5, 4, &[])), ERR_PROTOCOL);
+    assert_eq!(b.host_step_bytes(&decoder_step(5, 5, &[0])), ERR_PROTOCOL);
+    for (seq, phase, value) in [(5, 5, 1), (6, 3, 2), (7, 3, 1), (8, 6, 0)] {
+        assert_eq!(b.host_step_bytes(&decoder_step(seq, phase, &[])), 1);
+        assert_eq!(b.output(), envelope(104, &[0, value, 0, 0, 0]));
+    }
+    assert_eq!(b.host_step_bytes(&decoder_step(9, 5, &[])), ERR_PROTOCOL);
+    assert_eq!(b.host_step_bytes(&decoder_step(9, 2, &size)), ERR_PROTOCOL);
+    assert_eq!(
+        b.host_step_bytes(&receipt(9, 1, 200, Some((0, "saved")))),
+        1
+    );
+    assert_eq!(b.host_step_bytes(&operation(3, 10, &[])), 1);
+    assert_eq!(b.host_step_bytes(&operation(3, 11, &[])), 1);
+    assert_eq!(b.output(), envelope(106, &[]));
+}
+
+#[test]
+fn confined_single_result_blocks_partial_and_ambiguous_values() {
+    // A decoder can emit several items while flushing empty input.
+    for (total, max, items, stop, count) in [
+        (0u32, 0, 0, 8, 0),
+        (0, 0, 2, 8, 2),
+        (0, 1, 2, 4, 0),
+        (3, 0, 1, 7, 0),
+    ] {
+        let mut b = network_with_limits(1, [9, 4, 2, 3, max]);
+        assert_eq!(b.host_step_bytes(&operation(7, 1, &[])), 1);
+        let mut seq = 2;
+        if total != 0 {
+            assert_eq!(b.host_step_bytes(&buffered(seq, 1, 9, total)), 1);
+            seq += 1;
+        }
+        assert_eq!(
+            b.host_step_bytes(&decoder_step(seq, 2, &total.to_le_bytes())),
+            1
+        );
+        seq += 1;
+        for i in 1..=items {
+            assert_eq!(b.host_step_bytes(&decoder_step(seq, 5, &[])), 1);
+            seq += 1;
+            if stop != 4 || i != items {
+                assert_eq!(b.output(), envelope(104, &[0, i, 0, 0, 0]));
+            }
+        }
+        if stop != 4 {
+            assert_eq!(b.host_step_bytes(&decoder_step(seq, 6, &[])), 1);
+            seq += 1;
+        }
+        assert_eq!(b.output(), envelope(104, &[stop, count, 0, 0, 0]));
+        assert_eq!(b.host_step_bytes(&decoder_step(seq, 6, &[])), ERR_PROTOCOL);
+        assert_eq!(
+            b.host_step_bytes(&receipt(seq, 1, 200, Some((0, "saved")))),
+            ERR_PROTOCOL
+        );
+        assert_eq!(b.host_step_bytes(&operation(3, seq, &[])), ERR_PROTOCOL);
+        assert_eq!(b.host_step_bytes(&operation(4, seq, &[])), 1);
+        assert_eq!(b.output().last(), Some(&1));
+    }
+}
+
 #[test]
 fn buffered_reads_follow_their_attempt_across_interleaved_trusted_responses() {
     let mut b = network_with_limits(2, [9, 5, 2, 3, 0]);

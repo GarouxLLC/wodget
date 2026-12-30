@@ -355,7 +355,9 @@ admission, including denying `print_page`):
   authority, accurate encoding and faithful adapter dispatch remain host
   premises. This C1 check cannot authenticate a substituted manifest.
   The staged loader takes its common and isolated broker functions from
-  the Rust packaging tables. The immediate replay buffer and admission
+  the Rust packaging tables. The staged loader checks each required
+  relay export once per validation and always checks the isolated actor
+  interface. The immediate replay buffer and admission
   exports are absent from the staged WASM. Early streaming registration
   and final binding each submit a named slot table. Both use
   `DomBrokerState::new`, including `surfaces::validate_slot_table`.
@@ -562,7 +564,14 @@ admission, including denying `print_page`):
   charges cumulative bytes, staging and logical chunks to the dispatch
   serial before the shell copies each packet. A failure stops that
   reader and prevents value delivery. A direct wire refusal seen before
-  reading the body still settles its mutation. Browser responsibilities
+  reading the body still settles its mutation. For a single-result
+  confined chunk decoder, Rust matches the joined length at browser
+  EOF, assigns slice lengths and item ordinals and withholds successful
+  delivery until all slices and exactly one item have been reported.
+  An applicable neutral receipt is still required. The browser selects
+  the decoder from the actual capability exports, drives its ABI and
+  preserves the first result. Faithful reporting of these observations
+  remains a host premise. Browser responsibilities
   include reporting header facts and packet lengths, keeping raw bytes,
   cancelling and closing readers. Release on cancel, retirement or
   terminal delivery also drops reader storage and attempt IDs. The host

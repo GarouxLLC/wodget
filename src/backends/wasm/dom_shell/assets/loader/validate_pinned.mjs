@@ -1,12 +1,10 @@
 
   function validateInstances() {
     validateBrokerInstanceExports(brokerEx, config);
-    validateIsolatedBrokerExports(brokerEx);
     for (const slot of actorSlots) {
       slot.capFlags = validateActorInstanceExports(slot.ex, {
         label:slot.name, requiredCapabilities:slot.requiredCapabilities, needsWir:slot.needsWir,
-        requireHydration:requireHydrationSurface, requireIsolated:true,
-        validateIsolated:validateIsolatedActorExports, requireCapsExport:true,
+        requireHydration:requireHydrationSurface,
       });
     }
     actorEx = actorSlots[0].ex;

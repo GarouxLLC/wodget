@@ -9,6 +9,8 @@ pub(super) const MODULE_VALIDATION: &str = concat!(
     include_str!("assets/core/module_validation.mjs"),
     include_str!("assets/core/immediate_exports.mjs"),
     include_str!("assets/core/module_validation_end.mjs"),
+    include_str!("assets/core/immediate_isolation_check.mjs"),
+    include_str!("assets/core/validation_finish.mjs"),
 );
 
 pub(super) fn staged_validation() -> &'static str {
@@ -35,6 +37,8 @@ pub(super) fn staged_validation() -> &'static str {
                 exports = exports
             ),
             include_str!("assets/core/module_validation_end.mjs"),
+            include_str!("assets/core/staged_isolation_check.mjs"),
+            include_str!("assets/core/validation_finish.mjs"),
         ]
         .concat()
     });
@@ -46,7 +50,17 @@ pub(super) const TOP_LEVEL_PER_ACTOR_HELPERS: &str =
 
 pub(super) const SHARED_PROGRAM_CALL: &str = include_str!("assets/core/shared_program_call.mjs");
 
-pub(super) const SLICE_VALIDATION: &str = include_str!("assets/core/slice_validation.mjs");
+pub(super) const SLICE_VALIDATION: &str = concat!(
+    include_str!("assets/core/slice_validation.mjs"),
+    include_str!("assets/core/immediate_relay_validation.mjs"),
+    include_str!("assets/core/isolated_actor_validation.mjs"),
+);
+
+// Staged broker validation already includes ISOLATED_BROKER_FUNCTIONS.
+pub(super) const STAGED_SLICE_VALIDATION: &str = concat!(
+    include_str!("assets/core/slice_validation.mjs"),
+    include_str!("assets/core/isolated_actor_validation.mjs"),
+);
 
 pub(super) const MOUNT_OPEN_STATS_PER_ACTOR_FIELDS: &str =
     include_str!("assets/core/mount_open_stats_per_actor_fields.mjs");

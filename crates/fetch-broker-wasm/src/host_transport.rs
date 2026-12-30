@@ -56,7 +56,8 @@ pub(crate) struct Transport {
     pub route: Route,
     pub attempts: u32,
     unresolved: u32,
-    buffer_failed: bool,
+    // Set while a single-result decoder is pending, or permanently on a buffer error.
+    buffer_blocked: bool,
     pub(super) receipt: Receipt,
 }
 
@@ -66,7 +67,7 @@ impl Transport {
             route,
             attempts: 0,
             unresolved: 0,
-            buffer_failed: false,
+            buffer_blocked: false,
             receipt: Receipt::Plain,
         }
     }
@@ -75,7 +76,7 @@ impl Transport {
         // A trusted host capability can use several individually mediated
         // fetches. A direct request or a WASM adapter gets one dispatch.
         if self.route.driver == DRIVER_DENIED
-            || self.buffer_failed
+            || self.buffer_blocked
             || self.receipt == Receipt::Mismatch
             || (self.route.driver != 2 && self.attempts != 0)
             || self.attempts == u32::MAX
@@ -110,7 +111,7 @@ impl Transport {
         self.route.kind == 2
     }
     pub fn allows_delivery(self) -> bool {
-        !self.buffer_failed
+        !self.buffer_blocked
             && self.route.driver != DRIVER_DENIED
             && (self.route.driver != 0 || self.attempts > 0)
     }
@@ -128,6 +129,11 @@ enum Input {
         bytes: u32,
         chunks: u32,
     },
+    Decoding {
+        remaining: u32,
+        items: u32,
+    },
+    Decoded,
 }
 
 impl Input {
@@ -200,6 +206,71 @@ impl Attempts {
         }
     }
 
+    /// The confined adapter gets one dispatch. Browser EOF joins already
+    /// charged packets. Slicing the joined input does not charge them again.
+    pub fn decode_single(
+        &mut self,
+        handle: u32,
+        net: &mut Transport,
+        phase: u8,
+        data: &[u8],
+        out: &mut Vec<u8>,
+    ) -> bool {
+        let key = (handle, 1);
+        let Some(input) = self.0.get_mut(&key) else {
+            return false;
+        };
+        let limits = net.route.limits;
+        let mut stop = 0;
+        let mut value = 0;
+        if phase == CAP_PACKET {
+            let total = match input {
+                Input::Fresh => 0,
+                Input::Buffered { bytes, .. } => *bytes,
+                _ => return false,
+            };
+            if data != total.to_le_bytes() {
+                return false;
+            }
+            net.buffer_blocked = true;
+            *input = Input::Decoding {
+                remaining: total,
+                items: 0,
+            };
+        } else if !data.is_empty() {
+            return false;
+        }
+        let Input::Decoding { remaining, items } = input else {
+            return false;
+        };
+        match phase {
+            CAP_PACKET | CAP_NEXT if phase == CAP_PACKET || *remaining != 0 => {
+                value = (*remaining).min(cap(limits.slice));
+                *remaining -= value;
+            }
+            CAP_ITEM => match Body::charge(items, limits.items, Stop::Items) {
+                Ok(()) => value = *items,
+                Err(reason) => stop = reason as u8,
+            },
+            CAP_END if *remaining != 0 => stop = CAP_UNREAD,
+            CAP_END if *items != 1 => {
+                stop = CAP_CARDINALITY;
+                value = *items;
+            }
+            CAP_END => {
+                *input = Input::Decoded;
+                net.buffer_blocked = false;
+            }
+            _ => return false,
+        }
+        if stop != 0 {
+            self.0.remove(&key);
+        }
+        out.push(stop);
+        out.extend(value.to_le_bytes());
+        true
+    }
+
     pub fn buffered(
         &mut self,
         handle: u32,
@@ -223,7 +294,7 @@ impl Attempts {
             Err(Stop::State) => return false,
             Err(reason) => {
                 self.0.remove(&key);
-                net.buffer_failed = true;
+                net.buffer_blocked = true;
                 (reason as u8, 0)
             }
         };
@@ -250,6 +321,32 @@ impl Attempts {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn single_result_holds_delivery_until_one_item_and_decoder_end() {
+        for count in 0..=2 {
+            let mut t = Transport::new(Route {
+                slot: 3,
+                kind: 0,
+                driver: 1,
+                limits: Limits::default(),
+            });
+            let mut a = Attempts::default();
+            let mut out = Vec::new();
+            assert!(a.send(1, &mut t));
+            assert!(a.decode_single(1, &mut t, CAP_PACKET, &[0; 4], &mut out));
+            assert!(!t.allows_delivery());
+            for _ in 0..count {
+                assert!(a.decode_single(1, &mut t, CAP_ITEM, &[], &mut out));
+                assert!(!t.allows_delivery());
+            }
+            assert!(a.decode_single(1, &mut t, CAP_END, &[], &mut out));
+            assert_eq!(t.allows_delivery(), count == 1);
+            assert!(!a.decode_single(1, &mut t, CAP_END, &[], &mut out));
+            a.release(1);
+            assert!(a.0.is_empty());
+        }
+    }
+
     #[test]
     fn direct_wire_refusal_preserves_only_the_inflight_body() {
         let mut t = Transport::new(Route {

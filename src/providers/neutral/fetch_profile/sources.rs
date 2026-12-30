@@ -1442,11 +1442,27 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
+        "src/backends/wasm/dom_shell/assets/core/immediate_isolation_check.mjs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/wasm/dom_shell/assets/core/immediate_isolation_check.mjs"
+        )),
+    ),
+    (
         "src/backends/wasm/dom_shell/assets/core/immediate_relay_state.mjs",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/",
             "src/backends/wasm/dom_shell/assets/core/immediate_relay_state.mjs"
+        )),
+    ),
+    (
+        "src/backends/wasm/dom_shell/assets/core/immediate_relay_validation.mjs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/wasm/dom_shell/assets/core/immediate_relay_validation.mjs"
         )),
     ),
     (
@@ -1471,6 +1487,14 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
             env!("CARGO_MANIFEST_DIR"),
             "/",
             "src/backends/wasm/dom_shell/assets/core/immediate_telemetry.mjs"
+        )),
+    ),
+    (
+        "src/backends/wasm/dom_shell/assets/core/isolated_actor_validation.mjs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/wasm/dom_shell/assets/core/isolated_actor_validation.mjs"
         )),
     ),
     (
@@ -1834,6 +1858,14 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
+        "src/backends/wasm/dom_shell/assets/core/staged_isolation_check.mjs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/wasm/dom_shell/assets/core/staged_isolation_check.mjs"
+        )),
+    ),
+    (
         "src/backends/wasm/dom_shell/assets/core/top_level_core.mjs",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -1855,6 +1887,14 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
             env!("CARGO_MANIFEST_DIR"),
             "/",
             "src/backends/wasm/dom_shell/assets/core/unpinned_wasm.mjs"
+        )),
+    ),
+    (
+        "src/backends/wasm/dom_shell/assets/core/validation_finish.mjs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/wasm/dom_shell/assets/core/validation_finish.mjs"
         )),
     ),
     (

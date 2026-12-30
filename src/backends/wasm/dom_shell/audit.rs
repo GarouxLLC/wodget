@@ -275,7 +275,7 @@ pub(super) fn attribution(raw: &str, min: &str) {
         ("loader", loader::INSTANTIATE),
         ("loader", loader::VALIDATE_PINNED),
         ("runtime helpers", core::staged_validation()),
-        ("runtime helpers", core::SLICE_VALIDATION),
+        ("runtime helpers", core::STAGED_SLICE_VALIDATION),
         ("browser DOM", core::STAGED_DOM_HELPERS),
         ("browser DOM", core::NAMED_SLOTS),
         ("browser DOM", core::MOUNT_POPOVERS),

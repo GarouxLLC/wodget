@@ -19,26 +19,3 @@ async function loadVerifiedBinaryResource(src, fetcher, expectedSha256 = null, c
   return snapshot;
 }
 
-function validateIsolatedBrokerExports(ex) {
-  const required = ['broker_init_relays','broker_retire_actor'];
-  if (requiredHostAbi === undefined) required.push(
-    'broker_begin_relay_drain','broker_route_store_write_batch','broker_route_invalidation',
-  );
-  for (const fn of required) {
-    if (typeof ex[fn] !== 'function') {
-      incompatibleRuntime(`broker module missing required isolated relay export ${fn}`);
-    }
-  }
-}
-
-function validateIsolatedActorExports(ex, label, flags) {
-  if (
-    (flags & CAP_ISOLATED_BIND) === 0
-    || typeof ex.actor_bind_isolated_actor !== 'function'
-    || typeof ex.actor_deliver_store_update !== 'function'
-    || typeof ex.actor_deliver_store_update_batch !== 'function'
-    || typeof ex.actor_deliver_invalidation !== 'function'
-  ) {
-    incompatibleRuntime(`actor module (${label}) lacks required per-actor isolation capability (CAP_ISOLATED_BIND) or exports`);
-  }
-}

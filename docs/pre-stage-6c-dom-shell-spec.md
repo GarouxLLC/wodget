@@ -546,8 +546,8 @@ results to account for that stream.
 | 6 CAP_END | Empty | Close the decoder with no remaining slice |
 | 7 BUFFER_PACKET | Three little-endian u32 words for dispatch serial, remaining body allowance after headers and native length | Return the cumulative accepted byte count for that attempt |
 
-Every reply starts with a stop code and u32 count or length, zero for
-successful phases 4–6. A dispatch and any required stream-start match
+Every reply starts with a stop code and u32 count or length. For live
+streams this value is zero for successful phases 4–6. A dispatch and any required stream-start match
 precede the reader. A capability can emit multiple items while consuming
 one slice or while flushing at EOF. Require consumption of each item
 credit before processing another observation. The two ends may arrive
@@ -577,9 +577,32 @@ Preserve outstanding mutation uncertainty. A direct wire NotApplied
 receipt can precede body decoding. Its sole reader survives the
 refusal until terminal cleanup. A second refusal has no effect.
 The shell retains admitted bytes and cancels unread input on failure.
-A single-result chunk capability sees no data until browser EOF. It
-retains only the first decoded item and counts all items to reject
-ambiguous results. These callbacks remain a browser responsibility.
+#### Single-result operations over chunk transport
+
+Only the confined driver can enter this path. The browser observes the
+capability exports, joins the admitted packets after EOF and reports
+`CAP_PACKET` once with the joined byte length. Rust checks that length
+against the sole live dispatch (serial 1). A dispatch with no physical
+reads can report only zero. The operation kind distinguishes this
+phase from a live stream. The broker withholds successful delivery
+until decoder completion.
+
+| Observation | Broker transition |
+| --- | --- |
+| `CAP_PACKET` | Move from fresh or buffered to decoding. Return the first permitted slice length, zero for empty input. |
+| `CAP_NEXT` | Require remaining bytes. Return the next length under the registered slice limit. Physical reads have already paid the chunk and staging charges. |
+| `CAP_ITEM` | Charge the item limit and return the one-based ordinal. Never issue a live delivery credit. |
+| `CAP_END` | Require no unread slices and exactly one item. Unblock delivery only on success. An applicable neutral receipt is still required. |
+
+Stop 4 reports an item limit violation, 7 unread slices and 8 wrong
+cardinality with the observed item count. Each ends decoding and
+prevents successful delivery even if the browser later reports success.
+Failure after an unresolved mutation keeps its existing uncertainty.
+A repeated start, additional physical reads during decoding and
+`CAP_EOF` in this mode are protocol errors. The browser still supplies
+truthful export and EOF observations, feeds the indicated slices,
+reports synchronous decoder outcomes, validates UTF-8 and retains the
+first item. Rust cannot observe an omitted callback.
 
 ## 7. Relays and recovery
 

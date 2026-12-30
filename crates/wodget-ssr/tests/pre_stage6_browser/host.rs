@@ -316,6 +316,26 @@ fn cdp_staged_transport() {
         "/gateway.digest".into(),
         ("text/plain".into(), digest.into_bytes()),
     );
+    // Derive a chunk-only test module in memory. The compiled gateway
+    // decoder and its plan are unchanged. Pin the fixture's own bytes.
+    let mut chunk_only = routes["/gateway.wasm"].1.clone();
+    let name = b"cap_on_response";
+    let offsets: Vec<_> = chunk_only
+        .windows(name.len())
+        .enumerate()
+        .filter_map(|(i, bytes)| (bytes == name).then_some(i))
+        .collect();
+    assert_eq!(offsets.len(), 1);
+    chunk_only[offsets[0]] = b'_';
+    let digest = format!("{:x}", Sha256::digest(&chunk_only));
+    routes.insert(
+        "/chunks.wasm".into(),
+        ("application/wasm".into(), chunk_only),
+    );
+    routes.insert(
+        "/chunks.digest".into(),
+        ("text/plain".into(), digest.into_bytes()),
+    );
     let server = StaticServer::start(routes);
     let mut browser = server.open_fixture("transport.html");
     let outcome = browser
@@ -381,6 +401,12 @@ fn cdp_staged_transport() {
         ("direct-cred-rejected", Some("auth_required")),
         ("cap-duplicate-issue", Some("unknown_completion")),
         ("cap-buffer-parallel-ok", None),
+        ("wasm-single-ok", None),
+        ("wasm-single-neutral-ok", None),
+        ("wasm-single-tail", None),
+        ("wasm-single-empty", Some("unknown_completion")),
+        ("wasm-single-two", Some("unknown_completion")),
+        ("wasm-single-limit", Some("unknown_completion")),
         ("direct-buffer-ok", None),
         ("direct-buffer-bytes", Some("unknown_completion")),
         ("direct-buffer-staging", Some("unknown_completion")),
@@ -406,6 +432,18 @@ fn cdp_staged_transport() {
         assert_eq!(v["active"], 0);
         assert_eq!(v["terminal"], 0);
         assert_eq!(v["faults"], 0);
+        if mode.starts_with("wasm-single-") {
+            assert_eq!(v["beforeEof"], "0", "{v}");
+            let diagnostic = match mode {
+                "wasm-single-empty" => Some("decoded 0 items"),
+                "wasm-single-two" => Some("decoded 2 items"),
+                "wasm-single-limit" => Some("STREAM_ITEMS_EXCEEDED"),
+                _ => None,
+            };
+            if let Some(text) = diagnostic {
+                assert!(errors[0]["message"].as_str().unwrap().contains(text), "{v}");
+            }
+        }
         let expected_deadlines = match mode {
             "disposed" | "direct-load-unavailable" => 1,
             "cap-neutral-second-denied" | "cap-duplicate-issue" | "cap-buffer-parallel-ok" => 3,
@@ -1189,6 +1227,38 @@ fn cdp_staged_measure_mounted() {
         }
     }
     gates.finish();
+}
+
+#[test]
+#[ignore = "broker-only counter replay in a dedicated local Chromium page"]
+fn cdp_staged_broker_replay_cost() {
+    let (_server, mut browser, _) = paired_counters();
+    let result = browser
+        .cdp
+        .eval_promise(include_str!("broker_replay_cost.mjs"))
+        .unwrap();
+    let samples = |i: usize| {
+        result["samples"][i]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_f64().unwrap())
+            .collect::<Vec<_>>()
+    };
+    let (reference, staged) = (samples(0), samples(1));
+    let delta = reference.iter().zip(&staged).map(|(r, s)| s - r).collect();
+    for (name, mut values) in [
+        ("reference", reference),
+        ("staged", staged),
+        ("paired delta", delta),
+    ] {
+        assert_eq!(values.len(), 31);
+        values.sort_by(f64::total_cmp);
+        println!(
+            "broker replay {name}, {} frame bytes, ns per operation median={:.2} p95={:.2}",
+            result["bytes"], values[15], values[29]
+        );
+    }
 }
 
 #[test]

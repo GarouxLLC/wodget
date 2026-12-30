@@ -31,6 +31,7 @@ lists work that remains open or requires a specific host assumption.
 
 | Entry point | Keep next to the native object | Decision to check |
 | --- | --- | --- |
+| [Pinned loader](assets/loader/pinned.mjs), [instance checks](assets/loader/validate_pinned.mjs) and [actor capabilities](assets/core/staged_isolation_check.mjs) | Inspect the actual WASM exports, memory and capability flags | The staged loader parses the optional capability mask once. [Rust packaging](../bundle.rs) lists mandatory relay exports. [Registration cases](../../../../crates/wodget-ssr/tests/pre_stage6_browser/host_registration.mjs) remove exports one by one before publication. |
 | [Host snapshot](assets/loader/staged_config.mjs), [registration](assets/registration/staged_host.mjs) and [live calls](assets/core/admit_host.mjs) | Capture both tables before yielding and use the returned IDs for the corresponding names | [Rust registration](../../../../crates/fetch-broker-wasm/src/unified.rs) assigns IDs and checks scoped grants. [Adapter classification](../../../../crates/wodget-dom-vocab/src/host.rs) controls replay. Review the effective manifest's origin and the real adapter invoked. The older JS policy lives in [immediate registration](assets/registration/immediate_host.mjs) and [immediate policy](assets/registration/immediate_policy.mjs). |
 | [Native observation](assets/staged/session.mjs) and [listener replacement](assets/staged/apply.mjs) | Sample the event before it expires, report queue length, apply synchronous flags and recheck live listener identity on drain | [Rust nested input](../../../../crates/fetch-broker-wasm/src/host_wire.rs) checks the writer ticket, target, allowed event, cancelability and queue bound. Review synthetic focus transitions and disposal during capture in the [browser fixture](../../../../crates/wodget-ssr/tests/pre_stage6_browser/reentrant_write.mjs). |
 | [Live ownership](assets/core/mount_dom_helpers.mjs) and [writes](assets/staged/apply.mjs) | Check the real node, parent, sibling and root immediately before a write | Logical ownership and order come from the broker. A live discrepancy must report failure and fence the affected scope. |
@@ -40,9 +41,26 @@ lists work that remains open or requires a specific host assumption.
 | [Trusted provider](assets/staged/trusted.mjs), [data check](assets/caps/check_data.mjs) and [response budgets](assets/caps/mount_response.mjs) | Invoke the provider, capture failures and enforce data-only snapshots | Rust [matches completions](../../../../crates/fetch-broker-wasm/src/host_transport/response.rs) and [classifies uncertain mutations](../../../../crates/fetch-broker-wasm/src/host_transport.rs). The [older provider driver](assets/caps/mount_js_caps.mjs) remains in the immediate and legacy profiles. |
 | [Staged credentials](assets/staged/credentials.mjs), [origin](assets/caps/credential_origin.mjs) and [wire format](assets/caps/credential_wire.mjs) | Acquire host data, inspect descriptors without reading accessors, mask values and build outbound headers after Issue | Rust [checks policy and injection](../../../../crates/fetch-broker-wasm/src/unified.rs). Preserve duplicate names for checking. Compare the [immediate driver](assets/caps/immediate_credentials.mjs) only on a separate mount. |
 | [Direct](assets/staged/direct.mjs), [confined WASM](assets/staged/confined.mjs) and [shared dispatch](assets/staged/one_shot.mjs) | Prepare credentials, materialize headers, call fetch, observe the actual receipt and release the deadline | Check Open, Issue and Return order. The [plain HTTP table](assets/staged/http.mjs) comes from [the Rust vocabulary](../../../../crates/wodget-dom-vocab/src/host.rs). Review wire status effects separately. Only Rust overrides failures for uncertain mutations. |
-| [Physical reader](assets/staged/packets.mjs), [confined streams](assets/staged/confined_stream.mjs) and [direct NDJSON](assets/staged/direct.mjs) | Read packets, drive the synchronous capability ABI, cancel unread bytes and release the lock | Rust issues direct item credits and confined slice and item credits. It checks buffered packet lengths per dispatch. Review [buffered](../../../../crates/wodget-ssr/tests/pre_stage6_browser/transport.mjs) and [live](../../../../crates/wodget-ssr/tests/pre_stage6_browser/transport_stream.mjs) cases separately. |
+| [Physical reader](assets/staged/packets.mjs), [confined streams](assets/staged/confined_stream.mjs) and [direct NDJSON](assets/staged/direct.mjs) | Read packets, drive the synchronous capability ABI, cancel unread bytes and release the lock | Rust issues direct item credits and confined slice and item credits. It checks buffered packet lengths per dispatch and single-result decoder cardinality after browser EOF. Review [buffered](../../../../crates/wodget-ssr/tests/pre_stage6_browser/transport.mjs) and [live](../../../../crates/wodget-ssr/tests/pre_stage6_browser/transport_stream.mjs) cases separately. |
 | [Shared channel](assets/host/bridge.mjs), [hydration](assets/host/hydration.mjs) and [network](assets/host/network.mjs) | Encode request fields and copy checked replies | The compiler selects whole optional functions at assembly. The channel and its memory stay inside the shell. |
 | [Resource release](assets/staged/effects.mjs) and [relay delivery](assets/staged/relays.mjs) | Clear native handles and deliver bytes to the selected instance | Check cancellation during a batch, stale revisions and exact recipient order against the Rust trace. |
+
+## Following one confined result
+
+Start in [dispatchConfined](assets/staged/confined.mjs). A chunk-only
+capability serving a query or mutation takes the buffered path.
+[readPackets](assets/staged/packets.mjs) reports each native read
+before copying it. At EOF [bufferConfined](assets/staged/confined_stream.mjs)
+passes the joined length to the broker and feeds only the indicated slices.
+[Effects::body](../../../../crates/fetch-broker-wasm/src/host_effects.rs)
+selects the protocol by registered driver and actor operation kind.
+[Attempts::decode_single](../../../../crates/fetch-broker-wasm/src/host_transport.rs)
+authorizes slice lengths, charges items and withholds value delivery
+until exactly one item and decoder completion. The browser reports the
+decoder outcomes, including items produced by empty input, and keeps the
+first item's text. An applicable [response rule](../../../../crates/fetch-broker-wasm/src/host_transport/response.rs)
+can still deny delivery. Live actor streams instead use `Body::confined`
+to earn one delivery credit per item.
 
 ## Reviewing a publication
 

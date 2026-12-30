@@ -4,6 +4,10 @@
   const summaries=[];
   const bytes=new Uint8Array(await (await fetch('/gateway.wasm')).arrayBuffer());
   const expectedDigest=await (await fetch('/gateway.digest')).text();
+  const chunks=new Uint8Array(await (await fetch('/chunks.wasm')).arrayBuffer());
+  const chunkDigest=await (await fetch('/chunks.digest')).text();
+  const names=WebAssembly.Module.exports(await WebAssembly.compile(chunks)).map(e=>e.name);
+  if(names.includes('cap_on_response') || !names.includes('cap_on_chunk')) throw Error('chunk fixture');
   const plan={version:1,ops:[{op_id:0,kind:'http',origin_id:1,method:'POST',
     credentials:0,path_template:'/api/load',fixed_headers:[['content-type','application/json']],
     body_mode:'json_arg',max_body_bytes:65536,max_response_bytes:262144,response_unwrap:'data'}]};
@@ -23,6 +27,8 @@
       'direct-cred-duplicate','direct-cred-invalid','direct-cred-large',
       'cap-cred-accessor','cap-cred-name','direct-cred-late','direct-cred-declaration',
       'direct-cred-width','direct-cred-rejected','cap-duplicate-issue','cap-buffer-parallel-ok',
+      'wasm-single-ok','wasm-single-neutral-ok','wasm-single-tail',
+      'wasm-single-empty','wasm-single-two','wasm-single-limit',
       ...['direct','wasm','cap'].flatMap(driver=>
         ['ok','bytes','staging','chunks'].map(kind=>driver+'-buffer-'+kind))]){
     // Synthetic host metadata exercises WHST independently of policy lowering.
@@ -88,6 +94,12 @@
       for(const route of config.routes)if(route.kind==='mutation')route.request_bytes=1;
     }
     const confined=mode.startsWith('wasm-');
+    const single=mode.startsWith('wasm-single-');
+    let beforeEof;
+    if(single){
+      const save=config.routes.find(route=>route.kind==='mutation');
+      save.stream_limits={max_chunk_bytes:3,max_items:mode.endsWith('limit')?1:4};
+    }
     const buffered=mode.includes('-buffer-');
     const parallel=mode==='cap-buffer-parallel-ok';
     const completed=[];
@@ -159,6 +171,9 @@
             return res.json();
           }};
         }}
+      }:single?{
+        p_save:{kind:'wasm',bytes:chunks,expectedDigest:chunkDigest,opId:0,
+          plan:{version:1,ops:[{...plan.ops[0],kind:'stream',path_template:'/api/save',response_unwrap:undefined}]}},
       }:confined?{
         p_save:{kind:'wasm',bytes,expectedDigest,opId:0,
           plan:{version:1,ops:[{...plan.ops[0],path_template:'/api/save'}]}},
@@ -173,6 +188,17 @@
           if(mode==='direct-load-unavailable')return new Response('{}',{status:503});
           if(mode==='disposed')await new Promise(resolve=>{release=resolve;});
           return Response.json(injected?{data:{label:'loaded'}}:{label:'loaded'});
+        }
+        if(single){
+          const item='{"ok":true}';
+          const body=mode.endsWith('empty')?'':mode.endsWith('tail')?item:
+            item+'\n'+(mode.endsWith('ok')?'':item);
+          return new Response(new ReadableStream({async start(controller){
+            if(body)controller.enqueue(new TextEncoder().encode(body));
+            await pause();
+            beforeEof=root.querySelector('.alpha-clicks')?.textContent;
+            controller.close();
+          }}),{headers:{'x-test':'local'}});
         }
         if(buffered){
           const stream=new ReadableStream({
@@ -220,7 +246,7 @@
       }
       const s=app.getStats();
       if(credential && JSON.stringify(s).includes(marker))throw Error('credential in stats');
-      summaries.push({mode,calls,completed,armed,badHeaders,acquired,attached,cancellations,checks:s.brokerValidatedCredentials,
+      summaries.push({mode,beforeEof,calls,completed,armed,badHeaders,acquired,attached,cancellations,checks:s.brokerValidatedCredentials,
         timers:timers.size,inFlight:s.inFlight,
         clicks:root.querySelector('.alpha-clicks')?.textContent,
         other:root.querySelector('.beta-msg')?.textContent,

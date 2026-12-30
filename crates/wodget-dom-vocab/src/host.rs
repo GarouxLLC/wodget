@@ -91,6 +91,8 @@ pub const CAP_END: u8 = 6;
 pub const BUFFER_PACKET: u8 = 7;
 /// Reader stop code for completion before all physical input was consumed.
 pub const CAP_UNREAD: u8 = 7;
+/// Single-result decoder finished with an item count other than one.
+pub const CAP_CARDINALITY: u8 = 8;
 /// Evaluate an HTTP observation against the table bound to a live attempt.
 pub const HOST_EVALUATE: u8 = 11;
 /// Match a later direct or trusted capability completion against that receipt.

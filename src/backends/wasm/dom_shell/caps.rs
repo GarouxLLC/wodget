@@ -83,6 +83,7 @@ pub(super) fn staged_http() -> String {
         CAP_ITEM = wodget_dom_vocab::host::CAP_ITEM,
         CAP_END = wodget_dom_vocab::host::CAP_END,
         CAP_UNREAD = wodget_dom_vocab::host::CAP_UNREAD,
+        CAP_CARDINALITY = wodget_dom_vocab::host::CAP_CARDINALITY,
         entries = serde_json::to_string(&entries).expect("static HTTP refusal codes")
     )
 }

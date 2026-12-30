@@ -650,7 +650,11 @@ fn emit_isolated_variant(features: DomShellFeatures, staged: bool) -> String {
     if !staged {
         out.push_str(core::SHARED_PROGRAM_CALL);
     }
-    out.push_str(core::SLICE_VALIDATION);
+    out.push_str(if staged {
+        core::STAGED_SLICE_VALIDATION
+    } else {
+        core::SLICE_VALIDATION
+    });
     let has_network_caps = features.has_wasm_caps || features.has_js_caps;
     if staged {
         out.push_str(&host::codec());
@@ -1150,6 +1154,7 @@ mod tests {
             core::MODULE_VALIDATION,
             core::SHARED_PROGRAM_CALL,
             core::SLICE_VALIDATION,
+            core::STAGED_SLICE_VALIDATION,
             core::IMMEDIATE_BIND,
             core::MOUNT_OPEN_STATS_PER_ACTOR_FIELDS,
             core::MOUNT_OPEN_STATS_SUFFIX,

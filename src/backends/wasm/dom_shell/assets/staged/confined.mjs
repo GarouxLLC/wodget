@@ -75,7 +75,7 @@
       if (!call.live()) return stopRequest(call);
       const head=responseBudget(call,resp);
       if (!head.ok) return await rejectBody(call,resp,'budget',head.reason);
-      if (isActorStream && resp.ok) return await readStream(call,resp,head,confinedPackets(call,cap,head));
+      if (isActorStream && resp.ok) return await readStream(call,resp,head,confinedPackets(call,cap));
 
       const chunkOnly=usesStreamTransport && typeof cap.cap_on_response!=='function';
       if (!resp.ok) {
@@ -90,7 +90,7 @@
       }
       const bytes=await readResponse(call,resp,head);
       if (!call.live()) return stopRequest(call);
-      const completion=chunkOnly?bufferConfined(call,cap,head,bytes):resumeConfined(call,cap,resp,bytes);
+      const completion=chunkOnly?bufferConfined(call,cap,bytes):resumeConfined(call,cap,resp,bytes);
       if (completion) await finishConfined(call,resp,bytes,completion,isActorStream);
     } finally {
       request.close();
