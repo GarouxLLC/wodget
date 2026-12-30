@@ -1244,7 +1244,7 @@ impl<'a> JsonVal<'a> {
     }
 }
 
-fn encode_json_string(s: &str) -> String {
+pub(crate) fn encode_json_string(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for ch in s.chars() {

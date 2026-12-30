@@ -65,13 +65,33 @@ pub const CHECK_EDITS: u8 = 23;
 pub const INDEX_REPLAY: u8 = 24;
 pub const READ_REPLAY: u8 = 25;
 pub const CONTROL: u8 = 26;
+pub const COUNTDOWN: u8 = 7;
+pub const ONCE_DELAY: u8 = 8;
+pub const CLOCK_INTERVAL: u8 = 9;
+pub const SHORTCUT: u8 = 10;
+pub const VISIBILITY: u8 = 11;
+pub const INTERSECTION: u8 = 12;
+pub const SERVICE: u8 = 27;
+pub const ROUTE_PARSE: u8 = 1;
+pub const ROUTE_FORMAT: u8 = 2;
+pub const EXTERNAL_URL: u8 = 3;
+pub const PREFERENCE: u8 = 4;
+pub const ACTIVATION: u8 = 5;
+pub const ACTIVATION_FAILURE: u8 = 6;
 pub const CONTROL_FORM: u8 = 1;
 pub const CONTROL_DRAFT: u8 = 2;
 pub const CONTROL_SELECT: u8 = 3;
 pub const CONTROL_RANGE: u8 = 4;
 pub const VALIDITY_FLAGS: [&str; 9] = [
-    "valueMissing", "typeMismatch", "tooLong", "tooShort", "rangeUnderflow",
-    "rangeOverflow", "stepMismatch", "badInput", "customError",
+    "valueMissing",
+    "typeMismatch",
+    "tooLong",
+    "tooShort",
+    "rangeUnderflow",
+    "rangeOverflow",
+    "stepMismatch",
+    "badInput",
+    "customError",
 ];
 pub const MAX_EDIT_ROWS: u32 = 256;
 pub const MAX_EDIT_BYTES: u32 = 65536;

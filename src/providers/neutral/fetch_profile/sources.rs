@@ -362,6 +362,14 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
+        "crates/fetch-broker-wasm/src/host_wire/routes.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "crates/fetch-broker-wasm/src/host_wire/routes.rs"
+        )),
+    ),
+    (
         "crates/fetch-broker-wasm/src/host_wire/scripts.rs",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -370,11 +378,27 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
+        "crates/fetch-broker-wasm/src/host_wire/services.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "crates/fetch-broker-wasm/src/host_wire/services.rs"
+        )),
+    ),
+    (
         "crates/fetch-broker-wasm/src/host_wire/surfaces.rs",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/",
             "crates/fetch-broker-wasm/src/host_wire/surfaces.rs"
+        )),
+    ),
+    (
+        "crates/fetch-broker-wasm/src/host_wire/timed.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "crates/fetch-broker-wasm/src/host_wire/timed.rs"
         )),
     ),
     (
@@ -567,6 +591,14 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
             env!("CARGO_MANIFEST_DIR"),
             "/",
             "crates/wodget-dom-vocab/Cargo.toml"
+        )),
+    ),
+    (
+        "crates/wodget-dom-vocab/src/external.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "crates/wodget-dom-vocab/src/external.rs"
         )),
     ),
     (
@@ -2202,6 +2234,14 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
+        "src/backends/wasm/dom_shell/assets/history/browser.mjs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/wasm/dom_shell/assets/history/browser.mjs"
+        )),
+    ),
+    (
         "src/backends/wasm/dom_shell/assets/history/host_op_history.mjs",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -3106,6 +3146,14 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
+        "src/backends/wasm/dom_shell/assets/services/external_links.mjs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/wasm/dom_shell/assets/services/external_links.mjs"
+        )),
+    ),
+    (
         "src/backends/wasm/dom_shell/assets/services/host_op_clipboard_print.mjs",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -3130,6 +3178,14 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
+        "src/backends/wasm/dom_shell/assets/services/session.mjs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/wasm/dom_shell/assets/services/session.mjs"
+        )),
+    ),
+    (
         "src/backends/wasm/dom_shell/assets/services/top_level_external_url.mjs",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -3143,6 +3199,14 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
             env!("CARGO_MANIFEST_DIR"),
             "/",
             "src/backends/wasm/dom_shell/assets/services/top_level_service_replies.mjs"
+        )),
+    ),
+    (
+        "src/backends/wasm/dom_shell/assets/staged/activation.mjs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/wasm/dom_shell/assets/staged/activation.mjs"
         )),
     ),
     (
@@ -3242,6 +3306,14 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
+        "src/backends/wasm/dom_shell/assets/staged/preferences.mjs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/wasm/dom_shell/assets/staged/preferences.mjs"
+        )),
+    ),
+    (
         "src/backends/wasm/dom_shell/assets/staged/relays.mjs",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -3255,6 +3327,14 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
             env!("CARGO_MANIFEST_DIR"),
             "/",
             "src/backends/wasm/dom_shell/assets/staged/request_budget.mjs"
+        )),
+    ),
+    (
+        "src/backends/wasm/dom_shell/assets/staged/routes.mjs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/wasm/dom_shell/assets/staged/routes.mjs"
         )),
     ),
     (
@@ -3279,6 +3359,14 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
             env!("CARGO_MANIFEST_DIR"),
             "/",
             "src/backends/wasm/dom_shell/assets/staged/surface_end.mjs"
+        )),
+    ),
+    (
+        "src/backends/wasm/dom_shell/assets/staged/timed.mjs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/wasm/dom_shell/assets/staged/timed.mjs"
         )),
     ),
     (

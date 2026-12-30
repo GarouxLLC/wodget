@@ -1123,6 +1123,7 @@ pub fn validate_attr(
     Ok(())
 }
 
+pub mod external;
 pub mod host;
 
 /// Ordered native DOM payloads following the DomEvent tag and listener ID.

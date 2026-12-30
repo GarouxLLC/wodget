@@ -14,8 +14,6 @@ use crate::{
     vdom::{LiveNode, PropKey},
 };
 
-const MAX_EXTERNAL_URL_BYTES: usize = 65_536;
-
 /// Pure deterministic HTML5/SVG writer decoupled from `VdomEngine` internals.
 #[derive(Clone, Debug, Default)]
 pub struct HtmlWriter {
@@ -168,62 +166,9 @@ pub fn join_base_path(base_path: &str, rel_path: &str) -> String {
     }
 }
 
-fn is_valid_external_hostname(host: &str) -> bool {
-    if host.is_empty() || host.starts_with('.') || host.ends_with('.') || host.contains("..") {
-        return false;
-    }
-    for label in host.split('.') {
-        if label.is_empty() || label.starts_with('-') || label.ends_with('-') {
-            return false;
-        }
-        if !label
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        {
-            return false;
-        }
-    }
-    true
-}
-
-/// Strict fail-closed validation of an `external:*` URL against an actor's
-/// `allowed_hosts` allowlist, matching `dom_shell/services.rs::validateExternalUrl`.
+/// Validate the raw URL and check the actor's external navigation grant.
 pub fn validate_external_url(raw: &str, allowed_hosts: &[String]) -> Option<String> {
-    if raw.is_empty() || raw.len() > MAX_EXTERNAL_URL_BYTES {
-        return None;
-    }
-    if raw.bytes().any(|b| b <= 0x20 || b == 0x7F || b == b'\\') {
-        return None;
-    }
-    if raw.len() < 8 || !raw.as_bytes()[..8].eq_ignore_ascii_case(b"https://") {
-        return None;
-    }
-    let after_scheme = &raw[8..];
-    let authority_end = after_scheme
-        .find(['/', '?', '#'])
-        .unwrap_or(after_scheme.len());
-    let authority = &after_scheme[..authority_end];
-    let rest = &after_scheme[authority_end..];
-    if authority.is_empty()
-        || authority.contains('@')
-        || authority.contains(':')
-        || authority.contains('[')
-        || authority.contains(']')
-    {
-        return None;
-    }
-    if !is_valid_external_hostname(authority) {
-        return None;
-    }
-    if rest.bytes().any(|b| {
-        !b.is_ascii_graphic()
-            || matches!(
-                b,
-                b'\\' | b'"' | b'<' | b'>' | b'`' | b'{' | b'}' | b'|' | b'^'
-            )
-    }) {
-        return None;
-    }
+    let (authority, rest) = wodget_dom_vocab::external::split(raw)?;
     let host_lower = authority.to_ascii_lowercase();
     if !allowed_hosts
         .iter()

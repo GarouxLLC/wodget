@@ -376,6 +376,18 @@ admission, including denying `print_page`):
   The staged pair omits the separate unnamed table call and unused
   hydration-state reader. A common browser traversal reports the actual
   subtree for early swaps, held swaps and final adoption.
+  Read-only `SERVICE` decisions handle history parsing and formatting,
+  typed query decoding with first-value precedence, activation eligibility
+  and refusal codes, preference keys and byte budgets. The host reports
+  current location, native activation, hook availability and storage values.
+  Raw external links follow the shared SSR syntax before comparing the
+  canonical browser hostname and declared hosts. This rejects explicit
+  ports, including `:443` even when the browser erases the port. Browser
+  effects, actual grants and server authorization remain separate.
+  The same service path calculates countdown carry, clock and one-shot
+  delays, shortcut eligibility, thresholds and ordered visibility changes.
+  The host owns native handles, clock readings, observer identity, equality
+  of opaque tokens, synchronous cancellation and disposal.
   The read-only `CONTROL` observation may run during a pending patch.
   Rust chooses option matches, missing and required status, draft validity,
   calendar syntax, form issue precedence and the nearest decimal range

@@ -6,6 +6,13 @@
     return w;
   }
 
+  function serviceSample(kind){
+    const w=new BW(128);
+    w.u8(SERVICE);
+    w.u8(kind);
+    return w;
+  }
+
   function observeFacts(w){
     const payload=w.out();
     const r=hostStep.request(OBSERVE,payload.length,(_,a,p)=>a.set(payload,p));

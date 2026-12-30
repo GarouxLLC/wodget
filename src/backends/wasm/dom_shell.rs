@@ -682,7 +682,9 @@ fn emit_isolated_variant(features: DomShellFeatures, staged: bool) -> String {
         });
     }
     if features.has_clipboard_print {
-        out.push_str(services::TOP_LEVEL_EXTERNAL_URL);
+        if !staged {
+            out.push_str(services::TOP_LEVEL_EXTERNAL_URL);
+        }
         out.push_str(services::TOP_LEVEL_SERVICE_REPLIES);
     }
     // Always emit sha256Hex because manifest.runtime.actor_modules verification
@@ -809,7 +811,11 @@ fn emit_isolated_variant(features: DomShellFeatures, staged: bool) -> String {
 
     // 3. Optional feature helpers inside mount()
     if features.has_history {
-        out.push_str(history::MOUNT_HISTORY_HELPERS);
+        out.push_str(if staged {
+            history::STAGED_HISTORY
+        } else {
+            history::MOUNT_HISTORY_HELPERS
+        });
         if !staged {
             out.push_str(history::MOUNT_HISTORY_PER_ACTOR_HELPERS);
         }
@@ -824,7 +830,11 @@ fn emit_isolated_variant(features: DomShellFeatures, staged: bool) -> String {
     });
 
     if features.has_clipboard_print {
-        out.push_str(services::MOUNT_CLIPBOARD_PRINT_HELPERS);
+        out.push_str(if staged {
+            services::STAGED_ACTIVATION
+        } else {
+            services::MOUNT_CLIPBOARD_PRINT_HELPERS
+        });
     }
 
     // 4. Host views (`OP_SYNC_HOST` — rich views load lazily from manifest.runtime.adapters)
@@ -835,7 +845,11 @@ fn emit_isolated_variant(features: DomShellFeatures, staged: bool) -> String {
     });
     out.push_str(core::MOUNT_HOST_VIEW_OPEN);
     if features.has_timers_shortcuts {
-        out.push_str(timers::HOST_VIEW_TIMERS_SHORTCUTS);
+        out.push_str(if staged {
+            timers::STAGED_TIMED
+        } else {
+            timers::HOST_VIEW_TIMERS_SHORTCUTS
+        });
     }
     if features.has_history {
         out.push_str(history::HOST_VIEW_NAVIGATION_GUARD);
@@ -945,7 +959,11 @@ fn emit_isolated_variant(features: DomShellFeatures, staged: bool) -> String {
             out.push_str(history::HOST_OP_HISTORY);
         }
         if features.has_preferences_session {
-            out.push_str(services::HOST_OP_PREFERENCES_SESSION);
+            out.push_str(if staged {
+                services::STAGED_PREFERENCES
+            } else {
+                services::HOST_OP_PREFERENCES_SESSION
+            });
         }
         if features.has_clipboard_print {
             out.push_str(services::HOST_OP_CLIPBOARD_PRINT);

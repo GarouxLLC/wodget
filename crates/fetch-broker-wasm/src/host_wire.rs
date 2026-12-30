@@ -13,8 +13,11 @@ use crate::{
 use wodget_dom_vocab::host::*;
 mod controls;
 mod range;
+mod routes;
 mod scripts;
+mod services;
 mod surfaces;
+mod timed;
 
 pub const MAX_REQUEST_BYTES: usize = MAX_WFRM_BYTES + 64;
 pub const ERR_PROTOCOL: i32 = -101;
@@ -441,6 +444,10 @@ impl Channel {
             Some(CONTROL) => {
                 r.byte()?;
                 controls::decide(r, out)
+            }
+            Some(SERVICE) => {
+                r.byte()?;
+                services::decide(r, out, session)
             }
             // The same read-only snapshot is available during hydration,
             // a pending DOM write and an outstanding actor delivery.
