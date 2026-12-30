@@ -56,7 +56,7 @@ impl Attempts {
             Observation::StreamStart(bytes) => {
                 if !net.streaming()
                     || net.receipt != Receipt::Waiting
-                    || !self.0.contains_key(&(id, attempt))
+                    || !matches!(self.0.get(&(id, attempt)), Some(super::Input::Fresh))
                 {
                     return Err(ERR_PROTOCOL);
                 }

@@ -39,7 +39,7 @@
     if (!head.ok) return rejectBody(call,resp,'budget',head.reason);
     const stream=ef.opKind===2;
     if (!wire && stream && resp.ok) return readStream(call,resp,head,directPacket);
-    const bytes=await readResponse(call,resp,head,!wire && (stream || route.ndjson || head.limits));
+    const bytes=await readResponse(call,resp,head);
     if (!call.live()) return stopRequest(call);
     if (wire) return returnWire(call,receipt,bytes);
     if (!neutral) return returnRequest(call,decodeUtf8Strict(bytes,'response body'));
@@ -67,7 +67,7 @@
 
   function directPacket(call,bytes,eof) {
     if(bytes.length>maxHostFrame)throw Object.assign(Error('STREAM_STAGING_EXCEEDED'),{code:'budget'});
-    const r=hostStep.body(call.ef.id,eof?1:0,bytes);
+    const r=observeHostBody(hostStep,call.ef.id,eof?1:0,bytes);
     guard(r.tag===WORK);
     const stop=r.y(),count=r.u(),lines=[];
     guard(stop<=6 && count<=bytes.length+1);

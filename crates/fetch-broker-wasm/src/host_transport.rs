@@ -56,6 +56,7 @@ pub(crate) struct Transport {
     pub route: Route,
     pub attempts: u32,
     unresolved: u32,
+    buffer_failed: bool,
     pub(super) receipt: Receipt,
 }
 
@@ -65,6 +66,7 @@ impl Transport {
             route,
             attempts: 0,
             unresolved: 0,
+            buffer_failed: false,
             receipt: Receipt::Plain,
         }
     }
@@ -73,6 +75,7 @@ impl Transport {
         // A trusted host capability can use several individually mediated
         // fetches. A direct request or a WASM adapter gets one dispatch.
         if self.route.driver == DRIVER_DENIED
+            || self.buffer_failed
             || self.receipt == Receipt::Mismatch
             || (self.route.driver != 2 && self.attempts != 0)
             || self.attempts == u32::MAX
@@ -107,14 +110,63 @@ impl Transport {
         self.route.kind == 2
     }
     pub fn allows_delivery(self) -> bool {
-        self.route.driver != DRIVER_DENIED && (self.route.driver != 0 || self.attempts > 0)
+        !self.buffer_failed
+            && self.route.driver != DRIVER_DENIED
+            && (self.route.driver != 0 || self.attempts > 0)
     }
 }
 
-/// Only the temporary set of unsettled dispatches is needed. Sequence
-/// numbers are monotone within a handle, including out-of-order replies.
+/// The browser retains buffered bytes. A trusted driver can read several
+/// responses concurrently, so each dispatch owns its own packet counters.
 #[derive(Default)]
-pub(crate) struct Attempts(crate::host_table::Rows<(u32, u32), ()>);
+enum Input {
+    #[default]
+    Fresh,
+    Live,
+    Buffered {
+        allowance: u32,
+        bytes: u32,
+        chunks: u32,
+    },
+}
+
+impl Input {
+    fn packet(&mut self, limits: Limits, allowance: u32, len: u32) -> Result<u32, Stop> {
+        let (bytes, chunks) = match *self {
+            Self::Fresh => (0, 0),
+            Self::Buffered {
+                allowance: bound,
+                bytes,
+                chunks,
+            } if bound == allowance => (bytes, chunks),
+            _ => return Err(Stop::State),
+        };
+        let bytes = bytes
+            .checked_add(len)
+            .filter(|&n| n <= allowance && n <= cap(limits.bytes))
+            .ok_or(Stop::Bytes)?;
+        if len > cap(limits.staging) {
+            return Err(Stop::Staging);
+        }
+        // An empty native read charges a chunk. Unlike a live stream,
+        // no item can escape before every slice has been admitted.
+        let slices = len.max(1).div_ceil(cap(limits.slice));
+        let chunks = chunks
+            .checked_add(slices)
+            .filter(|&n| n <= cap(limits.chunks))
+            .ok_or(Stop::Chunks)?;
+        *self = Self::Buffered {
+            allowance,
+            bytes,
+            chunks,
+        };
+        Ok(bytes)
+    }
+}
+
+/// Sequence numbers are monotone within a handle, including out-of-order replies.
+#[derive(Default)]
+pub(crate) struct Attempts(Rows<(u32, u32), Input>);
 
 impl Attempts {
     pub fn send(&mut self, handle: u32, t: &mut Transport) -> bool {
@@ -122,11 +174,62 @@ impl Attempts {
             return false;
         }
         // A successful dispatch advances the attempt, so this key is fresh.
-        self.0.insert((handle, t.attempts), ());
+        self.0.insert((handle, t.attempts), Input::Fresh);
         true
     }
     pub fn refuse(&mut self, handle: u32, t: &mut Transport, attempt: u32) -> bool {
-        t.receipt == Receipt::Plain && self.0.remove(&(handle, attempt)).is_some() && t.refused()
+        let key = (handle, attempt);
+        if t.receipt != Receipt::Plain || !self.0.contains_key(&key) || !t.refused() {
+            return false;
+        }
+        // A direct wire response can establish NotApplied at headers.
+        // Its sole reader remains bound until the terminal host event.
+        if t.route.driver != 0 {
+            self.0.remove(&key);
+        }
+        true
+    }
+
+    pub fn live_reader(&mut self, handle: u32) -> bool {
+        match self.0.get_mut(&(handle, 1)) {
+            Some(input @ (Input::Fresh | Input::Live)) => {
+                *input = Input::Live;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn buffered(
+        &mut self,
+        handle: u32,
+        net: &mut Transport,
+        data: &[u8],
+        out: &mut Vec<u8>,
+    ) -> bool {
+        let ([serial, allowance, len], []) = data.as_chunks::<4>() else {
+            return false;
+        };
+        let key = (handle, u32::from_le_bytes(*serial));
+        let Some(input) = self.0.get_mut(&key) else {
+            return false;
+        };
+        let (stop, total) = match input.packet(
+            net.route.limits,
+            u32::from_le_bytes(*allowance),
+            u32::from_le_bytes(*len),
+        ) {
+            Ok(n) => (0, n),
+            Err(Stop::State) => return false,
+            Err(reason) => {
+                self.0.remove(&key);
+                net.buffer_failed = true;
+                (reason as u8, 0)
+            }
+        };
+        out.push(stop);
+        out.extend(total.to_le_bytes());
+        true
     }
     pub fn release(&mut self, handle: u32) {
         loop {
@@ -147,6 +250,30 @@ impl Attempts {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn direct_wire_refusal_preserves_only_the_inflight_body() {
+        let mut t = Transport::new(Route {
+            slot: 1,
+            kind: 1,
+            driver: 0,
+            limits: Limits::default(),
+        });
+        let mut a = Attempts::default();
+        let mut out = Vec::new();
+        let bytes = [1, 0, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0];
+        assert!(a.send(1, &mut t));
+        assert!(a.refuse(1, &mut t, 1));
+        assert!(!a.refuse(1, &mut t, 1));
+        assert!(a.buffered(1, &mut t, &bytes, &mut out));
+        assert_eq!(out, [0, 2, 0, 0, 0]);
+        assert!(!a.live_reader(1));
+        out.clear();
+        assert!(a.buffered(1, &mut t, &bytes, &mut out));
+        assert_eq!(out, [1, 0, 0, 0, 0]);
+        assert!(!t.unknown_completion() && !t.allows_delivery());
+        assert!(!a.buffered(1, &mut t, &bytes, &mut out));
+    }
+
     #[test]
     fn distinguish_refusal_from_ambiguous_mutation() {
         let mut m = Transport::new(Route {

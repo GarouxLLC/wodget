@@ -263,19 +263,23 @@ impl Effects {
         let Some(Target {
             kind: Kind::Network(net),
             ..
-        }) = self.live.get(&id)
+        }) = self.live.get_mut(&id)
         else {
             return false;
         };
-        use wodget_dom_vocab::host::{CAP_END, CAP_PACKET};
+        use wodget_dom_vocab::host::{BUFFER_PACKET, CAP_END, CAP_PACKET};
+        if phase == BUFFER_PACKET {
+            return self.attempts.buffered(id, net, data, out);
+        }
         let permitted = match net.route.driver {
             0 => phase <= 1,
-            1 => net.streaming() && (CAP_PACKET..=CAP_END).contains(&phase),
+            1 => (CAP_PACKET..=CAP_END).contains(&phase),
             _ => false,
         };
         if !permitted
-            || net.attempts == 0
-            || (net.streaming() && !matches!(net.receipt, Receipt::Plain | Receipt::Streaming))
+            || !net.streaming()
+            || !matches!(net.receipt, Receipt::Plain | Receipt::Streaming)
+            || !self.attempts.live_reader(id)
         {
             return false;
         }

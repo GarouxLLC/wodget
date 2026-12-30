@@ -88,7 +88,7 @@
           return failHttp(call,resp);
         }
       }
-      const bytes=await readResponse(call,resp,head,usesStreamTransport);
+      const bytes=await readResponse(call,resp,head);
       if (!call.live()) return stopRequest(call);
       const completion=chunkOnly?bufferConfined(call,cap,head,bytes):resumeConfined(call,cap,resp,bytes);
       if (completion) await finishConfined(call,resp,bytes,completion,isActorStream);

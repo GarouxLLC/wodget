@@ -547,8 +547,13 @@ admission, including denying `print_page`):
   completion are required for normal completion. Bytes following
   completion or an unconsumed slice prevent success. Browser-reported
   lengths, exact slice delivery and decoder results remain premises.
-  Header measurement, buffered responses and trusted provider readers
-  remain browser responsibilities. Release on cancel, retirement or
+  For buffered responses, including trusted provider fetches, Rust
+  charges cumulative bytes, staging and logical chunks to the dispatch
+  serial before the shell copies each packet. A failure stops that
+  reader and prevents value delivery. A direct wire refusal seen before
+  reading the body still settles its mutation. Browser responsibilities
+  include reporting header facts and packet lengths, keeping raw bytes,
+  cancelling and closing readers. Release on cancel, retirement or
   terminal delivery also drops reader storage and attempt IDs. The host
   still supplies response metadata, performs the actual reader calls and
   runs injected drivers. These remain explicit C1 dependencies.

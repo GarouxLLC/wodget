@@ -282,23 +282,11 @@ fn cdp_staged_store_transactions() {
 #[test]
 #[ignore = "real Chromium and synthetic provider replies"]
 fn cdp_staged_transport() {
-    let policy = WodgetPolicy::from_json(TWO_ACTOR_SSR_POLICY).unwrap();
-    let source = TWO_ACTOR_SSR_SOURCE
-        .replace(
-            "action bump() {",
-            r#"action save() {
-      let res = await save_item(MutReq { v: "local" });
-      if (res.ok) { set clicks = clicks + 1; }
-    }
-    action bump() {"#,
-        )
-        .replace(
-            "<span class=\"alpha-clicks\">",
-            r#"<button class="save" on:click={save()}>Save</button>
-    <span class="alpha-clicks">"#,
-        );
+    let mut policy: serde_json::Value = serde_json::from_str(TWO_ACTOR_SSR_POLICY).unwrap();
+    policy["actors"]["beta"]["uses"] = json!(["save_item"]);
+    let policy = WodgetPolicy::from_json(&policy.to_string()).unwrap();
     let mut b = compile_wasm(
-        &source,
+        include_str!("transport.wodget"),
         &policy,
         Profile::Legacy,
         &WasmEmitOptions {
@@ -391,6 +379,20 @@ fn cdp_staged_transport() {
         ("direct-cred-declaration", Some("denied")),
         ("direct-cred-width", Some("denied")),
         ("direct-cred-rejected", Some("auth_required")),
+        ("cap-duplicate-issue", Some("unknown_completion")),
+        ("cap-buffer-parallel-ok", None),
+        ("direct-buffer-ok", None),
+        ("direct-buffer-bytes", Some("unknown_completion")),
+        ("direct-buffer-staging", Some("unknown_completion")),
+        ("direct-buffer-chunks", Some("unknown_completion")),
+        ("wasm-buffer-ok", None),
+        ("wasm-buffer-bytes", Some("unknown_completion")),
+        ("wasm-buffer-staging", Some("unknown_completion")),
+        ("wasm-buffer-chunks", Some("unknown_completion")),
+        ("cap-buffer-ok", None),
+        ("cap-buffer-bytes", Some("unknown_completion")),
+        ("cap-buffer-staging", Some("unknown_completion")),
+        ("cap-buffer-chunks", Some("unknown_completion")),
     ];
     let rows = outcome.as_array().unwrap();
     assert_eq!(rows.len(), expected.len());
@@ -406,7 +408,7 @@ fn cdp_staged_transport() {
         assert_eq!(v["faults"], 0);
         let expected_deadlines = match mode {
             "disposed" | "direct-load-unavailable" => 1,
-            "cap-neutral-second-denied" => 3,
+            "cap-neutral-second-denied" | "cap-duplicate-issue" | "cap-buffer-parallel-ok" => 3,
             _ => 2,
         };
         assert_eq!(v["armed"], expected_deadlines, "{v}");
@@ -420,6 +422,11 @@ fn cdp_staged_transport() {
             assert_eq!(v["inFlight"], 0, "{v}");
         }
         let credentials = mode.contains("-cred-");
+        assert_eq!(
+            v["cancellations"],
+            usize::from(mode.contains("-buffer-") && error.is_some()),
+            "{v}"
+        );
         let before_acquisition = matches!(
             mode,
             "direct-cred-origin"
@@ -450,12 +457,34 @@ fn cdp_staged_transport() {
                     | "direct-budget"
                     | "wasm-budget"
             );
-        assert_eq!(v["dispatches"], if no_save { 1 } else { 2 }, "{v}");
         assert!(v["error"].is_null(), "{v}");
-        if no_save {
+        if mode == "cap-buffer-parallel-ok" {
+            assert_eq!(v["dispatches"], 3, "{v}");
+            assert_eq!(
+                v["calls"],
+                json!(["/api/load", "/api/save", "/api/save"]),
+                "{v}"
+            );
+            assert_eq!(v["completed"], json!([2, 1]), "{v}");
+            assert_eq!(v["clicks"], "1", "{v}");
+            assert_eq!(v["other"], "done", "{v}");
+            continue;
+        } else if no_save {
+            assert_eq!(v["dispatches"], 1, "{v}");
             assert_eq!(v["calls"], json!(["/api/load"]), "{v}");
         } else {
+            assert_eq!(v["dispatches"], 2, "{v}");
             assert_eq!(v["calls"], json!(["/api/load", "/api/save"]), "{v}");
+            if mode == "cap-duplicate-issue" {
+                assert_eq!(v["completed"], json!([1]), "{v}");
+                assert!(
+                    errors[0]["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("WASM_BROKER_DENIED"),
+                    "{v}"
+                );
+            }
         }
         if !matches!(mode, "disposed" | "direct-cred-late") {
             assert_eq!(v["clicks"], if error.is_some() { "0" } else { "1" }, "{v}");

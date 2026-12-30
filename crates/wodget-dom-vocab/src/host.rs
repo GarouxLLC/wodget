@@ -83,6 +83,8 @@ pub const CAP_NEXT: u8 = 3;
 pub const CAP_EOF: u8 = 4;
 pub const CAP_ITEM: u8 = 5;
 pub const CAP_END: u8 = 6;
+/// Buffered response: dispatch serial, body allowance and native byte length.
+pub const BUFFER_PACKET: u8 = 7;
 /// Reader stop code for completion before all physical input was consumed.
 pub const CAP_UNREAD: u8 = 7;
 /// Evaluate an HTTP observation against the table bound to a live attempt.

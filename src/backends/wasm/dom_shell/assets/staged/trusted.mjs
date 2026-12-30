@@ -71,7 +71,7 @@
     }
     let bytes;
     try {
-      bytes=await readResponse(call,resp,headers,headers.limits);
+      bytes=await readResponse(call,resp,headers,attempt);
     } catch (err) {
       const message=String(err?.message || err);
       if (trustedBudgetError(message)) call.failures.response??={code:'budget',message};

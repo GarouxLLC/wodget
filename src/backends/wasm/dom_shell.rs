@@ -651,8 +651,15 @@ fn emit_isolated_variant(features: DomShellFeatures, staged: bool) -> String {
         out.push_str(core::SHARED_PROGRAM_CALL);
     }
     out.push_str(core::SLICE_VALIDATION);
+    let has_network_caps = features.has_wasm_caps || features.has_js_caps;
     if staged {
         out.push_str(&host::codec());
+        if features.has_hydration {
+            out.push_str(host::HYDRATION);
+        }
+        if has_network_caps {
+            out.push_str(host::NETWORK);
+        }
         out.push_str(include_str!("dom_shell/assets/loader/staged_abi.mjs"));
         bind_absent_host_features(&mut out, features);
     } else {
@@ -744,14 +751,16 @@ fn emit_isolated_variant(features: DomShellFeatures, staged: bool) -> String {
     if !staged {
         out.push_str(core::IMMEDIATE_FRAME_CALLS);
     }
-    let has_network_caps = features.has_wasm_caps || features.has_js_caps;
     let network = !staged || has_network_caps;
     out.push_str(if network {
         core::MOUNT_BROKER_NETWORK
     } else {
         core::LOCAL_ONLY
     });
-    out.push_str(if staged {
+    let client_only = staged && !features.has_hydration;
+    out.push_str(if client_only {
+        core::CSR_BROKER_HELPERS
+    } else if staged {
         core::STAGED_BROKER_HELPERS
     } else {
         core::MOUNT_BROKER_HELPERS
@@ -770,7 +779,11 @@ fn emit_isolated_variant(features: DomShellFeatures, staged: bool) -> String {
     if features.has_hydration || !staged {
         out.push_str(events::HYDRATION_EVENTS);
     }
-    out.push_str(core::MOUNT_LISTENERS);
+    out.push_str(if client_only {
+        core::CSR_LISTENERS
+    } else {
+        core::MOUNT_LISTENERS
+    });
     if !staged {
         out.push_str(core::IMMEDIATE_DELIVERY);
     }
@@ -1103,6 +1116,10 @@ mod tests {
             loader::STAGED_CONFIG,
             hydrate::STAGED_HYDRATE,
             core::STAGED_BROKER_HELPERS,
+            core::CSR_BROKER_HELPERS,
+            core::CSR_LISTENERS,
+            host::HYDRATION,
+            host::NETWORK,
             registration::STAGED,
             core::TOP_LEVEL_CORE,
             core::TOP_LEVEL_PER_ACTOR_HELPERS,

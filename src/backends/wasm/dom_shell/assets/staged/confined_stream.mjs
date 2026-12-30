@@ -40,7 +40,7 @@
   }
 
   function confinedStep(id,phase,data) {
-    const r=hostStep.body(id,phase,data);
+    const r=observeHostBody(hostStep,id,phase,data);
     guard(r.tag===WORK);
     const stop=r.y(),size=r.u();
     r.end();

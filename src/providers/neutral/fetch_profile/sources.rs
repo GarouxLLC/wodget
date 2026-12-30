@@ -1338,6 +1338,22 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
+        "src/backends/wasm/dom_shell/assets/core/composition.mjs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/wasm/dom_shell/assets/core/composition.mjs"
+        )),
+    ),
+    (
+        "src/backends/wasm/dom_shell/assets/core/csr_listeners.mjs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/wasm/dom_shell/assets/core/csr_listeners.mjs"
+        )),
+    ),
+    (
         "src/backends/wasm/dom_shell/assets/core/declared_surfaces.mjs",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -1786,6 +1802,14 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
+        "src/backends/wasm/dom_shell/assets/core/stage_listeners.mjs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/wasm/dom_shell/assets/core/stage_listeners.mjs"
+        )),
+    ),
+    (
         "src/backends/wasm/dom_shell/assets/core/staged_exports.mjs",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -2039,6 +2063,22 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
             env!("CARGO_MANIFEST_DIR"),
             "/",
             "src/backends/wasm/dom_shell/assets/host/fixture.mjs"
+        )),
+    ),
+    (
+        "src/backends/wasm/dom_shell/assets/host/hydration.mjs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/wasm/dom_shell/assets/host/hydration.mjs"
+        )),
+    ),
+    (
+        "src/backends/wasm/dom_shell/assets/host/network.mjs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/wasm/dom_shell/assets/host/network.mjs"
         )),
     ),
     (

@@ -22,7 +22,9 @@
       'direct-cred-digest','cap-cred-override','wasm-cred-missing',
       'direct-cred-duplicate','direct-cred-invalid','direct-cred-large',
       'cap-cred-accessor','cap-cred-name','direct-cred-late','direct-cred-declaration',
-      'direct-cred-width','direct-cred-rejected']){
+      'direct-cred-width','direct-cred-rejected','cap-duplicate-issue','cap-buffer-parallel-ok',
+      ...['direct','wasm','cap'].flatMap(driver=>
+        ['ok','bytes','staging','chunks'].map(kind=>driver+'-buffer-'+kind))]){
     // Synthetic host metadata exercises WHST independently of policy lowering.
     const config=await (await fetch('/manifest.json')).json();
     const credential=mode.includes('-cred-');
@@ -86,6 +88,23 @@
       for(const route of config.routes)if(route.kind==='mutation')route.request_bytes=1;
     }
     const confined=mode.startsWith('wasm-');
+    const buffered=mode.includes('-buffer-');
+    const parallel=mode==='cap-buffer-parallel-ok';
+    const completed=[];
+    let saves=0;
+    let resumeFirst;
+    const secondDone=parallel && new Promise(resolve=>{resumeFirst=resolve;});
+    const payload=new TextEncoder().encode(JSON.stringify(confined?{data:{ok:true}}:{ok:true}));
+    let cancellations=0;
+    if(buffered){
+      const save=config.routes.find(route=>route.kind==='mutation');
+      save.stream_limits={
+        max_bytes:mode.endsWith('-bytes')?payload.length:1024,
+        staging_bytes:payload.length-Number(mode.endsWith('-staging')),
+        max_chunk_bytes:Math.ceil(payload.length/2),
+        max_chunks:mode.endsWith('-chunks')?2:3,
+      };
+    }
     const timers=new Set(), timerMs=59483;
     const schedule=window.setTimeout, clear=window.clearTimeout;
     let armed=0, badHeaders=0;
@@ -109,6 +128,24 @@
               entries(){badHeaders++;throw Error('synthetic header conversion');}
             }:{'content-type':'application/json'};
             if(mode==='cap-cred-override')headers['X-Local-Key']='provider';
+            if(parallel || mode==='cap-duplicate-issue'){
+              const save=async n=>{
+                const r=await ctx.transport.fetch('/api/save',{method:'POST',headers,body:JSON.stringify(arg)});
+                const value=await r.json();
+                completed.push(n);
+                return value;
+              };
+              if(parallel){
+                // Distinct invocations. The second releases the first
+                // only after spending its own full three-chunk budget.
+                const n=++saves;
+                try{return await save(n);}
+                finally{if(n===2)resumeFirst();}
+              }
+              // A second mutation on one invocation must fail at Issue.
+              const [one,two]=await Promise.allSettled([save(1),save(2)]);
+              return {ok:one.status==='fulfilled' && two.status==='rejected'};
+            }
             const res=await ctx.transport.fetch('/api/save',{method:'POST',
               headers,body:JSON.stringify(arg)});
             if(mode==='cap-neutral-throw')throw Error('no provider completion');
@@ -137,6 +174,20 @@
           if(mode==='disposed')await new Promise(resolve=>{release=resolve;});
           return Response.json(injected?{data:{label:'loaded'}}:{label:'loaded'});
         }
+        if(buffered){
+          const stream=new ReadableStream({
+            async start(controller){
+              // Three logical chunks across two physical reads.
+              controller.enqueue(new Uint8Array());
+              if(parallel && calls.length===2)await secondDone;
+              controller.enqueue(payload);
+              if(!mode.endsWith('-ok'))controller.enqueue(new Uint8Array([32]));
+              controller.close();
+            },
+            cancel(){cancellations++;}
+          });
+          return new Response(stream,{headers:{'x-test':'local'}});
+        }
         if(mode.endsWith('lost'))throw Error('synthetic transport error');
         if(mode.endsWith('-invalid'))return new Response('{');
         if(mode.endsWith('headers-refused'))return new Response(null,{status:403,headers:{'X-Local':'too large'}});
@@ -157,6 +208,7 @@
         for(let i=0;i<60 && root.querySelector('.alpha-label')?.textContent!=='loaded';i++)await pause();
         if(root.querySelector('.alpha-label')?.textContent!=='loaded')throw Error(JSON.stringify(app.getStats()));
         root.querySelector('.save').click();
+        if(parallel)root.querySelector('.save-other').click();
         if(mode==='direct-cred-late'){
           if(!release)throw Error('acquisition never started');
           app.unmount();
@@ -168,9 +220,10 @@
       }
       const s=app.getStats();
       if(credential && JSON.stringify(s).includes(marker))throw Error('credential in stats');
-      summaries.push({mode,calls,armed,badHeaders,acquired,attached,checks:s.brokerValidatedCredentials,
+      summaries.push({mode,calls,completed,armed,badHeaders,acquired,attached,cancellations,checks:s.brokerValidatedCredentials,
         timers:timers.size,inFlight:s.inFlight,
         clicks:root.querySelector('.alpha-clicks')?.textContent,
+        other:root.querySelector('.beta-msg')?.textContent,
         active:s.activeEffectMappings,terminal:s.terminalEffectMappings,faults:s.isolatedActorFaults,
         error:s.error,last:s.lastErrors,dispatches:s.dispatches});
       app.unmount();

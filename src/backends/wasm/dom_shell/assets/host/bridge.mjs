@@ -77,10 +77,10 @@ class HostChannel {
     this.#ex=ex;
     this.#metrics=metrics;
   }
-  #observation(id,event,n,write){
+  observeEffect(id,event,n,write){
     const seq=this.#ordinals.get(id);
     if(seq===undefined)return {tag:STALE};
-    const reply=this.#call(OBSERVE,13+n,(v,a,p)=>{
+    const reply=this.request(OBSERVE,13+n,(v,a,p)=>{
       a[p]=event;v.setUint32(p+1,id,true);v.setBigUint64(p+5,seq,true);
       write(v,a,p+13);
     });
@@ -105,7 +105,7 @@ class HostChannel {
     this.#view.setUint32(p+8,bodyLen,true);
     return p+12;
   }
-  #call(tag,bodyLen,write){
+  request(tag,bodyLen,write){
     const p=this.#begin(tag,bodyLen);
     write(this.#view,this.#buffer,p);
     return this.#send(tag,bodyLen);
@@ -133,7 +133,7 @@ class HostChannel {
     return r;
   }
   bind(slots,profile,names=null,transport=null){
-    return this.#call(BIND,13+slots.length+(names?4+names.length:0)+(transport?4+transport.length:0),(v,a,p)=>{
+    return this.request(BIND,13+slots.length+(names?4+names.length:0)+(transport?4+transport.length:0),(v,a,p)=>{
       v.setBigUint64(p,1n,true);a[p+8]=profile;
       if(names){v.setUint32(p+9,names.length,true);a.set(names,p+13);p+=4+names.length;}
       if(transport){v.setUint32(p+9,transport.length,true);a.set(transport,p+13);p+=4+transport.length;}
@@ -141,31 +141,12 @@ class HostChannel {
     });
   }
   next(cursor){
-    return this.#call(OBSERVE,9,(v,a,p)=>{a[p]=NEXT_RELAY;v.setBigUint64(p+1,cursor,true);});
+    return this.request(OBSERVE,9,(v,a,p)=>{a[p]=NEXT_RELAY;v.setBigUint64(p+1,cursor,true);});
   }
   deliveryResult(mode,owner,cursor,outcome){
-    return this.#call(OBSERVE,31,(v,a,p)=>{
+    return this.request(OBSERVE,31,(v,a,p)=>{
       a[p]=DELIVERY_RESULT;a[p+1]=mode;a.set(owner,p+2);
       v.setBigUint64(p+22,cursor,true);a[p+30]=outcome;
-    });
-  }
-  adopt(ticket,roots){
-    return this.#call(ADOPT,36+roots.length,(_,a,p)=>{a.set(ticket,p);a.set(roots,p+36);});
-  }
-  match(owner,turn,bytes,kind=MATCH_REPLAY){
-    return this.#call(OBSERVE,33+bytes.length,(v,a,p)=>{
-      a[p]=kind;a.set(owner,p+1);v.setBigUint64(p+21,turn,true);
-      v.setUint32(p+29,bytes.length,true);a.set(bytes,p+33);
-    });
-  }
-  replace(owner,idx){
-    return this.#call(OBSERVE,25,(v,a,p)=>{a[p]=REPLACE_ACTOR;a.set(owner,p+1);v.setUint32(p+21,idx,true);});
-  }
-  held(owner){return this.#call(OBSERVE,21,(_,a,p)=>{a[p]=RELEASE_HELD;a.set(owner,p+1);});}
-  snapshots(owner){return this.#call(OBSERVE,21,(_,a,p)=>{a[p]=RESTORE_SNAPSHOTS;a.set(owner,p+1);});}
-  observeSubtree(owner,event,bytes){
-    return this.#call(OBSERVE,25+bytes.length,(v,a,p)=>{
-      a[p]=event;a.set(owner,p+1);v.setUint32(p+21,bytes.length,true);a.set(bytes,p+25);
     });
   }
   prepare(owner,turn,frame,mode=0,cursor=null){
@@ -185,24 +166,13 @@ class HostChannel {
   reserve(id){guard(!this.#ordinals.has(id));this.#ordinals.set(id,1n);}
   release(id){this.#ordinals.delete(id);}
   hostResult(id,event,attempt){
-    return this.#observation(id,event,event===HOST_REFUSED?4:0,(v,a,p)=>{
+    return this.observeEffect(id,event,event===HOST_REFUSED?4:0,(v,a,p)=>{
       if(event===HOST_REFUSED)v.setUint32(p,attempt,true);
-    });
-  }
-  response(id,event,attempt,bytes){
-    return this.#observation(id,event,4+bytes.length,(v,a,p)=>{
-      v.setUint32(p,attempt,true);a.set(bytes,p+4);
-    });
-  }
-  body(id,phase,bytes){
-    return this.#observation(id,HOST_BODY,5+bytes.length,(v,a,p)=>{
-      a[p]=phase;
-      v.setUint32(p+1,bytes.length,true);a.set(bytes,p+5);
     });
   }
   nested(ticket,target,lid,queued,cancelable,name){
     const bytes=new TextEncoder().encode(name);
-    const r=this.#call(OBSERVE,66+bytes.length,(v,a,p)=>{
+    const r=this.request(OBSERVE,66+bytes.length,(v,a,p)=>{
       a[p]=NESTED_INPUT;
       a.set(ticket,p+1);
       a.set(target,p+37);
@@ -214,16 +184,16 @@ class HostChannel {
     return r;
   }
   counts(){
-    const r=this.#call(OBSERVE,1,(v,a,p)=>{a[p]=EFFECT_COUNTS;});
+    const r=this.request(OBSERVE,1,(v,a,p)=>{a[p]=EFFECT_COUNTS;});
     guard(r.tag===WORK);
     return {pending:r.u(),totals:r.totals()};
   }
   retire(owner){
-    return this.#call(DISPOSE,25,(v,a,p)=>{a[p]=1;a.set(owner,p+1);v.setUint32(p+21,0,true);});
+    return this.request(DISPOSE,25,(v,a,p)=>{a[p]=1;a.set(owner,p+1);v.setUint32(p+21,0,true);});
   }
   dispose(){
     this.#ordinals.clear();
-    return this.#call(DISPOSE,5,(v,a,p)=>{a[p]=0;v.setUint32(p+1,0,true);});
+    return this.request(DISPOSE,5,(v,a,p)=>{a[p]=0;v.setUint32(p+1,0,true);});
   }
 }
 

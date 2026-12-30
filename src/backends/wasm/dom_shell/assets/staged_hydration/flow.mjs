@@ -17,7 +17,7 @@
     w.str(entry.kind==='error' ? String(entry.code??'') : entry.kind==='tagged' ? String(entry.variant??'') : '');
     w.str(entry.kind==='error' ? String(entry.message??'') :
       typeof entry.payload==='string' ? entry.payload : JSON.stringify(entry.payload??null));
-    const r=hostStep.match(slot.binding,slot.turn,w.out());
+    const r=matchHostReplay(hostStep,slot.binding,slot.turn,w.out());
     if(r.tag!==WORK){
       stats.blockedAttacks++;
       throw Error('SSR_REPLAY_DENIED: unmatched or denied effect '+entry.op);
@@ -41,7 +41,7 @@
       w.str(item.store);w.str(item.field);w.u32(item.relay_seq);w.str(item.value_json);
     }
     const bytes=w.out();
-    const r=hostStep.match(slot.binding,slot.turn,bytes,MATCH_STORES);
+    const r=matchHostReplay(hostStep,slot.binding,slot.turn,bytes,MATCH_STORES);
     if(r.tag!==WORK){
       stats.blockedAttacks++;
       throw Error('SSR_REPLAY_DENIED: store update');
@@ -118,7 +118,7 @@
     await resetActorSlot(slot);
     guard(!stats.disposed && !mountAborted && slot.ex && owner===slot.binding && step===hostStep);
     loadActorSlotProgram(slot);
-    const r=step.replace(owner,slot.idx);
+    const r=replaceHostActor(step,owner,slot.idx);
     guard(r.tag===BOUND);
     slot.binding=r.take(20).slice();
     r.end();
@@ -129,7 +129,7 @@
     const result=callWasm(slot.ex,'actor','actor_mount',null);
     guard(result.rc===0);
     applyFrame(result.out,null,true,slot.idx);
-    const snap=step.snapshots(slot.binding);
+    const snap=restoreHostSnapshots(step,slot.binding);
     guard(snap.tag===WORK);
     const payload=snap.take(snap.u()).slice();
     snap.end();
@@ -143,7 +143,7 @@
   function releaseHydration(savedFocus){
     const batches=[];
     for(const slot of actorSlots){
-      const r=hostStep.held(slot.binding);
+      const r=releaseHostEffects(hostStep,slot.binding);
       guard(r.tag===WORK);
       const effects=readResources(r,131072);
       r.end();

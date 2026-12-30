@@ -522,6 +522,7 @@ results to account for that stream.
 | 4 CAP_EOF | Empty | Close browser input with no remaining slice |
 | 5 CAP_ITEM | Empty | Charge an item and issue one credit for HOST_VALUE |
 | 6 CAP_END | Empty | Close the decoder with no remaining slice |
+| 7 BUFFER_PACKET | Three little-endian u32 words for dispatch serial, remaining body allowance after headers and native length | Return the cumulative accepted byte count for that attempt |
 
 Every reply starts with a stop code and u32 count or length, zero for
 successful phases 4–6. A dispatch and any required stream-start match
@@ -535,9 +536,28 @@ diagnostic. Require both ends and no outstanding delivery before HOST_COMPLETE.
 Charging the next slice only when requested preserves already delivered
 items on a subsequent limit failure.
 
-Buffered results retain browser-side packet checks. A single-result
-chunk capability sees no data until browser EOF. It retains only the
-first decoded item and counts all items to reject ambiguous results.
+For a buffered response, identify the live handle and serial issued
+by HOST_SEND. Only the length crosses the boundary. The first packet
+fixes the body allowance measured after headers. Use u32::MAX for no
+smaller header-derived bound. Require the same allowance thereafter.
+Check the cumulative byte count against both this allowance and the
+registered route limit. Check native staging, then charge one chunk
+for an empty native read or the ceiling of length divided by slice
+size for a nonempty packet. An absent slice limit counts the whole
+packet once. The arrayBuffer fallback with no data has no physical
+packet. Checked byte or chunk overflow fails the corresponding limit.
+
+Independent trusted attempts can interleave. Reject a switch between
+live and buffered reads, unknown serials and malformed lengths. A
+budget failure returns stop 1, 2 or 3 and count zero. Drop that reader
+and prevent further sends and successful delivery on the handle.
+Preserve outstanding mutation uncertainty. A direct wire NotApplied
+receipt can precede body decoding. Its sole reader survives the
+refusal until terminal cleanup. A second refusal has no effect.
+The shell retains admitted bytes and cancels unread input on failure.
+A single-result chunk capability sees no data until browser EOF. It
+retains only the first decoded item and counts all items to reject
+ambiguous results. These callbacks remain a browser responsibility.
 
 ## 7. Relays and recovery
 

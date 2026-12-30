@@ -104,7 +104,21 @@ pub(super) const STAGED_BROKER_HELPERS: &str = concat!(
 pub(super) const MOUNT_BROKER_INIT_RELAYS: &str =
     include_str!("assets/core/mount_broker_init_relays.mjs");
 
-pub(super) const MOUNT_LISTENERS: &str = include_str!("assets/core/mount_listeners.mjs");
+pub(super) const CSR_BROKER_HELPERS: &str = concat!(
+    include_str!("assets/core/mount_broker_helpers.mjs"),
+    include_str!("assets/core/admit_host.mjs"),
+);
+
+pub(super) const MOUNT_LISTENERS: &str = concat!(
+    include_str!("assets/core/composition.mjs"),
+    include_str!("assets/core/stage_listeners.mjs"),
+    include_str!("assets/core/mount_listeners.mjs"),
+);
+pub(super) const CSR_LISTENERS: &str = concat!(
+    include_str!("assets/core/composition.mjs"),
+    include_str!("assets/core/csr_listeners.mjs"),
+    include_str!("assets/core/mount_listeners.mjs"),
+);
 
 pub(super) const IMMEDIATE_DELIVERY: &str = include_str!("assets/core/immediate_delivery.mjs");
 

@@ -1249,6 +1249,10 @@ fn store_replay_admits_the_complete_planned_batch_or_consumes_nothing() {
 }
 
 fn network_session(driver: u8) -> Broker {
+    network_with_limits(driver, [0; 5])
+}
+
+fn network_with_limits(driver: u8, limits: [u32; 5]) -> Broker {
     // Mutation, slot 7. One typed success, one refusal, one indeterminate outcome.
     let mut table = vec![1, 3, 0, 0, 0];
     for (status, verdict, tag, variant, code) in [
@@ -1262,16 +1266,20 @@ fn network_session(driver: u8) -> Broker {
         table.extend(counted(variant.as_bytes()));
         table.extend(counted(code.as_bytes()));
     }
-    session_with_table(driver, 1, &table)
+    session_with_limits(driver, 1, &table, limits)
 }
 
 fn session_with_table(driver: u8, kind: u8, table: &[u8]) -> Broker {
+    session_with_limits(driver, kind, table, [0; 5])
+}
+
+fn session_with_limits(driver: u8, kind: u8, table: &[u8], limits: [u32; 5]) -> Broker {
     let mut net = vec![1, 0, 0, 0, 7, 0, 0, 0];
     net.extend(counted(table));
     net.extend(1u32.to_le_bytes());
     net.extend(counted(b"save"));
     net.extend([7, 0, 0, 0, kind, driver]);
-    net.extend([0; 20]);
+    net.extend(limits.into_iter().flat_map(u32::to_le_bytes));
     let (mut b, owner) = registered_session(Some(&net));
     let mut effect = vec![1, 42, 0, 0, 0, 1, 0, 0, 0, kind];
     effect.extend(counted(b"save"));
@@ -1305,6 +1313,73 @@ fn completion(seq: u64, attempt: u32, tag: u8, variant: &str) -> Vec<u8> {
     data.push(tag);
     data.extend(counted(variant.as_bytes()));
     operation(19, seq, &data)
+}
+
+fn buffered(seq: u64, attempt: u32, allowance: u32, len: u32) -> Vec<u8> {
+    let mut data = vec![7, 12, 0, 0, 0];
+    for n in [attempt, allowance, len] {
+        data.extend(n.to_le_bytes());
+    }
+    operation(10, seq, &data)
+}
+
+#[test]
+fn buffered_reads_follow_their_attempt_across_interleaved_trusted_responses() {
+    let mut b = network_with_limits(2, [9, 5, 2, 3, 0]);
+    assert_eq!(b.host_step_bytes(&buffered(1, 1, 5, 1)), ERR_PROTOCOL);
+    assert_eq!(b.host_step_bytes(&operation(7, 1, &[])), 1);
+    assert_eq!(b.host_step_bytes(&operation(7, 2, &[])), 1);
+    for len in [0, 11, 13] {
+        let mut data = vec![7];
+        data.extend(counted(&vec![0; len]));
+        assert_eq!(b.host_step_bytes(&operation(10, 3, &data)), ERR_PROTOCOL);
+    }
+    assert_eq!(b.host_step_bytes(&buffered(3, 3, 5, 1)), ERR_PROTOCOL);
+    assert_eq!(b.host_step_bytes(&buffered(3, 2, 5, 3)), 1);
+    assert_eq!(b.output(), envelope(104, &[0, 3, 0, 0, 0]));
+    assert_eq!(b.host_step_bytes(&buffered(3, 2, 5, 3)), 1);
+    assert_eq!(b.output(), envelope(106, &[]));
+    assert_eq!(b.host_step_bytes(&buffered(4, 1, 4, 4)), 1);
+    assert_eq!(b.output(), envelope(104, &[0, 4, 0, 0, 0]));
+    assert_eq!(b.host_step_bytes(&buffered(5, 2, 6, 2)), ERR_PROTOCOL);
+    assert_eq!(b.host_step_bytes(&buffered(5, 2, 5, 2)), 1);
+    assert_eq!(b.output(), envelope(104, &[0, 5, 0, 0, 0]));
+    assert_eq!(b.host_step_bytes(&receipt(6, 2, 403, None)), 1);
+    assert_eq!(b.host_step_bytes(&buffered(7, 2, 5, 0)), ERR_PROTOCOL);
+    assert_eq!(b.host_step_bytes(&buffered(7, 1, 4, 0)), 1);
+    assert_eq!(b.output(), envelope(104, &[0, 4, 0, 0, 0]));
+    assert_eq!(b.host_step_bytes(&operation(4, 8, &[])), 1);
+    assert_eq!(b.host_step_bytes(&buffered(9, 1, 4, 0)), 1);
+    assert_eq!(b.output(), envelope(106, &[]));
+}
+
+#[test]
+fn buffered_budget_failure_stops_the_attempt_without_acknowledging_a_mutation() {
+    for driver in [0, 1, 2] {
+        for (limits, allowance, first, second, reason) in [
+            ([8, 0, 0, 0, 0], 6, 3, 4, 1),
+            ([5, 0, 0, 0, 0], 7, 3, 3, 1),
+            ([0, 3, 0, 0, 0], 8, 1, 4, 2),
+            ([0, 5, 2, 3, 0], 8, 0, 5, 3),
+            ([0, 0, 0, 0, 0], u32::MAX, u32::MAX, 1, 1),
+            ([0, 0, 1, 0, 0], u32::MAX, u32::MAX, 0, 3),
+        ] {
+            let mut b = network_with_limits(driver, limits);
+            assert_eq!(b.host_step_bytes(&operation(7, 1, &[])), 1);
+            assert_eq!(b.host_step_bytes(&buffered(2, 1, allowance, first)), 1);
+            assert_eq!(b.output()[12], 0);
+            assert_eq!(b.host_step_bytes(&buffered(3, 1, allowance, second)), 1);
+            assert_eq!(b.output(), envelope(104, &[reason, 0, 0, 0, 0]));
+            assert_eq!(
+                b.host_step_bytes(&buffered(4, 1, allowance, 0)),
+                ERR_PROTOCOL
+            );
+            assert_eq!(b.host_step_bytes(&receipt(4, 1, 403, None)), ERR_PROTOCOL);
+            assert_eq!(b.host_step_bytes(&operation(3, 4, &[])), ERR_PROTOCOL);
+            assert_eq!(b.host_step_bytes(&operation(4, 4, &[])), 1);
+            assert_eq!(b.output().last(), Some(&1));
+        }
+    }
 }
 
 #[test]

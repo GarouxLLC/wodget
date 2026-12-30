@@ -58,6 +58,7 @@ pub(super) fn codec() -> String {
         HOST_REFUSED = HOST_REFUSED,
         HOST_COMPLETE = HOST_COMPLETE,
         HOST_BODY = HOST_BODY,
+        BUFFER_PACKET = BUFFER_PACKET,
         HOST_EVALUATE = HOST_EVALUATE,
         HOST_MATCH = HOST_MATCH,
         HOST_STREAM_START = HOST_STREAM_START,
@@ -107,5 +108,7 @@ fn command(out: &mut String, tag: u16, op: u8, fields: &str, tail: &str) {
 }
 
 const BRIDGE: &str = include_str!("assets/host/bridge.mjs");
+pub(super) const HYDRATION: &str = include_str!("assets/host/hydration.mjs");
+pub(super) const NETWORK: &str = include_str!("assets/host/network.mjs");
 
 const FIXTURE: &str = include_str!("assets/host/fixture.mjs");

@@ -74,7 +74,7 @@
     for(const root of roots)w.bytes(serializeAdoptSubtree(root.key,root.id,root.el,positions,alloc));
     for(const op of ops)if(op[0]===15)checkObservedChild(handles.get(op[1]).el,op);
     // No DOM writes, actor callback or broker call before submitting this ticket.
-    const result=hostStep.adopt(ticket,w.out());
+    const result=adoptHostRoots(hostStep,ticket,w.out());
     if(result.tag===REJECT)mismatch('broker rejected observed structure');
     if(result.tag!==APPLY)throw Error('SSR_ADOPT_REJECTED');
     stats.adoptedSubtrees+=roots.length;

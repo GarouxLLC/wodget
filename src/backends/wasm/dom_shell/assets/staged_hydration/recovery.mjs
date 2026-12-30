@@ -7,7 +7,7 @@
       typeof item.value_json!=='string')throw Error('SSR_REPLAY_DENIED: invalid snapshot');
     const w=new BW(128);
     w.str(item.store);w.str(item.field);w.u32(item.relay_seq);w.str(item.value_json);
-    guard(hostStep.observeSubtree(actorSlots[actor].binding,SEED_SNAPSHOT,w.out()).tag===WORK);
+    guard(observeHostSubtree(hostStep,actorSlots[actor].binding,SEED_SNAPSHOT,w.out()).tag===WORK);
   }
   function recordRevision(actor,k,rev){
     if(isValidPosU32(rev))recordSnapshot(actor,{store:'',field:k,relay_seq:rev,value_json:''});
@@ -27,7 +27,7 @@
       throw new HydrationMismatchError(`SSR_SWAP_REJECTED: unknown swap slot ${slotId}`);
     }
     const payload = serializeAdoptSubtree(slotId, 0x7fffffff, fragment, null, makeTransientSynthIdAllocator(stats));
-    const reply=hostStep.observeSubtree(actorSlots[slotActorIdx].binding,CHECK_SWAP,payload);
+    const reply=observeHostSubtree(hostStep,actorSlots[slotActorIdx].binding,CHECK_SWAP,payload);
     if(reply.tag!==WORK){
       stats.blockedAttacks++;
       throw new HydrationMismatchError('SSR_SWAP_REJECTED: invalid fragment for '+slotId);

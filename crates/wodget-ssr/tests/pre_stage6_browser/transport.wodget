@@ -1,0 +1,42 @@
+app "SyntheticTransport" {
+  layout shell;
+
+  record ItemReq { q: text; }
+  record ItemRes { label: text; }
+  record MutReq { v: text; }
+  record MutRes { ok: bool; }
+  capability load_item query(ItemReq)->ItemRes;
+  capability save_item mutation(MutReq)->MutRes;
+
+  actor alpha {
+    uses load_item, save_item;
+    state clicks: number = 0;
+    resource item: ItemRes = load_item(ItemReq { q: "ok" });
+    action save() {
+      let res = await save_item(MutReq { v: "local" });
+      if (res.ok) { set clicks = clicks + 1; }
+    }
+    view {
+      <section>
+        <p class="alpha-label">{value_or(item.data, ItemRes { label: "loading" }).label}</p>
+        <button class="save" on:click={save()}>Save</button>
+        <span class="alpha-clicks">{clicks}</span>
+      </section>
+    }
+  }
+
+  actor beta {
+    uses save_item;
+    state msg: text = "ready";
+    action save() {
+      let res = await save_item(MutReq { v: "other" });
+      if (res.ok) { set msg = "done"; }
+    }
+    view {
+      <section>
+        <button class="save-other" on:click={save()}>Other</button>
+        <p class="beta-msg">{msg}</p>
+      </section>
+    }
+  }
+}

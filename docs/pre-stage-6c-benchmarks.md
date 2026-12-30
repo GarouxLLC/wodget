@@ -1,6 +1,6 @@
 # Pre-Stage 6C implementation evidence
 
-This C1 record tracks the [implementation specification](pre-stage-6c-dom-shell-spec.md). See the [current measurements](#enforced-paired-gates-after-the-publication-fix) and [credential changes](#credential-decisions-after-72938a2) and [promotion ledger](#promotion-ledger) for the release decision. A native state transition, a compiled artifact and an observation in Chromium provide distinct evidence.
+This C1 record tracks the [implementation specification](pre-stage-6c-dom-shell-spec.md). See the [current measurements](#paired-gates-with-buffered-packet-accounting) and [promotion ledger](#promotion-ledger) for the release decision. A native state transition, a compiled artifact and an observation in Chromium provide distinct evidence.
 
 ## 6C.0 baseline
 
@@ -2828,6 +2828,145 @@ The CRM mount p95 was close to the limit. No application exceeded
 the peak memory threshold. Both counter profiles peaked at 640 KiB
 and both site profiles at 1,984 KiB.
 
+## Buffered reads and optional listeners after `24876ce`
+
+### Reader accounting
+
+The existing host body observation now has a buffered packet form.
+The browser reports the dispatch serial, header-adjusted allowance and
+native length. Rust checks the live handle, serial, mode, unchanged
+allowance, total bytes, staging and cumulative chunk count. The shell
+copies a packet only after admission. A packet observation costs one
+42-byte request and one 17-byte reply, independent of native length.
+No buffered response content is sent for this check. Empty native reads
+cost a chunk. A zero-byte arrayBuffer fallback skips the observation.
+
+A confirmed direct wire refusal can arrive before the first read.
+Keep the reader until delivery or failure, with no second refusal.
+A packet budget failure discards that attempt, prevents a further
+send or successful delivery and preserves the previous mutation
+disposition. Buffered and live modes cannot share one attempt. The
+browser still supplies header facts and packet lengths, holds chunks,
+calls the capability and counts single-result decoder outputs.
+
+The candidate broker passed 123 native tests with the existing ignored
+fixture excluded. The wire cases cover interleaved serials, a repeated
+ordinal, malformed metadata, a changed allowance, byte and chunk
+overflow, zero-length reads, settlement and stale reads. Both release
+builds used the compressed relocation commands above. Strict broker
+lint passed.
+
+| Broker | Raw bytes | Gzip | SHA-256 |
+| --- | ---: | ---: | --- |
+| WASI | 350370 | 127438 | `c0ef678b4a78808e3fc86129a2067b5272677422275d04de79da2661fa30c053` |
+| Import-free | 331597 | 119768 | `a5ac8e6664baf67c79d4feb051ac2c110b77777189de0cfd1d2365707742b80b` |
+
+### Browser evidence
+
+The [transport fixture](../crates/wodget-ssr/tests/pre_stage6_browser/transport.wodget)
+gives two synthetic actors their own authorized save actions. An
+initial experiment tried two sends on one mutation invocation.
+Issue rejected the second before fetch. Retain that case as a denial
+with only one outbound save and an uncertain first outcome. Repeating
+the same pending action also produced only one outbound save. To
+exercise independent authorized reads, the first actor's reader now
+waits until the second actor finishes. Each uses its full three-chunk
+allowance. Observed provider completion order was 2, 1. Both actors
+received their own result and all timers and effect mappings cleared.
+The separate native test exercises two serials on the same handle.
+It establishes no additional dispatch permission.
+
+All 69 transport and 22 stream modes passed in Chromium. Twelve
+buffered cases cover exact fit, header-adjusted overflow, physical
+staging and an exhausted chunk allowance for direct, confined and
+trusted requests. The nine failures cancel the unread input exactly
+once. The broader 19-case suite passed before adding the two overlap
+fixtures. Both affected tests passed again with the final fixture.
+All seven adapter and two target browser cases passed with the
+paired candidate broker.
+
+### Optional bridge functions and listener staging
+
+The shared channel now emits [hydration requests](../src/backends/wasm/dom_shell/assets/host/hydration.mjs)
+only for hydration masks and [network observations](../src/backends/wasm/dom_shell/assets/host/network.mjs)
+only for network masks. Client-only mounts reject replay before
+setup and bind composition listeners immediately. Hydration-capable
+mounts retain listener staging, cancellation and release. All 12
+immediate reference digests matched. The 45 focused compiler tests,
+both audits including all 8,192 isolated masks, formatting and strict
+lint passed. The inventory covers 488 sources.
+
+| Mask | Raw bytes | Minified bytes | Gzip | Handwritten lines | Minified SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| 1000 | 168644 | 88372 | 30125 | 3937 | `d58057a18021af19f35f343f55a65d2fb35a4364b2792daa215725bc523220fe` |
+| 1800 | 250909 | 129164 | 41541 | 5912 | `c7f8124e7016e73abd7b4125e5c06f24ba2068b0c02d114f310c1bcb36342013` |
+| 17e0 | 296084 | 152874 | 50275 | 6798 | `82e7455675875a516937f25a6c3dd8e630be9aa6c37994f8178e21548204155e` |
+| 1fe0 | 378369 | 193703 | 62112 | 8773 | `a08dc64846cb4a9dc1255818dbac97d1a159555866fff8ff3b39f811a3ad1622` |
+
+The minimal union contains 5,924 handwritten lines including 12
+CSR-only lines. The compiler generates 3,097 bytes per mask.
+The minimal CSR shell saved 494 gzip bytes while the WASI broker
+grew by 589 gzip bytes. That pair grew by 95 bytes before accounting
+for the actor, manifest and any loaded adapters.
+
+### Paired gates with buffered packet accounting
+
+The buffered path is absent from the minimal click fixture. Variation
+on those traces cannot be attributed to a per-click packet check.
+Each pair below compares the immediate reference to the staged build.
+Bold entries missed the gate.
+
+| Application | Cold gzip, bytes | Mount median, ms | Mount p95, ms | p95 change | Peak WASM, KiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| crm | 499848 → 517307 | 33.4 → 33.9 | 47.4 → 57.8 | **+21.94%** | 5696 → 5760 |
+| crm-board | 415480 → 433081 | 17.9 → 18.2 | 36.3 → 32.1 | -11.57% | 576 → 576 |
+| interactive-map | 416870 → 434469 | 19.0 → 19.0 | 40.8 → 39.1 | -4.17% | 768 → 768 |
+| plan-review | 418481 → 433783 | 18.0 → 17.7 | 35.4 → 35.1 | -0.85% | 768 → 768 |
+| ui-controls | 391873 → 409882 | 15.9 → 15.8 | 32.6 → 30.0 | -7.98% | 448 → 448 |
+| canvas-board | 403050 → 423188 | 19.3 → 17.7 | 38.2 → 39.3 | +2.88% | 576 → 576 |
+| viz-force-graph | 422019 → 439619 | 19.3 → 19.7 | 39.3 → 38.7 | -1.53% | 1024 → 1024 |
+
+Canvas Board used 20,138 extra gzip bytes against a 20,152.5 byte
+allowance. All seven applications passed transfer and peak memory.
+
+| Interaction | Mount p95, ms | Interaction p95, µs | Interaction p99, µs |
+| --- | ---: | ---: | ---: |
+| Two actors | 31.180 → 31.575 | **85 → 105** | **160 → 195** |
+| One actor | 31.410 → 30.155 | **100 → 115** | **200 → 225** |
+| Eight actors | 31.095 → 33.630 | **80 → 95** | 140 → 120 |
+| 32 actors | 56.695 → 53.690 | **85 → 95** | **115 → 140** |
+| 64 actors | 100.010 → 96.300 | **95 → 110** | **130 → 145** |
+| 32 actors, dense | 60.250 → 60.895 | 1050 → 810 | 1470 → 1180 |
+| 100,000 sustained clicks | — | 20 → 20 | 50 → 50 |
+| Click to first Paint end | — | **941 → 1004** | 1086 → 1184 |
+
+Two-actor first click p95 rose from 170 to 175 µs and later clicks
+from 70 to 90 µs on short traces. Sustained means were 13.246 and
+13.257 µs, with 100,002 frames, 640 KiB peak memory and zero live
+mappings in each profile. Paint median fell from 546 to 537 µs.
+
+| Fixture | Median, ms | p95, ms | p99, ms | Peak WASM, KiB |
+| --- | ---: | ---: | ---: | ---: |
+| Grid 1,000 | 2.985 → 2.940 | 4.050 → 3.800 | 5.585 → 4.535 | 2624 → 2752 |
+| List 100 | 1.245 → 1.285 | 2.085 → 2.010 | 3.705 → 2.760 | 640 → 640 |
+| List 500 | 5.440 → 5.510 | 6.765 → 6.675 | 10.155 → 7.655 | 1600 → 1664 |
+| List 2,000 | 22.840 → 23.010 | 26.460 → 26.165 | 35.070 → 32.350 | 5312 → 5568 |
+
+Compile and attach median/p95 in ms changed from 14.448/17.409 to
+14.490/17.610 for CSR and 16.970/19.190 to 17.076/18.593 for SSR.
+Both passed.
+
+| Startup | Median, ms | p95, ms | Cold gzip, bytes | Peak WASM, KiB |
+| --- | ---: | ---: | ---: | ---: |
+| CSR | 15.9 → 16.0 | 38.4 → 37.1 | 390794 → 408804 | 640 → 640 |
+| SSR | 17.7 → 17.2 | 37.9 → 36.9 | 427232 → 440101 | 640 → 640 |
+| Site | 56.0 → 57.6 | 79.0 → 84.4 | 651589 → 665692 | 1984 → 1984 |
+
+The first site sample took 145.4 ms versus 1,343.9 ms. The outlier
+remains in the run. Five groups passed and four failed (applications,
+fresh clicks, scaling and paint). The suite returned status 101.
+The immediate bundle stays the default.
+
 ## Promotion ledger
 
 | Increment | Evidence and remaining decision |
@@ -2836,7 +2975,7 @@ and both site profiles at 1,984 KiB.
 | 6C.1 | Native frame validation, staging, failure and handoff cases passed. |
 | 6C.2 | Selected bounded ranges for long text. One acknowledgement per batch. The timer recording fixture now exercises the live CSR protocol. |
 | 6C.3 | Integrated isolated CSR, generated native event writers, named startup and DOM functions, Rust counter publication and ticket-bound nested input. A nested event requiring a new synchronous turn still stops the mount. Retain that compatibility decision for rollout review. The click gate remains open. |
-| 6C.4 | Rust owns live handles, observation ordering, relay drain, direct and confined live stream credits, attempts, actor reply admission and mutation uncertainty. Direct and confined drivers share dispatch, packet reads and the broker's failure disposition. Rust checks credential declarations and supplied masks. Remaining review covers buffered and trusted readers, the browser measurements used for request budgets and wire status observations. |
+| 6C.4 | Rust owns live handles, observation ordering, relay drain, direct and confined live stream credits, attempts, actor reply admission and mutation uncertainty. Direct and confined drivers share dispatch, packet reads and the broker's failure disposition. Rust checks credential declarations and supplied masks. Rust charges each buffered packet to the live attempt. Remaining review covers single-result capability decoding, browser measurements for request budgets and wire status decisions. |
 | 6C.5 | Staged replay, adoption, rejection and recovery cases passed. Review activation order and recovery with early streaming and host adapters. |
 | 6C.6 | **Do not promote.** Retain the immediate default and its caches, pins and rollback path. The 40,000-byte CSR and 4,000-line targets have been retired. The performance gates and decision review still apply. |
 
@@ -2848,7 +2987,7 @@ The following checks remain before replacing the immediate profile.
 2. Close the repeated small-click tail regressions. Separate cold
    function setup from steady-state work. Retain the independent
    renderer trace to distinguish paint timing from handler cost.
-3. Review the remaining reader and budget checks, nested input
+3. Review single-result decoding, wire status and budget checks, nested input
    and actor failure behavior. Repeat the local corpus and site
    measurements after changing the projection or registration.
 4. Reconcile release build provenance, freeze the version and review

@@ -52,6 +52,10 @@ fn staged_module_globals() {
         assert!(!source.contains("broker_replay_input_ptr"));
         assert!(!source.contains("actorTelemetryByIdx"));
         assert!(source.contains("broker_register_host_operations"));
+        assert_eq!(source.contains(host::HYDRATION), mask & 0x800 != 0);
+        assert_eq!(source.contains(host::NETWORK), mask & 0x600 != 0);
+        assert_eq!(source.contains(core::CSR_LISTENERS), mask & 0x800 == 0);
+        assert_eq!(source.contains(core::MOUNT_LISTENERS), mask & 0x800 != 0);
         for (flag, driver, staged, immediate) in [
             (0x600, "direct", caps::STAGED_RESPONSE, caps::MOUNT_RESPONSE),
             (
@@ -92,7 +96,6 @@ fn staged_module_globals() {
         if mask & 0x800 != 0 {
             assert_eq!(source.matches("function serializeAdoptSubtree(").count(), 1);
             assert!(source.contains("planReplay(slot,block,true)"));
-            assert!(source.contains("hostStep.match("));
             assert!(!source.contains("brokerAdmitReplayEffect"));
             assert!(!source.contains("deliverReplayEntryForActor"));
             assert!(!source.contains("callBrokerReplay("));
@@ -234,8 +237,10 @@ pub(super) fn union() {
             "if (confirmReplay) throw new Error('SSR hydration unavailable');"
                 | "mountCsrFresh();"
                 | "function releaseHydrationResources(){}"
-        ) || (csr_disabled.lines().any(|s| s == line)
-            && !ssr_disabled.lines().any(|s| s == line))
+        ) || include_str!("assets/core/csr_listeners.mjs")
+            .lines()
+            .any(|s| s == line)
+            || (csr_disabled.lines().any(|s| s == line) && !ssr_disabled.lines().any(|s| s == line))
         {
             extra += 1;
         } else {
@@ -278,9 +283,9 @@ pub(super) fn attribution(raw: &str, min: &str) {
         ("adapters", core::NO_LAZY),
         ("adapters", core::NO_LAZY_CONFIG),
         ("events", events::CAPTURE),
-        ("events", core::MOUNT_LISTENERS),
+        ("events", core::CSR_LISTENERS),
         ("events", core::MOUNT_JSON_EVENTS),
-        ("broker and grants", core::STAGED_BROKER_HELPERS),
+        ("broker and grants", core::CSR_BROKER_HELPERS),
         ("broker and grants", registration::LOCAL),
         ("broker and grants", registration::STAGED),
         ("broker and grants", core::MOUNT_BROKER_INIT_RELAYS),

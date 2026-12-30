@@ -46,7 +46,7 @@
   function responseStep(ef,event,attempt,bytes){
     if(!hostStep || stats.disposed)throw Error('EFFECT_CANCELLED');
     try{
-      const r=hostStep.response(ef.id,event,attempt,bytes);
+      const r=observeHostResponse(hostStep,ef.id,event,attempt,bytes);
       if(r.tag===STALE)return null;
       guard(r.tag===WORK);
       return r;
