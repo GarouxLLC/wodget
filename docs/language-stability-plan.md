@@ -22,7 +22,8 @@ the cases run and any scope exclusions. Use local synthetic examples.
 | Extend security proofs | Frozen rules for the property, registered scope, authorization and executable correspondence | Unrelated language semantics remain outside the proof |
 
 **Next on main** — use the [workflows and L4 conformance cases](language-conformance.md)
-to reconcile the guide in L5. Continue CSS review, portable browser work
+and [call catalog](../src/language/calls.rs) to evaluate F1, F2 and P1.
+Continue CSS review, portable browser work
 and security review on the same integrated source tree. Exercise changes
 against the staged isolated path, immediate rollback and both older backends.
 Keep browser infrastructure work moving during integration. A missing browser
@@ -90,13 +91,16 @@ emitter retains its existing compatibility default for direct callers.
   outcomes, error paths and state after rejection on each applicable target.
   [Operation rules and migration notes](language-conformance.md#l4--operation-rules-and-migration)
   cover the changed outcomes. The release gate requires zero exceptions.
-- [ ] **L5 · Align the guide, compiler and tools.** Replace retired document
-  helpers in the [guide](developers/language.md#L648) with current library and
+- [x] **L5 · Align the guide, compiler and tools.** Replace retired document
+  helpers in the [guide](developers/language.md#reusable-collection-and-document-helpers) with current library and
   adapter examples. Check runnable snippets and intentional failures in CI.
   Cross-check builtin names, callback signatures and target availability across
   parser, module resolution, checker, LSP and MCP. Protect existing user names
   and give targeted diagnostics for unsupported callbacks and ambiguous
   subtraction. Resolve aliases before assigning new syntax or WIR tags.
+  The existing CI test job exercises the [published fragments](../tests/language_guide.rs)
+  and [compiler and editor cases](../tests/language_calls.rs). MCP exposes
+  [the same signatures](editor-integration.md#looking-up-language-calls).
 
 **Definition of done for a feature.** Include parser, checker, formatting and
 round trips, typed lowering, flow analysis, target implementations, diagnostics,

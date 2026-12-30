@@ -774,112 +774,29 @@ impl Linker<'_> {
         Ok(())
     }
 }
-pub(crate) const BUILTINS: &[&str] = &[
-    "document",
-    "document_value",
-    "document_snapshot",
-    "doc_text",
-    "form",
-    "submission",
-    "issue",
-    "form_capture",
-    "form_submit",
-    "form_reset",
-    "form_refresh",
-    "form_touch",
-    "form_accept",
-    "form_errors",
-    "form_issues",
-    "field_issue",
-    "form_issue",
-    "server_issue",
-    "changes",
-    "patch_empty",
-    "patch",
-    "outcome",
-    "checked_add",
-    "compare",
-    "trim",
-    "lower_ascii",
-    "upper_ascii",
-    "substring",
-    "split",
-    "take",
-    "chunk",
-    "sort_by",
-    "sort_desc_by",
-    "distinct_by",
-    "length",
-    "value_or",
-    "has_value",
-    "contains",
-    "reverse",
-    "append",
-    "flatten",
-    "round",
-    "abs",
-    "floor",
-    "ceil",
-    "min",
-    "max",
-    "clamp",
-    "sqrt",
-    "pow",
-    "log",
-    "log10",
-    "exp",
-    "sin",
-    "cos",
-    "tan",
-    "atan2",
-    "pi",
-    "text",
-    "map",
-    "filter",
-    "take_while",
-    "fold",
-    "join",
-    "drop_while",
-    "any",
-    "all",
-    "find",
-    "match",
-    "if",
-    "true",
-    "false",
-    "null",
-    "number",
-    "bool",
-    "list",
-    "option",
-];
-// New ordinary builtins are fallback names, not newly reserved identifiers.
-// Existing user declarations keep precedence in linked and single-file sources.
-pub(crate) const COLLECTION_BUILTINS: &[&str] = &[
-    "map_indexed",
-    "zip_with",
-    "item_at",
-    "drop",
-    "document_outline",
-    "document_range_valid",
-    "range_anchor",
-    "key_anchor",
-    "selection_anchor",
-    "trunc",
-    "exact_number",
-    "approx_number",
-    "try_text",
-    "to_fixed",
-    "epoch_ms",
-    "date_parts",
-    "format_radix",
-    "code_point_at",
-    "from_code_point",
-    "decode_json",
-    "format_number",
-];
+pub(crate) fn reserved_name(name: &str) -> bool {
+    matches!(
+        name,
+        "document"
+            | "document_value"
+            | "document_snapshot"
+            | "doc_text"
+            | "form"
+            | "submission"
+            | "issue"
+            | "patch"
+            | "outcome"
+            | "match"
+            | "if"
+            | "true"
+            | "false"
+            | "null"
+            | "list"
+            | "option"
+    ) || super::calls::lookup(name).is_some_and(|call| call.reserved_module())
+}
 fn valid_name(name: &str, kind: Kind) -> Result<(), Diagnostic> {
-    if BUILTINS.contains(&name)
+    if reserved_name(name)
         || crate::language::builtins::reserved(name)
         || (kind == Kind::Component && !name.starts_with(|c: char| c.is_ascii_uppercase()))
     {

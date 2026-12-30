@@ -5,6 +5,7 @@ pub mod ast;
 pub mod authority;
 pub(crate) mod behaviors;
 pub(crate) mod builtins;
+pub(crate) mod calls;
 pub mod check;
 pub(crate) mod components;
 pub(crate) mod drag;

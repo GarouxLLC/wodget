@@ -1,6 +1,6 @@
 //! Resolve global references while preserving local values, fields, variants,
 //! event names, slots and instance-state bindings. Never rewrite source text.
-use super::{BUILTINS, Bindings, Kind, error};
+use super::{Bindings, Kind, error};
 use crate::{Diagnostic, ast::*};
 
 #[derive(Clone, Copy)]
@@ -24,10 +24,7 @@ fn name(n: &mut String, kind: Kind, env: &Bindings) -> Result<(), Diagnostic> {
         }
         *n = s.identity.clone();
         Ok(())
-    } else if (kind == Kind::Function
-        && (BUILTINS.contains(&n.as_str())
-            || super::COLLECTION_BUILTINS.contains(&n.as_str())
-            || crate::language::formatting::FUNCTIONS.contains(&n.as_str())))
+    } else if (kind == Kind::Function && crate::language::calls::lookup(n).is_some())
         || (kind == Kind::Type
             && (crate::language::builtins::reserved(n)
                 || crate::language::formatting::type_name(n)
@@ -73,8 +70,7 @@ fn parameters(ps: &mut [Parameter], env: &Bindings) -> Result<(), Diagnostic> {
 fn type_scope(parameters: &[TypeParameter], env: &Bindings) -> Result<Bindings, Diagnostic> {
     let mut inner = env.clone();
     for parameter in parameters {
-        if inner.contains_key(&parameter.name) || super::BUILTINS.contains(&parameter.name.as_str())
-        {
+        if inner.contains_key(&parameter.name) || super::reserved_name(&parameter.name) {
             return Err(error(
                 "GENERIC",
                 "type parameter shadows a declaration or reserved name",
@@ -170,8 +166,20 @@ fn expression_kind(kind: &mut ExprKind, env: &Bindings) -> Result<(), Diagnostic
             expression(body, env)?;
         }
         PairTransform {
-            items, other, body, ..
+            name,
+            items,
+            other,
+            body,
+            ..
         } => {
+            if env.contains_key(name.as_str()) {
+                return Err(error(
+                    "TYPE",
+                    format!(
+                        "{name} resolves to a declaration in this module and cannot take an inline callback"
+                    ),
+                ));
+            }
             expression(items, env)?;
             if let Some(other) = other {
                 expression(other, env)?;

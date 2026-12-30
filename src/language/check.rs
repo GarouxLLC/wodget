@@ -919,68 +919,7 @@ fn check_target<'a>(
     let mut has_default_match = false;
     for f in &program.functions {
         (|| -> Result<(), Diagnostic> {
-            if [
-                "changes",
-                "patch_empty",
-                "checked_add",
-                "compare",
-                "trim",
-                "lower_ascii",
-                "upper_ascii",
-                "substring",
-                "split",
-                "take",
-                "chunk",
-                "sort_by",
-                "sort_desc_by",
-                "distinct_by",
-                "length",
-                "value_or",
-                "has_value",
-                "range_anchor",
-                "key_anchor",
-                "selection_anchor",
-                "contains",
-                "reverse",
-                "append",
-                "round",
-                "abs",
-                "floor",
-                "ceil",
-                "min",
-                "max",
-                "clamp",
-                "sqrt",
-                "pow",
-                "log",
-                "log10",
-                "exp",
-                "sin",
-                "cos",
-                "tan",
-                "atan2",
-                "pi",
-                "text",
-                "map",
-                "filter",
-                "take_while",
-                "fold",
-                "join",
-                "drop_while",
-                "any",
-                "all",
-                "find",
-                "match",
-                "if",
-                "true",
-                "false",
-                "null",
-            ]
-            .contains(&f.name.as_str())
-                || crate::forms::language::BUILTINS.contains(&f.name.as_str())
-                || (program.native_profile
-                    && super::formatting::FUNCTIONS.contains(&f.name.as_str()))
-            {
+            if is_reserved_function_name(program, &f.name) {
                 return Err(err("FUNCTION", "reserved function name"));
             }
             unique(f.parameters.iter().map(|p| p.name.as_str()), "parameter")?;
@@ -6159,66 +6098,9 @@ fn collect_check_diagnostics(
 }
 
 fn is_reserved_function_name(program: &Program, name: &str) -> bool {
-    [
-        "changes",
-        "patch_empty",
-        "checked_add",
-        "compare",
-        "trim",
-        "lower_ascii",
-        "upper_ascii",
-        "substring",
-        "split",
-        "take",
-        "chunk",
-        "sort_by",
-        "sort_desc_by",
-        "distinct_by",
-        "length",
-        "value_or",
-        "has_value",
-        "range_anchor",
-        "key_anchor",
-        "selection_anchor",
-        "contains",
-        "reverse",
-        "append",
-        "round",
-        "abs",
-        "floor",
-        "ceil",
-        "min",
-        "max",
-        "clamp",
-        "sqrt",
-        "pow",
-        "log",
-        "log10",
-        "exp",
-        "sin",
-        "cos",
-        "tan",
-        "atan2",
-        "pi",
-        "text",
-        "map",
-        "filter",
-        "take_while",
-        "fold",
-        "join",
-        "drop_while",
-        "any",
-        "all",
-        "find",
-        "match",
-        "if",
-        "true",
-        "false",
-        "null",
-    ]
-    .contains(&name)
-        || crate::forms::language::BUILTINS.contains(&name)
-        || (program.native_profile && super::formatting::FUNCTIONS.contains(&name))
+    matches!(name, "match" | "if" | "true" | "false" | "null")
+        || super::calls::lookup(name)
+            .is_some_and(|call| call.reserved_function(program.native_profile))
 }
 
 fn check_component_recovering(

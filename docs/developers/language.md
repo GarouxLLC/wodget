@@ -336,13 +336,27 @@ result type is the initial value's type, and every step must return an assignabl
 value within that type's limits. Empty input returns the initial value. Give an
 empty-list initial value a type through a parameter, state or typed function
 result. The two distinct callback names cannot shadow lexical values and are
-visible only in the body; this two-binding syntax is specific to fold.
+visible only in the body. `map_indexed` and `zip_with` also bind two names.
 `join(items, separator)` combines plain or named text elements with a plain text
 separator and preserves the element type. Empty input returns `""`.
 Both reject inputs longer than 1,000; fold permits 100,000 body evaluations
 including nested folds under one outermost invocation. Overflow rejects with
 `VALUE_REJECTED`, never truncates. These limits are not a latency guarantee.
 
+
+Write an inline callback such as `map(xs, x => trim(x))`. Passing a function
+name alone fails type checking. This example intentionally fails.
+
+```wodget reject=TYPE
+fn incorrect(xs: list<text>) -> list<text> = map(xs, trim);
+```
+
+Hyphens are legal in names. Write `n - 1` for subtraction. The following
+example tries to read an undeclared name and intentionally fails.
+
+```wodget reject=UNKNOWN_STATE
+fn previous(n: number) -> number = n-1;
+```
 
 Callback bindings are lexical. Filtering, sorting and selecting values retain
 their source/control dependencies. Bounds reject excess work rather than silently
@@ -651,12 +665,36 @@ notes](../language-conformance.md#l4--operation-rules-and-migration).
 `zip_with(left, right, (a, b) => body)` use distinct non-shadowing lexical bindings;
 paired lists must have equal lengths. Neither operation expands the fold meter.
 
-`document_outline(document)` infers its result from a contextual `list<Heading>` and reads an owned immutable document; the
-result record has exactly `node:text`, `level:number`, `text:text`. The versioned
-`document_reader_v2` capability supplies revision-bound selections and controlled
-decorations. Application actors retain capability authority; reusable components
-accept props and emit typed events. Numeric CSS values use declared `@parameter`
-properties and `style:--name={number}`, never arbitrary style text.
+Pass heading records to the [outline library](../../libraries/ui/document-outline.wodget).
+This example uses a project-root entry file. The component emits a node key
+and the actor keeps the selection.
+
+```wodget
+app "Outline" {
+  import { OutlineItem, DocumentOutline } from "./libraries/ui/document-outline.wodget";
+  layout workspace;
+  actor main {
+    state headings: list<OutlineItem> = [{ node: "intro", level: 1, text: "Welcome" }];
+    state selected: option<text> = null;
+    action choose(key: text) { set selected = key; }
+    view {
+      <DocumentOutline items={headings} current={selected} on:chosen={choose(event)}></DocumentOutline>
+    }
+  }
+}
+```
+
+The [editor app](../../examples/document-editor/app.wodget) declares a typed
+view capability. Its [policy](../../examples/document-editor/policy.json)
+binds it to the `document_editor` host adapter. The actor supplies the current
+document and revision and handles the resulting events.
+
+```wodget
+capability editor view(EditorInput) -> EditorEvent;
+```
+
+Numeric CSS values use declared `@parameter` properties and
+`style:--name={number}`.
 
 
 Controlled input and textarea components can use on:valuerejected to receive a typed
@@ -666,13 +704,9 @@ remount the keyed component to clear a rejected native buffer even when the mode
 is already empty. See CommentComposer for this pattern. Invalid text is never
 forwarded in the refusal payload.
 
-`document_range_valid(document, revision, range)` checks a nonempty renderable
-range against an actor-owned document. Range is
-`{revision:text,start:Position,end:Position}` and Position is
-`{node:text,offset:number}`; record names are author chosen. Stale/invalid positions
-and structural-only gaps return false. Use this query before rendering stored
-annotations; handle duplicate keys separately. Reader previews use semantic
-document text, independently of CSS and host-generated display labels.
+Store revision and selection data in your own records. When a new revision
+arrives, clear or reconcile stale selections before displaying annotations.
+The actor controls persistence and validates the event against its current model.
 
 Named-text `split` validates the resulting list, including every scalar's
 refinements. A split Zone identifier cannot silently become two invalid Zones.
@@ -680,8 +714,7 @@ The reusable CommentComposer exposes `reset={generation}`: increment it to
 discard even a rejected buffer whose accepted text was already empty. It reports
 validity recovery; ordinary model changes retain the control.
 
-For an outline without a result-type context, use
-document_outline::<Heading>(document). CSS numeric parameters use initial-value,
+CSS numeric parameters use initial-value,
 for example @parameter --size { unit:px; min:0; max:800; initial-value:100; }.
 Keyframes accept literal color properties, opacity and checked transforms.
 Hover/focus-triggered animations are supported. Geometry and occlusion effects
@@ -689,12 +722,10 @@ of animations, transforms, opacity and transitions are excluded from flow analys
 (limit 11); passed rules do not establish absence of those indirect flows.
 ## Local anchored popovers
 
-In web-uix-1, `anchor` is a view relationship. Declare a reader reference with
-`ref reader: element_ref<reader>;`, attach it to the registered reader-v2 host,
-and use `<aside anchor={range_anchor(reader, selected)} popover={open}
-on:cancel={close()} on:anchorlost={close()}>...</aside>`. The range has the exact
-reader range shape (an option is allowed); `key_anchor(reader, key)` accepts text
-or option<text>. `anchor={button_ref}` attaches to an author element instead.
+In web-uix-1, an `anchor` is a view relationship. Use
+`anchor={button_ref}` to attach a controlled popover to an author element.
+For the editor host, use `anchor={selection_anchor(editor_ref)}` with an
+`element_ref<editor>` owned by the same actor.
 
 Components may accept `prop at: anchor;` and scoped slots may forward it. Anchor
 values cannot enter state, derives, records, collections, actions, pure functions,
@@ -705,8 +736,8 @@ nodes are never language values. Conditional anchor expressions preserve ownersh
 latches that opening cycle until open becomes false then true. Clipping hides and
 resumes silently. Document revision changes, unmounts, hidden/inert owners, modal
 exclusion and removed/reused keys retire a binding. F6 within the owning host
-enters related controls; Shift+F6 returns. Range/key popovers do not steal focus
-when opened. `libraries/ui/anchored-popover.wodget` packages these rules. IR 50/51 and
+enters related controls and Shift+F6 returns. `libraries/ui/anchored-popover.wodget`
+packages these rules. IR 50/51 and
 UIX-02.refs.anchors are required. selection_anchor(editor_ref) follows the editor retained selection; UIX-07.editor.anchors is additionally required.
 
 Editor selection anchors use the retained committed model selection and same-actor

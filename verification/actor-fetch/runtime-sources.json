@@ -614,7 +614,7 @@
     "src/flow_contract/kernel.rs": "6f23e4a71213bb560120fdcf31da38c4df08e82b8cb1aeb3b09e994420341398",
     "src/flow_contract/verified_bridge.rs": "e083537b4e3d339b1c428875d9a7c7b21754c0e48a8f2bb57b553634adbb4d1c",
     "src/language/authority.rs": "838ecfec70387b796e338a12a2a9f84a463963d742dbe3cce501028e1e3050ba",
-    "src/language/check.rs": "3450d4b37ce2a12d5ffe75cf1a22b4aad4eed8036248bc1b23191ad35591949f",
+    "src/language/check.rs": "4e7a0b4ca123c35f4251ac44ed9d5941f7706df07daba94b55607ca49665617f",
     "src/limits.rs": "7debfa11c7ec9e5a107cac663948feaeb4496cc7a6a1494c8f906f5472f61a09",
     "src/main.rs": "ef0d3677a873b93b90392ea65cafb01276e4f96fec6ed10f136043d024a6ea29",
     "src/providers/host.rs": "75ecb4fd816d5f6684083a75a2b9b59f35c68821c041300ddf66fba38ae0a49c",

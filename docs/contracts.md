@@ -2009,6 +2009,15 @@ only; no whole-compiler, whole-browser, or noninterference claim follows):
 
 ## IDE, Language Server (`wodget lsp`), and Agent MCP Server (`wodget mcp`) Boundary
 
+- **Language call metadata (L5, C1).** The [free call catalog](../src/language/calls.rs)
+  supplies callback shape, binding rules, signatures and profile availability
+  to the frontend, IDE and read-only MCP resource `wodget://docs/builtins`.
+  Schema 1 reports source arity including the callback as one argument.
+  A supported profile still requires a well-typed program, approved bindings
+  and the corresponding host features. Anchor calls require a registered target.
+  Declarations and import aliases precede fallback names. An inline callback
+  cannot bypass that binding. Typed overload resolution remains authoritative.
+  No new syntax, wire tag, runtime import or policy grant follows from the catalog.
 - **Shared pure-Rust incremental analysis core (`src/ide/`, `crates/wodget-ide/`):**
   - `wodget::ide` (re-exported by standalone IO-free crate `crates/wodget-ide/`)
     operates exclusively on in-memory `WorkspaceSnapshot` values with SHA-256

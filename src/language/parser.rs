@@ -551,6 +551,33 @@ impl Parser {
         }
         result
     }
+    // Only commit to callback syntax after seeing the arrow. In particular,
+    // map_indexed(a, (b)) can be an ordinary user function call.
+    fn callback_head(&self) -> Option<(usize, bool)> {
+        let kind = |i: usize| self.tokens.get(i).map(|token| &token.kind);
+        let mut i = self.at;
+        let parens = matches!(kind(i), Some(Kind::Symbol('(')));
+        i += usize::from(parens);
+        let mut bindings = 0;
+        while matches!(kind(i), Some(Kind::Ident(_))) {
+            bindings += 1;
+            i += 1;
+            if !parens || !matches!(kind(i), Some(Kind::Symbol(','))) {
+                break;
+            }
+            i += 1;
+        }
+        if parens {
+            if !matches!(kind(i), Some(Kind::Symbol(')'))) {
+                return None;
+            }
+            i += 1;
+        }
+        (matches!(kind(i), Some(Kind::Symbol('=')))
+            && matches!(kind(i + 1), Some(Kind::Symbol('>'))))
+        .then_some((bindings, parens))
+    }
+
     fn symbol(&mut self, c: char) -> Result<(), Diagnostic> {
         if c == '>' && self.peek() == &Kind::Operator(">=".into()) {
             self.angle_splits
@@ -3139,21 +3166,34 @@ impl Parser {
                         },
                     }
                 } else if self.eat('(') {
+                    use super::calls::Callback;
+                    let call = super::calls::lookup(&name);
                     let mut args = vec![];
                     if !self.eat(')') {
                         loop {
-                            if ((name == "map_indexed" && args.len() == 1)
-                                || (name == "zip_with" && args.len() == 2))
-                                && self.tokens.get(self.at..self.at + 7).is_some_and(|tokens| {
-                                    matches!(tokens[0].kind, Kind::Symbol('('))
-                                        && matches!(tokens[1].kind, Kind::Ident(_))
-                                        && matches!(tokens[2].kind, Kind::Symbol(','))
-                                        && matches!(tokens[3].kind, Kind::Ident(_))
-                                        && matches!(tokens[4].kind, Kind::Symbol(')'))
-                                        && matches!(tokens[5].kind, Kind::Symbol('='))
-                                        && matches!(tokens[6].kind, Kind::Symbol('>'))
-                                })
+                            let callback = if let Some((bindings, parenthesized)) =
+                                self.callback_head()
                             {
+                                let Some(spec) =
+                                    call.filter(|spec| spec.callback != Callback::Ordinary)
+                                else {
+                                    return Err(self.error(&format!("{name} does not support inline callbacks. Use a collection operation such as map(items, item => value)")));
+                                };
+                                let valid_shape = match spec.callback {
+                                    Callback::Single => bindings == 1 && !parenthesized,
+                                    Callback::Pair | Callback::Fold => {
+                                        bindings == 2 && parenthesized
+                                    }
+                                    Callback::Ordinary => false,
+                                };
+                                if !valid_shape || args.len() + 1 != spec.arity {
+                                    return Err(self.error(&format!("expected {}", spec.signature)));
+                                }
+                                Some(spec.callback)
+                            } else {
+                                None
+                            };
+                            if callback == Some(Callback::Pair) {
                                 self.symbol('(')?;
                                 let first = self.ident()?;
                                 self.symbol(',')?;
@@ -3183,7 +3223,8 @@ impl Parser {
                                     span: span.through(self.end()),
                                 });
                             }
-                            if name == "fold" && args.len() == 2 && self.eat('(') {
+                            if callback == Some(Callback::Fold) {
+                                self.symbol('(')?;
                                 let accumulator = self.ident()?;
                                 self.symbol(',')?;
                                 let binding = self.ident()?;
@@ -3205,30 +3246,7 @@ impl Parser {
                                     span: span.through(self.end()),
                                 });
                             }
-                            if args.len() == 1
-                                && [
-                                    "map",
-                                    "filter",
-                                    "take_while",
-                                    "drop_while",
-                                    "any",
-                                    "all",
-                                    "find",
-                                    "sort_by",
-                                    "sort_desc_by",
-                                    "distinct_by",
-                                ]
-                                .contains(&name.as_str())
-                                && matches!(self.peek(), Kind::Ident(_))
-                                && self
-                                    .tokens
-                                    .get(self.at + 1)
-                                    .is_some_and(|t| t.kind == Kind::Symbol('='))
-                                && self
-                                    .tokens
-                                    .get(self.at + 2)
-                                    .is_some_and(|t| t.kind == Kind::Symbol('>'))
-                            {
+                            if callback == Some(Callback::Single) {
                                 let binding = self.ident()?;
                                 self.symbol('=')?;
                                 self.symbol('>')?;
