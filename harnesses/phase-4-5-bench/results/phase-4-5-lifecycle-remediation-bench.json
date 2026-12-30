@@ -1,10 +1,10 @@
 {
   "chromium": "159.0.8154.113",
-  "before_exe": "C:\\Users\\MichaelKreisel\\.gemini\\antigravity\\brain\\0b49e646-c5c4-4125-9ecd-5629ea538f59\\scratch\\wodget-prefix-dd06127.exe",
+  "before_exe": "wodget-prefix-dd06127.exe",
   "after_exe": ".\\target\\release\\wodget.exe",
   "positive_control": {
     "workload": "sweep_sparse_64a",
-    "before_binary": "C:\\Users\\MichaelKreisel\\.gemini\\antigravity\\brain\\0b49e646-c5c4-4125-9ecd-5629ea538f59\\scratch\\wodget-prefix-dd06127.exe",
+    "before_binary": "wodget-prefix-dd06127.exe",
     "after_mount1_unmount_gc_live_instances": 65,
     "after_mount1_unmount_gc_live_memories": 65,
     "mount2_failed": true,

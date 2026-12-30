@@ -6,8 +6,8 @@
     "requested_rev": "d014ef1",
     "git_rev": "d014ef194c7a040f97e7109b68e02ffe38240630",
     "clean_worktree": true,
-    "worktree": "C:\\tmp\\p45 space test\\wodget repo\\rel-repro-out\\worktree-d014ef1",
-    "out_dir": "C:\\tmp\\p45 space test\\wodget repo\\rel-repro-out\\baseline-d014ef1",
+    "worktree": "rel-repro-out/worktree-d014ef1",
+    "out_dir": "rel-repro-out/baseline-d014ef1",
     "artifacts": [
       {
         "file": "wodget.exe",
@@ -125,8 +125,8 @@
     "requested_rev": null,
     "git_rev": "f228e86e60f7652510b7ea9042fa68dda2182652",
     "clean_worktree": true,
-    "worktree": "C:\\tmp\\p45 space test\\wodget repo",
-    "out_dir": "C:\\tmp\\p45 space test\\wodget repo\\rel-repro-out\\candidate",
+    "worktree": ".",
+    "out_dir": "rel-repro-out/candidate",
     "artifacts": [
       {
         "file": "wodget.exe",
