@@ -2,7 +2,10 @@
 //! disk discovery, and unsaved LSP document overlay management.
 
 use crate::{
-    ide::{IdeEngine, IdeError, MAX_WORKSPACE_FILES, WorkspaceSnapshot, normalize_workspace_path},
+    ide::{
+        IdeEngine, IdeError, MAX_OVERLAY_BYTES, MAX_WORKSPACE_FILES, WorkspaceSnapshot,
+        normalize_workspace_path,
+    },
     language::source::{SourceFile, Utf16Position, is_source_path},
 };
 use serde::Deserialize;
@@ -68,6 +71,7 @@ pub struct LspWorkspace {
     engine: IdeEngine,
     open_documents: BTreeSet<String>,
     desynced_documents: BTreeSet<String>,
+    disk_limit_errors: BTreeMap<String, WorkspaceError>,
     published_diagnostic_files: BTreeSet<String>,
 }
 
@@ -103,13 +107,14 @@ impl LspWorkspace {
         }
 
         let root_posix = path_to_normalized_posix(&canonical)?;
-        let snapshot = load_workspace_snapshot(&canonical)?;
+        let (snapshot, disk_limit_errors) = load_workspace_snapshot(&canonical)?;
         Ok(Self {
             root: canonical,
             root_posix,
             engine: IdeEngine::new(snapshot),
             open_documents: BTreeSet::new(),
             desynced_documents: BTreeSet::new(),
+            disk_limit_errors,
             published_diagnostic_files: BTreeSet::new(),
         })
     }
@@ -146,14 +151,25 @@ impl LspWorkspace {
     }
 
     /// Returns `true` if `rel_path` is currently desynchronized after a rejected
-    /// `didOpen` or `didChange` and requires a full-text sync, save, reopen, or close.
+    /// `didOpen`, `didChange`, or `didSave` and requires a full-text sync, save, reopen, or close.
     pub fn is_desynced(&self, rel_path: &str) -> bool {
-        self.desynced_documents.contains(rel_path)
+        if self.desynced_documents.contains(rel_path) {
+            return true;
+        }
+        normalize_workspace_path(rel_path)
+            .ok()
+            .is_some_and(|norm| self.desynced_documents.contains(&norm))
     }
 
     /// Set of relative file paths currently marked desynchronized.
     pub fn desynced_documents(&self) -> &BTreeSet<String> {
         &self.desynced_documents
+    }
+
+    /// Active on-disk file-size limit errors (e.g. oversized `policy.json`,
+    /// `flow.contract.json`, or `.wodget`/`.ifc` files) surfaced as LSP diagnostics.
+    pub fn disk_limit_errors(&self) -> &BTreeMap<String, WorkspaceError> {
+        &self.disk_limit_errors
     }
 
     /// Validates and maps an incoming `file://` URI to a normalized workspace-relative
@@ -208,10 +224,15 @@ impl LspWorkspace {
     }
 
     /// Handles `textDocument/didOpen`, transactionally installing the editor buffer as a
-    /// single-counted overlay. If rejected (e.g. overlay budget exceeded), leaves the snapshot
-    /// unchanged and marks the document desynchronized.
+    /// single-counted overlay. If rejected (e.g. per-file size limit or overlay budget exceeded),
+    /// leaves the snapshot unchanged and marks the document desynchronized.
     pub fn did_open(&mut self, uri: &str, text: String) -> Result<String, WorkspaceError> {
         let rel = self.uri_to_relative_path(uri)?;
+        let limit = self.max_file_bytes_for(&rel);
+        if let Err(err) = check_file_byte_limit(&rel, text.len(), limit) {
+            self.desynced_documents.insert(rel);
+            return Err(err);
+        }
         let (is_policy, is_flow_contract) = self.classify_json_roles(&rel);
         match self.engine.snapshot_mut().set_document_overlay(
             &rel,
@@ -222,6 +243,7 @@ impl LspWorkspace {
             Ok(normalized) => {
                 self.open_documents.insert(normalized.clone());
                 self.desynced_documents.remove(&normalized);
+                self.disk_limit_errors.remove(&normalized);
                 Ok(normalized)
             }
             Err(err) => {
@@ -233,10 +255,10 @@ impl LspWorkspace {
 
     /// Handles `textDocument/didChange`, supporting both full and incremental UTF-16 ranged edits.
     ///
-    /// All-or-nothing: if range validation or single-counted overlay budgeting fails, leaves the
-    /// snapshot completely unchanged and marks the document desynchronized. While desynchronized,
-    /// incremental ranged edits against the stale base are refused until a full-text `didChange`,
-    /// `didOpen`, `didSave`, or `didClose` succeeds.
+    /// All-or-nothing: if range validation, per-file byte limit, or single-counted overlay
+    /// budgeting fails, leaves the snapshot completely unchanged and marks the document
+    /// desynchronized. While desynchronized, incremental ranged edits against the stale base are
+    /// refused until a full-text `didChange`, `didOpen`, `didSave`, or `didClose` succeeds.
     pub fn did_change(
         &mut self,
         uri: &str,
@@ -269,6 +291,12 @@ impl LspWorkspace {
             }
         };
 
+        let limit = self.max_file_bytes_for(&rel);
+        if let Err(err) = check_file_byte_limit(&rel, updated.len(), limit) {
+            self.desynced_documents.insert(rel);
+            return Err(err);
+        }
+
         let (is_policy, is_flow_contract) = self.classify_json_roles(&rel);
         match self.engine.snapshot_mut().set_document_overlay(
             &rel,
@@ -279,6 +307,7 @@ impl LspWorkspace {
             Ok(normalized) => {
                 self.open_documents.insert(normalized.clone());
                 self.desynced_documents.remove(&normalized);
+                self.disk_limit_errors.remove(&normalized);
                 Ok(normalized)
             }
             Err(err) => {
@@ -292,10 +321,40 @@ impl LspWorkspace {
     /// or confined disk read and keeping any open document overlay synchronized and single-counted.
     pub fn did_save(&mut self, uri: &str, text: Option<String>) -> Result<String, WorkspaceError> {
         let rel = self.uri_to_relative_path(uri)?;
+        let limit = self.max_file_bytes_for(&rel);
+        let (is_policy, is_flow_contract) = self.classify_json_roles(&rel);
+        let keep_overlay =
+            self.open_documents.contains(&rel) || self.desynced_documents.contains(&rel);
+
         let saved_text = match text {
-            Some(content) => Some(content),
-            None => match read_confined_file_if_exists(&self.root, &rel) {
+            Some(content) => {
+                if let Err(err) = check_file_byte_limit(&rel, content.len(), limit) {
+                    if keep_overlay {
+                        self.desynced_documents.insert(rel);
+                    }
+                    return Err(err);
+                }
+                Some(content)
+            }
+            None => match read_confined_file_if_exists(&self.root, &rel, limit) {
                 Ok(content) => content,
+                Err(err) if err.code == "FILE_TOO_LARGE" => {
+                    if is_policy || is_flow_contract {
+                        // Do not retain a discarded overlay or falsely keep stale valid config
+                        // when the persisted policy/flow-contract on disk exceeds the JSON limit.
+                        let _ = self.engine.snapshot_mut().clear_document_overlay(
+                            &rel,
+                            None,
+                            is_policy,
+                            is_flow_contract,
+                        );
+                    }
+                    if self.open_documents.contains(&rel) {
+                        self.desynced_documents.insert(rel.clone());
+                    }
+                    self.disk_limit_errors.insert(rel, err.clone());
+                    return Err(err);
+                }
                 Err(err) => {
                     if self.open_documents.contains(&rel) {
                         self.desynced_documents.insert(rel);
@@ -305,12 +364,18 @@ impl LspWorkspace {
             },
         };
         let Some(content) = saved_text else {
+            self.disk_limit_errors.remove(&rel);
+            if !self.open_documents.contains(&rel) {
+                let _ = self.engine.snapshot_mut().clear_document_overlay(
+                    &rel,
+                    None,
+                    is_policy,
+                    is_flow_contract,
+                );
+                self.desynced_documents.remove(&rel);
+            }
             return Ok(rel);
         };
-
-        let (is_policy, is_flow_contract) = self.classify_json_roles(&rel);
-        let keep_overlay =
-            self.open_documents.contains(&rel) || self.desynced_documents.contains(&rel);
 
         let mut preview = self.engine.snapshot().clone();
         if let Err(err) = apply_persisted_file_on_snapshot(
@@ -338,23 +403,59 @@ impl LspWorkspace {
             self.open_documents.insert(rel.clone());
         }
         self.desynced_documents.remove(&rel);
+        self.disk_limit_errors.remove(&rel);
         Ok(rel)
     }
 
     /// Handles `textDocument/didClose`, transactionally clearing the unsaved overlay and
     /// reconciling persisted workspace state (including policy and flow-contract JSON) against
-    /// confined disk contents so unsaved or externally deleted JSON never lingers in the snapshot.
+    /// confined disk contents so unsaved, externally deleted, or oversized files never leave
+    /// stale overlays lingering in the snapshot.
     pub fn did_close(&mut self, uri: &str) -> Result<String, WorkspaceError> {
         let rel = self.uri_to_relative_path(uri)?;
-        let disk_content = read_confined_file_if_exists(&self.root, &rel)?;
+        let limit = self.max_file_bytes_for(&rel);
         let (is_policy, is_flow_contract) = self.classify_json_roles(&rel);
-        self.engine
-            .snapshot_mut()
-            .clear_document_overlay(&rel, disk_content, is_policy, is_flow_contract)
-            .map_err(ide_error_to_workspace_error)?;
-        self.open_documents.remove(&rel);
-        self.desynced_documents.remove(&rel);
-        Ok(rel)
+        match read_confined_file_if_exists(&self.root, &rel, limit) {
+            Ok(disk_content) => {
+                self.engine
+                    .snapshot_mut()
+                    .clear_document_overlay(&rel, disk_content, is_policy, is_flow_contract)
+                    .map_err(ide_error_to_workspace_error)?;
+                self.open_documents.remove(&rel);
+                self.desynced_documents.remove(&rel);
+                self.disk_limit_errors.remove(&rel);
+                Ok(rel)
+            }
+            Err(err) if err.code == "FILE_TOO_LARGE" => {
+                if is_policy || is_flow_contract {
+                    let _ = self.engine.snapshot_mut().clear_document_overlay(
+                        &rel,
+                        None,
+                        is_policy,
+                        is_flow_contract,
+                    );
+                } else {
+                    let _ = self.engine.snapshot_mut().clear_overlay(&rel);
+                }
+                self.open_documents.remove(&rel);
+                self.desynced_documents.remove(&rel);
+                self.disk_limit_errors.insert(rel, err.clone());
+                Err(err)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn max_file_bytes_for(&self, rel_path: &str) -> usize {
+        let (is_policy, is_flow_contract) = self.classify_json_roles(rel_path);
+        if is_policy || is_flow_contract {
+            MAX_OVERLAY_BYTES
+        } else {
+            self.engine
+                .snapshot()
+                .limits()
+                .run(|| max_file_bytes_for_path(rel_path))
+        }
     }
 
     fn classify_json_roles(&self, rel: &str) -> (bool, bool) {
@@ -365,6 +466,45 @@ impl LspWorkspace {
             || (snapshot.flow_contract_path().is_none() && is_flow_contract_filename(rel));
         (is_policy, is_flow_contract)
     }
+}
+
+/// Returns the per-file maximum UTF-8 byte size for a workspace-relative path.
+///
+/// - `.wodget` and `.ifc` source files use `crate::limits::source_file_bytes()`
+///   (default 512 KiB).
+/// - Policy and flow-contract JSON files (including recognized alternate filenames)
+///   use `MAX_OVERLAY_BYTES` (4 MiB).
+pub fn max_file_bytes_for_path(rel_path: &str) -> usize {
+    if is_source_path(rel_path) {
+        crate::limits::source_file_bytes()
+    } else if rel_path.ends_with(".json") {
+        MAX_OVERLAY_BYTES
+    } else {
+        crate::limits::source_file_bytes()
+    }
+}
+
+fn check_file_byte_limit(
+    rel: &str,
+    actual_bytes: usize,
+    limit_bytes: usize,
+) -> Result<(), WorkspaceError> {
+    if actual_bytes > limit_bytes {
+        let kind = if is_source_path(rel) {
+            "source"
+        } else if rel.ends_with(".json") {
+            "JSON"
+        } else {
+            "file"
+        };
+        return Err(WorkspaceError::new(
+            "FILE_TOO_LARGE",
+            format!(
+                "{kind} file `{rel}` ({actual_bytes} bytes) exceeds maximum byte limit ({limit_bytes} bytes)"
+            ),
+        ));
+    }
+    Ok(())
 }
 
 fn ide_error_to_workspace_error(err: IdeError) -> WorkspaceError {
@@ -482,85 +622,133 @@ pub fn apply_content_changes(
 }
 
 /// Loads `.wodget`/`.ifc` sources plus discovered policy and flow-contract JSON files
-/// from `root`, rejecting symlinks/reparse points and respecting workspace limits.
-fn load_workspace_snapshot(root: &Path) -> Result<WorkspaceSnapshot, WorkspaceError> {
+/// from `root`, rejecting symlinks/reparse points, applying path-specific byte limits
+/// (`source_file_bytes()` for sources, `MAX_OVERLAY_BYTES` for JSON), and explicitly recording
+/// any oversized source or configuration files so they are never silently ignored.
+fn load_workspace_snapshot(
+    root: &Path,
+) -> Result<(WorkspaceSnapshot, BTreeMap<String, WorkspaceError>), WorkspaceError> {
     let mut discovered_sources: BTreeMap<String, String> = BTreeMap::new();
     let mut discovered_json: BTreeMap<String, String> = BTreeMap::new();
-    let max_file_bytes = crate::limits::source_file_bytes();
+    let mut oversized_sources: BTreeMap<String, WorkspaceError> = BTreeMap::new();
+    let mut oversized_json: BTreeMap<String, WorkspaceError> = BTreeMap::new();
 
     scan_directory(
         root,
         root,
         "",
-        max_file_bytes,
         &mut discovered_sources,
         &mut discovered_json,
+        &mut oversized_sources,
+        &mut oversized_json,
     )?;
 
     let mut snapshot = WorkspaceSnapshot::new();
+    snapshot.set_limits(crate::limits::CompilerLimits::current());
+    let mut disk_limit_errors = oversized_sources;
+
     for (rel, content) in discovered_sources {
         snapshot
             .set_file(&rel, content)
             .map_err(|err| WorkspaceError::new("WORKSPACE_LOAD", err.message))?;
     }
 
-    // Select primary policy JSON (`policy.json` preferred, then `*.policy.json`, then schema match).
-    let policy_candidate = discovered_json
-        .contains_key("policy.json")
-        .then(|| "policy.json".to_owned())
-        .or_else(|| {
-            discovered_json
-                .keys()
-                .find(|p| is_policy_filename(p))
-                .cloned()
-        })
-        .or_else(|| {
-            discovered_json
-                .iter()
-                .find(|(_, content)| looks_like_policy_json(content))
-                .map(|(p, _)| p.clone())
-        });
-    if let Some(policy_path) = policy_candidate
-        && let Some(content) = discovered_json.get(&policy_path)
+    // Select primary policy JSON (`policy.json` preferred, then `*.policy.json` / `*-policy.json`,
+    // then schema match). If the selected primary policy file exceeds the JSON byte limit,
+    // record it explicitly instead of silently falling back or treating it as absent.
+    let policy_candidate = if oversized_json.contains_key("policy.json")
+        || discovered_json.contains_key("policy.json")
     {
-        let _ = snapshot.set_policy(Some(&policy_path), content.clone());
+        Some("policy.json".to_owned())
+    } else {
+        discovered_json
+            .keys()
+            .chain(oversized_json.keys())
+            .filter(|p| is_policy_filename(p))
+            .min()
+            .cloned()
+            .or_else(|| {
+                discovered_json
+                    .iter()
+                    .find(|(_, content)| looks_like_policy_json(content))
+                    .map(|(p, _)| p.clone())
+            })
+            .or_else(|| {
+                oversized_json
+                    .keys()
+                    .find(|p| p.ends_with("policy.json"))
+                    .cloned()
+            })
+    };
+    if let Some(policy_path) = &policy_candidate {
+        if let Some(err) = oversized_json.get(policy_path) {
+            disk_limit_errors.insert(policy_path.clone(), err.clone());
+        } else if let Some(content) = discovered_json.get(policy_path) {
+            let _ = snapshot.set_policy(Some(policy_path), content.clone());
+        }
     }
 
-    // Select primary flow-contract JSON (`flow.contract.json` preferred).
-    let contract_candidate = discovered_json
-        .contains_key("flow.contract.json")
-        .then(|| "flow.contract.json".to_owned())
-        .or_else(|| {
-            discovered_json
-                .keys()
-                .find(|p| is_flow_contract_filename(p))
-                .cloned()
-        })
-        .or_else(|| {
-            discovered_json
-                .iter()
-                .find(|(p, content)| {
-                    snapshot.policy_path() != Some(p.as_str())
-                        && looks_like_flow_contract_json(content)
-                })
-                .map(|(p, _)| p.clone())
-        });
-    if let Some(contract_path) = contract_candidate
-        && let Some(content) = discovered_json.get(&contract_path)
+    // Select primary flow-contract JSON (`flow.contract.json` preferred, then `flow-contract.json`
+    // / `*.contract.json` / `*-contract.json`, then schema match). Surface oversized contracts
+    // explicitly rather than treating them as absent.
+    let contract_candidate = if oversized_json.contains_key("flow.contract.json")
+        || discovered_json.contains_key("flow.contract.json")
     {
-        let _ = snapshot.set_flow_contract(Some(&contract_path), content.clone());
+        Some("flow.contract.json".to_owned())
+    } else {
+        discovered_json
+            .keys()
+            .chain(oversized_json.keys())
+            .filter(|p| {
+                policy_candidate.as_deref() != Some(p.as_str()) && is_flow_contract_filename(p)
+            })
+            .min()
+            .cloned()
+            .or_else(|| {
+                discovered_json
+                    .iter()
+                    .find(|(p, content)| {
+                        policy_candidate.as_deref() != Some(p.as_str())
+                            && looks_like_flow_contract_json(content)
+                    })
+                    .map(|(p, _)| p.clone())
+            })
+            .or_else(|| {
+                oversized_json
+                    .keys()
+                    .find(|p| {
+                        policy_candidate.as_deref() != Some(p.as_str())
+                            && p.ends_with("contract.json")
+                    })
+                    .cloned()
+            })
+    };
+    if let Some(contract_path) = &contract_candidate {
+        if let Some(err) = oversized_json.get(contract_path) {
+            disk_limit_errors.insert(contract_path.clone(), err.clone());
+        } else if let Some(content) = discovered_json.get(contract_path) {
+            let _ = snapshot.set_flow_contract(Some(contract_path), content.clone());
+        }
     }
 
-    Ok(snapshot)
+    // Surface any other oversized recognized policy/contract JSON files explicitly too.
+    for (rel, err) in oversized_json {
+        if is_policy_filename(&rel) || is_flow_contract_filename(&rel) {
+            disk_limit_errors.entry(rel).or_insert(err);
+        }
+    }
+
+    Ok((snapshot, disk_limit_errors))
 }
 
 fn scan_directory(
     root: &Path,
     dir: &Path,
     rel_prefix: &str,
-    max_file_bytes: usize,
     sources: &mut BTreeMap<String, String>,
     jsons: &mut BTreeMap<String, String>,
+    oversized_sources: &mut BTreeMap<String, WorkspaceError>,
+    oversized_json: &mut BTreeMap<String, WorkspaceError>,
 ) -> Result<(), WorkspaceError> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
@@ -578,7 +766,12 @@ fn scan_directory(
     children.sort_by(|a, b| a.0.cmp(&b.0));
 
     for (name, path) in children {
-        if sources.len().saturating_add(jsons.len()) >= MAX_WORKSPACE_FILES {
+        let seen = sources
+            .len()
+            .saturating_add(jsons.len())
+            .saturating_add(oversized_sources.len())
+            .saturating_add(oversized_json.len());
+        if seen >= MAX_WORKSPACE_FILES {
             break;
         }
         let Ok(meta) = fs::symlink_metadata(&path) else {
@@ -597,15 +790,19 @@ fn scan_directory(
             if SKIPPED_DIRS.contains(&name.as_str()) || name.starts_with('.') {
                 continue;
             }
-            scan_directory(root, &path, &rel, max_file_bytes, sources, jsons)?;
+            scan_directory(
+                root,
+                &path,
+                &rel,
+                sources,
+                jsons,
+                oversized_sources,
+                oversized_json,
+            )?;
         } else if meta.is_file() {
             let want_source = is_source_path(&rel);
-            let want_json = rel.ends_with(".json")
-                && (is_policy_filename(&rel)
-                    || is_flow_contract_filename(&rel)
-                    || rel.ends_with("policy.json")
-                    || rel.ends_with("contract.json"));
-            if (!want_source && !want_json) || meta.len() > max_file_bytes as u64 {
+            let want_json = is_candidate_json_filename(&rel);
+            if !want_source && !want_json {
                 continue;
             }
             if normalize_workspace_path(&rel).is_err() {
@@ -614,9 +811,34 @@ fn scan_directory(
             if verify_confined_relative_path(root, &rel).is_err() {
                 continue;
             }
+            let limit = max_file_bytes_for_path(&rel);
+            let file_len = meta.len();
+            if file_len > limit as u64 {
+                let err = WorkspaceError::new(
+                    "FILE_TOO_LARGE",
+                    format!(
+                        "{} file `{rel}` ({file_len} bytes) exceeds maximum byte limit ({limit} bytes)",
+                        if want_source { "source" } else { "JSON" }
+                    ),
+                );
+                if want_source {
+                    oversized_sources.insert(rel, err);
+                } else {
+                    oversized_json.insert(rel, err);
+                }
+                continue;
+            }
             let Ok(content) = fs::read_to_string(&path) else {
                 continue;
             };
+            if let Err(err) = check_file_byte_limit(&rel, content.len(), limit) {
+                if want_source {
+                    oversized_sources.insert(rel, err);
+                } else {
+                    oversized_json.insert(rel, err);
+                }
+                continue;
+            }
             if want_source {
                 sources.insert(rel, content);
             } else {
@@ -627,7 +849,11 @@ fn scan_directory(
     Ok(())
 }
 
-fn read_confined_file_if_exists(root: &Path, rel: &str) -> Result<Option<String>, WorkspaceError> {
+fn read_confined_file_if_exists(
+    root: &Path,
+    rel: &str,
+    max_bytes: usize,
+) -> Result<Option<String>, WorkspaceError> {
     verify_confined_relative_path(root, rel)?;
     let full = join_relative(root, rel);
     if !full.exists() {
@@ -641,14 +867,25 @@ fn read_confined_file_if_exists(root: &Path, rel: &str) -> Result<Option<String>
             format!("path `{rel}` is a symlink or non-regular file"),
         ));
     }
-    if meta.len() > crate::limits::source_file_bytes() as u64 {
+    let file_len = meta.len();
+    if file_len > max_bytes as u64 {
+        let kind = if is_source_path(rel) {
+            "source"
+        } else if rel.ends_with(".json") {
+            "JSON"
+        } else {
+            "file"
+        };
         return Err(WorkspaceError::new(
             "FILE_TOO_LARGE",
-            format!("file `{rel}` exceeds maximum source byte budget"),
+            format!(
+                "{kind} file `{rel}` ({file_len} bytes) exceeds maximum byte limit ({max_bytes} bytes)"
+            ),
         ));
     }
     let text = fs::read_to_string(&full)
         .map_err(|err| WorkspaceError::new("IO_ERROR", err.to_string()))?;
+    check_file_byte_limit(rel, text.len(), max_bytes)?;
     Ok(Some(text))
 }
 
@@ -736,12 +973,23 @@ fn join_relative(root: &Path, rel: &str) -> PathBuf {
 
 fn is_policy_filename(rel: &str) -> bool {
     let base = rel.rsplit('/').next().unwrap_or(rel);
-    base == "policy.json" || base.ends_with(".policy.json")
+    base == "policy.json" || base.ends_with(".policy.json") || base.ends_with("-policy.json")
 }
 
 fn is_flow_contract_filename(rel: &str) -> bool {
     let base = rel.rsplit('/').next().unwrap_or(rel);
-    base == "flow.contract.json" || base == "flow-contract.json" || base.ends_with(".contract.json")
+    base == "flow.contract.json"
+        || base == "flow-contract.json"
+        || base.ends_with(".contract.json")
+        || base.ends_with("-contract.json")
+}
+
+fn is_candidate_json_filename(rel: &str) -> bool {
+    rel.ends_with(".json")
+        && (is_policy_filename(rel)
+            || is_flow_contract_filename(rel)
+            || rel.ends_with("policy.json")
+            || rel.ends_with("contract.json"))
 }
 
 fn looks_like_policy_json(content: &str) -> bool {
@@ -1041,5 +1289,44 @@ mod tests {
         )
         .unwrap();
         assert_eq!(replaced, "app \"New\" {}\n");
+    }
+
+    #[test]
+    fn path_specific_limits_and_alternate_config_filenames_are_consistent() {
+        let src_limit = crate::limits::source_file_bytes();
+        assert_eq!(max_file_bytes_for_path("app.wodget"), src_limit);
+        assert_eq!(max_file_bytes_for_path("ui/mod.ifc"), src_limit);
+        assert_eq!(max_file_bytes_for_path("policy.json"), MAX_OVERLAY_BYTES);
+        assert_eq!(
+            max_file_bytes_for_path("app-policy.json"),
+            MAX_OVERLAY_BYTES
+        );
+        assert_eq!(
+            max_file_bytes_for_path("cfg/app.policy.json"),
+            MAX_OVERLAY_BYTES
+        );
+        assert_eq!(
+            max_file_bytes_for_path("flow.contract.json"),
+            MAX_OVERLAY_BYTES
+        );
+        assert_eq!(
+            max_file_bytes_for_path("app.contract.json"),
+            MAX_OVERLAY_BYTES
+        );
+        assert_eq!(
+            max_file_bytes_for_path("app-contract.json"),
+            MAX_OVERLAY_BYTES
+        );
+
+        assert!(is_policy_filename("policy.json"));
+        assert!(is_policy_filename("app-policy.json"));
+        assert!(is_policy_filename("dir/app.policy.json"));
+        assert!(!is_policy_filename("flow.contract.json"));
+
+        assert!(is_flow_contract_filename("flow.contract.json"));
+        assert!(is_flow_contract_filename("flow-contract.json"));
+        assert!(is_flow_contract_filename("app.contract.json"));
+        assert!(is_flow_contract_filename("dir/app-contract.json"));
+        assert!(!is_flow_contract_filename("policy.json"));
     }
 }

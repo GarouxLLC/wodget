@@ -20,13 +20,14 @@ use wodget::{
         modules,
         source::{SourceFile, Utf16Position},
     },
+    limits::{CompilerLimits, source_file_bytes},
     lsp::{
         LspConfig, LspServer, parse_cli_args,
         rpc::{
             FrameError, INVALID_PARAMS, INVALID_REQUEST, MAX_FRAME_BYTES, METHOD_NOT_FOUND,
-            PARSE_ERROR, SERVER_NOT_INITIALIZED, read_frame,
+            PARSE_ERROR, REQUEST_FAILED, SERVER_NOT_INITIALIZED, read_frame,
         },
-        workspace::posix_path_to_file_uri,
+        workspace::{LspWorkspace, posix_path_to_file_uri},
     },
 };
 
@@ -3175,5 +3176,1874 @@ fn item7_same_title_code_actions_at_distinct_ranges_both_survive() {
     assert!(
         after_second.contains("resource r2: Res = fetch_items(Req { q: \"b\" });"),
         "second typo must be fixed: {after_second}"
+    );
+}
+
+fn pad_source_to_exact_bytes(base: &str, target_bytes: usize) -> String {
+    assert!(
+        target_bytes >= base.len() + 4,
+        "target_bytes ({target_bytes}) must exceed base.len() + 4 ({})",
+        base.len() + 4
+    );
+    let mut out = String::with_capacity(target_bytes);
+    out.push_str(base);
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str("// ");
+    let remaining = target_bytes - out.len() - 1;
+    out.extend(std::iter::repeat_n('x', remaining));
+    out.push('\n');
+    assert_eq!(out.len(), target_bytes);
+    out
+}
+
+#[test]
+fn round3_finding1_blocks_stale_edits_and_cross_file_desync_targets_with_recovery() {
+    // Part A: Oversized change to an unformatted `.wodget` file desynchronizes it.
+    // Formatting, prepareRename, rename, and codeAction must ALL fail cleanly with
+    // DOCUMENT_DESYNCED (zero stale edits), while unrelated synchronized documents remain
+    // usable. Verify recovery after full-text didChange AND after didClose + didOpen.
+    let unformatted_app = r#"app "DesyncEditBlock" {
+import { Badge } from "./ui/badge.wodget";
+layout workspace;
+data board {
+message: text = "";
+}
+capability post writes board.message;
+actor sender {
+state count: number = 0;
+state msg: text = "hi";
+action send() {
+set count = count + 1;
+invoke post(msg);
+}
+view {
+<section><Badge text={msg}></Badge><button on:click={send()}>Send</button></section>
+}
+}
+}
+"#;
+    let policy = r#"{
+  "schema_version": 3,
+  "data": { "board": { "fields": { "message": "text" } } },
+  "capabilities": { "post": { "store": "board", "field": "message" } },
+  "actors": { "sender": { "reads": [], "uses": ["post"] } }
+}"#;
+    let ws = TempWorkspace::new("r3-f1-single");
+    ws.write("app.wodget", unformatted_app);
+    ws.write("ui/badge.wodget", badge_module());
+    ws.write("policy.json", policy);
+    let app_uri = ws.uri("app.wodget");
+    let badge_uri = ws.uri("ui/badge.wodget");
+
+    let (count_line, count_col) = find_utf16_pos(unformatted_app, "count: number");
+    let (invoke_line, _) = find_utf16_pos(unformatted_app, "invoke post(msg)");
+    let (badge_decl_line, badge_decl_col) = find_utf16_pos(badge_module(), "component Badge");
+
+    let oversized_app = pad_source_to_exact_bytes(unformatted_app, source_file_bytes() + 1);
+
+    let mut srv = LspServer::new(LspConfig {
+        workspace: Some(ws.root.clone()),
+    })
+    .unwrap();
+    let desync_msgs = run_session(
+        &mut srv,
+        &[
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "rootUri": ws.root_uri(), "capabilities": {} }
+            }),
+            json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {
+                    "textDocument": {
+                        "uri": app_uri,
+                        "languageId": "wodget",
+                        "version": 1,
+                        "text": unformatted_app
+                    }
+                }
+            }),
+            // Oversized didChange (> 512 KiB) -> rejected & marks app.wodget desynced.
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didChange",
+                "params": {
+                    "textDocument": { "uri": app_uri, "version": 2 },
+                    "contentChanges": [{ "text": oversized_app }]
+                }
+            }),
+            // 1. formatting on desynced app.wodget -> MUST error (zero stale edits!)
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "textDocument/formatting",
+                "params": {
+                    "textDocument": { "uri": app_uri },
+                    "options": { "tabSize": 2, "insertSpaces": true }
+                }
+            }),
+            // 2. prepareRename on desynced app.wodget -> MUST error
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "textDocument/prepareRename",
+                "params": {
+                    "textDocument": { "uri": app_uri },
+                    "position": { "line": count_line, "character": count_col + 1 }
+                }
+            }),
+            // 3. rename on desynced app.wodget -> MUST error
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "textDocument/rename",
+                "params": {
+                    "textDocument": { "uri": app_uri },
+                    "position": { "line": count_line, "character": count_col + 1 },
+                    "newName": "clicks"
+                }
+            }),
+            // 4. codeAction on desynced app.wodget -> MUST error
+            json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "textDocument/codeAction",
+                "params": {
+                    "textDocument": { "uri": app_uri },
+                    "range": {
+                        "start": { "line": invoke_line, "character": 0 },
+                        "end": { "line": invoke_line, "character": 20 }
+                    },
+                    "context": { "diagnostics": [], "only": ["quickfix"] }
+                }
+            }),
+            // 5. Unrelated synchronized document `ui/badge.wodget` MUST remain usable!
+            json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "textDocument/prepareRename",
+                "params": {
+                    "textDocument": { "uri": badge_uri },
+                    "position": { "line": badge_decl_line, "character": badge_decl_col + "component ".len() as u32 + 1 }
+                }
+            }),
+        ],
+    );
+
+    let alerts = show_messages(&desync_msgs);
+    assert_eq!(
+        alerts.len(),
+        1,
+        "expected FILE_TOO_LARGE alert: {alerts:#?}"
+    );
+    assert!(
+        alerts[0]["params"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("FILE_TOO_LARGE")
+    );
+
+    for id in [2, 3, 4, 5] {
+        let resp = response_by_id(&desync_msgs, id);
+        assert!(
+            resp.get("result").is_none(),
+            "desynced request {id} must not return stale edits: {resp:#?}"
+        );
+        assert_eq!(
+            resp["error"]["code"], REQUEST_FAILED,
+            "desynced request {id} error: {resp:#?}"
+        );
+        let msg = resp["error"]["message"].as_str().unwrap();
+        assert!(
+            msg.contains("DOCUMENT_DESYNCED")
+                && msg.contains("didChange")
+                && msg.contains("didClose"),
+            "desynced request {id} must explain resync: {msg}"
+        );
+    }
+    // Unrelated synchronized `ui/badge.wodget` remained usable.
+    assert_eq!(
+        response_by_id(&desync_msgs, 6)["result"]["placeholder"],
+        "Badge"
+    );
+
+    // Recovery 1: full-text didChange recovers `app.wodget`; codeAction + formatting succeed,
+    // and applying returned edits to actual client buffers clears diagnostics and formats cleanly.
+    let recovered_full = run_session(
+        &mut srv,
+        &[
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didChange",
+                "params": {
+                    "textDocument": { "uri": app_uri, "version": 3 },
+                    "contentChanges": [{ "text": unformatted_app }]
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "textDocument/codeAction",
+                "params": {
+                    "textDocument": { "uri": app_uri },
+                    "range": {
+                        "start": { "line": invoke_line, "character": 0 },
+                        "end": { "line": invoke_line, "character": 20 }
+                    },
+                    "context": { "diagnostics": [], "only": ["quickfix"] }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 8,
+                "method": "textDocument/prepareRename",
+                "params": {
+                    "textDocument": { "uri": app_uri },
+                    "position": { "line": count_line, "character": count_col + 1 }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "textDocument/formatting",
+                "params": {
+                    "textDocument": { "uri": app_uri },
+                    "options": { "tabSize": 2, "insertSpaces": true }
+                }
+            }),
+        ],
+    );
+    assert!(show_messages(&recovered_full).is_empty());
+    assert_eq!(
+        response_by_id(&recovered_full, 8)["result"]["placeholder"],
+        "count"
+    );
+    let ca_actions = response_by_id(&recovered_full, 7)["result"]
+        .as_array()
+        .unwrap();
+    let uses_action = ca_actions
+        .iter()
+        .find(|a| a["title"].as_str().is_some_and(|t| t.contains("uses post")))
+        .unwrap_or_else(|| panic!("expected uses quickfix after recovery: {ca_actions:#?}"));
+
+    // Apply codeAction edit to client buffer and recheck via didChange -> diagnostics clear!
+    let mut buffers = BTreeMap::from([(app_uri.clone(), unformatted_app.to_owned())]);
+    apply_lsp_workspace_edit(&uses_action["edit"], &mut buffers);
+    let after_uses_buf = buffers[&app_uri].clone();
+    assert!(after_uses_buf.contains("uses post;"));
+
+    // Also verify formatting edit applies cleanly to unformatted buffer.
+    let fmt_edits = response_by_id(&recovered_full, 9)["result"]
+        .as_array()
+        .unwrap();
+    assert_eq!(fmt_edits.len(), 1);
+    let mut fmt_bufs = BTreeMap::from([(app_uri.clone(), unformatted_app.to_owned())]);
+    apply_lsp_workspace_edit(
+        &json!({ "changes": { &app_uri: fmt_edits } }),
+        &mut fmt_bufs,
+    );
+    assert_ne!(fmt_bufs[&app_uri], unformatted_app);
+
+    // Push uses-fixed buffer, then desync again, then recover via didClose + didOpen -> rename works!
+    let (fixed_count_line, fixed_count_col) = find_utf16_pos(&after_uses_buf, "count: number");
+    let close_reopen_msgs = run_session(
+        &mut srv,
+        &[
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didChange",
+                "params": {
+                    "textDocument": { "uri": app_uri, "version": 4 },
+                    "contentChanges": [{ "text": after_uses_buf }]
+                }
+            }),
+            // Desync again with oversized change.
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didChange",
+                "params": {
+                    "textDocument": { "uri": app_uri, "version": 5 },
+                    "contentChanges": [{ "text": oversized_app }]
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "textDocument/formatting",
+                "params": {
+                    "textDocument": { "uri": app_uri },
+                    "options": { "tabSize": 2, "insertSpaces": true }
+                }
+            }),
+            // Recover via didClose + didOpen.
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didClose",
+                "params": { "textDocument": { "uri": app_uri } }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {
+                    "textDocument": {
+                        "uri": app_uri,
+                        "languageId": "wodget",
+                        "version": 6,
+                        "text": after_uses_buf
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "textDocument/rename",
+                "params": {
+                    "textDocument": { "uri": app_uri },
+                    "position": { "line": fixed_count_line, "character": fixed_count_col + 1 },
+                    "newName": "clicks"
+                }
+            }),
+        ],
+    );
+    assert_eq!(
+        response_by_id(&close_reopen_msgs, 10)["error"]["code"],
+        REQUEST_FAILED
+    );
+    let rename_edit = &response_by_id(&close_reopen_msgs, 11)["result"];
+    assert!(
+        rename_edit["changes"].get(&app_uri).is_some(),
+        "rename must succeed after didClose+didOpen recovery: {rename_edit:#?}"
+    );
+    let mut rename_bufs = BTreeMap::from([(app_uri.clone(), after_uses_buf)]);
+    apply_lsp_workspace_edit(rename_edit, &mut rename_bufs);
+    assert!(rename_bufs[&app_uri].contains("state clicks: number = 0;"));
+    assert!(rename_bufs[&app_uri].contains("set clicks = clicks + 1;"));
+
+    let recheck_renamed = run_session(
+        &mut srv,
+        &[
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didChange",
+                "params": {
+                    "textDocument": { "uri": app_uri, "version": 7 },
+                    "contentChanges": [{ "text": rename_bufs[&app_uri] }]
+                }
+            }),
+            json!({ "jsonrpc": "2.0", "id": 12, "method": "shutdown", "params": null }),
+            json!({ "jsonrpc": "2.0", "method": "exit", "params": null }),
+        ],
+    );
+    assert!(
+        latest_diags_for(&recheck_renamed, &app_uri)
+            .unwrap()
+            .is_empty(),
+        "rechecked renamed buffer must be clean: {recheck_renamed:#?}"
+    );
+
+    // Part B: Cross-module rename target desync (`ui/badge.wodget` desynced while `app.wodget`
+    // is synchronized). Cross-module rename of `Badge` MUST fail as a unit with ZERO partial
+    // edits, while local rename of `count` in synchronized `app.wodget` still succeeds!
+    let ws_cross = TempWorkspace::new("r3-f1-cross-module");
+    ws_cross.write("app.wodget", multi_file_app());
+    ws_cross.write("ui/badge.wodget", badge_module());
+    ws_cross.write("policy.json", multi_file_policy());
+    let cross_app_uri = ws_cross.uri("app.wodget");
+    let cross_badge_uri = ws_cross.uri("ui/badge.wodget");
+    let (badge_use_line, badge_use_col) = find_utf16_pos(multi_file_app(), "Badge text=");
+    let (local_count_line, local_count_col) = find_utf16_pos(multi_file_app(), "count: number");
+    let oversized_badge = pad_source_to_exact_bytes(badge_module(), source_file_bytes() + 1);
+
+    let mut srv_cross = LspServer::new(LspConfig {
+        workspace: Some(ws_cross.root.clone()),
+    })
+    .unwrap();
+    let cross_msgs = run_session(
+        &mut srv_cross,
+        &[
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "rootUri": ws_cross.root_uri(), "capabilities": {} }
+            }),
+            json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
+            // Desync ONLY `ui/badge.wodget`.
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {
+                    "textDocument": {
+                        "uri": cross_badge_uri,
+                        "languageId": "wodget",
+                        "version": 1,
+                        "text": oversized_badge
+                    }
+                }
+            }),
+            // Cross-module rename `Badge` -> `TagPill` from synchronized `app.wodget` -> MUST fail as a unit!
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "textDocument/rename",
+                "params": {
+                    "textDocument": { "uri": cross_app_uri },
+                    "position": { "line": badge_use_line, "character": badge_use_col + 1 },
+                    "newName": "TagPill"
+                }
+            }),
+            // Local rename `count` -> `clicks` touching ONLY synchronized `app.wodget` -> SUCCEEDS!
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "textDocument/rename",
+                "params": {
+                    "textDocument": { "uri": cross_app_uri },
+                    "position": { "line": local_count_line, "character": local_count_col + 1 },
+                    "newName": "clicks"
+                }
+            }),
+            // Recover `ui/badge.wodget` via didClose + didOpen -> cross-module rename now succeeds!
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didClose",
+                "params": { "textDocument": { "uri": cross_badge_uri } }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {
+                    "textDocument": {
+                        "uri": cross_badge_uri,
+                        "languageId": "wodget",
+                        "version": 2,
+                        "text": badge_module()
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "textDocument/rename",
+                "params": {
+                    "textDocument": { "uri": cross_app_uri },
+                    "position": { "line": badge_use_line, "character": badge_use_col + 1 },
+                    "newName": "TagPill"
+                }
+            }),
+        ],
+    );
+
+    let blocked_cross = response_by_id(&cross_msgs, 2);
+    assert!(
+        blocked_cross.get("result").is_none(),
+        "cross-module rename with desynced target must return zero partial edits: {blocked_cross:#?}"
+    );
+    assert_eq!(blocked_cross["error"]["code"], REQUEST_FAILED);
+    let blocked_msg = blocked_cross["error"]["message"].as_str().unwrap();
+    assert!(
+        blocked_msg.contains("DOCUMENT_DESYNCED") && blocked_msg.contains("ui/badge.wodget"),
+        "expected desynced target name in error: {blocked_msg}"
+    );
+    assert!(
+        response_by_id(&cross_msgs, 3)["result"]["changes"]
+            .get(&cross_app_uri)
+            .is_some(),
+        "local rename in synchronized app.wodget must still work"
+    );
+
+    let recovered_cross_edit = &response_by_id(&cross_msgs, 4)["result"];
+    let mut cross_bufs = BTreeMap::from([
+        (cross_app_uri.clone(), multi_file_app().to_owned()),
+        (cross_badge_uri.clone(), badge_module().to_owned()),
+    ]);
+    apply_lsp_workspace_edit(recovered_cross_edit, &mut cross_bufs);
+    assert!(cross_bufs[&cross_app_uri].contains("<TagPill text={greeting}></TagPill>"));
+    assert!(cross_bufs[&cross_badge_uri].contains("export component TagPill {"));
+    let cross_recheck = run_session(
+        &mut srv_cross,
+        &[
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didChange",
+                "params": {
+                    "textDocument": { "uri": cross_badge_uri, "version": 3 },
+                    "contentChanges": [{ "text": cross_bufs[&cross_badge_uri] }]
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didChange",
+                "params": {
+                    "textDocument": { "uri": cross_app_uri, "version": 2 },
+                    "contentChanges": [{ "text": cross_bufs[&cross_app_uri] }]
+                }
+            }),
+            json!({ "jsonrpc": "2.0", "id": 5, "method": "shutdown", "params": null }),
+            json!({ "jsonrpc": "2.0", "method": "exit", "params": null }),
+        ],
+    );
+    assert!(
+        latest_diags_for(&cross_recheck, &cross_app_uri)
+            .unwrap()
+            .is_empty(),
+        "rechecked cross-module rename must diagnose cleanly: {cross_recheck:#?}"
+    );
+
+    // Part C: Cross-file flow.contract.json target desync from synchronized `app.wodget`.
+    // The unsafe flow quickfix targeting desynced `flow.contract.json` MUST be suppressed in full,
+    // while unrelated actions targeting ONLY synchronized `app.wodget` (e.g. `source.format`)
+    // remain available. Full-text recovery restores the flow codeAction and applying it clears
+    // FLOW_CONTRACT_VIOLATION.
+    let unformatted_flow_app = r#"app "FlowDesync" {
+layout workspace;
+data board { message: text = ""; }
+capability post writes board.message;
+actor intake {
+uses post;
+state ssn: text = "";
+action send() {
+invoke post(ssn);
+}
+view {
+<section><input input="ssn" bind:value={ssn}><button on:click={send()}>Send</button></section>
+}
+}
+}
+"#;
+    let flow_policy = r#"{
+  "schema_version": 3,
+  "data": { "board": { "fields": { "message": "text" } } },
+  "capabilities": { "post": { "store": "board", "field": "message" } },
+  "actors": { "intake": { "reads": [], "uses": ["post"] } }
+}"#;
+    let flow_contract = r#"{
+  "schema_version": 2,
+  "nodes": [
+    {
+      "id": "ssn",
+      "kind": "source",
+      "endpoint": { "kind": "user_input", "input": "actor:intake/ssn", "field_path": [] }
+    }
+  ],
+  "edges": [],
+  "restrictions": [
+    {
+      "id": "confine_ssn",
+      "from": "ssn",
+      "label": "allow_only",
+      "allow": []
+    }
+  ]
+}"#;
+
+    let ws_flow = TempWorkspace::new("r3-f1-contract-target");
+    ws_flow.write("app.wodget", unformatted_flow_app);
+    ws_flow.write("policy.json", flow_policy);
+    ws_flow.write("flow.contract.json", flow_contract);
+    let f_app_uri = ws_flow.uri("app.wodget");
+    let f_contract_uri = ws_flow.uri("flow.contract.json");
+    let oversized_contract = pad_json_to_exact_bytes(flow_contract, MAX_OVERLAY_BYTES + 1);
+
+    let mut srv_flow = LspServer::new(LspConfig {
+        workspace: Some(ws_flow.root.clone()),
+    })
+    .unwrap();
+    let f_init = run_session(
+        &mut srv_flow,
+        &[
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "rootUri": ws_flow.root_uri(), "capabilities": {} }
+            }),
+            json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
+        ],
+    );
+    let vio = latest_diags_for(&f_init, &f_app_uri)
+        .unwrap()
+        .iter()
+        .find(|d| d["code"] == "FLOW_CONTRACT_VIOLATION")
+        .expect("expected FLOW_CONTRACT_VIOLATION")
+        .clone();
+
+    let f_desync = run_session(
+        &mut srv_flow,
+        &[
+            // Baseline: codeAction returns BOTH flow quickfix (editing flow.contract.json)
+            // and source.format (editing app.wodget).
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "textDocument/codeAction",
+                "params": {
+                    "textDocument": { "uri": f_app_uri },
+                    "range": vio["range"],
+                    "context": { "diagnostics": [vio] }
+                }
+            }),
+            // Desync flow.contract.json via oversized didOpen (> 4 MiB).
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {
+                    "textDocument": {
+                        "uri": f_contract_uri,
+                        "languageId": "json",
+                        "version": 1,
+                        "text": oversized_contract
+                    }
+                }
+            }),
+            // codeAction on synchronized app.wodget MUST suppress the flow.contract.json action
+            // in full while keeping the safe app.wodget source.format action!
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "textDocument/codeAction",
+                "params": {
+                    "textDocument": { "uri": f_app_uri },
+                    "range": vio["range"],
+                    "context": { "diagnostics": [vio] }
+                }
+            }),
+            // formatting directly on desynced flow.contract.json MUST fail cleanly.
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "textDocument/formatting",
+                "params": {
+                    "textDocument": { "uri": f_contract_uri },
+                    "options": { "tabSize": 2, "insertSpaces": true }
+                }
+            }),
+            // Recover flow.contract.json via full-text didChange -> flow codeAction returns!
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didChange",
+                "params": {
+                    "textDocument": { "uri": f_contract_uri, "version": 2 },
+                    "contentChanges": [{ "text": flow_contract }]
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "textDocument/codeAction",
+                "params": {
+                    "textDocument": { "uri": f_app_uri },
+                    "range": vio["range"],
+                    "context": { "diagnostics": [vio], "only": ["quickfix"] }
+                }
+            }),
+        ],
+    );
+
+    let baseline_actions = response_by_id(&f_desync, 2)["result"].as_array().unwrap();
+    assert!(
+        baseline_actions
+            .iter()
+            .any(|a| a["edit"]["changes"].get(&f_contract_uri).is_some()),
+        "baseline must include flow.contract.json codeAction: {baseline_actions:#?}"
+    );
+    let while_desynced_actions = response_by_id(&f_desync, 3)["result"].as_array().unwrap();
+    assert!(
+        !while_desynced_actions
+            .iter()
+            .any(|a| a["edit"]["changes"].get(&f_contract_uri).is_some()),
+        "unsafe codeAction targeting desynced flow.contract.json must be suppressed in full: {while_desynced_actions:#?}"
+    );
+    assert!(
+        while_desynced_actions
+            .iter()
+            .any(|a| a["kind"] == "source.format"
+                && a["edit"]["changes"].get(&f_app_uri).is_some()),
+        "safe action targeting only synchronized app.wodget must remain usable: {while_desynced_actions:#?}"
+    );
+    assert_eq!(
+        response_by_id(&f_desync, 4)["error"]["code"],
+        REQUEST_FAILED
+    );
+
+    let recovered_actions = response_by_id(&f_desync, 5)["result"].as_array().unwrap();
+    let flow_fix = recovered_actions
+        .iter()
+        .find(|a| a["edit"]["changes"].get(&f_contract_uri).is_some())
+        .expect("recovered flow.contract.json must restore flow codeAction");
+    let mut f_bufs = BTreeMap::from([(f_contract_uri.clone(), flow_contract.to_owned())]);
+    apply_lsp_workspace_edit(&flow_fix["edit"], &mut f_bufs);
+    let f_recheck = run_session(
+        &mut srv_flow,
+        &[
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didChange",
+                "params": {
+                    "textDocument": { "uri": f_contract_uri, "version": 3 },
+                    "contentChanges": [{ "text": f_bufs[&f_contract_uri] }]
+                }
+            }),
+            json!({ "jsonrpc": "2.0", "id": 6, "method": "shutdown", "params": null }),
+            json!({ "jsonrpc": "2.0", "method": "exit", "params": null }),
+        ],
+    );
+    assert!(
+        latest_diags_for(&f_recheck, &f_app_uri).unwrap().is_empty(),
+        "applying recovered flow codeAction must clear FLOW_CONTRACT_VIOLATION: {f_recheck:#?}"
+    );
+}
+
+#[test]
+fn round3_finding5_aligns_json_limits_persisted_files_and_oversized_surfacing() {
+    let two_mib = 2 * 1024 * 1024;
+    let two_half_mib = (2 * 1024 + 512) * 1024;
+
+    // -------------------------------------------------------------------------
+    // 1. Real persisted valid 2 MiB `policy.json` (padded with JSON whitespace)
+    //    Verify startup diagnostics, didOpen, didSave (with & without text),
+    //    didClose, reopen, and full server restart; confirm policy is evaluated!
+    // -------------------------------------------------------------------------
+    let denying_policy = r#"{
+  "schema_version": 3,
+  "data": { "board": { "fields": { "message": "text" } } },
+  "capabilities": { "post": { "store": "board", "field": "message" } },
+  "actors": {
+    "greeter": { "reads": [], "uses": [] },
+    "reader": { "reads": ["board"], "uses": [] }
+  }
+}"#;
+    let policy_2m_deny = pad_json_to_exact_bytes(denying_policy, two_mib);
+    let policy_2m_allow = pad_json_to_exact_bytes(multi_file_policy(), two_mib);
+
+    let ws_pol = TempWorkspace::new("r3-f5-policy-2m");
+    ws_pol.write("app.wodget", multi_file_app());
+    ws_pol.write("ui/badge.wodget", badge_module());
+    ws_pol.write("policy.json", &policy_2m_deny);
+    let pol_app_uri = ws_pol.uri("app.wodget");
+    let pol_uri = ws_pol.uri("policy.json");
+
+    let mut srv_pol = LspServer::new(LspConfig {
+        workspace: Some(ws_pol.root.clone()),
+    })
+    .unwrap();
+    let p_start = run_session(
+        &mut srv_pol,
+        &[
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "rootUri": ws_pol.root_uri(), "capabilities": {} }
+            }),
+            json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
+        ],
+    );
+    assert!(
+        show_messages(&p_start).is_empty(),
+        "2 MiB policy.json on disk must load cleanly at startup: {p_start:#?}"
+    );
+    let p_start_diags = latest_diags_for(&p_start, &pol_app_uri).unwrap();
+    assert!(
+        !p_start_diags.iter().any(|d| d["code"] == "POLICY_MISSING"),
+        "2 MiB policy.json must be discovered, not treated as missing: {p_start_diags:#?}"
+    );
+    assert!(
+        !p_start_diags.is_empty(),
+        "2 MiB denying policy must actually evaluate and flag greeter using `post`: {p_start_diags:#?}"
+    );
+
+    // didOpen (2 MiB deny) -> didSave WITH text (2 MiB allow -> clean!)
+    let p_open_save = run_session(
+        &mut srv_pol,
+        &[
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {
+                    "textDocument": {
+                        "uri": pol_uri,
+                        "languageId": "json",
+                        "version": 1,
+                        "text": policy_2m_deny
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didSave",
+                "params": {
+                    "textDocument": { "uri": pol_uri },
+                    "text": policy_2m_allow
+                }
+            }),
+        ],
+    );
+    assert!(show_messages(&p_open_save).is_empty());
+    assert!(
+        latest_diags_for(&p_open_save, &pol_app_uri)
+            .unwrap()
+            .is_empty(),
+        "2 MiB didSave(with text) allowing `post` must clear policy diagnostic: {p_open_save:#?}"
+    );
+
+    // Write 2 MiB deny to disk -> didSave WITHOUT text -> didClose -> reopen (allow)
+    ws_pol.write("policy.json", &policy_2m_deny);
+    let p_disk_cycle = run_session(
+        &mut srv_pol,
+        &[
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didSave",
+                "params": { "textDocument": { "uri": pol_uri } }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didClose",
+                "params": { "textDocument": { "uri": pol_uri } }
+            }),
+        ],
+    );
+    assert!(
+        show_messages(&p_disk_cycle).is_empty(),
+        "2 MiB policy didSave(without text) and didClose must not hit 512 KiB limit: {p_disk_cycle:#?}"
+    );
+    let p_after_close = latest_diags_for(&p_disk_cycle, &pol_app_uri).unwrap();
+    assert!(
+        !p_after_close.is_empty() && !p_after_close.iter().any(|d| d["code"] == "POLICY_MISSING"),
+        "2 MiB disk policy must still be evaluated after didSave(None)+didClose: {p_after_close:#?}"
+    );
+
+    // Reopen with 2 MiB allow -> clean; then persist 2 MiB allow and restart server!
+    let p_reopen = run_session(
+        &mut srv_pol,
+        &[
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {
+                    "textDocument": {
+                        "uri": pol_uri,
+                        "languageId": "json",
+                        "version": 2,
+                        "text": policy_2m_allow
+                    }
+                }
+            }),
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "shutdown", "params": null }),
+            json!({ "jsonrpc": "2.0", "method": "exit", "params": null }),
+        ],
+    );
+    assert!(show_messages(&p_reopen).is_empty());
+    assert!(
+        latest_diags_for(&p_reopen, &pol_app_uri)
+            .unwrap()
+            .is_empty()
+    );
+
+    ws_pol.write("policy.json", &policy_2m_allow);
+    let mut srv_pol_restart = LspServer::new(LspConfig {
+        workspace: Some(ws_pol.root.clone()),
+    })
+    .unwrap();
+    let p_restart = run_session(
+        &mut srv_pol_restart,
+        &[
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "rootUri": ws_pol.root_uri(), "capabilities": {} }
+            }),
+            json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "shutdown", "params": null }),
+            json!({ "jsonrpc": "2.0", "method": "exit", "params": null }),
+        ],
+    );
+    assert!(show_messages(&p_restart).is_empty());
+    assert!(
+        latest_diags_for(&p_restart, &pol_app_uri).is_none_or(|d| d.is_empty()),
+        "restarted server with 2 MiB allow policy must diagnose cleanly: {p_restart:#?}"
+    );
+
+    // -------------------------------------------------------------------------
+    // 2. Real persisted valid `flow.contract.json` (> 512 KiB under default
+    //    limits, plus full 2 MiB, alternate filenames, exact 4 MiB, 4 MiB + 1,
+    //    and aggregate overlay rejection/recovery under raised flow_contract_bytes).
+    // -------------------------------------------------------------------------
+    let leak_app = multi_file_app().replace("text(count)", "name");
+    let benign_contract = r#"{
+  "schema_version": 2,
+  "nodes": [],
+  "edges": [],
+  "restrictions": []
+}"#;
+    let contract_768k_violate = pad_json_to_exact_bytes(multi_file_contract(), 768 * 1024);
+    let contract_2m_violate = pad_json_to_exact_bytes(multi_file_contract(), two_mib);
+    let contract_2m_benign = pad_json_to_exact_bytes(benign_contract, two_mib);
+
+    // 2a. Under default CompilerLimits (flow_contract_bytes = 1 MiB, source_file_bytes = 512 KiB):
+    //     - A 768 KiB (> 512 KiB) persisted flow.contract.json loads and evaluates cleanly!
+    //     - A 2 MiB persisted flow.contract.json is NOT silently skipped: it loads and surfaces
+    //       the compiler's explicit FLOW_CONTRACT_INVALID byte-budget diagnostic on the contract!
+    {
+        let ws_def = TempWorkspace::new("r3-f5-default-limits-contract");
+        ws_def.write("app.wodget", &leak_app);
+        ws_def.write("ui/badge.wodget", badge_module());
+        ws_def.write("policy.json", multi_file_policy());
+        ws_def.write("flow.contract.json", &contract_768k_violate);
+        let def_app_uri = ws_def.uri("app.wodget");
+        let def_fc_uri = ws_def.uri("flow.contract.json");
+
+        let mut srv_def = LspServer::new(LspConfig {
+            workspace: Some(ws_def.root.clone()),
+        })
+        .unwrap();
+        let def_768 = run_session(
+            &mut srv_def,
+            &[
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": { "rootUri": ws_def.root_uri(), "capabilities": {} }
+                }),
+                json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
+                json!({ "jsonrpc": "2.0", "id": 2, "method": "shutdown", "params": null }),
+                json!({ "jsonrpc": "2.0", "method": "exit", "params": null }),
+            ],
+        );
+        assert!(show_messages(&def_768).is_empty());
+        assert!(
+            latest_diags_for(&def_768, &def_app_uri)
+                .unwrap()
+                .iter()
+                .any(|d| d["code"] == "FLOW_CONTRACT_VIOLATION"),
+            "768 KiB flow.contract.json must load past 512 KiB source cap under default limits: {def_768:#?}"
+        );
+
+        ws_def.write("flow.contract.json", &contract_2m_violate);
+        let mut srv_def_2m = LspServer::new(LspConfig {
+            workspace: Some(ws_def.root.clone()),
+        })
+        .unwrap();
+        let def_2m = run_session(
+            &mut srv_def_2m,
+            &[
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": { "rootUri": ws_def.root_uri(), "capabilities": {} }
+                }),
+                json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
+                json!({ "jsonrpc": "2.0", "id": 2, "method": "shutdown", "params": null }),
+                json!({ "jsonrpc": "2.0", "method": "exit", "params": null }),
+            ],
+        );
+        let def_2m_fc_diags = latest_diags_for(&def_2m, &def_fc_uri)
+            .expect("2 MiB contract under default 1 MiB flow_contract_bytes must publish explicit diagnostic");
+        assert!(
+            def_2m_fc_diags
+                .iter()
+                .any(|d| d["code"] == "FLOW_CONTRACT_INVALID"),
+            "expected FLOW_CONTRACT_INVALID under default 1 MiB flow_contract_bytes: {def_2m_fc_diags:#?}"
+        );
+    }
+
+    // 2b. With `--limit flow_contract_bytes=4194304` (matching the 4 MiB JSON limit),
+    //     exercise full 2 MiB & exact 4 MiB persisted flow.contract.json (and alternate
+    //     filenames `app-policy.json` / `app.contract.json`), confirming rules actually evaluate,
+    //     plus 4 MiB + 1 oversized surfacing and aggregate 4 MiB overlay rejection & recovery!
+    let mut contract_4m_limits = CompilerLimits::default();
+    contract_4m_limits
+        .set("flow_contract_bytes", MAX_OVERLAY_BYTES as u64)
+        .unwrap();
+    contract_4m_limits.run(|| {
+    let ws_fc = TempWorkspace::new("r3-f5-contract-2m");
+    ws_fc.write("app.wodget", &leak_app);
+    ws_fc.write("ui/badge.wodget", badge_module());
+    ws_fc.write("policy.json", multi_file_policy());
+    ws_fc.write("flow.contract.json", &contract_2m_violate);
+    let fc_app_uri = ws_fc.uri("app.wodget");
+    let fc_uri = ws_fc.uri("flow.contract.json");
+
+    let mut srv_fc = LspServer::new(LspConfig {
+        workspace: Some(ws_fc.root.clone()),
+    })
+    .unwrap();
+    let fc_start = run_session(
+        &mut srv_fc,
+        &[
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "rootUri": ws_fc.root_uri(), "capabilities": {} }
+            }),
+            json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
+        ],
+    );
+    assert!(show_messages(&fc_start).is_empty());
+    assert!(
+        latest_diags_for(&fc_start, &fc_app_uri)
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "FLOW_CONTRACT_VIOLATION"),
+        "2 MiB flow.contract.json must be discovered and evaluated at startup: {fc_start:#?}"
+    );
+
+    // didOpen (2 MiB violate) -> didSave WITH text (2 MiB benign -> clears violation!)
+    let fc_save_text = run_session(
+        &mut srv_fc,
+        &[
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {
+                    "textDocument": {
+                        "uri": fc_uri,
+                        "languageId": "json",
+                        "version": 1,
+                        "text": contract_2m_violate
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didSave",
+                "params": {
+                    "textDocument": { "uri": fc_uri },
+                    "text": contract_2m_benign
+                }
+            }),
+        ],
+    );
+    assert!(show_messages(&fc_save_text).is_empty());
+    assert!(
+        latest_diags_for(&fc_save_text, &fc_app_uri)
+            .unwrap()
+            .is_empty()
+    );
+
+    // didSave WITHOUT text (reads 2 MiB violating disk file) -> didClose -> reopen -> restart
+    let fc_disk_reopen = run_session(
+        &mut srv_fc,
+        &[
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didSave",
+                "params": { "textDocument": { "uri": fc_uri } }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didClose",
+                "params": { "textDocument": { "uri": fc_uri } }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {
+                    "textDocument": {
+                        "uri": fc_uri,
+                        "languageId": "json",
+                        "version": 2,
+                        "text": contract_2m_violate
+                    }
+                }
+            }),
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "shutdown", "params": null }),
+            json!({ "jsonrpc": "2.0", "method": "exit", "params": null }),
+        ],
+    );
+    assert!(show_messages(&fc_disk_reopen).is_empty());
+    assert!(
+        latest_diags_for(&fc_disk_reopen, &fc_app_uri)
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "FLOW_CONTRACT_VIOLATION")
+    );
+
+    // Fresh server restart with 2 MiB persisted flow.contract.json
+    let ws_fc_check = LspWorkspace::from_dir(&ws_fc.root).unwrap();
+    assert!(ws_fc_check.disk_limit_errors().is_empty());
+    assert_eq!(
+        ws_fc_check.engine().snapshot().flow_contract_path(),
+        Some("flow.contract.json")
+    );
+    let mut srv_fc_restart = LspServer::new(LspConfig {
+        workspace: Some(ws_fc.root.clone()),
+    })
+    .unwrap();
+    let fc_restart = run_session(
+        &mut srv_fc_restart,
+        &[
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "rootUri": ws_fc.root_uri(), "capabilities": {} }
+            }),
+            json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "shutdown", "params": null }),
+            json!({ "jsonrpc": "2.0", "method": "exit", "params": null }),
+        ],
+    );
+    assert!(show_messages(&fc_restart).is_empty());
+    assert!(
+        latest_diags_for(&fc_restart, &fc_app_uri)
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "FLOW_CONTRACT_VIOLATION")
+    );
+
+    // Recognized alternate filenames (`app-policy.json` and `app.contract.json`) at 2 MiB!
+    let ws_alt = TempWorkspace::new("r3-f5-alt-names-2m");
+    ws_alt.write("app.wodget", &leak_app);
+    ws_alt.write("ui/badge.wodget", badge_module());
+    ws_alt.write("app-policy.json", &policy_2m_allow);
+    ws_alt.write("app.contract.json", &contract_2m_violate);
+    let alt_app_uri = ws_alt.uri("app.wodget");
+    let alt_pol_uri = ws_alt.uri("app-policy.json");
+    let alt_fc_uri = ws_alt.uri("app.contract.json");
+
+    let mut srv_alt = LspServer::new(LspConfig {
+        workspace: Some(ws_alt.root.clone()),
+    })
+    .unwrap();
+    let alt_msgs = run_session(
+        &mut srv_alt,
+        &[
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "rootUri": ws_alt.root_uri(), "capabilities": {} }
+            }),
+            json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {
+                    "textDocument": {
+                        "uri": alt_fc_uri,
+                        "languageId": "json",
+                        "version": 1,
+                        "text": contract_2m_benign
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didClose",
+                "params": { "textDocument": { "uri": alt_fc_uri } }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didSave",
+                "params": { "textDocument": { "uri": alt_pol_uri } }
+            }),
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "shutdown", "params": null }),
+            json!({ "jsonrpc": "2.0", "method": "exit", "params": null }),
+        ],
+    );
+    assert!(
+        show_messages(&alt_msgs).is_empty(),
+        "2 MiB alternate policy/contract filenames must work across startup/open/save/close: {alt_msgs:#?}"
+    );
+    let alt_diags = latest_diags_for(&alt_msgs, &alt_app_uri).unwrap();
+    assert!(!alt_diags.iter().any(|d| d["code"] == "POLICY_MISSING"));
+    assert!(
+        alt_diags
+            .iter()
+            .any(|d| d["code"] == "FLOW_CONTRACT_VIOLATION"),
+        "closing benign overlay on 2 MiB app.contract.json must restore disk violation: {alt_diags:#?}"
+    );
+
+    // -------------------------------------------------------------------------
+    // 3. Exact 4 MiB JSON limit, 4 MiB + 1 rejection & explicit surfacing on
+    //    startup / didSave(text) / didSave(None) / didClose, zero retained
+    //    discarded overlays, and external deletion recovery!
+    // -------------------------------------------------------------------------
+    let contract_exact_4m = pad_json_to_exact_bytes(multi_file_contract(), MAX_OVERLAY_BYTES);
+    let contract_over_4m = pad_json_to_exact_bytes(multi_file_contract(), MAX_OVERLAY_BYTES + 1);
+
+    let ws_lim = TempWorkspace::new("r3-f5-exact-and-over-4m");
+    ws_lim.write("app.wodget", &leak_app);
+    ws_lim.write("ui/badge.wodget", badge_module());
+    ws_lim.write("policy.json", multi_file_policy());
+    ws_lim.write("flow.contract.json", &contract_exact_4m);
+    let lim_app_uri = ws_lim.uri("app.wodget");
+    let lim_pol_uri = ws_lim.uri("policy.json");
+    let lim_fc_uri = ws_lim.uri("flow.contract.json");
+
+    // Exact 4 MiB on disk -> startup, didOpen, didSave(None), didClose all succeed!
+    let mut srv_exact = LspServer::new(LspConfig {
+        workspace: Some(ws_lim.root.clone()),
+    })
+    .unwrap();
+    let exact_msgs = run_session(
+        &mut srv_exact,
+        &[
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "rootUri": ws_lim.root_uri(), "capabilities": {} }
+            }),
+            json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {
+                    "textDocument": {
+                        "uri": lim_fc_uri,
+                        "languageId": "json",
+                        "version": 1,
+                        "text": contract_exact_4m
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didSave",
+                "params": { "textDocument": { "uri": lim_fc_uri } }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didClose",
+                "params": { "textDocument": { "uri": lim_fc_uri } }
+            }),
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "shutdown", "params": null }),
+            json!({ "jsonrpc": "2.0", "method": "exit", "params": null }),
+        ],
+    );
+    assert!(
+        show_messages(&exact_msgs).is_empty(),
+        "exact 4 MiB flow.contract.json must succeed across startup/open/save/close: {exact_msgs:#?}"
+    );
+    assert!(
+        latest_diags_for(&exact_msgs, &lim_app_uri)
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "FLOW_CONTRACT_VIOLATION")
+    );
+
+    // 4 MiB + 1 on disk -> startup explicitly publishes FILE_TOO_LARGE diagnostic + showMessage!
+    ws_lim.write("flow.contract.json", &contract_over_4m);
+    let mut srv_over = LspServer::new(LspConfig {
+        workspace: Some(ws_lim.root.clone()),
+    })
+    .unwrap();
+    let over_start = run_session(
+        &mut srv_over,
+        &[
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "rootUri": ws_lim.root_uri(), "capabilities": {} }
+            }),
+            json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
+        ],
+    );
+    assert!(
+        !show_messages(&over_start).is_empty(),
+        "startup with 4 MiB + 1 contract must emit visible alert: {over_start:#?}"
+    );
+    let over_fc_diags = latest_diags_for(&over_start, &lim_fc_uri)
+        .expect("startup must publish FILE_TOO_LARGE diagnostic on oversized flow.contract.json");
+    assert!(
+        over_fc_diags.iter().any(|d| d["code"] == "FILE_TOO_LARGE"),
+        "expected FILE_TOO_LARGE on oversized flow.contract.json, got {over_fc_diags:#?}"
+    );
+
+    // Open a valid small overlay (clears FILE_TOO_LARGE, evaluates FLOW_CONTRACT_VIOLATION),
+    // reject didSave(with text = 4 MiB + 1) without corrupting the valid overlay,
+    // then didClose against oversized disk file -> clears discarded overlay (frees full 4 MiB
+    // overlay budget!) and surfaces FILE_TOO_LARGE again instead of retaining the old overlay!
+    let policy_exact_4m = pad_json_to_exact_bytes(multi_file_policy(), MAX_OVERLAY_BYTES);
+    let over_lifecycle = run_session(
+        &mut srv_over,
+        &[
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {
+                    "textDocument": {
+                        "uri": lim_fc_uri,
+                        "languageId": "json",
+                        "version": 1,
+                        "text": multi_file_contract()
+                    }
+                }
+            }),
+            // Oversized didSave WITH text -> rejected without corrupting valid overlay!
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didSave",
+                "params": {
+                    "textDocument": { "uri": lim_fc_uri },
+                    "text": contract_over_4m
+                }
+            }),
+            // didClose while disk is still 4 MiB + 1 -> MUST discard overlay (not retain it!)
+            // and surface FILE_TOO_LARGE diagnostic + showMessage!
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didClose",
+                "params": { "textDocument": { "uri": lim_fc_uri } }
+            }),
+            // Prove discarded overlay was NOT retained: opening a full 4 MiB policy overlay succeeds!
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {
+                    "textDocument": {
+                        "uri": lim_pol_uri,
+                        "languageId": "json",
+                        "version": 1,
+                        "text": policy_exact_4m
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didClose",
+                "params": { "textDocument": { "uri": lim_pol_uri } }
+            }),
+        ],
+    );
+    let over_alerts = show_messages(&over_lifecycle);
+    assert_eq!(
+        over_alerts.len(),
+        2,
+        "expected alerts ONLY for oversized didSave(text) and oversized didClose (not 4 MiB policy didOpen!): {over_alerts:#?}"
+    );
+    assert!(
+        latest_diags_for(&over_lifecycle, &lim_fc_uri)
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "FILE_TOO_LARGE"),
+        "didClose against oversized disk contract must publish FILE_TOO_LARGE"
+    );
+    assert!(
+        latest_diags_for(&over_lifecycle, &lim_app_uri)
+            .unwrap()
+            .is_empty(),
+        "didClose against oversized disk contract must NOT retain stale contract overlay"
+    );
+
+    // Also verify didSave WITHOUT text when disk contract is 4 MiB + 1 clears stale valid
+    // overlay and surfaces FILE_TOO_LARGE, and external deletion + didClose clears FILE_TOO_LARGE!
+    let over_save_none = run_session(
+        &mut srv_over,
+        &[
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {
+                    "textDocument": {
+                        "uri": lim_fc_uri,
+                        "languageId": "json",
+                        "version": 2,
+                        "text": multi_file_contract()
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didSave",
+                "params": { "textDocument": { "uri": lim_fc_uri } }
+            }),
+        ],
+    );
+    assert_eq!(show_messages(&over_save_none).len(), 1);
+    assert!(
+        latest_diags_for(&over_save_none, &lim_fc_uri)
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "FILE_TOO_LARGE")
+    );
+    assert!(
+        latest_diags_for(&over_save_none, &lim_app_uri)
+            .unwrap()
+            .is_empty(),
+        "didSave(without text) against oversized disk contract must clear stale valid contract"
+    );
+
+    // External deletion + didClose clears FILE_TOO_LARGE cleanly.
+    fs::remove_file(ws_lim.root.join("flow.contract.json")).unwrap();
+    let after_del = run_session(
+        &mut srv_over,
+        &[
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didClose",
+                "params": { "textDocument": { "uri": lim_fc_uri } }
+            }),
+            json!({ "jsonrpc": "2.0", "id": 3, "method": "shutdown", "params": null }),
+            json!({ "jsonrpc": "2.0", "method": "exit", "params": null }),
+        ],
+    );
+    assert!(show_messages(&after_del).is_empty());
+    assert!(
+        latest_diags_for(&after_del, &lim_fc_uri)
+            .unwrap()
+            .is_empty(),
+        "external deletion + didClose must clear FILE_TOO_LARGE: {after_del:#?}"
+    );
+
+    // -------------------------------------------------------------------------
+    // 4. Aggregate 4 MiB overlay rejection & recovery (separate from per-file
+    //    4 MiB disk discovery: TWO persisted 2.5 MiB JSON files load cleanly
+    //    at startup, opening both simultaneously rejects with OVERLAY_BUDGET_EXCEEDED,
+    //    closing the first lets the second open cleanly!).
+    // -------------------------------------------------------------------------
+    let policy_2_5m = pad_json_to_exact_bytes(multi_file_policy(), two_half_mib);
+    let contract_2_5m = pad_json_to_exact_bytes(multi_file_contract(), two_half_mib);
+    let ws_agg = TempWorkspace::new("r3-f5-aggregate-overlay");
+    ws_agg.write("app.wodget", &leak_app);
+    ws_agg.write("ui/badge.wodget", badge_module());
+    ws_agg.write("policy.json", &policy_2_5m);
+    ws_agg.write("flow.contract.json", &contract_2_5m);
+    let agg_app_uri = ws_agg.uri("app.wodget");
+    let agg_pol_uri = ws_agg.uri("policy.json");
+    let agg_fc_uri = ws_agg.uri("flow.contract.json");
+
+    let mut srv_agg = LspServer::new(LspConfig {
+        workspace: Some(ws_agg.root.clone()),
+    })
+    .unwrap();
+    let agg_msgs = run_session(
+        &mut srv_agg,
+        &[
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "rootUri": ws_agg.root_uri(), "capabilities": {} }
+            }),
+            json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
+            // Open 2.5 MiB policy -> succeeds.
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {
+                    "textDocument": {
+                        "uri": agg_pol_uri,
+                        "languageId": "json",
+                        "version": 1,
+                        "text": policy_2_5m
+                    }
+                }
+            }),
+            // Open 2.5 MiB contract while 2.5 MiB policy is open -> 5 MiB > 4 MiB -> OVERLAY_BUDGET_EXCEEDED!
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {
+                    "textDocument": {
+                        "uri": agg_fc_uri,
+                        "languageId": "json",
+                        "version": 1,
+                        "text": contract_2_5m
+                    }
+                }
+            }),
+            // Close policy to free budget -> opening 2.5 MiB contract now succeeds!
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didClose",
+                "params": { "textDocument": { "uri": agg_pol_uri } }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {
+                    "textDocument": {
+                        "uri": agg_fc_uri,
+                        "languageId": "json",
+                        "version": 2,
+                        "text": contract_2_5m
+                    }
+                }
+            }),
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "shutdown", "params": null }),
+            json!({ "jsonrpc": "2.0", "method": "exit", "params": null }),
+        ],
+    );
+    let agg_alerts = show_messages(&agg_msgs);
+    assert_eq!(agg_alerts.len(), 1, "agg_alerts: {agg_alerts:#?}");
+    assert!(
+        agg_alerts[0]["params"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("OVERLAY_BUDGET_EXCEEDED")
+    );
+    assert!(
+        latest_diags_for(&agg_msgs, &agg_app_uri)
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "FLOW_CONTRACT_VIOLATION"),
+        "both 2.5 MiB persisted files must remain evaluated cleanly"
+    );
+    });
+
+    // -------------------------------------------------------------------------
+    // 5. Oversized `.wodget` source control (> 512 KiB): rejected without
+    //    corrupting last consistent snapshot, and surfaced on startup!
+    // -------------------------------------------------------------------------
+    let ws_src = TempWorkspace::new("r3-f5-oversized-source");
+    ws_src.write("app.wodget", multi_file_app());
+    ws_src.write("ui/badge.wodget", badge_module());
+    ws_src.write("policy.json", multi_file_policy());
+    let src_app_uri = ws_src.uri("app.wodget");
+    let oversized_src = pad_source_to_exact_bytes(multi_file_app(), source_file_bytes() + 1);
+    let (post_line, post_col) = find_utf16_pos(multi_file_app(), "post writes");
+
+    let mut srv_src = LspServer::new(LspConfig {
+        workspace: Some(ws_src.root.clone()),
+    })
+    .unwrap();
+    let src_msgs = run_session(
+        &mut srv_src,
+        &[
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "rootUri": ws_src.root_uri(), "capabilities": {} }
+            }),
+            json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {
+                    "textDocument": {
+                        "uri": src_app_uri,
+                        "languageId": "wodget",
+                        "version": 1,
+                        "text": multi_file_app()
+                    }
+                }
+            }),
+            // Oversized didSave WITH text (> 512 KiB) -> rejected with FILE_TOO_LARGE,
+            // last consistent snapshot stays intact (hover on `post` still resolves!).
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didSave",
+                "params": {
+                    "textDocument": { "uri": src_app_uri },
+                    "text": oversized_src
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "textDocument/hover",
+                "params": {
+                    "textDocument": { "uri": src_app_uri },
+                    "position": { "line": post_line, "character": post_col + 1 }
+                }
+            }),
+            json!({ "jsonrpc": "2.0", "id": 3, "method": "shutdown", "params": null }),
+            json!({ "jsonrpc": "2.0", "method": "exit", "params": null }),
+        ],
+    );
+    let src_alerts = show_messages(&src_msgs);
+    assert_eq!(src_alerts.len(), 1);
+    assert!(
+        src_alerts[0]["params"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("FILE_TOO_LARGE")
+    );
+    assert!(
+        response_by_id(&src_msgs, 2)["result"]["contents"]["value"]
+            .as_str()
+            .unwrap()
+            .contains("writes board.message"),
+        "rejected oversized source save must not corrupt last consistent snapshot"
+    );
+
+    // Persisted oversized `.wodget` on disk -> startup explicitly publishes FILE_TOO_LARGE!
+    ws_src.write("app.wodget", &oversized_src);
+    let mut srv_src_restart = LspServer::new(LspConfig {
+        workspace: Some(ws_src.root.clone()),
+    })
+    .unwrap();
+    let src_restart = run_session(
+        &mut srv_src_restart,
+        &[
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "rootUri": ws_src.root_uri(), "capabilities": {} }
+            }),
+            json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "shutdown", "params": null }),
+            json!({ "jsonrpc": "2.0", "method": "exit", "params": null }),
+        ],
+    );
+    assert!(
+        latest_diags_for(&src_restart, &src_app_uri)
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "FILE_TOO_LARGE"),
+        "oversized persisted .wodget must surface FILE_TOO_LARGE on startup: {src_restart:#?}"
+    );
+}
+
+#[test]
+fn round3_finding3_missing_uses_code_action_syntax_aware_fixtures() {
+    let policy_two_actors = r#"{
+  "schema_version": 3,
+  "data": {
+    "board": { "fields": { "message": "text" } },
+    "audit": { "fields": { "note": "text" } }
+  },
+  "capabilities": {
+    "post": { "store": "board", "field": "message" },
+    "log_audit": { "store": "audit", "field": "note" }
+  },
+  "actors": {
+    "first": { "reads": [], "uses": [] },
+    "second": { "reads": [], "uses": ["post", "log_audit"] }
+  }
+}"#;
+
+    // Case 1: Comments and strings containing `uses`, braces `{ }`, and semicolons `;`.
+    let tricky_comments_strings = r#"app "CommentsStringsUses" {
+  layout workspace;
+  data board { message: text = ""; }
+  data audit { note: text = ""; }
+  capability post writes board.message;
+  capability log_audit writes audit.note;
+  // actor decoy { uses fake; }
+  actor first {
+    // uses decoy_a; { }
+    state note: text = "uses fake; { }";
+    view { <p>{note}</p> }
+  }
+  actor second {
+    // uses post; { fake };
+    state bait: text = "uses post; { }";
+    action send() {
+      invoke post(bait);
+    }
+    view { <button on:click={send()}>Send</button> }
+  }
+}
+"#;
+
+    // Case 2: Two actors on one line (only `second` must receive `uses post;`).
+    let two_actors_one_line = r#"app "TwoActorsOneLine" {
+  layout workspace;
+  data board { message: text = ""; }
+  data audit { note: text = ""; }
+  capability post writes board.message;
+  capability log_audit writes audit.note;
+  actor first { view { <p>ok</p> } } actor second { state msg: text = "hi"; action send() { invoke post(msg); } view { <button on:click={send()}>Go</button> } }
+}
+"#;
+
+    // Case 3: Existing grant list (`uses log_audit;` with comment & string decoys).
+    let existing_grant_list = r#"app "ExistingGrantList" {
+  layout workspace;
+  data board { message: text = ""; }
+  data audit { note: text = ""; }
+  capability post writes board.message;
+  capability log_audit writes audit.note;
+  actor first { view { <p>ok</p> } }
+  actor second {
+    // uses decoy;
+    uses log_audit;
+    state msg: text = "uses fake; ;";
+    action send() {
+      invoke log_audit(msg);
+      invoke post(msg);
+    }
+    view { <button on:click={send()}>Go</button> }
+  }
+}
+"#;
+
+    // Case 4: CRLF line endings (`\r\n`) preserved cleanly.
+    let crlf_fixture = tricky_comments_strings.replace('\n', "\r\n");
+
+    let run_fix_case = |label: &str, src: &str, expect_crlf: bool| -> String {
+        let ws = TempWorkspace::new(&format!("r3-f3-{label}"));
+        ws.write("app.wodget", src);
+        ws.write("policy.json", policy_two_actors);
+        let app_uri = ws.uri("app.wodget");
+        let (inv_line, _) = find_utf16_pos(src, "invoke post(");
+
+        let mut srv = LspServer::new(LspConfig {
+            workspace: Some(ws.root.clone()),
+        })
+        .unwrap();
+        let msgs = run_session(
+            &mut srv,
+            &[
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": { "rootUri": ws.root_uri(), "capabilities": {} }
+                }),
+                json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "textDocument/codeAction",
+                    "params": {
+                        "textDocument": { "uri": app_uri },
+                        "range": {
+                            "start": { "line": inv_line, "character": 0 },
+                            "end": { "line": inv_line, "character": 200 }
+                        },
+                        "context": { "diagnostics": [], "only": ["quickfix"] }
+                    }
+                }),
+            ],
+        );
+        let actions = response_by_id(&msgs, 2)["result"].as_array().unwrap();
+        let fix = actions
+            .iter()
+            .find(|a| {
+                a["title"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("post") && t.contains("second"))
+            })
+            .unwrap_or_else(|| {
+                panic!("case `{label}`: expected `post` quickfix for `second`, got {actions:#?}")
+            });
+
+        let mut bufs = BTreeMap::from([(app_uri.clone(), src.to_owned())]);
+        apply_lsp_workspace_edit(&fix["edit"], &mut bufs);
+        let updated = bufs[&app_uri].clone();
+
+        if expect_crlf {
+            assert!(
+                !updated.replace("\r\n", "").contains('\n'),
+                "case `{label}` must preserve CRLF line endings: {updated:?}"
+            );
+        }
+
+        // Push updated buffer via didChange and confirm diagnostics clear cleanly!
+        let recheck = run_session(
+            &mut srv,
+            &[
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "textDocument/didChange",
+                    "params": {
+                        "textDocument": { "uri": app_uri, "version": 2 },
+                        "contentChanges": [{ "text": updated }]
+                    }
+                }),
+                json!({ "jsonrpc": "2.0", "id": 3, "method": "shutdown", "params": null }),
+                json!({ "jsonrpc": "2.0", "method": "exit", "params": null }),
+            ],
+        );
+        assert!(
+            latest_diags_for(&recheck, &app_uri).unwrap().is_empty(),
+            "case `{label}` must clear diagnostics cleanly after applying LSP codeAction: {recheck:#?}"
+        );
+        updated
+    };
+
+    let fixed_comments = run_fix_case("comments-strings", tricky_comments_strings, false);
+    assert!(fixed_comments.contains("// uses post; { fake };"));
+    assert!(fixed_comments.contains("state bait: text = \"uses post; { }\";"));
+    assert!(fixed_comments.contains("actor first {\n    // uses decoy_a; { }"));
+
+    let fixed_one_line = run_fix_case("two-actors-one-line", two_actors_one_line, false);
+    assert!(fixed_one_line.contains("actor first { view { <p>ok</p> } }"));
+    assert!(fixed_one_line.contains("actor second { uses post;"));
+
+    let fixed_existing = run_fix_case("existing-grant", existing_grant_list, false);
+    assert!(fixed_existing.contains("uses log_audit, post;"));
+    assert!(fixed_existing.contains("// uses decoy;"));
+    assert!(fixed_existing.contains("state msg: text = \"uses fake; ;\";"));
+
+    let fixed_crlf = run_fix_case("crlf", &crlf_fixture, true);
+    assert!(fixed_crlf.contains("uses post;\r\n"));
+
+    // Case 5: Duplicate grant suppressed (actor already declares `uses post;`, policy omits `post`).
+    let already_has_uses = r#"app "DuplicateSuppressed" {
+  layout workspace;
+  data board { message: text = ""; }
+  capability post writes board.message;
+  actor second {
+    uses post;
+    state msg: text = "hi";
+    action send() {
+      invoke post(msg);
+    }
+    view { <button on:click={send()}>Go</button> }
+  }
+}
+"#;
+    let policy_omitting_post = r#"{
+  "schema_version": 3,
+  "data": { "board": { "fields": { "message": "text" } } },
+  "capabilities": { "post": { "store": "board", "field": "message" } },
+  "actors": { "second": { "reads": [], "uses": [] } }
+}"#;
+    let ws_dup = TempWorkspace::new("r3-f3-dup-suppressed");
+    ws_dup.write("app.wodget", already_has_uses);
+    ws_dup.write("policy.json", policy_omitting_post);
+    let dup_uri = ws_dup.uri("app.wodget");
+    let (dup_line, _) = find_utf16_pos(already_has_uses, "uses post;");
+    let (dup_inv_line, _) = find_utf16_pos(already_has_uses, "invoke post(msg)");
+
+    let mut srv_dup = LspServer::new(LspConfig {
+        workspace: Some(ws_dup.root.clone()),
+    })
+    .unwrap();
+    let dup_msgs = run_session(
+        &mut srv_dup,
+        &[
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "rootUri": ws_dup.root_uri(), "capabilities": {} }
+            }),
+            json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "textDocument/codeAction",
+                "params": {
+                    "textDocument": { "uri": dup_uri },
+                    "range": {
+                        "start": { "line": dup_line, "character": 0 },
+                        "end": { "line": dup_inv_line, "character": 40 }
+                    },
+                    "context": { "diagnostics": [], "only": ["quickfix"] }
+                }
+            }),
+            json!({ "jsonrpc": "2.0", "id": 3, "method": "shutdown", "params": null }),
+            json!({ "jsonrpc": "2.0", "method": "exit", "params": null }),
+        ],
+    );
+    let dup_actions = response_by_id(&dup_msgs, 2)["result"].as_array().unwrap();
+    assert!(
+        !dup_actions.iter().any(|a| {
+            a["title"]
+                .as_str()
+                .is_some_and(|t| t.contains("uses") && t.contains("post"))
+        }),
+        "duplicate `uses post` quickfix must be suppressed when actor already has `uses post;`: {dup_actions:#?}"
     );
 }

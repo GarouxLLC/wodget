@@ -292,3 +292,105 @@ fn standalone_crate_covers_targeted_quickfix_skipped_checks_and_fetch_profile_pa
         vec!["provider_admission_unavailable".to_owned()]
     );
 }
+
+#[test]
+fn standalone_crate_enforces_complete_quickfix_selector_and_syntax_aware_uses() {
+    let crlf_app = [
+        r#"app "CrateQuickFix" {"#,
+        "  layout workspace;",
+        "  data board {",
+        r#"    message: text = "";"#,
+        "  }",
+        "  capability post writes board.message;",
+        "  actor sender { // uses fake; { }",
+        r#"    state note: text = "uses fake; { }";"#,
+        "    action send() {",
+        "      invoke post(note);",
+        "    }",
+        "    view {",
+        "      <button on:click={send()}>Send</button>",
+        "    }",
+        "  }",
+        "}",
+        "",
+    ]
+    .join("\r\n");
+    let policy = r#"{
+  "schema_version": 3,
+  "data": { "board": { "fields": { "message": "text" } } },
+  "capabilities": { "post": { "store": "board", "field": "message" } },
+  "actors": { "sender": { "reads": [], "uses": ["post"] } }
+}"#;
+    let mut snap = WorkspaceSnapshot::new();
+    snap.set_file("app.wodget", crlf_app.clone()).unwrap();
+    snap.set_policy(Some("policy.json"), policy).unwrap();
+    snap.set_entry("app.wodget").unwrap();
+    let mut eng = IdeEngine::new(snap);
+
+    let diag = eng.diagnose(true);
+    assert_eq!(diag.diagnostics.len(), 1);
+    let only = &diag.diagnostics[0];
+    let fix_idx = only
+        .quick_fixes
+        .iter()
+        .position(|f| f.kind == "quickfix" && f.title.contains("uses post"))
+        .expect("expected syntax-aware uses quick fix");
+
+    // Incomplete and empty selectors rejected with INVALID_SELECTOR in dry_run and write modes.
+    for selector in [
+        QuickFixSelector::default(),
+        QuickFixSelector {
+            diagnostic_id: None,
+            file: Some("app.wodget".into()),
+            diagnostic_code: None,
+        },
+        QuickFixSelector {
+            diagnostic_id: None,
+            file: None,
+            diagnostic_code: Some(only.code.clone()),
+        },
+        QuickFixSelector {
+            diagnostic_id: Some("   ".into()),
+            file: None,
+            diagnostic_code: None,
+        },
+    ] {
+        for dry_run in [true, false] {
+            let err = eng
+                .apply_quick_fix_targeted(&selector, fix_idx, dry_run)
+                .unwrap_err();
+            assert_eq!(err.code, "INVALID_SELECTOR");
+            assert_eq!(
+                eng.snapshot().effective_file("app.wodget").unwrap(),
+                crlf_app
+            );
+        }
+    }
+
+    // Matching ID+fields succeeds in dry_run, and unique legacy (file, code) succeeds on write.
+    let preview = eng
+        .apply_quick_fix_targeted(
+            &QuickFixSelector {
+                diagnostic_id: Some(only.diagnostic_id.clone()),
+                file: Some("app.wodget".into()),
+                diagnostic_code: Some(only.code.clone()),
+            },
+            fix_idx,
+            true,
+        )
+        .expect("matching ID+fields succeeds");
+    assert!(preview.diagnose.valid);
+
+    let applied = eng
+        .apply_quick_fix_targeted(
+            &QuickFixSelector::by_file_and_code("app.wodget", &only.code),
+            fix_idx,
+            false,
+        )
+        .expect("unique legacy (file, code) succeeds");
+    assert!(applied.diagnose.valid);
+    let updated = &applied.updated_files["app.wodget"];
+    assert!(!updated.replace("\r\n", "").contains('\n'));
+    assert!(updated.contains("  actor sender { // uses fake; { }\r\n    uses post;\r\n"));
+    assert!(updated.contains(r#"state note: text = "uses fake; { }";"#));
+}

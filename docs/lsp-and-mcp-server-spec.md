@@ -106,7 +106,7 @@ Communicates over standard MCP JSON-RPC (`stdio`). All tools use **flat, minimal
 | Tool | Mode | Input | Output |
 |---|---|---|---|
 | `diagnose` | Read | `{ entry?, files_overlay?, policy_overlay?, contract_overlay?, include_warnings?: bool }` | `{ valid, error_count, warning_count, semantic_checks_run, checks_skipped[], diagnostics: [{ diagnostic_id, code, severity, file, span, message, expected?, actual?, candidates?, related[], quick_fixes[] }] }` |
-| `apply_quick_fix` | Write *(disabled in `--readonly`)* | `{ diagnostic_id?, file?, diagnostic_code?, fix_index, dry_run?: bool }` | Applies a specific compiler-generated fix by snapshot-bound `diagnostic_id` (or unique legacy `{ file, diagnostic_code }`; rejects stale/ambiguous selectors), or returns unified diff when `dry_run: true`, and re-runs `diagnose`. |
+| `apply_quick_fix` | Write *(disabled in `--readonly`)* | `{ fix_index, (diagnostic_id [, file?, diagnostic_code?]) \| (file, diagnostic_code), dry_run?: bool }` | Applies a specific compiler-generated fix requiring `fix_index` plus either nonempty `diagnostic_id` or both nonempty `file` and `diagnostic_code` (rejects incomplete/empty selectors with `INVALID_SELECTOR`, stale IDs with `STALE_DIAGNOSTIC`, ambiguous legacy pairs with `AMBIGUOUS_DIAGNOSTIC`, and oversized outputs with `FILE_TOO_LARGE` before staging; distinguishes `POST_COMMIT_REFRESH_FAILED`), or returns unified diff when `dry_run: true`, and re-runs `diagnose`. |
 | `format_source` | Read / Write | `{ files: string[], write?: bool }` | Returns formatted source or unified diff (never mutates disk unless `write: true` and not `--readonly`). |
 
 #### B. Semantic Introspection and Safe Refactoring

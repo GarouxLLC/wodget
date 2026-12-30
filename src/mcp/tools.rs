@@ -14,7 +14,10 @@ use crate::{
     language::source::is_source_path,
     mcp::{
         browser_preview::{PreviewInteraction, PreviewRequest, Viewport, run_synthetic_preview},
-        workspace::{BatchWriteError, ConfinedWorkspace, PendingWrite, WriteFaultHook},
+        workspace::{
+            BatchWriteError, ConfinedWorkspace, PendingWrite, WriteFaultAction, WriteFaultHook,
+            WriteFaultPoint, max_file_bytes_for_path,
+        },
     },
 };
 use serde_json::{Map, Value, json};
@@ -39,15 +42,49 @@ impl ToolError {
     }
 
     pub(crate) fn batch_write(err: BatchWriteError) -> Self {
-        let details = json!({
-            "failed_path": err.failed_path,
-            "rolled_back_paths": err.rolled_back_paths,
-            "rollback_conflicts": err.rollback_conflicts,
-            "unrecovered_paths": err.unrecovered_paths,
-        });
+        let mut details = Map::new();
+        details.insert("failed_path".into(), json!(err.failed_path));
+        if let Some(path) = &err.failed_path
+            && err.actual_bytes.is_some()
+        {
+            details.insert("path".into(), json!(path));
+        }
+        if let Some(actual_bytes) = err.actual_bytes {
+            details.insert("actual_bytes".into(), json!(actual_bytes));
+        }
+        if let Some(limit_bytes) = err.limit_bytes {
+            details.insert("limit_bytes".into(), json!(limit_bytes));
+        }
+        details.insert("rolled_back_paths".into(), json!(err.rolled_back_paths));
+        details.insert("rollback_conflicts".into(), json!(err.rollback_conflicts));
+        details.insert("unrecovered_paths".into(), json!(err.unrecovered_paths));
         Self {
             code: err.code,
             message: err.message,
+            details: Some(Value::Object(details)),
+        }
+    }
+
+    pub(crate) fn post_commit_refresh_failed(
+        committed_paths: Vec<String>,
+        refresh_err: IdeError,
+    ) -> Self {
+        let paths_display = committed_paths.join(", ");
+        let message = format!(
+            "writes ALREADY committed on disk for [{paths_display}], but post-commit workspace refresh failed ({}: {}); retrying would repeat the mutation",
+            refresh_err.code, refresh_err.message
+        );
+        let details = json!({
+            "committed": true,
+            "committed_paths": committed_paths,
+            "refresh_error": {
+                "code": refresh_err.code,
+                "message": refresh_err.message,
+            },
+        });
+        Self {
+            code: "POST_COMMIT_REFRESH_FAILED".to_owned(),
+            message,
             details: Some(details),
         }
     }
@@ -88,17 +125,33 @@ pub fn tool_definitions(enable_browser_preview: bool) -> Vec<Value> {
         }),
         json!({
             "name": "apply_quick_fix",
-            "description": "Apply (or dry-run preview) a compiler-generated quick fix for a specific diagnostic (targeting by snapshot-bound diagnostic_id from diagnose, or unambiguous (file, diagnostic_code)) and re-run workspace diagnostics. Rejects stale/mismatched/ambiguous selectors without writing disk. Multi-file writes are staged transactionally; write mode is disabled under --readonly.",
+            "description": "Apply (or dry-run preview) a compiler-generated quick fix for a specific diagnostic and re-run workspace diagnostics. Requires `fix_index` plus either a nonempty `diagnostic_id` from diagnose (optionally paired with corroborating `file` and/or `diagnostic_code`) or both nonempty `file` and `diagnostic_code` (legacy unambiguous pair). Rejects incomplete, empty, stale, mismatched, or ambiguous selectors without writing disk. Multi-file writes are staged transactionally; write mode is disabled under --readonly.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "diagnostic_id": { "type": "string", "description": "Snapshot-bound diagnostic_id returned by diagnose (preferred; uniquely targets one diagnostic)." },
-                    "file": { "type": "string", "description": "Optional workspace-relative file path reported on the diagnostic (validated against diagnostic_id if both are supplied, or paired with diagnostic_code when unambiguous)." },
-                    "diagnostic_code": { "type": "string", "description": "Optional stable diagnostic code (e.g. AUTHORITY, TYPE, FLOW_CONTRACT_VIOLATION; validated against diagnostic_id if both are supplied)." },
+                    "diagnostic_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Nonempty snapshot-bound diagnostic_id returned by diagnose (preferred; uniquely targets one diagnostic and may be accompanied by corroborating `file` and/or `diagnostic_code`)."
+                    },
+                    "file": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Nonempty workspace-relative file path reported on the diagnostic (validated against `diagnostic_id` when supplied, or required alongside `diagnostic_code` when `diagnostic_id` is omitted)."
+                    },
+                    "diagnostic_code": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Nonempty stable diagnostic code (e.g. AUTHORITY, TYPE, FLOW_CONTRACT_VIOLATION; validated against `diagnostic_id` when supplied, or required alongside `file` when `diagnostic_id` is omitted)."
+                    },
                     "fix_index": { "type": "integer", "minimum": 0, "description": "Zero-based index into the diagnostic's quick_fixes array." },
                     "dry_run": { "type": "boolean", "description": "Preview unified diff without mutating disk (default: false)." }
                 },
                 "required": ["fix_index"],
+                "anyOf": [
+                    { "required": ["diagnostic_id"] },
+                    { "required": ["file", "diagnostic_code"] }
+                ],
                 "additionalProperties": false
             }
         }),
@@ -461,8 +514,8 @@ fn tool_diagnose(
                     .any(|k| normalize_workspace_path(k).ok().as_deref() == Some(entry_path))
             });
             if !in_overlay && speculative.effective_file(entry_path).is_none() {
-                let content =
-                    workspace.read_confined_file(entry_path, crate::limits::source_file_bytes())?;
+                let content = workspace
+                    .read_confined_file(entry_path, max_file_bytes_for_path(entry_path))?;
                 speculative.set_file(entry_path, content)?;
             }
             speculative.set_entry(entry_path)?;
@@ -494,6 +547,40 @@ fn tool_apply_quick_fix(
     let diagnostic_code = optional_str(args, "diagnostic_code")?.map(str::to_owned);
     let fix_index = required_usize(args, "fix_index")?;
     let dry_run = optional_bool(args, "dry_run")?.unwrap_or(false);
+
+    // Enforce complete, nonempty quick-fix selector before touching disk or IdeEngine:
+    // require either nonempty `diagnostic_id` (optionally with nonempty corroborating
+    // `file`/`diagnostic_code`) or both nonempty `file` and `diagnostic_code`.
+    if let Some(id) = diagnostic_id.as_deref()
+        && id.trim().is_empty()
+    {
+        return Err(ToolError::ide(IdeError::new(
+            "INVALID_SELECTOR",
+            "`diagnostic_id` must be a non-empty string",
+        )));
+    }
+    if let Some(f) = file_raw
+        && f.trim().is_empty()
+    {
+        return Err(ToolError::ide(IdeError::new(
+            "INVALID_SELECTOR",
+            "`file` must be a non-empty workspace-relative path",
+        )));
+    }
+    if let Some(code) = diagnostic_code.as_deref()
+        && code.trim().is_empty()
+    {
+        return Err(ToolError::ide(IdeError::new(
+            "INVALID_SELECTOR",
+            "`diagnostic_code` must be a non-empty string",
+        )));
+    }
+    if diagnostic_id.is_none() && (file_raw.is_none() || diagnostic_code.is_none()) {
+        return Err(ToolError::ide(IdeError::new(
+            "INVALID_SELECTOR",
+            "quick fix selector must provide a non-empty `diagnostic_id` or both `file` and `diagnostic_code`",
+        )));
+    }
 
     let norm_file = match file_raw {
         Some(f) => Some(workspace.reject_symlink_if_present(f)?),
@@ -565,12 +652,7 @@ fn tool_format_source(
     let mut originals = snapshot_originals(&snap);
     for norm in &normalized_files {
         if snap.effective_file(norm).is_none() {
-            let max_bytes = if is_source_path(norm) {
-                crate::limits::source_file_bytes()
-            } else {
-                MAX_OVERLAY_BYTES
-            };
-            let content = workspace.read_confined_file(norm, max_bytes)?;
+            let content = workspace.read_confined_file(norm, max_file_bytes_for_path(norm))?;
             snap.set_file(norm, content.clone())?;
             originals.insert(norm.clone(), content);
         }
@@ -919,17 +1001,19 @@ pub fn build_preview_request(
 
     let mut sources = engine.snapshot().effective_source_files();
     if !sources.contains_key(&entry) {
-        let entry_src = workspace.read_confined_file(&entry, crate::limits::source_file_bytes())?;
+        let entry_src = workspace.read_confined_file(&entry, max_file_bytes_for_path(&entry))?;
         sources.insert(entry.clone(), entry_src);
     }
 
     let policy_json = if engine.snapshot().policy_path() == Some(policy_norm.as_str()) {
         match engine.snapshot().effective_policy() {
             Some(p) => p.to_owned(),
-            None => workspace.read_confined_file(&policy_norm, MAX_OVERLAY_BYTES)?,
+            None => {
+                workspace.read_confined_file(&policy_norm, max_file_bytes_for_path(&policy_norm))?
+            }
         }
     } else {
-        workspace.read_confined_file(&policy_norm, MAX_OVERLAY_BYTES)?
+        workspace.read_confined_file(&policy_norm, max_file_bytes_for_path(&policy_norm))?
     };
 
     Ok(PreviewRequest {
@@ -984,14 +1068,40 @@ fn persist_batch_and_reconcile(
     fault_hook: Option<&WriteFaultHook>,
 ) -> Result<(), ToolError> {
     let write_res = workspace.write_batch_transactional_with_hook(pending, fault_hook);
-    // Reconcile the engine snapshot with actual disk state after BOTH success and failure.
-    let reconcile_res = refresh_workspace_snapshot(workspace, engine);
     match write_res {
         Ok(()) => {
-            reconcile_res.map_err(ToolError::ide)?;
+            let committed_paths: Vec<String> = pending
+                .iter()
+                .map(|w| {
+                    normalize_workspace_path(&w.rel_path).unwrap_or_else(|_| w.rel_path.clone())
+                })
+                .collect();
+            if let Some(h) = fault_hook {
+                let point = WriteFaultPoint::AfterCommitBeforeRefresh {
+                    committed_paths: committed_paths.clone(),
+                };
+                if let WriteFaultAction::Fail { code, message } =
+                    h.evaluate(&point, workspace.root())
+                {
+                    return Err(ToolError::post_commit_refresh_failed(
+                        committed_paths,
+                        IdeError::new(code, message),
+                    ));
+                }
+            }
+            if let Err(refresh_err) = refresh_workspace_snapshot(workspace, engine) {
+                return Err(ToolError::post_commit_refresh_failed(
+                    committed_paths,
+                    refresh_err,
+                ));
+            }
             Ok(())
         }
-        Err(batch_err) => Err(ToolError::batch_write(*batch_err)),
+        Err(batch_err) => {
+            // Reconcile the engine snapshot with actual disk state after failed/partially-rolled-back writes.
+            let _ = refresh_workspace_snapshot(workspace, engine);
+            Err(ToolError::batch_write(*batch_err))
+        }
     }
 }
 
@@ -1020,7 +1130,7 @@ fn build_transient_snapshot(
         let norm_entry = workspace.reject_symlink_if_present(entry_raw)?;
         if snap.effective_file(&norm_entry).is_none() {
             let content =
-                workspace.read_confined_file(&norm_entry, crate::limits::source_file_bytes())?;
+                workspace.read_confined_file(&norm_entry, max_file_bytes_for_path(&norm_entry))?;
             snap.set_file(&norm_entry, content)?;
         }
         snap.set_entry(&norm_entry)?;
@@ -1062,7 +1172,7 @@ fn resolve_json_arg(
     if let Some(in_snap) = snapshot.effective_file(&norm) {
         return Ok(in_snap.to_owned());
     }
-    workspace.read_confined_file(&norm, MAX_OVERLAY_BYTES)
+    workspace.read_confined_file(&norm, max_file_bytes_for_path(&norm))
 }
 
 fn parse_symbol_query(

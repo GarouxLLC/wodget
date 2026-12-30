@@ -32,6 +32,21 @@ use std::{
 
 static TMP_WRITE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Returns the path-specific maximum UTF-8 byte length permitted when reading
+/// or writing `rel_path` in the confined MCP workspace.
+///
+/// - `.wodget` and `.ifc` source files use the active compiler source limit
+///   (`crate::limits::source_file_bytes()`, 512 KiB by default).
+/// - Policy/flow-contract JSON and other confined workspace files use
+///   [`MAX_OVERLAY_BYTES`] (4 MiB).
+pub fn max_file_bytes_for_path(rel_path: &str) -> usize {
+    if is_source_path(rel_path) {
+        crate::limits::source_file_bytes()
+    } else {
+        MAX_OVERLAY_BYTES
+    }
+}
+
 /// A single file mutation participating in a transactional multi-file write batch.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingWrite {
@@ -47,6 +62,10 @@ pub struct BatchWriteError {
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failed_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual_bytes: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_bytes: Option<usize>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rolled_back_paths: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -65,6 +84,23 @@ impl BatchWriteError {
             code: code.into(),
             message: message.into(),
             failed_path,
+            actual_bytes: None,
+            limit_bytes: None,
+            rolled_back_paths: Vec::new(),
+            rollback_conflicts: Vec::new(),
+            unrecovered_paths: Vec::new(),
+        }
+    }
+
+    fn file_too_large(path: String, actual_bytes: usize, limit_bytes: usize) -> Self {
+        Self {
+            code: "FILE_TOO_LARGE".to_owned(),
+            message: format!(
+                "proposed content for `{path}` ({actual_bytes} bytes) exceeds {limit_bytes}-byte limit"
+            ),
+            failed_path: Some(path),
+            actual_bytes: Some(actual_bytes),
+            limit_bytes: Some(limit_bytes),
             rolled_back_paths: Vec::new(),
             rollback_conflicts: Vec::new(),
             unrecovered_paths: Vec::new(),
@@ -90,7 +126,8 @@ impl fmt::Display for BatchWriteError {
 
 impl std::error::Error for BatchWriteError {}
 
-/// Deterministic fault-injection points inside [`ConfinedWorkspace::write_batch_transactional_with_hook`].
+/// Deterministic fault-injection points inside [`ConfinedWorkspace::write_batch_transactional_with_hook`]
+/// and post-commit workspace refresh reconciliation.
 #[doc(hidden)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WriteFaultPoint {
@@ -99,6 +136,7 @@ pub enum WriteFaultPoint {
     BeforeReplace { index: usize, rel_path: String },
     AfterReplace { index: usize, rel_path: String },
     BeforeRollback { index: usize, rel_path: String },
+    AfterCommitBeforeRefresh { committed_paths: Vec<String> },
 }
 
 /// Action returned by a [`WriteFaultHook`] at a [`WriteFaultPoint`].
@@ -125,6 +163,8 @@ pub enum WriteFaultHook {
     FailReplaceAt(usize),
     /// Fail rollback of target at 0-based `index`.
     FailRollbackAt(usize),
+    /// Fail post-commit workspace refresh after all targets have committed on disk.
+    FailPostCommitRefresh,
     /// Custom callback invoked at every fault point with `(point, workspace_root)`.
     Callback(WriteFaultCallback),
 }
@@ -135,13 +175,14 @@ impl fmt::Debug for WriteFaultHook {
             Self::FailStageAt(idx) => f.debug_tuple("FailStageAt").field(idx).finish(),
             Self::FailReplaceAt(idx) => f.debug_tuple("FailReplaceAt").field(idx).finish(),
             Self::FailRollbackAt(idx) => f.debug_tuple("FailRollbackAt").field(idx).finish(),
+            Self::FailPostCommitRefresh => f.write_str("FailPostCommitRefresh"),
             Self::Callback(_) => f.write_str("Callback(..)"),
         }
     }
 }
 
 impl WriteFaultHook {
-    fn evaluate(&self, point: &WriteFaultPoint, root: &Path) -> WriteFaultAction {
+    pub(crate) fn evaluate(&self, point: &WriteFaultPoint, root: &Path) -> WriteFaultAction {
         match self {
             Self::FailStageAt(target) => match point {
                 WriteFaultPoint::BeforeStage { index, rel_path } if index == target => {
@@ -171,6 +212,18 @@ impl WriteFaultHook {
                         code: "WORKSPACE_IO".into(),
                         message: format!(
                             "injected rollback failure for `{rel_path}` (index {index})"
+                        ),
+                    }
+                }
+                _ => WriteFaultAction::Continue,
+            },
+            Self::FailPostCommitRefresh => match point {
+                WriteFaultPoint::AfterCommitBeforeRefresh { committed_paths } => {
+                    WriteFaultAction::Fail {
+                        code: "WORKSPACE_IO".into(),
+                        message: format!(
+                            "injected post-commit refresh failure after committing [{}]",
+                            committed_paths.join(", ")
                         ),
                     }
                 }
@@ -268,11 +321,11 @@ impl ConfinedWorkspace {
     /// `policy.json` and `flow.contract.json` strictly within `--workspace`.
     pub fn discover_snapshot(&self) -> Result<WorkspaceSnapshot, IdeError> {
         let mut snapshot = WorkspaceSnapshot::new();
+        snapshot.set_limits(crate::limits::CompilerLimits::current());
         let mut queue: VecDeque<(PathBuf, String)> = VecDeque::new();
         queue.push_back((self.root.clone(), String::new()));
 
         let mut file_count = 0usize;
-        let max_source_file_bytes = crate::limits::source_file_bytes();
 
         while let Some((dir_path, rel_prefix)) = queue.pop_front() {
             let read_dir = fs::read_dir(&dir_path).map_err(|e| {
@@ -327,7 +380,8 @@ impl ConfinedWorkspace {
                         ));
                     }
                     let normalized = normalize_workspace_path(&rel)?;
-                    let content = self.read_confined_file(&normalized, max_source_file_bytes)?;
+                    let content =
+                        self.read_confined_file(&normalized, max_file_bytes_for_path(&normalized))?;
                     snapshot.set_file(&normalized, content)?;
                 }
             }
@@ -335,12 +389,16 @@ impl ConfinedWorkspace {
 
         // Load configured or default `policy.json`.
         if let Some(policy_rel) = &self.policy_path {
-            let content = self.read_confined_file(policy_rel, MAX_OVERLAY_BYTES)?;
+            let content =
+                self.read_confined_file(policy_rel, max_file_bytes_for_path(policy_rel))?;
             snapshot.set_policy(Some(policy_rel), content)?;
         } else {
             match self.verify_confined_existing_file("policy.json") {
                 Ok(_) => {
-                    let content = self.read_confined_file("policy.json", MAX_OVERLAY_BYTES)?;
+                    let content = self.read_confined_file(
+                        "policy.json",
+                        max_file_bytes_for_path("policy.json"),
+                    )?;
                     snapshot.set_policy(Some("policy.json"), content)?;
                 }
                 Err(e) if e.code == "FILE_NOT_FOUND" => {}
@@ -350,13 +408,16 @@ impl ConfinedWorkspace {
 
         // Load configured or default `flow.contract.json`.
         if let Some(contract_rel) = &self.flow_contract_path {
-            let content = self.read_confined_file(contract_rel, MAX_OVERLAY_BYTES)?;
+            let content =
+                self.read_confined_file(contract_rel, max_file_bytes_for_path(contract_rel))?;
             snapshot.set_flow_contract(Some(contract_rel), content)?;
         } else {
             match self.verify_confined_existing_file("flow.contract.json") {
                 Ok(_) => {
-                    let content =
-                        self.read_confined_file("flow.contract.json", MAX_OVERLAY_BYTES)?;
+                    let content = self.read_confined_file(
+                        "flow.contract.json",
+                        max_file_bytes_for_path("flow.contract.json"),
+                    )?;
                     snapshot.set_flow_contract(Some("flow.contract.json"), content)?;
                 }
                 Err(e) if e.code == "FILE_NOT_FOUND" => {}
@@ -388,7 +449,10 @@ impl ConfinedWorkspace {
         if bytes.len() > max_bytes {
             return Err(IdeError::new(
                 "FILE_TOO_LARGE",
-                format!("file `{rel}` exceeds {max_bytes}-byte limit"),
+                format!(
+                    "file `{rel}` ({} bytes or more) exceeds {max_bytes}-byte limit",
+                    bytes.len()
+                ),
             ));
         }
         String::from_utf8(bytes).map_err(|e| {
@@ -538,16 +602,18 @@ impl ConfinedWorkspace {
         expected_original: Option<&str>,
         new_content: &str,
     ) -> Result<(), IdeError> {
-        if new_content.len() > MAX_OVERLAY_BYTES {
+        let norm_path = normalize_workspace_path(rel)?;
+        let max_bytes = max_file_bytes_for_path(&norm_path);
+        if new_content.len() > max_bytes {
             return Err(IdeError::new(
                 "FILE_TOO_LARGE",
                 format!(
-                    "content for `{rel}` ({} bytes) exceeds {MAX_OVERLAY_BYTES}-byte limit",
+                    "proposed content for `{norm_path}` ({} bytes) exceeds {max_bytes}-byte limit",
                     new_content.len()
                 ),
             ));
         }
-        let (canonical, meta) = self.verify_writable_confined(rel)?;
+        let (canonical, meta) = self.verify_writable_confined(&norm_path)?;
         let parent = canonical.parent().ok_or_else(|| {
             IdeError::new(
                 "WORKSPACE_IO",
@@ -618,11 +684,13 @@ impl ConfinedWorkspace {
                 ));
             }
             if let Some(expected) = expected_original {
-                let current = self.read_confined_file(rel, MAX_OVERLAY_BYTES)?;
+                let current = self.read_confined_file(&norm_path, max_bytes)?;
                 if current != expected {
                     return Err(IdeError::new(
                         "CONCURRENT_MODIFICATION",
-                        format!("`{rel}` changed on disk while tool ran; refusing to overwrite"),
+                        format!(
+                            "`{norm_path}` changed on disk while tool ran; refusing to overwrite"
+                        ),
                     ));
                 }
             }
@@ -695,23 +763,20 @@ impl ConfinedWorkspace {
         let mut seen_paths = BTreeSet::new();
 
         for write in writes {
-            if write.new_content.len() > MAX_OVERLAY_BYTES {
-                return Err(Box::new(BatchWriteError::preflight(
-                    "FILE_TOO_LARGE",
-                    format!(
-                        "content for `{}` ({} bytes) exceeds {MAX_OVERLAY_BYTES}-byte limit",
-                        write.rel_path,
-                        write.new_content.len()
-                    ),
-                    Some(write.rel_path.clone()),
-                )));
-            }
             let norm_path = normalize_workspace_path(&write.rel_path).map_err(|e| {
                 Box::new(BatchWriteError::from_ide_error(
                     e,
                     Some(write.rel_path.clone()),
                 ))
             })?;
+            let max_bytes = max_file_bytes_for_path(&norm_path);
+            if write.new_content.len() > max_bytes {
+                return Err(Box::new(BatchWriteError::file_too_large(
+                    norm_path,
+                    write.new_content.len(),
+                    max_bytes,
+                )));
+            }
             if !seen_paths.insert(norm_path.clone()) {
                 return Err(Box::new(BatchWriteError::preflight(
                     "DUPLICATE_WRITE_TARGET",
@@ -722,6 +787,22 @@ impl ConfinedWorkspace {
             let (canonical, meta) = self.verify_writable_confined(&norm_path).map_err(|e| {
                 Box::new(BatchWriteError::from_ide_error(e, Some(norm_path.clone())))
             })?;
+            if meta.len() > max_bytes as u64 {
+                let actual = usize::try_from(meta.len()).unwrap_or(usize::MAX);
+                return Err(Box::new(BatchWriteError {
+                    code: "FILE_TOO_LARGE".to_owned(),
+                    message: format!(
+                        "existing file `{norm_path}` ({} bytes) exceeds {max_bytes}-byte limit",
+                        meta.len()
+                    ),
+                    failed_path: Some(norm_path),
+                    actual_bytes: Some(actual),
+                    limit_bytes: Some(max_bytes),
+                    rolled_back_paths: Vec::new(),
+                    rollback_conflicts: Vec::new(),
+                    unrecovered_paths: Vec::new(),
+                }));
+            }
             let parent = canonical
                 .parent()
                 .ok_or_else(|| {
@@ -740,7 +821,7 @@ impl ConfinedWorkspace {
                 )));
             }
             let current = self
-                .read_confined_file(&norm_path, MAX_OVERLAY_BYTES)
+                .read_confined_file(&norm_path, max_bytes)
                 .map_err(|e| {
                     Box::new(BatchWriteError::from_ide_error(e, Some(norm_path.clone())))
                 })?;
@@ -885,7 +966,20 @@ impl ConfinedWorkspace {
                         ),
                     ));
                 }
-                let current = self.read_confined_file(&item.norm_path, MAX_OVERLAY_BYTES)?;
+                let max_bytes = max_file_bytes_for_path(&item.norm_path);
+                let current = match self.read_confined_file(&item.norm_path, max_bytes) {
+                    Ok(content) => content,
+                    Err(e) if e.code == "FILE_TOO_LARGE" => {
+                        return Err(IdeError::new(
+                            "CONCURRENT_MODIFICATION",
+                            format!(
+                                "`{}` changed on disk after staging (exceeded {max_bytes}-byte limit); refusing to overwrite",
+                                item.norm_path
+                            ),
+                        ));
+                    }
+                    Err(e) => return Err(e),
+                };
                 if current != item.expected_original {
                     return Err(IdeError::new(
                         "CONCURRENT_MODIFICATION",
@@ -973,7 +1067,20 @@ impl ConfinedWorkspace {
                         ),
                     ));
                 }
-                let current = self.read_confined_file(&rep.norm_path, MAX_OVERLAY_BYTES)?;
+                let max_bytes = max_file_bytes_for_path(&rep.norm_path);
+                let current = match self.read_confined_file(&rep.norm_path, max_bytes) {
+                    Ok(content) => content,
+                    Err(e) if e.code == "FILE_TOO_LARGE" => {
+                        return Err(IdeError::new(
+                            "ROLLBACK_CONFLICT",
+                            format!(
+                                "`{}` was modified concurrently before rollback; leaving external edit intact",
+                                rep.norm_path
+                            ),
+                        ));
+                    }
+                    Err(e) => return Err(e),
+                };
                 if current != rep.new_content {
                     return Err(IdeError::new(
                         "ROLLBACK_CONFLICT",
@@ -991,7 +1098,19 @@ impl ConfinedWorkspace {
                 )?;
                 let rename_res = (|| -> Result<(), IdeError> {
                     // Re-check right before rename so we never clobber a concurrent edit.
-                    let recheck = self.read_confined_file(&rep.norm_path, MAX_OVERLAY_BYTES)?;
+                    let recheck = match self.read_confined_file(&rep.norm_path, max_bytes) {
+                        Ok(content) => content,
+                        Err(e) if e.code == "FILE_TOO_LARGE" => {
+                            return Err(IdeError::new(
+                                "ROLLBACK_CONFLICT",
+                                format!(
+                                    "`{}` was modified concurrently right before rollback rename",
+                                    rep.norm_path
+                                ),
+                            ));
+                        }
+                        Err(e) => return Err(e),
+                    };
                     if recheck != rep.new_content {
                         return Err(IdeError::new(
                             "ROLLBACK_CONFLICT",
@@ -1055,6 +1174,8 @@ impl ConfinedWorkspace {
             code: final_code,
             message: summary,
             failed_path: Some(failed_path),
+            actual_bytes: None,
+            limit_bytes: None,
             rolled_back_paths,
             rollback_conflicts,
             unrecovered_paths,

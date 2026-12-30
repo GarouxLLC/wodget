@@ -254,7 +254,7 @@ impl LspServer {
         };
 
         let outcome = match method {
-            "initialized" => Ok(handlers::compute_publish_diagnostics(ws, None)),
+            "initialized" => Ok(handlers::handle_initialized(ws)),
             "textDocument/didOpen" => handlers::handle_did_open(ws, params),
             "textDocument/didChange" => handlers::handle_did_change(ws, params),
             "textDocument/didSave" => handlers::handle_did_save(ws, params),

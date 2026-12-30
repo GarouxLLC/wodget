@@ -1,6 +1,7 @@
 //! Deterministic machine-applicable quick fixes and source formatting (spec Sections 2.2, 2.3 & 4.1A).
 
 use crate::{
+    ast::{Actor, Program},
     flow_contract::{
         self, Contract, Endpoint, NodeKind, RestrictionAllow, RestrictionFrom, RuleStatus, Segment,
         analysis::{WitnessExplanation, WitnessSinkClass},
@@ -18,6 +19,8 @@ use crate::{
     },
     language::{
         formatter,
+        lexer::{self, Kind as TokKind, Token},
+        parser,
         source::{ByteRange, SourceFile, is_source_path},
     },
 };
@@ -158,9 +161,13 @@ pub fn format_source(
 /// diagnostic matched by `selector`, returning updated file contents, unified
 /// diffs, and re-run diagnostics.
 ///
+/// - Requires either a nonempty `selector.diagnostic_id` OR both a nonempty
+///   `selector.file` and a nonempty `selector.diagnostic_code` (rejecting
+///   incomplete or whitespace-only selectors with `INVALID_SELECTOR` before
+///   inspecting diagnostics or mutating `snapshot`).
 /// - When `selector.diagnostic_id` is supplied, matches that exact snapshot-bound
 ///   diagnostic (rejecting with `STALE_DIAGNOSTIC` if absent or `DIAGNOSTIC_MISMATCH`
-///   if `file`/`diagnostic_code` disagree).
+///   if any corroborating `file`/`diagnostic_code` disagrees).
 /// - When `selector.diagnostic_id` is omitted, requires `(file, diagnostic_code)` to
 ///   match **exactly one** diagnostic (rejecting with `AMBIGUOUS_DIAGNOSTIC` listing
 ///   candidate `diagnostic_id`s when 2+ match).
@@ -171,28 +178,49 @@ pub fn apply_quick_fix_targeted(
     fix_index: usize,
     dry_run: bool,
 ) -> Result<ApplyQuickFixResult, IdeError> {
-    let norm_file = match selector.file.as_deref() {
+    let diagnostic_id = match selector.diagnostic_id.as_deref() {
+        Some(raw) if raw.trim().is_empty() => {
+            return Err(IdeError::new(
+                "INVALID_SELECTOR",
+                "quick fix selector `diagnostic_id` must be nonempty",
+            ));
+        }
+        other => other,
+    };
+    let raw_file = match selector.file.as_deref() {
+        Some(raw) if raw.trim().is_empty() => {
+            return Err(IdeError::new(
+                "INVALID_SELECTOR",
+                "quick fix selector `file` must be nonempty",
+            ));
+        }
+        other => other,
+    };
+    let diagnostic_code = match selector.diagnostic_code.as_deref() {
+        Some(raw) if raw.trim().is_empty() => {
+            return Err(IdeError::new(
+                "INVALID_SELECTOR",
+                "quick fix selector `diagnostic_code` must be nonempty",
+            ));
+        }
+        other => other,
+    };
+
+    if diagnostic_id.is_none() && (raw_file.is_none() || diagnostic_code.is_none()) {
+        return Err(IdeError::new(
+            "INVALID_SELECTOR",
+            "quick fix selector must provide a nonempty `diagnostic_id` or both `file` and `diagnostic_code`",
+        ));
+    }
+
+    let norm_file = match raw_file {
         Some(f) => Some(normalize_workspace_path(f)?),
         None => None,
     };
 
-    if selector.diagnostic_id.is_none() && norm_file.is_none() && selector.diagnostic_code.is_none()
-    {
-        return Err(IdeError::new(
-            "INVALID_SELECTOR",
-            "quick fix selector must provide `diagnostic_id` or `(file, diagnostic_code)`",
-        ));
-    }
-
     let initial = diagnose(snapshot, cache, true);
 
-    let diag = if let Some(diag_id) = selector.diagnostic_id.as_deref() {
-        if diag_id.trim().is_empty() {
-            return Err(IdeError::new(
-                "STALE_DIAGNOSTIC",
-                "diagnostic_id cannot be empty; re-run `diagnose` to obtain a fresh diagnostic_id",
-            ));
-        }
+    let diag = if let Some(diag_id) = diagnostic_id {
         let found = initial
             .diagnostics
             .iter()
@@ -216,7 +244,7 @@ pub fn apply_quick_fix_targeted(
                 ),
             ));
         }
-        if let Some(expected_code) = selector.diagnostic_code.as_deref()
+        if let Some(expected_code) = diagnostic_code
             && found.code != expected_code
         {
             return Err(IdeError::new(
@@ -229,24 +257,23 @@ pub fn apply_quick_fix_targeted(
         }
         found
     } else {
+        let (Some(expected_file), Some(expected_code)) = (norm_file.as_deref(), diagnostic_code)
+        else {
+            return Err(IdeError::new(
+                "INVALID_SELECTOR",
+                "quick fix selector must provide a nonempty `diagnostic_id` or both `file` and `diagnostic_code`",
+            ));
+        };
         let matches: Vec<&IdeDiagnostic> = initial
             .diagnostics
             .iter()
-            .filter(|d| {
-                norm_file.as_deref().is_none_or(|f| d.file == f)
-                    && selector
-                        .diagnostic_code
-                        .as_deref()
-                        .is_none_or(|c| d.code == c)
-            })
+            .filter(|d| d.file == expected_file && d.code == expected_code)
             .collect();
         match matches.as_slice() {
             [] => {
-                let code_desc = selector.diagnostic_code.as_deref().unwrap_or("<any>");
-                let file_desc = norm_file.as_deref().unwrap_or("<any>");
                 return Err(IdeError::new(
                     "DIAGNOSTIC_NOT_FOUND",
-                    format!("no diagnostic `{code_desc}` found in `{file_desc}`"),
+                    format!("no diagnostic `{expected_code}` found in `{expected_file}`"),
                 ));
             }
             [only] => *only,
@@ -497,95 +524,167 @@ fn is_word_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
 }
 
+struct LexedUsesClause {
+    names: Vec<String>,
+    insert_byte: usize,
+}
+
+struct LexedActorBody {
+    open_brace_idx: usize,
+    close_brace_idx: usize,
+    uses_clauses: Vec<LexedUsesClause>,
+}
+
 fn suggest_insert_uses(
     diag: &IdeDiagnostic,
     sources: &BTreeMap<String, SourceFile>,
     index: &WorkspaceIndex,
 ) -> Option<QuickFix> {
+    if !is_source_path(&diag.file) {
+        return None;
+    }
     let sf = sources.get(&diag.file)?;
-    // Identify capability name from message against known capabilities/operations.
-    let cap_name = index
-        .symbols
-        .iter()
-        .filter(|s| matches!(s.kind.as_str(), "capability" | "operation"))
-        .map(|s| s.name.as_str())
-        .find(|name| find_whole_word(&diag.message, name).is_some())
-        .map(str::to_owned)
-        .or_else(|| {
-            extract_mentioned_token(&diag.message).filter(|t| {
-                index
-                    .symbols
-                    .iter()
-                    .any(|s| matches!(s.kind.as_str(), "capability" | "operation") && s.name == *t)
-            })
-        })?;
-
-    // Find enclosing actor in this file (handling both full-block and header-only actor spans).
-    let actor = index
-        .actors
-        .iter()
-        .filter(|a| a.file == diag.file && a.span.start_line <= diag.span.start_line)
-        .max_by_key(|a| a.span.start_line)
-        .or_else(|| {
-            index
-                .actors
-                .iter()
-                .find(|a| a.file == diag.file && find_whole_word(&diag.message, &a.name).is_some())
-        })?;
-    if actor.uses.iter().any(|u| u == &cap_name) {
+    let text = sf.text();
+    if diag.span.start_byte > diag.span.end_byte || diag.span.end_byte > text.len() {
         return None;
     }
 
-    let text = sf.text();
-    let actor_start = actor.span.start_byte.min(text.len());
-    let tail = &text[actor_start..];
-    let open_brace = tail.find('{')?;
-    let mut depth = 0usize;
-    let mut block_end_rel = tail.len();
-    for (i, ch) in tail[open_brace..].char_indices() {
-        match ch {
-            '{' => depth += 1,
-            '}' => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    block_end_rel = open_brace + i + 1;
-                    break;
-                }
-            }
-            _ => {}
-        }
-    }
-    let actor_slice = &tail[..block_end_rel];
+    // Require syntactically valid source so malformed syntax suppresses the fix.
+    let unit = parser::parse_unit(text).ok()?;
+    let tokens = lexer::lex(text).ok()?;
 
-    // If actor already has a `uses ...;` line, append `, <cap>` before `;`.
-    if let Some(uses_rel) = find_whole_word(actor_slice, "uses") {
-        let after_uses = &actor_slice[uses_rel..];
-        if let Some(semi_rel) = after_uses.find(';') {
-            let insert_at = actor_start + uses_rel + semi_rel;
-            let insert_span = IdeSpan::from_byte_range(
-                sf,
-                ByteRange {
-                    start: insert_at,
-                    end: insert_at,
-                },
-            );
-            return Some(QuickFix {
-                title: format!("Add `{cap_name}` to `uses` in actor `{}`", actor.name),
-                kind: "quickfix".into(),
-                edits: WorkspaceEdit::single(&diag.file, insert_span, format!(", {cap_name}")),
-            });
-        }
+    // Resolve the diagnostic to its unique enclosing actor strictly via AST spans.
+    let mut enclosing_actors = unit.program.actors.iter().enumerate().filter(|(_, actor)| {
+        actor.span.range.is_some_and(|range| {
+            range.start < range.end
+                && range.end <= text.len()
+                && diag.span.start_byte >= range.start
+                && diag.span.end_byte <= range.end
+        })
+    });
+    let (actor_idx, actor) = enclosing_actors.next()?;
+    if enclosing_actors.next().is_some() {
+        return None;
+    }
+    if unit
+        .program
+        .actors
+        .iter()
+        .filter(|a| a.name == actor.name)
+        .count()
+        != 1
+    {
+        return None;
     }
 
-    // Otherwise insert `    uses <cap>;\n` right after the actor opening `{`.
-    let after_brace = actor_start + open_brace + 1;
-    let insert_at = if text[after_brace..].starts_with('\n') {
-        after_brace + 1
-    } else if text[after_brace..].starts_with("\r\n") {
-        after_brace + 2
+    let cap_name = extract_missing_capability_name(diag, actor, &unit.program, index)?;
+    if !is_valid_wodget_ident(&cap_name) {
+        return None;
+    }
+
+    // Suppress duplicate grants from AST or workspace index.
+    if actor.uses.iter().any(|u| u == &cap_name)
+        || index.actors.iter().any(|a| {
+            a.file == diag.file && a.name == actor.name && a.uses.iter().any(|u| u == &cap_name)
+        })
+    {
+        return None;
+    }
+
+    let actor_range = actor.span.range?;
+    let body = inspect_actor_body_tokens(&tokens, actor, actor_range)?;
+
+    // Also suppress if any lexed `uses` clause in the actor already lists `cap_name`.
+    if body
+        .uses_clauses
+        .iter()
+        .any(|clause| clause.names.iter().any(|name| name == &cap_name))
+    {
+        return None;
+    }
+
+    let (insert_at, insert_text, title) = if let Some(clause) = body.uses_clauses.last() {
+        (
+            clause.insert_byte,
+            format!(", {cap_name}"),
+            format!("Add `{cap_name}` to `uses` in actor `{}`", actor.name),
+        )
     } else {
-        after_brace
+        let open_tok = tokens.get(body.open_brace_idx)?;
+        let next_tok = tokens.get(body.open_brace_idx + 1)?;
+        if next_tok.start < open_tok.end || next_tok.start > text.len() {
+            return None;
+        }
+        let between = &text[open_tok.end..next_tok.start];
+        if let Some(first_nl_rel) = between.find('\n') {
+            let nl_abs = open_tok.end + first_nl_rel;
+            let insert_at = nl_abs + 1;
+            let eol = detect_line_ending_at_lf(text, nl_abs);
+            let indent = if body.open_brace_idx + 1 < body.close_brace_idx {
+                line_leading_indent(text, next_tok.start).to_owned()
+            } else {
+                format!("{}  ", line_leading_indent(text, actor_range.start))
+            };
+            (
+                insert_at,
+                format!("{indent}uses {cap_name};{eol}"),
+                format!("Insert `uses {cap_name};` in actor `{}`", actor.name),
+            )
+        } else {
+            let insert_at = open_tok.end;
+            let trailing_space = if text[insert_at..].starts_with([' ', '\t']) {
+                ""
+            } else {
+                " "
+            };
+            (
+                insert_at,
+                format!(" uses {cap_name};{trailing_space}"),
+                format!("Insert `uses {cap_name};` in actor `{}`", actor.name),
+            )
+        }
     };
+
+    if insert_at > text.len() || !text.is_char_boundary(insert_at) {
+        return None;
+    }
+
+    // Verify the resulting edit parses cleanly and adds `cap_name` exactly once to ONLY this actor.
+    let mut candidate = String::with_capacity(text.len() + insert_text.len());
+    candidate.push_str(&text[..insert_at]);
+    candidate.push_str(&insert_text);
+    candidate.push_str(&text[insert_at..]);
+    let mut verify_limits = crate::limits::CompilerLimits::current();
+    verify_limits.source_file_bytes = verify_limits.source_file_bytes.max(candidate.len());
+    let reparsed = verify_limits.run(|| parser::parse_unit(&candidate)).ok()?;
+    if reparsed.program.actors.len() != unit.program.actors.len() {
+        return None;
+    }
+    for (idx, (old_a, new_a)) in unit
+        .program
+        .actors
+        .iter()
+        .zip(&reparsed.program.actors)
+        .enumerate()
+    {
+        if old_a.name != new_a.name {
+            return None;
+        }
+        if idx == actor_idx {
+            if new_a.uses.len() != old_a.uses.len() + 1 {
+                return None;
+            }
+            if new_a.uses.iter().filter(|u| *u == &cap_name).count() != 1 {
+                return None;
+            }
+            if !old_a.uses.iter().all(|u| new_a.uses.contains(u)) {
+                return None;
+            }
+        } else if new_a.uses != old_a.uses {
+            return None;
+        }
+    }
+
     let insert_span = IdeSpan::from_byte_range(
         sf,
         ByteRange {
@@ -594,10 +693,263 @@ fn suggest_insert_uses(
         },
     );
     Some(QuickFix {
-        title: format!("Insert `uses {cap_name};` in actor `{}`", actor.name),
+        title,
         kind: "quickfix".into(),
-        edits: WorkspaceEdit::single(&diag.file, insert_span, format!("    uses {cap_name};\n")),
+        edits: WorkspaceEdit::single(&diag.file, insert_span, insert_text),
     })
+}
+
+fn extract_missing_capability_name(
+    diag: &IdeDiagnostic,
+    actor: &Actor,
+    program: &Program,
+    index: &WorkspaceIndex,
+) -> Option<String> {
+    let mut known_caps: BTreeSet<&str> = index
+        .symbols
+        .iter()
+        .filter(|s| matches!(s.kind.as_str(), "capability" | "operation"))
+        .map(|s| s.name.as_str())
+        .collect();
+    for cap in &program.capabilities {
+        known_caps.insert(cap.name.as_str());
+    }
+    for op in &program.operations {
+        known_caps.insert(op.name.as_str());
+    }
+    if known_caps.is_empty() {
+        return None;
+    }
+
+    // 1. Compiler recovering-checker form: "<actor> cannot use <capability>".
+    if let Some((lhs, rhs)) = diag.message.split_once(" cannot use ") {
+        if lhs.trim() != actor.name {
+            return None;
+        }
+        let cand = rhs
+            .trim()
+            .trim_matches(|c: char| matches!(c, '`' | '\'' | '"' | '.' | ';'));
+        return known_caps.contains(cand).then(|| cand.to_owned());
+    }
+
+    // 2. Direct capability-name diagnostic message from strict action checker.
+    let trimmed = diag.message.trim();
+    if known_caps.contains(trimmed) {
+        return Some(trimmed.to_owned());
+    }
+
+    // 3. Explicitly mentioned token matching a known capability/operation.
+    if let Some(tok) =
+        extract_mentioned_token(&diag.message).filter(|t| known_caps.contains(t.as_str()))
+    {
+        return Some(tok);
+    }
+
+    // 4. Unambiguous whole-word match among known capabilities/operations.
+    let matches: Vec<&str> = known_caps
+        .into_iter()
+        .filter(|name| find_whole_word(&diag.message, name).is_some())
+        .collect();
+    match matches.as_slice() {
+        [only] => Some((*only).to_owned()),
+        _ => None,
+    }
+}
+
+fn is_valid_wodget_ident(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !first.is_ascii_alphabetic() && first != '_' {
+        return false;
+    }
+    if !chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+        return false;
+    }
+    !matches!(
+        name,
+        "__proto__"
+            | "null"
+            | "as"
+            | "prototype"
+            | "constructor"
+            | "if"
+            | "then"
+            | "else"
+            | "true"
+            | "false"
+    )
+}
+
+fn inspect_actor_body_tokens(
+    tokens: &[Token],
+    actor: &Actor,
+    actor_range: ByteRange,
+) -> Option<LexedActorBody> {
+    let start_idx = tokens.iter().position(|t| t.start == actor_range.start)?;
+    let open_brace_idx = if actor.headless {
+        if !matches!(&tokens.get(start_idx)?.kind, TokKind::Ident(w) if w == "headless")
+            || !matches!(&tokens.get(start_idx + 1)?.kind, TokKind::Ident(w) if w == "actor")
+            || !matches!(&tokens.get(start_idx + 2)?.kind, TokKind::Ident(w) if w == &actor.name)
+        {
+            return None;
+        }
+        start_idx + 3
+    } else {
+        if !matches!(&tokens.get(start_idx)?.kind, TokKind::Ident(w) if w == "actor")
+            || !matches!(&tokens.get(start_idx + 1)?.kind, TokKind::Ident(w) if w == &actor.name)
+        {
+            return None;
+        }
+        start_idx + 2
+    };
+    if tokens.get(open_brace_idx)?.kind != TokKind::Symbol('{') {
+        return None;
+    }
+
+    let mut brace_depth = 0usize;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut at_member_start = false;
+    let mut close_brace_idx: Option<usize> = None;
+    let mut uses_clauses = Vec::new();
+
+    let mut i = open_brace_idx;
+    while i < tokens.len() {
+        let tok = &tokens[i];
+        if tok.start >= actor_range.end {
+            break;
+        }
+        match &tok.kind {
+            TokKind::Symbol('{') => {
+                brace_depth += 1;
+                at_member_start = brace_depth == 1 && paren_depth == 0 && bracket_depth == 0;
+                i += 1;
+            }
+            TokKind::Symbol('}') => {
+                if brace_depth == 0 {
+                    return None;
+                }
+                brace_depth -= 1;
+                if brace_depth == 0 {
+                    if paren_depth != 0 || bracket_depth != 0 || tok.end != actor_range.end {
+                        return None;
+                    }
+                    close_brace_idx = Some(i);
+                    break;
+                }
+                at_member_start = brace_depth == 1 && paren_depth == 0 && bracket_depth == 0;
+                i += 1;
+            }
+            TokKind::Symbol('(') => {
+                paren_depth += 1;
+                at_member_start = false;
+                i += 1;
+            }
+            TokKind::Symbol(')') => {
+                paren_depth = paren_depth.checked_sub(1)?;
+                at_member_start = false;
+                i += 1;
+            }
+            TokKind::Symbol('[') => {
+                bracket_depth += 1;
+                at_member_start = false;
+                i += 1;
+            }
+            TokKind::Symbol(']') => {
+                bracket_depth = bracket_depth.checked_sub(1)?;
+                at_member_start = false;
+                i += 1;
+            }
+            TokKind::Block(_) => {
+                if brace_depth == 1 && paren_depth == 0 && bracket_depth == 0 {
+                    at_member_start = true;
+                }
+                i += 1;
+            }
+            TokKind::Symbol(';') => {
+                if brace_depth == 1 && paren_depth == 0 && bracket_depth == 0 {
+                    at_member_start = true;
+                }
+                i += 1;
+            }
+            TokKind::Ident(word)
+                if brace_depth == 1
+                    && paren_depth == 0
+                    && bracket_depth == 0
+                    && at_member_start
+                    && word == "uses" =>
+            {
+                let mut j = i + 1;
+                let mut names = Vec::new();
+                loop {
+                    let name_tok = tokens.get(j)?;
+                    if name_tok.end > actor_range.end {
+                        return None;
+                    }
+                    let TokKind::Ident(cap) = &name_tok.kind else {
+                        return None;
+                    };
+                    names.push(cap.clone());
+                    let last_ident_end = name_tok.end;
+                    j += 1;
+
+                    let sep_tok = tokens.get(j)?;
+                    if sep_tok.end > actor_range.end {
+                        return None;
+                    }
+                    match &sep_tok.kind {
+                        TokKind::Symbol(',') => {
+                            j += 1;
+                        }
+                        TokKind::Symbol(';') => {
+                            uses_clauses.push(LexedUsesClause {
+                                names,
+                                insert_byte: last_ident_end,
+                            });
+                            i = j + 1;
+                            at_member_start = true;
+                            break;
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+            _ => {
+                if brace_depth == 1 && paren_depth == 0 && bracket_depth == 0 {
+                    at_member_start = false;
+                }
+                i += 1;
+            }
+        }
+    }
+
+    let close_brace_idx = close_brace_idx?;
+    Some(LexedActorBody {
+        open_brace_idx,
+        close_brace_idx,
+        uses_clauses,
+    })
+}
+
+fn detect_line_ending_at_lf(text: &str, lf_byte: usize) -> &'static str {
+    if lf_byte > 0 && text.as_bytes().get(lf_byte - 1) == Some(&b'\r') {
+        "\r\n"
+    } else {
+        "\n"
+    }
+}
+
+fn line_leading_indent(text: &str, byte_offset: usize) -> &str {
+    let clamped = byte_offset.min(text.len());
+    let line_start = text[..clamped].rfind('\n').map_or(0, |pos| pos + 1);
+    let prefix = &text[line_start..clamped];
+    let ws_len = prefix
+        .bytes()
+        .take_while(|b| matches!(*b, b' ' | b'\t'))
+        .count();
+    &prefix[..ws_len]
 }
 
 fn suggest_insert_match_arm(
@@ -2299,6 +2651,116 @@ mod tests {
                 .remediations
                 .iter()
                 .any(|r| r.kind == "contract_allow_only")
+        );
+    }
+
+    #[test]
+    fn suggest_insert_uses_suppresses_uncertain_spans_and_malformed_sources() {
+        let valid_app = r#"app "SpanCheck" {
+  layout workspace;
+  data board {
+    message: text = "";
+  }
+  capability post writes board.message;
+  actor sender {
+    uses post;
+    action send() {
+      invoke post("ok");
+    }
+    view { <button on:click={send()}>Send</button> }
+  }
+}
+"#;
+        let sf = SourceFile::new("app.wodget".into(), valid_app);
+        let mut sources = BTreeMap::new();
+        sources.insert("app.wodget".to_owned(), sf.clone());
+        let mut snap = WorkspaceSnapshot::new();
+        snap.set_file("app.wodget", valid_app).unwrap();
+        let mut cache = AnalysisCache::new();
+        let index = crate::ide::symbols::build_workspace_index(&snap, &mut cache);
+
+        // 1. Diagnostic span outside any actor -> suppressed (never guesses actor by name!).
+        let outside_diag = IdeDiagnostic {
+            diagnostic_id: "diag_outside".into(),
+            code: "CAP_DENIED".into(),
+            severity: crate::ide::types::IdeSeverity::Error,
+            file: "app.wodget".into(),
+            span: IdeSpan::from_byte_range(&sf, ByteRange { start: 0, end: 3 }),
+            message: "sender cannot use post".into(),
+            related: vec![],
+            expected: None,
+            actual: None,
+            candidates: vec![],
+            quick_fixes: vec![],
+        };
+        assert!(
+            suggest_insert_uses(&outside_diag, &sources, &index).is_none(),
+            "diagnostic outside actor span must suppress uses quick fix"
+        );
+
+        // 2. Duplicate grant (actor already declares `uses post;`) -> suppressed!
+        let invoke_start = valid_app.find("invoke post").unwrap();
+        let dup_diag = IdeDiagnostic {
+            diagnostic_id: "diag_dup".into(),
+            code: "CAP_DENIED".into(),
+            severity: crate::ide::types::IdeSeverity::Error,
+            file: "app.wodget".into(),
+            span: IdeSpan::from_byte_range(
+                &sf,
+                ByteRange {
+                    start: invoke_start,
+                    end: invoke_start + "invoke post".len(),
+                },
+            ),
+            message: "sender cannot use post".into(),
+            related: vec![],
+            expected: None,
+            actual: None,
+            candidates: vec![],
+            quick_fixes: vec![],
+        };
+        assert!(
+            suggest_insert_uses(&dup_diag, &sources, &index).is_none(),
+            "duplicate grant must suppress uses quick fix"
+        );
+
+        // 3. Malformed syntax (missing opening `{` on actor) -> suppressed!
+        let malformed = r#"app "Bad" {
+  layout workspace;
+  data board { message: text = ""; }
+  capability post writes board.message;
+  actor sender
+    action send() { invoke post("ok"); }
+    view { <button on:click={send()}>Send</button> }
+  }
+}
+"#;
+        let bad_sf = SourceFile::new("app.wodget".into(), malformed);
+        let mut bad_sources = BTreeMap::new();
+        bad_sources.insert("app.wodget".to_owned(), bad_sf.clone());
+        let bad_invoke = malformed.find("invoke post").unwrap();
+        let bad_diag = IdeDiagnostic {
+            diagnostic_id: "diag_bad".into(),
+            code: "CAP_DENIED".into(),
+            severity: crate::ide::types::IdeSeverity::Error,
+            file: "app.wodget".into(),
+            span: IdeSpan::from_byte_range(
+                &bad_sf,
+                ByteRange {
+                    start: bad_invoke,
+                    end: bad_invoke + "invoke post".len(),
+                },
+            ),
+            message: "sender cannot use post".into(),
+            related: vec![],
+            expected: None,
+            actual: None,
+            candidates: vec![],
+            quick_fixes: vec![],
+        };
+        assert!(
+            suggest_insert_uses(&bad_diag, &bad_sources, &index).is_none(),
+            "malformed syntax must suppress uses quick fix"
         );
     }
 }

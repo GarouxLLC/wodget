@@ -2327,7 +2327,8 @@ fn mcp_apply_quick_fix_targets_specific_diagnostic_id_and_rejects_stale_ambiguou
 
     let mut server = McpServer::new(McpConfig::new(ws.path())).expect("start server");
 
-    // Verify `tools/list` schema advertises optional `diagnostic_id` and `required: ["fix_index"]`.
+    // Verify `tools/list` schema advertises nonempty `diagnostic_id`/`file`/`diagnostic_code`
+    // and `anyOf` selector alternatives alongside `required: ["fix_index"]`.
     let tools = rpc_req(&mut server, 1, "tools/list", json!({}));
     let qf_tool = tools["result"]["tools"]
         .as_array()
@@ -2335,8 +2336,34 @@ fn mcp_apply_quick_fix_targets_specific_diagnostic_id_and_rejects_stale_ambiguou
         .iter()
         .find(|t| t["name"] == "apply_quick_fix")
         .expect("apply_quick_fix tool");
-    assert!(qf_tool["inputSchema"]["properties"]["diagnostic_id"].is_object());
+    assert_eq!(
+        qf_tool["inputSchema"]["properties"]["diagnostic_id"]["minLength"],
+        json!(1)
+    );
+    assert_eq!(
+        qf_tool["inputSchema"]["properties"]["file"]["minLength"],
+        json!(1)
+    );
+    assert_eq!(
+        qf_tool["inputSchema"]["properties"]["diagnostic_code"]["minLength"],
+        json!(1)
+    );
     assert_eq!(qf_tool["inputSchema"]["required"], json!(["fix_index"]));
+    let any_of = qf_tool["inputSchema"]["anyOf"]
+        .as_array()
+        .expect("apply_quick_fix schema must declare anyOf selector alternatives");
+    assert!(
+        any_of
+            .iter()
+            .any(|alt| alt["required"] == json!(["diagnostic_id"])),
+        "expected diagnostic_id alternative in anyOf: {any_of:?}"
+    );
+    assert!(
+        any_of
+            .iter()
+            .any(|alt| alt["required"] == json!(["file", "diagnostic_code"])),
+        "expected (file, diagnostic_code) alternative in anyOf: {any_of:?}"
+    );
 
     // Diagnose yields TWO diagnostics with identical file, code, and fix title (`Replace `Badg` with `Badge``).
     let diag = call_tool_ok(&mut server, 2, "diagnose", json!({}));
@@ -3386,4 +3413,1105 @@ fn mcp_compile_summary_web_fetch_profile_truthful_incomplete_ineligible_and_wasm
             .any(|r| r == "unmapped_host"),
         "expected unmapped_host: {web_host}"
     );
+}
+
+#[test]
+fn mcp_write_preflight_enforces_path_specific_limits_across_sources_multibyte_batches_and_json() {
+    let source_limit = wodget::limits::source_file_bytes();
+    let overlay_limit = wodget::ide::MAX_OVERLAY_BYTES;
+    assert_eq!(
+        wodget::mcp::workspace::max_file_bytes_for_path("app.wodget"),
+        source_limit
+    );
+    assert_eq!(
+        wodget::mcp::workspace::max_file_bytes_for_path("legacy.ifc"),
+        source_limit
+    );
+    assert_eq!(
+        wodget::mcp::workspace::max_file_bytes_for_path("policy.json"),
+        overlay_limit
+    );
+    assert_eq!(
+        wodget::mcp::workspace::max_file_bytes_for_path("flow.contract.json"),
+        overlay_limit
+    );
+
+    let missing_uses_template = |pad: &str| -> String {
+        format!(
+            r#"app "LimitUses" {{
+  // PAD:{pad}
+  layout workspace;
+  data board {{
+    message: text = "";
+  }}
+  capability post writes board.message;
+  actor sender {{
+    state msg: text = "hi";
+    action send() {{
+      invoke post(msg);
+    }}
+    view {{
+      <button on:click={{send()}}>Send</button>
+    }}
+  }}
+}}
+"#
+        )
+    };
+    let simple_policy = r#"{
+  "schema_version": 3,
+  "data": { "board": { "fields": { "message": "text" } } },
+  "capabilities": { "post": { "store": "board", "field": "message" } },
+  "actors": { "sender": { "reads": [], "uses": ["post"] } }
+}"#;
+
+    let find_uses_post_diag = |diag: &Value| -> (String, usize) {
+        diag["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find_map(|d| {
+                let id = d["diagnostic_id"].as_str()?;
+                let idx = d["quick_fixes"]
+                    .as_array()?
+                    .iter()
+                    .position(|f| f["title"].as_str().unwrap_or("").contains("uses post"))?;
+                Some((id.to_owned(), idx))
+            })
+            .expect("expected missing `uses post` quick fix")
+    };
+
+    // 1. Both `.wodget` and `.ifc` suffixes: exact `source_file_bytes()` succeeds and reloads
+    //    (same session + restart), while `source_file_bytes() + 1` fails in preflight with zero staging.
+    for entry_file in ["app.wodget", "app.ifc"] {
+        let ws = TempWorkspace::new(if entry_file.ends_with(".ifc") {
+            "r3-f2-ifc"
+        } else {
+            "r3-f2-wodget"
+        });
+        ws.write(entry_file, &missing_uses_template(""));
+        ws.write("policy.json", simple_policy);
+
+        let mut server = McpServer::new(McpConfig::new(ws.path())).expect("start server");
+        let base_diag = call_tool_ok(&mut server, 1, "diagnose", json!({}));
+        let (base_id, base_fix) = find_uses_post_diag(&base_diag);
+        let base_dry = call_tool_ok(
+            &mut server,
+            2,
+            "apply_quick_fix",
+            json!({ "diagnostic_id": base_id, "fix_index": base_fix, "dry_run": true }),
+        );
+        let base_fixed_len = base_dry["updated_files"][entry_file]
+            .as_str()
+            .unwrap()
+            .len();
+        assert!(base_fixed_len < source_limit);
+
+        // 1a. Exact limit (`source_file_bytes()`): succeeds, persists, reloads in same session AND after restart.
+        let exact_pad = "a".repeat(source_limit - base_fixed_len);
+        ws.write(entry_file, &missing_uses_template(&exact_pad));
+        let d_exact = call_tool_ok(&mut server, 3, "diagnose", json!({}));
+        let (exact_id, exact_fix) = find_uses_post_diag(&d_exact);
+        let applied_exact = call_tool_ok(
+            &mut server,
+            4,
+            "apply_quick_fix",
+            json!({ "diagnostic_id": exact_id, "fix_index": exact_fix, "dry_run": false }),
+        );
+        assert_eq!(applied_exact["diagnose"]["valid"], json!(true));
+        let persisted_exact = ws.read(entry_file);
+        assert_eq!(
+            persisted_exact.len(),
+            source_limit,
+            "persisted `{entry_file}` must equal exact source limit"
+        );
+        assert_eq!(
+            call_tool_ok(&mut server, 5, "diagnose", json!({}))["valid"],
+            json!(true)
+        );
+        assert_no_temp_files(ws.path());
+
+        let mut restarted =
+            McpServer::new(McpConfig::new(ws.path())).expect("restart server at exact limit");
+        let d_restarted = call_tool_ok(&mut restarted, 1, "diagnose", json!({}));
+        assert_eq!(d_restarted["valid"], json!(true));
+
+        // 1b. One byte over (`source_file_bytes() + 1`): rejected BEFORE staging, zero writes, usable next query.
+        let over_pad = "a".repeat(source_limit + 1 - base_fixed_len);
+        let over_original = missing_uses_template(&over_pad);
+        assert!(over_original.len() <= source_limit);
+        ws.write(entry_file, &over_original);
+        let d_over = call_tool_ok(&mut server, 6, "diagnose", json!({}));
+        let (over_id, over_fix) = find_uses_post_diag(&d_over);
+
+        let no_stage_hook = WriteFaultHook::Callback(Arc::new(|point, _| {
+            panic!("preflight FILE_TOO_LARGE must fail before staging/replacing: {point:?}");
+        }));
+        server.set_write_fault_hook(Some(no_stage_hook));
+        let err = call_tool_err_obj(
+            &mut server,
+            7,
+            "apply_quick_fix",
+            json!({ "diagnostic_id": over_id, "fix_index": over_fix, "dry_run": false }),
+        );
+        server.set_write_fault_hook(None);
+
+        assert_eq!(err["code"], "FILE_TOO_LARGE");
+        assert_eq!(err["details"]["path"], entry_file);
+        assert_eq!(err["details"]["failed_path"], entry_file);
+        assert_eq!(err["details"]["actual_bytes"], json!(source_limit + 1));
+        assert_eq!(err["details"]["limit_bytes"], json!(source_limit));
+        let msg = err["message"].as_str().unwrap();
+        assert!(
+            msg.contains(entry_file)
+                && msg.contains(&(source_limit + 1).to_string())
+                && msg.contains(&source_limit.to_string()),
+            "FILE_TOO_LARGE message must name path, actual bytes, and limit: {msg}"
+        );
+        assert_eq!(
+            ws.read(entry_file),
+            over_original,
+            "rejected write must leave `{entry_file}` untouched"
+        );
+        assert_no_temp_files(ws.path());
+
+        // Same session remains usable for subsequent queries.
+        let d_next = call_tool_ok(&mut server, 8, "diagnose", json!({}));
+        assert_eq!(d_next["valid"], json!(false));
+        let sum_next = call_tool_ok(&mut server, 9, "workspace_summary", json!({}));
+        assert_eq!(sum_next["actors"], json!(["sender"]));
+    }
+
+    // 2. Multibyte UTF-8 text: UTF-8 byte length (NOT char count) enforces exact limit and +1 rejection.
+    {
+        let ws = TempWorkspace::new("r3-f2-multibyte");
+        ws.write("app.wodget", &missing_uses_template(""));
+        ws.write("policy.json", simple_policy);
+
+        let mut server = McpServer::new(McpConfig::new(ws.path())).expect("start mb server");
+        let d0 = call_tool_ok(&mut server, 1, "diagnose", json!({}));
+        let (id0, fix0) = find_uses_post_diag(&d0);
+        let dry0 = call_tool_ok(
+            &mut server,
+            2,
+            "apply_quick_fix",
+            json!({ "diagnostic_id": id0, "fix_index": fix0, "dry_run": true }),
+        );
+        let base_fixed_len = dry0["updated_files"]["app.wodget"].as_str().unwrap().len();
+
+        // Build UTF-8 padding dominated by 3-byte '中' chars so char count << source_limit
+        // while byte length hits exact `source_limit` and `source_limit + 1`.
+        let make_mb_pad = |target_bytes: usize| -> String {
+            let tri = target_bytes / 3;
+            let rem = target_bytes % 3;
+            let mut s = "中".repeat(tri);
+            s.push_str(&"x".repeat(rem));
+            assert_eq!(s.len(), target_bytes);
+            s
+        };
+
+        // 2a. Exact UTF-8 byte limit succeeds and reloads.
+        let mb_exact_pad = make_mb_pad(source_limit - base_fixed_len);
+        let mb_exact_src = missing_uses_template(&mb_exact_pad);
+        assert!(mb_exact_src.chars().count() < source_limit / 2);
+        ws.write("app.wodget", &mb_exact_src);
+        let d_exact = call_tool_ok(&mut server, 3, "diagnose", json!({}));
+        let (id_exact, fix_exact) = find_uses_post_diag(&d_exact);
+        let ok_exact = call_tool_ok(
+            &mut server,
+            4,
+            "apply_quick_fix",
+            json!({ "diagnostic_id": id_exact, "fix_index": fix_exact, "dry_run": false }),
+        );
+        assert_eq!(ok_exact["diagnose"]["valid"], json!(true));
+        let persisted = ws.read("app.wodget");
+        assert_eq!(persisted.len(), source_limit);
+        assert!(persisted.chars().count() < source_limit / 2);
+        assert_no_temp_files(ws.path());
+
+        // 2b. `source_limit + 1` UTF-8 bytes (char count still < source_limit / 2!) rejected with FILE_TOO_LARGE.
+        let mb_over_pad = make_mb_pad(source_limit + 1 - base_fixed_len);
+        let mb_over_src = missing_uses_template(&mb_over_pad);
+        assert!(mb_over_src.len() <= source_limit);
+        assert!(mb_over_src.chars().count() < source_limit / 2);
+        ws.write("app.wodget", &mb_over_src);
+        let d_over = call_tool_ok(&mut server, 5, "diagnose", json!({}));
+        let (id_over, fix_over) = find_uses_post_diag(&d_over);
+
+        server.set_write_fault_hook(Some(WriteFaultHook::Callback(Arc::new(|point, _| {
+            panic!("multibyte FILE_TOO_LARGE must fail before staging: {point:?}");
+        }))));
+        let err_mb = call_tool_err_obj(
+            &mut server,
+            6,
+            "apply_quick_fix",
+            json!({ "diagnostic_id": id_over, "fix_index": fix_over, "dry_run": false }),
+        );
+        server.set_write_fault_hook(None);
+        assert_eq!(err_mb["code"], "FILE_TOO_LARGE");
+        assert_eq!(err_mb["details"]["path"], "app.wodget");
+        assert_eq!(err_mb["details"]["actual_bytes"], json!(source_limit + 1));
+        assert_eq!(err_mb["details"]["limit_bytes"], json!(source_limit));
+        assert_eq!(ws.read("app.wodget"), mb_over_src);
+        assert_no_temp_files(ws.path());
+    }
+
+    // 3. Multi-file batches where ONLY the LAST output is oversized:
+    //    earlier target (`app.wodget`) must experience ZERO staging or replacement.
+    //    3a. Transactional batch `[app.wodget (small), z_ui.wodget (source_limit + 1)]`.
+    //    3b. End-to-end MCP `format_source(write: true)` batch `[app.wodget (small), z_big.json (> 4 MiB)]`.
+    {
+        let ws = TempWorkspace::new("r3-f2-multifile");
+        let app_unformatted = "app \"MultiLimit\" {\nimport { Badge } from \"./z_ui.wodget\";\nlayout workspace;\nactor demo { view { <Badge label=\"ok\"></Badge> } }\n}\n";
+        let z_ui_orig = "module {\n  export component Badge {\n    prop label: text;\n    view {\n      <span>{label}</span>\n    }\n  }\n}\n";
+        let policy = r#"{
+  "schema_version": 3,
+  "data": {},
+  "capabilities": {},
+  "actors": { "demo": { "reads": [], "uses": [] } }
+}"#;
+        ws.write("app.wodget", app_unformatted);
+        ws.write("z_ui.wodget", z_ui_orig);
+        ws.write("policy.json", policy);
+
+        let mut server = McpServer::new(McpConfig::new(ws.path())).expect("start multifile server");
+
+        // 3a. Multi-file `.wodget` batch where ONLY the last target (`z_ui.wodget`) is `source_limit + 1`.
+        let app_new = app_unformatted.replace("\"ok\"", "\"updated\"");
+        let mut z_ui_over = format!("// {}\n", "z".repeat(source_limit));
+        z_ui_over.truncate(source_limit + 1);
+        assert_eq!(z_ui_over.len(), source_limit + 1);
+
+        let pending = vec![
+            wodget::mcp::PendingWrite {
+                rel_path: "app.wodget".into(),
+                expected_original: app_unformatted.into(),
+                new_content: app_new,
+            },
+            wodget::mcp::PendingWrite {
+                rel_path: "z_ui.wodget".into(),
+                expected_original: z_ui_orig.into(),
+                new_content: z_ui_over,
+            },
+        ];
+        let no_stage_hook = WriteFaultHook::Callback(Arc::new(|point, _| {
+            panic!("multi-file preflight must reject before ANY target is staged: {point:?}");
+        }));
+        let batch_err = server
+            .workspace()
+            .write_batch_transactional_with_hook(&pending, Some(&no_stage_hook))
+            .expect_err("oversized last .wodget output must fail preflight");
+        assert_eq!(batch_err.code, "FILE_TOO_LARGE");
+        assert_eq!(batch_err.failed_path.as_deref(), Some("z_ui.wodget"));
+        assert_eq!(batch_err.actual_bytes, Some(source_limit + 1));
+        assert_eq!(batch_err.limit_bytes, Some(source_limit));
+        assert!(batch_err.rolled_back_paths.is_empty());
+        assert_eq!(ws.read("app.wodget"), app_unformatted);
+        assert_eq!(ws.read("z_ui.wodget"), z_ui_orig);
+        assert_no_temp_files(ws.path());
+
+        // 3b. End-to-end MCP `format_source(write: true)` multi-file batch where `app.wodget` is
+        //     small/changed and ONLY the last target (`z_big.json`) expands past `MAX_OVERLAY_BYTES`.
+        //     Compact JSON array of short strings fits comfortably under 4 MiB on disk, while
+        //     pretty-printing adds `\n  ` per element pushing it past 4 MiB!
+        let count = 600_000usize;
+        let mut big_compact = String::with_capacity(count * 4 + 2);
+        big_compact.push('[');
+        for i in 0..count {
+            if i > 0 {
+                big_compact.push(',');
+            }
+            big_compact.push_str("\"a\"");
+        }
+        big_compact.push(']');
+        assert!(
+            big_compact.len() < overlay_limit,
+            "compact z_big.json ({}) must fit under 4 MiB on disk",
+            big_compact.len()
+        );
+        ws.write("z_big.json", &big_compact);
+
+        server.set_write_fault_hook(Some(no_stage_hook));
+        let err_fmt_batch = call_tool_err_obj(
+            &mut server,
+            2,
+            "format_source",
+            json!({ "files": ["app.wodget", "z_big.json"], "write": true }),
+        );
+        server.set_write_fault_hook(None);
+
+        assert_eq!(err_fmt_batch["code"], "FILE_TOO_LARGE");
+        assert_eq!(err_fmt_batch["details"]["path"], "z_big.json");
+        assert_eq!(err_fmt_batch["details"]["failed_path"], "z_big.json");
+        assert!(err_fmt_batch["details"]["actual_bytes"].as_u64().unwrap() > overlay_limit as u64);
+        assert_eq!(
+            err_fmt_batch["details"]["limit_bytes"],
+            json!(overlay_limit)
+        );
+        assert_eq!(ws.read("app.wodget"), app_unformatted);
+        assert_eq!(ws.read("z_big.json"), big_compact);
+        assert_no_temp_files(ws.path());
+
+        // Subsequent query in the same session works cleanly and still sees `Badge`.
+        let sym = call_tool_ok(
+            &mut server,
+            3,
+            "inspect_symbol",
+            json!({ "symbol": "Badge" }),
+        );
+        assert_eq!(sym["name"], "Badge");
+    }
+
+    // 4. JSON file larger than the 512 KiB source limit (> 512 KiB, <= 4 MiB) succeeds on read,
+    //    write (`format_source`), same-session reload, and server restart!
+    {
+        let ws = TempWorkspace::new("r3-f2-large-json");
+        let app_src = r#"app "LargeJson" {
+  layout workspace;
+  actor demo {
+    state ok: bool = true;
+    view { <p>{ok}</p> }
+  }
+}
+"#;
+        // Build a compact valid policy JSON whose pretty-formatted output is > 600 KiB and <= 4 MiB.
+        let mut records_entries = String::new();
+        for idx in 0..1_200usize {
+            if idx > 0 {
+                records_entries.push(',');
+            }
+            records_entries.push_str(&format!(
+                "\"Rec_{idx:04}\":{{\"field_alpha_long_identifier_{idx:04}\":\"text\",\"field_beta_long_identifier_{idx:04}\":\"number\",\"field_gamma_long_identifier_{idx:04}\":\"bool\",\"field_delta_long_identifier_{idx:04}\":\"text\",\"field_epsilon_long_identifier_{idx:04}\":\"text\",\"field_zeta_long_identifier_{idx:04}\":\"text\",\"field_eta_long_identifier_{idx:04}\":\"text\",\"field_theta_long_identifier_{idx:04}\":\"text\",\"field_iota_long_identifier_{idx:04}\":\"text\",\"field_kappa_long_identifier_{idx:04}\":\"text\",\"field_lambda_long_identifier_{idx:04}\":\"text\",\"field_mu_long_identifier_{idx:04}\":\"text\"}}"
+            ));
+        }
+        let large_policy_compact = format!(
+            "{{\"schema_version\":3,\"records\":{{{records_entries}}},\"data\":{{}},\"capabilities\":{{}},\"actors\":{{\"demo\":{{\"reads\":[],\"uses\":[]}}}}}}"
+        );
+        assert!(
+            large_policy_compact.len() > source_limit && large_policy_compact.len() < overlay_limit,
+            "large policy must sit strictly between 512 KiB and 4 MiB (got {} bytes)",
+            large_policy_compact.len()
+        );
+
+        ws.write("app.wodget", app_src);
+        ws.write("policy.json", &large_policy_compact);
+
+        let mut server =
+            McpServer::new(McpConfig::new(ws.path())).expect("start large json server");
+        let d_before = call_tool_ok(&mut server, 1, "diagnose", json!({}));
+        assert_eq!(d_before["valid"], json!(true));
+
+        let fmt_res = call_tool_ok(
+            &mut server,
+            2,
+            "format_source",
+            json!({ "files": ["policy.json"], "write": true }),
+        );
+        assert_eq!(fmt_res["written_count"], 1);
+        let persisted_policy = ws.read("policy.json");
+        assert!(
+            persisted_policy.len() > source_limit && persisted_policy.len() <= overlay_limit,
+            "persisted formatted policy.json must exceed 512 KiB and fit in 4 MiB (got {} bytes)",
+            persisted_policy.len()
+        );
+        assert_no_temp_files(ws.path());
+
+        let d_after = call_tool_ok(&mut server, 3, "diagnose", json!({}));
+        assert_eq!(d_after["valid"], json!(true));
+
+        let mut restarted =
+            McpServer::new(McpConfig::new(ws.path())).expect("restart server with large JSON");
+        let d_restart = call_tool_ok(&mut restarted, 1, "diagnose", json!({}));
+        assert_eq!(d_restart["valid"], json!(true));
+    }
+}
+
+#[test]
+fn mcp_post_commit_refresh_failure_reports_committed_paths_distinctly_from_rejected_writes() {
+    // 1. Deterministic injected post-commit refresh failure on single-file `apply_quick_fix`.
+    {
+        let ws = TempWorkspace::new("r3-f2-refresh-injected");
+        let broken = r#"app "RefreshFail" {
+  layout workspace;
+  data board {
+    message: text = "";
+  }
+  capability post writes board.message;
+  actor sender {
+    state msg: text = "hi";
+    action send() {
+      invoke post(msg);
+    }
+    view {
+      <button on:click={send()}>Send</button>
+    }
+  }
+}
+"#;
+        let policy = r#"{
+  "schema_version": 3,
+  "data": { "board": { "fields": { "message": "text" } } },
+  "capabilities": { "post": { "store": "board", "field": "message" } },
+  "actors": { "sender": { "reads": [], "uses": ["post"] } }
+}"#;
+        ws.write("app.wodget", broken);
+        ws.write("policy.json", policy);
+
+        let mut server = McpServer::new(McpConfig::new(ws.path())).expect("start server");
+        let d = call_tool_ok(&mut server, 1, "diagnose", json!({}));
+        let diag_id = d["diagnostics"][0]["diagnostic_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        server.set_write_fault_hook(Some(WriteFaultHook::FailPostCommitRefresh));
+        let err = call_tool_err_obj(
+            &mut server,
+            2,
+            "apply_quick_fix",
+            json!({ "diagnostic_id": diag_id, "fix_index": 0, "dry_run": false }),
+        );
+        server.set_write_fault_hook(None);
+
+        assert_eq!(err["code"], "POST_COMMIT_REFRESH_FAILED");
+        assert_eq!(err["details"]["committed"], json!(true));
+        assert_eq!(err["details"]["committed_paths"], json!(["app.wodget"]));
+        assert_eq!(err["details"]["refresh_error"]["code"], "WORKSPACE_IO");
+        assert!(
+            !err["details"]["refresh_error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .is_empty()
+        );
+        let msg = err["message"].as_str().unwrap();
+        assert!(
+            msg.contains("committed") && msg.contains("retrying"),
+            "error message must warn that writes already committed and retrying would repeat mutation: {msg}"
+        );
+        // The file MUST actually be committed on disk!
+        assert!(ws.read("app.wodget").contains("uses post;"));
+        assert_no_temp_files(ws.path());
+
+        // Clearing fault hook allows subsequent diagnose to see committed valid state.
+        let d_after = call_tool_ok(&mut server, 3, "diagnose", json!({}));
+        assert_eq!(d_after["valid"], json!(true));
+    }
+
+    // 2. Real `refresh_workspace_snapshot` failure after multi-file `rename_symbol` commits on disk.
+    {
+        let ws = TempWorkspace::new("r3-f2-refresh-real");
+        let ui_src = r#"module {
+  export component Badge {
+    prop label: text;
+    view {
+      <span>{label}</span>
+    }
+  }
+}
+"#;
+        let app_src = r#"app "RefreshMulti" {
+  import { Badge } from "./ui.wodget";
+  layout workspace;
+  actor demo {
+    view {
+      <Badge label="ok"></Badge>
+    }
+  }
+}
+"#;
+        let policy = r#"{
+  "schema_version": 3,
+  "data": {},
+  "capabilities": {},
+  "actors": { "demo": { "reads": [], "uses": [] } }
+}"#;
+        ws.write("app.wodget", app_src);
+        ws.write("ui.wodget", ui_src);
+        ws.write("policy.json", policy);
+
+        let mut server = McpServer::new(McpConfig::new(ws.path())).expect("start multi server");
+        // Right after commit (before refresh), inject an unreadable invalid UTF-8 file so the
+        // REAL `refresh_workspace_snapshot` fails with `INVALID_UTF8`.
+        server.set_write_fault_hook(Some(WriteFaultHook::Callback(Arc::new(|point, root| {
+            if let WriteFaultPoint::AfterCommitBeforeRefresh { .. } = point {
+                fs::write(root.join("corrupt.wodget"), [0xFFu8, 0xFE, 0x00, 0xFF])
+                    .expect("write corrupt file before refresh");
+            }
+            WriteFaultAction::Continue
+        }))));
+        let err = call_tool_err_obj(
+            &mut server,
+            1,
+            "rename_symbol",
+            json!({ "symbol": "Badge", "new_name": "Pill", "dry_run": false }),
+        );
+        server.set_write_fault_hook(None);
+
+        assert_eq!(err["code"], "POST_COMMIT_REFRESH_FAILED");
+        assert_eq!(err["details"]["committed"], json!(true));
+        assert_eq!(
+            err["details"]["committed_paths"],
+            json!(["app.wodget", "ui.wodget"])
+        );
+        assert_eq!(err["details"]["refresh_error"]["code"], "INVALID_UTF8");
+        // Both targets MUST be committed on disk.
+        assert!(ws.read("app.wodget").contains("<Pill label=\"ok\"></Pill>"));
+        assert!(ws.read("ui.wodget").contains("export component Pill"));
+        assert_no_temp_files(ws.path());
+
+        // Removing the corrupt file restores clean operation in the same session.
+        fs::remove_file(ws.path().join("corrupt.wodget")).expect("remove corrupt file");
+        let d_recovered = call_tool_ok(&mut server, 2, "diagnose", json!({}));
+        assert_eq!(d_recovered["valid"], json!(true));
+    }
+}
+
+#[test]
+fn mcp_apply_quick_fix_requires_complete_selector_and_validates_all_selector_modes() {
+    let ws = TempWorkspace::new("r3-f4-selector");
+    let single_diag_app = r#"app "SingleSelector" {
+  layout workspace;
+  data board {
+    message: text = "";
+  }
+  capability post writes board.message;
+  actor sender {
+    action send() {
+      invoke post("hello");
+    }
+    view {
+      <button on:click={send()}>Send</button>
+    }
+  }
+}
+"#;
+    let policy = r#"{
+  "schema_version": 3,
+  "data": { "board": { "fields": { "message": "text" } } },
+  "capabilities": { "post": { "store": "board", "field": "message" } },
+  "actors": { "sender": { "reads": [], "uses": ["post"] } }
+}"#;
+    ws.write("app.wodget", single_diag_app);
+    ws.write("policy.json", policy);
+
+    let mut server = McpServer::new(McpConfig::new(ws.path())).expect("start selector server");
+
+    // 1. Check `tools/list` schema alternatives & minLength constraints.
+    let list = rpc_req(&mut server, 1, "tools/list", json!({}));
+    let qf_tool = list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "apply_quick_fix")
+        .expect("apply_quick_fix descriptor");
+    let schema = &qf_tool["inputSchema"];
+    assert_eq!(schema["required"], json!(["fix_index"]));
+    assert_eq!(schema["properties"]["diagnostic_id"]["minLength"], json!(1));
+    assert_eq!(schema["properties"]["file"]["minLength"], json!(1));
+    assert_eq!(
+        schema["properties"]["diagnostic_code"]["minLength"],
+        json!(1)
+    );
+    let any_of = schema["anyOf"].as_array().expect("anyOf alternatives");
+    assert_eq!(any_of.len(), 2);
+    assert!(
+        any_of
+            .iter()
+            .any(|alt| alt["required"] == json!(["diagnostic_id"]))
+    );
+    assert!(
+        any_of
+            .iter()
+            .any(|alt| alt["required"] == json!(["file", "diagnostic_code"]))
+    );
+
+    // Confirm there is EXACTLY ONE fixable diagnostic in the workspace.
+    let diag = call_tool_ok(&mut server, 2, "diagnose", json!({}));
+    let diags = diag["diagnostics"].as_array().unwrap();
+    assert_eq!(diags.len(), 1, "expected exactly one diagnostic: {diag}");
+    let diag_id = diags[0]["diagnostic_id"].as_str().unwrap().to_owned();
+    let diag_code = diags[0]["code"].as_str().unwrap().to_owned();
+    assert!(
+        !diags[0]["quick_fixes"].as_array().unwrap().is_empty(),
+        "expected fixable diagnostic"
+    );
+
+    // 2. Reject absent, file-only, code-only, and empty/whitespace selectors in BOTH dry_run=true
+    //    and dry_run=false modes with `INVALID_SELECTOR` and ZERO writes!
+    let no_write_hook = WriteFaultHook::Callback(Arc::new(|point, _| {
+        panic!("invalid selector must never invoke writer: {point:?}");
+    }));
+    server.set_write_fault_hook(Some(no_write_hook));
+
+    let invalid_cases = vec![
+        ("absent", json!({ "fix_index": 0 })),
+        ("file_only", json!({ "file": "app.wodget", "fix_index": 0 })),
+        (
+            "code_only",
+            json!({ "diagnostic_code": diag_code, "fix_index": 0 }),
+        ),
+        ("empty_id", json!({ "diagnostic_id": "", "fix_index": 0 })),
+        (
+            "whitespace_id",
+            json!({ "diagnostic_id": "   ", "fix_index": 0 }),
+        ),
+        (
+            "empty_file_legacy",
+            json!({ "file": "", "diagnostic_code": diag_code, "fix_index": 0 }),
+        ),
+        (
+            "whitespace_file_legacy",
+            json!({ "file": "  ", "diagnostic_code": diag_code, "fix_index": 0 }),
+        ),
+        (
+            "empty_code_legacy",
+            json!({ "file": "app.wodget", "diagnostic_code": "", "fix_index": 0 }),
+        ),
+        (
+            "whitespace_code_legacy",
+            json!({ "file": "app.wodget", "diagnostic_code": " \t ", "fix_index": 0 }),
+        ),
+        (
+            "id_plus_empty_file",
+            json!({ "diagnostic_id": diag_id, "file": "", "fix_index": 0 }),
+        ),
+        (
+            "id_plus_whitespace_code",
+            json!({ "diagnostic_id": diag_id, "diagnostic_code": " ", "fix_index": 0 }),
+        ),
+    ];
+
+    let mut req_id = 10i64;
+    for (label, base_args) in &invalid_cases {
+        for dry_run in [true, false] {
+            let mut args = base_args.clone();
+            args.as_object_mut()
+                .unwrap()
+                .insert("dry_run".into(), json!(dry_run));
+            let (code, _) = call_tool_err(&mut server, req_id, "apply_quick_fix", args);
+            req_id += 1;
+            assert_eq!(
+                code, "INVALID_SELECTOR",
+                "case `{label}` (dry_run={dry_run}) must fail with INVALID_SELECTOR"
+            );
+            assert_eq!(ws.read("app.wodget"), single_diag_app);
+        }
+    }
+
+    // 3. Stale ID, ID+field mismatches, and invalid fix_index rejected in both preview & write with zero writes.
+    for dry_run in [true, false] {
+        let (stale_code, _) = call_tool_err(
+            &mut server,
+            req_id,
+            "apply_quick_fix",
+            json!({ "diagnostic_id": "diag_stale_does_not_exist", "fix_index": 0, "dry_run": dry_run }),
+        );
+        req_id += 1;
+        assert_eq!(stale_code, "STALE_DIAGNOSTIC");
+
+        let (mis_file, _) = call_tool_err(
+            &mut server,
+            req_id,
+            "apply_quick_fix",
+            json!({ "diagnostic_id": diag_id, "file": "wrong.wodget", "fix_index": 0, "dry_run": dry_run }),
+        );
+        req_id += 1;
+        assert_eq!(mis_file, "DIAGNOSTIC_MISMATCH");
+
+        let (mis_code, _) = call_tool_err(
+            &mut server,
+            req_id,
+            "apply_quick_fix",
+            json!({ "diagnostic_id": diag_id, "diagnostic_code": "WRONG_CODE", "fix_index": 0, "dry_run": dry_run }),
+        );
+        req_id += 1;
+        assert_eq!(mis_code, "DIAGNOSTIC_MISMATCH");
+
+        let (bad_idx, _) = call_tool_err(
+            &mut server,
+            req_id,
+            "apply_quick_fix",
+            json!({ "diagnostic_id": diag_id, "fix_index": 99, "dry_run": dry_run }),
+        );
+        req_id += 1;
+        assert_eq!(bad_idx, "QUICK_FIX_NOT_FOUND");
+
+        assert_eq!(ws.read("app.wodget"), single_diag_app);
+    }
+    server.set_write_fault_hook(None);
+
+    // 4. Preserve ALL valid selector modes: ID-only, matching ID+file, matching ID+code,
+    //    matching ID+file+code, and unique legacy (file, diagnostic_code).
+    let valid_modes = vec![
+        (
+            "id_only",
+            json!({ "diagnostic_id": diag_id, "fix_index": 0 }),
+        ),
+        (
+            "id_plus_file",
+            json!({ "diagnostic_id": diag_id, "file": "app.wodget", "fix_index": 0 }),
+        ),
+        (
+            "id_plus_code",
+            json!({ "diagnostic_id": diag_id, "diagnostic_code": diag_code, "fix_index": 0 }),
+        ),
+        (
+            "id_plus_file_and_code",
+            json!({ "diagnostic_id": diag_id, "file": "app.wodget", "diagnostic_code": diag_code, "fix_index": 0 }),
+        ),
+        (
+            "unique_legacy_pair",
+            json!({ "file": "app.wodget", "diagnostic_code": diag_code, "fix_index": 0 }),
+        ),
+    ];
+
+    for (label, base_args) in valid_modes {
+        ws.write("app.wodget", single_diag_app);
+        let mut dry_args = base_args.clone();
+        dry_args
+            .as_object_mut()
+            .unwrap()
+            .insert("dry_run".into(), json!(true));
+        let dry = call_tool_ok(&mut server, req_id, "apply_quick_fix", dry_args);
+        req_id += 1;
+        assert_eq!(
+            dry["diagnose"]["valid"],
+            json!(true),
+            "preview failed for `{label}`: {dry}"
+        );
+        assert_eq!(ws.read("app.wodget"), single_diag_app);
+
+        let mut write_args = base_args;
+        write_args
+            .as_object_mut()
+            .unwrap()
+            .insert("dry_run".into(), json!(false));
+        let applied = call_tool_ok(&mut server, req_id, "apply_quick_fix", write_args);
+        req_id += 1;
+        assert_eq!(
+            applied["diagnose"]["valid"],
+            json!(true),
+            "write failed for `{label}`: {applied}"
+        );
+        assert_eq!(
+            ws.read("app.wodget"),
+            dry["updated_files"]["app.wodget"].as_str().unwrap(),
+            "preview and persisted bytes must agree for `{label}`"
+        );
+        assert_no_temp_files(ws.path());
+    }
+}
+
+#[test]
+fn mcp_missing_capability_quick_fix_is_syntax_aware_across_tricky_fixtures() {
+    let policy_two_caps = r#"{
+  "schema_version": 3,
+  "data": {
+    "board": { "fields": { "message": "text" } },
+    "audit_log": { "fields": { "entry": "text" } }
+  },
+  "capabilities": {
+    "post": { "store": "board", "field": "message" },
+    "audit": { "store": "audit_log", "field": "entry" }
+  },
+  "actors": {
+    "alpha": { "reads": [], "uses": ["audit"] },
+    "beta": { "reads": [], "uses": ["post", "audit"] },
+    "sender": { "reads": [], "uses": ["post", "audit"] }
+  }
+}"#;
+
+    let find_post_fix = |diag: &Value| -> (String, usize) {
+        diag["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find_map(|d| {
+                let id = d["diagnostic_id"].as_str()?;
+                let idx = d["quick_fixes"]
+                    .as_array()?
+                    .iter()
+                    .position(|f| f["title"].as_str().unwrap_or("").contains("post"))?;
+                Some((id.to_owned(), idx))
+            })
+            .unwrap_or_else(|| panic!("expected quick fix for `post` in diagnostics: {diag}"))
+    };
+
+    // 1. Comments & strings containing `uses`, braces `{ }`, and semicolons `;`.
+    {
+        let ws = TempWorkspace::new("r3-f3-comments-strings");
+        let src = r#"app "CommentsAndStrings" {
+  // actor sender { uses fake_cap; }
+  // uses other; { };
+  layout workspace;
+  data board { message: text = ""; }
+  data audit_log { entry: text = ""; }
+  capability post writes board.message;
+  capability audit writes audit_log.entry;
+  // actor sender { uses fake_before_actor; }
+  actor sender { // uses fake_on_brace_line; { }
+    // uses decoy; { }
+    state decoy: text = "actor sender { uses fake_in_string; }";
+    action send() {
+      invoke post(decoy);
+    }
+    view {
+      <button on:click={send()}>Send</button>
+    }
+  }
+}
+"#;
+        ws.write("app.wodget", src);
+        ws.write("policy.json", policy_two_caps);
+
+        let mut server = McpServer::new(McpConfig::new(ws.path())).expect("start f3 comments");
+        let d = call_tool_ok(&mut server, 1, "diagnose", json!({}));
+        let (diag_id, fix_idx) = find_post_fix(&d);
+
+        let preview = call_tool_ok(
+            &mut server,
+            2,
+            "apply_quick_fix",
+            json!({ "diagnostic_id": diag_id, "fix_index": fix_idx, "dry_run": true }),
+        );
+        assert_eq!(preview["diagnose"]["valid"], json!(true));
+        assert_eq!(ws.read("app.wodget"), src);
+
+        let applied = call_tool_ok(
+            &mut server,
+            3,
+            "apply_quick_fix",
+            json!({ "diagnostic_id": diag_id, "fix_index": fix_idx, "dry_run": false }),
+        );
+        assert_eq!(applied["diagnose"]["valid"], json!(true));
+        assert_eq!(applied["diagnose"]["error_count"], 0);
+        let persisted = ws.read("app.wodget");
+        assert_eq!(
+            persisted,
+            preview["updated_files"]["app.wodget"].as_str().unwrap()
+        );
+        assert!(persisted.contains("// actor sender { uses fake_cap; }"));
+        assert!(persisted.contains("// uses other; { };"));
+        assert!(persisted.contains("// uses fake_on_brace_line; { }"));
+        assert!(
+            persisted.contains("state decoy: text = \"actor sender { uses fake_in_string; }\";")
+        );
+        assert_eq!(
+            persisted.matches("uses post;").count(),
+            1,
+            "grant `uses post;` must appear exactly once: {persisted}"
+        );
+        assert_eq!(
+            call_tool_ok(&mut server, 4, "diagnose", json!({}))["valid"],
+            json!(true)
+        );
+        assert_no_temp_files(ws.path());
+    }
+
+    // 2. Two actors on ONE line: only the intended actor (`beta`) changes; `alpha` stays untouched.
+    {
+        let ws = TempWorkspace::new("r3-f3-two-actors-one-line");
+        let src = "app \"TwoOnOneLine\" {\n  layout workspace;\n  data board { message: text = \"\"; }\n  data audit_log { entry: text = \"\"; }\n  capability post writes board.message;\n  capability audit writes audit_log.entry;\n  actor alpha { uses audit; action log_it() { invoke audit(\"a\"); } view { <button on:click={log_it()}>A</button> } } actor beta { action send() { invoke post(\"b\"); } view { <button on:click={send()}>B</button> } }\n}\n";
+        ws.write("app.wodget", src);
+        ws.write("policy.json", policy_two_caps);
+
+        let mut server = McpServer::new(McpConfig::new(ws.path())).expect("start f3 two actors");
+        let d = call_tool_ok(&mut server, 1, "diagnose", json!({}));
+        let (diag_id, fix_idx) = find_post_fix(&d);
+
+        let preview = call_tool_ok(
+            &mut server,
+            2,
+            "apply_quick_fix",
+            json!({ "diagnostic_id": diag_id, "fix_index": fix_idx, "dry_run": true }),
+        );
+        assert_eq!(preview["diagnose"]["valid"], json!(true));
+
+        let applied = call_tool_ok(
+            &mut server,
+            3,
+            "apply_quick_fix",
+            json!({ "diagnostic_id": diag_id, "fix_index": fix_idx, "dry_run": false }),
+        );
+        assert_eq!(applied["diagnose"]["valid"], json!(true));
+        let persisted = ws.read("app.wodget");
+        assert_eq!(
+            persisted,
+            preview["updated_files"]["app.wodget"].as_str().unwrap()
+        );
+        // `alpha` must remain untouched; `beta` gets `post` exactly once.
+        let alpha_part = persisted
+            .split("actor beta")
+            .next()
+            .expect("actor alpha section");
+        let beta_part = persisted
+            .split("actor beta")
+            .nth(1)
+            .expect("actor beta section");
+        assert!(
+            !alpha_part.contains("uses post"),
+            "alpha must not be modified: {persisted}"
+        );
+        assert!(
+            alpha_part.contains("actor alpha { uses audit;"),
+            "alpha grant must stay intact: {persisted}"
+        );
+        assert_eq!(
+            beta_part.matches("uses post;").count(),
+            1,
+            "beta must receive `uses post;` exactly once: {persisted}"
+        );
+        assert_eq!(
+            call_tool_ok(&mut server, 4, "diagnose", json!({}))["valid"],
+            json!(true)
+        );
+    }
+
+    // 3. Existing grant list (`uses audit;`) appends `post` cleanly without breaking `audit`.
+    {
+        let ws = TempWorkspace::new("r3-f3-existing-uses");
+        let src = r#"app "ExistingUses" {
+  layout workspace;
+  data board { message: text = ""; }
+  data audit_log { entry: text = ""; }
+  capability post writes board.message;
+  capability audit writes audit_log.entry;
+  actor sender {
+    uses audit; // trailing comment with ; and { }
+    action send() {
+      invoke audit("start");
+      invoke post("done");
+    }
+    view {
+      <button on:click={send()}>Send</button>
+    }
+  }
+}
+"#;
+        ws.write("app.wodget", src);
+        ws.write("policy.json", policy_two_caps);
+
+        let mut server = McpServer::new(McpConfig::new(ws.path())).expect("start f3 existing");
+        let d = call_tool_ok(&mut server, 1, "diagnose", json!({}));
+        let (diag_id, fix_idx) = find_post_fix(&d);
+
+        let preview = call_tool_ok(
+            &mut server,
+            2,
+            "apply_quick_fix",
+            json!({ "diagnostic_id": diag_id, "fix_index": fix_idx, "dry_run": true }),
+        );
+        assert_eq!(preview["diagnose"]["valid"], json!(true));
+
+        let applied = call_tool_ok(
+            &mut server,
+            3,
+            "apply_quick_fix",
+            json!({ "diagnostic_id": diag_id, "fix_index": fix_idx, "dry_run": false }),
+        );
+        assert_eq!(applied["diagnose"]["valid"], json!(true));
+        let persisted = ws.read("app.wodget");
+        assert_eq!(
+            persisted,
+            preview["updated_files"]["app.wodget"].as_str().unwrap()
+        );
+        assert!(persisted.contains("uses audit, post;"));
+        assert!(persisted.contains("// trailing comment with ; and { }"));
+        assert_eq!(persisted.matches("post;").count(), 1);
+        assert_eq!(
+            call_tool_ok(&mut server, 4, "diagnose", json!({}))["valid"],
+            json!(true)
+        );
+    }
+
+    // 4. Duplicate grant suppressed when actor ALREADY declares `uses post;` in source.
+    {
+        let ws = TempWorkspace::new("r3-f3-dup-suppressed");
+        let src = r#"app "DuplicateSuppressed" {
+  layout workspace;
+  data board { message: text = ""; }
+  capability post writes board.message;
+  actor sender {
+    uses post;
+    action send() {
+      invoke post("hi");
+    }
+    view {
+      <button on:click={send()}>Send</button>
+    }
+  }
+}
+"#;
+        // Policy omits `post` so an authority diagnostic fires even though source already has `uses post;`.
+        let policy_revoked = r#"{
+  "schema_version": 3,
+  "data": { "board": { "fields": { "message": "text" } } },
+  "capabilities": { "post": { "store": "board", "field": "message" } },
+  "actors": { "sender": { "reads": [], "uses": [] } }
+}"#;
+        ws.write("app.wodget", src);
+        ws.write("policy.json", policy_revoked);
+
+        let mut server = McpServer::new(McpConfig::new(ws.path())).expect("start f3 dup");
+        let d = call_tool_ok(&mut server, 1, "diagnose", json!({}));
+        assert_eq!(d["valid"], json!(false));
+        let has_dup_uses_fix = d["diagnostics"].as_array().unwrap().iter().any(|diag| {
+            diag["quick_fixes"].as_array().is_some_and(|fs| {
+                fs.iter().any(|f| {
+                    f["title"].as_str().unwrap_or("").contains("uses post")
+                        || f["title"]
+                            .as_str()
+                            .unwrap_or("")
+                            .contains("Add `uses post`")
+                })
+            })
+        });
+        assert!(
+            !has_dup_uses_fix,
+            "duplicate `uses post` quick fix must be suppressed when actor already declares `uses post;`: {d}"
+        );
+    }
+
+    // 5. CRLF (`\r\n`) input preserves `\r\n` line endings cleanly in both preview and write.
+    {
+        let ws = TempWorkspace::new("r3-f3-crlf");
+        let crlf_src = "app \"CrlfUses\" {\r\n  layout workspace;\r\n  data board {\r\n    message: text = \"\";\r\n  }\r\n  capability post writes board.message;\r\n  actor sender {\r\n    state msg: text = \"hi\";\r\n    action send() {\r\n      invoke post(msg);\r\n    }\r\n    view {\r\n      <button on:click={send()}>Send</button>\r\n    }\r\n  }\r\n}\r\n";
+        ws.write("app.wodget", crlf_src);
+        ws.write("policy.json", policy_two_caps);
+
+        let mut server = McpServer::new(McpConfig::new(ws.path())).expect("start f3 crlf");
+        let d = call_tool_ok(&mut server, 1, "diagnose", json!({}));
+        let (diag_id, fix_idx) = find_post_fix(&d);
+
+        let preview = call_tool_ok(
+            &mut server,
+            2,
+            "apply_quick_fix",
+            json!({ "diagnostic_id": diag_id, "fix_index": fix_idx, "dry_run": true }),
+        );
+        assert_eq!(preview["diagnose"]["valid"], json!(true));
+
+        let applied = call_tool_ok(
+            &mut server,
+            3,
+            "apply_quick_fix",
+            json!({ "diagnostic_id": diag_id, "fix_index": fix_idx, "dry_run": false }),
+        );
+        assert_eq!(applied["diagnose"]["valid"], json!(true));
+        let persisted = ws.read("app.wodget");
+        assert_eq!(
+            persisted,
+            preview["updated_files"]["app.wodget"].as_str().unwrap()
+        );
+        assert!(persisted.contains("uses post;\r\n"));
+        assert!(
+            !persisted.replace("\r\n", "").contains('\n'),
+            "CRLF file must not gain stray LF line endings: {persisted:?}"
+        );
+        assert_eq!(persisted.matches("uses post;").count(), 1);
+        assert_eq!(
+            call_tool_ok(&mut server, 4, "diagnose", json!({}))["valid"],
+            json!(true)
+        );
+    }
 }

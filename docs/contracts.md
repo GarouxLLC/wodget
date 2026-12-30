@@ -1543,11 +1543,17 @@ only; no whole-compiler, whole-browser, or noninterference claim follows):
     failing check pass, emit exact narrow endpoints (`field_path` including
     list segments or `capability_occurrence`), and suppress unrepresentable,
     ambiguous, `forbid`, `allow_ref`, grouped `from`, and list-structure cases.
-  - **Snapshot-bound diagnostic selectors:** Every diagnostic carries a
-    deterministic snapshot-bound `diagnostic_id`; `apply_quick_fix_targeted`
-    rejects stale IDs (`STALE_DIAGNOSTIC`), mismatches (`DIAGNOSTIC_MISMATCH`),
-    and ambiguous legacy `(file, diagnostic_code)` calls (`AMBIGUOUS_DIAGNOSTIC`)
-    while retaining unique legacy lookups.
+  - **Snapshot-bound diagnostic selectors & syntax-aware quick fixes:** Every
+    diagnostic carries a deterministic snapshot-bound `diagnostic_id`;
+    `apply_quick_fix_targeted` requires `fix_index` plus either a nonempty
+    `diagnostic_id` or both nonempty `file` and `diagnostic_code`, rejecting
+    incomplete/empty selectors (`INVALID_SELECTOR`), stale IDs
+    (`STALE_DIAGNOSTIC`), mismatches (`DIAGNOSTIC_MISMATCH`), and ambiguous
+    legacy `(file, diagnostic_code)` calls (`AMBIGUOUS_DIAGNOSTIC`) while
+    retaining unique legacy lookups. Missing-capability `uses` quick fixes
+    resolve the enclosing actor by AST span and locate insertion points via
+    real lexer tokens (preserving comments, strings, indentation, and CRLF,
+    and suppressing duplicates or uncertain/malformed edits).
   - **Compiler-derived web fetch eligibility:** `compile_summary` derives
     `CompileTarget::Web` fetch-profile eligibility from the shared compiler
     classifier (`providers::neutral::fetch_profile::classify_ses_checked` /
@@ -1574,9 +1580,14 @@ only; no whole-compiler, whole-browser, or noninterference claim follows):
     `AnalysisCache` and scoping request overlays strictly to that request.
     `rename_symbol`, `format_source(write: true)`, and `apply_quick_fix(dry_run: false)`
     share a staged multi-file persistence path (`write_batch_transactional`):
-    all targets are preflighted for confinement, writability, and expected
-    content, staged into synced sibling temp files before any replacement,
-    checked again immediately before each rename, and cleaned up on failure.
+    all targets are preflighted for confinement, writability, path-specific
+    UTF-8 byte limits (`source_file_bytes()` for `.wodget`/`.ifc` and `4 MiB`
+    for `.json`, rejecting oversized outputs with `FILE_TOO_LARGE` before
+    staging), and expected content, staged into synced sibling temp files
+    before any replacement, checked again immediately before each rename, and
+    cleaned up on failure. Post-commit snapshot refresh failures are reported
+    distinctly as `POST_COMMIT_REFRESH_FAILED` with `committed: true` and
+    `committed_paths` so callers know the mutation already committed on disk.
     **Filesystem durability/atomicity limit:** standard OS filesystems do not
     provide cross-file atomic commits; if a later replacement fails after
     earlier files were replaced, `wodget mcp` attempts safe reverse rollback
@@ -1584,15 +1595,24 @@ only; no whole-compiler, whole-browser, or noninterference claim follows):
     clobbering concurrent external edits), reports any `rollback_conflicts`
     and `unrecovered_paths` explicitly in the structured error, and reconciles
     the session snapshot with disk.
-  - **LSP transactional synchronization & desync protection:** Active JSON
-    buffers (`policy.json`, `flow.contract.json`) are single-counted in the
-    `4 MiB` overlay budget and updated all-or-nothing. Rejected `didOpen` or
-    `didChange` notifications emit visible `window/showMessage` and
-    `window/logMessage` notifications, preserve prior consistent state, and
-    mark the document desynchronized so subsequent incremental ranged edits
-    fail closed (`DOCUMENT_DESYNCED`) until full-text `didChange`, `didOpen`,
-    `didSave`, or `didClose` restores synchronization. `didClose` reconciles
-    with disk and clears discarded unsaved or externally deleted policy and
+  - **LSP transactional synchronization, stale-edit blocking & JSON limit parity:**
+    Path-specific file limits (`source_file_bytes()` for `.wodget`/`.ifc`,
+    `4 MiB` for policy and flow-contract JSON including recognized alternate
+    filenames) apply consistently across startup discovery, `didOpen`,
+    `didChange`, `didSave`, and `didClose`, while active JSON buffers are
+    single-counted against the separate `4 MiB` aggregate overlay budget and
+    updated all-or-nothing. Oversized active configuration files surface
+    explicit `FILE_TOO_LARGE` diagnostics instead of being silently treated as
+    absent or retaining discarded overlays. Rejected `didOpen`/`didChange`
+    notifications emit visible `window/showMessage` and `window/logMessage`
+    notifications, preserve prior consistent state, and mark the document
+    desynchronized so subsequent incremental ranged edits and stale edit
+    requests (`prepareRename`, `rename`, `formatting`, `codeAction`) fail
+    closed (`DOCUMENT_DESYNCED`) — and cross-file workspace edits are rejected
+    as a unit (`rename`) or suppressed in full (`codeAction`) if any target
+    file is desynchronized — until full-text `didChange`, `didSave`, or
+    `didClose`/reopen restores synchronization. `didClose` reconciles with
+    disk and clears discarded unsaved or externally deleted policy and
     flow-contract state. `textDocument/codeAction` deduplicates by canonical
     edits so identical titles at distinct ranges survive.
   - `--readonly` disables write modes for `apply_quick_fix`, `format_source`,

@@ -2220,3 +2220,628 @@ fn item_a_and_item9_fetch_profile_compiler_parity_and_negative_inventory() {
     );
     let _ = fetch_profile::FILE;
 }
+
+#[test]
+fn finding3_missing_uses_quickfix_is_syntax_aware_across_comments_strings_oneline_lists_dups_malformed_and_crlf()
+ {
+    // 1. Comments (CSS /* ... */ and line // ...), string literals, and view text
+    //    containing `uses`, braces, and semicolons — BOTH without and with a real `uses` clause.
+    let comments_and_strings_app = r#"app "CommentsStrings" {
+  layout workspace;
+  style {
+    /* uses fake_css; { } */
+    .panel { color: inherit; }
+  }
+  data board {
+    message: text = "";
+    audit: text = "";
+  }
+  capability post writes board.message;
+  capability log_audit writes board.audit;
+  // uses fake_top; { }
+  actor sender // uses fake_header; { }
+  { // uses fake_trailing; { }
+    // uses fake_body; { }
+    state note: text = "uses fake_str; { } /* uses fake_block; { } */";
+    action send() {
+      // uses fake_action; { }
+      invoke post(note);
+    }
+    view {
+      <section>
+        <p>uses fake_view; ;</p>
+        <button on:click={send()}>Send</button>
+      </section>
+    }
+  }
+}
+"#;
+    let comments_policy = r#"{
+  "schema_version": 3,
+  "data": { "board": { "fields": { "message": "text", "audit": "text" } } },
+  "capabilities": {
+    "post": { "store": "board", "field": "message" },
+    "log_audit": { "store": "board", "field": "audit" }
+  },
+  "actors": { "sender": { "reads": [], "uses": ["post", "log_audit"] } }
+}"#;
+    let mut snap = WorkspaceSnapshot::new();
+    snap.set_file("app.wodget", comments_and_strings_app)
+        .unwrap();
+    snap.set_policy(Some("policy.json"), comments_policy)
+        .unwrap();
+    snap.set_entry("app.wodget").unwrap();
+    let mut eng = IdeEngine::new(snap);
+
+    let d1 = eng.diagnose(true);
+    let cap_diag = d1
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "CAP_DENIED")
+        .expect("expected CAP_DENIED");
+    let fix_idx = cap_diag
+        .quick_fixes
+        .iter()
+        .position(|f| f.kind == "quickfix" && f.title.contains("post"))
+        .expect("expected uses quick fix");
+    let applied = eng
+        .apply_quick_fix_targeted(
+            &QuickFixSelector::by_id(&cap_diag.diagnostic_id),
+            fix_idx,
+            false,
+        )
+        .expect("apply uses quick fix with comments and strings");
+    assert!(
+        applied.diagnose.valid,
+        "post-fix diagnostics: {:?}",
+        applied.diagnose.diagnostics
+    );
+    let updated = &applied.updated_files["app.wodget"];
+    assert!(updated.contains("/* uses fake_css; { } */"));
+    assert!(updated.contains("// uses fake_header; { }"));
+    assert!(updated.contains("{ // uses fake_trailing; { }\n    uses post;\n"));
+    assert!(updated.contains("// uses fake_body; { }"));
+    assert!(
+        updated.contains(r#"state note: text = "uses fake_str; { } /* uses fake_block; { } */";"#)
+    );
+    assert!(updated.contains("<p>uses fake_view; ;</p>"));
+    assert_eq!(updated.matches("uses post;").count(), 1);
+
+    // 2. Existing grant list (`uses a;` and `uses a, b;`) with decoy comments/strings before it.
+    let existing_list_app = r#"app "ExistingList" {
+  layout workspace;
+  data board {
+    a: text = "";
+    b: text = "";
+    c: text = "";
+  }
+  capability write_a writes board.a;
+  capability write_b writes board.b;
+  capability write_c writes board.c;
+  actor worker {
+    // uses decoy_a; { }
+    state note: text = "uses decoy_b; { }";
+    uses write_a, write_b; // keep trailing comment
+    action run() {
+      invoke write_a("1");
+      invoke write_b("2");
+      invoke write_c("3");
+    }
+    view { <button on:click={run()}>Run</button> }
+  }
+}
+"#;
+    let existing_list_policy = r#"{
+  "schema_version": 3,
+  "data": { "board": { "fields": { "a": "text", "b": "text", "c": "text" } } },
+  "capabilities": {
+    "write_a": { "store": "board", "field": "a" },
+    "write_b": { "store": "board", "field": "b" },
+    "write_c": { "store": "board", "field": "c" }
+  },
+  "actors": { "worker": { "reads": [], "uses": ["write_a", "write_b", "write_c"] } }
+}"#;
+    let mut snap2 = WorkspaceSnapshot::new();
+    snap2.set_file("app.wodget", existing_list_app).unwrap();
+    snap2
+        .set_policy(Some("policy.json"), existing_list_policy)
+        .unwrap();
+    snap2.set_entry("app.wodget").unwrap();
+    let mut eng2 = IdeEngine::new(snap2);
+    let d2 = eng2.diagnose(true);
+    let list_diag = d2
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "CAP_DENIED")
+        .expect("expected CAP_DENIED for write_c");
+    let list_fix_idx = list_diag
+        .quick_fixes
+        .iter()
+        .position(|f| f.kind == "quickfix" && f.title.contains("write_c"))
+        .expect("expected append-to-uses quick fix");
+    let list_applied = eng2
+        .apply_quick_fix_targeted(
+            &QuickFixSelector::by_id(&list_diag.diagnostic_id),
+            list_fix_idx,
+            false,
+        )
+        .expect("apply append-to-uses quick fix");
+    assert!(
+        list_applied.diagnose.valid,
+        "post-fix diagnostics: {:?}",
+        list_applied.diagnose.diagnostics
+    );
+    let list_updated = &list_applied.updated_files["app.wodget"];
+    assert!(
+        list_updated.contains("    uses write_a, write_b, write_c; // keep trailing comment\n")
+    );
+    assert!(list_updated.contains("// uses decoy_a; { }"));
+    assert!(list_updated.contains(r#"state note: text = "uses decoy_b; { }";"#));
+    assert_eq!(list_updated.matches("write_c").count(), 3); // decl + uses + invoke
+
+    // 2b. Single-item existing `uses write_a;` appends `, write_b` before `;`.
+    let single_existing_app = r#"app "SingleExisting" {
+  layout workspace;
+  data board { a: text = ""; b: text = ""; }
+  capability write_a writes board.a;
+  capability write_b writes board.b;
+  actor worker {
+    uses write_a;
+    action run() {
+      invoke write_a("1");
+      invoke write_b("2");
+    }
+    view { <button on:click={run()}>Run</button> }
+  }
+}
+"#;
+    let mut snap2b = WorkspaceSnapshot::new();
+    snap2b.set_file("app.wodget", single_existing_app).unwrap();
+    snap2b
+        .set_policy(Some("policy.json"), existing_list_policy)
+        .unwrap();
+    snap2b.set_entry("app.wodget").unwrap();
+    let mut eng2b = IdeEngine::new(snap2b);
+    let d2b = eng2b.diagnose(true);
+    let single_diag = d2b
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "CAP_DENIED")
+        .expect("expected CAP_DENIED for write_b");
+    let single_fix_idx = single_diag
+        .quick_fixes
+        .iter()
+        .position(|f| f.kind == "quickfix" && f.title.contains("write_b"))
+        .expect("expected append-to-uses quick fix");
+    let single_applied = eng2b
+        .apply_quick_fix_targeted(
+            &QuickFixSelector::by_id(&single_diag.diagnostic_id),
+            single_fix_idx,
+            false,
+        )
+        .expect("apply single-existing append fix");
+    assert!(
+        single_applied.diagnose.valid,
+        "post-fix diagnostics: {:?}",
+        single_applied.diagnose.diagnostics
+    );
+    assert!(single_applied.updated_files["app.wodget"].contains("    uses write_a, write_b;\n"));
+
+    // 3. Two actors on one single line: only the intended actor changes!
+    let two_on_one_line = concat!(
+        r#"app "OneLine" { layout workspace; data board { a: text = ""; b: text = ""; } "#,
+        r#"capability write_a writes board.a; capability write_b writes board.b; "#,
+        r#"actor first { action f() { invoke write_a("1"); } view { <button on:click={f()}>A</button> } } "#,
+        r#"actor second { action g() { invoke write_b("2"); } view { <button on:click={g()}>B</button> } } }"#,
+        "\n"
+    );
+    let two_policy = r#"{
+  "schema_version": 3,
+  "data": { "board": { "fields": { "a": "text", "b": "text" } } },
+  "capabilities": {
+    "write_a": { "store": "board", "field": "a" },
+    "write_b": { "store": "board", "field": "b" }
+  },
+  "actors": {
+    "first": { "reads": [], "uses": ["write_a"] },
+    "second": { "reads": [], "uses": ["write_b"] }
+  }
+}"#;
+    let mut snap3 = WorkspaceSnapshot::new();
+    snap3.set_file("app.wodget", two_on_one_line).unwrap();
+    snap3.set_policy(Some("policy.json"), two_policy).unwrap();
+    snap3.set_entry("app.wodget").unwrap();
+    let mut eng3 = IdeEngine::new(snap3);
+    let d3 = eng3.diagnose(true);
+    let first_diag = d3
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "CAP_DENIED" && d.message.contains("first"))
+        .expect("expected first actor CAP_DENIED");
+    let first_fix_idx = first_diag
+        .quick_fixes
+        .iter()
+        .position(|f| f.kind == "quickfix" && f.title.contains("first"))
+        .expect("expected first actor quick fix");
+    let applied_first = eng3
+        .apply_quick_fix_targeted(
+            &QuickFixSelector::by_id(&first_diag.diagnostic_id),
+            first_fix_idx,
+            false,
+        )
+        .expect("apply single-line first actor fix");
+    let after_first = &applied_first.updated_files["app.wodget"];
+    assert_eq!(
+        after_first.lines().count(),
+        1,
+        "single-line layout preserved"
+    );
+    assert!(after_first.contains("actor first { uses write_a; action f()"));
+    assert!(
+        after_first.contains(
+            r#"actor second { action g() { invoke write_b("2"); } view { <button on:click={g()}>B</button> } }"#
+        ),
+        "second actor must remain untouched: {after_first}"
+    );
+    assert_eq!(applied_first.diagnose.error_count, 1);
+    let second_diag = &applied_first.diagnose.diagnostics[0];
+    assert!(second_diag.message.contains("second"));
+    let second_fix_idx = second_diag
+        .quick_fixes
+        .iter()
+        .position(|f| f.kind == "quickfix" && f.title.contains("second"))
+        .expect("expected second actor quick fix");
+    let applied_second = eng3
+        .apply_quick_fix_targeted(
+            &QuickFixSelector::by_id(&second_diag.diagnostic_id),
+            second_fix_idx,
+            false,
+        )
+        .expect("apply single-line second actor fix");
+    assert!(
+        applied_second.diagnose.valid,
+        "post-fix diagnostics: {:?}",
+        applied_second.diagnose.diagnostics
+    );
+    let after_second = &applied_second.updated_files["app.wodget"];
+    assert_eq!(after_second.lines().count(), 1);
+    assert!(after_second.contains("actor first { uses write_a; action f()"));
+    assert!(after_second.contains("actor second { uses write_b; action g()"));
+
+    // 4. Duplicate grant (actor already declares `uses post;`, policy forbids `post`) -> suppressed!
+    let dup_grant_app = r#"app "DupGrant" {
+  layout workspace;
+  data board { message: text = ""; }
+  capability post writes board.message;
+  actor sender {
+    uses post;
+    action send() { invoke post("hi"); }
+    view { <button on:click={send()}>Send</button> }
+  }
+}
+"#;
+    let forbid_policy = r#"{
+  "schema_version": 3,
+  "data": { "board": { "fields": { "message": "text" } } },
+  "capabilities": { "post": { "store": "board", "field": "message" } },
+  "actors": { "sender": { "reads": [], "uses": [] } }
+}"#;
+    let mut snap4 = WorkspaceSnapshot::new();
+    snap4.set_file("app.wodget", dup_grant_app).unwrap();
+    snap4
+        .set_policy(Some("policy.json"), forbid_policy)
+        .unwrap();
+    snap4.set_entry("app.wodget").unwrap();
+    let d4 = IdeEngine::new(snap4).diagnose(true);
+    let dup_diags: Vec<_> = d4
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "CAP_DENIED")
+        .collect();
+    assert!(!dup_diags.is_empty());
+    for diag in dup_diags {
+        assert!(
+            !diag
+                .quick_fixes
+                .iter()
+                .any(|f| f.kind == "quickfix" && f.title.contains("uses")),
+            "duplicate grant must suppress uses quick fix, got: {:?}",
+            diag.quick_fixes
+        );
+    }
+
+    // 5. Malformed syntax (unterminated `uses` clause) -> suppressed!
+    let malformed_uses_app = r#"app "MalformedUses" {
+  layout workspace;
+  data board { a: text = ""; b: text = ""; }
+  capability write_a writes board.a;
+  capability write_b writes board.b;
+  actor broken {
+    uses write_a
+    action run() { invoke write_b("x"); }
+    view { <button on:click={run()}>Go</button> }
+  }
+}
+"#;
+    let mut snap5 = WorkspaceSnapshot::new();
+    snap5.set_file("app.wodget", malformed_uses_app).unwrap();
+    snap5
+        .set_policy(Some("policy.json"), existing_list_policy)
+        .unwrap();
+    snap5.set_entry("app.wodget").unwrap();
+    let d5 = IdeEngine::new(snap5).diagnose(true);
+    assert!(!d5.valid);
+    for diag in &d5.diagnostics {
+        assert!(
+            !diag
+                .quick_fixes
+                .iter()
+                .any(|f| f.kind == "quickfix" && f.title.contains("uses")),
+            "malformed syntax must suppress uses quick fix, got: {:?}",
+            diag.quick_fixes
+        );
+    }
+
+    // 6. CRLF (\r\n) input preserves line endings byte-for-byte!
+    let crlf_app = [
+        r#"app "CrlfUses" {"#,
+        "  layout workspace;",
+        "  data board {",
+        r#"    message: text = "";"#,
+        "  }",
+        "  capability post writes board.message;",
+        "  actor sender { // uses fake; { }",
+        "    action send() {",
+        r#"      invoke post("hi");"#,
+        "    }",
+        "    view {",
+        "      <button on:click={send()}>Send</button>",
+        "    }",
+        "  }",
+        "}",
+        "",
+    ]
+    .join("\r\n");
+    assert!(!crlf_app.replace("\r\n", "").contains('\n'));
+    let mut snap6 = WorkspaceSnapshot::new();
+    snap6.set_file("app.wodget", crlf_app.clone()).unwrap();
+    snap6
+        .set_policy(Some("policy.json"), comments_policy)
+        .unwrap();
+    snap6.set_entry("app.wodget").unwrap();
+    let mut eng6 = IdeEngine::new(snap6);
+    let d6 = eng6.diagnose(true);
+    let crlf_diag = d6
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "CAP_DENIED")
+        .expect("expected CRLF CAP_DENIED");
+    let crlf_fix_idx = crlf_diag
+        .quick_fixes
+        .iter()
+        .position(|f| f.kind == "quickfix" && f.title.contains("uses post"))
+        .expect("expected CRLF uses quick fix");
+    let crlf_applied = eng6
+        .apply_quick_fix_targeted(
+            &QuickFixSelector::by_id(&crlf_diag.diagnostic_id),
+            crlf_fix_idx,
+            false,
+        )
+        .expect("apply CRLF uses quick fix");
+    assert!(
+        crlf_applied.diagnose.valid,
+        "post-fix CRLF diagnostics: {:?}",
+        crlf_applied.diagnose.diagnostics
+    );
+    let crlf_updated = &crlf_applied.updated_files["app.wodget"];
+    assert!(
+        !crlf_updated.replace("\r\n", "").contains('\n'),
+        "CRLF file must not contain bare LF: {crlf_updated:?}"
+    );
+    assert!(
+        !crlf_updated.replace("\r\n", "").contains('\r'),
+        "CRLF file must not contain bare CR: {crlf_updated:?}"
+    );
+    assert!(
+        crlf_updated.contains(
+            "  actor sender { // uses fake; { }\r\n    uses post;\r\n    action send() {\r\n"
+        ),
+        "expected exact CRLF insertion with preserved indentation and comment: {crlf_updated:?}"
+    );
+}
+
+#[test]
+fn finding4_apply_quick_fix_targeted_requires_complete_selector_even_with_single_diagnostic() {
+    let single_missing_uses = r#"app "SingleFixable" {
+  layout workspace;
+  data board {
+    message: text = "";
+  }
+  capability post writes board.message;
+  actor sender {
+    action send() {
+      invoke post("hi");
+    }
+    view {
+      <button on:click={send()}>Send</button>
+    }
+  }
+}
+"#;
+    let policy = r#"{
+  "schema_version": 3,
+  "data": { "board": { "fields": { "message": "text" } } },
+  "capabilities": { "post": { "store": "board", "field": "message" } },
+  "actors": { "sender": { "reads": [], "uses": ["post"] } }
+}"#;
+    let mut snap = WorkspaceSnapshot::new();
+    snap.set_file("app.wodget", single_missing_uses).unwrap();
+    snap.set_policy(Some("policy.json"), policy).unwrap();
+    snap.set_entry("app.wodget").unwrap();
+    let mut eng = IdeEngine::new(snap);
+
+    let initial = eng.diagnose(true);
+    assert_eq!(initial.diagnostics.len(), 1);
+    let only_diag = &initial.diagnostics[0];
+    assert_eq!(only_diag.code, "CAP_DENIED");
+    let fix_idx = only_diag
+        .quick_fixes
+        .iter()
+        .position(|f| f.kind == "quickfix" && f.title.contains("uses post"))
+        .expect("expected single uses quick fix");
+
+    // 1. Reject absent, file-only, code-only, and empty/whitespace selectors in BOTH dry_run modes.
+    let invalid_selectors = [
+        QuickFixSelector {
+            diagnostic_id: None,
+            file: None,
+            diagnostic_code: None,
+        },
+        QuickFixSelector {
+            diagnostic_id: None,
+            file: Some("app.wodget".into()),
+            diagnostic_code: None,
+        },
+        QuickFixSelector {
+            diagnostic_id: None,
+            file: None,
+            diagnostic_code: Some(only_diag.code.clone()),
+        },
+        QuickFixSelector {
+            diagnostic_id: Some(String::new()),
+            file: None,
+            diagnostic_code: None,
+        },
+        QuickFixSelector {
+            diagnostic_id: Some("   ".into()),
+            file: Some("app.wodget".into()),
+            diagnostic_code: Some(only_diag.code.clone()),
+        },
+        QuickFixSelector {
+            diagnostic_id: None,
+            file: Some("  ".into()),
+            diagnostic_code: Some(only_diag.code.clone()),
+        },
+        QuickFixSelector {
+            diagnostic_id: None,
+            file: Some("app.wodget".into()),
+            diagnostic_code: Some("  ".into()),
+        },
+        QuickFixSelector {
+            diagnostic_id: Some(only_diag.diagnostic_id.clone()),
+            file: Some("".into()),
+            diagnostic_code: None,
+        },
+        QuickFixSelector {
+            diagnostic_id: Some(only_diag.diagnostic_id.clone()),
+            file: None,
+            diagnostic_code: Some(" \t ".into()),
+        },
+    ];
+    for dry_run in [true, false] {
+        for selector in &invalid_selectors {
+            let err = eng
+                .apply_quick_fix_targeted(selector, fix_idx, dry_run)
+                .unwrap_err();
+            assert_eq!(
+                err.code, "INVALID_SELECTOR",
+                "expected INVALID_SELECTOR for {selector:?} (dry_run={dry_run}), got {err:?}"
+            );
+            assert_eq!(
+                eng.snapshot().effective_file("app.wodget").unwrap(),
+                single_missing_uses,
+                "snapshot must remain unchanged on INVALID_SELECTOR"
+            );
+        }
+    }
+
+    // 2. Check stale ID, ID+field mismatches, and out-of-range fix_index leave snapshot unchanged.
+    assert_eq!(
+        eng.apply_quick_fix_targeted(
+            &QuickFixSelector::by_id("diag_0000000000000000"),
+            fix_idx,
+            false
+        )
+        .unwrap_err()
+        .code,
+        "STALE_DIAGNOSTIC"
+    );
+    assert_eq!(
+        eng.apply_quick_fix_targeted(
+            &QuickFixSelector {
+                diagnostic_id: Some(only_diag.diagnostic_id.clone()),
+                file: Some("other.wodget".into()),
+                diagnostic_code: None,
+            },
+            fix_idx,
+            false,
+        )
+        .unwrap_err()
+        .code,
+        "DIAGNOSTIC_MISMATCH"
+    );
+    assert_eq!(
+        eng.apply_quick_fix_targeted(
+            &QuickFixSelector {
+                diagnostic_id: Some(only_diag.diagnostic_id.clone()),
+                file: Some("app.wodget".into()),
+                diagnostic_code: Some("OTHER_CODE".into()),
+            },
+            fix_idx,
+            false,
+        )
+        .unwrap_err()
+        .code,
+        "DIAGNOSTIC_MISMATCH"
+    );
+    assert_eq!(
+        eng.apply_quick_fix_targeted(
+            &QuickFixSelector::by_id(&only_diag.diagnostic_id),
+            99,
+            false
+        )
+        .unwrap_err()
+        .code,
+        "QUICK_FIX_NOT_FOUND"
+    );
+    assert_eq!(
+        eng.snapshot().effective_file("app.wodget").unwrap(),
+        single_missing_uses
+    );
+
+    // 3. Preserve successful ID-only, matching ID-plus-fields, and unique legacy (file, code) calls!
+    let preview_id_only = eng
+        .apply_quick_fix_targeted(
+            &QuickFixSelector::by_id(&only_diag.diagnostic_id),
+            fix_idx,
+            true,
+        )
+        .expect("ID-only preview succeeds");
+    assert!(preview_id_only.diagnose.valid);
+
+    let preview_id_plus_fields = eng
+        .apply_quick_fix_targeted(
+            &QuickFixSelector {
+                diagnostic_id: Some(only_diag.diagnostic_id.clone()),
+                file: Some("app.wodget".into()),
+                diagnostic_code: Some(only_diag.code.clone()),
+            },
+            fix_idx,
+            true,
+        )
+        .expect("matching ID+fields preview succeeds");
+    assert_eq!(
+        preview_id_plus_fields.updated_files,
+        preview_id_only.updated_files
+    );
+
+    let applied_legacy = eng
+        .apply_quick_fix_targeted(
+            &QuickFixSelector::by_file_and_code("app.wodget", &only_diag.code),
+            fix_idx,
+            false,
+        )
+        .expect("unique legacy (file, diagnostic_code) write succeeds");
+    assert!(applied_legacy.diagnose.valid);
+    assert!(applied_legacy.updated_files["app.wodget"].contains("uses post;"));
+}

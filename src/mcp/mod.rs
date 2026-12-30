@@ -7,7 +7,7 @@ pub mod tools;
 pub mod workspace;
 
 pub use rpc::McpServer;
-pub use workspace::{BatchWriteError, PendingWrite};
+pub use workspace::{BatchWriteError, PendingWrite, max_file_bytes_for_path};
 
 use std::{io, path::PathBuf};
 

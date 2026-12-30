@@ -61,7 +61,8 @@ pub fn server_capabilities() -> Value {
 }
 
 /// Computes `textDocument/publishDiagnostics` notifications across the workspace,
-/// emitting empty diagnostic arrays for files whose diagnostics were cleared.
+/// merging any on-disk file-size limit errors and emitting empty diagnostic arrays
+/// for files whose diagnostics were cleared.
 pub fn compute_publish_diagnostics(
     workspace: &mut LspWorkspace,
     touched_file: Option<&str>,
@@ -74,6 +75,18 @@ pub fn compute_publish_diagnostics(
         }
         let lsp_diag = ide_diagnostic_to_lsp(workspace, diag);
         grouped.entry(diag.file.clone()).or_default().push(lsp_diag);
+    }
+    for (file, err) in workspace.disk_limit_errors() {
+        grouped.entry(file.clone()).or_default().push(json!({
+            "range": {
+                "start": { "line": 0, "character": 0 },
+                "end": { "line": 0, "character": 0 }
+            },
+            "severity": 1,
+            "code": err.code,
+            "source": "wodget",
+            "message": err.message,
+        }));
     }
 
     let previous = workspace.published_diagnostic_files().clone();
@@ -110,6 +123,22 @@ pub fn compute_publish_diagnostics(
 
     workspace.set_published_diagnostic_files(next_published);
     notifications
+}
+
+/// Handles the `initialized` notification, publishing initial workspace diagnostics
+/// plus visible error alerts for any oversized workspace files rejected on startup.
+pub fn handle_initialized(workspace: &mut LspWorkspace) -> Vec<Value> {
+    let mut messages = compute_publish_diagnostics(workspace, None);
+    let startup_errors: Vec<_> = workspace.disk_limit_errors().values().cloned().collect();
+    for err in startup_errors {
+        let msg = format!(
+            "wodget-lsp workspace discovery skipped oversized file ({}): {}",
+            err.code, err.message
+        );
+        messages.push(show_message_notification(MESSAGE_TYPE_ERROR, msg.clone()));
+        messages.push(log_message_notification(MESSAGE_TYPE_ERROR, msg));
+    }
+    messages
 }
 
 #[derive(Deserialize)]
@@ -272,6 +301,11 @@ fn sync_rejection_notifications(
                 "wodget-lsp {action} refused ({}): {}",
                 err.code, err.message
             )
+        } else if action == "didClose" && err.code == "FILE_TOO_LARGE" {
+            format!(
+                "wodget-lsp {action} cleared unsaved overlay, but on-disk file was rejected ({}): {}",
+                err.code, err.message
+            )
         } else {
             format!(
                 "wodget-lsp {action} rejected ({}): {}; document is desynchronized until a full-text sync, save, reopen, or close succeeds",
@@ -324,7 +358,21 @@ pub fn handle_did_save(
         .map_err(|err| RpcError::invalid_params(format!("invalid didSave params: {err}")))?;
     match workspace.did_save(&parsed.text_document.uri, parsed.text) {
         Ok(rel) => Ok(compute_publish_diagnostics(workspace, Some(&rel))),
-        Err(err) => sync_rejection_notifications("didSave", err),
+        Err(err) => {
+            let rel = if err.code == "FILE_TOO_LARGE" {
+                workspace
+                    .uri_to_relative_path(&parsed.text_document.uri)
+                    .ok()
+                    .filter(|r| workspace.disk_limit_errors().contains_key(r))
+            } else {
+                None
+            };
+            let mut notes = sync_rejection_notifications("didSave", err)?;
+            if let Some(rel) = rel {
+                notes.extend(compute_publish_diagnostics(workspace, Some(&rel)));
+            }
+            Ok(notes)
+        }
     }
 }
 
@@ -337,7 +385,21 @@ pub fn handle_did_close(
         .map_err(|err| RpcError::invalid_params(format!("invalid didClose params: {err}")))?;
     match workspace.did_close(&parsed.text_document.uri) {
         Ok(rel) => Ok(compute_publish_diagnostics(workspace, Some(&rel))),
-        Err(err) => sync_rejection_notifications("didClose", err),
+        Err(err) => {
+            let rel = if err.code == "FILE_TOO_LARGE" {
+                workspace
+                    .uri_to_relative_path(&parsed.text_document.uri)
+                    .ok()
+                    .filter(|r| workspace.disk_limit_errors().contains_key(r))
+            } else {
+                None
+            };
+            let mut notes = sync_rejection_notifications("didClose", err)?;
+            if let Some(rel) = rel {
+                notes.extend(compute_publish_diagnostics(workspace, Some(&rel)));
+            }
+            Ok(notes)
+        }
     }
 }
 
@@ -492,8 +554,11 @@ pub fn handle_prepare_rename(
 ) -> Result<Value, RpcError> {
     let parsed: TextDocumentPositionParams = serde_json::from_value(params)
         .map_err(|err| RpcError::invalid_params(format!("invalid prepareRename params: {err}")))?;
-    let (rel, line, col) =
-        resolve_document_scalar_position(workspace, &parsed.text_document.uri, parsed.position)?;
+    let rel = workspace
+        .uri_to_relative_path(&parsed.text_document.uri)
+        .map_err(|err| RpcError::invalid_params(err.to_string()))?;
+    ensure_document_synchronized(workspace, &rel, "textDocument/prepareRename")?;
+    let (line, col) = resolve_relative_scalar_position(workspace, &rel, parsed.position);
 
     let query = SymbolQuery::Position {
         file: rel.clone(),
@@ -525,8 +590,11 @@ pub fn handle_prepare_rename(
 pub fn handle_rename(workspace: &mut LspWorkspace, params: Value) -> Result<Value, RpcError> {
     let parsed: RenameParams = serde_json::from_value(params)
         .map_err(|err| RpcError::invalid_params(format!("invalid rename params: {err}")))?;
-    let (rel, line, col) =
-        resolve_document_scalar_position(workspace, &parsed.text_document.uri, parsed.position)?;
+    let rel = workspace
+        .uri_to_relative_path(&parsed.text_document.uri)
+        .map_err(|err| RpcError::invalid_params(err.to_string()))?;
+    ensure_document_synchronized(workspace, &rel, "textDocument/rename")?;
+    let (line, col) = resolve_relative_scalar_position(workspace, &rel, parsed.position);
 
     // Use `dry_run: true` because LSP clients apply the returned WorkspaceEdit
     // and send `textDocument/didChange` notifications back.
@@ -543,7 +611,7 @@ pub fn handle_rename(workspace: &mut LspWorkspace, params: Value) -> Result<Valu
         )
         .map_err(|err| RpcError::invalid_params(err.message))?;
 
-    workspace_edit_to_lsp(workspace, &result.edits)
+    workspace_edit_to_lsp(workspace, &result.edits, "textDocument/rename")
 }
 
 /// Handles `textDocument/completion`.
@@ -583,6 +651,7 @@ pub fn handle_code_action(workspace: &mut LspWorkspace, params: Value) -> Result
     let rel = workspace
         .uri_to_relative_path(&parsed.text_document.uri)
         .map_err(|err| RpcError::invalid_params(err.to_string()))?;
+    ensure_document_synchronized(workspace, &rel, "textDocument/codeAction")?;
 
     let diag_result = workspace.engine_mut().diagnose(true);
     let mut actions = Vec::new();
@@ -597,6 +666,10 @@ pub fn handle_code_action(workspace: &mut LspWorkspace, params: Value) -> Result
             if !code_action_kind_allowed(&fix.kind, parsed.context.only.as_deref()) {
                 continue;
             }
+            // Suppress any code action in full if ANY target file is desynchronized.
+            if !desynced_edit_targets(workspace, &fix.edits).is_empty() {
+                continue;
+            }
             let key = (
                 fix.title.clone(),
                 fix.kind.clone(),
@@ -605,7 +678,9 @@ pub fn handle_code_action(workspace: &mut LspWorkspace, params: Value) -> Result
             if !seen.insert(key) {
                 continue;
             }
-            if let Ok(edit) = workspace_edit_to_lsp(workspace, &fix.edits) {
+            if let Ok(edit) =
+                workspace_edit_to_lsp(workspace, &fix.edits, "textDocument/codeAction")
+            {
                 actions.push(json!({
                     "title": fix.title,
                     "kind": fix.kind,
@@ -695,6 +770,7 @@ pub fn handle_formatting(workspace: &mut LspWorkspace, params: Value) -> Result<
     let rel = workspace
         .uri_to_relative_path(&parsed.text_document.uri)
         .map_err(|err| RpcError::invalid_params(err.to_string()))?;
+    ensure_document_synchronized(workspace, &rel, "textDocument/formatting")?;
 
     let original = workspace
         .engine()
@@ -751,6 +827,19 @@ pub fn handle_semantic_tokens_full(
     Ok(json!({ "data": data }))
 }
 
+fn resolve_relative_scalar_position(
+    workspace: &LspWorkspace,
+    rel: &str,
+    pos: LspPosition,
+) -> (usize, usize) {
+    if let Some(text) = workspace.engine().snapshot().effective_file(rel) {
+        let sf = SourceFile::new(rel.to_owned(), text);
+        lsp_position_to_scalar(&sf, pos)
+    } else {
+        (pos.line as usize + 1, pos.character as usize + 1)
+    }
+}
+
 fn resolve_document_scalar_position(
     workspace: &LspWorkspace,
     uri: &str,
@@ -759,13 +848,34 @@ fn resolve_document_scalar_position(
     let rel = workspace
         .uri_to_relative_path(uri)
         .map_err(|err| RpcError::invalid_params(err.to_string()))?;
-    let (line, col) = if let Some(text) = workspace.engine().snapshot().effective_file(&rel) {
-        let sf = SourceFile::new(rel.clone(), text);
-        lsp_position_to_scalar(&sf, pos)
-    } else {
-        (pos.line as usize + 1, pos.character as usize + 1)
-    };
+    let (line, col) = resolve_relative_scalar_position(workspace, &rel, pos);
     Ok((rel, line, col))
+}
+
+fn ensure_document_synchronized(
+    workspace: &LspWorkspace,
+    rel_path: &str,
+    action: &str,
+) -> Result<(), RpcError> {
+    if workspace.is_desynced(rel_path) {
+        return Err(RpcError::request_failed(format!(
+            "DOCUMENT_DESYNCED: cannot execute `{action}` for desynchronized document `{rel_path}`; resynchronize via a full-text `textDocument/didChange`, `textDocument/didSave`, or `textDocument/didClose` and reopen"
+        )));
+    }
+    Ok(())
+}
+
+fn desynced_edit_targets(
+    workspace: &LspWorkspace,
+    edit: &crate::ide::WorkspaceEdit,
+) -> Vec<String> {
+    let mut bad = BTreeSet::new();
+    for text_edit in &edit.edits {
+        if workspace.is_desynced(&text_edit.file) {
+            bad.insert(text_edit.file.clone());
+        }
+    }
+    bad.into_iter().collect()
 }
 
 fn ide_span_to_lsp_range(span: IdeSpan) -> Value {
@@ -820,7 +930,19 @@ fn ide_diagnostic_to_lsp(workspace: &LspWorkspace, diag: &IdeDiagnostic) -> Valu
 fn workspace_edit_to_lsp(
     workspace: &LspWorkspace,
     edit: &crate::ide::WorkspaceEdit,
+    action: &str,
 ) -> Result<Value, RpcError> {
+    let desynced = desynced_edit_targets(workspace, edit);
+    if !desynced.is_empty() {
+        return Err(RpcError::request_failed(format!(
+            "DOCUMENT_DESYNCED: cannot execute `{action}` because target document(s) {} are desynchronized; resynchronize via a full-text `textDocument/didChange`, `textDocument/didSave`, or `textDocument/didClose` and reopen",
+            desynced
+                .iter()
+                .map(|p| format!("`{p}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )));
+    }
     let mut changes: BTreeMap<String, Vec<Value>> = BTreeMap::new();
     for text_edit in &edit.edits {
         let uri = workspace

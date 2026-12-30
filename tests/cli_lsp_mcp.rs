@@ -653,6 +653,357 @@ fn cli_lsp_wire_missing_policy_and_desync_recovery() {
 }
 
 #[test]
+fn cli_mcp_wire_incomplete_selectors_rejected_before_write() {
+    let dir = TempDir::new("mcp-selector");
+    let app_path = dir.path().join("app.wodget");
+    let app_single_fix = r#"app "SingleFix" {
+  layout workspace;
+  data board { msg: text = ""; }
+  capability post writes board.msg;
+  actor main {
+    action send() {
+      invoke post("hi");
+    }
+    view { <section><button on:click={send()}>Send</button></section> }
+  }
+}
+"#;
+    let policy = r#"{
+  "schema_version": 3,
+  "data": { "board": { "fields": { "msg": "text" } } },
+  "capabilities": { "post": { "store": "board", "field": "msg" } },
+  "actors": { "main": { "reads": [], "uses": ["post"] } }
+}"#;
+    fs::write(&app_path, app_single_fix).expect("write app");
+    fs::write(dir.path().join("policy.json"), policy).expect("write policy");
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_wodget"))
+        .arg("mcp")
+        .arg("--workspace")
+        .arg(dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn wodget mcp");
+
+    let mut stdin = child.stdin.take().expect("mcp stdin");
+    let stdout = child.stdout.take().expect("mcp stdout");
+    let mut reader = BufReader::new(stdout);
+
+    let send_recv = |stdin: &mut std::process::ChildStdin,
+                     reader: &mut BufReader<std::process::ChildStdout>,
+                     req: &Value|
+     -> Value {
+        writeln!(stdin, "{}", serde_json::to_string(req).unwrap()).expect("write mcp req");
+        stdin.flush().expect("flush mcp req");
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("read mcp resp");
+        serde_json::from_str(line.trim()).expect("parse mcp resp")
+    };
+
+    let _ = send_recv(
+        &mut stdin,
+        &mut reader,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": { "name": "r3", "version": "1" } }
+        }),
+    );
+
+    let diag_resp = send_recv(
+        &mut stdin,
+        &mut reader,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "diagnose", "arguments": {} }
+        }),
+    );
+    let diag: Value =
+        serde_json::from_str(diag_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let fixable: Vec<&Value> = diag["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| !d["quick_fixes"].as_array().unwrap().is_empty())
+        .collect();
+    assert_eq!(fixable.len(), 1, "expected 1 fixable diagnostic: {diag}");
+    let diag_id = fixable[0]["diagnostic_id"].as_str().unwrap().to_owned();
+    let diag_code = fixable[0]["code"].as_str().unwrap().to_owned();
+
+    let incomplete_cases = [
+        json!({ "fix_index": 0, "dry_run": true }),
+        json!({ "file": "app.wodget", "fix_index": 0, "dry_run": false }),
+        json!({ "diagnostic_code": diag_code, "fix_index": 0, "dry_run": false }),
+        json!({ "diagnostic_id": "", "fix_index": 0, "dry_run": false }),
+    ];
+    for (idx, args) in incomplete_cases.iter().enumerate() {
+        let resp = send_recv(
+            &mut stdin,
+            &mut reader,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 10 + idx,
+                "method": "tools/call",
+                "params": { "name": "apply_quick_fix", "arguments": args }
+            }),
+        );
+        assert_eq!(
+            resp["result"]["isError"], true,
+            "incomplete selector must fail: {args} -> {resp}"
+        );
+        assert!(
+            resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("INVALID_SELECTOR"),
+            "expected INVALID_SELECTOR for {args}: {resp}"
+        );
+        assert_eq!(
+            fs::read_to_string(&app_path).unwrap(),
+            app_single_fix,
+            "rejected incomplete selector must not modify disk"
+        );
+    }
+
+    // Valid diagnostic_id persists cleanly.
+    let ok = send_recv(
+        &mut stdin,
+        &mut reader,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 20,
+            "method": "tools/call",
+            "params": {
+                "name": "apply_quick_fix",
+                "arguments": { "diagnostic_id": diag_id, "fix_index": 0, "dry_run": false }
+            }
+        }),
+    );
+    assert_ne!(ok["result"]["isError"], true, "valid selector failed: {ok}");
+    assert!(
+        fs::read_to_string(&app_path)
+            .unwrap()
+            .contains("uses post;")
+    );
+
+    drop(stdin);
+    let status = child.wait().expect("wait wodget mcp");
+    assert!(status.success(), "wodget mcp exited with {:?}", status);
+}
+
+#[test]
+fn cli_lsp_wire_desynced_document_blocks_stale_edits_until_recovery() {
+    let dir = TempDir::new("lsp-desync-edits");
+    let app_path = dir.path().join("app.wodget");
+    let unformatted_app = "app \"Desync\" {\nlayout workspace;\nactor main {\nstate count: number = 0;\naction bump() { set count = count + 1; }\nview { <section><button on:click={bump()}>Bump</button></section> }\n}\n}\n";
+    fs::write(&app_path, unformatted_app).expect("write app");
+    fs::write(dir.path().join("policy.json"), SAMPLE_POLICY).expect("write policy");
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_wodget"))
+        .arg("lsp")
+        .arg("--workspace")
+        .arg(dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn wodget lsp");
+
+    let canonical_root = fs::canonicalize(dir.path()).expect("canonical root");
+    let canonical_app = fs::canonicalize(&app_path).expect("canonical app");
+    let root_uri = path_to_file_uri(&canonical_root);
+    let app_uri = path_to_file_uri(&canonical_app);
+
+    let mut stdin = child.stdin.take().expect("lsp stdin");
+    let stdout = child.stdout.take().expect("lsp stdout");
+    let mut reader = BufReader::new(stdout);
+
+    let read_response_id =
+        |reader: &mut BufReader<std::process::ChildStdout>, target_id: i64| -> Value {
+            loop {
+                let msg = read_lsp_frame(reader);
+                if msg.get("id") == Some(&json!(target_id)) {
+                    return msg;
+                }
+            }
+        };
+
+    stdin
+        .write_all(
+            lsp_frame(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "rootUri": root_uri, "capabilities": {} }
+            }))
+            .as_bytes(),
+        )
+        .expect("write init");
+    stdin.flush().expect("flush init");
+    let _ = read_response_id(&mut reader, 1);
+
+    stdin
+        .write_all(
+            lsp_frame(&json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }))
+                .as_bytes(),
+        )
+        .expect("write initialized");
+    stdin
+        .write_all(
+            lsp_frame(&json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {
+                    "textDocument": {
+                        "uri": app_uri,
+                        "languageId": "wodget",
+                        "version": 1,
+                        "text": unformatted_app
+                    }
+                }
+            }))
+            .as_bytes(),
+        )
+        .expect("write didOpen");
+    // Trigger desync with an invalid out-of-bounds ranged change.
+    stdin
+        .write_all(
+            lsp_frame(&json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didChange",
+                "params": {
+                    "textDocument": { "uri": app_uri, "version": 2 },
+                    "contentChanges": [{
+                        "range": { "start": { "line": 500, "character": 0 }, "end": { "line": 500, "character": 1 } },
+                        "text": "x"
+                    }]
+                }
+            }))
+            .as_bytes(),
+        )
+        .expect("write bad didChange");
+
+    // Request formatting, prepareRename, rename, and codeAction on the desynced doc -> all must fail with DOCUMENT_DESYNCED.
+    let stale_requests = [
+        (
+            2,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "textDocument/formatting",
+                "params": { "textDocument": { "uri": app_uri }, "options": { "tabSize": 2, "insertSpaces": true } }
+            }),
+        ),
+        (
+            3,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "textDocument/prepareRename",
+                "params": { "textDocument": { "uri": app_uri }, "position": { "line": 3, "character": 6 } }
+            }),
+        ),
+        (
+            4,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "textDocument/rename",
+                "params": { "textDocument": { "uri": app_uri }, "position": { "line": 3, "character": 6 }, "newName": "total" }
+            }),
+        ),
+        (
+            5,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "textDocument/codeAction",
+                "params": {
+                    "textDocument": { "uri": app_uri },
+                    "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 7, "character": 0 } },
+                    "context": { "diagnostics": [] }
+                }
+            }),
+        ),
+    ];
+    for (id, req) in &stale_requests {
+        stdin
+            .write_all(lsp_frame(req).as_bytes())
+            .expect("write stale req");
+        stdin.flush().expect("flush stale req");
+        let resp = read_response_id(&mut reader, *id);
+        let err_msg = resp["error"]["message"]
+            .as_str()
+            .unwrap_or_else(|| panic!("expected LSP error for stale request {id}, got: {resp}"));
+        assert!(
+            err_msg.contains("DOCUMENT_DESYNCED"),
+            "expected DOCUMENT_DESYNCED for request {id}, got: {err_msg}"
+        );
+    }
+
+    // Full-text recovery restores sync and formatting now returns canonical edits.
+    stdin
+        .write_all(
+            lsp_frame(&json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didChange",
+                "params": {
+                    "textDocument": { "uri": app_uri, "version": 3 },
+                    "contentChanges": [{ "text": unformatted_app }]
+                }
+            }))
+            .as_bytes(),
+        )
+        .expect("write full-text recovery");
+    stdin
+        .write_all(
+            lsp_frame(&json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "textDocument/formatting",
+                "params": { "textDocument": { "uri": app_uri }, "options": { "tabSize": 2, "insertSpaces": true } }
+            }))
+            .as_bytes(),
+        )
+        .expect("write recovered formatting");
+    stdin.flush().expect("flush recovered formatting");
+    let fmt_resp = read_response_id(&mut reader, 6);
+    assert!(
+        fmt_resp.get("error").is_none(),
+        "formatting after recovery failed: {fmt_resp}"
+    );
+    assert!(
+        fmt_resp["result"]
+            .as_array()
+            .is_some_and(|edits| !edits.is_empty()),
+        "expected formatting edit after recovery: {fmt_resp}"
+    );
+
+    stdin
+        .write_all(
+            lsp_frame(&json!({ "jsonrpc": "2.0", "id": 7, "method": "shutdown", "params": null }))
+                .as_bytes(),
+        )
+        .expect("write shutdown");
+    stdin
+        .write_all(
+            lsp_frame(&json!({ "jsonrpc": "2.0", "method": "exit", "params": null })).as_bytes(),
+        )
+        .expect("write exit");
+    stdin.flush().expect("flush exit");
+    drop(stdin);
+    let _ = read_response_id(&mut reader, 7);
+
+    let status = child.wait().expect("wait wodget lsp");
+    assert!(status.success(), "wodget lsp exited with {:?}", status);
+}
+
+#[test]
 fn formatter_is_idempotent_across_all_valid_examples() {
     let examples_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
     let mut files = Vec::new();
