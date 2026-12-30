@@ -202,7 +202,11 @@ impl Broker {
         if self.dom_state.is_some() {
             return crate::host_wire::ERR_PROTOCOL;
         }
-        self.host.step(bytes, &mut self.output)
+        self.host.step(
+            bytes,
+            &mut self.output,
+            self.host_op_session.as_ref().map(|s| &s.op_meta),
+        )
     }
 
     pub fn host_step_bytes(&mut self, bytes: &[u8]) -> i32 {
@@ -210,7 +214,11 @@ impl Broker {
         if self.dom_state.is_some() {
             return crate::host_wire::ERR_PROTOCOL;
         }
-        self.host.step(bytes, &mut self.output)
+        self.host.step(
+            bytes,
+            &mut self.output,
+            self.host_op_session.as_ref().map(|s| &s.op_meta),
+        )
     }
 
     pub fn reserve_wfrm_input(&mut self, len: usize) -> Option<*mut u8> {
@@ -587,6 +595,9 @@ impl Broker {
 
     pub fn init_host_grants_bytes(&mut self, bytes: &[u8]) -> i32 {
         self.output.clear();
+        if self.host.is_bound() {
+            return crate::host_wire::ERR_PROTOCOL;
+        }
         self.host_op_session = None;
         let input = match unified::decode_init_host_grants(bytes) {
             Ok(v) => v,
@@ -607,6 +618,9 @@ impl Broker {
 
     pub fn init_host_grants_from_input(&mut self, len: usize) -> i32 {
         self.output.clear();
+        if self.host.is_bound() {
+            return crate::host_wire::ERR_PROTOCOL;
+        }
         self.host_op_session = None;
         let bytes = match self.input_slice(len) {
             Ok(s) => s,
@@ -644,8 +658,7 @@ impl Broker {
         };
         let session_alive = self.session.as_ref().is_none_or(|s| s.alive);
         let dom_live = self
-            .dom_state
-            .as_ref()
+            .dom_state()
             .is_none_or(|d| d.is_actor_live(actor_usize));
         let ok = host_sess.admit_cached(
             actor_usize,
@@ -782,6 +795,9 @@ impl Broker {
 
     pub fn init_relays_bytes(&mut self, bytes: &[u8]) -> i32 {
         self.output.clear();
+        if self.host.is_bound() {
+            return crate::host_wire::ERR_PROTOCOL;
+        }
         self.relay_session = None;
         let input = match unified::decode_init_relays(bytes) {
             Ok(v) => v,
@@ -792,6 +808,9 @@ impl Broker {
 
     pub fn init_relays_from_input(&mut self, len: usize) -> i32 {
         self.output.clear();
+        if self.host.is_bound() {
+            return crate::host_wire::ERR_PROTOCOL;
+        }
         self.relay_session = None;
         let bytes = match self.input_slice(len) {
             Ok(s) => s,

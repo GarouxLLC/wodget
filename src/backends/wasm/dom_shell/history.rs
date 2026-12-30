@@ -242,6 +242,7 @@ pub(super) const HOST_OP_HISTORY: &str = r#"
     }
     if (adapter === 'history_push' || adapter === 'history_replace') {
       if (!(await allowNavigation())) { deliverError(ef.id, 'cancelled', 'navigation blocked'); return; }
+      if (typeof hostTarget === 'function' && !hostTarget(ef.id,HOST_LIVE)) return;
       const url = formatRouteUrl(cfg, arg);
       if (adapter === 'history_replace') historyApi.replaceState(url);
       else historyApi.pushState(url);

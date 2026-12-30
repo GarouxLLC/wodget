@@ -83,6 +83,23 @@ The first integrated two-actor Chromium run produced 103 callbacks for 103 valid
 
 The channel suite added an empty live frame, failed rebind and stale turn. The emitter tests passed across the 12 cached variants and rejected every mask outside the candidate selection. During application at most 256 noncancelable focus observations are retained including those appended during the drain. A callback whose listener was replaced or whose owner was retired is discarded. A nested synchronous event that requires actor execution interrupts the mount. Treat that behavior as a rollout blocker pending browser parity. The test-only timer fixture remains profile 1.
 
+### Paired full-shell measurement
+
+Run `cdp_staged_measure_mounted` in the candidate-host Chromium harness. It alternates order for 100 pairs of mounts on one local page with identical compiled actors, measures 10 synchronous button clicks per mount, checks both counters, then unmounts. Modules are imported before timing. Warm module caches, the no-store HTTP server and runtime compilation all affect this result. It measures neither initial network transfer nor time to paint.
+
+| Revision and profile | Minified JS bytes | Mount median / p95 (ms) | Click median / p95 / p99 (µs) |
+|---|---:|---:|---:|
+| 5d81e20 immediate | 130,240 | 26.4 / 49.5 | 100 / 200 / 300 |
+| 5d81e20 staged | 131,737 | 26.2 / 39.5 | 100 / 200 / 400 |
+| 6C.4a timer comparison, immediate | 130,237 | 21.97 / 38.655 | 50 / 165 / 240 |
+| 6C.4a timer comparison, staged | 119,083 | 21.875 / 36.365 | 65 / 230 / 430 |
+
+The first measurement was quantized to 100 µs. The second uses cross-origin isolation for the measurement page only. Both first mounts reported 131,072 bytes of broker memory. The first timer candidate broker was 352,188 bytes (`4e30f24ecebcba96712d91cdd9918f1fd145ea51bdfa634777bf50f1bdc4711d`). It excludes the later host subscription changes. The second series missed both click tail limits. Investigate the cost of repeated short-lived mounts separately from sustained updates. The Chromium fixture for partial insertion timed out at navigation and passed on its own retry. The measured runs completed with no retained terminal mappings.
+
+## 6C.4a effect identity
+
+The broker now prepares rows and delayed cancellations with the DOM delta. Profile 2 publishes opaque handles. The browser binds timers and host resources to these handles. Native coverage includes duplicate local IDs across actors, cancellation in the creating frame, replacement, late callbacks, observation during prepare, a persistent watcher receiving multiple values and a terminal error, and the exact row and exhaustion limits. These are C1 cases. Browser coverage of asynchronous cancellation and the relay drain is still required.
+
 ## Promotion ledger
 
 | Increment | Status |
@@ -91,4 +108,5 @@ The channel suite added an empty live frame, failed rebind and stale turn. The e
 | 6C.1 | Native handoff and error parity cases passed. |
 | 6C.2 | Proceed with the candidate using range descriptors. Keep the previous default. Revisit tail latency before promotion. |
 | 6C.3 | Integrated minimal isolated mask in progress. Broader event, surface, failure, size and timing gates remain open. |
-| 6C.4–6 | Pending. Retain the previous default until the gates in the specification are met. |
+| 6C.4 | Effect identity candidate in progress. The click tail limits are open. |
+| 6C.5–6 | Pending. Retain the previous default until the gates in the specification are met. |

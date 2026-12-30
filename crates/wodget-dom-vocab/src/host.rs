@@ -19,6 +19,12 @@ pub const RETIRE: u16 = 105;
 pub const STALE: u16 = 106;
 pub const REJECT: u16 = 107;
 pub const CLEANUP: u16 = 108;
+pub const OBSERVE_TIMER: u8 = 1;
+pub const EFFECT_COUNTS: u8 = 2;
+pub const HOST_VALUE: u8 = 3;
+pub const HOST_FAILURE: u8 = 4;
+pub const HOST_LIVE: u8 = 5;
+pub const MAX_EFFECT_ROWS: usize = 65_536;
 
 /// Large text uses (node, byte offset, length) into the host-owned input
 /// snapshot. Its lifetime ends at synchronous batch decode.

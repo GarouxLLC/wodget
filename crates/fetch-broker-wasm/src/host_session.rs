@@ -6,6 +6,7 @@ use crate::dom_broker::{
     DomBrokerState, InitDomSlotsInput, MAX_TRACKED_NODES, MAX_WFRM_BYTES, MAX_WFRM_PATCHES,
     OP_REMOVE_NODE, PreparedFrame,
 };
+use crate::host_effects::{Command, Delta, Effects, Intent, Target};
 use crate::wire::ERR_LIMIT_EXCEEDED;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -46,11 +47,13 @@ pub struct Publication {
     pub effect_count: u32,
     // Only the broker's effect coordinator should consume these bytes.
     pub(crate) intents: Vec<u8>,
+    pub(crate) commands: Vec<Command>,
 }
 
 struct Pending {
     ticket: Ticket,
     frame: PreparedFrame,
+    effects: Delta,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,6 +74,7 @@ pub struct HostSession {
     actors: Vec<Actor>,
     dom: DomBrokerState,
     pending: Option<Pending>,
+    effects: Effects,
 }
 
 impl HostSession {
@@ -89,6 +93,7 @@ impl HostSession {
             actors,
             dom,
             pending: None,
+            effects: Effects::default(),
         })
     }
 
@@ -116,6 +121,7 @@ impl HostSession {
         {
             self.pending = None;
         }
+        self.effects.retire(binding);
         self.dom.retire_actor(binding.actor as usize);
         self.dom.reset_actor_dom(binding.actor);
         true
@@ -175,6 +181,13 @@ impl HostSession {
                 return Err(Fault::InvalidFrame { code, index });
             }
         };
+        let effects = match self.effects.prepare(binding, &projection.intents) {
+            Ok(delta) => delta,
+            Err((code, index)) => {
+                self.retire(binding);
+                return Err(Fault::InvalidFrame { code, index });
+            }
+        };
         self.serial += 1;
         let ticket = Ticket {
             binding,
@@ -182,12 +195,32 @@ impl HostSession {
             serial: self.serial,
         };
         let count = frame.patch_count;
-        self.pending = Some(Pending { ticket, frame });
+        self.pending = Some(Pending {
+            ticket,
+            frame,
+            effects,
+        });
         Ok(Batch {
             ticket,
             count,
             commands: projection.bytes,
         })
+    }
+
+    pub(crate) fn register_hosts(
+        &mut self,
+        ops: &std::collections::BTreeMap<usize, (u8, String)>,
+    ) -> bool {
+        self.effects.register(ops)
+    }
+    pub(crate) fn observe_effect(&mut self, handle: u32, event: u8) -> Result<Target, Fault> {
+        if self.pending.is_some() {
+            return Err(Fault::Busy);
+        }
+        self.effects.observe(handle, event).ok_or(Fault::Stale)
+    }
+    pub(crate) fn effect_count(&self) -> usize {
+        self.effects.len()
     }
 
     pub fn finish(&mut self, ticket: Ticket, result: Ack) -> Result<Publication, Fault> {
@@ -212,6 +245,7 @@ impl HostSession {
             telemetry: frame.telemetry,
             effect_count: frame.effect_count,
             intents: frame.intents,
+            commands: self.effects.commit(current.effects),
         })
     }
 }
@@ -226,6 +260,7 @@ pub const MAX_COMMAND_BYTES: usize =
 pub(crate) struct Projection {
     pub(crate) csr: bool,
     pub(crate) fixture: bool,
+    pub(crate) intents: Vec<Intent>,
     bytes: Vec<u8>,
 }
 

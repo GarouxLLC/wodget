@@ -6,6 +6,7 @@ use crate::wire::{
     ERR_BAD_INPUT_LEN, ERR_INVALID_TAG, ERR_LIMIT_EXCEEDED, ERR_TRAILING_BYTES, ERR_TRUNCATED,
 };
 use wodget_dom_vocab::host::*;
+type HostOps = std::collections::BTreeMap<usize, (u8, String)>;
 
 pub const MAX_REQUEST_BYTES: usize = MAX_WFRM_BYTES + 64;
 pub const ERR_PROTOCOL: i32 = -101;
@@ -98,7 +99,7 @@ impl Channel {
         self.session.as_ref().map(HostSession::dom)
     }
 
-    pub(crate) fn step(&mut self, bytes: &[u8], out: &mut Vec<u8>) -> i32 {
+    pub(crate) fn step(&mut self, bytes: &[u8], out: &mut Vec<u8>, ops: Option<&HostOps>) -> i32 {
         out.clear();
         if bytes.len() > MAX_REQUEST_BYTES {
             return ERR_LIMIT_EXCEEDED;
@@ -106,7 +107,7 @@ impl Channel {
         out.extend(MAGIC);
         out.extend(VERSION.to_le_bytes());
         out.extend([0; 6]);
-        match self.request(Reader(bytes), out) {
+        match self.request(Reader(bytes), out, ops) {
             Ok(tag) => {
                 let len = (out.len() - 12) as u32;
                 out[6..8].copy_from_slice(&tag.to_le_bytes());
@@ -120,7 +121,12 @@ impl Channel {
         }
     }
 
-    fn request(&mut self, mut r: Reader<'_>, out: &mut Vec<u8>) -> Result<u16, i32> {
+    fn request(
+        &mut self,
+        mut r: Reader<'_>,
+        out: &mut Vec<u8>,
+        ops: Option<&HostOps>,
+    ) -> Result<u16, i32> {
         if r.number::<4>()? != MAGIC || r.u16()? != VERSION {
             return Err(ERR_PROTOCOL);
         }
@@ -139,7 +145,10 @@ impl Channel {
                 _ => return Err(ERR_INVALID_TAG),
             };
             let slots = decode_init_dom_slots(r.payload()?)?;
-            let session = HostSession::bind(epoch, slots)?;
+            let mut session = HostSession::bind(epoch, slots)?;
+            if ops.is_some_and(|ops| !session.register_hosts(ops)) {
+                return Err(ERR_PROTOCOL);
+            }
             let count = session.dom().actor_count() as u32;
             out.extend(count.to_le_bytes());
             for actor in 0..count {
@@ -160,7 +169,8 @@ impl Channel {
         };
         match tag {
             PREPARE => Self::prepare(session, r, out, self.fixture),
-            FINISH => Self::finish(session, r, out),
+            FINISH => Self::finish(session, r, out, self.fixture),
+            OBSERVE if !self.fixture => Self::observe(session, r, out),
             DISPOSE => {
                 let scope = match r.byte()? {
                     0 => None,
@@ -224,7 +234,44 @@ impl Channel {
         }
     }
 
-    fn finish(session: &mut HostSession, mut r: Reader<'_>, out: &mut Vec<u8>) -> Result<u16, i32> {
+    fn observe(
+        session: &mut HostSession,
+        mut r: Reader<'_>,
+        out: &mut Vec<u8>,
+    ) -> Result<u16, i32> {
+        match r.byte()? {
+            event @ (OBSERVE_TIMER | HOST_VALUE | HOST_FAILURE | HOST_LIVE) => {
+                let handle = r.u32()?;
+                r.end()?;
+                match session.observe_effect(handle, event) {
+                    Ok(t) => {
+                        binding(out, t.owner);
+                        out.extend(t.local.to_le_bytes());
+                        if event != OBSERVE_TIMER {
+                            out.push(u8::from(
+                                t.kind == crate::host_effects::Kind::Watch && event != HOST_FAILURE,
+                            ));
+                        }
+                    }
+                    Err(Fault::Stale) => return Ok(STALE),
+                    Err(_) => return Err(ERR_PROTOCOL),
+                }
+            }
+            EFFECT_COUNTS => {
+                r.end()?;
+                out.extend((session.effect_count() as u32).to_le_bytes());
+            }
+            _ => return Err(ERR_INVALID_TAG),
+        }
+        Ok(WORK)
+    }
+
+    fn finish(
+        session: &mut HostSession,
+        mut r: Reader<'_>,
+        out: &mut Vec<u8>,
+        fixture: bool,
+    ) -> Result<u16, i32> {
         let ticket = r.ticket()?;
         let applied = r.u32()?;
         let failure = match r.byte()? {
@@ -240,6 +287,33 @@ impl Channel {
                     out.extend(n.to_le_bytes());
                 }
                 out.extend(work.effect_count.to_le_bytes());
+                if !fixture {
+                    use crate::host_effects::Command;
+                    out.extend((work.commands.len() as u32).to_le_bytes());
+                    for cmd in work.commands {
+                        match cmd {
+                            Command::Host { handle, op, body } => {
+                                out.extend(1u16.to_le_bytes());
+                                out.extend(((12 + op.len() + body.len()) as u32).to_le_bytes());
+                                out.extend(handle.to_le_bytes());
+                                for s in [op, body] {
+                                    out.extend((s.len() as u32).to_le_bytes());
+                                    out.extend(s.as_bytes());
+                                }
+                            }
+                            Command::Timer { handle, delay } => {
+                                out.extend([3, 0, 8, 0, 0, 0]);
+                                out.extend(handle.to_le_bytes());
+                                out.extend(delay.to_le_bytes());
+                            }
+                            Command::Cancel(handle) => {
+                                out.extend([2, 0, 4, 0, 0, 0]);
+                                out.extend(handle.to_le_bytes());
+                            }
+                        }
+                    }
+                    return Ok(WORK);
+                }
                 // The fixture sink only records timer releases. Never hand raw
                 // privileged fetch or relay intents to a browser callback.
                 let mut intents = Reader(&work.intents);

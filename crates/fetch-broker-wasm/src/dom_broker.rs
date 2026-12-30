@@ -455,8 +455,10 @@ impl DomBrokerState {
         for ef_idx in 0..effect_count {
             let idx_u32 = u32::try_from(ef_idx).unwrap_or(u32::MAX);
             let start = dec.pos;
-            validate_effect_intent(actor_idx, self, &mut dec).map_err(|c| (c, idx_u32))?;
-            if projection.as_ref().is_some_and(|p| p.csr) && bytes[start] != EFFECT_TIMER {
+            let live = projection.as_deref_mut().filter(|p| p.csr && !p.fixture);
+            validate_effect_intent(actor_idx, self, &mut dec, live.map(|p| &mut p.intents))
+                .map_err(|c| (c, idx_u32))?;
+            if projection.as_ref().is_some_and(|p| p.fixture) && bytes[start] != EFFECT_TIMER {
                 return Err((ERR_DOM_UNSUPPORTED_OP, idx_u32));
             }
         }
@@ -468,7 +470,7 @@ impl DomBrokerState {
         dec.finish().map_err(|c| (c, 0))?;
 
         let mut intents = Vec::new();
-        if projection.is_some() {
+        if projection.is_some_and(|p| !p.csr || p.fixture) {
             intents
                 .try_reserve_exact(effect_end - effect_start)
                 .map_err(|_| (ERR_LIMIT_EXCEEDED, 0))?;
@@ -1610,29 +1612,48 @@ fn validate_effect_intent(
     actor_idx: u32,
     base: &DomBrokerState,
     dec: &mut RawDecoder<'_>,
+    live: Option<&mut Vec<crate::host_effects::Intent>>,
 ) -> Result<(), i32> {
-    match dec.read_u8()? {
+    use crate::host_effects::Intent;
+    let tag = dec.read_u8()?;
+    if live.is_some() && !matches!(tag, EFFECT_CANCEL | EFFECT_TIMER | EFFECT_FETCH) {
+        return Err(ERR_DOM_UNSUPPORTED_OP);
+    }
+    match tag {
         EFFECT_FETCH => {
-            let _effect_id = dec.read_u32()?;
+            let local = dec.read_u32()?;
             let ef_actor = dec.read_u32()?;
             let op_kind = dec.read_u8()?;
-            let _op = dec.read_str(MAX_WFRM_STR_BYTES)?;
-            let _body = dec.read_str(MAX_WFRM_STR_BYTES)?;
+            let op = dec.read_str(MAX_WFRM_STR_BYTES)?;
+            let body = dec.read_str(MAX_WFRM_STR_BYTES)?;
             if !actor_matches_frame(actor_idx, ef_actor, base) {
                 return Err(ERR_DOM_OWNERSHIP_VIOLATION);
             }
             if op_kind > 3 {
                 return Err(ERR_INVALID_TAG);
             }
+            if let Some(intents) = live {
+                intents.push(Intent::Host {
+                    local,
+                    op: op.to_owned(),
+                    body: body.to_owned(),
+                });
+            }
             Ok(())
         }
         EFFECT_CANCEL => {
-            let _effect_id = dec.read_u32()?;
+            let local = dec.read_u32()?;
+            if let Some(intents) = live {
+                intents.push(Intent::Cancel(local));
+            }
             Ok(())
         }
         EFFECT_TIMER => {
-            let _effect_id = dec.read_u32()?;
-            let _delay_ms = dec.read_u32()?;
+            let local = dec.read_u32()?;
+            let delay = dec.read_u32()?;
+            if let Some(intents) = live {
+                intents.push(Intent::Timer { local, delay });
+            }
             Ok(())
         }
         EFFECT_RELAY_STORE => {

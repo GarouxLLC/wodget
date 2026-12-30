@@ -3835,16 +3835,17 @@ impl WasmBundle {
             .filter(|_| {
                 manifest.actor_isolation == Some(ActorIsolationMode::PerActor)
                     && manifest.runtime.stream_swap.is_none()
-                    && manifest.host_ops.is_empty()
+                    && manifest.routes.is_empty()
                     && manifest.relays.as_ref().is_some_and(|r| {
                         r.declared_writes.is_empty()
                             && r.declared_invalidations.is_empty()
-                            && r.op_ids.is_empty()
-                            && r.cap_ids.is_empty()
                     })
             })
             .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::Unsupported, "unsupported staged CSR profile")
+                io::Error::new(io::ErrorKind::Unsupported, format!("unsupported staged CSR profile (mask {:#06x}, routes {}, writes {}, invalidations {})",
+                    manifest.dom_shell_features.bitmask(),manifest.routes.len(),
+                    manifest.relays.as_ref().map_or(0,|r|r.declared_writes.len()),
+                    manifest.relays.as_ref().map_or(0,|r|r.declared_invalidations.len())))
             })?;
         let shell = if minify {
             dom_shell::minify_js(&shell, true)

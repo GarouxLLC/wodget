@@ -92,6 +92,8 @@ fn reject_mixed_protocols_and_bad_inputs_without_stale_output() {
     assert_eq!(b.reset(), ERR_PROTOCOL);
     assert_eq!(b.init_bytes(&[]), ERR_PROTOCOL);
     assert_eq!(b.init_dom_slots_bytes(&slots()), ERR_PROTOCOL);
+    assert_eq!(b.init_host_grants_bytes(&[]), ERR_PROTOCOL);
+    assert_eq!(b.init_relays_bytes(&[]), ERR_PROTOCOL);
     assert!(b.output().is_empty());
     assert_eq!(b.host_step_bytes(&bind()), ERR_PROTOCOL);
     let valid = prepare(&[3, 42, 0, 0, 0, 10, 0, 0, 0]);
@@ -117,24 +119,60 @@ fn reject_mixed_protocols_and_bad_inputs_without_stale_output() {
 
 #[test]
 fn live_csr_empty_frame_and_rejected_rebind() {
-    let mut request=bind();
-    request[20]=2;
-    let mut broker=Broker::new();
-    assert_eq!(broker.host_step_bytes(&request),1);
-    assert_eq!(broker.host_step_bytes(&bind()),ERR_PROTOCOL);
-    let mut body=prepare(&[])[12..42].to_vec();
-    let mut empty=b"MRFW".to_vec();
-    empty.extend([0;36]);
+    let mut request = bind();
+    request[20] = 2;
+    let mut broker = Broker::new();
+    assert_eq!(broker.host_step_bytes(&request), 1);
+    assert_eq!(broker.host_step_bytes(&bind()), ERR_PROTOCOL);
+    let mut body = prepare(&[])[12..42].to_vec();
+    let mut empty = b"MRFW".to_vec();
+    empty.extend([0; 36]);
     body.extend(counted(&empty));
-    assert_eq!(broker.host_step_bytes(&envelope(2,&body)),1);
-    assert_eq!(broker.output()[6],102);
-    assert_eq!(&broker.output()[48..],&[0;4]);
-    let mut finish=broker.output()[12..48].to_vec();
-    finish.extend([0;5]);
-    assert_eq!(broker.host_step_bytes(&envelope(3,&finish)),1);
-    assert_eq!(broker.output(),envelope(104,&[0;36]));
-    assert_eq!(broker.host_step_bytes(&envelope(2,&body)),1);
-    assert_eq!(broker.output(),envelope(106,&[]));
+    assert_eq!(broker.host_step_bytes(&envelope(2, &body)), 1);
+    assert_eq!(broker.output()[6], 102);
+    assert_eq!(&broker.output()[48..], &[0; 4]);
+    let mut finish = broker.output()[12..48].to_vec();
+    finish.extend([0; 5]);
+    assert_eq!(broker.host_step_bytes(&envelope(3, &finish)), 1);
+    assert_eq!(broker.output(), envelope(104, &[0; 40]));
+    assert_eq!(broker.host_step_bytes(&envelope(2, &body)), 1);
+    assert_eq!(broker.output(), envelope(106, &[]));
+}
+
+#[test]
+fn live_timers_use_opaque_handles_and_claim_exactly_once() {
+    let mut request = bind();
+    request[20] = 2;
+    let mut broker = Broker::new();
+    assert_eq!(broker.host_step_bytes(&request), 1);
+    let owner = broker.output()[16..36].to_vec();
+    let fire = envelope(4, &[1, 1, 0, 0, 0]);
+    let counts = envelope(4, &[2]);
+    assert_eq!(
+        broker.host_step_bytes(&prepare(&[3, 42, 0, 0, 0, 10, 0, 0, 0])),
+        1
+    );
+    let mut finish = broker.output()[12..48].to_vec();
+    finish.extend([1, 0, 0, 0, 0]);
+    assert_eq!(broker.host_step_bytes(&fire), ERR_PROTOCOL);
+    assert_eq!(broker.host_step_bytes(&envelope(3, &finish)), 1);
+    assert_eq!(
+        &broker.output()[48..],
+        &[1, 0, 0, 0, 3, 0, 8, 0, 0, 0, 1, 0, 0, 0, 10, 0, 0, 0]
+    );
+    assert_eq!(broker.host_step_bytes(&counts), 1);
+    assert_eq!(broker.output(), envelope(104, &[1, 0, 0, 0]));
+    let mut trailing = fire.clone();
+    trailing.push(0);
+    trailing[8] += 1;
+    assert!(broker.host_step_bytes(&trailing) < 0);
+    assert_eq!(broker.host_step_bytes(&fire), 1);
+    assert_eq!(&broker.output()[12..32], owner);
+    assert_eq!(&broker.output()[32..], &[42, 0, 0, 0]);
+    assert_eq!(broker.host_step_bytes(&fire), 1);
+    assert_eq!(broker.output(), envelope(106, &[]));
+    assert_eq!(broker.host_step_bytes(&counts), 1);
+    assert_eq!(broker.output(), envelope(104, &[0; 4]));
 }
 
 #[test]

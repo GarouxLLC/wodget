@@ -1,0 +1,283 @@
+//! Effect identities for one WHST session. Never expose actor-local IDs to
+//! asynchronous resources. Publish a delta only with its owning DOM frame.
+use crate::host_session::Binding;
+use crate::wire::ERR_LIMIT_EXCEEDED;
+use std::collections::BTreeMap;
+
+type Key = (u32, u32);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Target {
+    pub owner: Binding,
+    pub local: u32,
+    pub kind: Kind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kind {
+    Timer,
+    Once,
+    Watch,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Intent {
+    Host {
+        local: u32,
+        op: String,
+        body: String,
+    },
+    Timer {
+        local: u32,
+        delay: u32,
+    },
+    Cancel(u32),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Command {
+    Host {
+        handle: u32,
+        op: String,
+        body: String,
+    },
+    Timer {
+        handle: u32,
+        delay: u32,
+    },
+    Cancel(u32),
+}
+
+#[derive(Default)]
+pub(crate) struct Effects {
+    operations: BTreeMap<String, Kind>,
+    issued: u32,
+    live: BTreeMap<u32, Target>,
+    handles: BTreeMap<Key, u32>,
+}
+
+#[derive(Default)]
+pub(crate) struct Delta {
+    issued: u32,
+    commands: Vec<Command>,
+    removed: Vec<u32>,
+    added: BTreeMap<u32, Target>,
+}
+
+impl Effects {
+    pub fn register(&mut self, ops: &BTreeMap<usize, (u8, String)>) -> bool {
+        for (class, name) in ops.values() {
+            let kind = if *class == crate::unified::HOST_OP_REPLAY_HISTORY {
+                Kind::Watch
+            } else {
+                Kind::Once
+            };
+            if self.operations.insert(name.clone(), kind).is_some() {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn prepare(&self, owner: Binding, intents: &[Intent]) -> Result<Delta, (i32, u32)> {
+        let mut delta = Delta {
+            issued: self.issued,
+            ..Default::default()
+        };
+        let mut touched = BTreeMap::new();
+        for (index, intent) in intents.iter().enumerate() {
+            let local = match *intent {
+                Intent::Timer { local, .. }
+                | Intent::Host { local, .. }
+                | Intent::Cancel(local) => local,
+            };
+            let key = (owner.actor, local);
+            let active = touched
+                .entry(key)
+                .or_insert_with(|| self.handles.get(&key).copied());
+            if let Some(handle) = active.take()
+                && delta.added.remove(&handle).is_none()
+            {
+                delta.removed.push(handle);
+                delta.commands.push(Command::Cancel(handle));
+            }
+            if !matches!(intent, Intent::Cancel(_)) {
+                if self.live.len() - delta.removed.len() + delta.added.len()
+                    >= wodget_dom_vocab::host::MAX_EFFECT_ROWS
+                {
+                    return Err((ERR_LIMIT_EXCEEDED, index as u32));
+                }
+                delta.issued = delta
+                    .issued
+                    .checked_add(1)
+                    .ok_or((ERR_LIMIT_EXCEEDED, index as u32))?;
+                let handle = delta.issued;
+                *active = Some(handle);
+                let (kind, cmd) = match intent {
+                    Intent::Host { op, body, .. } => {
+                        let kind = *self
+                            .operations
+                            .get(op)
+                            .ok_or((crate::dom_broker::ERR_DOM_UNSUPPORTED_OP, index as u32))?;
+                        (
+                            kind,
+                            Command::Host {
+                                handle,
+                                op: op.clone(),
+                                body: body.clone(),
+                            },
+                        )
+                    }
+                    Intent::Timer { delay, .. } => (
+                        Kind::Timer,
+                        Command::Timer {
+                            handle,
+                            delay: *delay,
+                        },
+                    ),
+                    Intent::Cancel(_) => unreachable!(),
+                };
+                delta.added.insert(handle, Target { owner, local, kind });
+                delta.commands.push(cmd);
+            }
+        }
+        // A cancellation in the same batch suppresses even timer registration.
+        delta.commands.retain(|cmd| match cmd {
+            Command::Timer { handle, .. } | Command::Host { handle, .. } => {
+                delta.added.contains_key(handle)
+            }
+            Command::Cancel(_) => true,
+        });
+        Ok(delta)
+    }
+
+    pub fn commit(&mut self, delta: Delta) -> Vec<Command> {
+        self.issued = delta.issued;
+        for handle in delta.removed {
+            self.consume(handle);
+        }
+        for (handle, row) in delta.added {
+            self.handles.insert((row.owner.actor, row.local), handle);
+            self.live.insert(handle, row);
+        }
+        delta.commands
+    }
+
+    pub fn observe(&mut self, handle: u32, event: u8) -> Option<Target> {
+        use wodget_dom_vocab::host::{HOST_FAILURE, HOST_LIVE, HOST_VALUE, OBSERVE_TIMER};
+        let target = *self.live.get(&handle)?;
+        match (target.kind, event) {
+            (Kind::Timer, OBSERVE_TIMER)
+            | (Kind::Once, HOST_VALUE)
+            | (Kind::Once | Kind::Watch, HOST_FAILURE) => self.consume(handle),
+            (Kind::Watch, HOST_VALUE) | (Kind::Once | Kind::Watch, HOST_LIVE) => Some(target),
+            _ => None,
+        }
+    }
+
+    fn consume(&mut self, handle: u32) -> Option<Target> {
+        let row = self.live.remove(&handle)?;
+        self.handles.remove(&(row.owner.actor, row.local));
+        Some(row)
+    }
+
+    pub fn retire(&mut self, owner: Binding) {
+        self.live.retain(|_, t| t.owner != owner);
+        self.handles.retain(|_, h| self.live.contains_key(h));
+    }
+
+    pub fn len(&self) -> usize {
+        self.live.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const A: Binding = Binding {
+        epoch: 1,
+        actor: 0,
+        generation: 1,
+    };
+    const B: Binding = Binding { actor: 1, ..A };
+    const TIMER: Intent = Intent::Timer {
+        local: 42,
+        delay: 10,
+    };
+    #[test]
+    fn staging_replacement_and_late_callbacks() {
+        let mut book = Effects::default();
+        let delta = book.prepare(A, &[TIMER]).unwrap();
+        assert_eq!(book.len(), 0);
+        assert_eq!(
+            book.commit(delta),
+            [Command::Timer {
+                handle: 1,
+                delay: 10
+            }]
+        );
+        book.commit(book.prepare(B, &[TIMER]).unwrap());
+        let discarded = book.prepare(A, &[Intent::Cancel(42)]).unwrap();
+        drop(discarded);
+        assert_eq!(book.len(), 2);
+        let next = book
+            .prepare(A, &[TIMER, TIMER, Intent::Cancel(42)])
+            .unwrap();
+        assert_eq!(book.commit(next), [Command::Cancel(1)]);
+        assert_eq!(book.consume(1), None);
+        assert_eq!(
+            book.consume(2),
+            Some(Target {
+                owner: B,
+                local: 42,
+                kind: Kind::Timer
+            })
+        );
+        assert_eq!(book.consume(2), None);
+        assert_eq!(book.len(), 0);
+        book.commit(book.prepare(A, &[TIMER]).unwrap());
+        book.retire(A);
+        assert_eq!(book.len(), 0);
+        assert_eq!(book.handles.len(), 0);
+    }
+
+    #[test]
+    fn registered_watch_survives_values_and_ends_on_error() {
+        use wodget_dom_vocab::host::{HOST_FAILURE, HOST_VALUE, OBSERVE_TIMER};
+        let mut book = Effects::default();
+        let watch = Intent::Host {
+            local: 1,
+            op: "watch".into(),
+            body: "{}".into(),
+        };
+        assert!(book.prepare(A, std::slice::from_ref(&watch)).is_err());
+        assert!(book.register(&BTreeMap::from([(
+            1,
+            (crate::unified::HOST_OP_REPLAY_HISTORY, "watch".into())
+        )])));
+        book.commit(book.prepare(A, &[watch]).unwrap());
+        assert!(book.observe(1, OBSERVE_TIMER).is_none());
+        for _ in 0..2 {
+            assert_eq!(book.observe(1, HOST_VALUE).unwrap().owner, A);
+        }
+        assert_eq!(book.observe(1, HOST_FAILURE).unwrap().local, 1);
+        assert!(book.observe(1, HOST_VALUE).is_none());
+        assert_eq!(book.len(), 0);
+    }
+
+    #[test]
+    fn limits_and_exhaustion_do_not_recycle_handles() {
+        let mut book = Effects::default();
+        let n = wodget_dom_vocab::host::MAX_EFFECT_ROWS as u32;
+        let intents = (0..n)
+            .map(|local| Intent::Timer { local, delay: 1 })
+            .collect::<Vec<_>>();
+        book.commit(book.prepare(A, &intents).unwrap());
+        assert_eq!(book.len(), n as usize);
+        assert!(book.prepare(B, &[TIMER]).is_err());
+        book.retire(A);
+        book.issued = u32::MAX;
+        assert!(book.prepare(B, &[TIMER]).is_err());
+        assert!(book.live.is_empty());
+    }
+}

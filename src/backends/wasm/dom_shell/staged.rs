@@ -42,7 +42,11 @@ pub(super) const SESSION: &str = r#"
     }
   }
 
-  function newFrameState(){ return { binding:null, turn:1n }; }
+  function newFrameState(){ return { binding:null, turn:1n, resources:new Set() }; }
+
+  function classifyReplayHostAdapter(adapter){
+    return adapter==='history_watch'?1:adapter==='session_info'?2:0;
+  }
 
   function registerFrameSlots(bytes){
     if(config.host_abi_version!==ABI || hostStep)throw Error('HOST_ABI_MISMATCH');
@@ -92,6 +96,131 @@ pub(super) const SESSION: &str = r#"
     }
     actorRoots.delete(slot.idx);
     slot.nodes.clear();
+  }
+"#;
+
+pub(super) const EFFECTS: &str = r#"
+  function releaseResource(slot,id){
+    if(typeof historyWatchers!=='undefined')historyWatchers.delete(id);
+    clearTimeout(timers.get(id));
+    timers.delete(id);
+    slot.resources.delete(id);
+  }
+
+  function clearActorEffects(actorIdx){
+    const slot=actorSlots[actorIdx];
+    if(slot)for(const id of slot.resources)releaseResource(slot,id);
+  }
+
+  function clearAllEffects(){
+    for(const slot of actorSlots)clearActorEffects(slot.idx);
+  }
+
+  function effectStats(disposed){
+    let n=0;
+    if(!disposed && hostStep){
+      const [tag,r]=hostStep.counts();
+      guard(tag===WORK);
+      n=r.u();
+      r.end();
+    }
+    const live=disposed?0:actorSlots.reduce((sum,s)=>sum+s.resources.size,0);
+    return {activeEffectMappings:n,localToShellMappings:n,persistentEffectMappings:n,
+      terminalEffectMappings:Math.max(0,n-live),orphanedLocalMappings:Math.max(0,live-n)};
+  }
+
+  function fireTimer(slot,id){
+    if(stats.disposed || !hostStep || slot.faulted || !slot.resources.delete(id))return;
+    timers.delete(id);
+    let local;
+    try{
+      const [tag,r]=hostStep.fire(id);
+      if(tag===STALE)return;
+      const owner=r.take(20);
+      guard(tag===WORK && slot.binding.every((value,i)=>owner[i]===value));
+      local=r.u();
+      r.end();
+    }catch(err){hostFrameFault(null,err);return;}
+    try{
+      const input=new BW(16);
+      input.u32(local);
+      input.str('null');
+      const res=callWasm(slot.ex,'actor','actor_deliver_response',input.out());
+      if(res.rc!==0)recordError('actor_deliver_response',String(res.rc));
+      if(res.rc===0 || res.out.length>=8)applyFrame(res.out,null,false,slot.idx);
+    }catch(err){hostFrameFault(slot,err);}
+  }
+
+  function hostTarget(id,event){
+    if(!hostStep || stats.disposed)return null;
+    try{
+      const [tag,r]=hostStep.hostResult(id,event);
+      if(tag===STALE)return null;
+      const owner=r.take(20),local=r.u(),persistent=r.b();
+      r.end();
+      const slot=actorSlots[new DataView(owner.buffer,owner.byteOffset).getUint32(8,true)];
+      guard(tag===WORK && slot.binding.every((value,i)=>owner[i]===value) && slot.resources.has(id));
+      if(!persistent && event!==HOST_LIVE)releaseResource(slot,id);
+      return {slot,local,persistent};
+    }catch(err){hostFrameFault(null,err);return null;}
+  }
+
+  function markShellEffectPersistent(id){
+    guard(hostTarget(id,HOST_LIVE)?.persistent);
+  }
+
+  function deliverHost(id,event,value,message){
+    const target=hostTarget(id,event);
+    if(!target)return false;
+    const {slot,local}=target;
+    const error=event===HOST_FAILURE;
+    if(error)recordError(value,message);
+    try{
+      const w=new BW(128);
+      w.u32(local);
+      w.str(value);
+      if(error)w.str(message);
+      const fn=error?'actor_deliver_error':'actor_deliver_response';
+      const res=callWasm(slot.ex,'actor',fn,w.out());
+      if(res.rc!==0)recordError(fn,String(res.rc));
+      if(res.rc===0 || (!error && res.out.length>=8))applyFrame(res.out,null,false,slot.idx);
+      return res.rc===0;
+    }catch(err){hostFrameFault(slot,err);return false;}
+  }
+
+  function deliverJson(id,val){
+    return deliverHost(id,HOST_VALUE,typeof val==='string'?val:JSON.stringify(val));
+  }
+  function deliverError(id,code,message){return deliverHost(id,HOST_FAILURE,code,message);}
+
+  function reserveResources(slot,effects){
+    // Reserve handles before any hook can reenter and cancel them.
+    for(const [kind,id] of effects){
+      if(kind===2)releaseResource(slot,id);
+      else slot.resources.add(id);
+    }
+  }
+
+  function startResources(slot,effects,triggerEvent){
+    for(const [kind,id,arg,body] of effects){
+      if(kind===2 || !slot.resources.has(id))continue;
+      if(kind===1){
+        if(!brokerAdmitHostOp(slot.idx,arg) || !Object.hasOwn(config.host_ops,arg)){
+          stats.blockedAttacks++;
+          deliverError(id,'denied','host operation denied for actor');
+          continue;
+        }
+        runHostOp({id,actor:slot.idx,op:arg,body},config.host_ops[arg],triggerEvent)
+          .catch(err=>deliverError(id,'unavailable',String(err)));
+      }else{
+        try{timers.set(id,setTimeout(()=>fireTimer(slot,id),arg));}
+        catch(err){hostFrameFault(slot,err);throw err;}
+      }
+    }
+  }
+
+  function applyFrameForActor(actor,bytes,event,defer){
+    return applyFrame(bytes,event,defer,actor);
   }
 "#;
 
@@ -376,8 +505,8 @@ pub(super) const APPLY: &str = r#"
     }
     guard(tag===APPLY);
     const {ticket,ops}=decodeBatch(r,maxHostCommands,bytes);
-    guard(slot.binding.every((value,i)=>ticket[i]===value));
-    guard(new DataView(ticket.buffer,ticket.byteOffset).getBigUint64(20,true)===slot.turn);
+    for(let i=0;i<slot.binding.length;i++)guard(ticket[i]===slot.binding[i]);
+    guard(r.view.getBigUint64(ticket.byteOffset-r.bytes.byteOffset+20,true)===slot.turn);
     const previous=activePendingDomSync, sync=new Map(), activations=[];
     let applied=0,fault=null;
     activePendingDomSync=sync;
@@ -396,14 +525,19 @@ pub(super) const APPLY: &str = r#"
     const [result,work]=hostStep.finish(ticket,applied,!!fault);
     if(result===RETIRE)return {fault:fault||new Error('Frame acknowledgement denied')};
     guard(result===WORK && !fault && work.u()===ops.length);
-    const telemetry=Array.from({length:7},()=>work.u()),count=work.u(),timers=[];
+    const telemetry=[work.u(),work.u(),work.u(),work.u(),work.u(),work.u(),work.u()];
+    const intentCount=work.u(),count=work.u(),effects=[];
+    guard(count<=2*intentCount);
     for(let i=0;i<count;i++){
-      guard(work.short()===3 && work.u()===8);
-      timers.push([work.u(),work.u()]);
+      const kind=work.short(),len=work.u(),end=work.pos+len;
+      guard(kind>=1 && kind<=3);
+      if(kind===1)effects.push([kind,work.u(),work.s(),work.s()]);
+      else effects.push([kind,work.u(),kind===3?work.u():0]);
+      guard(work.pos===end);
     }
     work.end();
     slot.turn++;
-    return {activations,telemetry,timers,count:ops.length};
+    return {activations,telemetry,effects,intentCount,count:ops.length};
   }
 
   function applyFrame(bytes,triggerEvent=null,deferEffects=false,expectedActorIdx=null){
@@ -428,13 +562,12 @@ pub(super) const APPLY: &str = r#"
       drainObservations();
       throw result.fault;
     }
-    const effects=result.timers.map(([localId,ms])=>({
-      k:3,id:allocShellEffectId(slot.idx,localId,false),localId,actor:slot.idx,ms
-    }));
-    publishFrame(slot.idx,result.count,result.telemetry,effects.length);
-    drainObservations();
-    for(const [node,op] of result.activations)activateNode(slot,node,op);
-    if(!deferEffects && !slot.faulted && !stats.disposed)dispatchEffects(effects,triggerEvent);
+    const effects=result.effects;
+    if(effects.length)reserveResources(slot,effects);
+    publishFrame(slot.idx,result.count,result.telemetry,result.intentCount);
+    if(observations.length)drainObservations();
+    if(result.activations.length)for(const [node,op] of result.activations)activateNode(slot,node,op);
+    if(effects.length && !deferEffects && !slot.faulted && !stats.disposed)startResources(slot,effects,triggerEvent);
     return effects;
   }
 "#;

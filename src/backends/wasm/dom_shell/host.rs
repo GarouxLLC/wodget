@@ -30,6 +30,12 @@ pub(super) fn codec() -> String {
         out.push_str("];\n");
     }
     out.push_str("default:throw Error('unknown command');}}\n");
+    writeln!(out,"const OBSERVE={OBSERVE},OBSERVE_TIMER={OBSERVE_TIMER},EFFECT_COUNTS={EFFECT_COUNTS},STALE={STALE};").unwrap();
+    writeln!(
+        out,
+        "const HOST_VALUE={HOST_VALUE},HOST_FAILURE={HOST_FAILURE},HOST_LIVE={HOST_LIVE};"
+    )
+    .unwrap();
     out.push_str(BRIDGE);
     out
 }
@@ -58,11 +64,19 @@ function guard(ok){if(!ok)throw Error('host protocol');}
 function channel(ex,metrics){
   guard(ex.broker_host_abi_version()===ABI);
   const small=new Uint8Array(1024);
+  let memory=null,buffer=null,view=null;
+  // Refresh the views on growth, including growth inside a broker step.
+  function refresh(){
+    if(memory===ex.memory.buffer)return;
+    memory=ex.memory.buffer;
+    buffer=new Uint8Array(memory);
+    view=new DataView(memory);
+  }
   function call(tag,bodyLen,write){
     const len=12+bodyLen;
     const p=ex.broker_host_input_ptr(len)>>>0;
     guard(p!==0);
-    const buffer=new Uint8Array(ex.memory.buffer),view=new DataView(buffer.buffer);
+    refresh();
     view.setUint32(p,0x54534857,true);
     view.setUint16(p+4,ABI,true);
     view.setUint16(p+6,tag,true);
@@ -70,7 +84,9 @@ function channel(ex,metrics){
     write(view,buffer,p+12);
     guard(ex.broker_host_step(len)===1);
     const offset=ex.broker_output_ptr()>>>0, size=ex.broker_output_len()>>>0;
-    const source=new Uint8Array(ex.memory.buffer,offset,size);
+    refresh();
+    guard(offset<=buffer.length && size<=buffer.length-offset);
+    const source=buffer.subarray(offset,offset+size);
     // Copy before returning. Small replies share host scratch only until the
     // next request, which copies its ticket into the input before overwriting it.
     const bytes=size<=small.length?small.subarray(0,size):new Uint8Array(size);
@@ -99,6 +115,15 @@ function channel(ex,metrics){
         a.set(ticket,p);v.setUint32(p+36,i,true);a[p+40]=failed?1:0;
         if(failed){v.setUint32(p+41,i,true);v.setUint32(p+45,1,true);}
       });
+    },
+    fire(handle){
+      return call(OBSERVE,5,(v,a,p)=>{a[p]=OBSERVE_TIMER;v.setUint32(p+1,handle,true);});
+    },
+    hostResult(id,event){
+      return call(OBSERVE,5,(v,a,p)=>{a[p]=event;v.setUint32(p+1,id,true);});
+    },
+    counts(){
+      return call(OBSERVE,1,(v,a,p)=>{a[p]=EFFECT_COUNTS;});
     },
     retire(owner){
       return call(DISPOSE,25,(v,a,p)=>{a[p]=1;a.set(owner,p+1);v.setUint32(p+21,0,true);});

@@ -335,9 +335,16 @@ admission, including denying `print_page`):
   CSR (2). Only the development API `WasmBundle::attach_staged_csr` selects
   the latter. It checks local broker signatures and the static ABI version,
   then publishes `host_abi_version`, the shell and artifact digests together.
-  Profile 2 allows live DOM commands and rejects adoption. The initial
-  emitter limits selection to the minimal isolated mask without host ops,
-  relay writes, invalidations or provider operations. Browser containment
+  Profile 2 allows live DOM commands and rejects adoption. The emitter
+  excludes network routes, relay writes, invalidations and hydration.
+  Existing host grants register operation names and history watches before
+  binding. A bound session refuses grant and relay reinitialization.
+  Every host call still requires cached broker admission before dispatch.
+  At most 65,536 live effect rows share the mount. A u32 handle is never
+  reused. Replacing a local ID cancels the old handle. A matching timer
+  or single response consumes its row once. History values retain the row
+  until cancellation, failure, retirement or disposal. Stale observations
+  yield no actor input. Browser containment
   failures are fatal to the binding. Focus and dialog activation follow
   acknowledgement. These ordering changes require parity review before rollout.
   The loader remains responsible for authentic instance binding and faithful

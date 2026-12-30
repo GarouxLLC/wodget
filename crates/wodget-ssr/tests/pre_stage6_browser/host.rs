@@ -16,6 +16,74 @@ fn candidate_runtime() -> PathBuf {
     dir
 }
 
+#[test]
+#[ignore = "compiled CSR forms, history and shortcuts in real Chromium"]
+fn cdp_staged_live_events() {
+    let (source, policy) = staged_listener_program();
+    let mut bundle = compile_wasm(
+        source,
+        &policy,
+        Profile::Uix1,
+        &WasmEmitOptions {
+            enable_ssr: false,
+            per_actor_isolation: true,
+            minify_js: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    bundle
+        .attach_staged_csr(&candidate_runtime(), false)
+        .unwrap();
+    let mut routes = BTreeMap::new();
+    add_bundle_routes(&mut routes, &bundle);
+    routes.insert(
+        "/events.html".into(),
+        ("text/html".into(), b"<!doctype html><main></main>".to_vec()),
+    );
+    let server = StaticServer::start(routes);
+    let mut browser = BrowserSession::launch();
+    browser.navigate(&format!("{}/events.html", server.base_url));
+    let result=browser.cdp.eval_promise(r#"(async()=>{
+      const {mount}=await import('/dom-shell.mjs');
+      const root=document.querySelector('main');
+      const app=await mount(root,{config:'/manifest.json'});
+      const get=s=>root.querySelector('.'+s);
+      const input=get('key-box'),button=get('act-btn');
+      input.dispatchEvent(new CompositionEvent('compositionstart',{bubbles:true}));
+      input.value='ab';
+      const before=app.getStats().frameApplyCount;
+      input.dispatchEvent(new Event('input',{bubbles:true}));
+      const held=app.getStats().frameApplyCount===before;
+      input.dispatchEvent(new CompositionEvent('compositionend',{bubbles:true}));
+      input.dispatchEvent(new Event('input',{bubbles:true}));
+      input.dispatchEvent(new KeyboardEvent('keydown',{key:'a',bubbles:true}));
+      button.click();
+      get('sub-btn').click();
+      const shortcut=()=>document.dispatchEvent(new KeyboardEvent('keydown',{key:'k',ctrlKey:true,bubbles:true,cancelable:true}));
+      const prevented=!shortcut();
+      const link=get('nav-link');
+      const nav=!link.dispatchEvent(new MouseEvent('click',{bubbles:true,cancelable:true}));
+      await Promise.resolve();
+      const stats=app.getStats();
+      const counts=['clicks','submits','keys','shortcuts'].map(k=>get('c-'+k).textContent);
+      const data={counts,held,prevented,nav,path:location.pathname,value:input.value,
+        faults:stats.isolatedActorFaults,commit:stats.frameApplyCount,terminal:stats.terminalEffectMappings};
+      app.unmount();
+      return {...data,removed:shortcut(),live:root.childNodes.length};
+    })()"#).unwrap();
+    println!("live events {result}");
+    assert_eq!(result["counts"], json!(["1", "1", "1", "1"]));
+    assert_eq!(result["value"], "ab");
+    assert_eq!(result["path"], "/about");
+    for key in ["held", "prevented", "nav", "removed"] {
+        assert_eq!(result[key], true, "{key}");
+    }
+    for key in ["faults", "terminal", "live"] {
+        assert_eq!(result[key], 0, "{key}");
+    }
+}
+
 fn counter_bundle() -> wodget::wasm::WasmBundle {
     let policy = WodgetPolicy::from_json(
         r#"{"schema_version":3,"data":{},"capabilities":{},"records":{},"providers":{},
@@ -121,6 +189,7 @@ fn cdp_staged_measure_mounted() {
 }
 
 const MEASURE: &str = r#"async k=>{
+    if(!crossOriginIsolated)throw Error('high-resolution timing unavailable');
     const root=document.querySelector('main');
     const {mount}=await import(k?'/dom-shell.mjs':'/reference.mjs');
     const start=performance.now();

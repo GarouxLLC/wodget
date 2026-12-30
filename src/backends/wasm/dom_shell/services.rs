@@ -156,6 +156,7 @@ pub(super) const HOST_OP_CLIPBOARD_PRINT: &str = r#"
         deliverError(ef.id, 'cancelled', 'navigation blocked');
         return;
       }
+      if (typeof hostTarget === 'function' && !hostTarget(ef.id,HOST_LIVE)) return;
       if (typeof hostEnv.externalOpen === 'function') hostEnv.externalOpen(validHref);
       else window.open(validHref, '_blank', 'noopener,noreferrer');
       deliverJson(ef.id, {});

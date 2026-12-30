@@ -597,14 +597,17 @@ fn emit_isolated_for_unminified(features: DomShellFeatures) -> String {
 /// protocol before constructing a bundle. No fallback on failed activation.
 #[doc(hidden)]
 pub fn emit_staged_csr(features: DomShellFeatures) -> Option<String> {
-    let supported = DomShellFeatures {
-        has_per_actor_isolation: true,
-        ..Default::default()
-    };
-    if features != supported {
+    if !features.has_per_actor_isolation
+        || features.has_hydration
+        || features.has_js_caps
+        || features.has_wasm_caps
+    {
         return None;
     }
-    Some(emit_isolated_variant(features, true))
+    Some(emit_isolated_variant(
+        features.without_lazy_adapters(),
+        true,
+    ))
 }
 
 fn emit_isolated_variant(features: DomShellFeatures, staged: bool) -> String {
@@ -656,14 +659,26 @@ fn emit_isolated_variant(features: DomShellFeatures, staged: bool) -> String {
         out.push_str(core::IMMEDIATE_ACTOR_STATE);
     }
     out.push_str(core::MOUNT_PER_ACTOR_STATE_AND_HELPERS);
+    out.push_str(if staged {
+        staged::EFFECTS
+    } else {
+        core::IMMEDIATE_EFFECTS
+    });
+    out.push_str(core::MOUNT_RETIRE);
     out.push_str(core::MOUNT_BROKER_HELPERS_AND_INIT_OPEN);
     out.push_str(core::MOUNT_BROKER_INIT_RELAYS);
     out.push_str(core::MOUNT_BROKER_INIT_CLOSE_AND_DELIVER);
+    if !staged {
+        out.push_str(core::IMMEDIATE_DELIVERY);
+    }
+    out.push_str(core::MOUNT_JSON_EVENTS);
 
     // 3. Optional feature helpers inside mount()
     if features.has_history {
         out.push_str(history::MOUNT_HISTORY_HELPERS);
-        out.push_str(history::MOUNT_HISTORY_PER_ACTOR_HELPERS);
+        if !staged {
+            out.push_str(history::MOUNT_HISTORY_PER_ACTOR_HELPERS);
+        }
     } else if features.has_clipboard_print {
         out.push_str(history::ALLOW_NAV_STUB);
     }
@@ -686,10 +701,10 @@ fn emit_isolated_variant(features: DomShellFeatures, staged: bool) -> String {
 
     // 5. Event encoder & frame patcher
     out.push_str(core::MOUNT_EVENT_AND_APPLY_PREFIX);
-    out.push_str(core::MOUNT_DISPATCH_AND_RELAYS_PER_ACTOR);
     if staged {
         out.push_str(staged::APPLY);
     } else {
+        out.push_str(core::MOUNT_DISPATCH_AND_RELAYS_PER_ACTOR);
         out.push_str(core::MOUNT_APPLY_FRAME_OPEN_HEAD);
         if features.has_hydration {
             out.push_str(core::MOUNT_APPLY_FRAME_HYDRATE_MISMATCH);
@@ -755,28 +770,32 @@ fn emit_isolated_variant(features: DomShellFeatures, staged: bool) -> String {
     }
 
     // 7. Built-in host operations
-    out.push_str(core::MOUNT_HOST_OP_OPEN);
-    if features.has_history {
-        out.push_str(history::HOST_OP_HISTORY);
+    {
+        out.push_str(core::MOUNT_HOST_OP_OPEN);
+        if features.has_history {
+            out.push_str(history::HOST_OP_HISTORY);
+        }
+        if features.has_preferences_session {
+            out.push_str(services::HOST_OP_PREFERENCES_SESSION);
+        }
+        if features.has_clipboard_print {
+            out.push_str(services::HOST_OP_CLIPBOARD_PRINT);
+        }
+        out.push_str(core::MOUNT_HOST_OP_CLOSE);
     }
-    if features.has_preferences_session {
-        out.push_str(services::HOST_OP_PREFERENCES_SESSION);
-    }
-    if features.has_clipboard_print {
-        out.push_str(services::HOST_OP_CLIPBOARD_PRINT);
-    }
-    out.push_str(core::MOUNT_HOST_OP_CLOSE);
 
-    // 8. Effect dispatcher
-    out.push_str(core::MOUNT_RUN_EFFECT_OPEN);
-    if features.has_history {
-        out.push_str("      historyWatchers.delete(ef.id);\n");
+    if !staged {
+        // 8. Effect dispatcher
+        out.push_str(core::MOUNT_RUN_EFFECT_OPEN);
+        if features.has_history {
+            out.push_str("      historyWatchers.delete(ef.id);\n");
+        }
+        out.push_str(core::MOUNT_RUN_EFFECT_MID);
+        out.push_str(core::MOUNT_RUN_EFFECT_RELAY_DISPATCH);
+        out.push_str(core::MOUNT_RUN_EFFECT_HOST_OP);
+        push_network_effect_dispatch(&mut out, features);
+        out.push_str(core::MOUNT_RUN_EFFECT_CLOSE);
     }
-    out.push_str(core::MOUNT_RUN_EFFECT_MID);
-    out.push_str(core::MOUNT_RUN_EFFECT_RELAY_DISPATCH);
-    out.push_str(core::MOUNT_RUN_EFFECT_HOST_OP);
-    push_network_effect_dispatch(&mut out, features);
-    out.push_str(core::MOUNT_RUN_EFFECT_CLOSE);
 
     // 9. Broker security probes, initial mount, and unmount
     out.push_str(core::MOUNT_PROBES);
@@ -843,7 +862,7 @@ mod tests {
         };
         let src = emit_staged_csr(isolated).unwrap();
         for mask in 0..1 << 14 {
-            if mask != isolated.bitmask() {
+            if mask & 0x1e00 != 0x1000 {
                 assert!(emit_staged_csr(DomShellFeatures::from_bitmask(mask)).is_none());
             }
         }
@@ -853,6 +872,10 @@ mod tests {
             "actorNodeChildrenMap",
             "new BR(bytes)",
             "broker_validate_wfrm(",
+            "localToShellEffect",
+            "allocShellEffectId",
+            "shellEffectMeta",
+            "drainRelayQueue(",
         ] {
             assert!(
                 !src.contains(old),

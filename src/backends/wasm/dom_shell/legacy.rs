@@ -943,6 +943,8 @@ pub(super) fn emit_legacy_for_unminified(features: DomShellFeatures) -> String {
     out.push_str(MOUNT_LEGACY_ACTOR_SHIMS);
     out.push_str(core::MOUNT_BROKER_HELPERS_AND_INIT_OPEN);
     out.push_str(core::MOUNT_BROKER_INIT_CLOSE_AND_DELIVER);
+    out.push_str(core::IMMEDIATE_DELIVERY);
+    out.push_str(core::MOUNT_JSON_EVENTS);
 
     // 3. Optional feature helpers inside mount()
     if features.has_history {

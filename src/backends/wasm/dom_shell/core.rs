@@ -1621,7 +1621,6 @@ pub(super) const MOUNT_OPEN_ACTORS_PER_ACTOR: &str = r#"  const declaredIsolatio
         listeners: new Map(),
         nodeListeners: new Map(),
         hostViews: new Map(),
-        localToShellEffect: new Map(),
         storeRelaySeqOffset: 0,
         faulted: false,
         hydrating: false,
@@ -1660,7 +1659,6 @@ pub(super) const MOUNT_OPEN_ACTORS_PER_ACTOR: &str = r#"  const declaredIsolatio
         slot.listeners.clear();
         slot.nodeListeners.clear();
         slot.hostViews.clear();
-        slot.localToShellEffect.clear();
         if (ex && typeof ex.actor_dispose === 'function') {
           try { ex.actor_dispose(); } catch {}
         }
@@ -1908,11 +1906,12 @@ pub(super) const IMMEDIATE_DOM: &str = r#"
 
 pub(super) const IMMEDIATE_ACTOR_STATE: &str = r#"
   function newFrameState() {
-    return { nodeChildren: new Map(), nodeParent: new Map() };
+    return { nodeChildren: new Map(), nodeParent: new Map(), localToShellEffect: new Map() };
   }
   function clearFrameState(slot) {
     slot.nodeChildren.clear();
     slot.nodeParent.clear();
+    slot.localToShellEffect.clear();
   }
   function actorNodeChildrenMap(actorIdx) {
     return (actorIdx !== null && actorIdx !== undefined && actorSlots[actorIdx])
@@ -1928,8 +1927,6 @@ pub(super) const IMMEDIATE_ACTOR_STATE: &str = r#"
 "#;
 
 pub(super) const MOUNT_PER_ACTOR_STATE_AND_HELPERS: &str = r#"
-  let nextShellEffectId = 0;
-  const shellEffectMeta = new Map();
   const liveStoreSnapshots = new Map();
   const relayQueue = [];
   let relayQueueHead = 0;
@@ -2030,6 +2027,49 @@ pub(super) const MOUNT_PER_ACTOR_STATE_AND_HELPERS: &str = r#"
     return !slot || slot.faulted;
   }
 
+"#;
+
+pub(super) const IMMEDIATE_EFFECTS: &str = r#"
+  let nextShellEffectId = 0;
+  const shellEffectMeta = new Map();
+  function clearAllEffects(){shellEffectMeta.clear();}
+
+  function effectStats(isDisposedSnapshot){
+        let localToShellTotal = 0;
+        let persistentEffectMappings = 0;
+        let terminalEffectMappings = 0;
+        let orphanedLocalMappings = 0;
+        if (!isDisposedSnapshot) {
+          for (const [sid, meta] of shellEffectMeta.entries()) {
+            const isPersistentOrLive = Boolean(
+              (meta && (meta.persistent || meta.stream))
+              || liveBrokerCalls.has(sid)
+              || inFlightCtrl.has(sid)
+              || timers.has(sid)
+              || (typeof historyWatchers !== 'undefined' && historyWatchers.has(sid))
+            );
+            if (isPersistentOrLive) persistentEffectMappings += 1;
+            else terminalEffectMappings += 1;
+          }
+          for (const s of actorSlots) {
+            localToShellTotal += s.localToShellEffect.size;
+            for (const sid of s.localToShellEffect.values()) {
+              if (!shellEffectMeta.has(sid)) {
+                orphanedLocalMappings += 1;
+                terminalEffectMappings += 1;
+              }
+            }
+          }
+        }
+        return {
+          activeEffectMappings: isDisposedSnapshot ? 0 : shellEffectMeta.size,
+          localToShellMappings: localToShellTotal,
+          persistentEffectMappings,
+          terminalEffectMappings,
+          orphanedLocalMappings,
+        };
+  }
+
   function allocShellEffectId(actorIdx, localId, isStream = false) {
     const slot = actorSlots[actorIdx];
     const shellId = ++nextShellEffectId;
@@ -2085,6 +2125,9 @@ pub(super) const MOUNT_PER_ACTOR_STATE_AND_HELPERS: &str = r#"
     if (slot) slot.localToShellEffect.clear();
   }
 
+"#;
+
+pub(super) const MOUNT_RETIRE: &str = r#"
   function brokerRetireActor(actorIdx) {
     if (brokerDisposed || !brokerEx || typeof brokerEx.broker_retire_actor !== 'function') {
       return 0;
@@ -3107,6 +3150,9 @@ pub(super) const MOUNT_BROKER_INIT_CLOSE_AND_DELIVER: &str = r#"    disposeOnMou
     }
   }
 
+"#;
+
+pub(super) const IMMEDIATE_DELIVERY: &str = r#"
   function deliverJson(id, val) {
     if (stats.disposed || strictHydrationHold) return false;
     if (isHydrationGateBlocked()) return false;
@@ -3215,6 +3261,9 @@ pub(super) const MOUNT_BROKER_INIT_CLOSE_AND_DELIVER: &str = r#"    disposeOnMou
     return false;
   }
 
+"#;
+
+pub(super) const MOUNT_JSON_EVENTS: &str = r#"
   function dispatchJsonEventForActor(actorIdx, lid, obj, preSerialized = false) {
     if (!lid || stats.disposed) return;
     if (strictHydrationHold || isHydrationGateBlocked()) return;
@@ -5943,7 +5992,6 @@ pub(super) const MOUNT_READY_AND_UNMOUNT_OPEN_PER_ACTOR: &str = r#"  await waitF
       slot.listeners.clear();
       slot.nodeListeners.clear();
       slot.hostViews.clear();
-      slot.localToShellEffect.clear();
     }
     actorSlots.length = 0;
     actorEx = null;
@@ -5995,11 +6043,10 @@ pub(super) const MOUNT_READY_AND_UNMOUNT_OPEN_PER_ACTOR: &str = r#"  await waitF
       clearFrameState(slot);
       slot.listeners.clear();
       slot.nodeListeners.clear();
-      slot.localToShellEffect.clear();
       slot.wirBytes = null;
     }
     wirBytes = null;
-    shellEffectMeta.clear();
+    clearAllEffects();
     resetRelayQueue();
     pendingNonRelayEffects.length = 0;
     pendingNonRelayHead = 0;
@@ -6110,32 +6157,6 @@ pub(super) const MOUNT_GET_STATS_ACTOR_MEM_PER_ACTOR: &str = r#"      actorMemor
           renSum = stats.telemetry[5];
           comSum = stats.telemetry[6];
         }
-        let localToShellTotal = 0;
-        let persistentEffectMappings = 0;
-        let terminalEffectMappings = 0;
-        let orphanedLocalMappings = 0;
-        if (!isDisposedSnapshot) {
-          for (const [sid, meta] of shellEffectMeta.entries()) {
-            const isPersistentOrLive = Boolean(
-              (meta && (meta.persistent || meta.stream))
-              || liveBrokerCalls.has(sid)
-              || inFlightCtrl.has(sid)
-              || timers.has(sid)
-              || (typeof historyWatchers !== 'undefined' && historyWatchers.has(sid))
-            );
-            if (isPersistentOrLive) persistentEffectMappings += 1;
-            else terminalEffectMappings += 1;
-          }
-          for (const s of actorSlots) {
-            localToShellTotal += s.localToShellEffect.size;
-            for (const sid of s.localToShellEffect.values()) {
-              if (!shellEffectMeta.has(sid)) {
-                orphanedLocalMappings += 1;
-                terminalEffectMappings += 1;
-              }
-            }
-          }
-        }
         return {
           vdomNodesLive: isDisposedSnapshot ? 0 : vdomLive,
           actionsTotal: actSum,
@@ -6144,11 +6165,7 @@ pub(super) const MOUNT_GET_STATS_ACTOR_MEM_PER_ACTOR: &str = r#"      actorMemor
           trackedNodes: isDisposedSnapshot ? 0 : actorSlots.reduce((sum, s) => sum + s.nodes.size, 0),
           trackedListeners: isDisposedSnapshot ? 0 : actorSlots.reduce((sum, s) => sum + s.listeners.size, 0),
           trackedHostViews: isDisposedSnapshot ? 0 : actorSlots.reduce((sum, s) => sum + s.hostViews.size, 0),
-          activeEffectMappings: isDisposedSnapshot ? 0 : shellEffectMeta.size,
-          localToShellMappings: localToShellTotal,
-          persistentEffectMappings,
-          terminalEffectMappings,
-          orphanedLocalMappings,
+          ...effectStats(isDisposedSnapshot),
         };
       })(),
 "#;

@@ -425,8 +425,11 @@ impl StaticServer {
                                 thread::sleep(*delay);
                             }
                             if let Some((ct, body)) = routes_c.get(path) {
+                                let timing = if path == "/perf.html" {
+                                    "Cross-Origin-Opener-Policy: same-origin\r\nCross-Origin-Embedder-Policy: require-corp\r\n"
+                                } else { "" };
                                 let hdr = format!(
-                                    "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                                    "HTTP/1.1 200 OK\r\n{timing}Content-Type: {ct}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
                                     body.len()
                                 );
                                 let _ = stream.write_all(hdr.as_bytes());
@@ -2026,13 +2029,7 @@ fn cdp_pre_stage6_real_streaming_html_admitter_handshake() {
     );
 }
 
-/// Finding 3 real Chromium CDP test: verifies ALL event kinds (click, keyboard,
-/// submit, navigation, composition, and host-view shortcut) are staged during
-/// `Hydrating` / `AwaitingConfirm`, discarded before confirmation, cleared on
-/// rejection, and installed ONLY after `broker_hydration_confirm(1)` returns `1` (`Live`).
-#[test]
-#[ignore = "real headless Chromium CDP test for Finding 3 staged hydration listeners"]
-fn cdp_pre_stage6_staged_listeners_all_event_kinds() {
+fn staged_listener_program() -> (&'static str,WodgetPolicy) {
     let source = r#"
 app "StagedListenersProbe" {
   layout workspace;
@@ -2119,6 +2116,17 @@ app "StagedListenersProbe" {
 }"#,
     )
     .expect("parse staged listeners policy");
+    (source,policy)
+}
+
+/// Finding 3 real Chromium CDP test: verifies ALL event kinds (click, keyboard,
+/// submit, navigation, composition, and host-view shortcut) are staged during
+/// `Hydrating` / `AwaitingConfirm`, discarded before confirmation, cleared on
+/// rejection, and installed ONLY after `broker_hydration_confirm(1)` returns `1` (`Live`).
+#[test]
+#[ignore = "real headless Chromium CDP test for Finding 3 staged hydration listeners"]
+fn cdp_pre_stage6_staged_listeners_all_event_kinds() {
+    let (source,policy)=staged_listener_program();
 
     let mut bundle = compile_wasm(
         source,
