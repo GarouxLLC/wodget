@@ -36,6 +36,11 @@ pub const CHECK_SWAP: u8 = 17;
 pub const PREPARE_INSPECT: u8 = 1;
 pub const PREPARE_REPLAY: u8 = 2;
 pub const PLAN_REPLAY: u8 = 3;
+/// A relay-produced frame includes the issued cursor before the WFRM.
+pub const PREPARE_STORE: u8 = 4;
+pub const PREPARE_INVALIDATION: u8 = 5;
+/// For an empty result, actor error, or trap, carry mode, binding, cursor, outcome.
+pub const RELAY_RESULT: u8 = 18;
 pub const MAX_REPLAY_STEPS: usize = 1024;
 pub const STRICT: u8 = 128;
 pub const HOST_BODY: u8 = 10;

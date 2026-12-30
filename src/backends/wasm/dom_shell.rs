@@ -610,9 +610,46 @@ pub fn emit_staged_csr(features: DomShellFeatures) -> Option<String> {
 }
 
 #[cfg(feature = "wasm-validate")]
-pub(super) fn emit_staged_ssr(features: DomShellFeatures) -> Option<String> {
-    (features.has_per_actor_isolation && features.has_hydration)
-        .then(|| emit_isolated_variant(features.without_lazy_adapters(), true))
+#[derive(Clone)]
+pub(super) struct StagedShell {
+    pub source: String,
+    pub sha256: String,
+}
+
+#[cfg(feature = "wasm-validate")]
+impl StagedShell {
+    fn new(source: String) -> Self {
+        Self {
+            sha256: crate::artifacts::digest(source.as_bytes()),
+            source,
+        }
+    }
+}
+
+/// Keep WHST variants out of the shipped immediate artifact cache. Cache
+/// only normalized, isolated masks and never hold a lock across minification.
+#[cfg(feature = "wasm-validate")]
+pub(super) fn staged_shell(features: DomShellFeatures, minify: bool) -> StagedShell {
+    let features = features.without_lazy_adapters();
+    assert!(features.has_per_actor_isolation);
+    #[cfg(feature = "minify-js")]
+    if minify {
+        static CACHE: OnceLock<Mutex<HashMap<DomShellFeatures, StagedShell>>> = OnceLock::new();
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Ok(guard) = cache.lock()
+            && let Some(hit) = guard.get(&features)
+        {
+            return hit.clone();
+        }
+        let js = StagedShell::new(minify_js(&emit_isolated_variant(features, true), true));
+        if let Ok(mut guard) = cache.lock() {
+            guard.insert(features, js.clone());
+        }
+        return js;
+    }
+    #[cfg(not(feature = "minify-js"))]
+    let _ = minify;
+    StagedShell::new(emit_isolated_variant(features, true))
 }
 
 fn emit_isolated_variant(features: DomShellFeatures, staged: bool) -> String {
@@ -621,9 +658,13 @@ fn emit_isolated_variant(features: DomShellFeatures, staged: bool) -> String {
 
     // 1. Top-level helpers
     out.push_str(core::TOP_LEVEL_CORE);
+    out.push_str(&events::writers());
     out.push_str(core::TOP_LEVEL_PER_ACTOR_HELPERS);
     if staged {
         out.push_str(&host::codec());
+        out.push_str("const requiredHostAbi=ABI;\n");
+    } else {
+        out.push_str("const requiredHostAbi=undefined;\n");
     }
     if features.has_hydration {
         out.push_str(stream_swap::SHARED_PREHYDRATE_JOURNAL_JS);
@@ -714,7 +755,8 @@ fn emit_isolated_variant(features: DomShellFeatures, staged: bool) -> String {
     }
 
     // 5. Event encoder & frame patcher
-    out.push_str(core::MOUNT_EVENT_AND_APPLY_PREFIX);
+    out.push_str(events::CAPTURE);
+    out.push_str(core::MOUNT_POPOVERS);
     if staged {
         out.push_str(staged::APPLY);
     } else {
@@ -934,7 +976,9 @@ mod tests {
                 let min = minify_js(&raw, true);
                 assert!(!min.is_empty() && min.len() < raw.len());
                 let name = format!("{label}-{mask:04x}");
-                let handwritten = raw.replacen(generated, "", 1);
+                let handwritten =
+                    raw.replacen(generated, "", 1)
+                        .replacen(&events::writers(), "", 1);
                 let lines = handwritten.lines().filter(|s| !s.trim().is_empty()).count();
                 println!(
                     "{name} raw={} min={} nonblank={lines} generated={} sha256={}",
@@ -946,6 +990,40 @@ mod tests {
                 std::fs::write(dir.join(format!("{name}.mjs")), min).unwrap();
                 std::fs::write(dir.join(format!("{name}.raw")), raw).unwrap();
             }
+        }
+    }
+
+    #[cfg(all(feature = "wasm-validate", feature = "minify-js"))]
+    #[test]
+    fn staged_cache_is_independent_of_immediate_and_lazy_variants() {
+        for mask in precomputed::PRECOMPUTED_SHELL_VARIANTS
+            .iter()
+            .map(|v| v.bitmask)
+            .filter(|mask| mask & 0x1000 != 0)
+            .chain([0x10a0, 0x1ba0])
+        {
+            let features = DomShellFeatures::from_bitmask(mask);
+            let source = emit_isolated_variant(features.without_lazy_adapters(), true);
+            let expected = minify_js(&source, true);
+            assert!(expected.len() < source.len());
+            let raw = staged_shell(features, false);
+            let min = staged_shell(features, true);
+            assert_eq!(raw.sha256, crate::artifacts::digest(source.as_bytes()));
+            assert_eq!(min.sha256, crate::artifacts::digest(expected.as_bytes()));
+            assert!(raw.source == source);
+            assert!(min.source == expected);
+            assert!(
+                staged_shell(
+                    DomShellFeatures {
+                        has_drag: true,
+                        ..features
+                    },
+                    true
+                )
+                .source
+                    == expected
+            );
+            assert!(emit_for(features) != expected);
         }
     }
 

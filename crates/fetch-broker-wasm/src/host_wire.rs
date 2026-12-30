@@ -103,8 +103,18 @@ fn status(out: &mut Vec<u8>, code: i32, index: u32) {
     out.extend(index.to_le_bytes());
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DeliveryKey {
+    recipient: Binding,
+    mode: u8,
+    cursor: u64,
+}
+
 #[derive(Default)]
 pub(crate) struct Channel {
+    // Only a matching frame or explicit empty/error outcome settles an
+    // actor delivery. A cursor alone never acknowledges an actor call.
+    issued: Option<DeliveryKey>,
     drain: Option<Drain>,
     evaluators: crate::host_table::Table<u32, crate::unified::RuleTable>,
     session: Option<HostSession>,
@@ -117,6 +127,7 @@ impl Channel {
         Self {
             session: None,
             drain: None,
+            issued: None,
             evaluators: crate::host_table::Table::new(),
             disposed: false,
             fixture: false,
@@ -281,7 +292,7 @@ impl Channel {
                 r.end()?;
                 Self::batch(session.adopt(ticket, roots), ticket.binding, APPLY, out)
             }
-            PREPARE => Self::prepare(session, r, out, self.fixture),
+            PREPARE => Self::prepare(session, r, out, self.fixture, &mut self.issued),
             FINISH => Self::finish(
                 session,
                 r,
@@ -359,7 +370,38 @@ impl Channel {
                 }
                 _ => Err(ERR_PROTOCOL),
             },
+            OBSERVE if r.0.first() == Some(&RELAY_RESULT) => {
+                r.byte()?;
+                let mode = r.byte()?;
+                if !matches!(mode, PREPARE_STORE | PREPARE_INVALIDATION) {
+                    return Err(ERR_INVALID_TAG);
+                }
+                let key = DeliveryKey {
+                    mode,
+                    recipient: r.binding()?,
+                    cursor: r.u64()?,
+                };
+                let outcome = r.byte()?;
+                r.end()?;
+                if outcome > 2 {
+                    return Err(ERR_INVALID_TAG);
+                }
+                if self.issued != Some(key) {
+                    return Ok(STALE);
+                }
+                self.issued = None;
+                if outcome != 0 {
+                    session.retire(key.recipient);
+                    binding(out, key.recipient);
+                    status(out, ERR_PROTOCOL, 0);
+                    return Ok(RETIRE);
+                }
+                Ok(WORK)
+            }
             OBSERVE if r.0.first() == Some(&NEXT_RELAY) => {
+                if self.issued.is_some() {
+                    return Err(ERR_PROTOCOL);
+                }
                 r.byte()?;
                 let cursor = r.u64()?;
                 r.end()?;
@@ -370,6 +412,18 @@ impl Channel {
                 out.extend(std::mem::take(&mut drain.queue_ops).to_le_bytes());
                 out.extend(std::mem::take(&mut drain.lookups).to_le_bytes());
                 if let Some((serial, delivery)) = next {
+                    let recipient = match &delivery {
+                        Delivery::Store(actor, _) => Some((*actor, PREPARE_STORE)),
+                        Delivery::Invalidate(actor, _) => Some((*actor, PREPARE_INVALIDATION)),
+                        _ => None,
+                    };
+                    if let Some((actor, mode)) = recipient {
+                        self.issued = Some(DeliveryKey {
+                            recipient: session.binding(actor).ok_or(ERR_PROTOCOL)?,
+                            mode,
+                            cursor: serial,
+                        });
+                    }
                     out.extend(serial.to_le_bytes());
                     Self::delivery(delivery, out);
                 } else {
@@ -396,9 +450,11 @@ impl Channel {
                     if !session.retire(owner) {
                         return Ok(STALE);
                     }
+                    self.issued.take_if(|key| key.recipient == owner);
                     out.push(1);
                     binding(out, owner);
                 } else {
+                    self.issued = None;
                     self.session = None;
                     self.drain = None;
                     self.evaluators.clear();
@@ -416,6 +472,7 @@ impl Channel {
         mut r: Reader<'_>,
         out: &mut Vec<u8>,
         fixture: bool,
+        issued: &mut Option<DeliveryKey>,
     ) -> Result<u16, i32> {
         let owner = r.binding()?;
         let turn = r.u64()?;
@@ -423,14 +480,32 @@ impl Channel {
         if r.byte()? != 0 {
             return Err(ERR_INVALID_TAG);
         }
+        let key = if matches!(mode, PREPARE_STORE | PREPARE_INVALIDATION) {
+            Some(DeliveryKey {
+                recipient: owner,
+                mode,
+                cursor: r.u64()?,
+            })
+        } else {
+            None
+        };
         let bytes = r.payload()?;
+        if *issued != key {
+            return Ok(STALE);
+        }
         match mode {
-            0 => {
+            0 | PREPARE_STORE | PREPARE_INVALIDATION => {
                 // Reuse the broker output allocation for the projection.
                 // Neither the ticket nor any command is observable on failure.
                 let mut storage = std::mem::take(out);
                 storage.resize(BATCH_HEADER, 0);
-                match session.prepare_csr(owner, turn, bytes, fixture, storage) {
+                let batch = session.prepare_csr(owner, turn, bytes, fixture, storage);
+                if key.is_some() && (batch.is_ok() || session.binding(owner.actor) != Some(owner)) {
+                    // A successful prepare transfers the obligation to the
+                    // pending ticket. Drain::next also fences that ticket.
+                    *issued = None;
+                }
+                match batch {
                     Ok(batch) => {
                         *out = batch.commands;
                         write_batch(out, batch.ticket, batch.count);

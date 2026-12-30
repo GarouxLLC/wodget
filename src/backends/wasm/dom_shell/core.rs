@@ -688,6 +688,13 @@ function validateBrokerInstanceExports(ex, requirePhase45Surface, cfg = null) {
     err.code = 'RUNTIME_INCOMPATIBLE';
     throw err;
   }
+  if (requiredHostAbi !== undefined &&
+      (typeof ex.broker_host_abi_version !== 'function' ||
+       typeof ex.broker_host_input_ptr !== 'function' ||
+       typeof ex.broker_host_step !== 'function' ||
+       ex.broker_host_abi_version() !== requiredHostAbi)) {
+    throw Error('HOST_ABI_MISMATCH');
+  }
   const requiredBase = [
     'broker_abi_version', 'broker_dom_vocab_abi_version', 'broker_wfrm_abi_version', 'broker_transport_abi_version',
     'broker_input_ptr', 'broker_wfrm_input_ptr', 'broker_neutral_input_ptr', 'broker_replay_input_ptr',
@@ -1076,6 +1083,7 @@ pub(super) const MOUNT_OPEN_PREAMBLE_TAIL: &str = r#"
     ? resolveResourceUrl(rawConfigSrc, initialAssetBase || defaultConfigBase, preAllowedAssetOrigins)
     : rawConfigSrc;
   const config = await loadConfig(configSrc, baseFetch, initialAssetBase ? initialAssetBase.href : undefined);
+  if (config.host_abi_version !== requiredHostAbi) throw Error('HOST_ABI_MISMATCH');
   const allowedAssetOrigins = collectAllowedAssetOrigins(hostEnv, config);
   const allowedImageOrigins = collectAllowedImageOrigins(allowedAssetOrigins, config);
   const rawAppBase = hostEnv.applicationBase
@@ -2175,13 +2183,11 @@ pub(super) const MOUNT_LISTENERS: &str = r#"  disposeOnMountError = () => {
         if (deferObservation(ownerActor, key, null, null)) return;
         const slotEx = getActorExports(ownerActor);
         if (!slotEx) return;
-        const w = new BW(16);
-        const mods = (e.altKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.shiftKey ? 4 : 0) | (e.metaKey ? 8 : 0);
-        w.u8(0); w.u32(lid); w.u8(0); w.u8(mods);
+        const bytes = domNone(lid, modifierBits(e));
         const prevEvent = activeNativeEvent;
         activeNativeEvent = e;
         try {
-          const res = callWasm(slotEx, 'actor', 'actor_dispatch_event', w.out());
+          const res = callWasm(slotEx, 'actor', 'actor_dispatch_event', bytes);
           stats.eventCount += 1;
           if (res.rc >= 0) applyFrame(res.out, e, false, ownerActor);
         } catch (err) {
@@ -2450,13 +2456,9 @@ pub(super) const MOUNT_JSON_EVENTS: &str = r#"
     if (strictHydrationHold || isHydrationGateBlocked()) return;
     const ex = getActorExports(actorIdx);
     if (!ex) return;
-    const w = new BW(128);
-    w.u8(0);
-    w.u32(lid);
-    w.u8(6);
-    w.str(preSerialized ? String(obj) : JSON.stringify(obj));
+    const bytes = domJson(lid, preSerialized ? String(obj) : JSON.stringify(obj));
     try {
-      const r = callWasm(ex, 'actor', 'actor_dispatch_event', w.out());
+      const r = callWasm(ex, 'actor', 'actor_dispatch_event', bytes);
       stats.eventCount += 1;
       if (r.rc >= 0) applyFrame(r.out, null, false, isPerActor ? actorIdx : null);
     } catch (err) {
@@ -3575,63 +3577,7 @@ pub(super) const MOUNT_HOST_VIEW_OPEN: &str = r#"
   }
 "#;
 
-pub(super) const MOUNT_EVENT_AND_APPLY_PREFIX: &str = r#"
-  function encodeDomEvent(lid, ev, flags, e) {
-    const w = new BW(128), t = e.target;
-    const mods = (e.altKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.shiftKey ? 4 : 0) | (e.metaKey ? 8 : 0);
-    w.u8(0); w.u32(lid);
-    if ((flags & 4) || ev === 'input' || ev === 'change') {
-      if (t && t.tagName === 'SELECT') {
-        const selectedKeys = Array.from(t.selectedOptions || [])
-          .filter((o) => !o.disabled && !(o.closest && o.closest('optgroup[disabled]')))
-          .map((o) => (o._optKey !== undefined ? o._optKey : o.value));
-        if ((flags & 4) && t.multiple) {
-          w.u8(6); w.str(JSON.stringify(selectedKeys));
-          return w.out();
-        }
-        const singleKey = selectedKeys.length ? String(selectedKeys[0]) : '';
-        w.u8(1); w.str(singleKey); w.u8(0); w.u8(0);
-        return w.out();
-      }
-      if (t && t.type === 'range') {
-        const snapped = snapRangeValue(t, t.value);
-        if (Number.isFinite(snapped)) {
-          if (String(t.value) !== String(snapped)) t.value = String(snapped);
-          if (flags & 4) {
-            w.u8(6); w.str(JSON.stringify(snapped));
-            return w.out();
-          }
-          w.u8(1); w.str(String(snapped)); w.u8(0); w.u8(1); w.f64(snapped);
-          return w.out();
-        }
-      }
-      const val = t && 'value' in t ? String(t.value ?? '') : '';
-      const num = t && t.type === 'number' ? Number(val) : NaN;
-      if ((flags & 4) && t && t.type === 'number' && val !== '' && Number.isFinite(num)) {
-        w.u8(6); w.str(JSON.stringify(num));
-        return w.out();
-      }
-      w.u8(1); w.str(val); w.u8(t && t.checked ? 1 : 0);
-      w.u8(Number.isFinite(num) ? 1 : 0);
-      if (Number.isFinite(num)) w.f64(num);
-    } else if (ev === 'keydown' || ev === 'keyup') {
-      w.u8(2); w.str(e.key || ''); w.str(e.code || ''); w.u8(mods);
-      w.u8(e.repeat ? 1 : 0); w.u8(e.isComposing ? 1 : 0);
-      w.str(t && 'value' in t ? t.value : ''); w.f64(e.timeStamp || 0);
-    } else if (ev.startsWith('pointer') || ev === 'click') {
-      w.u8(3); w.u8(mods); w.f64(e.clientX || 0); w.f64(e.clientY || 0);
-      w.i32(e.button || 0); w.u32(e.buttons || 0); w.i32(e.pointerId || 0);
-    } else if (ev === 'toggle') {
-      const open = e.newState ? e.newState === 'open' : Boolean(t && (t.open || (t.matches && t.matches(':popover-open'))));
-      w.u8(4); w.u8(open ? 1 : 0);
-    } else if (ev === 'cancel') {
-      w.u8(5); w.str(e && e.detail && e.detail.reason ? String(e.detail.reason) : 'escape');
-    } else {
-      w.u8(0); w.u8(mods);
-    }
-    return w.out();
-  }
-
+pub(super) const MOUNT_POPOVERS: &str = r#"
   const openPopovers = new Set();
   let popoverDismissCtrl = null;
 

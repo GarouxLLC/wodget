@@ -1,4 +1,65 @@
-//! Browser event capture and release during replay and confirmation.
+//! Native event observation and capture during replay and confirmation.
+use std::fmt::Write;
+
+/// Generate narrow, positional writers. Fixed layouts allocate exactly one
+/// byte array and one view per call. An event may be held during replay,
+/// so the returned array must never alias the next event.
+pub(super) fn writers() -> String {
+    let mut out = String::new();
+    macro_rules! emit {
+        ($($tag:literal $kind:ident { $($field:ident : $wire:ident),+ })+) => {
+            $( writer(&mut out, $tag, stringify!($kind),
+                &[$((stringify!($field), stringify!($wire))),+]); )+
+        };
+    }
+    wodget_dom_vocab::dom_event_payloads!(emit);
+    out
+}
+
+fn writer(out: &mut String, tag: u8, name: &str, fields: &[(&str, &str)]) {
+    write!(out, "function dom{name}(lid").unwrap();
+    for (field, _) in fields {
+        write!(out, ",{field}").unwrap();
+    }
+    out.push_str("){\n");
+    if fields
+        .iter()
+        .any(|(_, ty)| matches!(*ty, "str" | "optional_f64"))
+    {
+        writeln!(out, "const w=new BW(128);w.u8(0);w.u32(lid);w.u8({tag});").unwrap();
+        for (field, ty) in fields {
+            match *ty {
+                "bool" => writeln!(out, "w.u8({field}?1:0);"),
+                "optional_f64" => writeln!(
+                    out,
+                    "if(Number.isFinite({field})){{w.u8(1);w.f64({field});}}else w.u8(0);"
+                ),
+                "str" | "u8" | "u32" | "i32" | "f64" => writeln!(out, "w.{ty}({field});"),
+                _ => unreachable!("unknown native event field"),
+            }
+            .unwrap();
+        }
+        out.push_str("return w.out();}\n");
+        return;
+    }
+    // Byte zero is the actor DomEvent discriminant. The listener ID
+    // occupies bytes 1..5 and the payload discriminant occupies byte 5.
+    let mut pos = 6;
+    let mut body = String::new();
+    for (field, ty) in fields {
+        let (setter, width) = match *ty {
+            "bool" | "u8" => ("setUint8", 1),
+            "i32" => ("setInt32", 4),
+            "u32" => ("setUint32", 4),
+            "f64" => ("setFloat64", 8),
+            _ => unreachable!("unknown fixed event field"),
+        };
+        writeln!(body, "v.{setter}({pos},{field},true);").unwrap();
+        pos += width;
+    }
+    writeln!(out,"const b=new Uint8Array({pos}),v=new DataView(b.buffer);v.setUint32(1,lid,true);b[5]={tag};\n{body}return b;}}").unwrap();
+}
+
 pub(super) const HYDRATION_EVENTS: &str = r#"
   function measureStrictEventBytes(item) {
     if (!item || typeof item !== 'object') return 16;
@@ -220,5 +281,54 @@ pub(super) const HYDRATION_EVENTS: &str = r#"
       pendingStrictHistoryNotify = false;
       if (typeof notifyHistoryWatchers === 'function') notifyHistoryWatchers();
     }
+  }
+"#;
+
+pub(super) const CAPTURE: &str = r#"
+  function modifierBits(e) {
+    return (e.altKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.shiftKey ? 4 : 0) | (e.metaKey ? 8 : 0);
+  }
+
+  function captureInput(lid, flags, t) {
+    if (t && t.tagName === 'SELECT') {
+      const keys = Array.from(t.selectedOptions || [])
+        .filter(o => !o.disabled && !(o.closest && o.closest('optgroup[disabled]')))
+        .map(o => o._optKey !== undefined ? o._optKey : o.value);
+      if ((flags & 4) && t.multiple) return domJson(lid, JSON.stringify(keys));
+      return domInput(lid, keys.length ? String(keys[0]) : '', false, null);
+    }
+    if (t && t.type === 'range') {
+      const n = snapRangeValue(t, t.value);
+      if (Number.isFinite(n)) {
+        if (String(t.value) !== String(n)) t.value = String(n);
+        if (flags & 4) return domJson(lid, JSON.stringify(n));
+        return domInput(lid, String(n), false, n);
+      }
+    }
+    const value = t && 'value' in t ? String(t.value ?? '') : '';
+    const number = t && t.type === 'number' ? Number(value) : NaN;
+    if ((flags & 4) && value !== '' && Number.isFinite(number)) {
+      return domJson(lid, JSON.stringify(number));
+    }
+    return domInput(lid, value, t && t.checked, number);
+  }
+
+  function encodeDomEvent(lid, ev, flags, e) {
+    const t = e.target, mods = modifierBits(e);
+    if ((flags & 4) || ev === 'input' || ev === 'change') return captureInput(lid, flags, t);
+    if (ev === 'keydown' || ev === 'keyup') {
+      return domKey(lid, e.key || '', e.code || '', mods, e.repeat, e.isComposing,
+                    t && 'value' in t ? t.value : '', e.timeStamp || 0);
+    }
+    if (ev.startsWith('pointer') || ev === 'click') {
+      return domPointer(lid, mods, e.clientX || 0, e.clientY || 0, e.button || 0,
+                        e.buttons || 0, e.pointerId || 0);
+    }
+    if (ev === 'toggle') {
+      const open = e.newState ? e.newState === 'open' : Boolean(t && (t.open || (t.matches && t.matches(':popover-open'))));
+      return domToggle(lid, open);
+    }
+    if (ev === 'cancel') return domCancel(lid, e && e.detail && e.detail.reason ? String(e.detail.reason) : 'escape');
+    return domNone(lid, mods);
   }
 "#;

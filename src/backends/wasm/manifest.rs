@@ -538,6 +538,9 @@ pub struct RuntimeCatalogEntry {
     pub abi_version: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transport_abi_version: Option<u32>,
+    /// Development-only protocol selection. Legal only on a broker entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_abi_version: Option<u32>,
 }
 
 /// Versioned runtime identity catalog used to resolve and pin externally hosted
@@ -566,6 +569,7 @@ impl RuntimeCatalog {
                     .to_owned(),
                 abi_version: RUNTIME_ABI_VERSION,
                 transport_abi_version: None,
+                host_abi_version: None,
             }),
             broker: Some(RuntimeCatalogEntry {
                 filename: "fetch_broker_wasm.wasm".to_owned(),
@@ -574,6 +578,7 @@ impl RuntimeCatalog {
                     .to_owned(),
                 abi_version: RUNTIME_ABI_VERSION,
                 transport_abi_version: Some(TRANSPORT_ABI_VERSION),
+                host_abi_version: None,
             }),
         }
     }

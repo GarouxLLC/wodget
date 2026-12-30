@@ -352,6 +352,11 @@ impl Drain {
         self.cursor = self.cursor.checked_add(1).ok_or(ERR_LIMIT_EXCEEDED)?;
         loop {
             if let Some(delivery) = self.ready.pop_front() {
+                if let Delivery::Store(actor, _) | Delivery::Invalidate(actor, _) = &delivery
+                    && session.binding(*actor).is_none()
+                {
+                    continue;
+                }
                 return Ok(Some((self.cursor, delivery)));
             }
             if let Some((owner, group)) = self.groups.pop_front() {

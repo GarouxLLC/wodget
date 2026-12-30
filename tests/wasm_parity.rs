@@ -1097,6 +1097,15 @@ fn locate_or_build_doc_markdown_wasm(repo_root: &Path) -> PathBuf {
     built
 }
 
+fn parity_host(mut bundle: wodget::wasm::WasmBundle, dir: &Path) -> wodget::wasm::WasmBundle {
+    if env::var_os("WODGET_TEST_STAGED_HOST").is_some() {
+        bundle
+            .attach_staged_csr(dir, true)
+            .expect("staged parity bundle");
+    }
+    bundle
+}
+
 fn stage_runtime_dir(label: &str, actor_wasm: &[u8], broker_wasm: &[u8]) -> PathBuf {
     let dir = unique_temp_dir(label);
     fs::write(dir.join("actor_wasm_runtime.wasm"), actor_wasm).unwrap();
@@ -1661,6 +1670,7 @@ fn chromium_document_editor_codecs_wasm_parity() {
         },
     )
     .expect("compile uix-document-editor with confined doc_markdown_v1.wasm");
+    let bundle = parity_host(bundle, &rt_dir);
     let _ = fs::remove_dir_all(&rt_dir);
 
     let out_dir = unique_temp_dir("cdp-doc-editor-bundle");
@@ -2002,20 +2012,18 @@ fn chromium_services_controls_and_ndjson_stream_wasm_parity() {
 
     // Compile standalone bundle (allows print_page!) and mount in our test harness page.
     let policy = WodgetPolicy::from_json(SERVICES_CONTROLS_STREAM_POLICY).unwrap();
+    let rt_dir = stage_runtime_dir("cdp-services-rt", &actor_wasm, &broker_wasm);
     let bundle = compile_wasm(
         SERVICES_CONTROLS_STREAM_SOURCE,
         &policy,
         Profile::Uix1,
         &WasmEmitOptions {
-            runtime_dir: Some(stage_runtime_dir(
-                "cdp-services-rt",
-                &actor_wasm,
-                &broker_wasm,
-            )),
+            runtime_dir: Some(rt_dir.clone()),
             ..Default::default()
         },
     )
     .expect("compile services/controls/stream bundle");
+    let bundle = parity_host(bundle, &rt_dir);
 
     let host_html = r#"<!doctype html>
 <html lang="en">
@@ -3408,6 +3416,7 @@ fn chromium_document_editor_wasm_backend_parity() {
         },
     )
     .expect("compile Finding 5 harness to WASM");
+    let bundle = parity_host(bundle, &rt_dir);
     let _ = fs::remove_dir_all(&rt_dir);
 
     let out_dir = unique_temp_dir("cdp-f5-wasm-bundle");
@@ -3515,6 +3524,7 @@ fn chromium_standalone_document_editor_export() {
         },
     )
     .expect("compile standalone examples/document-editor to WASM");
+    let bundle = parity_host(bundle, &rt_dir);
     let _ = fs::remove_dir_all(&rt_dir);
 
     let out_dir = unique_temp_dir("cdp-standalone-ed-bundle");
@@ -4110,6 +4120,7 @@ app "DocEditorPR35Parity" {
         },
     )
     .expect("compile PR35 doc parity WASM bundle");
+    let wasm_bundle = parity_host(wasm_bundle, &rt_dir);
     let _ = fs::remove_dir_all(&rt_dir);
 
     let web_app_src = app_src

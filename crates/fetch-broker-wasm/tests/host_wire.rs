@@ -125,6 +125,67 @@ fn next_relay(cursor: u64) -> Vec<u8> {
     envelope(4, &bytes)
 }
 
+fn relay_ack(writer: &[u8], cursor: u64, outcome: u8) -> Vec<u8> {
+    let mut reader = writer.to_vec();
+    reader[8] = 0;
+    let mut result = vec![18, 4];
+    result.extend(reader);
+    result.extend(cursor.to_le_bytes());
+    result.push(outcome);
+    envelope(4, &result)
+}
+
+#[test]
+fn relay_reply_is_bound_to_one_recipient_entry_and_cursor() {
+    let (mut b, writer) = relay_session();
+    let cursor = commit_intents(&mut b, &writer, 1, &[write(0, "1")]);
+    assert_eq!(b.host_step_bytes(&next_relay(cursor)), 1);
+    let serial = u64::from_le_bytes(b.output()[28..36].try_into().unwrap());
+    assert_eq!(b.host_step_bytes(&next_relay(serial)), ERR_PROTOCOL);
+    let mut frame = b"MRFW".to_vec();
+    frame.extend([0; 36]);
+    let mut input = writer.clone();
+    input[8] = 0;
+    input.extend(1u64.to_le_bytes());
+    input.extend([4, 0]);
+    input.extend(serial.to_le_bytes());
+    input.extend(counted(&frame));
+    for offset in [8, 12, 20, 28, 30] {
+        let mut wrong = input.clone();
+        wrong[offset] ^= 1;
+        assert_eq!(b.host_step_bytes(&envelope(2, &wrong)), 1);
+        assert_eq!(b.output(), envelope(106, &[]), "offset {offset}");
+    }
+    assert_eq!(b.host_step_bytes(&envelope(2, &input)), 1);
+    assert_eq!(b.output()[6], 102);
+    let mut finish = b.output()[12..48].to_vec();
+    finish.extend([0; 5]);
+    assert_eq!(b.host_step_bytes(&next_relay(serial)), ERR_PROTOCOL);
+    assert_eq!(b.host_step_bytes(&envelope(3, &finish)), 1);
+    assert_eq!(b.output()[6], 104);
+    assert_eq!(b.host_step_bytes(&envelope(2, &input)), 1);
+    assert_eq!(b.output(), envelope(106, &[]));
+    assert_eq!(b.host_step_bytes(&next_relay(serial)), 1);
+    assert_eq!(&b.output()[28..], &[0; 8]);
+}
+
+#[test]
+fn relay_failure_retires_reader_once_and_releases_drain() {
+    for outcome in [1, 2] {
+        let (mut b, writer) = relay_session();
+        let cursor = commit_intents(&mut b, &writer, 1, &[write(0, "1")]);
+        assert_eq!(b.host_step_bytes(&next_relay(cursor)), 1);
+        let serial = u64::from_le_bytes(b.output()[28..36].try_into().unwrap());
+        let result = relay_ack(&writer, serial, outcome);
+        assert_eq!(b.host_step_bytes(&result), 1);
+        assert_eq!(b.output()[6], 105);
+        assert_eq!(b.host_step_bytes(&result), 1);
+        assert_eq!(b.output(), envelope(106, &[]));
+        assert_eq!(b.host_step_bytes(&next_relay(serial)), 1);
+        assert_eq!(&b.output()[28..], &[0; 8]);
+    }
+}
+
 #[test]
 fn recursive_relay_keeps_atomic_batches_and_cancels_deferred_timer() {
     for tx in [0, 7] {
@@ -144,6 +205,8 @@ fn recursive_relay_keeps_atomic_batches_and_cancels_deferred_timer() {
         }
         assert_eq!(&b.output()[36..], expected);
         let cursor = u64::from_le_bytes(b.output()[28..36].try_into().unwrap());
+        assert_eq!(b.host_step_bytes(&relay_ack(&writer, cursor, 0)), 1);
+        assert_eq!(b.output(), envelope(104, &[]));
         let cancel = vec![2, 42, 0, 0, 0];
         assert_eq!(
             commit_intents(&mut b, &writer, 2, &[cancel, write(tx, "3")]),
@@ -152,6 +215,8 @@ fn recursive_relay_keeps_atomic_batches_and_cancels_deferred_timer() {
         assert_eq!(b.host_step_bytes(&next_relay(cursor)), 1);
         assert_eq!(b.output()[36], 1);
         let cursor = u64::from_le_bytes(b.output()[28..36].try_into().unwrap());
+        assert_eq!(b.host_step_bytes(&relay_ack(&writer, cursor, 0)), 1);
+        assert_eq!(b.output(), envelope(104, &[]));
         assert_eq!(b.host_step_bytes(&next_relay(cursor)), 1);
         assert_eq!(b.output()[36], 5);
         assert_eq!(

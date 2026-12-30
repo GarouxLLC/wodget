@@ -500,6 +500,28 @@ pub(super) const RELAYS: &str = r#"
     return item;
   }
 
+  function deliverRelay(slot,kind,cursor,bytes){
+    const mode=kind===1?PREPARE_STORE:PREPARE_INVALIDATION;
+    const fn=kind===1?'actor_deliver_store_update_batch':'actor_deliver_invalidation';
+    let res,failure;
+    try{res=callWasm(slot.ex,'actor',fn,bytes);}
+    catch(err){failure=err;}
+    if(!res || res.rc<0 || res.out.length===0){
+      const outcome=!res?2:res.rc<0?1:0;
+      const [tag,r]=hostStep.relayResult(mode,slot.binding,cursor,outcome);
+      if(outcome){
+        guard(tag===RETIRE);
+        r.take(20);r.u();r.u();
+        hostFrameFault(slot,failure||Error(fn+' rc='+res.rc));
+      }else guard(tag===WORK);
+      r.end();
+      return;
+    }
+    const prepared=hostStep.prepare(slot.binding,slot.turn,res.out,mode,cursor);
+    try{applyFrame(res.out,null,false,slot.idx,prepared);}
+    catch(err){if(!slot.faulted || !hostStep)throw err;}
+  }
+
   function executeDeliveries(cursor,origin,event){
     while(cursor && !stats.disposed && hostStep){
       let item;
@@ -517,12 +539,8 @@ pub(super) const RELAYS: &str = r#"
         if(kind===3)hostFrameFault(slot,new Error('relay_tx_denied'));
         else recordError('denied','relay invalidation denied');
       }else{
-        const fn=kind===1?'actor_deliver_store_update_batch':'actor_deliver_invalidation';
-        try{
-          const res=callWasm(slot.ex,'actor',fn,bytes);
-          if(res.rc<0)throw Error(fn+' rc='+res.rc);
-          if(res.out.length>=8)applyFrame(res.out,null,false,slot.idx);
-        }catch(err){hostFrameFault(slot,err);}
+        try{deliverRelay(slot,kind,cursor,bytes);}
+        catch(err){hostFrameFault(null,err);throw err;}
       }
     }
   }

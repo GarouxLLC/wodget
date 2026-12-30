@@ -335,11 +335,33 @@ admission, including denying `print_page`):
   CSR profile (2–4). The development API `WasmBundle::attach_staged_csr`
   checks local broker signatures and the static ABI version,
   then publishes `host_abi_version`, the shell and artifact digests together.
+  Staged minified sources and their digests share a cache entry keyed by
+  normalized isolated features. Every attachment still validates the
+  selected runtime files. Browser and native event writers expand the
+  same ordered field declarations in `wodget-dom-vocab`. The independent
+  actor decoder preserves the existing tag, length and little-endian
+  field conventions. A frame can hold up to 256 nested noncancelable
+  focus observations, including observations added while draining.
+  Drain rechecks generation and listener identity. A nested click during
+  a required write interrupts publication. Static synchronous listener
+  flags apply at capture. The host cannot reconstruct user activation.
+  A custom runtime catalog may explicitly request WHST v1 on the broker
+  entry in a compiler with `wasm-validate`. An actor entry cannot select
+  the host ABI. Local files must match their pins and the required
+  export signatures. An external catalog is a pin declaration. The
+  browser must check the loaded bytes and exports. A mismatched shell
+  and manifest fail before mount on either protocol. Built-in pins
+  continue to select immediate execution.
   Live CSR rejects adoption. Profile 3
   adds static relay dictionaries and a continuation cursor. A single
   broker drain groups writes within each frame, calls the existing checked
   router, and releases ordered batches before deferred effects. The
   browser delivers one recipient batch per continuation. The session
+  binds a store or invalidation delivery to the current recipient
+  generation, entry point and drain cursor. A matching frame transfers
+  responsibility to its pending ticket. An explicit empty reply settles
+  the delivery. An actor error or trap retires the recipient. Neither a
+  stale reply nor a duplicate advances the drain. The session
   charges up to 65,536 items and 32 MiB cumulatively per drain, including
   repeated deliveries and deferred work. This charge bounds payloads,
   separately from allocator overhead and the router's pass limit.
@@ -365,7 +387,11 @@ admission, including denying `print_page`):
   runs injected drivers. These remain explicit C1 dependencies.
   The development API `WasmBundle::attach_staged_ssr` enables isolated
   SSR. The high bind bit requests strict confirmation. Hydration begins
-  before any live turn. Replay frames must have zero patches. Rust holds
+  before any live turn. The broker charges adjacent store updates with
+  the same nonzero batch ID as one step and charges standalone updates
+  and responses individually. It limits each actor to 1,024 replay steps
+  and requires the declared replay steps before inspection.
+  Replay frames must have zero patches. Rust holds
   unmatched local intents and resolves replay entries by operation and
   body, using the explicit effect ID when present. Existing grant,
   replay and data admission checks still apply before actor delivery.

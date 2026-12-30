@@ -3831,56 +3831,56 @@ impl WasmBundle {
     #[cfg(feature = "wasm-validate")]
     pub fn attach_staged_csr(&mut self, runtime_dir: &Path, minify: bool) -> io::Result<()> {
         let manifest = &self.manifest;
-        let shell = dom_shell::emit_staged_csr(manifest.dom_shell_features)
-            .filter(|_| {
-                manifest.actor_isolation == Some(ActorIsolationMode::PerActor)
-                    && manifest.runtime.stream_swap.is_none()
-                    && manifest.relays.is_some()
-            })
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::Unsupported, format!("unsupported staged CSR profile (mask {:#06x}, routes {}, writes {}, invalidations {})",
-                    manifest.dom_shell_features.bitmask(),manifest.routes.len(),
-                    manifest.relays.as_ref().map_or(0,|r|r.declared_writes.len()),
-                    manifest.relays.as_ref().map_or(0,|r|r.declared_invalidations.len())))
-            })?;
-        let shell = if minify {
-            dom_shell::minify_js(&shell, true)
-        } else {
-            shell
-        };
-        self.attach_local_runtime(runtime_dir, Some(shell))
+        let features = manifest.dom_shell_features;
+        if !features.has_per_actor_isolation
+            || features.has_hydration
+            || manifest.actor_isolation != Some(ActorIsolationMode::PerActor)
+            || manifest.runtime.stream_swap.is_some()
+            || manifest.relays.is_none()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!(
+                    "unsupported staged CSR profile (mask {:#06x}, routes {}, writes {}, invalidations {})",
+                    manifest.dom_shell_features.bitmask(),
+                    manifest.routes.len(),
+                    manifest
+                        .relays
+                        .as_ref()
+                        .map_or(0, |r| r.declared_writes.len()),
+                    manifest
+                        .relays
+                        .as_ref()
+                        .map_or(0, |r| r.declared_invalidations.len())
+                ),
+            ));
+        }
+        self.attach_local_runtime(runtime_dir, Some(dom_shell::staged_shell(features, minify)))
     }
 
     /// Attach a complete staged isolated SSR pair to a development bundle.
     #[cfg(feature = "wasm-validate")]
     #[doc(hidden)]
     pub fn attach_staged_ssr(&mut self, runtime_dir: &Path, minify: bool) -> io::Result<()> {
-        let shell = dom_shell::emit_staged_ssr(self.manifest.dom_shell_features)
-            .filter(|_| {
-                self.manifest.actor_isolation == Some(ActorIsolationMode::PerActor)
-                    && self.manifest.relays.is_some()
-            })
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "staged SSR requires isolated actors and a relay table",
-                )
-            })?;
-        self.attach_local_runtime(
-            runtime_dir,
-            Some(if minify {
-                dom_shell::minify_js(&shell, true)
-            } else {
-                shell
-            }),
-        )
+        let features = self.manifest.dom_shell_features;
+        if !features.has_per_actor_isolation
+            || !features.has_hydration
+            || self.manifest.actor_isolation != Some(ActorIsolationMode::PerActor)
+            || self.manifest.relays.is_none()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "staged SSR requires isolated actors and a relay table",
+            ));
+        }
+        self.attach_local_runtime(runtime_dir, Some(dom_shell::staged_shell(features, minify)))
     }
 
     #[cfg(feature = "wasm-validate")]
     fn attach_local_runtime(
         &mut self,
         runtime_dir: &Path,
-        shell: Option<String>,
+        shell: Option<dom_shell::StagedShell>,
     ) -> io::Result<()> {
         let is_per_actor = self.manifest.actor_isolation == Some(ActorIsolationMode::PerActor)
             || self.manifest.dom_shell_features.has_per_actor_isolation;
@@ -3888,13 +3888,13 @@ impl WasmBundle {
             || self.manifest.runtime.stream_swap.is_some();
 
         let mut next_manifest = self.manifest.clone();
-        if let Some(source) = &shell {
+        if let Some(staged) = &shell {
             next_manifest.host_abi_version = Some(u32::from(wodget_dom_vocab::host::VERSION));
             next_manifest.artifacts.insert(
                 "dom-shell.mjs".into(),
                 ArtifactDigest {
-                    bytes: source.len(),
-                    sha256: digest(source.as_bytes()),
+                    bytes: staged.source.len(),
+                    sha256: staged.sha256.clone(),
                 },
             );
         }
@@ -4107,7 +4107,7 @@ impl WasmBundle {
 
         // Commit all updates atomically only after every runtime passed validation.
         if let Some(shell) = shell {
-            self.dom_shell_mjs = shell;
+            self.dom_shell_mjs = shell.source;
         }
         self.manifest = next_manifest;
         self.binary_files = next_binary_files;
@@ -4179,6 +4179,16 @@ fn validate_runtime_catalog(catalog: &RuntimeCatalog) -> Result<(), Diagnostic> 
                     "runtime_catalog `{role}` ({}) has incompatible abi_version {} (expected {RUNTIME_ABI_VERSION})",
                     entry.filename, entry.abi_version
                 ),
+                0,
+                0,
+            ));
+        }
+        if let Some(version) = entry.host_abi_version
+            && (role != "broker" || version != u32::from(wodget_dom_vocab::host::VERSION))
+        {
+            return Err(Diagnostic::new(
+                "WASM_RUNTIME_INCOMPATIBLE",
+                format!("incompatible host_abi_version {version} on runtime_catalog {role}"),
                 0,
                 0,
             ));
@@ -4421,6 +4431,21 @@ fn load_runtime_from_dir(
     let (bytes, sha256, parsed) = cache.get(filename).expect("cached runtime entry");
     validate_parsed_wasm_role(parsed, role, &path.display().to_string())
         .map_err(|reason| Diagnostic::new("WASM_RUNTIME_INVALID", reason, 0, 0))?;
+    if matches!(role, WasmRuntimeRole::Broker { .. })
+        && let Some(entry) = catalog.and_then(|c| c.broker.as_ref())
+        && let Some(version) = entry.host_abi_version
+    {
+        if entry.filename != filename {
+            return Err(Diagnostic::new(
+                "WASM_RUNTIME_PIN_CONFLICT",
+                "staged broker must match the selected runtime_catalog filename",
+                0,
+                0,
+            ));
+        }
+        validate_host_exports(parsed, version, filename)
+            .map_err(|reason| Diagnostic::new("WASM_RUNTIME_INVALID", reason, 0, 0))?;
+    }
     Ok((bytes.len(), sha256.clone()))
 }
 
@@ -4760,7 +4785,37 @@ fn emit_bundle_scoped(
         .unwrap_or_default();
 
     let app_css = emit_css(checked);
-    let dom_shell_mjs = dom_shell::emit_for_with_options(dom_shell_features, options.minify_js);
+    let host_abi_version = options
+        .runtime_catalog
+        .as_ref()
+        .and_then(|c| c.broker.as_ref())
+        .and_then(|e| e.host_abi_version);
+    let (dom_shell_mjs, shell_digest) = if host_abi_version.is_some() {
+        if !dom_shell_features.has_per_actor_isolation || relays.is_none() {
+            return Err(Diagnostic::new(
+                "WASM_RUNTIME_INCOMPATIBLE",
+                "WHST requires per-actor isolation and a relay table",
+                0,
+                0,
+            ));
+        }
+        #[cfg(not(feature = "wasm-validate"))]
+        return Err(Diagnostic::new(
+            "WASM_RUNTIME_INCOMPATIBLE",
+            "the development WHST catalog requires wasm-validate",
+            0,
+            0,
+        ));
+        #[cfg(feature = "wasm-validate")]
+        {
+            let staged = dom_shell::staged_shell(dom_shell_features, options.minify_js);
+            (staged.source, staged.sha256)
+        }
+    } else {
+        let source = dom_shell::emit_for_with_options(dom_shell_features, options.minify_js);
+        let sha256 = digest(source.as_bytes());
+        (source, sha256)
+    };
     let index_html = (!options.embed).then(|| {
         emit_index_html_with_origins(
             checked,
@@ -4884,7 +4939,7 @@ fn emit_bundle_scoped(
         "dom-shell.mjs".to_owned(),
         ArtifactDigest {
             bytes: dom_shell_mjs.len(),
-            sha256: digest(dom_shell_mjs.as_bytes()),
+            sha256: shell_digest,
         },
     );
     if let Some(html) = &index_html {
@@ -5168,6 +5223,7 @@ fn emit_bundle_scoped(
         options.source_pins.as_deref(),
         relays,
     );
+    manifest.host_abi_version = host_abi_version;
     manifest.published_files = compute_published_files(
         app_wir.is_some(),
         index_html.is_some(),
@@ -6094,6 +6150,7 @@ app "Phase45TwoActor" {
                 sha256: "a".repeat(64),
                 abi_version: RUNTIME_ABI_VERSION,
                 transport_abi_version: None,
+                host_abi_version: None,
             }),
             broker: Some(RuntimeCatalogEntry {
                 filename: "actor_wasm_runtime.wasm".to_owned(),
@@ -6101,6 +6158,7 @@ app "Phase45TwoActor" {
                 sha256: "b".repeat(64),
                 abi_version: RUNTIME_ABI_VERSION,
                 transport_abi_version: Some(TRANSPORT_ABI_VERSION),
+                host_abi_version: None,
             }),
         };
         let err_conflict = emit_bundle(
@@ -7298,6 +7356,7 @@ app "MultiActorValidation" {
                 sha256: digest(&valid_actor),
                 abi_version: RUNTIME_ABI_VERSION,
                 transport_abi_version: None,
+                host_abi_version: None,
             }),
             broker: Some(RuntimeCatalogEntry {
                 filename: "fetch_broker_wasm.wasm".to_owned(),
@@ -7305,6 +7364,7 @@ app "MultiActorValidation" {
                 sha256: digest(&valid_broker),
                 abi_version: RUNTIME_ABI_VERSION,
                 transport_abi_version: Some(TRANSPORT_ABI_VERSION),
+                host_abi_version: None,
             }),
         };
         let relocated = emit_bundle(
@@ -7345,6 +7405,7 @@ app "MultiActorValidation" {
                 sha256: digest(&valid_actor),
                 abi_version: RUNTIME_ABI_VERSION,
                 transport_abi_version: None,
+                host_abi_version: None,
             }),
             broker: Some(RuntimeCatalogEntry {
                 filename: "fetch_broker_wasm.wasm".to_owned(),
@@ -7352,6 +7413,7 @@ app "MultiActorValidation" {
                 sha256: digest(&valid_broker),
                 abi_version: RUNTIME_ABI_VERSION,
                 transport_abi_version: None,
+                host_abi_version: None,
             }),
         };
         let err_legacy_cat = emit_bundle(

@@ -34,6 +34,46 @@ pub(super) fn candidate_runtime() -> PathBuf {
     dir
 }
 
+fn assert_event_wire(browser: &mut BrowserSession) {
+    use actor_wasm_runtime::ir_bin::{decode_event_input, encode::encode_event_input};
+    let bytes = browser
+        .cdp
+        .eval_promise(
+            r#"(async()=>{
+      const w=await import('/event-codec.mjs'), id=0x12345678;
+      return [w.domNone(id,9), w.domInput(id,'é',true,null), w.domInput(id,'',false,-1),
+        w.domKey(id,'k','K',2,true,false,'',1),
+        w.domPointer(id,5,1,-1,-2,256,3),w.domToggle(id,true),
+        w.domCancel(id,'x'),w.domJson(id,'{}')].map(b=>Array.from(b));
+    })()"#,
+        )
+        .unwrap();
+    // Literal little-endian vectors independent of both generated writers.
+    let golden: &[&[u8]] = &[
+        &[0, 9],
+        &[1, 2, 0, 0, 0, 195, 169, 1, 0],
+        &[1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 240, 191],
+        &[
+            2, 1, 0, 0, 0, 107, 1, 0, 0, 0, 75, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 240, 63,
+        ],
+        &[
+            3, 5, 0, 0, 0, 0, 0, 0, 240, 63, 0, 0, 0, 0, 0, 0, 240, 191, 254, 255, 255, 255, 0, 1,
+            0, 0, 3, 0, 0, 0,
+        ],
+        &[4, 1],
+        &[5, 1, 0, 0, 0, 120],
+        &[6, 2, 0, 0, 0, 123, 125],
+    ];
+    assert_eq!(bytes.as_array().unwrap().len(), golden.len());
+    for (i, payload) in golden.iter().enumerate() {
+        let mut wire = vec![0, 120, 86, 52, 18];
+        wire.extend_from_slice(payload);
+        assert_eq!(bytes[i], json!(wire), "DOM payload {i}");
+        let event = decode_event_input(&wire).unwrap();
+        assert_eq!(encode_event_input(&event), wire);
+    }
+}
+
 #[test]
 #[ignore = "compiled CSR forms, history and shortcuts in real Chromium"]
 fn cdp_staged_live_events() {
@@ -55,6 +95,10 @@ fn cdp_staged_live_events() {
         .unwrap();
     let mut routes = BTreeMap::new();
     add_bundle_routes(&mut routes, &bundle);
+    // Test-only export of the writers in the actual unminified module.
+    // The app itself imports the unmodified, pinned entry point.
+    routes.insert("/event-codec.mjs".into(),("application/javascript".into(),
+        format!("{}\nexport {{ domNone, domInput, domKey, domPointer, domToggle, domCancel, domJson }};\n",bundle.dom_shell_mjs).into_bytes()));
     routes.insert(
         "/events.html".into(),
         ("text/html".into(), b"<!doctype html><main></main>".to_vec()),
@@ -62,6 +106,7 @@ fn cdp_staged_live_events() {
     let server = StaticServer::start(routes);
     let mut browser = BrowserSession::launch();
     browser.navigate(&format!("{}/events.html", server.base_url));
+    assert_event_wire(&mut browser);
     let result=browser.cdp.eval_promise(r#"(async()=>{
       const {mount}=await import('/dom-shell.mjs');
       const root=document.querySelector('main');
@@ -494,6 +539,104 @@ fn cdp_staged_hydration() {
     assert!(outcome[2]["error"].as_str().unwrap().contains("MISMATCH"));
 }
 
+#[test]
+#[ignore = "nested focus, cancellation, stats and disposal at a real DOM write"]
+fn cdp_staged_reentrant_write() {
+    let policy=WodgetPolicy::from_json(r#"{"schema_version":3,"data":{},"capabilities":{},"records":{},"providers":{},"actors":{"main":{"reads":[],"uses":[]}}}"#).unwrap();
+    let mut b = compile_wasm(
+        r#"app "Nested" {
+      layout shell;
+      actor main {
+        state clicks: number = 0;
+        state seen: number = 0;
+        state draft: text = "";
+        action bump() { set clicks = clicks + 1; }
+        action observe() { set seen = seen + 1; }
+        view {
+          <section>
+            <button on:click={bump()}>{clicks}</button>
+            <input type="text" bind:value={draft} on:focus={observe()}>
+            <span class="seen">{seen}</span>
+          </section>
+        }
+      }
+    }"#,
+        &policy,
+        Profile::Uix1,
+        &WasmEmitOptions::default(),
+    )
+    .unwrap();
+    b.attach_staged_csr(&candidate_runtime(), true).unwrap();
+    let mut routes = BTreeMap::new();
+    add_bundle_routes(&mut routes, &b);
+    routes.insert(
+        "/nested.html".into(),
+        ("text/html".into(), b"<!doctype html><main></main>".to_vec()),
+    );
+    let server = StaticServer::start(routes);
+    let mut browser = BrowserSession::launch();
+    browser.navigate(&format!("{}/nested.html", server.base_url));
+    browser
+        .cdp
+        .call(
+            "Emulation.setFocusEmulationEnabled",
+            json!({"enabled":true}),
+        )
+        .unwrap();
+    let rows=browser.cdp.eval_promise(r#"(async()=>{
+        const {mount}=await import('/dom-shell.mjs');
+        const root=document.querySelector('main'),rows=[];
+        const native=Object.getOwnPropertyDescriptor(Node.prototype,'nodeValue');
+        let previous=null;
+        for(const mode of ['focus','nested','dispose','remount']){
+          const commits=[];
+          const app=await mount(root,{config:'/manifest.json',onFrameCommit:e=>commits.push(e.frameApplyCount)});
+          const button=root.querySelector('button'),input=root.querySelector('input');
+          const text=button.firstChild;
+          let during=null,seen=null,focus=0;
+          input.addEventListener('focus',()=>focus++);
+          Object.defineProperty(text,'nodeValue',{configurable:true,get:native.get,set(value){
+            delete this.nodeValue;
+            native.set.call(this,value);
+            during=app.getStats().frameApplyCount;
+            input.focus();
+            seen=root.querySelector('.seen').textContent;
+            if(mode==='nested')button.dispatchEvent(new MouseEvent('click',{bubbles:true,cancelable:true}));
+            if(mode==='dispose')app.unmount();
+          }});
+          previous?.click();
+          button.click();
+          const stats=app.getStats();
+          const row={mode,during,seen,focus,events:stats.eventCount,after:root.querySelector('.seen')?.textContent,
+            faults:stats.isolatedActorFaults,frames:stats.frameApplyCount,
+            terminal:stats.terminalEffectMappings,commits};
+          app.unmount();
+          previous=button;
+          rows.push({...row,children:root.childNodes.length});
+        }
+        return rows;
+    })()"#).unwrap();
+    println!("reentrant writes {rows}");
+    for row in rows.as_array().unwrap() {
+        assert_eq!(row["during"], 1, "{row}");
+        assert_eq!(row["focus"], 1, "{row}");
+        assert_eq!(row["seen"], "0", "{row}");
+        assert_eq!(row["terminal"], 0, "{row}");
+        assert_eq!(row["children"], 0, "{row}");
+        if row["mode"] == "focus" || row["mode"] == "remount" {
+            assert_eq!(row["after"], "1", "{row}");
+            assert_eq!(row["commits"], json!([1, 2, 3]), "{row}");
+            assert_eq!(row["faults"], 0, "{row}");
+        } else {
+            assert_eq!(row["commits"], json!([1]), "{row}");
+            assert_eq!(row["frames"], 1, "{row}");
+            if row["mode"] == "nested" {
+                assert_eq!(row["faults"], 1, "{row}");
+            }
+        }
+    }
+}
+
 fn counter_bundle() -> wodget::wasm::WasmBundle {
     let policy = WodgetPolicy::from_json(
         r#"{"schema_version":3,"data":{},"capabilities":{},"records":{},"providers":{},
@@ -529,6 +672,9 @@ fn counter_bundle() -> wodget::wasm::WasmBundle {
 fn paired_counters() -> (StaticServer, BrowserSession, [usize; 2]) {
     paired_bundle(counter_bundle())
 }
+
+#[path = "measure.rs"]
+mod measure;
 
 #[path = "workloads.rs"]
 mod workloads;
@@ -877,10 +1023,58 @@ const MEASURE: &str = r#"async k=>{
       terminal:stats.terminalEffectMappings,live:root.childNodes.length,brokerBytes:stats.brokerMemoryBytes};
 }"#;
 
+fn check_staged_catalog(dir: &Path, bundle: &wodget::wasm::WasmBundle, minify: bool) {
+    let mut catalog = wodget::wasm::RuntimeCatalog::builtin();
+    for entry in [
+        catalog.actor.as_mut().unwrap(),
+        catalog.broker.as_mut().unwrap(),
+    ] {
+        let pin = &bundle.manifest.artifacts[&entry.filename];
+        entry.bytes = pin.bytes;
+        entry.sha256 = pin.sha256.clone();
+    }
+    catalog.broker.as_mut().unwrap().host_abi_version = Some(1);
+    let policy = WodgetPolicy::from_json(TWO_ACTOR_SSR_POLICY).unwrap();
+    let compile = |options: &WasmEmitOptions| {
+        compile_wasm(TWO_ACTOR_SSR_SOURCE, &policy, Profile::Legacy, options)
+    };
+    let mut options = WasmEmitOptions {
+        runtime_catalog: Some(catalog.clone()),
+        minify_js: minify,
+        ..Default::default()
+    };
+    for local in [false, true] {
+        options.runtime_dir = local.then(|| dir.to_owned());
+        let emitted = compile(&options).unwrap();
+        assert_eq!(emitted.manifest.host_abi_version, Some(1));
+        let shell = &emitted.manifest.artifacts["dom-shell.mjs"];
+        assert_eq!(shell.bytes, emitted.dom_shell_mjs.len());
+        assert_eq!(
+            shell.sha256,
+            format!(
+                "{:x}",
+                <sha2::Sha256 as sha2::Digest>::digest(emitted.dom_shell_mjs.as_bytes())
+            )
+        );
+    }
+    options.runtime_dir = None;
+    options.per_actor_isolation = false;
+    assert!(compile(&options).is_err());
+    options.per_actor_isolation = true;
+    catalog.broker.as_mut().unwrap().host_abi_version = Some(2);
+    options.runtime_catalog = Some(catalog.clone());
+    assert!(compile(&options).is_err());
+    catalog.broker.as_mut().unwrap().host_abi_version = Some(1);
+    catalog.actor.as_mut().unwrap().host_abi_version = Some(1);
+    options.runtime_catalog = Some(catalog);
+    assert!(compile(&options).is_err());
+}
+
 #[test]
 #[ignore = "real Chromium and release candidate host WASM"]
 fn cdp_staged_bundle() {
     let mut b = counter_bundle();
+    let immediate = b.dom_shell_mjs.clone();
     let original = b.manifest_json.clone();
     let err = b
         .attach_staged_csr(&stage_runtime_dir(), false)
@@ -891,11 +1085,19 @@ fn cdp_staged_bundle() {
     for minify in [false, true] {
         b.attach_staged_csr(&dir, minify).unwrap();
         assert_eq!(b.manifest.host_abi_version, Some(1));
+        check_staged_catalog(&dir, &b, minify);
         let pinned = b.manifest_json.clone();
         assert!(b.attach_runtime_dir(&stage_runtime_dir()).is_err());
         assert_eq!(pinned, b.manifest_json);
         let mut routes = BTreeMap::new();
         add_bundle_routes(&mut routes, &b);
+        routes.insert(
+            "/immediate.mjs".into(),
+            (
+                "application/javascript".into(),
+                immediate.as_bytes().to_vec(),
+            ),
+        );
         routes.insert(
             "/mount.html".into(),
             ("text/html".into(), b"<!doctype html><main></main>".to_vec()),
@@ -906,6 +1108,16 @@ fn cdp_staged_bundle() {
         let result=browser.cdp.eval_promise(r#"(async()=>{
           const root=document.querySelector('main'), commits=[];
           const {mount}=await import('/dom-shell.mjs');
+          const legacy=await import('/immediate.mjs');
+          const config=await (await fetch('/manifest.json')).json();
+          for(const [load,version] of [[legacy.mount,1],[mount,undefined],[mount,2]]){
+            const cfg={...config,host_abi_version:version};
+            if(version===undefined)delete cfg.host_abi_version;
+            let mismatch=false;
+            try{await load(root,{config:cfg,assetBase:location.origin+'/',onFrameCommit:r=>commits.push(r)});}
+            catch(err){mismatch=String(err).includes('HOST_ABI_MISMATCH');}
+            if(!mismatch||commits.length||root.childNodes.length)throw Error('host protocol downgrade');
+          }
           const app=await mount(root,{config:'/manifest.json',onFrameCommit:r=>commits.push(r)});
           const [a,b]=root.querySelectorAll('button');
           if(!a || !b) throw Error(JSON.stringify(app.getStats()));

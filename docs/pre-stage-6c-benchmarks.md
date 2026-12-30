@@ -256,6 +256,66 @@ observable behavior. Capability drivers still own response decisions in
 JS. The parity suite enumerates 23 current HostAdapter variants. Track
 the specification's reference to 28 separately from that enumeration.
 
+### Event, delivery and runtime identity checks after `ac867da`
+
+Rust and the browser share an ordered declaration of all seven native
+DOM event payloads. The Chromium live-event case compares eight literal
+little-endian byte strings, including both optional number cases, with
+the generated browser output and the independent actor decoder. The
+rebuilt WASI actor still matches the 6C.0 digest. The reentrancy case
+observed commits 1, 2, 3 for mount, text change and nested focus. A
+cancelable nested click or unmount inside the text write left only
+commit 1. Remount restored the first sequence. The nested click is a
+fail-closed behavior change requiring review.
+
+The staged parity run exercised document codecs, both editor harnesses,
+standalone editor export, and the services, form controls, clipboard
+and NDJSON case. All five passed. The relay reply fixtures then rejected
+incorrect recipient, generation, turn, entry, cursor and duplicate frames
+and checked explicit empty, error and trap outcomes. The corresponding
+browser case observed [0, 1, 2] forty times, 80 writes and no terminal
+mappings. Both readable and minified bundle cases rejected a missing
+or wrong host version and an immediate shell with a staged manifest.
+Each valid case committed 103 frames including 101 clicks.
+
+### Paired startup and compilation
+
+The first `host::measure` runs used the event writer revision before the
+relay reply key. The staged WASI broker was 455,323 bytes (140,026 gzip),
+SHA-256 `6fa1ee830e6b6a9a0eecd20165ded8c23e27d7bebeafcae3305c45e185f481a8`.
+Each profile used its own local origin. The driver fetched a fixture page
+and stylesheet, imported the shell and timed mount with the actual
+manifest, actor slices and WASI loads. Resource Timing measured uncompressed
+response bodies for the first and next mount. The server sends
+`Cache-Control: no-store`. The second mount reuses the imported module.
+These totals exclude browser transfer headers. The strict fixture uses
+the rendered page as input. Its separate streaming script and parser
+are covered in the streaming suite. Neither case loaded a rich adapter.
+
+| Scenario | First / repeat body bytes | Mount p50 / p95 ms | Peak WASM KiB |
+|---|---:|---:|---:|
+| CSR 1000 immediate | 1,132,259 / 1,001,064 | 16.3 / 38.4 | 640 |
+| CSR 1000 staged | 1,265,371 / 1,144,879 | 17.3 / 37.1 | 640 |
+| Strict SSR 1e00 immediate | 1,285,169 / 1,017,226 | 16.8 / 38.1 | 640 |
+| Strict SSR 1e00 staged | 1,405,449 / 1,161,066 | 17.2 / 39.8 | 640 |
+
+All 100 pairs per scenario mounted, clicked once and unmounted without
+residual children, terminal mappings or unexpected dispatch. Strict
+confirmation occurred once per mount. Mount p95 passed in this run.
+The minified 1000 JS sizes were 131,195 / 120,492 bytes and gzip sizes
+39,014 / 37,892. Combined with both WASM images, the compressed
+subtotal grew from 390,838 to 430,205 (+10.1%). The 1800 shells were
+188,166 / 170,130 minified and 53,143 / 51,535 gzip.
+
+The debug Rust driver times compile plus local attachment including
+file reads. One cold sample precedes 100 alternating warm pairs.
+Caching minified JS alone yielded 13,451 / 15,166 µs CSR median and
+16,237 / 19,785 µs SSR median. Caching each generated digest alongside
+its immutable source brought CSR p50/p95 from 13,481/15,081 to
+13,819/15,972 µs and SSR from 17,272/19,673 to 17,215/20,098 µs.
+Those pairs met both compiler thresholds. The per-file ABI and digest
+checks for runtime inputs still run at attachment.
+
 ## Promotion ledger
 
 | Increment | Status |

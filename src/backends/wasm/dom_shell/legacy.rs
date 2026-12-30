@@ -6,7 +6,9 @@
 //! execution while preserving full explicit `--no-per-actor-isolation`
 //! compatibility until shared-VM retirement.
 
-use super::{DomShellFeatures, caps, core, history, hydrate, services, stream_swap, timers};
+use super::{
+    DomShellFeatures, caps, core, events, history, hydrate, services, stream_swap, timers,
+};
 
 pub(super) const MOUNT_OPEN_ACTORS_LEGACY: &str = r#"  const declaredIsolation = config.actor_isolation;
   if (
@@ -924,6 +926,8 @@ pub(super) fn emit_legacy_for_unminified(features: DomShellFeatures) -> String {
 
     // 1. Top-level helpers
     out.push_str(core::TOP_LEVEL_CORE);
+    out.push_str("const requiredHostAbi=undefined;\n");
+    out.push_str(&events::writers());
     if features.has_hydration {
         out.push_str(stream_swap::SHARED_PREHYDRATE_JOURNAL_JS);
         out.push_str(hydrate::TOP_LEVEL_HYDRATE);
@@ -983,7 +987,8 @@ pub(super) fn emit_legacy_for_unminified(features: DomShellFeatures) -> String {
     }
 
     // 5. Event encoder & frame patcher
-    out.push_str(core::MOUNT_EVENT_AND_APPLY_PREFIX);
+    out.push_str(events::CAPTURE);
+    out.push_str(core::MOUNT_POPOVERS);
     out.push_str(MOUNT_DISPATCH_LEGACY);
     out.push_str(core::MOUNT_APPLY_FRAME_OPEN_HEAD);
     if features.has_hydration {

@@ -36,7 +36,7 @@ pub(super) fn codec() -> String {
         "const HOST_VALUE={HOST_VALUE},HOST_FAILURE={HOST_FAILURE},HOST_LIVE={HOST_LIVE};"
     )
     .unwrap();
-    writeln!(out, "const NEXT_RELAY={NEXT_RELAY};").unwrap();
+    writeln!(out, "const NEXT_RELAY={NEXT_RELAY},PREPARE_STORE={PREPARE_STORE},PREPARE_INVALIDATION={PREPARE_INVALIDATION},RELAY_RESULT={RELAY_RESULT};").unwrap();
     writeln!(
         out,
         "const HOST_SEND={HOST_SEND},HOST_REFUSED={HOST_REFUSED},HOST_COMPLETE={HOST_COMPLETE},HOST_BODY={HOST_BODY},HOST_EVALUATE={HOST_EVALUATE};"
@@ -124,6 +124,12 @@ function channel(ex,metrics){
     next(cursor){
       return call(OBSERVE,9,(v,a,p)=>{a[p]=NEXT_RELAY;v.setBigUint64(p+1,cursor,true);});
     },
+    relayResult(mode,owner,cursor,outcome){
+      return call(OBSERVE,31,(v,a,p)=>{
+        a[p]=RELAY_RESULT;a[p+1]=mode;a.set(owner,p+2);
+        v.setBigUint64(p+22,cursor,true);a[p+30]=outcome;
+      });
+    },
     adopt(ticket,roots){
       return call(ADOPT,36+roots.length,(_,a,p)=>{a.set(ticket,p);a.set(roots,p+36);});
     },
@@ -143,9 +149,10 @@ function channel(ex,metrics){
         a[p]=event;a.set(owner,p+1);v.setUint32(p+21,bytes.length,true);a.set(bytes,p+25);
       });
     },
-    prepare(owner,turn,frame,mode=0){
-      return call(PREPARE,34+frame.length,(v,a,p)=>{
+    prepare(owner,turn,frame,mode=0,cursor=null){
+      return call(PREPARE,34+frame.length+(cursor===null?0:8),(v,a,p)=>{
         a.set(owner,p);v.setBigUint64(p+20,turn,true);v.setUint16(p+28,mode,true);
+        if(cursor!==null){v.setBigUint64(p+30,cursor,true);p+=8;}
         v.setUint32(p+30,frame.length,true);a.set(frame,p+34);
       });
     },
