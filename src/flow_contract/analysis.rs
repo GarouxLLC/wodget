@@ -41,6 +41,44 @@ use crate::providers::host::HostAdapter;
 use crate::{Diagnostic, RelatedDiagnostic, ir};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+thread_local! {
+    static FLOW_SITE_COLLECTIONS: AtomicU64 = const { AtomicU64::new(0) };
+    static FLOW_GRAPH_LOWERINGS: AtomicU64 = const { AtomicU64::new(0) };
+}
+
+/// Deterministic test-scoped preparation counters for flow-contract analysis.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FlowPrepCounts {
+    pub site_collections: u64,
+    pub graph_lowerings: u64,
+}
+
+/// Resets the current thread's flow-analysis preparation counters to zero.
+#[doc(hidden)]
+pub fn reset_flow_prep_counts() {
+    FLOW_SITE_COLLECTIONS.with(|c| c.store(0, Ordering::SeqCst));
+    FLOW_GRAPH_LOWERINGS.with(|c| c.store(0, Ordering::SeqCst));
+}
+
+/// Reads the current thread's flow-analysis preparation counters.
+#[doc(hidden)]
+pub fn flow_prep_counts() -> FlowPrepCounts {
+    FlowPrepCounts {
+        site_collections: FLOW_SITE_COLLECTIONS.with(|c| c.load(Ordering::SeqCst)),
+        graph_lowerings: FLOW_GRAPH_LOWERINGS.with(|c| c.load(Ordering::SeqCst)),
+    }
+}
+
+pub(crate) fn record_site_collection() {
+    FLOW_SITE_COLLECTIONS.with(|c| c.fetch_add(1, Ordering::SeqCst));
+}
+
+pub(crate) fn record_graph_lowering() {
+    FLOW_GRAPH_LOWERINGS.with(|c| c.fetch_add(1, Ordering::SeqCst));
+}
 
 /// Operational bounds. Exceeding one is exhaustion, never a pass.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -482,30 +520,35 @@ struct OutwardSinkInventory {
 }
 
 impl OutwardSinkInventory {
-    fn build(resolver: &Resolver<'_>, budget: &mut ExpansionBudget) -> Result<Self, Diagnostic> {
+    fn build(
+        resolver: &Resolver,
+        lowered: &Lowered,
+        budget: &mut ExpansionBudget,
+    ) -> Result<Self, Diagnostic> {
         budget.charge_work(
             resolver
                 .decl_index
                 .len()
-                .saturating_add(resolver.lowered.places.len())
+                .saturating_add(lowered.places.len())
                 .saturating_add(1),
         )?;
         let mut caps = Vec::new();
         let mut cap_index = BTreeMap::new();
-        for (&name, &decl) in &resolver.decl_index {
-            if !resolver.is_outward_capability(name, decl) {
+        for (name, &decl) in &resolver.decl_index {
+            if !resolver.is_outward_capability(name.as_str(), decl) {
                 continue;
             }
-            let selectable_effect = resolver.host_adapter(name).and_then(|adapter| {
-                match host_adapter_effect(adapter) {
-                    AdapterEffect::Selectable(effect) => Some(effect),
-                    _ => None,
-                }
-            });
+            let selectable_effect =
+                resolver
+                    .host_adapter(name.as_str())
+                    .and_then(|adapter| match host_adapter_effect(adapter) {
+                        AdapterEffect::Selectable(effect) => Some(effect),
+                        _ => None,
+                    });
             let idx = caps.len();
-            cap_index.insert(name.to_owned(), idx);
+            cap_index.insert(name.clone(), idx);
             caps.push(OutwardCapEntry {
-                name: name.to_owned(),
+                name: name.clone(),
                 input_ty: decl.input_ty,
                 selectable_effect,
                 request_nodes: Vec::new(),
@@ -517,7 +560,7 @@ impl OutwardSinkInventory {
         }
         let mut effect_nodes = [None; 5];
         let mut direct_effect_nodes = [None; 5];
-        for (place, &node) in &resolver.lowered.places {
+        for (place, &node) in &lowered.places {
             match place {
                 Place::Request { capability, .. } => {
                     if let Some(&idx) = cap_index.get(capability.as_str()) {
@@ -591,16 +634,19 @@ struct ExpansionPlan {
     probe_roots: Vec<NodeId>,
 }
 
-struct Resolver<'a> {
-    inputs: &'a Inputs<'a>,
-    lowered: &'a Lowered,
-    decl_index: BTreeMap<&'a str, DeclInfo>,
+struct Resolver {
+    sites: Sites,
+    instantiated: BTreeSet<String>,
+    unplaced_generic: bool,
+    host_adapters: BTreeMap<String, HostAdapter>,
+    decl_index: BTreeMap<String, DeclInfo>,
     type_table: flow_lower_checked::resolve::TypeTable,
     seg_name_to_id: BTreeMap<String, usize>,
     id_to_seg_name: Vec<String>,
     place_table: flow_lower_checked::resolve::PlaceTable,
     site_ids: BTreeMap<String, usize>,
     cap_ids: BTreeMap<String, usize>,
+    occurrence_nodes_by_cap: BTreeMap<String, Vec<NodeId>>,
     /// Bounded deterministic per-analysis validation cache keyed by `(root_ty, encoded_path)`.
     validated_paths: BTreeMap<PathValidationKey, Result<(), UnresolvedReason>>,
     /// Bounded deterministic per-analysis cache of resolved actor nodes per `(cap_id, port)`.
@@ -616,17 +662,21 @@ struct Resolver<'a> {
     work: ResolutionWork,
 }
 
-impl<'a> Resolver<'a> {
+impl Resolver {
     const UNKNOWN_SEG_ID: usize = usize::MAX;
 
-    fn new(inputs: &'a Inputs<'a>, lowered: &'a Lowered) -> Self {
+    fn new(inputs: &Inputs<'_>, lowered: &Lowered) -> Self {
+        Self::new_with_owned_sites(inputs, lowered, inputs.sites.clone())
+    }
+
+    fn new_with_owned_sites(inputs: &Inputs<'_>, lowered: &Lowered, owned_sites: Sites) -> Self {
         use flow_lower_checked::resolve::{
             EffectEntry, PlaceTable, PortEntry, RequestEntry, SiteEntry, TypeTable,
         };
         let source = inputs.source;
 
         // Pre-index store field types, unions, and capability/operation declarations once.
-        let mut data_field_types: BTreeMap<(&'a str, &'a str), &'a Type> = BTreeMap::new();
+        let mut data_field_types: BTreeMap<(&str, &str), &Type> = BTreeMap::new();
         for store in &source.data {
             for field in &store.fields {
                 data_field_types
@@ -635,8 +685,7 @@ impl<'a> Resolver<'a> {
             }
         }
 
-        let mut union_index: BTreeMap<&'a str, BTreeMap<&'a str, Option<&'a Type>>> =
-            BTreeMap::new();
+        let mut union_index: BTreeMap<&str, BTreeMap<&str, Option<&Type>>> = BTreeMap::new();
         for union in &source.unions {
             union_index.entry(union.name.as_str()).or_insert_with(|| {
                 let mut variants = BTreeMap::new();
@@ -657,10 +706,10 @@ impl<'a> Resolver<'a> {
 
         // Intern the real admitted schema graph once into a single shared immutable TypeTable.
         let mut interner = SchemaInterner::new(inputs, &union_index);
-        let mut decl_index: BTreeMap<&'a str, DeclInfo> = BTreeMap::new();
+        let mut decl_index: BTreeMap<String, DeclInfo> = BTreeMap::new();
         for operation in &source.operations {
             decl_index
-                .entry(operation.name.as_str())
+                .entry(operation.name.clone())
                 .or_insert_with(|| DeclInfo {
                     kind: operation_kind(operation.kind),
                     input_ty: interner.intern_type(&operation.input),
@@ -668,7 +717,7 @@ impl<'a> Resolver<'a> {
                 });
         }
         for write in &source.capabilities {
-            decl_index.entry(write.name.as_str()).or_insert_with(|| {
+            decl_index.entry(write.name.clone()).or_insert_with(|| {
                 let input_ty = data_field_types
                     .get(&(write.store.as_str(), write.field.as_str()))
                     .map_or(SchemaInterner::PRIM_TY_ID, |field_ty| {
@@ -681,6 +730,14 @@ impl<'a> Resolver<'a> {
                 }
             });
         }
+        let host_adapters: BTreeMap<String, HostAdapter> = inputs
+            .bindings
+            .iter()
+            .filter_map(|(cap, binding)| {
+                let adapter = HostAdapter::parse(binding.adapter.as_deref()?)?;
+                Some((cap.clone(), adapter))
+            })
+            .collect();
         let max_depth = crate::limits::flow_contract_path();
         let type_table = TypeTable {
             types: interner.types,
@@ -696,6 +753,7 @@ impl<'a> Resolver<'a> {
         let mut ports = Vec::new();
         let mut requests = Vec::new();
         let mut effects = Vec::new();
+        let mut occurrence_nodes_by_cap: BTreeMap<String, Vec<NodeId>> = BTreeMap::new();
 
         for (place, &node) in &lowered.places {
             match place {
@@ -739,6 +797,12 @@ impl<'a> Resolver<'a> {
                         });
                     }
                 }
+                Place::RequestOccurrence { capability, .. } => {
+                    occurrence_nodes_by_cap
+                        .entry(capability.clone())
+                        .or_default()
+                        .push(node);
+                }
                 Place::Effect(effect) => {
                     effects.push(EffectEntry {
                         effect_id: Self::checked_effect_id(*effect),
@@ -750,8 +814,10 @@ impl<'a> Resolver<'a> {
         }
 
         Self {
-            inputs,
-            lowered,
+            sites: owned_sites,
+            instantiated: lowered.instantiated.clone(),
+            unplaced_generic: lowered.unplaced_generic,
+            host_adapters,
             decl_index,
             type_table,
             seg_name_to_id,
@@ -764,6 +830,7 @@ impl<'a> Resolver<'a> {
             },
             site_ids,
             cap_ids,
+            occurrence_nodes_by_cap,
             validated_paths: BTreeMap::new(),
             resolved_source_nodes: BTreeMap::new(),
             resolved_sink_nodes: BTreeMap::new(),
@@ -962,8 +1029,8 @@ impl<'a> Resolver<'a> {
         let Some(component) = owner.strip_prefix("component:") else {
             return true;
         };
-        self.lowered.instantiated.contains(component)
-            || (self.inputs.sites.generic(owner) && self.lowered.unplaced_generic)
+        self.instantiated.contains(component)
+            || (self.sites.generic(owner) && self.unplaced_generic)
     }
 
     fn checked_port_role(kind: OperationKind, port: LifecyclePort) -> PortRole {
@@ -1018,7 +1085,7 @@ impl<'a> Resolver<'a> {
     }
 
     fn host_adapter(&self, capability: &str) -> Option<HostAdapter> {
-        HostAdapter::parse(self.inputs.bindings.get(capability)?.adapter.as_deref()?)
+        self.host_adapters.get(capability).copied()
     }
 
     /// Whether `capability` is an outward sink in the program's closed
@@ -1067,7 +1134,7 @@ impl<'a> Resolver<'a> {
                 .collect()
         }
         fn rec(
-            resolver: &Resolver<'_>,
+            resolver: &Resolver,
             cap_idx: usize,
             ty_id: usize,
             trie: &FieldTrie,
@@ -1204,14 +1271,10 @@ impl<'a> Resolver<'a> {
     }
 
     fn occurrence_nodes(&self, capability: &str) -> Vec<NodeId> {
-        self.lowered
-            .places
-            .iter()
-            .filter_map(|(place, &node)| match place {
-                Place::RequestOccurrence { capability: c, .. } if c == capability => Some(node),
-                _ => None,
-            })
-            .collect()
+        self.occurrence_nodes_by_cap
+            .get(capability)
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// Normalizes a resolved allow list into a canonical semantic selection
@@ -1290,6 +1353,7 @@ impl<'a> Resolver<'a> {
     /// budgets before allocations.
     fn build_expansion_plan(
         &self,
+        lowered: &Lowered,
         inventory: &OutwardSinkInventory,
         selection: &CanonicalSelection,
         budget: &mut ExpansionBudget,
@@ -1355,8 +1419,7 @@ impl<'a> Resolver<'a> {
                                         ));
                                     }
                                     for actor in &cap.payload_actors {
-                                        let covered = self
-                                            .lowered
+                                        let covered = lowered
                                             .list_projections
                                             .get(&(actor.clone(), cap.name.clone()))
                                             .is_some_and(|paths| {
@@ -1417,7 +1480,6 @@ impl<'a> Resolver<'a> {
         match endpoint {
             Endpoint::UserInput { input } => {
                 let declared = self
-                    .inputs
                     .sites
                     .declared()
                     .get(input)
@@ -2342,6 +2404,7 @@ pub fn analyse(inputs: &Inputs<'_>, limits: Limits) -> Result<Report, Diagnostic
     if !contract.requests_analysis() {
         return Ok(Report::not_requested());
     }
+    record_graph_lowering();
     let lowered = lower::lower(inputs, limits.graph_edges);
     #[cfg(feature = "release-evidence")]
     if let Some(capture) = inputs.capture {
@@ -2633,8 +2696,11 @@ pub fn analyse(inputs: &Inputs<'_>, limits: Limits) -> Result<Report, Diagnostic
                     let inventory = match outward_inventory.as_ref() {
                         Some(inv) => inv,
                         None => {
-                            let inv =
-                                OutwardSinkInventory::build(&resolver, &mut expansion_budget)?;
+                            let inv = OutwardSinkInventory::build(
+                                &resolver,
+                                &lowered,
+                                &mut expansion_budget,
+                            )?;
                             outward_inventory.insert(inv)
                         }
                     };
@@ -2648,6 +2714,7 @@ pub fn analyse(inputs: &Inputs<'_>, limits: Limits) -> Result<Report, Diagnostic
                         existing
                     } else {
                         let plan = resolver.build_expansion_plan(
+                            &lowered,
                             inventory,
                             &selection,
                             &mut expansion_budget,
@@ -2895,6 +2962,1349 @@ pub fn analyse(inputs: &Inputs<'_>, limits: Limits) -> Result<Report, Diagnostic
             .collect(),
         work,
     })
+}
+
+/// One replayed flow-graph edge in a witness chain, exposed for IDE/MCP
+/// violation explanation without changing flow-contract verdicts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WitnessHop {
+    pub edge_index: usize,
+    pub from_place: Place,
+    pub to_place: Place,
+    pub steps: Vec<kernel::Step>,
+    pub span: Option<Span>,
+}
+
+/// Classification of the reached sink in a flow-contract violation witness.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WitnessSinkClass {
+    Payload,
+    CapabilityOccurrence,
+    ListStructure,
+    DirectEffect,
+}
+
+/// Exact structured witness explanation for a single flow-contract rule.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WitnessExplanation {
+    pub rule_id: String,
+    pub from: String,
+    pub to: Option<String>,
+    pub rule_kind: &'static str,
+    pub status: RuleStatus,
+    pub dependency: Option<DependencyKind>,
+    pub sink_class: Option<WitnessSinkClass>,
+    pub sink_description: Option<String>,
+    pub sink_capability: Option<String>,
+    pub sink_field_path: Vec<Segment>,
+    pub sink_host_effect: Option<HostEffect>,
+    /// True iff the witness identifies one exact narrow endpoint that can be
+    /// permitted in `allow_only` without over-broadening (never true for
+    /// list-structure leaks, direct-effect shadowing, or ambiguous/opaque
+    /// multi-field structured payloads).
+    pub sink_exact_narrow: bool,
+    pub hops: Vec<WitnessHop>,
+    pub message: String,
+}
+
+const PREPARED_SOLVED_CACHE_LIMIT: usize = 64;
+
+enum NarrowPayload {
+    Exact(Vec<Segment>, Arrival),
+    ListStructure(Vec<Segment>, Arrival),
+    Ambiguous,
+}
+
+fn segments_to_segs(path: &[Segment]) -> Vec<Seg> {
+    path.iter()
+        .map(|seg| match seg {
+            Segment::Field(name) => Seg::Field(name.clone()),
+            Segment::Each => Seg::Each,
+            Segment::Variant(name) => Seg::Variant(name.clone()),
+        })
+        .collect()
+}
+
+fn has_whole_fact_at_prefix(solved: &Solved, nodes: &[NodeId], prefix: &[Seg]) -> bool {
+    for &node in nodes {
+        let Some(facts) = solved.solution.facts.get(node) else {
+            continue;
+        };
+        for fact in facts.keys() {
+            if fact.seed < solved.seeds.len()
+                && fact.path.len() <= prefix.len()
+                && prefix.starts_with(&fact.path)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn solve_with_prepared_graph(
+    lowered: &Lowered,
+    index: &kernel::Index,
+    prepared: &super::verified_bridge::PreparedGraph,
+    limits: Limits,
+    seeds: &[Seed],
+    roots: &[NodeId],
+) -> Result<Solved, Diagnostic> {
+    let graph = &lowered.graph;
+    let slice = kernel::backward(graph, index, roots)
+        .ok_or_else(|| incomplete("a sink is not a node of the flow graph"))?;
+    if !prepared.closed(roots, &slice) {
+        return Err(incomplete("a sink slice did not check"));
+    }
+    let (solution, _) = kernel::solve_within(graph, index, seeds, &slice, limits.solve_steps)
+        .map_err(|_| incomplete("propagation exceeds its budget"))?;
+    let verified = prepared
+        .certify(roots, seeds, &slice, &solution)
+        .ok_or_else(|| incomplete("the propagation result did not check"))?;
+    Ok(Solved {
+        #[cfg(feature = "release-evidence")]
+        evidence_run: None,
+        seeds: seeds.to_vec(),
+        slice,
+        solution,
+        verified,
+    })
+}
+
+pub(crate) fn has_matching_rule(
+    contract: &Contract,
+    rule_id: &str,
+    from_filter: Option<&str>,
+) -> bool {
+    contract
+        .edges()
+        .iter()
+        .any(|edge| edge.id == rule_id && from_filter.is_none_or(|from| edge.from == from))
+        || contract.effective_restrictions().iter().any(|restriction| {
+            restriction.id == rule_id && from_filter.is_none_or(|from| restriction.from == from)
+        })
+}
+
+/// Reusable per-snapshot flow-contract witness preparation holding one lowered
+/// flow graph, one `Resolver`, one lazily built `OutwardSinkInventory`, shared
+/// canonical `ExpansionPlan`s, and bounded per-source propagation reuse.
+///
+/// Strictly scoped to a single `(source, policy, contract, profile, limits)`
+/// pass and never cached across edits or transient overlays.
+pub(crate) struct PreparedFlowAnalysis<'a> {
+    contract: &'a Contract,
+    limits: Limits,
+    lowered: Lowered,
+    place_by_node: Vec<Option<Place>>,
+    index: kernel::Index,
+    prepared_graph: super::verified_bridge::PreparedGraph,
+    resolver: Resolver,
+    outward_inventory: Option<OutwardSinkInventory>,
+    plan_cache: BTreeMap<CanonicalSelection, usize>,
+    plans: Vec<ExpansionPlan>,
+    solved_cache: BTreeMap<(Vec<Seed>, Vec<NodeId>), Solved>,
+    unknown_cache: BTreeMap<Vec<NodeId>, Solved>,
+}
+
+impl<'a> PreparedFlowAnalysis<'a> {
+    /// Prepares one reusable flow analysis scoped to `contract`.
+    ///
+    /// `inputs` (including its local `sites` and `reader` borrows) is read only
+    /// during preparation; the returned [`PreparedFlowAnalysis`] retains only
+    /// `contract` and its own lowered graph, resolver, and bounded caches.
+    pub(crate) fn prepare(
+        contract: &'a Contract,
+        inputs: &Inputs<'_>,
+        limits: Limits,
+    ) -> Result<Self, Diagnostic> {
+        Self::prepare_with_owned_sites(contract, inputs, inputs.sites.clone(), limits)
+    }
+
+    /// Prepares one reusable flow analysis moving an already-collected [`Sites`]
+    /// value without cloning it.
+    fn prepare_with_owned_sites(
+        contract: &'a Contract,
+        inputs: &Inputs<'_>,
+        owned_sites: Sites,
+        limits: Limits,
+    ) -> Result<Self, Diagnostic> {
+        record_graph_lowering();
+        let lowered = lower::lower(inputs, limits.graph_edges);
+        if lowered.overflow {
+            return Err(incomplete("the flow graph exceeds its budget"));
+        }
+        if lowered.list_projection_overflow {
+            return Err(incomplete(
+                "required list-structure projections exceed analysis bounds",
+            ));
+        }
+        if !lowered.ungranted.is_empty() {
+            return Err(incomplete(
+                "the flow graph delivers to a capability the actor is not granted",
+            ));
+        }
+        let mut place_by_node: Vec<Option<Place>> = vec![None; lowered.graph.nodes];
+        for (place, &node) in &lowered.places {
+            if let Some(slot) = place_by_node.get_mut(node) {
+                *slot = Some(place.clone());
+            }
+        }
+        let index = kernel::Index::new(&lowered.graph)
+            .ok_or_else(|| incomplete("the flow graph names a node it does not have"))?;
+        let prepared_graph = super::verified_bridge::PreparedGraph::new(&lowered.graph);
+        let resolver = Resolver::new_with_owned_sites(inputs, &lowered, owned_sites);
+        Ok(Self {
+            contract,
+            limits,
+            lowered,
+            place_by_node,
+            index,
+            prepared_graph,
+            resolver,
+            outward_inventory: None,
+            plan_cache: BTreeMap::new(),
+            plans: Vec::new(),
+            solved_cache: BTreeMap::new(),
+            unknown_cache: BTreeMap::new(),
+        })
+    }
+
+    fn build_hops(&self, step_indices: &[usize]) -> Vec<WitnessHop> {
+        step_indices
+            .iter()
+            .filter_map(|&edge_index| {
+                let edge = self.lowered.graph.edges.get(edge_index)?;
+                let from_place = self
+                    .place_by_node
+                    .get(edge.from)
+                    .and_then(|p| p.clone())
+                    .unwrap_or(Place::Temp(edge.from));
+                let to_place = self
+                    .place_by_node
+                    .get(edge.to)
+                    .and_then(|p| p.clone())
+                    .unwrap_or(Place::Temp(edge.to));
+                Some(WitnessHop {
+                    edge_index,
+                    from_place,
+                    to_place,
+                    steps: edge.steps.clone(),
+                    span: span_of(&self.lowered, edge_index),
+                })
+            })
+            .collect()
+    }
+
+    fn ensure_outward_inventory(&mut self) -> Result<(), Diagnostic> {
+        if self.outward_inventory.is_none() {
+            let mut inv_budget = ExpansionBudget::from_limits(self.limits);
+            let inv = OutwardSinkInventory::build(&self.resolver, &self.lowered, &mut inv_budget)?;
+            self.outward_inventory = Some(inv);
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn narrow_payload_path(
+        lowered: &Lowered,
+        resolver: &Resolver,
+        solved: &mut Solved,
+        payload_nodes: &[NodeId],
+        ty_id: usize,
+        segs_prefix: &[Seg],
+        segments_prefix: &mut Vec<Segment>,
+        current_arrival: Arrival,
+        depth: usize,
+        steps_left: &mut usize,
+    ) -> Result<NarrowPayload, Diagnostic> {
+        use flow_lower_checked::resolve::CoreType;
+        if depth > resolver.type_table.max_depth || *steps_left == 0 {
+            return Ok(NarrowPayload::Ambiguous);
+        }
+        *steps_left -= 1;
+        let Some(ty) = resolver.type_table.types.get(ty_id) else {
+            return Ok(NarrowPayload::Ambiguous);
+        };
+        match ty {
+            CoreType::Prim => Ok(NarrowPayload::Exact(
+                segments_prefix.clone(),
+                current_arrival,
+            )),
+            CoreType::Record(fields) => {
+                if fields.is_empty() {
+                    return Ok(NarrowPayload::Exact(
+                        segments_prefix.clone(),
+                        current_arrival,
+                    ));
+                }
+                if has_whole_fact_at_prefix(solved, payload_nodes, segs_prefix) {
+                    return Ok(NarrowPayload::Ambiguous);
+                }
+                let mut matched: Option<(String, usize, Vec<Seg>, Arrival)> = None;
+                for &(fid, field_ty) in fields {
+                    let Some(name) = resolver.id_to_seg_name.get(fid) else {
+                        return Ok(NarrowPayload::Ambiguous);
+                    };
+                    let mut child_segs = Vec::with_capacity(segs_prefix.len() + 1);
+                    child_segs.extend_from_slice(segs_prefix);
+                    child_segs.push(Seg::Field(name.clone()));
+                    let child_probes: Vec<(NodeId, Vec<Seg>)> = payload_nodes
+                        .iter()
+                        .map(|&n| (n, child_segs.clone()))
+                        .collect();
+                    let found = arrival(
+                        lowered,
+                        solved,
+                        &child_probes,
+                        #[cfg(feature = "release-evidence")]
+                        None,
+                    )?;
+                    if let Some(arr) = found {
+                        if matched.is_some() {
+                            return Ok(NarrowPayload::Ambiguous);
+                        }
+                        matched = Some((name.clone(), field_ty, child_segs, arr));
+                    }
+                }
+                let Some((name, field_ty, child_segs, arr)) = matched else {
+                    return Ok(NarrowPayload::Ambiguous);
+                };
+                segments_prefix.push(Segment::Field(name));
+                let res = Self::narrow_payload_path(
+                    lowered,
+                    resolver,
+                    solved,
+                    payload_nodes,
+                    field_ty,
+                    &child_segs,
+                    segments_prefix,
+                    arr,
+                    depth + 1,
+                    steps_left,
+                );
+                segments_prefix.pop();
+                res
+            }
+            CoreType::Option(inner_ty) => {
+                if has_whole_fact_at_prefix(solved, payload_nodes, segs_prefix) {
+                    return Ok(NarrowPayload::Ambiguous);
+                }
+                let mut none_segs = Vec::with_capacity(segs_prefix.len() + 1);
+                none_segs.extend_from_slice(segs_prefix);
+                none_segs.push(Seg::Variant("none".to_owned()));
+                let none_probes: Vec<(NodeId, Vec<Seg>)> = payload_nodes
+                    .iter()
+                    .map(|&n| (n, none_segs.clone()))
+                    .collect();
+                if arrival(
+                    lowered,
+                    solved,
+                    &none_probes,
+                    #[cfg(feature = "release-evidence")]
+                    None,
+                )?
+                .is_some()
+                {
+                    return Ok(NarrowPayload::Ambiguous);
+                }
+                let mut some_segs = Vec::with_capacity(segs_prefix.len() + 1);
+                some_segs.extend_from_slice(segs_prefix);
+                some_segs.push(Seg::Variant("some".to_owned()));
+                let some_probes: Vec<(NodeId, Vec<Seg>)> = payload_nodes
+                    .iter()
+                    .map(|&n| (n, some_segs.clone()))
+                    .collect();
+                let Some(arr) = arrival(
+                    lowered,
+                    solved,
+                    &some_probes,
+                    #[cfg(feature = "release-evidence")]
+                    None,
+                )?
+                else {
+                    return Ok(NarrowPayload::Ambiguous);
+                };
+                segments_prefix.push(Segment::Variant("some".to_owned()));
+                let res = Self::narrow_payload_path(
+                    lowered,
+                    resolver,
+                    solved,
+                    payload_nodes,
+                    *inner_ty,
+                    &some_segs,
+                    segments_prefix,
+                    arr,
+                    depth + 1,
+                    steps_left,
+                );
+                segments_prefix.pop();
+                res
+            }
+            CoreType::Union(variants) => {
+                if variants.is_empty()
+                    || has_whole_fact_at_prefix(solved, payload_nodes, segs_prefix)
+                {
+                    return Ok(NarrowPayload::Ambiguous);
+                }
+                let mut tag_segs = Vec::with_capacity(segs_prefix.len() + 1);
+                tag_segs.extend_from_slice(segs_prefix);
+                tag_segs.push(Seg::Variant("$union_tag".to_owned()));
+                let tag_probes: Vec<(NodeId, Vec<Seg>)> = payload_nodes
+                    .iter()
+                    .map(|&n| (n, tag_segs.clone()))
+                    .collect();
+                if arrival(
+                    lowered,
+                    solved,
+                    &tag_probes,
+                    #[cfg(feature = "release-evidence")]
+                    None,
+                )?
+                .is_some()
+                {
+                    return Ok(NarrowPayload::Ambiguous);
+                }
+                let mut matched: Option<(String, usize, Vec<Seg>, Arrival)> = None;
+                for &(vid, payload_ty) in variants {
+                    let Some(name) = resolver.id_to_seg_name.get(vid) else {
+                        return Ok(NarrowPayload::Ambiguous);
+                    };
+                    let mut child_segs = Vec::with_capacity(segs_prefix.len() + 1);
+                    child_segs.extend_from_slice(segs_prefix);
+                    child_segs.push(Seg::Variant(name.clone()));
+                    let child_probes: Vec<(NodeId, Vec<Seg>)> = payload_nodes
+                        .iter()
+                        .map(|&n| (n, child_segs.clone()))
+                        .collect();
+                    let found = arrival(
+                        lowered,
+                        solved,
+                        &child_probes,
+                        #[cfg(feature = "release-evidence")]
+                        None,
+                    )?;
+                    if let Some(arr) = found {
+                        if matched.is_some() {
+                            return Ok(NarrowPayload::Ambiguous);
+                        }
+                        matched = Some((name.clone(), payload_ty, child_segs, arr));
+                    }
+                }
+                let Some((name, payload_ty, child_segs, arr)) = matched else {
+                    return Ok(NarrowPayload::Ambiguous);
+                };
+                segments_prefix.push(Segment::Variant(name));
+                let res = Self::narrow_payload_path(
+                    lowered,
+                    resolver,
+                    solved,
+                    payload_nodes,
+                    payload_ty,
+                    &child_segs,
+                    segments_prefix,
+                    arr,
+                    depth + 1,
+                    steps_left,
+                );
+                segments_prefix.pop();
+                res
+            }
+            CoreType::List(elem_ty) => {
+                if has_whole_fact_at_prefix(solved, payload_nodes, segs_prefix) {
+                    return Ok(NarrowPayload::ListStructure(
+                        segments_prefix.clone(),
+                        current_arrival,
+                    ));
+                }
+                let mut each_segs = Vec::with_capacity(segs_prefix.len() + 1);
+                each_segs.extend_from_slice(segs_prefix);
+                each_segs.push(Seg::Each);
+                let each_probes: Vec<(NodeId, Vec<Seg>)> = payload_nodes
+                    .iter()
+                    .map(|&n| (n, each_segs.clone()))
+                    .collect();
+                let Some(arr) = arrival(
+                    lowered,
+                    solved,
+                    &each_probes,
+                    #[cfg(feature = "release-evidence")]
+                    None,
+                )?
+                else {
+                    return Ok(NarrowPayload::Ambiguous);
+                };
+                segments_prefix.push(Segment::Each);
+                let res = Self::narrow_payload_path(
+                    lowered,
+                    resolver,
+                    solved,
+                    payload_nodes,
+                    *elem_ty,
+                    &each_segs,
+                    segments_prefix,
+                    arr,
+                    depth + 1,
+                    steps_left,
+                );
+                segments_prefix.pop();
+                res
+            }
+        }
+    }
+
+    /// Extracts the exact dependency witness chain for a specific rule (and
+    /// optional `from` source node ID for grouped `allow_only` restrictions),
+    /// reusing this prepared graph, resolver, outward-sink inventory, and
+    /// bounded per-source propagation cache.
+    pub(crate) fn explain_rule(
+        &mut self,
+        rule_id: &str,
+        from_filter: Option<&str>,
+    ) -> Result<Option<WitnessExplanation>, Diagnostic> {
+        let contract = self.contract;
+        if !contract.requests_analysis() {
+            return Ok(None);
+        }
+        let effective_restrictions = contract.effective_restrictions();
+        enum SelectedRule<'c> {
+            Forbid(&'c Edge),
+            AllowOnly(super::contract::EffectiveRestriction<'c>),
+        }
+        let selected = contract
+            .edges()
+            .iter()
+            .find(|edge| edge.id == rule_id && from_filter.is_none_or(|from| edge.from == from))
+            .map(SelectedRule::Forbid)
+            .or_else(|| {
+                effective_restrictions
+                    .iter()
+                    .copied()
+                    .find(|restriction| {
+                        restriction.id == rule_id
+                            && from_filter.is_none_or(|from| restriction.from == from)
+                    })
+                    .map(SelectedRule::AllowOnly)
+            });
+        let Some(selected) = selected else {
+            return Ok(None);
+        };
+
+        enum RuleProbes {
+            Forbid(Vec<(NodeId, Vec<Seg>)>),
+            AllowPlan(usize),
+        }
+
+        let (from_id, to_id, rule_kind, seeds, unseen, rule_probes) = match selected {
+            SelectedRule::Forbid(edge) => {
+                let Some(from_node) = contract.node(&edge.from) else {
+                    return Err(incomplete("a rule names a node the contract does not hold"));
+                };
+                let Some(to_node) = contract.node(&edge.to) else {
+                    return Err(incomplete("a rule names a node the contract does not hold"));
+                };
+                let from_target = self.resolver.resolve(&from_node.endpoint);
+                let to_target = self.resolver.resolve(&to_node.endpoint);
+                match (from_target, to_target) {
+                    (Ok(Target::Source { seeds, unseen }), Ok(Target::Sink { probes })) => (
+                        edge.from.clone(),
+                        Some(edge.to.clone()),
+                        "forbid",
+                        seeds,
+                        unseen,
+                        RuleProbes::Forbid(probes),
+                    ),
+                    (Err(reason), _) => {
+                        return Ok(Some(WitnessExplanation {
+                            rule_id: edge.id.clone(),
+                            from: edge.from.clone(),
+                            to: Some(edge.to.clone()),
+                            rule_kind: "forbid",
+                            status: RuleStatus::Unresolved,
+                            dependency: None,
+                            sink_class: None,
+                            sink_description: None,
+                            sink_capability: None,
+                            sink_field_path: Vec::new(),
+                            sink_host_effect: None,
+                            sink_exact_narrow: false,
+                            hops: Vec::new(),
+                            message: format!(
+                                "source node {} is unresolved: {}",
+                                edge.from,
+                                reason.name()
+                            ),
+                        }));
+                    }
+                    (_, Err(reason)) => {
+                        return Ok(Some(WitnessExplanation {
+                            rule_id: edge.id.clone(),
+                            from: edge.from.clone(),
+                            to: Some(edge.to.clone()),
+                            rule_kind: "forbid",
+                            status: RuleStatus::Unresolved,
+                            dependency: None,
+                            sink_class: None,
+                            sink_description: None,
+                            sink_capability: None,
+                            sink_field_path: Vec::new(),
+                            sink_host_effect: None,
+                            sink_exact_narrow: false,
+                            hops: Vec::new(),
+                            message: format!(
+                                "sink node {} is unresolved: {}",
+                                edge.to,
+                                reason.name()
+                            ),
+                        }));
+                    }
+                    _ => {
+                        return Err(incomplete(
+                            "a rule's endpoints resolved against its direction",
+                        ));
+                    }
+                }
+            }
+            SelectedRule::AllowOnly(restriction) => {
+                let Some(from_node) = contract.node(restriction.from) else {
+                    return Err(incomplete("a rule names a node the contract does not hold"));
+                };
+                let (seeds, unseen) = match self.resolver.resolve(&from_node.endpoint) {
+                    Ok(Target::Source { seeds, unseen }) => (seeds, unseen),
+                    Err(reason) => {
+                        return Ok(Some(WitnessExplanation {
+                            rule_id: restriction.id.to_owned(),
+                            from: restriction.from.to_owned(),
+                            to: None,
+                            rule_kind: "allow_only",
+                            status: RuleStatus::Unresolved,
+                            dependency: None,
+                            sink_class: None,
+                            sink_description: None,
+                            sink_capability: None,
+                            sink_field_path: Vec::new(),
+                            sink_host_effect: None,
+                            sink_exact_narrow: false,
+                            hops: Vec::new(),
+                            message: format!(
+                                "source node {} is unresolved: {}",
+                                restriction.from,
+                                reason.name()
+                            ),
+                        }));
+                    }
+                    Ok(Target::Sink { .. }) => {
+                        return Err(incomplete(
+                            "a rule's endpoints resolved against its direction",
+                        ));
+                    }
+                };
+                for sink_id in restriction.allow {
+                    let Some(sink_node) = contract.node(sink_id) else {
+                        return Err(incomplete(
+                            "an allow_only restriction names an unknown node",
+                        ));
+                    };
+                    match self.resolver.resolve(&sink_node.endpoint) {
+                        Ok(Target::Sink { .. }) => {}
+                        Err(reason) => {
+                            return Ok(Some(WitnessExplanation {
+                                rule_id: restriction.id.to_owned(),
+                                from: restriction.from.to_owned(),
+                                to: None,
+                                rule_kind: "allow_only",
+                                status: RuleStatus::Unresolved,
+                                dependency: None,
+                                sink_class: None,
+                                sink_description: None,
+                                sink_capability: None,
+                                sink_field_path: Vec::new(),
+                                sink_host_effect: None,
+                                sink_exact_narrow: false,
+                                hops: Vec::new(),
+                                message: format!(
+                                    "allowed sink node {} is unresolved: {}",
+                                    sink_id,
+                                    reason.name()
+                                ),
+                            }));
+                        }
+                        Ok(Target::Source { .. }) => {
+                            return Err(incomplete(
+                                "a rule's endpoints resolved against its direction",
+                            ));
+                        }
+                    }
+                }
+                self.ensure_outward_inventory()?;
+                // Fresh per-rule expansion budget (charging the exact inventory cost
+                // up front) preserves strict per-rule independence and parity with
+                // standalone `explain_rule`.
+                let mut rule_budget = ExpansionBudget::from_limits(self.limits);
+                rule_budget.charge_work(
+                    self.resolver
+                        .decl_index
+                        .len()
+                        .saturating_add(self.lowered.places.len())
+                        .saturating_add(1),
+                )?;
+                let inv = self
+                    .outward_inventory
+                    .as_ref()
+                    .ok_or_else(|| incomplete("missing outward sink inventory"))?;
+                let selection = self.resolver.canonicalize_allow_selection(
+                    contract,
+                    inv,
+                    restriction.allow,
+                    &mut rule_budget,
+                )?;
+                let plan_id = if let Some(&existing) = self.plan_cache.get(&selection) {
+                    existing
+                } else {
+                    let plan = self.resolver.build_expansion_plan(
+                        &self.lowered,
+                        inv,
+                        &selection,
+                        &mut rule_budget,
+                    )?;
+                    let id = self.plans.len();
+                    self.plans.push(plan);
+                    self.plan_cache.insert(selection, id);
+                    id
+                };
+                (
+                    restriction.from.to_owned(),
+                    None,
+                    "allow_only",
+                    seeds,
+                    unseen,
+                    RuleProbes::AllowPlan(plan_id),
+                )
+            }
+        };
+
+        let sink_roots: Vec<NodeId> = match &rule_probes {
+            RuleProbes::Forbid(probes) => {
+                let mut v: Vec<NodeId> = probes.iter().map(|(n, _)| *n).collect();
+                v.sort_unstable();
+                v.dedup();
+                v
+            }
+            RuleProbes::AllowPlan(plan_id) => self.plans[*plan_id].probe_roots.clone(),
+        };
+        let lost = self.lowered.places.get(&Place::Lost).copied();
+        let mut source_roots = sink_roots.clone();
+        if let Some(lost_node) = lost
+            && let Err(pos) = source_roots.binary_search(&lost_node)
+        {
+            source_roots.insert(pos, lost_node);
+        }
+
+        // Reuse cached `(seeds, source_roots)` propagation when exact key matches.
+        let source_key = (seeds.clone(), source_roots.clone());
+        let mut local_source: Option<Solved> = None;
+        if !self.solved_cache.contains_key(&source_key) {
+            let solved = solve_with_prepared_graph(
+                &self.lowered,
+                &self.index,
+                &self.prepared_graph,
+                self.limits,
+                &seeds,
+                &source_roots,
+            )?;
+            if self.solved_cache.len() < PREPARED_SOLVED_CACHE_LIMIT {
+                self.solved_cache.insert(source_key.clone(), solved);
+            } else {
+                local_source = Some(solved);
+            }
+        }
+
+        // Reuse cached `Place::Unknown` propagation when exact `sink_roots` matches.
+        let unknown_node = self
+            .lowered
+            .places
+            .get(&Place::Unknown)
+            .copied()
+            .filter(|_| !sink_roots.is_empty());
+        let mut local_unknown: Option<Solved> = None;
+        if let Some(u_node) = unknown_node
+            && !self.unknown_cache.contains_key(&sink_roots)
+        {
+            let solved = solve_with_prepared_graph(
+                &self.lowered,
+                &self.index,
+                &self.prepared_graph,
+                self.limits,
+                &[Seed {
+                    node: u_node,
+                    path: Vec::new(),
+                }],
+                &sink_roots,
+            )?;
+            if self.unknown_cache.len() < PREPARED_SOLVED_CACHE_LIMIT {
+                self.unknown_cache.insert(sink_roots.clone(), solved);
+            } else {
+                local_unknown = Some(solved);
+            }
+        }
+
+        let probes_slice: &[(NodeId, Vec<Seg>)] = match &rule_probes {
+            RuleProbes::Forbid(probes) => probes.as_slice(),
+            RuleProbes::AllowPlan(plan_id) => self.plans[*plan_id].probes.as_slice(),
+        };
+
+        let source_solved: &mut Solved = if let Some(s) = local_source.as_mut() {
+            s
+        } else {
+            self.solved_cache
+                .get_mut(&source_key)
+                .ok_or_else(|| incomplete("missing cached source propagation"))?
+        };
+        let mut unknown_solved: Option<&mut Solved> = if unknown_node.is_some() {
+            if let Some(u) = local_unknown.as_mut() {
+                Some(u)
+            } else {
+                self.unknown_cache.get_mut(&sink_roots)
+            }
+        } else {
+            None
+        };
+
+        let sink_arr = arrival(
+            &self.lowered,
+            source_solved,
+            probes_slice,
+            #[cfg(feature = "release-evidence")]
+            None,
+        )?;
+        let (verdict, claims) = if let Some(found) = sink_arr {
+            (
+                Verdict::Violated {
+                    control: found.fact.control,
+                    steps: found.edges.clone(),
+                    probe: found.probe,
+                },
+                [Some(found), None, None],
+            )
+        } else if let Some(span) = unseen {
+            (Verdict::Unseen(span), [None, None, None])
+        } else if let Some(found) = match lost {
+            Some(node) => arrival(
+                &self.lowered,
+                source_solved,
+                &[(node, Vec::new())],
+                #[cfg(feature = "release-evidence")]
+                None,
+            )?,
+            None => None,
+        } {
+            (
+                Verdict::Lost(found.edges.clone()),
+                [None, Some(found), None],
+            )
+        } else if let Some(found) = match unknown_solved.as_deref_mut() {
+            Some(u) => arrival(
+                &self.lowered,
+                u,
+                probes_slice,
+                #[cfg(feature = "release-evidence")]
+                None,
+            )?,
+            None => None,
+        } {
+            (
+                Verdict::Untraced(found.edges.clone()),
+                [None, None, Some(found)],
+            )
+        } else {
+            (Verdict::Passed, [None, None, None])
+        };
+
+        // FG-05: recheck the rule decision through the verified bridge.
+        let ask = RuleAsk {
+            probes: probes_slice,
+            unseen: unseen.is_some(),
+            sink: claims[0].as_ref(),
+            lost: claims[1].as_ref(),
+            unknown: claims[2].as_ref(),
+        };
+        let checked = super::verified_bridge::decide_rules(
+            &source_solved.verified,
+            unknown_solved.as_deref().map(|u| &u.verified),
+            lost,
+            &[ask],
+        )
+        .ok_or_else(|| incomplete("the rule decision did not check"))?;
+        if checked.len() != 1 || !verdict.agrees(checked[0]) {
+            return Err(incomplete("the rule decision did not check"));
+        }
+
+        match verdict {
+            Verdict::Passed => Ok(Some(WitnessExplanation {
+                rule_id: rule_id.to_owned(),
+                from: from_id,
+                to: to_id,
+                rule_kind,
+                status: RuleStatus::Passed,
+                dependency: None,
+                sink_class: None,
+                sink_description: None,
+                sink_capability: None,
+                sink_field_path: Vec::new(),
+                sink_host_effect: None,
+                sink_exact_narrow: false,
+                hops: Vec::new(),
+                message: format!("flow contract rule {rule_id} passed"),
+            })),
+            Verdict::Violated {
+                control,
+                steps,
+                probe,
+            } => {
+                let mut dependency = if control {
+                    DependencyKind::Control
+                } else {
+                    DependencyKind::Value
+                };
+                let mut final_steps = steps;
+                let target_node = probes_slice.get(probe).map(|(node, _)| *node);
+                let target_place = target_node
+                    .and_then(|n| self.place_by_node.get(n).and_then(|p| p.as_ref()))
+                    .cloned();
+
+                let mut sink_capability = None;
+                let mut sink_field_path = Vec::new();
+                let mut sink_host_effect = None;
+                let mut sink_description = None;
+                let mut sink_class = WitnessSinkClass::Payload;
+                let mut sink_exact_narrow = false;
+
+                if let (RuleProbes::AllowPlan(plan_id), Some(inv)) =
+                    (&rule_probes, self.outward_inventory.as_ref())
+                {
+                    if let Some(origin) = self.plans[*plan_id].origins.get(probe).cloned() {
+                        match &origin {
+                            ProbeOrigin::HostEffect(effect) => {
+                                sink_class = WitnessSinkClass::DirectEffect;
+                                sink_host_effect = Some(*effect);
+                                sink_description = Some(inv.describe_origin(&origin));
+                                sink_exact_narrow =
+                                    !matches!(target_place, Some(Place::DirectEffect(_)));
+                            }
+                            ProbeOrigin::CapOccurrence(cap_idx) => {
+                                sink_class = WitnessSinkClass::CapabilityOccurrence;
+                                sink_capability = Some(inv.caps[*cap_idx].name.clone());
+                                sink_description = Some(inv.describe_origin(&origin));
+                                sink_exact_narrow = true;
+                            }
+                            ProbeOrigin::CapField(cap_idx, path) => {
+                                let cap = &inv.caps[*cap_idx];
+                                sink_capability = Some(cap.name.clone());
+                                if matches!(target_place, Some(Place::RequestListStructure { .. }))
+                                {
+                                    sink_class = WitnessSinkClass::ListStructure;
+                                    sink_field_path = path.clone();
+                                    sink_description = Some(inv.describe_origin(&origin));
+                                    sink_exact_narrow = false;
+                                } else {
+                                    let encoded = self.resolver.encode_path(path);
+                                    let sub_ty = match flow_lower_checked::resolve::walk_type_path(
+                                        &self.resolver.type_table,
+                                        cap.input_ty,
+                                        &encoded,
+                                    ) {
+                                        flow_lower_checked::resolve::WalkResult::Ok(ty_id) => {
+                                            Some(ty_id)
+                                        }
+                                        flow_lower_checked::resolve::WalkResult::Err(_) => None,
+                                    };
+                                    let payload_nodes: Vec<NodeId> = cap
+                                        .payload_nodes
+                                        .iter()
+                                        .copied()
+                                        .filter(|&n| {
+                                            source_solved.slice.get(n).copied().unwrap_or(false)
+                                        })
+                                        .collect();
+                                    let initial_arr = claims[0].clone();
+                                    if let (Some(ty_id), Some(arr)) = (sub_ty, initial_arr)
+                                        && !payload_nodes.is_empty()
+                                    {
+                                        let segs_prefix = segments_to_segs(path);
+                                        let mut prefix_buf = path.clone();
+                                        let mut steps_left = self.limits.solve_steps.min(1024);
+                                        match Self::narrow_payload_path(
+                                            &self.lowered,
+                                            &self.resolver,
+                                            source_solved,
+                                            &payload_nodes,
+                                            ty_id,
+                                            &segs_prefix,
+                                            &mut prefix_buf,
+                                            arr,
+                                            0,
+                                            &mut steps_left,
+                                        )? {
+                                            NarrowPayload::Exact(narrow_path, narrow_arr) => {
+                                                dependency = if narrow_arr.fact.control {
+                                                    DependencyKind::Control
+                                                } else {
+                                                    DependencyKind::Value
+                                                };
+                                                final_steps = narrow_arr.edges;
+                                                sink_class = WitnessSinkClass::Payload;
+                                                sink_field_path = narrow_path.clone();
+                                                sink_description =
+                                                    Some(describe(&Endpoint::CapabilityArgument {
+                                                        capability: cap.name.clone(),
+                                                        field_path: narrow_path,
+                                                    }));
+                                                sink_exact_narrow = true;
+                                            }
+                                            NarrowPayload::ListStructure(list_path, list_arr) => {
+                                                dependency = if list_arr.fact.control {
+                                                    DependencyKind::Control
+                                                } else {
+                                                    DependencyKind::Value
+                                                };
+                                                final_steps = list_arr.edges;
+                                                sink_class = WitnessSinkClass::ListStructure;
+                                                sink_field_path = list_path.clone();
+                                                sink_description =
+                                                    Some(describe(&Endpoint::CapabilityArgument {
+                                                        capability: cap.name.clone(),
+                                                        field_path: list_path,
+                                                    }));
+                                                sink_exact_narrow = false;
+                                            }
+                                            NarrowPayload::Ambiguous => {
+                                                sink_class = WitnessSinkClass::Payload;
+                                                sink_field_path = path.clone();
+                                                sink_description =
+                                                    Some(inv.describe_origin(&origin));
+                                                sink_exact_narrow = false;
+                                            }
+                                        }
+                                    } else {
+                                        sink_class = WitnessSinkClass::Payload;
+                                        sink_field_path = path.clone();
+                                        sink_description = Some(inv.describe_origin(&origin));
+                                        sink_exact_narrow = true;
+                                    }
+                                }
+                            }
+                            ProbeOrigin::WholeCap(cap_idx) => {
+                                let cap = &inv.caps[*cap_idx];
+                                sink_capability = Some(cap.name.clone());
+                                let payload_nodes: Vec<NodeId> = cap
+                                    .payload_nodes
+                                    .iter()
+                                    .copied()
+                                    .filter(|&n| {
+                                        source_solved.slice.get(n).copied().unwrap_or(false)
+                                    })
+                                    .collect();
+                                let occ_nodes: Vec<NodeId> = cap
+                                    .occurrence_nodes
+                                    .iter()
+                                    .copied()
+                                    .filter(|&n| {
+                                        source_solved.slice.get(n).copied().unwrap_or(false)
+                                    })
+                                    .collect();
+
+                                let (selected_payload, selected_occ) =
+                                    if matches!(target_place, Some(Place::Request { .. })) {
+                                        // Capability had NO existing allowance in `allow_only`:
+                                        // separate `RequestPayload` from `RequestOccurrence`
+                                        // so occurrence-only violations NEVER collapse into
+                                        // whole-argument `field_path: []`.
+                                        let payload_probes: Vec<(NodeId, Vec<Seg>)> = payload_nodes
+                                            .iter()
+                                            .map(|&n| (n, Vec::new()))
+                                            .collect();
+                                        let occ_probes: Vec<(NodeId, Vec<Seg>)> =
+                                            occ_nodes.iter().map(|&n| (n, Vec::new())).collect();
+                                        let pay_arr = if payload_probes.is_empty() {
+                                            None
+                                        } else {
+                                            arrival(
+                                                &self.lowered,
+                                                source_solved,
+                                                &payload_probes,
+                                                #[cfg(feature = "release-evidence")]
+                                                None,
+                                            )?
+                                        };
+                                        let occ_arr = if occ_probes.is_empty() {
+                                            None
+                                        } else {
+                                            arrival(
+                                                &self.lowered,
+                                                source_solved,
+                                                &occ_probes,
+                                                #[cfg(feature = "release-evidence")]
+                                                None,
+                                            )?
+                                        };
+                                        (pay_arr, occ_arr)
+                                    } else {
+                                        // `Place::RequestPayload` already targeted directly
+                                        // (e.g. occurrence was already allowed, fields empty).
+                                        (claims[0].clone(), None)
+                                    };
+
+                                match (selected_payload, selected_occ) {
+                                    (None, Some(occ)) => {
+                                        dependency = if occ.fact.control {
+                                            DependencyKind::Control
+                                        } else {
+                                            DependencyKind::Value
+                                        };
+                                        final_steps = occ.edges;
+                                        sink_class = WitnessSinkClass::CapabilityOccurrence;
+                                        sink_field_path = Vec::new();
+                                        sink_description =
+                                            Some(describe(&Endpoint::CapabilityOccurrence {
+                                                capability: cap.name.clone(),
+                                            }));
+                                        sink_exact_narrow = true;
+                                    }
+                                    (Some(pay), Some(occ))
+                                        if pay.fact.control || !occ.fact.control =>
+                                    {
+                                        // Occurrence has equal or higher priority than payload:
+                                        // report exact `capability_occurrence` first without
+                                        // over-broadening payload fields.
+                                        dependency = if occ.fact.control {
+                                            DependencyKind::Control
+                                        } else {
+                                            DependencyKind::Value
+                                        };
+                                        final_steps = occ.edges;
+                                        sink_class = WitnessSinkClass::CapabilityOccurrence;
+                                        sink_field_path = Vec::new();
+                                        sink_description =
+                                            Some(describe(&Endpoint::CapabilityOccurrence {
+                                                capability: cap.name.clone(),
+                                            }));
+                                        sink_exact_narrow = true;
+                                    }
+                                    (Some(pay), _) => {
+                                        let mut prefix_buf = Vec::new();
+                                        let mut steps_left = self.limits.solve_steps.min(1024);
+                                        match Self::narrow_payload_path(
+                                            &self.lowered,
+                                            &self.resolver,
+                                            source_solved,
+                                            &payload_nodes,
+                                            cap.input_ty,
+                                            &[],
+                                            &mut prefix_buf,
+                                            pay.clone(),
+                                            0,
+                                            &mut steps_left,
+                                        )? {
+                                            NarrowPayload::Exact(narrow_path, narrow_arr) => {
+                                                dependency = if narrow_arr.fact.control {
+                                                    DependencyKind::Control
+                                                } else {
+                                                    DependencyKind::Value
+                                                };
+                                                final_steps = narrow_arr.edges;
+                                                sink_class = WitnessSinkClass::Payload;
+                                                sink_field_path = narrow_path.clone();
+                                                sink_description =
+                                                    Some(describe(&Endpoint::CapabilityArgument {
+                                                        capability: cap.name.clone(),
+                                                        field_path: narrow_path,
+                                                    }));
+                                                sink_exact_narrow = true;
+                                            }
+                                            NarrowPayload::ListStructure(list_path, list_arr) => {
+                                                dependency = if list_arr.fact.control {
+                                                    DependencyKind::Control
+                                                } else {
+                                                    DependencyKind::Value
+                                                };
+                                                final_steps = list_arr.edges;
+                                                sink_class = WitnessSinkClass::ListStructure;
+                                                sink_field_path = list_path.clone();
+                                                sink_description =
+                                                    Some(describe(&Endpoint::CapabilityArgument {
+                                                        capability: cap.name.clone(),
+                                                        field_path: list_path,
+                                                    }));
+                                                sink_exact_narrow = false;
+                                            }
+                                            NarrowPayload::Ambiguous => {
+                                                dependency = if pay.fact.control {
+                                                    DependencyKind::Control
+                                                } else {
+                                                    DependencyKind::Value
+                                                };
+                                                final_steps = pay.edges;
+                                                sink_class = WitnessSinkClass::Payload;
+                                                sink_field_path = Vec::new();
+                                                sink_description =
+                                                    Some(describe(&Endpoint::CapabilityArgument {
+                                                        capability: cap.name.clone(),
+                                                        field_path: Vec::new(),
+                                                    }));
+                                                sink_exact_narrow = false;
+                                            }
+                                        }
+                                    }
+                                    (None, None) => {
+                                        sink_class = WitnessSinkClass::Payload;
+                                        sink_field_path = Vec::new();
+                                        sink_description = Some(inv.describe_origin(&origin));
+                                        sink_exact_narrow = false;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if let Some(to_node) = to_id.as_deref().and_then(|id| contract.node(id)) {
+                    sink_description = Some(describe(&to_node.endpoint));
+                    match &to_node.endpoint {
+                        Endpoint::CapabilityArgument {
+                            capability,
+                            field_path,
+                        } => {
+                            sink_capability = Some(capability.clone());
+                            sink_field_path = field_path.clone();
+                            sink_class = match target_place {
+                                Some(Place::RequestOccurrence { .. }) => {
+                                    WitnessSinkClass::CapabilityOccurrence
+                                }
+                                Some(Place::RequestListStructure { .. }) => {
+                                    WitnessSinkClass::ListStructure
+                                }
+                                _ => WitnessSinkClass::Payload,
+                            };
+                            sink_exact_narrow = sink_class != WitnessSinkClass::ListStructure;
+                        }
+                        Endpoint::CapabilityOccurrence { capability } => {
+                            sink_capability = Some(capability.clone());
+                            sink_class = WitnessSinkClass::CapabilityOccurrence;
+                            sink_exact_narrow = true;
+                        }
+                        Endpoint::HostEffect { effect } => {
+                            sink_host_effect = Some(*effect);
+                            sink_class = WitnessSinkClass::DirectEffect;
+                            sink_exact_narrow =
+                                !matches!(target_place, Some(Place::DirectEffect(_)));
+                        }
+                        _ => {}
+                    }
+                }
+
+                let hops = self.build_hops(&final_steps);
+                let from_desc = contract
+                    .node(&from_id)
+                    .map(|n| describe(&n.endpoint))
+                    .unwrap_or_else(|| from_id.clone());
+                let sink_label = sink_description
+                    .clone()
+                    .unwrap_or_else(|| to_id.clone().unwrap_or_else(|| "outward sink".to_owned()));
+                let message = format!(
+                    "flow contract rule {rule_id} is violated: {from_id} ({from_desc}) reaches {sink_label} through a {} dependency",
+                    dependency.name()
+                );
+
+                Ok(Some(WitnessExplanation {
+                    rule_id: rule_id.to_owned(),
+                    from: from_id,
+                    to: to_id,
+                    rule_kind,
+                    status: RuleStatus::Violated,
+                    dependency: Some(dependency),
+                    sink_class: Some(sink_class),
+                    sink_description,
+                    sink_capability,
+                    sink_field_path,
+                    sink_host_effect,
+                    sink_exact_narrow,
+                    hops,
+                    message,
+                }))
+            }
+            Verdict::Unseen(_) => Ok(Some(WitnessExplanation {
+                rule_id: rule_id.to_owned(),
+                from: from_id,
+                to: to_id,
+                rule_kind,
+                status: RuleStatus::Unsupported,
+                dependency: None,
+                sink_class: None,
+                sink_description: None,
+                sink_capability: None,
+                sink_field_path: Vec::new(),
+                sink_host_effect: None,
+                sink_exact_narrow: false,
+                hops: Vec::new(),
+                message: format!(
+                    "flow contract rule {rule_id} cannot be checked: input site element was not found in rendered views"
+                ),
+            })),
+            Verdict::Lost(steps) => Ok(Some(WitnessExplanation {
+                rule_id: rule_id.to_owned(),
+                from: from_id,
+                to: to_id,
+                rule_kind,
+                status: RuleStatus::Unsupported,
+                dependency: None,
+                sink_class: None,
+                sink_description: None,
+                sink_capability: None,
+                sink_field_path: Vec::new(),
+                sink_host_effect: None,
+                sink_exact_narrow: false,
+                hops: self.build_hops(&steps),
+                message: format!(
+                    "flow contract rule {rule_id} cannot be checked: source is written where the analysis does not follow it"
+                ),
+            })),
+            Verdict::Untraced(steps) => Ok(Some(WitnessExplanation {
+                rule_id: rule_id.to_owned(),
+                from: from_id,
+                to: to_id,
+                rule_kind,
+                status: RuleStatus::Unsupported,
+                dependency: None,
+                sink_class: None,
+                sink_description: None,
+                sink_capability: None,
+                sink_field_path: Vec::new(),
+                sink_host_effect: None,
+                sink_exact_narrow: false,
+                hops: self.build_hops(&steps),
+                message: format!(
+                    "flow contract rule {rule_id} cannot be checked: sink receives a value the analysis cannot trace to its origin"
+                ),
+            })),
+        }
+    }
+}
+
+/// Extracts the exact dependency witness chain for a specific rule (and optional
+/// `from` source node ID for grouped `allow_only` restrictions) using the exact
+/// same [`PreparedFlowAnalysis`] lowering, resolution, expansion, refinement,
+/// and verified decision kernel as batch IDE witness generation.
+pub(crate) fn explain_rule(
+    inputs: &Inputs<'_>,
+    limits: Limits,
+    rule_id: &str,
+    from_filter: Option<&str>,
+) -> Result<Option<WitnessExplanation>, Diagnostic> {
+    if !inputs.contract.requests_analysis() {
+        return Ok(None);
+    }
+    if !has_matching_rule(inputs.contract, rule_id, from_filter) {
+        return Ok(None);
+    }
+    let mut prepared = PreparedFlowAnalysis::prepare(inputs.contract, inputs, limits)?;
+    prepared.explain_rule(rule_id, from_filter)
 }
 
 #[cfg(test)]
@@ -3673,7 +5083,7 @@ app "RealSchemaFL03" {
     fn with_resolver<R>(
         source: &str,
         policy: &crate::check::Policy,
-        f: impl FnOnce(&mut Resolver<'_>) -> R,
+        f: impl FnOnce(&mut Resolver) -> R,
     ) -> R {
         let mut program = crate::parser::parse(source).expect("parse program");
         let sites = crate::flow_contract::sites::collect(&mut program).expect("collect sites");
@@ -4234,7 +5644,7 @@ app "RecursiveSchemaFL03" {
     /// `TypeTable` and `PlaceTable`, bypassing all per-analysis `Resolver` caches
     /// and empty-path probes. Never compiled into production builds.
     fn resolve_uncached_direct(
-        resolver: &Resolver<'_>,
+        resolver: &Resolver,
         endpoint: &Endpoint,
     ) -> Result<Target, UnresolvedReason> {
         use flow_lower_checked::resolve::{
@@ -4256,7 +5666,6 @@ app "RecursiveSchemaFL03" {
         match endpoint {
             Endpoint::UserInput { input } => {
                 let declared = resolver
-                    .inputs
                     .sites
                     .declared()
                     .get(input)
@@ -4450,7 +5859,7 @@ app "RecursiveSchemaFL03" {
     /// `PlaceTable`, verifying exact node identities, order, decoded paths,
     /// actor completeness, diagnostics, and cache capacity bounds.
     fn assert_differential_resolve_eq(
-        resolver: &mut Resolver<'_>,
+        resolver: &mut Resolver,
         endpoint: &Endpoint,
     ) -> Result<Target, UnresolvedReason> {
         use flow_lower_checked::resolve::{WalkResult, walk_type_path};
@@ -5122,7 +6531,7 @@ app "DiffMultiActorFL03" {
 
     fn with_recursive_resolver<R>(
         limits: Option<crate::limits::CompilerLimits>,
-        f: impl FnOnce(&mut Resolver<'_>) -> R,
+        f: impl FnOnce(&mut Resolver) -> R,
     ) -> R {
         let source = r#"
 app "DiffRecursiveFL03" {

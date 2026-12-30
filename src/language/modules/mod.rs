@@ -15,13 +15,13 @@ use crate::{
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(crate) struct Import {
+pub struct Import {
     pub span: crate::ast::Span,
     pub path: String,
     pub names: Vec<(String, String, crate::ast::Span)>,
     pub reexport: bool,
 }
-pub(crate) struct Unit {
+pub struct Unit {
     pub program: Program,
     pub library: bool,
     pub imports: Vec<Import>,
@@ -106,6 +106,30 @@ impl LinkedProgram {
     ) -> Result<Checked<'a>, Diagnostic> {
         crate::check::check_profile(&self.program, policy, profile)
             .map_err(|e| locate(e, &self.manifest.files))
+    }
+    pub fn check_recovering<'a>(
+        &'a self,
+        policy: &'a Policy,
+    ) -> crate::check::RecoveringCheckResult<'a> {
+        self.check_profile_recovering(policy, crate::web::profile::Profile::default())
+    }
+    pub fn check_profile_recovering<'a>(
+        &'a self,
+        policy: &'a Policy,
+        profile: crate::web::profile::Profile,
+    ) -> crate::check::RecoveringCheckResult<'a> {
+        let mut result = crate::check::check_profile_recovering(&self.program, policy, profile);
+        result.diagnostics = result
+            .diagnostics
+            .into_iter()
+            .map(|d| locate(d, &self.manifest.files))
+            .collect();
+        result.warnings = result
+            .warnings
+            .into_iter()
+            .map(|w| locate(w, &self.manifest.files))
+            .collect();
+        result
     }
     /// Check the linked program and a flow contract against it.
     pub fn check_profile_with_contract<'a>(
@@ -834,4 +858,495 @@ fn valid_name(name: &str, kind: Kind) -> Result<(), Diagnostic> {
         ));
     }
     Ok(())
+}
+
+/// Error-collecting multi-file linker. Collects parse, import, export, and
+/// cycle diagnostics across all reachable modules in one pass and produces a
+/// partial `LinkedProgram` whenever the entry module is recoverable.
+pub fn link_recovering(
+    entry: &str,
+    sources: &BTreeMap<String, String>,
+) -> (Option<LinkedProgram>, Vec<Diagnostic>) {
+    if let Ok(linked) = link(entry, sources) {
+        return (Some(linked), Vec::new());
+    }
+    let resolved_entry = match resolve_path("", &format!("./{entry}")) {
+        Ok(path) => path,
+        Err(err) => return (None, vec![err]),
+    };
+    if !sources.contains_key(&resolved_entry) {
+        return (
+            None,
+            vec![at(
+                error("MODULE_NOT_FOUND", "missing entry source"),
+                &resolved_entry,
+            )],
+        );
+    }
+
+    struct RecoveringLinker<'a> {
+        entry: String,
+        sources: &'a BTreeMap<String, String>,
+        units: BTreeMap<String, Unit>,
+        exports: BTreeMap<String, Bindings>,
+        bindings: BTreeMap<String, Bindings>,
+        import_paths: BTreeMap<String, Vec<String>>,
+        order: Vec<String>,
+        active: Vec<String>,
+        visited: BTreeSet<String>,
+        bytes: usize,
+        origin_work: usize,
+        attempted: BTreeSet<String>,
+        diagnostics: Vec<Diagnostic>,
+    }
+
+    impl RecoveringLinker<'_> {
+        fn push_diag(&mut self, diagnostic: Diagnostic) {
+            if self.diagnostics.len() >= parser::MAX_RECOVERY_DIAGNOSTICS {
+                return;
+            }
+            if self.diagnostics.iter().any(|existing| {
+                existing.code == diagnostic.code
+                    && existing.message == diagnostic.message
+                    && existing.source == diagnostic.source
+                    && existing.line == diagnostic.line
+                    && existing.column == diagnostic.column
+                    && existing.range == diagnostic.range
+            }) {
+                return;
+            }
+            self.diagnostics.push(diagnostic);
+        }
+
+        fn visit(&mut self, path: &str, import_site: Option<(crate::ast::Span, &str)>) {
+            if self.visited.contains(path) {
+                return;
+            }
+            if self.active.iter().any(|p| p == path) {
+                let mut diag = at(
+                    error(
+                        "MODULE_CYCLE",
+                        format!("import cycle: {} -> {path}", self.active.join(" -> ")),
+                    ),
+                    path,
+                );
+                if let Some((span, importer)) = import_site {
+                    diag = diag.at_span(span);
+                    diag.source = Some(importer.into());
+                }
+                self.push_diag(diag);
+                return;
+            }
+            if self.active.len() >= crate::limits::module_depth()
+                || self.units.len() + self.active.len() >= crate::limits::module_files()
+            {
+                self.push_diag(at(
+                    error("MODULE_LIMIT", "module graph exceeds file/depth limit"),
+                    path,
+                ));
+                return;
+            }
+            let Some(source) = self.sources.get(path) else {
+                let mut diag = at(
+                    error("MODULE_NOT_FOUND", format!("missing source {path}")),
+                    path,
+                );
+                if let Some((span, importer)) = import_site {
+                    diag = diag.at_span(span);
+                    diag.source = Some(importer.into());
+                }
+                self.push_diag(diag);
+                return;
+            };
+            self.bytes = self.bytes.saturating_add(source.len());
+            if self.bytes > crate::limits::source_total_bytes()
+                || source.len() > crate::limits::source_file_bytes()
+            {
+                self.push_diag(at(
+                    error("MODULE_LIMIT", "module source byte budget exceeded"),
+                    path,
+                ));
+                return;
+            }
+            self.attempted.insert(path.into());
+            let (unit_opt, parse_diags) = parser::parse_unit_recovering(source);
+            for d in parse_diags {
+                self.push_diag(at(d, path));
+            }
+            let Some(unit) = unit_opt else {
+                self.visited.insert(path.into());
+                self.exports.insert(path.into(), Bindings::new());
+                self.bindings.insert(path.into(), Bindings::new());
+                return;
+            };
+            if unit.imports.len() > crate::limits::module_imports()
+                || unit.exports.len() > crate::limits::module_exports()
+                || unit
+                    .imports
+                    .iter()
+                    .any(|i| i.names.len() > crate::limits::module_import_names())
+            {
+                self.push_diag(at(
+                    error("MODULE_LIMIT", "module declaration/import budget exceeded"),
+                    path,
+                ));
+            }
+            if unit.library == (path == self.entry) {
+                self.push_diag(at(
+                    error(
+                        "MODULE_KIND",
+                        "entry must be an app; dependencies must be modules",
+                    ),
+                    path,
+                ));
+            }
+            let mut bindings = Bindings::new();
+            for (name, kind, span) in unit
+                .program
+                .components
+                .iter()
+                .map(|v| (&v.name, Kind::Component, v.span))
+                .chain(
+                    unit.program
+                        .assets
+                        .iter()
+                        .map(|v| (&v.name, Kind::Asset, v.span)),
+                )
+                .chain(
+                    unit.program
+                        .fonts
+                        .iter()
+                        .map(|v| (&v.name, Kind::Font, v.span)),
+                )
+                .chain(
+                    unit.program
+                        .functions
+                        .iter()
+                        .map(|v| (&v.name, Kind::Function, v.span)),
+                )
+                .chain(
+                    unit.program
+                        .queries
+                        .iter()
+                        .map(|v| (&v.name, Kind::Query, v.span)),
+                )
+                .chain(
+                    unit.program
+                        .behaviors
+                        .iter()
+                        .map(|v| (&v.name, Kind::Behavior, v.span)),
+                )
+                .chain(
+                    unit.program
+                        .records
+                        .iter()
+                        .map(|v| (&v.name, Kind::Type, v.span)),
+                )
+                .chain(
+                    unit.program
+                        .unions
+                        .iter()
+                        .map(|v| (&v.name, Kind::Type, v.span)),
+                )
+                .chain(
+                    unit.program
+                        .scalars
+                        .keys()
+                        .map(|n| (n, Kind::Type, unit.program.scalar_spans[n])),
+                )
+            {
+                if let Err(e) = valid_name(name, kind) {
+                    self.push_diag(at(e.at_span(span), path));
+                }
+                let symbol = Symbol {
+                    origins: vec![],
+                    origin_paths: vec![],
+                    kind,
+                    identity: if unit.library || matches!(kind, Kind::Asset | Kind::Font) {
+                        format!("M${path}::{name}")
+                    } else {
+                        name.clone()
+                    },
+                };
+                if bindings.insert(name.clone(), symbol).is_some() {
+                    self.push_diag(at(
+                        error("MODULE_BINDING", format!("duplicate declaration {name}"))
+                            .at_span(span),
+                        path,
+                    ));
+                }
+            }
+            self.active.push(path.into());
+            let mut exports = Bindings::new();
+            let mut resolved_imports = Vec::new();
+            for import in &unit.imports {
+                let dependency = match resolve_path(path, &import.path) {
+                    Ok(dep) => dep,
+                    Err(e) => {
+                        self.push_diag(at(e.at_span(import.span), path));
+                        continue;
+                    }
+                };
+                resolved_imports.push(dependency.clone());
+                self.visit(&dependency, Some((import.span, path)));
+                let Some(dep_exports) = self.exports.get(&dependency).cloned() else {
+                    continue;
+                };
+                for (original, alias, span) in &import.names {
+                    let Some(mut symbol) = dep_exports.get(original).cloned() else {
+                        self.push_diag(at(
+                            error(
+                                "MODULE_EXPORT",
+                                format!("{dependency} does not export {original}"),
+                            )
+                            .at_span(*span),
+                            path,
+                        ));
+                        continue;
+                    };
+                    if let Err(e) = valid_name(alias, symbol.kind) {
+                        self.push_diag(at(e.at_span(*span), path));
+                    }
+                    if symbol.origins.len() >= crate::limits::origin_chain() {
+                        self.push_diag(at(
+                            error("SOURCE_LIMIT", "import alias origin limit exceeded")
+                                .at_span(*span),
+                            path,
+                        ));
+                        continue;
+                    }
+                    symbol.origins.push(super::source::Origin {
+                        kind: super::source::OriginKind::ImportAlias,
+                        span: *span,
+                    });
+                    symbol.origin_paths.push(path.into());
+                    self.origin_work += symbol.origins.len();
+                    if self.origin_work > crate::limits::module_origin_work() {
+                        self.push_diag(at(
+                            error("SOURCE_LIMIT", "module origin budget exceeded").at_span(*span),
+                            path,
+                        ));
+                        continue;
+                    }
+                    let table = if import.reexport {
+                        &mut exports
+                    } else {
+                        &mut bindings
+                    };
+                    if table.insert(alias.clone(), symbol).is_some() {
+                        self.push_diag(at(
+                            error(
+                                "MODULE_BINDING",
+                                format!("duplicate imported/exported name {alias}"),
+                            )
+                            .at_span(*span),
+                            path,
+                        ));
+                    }
+                }
+            }
+            for (local, public, span) in &unit.exports {
+                let Some(mut symbol) = bindings.get(local).cloned() else {
+                    self.push_diag(at(
+                        error(
+                            "MODULE_EXPORT",
+                            format!("cannot export unknown name {local}"),
+                        )
+                        .at_span(*span),
+                        path,
+                    ));
+                    continue;
+                };
+                if let Err(e) = valid_name(public, symbol.kind) {
+                    self.push_diag(at(e.at_span(*span), path));
+                }
+                if local != public {
+                    symbol.origins.push(super::source::Origin {
+                        kind: super::source::OriginKind::ImportAlias,
+                        span: *span,
+                    });
+                    symbol.origin_paths.push(path.into());
+                    self.origin_work += symbol.origins.len();
+                }
+                if exports.insert(public.clone(), symbol).is_some() {
+                    self.push_diag(at(
+                        error("MODULE_EXPORT", format!("duplicate export {public}")).at_span(*span),
+                        path,
+                    ));
+                }
+            }
+            self.active.pop();
+            self.visited.insert(path.into());
+            self.order.push(path.into());
+            self.import_paths.insert(path.into(), resolved_imports);
+            self.bindings.insert(path.into(), bindings);
+            self.exports.insert(path.into(), exports);
+            self.units.insert(path.into(), unit);
+        }
+    }
+
+    let mut linker = RecoveringLinker {
+        entry: resolved_entry.clone(),
+        sources,
+        units: BTreeMap::new(),
+        exports: BTreeMap::new(),
+        bindings: BTreeMap::new(),
+        import_paths: BTreeMap::new(),
+        order: vec![],
+        active: vec![],
+        visited: BTreeSet::new(),
+        bytes: 0,
+        origin_work: 0,
+        attempted: BTreeSet::new(),
+        diagnostics: vec![],
+    };
+    linker.visit(&resolved_entry, None);
+
+    let ids: BTreeMap<String, usize> = std::iter::once(&resolved_entry)
+        .chain(
+            linker
+                .attempted
+                .iter()
+                .filter(|path| *path != &resolved_entry),
+        )
+        .enumerate()
+        .map(|(id, path)| (path.clone(), id))
+        .collect();
+
+    let Some(entry_unit) = linker.units.remove(&resolved_entry) else {
+        for diag in &mut linker.diagnostics {
+            diag.file = diag.source.as_deref().and_then(|p| ids.get(p).copied());
+            for related in &mut diag.related {
+                related.file = related.source.as_deref().and_then(|p| ids.get(p).copied());
+            }
+        }
+        return (None, linker.diagnostics);
+    };
+
+    let mut bases = BTreeMap::new();
+    for (path, &id) in &ids {
+        if let Some(src) = sources.get(path) {
+            bases.insert(path.clone(), (id, src.lines().count().max(1) + 1));
+        }
+    }
+    for table in linker
+        .bindings
+        .values_mut()
+        .chain(linker.exports.values_mut())
+    {
+        for symbol in table.values_mut() {
+            for (origin, path) in symbol.origins.iter_mut().zip(&symbol.origin_paths) {
+                if let Some(&(id, _)) = bases.get(path) {
+                    origin.span.file = Some(id);
+                }
+            }
+        }
+    }
+
+    let mut entry_program = entry_unit.program;
+    if let Some(entry_bindings) = linker.bindings.get(&resolved_entry)
+        && (!entry_unit.imports.is_empty()
+            || !entry_program.assets.is_empty()
+            || !entry_program.fonts.is_empty())
+        && let Err(e) = rename::program(
+            &mut entry_program,
+            entry_bindings,
+            rename::SourceContext { file: 0 },
+            false,
+        )
+    {
+        linker.push_diag(at(e, &resolved_entry));
+    }
+
+    let order = std::mem::take(&mut linker.order);
+    let mut files = Vec::new();
+    let mut styles = Vec::new();
+    for path in &order {
+        let Some(&(id, line_count)) = bases.get(path) else {
+            continue;
+        };
+        let imports = linker.import_paths.get(path).cloned().unwrap_or_default();
+        files.push(ModuleInfo {
+            id,
+            path: path.clone(),
+            source: super::source::SourceFile::new(path.clone(), &sources[path]),
+            line_count,
+            imports,
+            bindings: linker.bindings.get(path).cloned().unwrap_or_default(),
+            exports: linker.exports.get(path).cloned().unwrap_or_default(),
+        });
+        if path == &resolved_entry {
+            continue;
+        }
+        let Some(mut unit) = linker.units.remove(path) else {
+            continue;
+        };
+        if let Some(dep_bindings) = linker.bindings.get(path)
+            && let Err(e) = rename::program(
+                &mut unit.program,
+                dep_bindings,
+                rename::SourceContext { file: id },
+                true,
+            )
+        {
+            linker.push_diag(locate(at(e, path), &files));
+        }
+        styles.append(&mut unit.program.styles);
+        entry_program
+            .components
+            .append(&mut unit.program.components);
+        entry_program.functions.append(&mut unit.program.functions);
+        entry_program.queries.append(&mut unit.program.queries);
+        entry_program.behaviors.append(&mut unit.program.behaviors);
+        entry_program.records.append(&mut unit.program.records);
+        entry_program.scalars.append(&mut unit.program.scalars);
+        entry_program
+            .scalar_spans
+            .append(&mut unit.program.scalar_spans);
+        entry_program.unions.append(&mut unit.program.unions);
+        entry_program.assets.append(&mut unit.program.assets);
+        entry_program.fonts.append(&mut unit.program.fonts);
+    }
+    styles.append(&mut entry_program.styles);
+    entry_program.styles = styles;
+    entry_program.sources = files
+        .iter()
+        .map(|file| (file.id, file.source.clone()))
+        .collect();
+
+    let fallback = entry_program.clone();
+    let program = match super::behaviors::lower(entry_program) {
+        Ok(lowered) => lowered,
+        Err(e) => {
+            linker.push_diag(locate(e, &files));
+            fallback
+        }
+    };
+    let schema_version = if program.assets.is_empty() && program.fonts.is_empty() {
+        2
+    } else {
+        3
+    };
+    let diagnostics: Vec<Diagnostic> = linker
+        .diagnostics
+        .into_iter()
+        .map(|mut d| {
+            d.file = d.source.as_deref().and_then(|p| ids.get(p).copied());
+            for related in &mut d.related {
+                related.file = related.source.as_deref().and_then(|p| ids.get(p).copied());
+            }
+            locate(d, &files)
+        })
+        .collect();
+    (
+        Some(LinkedProgram {
+            program,
+            manifest: Manifest {
+                schema_version,
+                entry: resolved_entry,
+                files,
+            },
+        }),
+        diagnostics,
+    )
 }

@@ -1,6 +1,6 @@
 {
   "chromium": "159.0.8154.113",
-  "before_exe": "C:\\Users\\MichaelKreisel\\.gemini\\antigravity\\brain\\0b49e646-c5c4-4125-9ecd-5629ea538f59\\scratch\\wodget-14faacd.exe",
+  "before_exe": "wodget-14faacd.exe",
   "after_exe": ".\\target\\release\\wodget.exe",
   "positive_control": null,
   "actor_scaling": [

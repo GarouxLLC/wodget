@@ -1512,6 +1512,145 @@ only; no whole-compiler, whole-browser, or noninterference claim follows):
     `EffectIntent::Timer`); it is **C1 test evidence only**, not a
     whole-runtime or whole-browser proof.
 
+## IDE, Language Server (`wodget lsp`), and Agent MCP Server (`wodget mcp`) Boundary
+
+- **Shared pure-Rust incremental analysis core (`src/ide/`, `crates/wodget-ide/`):**
+  - `wodget::ide` (re-exported by standalone IO-free crate `crates/wodget-ide/`)
+    operates exclusively on in-memory `WorkspaceSnapshot` values with SHA-256
+    content-keyed memoization, multi-error parser/checker/linker recovery
+    (`parser::parse_unit_recovering`, `check::check_profile_recovering`,
+    `modules::link_recovering`), UTF-8/UTF-16 source mapping, deterministic
+    quick-fixes, `wodget-dom-vocab` introspection, policy/capability schema
+    reporting, flow-contract endpoint/witness queries, deterministic
+    in-memory `compile_summary`, and compiler-generated documentation resources.
+  - Batch CLI fail-fast semantics (`parser::parse`, `check::check_profile`,
+    `modules::link`) remain unchanged.
+  - **Skipped checks vs. validation:** App workspaces without a valid policy
+    emit `POLICY_MISSING` (`valid: false`, `semantic_checks_run: false`,
+    non-empty `checks_skipped`) while preserving parse and link diagnostics;
+    missing-entry workspaces emit `ENTRY_MISSING` (`valid: false`); standalone
+    library-only workspaces validate syntax and module links without requiring
+    an app policy (`semantic_checks_run: false`, `checks_skipped: ["policy_and_app_checks"]`).
+  - **Declaration-identity symbols, capture-safe rename, and scoped flow fixes:**
+    Reference resolution and workspace-wide rename track module imports,
+    re-exports, aliases, lexical scopes, and exact AST token spans for
+    component opening/closing tags (never raw text replacement); ambiguous
+    short names (`AMBIGUOUS_SYMBOL`), unresolved import chains
+    (`UNRESOLVED_IMPORT`), sibling/module collisions, and bidirectional
+    lexical captures (`RENAME_COLLISION`, verified statically and by
+    speculative post-edit re-indexing) fail closed before producing edits.
+    Flow-contract quick fixes reuse a single `PreparedFlowAnalysis` per
+    failing check pass, emit exact narrow endpoints (`field_path` including
+    list segments or `capability_occurrence`), and suppress unrepresentable,
+    ambiguous, `forbid`, `allow_ref`, grouped `from`, and list-structure cases.
+  - **Snapshot-bound diagnostic selectors, strict JSON formatting & syntax-aware quick fixes:**
+    Every diagnostic carries a deterministic snapshot-bound `diagnostic_id`
+    (binding active entrypoint and effective configuration paths);
+    `apply_quick_fix_targeted` requires `fix_index` plus either a nonempty
+    `diagnostic_id` or both nonempty `file` and `diagnostic_code`, rejecting
+    incomplete/empty selectors (`INVALID_SELECTOR`), stale IDs
+    (`STALE_DIAGNOSTIC`), mismatches (`DIAGNOSTIC_MISMATCH`), and ambiguous
+    legacy `(file, diagnostic_code)` calls (`AMBIGUOUS_DIAGNOSTIC`) while
+    retaining unique legacy lookups. Missing-capability `uses` quick fixes
+    resolve the enclosing actor by AST span and locate insertion points via
+    real lexer tokens (preserving comments, strings, indentation, and CRLF,
+    and suppressing duplicates or uncertain/malformed edits). `format_source`
+    parses JSON with a duplicate-key-detecting visitor (`JSON_DUPLICATE_KEY`
+    across every nesting level, escaped key spellings, and objects in arrays)
+    before formatting or staging any file. `WorkspaceSnapshot::effective_policy_path`
+    and `effective_flow_contract_path` preserve the real path of unsaved
+    alternate configuration drafts separately from persisted configuration
+    identity so diagnostics and flow quick-fixes target the actual buffer URI
+    and closing an unrelated alternate buffer never clears the active config.
+  - **Compiler-derived web fetch eligibility:** `compile_summary` derives
+    `CompileTarget::Web` fetch-profile eligibility from the shared compiler
+    classifier (`providers::neutral::fetch_profile::classify_ses_checked` /
+    `classify_ses_inputs`). When independent provider-neutral admission
+    evidence is unavailable, `compile_summary` reports `status: "incomplete"`
+    with reason `"provider_admission_unavailable"` (or `"ineligible"` when a
+    disqualifying host adapter or legacy transport is present) and never
+    claims `"applicable_conditional"` from source pins alone.
+  - Resource bounds: portable relative paths rejecting `..`, absolute paths,
+    and NUL bytes; single-counted active overlay total capped at `4 MiB`;
+    workspace file count capped at `1,024`; parser recovery capped at `256`
+    diagnostics per file.
+- **Stdio LSP (`wodget lsp`) and Agent MCP (`wodget mcp`) frontends (`src/lsp/`, `src/mcp/`, `src/main.rs`):**
+  - Core `wodget lsp` and `wodget mcp` are 100% pure Rust (`unsafe_code = "forbid"`),
+    strictly local and offline with zero network sockets and zero credential
+    access.
+  - All filesystem reads and writes are canonicalized and verified per path
+    segment (rejecting symlinks, Windows reparse points, and `..` escapes) to
+    remain strictly inside `--workspace`.
+  - **MCP per-request refresh & transactional multi-file persistence:**
+    `wodget mcp` refreshes a coherent snapshot of workspace sources, policy,
+    and flow contract from disk before every workspace-dependent request
+    (including `verify_synthetic_preview`) while preserving the SHA-256
+    `AnalysisCache` and scoping request overlays and optional `entry`
+    overrides (`diagnose` / `apply_quick_fix`) strictly to that request
+    without persisting speculative overlays or mutating the default entry.
+    `rename_symbol`, `format_source(write: true)`, and `apply_quick_fix(dry_run: false)`
+    share a staged multi-file persistence path (`write_batch_transactional`):
+    all targets are preflighted for confinement, writability, path-specific
+    UTF-8 byte limits (`source_file_bytes()` for `.wodget`/`.ifc` and `4 MiB`
+    for `.json`, rejecting oversized outputs with `FILE_TOO_LARGE` before
+    staging), and expected content, staged into synced sibling temp files
+    before any replacement, checked again immediately before each rename, and
+    cleaned up on failure. Post-commit snapshot refresh failures are reported
+    distinctly as `POST_COMMIT_REFRESH_FAILED` with `committed: true` and
+    `committed_paths` so callers know the mutation already committed on disk.
+    **Filesystem durability/atomicity limit:** standard OS filesystems do not
+    provide cross-file atomic commits; if a later replacement fails after
+    earlier files were replaced, `wodget mcp` attempts safe reverse rollback
+    only for files whose disk content still matches what it wrote (never
+    clobbering concurrent external edits), reports any `rollback_conflicts`
+    and `unrecovered_paths` explicitly in the structured error, and reconciles
+    the session snapshot with disk.
+  - **LSP transactional synchronization, unavailable-source blocking, discovery completeness & JSON limit parity:**
+    Path-specific file limits (`source_file_bytes()` for `.wodget`/`.ifc`,
+    `4 MiB` for policy and flow-contract JSON including recognized alternate
+    filenames) apply consistently across startup discovery, `didOpen`,
+    `didChange`, `didSave`, and `didClose`, while active JSON buffers are
+    single-counted against the separate `4 MiB` aggregate overlay budget and
+    updated all-or-nothing. Startup discovery counts distinct eligible source
+    and selected configuration files against the `1,024`-file cap (ignoring
+    skipped/non-eligible files), propagates configuration registration errors,
+    and fails `initialize` visibly with `WORKSPACE_FILE_LIMIT` on genuine
+    overflow across both CLI-pinned and client-selected roots so partial
+    workspace-wide renames cannot execute. Oversized active configuration and
+    source files surface explicit `FILE_TOO_LARGE` diagnostics instead of
+    being silently treated as absent or retaining discarded overlays; closing
+    an oversized source invalidates both the overlay and stale persisted copy
+    and retains an explicit unavailable-source state blocking direct edits and
+    dependent cross-file renames/code actions until valid content is loaded
+    while keeping unrelated synchronized files usable. Rejected `didOpen`/`didChange`
+    notifications emit visible `window/showMessage` and `window/logMessage`
+    notifications, preserve prior consistent state, and mark the document
+    desynchronized so subsequent incremental ranged edits and stale edit
+    requests (`prepareRename`, `rename`, `formatting`, `codeAction`) fail
+    closed (`DOCUMENT_DESYNCED`) — and cross-file workspace edits are rejected
+    as a unit (`rename`) or suppressed in full (`codeAction`) if any target
+    file is desynchronized — until full-text `didChange`, `didSave`, or
+    `didClose`/reopen restores synchronization. `didClose` reconciles with
+    disk and clears discarded unsaved or externally deleted policy and
+    flow-contract state. `textDocument/codeAction` deduplicates by canonical
+    edits so identical titles at distinct ranges survive.
+  - `--readonly` disables write modes for `apply_quick_fix`, `format_source`,
+    and `rename_symbol` while preserving read/dry-run queries.
+  - Stdio JSON-RPC framing validates `<= 8 MiB` frame limits before allocation
+    and isolates internal panics at the request boundary (`-32603`) without
+    corrupting session state.
+- **Opt-in synthetic browser preview (`src/mcp/browser_preview.rs`, `--enable-browser-preview`):**
+  - `verify_synthetic_preview` is hidden from `tools/list` and rejected on call
+    unless `wodget mcp` is explicitly launched with `--enable-browser-preview`.
+  - Compiles in-memory, serves only ephemeral loopback (`127.0.0.1:0`) assets
+    and local synthetic fixture responses with strict `self`-only CSP, blocks
+    all non-loopback requests via Chromium host resolver rules and CDP
+    `Fetch.enable` interception (`BlockedByClient`), and enforces bounded
+    timeouts with RAII browser/profile teardown.
+  - All IDE/LSP/MCP/browser-preview guarantees are **C1 test evidence only**;
+    no formal proofs or whole-browser security claims apply.
+
+
 
 
 

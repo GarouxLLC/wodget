@@ -1,6 +1,6 @@
 # Wodget Language Server (`wodget lsp`) and Agent MCP Server (`wodget mcp`) Specification
 
-**Status:** Proposed specification (open-source Wodget developer and AI-agent tooling).  
+**Status:** Implemented (C1 engineering tooling; open-source Wodget developer and AI-agent tooling).  
 **Implementation language:** 100% Rust (zero Node, TypeScript, or Python build/test/runtime dependencies, consistent with `AGENTS.md`).  
 **Verification scope:** C1 engineering specification. Deterministic compiler/analysis queries are strictly separated from optional browser/IO effects.
 
@@ -105,9 +105,9 @@ Communicates over standard MCP JSON-RPC (`stdio`). All tools use **flat, minimal
 #### A. Diagnostics and Incremental Checking
 | Tool | Mode | Input | Output |
 |---|---|---|---|
-| `diagnose` | Read | `{ entry?, files_overlay?, policy_overlay?, contract_overlay?, include_warnings?: bool }` | `{ valid, error_count, warning_count, diagnostics: [{ code, severity, file, span, message, expected?, actual?, candidates?, related[], quick_fixes[] }] }` |
-| `apply_quick_fix` | Write *(disabled in `--readonly`)* | `{ file, diagnostic_code, fix_index, dry_run?: bool }` | Applies a compiler-generated fix (or returns unified diff when `dry_run: true`) and re-runs `diagnose`. |
-| `format_source` | Read / Write | `{ files: string[], write?: bool }` | Returns formatted source or unified diff (never mutates disk unless `write: true` and not `--readonly`). |
+| `diagnose` | Read | `{ entry?, files_overlay?, policy_overlay?, contract_overlay?, include_warnings?: bool }` | `{ valid, error_count, warning_count, semantic_checks_run, checks_skipped[], diagnostics: [{ diagnostic_id, code, severity, file, span, message, expected?, actual?, candidates?, related[], quick_fixes[] }] }` |
+| `apply_quick_fix` | Write *(disabled in `--readonly`)* | `{ fix_index, entry?, (diagnostic_id [, file?, diagnostic_code?]) \| (file, diagnostic_code), dry_run?: bool }` | Applies a specific compiler-generated fix requiring `fix_index` plus either nonempty `diagnostic_id` or both nonempty `file` and `diagnostic_code` (pass matching request-local `entry` when applying a `diagnostic_id` from a non-default entrypoint; rejects incomplete/empty selectors with `INVALID_SELECTOR`, stale/mismatched/transient-overlay IDs with `STALE_DIAGNOSTIC`, ambiguous legacy pairs with `AMBIGUOUS_DIAGNOSTIC`, and oversized outputs with `FILE_TOO_LARGE` before staging; distinguishes `POST_COMMIT_REFRESH_FAILED`), or returns unified diff when `dry_run: true`, and re-runs `diagnose`. |
+| `format_source` | Read / Write | `{ files: string[], write?: bool }` | Returns formatted source or unified diff (rejects duplicate JSON object keys at any nesting level with `JSON_DUPLICATE_KEY` before staging/writing; never mutates disk unless `write: true` and not `--readonly`). |
 
 #### B. Semantic Introspection and Safe Refactoring
 | Tool | Mode | Input | Output |
@@ -133,7 +133,7 @@ Communicates over standard MCP JSON-RPC (`stdio`). All tools use **flat, minimal
 #### E. Compilation and Confinement Preview (Deterministic)
 | Tool | Mode | Input | Output |
 |---|---|---|---|
-| `compile_summary` | Read | `{ entry?, policy?, contract?, target?: "wasm" \| "web", per_actor_isolation?: bool }` | Deterministic in-memory compile check returning emitted actor list, layout slots, relay edge count, bundle byte breakdown, `WFRM`/DOM-vocab ABI versions, and `fetch_profile` confinement eligibility (`Applicable` / `ApplicableConditional` / `Ineligible` + exact reasons). No disk writes, no network calls. |
+| `compile_summary` | Read | `{ entry?, policy?, contract?, target?: "wasm" \| "web", per_actor_isolation?: bool }` | Deterministic in-memory compile check returning emitted actor list, layout slots, relay edge count, bundle byte breakdown, `WFRM`/DOM-vocab ABI versions, and compiler-derived `fetch_profile` confinement eligibility (`applicable_conditional` / `ineligible` / `incomplete` + exact reasons, including `provider_admission_unavailable` when independent provider admission evidence is absent on `web`). No disk writes, no network calls. |
 
 ### 4.2 Optional Browser Preview Tool (`--enable-browser-preview` only)
 
