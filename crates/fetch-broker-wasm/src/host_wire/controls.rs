@@ -193,6 +193,49 @@ fn select(mut r: Reader<'_>, out: &mut Vec<u8>) -> Result<(), i32> {
     Ok(())
 }
 
+pub(super) fn event(mut r: Reader<'_>, out: &mut Vec<u8>) -> Result<u16, i32> {
+    if r.byte()? == DOM_PREFIX {
+        let preferred = r.text()?;
+        let host = r.text()?;
+        r.end()?;
+        let prefix = [preferred, host]
+            .into_iter()
+            .find(|s| wodget_dom_vocab::layout::is_valid_layout_slot_id(s))
+            .unwrap_or("");
+        out.extend((prefix.len() as u32).to_le_bytes());
+        out.extend(prefix.as_bytes());
+        return Ok(WORK);
+    }
+    let json = r.byte()? & 4 != 0;
+    let kind = r.text()?;
+    let nonempty = r.byte()? != 0;
+    let finite = f64::from_le_bytes(r.number::<8>()?).is_finite();
+    let multiple = r.byte()? != 0;
+    let n = r.u32()?;
+    let select = kind == "SELECT";
+    let numeric = matches!(kind, "range" | "number") && finite;
+    let mut indices = Vec::new();
+    for i in 0..n {
+        if r.byte()? == 0 && (indices.is_empty() || multiple && json) {
+            indices.push(i)
+        }
+    }
+    r.end()?;
+    out.push(u8::from(
+        json && if select {
+            multiple
+        } else {
+            numeric && (kind == "range" || nonempty)
+        },
+    ));
+    out.push(u8::from(kind == "range" && finite));
+    out.extend((indices.len() as u32).to_le_bytes());
+    for index in indices {
+        out.extend(index.to_le_bytes())
+    }
+    Ok(WORK)
+}
+
 pub(super) fn decide(mut r: Reader<'_>, out: &mut Vec<u8>) -> Result<u16, i32> {
     match r.byte()? {
         CONTROL_DRAFT => out.push(u8::from(draft(r)?)),

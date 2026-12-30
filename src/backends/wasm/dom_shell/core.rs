@@ -35,6 +35,12 @@ pub(super) fn runtime_helpers(network: bool, staged: bool) -> &'static str {
         );
         [
             include_str!("assets/core/top_level_core.mjs"),
+            if staged {
+                ""
+            } else {
+                include_str!("assets/core/immediate_layout_vocab.mjs")
+            },
+            include_str!("assets/core/origins.mjs"),
             &codec,
             include_str!("assets/core/wasm_resources.mjs"),
             if staged {
@@ -54,6 +60,7 @@ pub(super) const MODULE_VALIDATION: &str = concat!(
     include_str!("assets/core/module_validation.mjs"),
     include_str!("assets/core/immediate_exports.mjs"),
     include_str!("assets/core/module_validation_end.mjs"),
+    include_str!("assets/core/immediate_required.mjs"),
     include_str!("assets/core/immediate_isolation_check.mjs"),
     include_str!("assets/core/validation_finish.mjs"),
 );
@@ -80,7 +87,16 @@ pub(super) fn staged_validation() -> &'static str {
             &include_str!("assets/core/staged_exports.mjs")
                 .replace("__BROKER_FUNCTIONS__", &exports),
             include_str!("assets/core/module_validation_end.mjs"),
-            include_str!("assets/core/staged_isolation_check.mjs"),
+            &include_str!("assets/core/staged_isolation_check.mjs").replace(
+                "__ACTOR_EXPORTS__",
+                &serde_json::to_string(
+                    &wodget_dom_vocab::host::ACTOR_EXPORTS
+                        .iter()
+                        .map(|&(name, _)| name)
+                        .collect::<Vec<_>>(),
+                )
+                .expect("static actor exports"),
+            ),
             include_str!("assets/core/validation_finish.mjs"),
         ]
         .concat()
@@ -100,10 +116,7 @@ pub(super) const SLICE_VALIDATION: &str = concat!(
 );
 
 // Staged broker validation already includes ISOLATED_BROKER_FUNCTIONS.
-pub(super) const STAGED_SLICE_VALIDATION: &str = concat!(
-    include_str!("assets/core/slice_validation.mjs"),
-    include_str!("assets/core/isolated_actor_validation.mjs"),
-);
+pub(super) const STAGED_SLICE_VALIDATION: &str = include_str!("assets/core/slice_validation.mjs");
 
 pub(super) const MOUNT_OPEN_STATS_PER_ACTOR_FIELDS: &str =
     include_str!("assets/core/mount_open_stats_per_actor_fields.mjs");
@@ -192,19 +205,25 @@ pub(super) const MOUNT_JSON_EVENTS: &str = include_str!("assets/core/mount_json_
 
 pub(super) const MOUNT_DOM_HELPERS: &str = concat!(
     include_str!("assets/core/mount_dom_helpers.mjs"),
+    include_str!("assets/core/immediate_layout.mjs"),
     include_str!("assets/core/immediate_slots.mjs"),
     include_str!("assets/core/declared_surfaces.mjs"),
     include_str!("assets/core/live_surfaces.mjs"),
     include_str!("assets/core/immediate_surface_end.mjs"),
     include_str!("assets/core/control_helpers.mjs"),
+    include_str!("assets/core/immediate_style.mjs"),
+    include_str!("assets/core/images.mjs"),
     include_str!("assets/core/immediate_controls.mjs"),
 );
 pub(super) const STAGED_DOM_HELPERS: &str = concat!(
     include_str!("assets/core/mount_dom_helpers.mjs"),
+    include_str!("assets/staged/layout.mjs"),
     include_str!("assets/staged/slots.mjs"),
     include_str!("assets/core/live_surfaces.mjs"),
     include_str!("assets/staged/surface_end.mjs"),
     include_str!("assets/core/control_helpers.mjs"),
+    include_str!("assets/staged/style.mjs"),
+    include_str!("assets/core/images.mjs"),
     include_str!("assets/staged/controls.mjs"),
 );
 pub(super) const NAMED_SLOTS: &str = include_str!("assets/staged/named_slots.mjs");
@@ -214,6 +233,8 @@ pub(super) const LAZY_GLOBALS: &str = include_str!("assets/core/lazy_globals.mjs
 pub(super) const MOUNT_LAZY: &str = concat!(
     include_str!("assets/core/mount_lazy.mjs"),
     include_str!("assets/core/mount_lazy_keys_immediate.mjs"),
+    include_str!("assets/core/lazy_pending.mjs"),
+    include_str!("assets/core/lazy_loader_immediate.mjs"),
     include_str!("assets/core/mount_lazy_drag_before.mjs"),
     include_str!("assets/core/mount_lazy_drag_immediate.mjs"),
     include_str!("assets/core/mount_lazy_view_before.mjs"),
@@ -223,6 +244,8 @@ pub(super) const MOUNT_LAZY: &str = concat!(
 pub(super) const STAGED_MOUNT_LAZY: &str = concat!(
     include_str!("assets/core/mount_lazy.mjs"),
     include_str!("assets/core/mount_lazy_keys_staged.mjs"),
+    include_str!("assets/core/lazy_pending.mjs"),
+    include_str!("assets/core/lazy_loader_staged.mjs"),
     include_str!("assets/core/mount_lazy_drag_before.mjs"),
     include_str!("assets/core/mount_lazy_drag_staged.mjs"),
     include_str!("assets/core/mount_lazy_view_before.mjs"),
@@ -314,5 +337,13 @@ pub(super) const MOUNT_PROBES: &str = include_str!("assets/core/mount_probes.mjs
 
 pub(super) const IMMEDIATE_BIND: &str = include_str!("assets/core/immediate_bind.mjs");
 
-pub(super) const MOUNT_BOOT_HELPERS_PER_ACTOR: &str =
-    include_str!("assets/core/mount_boot_helpers_per_actor.mjs");
+pub(super) const MOUNT_BOOT_HELPERS_PER_ACTOR: &str = concat!(
+    include_str!("assets/core/mount_boot_helpers_per_actor.mjs"),
+    include_str!("assets/core/immediate_prefix.mjs"),
+    include_str!("assets/core/mount_layout.mjs"),
+);
+pub(super) const STAGED_BOOT: &str = concat!(
+    include_str!("assets/core/mount_boot_helpers_per_actor.mjs"),
+    include_str!("assets/staged/prefix.mjs"),
+    include_str!("assets/core/mount_layout.mjs"),
+);

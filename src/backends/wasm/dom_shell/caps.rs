@@ -5,16 +5,32 @@ pub(super) const TOP_LEVEL_SHA256: &str = include_str!("assets/caps/top_level_sh
 
 pub(super) const TOP_LEVEL_WASM_CAPS: &str = include_str!("assets/caps/top_level_wasm_caps.mjs");
 
-pub(super) const TOP_LEVEL_JS_CAPS: &str = include_str!("assets/caps/top_level_js_caps.mjs");
+pub(super) const TOP_LEVEL_JS_CAPS: &str = concat!(
+    include_str!("assets/caps/top_level_js_caps.mjs"),
+    include_str!("assets/caps/immediate_snapshot.mjs"),
+    include_str!("assets/caps/check_properties.mjs"),
+);
+pub(super) const STAGED_JS_DATA: &str = concat!(
+    include_str!("assets/caps/top_level_js_caps.mjs"),
+    include_str!("assets/staged/snapshot.mjs"),
+    include_str!("assets/caps/check_properties.mjs"),
+);
 
 pub(super) const MOUNT_WASM_CAPS: &str = concat!(
+    include_str!("assets/caps/capability_state.mjs"),
     include_str!("assets/caps/mount_wasm_caps.mjs"),
+    include_str!("assets/caps/canonical_request.mjs"),
+    include_str!("assets/caps/immediate_resolve.mjs"),
+    include_str!("assets/caps/preload_pins.mjs"),
     include_str!("assets/caps/immediate_wasm_call.mjs"),
     include_str!("assets/caps/wasm_start.mjs"),
     include_str!("assets/caps/immediate_wasm_dispatch.mjs"),
 );
 pub(super) const STAGED_WASM_CAPS: &str = concat!(
-    include_str!("assets/caps/mount_wasm_caps.mjs"),
+    include_str!("assets/caps/capability_state.mjs"),
+    include_str!("assets/staged/resolve_pin.mjs"),
+    include_str!("assets/caps/canonical_request.mjs"),
+    include_str!("assets/caps/preload_pins.mjs"),
     include_str!("assets/caps/wasm_start.mjs"),
     include_str!("assets/staged/confined.mjs"),
     include_str!("assets/staged/confined_stream.mjs"),
@@ -56,7 +72,12 @@ pub(super) const MOUNT_RESPONSE: &str = concat!(
     include_str!("assets/caps/immediate_credential_tokens.mjs"),
     include_str!("assets/caps/credential_origin.mjs"),
     include_str!("assets/caps/immediate_declarations.mjs"),
+    include_str!("assets/caps/credential_fixed.mjs"),
+    include_str!("assets/caps/credential_mask.mjs"),
+    include_str!("assets/caps/credential_errors.mjs"),
     include_str!("assets/caps/credential_wire.mjs"),
+    include_str!("assets/caps/credential_mapping.mjs"),
+    include_str!("assets/caps/credential_end.mjs"),
     include_str!("assets/caps/immediate_credentials.mjs"),
     include_str!("assets/caps/immediate_readers.mjs"),
     include_str!("assets/caps/direct_request.mjs"),
@@ -67,7 +88,10 @@ pub(super) const STAGED_RESPONSE: &str = concat!(
     include_str!("assets/caps/response_headers.mjs"),
     include_str!("assets/staged/request_budget.mjs"),
     include_str!("assets/caps/credential_origin.mjs"),
+    include_str!("assets/caps/credential_mask.mjs"),
     include_str!("assets/caps/credential_wire.mjs"),
+    include_str!("assets/staged/credential_mapping.mjs"),
+    include_str!("assets/caps/credential_end.mjs"),
     include_str!("assets/staged/credentials.mjs"),
     include_str!("assets/caps/direct_request.mjs"),
     include_str!("assets/staged/packets.mjs"),

@@ -22,7 +22,7 @@
           actorDigestMismatch('conflicting digest or size for shared resource');
         return existing;
       }
-      const resource = {src, sha256, bytes};
+      const resource = {src, sha256, bytes, id:sources.size+1};
       sources.set(src, resource);
       return resource;
     }
@@ -54,7 +54,7 @@
           typeof m.wasm !== 'string' || !m.wasm ||
           typeof m.sha256 !== 'string' || !SHA256_HEX_RE.test(m.sha256))
         invalidActorModule('invalid per-actor descriptor at index ' + idx);
-      const requiredCapabilities = parseRequiredCapabilities(m.required_capabilities, m.actor_name);
+      const requiredCapabilities = m.required_capabilities ?? 0;
       const art = resolveRuntimePin(m.wasm, 'actor', false);
       if (art.bytes === null || (art.sha256 && art.sha256 !== m.sha256))
         actorDigestMismatch('missing size or conflicting actor digest');
@@ -91,7 +91,6 @@
       })),
       runBoundedWork(Array.from(slices), limit, async item => {
         const bytes = await loadVerifiedBinaryResource(item.src, baseFetch, item.sha256, cache, item.bytes);
-        validateWirBytes(bytes);
         item.wir = bytes;
         totalWirBytes += bytes.length;
       }),
@@ -99,7 +98,7 @@
     brokerLoaded = loaded;
     for (const {idx, name, headless, requiredCapabilities, instance, slice} of slots) {
       actorSlots.push({
-        idx, actorId:idx+1, name, headless, requiredCapabilities,
+        pins:slice?[instance,slice]:[instance], idx, actorId:idx+1, name, headless, requiredCapabilities,
         mod:instance.mod, wirBytes:slice?.wir ?? null, needsWir:!!slice,
         ex:null, mem:null, capFlags:1, nodes:new Map(), ...newFrameState(),
         listeners:new Map(), nodeListeners:new Map(), hostViews:new Map(),

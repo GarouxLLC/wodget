@@ -3438,6 +3438,27 @@ fn chromium_document_editor_wasm_backend_parity() {
     ))
     .unwrap();
     let policy = WodgetPolicy::from_json(FINDING5_EDITOR_POLICY).expect("parse policy");
+    if let Some(core) = std::env::var_os("WODGET_TEST_CORE_BROKER") {
+        let small = stage_runtime_dir("editor-negative", &actor_wasm, &fs::read(core).unwrap());
+        let err = compile_wasm(
+            FINDING5_EDITOR_SOURCE,
+            &policy,
+            Profile::Uix1,
+            &WasmEmitOptions {
+                embed: true,
+                runtime_dir: Some(small.clone()),
+                runtime_catalog: wasm_host::catalog(&small),
+                ..Default::default()
+            },
+        )
+        .err()
+        .expect("editor must require an editor-enabled broker");
+        let _ = fs::remove_dir_all(small);
+        assert!(
+            format!("{err:?}").contains("broker_host_editor_version"),
+            "{err:?}"
+        );
+    }
     let rt_dir = stage_runtime_dir("cdp-f5-wasm-rt", &actor_wasm, &broker_wasm);
     let bundle = compile_wasm(
         FINDING5_EDITOR_SOURCE,

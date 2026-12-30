@@ -6,7 +6,7 @@
   function inspectedRoot(slot,op){
     const [tag,id,actor]=op;
     const named=tag===17;
-    const name=named?op[4]:op[3],expected=named?op[5]:op[4];
+    const name=named?op[4]:op[3];
     const key=named?op[3]:'a'+actor;
     guard(slot.idx===actor && actorNameMatchesManifest(actor,name));
     let el=null;
@@ -22,30 +22,34 @@
       }
     }
     if(!el || (!named && el.parentNode!==rootEl))mismatch('missing root '+key);
-    if((!named || el.dataset.actorRoot) && el.dataset.actorRoot!==name)mismatch('actor name '+key);
-    if(el.dataset.compartment && el.dataset.compartment!==name)mismatch('compartment '+key);
     guard(!el._isActorRoot && typeof el._actorIdx!=='number' && !nestsWithAnyActorRoot(el));
-    if(el.childNodes.length!==expected)mismatch('child count '+key);
     return {id,key,el,name,named};
   }
 
-  function checkObservedChild(node,op){
-    const [,id,,,kind,text,expected]=op;
-    if(!node)mismatch('missing child '+id);
+  function observeBinding(w,op,handle){
+    const node=handle.el;
+    if(!node)mismatch('missing child '+op[1]);
     guard(!node._isActorRoot && typeof node._actorIdx!=='number');
-    if(kind===3){
-      if(node.nodeType!==8 || node.nodeValue!=='wte')mismatch('empty text marker '+id);
-    }else if(kind===2){
-      if(node.nodeType!==3 || node.nodeValue!==text)mismatch('text '+id);
-    }else{
-      if(node.nodeType!==1 || node.tagName.toLowerCase()!==text.toLowerCase() ||
-        (node.namespaceURI===SVG_NS)!==(kind===1))mismatch('element '+id);
-      let count=node.childNodes.length;
-      if(node.tagName==='TABLE' && count!==expected){
-        for(const ch of node.childNodes)if(ch.tagName==='TBODY' && !ch.attributes.length)count+=ch.childNodes.length-1;
-      }
-      if(expected!==0xffffffff && expected!==count)mismatch('child count '+id);
+    handle.children=node.childNodes.length;
+    handle.value=node.nodeValue;
+    w.u32(op[1]);
+    if(op[0]!==15){
+      w.str(handle.actorRoot=node.dataset.actorRoot);
+      w.str(handle.compartment=node.dataset.compartment);
+      w.u32(node.childNodes.length);
+      return;
     }
+    w.u8(node.nodeType);
+    w.u8(node.namespaceURI===SVG_NS);
+    w.str(node.tagName||node.nodeValue);
+    const count=node.childNodes.length;
+    let normalized=count;
+    if(node.tagName==='TABLE'){
+      for(const child of node.childNodes)
+        if(child.tagName==='TBODY'&&!child.attributes.length)normalized+=child.childNodes.length-1;
+    }
+    w.u32(count);
+    w.u32(normalized);
   }
 
   function inspectHydration(slot,bytes){
@@ -72,7 +76,7 @@
     const w=new BW(256),alloc=makeTransientSynthIdAllocator(stats);
     w.u32(roots.length);
     for(const root of roots)w.bytes(serializeAdoptSubtree(root.key,root.id,root.el,positions,alloc));
-    for(const op of ops)if(op[0]===15)checkObservedChild(handles.get(op[1]).el,op);
+    for(const op of ops)observeBinding(w,op,handles.get(op[1]));
     // No DOM writes, actor callback or broker call before submitting this ticket.
     const result=adoptHostRoots(hostStep,ticket,w.out());
     if(result.tag===REJECT)mismatch('broker rejected observed structure');
@@ -84,11 +88,13 @@
 
   function bindObserved(slot,op){
     const [tag,id,parentId,index,kind,value]=op;
-    let {el}=slot.observed.get(id);
-    guard(!slot.nodes.has(id));
+    const handle=slot.observed.get(id);
+    let {el}=handle;
+    guard(!slot.nodes.has(id) && !el._isActorRoot && typeof el._actorIdx!=='number');
+    guard(el.nodeValue===handle.value && el.childNodes.length===handle.children);
     if(tag!==15){
       const root=inspectedRoot(slot,op);
-      guard(root.el===el);
+      guard(root.el===el && el.dataset.actorRoot===handle.actorRoot && el.dataset.compartment===handle.compartment);
       el._isActorRoot=true;
       if(root.named)el._slotId=root.key;
       el.dataset.actorRoot=root.name;
@@ -106,7 +112,6 @@
         wrapper.remove();
       }
       guard(parent.childNodes[index]===el);
-      checkObservedChild(el,op);
       if(kind===3){
         const tn=document.createTextNode('');
         parent.replaceChild(tn,el);

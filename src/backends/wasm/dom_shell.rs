@@ -36,6 +36,7 @@ mod stream_swap;
 mod tile_map;
 mod timers;
 
+pub(crate) use stream_swap::staged_swap;
 pub use stream_swap::{
     emit_stream_swap_mjs, emit_stream_swap_mjs_unminified, emit_stream_swap_mjs_with_options,
 };
@@ -699,7 +700,11 @@ fn emit_isolated_variant(features: DomShellFeatures, staged: bool) -> String {
         out.push_str(core::NAMED_SLOTS);
     }
     if features.has_hydration {
-        out.push_str(stream_swap::SHARED_PREHYDRATE_JOURNAL_JS);
+        out.push_str(if staged {
+            stream_swap::STAGED_JOURNAL
+        } else {
+            stream_swap::SHARED_PREHYDRATE_JOURNAL_JS
+        });
         out.push_str(if staged {
             hydrate::STAGED_HYDRATE
         } else {
@@ -719,7 +724,11 @@ fn emit_isolated_variant(features: DomShellFeatures, staged: bool) -> String {
         out.push_str(caps::TOP_LEVEL_WASM_CAPS);
     }
     if features.has_js_caps {
-        out.push_str(caps::TOP_LEVEL_JS_CAPS);
+        out.push_str(if staged {
+            caps::STAGED_JS_DATA
+        } else {
+            caps::TOP_LEVEL_JS_CAPS
+        });
     }
 
     let module = out;
@@ -806,12 +815,16 @@ fn emit_isolated_variant(features: DomShellFeatures, staged: bool) -> String {
     } else {
         core::MOUNT_BROKER_HELPERS
     });
-    out.push_str(if network {
+    out.push_str(if network && staged {
+        registration::TABLES
+    } else if network {
         registration::NETWORK
     } else {
         registration::LOCAL
     });
-    out.push_str(if staged {
+    out.push_str(if staged && network {
+        registration::NETWORK_HOST
+    } else if staged {
         registration::STAGED
     } else {
         registration::COMMON
@@ -885,7 +898,11 @@ fn emit_isolated_variant(features: DomShellFeatures, staged: bool) -> String {
     }
 
     // 5. Event encoder & frame patcher
-    out.push_str(events::CAPTURE);
+    out.push_str(if staged {
+        events::STAGED_CAPTURE
+    } else {
+        events::CAPTURE
+    });
     out.push_str(core::MOUNT_POPOVERS);
     if staged {
         out.push_str(staged::APPLY);
@@ -1031,7 +1048,11 @@ fn emit_isolated_variant(features: DomShellFeatures, staged: bool) -> String {
     } else {
         core::IMMEDIATE_BIND
     });
-    boot.push_str(core::MOUNT_BOOT_HELPERS_PER_ACTOR);
+    boot.push_str(if staged {
+        core::STAGED_BOOT
+    } else {
+        core::MOUNT_BOOT_HELPERS_PER_ACTOR
+    });
     if features.has_hydration {
         boot.push_str(if staged {
             hydrate::STAGED_OPEN
@@ -1191,12 +1212,13 @@ mod tests {
             full_core,
             local_core,
             core::TOP_LEVEL_PER_ACTOR_HELPERS,
-            stream_swap::SHARED_PREHYDRATE_JOURNAL_JS,
+            stream_swap::STAGED_JOURNAL,
             hydrate::TOP_LEVEL_HYDRATE,
             services::TOP_LEVEL_EXTERNAL_URL,
             services::TOP_LEVEL_SERVICE_REPLIES,
             caps::TOP_LEVEL_SHA256,
             caps::TOP_LEVEL_WASM_CAPS,
+            caps::STAGED_JS_DATA,
             caps::TOP_LEVEL_JS_CAPS,
             loader::STAGED_ISOLATION,
             loader::IMMEDIATE_ISOLATION,
@@ -1229,6 +1251,8 @@ mod tests {
             core::LOCAL_ONLY,
             core::AMBIENT_PROBE,
             core::MOUNT_BROKER_HELPERS,
+            registration::TABLES,
+            registration::NETWORK_HOST,
             registration::NETWORK,
             registration::LOCAL,
             registration::COMMON,
@@ -1249,6 +1273,7 @@ mod tests {
             core::MOUNT_HOST_VIEW_OPEN,
             timers::HOST_VIEW_TIMERS_SHORTCUTS,
             history::HOST_VIEW_NAVIGATION_GUARD,
+            events::STAGED_CAPTURE,
             events::CAPTURE,
             core::MOUNT_POPOVERS,
             staged::APPLY,
@@ -1272,6 +1297,7 @@ mod tests {
             services::HOST_OP_PREFERENCES_SESSION,
             services::HOST_OP_CLIPBOARD_PRINT,
             core::MOUNT_PROBES,
+            core::STAGED_BOOT,
             core::MOUNT_BOOT_HELPERS_PER_ACTOR,
             hydrate::MOUNT_HYDRATE_OPEN,
             hydrate::STAGED_OPEN,
@@ -1315,7 +1341,7 @@ mod tests {
             ] {
                 assert_eq!(source.contains(methods), network, "mask {mask:04x}");
             }
-            assert_eq!(source.contains(registration::NETWORK), network);
+            assert_eq!(source.contains(registration::TABLES), network);
             assert_eq!(source.contains(registration::LOCAL), !network);
             assert_eq!(
                 source.contains(include_str!("dom_shell/assets/core/local_observation.mjs")),

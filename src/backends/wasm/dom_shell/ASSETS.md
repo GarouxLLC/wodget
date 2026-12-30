@@ -15,7 +15,9 @@ and CSS. Count the assembled output when assessing browser responsibilities.
 | DOM, native event sampling and writers | `core/`, `attributes/`, `events/` | [core](core.rs), [events](events.rs) |
 | Adoption, replay and early edits | `hydrate/`, `staged_hydration/`, `stream_swap/` | [hydration](hydrate.rs), [staged hydration](staged_hydration.rs), [journal](stream_swap.rs) |
 | Effect drivers | `registration/`, `dispatch/`, `caps/`, `history/`, `services/`, `timers/` | selector and corresponding Rust modules |
-| Lazy modules including the shared editor | `adapters/` | adapter table in selector |
+| Lazy modules and document bridge | `adapters/`, `adapters/editor/` | [adapter table](../dom_shell.rs), [editor selection](documents.rs) |
+| Editor commands and undo | `adapters/editor/*_staged.mjs` | [document model](../../../../crates/fetch-broker-wasm/src/host_wire/views/editor.rs) |
+| Staged decisions | `staged/`, `staged_hydration/` | [WHST dispatch](../../../../crates/fetch-broker-wasm/src/host_wire.rs) |
 | Shared VM | `legacy/` and shared fragments | [legacy](legacy.rs) |
 | Cached Oxc output by mask | `precomputed/` | [cache index](precomputed.rs) |
 

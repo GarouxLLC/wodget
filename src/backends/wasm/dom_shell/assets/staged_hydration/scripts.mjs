@@ -1,9 +1,9 @@
 
   function replayReply(r){
     if(r.tag===REJECT){
-      const message=r.s();
+      const denied=r.b(),message=r.s();
       r.end();
-      if(message.startsWith('SSR_REPLAY_DENIED'))throw Error(message);
+      if(denied)throw Error(message);
       throw new HydrationMismatchError(message);
     }
     guard(r.tag===WORK);

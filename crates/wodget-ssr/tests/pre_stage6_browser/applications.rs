@@ -72,17 +72,19 @@ fn application(name: &str) -> wodget::wasm::WasmBundle {
 
 fn open(name: &str, profile: usize, dir: &Path) -> (StaticServer, BrowserSession) {
     let mut b = application(name);
-    let pins = serde_json::to_value(&b.manifest.runtime.adapters).unwrap();
+    let original = b.manifest.runtime.adapters.clone();
+    let layout = checked_adapter_layout(&b);
     if profile == 0 {
         b.attach_runtime_dir(dir)
     } else {
         b.attach_staged_csr(dir, true)
     }
     .unwrap();
-    assert_eq!(
-        pins,
-        serde_json::to_value(&b.manifest.runtime.adapters).unwrap()
-    );
+    assert_eq!(layout, checked_adapter_layout(&b));
+    if profile == 0 {
+        assert_eq!(original, b.manifest.runtime.adapters);
+    }
+    let pins = serde_json::to_value(&b.manifest.runtime.adapters).unwrap();
     println!(
         "{name} profile={profile} mask={:04x} js={} pins={pins}",
         b.manifest.dom_shell_features.bitmask(),

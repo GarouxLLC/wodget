@@ -12,6 +12,7 @@ pub(super) struct Inspection {
     ticket: Ticket,
     bytes: Vec<u8>,
     roots: Rows<u32, String>,
+    expected: Vec<u8>,
 }
 
 struct ReplayPlan {
@@ -252,23 +253,26 @@ impl HostSession {
         }
         Ok(())
     }
+    pub(crate) fn can_replace(&self, owner: Binding) -> bool {
+        self.pending.is_none()
+            && self.binding(owner.actor) == Some(owner)
+            && self.hydration.as_ref().is_some_and(|h| {
+                !h.live
+                    && !h.failed
+                    && !h.strict
+                    && !h.ready.contains(&owner.actor)
+                    && !h.replacing.contains(&owner.actor)
+                    && h.inspection
+                        .as_ref()
+                        .is_none_or(|i| i.ticket.binding == owner)
+            })
+    }
     pub(crate) fn replace(&mut self, owner: Binding, slot: u32) -> Option<Binding> {
-        if self.binding(owner.actor) != Some(owner) || owner.actor != slot || self.pending.is_some()
-        {
+        if owner.actor != slot || !self.can_replace(owner) {
             return None;
         }
         let h = self.hydration.as_mut()?;
-        if h.live
-            || h.failed
-            || h.strict
-            || h.ready.contains(&slot)
-            || h.inspection
-                .as_ref()
-                .is_some_and(|i| i.ticket.binding != owner)
-            || !h.replacing.insert(slot)
-        {
-            return None;
-        }
+        h.replacing.insert(slot);
         h.forget(slot);
         self.dom.reset_actor_dom(slot);
         self.effects.retire(owner);
@@ -397,12 +401,18 @@ impl HostSession {
             ticket,
             bytes: bytes.to_vec(),
             roots: p.roots,
+            expected: p.bytes.clone(),
         });
         Ok(Batch {
             ticket,
             count: p.binds,
             commands: p.bytes,
         })
+    }
+
+    pub(crate) fn expected_dom(&self, ticket: Ticket) -> Option<&[u8]> {
+        let inspection = self.hydration.as_ref()?.inspection.as_ref()?;
+        (inspection.ticket == ticket).then_some(&inspection.expected)
     }
 
     pub(crate) fn adopt(&mut self, ticket: Ticket, roots: Vec<&[u8]>) -> Result<Batch, Fault> {

@@ -12,8 +12,23 @@
 
 /// Single shared pre-hydration edit journal implementation used by both
 /// `stream-swap.mjs` and `dom-shell.mjs` (when `has_hydration` is enabled).
-pub(super) const SHARED_PREHYDRATE_JOURNAL_JS: &str =
-    include_str!("assets/stream_swap/shared_prehydrate_journal_js.mjs");
+pub(super) const SHARED_PREHYDRATE_JOURNAL_JS: &str = concat!(
+    include_str!("assets/stream_swap/shared_prehydrate_journal_js.mjs"),
+    include_str!("assets/stream_swap/capture_immediate.mjs"),
+    include_str!("assets/stream_swap/apply.mjs"),
+    include_str!("assets/stream_swap/supersede_immediate.mjs"),
+    include_str!("assets/stream_swap/finish.mjs"),
+    include_str!("assets/stream_swap/api.mjs"),
+);
+pub(super) const STAGED_JOURNAL: &str = concat!(
+    include_str!("assets/stream_swap/shared_prehydrate_journal_js.mjs"),
+    include_str!("assets/stream_swap/capture_staged.mjs"),
+    include_str!("assets/stream_swap/apply.mjs"),
+    include_str!("assets/stream_swap/supersede_staged.mjs"),
+    include_str!("assets/stream_swap/finish.mjs"),
+    include_str!("assets/stream_swap/bind_staged.mjs"),
+    include_str!("assets/stream_swap/api.mjs"),
+);
 
 const STREAM_SWAP_MJS_BODY: &str = include_str!("assets/stream_swap/stream_swap_mjs_body.mjs");
 
@@ -41,10 +56,24 @@ pub fn emit_stream_swap_mjs_with_options(minify: bool) -> String {
 
 /// Emits the readable, unminified `stream-swap.mjs` classic script.
 pub fn emit_stream_swap_mjs_unminified() -> String {
+    with_journal(SHARED_PREHYDRATE_JOURNAL_JS)
+}
+
+pub(crate) fn staged_swap(minify: bool) -> String {
+    let src = with_journal(STAGED_JOURNAL);
+    #[cfg(feature = "minify-js")]
+    if minify {
+        return super::minify_js(&src, false);
+    }
+    let _ = minify;
+    src
+}
+
+fn with_journal(journal: &str) -> String {
     let mut out =
         String::with_capacity(SHARED_PREHYDRATE_JOURNAL_JS.len() + STREAM_SWAP_MJS_BODY.len() + 36);
     out.push_str(include_str!("assets/stream_swap/open.mjs"));
-    out.push_str(SHARED_PREHYDRATE_JOURNAL_JS);
+    out.push_str(journal);
     out.push('\n');
     out.push_str(STREAM_SWAP_MJS_BODY);
     out.push_str(include_str!("assets/stream_swap/close.mjs"));

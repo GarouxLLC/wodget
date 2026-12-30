@@ -204,6 +204,7 @@ enum WasmRuntimeRole {
         per_actor_isolation: bool,
     },
     Broker {
+        editor: bool,
         per_actor_isolation: bool,
         host_abi_version: Option<u32>,
     },
@@ -733,6 +734,7 @@ fn validate_parsed_wasm_role(
             }
         }
         WasmRuntimeRole::Broker {
+            editor,
             per_actor_isolation,
             host_abi_version,
         } => {
@@ -800,6 +802,18 @@ fn validate_parsed_wasm_role(
                     ));
                 }
                 validate_host_exports(parsed, version, label)?;
+                if editor {
+                    let marker = require_wasm_func_export(
+                        parsed,
+                        "broker_host_editor_version",
+                        P0,
+                        R1,
+                        label,
+                    )?;
+                    if parsed.func_const_i32(marker) != Some(1) {
+                        return Err(format!("{label}: unsupported editor broker version"));
+                    }
+                }
                 require_wasm_func_export(parsed, STAGED_HOST_REGISTRATION, P1, R1, label)?;
             }
             for &(name, arity) in BROKER_FUNCTIONS {
@@ -3931,6 +3945,17 @@ impl WasmBundle {
         let mut next_manifest = self.manifest.clone();
         let mut replacements = Vec::new();
         if let Some((staged, minify)) = &shell {
+            if next_manifest.runtime.stream_swap.is_some() {
+                let source = dom_shell::staged_swap(*minify);
+                next_manifest.artifacts.insert(
+                    "stream-swap.mjs".into(),
+                    ArtifactDigest {
+                        bytes: source.len(),
+                        sha256: digest(source.as_bytes()),
+                    },
+                );
+                replacements.push(("stream-swap.mjs".into(), source));
+            }
             for adapter in
                 dom_shell::adapter_modules(next_manifest.dom_shell_features, *minify, true)
             {
@@ -3976,6 +4001,7 @@ impl WasmBundle {
         required_roles.push((
             broker_fname,
             WasmRuntimeRole::Broker {
+                editor: next_manifest.dom_shell_features.has_document_editor,
                 per_actor_isolation: is_per_actor,
                 host_abi_version: next_manifest.host_abi_version,
             },
@@ -5080,7 +5106,11 @@ fn emit_bundle_scoped(
     }
 
     let stream_swap = if options.enable_ssr {
-        let swap_mjs = emit_stream_swap_mjs_with_options(options.minify_js);
+        let swap_mjs = if host_abi_version.is_some() {
+            dom_shell::staged_swap(options.minify_js)
+        } else {
+            emit_stream_swap_mjs_with_options(options.minify_js)
+        };
         artifacts_map.insert(
             "stream-swap.mjs".to_owned(),
             ArtifactDigest {
@@ -5142,6 +5172,7 @@ fn emit_bundle_scoped(
                 runtime_dir,
                 broker_fname,
                 WasmRuntimeRole::Broker {
+                    editor: dom_shell_features.has_document_editor,
                     per_actor_isolation: is_per_actor,
                     host_abi_version,
                 },
@@ -7714,6 +7745,7 @@ app "NoValidateFailClosed" {
             (
                 "crates/fetch-broker-wasm/target/wasm32-wasip1/release/fetch_broker_wasm.wasm",
                 WasmRuntimeRole::Broker {
+                    editor: false,
                     per_actor_isolation: true,
                     host_abi_version: None,
                 },

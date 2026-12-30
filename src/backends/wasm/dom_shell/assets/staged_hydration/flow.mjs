@@ -158,11 +158,24 @@
     if(typeof preloadWasmCapabilities==='function')await preloadWasmCapabilities();
     guard(!stats.disposed && !mountAborted && step===hostStep);
     const focus=preHydrateJournal.captureFocus(rootEl)||savedFocus;
+    // Draining a nonempty journal also removes its physical overflow latch.
+    const overflow=preHydrateJournal.overflowed(rootEl);
     const edits=preHydrateJournal.takeEdits(rootEl);
-    pendingStrictBytes=checkEditSnapshot(step,3,edits);
+    pendingStrictBytes=checkEditSnapshot(step,3,edits,overflow);
     pendingStrictEvents.push(...edits);
     rootEl._wodgetStrictBound=true;
     return focus;
+  }
+
+  function mayRecover(phase,slot){
+    const r=hostStep.request(OBSERVE,23,(_,a,p)=>{
+      a[p]=RECOVER_SCOPE;
+      a[p+1]=phase;
+      a.set(slot.binding,p+2);
+      a[p+22]=slot.faulted?1:0;
+    });
+    r.end();
+    return r.tag===WORK;
   }
 
   function prepareSwaps(strict){
@@ -170,7 +183,7 @@
       flushSwaps(!strict);
       return true;
     }catch(err){
-      if(strict || !(err instanceof HydrationMismatchError))throw err;
+      if(!(err instanceof HydrationMismatchError)||!mayRecover(0,actorSlots[0]))throw err;
       // Scratch validation never published a root. No actor has run yet.
       recordError('hydration_swap_rejected',String(err.message));
       const focus=preHydrateJournal.captureFocus(rootEl);
@@ -188,6 +201,7 @@
   }
 
   async function hydrateSsr(){
+    preHydrateJournal.bind(rootEl,orderEdits);
     const strict=Boolean(confirmReplay),consumed=strict?[]:null;
     if(!prepareSwaps(strict))return;
     hydrationGateActive=true;
@@ -215,7 +229,7 @@
           hydrateActor(slot,block,consumed,prefix);
           bound++;
         }catch(err){
-          if(strict || !(err instanceof HydrationMismatchError) || slot.faulted || String(err.message).includes('SSR_REPLAY_DENIED'))throw err;
+          if(!(err instanceof HydrationMismatchError)||!mayRecover(1,slot))throw err;
           recordError('hydration_fallback',String(err.message));
           stats.hydrationFallback=true;
           await recoverActor(slot,prefix,focus);
@@ -224,6 +238,7 @@
         slot.wirBytes=null;
       }
       if(strict)focus=await confirmHydration(prefix,consumed,focus);
+      else if(preHydrateJournal.overflowed(rootEl))throw Error('hydration journal capacity exceeded');
       guard(!stats.disposed && !mountAborted && brokerEx.broker_hydration_confirm(1)===1 && brokerHydrationIsLive());
       strictHydrateCommentSwaps.length=0;
       strictSwapRollbacks.length=0;

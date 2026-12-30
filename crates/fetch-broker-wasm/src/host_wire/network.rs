@@ -3,6 +3,7 @@
 use super::*;
 use crate::transport::JsonVal as Json;
 use std::collections::{BTreeMap, BTreeSet};
+pub(super) mod registration;
 
 fn bytes(out: &mut Vec<u8>, value: &[u8]) {
     out.extend((value.len() as u32).to_le_bytes());

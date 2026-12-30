@@ -11,9 +11,13 @@ use crate::{
     host_relay::{Delivery, Drain},
 };
 use wodget_dom_vocab::host::*;
+mod actors;
+mod capability;
 mod controls;
 mod network;
+mod observation;
 mod range;
+mod render;
 mod routes;
 mod scripts;
 mod services;
@@ -148,6 +152,7 @@ pub(crate) struct Channel {
     drain: Option<Drain>,
     early_slots: Option<Box<DomBrokerState>>,
     session: Option<HostSession>,
+    planned_names: Option<Vec<String>>,
     disposed: bool,
 }
 
@@ -155,6 +160,7 @@ impl Channel {
     pub(crate) const fn new() -> Self {
         Self {
             session: None,
+            planned_names: None,
             early_slots: None,
             drain: None,
             issued: None,
@@ -235,6 +241,18 @@ impl Channel {
         if r.u32()? as usize != r.0.len() {
             return Err(ERR_BAD_INPUT_LEN);
         }
+        if tag == ACTOR_PLAN && !self.is_bound() && !self.disposed {
+            let mut payload = Vec::new();
+            let tag = actors::plan(r, &mut payload, &mut self.planned_names)?;
+            out.extend(payload);
+            return Ok(tag);
+        }
+        if tag == CAPABILITY_PLAN && !self.disposed {
+            return capability::pin(r, out);
+        }
+        if tag == FETCH_TABLES && !self.is_bound() && !self.disposed {
+            return network::registration::tables(r, out);
+        }
         if tag == NETWORK_PLAN && !self.is_bound() && !self.disposed {
             return network::plan(r, out);
         }
@@ -292,12 +310,56 @@ impl Channel {
                     let len = r.u32()? as usize;
                     roots.push(r.take(len)?);
                 }
-                r.end()?;
+                if self.planned_names.is_some() {
+                    let Some(expected) = session.expected_dom(ticket) else {
+                        return Ok(STALE);
+                    };
+                    if !observation::observed(expected, r)? {
+                        if session.strict {
+                            session.confirm_hydration(false);
+                        }
+                        return Ok(REJECT);
+                    }
+                } else {
+                    r.end()?;
+                }
                 Self::batch(session.adopt(ticket, roots), ticket.binding, APPLY, out)
             }
             PREPARE => Self::prepare(session, r, out, &mut self.issued),
             FINISH => Self::finish(session, r, out, self.drain.as_mut().zip(router)),
             OBSERVE => self.observation(r, out, router, access),
+            ORDERED => {
+                let mut header = Reader(r.0);
+                if !matches!(
+                    header.byte()?,
+                    OBSERVE_TIMER
+                        | HOST_VALUE
+                        | HOST_FAILURE
+                        | HOST_LIVE
+                        | HOST_SEND
+                        | HOST_REFUSED
+                        | HOST_COMPLETE
+                        | HOST_EVALUATE
+                        | HOST_MATCH
+                        | HOST_STREAM_START
+                        | HOST_BODY
+                ) {
+                    return Err(ERR_INVALID_TAG);
+                }
+                header.u32()?;
+                let seq = header.u64()?;
+                let at = out.len();
+                out.extend(0u64.to_le_bytes());
+                let tag = self.observation(r, out, router, access)?;
+                if tag == WORK {
+                    out[at..at + 8].copy_from_slice(
+                        &seq.checked_add(1).ok_or(ERR_LIMIT_EXCEEDED)?.to_le_bytes(),
+                    );
+                } else {
+                    out.drain(at..at + 8);
+                }
+                Ok(tag)
+            }
             DISPOSE => {
                 let scope = match r.byte()? {
                     0 => None,
@@ -407,8 +469,16 @@ impl Channel {
                 return Ok(REJECT);
             }
         };
+        if self
+            .planned_names
+            .as_ref()
+            .is_some_and(|names| *names != table.names)
+        {
+            return Err(ERR_PROTOCOL);
+        }
         let surfaces = table.observations();
         let mut session = HostSession::bind(epoch, table.slots)?;
+        session.planned = self.planned_names.is_some();
         session.actor_names = table.names;
         session.strict = flags & STRICT != 0;
         if let Some(routes) = routes {
@@ -446,6 +516,57 @@ impl Channel {
     ) -> Result<u16, i32> {
         let session = self.session.as_mut().ok_or(ERR_PROTOCOL)?;
         match r.0.first().copied() {
+            Some(EDIT_ORDER) => {
+                r.byte()?;
+                scripts::edit_order(r, out)
+            }
+            Some(RECOVER_SCOPE) => {
+                r.byte()?;
+                let phase = r.byte()?;
+                let owner = r.binding()?;
+                let faulted = r.byte()?;
+                r.end()?;
+                if session.strict || faulted != 0 || session.binding(owner.actor) != Some(owner) {
+                    return Ok(REJECT);
+                }
+                match (phase, session.holding()) {
+                    (0, false) if !session.pending() => Ok(WORK),
+                    (1, true) if session.can_replace(owner) => Ok(WORK),
+                    _ => Ok(REJECT),
+                }
+            }
+            Some(LAYOUT | STYLE | ASSET) => render::plan(r, out),
+            Some(FAULT_SCOPE) => {
+                r.byte()?;
+                let owner = r.binding()?;
+                let isolated = r.byte()?;
+                r.end()?;
+                Ok(if isolated == 1 && session.can_quarantine(owner) {
+                    RETIRE
+                } else {
+                    REJECT
+                })
+            }
+            Some(DOM_INPUT | DOM_PREFIX) => controls::event(r, out),
+            Some(DATA_CREDIT) => {
+                r.byte()?;
+                let id = r.u32()?;
+                let complete = r.text()? == "complete";
+                let neutral = r.byte()?;
+                let n = r.u32()?;
+                r.end()?;
+                if let Some(left) = session.effects.data_credit(id, complete || neutral == 1, n) {
+                    out.extend(left.to_le_bytes());
+                    out.extend(64u32.to_le_bytes());
+                    out.extend(4096u32.to_le_bytes());
+                    return Ok(WORK);
+                }
+                Ok(REJECT)
+            }
+            Some(CREDENTIAL_ERROR) => {
+                r.byte()?;
+                network::registration::credential_error(r, out)
+            }
             Some(CONTROL) => {
                 r.byte()?;
                 controls::decide(r, out)
@@ -591,8 +712,17 @@ impl Channel {
         access: ReplayAccess<'_>,
     ) -> Result<u16, i32> {
         match r.byte()? {
-            INDEX_REPLAY => scripts::index(session, r, out),
-            READ_REPLAY => scripts::read(session, r, out, relay),
+            tag @ (INDEX_REPLAY | READ_REPLAY) => {
+                let result = if tag == INDEX_REPLAY {
+                    scripts::index(session, r, out)
+                } else {
+                    scripts::read(session, r, out, relay)
+                };
+                if session.strict && result != Ok(WORK) {
+                    session.confirm_hydration(false);
+                }
+                result
+            }
             CHECK_EDITS => match session.check_edits(r.0) {
                 Ok(bytes) => {
                     out.extend(bytes.to_le_bytes());
@@ -953,6 +1083,9 @@ impl Channel {
                         router,
                     )?;
                     out.extend(cursor.unwrap_or_default().to_le_bytes());
+                }
+                if session.planned {
+                    out.extend(session.next_turn(ticket.binding.actor).to_le_bytes());
                 }
                 Self::encode_commands(work.commands, out);
                 Ok(WORK)

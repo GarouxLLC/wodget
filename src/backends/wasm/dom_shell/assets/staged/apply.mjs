@@ -145,40 +145,39 @@
     }else if(lid)installDomListener(slot.idx,id,ev,lid,flags,el);
   }
 
-  function patchAttr(el,id,k,v,remove){
+  function patchAttr(el,id,k,v,remove,kind){
     if(remove){
-      if(k==='style')clearInlineStyle(el);
-      else if(k==='native:range')el._rangePlan=null;
-      else if(k==='multiple'){el.multiple=false;el.removeAttribute(k);}
-      else if(el.tagName==='IMG' && k==='src')syncImgSrc(el,null);
-      else if(k==='href' && typeof syncExternalLink==='function'){
+      if(kind===3)clearInlineStyle(el);
+      else if(kind===1)el._rangePlan=null;
+      else if((kind===7||kind===8)){el.multiple=false;el.removeAttribute(k);}
+      else if(el.tagName==='IMG' && kind===4)syncImgSrc(el,null);
+      else if(kind===9 && typeof syncExternalLink==='function'){
         el._rawExternalHref=null;
         el.removeAttribute(k);
         if(el.hasAttribute('data-external-op'))syncExternalLink(el);
       }else{
         el.removeAttribute(k);
-        if(k==='data-external-op' && typeof syncExternalLink==='function')syncExternalLink(el);
+        if(kind===13 && typeof syncExternalLink==='function')syncExternalLink(el);
       }
       return;
     }
-    guard(!isReservedShellAttr(k,true));
-    if(k==='native:range')el._rangePlan=v;
-    else if(k.startsWith('native:'))return;
-    else if(k==='style')applyInlineStyle(el,v);
-    else if(el.tagName==='IMG' && k==='src' && config.assets && Object.prototype.hasOwnProperty.call(config.assets,v))syncImgSrc(el,v);
-    else if(k==='indeterminate')el.indeterminate=v==='true';
-    else if(k==='multiple'){
-      el.multiple=v===''||v==='true'||v==='multiple';
+    if(kind===1)el._rangePlan=v;
+    else if(kind===2)return;
+    else if(kind===3)applyInlineStyle(el,v);
+    else if(el.tagName==='IMG' && kind===4 && config.assets && Object.prototype.hasOwnProperty.call(config.assets,v))syncImgSrc(el,v);
+    else if(kind===5||kind===6)el.indeterminate=kind===6;
+    else if((kind===7||kind===8)){
+      el.multiple=kind===8;
       if(el.multiple)el.setAttribute(k,'');else el.removeAttribute(k);
-    }else if(k==='href' && el.hasAttribute('data-external-op') && typeof syncExternalLink==='function'){
+    }else if(kind===9 && el.hasAttribute('data-external-op') && typeof syncExternalLink==='function'){
       el._rawExternalHref=v;
       syncExternalLink(el);
     }else{
-      if(el.tagName==='OPTION' && k==='value')el._optKey=v;
+      if(el.tagName==='OPTION' && kind===10)el._optKey=v;
       el.setAttribute(k,v);
-      if((k==='data-drag-source'||k==='data-drag-target') && config.dom_shell_features?.has_drag)bindDrag(el,id);
-      if((k==='data-route-op'||k==='data-route-arg') && typeof syncRouteHref==='function')syncRouteHref(el);
-      if(k==='data-external-op' && typeof syncExternalLink==='function')syncExternalLink(el);
+      if(kind===11 && config.dom_shell_features?.has_drag)bindDrag(el,id);
+      if(kind===12 && typeof syncRouteHref==='function')syncRouteHref(el);
+      if(kind===13 && typeof syncExternalLink==='function')syncExternalLink(el);
     }
   }
 
@@ -234,9 +233,9 @@
     guard(canMutatePatchNode(el,slot.idx));
     switch(tag){
       case 3:el.nodeValue=x;break;
-      case 4:case 5:patchAttr(el,id,x,y,tag===5);break;
+      case 4:case 5:patchAttr(el,id,x,y,tag===5,tag===5?y:z);break;
       case 6:patchProperty(el,x);break;
-      case 7:replacePatchListener(slot,el,id,x,y,z);break;
+      case 7:replacePatchListener(slot,el,id,x,y,z|(op[5]<<8));break;
       case 9:removePatchNode(slot,el,id,x);break;
       case 10:case 11:case 12:case 13:activations.push([el,op]);break;
       default:throw Error('unknown live command');
@@ -308,9 +307,10 @@
     const intentCount=work.u(),renderDelta=work.u(),commitDelta=work.u(),flags=work.y();
     guard(flags===0 || flags===2 || flags===3);
     const cursor=relayEnabled?work.wide():0n;
+    const nextTurn=work.wide();
     const effects=readResources(work,2*intentCount);
     work.end();
-    slot.turn++;
+    slot.turn=nextTurn;
     return {activations,telemetry,effects,intentCount,count:ops.length,cursor,origin,
       renderDelta,commitDelta,flags};
   }

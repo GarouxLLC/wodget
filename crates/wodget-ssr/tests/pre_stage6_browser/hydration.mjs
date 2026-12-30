@@ -2,7 +2,7 @@
   const {mount}=await import('/dom-shell.mjs');
   const html=await (await fetch('/fixture')).text();
   const summaries=[];
-  for(const mode of ['strict','reject','mismatch','recover','exact','overflow','late']){
+  for(const mode of ['strict','reject','mismatch','recover','exact','overflow','late','latePhysical']){
     const doc=new DOMParser().parseFromString(html,'text/html');
     for(const script of doc.body.querySelectorAll('script[type=module]'))script.remove();
     const main=document.querySelector('main');
@@ -59,15 +59,15 @@
       confirmed++;
       if(!Object.isFrozen(receipt)||!Object.isFrozen(receipt.consumed))throw Error('mutable receipt');
       count=receipt.consumed.length;
-      if(['exact','overflow','late'].includes(mode)){
+      if(['exact','overflow','late','latePhysical'].includes(mode)){
         const input=document.createElement('textarea');
         input.dataset.wodgetCid='synthetic-edit';
         root.append(input);
         input.value='é'.repeat(32768)+(mode==='overflow'?'x':'');
         input.dispatchEvent(new Event('input',{bubbles:true}));
-        if(mode==='late')root.contains=function(node){
+        if(mode==='late'||mode==='latePhysical')root.contains=function(node){
           delete root.contains;
-          input.value+='x';
+          input.value+=mode==='latePhysical'?'x'.repeat(1048577):'x';
           input.dispatchEvent(new Event('input',{bubbles:true}));
           input.remove();
           return root.contains(node);
@@ -88,7 +88,7 @@
         same:alpha===root.querySelector('.alpha-btn'),fallback:stats.hydrationFallback,terminal:stats.terminalEffectMappings,
         faults:stats.isolatedActorFaults,hydrated:stats.hydrated});
       app.unmount();
-    }catch(err){summaries.push({mode,inside,calls,count,confirmed,error:String(err),trace:String(err.stack).slice(0,480)});}
+    }catch(err){summaries.push({mode,inside,calls,count,confirmed,code:err.code,error:String(err),trace:String(err.stack).slice(0,480)});}
   }
   delete globalThis.__WODGET_REGISTER_SWAP_ADMITTER__;
   return summaries;

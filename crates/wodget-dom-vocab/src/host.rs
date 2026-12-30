@@ -37,6 +37,10 @@ pub const ADOPT: u16 = 6;
 pub const EARLY_SLOTS: u16 = 7;
 pub const EARLY_SWAP: u16 = 8;
 pub const NETWORK_PLAN: u16 = 9;
+pub const FETCH_TABLES:u16=11;
+pub const CAPABILITY_PLAN:u16=12;
+pub const ORDERED:u16=13;
+pub const DESCRIPTOR:u16=0x200;
 
 pub const BOUND: u16 = 101;
 pub const APPLY: u16 = 102;
@@ -66,6 +70,36 @@ pub const CHECK_EDITS: u8 = 23;
 pub const INDEX_REPLAY: u8 = 24;
 pub const READ_REPLAY: u8 = 25;
 pub const CONTROL: u8 = 26;
+pub const DATA_CREDIT: u8 = 40;
+pub const DOM_INPUT: u8 = 41;
+pub const DOM_PREFIX: u8 = 42;
+pub const CREDENTIAL_ERROR: u8 = 39;
+pub const LAYOUT: u8 = 34;
+pub const STYLE: u8 = 35;
+pub const ASSET: u8 = 36;
+pub const FAULT_SCOPE: u8 = 37;
+pub const EDIT_ORDER: u8 = 32;
+pub const RECOVER_SCOPE: u8 = 33;
+pub const ACTOR_PLAN: u16 = 10;
+/// Required function observations in ACTOR_PLAN order. Zero is unconditional.
+pub const ACTOR_EXPORTS: &[(&str, u32)] = &[
+    ("actor_abi_version", 0),
+    ("actor_capabilities_flags", 0),
+    ("actor_input_ptr", 0),
+    ("actor_output_ptr", 0),
+    ("actor_output_len", 0),
+    ("actor_mount", 0),
+    ("actor_dispatch_event", 0),
+    ("actor_deliver_response", 0),
+    ("actor_deliver_error", 0),
+    ("actor_load_program", 1),
+    ("actor_hydrate", 4),
+    ("actor_hydrate_prepare", 4),
+    ("actor_bind_isolated_actor", 16),
+    ("actor_deliver_store_update", 16),
+    ("actor_deliver_store_update_batch", 16),
+    ("actor_deliver_invalidation", 16),
+];
 pub const VIEW: u8 = 31;
 pub const PROVIDER_RESULT: u8 = 28;
 pub const PROVIDER_FAILURE: u8 = 29;
@@ -185,6 +219,24 @@ pub fn http_refusal(status: u16) -> Option<&'static str> {
 pub const RANGED_COMMANDS: &[u8] = &[2, 3, 4, 13];
 pub const TEXT_REF: u16 = 0x100;
 pub const MIN_TEXT_REF_BYTES: usize = 1024;
+
+/// A trailing byte after the ordinary or ranged operands on attribute commands.
+pub fn attribute(key: &str, value: &str) -> u8 {
+    match key {
+        "native:range" => 1,
+        k if k.starts_with("native:") => 2,
+        "style" => 3,
+        "src" => 4,
+        "indeterminate" => 5 + u8::from(value == "true"),
+        "multiple" => 7 + u8::from(matches!(value, "" | "true" | "multiple")),
+        "href" => 9,
+        "value" => 10,
+        "data-drag-source" | "data-drag-target" => 11,
+        "data-route-op" | "data-route-arg" => 12,
+        "data-external-op" => 13,
+        _ => 0,
+    }
+}
 
 pub const COMMANDS: [&str; 18] = [
     "uus",    // MountRoot

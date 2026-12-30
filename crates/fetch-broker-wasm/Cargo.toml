@@ -13,6 +13,8 @@ crate-type = ["cdylib", "rlib"]
 [features]
 # Opt-in WHST experiments. Default bundles still use the immediate exports.
 candidate-host = []
+# For hosts without document_editor. Never change the default runtime.
+candidate-core = ["candidate-host"]
 
 [dependencies]
 actor-broker-checked = { path = "../actor-broker-checked" }

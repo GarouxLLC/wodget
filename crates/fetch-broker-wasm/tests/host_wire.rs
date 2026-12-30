@@ -638,6 +638,64 @@ fn live_csr_empty_frame_and_rejected_rebind() {
 }
 
 #[test]
+fn planned_actor_receipts_preserve_envelopes_and_bind_names() {
+    let mut b = Broker::new();
+    let mut input = counted(b"bounded");
+    input.push(0);
+    input.extend(1u32.to_le_bytes());
+    input.extend(0u32.to_le_bytes());
+    for s in ["demo", "demo", "0"] {
+        input.extend(counted(s.as_bytes()))
+    }
+    input.push(0);
+    input.extend(1u32.to_le_bytes());
+    input.extend(counted(&[b'a'; 64]));
+    input.extend(88u32.to_le_bytes());
+    input.push(0);
+    input.extend(1u32.to_le_bytes());
+    input.extend(16u32.to_le_bytes());
+    input.push(1);
+    input.extend([1; 16]);
+    let mut bad = input.clone();
+    *bad.last_mut().unwrap() = 0;
+    assert_eq!(b.host_step_bytes(&envelope(10, &bad)), 1);
+    assert_eq!(
+        b.output(),
+        envelope(
+            107,
+            &counted(b"actor module missing required export actor_deliver_invalidation")
+        )
+    );
+    assert_eq!(b.host_step_bytes(&envelope(10, &input)), 1);
+    assert_eq!(b.output(), envelope(104, &[16, 0, 0, 0, 16, 0, 0, 0, 0]));
+    let bind_names = |name: &[u8]| {
+        let mut slots = u32::MAX.to_le_bytes().to_vec();
+        slots.extend(1u32.to_le_bytes());
+        slots.extend(counted(name));
+        slots.extend(counted(b"[]"));
+        let mut body = vec![1, 0, 0, 0, 0, 0, 0, 0, 2];
+        body.extend(counted(&slots));
+        envelope(1, &body)
+    };
+    assert_eq!(b.host_step_bytes(&bind_names(b"other")), ERR_PROTOCOL);
+    assert_eq!(b.host_step_bytes(&bind_names(b"demo")), 1);
+    assert_eq!(b.output()[6], 101);
+    assert_eq!(
+        b.host_step_bytes(&prepare(&[3, 42, 0, 0, 0, 10, 0, 0, 0])),
+        1
+    );
+    let mut finish = b.output()[12..48].to_vec();
+    finish.extend([1, 0, 0, 0, 0]);
+    assert_eq!(b.host_step_bytes(&envelope(3, &finish)), 1);
+    assert_eq!(&b.output()[57..65], &2u64.to_le_bytes());
+    let fire = envelope(13, &[1, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(b.host_step_bytes(&fire), 1);
+    assert_eq!(&b.output()[12..20], &2u64.to_le_bytes());
+    assert_eq!(b.host_step_bytes(&fire), 1);
+    assert_eq!(b.output(), envelope(106, &[]));
+}
+
+#[test]
 fn live_timers_use_opaque_handles_and_claim_exactly_once() {
     let request = bind();
     let mut broker = Broker::new();

@@ -168,7 +168,14 @@
   function hostFrameFault(slot,err){
     if(slot && hostStep){
       try{
-        if(ownsFaultRoots(slot))return quarantineActor(slot,err);
+        const isolated=ownsFaultRoots(slot);
+        const r=hostStep.request(OBSERVE,22,(_,a,p)=>{
+          a[p]=FAULT_SCOPE;
+          a.set(slot.binding,p+1);
+          a[p+21]=isolated?1:0;
+        });
+        r.end();
+        if(r.tag===RETIRE)return quarantineActor(slot,err);
       }catch(failure){err=failure;}
     }
     // A lost acknowledgement or ambiguous live ownership fences the

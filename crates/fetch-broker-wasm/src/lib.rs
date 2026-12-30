@@ -76,6 +76,12 @@ pub extern "C" fn broker_host_abi_version() -> u32 {
     u32::from(wodget_dom_vocab::host::VERSION)
 }
 
+#[cfg(all(feature = "candidate-host", not(feature = "candidate-core")))]
+#[unsafe(no_mangle)]
+pub extern "C" fn broker_host_editor_version() -> u32 {
+    1
+}
+
 #[cfg(feature = "candidate-host")]
 #[unsafe(no_mangle)]
 pub extern "C" fn broker_host_input_ptr(len: u32) -> usize {

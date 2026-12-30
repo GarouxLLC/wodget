@@ -103,4 +103,11 @@ pub(super) const STAGED_HYDRATION_EVENTS: &str = concat!(
     include_str!("assets/staged_hydration/edits.mjs"),
 );
 
-pub(super) const CAPTURE: &str = include_str!("assets/events/capture.mjs");
+pub(super) const CAPTURE: &str = concat!(
+    include_str!("assets/events/capture.mjs"),
+    include_str!("assets/events/immediate_event.mjs"),
+);
+pub(super) const STAGED_CAPTURE: &str = concat!(
+    include_str!("assets/events/capture.mjs"),
+    include_str!("assets/events/staged_event.mjs"),
+);

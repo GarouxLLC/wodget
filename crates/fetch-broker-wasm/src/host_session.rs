@@ -120,11 +120,14 @@ pub struct HostSession {
     totals: [u64; 4],
     dom: DomBrokerState,
     pending: Option<Pending>,
-    effects: Effects,
+    pub(crate) effects: Effects,
     hydration: Option<hydration::Hydrating>,
     pub(crate) strict: bool,
     pub(crate) relay_enabled: bool,
+    pub(crate) planned: bool,
     pub(crate) actor_names: Vec<String>,
+    pub(crate) adapters: crate::host_wire::views::Adapters,
+    #[cfg(any(not(feature = "candidate-core"), not(target_arch = "wasm32")))]
     pub(crate) editors: crate::host_wire::views::editor::Editors,
 }
 
@@ -150,7 +153,10 @@ impl HostSession {
             hydration: None,
             strict: false,
             relay_enabled: false,
+            planned: false,
             actor_names: Vec::new(),
+            adapters: Default::default(),
+            #[cfg(any(not(feature = "candidate-core"), not(target_arch = "wasm32")))]
             editors: Default::default(),
         })
     }
@@ -166,6 +172,17 @@ impl HostSession {
             actor,
             generation: slot.generation,
         })
+    }
+
+    // A failed ACK may have retired the logical row already. Only the
+    // matching generation can still have its physical handles cleaned up.
+    pub(crate) fn can_quarantine(&self, owner: Binding) -> bool {
+        self.epoch == owner.epoch
+            && !self.pending()
+            && self
+                .actors
+                .get(owner.actor as usize)
+                .is_some_and(|actor| actor.generation == owner.generation)
     }
 
     pub fn retire(&mut self, binding: Binding) -> bool {
@@ -220,6 +237,7 @@ impl HostSession {
         bytes: &[u8],
         mut projection: Projection,
     ) -> Result<Batch, Fault> {
+        projection.descriptors = self.planned;
         let idx = binding.actor as usize;
         if self.binding(binding.actor) != Some(binding) || self.actors[idx].next_turn != turn {
             return Err(Fault::Stale);
@@ -393,6 +411,10 @@ impl HostSession {
         self.effects.contains(id)
     }
 
+    pub(crate) fn next_turn(&self, actor: u32) -> u64 {
+        self.actors[actor as usize].next_turn
+    }
+
     pub fn finish(&mut self, ticket: Ticket, result: Ack) -> Result<Publication, Fault> {
         let current = self
             .pending
@@ -450,6 +472,7 @@ pub const MAX_COMMAND_BYTES: usize =
 #[derive(Default)]
 pub(crate) struct Projection {
     pub(crate) csr: bool,
+    descriptors: bool,
     inspect: bool,
     binding: bool,
     adoption: Option<Box<DomBrokerState>>,
@@ -502,14 +525,50 @@ impl Projection {
         if self.csr && !self.binding && matches!(tag, 14 | 15 | 17) {
             return Err(crate::dom_broker::ERR_DOM_UNSUPPORTED_OP);
         }
+        let attribute = if !self.descriptors {
+            None
+        } else if tag == 7 {
+            let mut d = crate::dom_broker::RawDecoder::new(operands);
+            d.read_u32()?;
+            let event = d.read_str(crate::dom_broker::MAX_WFRM_STR_BYTES)?;
+            d.read_u32()?;
+            let flags = d.read_u8()?;
+            Some(match event {
+                _ if flags & 4 != 0 => 1,
+                "input" | "change" => 1,
+                "keydown" | "keyup" => 2,
+                s if s.starts_with("pointer") || s == "click" => 3,
+                "toggle" => 4,
+                "cancel" => 5,
+                _ => 0,
+            })
+        } else if matches!(tag, 4 | 5) {
+            let mut d = crate::dom_broker::RawDecoder::new(operands);
+            d.read_u32()?;
+            let key = d.read_str(wodget_dom_vocab::MAX_ATTR_NAME_BYTES)?;
+            let value = if tag == 4 {
+                d.read_str(crate::dom_broker::MAX_WFRM_STR_BYTES)?
+            } else {
+                ""
+            };
+            Some(wodget_dom_vocab::host::attribute(key, value))
+        } else {
+            None
+        };
         let extra = if tag == OP_REMOVE_NODE {
             4 + releases.len() * 4
         } else {
-            0
+            usize::from(attribute.is_some())
         };
         use wodget_dom_vocab::host::{MIN_TEXT_REF_BYTES, RANGED_COMMANDS, TEXT_REF};
         let by_ref = tail_bytes >= MIN_TEXT_REF_BYTES;
-        let wire_tag = u16::from(tag) | if by_ref { TEXT_REF } else { 0 };
+        let wire_tag = u16::from(tag)
+            | if by_ref { TEXT_REF } else { 0 }
+            | if attribute.is_some() {
+                wodget_dom_vocab::host::DESCRIPTOR
+            } else {
+                0
+            };
         let prefix = if by_ref {
             // Replace the final counted string with a pair of u32 values.
             // Keep earlier operands (including the listener) verbatim.
@@ -541,6 +600,9 @@ impl Projection {
                 .extend_from_slice(&((start + prefix + 4) as u32).to_le_bytes());
             self.bytes
                 .extend_from_slice(&(tail_bytes as u32).to_le_bytes());
+        }
+        if let Some(kind) = attribute {
+            self.bytes.push(kind)
         }
         if tag == OP_REMOVE_NODE {
             self.bytes

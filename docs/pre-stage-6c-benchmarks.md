@@ -1,6 +1,6 @@
 # Pre-Stage 6C implementation evidence
 
-This C1 record tracks the [implementation specification](pre-stage-6c-dom-shell-spec.md). See the [current measurements](#current-comparison-with-credential-receipts) and [promotion ledger](#promotion-ledger) for the release decision. A native state transition, a compiled artifact and an observation in Chromium provide distinct evidence.
+This C1 record tracks the [implementation specification](pre-stage-6c-dom-shell-spec.md). See the [current measurements](#after-the-decision-conversion) and [promotion ledger](#promotion-ledger) for the release decision. A native state transition, a compiled artifact and an observation in Chromium provide distinct evidence.
 
 ## 6C.0 baseline
 
@@ -3705,6 +3705,163 @@ startup and compilation). Six failed (large updates, two actors,
 scale, sustained clicks, first Paint and site). The enforced command
 returned 101. Retain the immediate default.
 
+### After the decision conversion
+
+The [conversion review](pre-stage-6c-conversion.md) maps each decision
+to the staged implementation and identifies remaining host assumptions.
+This comparison keeps three distinct points in order. The first is the
+immediate rollback profile, the second is the staged profile at the
+[audit baseline](#current-comparison-with-credential-receipts) and the
+third is the converted staged profile. The compiler reports nonblank
+handwritten lines excluding generated event and command codecs.
+
+| Main shell | Handwritten JS lines | Minified JS bytes | Standalone gzip bytes |
+| --- | ---: | ---: | ---: |
+| Minimal CSR, 1000 | 5833 → 3875 → 3682 | 126483 → 86408 → 80906 | 38890 → 29596 → 28206 |
+| Minimal SSR, 1800 | 8382 → 5844 → 5262 | 183437 → 126820 → 111990 | 52988 → 40925 → 37775 |
+| Rich CSR, 17e0 | 10239 → 6750 → 6307 | 211904 → 151516 → 137655 | 61815 → 49931 → 46344 |
+| Rich SSR, 1fe0 | 12789 → 8719 → 7887 | 268700 → 191961 → 168778 | 76324 → 61678 → 56213 |
+
+The union of the two minimal staged shells is 5,274 handwritten lines
+including 12 unique to CSR, down 582 (9.9%) from 5,856. The minimal
+CSR reduction alone is 193 lines (5.0%). The union excludes optional
+modules. These figures measure code volume. They cannot establish
+a formal guarantee or quantify the remaining decision complexity.
+
+The document editor loads separately. Its complete JS module including
+the wrapper measures 55,984 → 33,307 raw bytes and 1,375 → 803 nonblank
+lines (−41.6%). These counts concatenate the 21 source fragments for each
+profile in compiler order. They are outside the four main-shell counts.
+
+| Release broker | Raw bytes | Standalone gzip bytes | SHA-256 |
+| --- | ---: | ---: | --- |
+| Immediate, WASI | 313752 | 100014 | `577f25691c8145cf871467e20c64f99715073d01f7d7a94b5380f577967d1a9f` |
+| Core, WASI | 526093 | 201218 | `57fbb38fbd0967cdb49909e5863bd5cad4c6726c3ee6eeecc2fec33e0e8a563e` |
+| With editor, WASI | 572927 | 216575 | `70c456a90fbd3a39a14d447e454e7b7259f5be38b35076d3498da0a006808389` |
+| Core, import-free | 510117 | 194466 | `02ab9edfd3a063f7029138aafb034193865aeee10fecdd786f4e75218e75c5d0` |
+| With editor, import-free | 556940 | 209842 | `053ec31382a9ad79f9a729a2a7f844252cdc519352fb7c043152089490cc4d5a` |
+
+The core WASI broker added 73,399 standalone gzip bytes relative to
+the previous staged broker (127,819). Including editor semantics adds
+another 15,357 bytes. The browser measures transfer for the actual
+workload. Standalone gzip sizes use .NET GZipStream at Optimal and
+are useful for attributing growth across files.
+
+#### Reproducing the conversion measurements
+
+Build from `crates/fetch-broker-wasm` with
+`cargo rustc --lib --locked --features candidate-core --release --target wasm32-wasip1 --target-dir target/core -- -C link-arg=--compress-relocations`.
+Use `candidate-host` and `target/candidate` for the editor-enabled
+build. Substitute `wasm32-unknown-unknown` for the import-free sizes.
+Keep the immediate broker and actor fixed in their original target
+directories. From the repository root in PowerShell run
+
+```powershell
+$env:WODGET_TEST_CORE_HOST='1'
+$env:WODGET_ENFORCE_6C_GATES='1'
+$env:CARGO_BUILD_JOBS='2'
+cargo test --locked --manifest-path crates/wodget-ssr/Cargo.toml --features candidate-host --test pre_stage6_browser -- --ignored cdp_staged_large_updates cdp_staged_scale paired_click_paint paired_applications paired_startup paired_site paired_compilation cdp_staged_measure_mounted cdp_staged_sustained --test-threads=1 --nocapture
+```
+
+Use the dedicated editor-enabled parity fixtures for editor behavior.
+The measurements use the core WASI broker for pages without a document
+editor. They do not estimate editor latency. The paired suite enforces
++5% for transfer, compilation median and interaction p95, and +10% for
+compilation p95, mount p95, peak memory and interaction p99. Each gate
+compares a staged result to the immediate measurement in this run.
+Historical timings come from separate runs. Other local build activity
+and timing variability limit comparison of absolute times between runs.
+
+#### Matched results
+
+**49 of 74 passed, 25 missed. Promotion remains blocked.** The
+previous staged run passed 57. No transfer comparison met the 5%
+limit. All seven application mount p95 gates passed. CRM Board, UI Controls
+and Canvas Board each grew by one 64 KiB memory page, exceeding
+the memory limit for their small baselines.
+
+| Gate | Pass | Miss |
+| --- | ---: | ---: |
+| interaction p95 | 7 | 5 |
+| interaction p99 | 8 | 4 |
+| peak WASM bytes | 17 | 3 |
+| mount p95 ms | 15 | 1 |
+| compiler median us | 1 | 1 |
+| compiler p95 us | 1 | 1 |
+| cold gzip bytes | 0 | 10 |
+
+Each arrow runs from immediate to converted. Bold values missed their
+limits. A dash means that fixture does not report that metric.
+
+| Application | Cold gzip, bytes | Mount median, ms | Mount p95, ms | p95 change | Peak WASM, KiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| crm | **499848 → 586762** | 37.8 → 42.7 | 62.3 → 58.4 | -6.26% | 5696 → 5824 |
+| crm-board | **415480 → 503316** | 19.4 → 20.8 | 38.6 → 36.6 | -5.18% | **576 → 640** |
+| interactive-map | **416870 → 504593** | 22.4 → 22.7 | 41.5 → 40.0 | -3.61% | 768 → 832 |
+| plan-review | **418481 → 503717** | 20.9 → 22.6 | 40.8 → 42.9 | +5.15% | 768 → 832 |
+| ui-controls | **391873 → 481158** | 29.0 → 28.5 | 54.3 → 55.4 | +2.03% | **448 → 512** |
+| canvas-board | **403050 → 494287** | 31.0 → 33.0 | 48.3 → 52.0 | +7.66% | **576 → 640** |
+| viz-force-graph | **422019 → 509787** | 39.7 → 38.8 | 66.2 → 61.0 | -7.85% | 1024 → 1088 |
+
+| Fixture | Mount p95, ms | Click p95, µs | Click p99, µs | Peak WASM, bytes |
+| --- | ---: | ---: | ---: | ---: |
+| Two actors | 31.075 → 32.755 | **90 → 95** | **150 → 170** | — |
+| One actor | 32.4 → 32.42 | **95 → 100** | **190 → 215** | 393216 → 393216 |
+| 8 actors | 32.72 → 34.87 | **100 → 130** | 290 → 280 | 2228224 → 2293760 |
+| 32 actors | 75.545 → 75.91 | **100 → 115** | **170 → 200** | 8585216 → 8585216 |
+| 64 actors | 133.265 → 133.155 | 115 → 120 | 210 → 215 | 16973824 → 17039360 |
+| 32 actors, dense | 65.785 → 65.17 | 1210 → 910 | 2010 → 1360 | 8585216 → 8585216 |
+| 100,000 sustained | — | 20 → 20 | **50 → 65** | 655360 → 655360 |
+| First Paint end | — | 1356 → 1312 | 1651 → 1656 | — |
+
+| Fixture | Update p95, ms | Update p99, ms | Peak WASM, bytes |
+| --- | ---: | ---: | ---: |
+| Grid 1,000 | 4.615 → 4.53 | 6.13 → 6.175 | 2686976 → 2818048 |
+| List 100 | **2.075 → 2.29** | 2.94 → 2.995 | 655360 → 655360 |
+| List 500 | 10.445 → 10.675 | 12.025 → 12.155 | 1638400 → 1769472 |
+| List 2,000 | 65.315 → 65.015 | 70.04 → 68.92 | 5439488 → 5701632 |
+
+| Fixture | Cold gzip, bytes | Mount p95, ms | Compile median, µs | Compile p95, µs | Peak WASM, bytes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| CSR | **390794 → 480079** | 50.3 → 52.8 | 38279 → 40102 | 80263 → 82969 | 655360 → 655360 |
+| SSR | **427232 → 508267** | **38.5 → 44** | **33978 → 52798** | **52876 → 97582** | 655360 → 655360 |
+| Site | **651589 → 733841** | 562.4 → 353.7 | — | — | 2031616 → 2097152 |
+
+#### Review and interpretation
+
+The [review record](pre-stage-6c-conversion.md#review-findings-and-fixes)
+lists the fixes. Native broker tests passed 159 cases with one ignored.
+One earlier 500-step scaling run measured a 3.34 late/early ratio against
+a limit below 3.0. Subsequent runs passed with the same threshold.
+The compiler ran 46 focused checks, including the 664-source inventory,
+and an independent emitted-size audit. The staged mask comparison
+covered 8,192 combinations. The 11 serving and compatibility checks,
+20 staged browser checks, nine parity checks and two lazy adapter
+checks passed. Two initial local Chromium fixture connections timed
+out during concurrent compilation. Both passed in the sequential rerun.
+Formatting, strict lint and the C1 registry passed.
+
+The initial application comparison stopped before sampling because it
+expected changed modules to have the same hash. The corrected fixture
+checks each profile's actual bytes, digests, features and paths. A separate
+browser check caught a change in the HTTP 503 error string. The reported
+application measurements come from the rerun after restoring the message.
+One attempt timed out opening the fourth application's local page.
+All seven application pairs were then collected together in a fresh run.
+The other eight workloads use the unchanged shell without lazy adapters.
+Each pair used the same fixture and actor. The compiler measurement
+includes attachment. The samples reflect this Windows host and local
+Chromium. Site navigation was especially variable. Its median rose from
+201.9 to 217.3 ms while its p95 fell.
+
+The dense case improved at both tails. Small event dispatch and sustained
+p99 remain concerns. This run changes decoding, work distribution, binary
+size and host calls together. It cannot identify the cost of a boundary
+crossing in isolation. The next useful comparison is the same staged
+protocol with matched feature-specific broker builds, tracking transfer
+and working memory alongside p95 and p99. Keep the immediate profile as
+the default. These checks are C1 evidence only.
+
 ## Promotion ledger
 
 | Increment | Evidence and remaining decision |
@@ -3715,6 +3872,7 @@ returned 101. Retain the immediate default.
 | 6C.3 | Integrated isolated CSR, generated native event writers, named startup and DOM functions, Rust counter publication and ticket-bound nested input. A nested event requiring a new synchronous turn still stops the mount. Retain that compatibility decision for rollout review. The click gate remains open. |
 | 6C.4 | Rust owns live handles, observation ordering, relay drain, direct and confined live stream credits, attempts, actor reply admission and mutation uncertainty. Direct and confined drivers share dispatch, packet reads and the broker's failure disposition. Rust checks credential declarations and supplied masks. Rust charges each buffered packet to the live attempt. Rust authorizes single-result chunk decoding after EOF. The broker also selects direct Wire v2 status effects and body directives. The candidate returns the base charge for credential injection after checking the browser byte measurements. |
 | 6C.5 | Staged replay, adoption, rejection and recovery cases passed. Prebind fragment admission now uses the staged channel. The callback fixture covers replacement before asynchronous context validation. Continue checking activation and host adapter behavior. |
+| Decision conversion | [49 of 74 gates passed](#after-the-decision-conversion). All ten transfers, three memory peaks, nine interaction tails, SSR mount p95 and both SSR compiler metrics missed. See the [decision map and review](pre-stage-6c-conversion.md). |
 | 6C.6 | **Do not promote.** Retain the immediate default and its caches, pins and rollback path. The 40,000-byte CSR and 4,000-line targets have been retired. The performance gates and decision review still apply. |
 
 The following checks remain before replacing the immediate profile.

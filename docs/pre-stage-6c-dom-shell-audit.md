@@ -1,5 +1,7 @@
 # Remaining DOM shell decision audit
 
+This is the original source audit at `bf1f4d1`. Use the [conversion and review record](pre-stage-6c-conversion.md) to locate current code and remaining browser responsibilities.
+
 **Recommendation.** Move strict hydration admission, replay decoding and
 provider outcome selection into Rust first. They determine which work is
 allowed and which result the app sees. They do not require a new round trip

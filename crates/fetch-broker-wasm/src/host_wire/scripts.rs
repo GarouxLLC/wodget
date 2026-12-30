@@ -10,8 +10,45 @@ fn put(out: &mut Vec<u8>, bytes: &[u8]) {
 }
 
 fn refuse(out: &mut Vec<u8>, reason: &str) -> u16 {
+    out.push(0);
     put(out, reason.as_bytes());
     REJECT
+}
+
+/// JS retains the control values. Return the ordered indices to supersede
+/// and the input/change bits carried forward for this very control.
+pub(super) fn edit_order(mut r: Reader<'_>, out: &mut Vec<u8>) -> Result<u16, i32> {
+    let cid = r.text()?;
+    let group = r.text()?;
+    let scope = r.text()?;
+    let mut flags = r.byte()?;
+    let count = r.u32()?;
+    if count > 1024 {
+        return Err(ERR_LIMIT_EXCEEDED);
+    }
+    let mut removed = Vec::new();
+    for i in 0..count {
+        let old = r.text()?;
+        let name = r.text()?;
+        let form = r.text()?;
+        let bits = r.byte()?;
+        if !cid.is_empty() && old == cid {
+            flags |= bits;
+            removed.push(i);
+        } else if !group.is_empty() && name == group && scope == form {
+            removed.push(i);
+        }
+    }
+    r.end()?;
+    if flags > 3 {
+        return Err(ERR_PROTOCOL);
+    }
+    out.push(flags);
+    out.extend((removed.len() as u32).to_le_bytes());
+    for index in removed {
+        out.extend(index.to_le_bytes())
+    }
+    Ok(WORK)
 }
 
 pub(super) fn index(
@@ -84,19 +121,22 @@ pub(super) fn index(
 }
 
 #[derive(Debug)]
-struct Invalid(&'static str);
+struct Invalid(&'static str, bool);
 impl From<()> for Invalid {
     fn from(_: ()) -> Self {
-        Self("invalid per-actor replay JSON")
+        Self("invalid per-actor replay JSON", false)
     }
 }
 type Check<T = ()> = Result<T, Invalid>;
 fn require(ok: bool, msg: &'static str) -> Check {
-    if ok { Ok(()) } else { Err(Invalid(msg)) }
+    if ok { Ok(()) } else { Err(Invalid(msg, false)) }
+}
+fn admit(ok: bool, msg: &'static str) -> Check {
+    if ok { Ok(()) } else { Err(Invalid(msg, true)) }
 }
 fn keys(value: &Json<'_>, allowed: &[&str]) -> Check {
     let Json::Object(fields, _) = value else {
-        return Err(Invalid("expected replay object"));
+        return Err(Invalid("expected replay object", false));
     };
     require(
         fields
@@ -111,7 +151,7 @@ fn positive(v: &Json<'_>) -> Option<u32> {
 fn field<'a>(row: &'a Json<'_>, key: &str) -> Check<&'a str> {
     row.get(key)
         .and_then(Json::text)
-        .ok_or(Invalid("missing string field"))
+        .ok_or(Invalid("missing string field", false))
 }
 fn nonempty<'a>(row: &'a Json<'_>, key: &str) -> Check<&'a str> {
     let s = field(row, key)?;
@@ -157,15 +197,15 @@ fn effect(row: &Json<'_>, actor: u32, strict: bool) -> Check {
                     "unexpected error fields",
                 )?;
             }
-            _ => return Err(Invalid("unsupported replay kind")),
+            _ => return Err(Invalid("unsupported replay kind", false)),
         }
     }
-    require(
+    admit(
         !strict && row.get("actor").is_none()
             || row.get("actor").and_then(Json::uint) == Some(actor),
         "SSR_REPLAY_DENIED: actor mismatch",
     )?;
-    require(
+    admit(
         !strict && row.get("effect_id").is_none()
             || row.get("effect_id").and_then(positive).is_some(),
         "SSR_REPLAY_DENIED: invalid ID",
@@ -206,7 +246,7 @@ impl Block {
         let store = row.get("kind").and_then(Json::text) == Some("store_update");
         let first = updates || legacy && store;
         let idx = usize::from(!first);
-        require(
+        admit(
             self.counts[0] + self.counts[1] < MAX_REPLAY_STEPS as u32,
             "SSR_REPLAY_DENIED: step limit",
         )?;
@@ -238,10 +278,10 @@ impl Block {
             let seq = row
                 .get("relay_seq")
                 .and_then(positive)
-                .ok_or(Invalid("invalid relay_seq"))?;
+                .ok_or(Invalid("invalid relay_seq", false))?;
             let value = field(&row, "value_json")?;
             if strict {
-                Json::parse(value).map_err(|_| Invalid("malformed value_json"))?;
+                Json::parse(value).map_err(|_| Invalid("malformed value_json", false))?;
             }
             self.seed(field(&row, "store")?, field(&row, "field")?, seq, value)?;
             let plan = if first {
@@ -375,9 +415,12 @@ pub(super) fn read(
     }
     let mut block = Block::default();
     for _ in 0..n {
-        if let Err(Invalid(reason)) = block.script(input.text()?, owner.actor, name, session.strict)
+        if let Err(Invalid(reason, denied)) =
+            block.script(input.text()?, owner.actor, name, session.strict)
         {
-            return Ok(refuse(out, reason));
+            out.push(u8::from(denied));
+            put(out, reason.as_bytes());
+            return Ok(REJECT);
         }
     }
     input.end()?;
@@ -403,6 +446,24 @@ pub(super) fn read(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn supersede_only_the_control_or_its_scoped_group() {
+        let mut request = Vec::new();
+        let row = |out: &mut Vec<u8>, cid: &str, form: &str, flags| {
+            for s in [cid, "group", form] {
+                put(out, s.as_bytes())
+            }
+            out.push(flags)
+        };
+        row(&mut request, "a", "f", 1);
+        request.extend(3u32.to_le_bytes());
+        row(&mut request, "b", "f", 2);
+        row(&mut request, "c", "other", 2);
+        row(&mut request, "a", "f", 2);
+        let mut out = Vec::new();
+        assert_eq!(edit_order(Reader(&request), &mut out), Ok(WORK));
+        assert_eq!(out, [3, 2, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0]);
+    }
 
     #[test]
     fn reject_fractional_and_out_of_range_identities_without_rounding() {

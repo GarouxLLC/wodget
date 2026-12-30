@@ -42,11 +42,25 @@ pub(super) fn codec() -> String {
         RETIRE = RETIRE,
         CLEANUP = CLEANUP,
         OBSERVE = OBSERVE,
+        ORDERED = ORDERED,
         NESTED_INPUT = NESTED_INPUT,
         CHECK_EDITS = CHECK_EDITS,
         INDEX_REPLAY = INDEX_REPLAY,
         READ_REPLAY = READ_REPLAY,
         CONTROL = CONTROL,
+        CAPABILITY_PLAN = CAPABILITY_PLAN,
+        DATA_CREDIT = DATA_CREDIT,
+        DOM_INPUT = DOM_INPUT,
+        DOM_PREFIX = DOM_PREFIX,
+        CREDENTIAL_ERROR = CREDENTIAL_ERROR,
+        FETCH_TABLES = FETCH_TABLES,
+        LAYOUT = LAYOUT,
+        STYLE = STYLE,
+        ASSET = ASSET,
+        FAULT_SCOPE = FAULT_SCOPE,
+        EDIT_ORDER = EDIT_ORDER,
+        RECOVER_SCOPE = RECOVER_SCOPE,
+        ACTOR_PLAN = ACTOR_PLAN,
         VIEW = VIEW,
         NETWORK_PLAN = NETWORK_PLAN,
         PROVIDER_RESULT = PROVIDER_RESULT,
@@ -118,6 +132,10 @@ pub(super) fn codec() -> String {
 }
 
 fn command(out: &mut String, tag: u16, op: u8, fields: &str, tail: &str) {
+    if tag & DESCRIPTOR == 0 && matches!(op, 4 | 5 | 7) {
+        let extended = format!("{}{}", tail, include_str!("assets/host/attribute.mjs"));
+        command(out, tag | DESCRIPTOR, op, fields, &extended);
+    }
     let mut reads = String::new();
     for field in fields.chars() {
         write!(

@@ -18,6 +18,7 @@ pub(crate) struct Target {
     pub local: u32,
     pub kind: Kind,
     next_observation: u64,
+    data_seen: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -221,6 +222,7 @@ impl Effects {
                         local,
                         kind,
                         next_observation: 1,
+                        data_seen: None,
                     },
                 );
                 delta.commands.push(cmd);
@@ -261,6 +263,21 @@ impl Effects {
             return Err(ERR_LIMIT_EXCEEDED);
         }
         Ok(seq == row.next_observation)
+    }
+
+    pub(crate) fn data_credit(&mut self, id: u32, complete: bool, n: u32) -> Option<u32> {
+        let row = self.live.get_mut(&id)?;
+        if !matches!(row.kind, Kind::Network(_)) {
+            return None;
+        }
+        let max = if complete { u32::MAX } else { 2048 };
+        let remaining = match (row.data_seen, n) {
+            (None, 0) => max,
+            (Some(remaining), 1..=4096) => remaining.checked_sub(n)?,
+            _ => return None,
+        };
+        row.data_seen = Some(remaining);
+        Some(remaining)
     }
 
     pub fn advance(&mut self, id: u32) {
@@ -408,6 +425,7 @@ mod tests {
                 local: 42,
                 kind: Kind::Timer,
                 next_observation: 1,
+                data_seen: None,
             })
         );
         assert_eq!(book.consume(2), None);

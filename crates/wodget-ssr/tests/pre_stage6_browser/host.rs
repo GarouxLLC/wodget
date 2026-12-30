@@ -2,8 +2,27 @@ use super::*;
 use actor_wasm_runtime::ir_bin::{EffectIntent, PatchOp::*, encode::encode_response_frame};
 use fetch_broker_wasm::dom_broker::{DomSlotDecl, InitDomSlotsInput, encode_init_dom_slots};
 
+// Staged adapters delegate decisions to the broker. Their source changes,
+// while module paths and feature selection must stay identical.
+fn checked_adapter_layout(bundle: &wodget::wasm::WasmBundle) -> BTreeMap<String, (String, String)> {
+    use sha2::{Digest, Sha256};
+
+    let mut layout = BTreeMap::new();
+    for (name, pin) in &bundle.manifest.runtime.adapters {
+        let path = pin.module.strip_prefix("./").unwrap();
+        let bytes = bundle.extra_text_files[path].as_bytes();
+        let artifact = &bundle.manifest.artifacts[path];
+        assert_eq!(pin.bytes, bytes.len(), "{name}");
+        assert_eq!(pin.sha256, format!("{:x}", Sha256::digest(bytes)), "{name}");
+        assert_eq!(artifact.bytes, pin.bytes, "{name}");
+        assert_eq!(artifact.sha256, pin.sha256, "{name}");
+        layout.insert(name.clone(), (pin.module.clone(), pin.feature.clone()));
+    }
+    layout
+}
+
 pub(super) fn adapter_fixture(mut bundle: wodget::wasm::WasmBundle) -> wodget::wasm::WasmBundle {
-    let before = bundle.manifest.runtime.adapters.clone();
+    let before = checked_adapter_layout(&bundle);
     if bundle.manifest.dom_shell_features.has_hydration {
         bundle
             .attach_staged_ssr(&candidate_runtime(), true)
@@ -13,10 +32,7 @@ pub(super) fn adapter_fixture(mut bundle: wodget::wasm::WasmBundle) -> wodget::w
             .attach_staged_csr(&candidate_runtime(), true)
             .unwrap();
     }
-    assert_eq!(
-        serde_json::to_value(before).unwrap(),
-        serde_json::to_value(&bundle.manifest.runtime.adapters).unwrap()
-    );
+    assert_eq!(before, checked_adapter_layout(&bundle));
     bundle
 }
 
@@ -29,7 +45,12 @@ pub(super) fn candidate_runtime() -> RuntimeFixture {
     };
     runtime_fixture(
         &repo_root()
-            .join("crates/fetch-broker-wasm/target/candidate")
+            .join("crates/fetch-broker-wasm/target")
+            .join(if env::var_os("WODGET_TEST_CORE_HOST").is_some() {
+                "core"
+            } else {
+                "candidate"
+            })
             .join(target)
             .join("release"),
     )
@@ -794,7 +815,14 @@ fn cdp_staged_hydration() {
     assert_eq!(outcome[2]["confirmed"], 0);
     assert!(outcome[2]["error"].as_str().unwrap().contains("MISMATCH"));
     assert_eq!(outcome[4]["hydrated"], true);
-    for i in [5, 6] {
+    assert!(
+        outcome[7]["error"]
+            .as_str()
+            .unwrap()
+            .contains("physical journal capacity")
+    );
+    for i in [5, 6, 7] {
+        assert_eq!(outcome[i]["code"], "STRICT_HYDRATION_QUEUE_OVERFLOW");
         assert_eq!(outcome[i]["confirmed"], 1);
         assert!(
             outcome[i]["error"]

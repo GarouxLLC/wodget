@@ -3,18 +3,17 @@
   }
 
   function getDeclaredCredentialHeaders(route) {
-    const headers=route?.credential_headers;
-    return headers && typeof headers==='object' && Object.keys(headers).length ? headers : null;
+    return credentialRows.get(route)?.headers;
   }
 
   // Snapshot public facts once. Rust checks the declaration, provider
   // conflicts and origin policy before any credential callback runs.
   function prepareCredentials(route,canonical) {
     const headers=getDeclaredCredentialHeaders(route);
-    if (!headers) return null;
-    const declared=Object.entries(headers);
-    if (declared.some(([,n])=>!Number.isInteger(n) || n<=0 || n>0xffffffff))
+    if (headers===false)
       return credentialFailure('denied','CREDENTIAL_HEADERS_INVALID: malformed route credential_headers declaration');
+    if(!headers)return null;
+    const declared=Object.entries(headers);
     const existing=Object.create(null);
     for (const [name,value] of extractRawHeaderPairs(canonical.init.headers))
       existing[name.toLowerCase()]=value;
@@ -30,7 +29,7 @@
     const check=brokerValidateCredentials({...policy,unboundedCompleteNeutral:true});
     if (!check.ok) {
       // Preserve the provider-specific diagnostic after a Rust conflict.
-      if (check.message===mapBrokerCredError(6).message) {
+      if (check.errCode===6) {
         const name=policy.existingHeaderNames.find(key=>Object.hasOwn(headers,key));
         if (name) return credentialFailure('denied',
           'CREDENTIAL_HEADER_OVERRIDE: provider or actor attempted to supply host-owned credential header '+name);
@@ -97,7 +96,7 @@
 
     const approved=brokerValidateCredentials({
       ...policy,checkInjection:true,
-      existingHeaderNames:[...getFixedRouteHeaderNames(route),...policy.existingHeaderNames],
+      existingHeaderNames:[...credentialRows.get(route).fixed,...policy.existingHeaderNames],
       suppliedPairs:result.pairs.map(([name,value])=>[name,redactCredentialValueMask(value)]),
     });
     if (!approved.ok) return approved;

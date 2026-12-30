@@ -1,3 +1,24 @@
+  function providerSnapshot(value,ef,route){
+    function credit(n){
+      const w=new BW();
+      w.u8(DATA_CREDIT);
+      w.u32(ef.id);
+      w.str(valueProfile);
+      w.u8(hasCompleteNeutralResponse(route));
+      w.u32(n);
+      const r=observeFacts(w);
+      const limits={remaining:r.u(),depth:r.u(),batch:r.u()};
+      r.end();
+      return limits;
+    }
+    const limits=credit(0);
+    return checkedDataSnapshot(value,limits,atoms=>{
+      if(!brokerCheckData(atoms))return false;
+      Object.assign(limits,credit(atoms.length));
+      return true;
+    });
+  }
+
   // A provider receives only frozen data and this mediated transport. Rust
   // correlates each attempt and classifies the final mutation outcome.
   function trustedCompletion(value,receipt) {
@@ -199,7 +220,7 @@
       if (!live()) return;
       const failure=trustedFailure(call);
       if (failure) return finishTrustedFailure(call,failure.code,failure.message);
-      const result=checkedDataSnapshot(raw,valueProfile==='complete'||hasCompleteNeutralResponse(route),brokerCheckData);
+      const result=providerSnapshot(raw,ef,route);
       if (result===undefined) {
         stats.blockedAttacks++;
         stats.dataOnlyRejections++;

@@ -386,6 +386,36 @@ admission, including denying `print_page`):
   current document, clipboard, focus, selection and hit tests, renders the
   reply, and closes the handle on disposal. Session disposal drops all
   editor histories. The web and immediate emitters keep their own model.
+  The opt-in shell and broker ship together. Attribute operands carry
+  one trailing disposition byte after either representation of the value.
+  LAYOUT emits validated tree operations using the static emitter's
+  vocabulary. STYLE and ASSET admit declarations and observed URL facts.
+  FAULT_SCOPE requires a matching generation, settled frame and isolated
+  live roots. A broken channel still forces local shutdown.
+  Staged stream capture caps retained rows at 1,024 and charged UTF-16
+  units at 1,048,576 before binding. EDIT_ORDER resolves subsequent
+  control and scoped radio supersession. Strict admission separately
+  checks all three snapshots. RECOVER_SCOPE shares replacement eligibility
+  with the actual reset and disallows replacing a sibling's inspection.
+  Before loading actor programs, `ACTOR_PLAN` reconciles ordered names,
+  resource identities, WIR headers, capability masks and observed function
+  exports. BIND checks the same names. The browser still has to snapshot
+  inputs, reject conflicting pins before IO, authenticate the bootstrap
+  binaries and report the actual instances faithfully.
+  ACTOR_PLAN opts into extended descriptor tags (bit 9) and a next-turn
+  receipt. Legacy unplanned callers keep their original layouts. ORDERED
+  carries a checked effect observation and returns the next ordinal on
+  success. Staged ADOPT includes observed DOM facts in inspection order,
+  compared with the exact retained ticket. The host still has to recheck
+  node identity and report mutations during actual binding.
+  FETCH_TABLES constructs the three existing admission packets and public
+  credential declarations. CAPABILITY_PLAN intersects host and approved
+  import pins. DATA_CREDIT tracks provider batches by live effect. Host
+  object descriptors, proxy behavior and primitive facts remain premises.
+  DOM_INPUT selects payload mode and eligible options. DOM_PREFIX accepts
+  a declared prefix or requests fresh entropy. The optional candidate-core
+  build omits editor semantics. A staged editor requires the full broker
+  with `broker_host_editor_version` equal to 1.
   Before binding, `NETWORK_PLAN` compiles observed operation, capability
   kind and route declarations into driver, limit and evaluator records.
   It returns required header names and body-hash flags for collection.

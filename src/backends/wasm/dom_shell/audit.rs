@@ -97,7 +97,16 @@ fn staged_module_globals() {
             assert_eq!(source.matches("function serializeAdoptSubtree(").count(), 1);
             assert!(source.contains("if(strict)block.widths=planReplay(slot,block)"));
             assert!(source.contains("slot.binding,READ_REPLAY,w.out()"));
-            assert!(source.contains("checkEditSnapshot(step,3,edits)"));
+            let latch = source
+                .find("const overflow=preHydrateJournal.overflowed(rootEl);")
+                .unwrap();
+            let drain = source
+                .find("const edits=preHydrateJournal.takeEdits(rootEl);")
+                .unwrap();
+            let admit = source
+                .find("checkEditSnapshot(step,3,edits,overflow)")
+                .unwrap();
+            assert!(latch < drain && drain < admit);
             assert!(!source.contains("validateStrictReplayEffectEntry"));
             assert!(!source.contains("queueStrictEvent("));
             assert!(!source.contains("brokerAdmitReplayEffect"));
@@ -286,7 +295,7 @@ pub(super) fn attribution(raw: &str, min: &str) {
         ("adapters", core::MOUNT_HOST_VIEW_OPEN),
         ("adapters", core::NO_LAZY),
         ("adapters", core::NO_LAZY_CONFIG),
-        ("events", events::CAPTURE),
+        ("events", events::STAGED_CAPTURE),
         ("events", core::CSR_LISTENERS),
         ("events", core::MOUNT_JSON_EVENTS),
         ("broker and grants", core::CSR_BROKER_HELPERS),

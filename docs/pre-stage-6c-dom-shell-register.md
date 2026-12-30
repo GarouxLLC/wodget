@@ -1,5 +1,7 @@
 # DOM shell source register
 
+This is the original source audit at `bf1f4d1`. Use the [conversion and review record](pre-stage-6c-conversion.md) to locate current code and remaining browser responsibilities.
+
 Read the [decision audit and measurement plan](pre-stage-6c-dom-shell-audit.md)
 first. This register covers the browser sources at `bf1f4d1`. Each file
 appears once under its main responsibility. Decisions within a file

@@ -24,6 +24,7 @@ pub(super) const CONFIG: &str = concat!(
     include_str!("assets/loader/config.mjs"),
     include_str!("assets/loader/immediate_config.mjs"),
     include_str!("assets/loader/validate_config.mjs"),
+    include_str!("assets/loader/immediate_wir.mjs"),
 );
 pub(super) const STAGED_CONFIG: &str = concat!(
     include_str!("assets/loader/config.mjs"),

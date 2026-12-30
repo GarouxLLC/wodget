@@ -3,6 +3,7 @@
 use super::*;
 use crate::transport::{JsonVal as J, encode_json_string as quote};
 use std::collections::BTreeSet;
+#[cfg(any(not(feature = "candidate-core"), not(target_arch = "wasm32")))]
 pub(crate) mod editor;
 
 fn text<'a>(v: &'a J<'_>, key: &str) -> &'a str {
@@ -346,6 +347,77 @@ fn tile(v: &J<'_>) -> Result<String, ()> {
     Ok(format!(r#"{{"key":"{z}/{x}/{y}","url":{}}}"#, quote(&url)))
 }
 
+/// Each mount owns at most one in-flight generation for each adapter.
+/// A failed generation can never complete its retry.
+#[derive(Default)]
+pub(crate) struct Adapters {
+    attempts: std::collections::BTreeMap<String, (u32, bool)>,
+}
+impl Adapters {
+    fn event(&mut self, event: &str, v: &J<'_>) -> Result<String, ()> {
+        let key = text(v, "key");
+        let feature = text(v, "feature");
+        if event == "adapter.open" {
+            if feature.is_empty() || !yes(v, "enabled") {
+                return Ok(invalid("ADAPTER_UNDECLARED", "adapter is not enabled"));
+            }
+            let invalid_ref = || invalid("ADAPTER_MANIFEST_INVALID", "invalid adapter manifest");
+            let Some(row) = v.get("ref") else {
+                return Ok(invalid_ref());
+            };
+            let digest = text(row, "sha256");
+            let size = row.get("bytes").and_then(J::uint);
+            if text(row, "module").is_empty()
+                || text(row, "feature") != feature
+                || size.unwrap_or(0) == 0
+                || digest.len() != 64
+                || !digest
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            {
+                return Ok(invalid_ref());
+            }
+            if let Some(art @ J::Object(..)) = v.get("artifact")
+                && (art.get("bytes").and_then(J::uint) != size || text(art, "sha256") != digest)
+            {
+                return Ok(invalid(
+                    "ADAPTER_DIGEST_MISMATCH",
+                    "manifest artifacts disagree",
+                ));
+            }
+            if self.attempts.len() >= 6 && !self.attempts.contains_key(key) {
+                return Err(());
+            }
+            let (generation, busy) = self.attempts.entry(key.to_owned()).or_default();
+            if *busy {
+                return Err(());
+            }
+            *busy = true;
+            return Ok(format!(r#"{{"attempt":{generation}}}"#));
+        }
+        let Some((generation, busy)) = self.attempts.get_mut(key) else {
+            return Err(());
+        };
+        if Some(*generation) != v.get("attempt").and_then(J::uint) || !*busy {
+            return Ok("false".into());
+        }
+        match event {
+            "adapter.loaded" => Ok("true".into()),
+            "adapter.failed" => {
+                *generation = generation.checked_add(1).ok_or(())?;
+                *busy = false;
+                let status = v.get("status").and_then(J::uint);
+                Ok(quote(match status {
+                    Some(400..) => "ADAPTER_LOAD_FAILED",
+                    Some(_) => "ADAPTER_DIGEST_MISMATCH",
+                    None => "",
+                }))
+            }
+            _ => Err(()),
+        }
+    }
+}
+
 pub(super) fn decide(
     mut r: Reader<'_>,
     out: &mut Vec<u8>,
@@ -355,6 +427,8 @@ pub(super) fn decide(
     let v = J::parse(r.text()?).map_err(|_| ERR_PROTOCOL)?;
     r.end()?;
     let result = match kind {
+        op if op.starts_with("adapter.") => session.adapters.event(op, &v),
+        #[cfg(any(not(feature = "candidate-core"), not(target_arch = "wasm32")))]
         op if op.starts_with("edit.") => session.editors.decide(op, &v),
         "drag.drop" => drag(&v, session),
         "point.choose" => point(&v),
@@ -373,6 +447,27 @@ pub(super) fn decide(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn retry_is_bound_to_current_generation() {
+        let mut state = Adapters::default();
+        let json = r#"{"key":"drag","feature":"has_drag","enabled":true,"ref":{"module":"drag.mjs","feature":"has_drag","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","bytes":8}}"#;
+        let valid = J::parse(json).unwrap();
+        let old = J::parse(r#"{"key":"drag","attempt":0,"status":404}"#).unwrap();
+        assert_eq!(
+            state.event("adapter.open", &valid).unwrap(),
+            r#"{"attempt":0}"#
+        );
+        assert!(state.event("adapter.open", &valid).is_err());
+        assert_eq!(
+            state.event("adapter.failed", &old).unwrap(),
+            r#""ADAPTER_LOAD_FAILED""#
+        );
+        assert_eq!(
+            state.event("adapter.open", &valid).unwrap(),
+            r#"{"attempt":1}"#
+        );
+        assert_eq!(state.event("adapter.loaded", &old).unwrap(), "false");
+    }
     #[test]
     fn graph_topology_and_actions() {
         let graph = J::parse(r#"{"nodes":[{"id":"a"},{"id":"b"}],"links":[{"id":"l","source":"a","target":"b"},{"id":"s","source":"a","target":"a"},{"id":"m","source":"a","target":"missing"}]}"#).unwrap();

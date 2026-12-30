@@ -1,6 +1,6 @@
 
   function loadActorSlotProgram(slot) {
-    if (!(slot.capFlags & CAP_NEEDS_WIR)) return;
+    if (!slot.bindProgram) return;
     if (!slot.wirBytes) throw Error('missing actor slice');
     if (callWasm(slot.ex, 'actor', 'actor_load_program', slot.wirBytes).rc < 0)
       throw Error('actor_load_program failed');

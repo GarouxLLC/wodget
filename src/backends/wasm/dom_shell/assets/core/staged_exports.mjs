@@ -10,6 +10,9 @@ function validateBrokerInstanceExports(ex, cfg = null) {
        ex.broker_host_abi_version() !== requiredHostAbi)) {
     throw Error('HOST_ABI_MISMATCH');
   }
+  if(cfg?.dom_shell_features?.has_document_editor &&
+     (typeof ex.broker_host_editor_version!=='function'||ex.broker_host_editor_version()!==1))
+    incompatibleRuntime('document_editor requires an editor-enabled broker');
   // The selected protocol fixes the required surface before instantiation.
   const requiredBase = __BROKER_FUNCTIONS__;
   for (const fn of requiredBase) {

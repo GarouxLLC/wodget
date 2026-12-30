@@ -80,11 +80,11 @@ class HostChannel {
   observeEffect(id,event,n,write){
     const seq=this.#ordinals.get(id);
     if(seq===undefined)return {tag:STALE};
-    const reply=this.request(OBSERVE,13+n,(v,a,p)=>{
+    const reply=this.request(ORDERED,13+n,(v,a,p)=>{
       a[p]=event;v.setUint32(p+1,id,true);v.setBigUint64(p+5,seq,true);
       write(v,a,p+13);
     });
-    if(reply.tag===WORK)this.#ordinals.set(id,seq+1n);
+    if(reply.tag===WORK)this.#ordinals.set(id,reply.wide());
     return reply;
   }
   // Refresh the views on growth, including growth inside a broker step.

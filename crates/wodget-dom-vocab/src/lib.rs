@@ -1125,6 +1125,7 @@ pub fn validate_attr(
 
 pub mod external;
 pub mod host;
+pub mod layout;
 
 /// Ordered native DOM payloads following the DomEvent tag and listener ID.
 /// Both writers expand this list. Keep the actor decoder independent so
