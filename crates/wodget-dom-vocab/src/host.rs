@@ -75,6 +75,16 @@ pub const DELIVERY_RESULT: u8 = 18;
 pub const MAX_REPLAY_STEPS: usize = 1024;
 pub const STRICT: u8 = 128;
 pub const HOST_BODY: u8 = 10;
+/// Direct readers send bytes (0) or EOF (1). Confined streams report
+/// physical packet length, then request each further slice and report
+/// browser EOF and synchronous decoder outcomes separately.
+pub const CAP_PACKET: u8 = 2;
+pub const CAP_NEXT: u8 = 3;
+pub const CAP_EOF: u8 = 4;
+pub const CAP_ITEM: u8 = 5;
+pub const CAP_END: u8 = 6;
+/// Reader stop code for completion before all physical input was consumed.
+pub const CAP_UNREAD: u8 = 7;
 /// Evaluate an HTTP observation against the table bound to a live attempt.
 pub const HOST_EVALUATE: u8 = 11;
 /// Match a later direct or trusted capability completion against that receipt.

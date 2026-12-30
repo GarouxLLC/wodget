@@ -2482,15 +2482,123 @@ from live DOM mutations and measure the cost of a smaller success
 reply. Preserve the pending ticket, failed-prefix handling and the
 requirement that publication follows acknowledgement.
 
+## Confined stream credits and a single CSR protocol after `90cd4f6`
+
+The direct and confined live streams now use the same browser reader.
+Rust charges staging, aggregate body bytes, individual slices and
+decoded items for both. A confined packet reports a four-byte length,
+so its payload travels directly to the capability. A decoded item
+requires a credit before delivery and consumes that credit once.
+Browser EOF and decoder completion may arrive in either order. A
+remaining slice, subsequent nonempty packet or outstanding credit
+prevents successful completion. The browser still measures headers,
+runs the synchronous decoder, cancels and releases the reader and
+reports actual lengths and outcomes. Buffered reads, including trusted
+provider requests, retain browser-side packet checks.
+
+The wire test for stream headers initially expected an immediate
+confined delivery after an approved response. Its updated negative
+case requires denial at that point and again after packet admission.
+Only the subsequent item report permits the delivery. Additional native
+cases check both EOF orders, oversize and malformed observations,
+duplicate and missing credits, early completion, terminal errors and
+storage release. All 120 non-ignored broker tests and strict lint
+passed.
+
+The timer recording fixture now binds the same profile 2 as isolated
+CSR and reads the full success response. It sees handle 1 for local
+timer 42. The broker rejects retired profile 1 before binding. The
+independent golden checks all seven counters, the two hook deltas,
+flags, totals and the issued timer handle. Unregistered work still
+fails before a DOM write. The supported live profiles 2–4 retain their
+layouts. Use a matched shell and broker for the new confined phases.
+
+### Build sizes
+
+Adding the credits brought the WASI broker to 349,738 bytes and
+127,152 gzip. Removing the duplicate fixture protocol brought it to
+349,260 bytes and 126,946 gzip. An initial compatibility invocation
+selected the staged shell with the frozen immediate binary. Packaging
+rejected the missing host ABI export. With the staged binary explicitly
+selected, Pass 5 #2c detected that an early decoder end followed by an
+empty packet and trailing bytes produced a generic protocol error.
+Rust now returns a distinct unread-input stop code for a trailing slice
+or later nonempty packet. The browser maps this to the established
+error message. The integration check still requires that message.
+
+The corrected WASI broker is 349,280 bytes and 126,945 gzip, 60
+compressed bytes below the previous revision. SHA-256 is
+`1cd9105f788bc408dbb13c8562fb66b4e2783198bd5962cbc7570c06aa288b9c`.
+The import-free build is 330,515 bytes and 119,233 gzip, SHA-256
+`688754bb84430b4f68f75b173ddcad99aad91c8e78cff7a70664e3f664879355`.
+
+| Mask | Raw bytes | Minified bytes | Gzip | Handwritten lines | Minified SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| 1000 | 171085 | 89589 | 30511 | 3998 | `3cfd4fb9ffeae77639b15b420a7534cd7698324fc600e9a853aa4f39840f1615` |
+| 1800 | 250583 | 129112 | 41532 | 5914 | `fd32235ad36d690f6ea12b4cff3af44a4eb5423cfe28d095540969b979c78813` |
+| 17e0 | 303866 | 156408 | 50959 | 7046 | `cde5dbc19e4ea0b3f589e95ce4e70a4d8232e5b312dcf5516a25c36d89170b0b` |
+| 1fe0 | 383384 | 195966 | 62420 | 8962 | `86f727c93fc6e1981fd3a560d112ad2e6547b57222a1aa136d9e6c2012444011` |
+
+The minimal union remains 5,919 handwritten lines plus 3,074 generated
+bytes per mask. Each network-enabled mask above loses 10 handwritten
+lines. All 12 reference digests match. The source inventory changed
+15 of 477 pins. Raw and compressed sizes are artifact measurements.
+They do not establish an application startup or interaction result.
+
+### Browser evidence
+
+With `WODGET_TEST_STAGED_HOST=1` and `WODGET_BROKER_WASM` pointing
+at the corrected WASI build, all seven adapter cases and both
+`wasm_target` Chromium cases passed. The SSR harness separately passed
+18 selected browser tests, including all 39 transport modes and
+22 stream modes. The stream harness applies the same eleven cases to
+direct and confined execution. The four new cases cover an empty
+packet exhausting the chunk allowance, a native staging violation, a
+partially admitted two-slice packet and the same packet with sufficient
+credit. The partial case publishes exactly one item. Both it and the
+staging violation cancel an open reader once. All cases finish with
+zero active or terminal effect mappings and zero isolated actor faults.
+
+The compiler passed 45 focused tests and both mask and cache audits.
+This change keeps immediate packaging and the reference catalog intact.
+The earlier latency misses remain open.
+
+### Click controls with the unified CSR protocol
+
+On the corrected build, formatting, strict workspace, broker and SSR
+harness lint and the registry passed. Run the two click filters
+`cdp_staged_measure_mounted` and `cdp_staged_sustained` with
+`WODGET_ENFORCE_6C_GATES=1` and `WODGET_CALIBRATE_6C=1`. The controls
+use separate module aliases for identical code after the main sample.
+
+| Comparison | Mount p95, ms | Click median, µs | Click p95, µs | Click p99, µs |
+| --- | ---: | ---: | ---: | ---: |
+| Immediate → staged | 31.185 → 31.855 | 30 → 35 | **95 → 115** | **175 → 225** |
+| Immediate → immediate | 32.770 → 34.620 | 25 → 25 | 75 → 70 | 140 → 115 |
+| Staged → staged | 33.975 → 32.895 | 25 → 25 | 80 → 80 | 125 → 170 |
+
+In the main sample the first click per mount had p95 of 175 → 210 µs.
+Later clicks had p95 of 75 → 100 µs. The p99 variation between two
+copies of the same staged code was 45 µs, close to the 50 µs main
+difference. The p95 gap was larger than either control gap. These
+controls provide scale for the variation, without correcting or
+overriding any gate.
+
+For 100,000 sustained clicks the median, p95 and p99 tied at 10, 15
+and 30 µs. Mean time rose from 10.48 to 11.16 µs. Each profile reached
+100,002 frames, 640 KiB peak WASM and zero live mappings. The sustained
+group passed and the fresh group missed both tails. Keep the immediate
+default and the prior application and rendering misses open.
+
 ## Promotion ledger
 
 | Increment | Evidence and remaining decision |
 |---|---|
 | 6C.0 | Pinned local 6B artifacts. Preserve the distinction between the local broker and the published catalog. Matched immediate and staged comparisons above. |
 | 6C.1 | Native frame validation, staging, failure and handoff cases passed. |
-| 6C.2 | Selected bounded ranges for long text. One acknowledgement per batch. Keep measuring the two broker calls on small events. |
+| 6C.2 | Selected bounded ranges for long text. One acknowledgement per batch. The timer recording fixture now exercises the live CSR protocol. |
 | 6C.3 | Integrated isolated CSR, generated native event writers, named startup and DOM functions, Rust counter publication and ticket-bound nested input. A nested event requiring a new synchronous turn still stops the mount. Retain that compatibility decision for rollout review. The click gate remains open. |
-| 6C.4 | Rust owns live handles, observation ordering, relay drain, direct NDJSON credits, attempts, actor reply admission and mutation uncertainty. Direct and confined drivers share dispatch and use the broker's failure disposition. Remaining review covers physical packet limits, confined stream accounting and the host's wire status observations. |
+| 6C.4 | Rust owns live handles, observation ordering, relay drain, direct and confined live stream credits, attempts, actor reply admission and mutation uncertainty. Direct and confined drivers share dispatch, packet reads and the broker's failure disposition. Remaining review covers buffered and trusted provider readers, credential checks and the host's wire status observations. |
 | 6C.5 | Staged replay, adoption, rejection and recovery cases passed. Review activation order and recovery with early streaming and host adapters. |
 | 6C.6 | **Do not promote.** Retain the immediate default and its caches, pins and rollback path. The 40,000-byte CSR and 4,000-line targets have been retired. The performance gates and decision review still apply. |
 

@@ -211,6 +211,9 @@ struct Body {
     failed: bool,
     grants: u32,
     tail: usize,
+    remaining: u32,
+    input_closed: bool,
+    decoder_done: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -222,6 +225,7 @@ enum Stop {
     Items,
     Encoding,
     State,
+    Unread = CAP_UNREAD,
 }
 
 fn cap(n: u32) -> u32 {
@@ -229,15 +233,75 @@ fn cap(n: u32) -> u32 {
 }
 
 impl Body {
+    fn packet(&mut self, limits: Limits, len: u32) -> Result<(), Stop> {
+        if len > cap(limits.staging) {
+            return Err(Stop::Staging);
+        }
+        self.bytes = self
+            .bytes
+            .checked_add(len)
+            .filter(|n| *n <= cap(limits.bytes))
+            .ok_or(Stop::Bytes)?;
+        Ok(())
+    }
+
+    fn charge(used: &mut u32, bound: u32, reason: Stop) -> Result<(), Stop> {
+        if *used == cap(bound) {
+            return Err(reason);
+        }
+        *used += 1;
+        Ok(())
+    }
+
+    // A capability owns its parser. The host reports lengths and results,
+    // never the contents of a packet. Charge one slice at a time so a
+    // later limit failure preserves earlier synchronous deliveries.
+    fn confined(&mut self, limits: Limits, phase: u8, data: &[u8]) -> Result<u32, Stop> {
+        if self.eof || self.grants != 0 {
+            return Err(Stop::State);
+        }
+        match phase {
+            CAP_PACKET if !self.input_closed && self.remaining == 0 => {
+                let size = u32::from_le_bytes(data.try_into().map_err(|_| Stop::State)?);
+                if size != 0 && self.decoder_done {
+                    return Err(Stop::Unread);
+                }
+                self.packet(limits, size)?;
+                self.remaining = size;
+            }
+            _ if !data.is_empty() => return Err(Stop::State),
+            CAP_NEXT if self.remaining != 0 => {}
+            CAP_EOF if !self.input_closed && self.remaining == 0 => {
+                self.input_closed = true;
+                self.eof = self.decoder_done;
+                return Ok(0);
+            }
+            CAP_ITEM | CAP_END if !self.decoder_done && (self.bytes != 0 || self.input_closed) => {
+                if phase == CAP_ITEM {
+                    Self::charge(&mut self.items, limits.items, Stop::Items)?;
+                    self.grants = 1;
+                } else if self.remaining == 0 {
+                    self.decoder_done = true;
+                    self.eof = self.input_closed;
+                } else {
+                    return Err(Stop::Unread);
+                }
+                return Ok(0);
+            }
+            _ => return Err(Stop::State),
+        }
+        Self::charge(&mut self.chunks, limits.chunks, Stop::Chunks)?;
+        let size = self.remaining.min(cap(limits.slice));
+        self.remaining -= size;
+        Ok(size)
+    }
+
     fn line(&mut self, limits: Limits, out: &mut Vec<u8>) -> Result<(), Stop> {
         let value = std::str::from_utf8(&self.pending)
             .map_err(|_| Stop::Encoding)?
             .trim_matches(|c: char| c == '\u{feff}' || (c.is_whitespace() && c != '\u{85}'));
         if !value.is_empty() {
-            if self.items == cap(limits.items) {
-                return Err(Stop::Items);
-            }
-            self.items += 1;
+            Self::charge(&mut self.items, limits.items, Stop::Items)?;
             self.grants += 1;
             out.extend((value.len() as u32).to_le_bytes());
             out.extend(value.as_bytes());
@@ -265,26 +329,12 @@ impl Body {
             }
             return Ok(());
         }
-        if bytes.len() > cap(limits.staging) as usize {
-            return Err(Stop::Staging);
-        }
-        self.bytes = self
-            .bytes
-            .checked_add(bytes.len() as u32)
-            .filter(|n| *n <= cap(limits.bytes))
-            .ok_or(Stop::Bytes)?;
+        self.packet(limits, bytes.len() as u32)?;
         if bytes.is_empty() {
-            self.chunks = self
-                .chunks
-                .checked_add(1)
-                .filter(|n| *n <= cap(limits.chunks))
-                .ok_or(Stop::Chunks)?;
+            Self::charge(&mut self.chunks, limits.chunks, Stop::Chunks)?;
         }
         for slice in bytes.chunks(cap(limits.slice) as usize) {
-            if self.chunks == cap(limits.chunks) {
-                return Err(Stop::Chunks);
-            }
-            self.chunks += 1;
+            Self::charge(&mut self.chunks, limits.chunks, Stop::Chunks)?;
             if !ndjson {
                 continue;
             }
@@ -355,24 +405,104 @@ impl Readers {
         out.extend([0; 5]);
         let body = self.live.or_default(id);
         self.held -= body.pending.capacity();
-        let result = if self.held + body.pending.len() + bytes.len() > MAX_DRAIN_BYTES {
+        let result = if route.driver == 1 {
+            body.confined(route.limits, phase, bytes)
+        } else if self.held + body.pending.len() + bytes.len() > MAX_DRAIN_BYTES {
             Err(Stop::Bytes)
         } else {
             body.read(route.limits, route.kind == 2, phase == 1, bytes, out)
+                .map(|()| body.grants)
         };
         self.held += body.pending.capacity();
-        if let Err(reason) = result {
+        let count = result.unwrap_or_else(|reason| {
             out[at] = reason as u8;
             body.failed = true;
             body.eof = true;
-        }
-        out[at + 1..at + 5].copy_from_slice(&body.grants.to_le_bytes());
+            // Only direct decoding can yield lines before a later
+            // failure in this packet. Never grant a failed cap item.
+            if route.driver == 1 {
+                body.grants = 0;
+            }
+            body.grants
+        });
+        out[at + 1..at + 5].copy_from_slice(&count.to_le_bytes());
     }
 }
 
 #[cfg(test)]
 mod body_tests {
     use super::*;
+
+    fn confined(reader: &mut Readers, phase: u8, data: &[u8]) -> (u8, u32) {
+        let route = Route {
+            slot: 1,
+            driver: 1,
+            kind: 2,
+            limits: Limits {
+                bytes: 5,
+                staging: 4,
+                slice: 2,
+                chunks: 2,
+                items: 1,
+            },
+        };
+        let mut out = Vec::new();
+        reader.observe(1, route, phase, data, &mut out);
+        (out[0], u32::from_le_bytes(out[1..].try_into().unwrap()))
+    }
+
+    #[test]
+    fn confined_needs_one_grant_per_item_and_both_ends() {
+        for ends in [[CAP_EOF, CAP_END], [CAP_END, CAP_EOF]] {
+            let mut t = Readers::default();
+            assert_eq!(confined(&mut t, CAP_PACKET, &3u32.to_le_bytes()), (0, 2));
+            assert!(!t.grant(1, false));
+            assert_eq!(confined(&mut t, CAP_ITEM, &[]), (0, 0));
+            assert!(t.grant(1, false) && !t.grant(1, false));
+            assert_eq!(confined(&mut t, CAP_NEXT, &[]), (0, 1));
+            assert_eq!(confined(&mut t, ends[0], &[]), (0, 0));
+            assert!(!t.grant(1, true));
+            assert_eq!(confined(&mut t, ends[1], &[]), (0, 0));
+            assert!(t.grant(1, true));
+            t.remove(1);
+            assert!(!t.grant(1, true) && t.live.is_empty() && t.held == 0);
+        }
+    }
+
+    #[test]
+    fn confined_packet_errors_are_terminal() {
+        let packet = |n: u32| (CAP_PACKET, n.to_le_bytes().to_vec());
+        let step = |phase| (phase, Vec::new());
+        for (observations, reason) in [
+            (vec![packet(5)], Stop::Staging),
+            (vec![packet(2), packet(4)], Stop::Bytes),
+            (vec![packet(0), packet(4), step(CAP_NEXT)], Stop::Chunks),
+            (vec![packet(1), step(CAP_ITEM), step(CAP_ITEM)], Stop::Items),
+            (vec![step(CAP_ITEM)], Stop::State),
+            (vec![step(CAP_NEXT)], Stop::State),
+            (vec![packet(3), step(CAP_END)], Stop::Unread),
+            (vec![packet(3), step(CAP_EOF)], Stop::State),
+            (vec![packet(3), packet(1)], Stop::State),
+            (vec![packet(1), step(CAP_END), packet(1)], Stop::Unread),
+            (vec![step(CAP_EOF), packet(1)], Stop::State),
+            (vec![step(CAP_EOF), step(CAP_EOF)], Stop::State),
+            (vec![(CAP_PACKET, vec![1; 3])], Stop::State),
+            (vec![(CAP_EOF, vec![0])], Stop::State),
+        ] {
+            let mut t = Readers::default();
+            let (last, prefix) = observations.split_last().unwrap();
+            for (phase, data) in prefix {
+                assert_eq!(confined(&mut t, *phase, data).0, 0);
+                if *phase == CAP_ITEM {
+                    assert!(t.grant(1, false));
+                }
+            }
+            assert_eq!(confined(&mut t, last.0, &last.1).0, reason as u8);
+            assert_eq!(confined(&mut t, CAP_END, &[]).0, Stop::State as u8);
+            assert!(!t.grant(1, false) && !t.grant(1, true));
+        }
+    }
+
     #[test]
     fn split_utf8_credits_and_eof() {
         let route = Route {

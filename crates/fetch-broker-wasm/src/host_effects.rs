@@ -267,10 +267,15 @@ impl Effects {
         else {
             return false;
         };
-        if net.route.driver != 0
-            || !net.allows_delivery()
+        use wodget_dom_vocab::host::{CAP_END, CAP_PACKET};
+        let permitted = match net.route.driver {
+            0 => phase <= 1,
+            1 => net.streaming() && (CAP_PACKET..=CAP_END).contains(&phase),
+            _ => false,
+        };
+        if !permitted
+            || net.attempts == 0
             || (net.streaming() && !matches!(net.receipt, Receipt::Plain | Receipt::Streaming))
-            || phase > 1
         {
             return false;
         }
@@ -300,7 +305,7 @@ impl Effects {
             (Kind::Network(_), HOST_LIVE) => Some(target),
             (Kind::Network(net), HOST_VALUE) if net.allows_delivery() && net.permits_value() => {
                 if net.streaming() {
-                    (net.route.driver != 0 || self.readers.grant(handle, false)).then_some(target)
+                    (net.route.driver == 2 || self.readers.grant(handle, false)).then_some(target)
                 } else {
                     self.consume(handle)
                 }
@@ -309,7 +314,7 @@ impl Effects {
                 if net.streaming()
                     && net.allows_delivery()
                     && matches!(net.receipt, Receipt::Plain | Receipt::End)
-                    && (net.route.driver != 0 || self.readers.grant(handle, true)) =>
+                    && (net.route.driver == 2 || self.readers.grant(handle, true)) =>
             {
                 self.consume(handle)
             }
@@ -448,6 +453,41 @@ mod tests {
         book.live.get_mut(&2).unwrap().next_observation = u64::MAX;
         assert_eq!(book.accepts(2, u64::MAX), Err(ERR_LIMIT_EXCEEDED));
         book.commit(book.prepare(A, &[resumed, Intent::Cancel(1)]).unwrap());
+        assert_eq!(book.len(), 0);
+    }
+
+    #[test]
+    fn confined_stream_admission_is_bound_to_send_and_live_handle() {
+        use wodget_dom_vocab::host::*;
+        let mut book = Effects::default();
+        // One confined stream route named s, slot 0, no explicit limits.
+        let mut routes = [1u32.to_le_bytes(); 2].concat();
+        routes.extend([b's', 0, 0, 0, 0, 2, 1]);
+        routes.extend([0; 20]);
+        book.routes(&routes, Tables::default()).unwrap();
+        let request = Intent::Host {
+            resume: false,
+            local: 1,
+            op_kind: 2,
+            op: "s".into(),
+            body: "{}".into(),
+        };
+        book.commit(book.prepare(A, &[request]).unwrap());
+        let mut out = Vec::new();
+        assert!(!book.body(1, CAP_EOF, &[], &mut out));
+        assert!(book.observe(1, HOST_SEND, 0).is_some());
+        assert!(!book.body(1, 0, b"direct", &mut out));
+        assert!(!book.body(2, CAP_EOF, &[], &mut out));
+        assert!(book.observe(1, HOST_VALUE, 0).is_none());
+        assert!(book.body(1, CAP_EOF, &[], &mut out));
+        assert!(book.observe(1, HOST_COMPLETE, 0).is_none());
+        assert!(book.body(1, CAP_ITEM, &[], &mut out));
+        assert!(book.observe(1, HOST_VALUE, 0).is_some());
+        assert!(book.observe(1, HOST_VALUE, 0).is_none());
+        assert!(book.body(1, CAP_END, &[], &mut out));
+        assert!(book.observe(1, HOST_COMPLETE, 0).is_some());
+        assert!(book.observe(1, HOST_COMPLETE, 0).is_none());
+        assert!(!book.body(1, CAP_EOF, &[], &mut out));
         assert_eq!(book.len(), 0);
     }
 

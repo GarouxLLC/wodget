@@ -325,7 +325,8 @@ effect count as u32, then render and state commit deltas as u32, a u8
 with bits 0 and 1 for DOM commit and reconciliation, and four u64 totals
 in the order above. Allowed flag values are 0, 2 and 3. Relay-enabled
 profiles append their cursor before the counted resource list. The
-fixture timer sink retains its original recording format. Require
+fixture timer sink uses the same profile 2 reply and records handles.
+The retired fixture-only profile 1 is rejected during binding. Require
 matching pinned artifacts for the live experimental wire format.
 The browser reads the whole reply before updating the public snapshot
 or invoking the hook. Live stats retain the identity of the seven-word
@@ -469,15 +470,37 @@ classify that failure. A stale effect receives no delivery.
 | Confined WASM failure with matching negative rule | Keep the approved failure |
 | Confined WASM failure contradicting the rule | Unknown completion |
 
-The direct actor stream sends native packets to the broker's incremental
-decoder. A confined actor stream must still drive the capability's
-synchronous chunk export and observe both browser EOF and capability
-completion. The shared packet reader handles browser backpressure,
-reader cancellation, physical packet limits and slicing for that path
-and buffered results. A single-result chunk capability sees no data
-until browser EOF. It retains only the first decoded item and counts
-all items to reject ambiguous results. Review live packet accounting
-separately from Rust's direct NDJSON credits.
+The shared reader owns browser backpressure, cancellation, header
+measurement and the optional raw bytes needed for a digest. The direct
+actor stream sends native packets to the broker's incremental NDJSON
+decoder. A confined actor stream passes bytes to the capability's
+synchronous chunk export. Rust only needs the observed lengths and
+results to account for that stream.
+
+| HOST_BODY phase | Payload | Accepted outcome |
+| --- | --- | --- |
+| 0 / 1 | Direct bytes / empty EOF | Counted complete nonblank lines |
+| 2 CAP_PACKET | One little-endian u32 native length | Charge staging and aggregate bytes, charge the first slice even for an empty packet and return its length |
+| 3 CAP_NEXT | Empty | Charge and return the next slice of the current packet |
+| 4 CAP_EOF | Empty | Close browser input with no remaining slice |
+| 5 CAP_ITEM | Empty | Charge an item and issue one credit for HOST_VALUE |
+| 6 CAP_END | Empty | Close the decoder with no remaining slice |
+
+Every reply starts with a stop code and u32 count or length, zero for
+successful phases 4–6. A dispatch and any required stream-start match
+precede the reader. A capability can emit multiple items while consuming
+one slice or while flushing at EOF. Require consumption of each item
+credit before processing another observation. The two ends may arrive
+in either order. Further nonempty packets after decoder completion
+fail. Stop code 7 reports unread bytes on a later packet or when the
+decoder ends with unconsumed slices. Preserve the specific browser
+diagnostic. Require both ends and no outstanding delivery before HOST_COMPLETE.
+Charging the next slice only when requested preserves already delivered
+items on a subsequent limit failure.
+
+Buffered results retain browser-side packet checks. A single-result
+chunk capability sees no data until browser EOF. It retains only the
+first decoded item and counts all items to reject ambiguous results.
 
 ## 7. Relays and recovery
 

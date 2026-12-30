@@ -44,7 +44,7 @@ function executor(root,actor,onEvent){
 function createFixtureHost(ex,root,slots,onEvent,recordTimer){
   const metrics={calls:0,copied:0};
   const step=new HostChannel(ex,metrics);
-  const reply=step.bind(slots);
+  const reply=step.bind(slots,2);
   guard(reply.tag===BOUND && reply.u()===1);
   const owner=reply.take(20).slice(),maxFrame=reply.u(),maxBytes=reply.u();
   reply.end();
@@ -74,7 +74,12 @@ function createFixtureHost(ex,root,slots,onEvent,recordTimer){
       if(work.tag===RETIRE){work.retirement(owner);fail();return false;}
       guard(work.tag===WORK && work.u()===ops.length);
       work.take(28);
+      const intents=work.u();
+      work.take(8);
+      guard([0,2,3].includes(work.y()));
+      for(let i=0;i<4;i++)work.total();
       const count=work.u(),timers=[];
+      guard(count===intents);
       for(let j=0;j<count;j++){
         guard(work.short()===3 && work.u()===8);
         timers.push([work.u(),work.u()]);

@@ -473,18 +473,14 @@ impl DomBrokerState {
         let effect_start = dec.pos;
         for ef_idx in 0..effect_count {
             let idx_u32 = u32::try_from(ef_idx).unwrap_or(u32::MAX);
-            let start = dec.pos;
-            let live = projection.as_deref_mut().filter(|p| p.csr && !p.fixture);
+            let live = projection.as_deref_mut().filter(|p| p.csr);
             validate_effect_intent(actor_idx, self, &mut dec, live).map_err(|c| (c, idx_u32))?;
-            if projection.as_ref().is_some_and(|p| p.fixture) && bytes[start] != EFFECT_TIMER {
-                return Err((ERR_DOM_UNSUPPORTED_OP, idx_u32));
-            }
         }
         let effect_end = dec.pos;
         let telemetry = dec.finish_frame().map_err(|c| (c, 0))?;
 
         let mut intents = Vec::new();
-        if projection.is_some_and(|p| !p.csr || p.fixture) {
+        if projection.is_some_and(|p| !p.csr) {
             intents
                 .try_reserve_exact(effect_end - effect_start)
                 .map_err(|_| (ERR_LIMIT_EXCEEDED, 0))?;

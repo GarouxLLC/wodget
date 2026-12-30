@@ -74,7 +74,7 @@
       if (!call.live()) return stopRequest(call);
       const head=responseBudget(call,resp);
       if (!head.ok) return await rejectBody(call,resp,'budget',head.reason);
-      if (isActorStream && resp.ok) return await streamConfined(call,cap,resp,head);
+      if (isActorStream && resp.ok) return await readStream(call,resp,head,confinedPackets(call,cap,head));
 
       const chunkOnly=usesStreamTransport && typeof cap.cap_on_response!=='function';
       if (!resp.ok) {

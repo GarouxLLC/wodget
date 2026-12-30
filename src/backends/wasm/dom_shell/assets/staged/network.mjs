@@ -138,56 +138,20 @@
     return w.out();
   }
 
-  function bodyObservation(id,bytes,eof){
-    if(bytes.length>maxHostFrame)throw Object.assign(Error('STREAM_STAGING_EXCEEDED'),{code:'budget'});
-    const r=hostStep.body(id,eof,bytes);
-    guard(r.tag===WORK);
-    const stop=r.y(),count=r.u(),lines=[];
-    guard(stop<=6 && count<=bytes.length+1);
-    for(let i=0;i<count;i++)lines.push(r.s());
-    r.end();
-    // The next actor delivery can reenter the broker. Decode all lines first.
-    return {stop,lines};
+  function checkReader(stop){
+    if(!stop)return;
+    const message=['','RESPONSE_BUDGET_EXCEEDED','STREAM_STAGING_EXCEEDED','STREAM_CHUNKS_EXCEEDED',
+      'STREAM_ITEMS_EXCEEDED','INVALID_UTF8_RESPONSE','invalid reader state'][stop];
+    throw Object.assign(Error(message),{code:stop<5?'budget':'protocol'});
   }
 
-  async function readDirectStream(ef,ctrl,opened,resp,remainingBodyBytes,rawStreamChunks){
-    const reader=resp.body?.getReader?.();
-    let total=0,finished=false,buffered=false;
-    try{
-      while(isEffectLive(ef.id,ctrl)){
-        const {done,value}=reader?await reader.read():buffered?{done:true}:
-          {done:false,value:new Uint8Array(await resp.arrayBuffer())};
-        buffered=true;
-        if(!isEffectLive(ef.id,ctrl))break;
-        if(!done && value==null)continue;
-        const bytes=done?new Uint8Array():value instanceof Uint8Array?value:new Uint8Array(value);
-        total+=bytes.length;
-        if(remainingBodyBytes!==null && total>remainingBodyBytes)throw Error('RESPONSE_BUDGET_EXCEEDED');
-        const {lines,stop}=bodyObservation(ef.id,bytes,done);
-        if(rawStreamChunks && bytes.length)rawStreamChunks.push(bytes.slice());
-        for(const line of lines){
-          if(!isEffectLive(ef.id,ctrl))return null;
-          if(brokerDeliver(opened,[{tag:0}]).obs.t!==6){
-            stats.blockedAttacks++;
-            cancelBrokerEffect(ef.id);
-            deliverError(ef.id,'denied','broker Deliver denied');
-            return null;
-          }
-          stats.streamItems++;
-          if(!deliverJson(ef.id,line))throw Object.assign(Error('stream delivery failed'),{code:'protocol'});
-        }
-        if(stop){
-          const message=['','RESPONSE_BUDGET_EXCEEDED','STREAM_STAGING_EXCEEDED','STREAM_CHUNKS_EXCEEDED',
-            'STREAM_ITEMS_EXCEEDED','INVALID_UTF8_RESPONSE','invalid reader state'][stop];
-          throw Object.assign(Error(message),{code:stop<5?'budget':'protocol'});
-        }
-        if(done){finished=true;return total;}
-      }
-      return null;
-    }finally{
-      if(!finished && reader)try{await reader.cancel();}catch{}
-      if(reader)try{reader.releaseLock();}catch{}
-    }
+  function deliverStreamItem(call,text){
+    if(!call.live())return false;
+    if(brokerDeliver(call.opened,[{tag:0}]).obs.t!==6)
+      return stopRequest(call,'denied','broker Deliver denied',true);
+    stats.streamItems++;
+    if(!deliverJson(call.ef.id,text))return stopRequest(call,'protocol','stream delivery failed');
+    return true;
   }
 
   async function startTransport(ef){

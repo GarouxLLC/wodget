@@ -1,6 +1,6 @@
 //! Candidate isolated CSR channel. A single preflighted request is handled per
 //! call. Scratch output is never observable during a partially successful walk.
-use crate::dom_broker::{DomBrokerState, EFFECT_TIMER, MAX_WFRM_BYTES, decode_init_dom_slots};
+use crate::dom_broker::{DomBrokerState, MAX_WFRM_BYTES, decode_init_dom_slots};
 use crate::host_session::{Ack, Binding, Fault, HostSession, Ticket};
 use crate::wire::{
     ERR_BAD_INPUT_LEN, ERR_INVALID_TAG, ERR_LIMIT_EXCEEDED, ERR_TRAILING_BYTES, ERR_TRUNCATED,
@@ -135,7 +135,6 @@ pub(crate) struct Channel {
     drain: Option<Drain>,
     session: Option<HostSession>,
     disposed: bool,
-    fixture: bool,
 }
 
 impl Channel {
@@ -146,15 +145,12 @@ impl Channel {
             issued: None,
             delivery_serial: 0,
             disposed: false,
-            fixture: false,
         }
     }
     pub(crate) fn begin(&mut self, count: usize) -> bool {
-        !self.fixture
-            && self
-                .session
-                .as_mut()
-                .is_some_and(|s| s.begin_hydration(count))
+        self.session
+            .as_mut()
+            .is_some_and(|s| s.begin_hydration(count))
     }
     pub(crate) fn can_bind(&self, actor: usize) -> bool {
         self.session.as_ref().is_some_and(|s| s.can_bind(actor))
@@ -242,14 +238,8 @@ impl Channel {
                 r.end()?;
                 Self::batch(session.adopt(ticket, roots), ticket.binding, APPLY, out)
             }
-            PREPARE => Self::prepare(session, r, out, self.fixture, &mut self.issued),
-            FINISH => Self::finish(
-                session,
-                r,
-                out,
-                self.fixture,
-                self.drain.as_mut().zip(router),
-            ),
+            PREPARE => Self::prepare(session, r, out, &mut self.issued),
+            FINISH => Self::finish(session, r, out, self.drain.as_mut().zip(router)),
             OBSERVE => self.observation(r, out, router, access),
             DISPOSE => {
                 let scope = match r.byte()? {
@@ -299,9 +289,8 @@ impl Channel {
         let epoch = r.u64()?;
         let flags = r.byte()?;
         let profile = flags & !STRICT;
-        let fixture = profile == 1;
         let drain = match profile {
-            1 | 2 => None,
+            2 => None,
             3 | 4 if router.is_some() => {
                 let n = r.u32()? as usize;
                 Some(Drain::new(r.take(n)?)?)
@@ -350,7 +339,6 @@ impl Channel {
             return Err(ERR_PROTOCOL);
         }
         session.relay_enabled = drain.is_some();
-        self.fixture = fixture;
         self.drain = drain;
         self.session = Some(session);
         Ok(BOUND)
@@ -366,7 +354,7 @@ impl Channel {
     ) -> Result<u16, i32> {
         let session = self.session.as_mut().ok_or(ERR_PROTOCOL)?;
         match r.0.first().copied() {
-            Some(NESTED_INPUT) if !self.fixture && !session.holding() => {
+            Some(NESTED_INPUT) if !session.holding() => {
                 r.byte()?;
                 let ticket = r.ticket()?;
                 let target = r.binding()?;
@@ -401,7 +389,7 @@ impl Channel {
             }
             // Registering a swap listener can synchronously flush the stream
             // before the gate begins. Validate in throwaway state in both cases.
-            Some(CHECK_SWAP) if !self.fixture => {
+            Some(CHECK_SWAP) => {
                 r.byte()?;
                 let owner = r.binding()?;
                 if session.binding(owner.actor) != Some(owner) || session.pending() {
@@ -478,10 +466,7 @@ impl Channel {
                 }
                 Ok(WORK)
             }
-            _ if !self.fixture => {
-                Self::observe(session, r, out, &mut self.issued, &mut self.delivery_serial)
-            }
-            _ => Err(ERR_INVALID_TAG),
+            _ => Self::observe(session, r, out, &mut self.issued, &mut self.delivery_serial),
         }
     }
 
@@ -557,7 +542,6 @@ impl Channel {
         session: &mut HostSession,
         mut r: Reader<'_>,
         out: &mut Vec<u8>,
-        fixture: bool,
         issued: &mut Option<DeliveryKey>,
     ) -> Result<u16, i32> {
         let owner = r.binding()?;
@@ -585,7 +569,7 @@ impl Channel {
                 // Neither the ticket nor any command is observable on failure.
                 let mut storage = std::mem::take(out);
                 storage.resize(BATCH_HEADER, 0);
-                let batch = session.prepare_csr(owner, turn, bytes, fixture, storage);
+                let batch = session.prepare_csr(owner, turn, bytes, storage);
                 if key.is_some() && (batch.is_ok() || session.binding(owner.actor) != Some(owner)) {
                     // A successful prepare transfers the obligation to the
                     // pending ticket. Drain::next also fences that ticket.
@@ -827,7 +811,6 @@ impl Channel {
         session: &mut HostSession,
         mut r: Reader<'_>,
         out: &mut Vec<u8>,
-        fixture: bool,
         relay: Option<(&mut Drain, &mut RelaySession)>,
     ) -> Result<u16, i32> {
         let ticket = r.ticket()?;
@@ -843,37 +826,22 @@ impl Channel {
                 out.extend(work.count.to_le_bytes());
                 out.extend_from_slice(work.telemetry.map(u32::to_le_bytes).as_flattened());
                 out.extend(work.effect_count.to_le_bytes());
-                if !fixture {
-                    let m = work.metrics;
-                    out.extend(m.render_delta.to_le_bytes());
-                    out.extend(m.commit_delta.to_le_bytes());
-                    out.push(u8::from(m.dom_commit) | (u8::from(m.reconcile) << 1));
-                    out.extend_from_slice(m.totals.map(u64::to_le_bytes).as_flattened());
-                    if let Some((drain, router)) = relay {
-                        let cursor = drain.enqueue(
-                            ticket.binding,
-                            ticket.serial,
-                            work.relays,
-                            &mut work.commands,
-                            router,
-                        )?;
-                        out.extend(cursor.unwrap_or_default().to_le_bytes());
-                    }
-                    Self::encode_commands(work.commands, out);
-                    return Ok(WORK);
+                let m = work.metrics;
+                out.extend(m.render_delta.to_le_bytes());
+                out.extend(m.commit_delta.to_le_bytes());
+                out.push(u8::from(m.dom_commit) | (u8::from(m.reconcile) << 1));
+                out.extend_from_slice(m.totals.map(u64::to_le_bytes).as_flattened());
+                if let Some((drain, router)) = relay {
+                    let cursor = drain.enqueue(
+                        ticket.binding,
+                        ticket.serial,
+                        work.relays,
+                        &mut work.commands,
+                        router,
+                    )?;
+                    out.extend(cursor.unwrap_or_default().to_le_bytes());
                 }
-                // The fixture sink only records timer releases. Never hand raw
-                // privileged fetch or relay intents to a browser callback.
-                let mut intents = Reader(&work.intents);
-                for _ in 0..work.effect_count {
-                    if intents.byte()? != EFFECT_TIMER {
-                        return Err(ERR_PROTOCOL);
-                    }
-                    out.extend(u16::from(EFFECT_TIMER).to_le_bytes());
-                    out.extend(8u32.to_le_bytes());
-                    out.extend(intents.take(8)?);
-                }
-                intents.end()?;
+                Self::encode_commands(work.commands, out);
                 Ok(WORK)
             }
             Err(Fault::Stale) => Ok(STALE),

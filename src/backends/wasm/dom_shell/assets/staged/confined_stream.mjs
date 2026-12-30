@@ -1,7 +1,7 @@
   // cap_on_chunk can yield several items for a single packet. Resume it
   // synchronously with empty input until it asks for data or completes.
   function confinedDecoder(call,cap,head,buffered) {
-    const {ef,opened}=call;
+    const {ef}=call;
     const empty=new Uint8Array();
     const max=head.limits?.max_items;
     const state={count:0,ended:false,failure:null,push};
@@ -11,6 +11,7 @@
         bytes=empty;
         if (rc===0) return true;
         if (rc===2) {
+          if (!buffered) confinedStep(ef.id,CAP_END,empty);
           state.ended=true;
           return true;
         }
@@ -22,34 +23,56 @@
         }
         if (rc!==4) return stopRequest(call,rc===ERR_LIMIT_EXCEEDED?'budget':'protocol',
           `cap_on_chunk unexpected rc=${rc}`);
-        state.count++;
-        if (max && state.count>max) return stopRequest(call,'budget',`STREAM_ITEMS_EXCEEDED: stream exceeded ${max} items`);
+        if (buffered) {
+          state.count++;
+          if (max && state.count>max) return stopRequest(call,'budget',`STREAM_ITEMS_EXCEEDED: stream exceeded ${max} items`);
+        } else confinedStep(ef.id,CAP_ITEM,empty);
         const text=decodeUtf8Strict(out,'WASM capability stream item');
         if (buffered) {
           if (state.count===1) state.text=text;
           continue;
         }
-        if (!call.live()) return false;
-        if (brokerDeliver(opened,[{tag:0}]).obs.t!==6) return stopRequest(call,'denied','broker Deliver denied',true);
-        stats.streamItems++;
-        if (!deliverJson(ef.id,text)) return stopRequest(call,'protocol','stream delivery failed');
+        if (!deliverStreamItem(call,text)) return false;
       }
       return false;
     }
     return state;
   }
 
-  async function streamConfined(call,cap,resp,head) {
-    const {ef,route,neutral}=call;
-    if (neutral) {
-      const start=evaluateNeutralStreamStart(route,resp,ef);
-      if (!start.matched) return rejectBody(call,resp,'protocol',start.reason);
-    }
+  function confinedStep(id,phase,data) {
+    const r=hostStep.body(id,phase,data);
+    guard(r.tag===WORK);
+    const stop=r.y(),size=r.u();
+    r.end();
+    if (stop===CAP_UNREAD) throw trailingStreamBytes();
+    guard(stop<=6 && (phase===CAP_PACKET || phase===CAP_NEXT || size===0));
+    checkReader(stop);
+    return size;
+  }
+
+  function confinedPackets(call,cap,head) {
     const decoder=confinedDecoder(call,cap,head,false);
-    const input=await readPackets(call,resp,head,decoder,neutral && ruleHeaders.get(route.slot).hashBody);
-    if (!input || !call.live()) return stopRequest(call);
-    if (!decoder.ended) return stopRequest(call,'protocol','stream ended without capability completion');
-    return finishStream(call,resp,input.chunks,input.total);
+    const id=call.ef.id,empty=new Uint8Array(),length=new DataView(new ArrayBuffer(4));
+    return function packet(_,bytes,eof,buffered) {
+      if (eof) {
+        confinedStep(id,CAP_EOF,empty);
+        if (!decoder.ended && !decoder.push(empty,true)) return false;
+        if (!decoder.ended) return stopRequest(call,'protocol','stream ended without capability completion');
+        return true;
+      }
+      if (buffered && !bytes.length) return true;
+      guard(bytes.length<=0xffffffff);
+      length.setUint32(0,bytes.length,true);
+      let size=confinedStep(id,CAP_PACKET,new Uint8Array(length.buffer));
+      for (let offset=0;offset<bytes.length;) {
+        guard(size>0 && size<=bytes.length-offset);
+        const end=offset+size;
+        if (!decoder.push(bytes.subarray(offset,end),buffered && end===bytes.length)) return false;
+        offset=end;
+        if (offset<bytes.length) size=confinedStep(id,CAP_NEXT,empty);
+      }
+      return true;
+    };
   }
 
   // A single-result operation waits for browser EOF before invoking the

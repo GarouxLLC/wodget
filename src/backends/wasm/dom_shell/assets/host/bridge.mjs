@@ -127,7 +127,7 @@ class HostChannel {
     r.tag=v.getUint16(6,true);
     return r;
   }
-  bind(slots,profile=1,names=null,transport=null){
+  bind(slots,profile,names=null,transport=null){
     return this.#call(BIND,13+slots.length+(names?4+names.length:0)+(transport?4+transport.length:0),(v,a,p)=>{
       v.setBigUint64(p,1n,true);a[p+8]=profile;
       if(names){v.setUint32(p+9,names.length,true);a.set(names,p+13);p+=4+names.length;}
@@ -189,9 +189,9 @@ class HostChannel {
       v.setUint32(p,attempt,true);a.set(bytes,p+4);
     });
   }
-  body(id,eof,bytes){
+  body(id,phase,bytes){
     return this.#observation(id,HOST_BODY,5+bytes.length,(v,a,p)=>{
-      a[p]=eof?1:0;
+      a[p]=phase;
       v.setUint32(p+1,bytes.length,true);a.set(bytes,p+5);
     });
   }

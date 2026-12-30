@@ -37,7 +37,7 @@
     const head=responseBudget(call,resp);
     if (!head.ok) return rejectBody(call,resp,'budget',head.reason);
     const stream=ef.opKind===2;
-    if (!wire && stream && resp.ok) return readDirectItems(call,resp,head);
+    if (!wire && stream && resp.ok) return readStream(call,resp,head,directPacket);
     const bytes=await readResponse(call,resp,head,!wire && (stream || route.ndjson || head.limits));
     if (!call.live()) return stopRequest(call);
     if (wire) return returnWire(call,receipt,bytes);
@@ -64,14 +64,16 @@
     returnRequest(call,receipt.body==='json'?text:'null',receipt);
   }
 
-  async function readDirectItems(call,resp,head) {
-    const {ef,ctrl,opened,route,neutral}=call;
-    if (neutral) {
-      const start=evaluateNeutralStreamStart(route,resp,ef);
-      if (!start.matched) return rejectBody(call,resp,'protocol',start.reason);
-    }
-    const chunks=neutral && ruleHeaders.get(route.slot).hashBody?[]:null;
-    const total=await readDirectStream(ef,ctrl,opened,resp,head.remainingBodyBytes,chunks);
-    if (total===null) return stopRequest(call);
-    return finishStream(call,resp,chunks,total);
+  function directPacket(call,bytes,eof) {
+    if(bytes.length>maxHostFrame)throw Object.assign(Error('STREAM_STAGING_EXCEEDED'),{code:'budget'});
+    const r=hostStep.body(call.ef.id,eof?1:0,bytes);
+    guard(r.tag===WORK);
+    const stop=r.y(),count=r.u(),lines=[];
+    guard(stop<=6 && count<=bytes.length+1);
+    for(let i=0;i<count;i++)lines.push(r.s());
+    r.end();
+    // Delivery may reenter the broker. Consume the entire reply first.
+    for(const line of lines)if(!deliverStreamItem(call,line))return false;
+    checkReader(stop);
+    return true;
   }

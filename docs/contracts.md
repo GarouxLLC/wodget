@@ -396,8 +396,9 @@ admission, including denying `print_page`):
   state and browser writes may already have advanced. Drop an uncertain mount
   without retrying. The CSR fixture accepts only root, element, text, listener,
   insert and removal commands plus timer intents for a recording sink.
-  The bind profile byte selects the fixture (1) or an isolated live
-  CSR profile (2–4). The development API `WasmBundle::attach_staged_csr`
+  The fixture uses isolated profile 2 and records opaque timer handles
+  from the same reply as live CSR. The broker accepts profiles 2–4 and
+  rejects the retired fixture profile 1. The development API `WasmBundle::attach_staged_csr`
   checks local broker signatures and the static ABI version,
   then publishes `host_abi_version`, the shell and artifact digests together.
   A WHST manifest must also declare `actor_isolation: "per_actor"`.
@@ -529,7 +530,17 @@ admission, including denying `print_page`):
   A direct NDJSON stream receives delivery credits for
   complete nonblank lines, including a valid final line at EOF. Chunks
   fit the 16 MiB input limit. Pending lines are limited to 4 MiB and the
-  aggregate staging check uses 32 MiB. Release on cancel, retirement or
+  aggregate staging check uses 32 MiB. For a dispatched confined actor
+  stream the browser reports physical packet lengths. Rust charges
+  native staging, cumulative bytes, each slice including an empty
+  packet and each decoded item. The browser supplies the reported
+  slice to the capability and reports the synchronous result. One
+  item credit permits one value delivery. Both browser EOF and decoder
+  completion are required for normal completion. Bytes following
+  completion or an unconsumed slice prevent success. Browser-reported
+  lengths, exact slice delivery and decoder results remain premises.
+  Header measurement, buffered responses and trusted provider readers
+  remain browser responsibilities. Release on cancel, retirement or
   terminal delivery also drops reader storage and attempt IDs. The host
   still supplies response metadata, performs the actual reader calls and
   runs injected drivers. These remain explicit C1 dependencies.

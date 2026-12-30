@@ -249,7 +249,7 @@ fn slots() -> Vec<u8> {
 }
 
 fn bind() -> Vec<u8> {
-    let mut body = vec![1, 0, 0, 0, 0, 0, 0, 0, 1];
+    let mut body = vec![1, 0, 0, 0, 0, 0, 0, 0, 2];
     body.extend(counted(&slots()));
     envelope(1, &body)
 }
@@ -307,7 +307,14 @@ fn work_prefix_preserves_every_counter_after_a_truncated_finish() {
     assert_eq!(b.host_step_bytes(&envelope(3, &finish)), 1);
     let mut expected = vec![1, 0, 0, 0];
     expected.extend(counters);
-    expected.extend([1, 0, 0, 0, 3, 0, 8, 0, 0, 0, 42, 0, 0, 0, 10, 0, 0, 0]);
+    expected.extend(1u32.to_le_bytes());
+    expected.extend_from_slice(&counters[20..28]);
+    expected.push(3);
+    for start in [0, 16, 20, 24] {
+        expected.extend_from_slice(&counters[start..start + 4]);
+        expected.extend([0; 4]);
+    }
+    expected.extend([1, 0, 0, 0, 3, 0, 8, 0, 0, 0, 1, 0, 0, 0, 10, 0, 0, 0]);
     assert_eq!(b.output(), envelope(104, &expected));
 }
 
@@ -337,8 +344,8 @@ fn timer_disclosed_only_on_matching_finish() {
     assert_eq!(b.dom_state().unwrap().node_count(), 1);
     assert_eq!(b.output()[6], 104);
     assert_eq!(
-        &b.output()[44..],
-        &[1, 0, 0, 0, 3, 0, 8, 0, 0, 0, 42, 0, 0, 0, 10, 0, 0, 0]
+        &b.output()[89..],
+        &[1, 0, 0, 0, 3, 0, 8, 0, 0, 0, 1, 0, 0, 0, 10, 0, 0, 0]
     );
     assert_eq!(b.host_step_bytes(&envelope(3, &finish)), 1);
     assert_eq!(b.output(), envelope(106, &[]));
@@ -346,6 +353,12 @@ fn timer_disclosed_only_on_matching_finish() {
 
 #[test]
 fn reject_mixed_protocols_and_bad_inputs_without_stale_output() {
+    let mut retired = bind();
+    retired[20] = 1;
+    let mut fresh = Broker::new();
+    assert!(fresh.host_step_bytes(&retired) < 0);
+    assert!(fresh.output().is_empty());
+    assert_eq!(fresh.host_step_bytes(&bind()), 1);
     let mut b = bound();
     assert_eq!(b.reset(), ERR_PROTOCOL);
     assert_eq!(b.init_bytes(&[]), ERR_PROTOCOL);
@@ -378,8 +391,7 @@ fn reject_mixed_protocols_and_bad_inputs_without_stale_output() {
 #[test]
 fn range_keeps_the_validated_attribute_name_and_host_listener() {
     for len in [1023usize, 1024, 65536] {
-        let mut request = bind();
-        request[20] = 2;
+        let request = bind();
         let mut b = Broker::new();
         assert_eq!(b.host_step_bytes(&request), 1);
         let mut frame = b"MRFW".to_vec();
@@ -563,8 +575,7 @@ fn interrupted_writes_cannot_publish_even_if_the_rejection_is_ignored() {
         (42, 0, 0, "focusin-extra"),
     ] {
         let mut b = Broker::new();
-        let mut request = bind();
-        request[20] = 2;
+        let request = bind();
         assert_eq!(b.host_step_bytes(&request), 1);
         assert_eq!(
             b.host_step_bytes(&prepare(&[3, 42, 0, 0, 0, 10, 0, 0, 0])),
@@ -590,8 +601,7 @@ fn interrupted_writes_cannot_publish_even_if_the_rejection_is_ignored() {
 
 #[test]
 fn live_csr_empty_frame_and_rejected_rebind() {
-    let mut request = bind();
-    request[20] = 2;
+    let request = bind();
     let mut broker = Broker::new();
     assert_eq!(broker.host_step_bytes(&request), 1);
     assert_eq!(broker.host_step_bytes(&bind()), ERR_PROTOCOL);
@@ -612,8 +622,7 @@ fn live_csr_empty_frame_and_rejected_rebind() {
 
 #[test]
 fn live_timers_use_opaque_handles_and_claim_exactly_once() {
-    let mut request = bind();
-    request[20] = 2;
+    let request = bind();
     let mut broker = Broker::new();
     assert_eq!(broker.host_step_bytes(&request), 1);
     let owner = broker.output()[16..36].to_vec();
@@ -688,7 +697,10 @@ fn live_timers_use_opaque_handles_and_claim_exactly_once() {
 #[test]
 fn unsupported_intent_fails_before_application() {
     let mut b = bound();
-    assert_eq!(b.host_step_bytes(&prepare(&[2, 42, 0, 0, 0])), 1);
+    let mut unknown = vec![1, 42, 0, 0, 0, 1, 0, 0, 0, 0];
+    unknown.extend(counted(b"unregistered"));
+    unknown.extend(counted(b"{}"));
+    assert_eq!(b.host_step_bytes(&prepare(&unknown)), 1);
     assert_eq!(b.output()[6], 105);
     assert_eq!(b.dom_state().unwrap().node_count(), 0);
     assert!(!b.dom_state().unwrap().is_actor_live(0));
@@ -927,8 +939,7 @@ fn registered_host_ids_are_canonical_scoped_and_immutable() {
         "actor count mismatch"
     );
     let mut single = Broker::new();
-    let mut request = bind();
-    request[20] = 2;
+    let request = bind();
     assert_eq!(single.host_step_bytes(&request), 1);
     assert_eq!(single.register_host_operations_bytes(&bytes), ERR_PROTOCOL);
     assert!(single.output().is_empty());
@@ -1426,7 +1437,14 @@ fn stream_start_binds_registered_headers_before_reader_or_delivery() {
         for approved in [true, false] {
             let mut b = session_with_table(driver, 2, &table);
             assert_eq!(b.host_step_bytes(&operation(7, 1, &[])), 1);
-            let body = |seq| operation(10, seq, &[0; 5]);
+            let body = |seq| {
+                if driver == 0 {
+                    operation(10, seq, &[0; 5])
+                } else {
+                    // Confined packet with a four-byte length observation.
+                    operation(10, seq, &[2, 4, 0, 0, 0, 1, 0, 0, 0])
+                }
+            };
             assert_eq!(b.host_step_bytes(&body(2)), ERR_PROTOCOL);
             assert_eq!(b.host_step_bytes(&operation(3, 2, &[])), ERR_PROTOCOL);
             let mut start = vec![1, 0, 0, 0, 200, 0, 0, 0, 1, 0, 0, 0];
@@ -1436,15 +1454,19 @@ fn stream_start_binds_registered_headers_before_reader_or_delivery() {
             let bit = u8::from(approved);
             assert_eq!(b.output(), envelope(104, &[bit, bit, 0, 0, 0]));
             assert_eq!(b.host_step_bytes(&operation(20, 3, &start)), ERR_PROTOCOL);
-            let item = if driver == 0 {
-                body(3)
-            } else {
-                operation(3, 3, &[])
-            };
+            // Header approval alone does not authorize an actor item.
+            assert_eq!(b.host_step_bytes(&operation(3, 3, &[])), ERR_PROTOCOL);
             assert_eq!(
-                b.host_step_bytes(&item),
+                b.host_step_bytes(&body(3)),
                 if approved { 1 } else { ERR_PROTOCOL }
             );
+            if driver == 1 && approved {
+                assert_eq!(b.output(), envelope(104, &[0, 1, 0, 0, 0]));
+                assert_eq!(b.host_step_bytes(&operation(3, 4, &[])), ERR_PROTOCOL);
+                assert_eq!(b.host_step_bytes(&operation(10, 4, &[5, 0, 0, 0, 0])), 1);
+                assert_eq!(b.output(), envelope(104, &[0; 5]));
+                assert_eq!(b.host_step_bytes(&operation(3, 5, &[])), 1);
+            }
         }
     }
 }

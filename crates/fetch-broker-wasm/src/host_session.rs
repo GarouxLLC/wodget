@@ -195,7 +195,6 @@ impl HostSession {
         binding: Binding,
         turn: u64,
         bytes: &[u8],
-        fixture: bool,
         output: Vec<u8>,
     ) -> Result<Batch, Fault> {
         self.prepare_with(
@@ -205,7 +204,6 @@ impl HostSession {
             Projection {
                 csr: true,
                 relay_enabled: self.relay_enabled,
-                fixture,
                 prefix: output.len(),
                 bytes: output,
                 ..Projection::default()
@@ -449,7 +447,6 @@ pub(crate) struct Projection {
     adoption: Option<Box<DomBrokerState>>,
     binds: u32,
     roots: crate::host_table::Rows<u32, String>,
-    pub(crate) fixture: bool,
     pub(crate) intents: Vec<Intent>,
     pub(crate) relay_enabled: bool,
     pub(crate) relays: Vec<crate::host_relay::Relay>,
@@ -494,9 +491,7 @@ impl Projection {
         } else {
             index
         };
-        if (self.fixture && !matches!(tag, 0..=3 | 7..=9))
-            || (self.csr && !self.binding && matches!(tag, 14 | 15 | 17))
-        {
+        if self.csr && !self.binding && matches!(tag, 14 | 15 | 17) {
             return Err(crate::dom_broker::ERR_DOM_UNSUPPORTED_OP);
         }
         let extra = if tag == OP_REMOVE_NODE {

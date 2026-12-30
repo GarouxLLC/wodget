@@ -489,6 +489,10 @@ fn cdp_staged_transport_stream() {
         ("rejected", 0, Some("protocol")),
         ("chunks", 0, Some("budget")),
         ("items", 1, Some("budget")),
+        ("empty", 0, Some("budget")),
+        ("staging", 0, Some("budget")),
+        ("partial", 1, Some("budget")),
+        ("slices", 2, None),
     ];
     assert_eq!(rows.len(), 2 * expected.len());
     for (i, v) in rows.iter().enumerate() {
@@ -498,6 +502,9 @@ fn cdp_staged_transport_stream() {
         assert_eq!(v["mode"], mode, "{v}");
         assert_eq!(v["calls"], 1, "{v}");
         assert_eq!(v["items"], items, "{v}");
+        if matches!(mode, "partial" | "staging") {
+            assert_eq!(v["cancels"], 1, "{v}");
+        }
         assert_eq!(v["active"], 0, "{v}");
         assert_eq!(v["terminal"], 0, "{v}");
         assert_eq!(v["faults"], 0, "{v}");
@@ -1659,7 +1666,8 @@ fn cdp_staged_click_and_failed_insert() {
         .expect("run staged DOM fixture");
     println!("staged CSR {result}");
     assert_eq!(result["ok"]["text"], "new after");
-    assert_eq!(result["ok"]["timers"], json!([[42, 10]]));
+    // Record the issued handle. The actor's timer ID 42 stays in Rust.
+    assert_eq!(result["ok"]["timers"], json!([[1, 10]]));
     assert_eq!(result["ok"]["calls"], 4);
     assert_eq!(result["ok"]["textChars"], 131072);
     assert!(result["ok"]["textCopyBytes"].as_u64().unwrap() < 263000);

@@ -69,6 +69,12 @@ pub(super) fn staged_http() -> String {
         .collect();
     format!(
         include_str!("assets/staged/http.mjs"),
+        CAP_PACKET = wodget_dom_vocab::host::CAP_PACKET,
+        CAP_NEXT = wodget_dom_vocab::host::CAP_NEXT,
+        CAP_EOF = wodget_dom_vocab::host::CAP_EOF,
+        CAP_ITEM = wodget_dom_vocab::host::CAP_ITEM,
+        CAP_END = wodget_dom_vocab::host::CAP_END,
+        CAP_UNREAD = wodget_dom_vocab::host::CAP_UNREAD,
         entries = serde_json::to_string(&entries).expect("static HTTP refusal codes")
     )
 }
