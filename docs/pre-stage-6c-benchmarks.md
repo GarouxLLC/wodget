@@ -2163,6 +2163,127 @@ transport assertions check the exact number and code of errors for
 every mode. Both the transport and stream cases passed again.
 Keep the earlier timing misses open and retain the immediate default.
 
+## Direct and confined transport after `700f384`
+
+The staged [direct driver](../src/backends/wasm/dom_shell/assets/staged/direct.mjs)
+and [confined driver](../src/backends/wasm/dom_shell/assets/staged/confined.mjs)
+now share the [dispatch and return path](../src/backends/wasm/dom_shell/assets/staged/one_shot.mjs).
+The Rust broker tracks outstanding attempts and decides when a
+diagnostic on failure must become `unknown_completion`. The compiler
+projects the plain HTTP refusal map from the same Rust function used
+in the broker. The JS drivers no longer keep shadow mutation, sent or
+refusal flags. The module audit checks this separation, including the
+absence of the immediate failure classifier on the staged path.
+
+Buffered responses and confined streams share a browser packet
+reader. It checks liveness after each read, cancels any unread
+reader on early exit and releases its lock. The confined driver
+still counts and slices physical chunks and resumes the synchronous
+ABI. It checks for unread data after capability EOF and requires
+exactly one item for a single-result chunk interface. Direct actor
+streams use the existing Rust incremental decoder. These distinct
+host obligations remain in the [asset map](../src/backends/wasm/dom_shell/ASSETS.md).
+
+### Ordering regression and coverage
+
+Before the refactor, 35 modes in the extended transport fixture
+passed on the previous drivers. The first shared dispatch version
+passed those cases and the paired stream fixture, but failed the CRM
+application comparison. Both profiles issued the same two POSTs.
+At mount resolution the immediate profile had published 27 frames,
+849 patches and 1,092 text characters. The candidate had published
+25 frames, 847 patches and 1,065 characters. An async wrapper around
+the already resolved transport promise deferred both HTTP 503
+deliveries. The corrected helpers return the original promises and
+handle plain HTTP failure in the dispatch continuation. The comparison
+still samples at mount resolution, with no extra wait.
+
+In that discarded run, the compiler, site and startup gates passed.
+Fresh p95 / p99 went from 80 / 140 to 90 / 160 µs and sustained
+p95 / p99 from 15 / 45 to 20 / 55 µs. All four interaction gates
+missed. The application comparison stopped on the first CRM pair.
+The first legacy cache check also caught two missing immediate
+helpers after extraction. Restoring those imports required no change
+to a pinned reference or expected hash.
+
+The corrected [transport fixture](../crates/wodget-ssr/tests/pre_stage6_browser/transport.mjs)
+checks 39 modes. An immediately available 503 must already report
+`unavailable` at mount, without polling or an active deadline. On
+wire routes, a nonempty payload for an empty-body rule yielded
+`protocol` for a declared negative and `unknown_completion` for an
+applied write. An unmatched wire status also remained uncertain.
+For confined WASM the actual 403 result was `forbidden` on a matching
+rule. An incompatible failure code or a header limit failure before
+neutral evaluation left the write uncertain. The
+[stream fixture](../crates/wodget-ssr/tests/pre_stage6_browser/transport_stream.mjs)
+checks seven cases twice, once through direct NDJSON and once through
+a real gateway WASM instance. It covers split UTF-8, malformed data,
+cancellation after one item, neutral success and rejected headers,
+chunk exhaustion and item exhaustion. Both fixtures check for retained
+effect mappings and actor faults.
+
+### Corrected artifacts
+
+| Mask | Raw bytes | Minified bytes | Gzip | Handwritten lines | Minified SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| 1000 | 170959 | 89552 | 30532 | 3994 | `4a375af5fdc3166a55350b8a6d4073b1539f2bca8f67b4e7ea4d3ebdbd8824a6` |
+| 1800 | 250487 | 129058 | 41563 | 5910 | `76e0d94b4797a292a96bfca6d18e593a033c03cfa76f636e5c1b59f9cfe3a992` |
+| 17e0 | 304297 | 156824 | 51022 | 7052 | `6e1f34e0b3c33c87e5a0ecf7b911fe992cf1b01413d1b096758adc3dc0ae4f02` |
+| 1fe0 | 383845 | 196370 | 62490 | 8968 | `9e44282755935f11144f6cba0de8b8b650d1f5ddc377234147c481e1031d8df1` |
+
+The minimum CSR and SSR masks do not include the drivers. Their union
+remains 5,915 handwritten lines. Each network-enabled mask above
+loses 799 lines after the ordering fix, saving 2,024 and 2,104
+gzip bytes respectively. This count includes the projected status
+table line. The legacy and immediate code remains available until
+promotion. All 12 reference digests match.
+
+The WASI broker is 349,660 bytes, 127,089 gzip, SHA-256
+`0837c6d88865eff9b0bdd3c660e9226fe3fd7067faa9b8006d18d4e3e10225b6`.
+The import-free build is 330,891 bytes, SHA-256
+`b8abd150f11aaf8271709a9e21a322e1f2dbe018f25b9d9e993cc67219ab0cee`.
+
+The broker's native tests and strict lint passed. The shell passed
+45 focused tests, the mask and cache audit across 8,192 combinations,
+17 selected Chromium tests and nine target and adapter compatibility
+tests. The source inventory contains 477 pins. Formatting, strict
+workspace and SSR harness lint and the C1 registry passed.
+
+### Enforced performance after the ordering fix
+
+Four of six test groups passed. Each application completed 100
+alternating pairs with matching node counts, text lengths, requests,
+frame and patch counts and loaded adapters. CRM returned to 27 frames,
+849 patches and 1,092 text characters in the first pair. All cold
+transfer and WASM memory checks passed. The remaining Canvas Board
+transfer margin is 19 whole bytes.
+
+| Application | Cold gzip, bytes | Mount median, ms | Mount p95, ms | p95 change | Peak WASM, KiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| crm | 499848 → 517690 | 34.5 → 35.3 | 53.2 → 55.7 | +4.70% | 5696 → 5760 |
+| crm-board | 415480 → 433476 | 18.1 → 17.8 | 37.8 → 34.9 | -7.67% | 576 → 576 |
+| interactive-map | 416870 → 434865 | 19.3 → 18.5 | 37.6 → 39.5 | +5.05% | 768 → 768 |
+| plan-review | 418481 → 434203 | 16.8 → 18.3 | 32.9 → 33.5 | +1.82% | 768 → 768 |
+| ui-controls | 391873 → 409879 | 15.8 → 15.6 | 31.3 → 31.2 | -0.32% | 448 → 448 |
+| canvas-board | 403050 → 423183 | 19.3 → 18.9 | 41.7 → 40.8 | -2.16% | 576 → 576 |
+| viz-force-graph | 422019 → 440015 | 19.8 → 20.1 | 34.2 → 39.8 | **+16.37%** | 1024 → 1024 |
+
+| Measurement | Immediate | Staged | Gate |
+| --- | ---: | ---: | --- |
+| CSR compile and attach median / p95, µs | 14251 / 16767 | 14192 / 16275 | Pass |
+| SSR compile and attach median / p95, µs | 16802 / 18020 | 16896 / 18011 | Pass |
+| CSR cold gzip bytes / startup p95 ms | 390794 / 37.9 | 408799 / 38.2 | Pass |
+| SSR cold gzip bytes / startup p95 ms | 427232 / 37.2 | 440080 / 38.5 | Pass |
+| Site cold gzip bytes / navigation p95 ms | 651858 / 79.6 | 665815 / 82.9 | Pass |
+| Two actors mount p95 ms | 31.61 | 29.23 | Pass |
+| Fresh click p95 / p99, µs | 110 / 210 | 125 / 215 | p95 **+13.64%** |
+| Sustained click p95 / p99, µs | 15 / 30 | 15 / 30 | Pass |
+
+Force graph mount p95 and fresh click p95 still block promotion.
+The click fixture does not include these network drivers. A sustained
+pass on this run does not resolve the earlier tail misses. Keep the
+immediate default.
+
 ## Promotion ledger
 
 | Increment | Evidence and remaining decision |
@@ -2171,7 +2292,7 @@ Keep the earlier timing misses open and retain the immediate default.
 | 6C.1 | Native frame validation, staging, failure and handoff cases passed. |
 | 6C.2 | Selected bounded ranges for long text. One acknowledgement per batch. Keep measuring the two broker calls on small events. |
 | 6C.3 | Integrated isolated CSR, generated native event writers, named startup and DOM functions, Rust counter publication and ticket-bound nested input. A nested event requiring a new synchronous turn still stops the mount. Retain that compatibility decision for rollout review. The click gate remains open. |
-| 6C.4 | Rust owns live handles, observation ordering, relay drain, stream credits, attempts and actor reply admission. The broker also owns neutral rule matching, consumption and trusted mutation uncertainty. Review direct fetch and confined WASM error classification before freezing the interface. |
+| 6C.4 | Rust owns live handles, observation ordering, relay drain, direct NDJSON credits, attempts, actor reply admission and mutation uncertainty. Direct and confined drivers share dispatch and use the broker's failure disposition. Remaining review covers physical packet limits, confined stream accounting and the host's wire status observations. |
 | 6C.5 | Staged replay, adoption, rejection and recovery cases passed. Review activation order and recovery with early streaming and host adapters. |
 | 6C.6 | **Do not promote.** Retain the immediate default and its caches, pins and rollback path. The 40,000-byte CSR and 4,000-line targets have been retired. The performance gates and decision review still apply. |
 
@@ -2183,9 +2304,9 @@ The following checks remain before replacing the immediate profile.
 2. Close the repeated small-click tail regressions. Separate cold
    function setup from steady-state work. Retain the independent
    renderer trace to distinguish paint timing from handler cost.
-3. Review capability response ownership along with the nested input
-   and actor failure behavior changes. Repeat the local corpus and
-   site measurements after changing the projection or registration.
+3. Review the remaining reader and credential checks, nested input
+   and actor failure behavior. Repeat the local corpus and site
+   measurements after changing the projection or registration.
 4. Reconcile release build provenance, freeze the version and review
    trace differences, activation and recovery together. Only then
    replace the isolated profile and remove superseded interpreter code.

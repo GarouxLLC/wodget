@@ -505,7 +505,22 @@ admission, including denying `print_page`):
   The broker reports `unknown_completion` on failure with an unresolved
   mutation or that unconfirmed trusted result. A matching failure code
   cannot settle a different attempt. Abort does not establish a
-  remote outcome. A direct NDJSON stream receives delivery credits for
+  remote outcome.
+
+  On the staged path, direct and confined drivers share one dispatch
+  and return sequence. They report local failure codes. Only the broker
+  decides if the final error must become `unknown_completion`. For
+  plain HTTP, the compiler emits the refusal codes from the same Rust
+  function that supplies fallback codes for neutral evaluation. The
+  browser reports the actual status and applies that table for plain
+  responses. Wire routes retain their declared status effects. A direct
+  neutral response with a typed `not_applied` verdict settles the attempt
+  even if the ensuing value fails to decode. A confined capability
+  supplies its completion with the HTTP evidence. A mismatch there
+  cannot establish refusal. A header budget failure before neutral
+  evaluation supplies no refusal evidence.
+
+  A direct NDJSON stream receives delivery credits for
   complete nonblank lines, including a valid final line at EOF. Chunks
   fit the 16 MiB input limit. Pending lines are limited to 4 MiB and the
   aggregate staging check uses 32 MiB. Release on cancel, retirement or

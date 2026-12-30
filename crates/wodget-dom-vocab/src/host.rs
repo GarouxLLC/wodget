@@ -92,6 +92,21 @@ pub const MAX_DRAIN_BYTES: usize = 32 * 1024 * 1024;
 /// A manifest can name an unavailable driver. Only failure is admissible.
 pub const DRIVER_DENIED: u8 = 3;
 
+/// Fallback refusal evidence for HTTP. Neutral rules additionally require
+/// the broker's evaluator and wire routes name their own status effects.
+/// The compiler projects the same finite map into the staged host.
+#[inline]
+pub fn http_refusal(status: u16) -> Option<&'static str> {
+    match status {
+        401 => Some("auth_required"),
+        403 => Some("forbidden"),
+        404 => Some("not_found"),
+        409 => Some("conflict"),
+        400 | 405 | 412 | 413 | 415 | 422 | 429 => Some("denied"),
+        _ => None,
+    }
+}
+
 /// Replace a large final string with (byte offset, length) into the
 /// host-owned input snapshot. Its lifetime ends at synchronous batch decode.
 /// CreateText, SetText, SetAttr and SyncHost have this alternative encoding.

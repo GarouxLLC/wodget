@@ -437,8 +437,38 @@ data-only traversal. A provider catching a rejected mediated request
 cannot erase the saved failure. Rust chooses whether to replace its
 code with `unknown_completion` before the actor receives it. A late
 observation on a consumed handle cannot change that result. Ordinary
-queries retain their error codes. The direct and confined drivers
-still need a separate review of their local error classification.
+queries retain their error codes.
+
+### Direct and confined results
+
+For a single dispatch, use the shared browser driver in
+[`one_shot.mjs`](../src/backends/wasm/dom_shell/assets/staged/one_shot.mjs).
+Keep request lowering, Issue, send, Deliver and Return mandatory wherever
+the corresponding transition occurs. After preparing host credentials,
+check liveness, obtain Issue, materialize headers and dispatch once.
+On rejection or exception, cancel the open broker call and report the
+actual diagnostic. The host effect survives long enough for Rust to
+classify that failure. A stale effect receives no delivery.
+
+| Evidence before a mutation failure | Result |
+| --- | --- |
+| Request budget exceeded before send | Budget error and no network call |
+| Plain HTTP refusal from the Rust status table | Keep the specific denial or capability error |
+| Wire status marked `not_applied` | Keep a subsequent decoding error |
+| Direct neutral typed negative, then invalid JSON or variant | Protocol error |
+| Neutral header limit exceeded before evaluation | Unknown completion, even for HTTP 403 |
+| Confined WASM failure with matching negative rule | Keep the approved failure |
+| Confined WASM failure contradicting the rule | Unknown completion |
+
+The direct actor stream sends native packets to the broker's incremental
+decoder. A confined actor stream must still drive the capability's
+synchronous chunk export and observe both browser EOF and capability
+completion. The shared packet reader handles browser backpressure,
+reader cancellation, physical packet limits and slicing for that path
+and buffered results. A single-result chunk capability sees no data
+until browser EOF. It retains only the first decoded item and counts
+all items to reject ambiguous results. Review live packet accounting
+separately from Rust's direct NDJSON credits.
 
 ## 7. Relays and recovery
 

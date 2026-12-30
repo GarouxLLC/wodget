@@ -7,7 +7,18 @@ pub(super) const TOP_LEVEL_WASM_CAPS: &str = include_str!("assets/caps/top_level
 
 pub(super) const TOP_LEVEL_JS_CAPS: &str = include_str!("assets/caps/top_level_js_caps.mjs");
 
-pub(super) const MOUNT_WASM_CAPS: &str = include_str!("assets/caps/mount_wasm_caps.mjs");
+pub(super) const MOUNT_WASM_CAPS: &str = concat!(
+    include_str!("assets/caps/mount_wasm_caps.mjs"),
+    include_str!("assets/caps/immediate_wasm_call.mjs"),
+    include_str!("assets/caps/wasm_start.mjs"),
+    include_str!("assets/caps/immediate_wasm_dispatch.mjs"),
+);
+pub(super) const STAGED_WASM_CAPS: &str = concat!(
+    include_str!("assets/caps/mount_wasm_caps.mjs"),
+    include_str!("assets/caps/wasm_start.mjs"),
+    include_str!("assets/staged/confined.mjs"),
+    include_str!("assets/staged/confined_stream.mjs"),
+);
 
 pub(super) const MOUNT_JS_CAPS: &str = concat!(
     include_str!("assets/caps/check_data.mjs"),
@@ -24,6 +35,7 @@ pub(super) const IMMEDIATE_EVALUATOR: &str = include_str!("assets/caps/immediate
 
 pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str =
     include_str!("assets/caps/mount_direct_broker_fetch.mjs");
+pub(super) const IMMEDIATE_FAILURE: &str = include_str!("assets/caps/immediate_failure.mjs");
 
 pub(super) const IMMEDIATE_RESPONSE: &str = include_str!("assets/caps/immediate_response.mjs");
 
@@ -34,6 +46,31 @@ pub(super) const IMMEDIATE_CONFIRM: &str = include_str!("assets/caps/immediate_c
 pub(super) const MOUNT_RESPONSE_FORMATS: &str =
     include_str!("assets/caps/mount_response_formats.mjs");
 pub(super) const IMMEDIATE_COMPLETE: &str = include_str!("assets/caps/immediate_complete.mjs");
-pub(super) const MOUNT_RESPONSE: &str = include_str!("assets/caps/mount_response.mjs");
+pub(super) const IMMEDIATE_HTTP: &str = include_str!("assets/caps/immediate_http.mjs");
+pub(super) const MOUNT_RESPONSE: &str = concat!(
+    include_str!("assets/caps/mount_response.mjs"),
+    include_str!("assets/caps/immediate_readers.mjs"),
+    include_str!("assets/caps/direct_request.mjs"),
+    include_str!("assets/caps/immediate_direct.mjs"),
+);
+pub(super) const STAGED_RESPONSE: &str = concat!(
+    include_str!("assets/caps/mount_response.mjs"),
+    include_str!("assets/caps/direct_request.mjs"),
+    include_str!("assets/staged/packets.mjs"),
+    include_str!("assets/staged/one_shot.mjs"),
+    include_str!("assets/staged/direct.mjs"),
+);
+
+pub(super) fn staged_http() -> String {
+    let entries: Vec<_> = (100..=599)
+        .filter_map(|status| {
+            wodget_dom_vocab::host::http_refusal(status).map(|code| (status, code))
+        })
+        .collect();
+    format!(
+        include_str!("assets/staged/http.mjs"),
+        entries = serde_json::to_string(&entries).expect("static HTTP refusal codes")
+    )
+}
 
 pub(super) const IMMEDIATE_STREAM: &str = include_str!("assets/caps/immediate_stream.mjs");

@@ -877,18 +877,27 @@ fn emit_isolated_variant(features: DomShellFeatures, staged: bool) -> String {
         }
         out.push_str(caps::MOUNT_DIRECT_BROKER_FETCH);
         if !staged {
+            out.push_str(caps::IMMEDIATE_FAILURE);
             out.push_str(caps::IMMEDIATE_RESPONSE);
             out.push_str(caps::MOUNT_STREAM_START);
             out.push_str(caps::IMMEDIATE_CONFIRM);
         }
         out.push_str(caps::MOUNT_RESPONSE_FORMATS);
-        if !staged {
+        if staged {
+            out.push_str(&caps::staged_http());
+            out.push_str(caps::STAGED_RESPONSE);
+        } else {
+            out.push_str(caps::IMMEDIATE_HTTP);
             out.push_str(caps::IMMEDIATE_COMPLETE);
+            out.push_str(caps::MOUNT_RESPONSE);
         }
-        out.push_str(caps::MOUNT_RESPONSE);
     }
     if features.has_wasm_caps {
-        out.push_str(caps::MOUNT_WASM_CAPS);
+        out.push_str(if staged {
+            caps::STAGED_WASM_CAPS
+        } else {
+            caps::MOUNT_WASM_CAPS
+        });
     }
     if features.has_js_caps {
         out.push_str(if staged {
@@ -1078,6 +1087,8 @@ mod tests {
         let immediate_cleanup = lifecycle::isolated_cleanup(false);
         let staged_cleanup = staged_cleanup.as_str();
         let immediate_cleanup = immediate_cleanup.as_str();
+        let staged_http = caps::staged_http();
+        let staged_http = staged_http.as_str();
         macro_rules! check {
             ($($source:path),+ $(,)?) => {
                 for (name,js) in [$( (stringify!($source),$source) ),+] {
@@ -1158,10 +1169,15 @@ mod tests {
             staged::NETWORK,
             caps::MOUNT_NETWORK_UTILS,
             caps::MOUNT_DIRECT_BROKER_FETCH,
+            caps::IMMEDIATE_FAILURE,
             caps::MOUNT_STREAM_START,
             caps::MOUNT_RESPONSE_FORMATS,
+            caps::IMMEDIATE_HTTP,
+            staged_http,
             caps::MOUNT_RESPONSE,
+            caps::STAGED_RESPONSE,
             caps::MOUNT_WASM_CAPS,
+            caps::STAGED_WASM_CAPS,
             caps::MOUNT_JS_CAPS,
             caps::STAGED_JS_CAPS,
             core::MOUNT_HOST_OP_OPEN,

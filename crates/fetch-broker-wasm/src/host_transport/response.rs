@@ -39,17 +39,6 @@ impl Transport {
     }
 }
 
-fn http_refusal(status: u16) -> Option<&'static [u8]> {
-    match status {
-        401 => Some(b"auth_required"),
-        403 => Some(b"forbidden"),
-        404 => Some(b"not_found"),
-        409 => Some(b"conflict"),
-        400 | 405 | 412 | 413 | 415 | 422 | 429 => Some(b"denied"),
-        _ => None,
-    }
-}
-
 impl Attempts {
     pub(crate) fn respond(
         &mut self,
@@ -158,7 +147,7 @@ fn decide<'a>(
     if input.transport_err != TransportError::None {
         return Err(ERR_PROTOCOL);
     }
-    let http = http_refusal(input.resp.status);
+    let http = http_refusal(input.resp.status).map(str::as_bytes);
     input.has_failure_code = http.is_some()
         || (input.completion.present
             && input.completion.tag == CompletionTag::Failed

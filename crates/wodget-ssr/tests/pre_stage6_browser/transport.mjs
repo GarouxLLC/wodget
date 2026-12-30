@@ -11,7 +11,13 @@
       'neutral-ok','neutral-refused','neutral-unknown','neutral-mismatch',
       'cap-neutral-ok','cap-neutral-refused','cap-neutral-mismatch',
       'cap-neutral-throw','cap-neutral-wrong-code','cap-neutral-thrown-code',
-      'cap-neutral-suppressed','cap-neutral-second-denied','cap-local-denial']){
+      'cap-neutral-suppressed','cap-neutral-second-denied','cap-local-denial',
+      'direct-budget','direct-neutral-invalid','direct-neutral-negative-invalid',
+      'direct-load-unavailable','wire-negative-invalid','wire-applied-invalid','wire-missing',
+      'direct-neutral-headers-refused','direct-neutral-negative-mismatch',
+      'wasm-ok','wasm-budget','wasm-lost','wasm-refused','wasm-unknown',
+      'wasm-neutral-ok','wasm-neutral-mismatch','wasm-neutral-refused',
+      'wasm-neutral-wrong-refused','wasm-neutral-headers-refused']){
     // Synthetic host metadata exercises WHST independently of policy lowering.
     const config=await (await fetch('/manifest.json')).json();
     if(mode.includes('neutral')){
@@ -22,11 +28,28 @@
           {status:403,verdict:'not_applied',completion:{tag:'failed',code:'denied'}},
           {status:502,verdict:'indeterminate',completion:{tag:'failed',code:'unavailable'}}
         ];
-        if(route.kind==='mutation' && mode.endsWith('mismatch'))
+        if(route.kind!=='mutation')continue;
+        if(mode.endsWith('mismatch'))
           route.neutral_responses[0].completion.variant='saved';
+        if(mode.includes('-negative-'))route.neutral_responses[0].verdict='not_applied';
+        if(mode==='wasm-neutral-refused')route.neutral_responses[1].completion.code='forbidden';
+        if(mode.endsWith('headers-refused'))route.response_bytes=1;
       }
     }
     const injected=mode.startsWith('cap');
+    if(mode.startsWith('wire-')){
+      for(const route of config.routes)if(route.kind==='mutation'){
+        route.transport='wire';
+        route.wire_plan={schema_version:2,body:{},responses:[{
+          status:mode==='wire-missing'?201:200,body:'empty',variant:'saved',
+          effect:mode==='wire-negative-invalid'?'not_applied':'applied',
+        }]};
+      }
+    }
+    if(mode.endsWith('-budget')){
+      for(const route of config.routes)if(route.kind==='mutation')route.request_bytes=1;
+    }
+    const confined=mode.startsWith('wasm-');
     const timers=new Set(), timerMs=59483;
     const schedule=window.setTimeout, clear=window.clearTimeout;
     let armed=0, badHeaders=0;
@@ -62,6 +85,9 @@
             return res.json();
           }};
         }}
+      }:confined?{
+        p_save:{kind:'wasm',bytes,expectedDigest,opId:0,
+          plan:{version:1,ops:[{...plan.ops[0],path_template:'/api/save'}]}},
       }:{};
       let calls=[],release=null;
       const fetcher=async(url,options)=>{
@@ -69,15 +95,18 @@
         if(!path.startsWith('/api/'))return fetch(url,options);
         calls.push(path);
         if(path==='/api/load'){
+          if(mode==='direct-load-unavailable')return new Response('{}',{status:503});
           if(mode==='disposed')await new Promise(resolve=>{release=resolve;});
           return Response.json(injected?{data:{label:'loaded'}}:{label:'loaded'});
         }
         if(mode.endsWith('lost'))throw Error('synthetic transport error');
+        if(mode.endsWith('-invalid'))return new Response('{');
+        if(mode.endsWith('headers-refused'))return new Response(null,{status:403,headers:{'X-Local':'too large'}});
         if(['cap-neutral-throw','cap-neutral-wrong-code','cap-neutral-thrown-code','cap-neutral-suppressed'].includes(mode))
           return new Response(null,{status:403});
         if(mode.endsWith('refused'))return new Response(null,{status:403});
         if(mode.endsWith('unknown'))return new Response(null,{status:502});
-        return Response.json({ok:true});
+        return Response.json(confined?{data:{ok:true}}:{ok:true});
       };
       const app=await mount(root,{config,assetBase:location.origin+'/',transport:{fetch:fetcher},capabilities});
       if(mode==='disposed'){
@@ -86,7 +115,7 @@
         if(timers.size)throw Error('retained transport deadline on unmount');
         release();
         await pause();
-      }else{
+      }else if(mode!=='direct-load-unavailable'){
         for(let i=0;i<60 && root.querySelector('.alpha-label')?.textContent!=='loaded';i++)await pause();
         if(root.querySelector('.alpha-label')?.textContent!=='loaded')throw Error(JSON.stringify(app.getStats()));
         root.querySelector('.save').click();

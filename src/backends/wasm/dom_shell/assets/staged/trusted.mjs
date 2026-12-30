@@ -63,9 +63,7 @@
 
   async function readTrustedResponse(call,resp,attempt) {
     const {ef,route,live}=call;
-    const limits=route.stream_limits,routeLimit=getRouteResponseLimit(route);
-    const max=limits?.max_bytes>0?Math.min(routeLimit??limits.max_bytes,limits.max_bytes):routeLimit;
-    const headers=measureResponseHeaders(resp,route,max);
+    const headers=responseBudget(call,resp);
     if (!headers.ok) {
       call.failures.response??={code:'budget',message:headers.reason};
       try {await resp.body?.cancel();} catch {}
@@ -73,11 +71,7 @@
     }
     let bytes;
     try {
-      if (limits) {
-        const read=await readBoundedStreamBytes(resp,headers.remainingBodyBytes,limits,live,max);
-        if (read.cancelled) throw Error('EFFECT_CANCELLED');
-        bytes=read.bytes;
-      } else bytes=await readBoundedResponseBytes(resp,headers.remainingBodyBytes);
+      bytes=await readResponse(call,resp,headers,headers.limits);
     } catch (err) {
       const message=String(err?.message || err);
       if (trustedBudgetError(message)) call.failures.response??={code:'budget',message};
@@ -137,12 +131,12 @@
   }
 
   function settleTrustedResult(call,result) {
-    const {ef,receipt,route,opened,live}=call;
+    const {ef,receipt,opened,live}=call;
     const completion=trustedCompletion(result,receipt);
     if (Object.hasOwn(completion,'code')) {
       if (receipt===undefined) return finishTrustedFailure(call,completion.code,completion.message);
       cancelBrokerEffect(ef.id);
-      if (confirmResponse(ef,receipt,'failed',completion.code)) reportResponseFailure(ef,route,receipt,completion.message);
+      if (confirmResponse(ef,receipt,'failed',completion.code)) reportResponseFailure(ef,receipt,completion.message);
       else deliverError(ef.id,'protocol','JS capability failure violates approved neutral evaluator rule');
       return;
     }
@@ -163,12 +157,12 @@
   }
 
   function settleTrustedException(call,err) {
-    const {ef,receipt,route}=call;
+    const {ef,receipt}=call;
     const message=String(err?.message || err);
     const code=typeof err?.code==='string' && err.code;
     cancelBrokerEffect(ef.id);
     if (receipt && code && confirmResponse(ef,receipt,'failed',code)) {
-      reportResponseFailure(ef,route,receipt,message);
+      reportResponseFailure(ef,receipt,message);
     } else if (message.includes('WASM_BROKER_DENIED')) deliverError(ef.id,'denied',message);
     else if (trustedBudgetError(message)) deliverError(ef.id,'budget',message);
     else if (receipt) deliverError(ef.id,'protocol','JS capability threw after neutral HTTP response without matching failed rule: '+message);

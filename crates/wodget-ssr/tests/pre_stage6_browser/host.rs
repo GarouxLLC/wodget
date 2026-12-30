@@ -356,6 +356,25 @@ fn cdp_staged_transport() {
         ("cap-neutral-suppressed", Some("unknown_completion")),
         ("cap-neutral-second-denied", Some("unknown_completion")),
         ("cap-local-denial", Some("denied")),
+        ("direct-budget", Some("budget")),
+        ("direct-neutral-invalid", Some("unknown_completion")),
+        ("direct-neutral-negative-invalid", Some("protocol")),
+        ("direct-load-unavailable", Some("unavailable")),
+        ("wire-negative-invalid", Some("protocol")),
+        ("wire-applied-invalid", Some("unknown_completion")),
+        ("wire-missing", Some("unknown_completion")),
+        ("direct-neutral-headers-refused", Some("unknown_completion")),
+        ("direct-neutral-negative-mismatch", Some("protocol")),
+        ("wasm-ok", None),
+        ("wasm-budget", Some("budget")),
+        ("wasm-lost", Some("unknown_completion")),
+        ("wasm-refused", Some("forbidden")),
+        ("wasm-unknown", Some("unknown_completion")),
+        ("wasm-neutral-ok", None),
+        ("wasm-neutral-mismatch", Some("unknown_completion")),
+        ("wasm-neutral-refused", Some("forbidden")),
+        ("wasm-neutral-wrong-refused", Some("unknown_completion")),
+        ("wasm-neutral-headers-refused", Some("unknown_completion")),
     ];
     let rows = outcome.as_array().unwrap();
     assert_eq!(rows.len(), expected.len());
@@ -370,7 +389,7 @@ fn cdp_staged_transport() {
         assert_eq!(v["terminal"], 0);
         assert_eq!(v["faults"], 0);
         let expected_deadlines = match mode {
-            "disposed" => 1,
+            "disposed" | "direct-load-unavailable" => 1,
             "cap-neutral-second-denied" => 3,
             _ => 2,
         };
@@ -384,7 +403,15 @@ fn cdp_staged_transport() {
         if mode != "disposed" {
             assert_eq!(v["inFlight"], 0, "{v}");
         }
-        let no_save = matches!(mode, "disposed" | "cap-header-throw" | "cap-local-denial");
+        let no_save = matches!(
+            mode,
+            "disposed"
+                | "direct-load-unavailable"
+                | "cap-header-throw"
+                | "cap-local-denial"
+                | "direct-budget"
+                | "wasm-budget"
+        );
         assert_eq!(v["dispatches"], if no_save { 1 } else { 2 }, "{v}");
         assert!(v["error"].is_null(), "{v}");
         if no_save {
@@ -434,61 +461,54 @@ fn cdp_staged_transport_stream() {
         "/stream.html".into(),
         ("text/html".into(), b"<!doctype html><main></main>".to_vec()),
     );
+    let cap = read_prebuilt_wasm(
+        "crates/gateway-capability-wasm",
+        "wasm32-wasip1",
+        "gateway_capability_wasm.wasm",
+    );
+    use sha2::{Digest, Sha256};
+    let digest = format!("{:x}", Sha256::digest(&cap));
+    routes.insert("/gateway.wasm".into(), ("application/wasm".into(), cap));
+    routes.insert(
+        "/gateway.digest".into(),
+        ("text/plain".into(), digest.into_bytes()),
+    );
     let server = StaticServer::start(routes);
     let mut browser = server.open_fixture("stream.html");
-    let outcome=browser.cdp.eval_promise(r#"(async()=>{
-      const {mount}=await import('/dom-shell.mjs'),root=document.querySelector('main');
-      const pause=()=>new Promise(r=>setTimeout(r,10));
-      const summaries=[];
-      for(const mode of ['split','bad','cancel','neutral','rejected']){
-        const config=await (await fetch('/manifest.json')).json();
-        if(mode==='neutral'||mode==='rejected'){
-          const route=config.routes[config.op_to_slot.respond];
-          route.transport='neutral';
-          route.neutral_responses=[{status:200,headers:{'x-test':'local'},
-            verdict:'applied',completion:{tag:'end'}}];
-        }
-        let calls=0,reader;
-        const fetcher=async(url,options)=>{
-          if(!new URL(url,location.href).pathname.endsWith('/chat'))return fetch(url,options);
-          calls++;
-          return new Response(new ReadableStream({start(c){
-            reader=c;
-            const data=new TextEncoder().encode('{"text":"🌱"}\n{"text":"x"}');
-            c.enqueue(data.slice(0,11));
-            if(mode==='bad'){c.close();return;}
-            c.enqueue(data.slice(11));
-            if(mode!=='cancel')c.close();
-          }}),{headers:{'X-Test':mode==='rejected'?'wrong':'local'}});
-        };
-        const app=await mount(root,{config,assetBase:location.origin+'/',transport:{fetch:fetcher}});
-        for(let i=0;i<100 && (!calls || (mode==='cancel'?app.getStats().streamItems<1:app.getStats().activeEffectMappings));i++)await pause();
-        if(mode==='cancel'){
-          root.querySelector('button').click();
-          try{reader.close();}catch{}
-          await pause();
-        }
-        const s=app.getStats();
-        summaries.push({mode,calls,items:s.streamItems,active:s.activeEffectMappings,terminal:s.terminalEffectMappings,
-          errors:s.lastErrors,faults:s.isolatedActorFaults,received:root.textContent.includes('🌱x')});
-        app.unmount();
-      }
-      return summaries;
-    })()"#).unwrap();
+    let outcome = browser
+        .cdp
+        .eval_promise(include_str!("transport_stream.mjs"))
+        .unwrap();
     println!("stream {outcome}");
-    for i in 0..5 {
-        let v = &outcome[i];
-        assert_eq!(v["calls"], 1);
-        assert_eq!(v["items"], [2, 0, 1, 2, 0][i]);
-        assert_eq!(v["active"], 0);
-        assert_eq!(v["terminal"], 0);
-        assert_eq!(v["faults"], 0);
+    let rows = outcome.as_array().unwrap();
+    let expected = [
+        ("split", 2, None),
+        ("bad", 0, Some("protocol")),
+        ("cancel", 1, None),
+        ("neutral", 2, None),
+        ("rejected", 0, Some("protocol")),
+        ("chunks", 0, Some("budget")),
+        ("items", 1, Some("budget")),
+    ];
+    assert_eq!(rows.len(), 2 * expected.len());
+    for (i, v) in rows.iter().enumerate() {
+        let (mode, items, code) = expected[i % expected.len()];
+        let confined = i >= expected.len();
+        assert_eq!(v["confined"], confined, "{v}");
+        assert_eq!(v["mode"], mode, "{v}");
+        assert_eq!(v["calls"], 1, "{v}");
+        assert_eq!(v["items"], items, "{v}");
+        assert_eq!(v["active"], 0, "{v}");
+        assert_eq!(v["terminal"], 0, "{v}");
+        assert_eq!(v["faults"], 0, "{v}");
+        assert_eq!(v["completed"], usize::from(confined && items == 2), "{v}");
+        assert_eq!(v["received"], items == 2, "{v}");
+        let errors = v["errors"].as_array().unwrap();
+        assert_eq!(errors.len(), usize::from(code.is_some()), "{v}");
+        if let Some(code) = code {
+            assert_eq!(errors[0]["code"], code, "{v}");
+        }
     }
-    assert_eq!(outcome[0]["received"], true);
-    assert_eq!(outcome[3]["received"], true);
-    assert_eq!(outcome[3]["errors"], json!([]));
-    assert_eq!(outcome[4]["errors"][0]["code"], "protocol");
-    assert_eq!(outcome[1]["errors"][0]["code"], "protocol");
 }
 
 #[test]

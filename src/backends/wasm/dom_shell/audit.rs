@@ -52,18 +52,27 @@ fn staged_module_globals() {
         assert!(!source.contains("broker_replay_input_ptr"));
         assert!(!source.contains("actorTelemetryByIdx"));
         assert!(source.contains("broker_register_host_operations"));
-        if mask & 0x400 != 0 {
-            assert!(source.contains(caps::STAGED_JS_CAPS));
-            assert!(!source.contains(caps::MOUNT_JS_CAPS));
+        for (flag, driver, staged, immediate) in [
+            (0x600, "direct", caps::STAGED_RESPONSE, caps::MOUNT_RESPONSE),
+            (
+                0x200,
+                "confined",
+                caps::STAGED_WASM_CAPS,
+                caps::MOUNT_WASM_CAPS,
+            ),
+            (0x400, "trusted", caps::STAGED_JS_CAPS, caps::MOUNT_JS_CAPS),
+        ] {
+            assert_eq!(source.contains(staged), mask & flag != 0);
+            assert!(!source.contains(immediate));
+            assert!(!source.contains(caps::IMMEDIATE_FAILURE));
+            assert!(!source.contains(caps::IMMEDIATE_HTTP));
             for decision in [
                 "unknown_completion",
                 "isMutation",
+                "dispatched",
                 "hadPriorNonRefusedDispatch",
             ] {
-                assert!(
-                    !caps::STAGED_JS_CAPS.contains(decision),
-                    "{decision} in trusted driver"
-                );
+                assert!(!staged.contains(decision), "{decision} in {driver} driver");
             }
         }
         for removed in [
