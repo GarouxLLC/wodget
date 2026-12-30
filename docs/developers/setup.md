@@ -33,8 +33,8 @@ are still pending; macOS remains unaccepted. Rustup reads `rust-toolchain.toml`
 automatically. Normal builds use proof-erasure Rust libraries but do not launch
 Verus or an SMT solver. See the [release ledger](../releases/README.md).
 
-To build the WebAssembly runtime modules locally (`actor_wasm_runtime_core.wasm`,
-`actor_wasm_runtime.wasm` and `fetch_broker_wasm.wasm`), also add the
+To build the default WebAssembly runtime modules locally
+(`actor_wasm_runtime.wasm` and `fetch_broker_wasm.wasm`), also add the
 `wasm32-wasip1` target to your pinned Rust toolchain:
 
 ```text
@@ -96,7 +96,7 @@ Copy the built binaries into `dist-runtime/`:
 - `crates/actor-wasm-runtime/target/wasm32-wasip1/release/actor_wasm_runtime.wasm` -> `dist-runtime/actor_wasm_runtime.wasm`
 - `crates/fetch-broker-wasm/target/candidate/wasm32-wasip1/release/fetch_broker_wasm.wasm` -> `dist-runtime/fetch_broker_wasm.wasm`
 
-For `--immediate-shell` or `--shared-actor-runtime`, build the same broker
+For `--immediate-shell` or `--no-per-actor-isolation`, build the same broker
 without `--features candidate-host` or `--target-dir`. Copy its output from
 `crates/fetch-broker-wasm/target/wasm32-wasip1/release/` and the same actor
 into `dist-immediate/`. Pass `--runtime-dir=dist-immediate` for those builds.

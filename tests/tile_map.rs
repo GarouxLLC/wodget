@@ -257,14 +257,10 @@ fn admits_external_https_tile_origin_and_emits_tight_img_src_in_classic_and_wasm
     );
     assert!(wasm.manifest_json.contains("\"img_origins\""));
     assert!(wasm.manifest.dom_shell_features.has_tile_map);
-    let has_adapter = |name: &str| {
-        wasm.dom_shell_mjs.contains(&format!("'{name}'"))
-            || wasm.dom_shell_mjs.contains(&format!("\"{name}\""))
-            || wasm.dom_shell_mjs.contains(&format!("`{name}`"))
-    };
-    assert!(has_adapter("tile_map"));
-    assert!(!has_adapter("canvas_points"));
-    assert!(!has_adapter("force_graph"));
+    let adapters = &wasm.manifest.runtime.adapters;
+    assert_eq!(adapters.len(), 1);
+    assert_eq!(adapters["tile_map"].module, "./adapters/tile-map.mjs");
+    assert!(wasm.extra_text_files.contains_key("adapters/tile-map.mjs"));
 }
 
 #[test]
@@ -510,7 +506,12 @@ app "No Map" {
     )
     .expect("compile minimal wasm");
     assert!(!bundle.manifest.dom_shell_features.has_tile_map);
-    assert!(!bundle.dom_shell_mjs.contains("'tile_map'"));
+    assert!(bundle.manifest.runtime.adapters.is_empty());
+    assert!(
+        !bundle
+            .extra_text_files
+            .contains_key("adapters/tile-map.mjs")
+    );
     assert!(bundle.manifest.img_origins.is_empty());
     assert!(
         bundle

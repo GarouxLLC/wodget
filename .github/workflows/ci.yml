@@ -173,7 +173,12 @@ jobs:
       - name: Check staged host behavior against both broker builds
         run: |
           $ErrorActionPreference = 'Stop'
-          rustup target add wasm32-wasip1 --toolchain 1.99.1
+          rustup target add wasm32-wasip1 wasm32-unknown-unknown --toolchain 1.99.1
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo build --locked --release --target wasm32-wasip1 --manifest-path crates/gateway-capability-wasm/Cargo.toml
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          # Direct frame tests instantiate the broker with an empty import object.
+          cargo build --locked --release --target wasm32-unknown-unknown --manifest-path crates/fetch-broker-wasm/Cargo.toml --features candidate-host --target-dir crates/fetch-broker-wasm/target/candidate
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo build --locked --release --target wasm32-wasip1 --manifest-path crates/actor-wasm-runtime/Cargo.toml
           if ($LASTEXITCODE) { exit $LASTEXITCODE }

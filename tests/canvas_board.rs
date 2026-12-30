@@ -249,15 +249,16 @@ fn canvas_board_admits_and_emits_classic_and_wasm_cleanly() {
         &WasmEmitOptions::default(),
     )
     .expect("compile_wasm canvas_board");
-    let has_adapter = |name: &str| {
-        wasm.dom_shell_mjs.contains(&format!("'{name}'"))
-            || wasm.dom_shell_mjs.contains(&format!("\"{name}\""))
-            || wasm.dom_shell_mjs.contains(&format!("`{name}`"))
-    };
-    assert!(has_adapter("canvas_board"));
-    assert!(!has_adapter("canvas_points"));
-    assert!(!has_adapter("tile_map"));
-    assert!(!has_adapter("force_graph"));
+    let adapters = &wasm.manifest.runtime.adapters;
+    assert_eq!(adapters.len(), 1);
+    assert_eq!(
+        adapters["canvas_board"].module,
+        "./adapters/canvas-board.mjs"
+    );
+    assert!(
+        wasm.extra_text_files
+            .contains_key("adapters/canvas-board.mjs")
+    );
     assert!(wasm.manifest.dom_shell_features.has_canvas_board);
     assert!(!wasm.manifest.dom_shell_features.has_canvas);
     assert!(wasm.manifest.img_origins.is_empty());
@@ -391,9 +392,11 @@ app "Minimal" {
     let checked = check::check_profile(&program, &policy, Profile::Uix1).expect("check minimal");
     let wasm = compile_wasm(minimal, &policy, Profile::Uix1, &WasmEmitOptions::default())
         .expect("wasm compile");
+    assert!(wasm.manifest.runtime.adapters.is_empty());
     assert!(
-        !wasm.dom_shell_mjs.contains("canvas_board"),
-        "unused canvas_board must be omitted from dom-shell.mjs"
+        !wasm
+            .extra_text_files
+            .contains_key("adapters/canvas-board.mjs")
     );
     let web_artifacts = web::emit(&checked);
     assert!(

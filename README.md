@@ -107,7 +107,7 @@ checked**.
 **per-actor WebAssembly linear-memory isolation** (`actor-0.wir`..`actor-N.wir`),
 mediated by the Verus-verified `fetch_broker_wasm.wasm` broker with `0 B app.js`,
 `0 B ses.js`, and optional streaming HTML SSR (`--enable-ssr` + `crates/wodget-ssr`
-with strict `confirmReplay` hydration receipts). Pass `--shared-actor-runtime` to
+with strict `confirmReplay` hydration receipts). Pass `--no-per-actor-isolation` to
 opt out to the legacy shared-VM bundle. See
 [SSR, per-actor isolation, and AOT](docs/developers/ssr-and-aot.md).
 
@@ -164,7 +164,7 @@ for the proposed feature freeze, 6C browser matrix and backend retention decisio
 
 | Area | Status | Notes |
 | --- | --- | --- |
-| WebAssembly per-actor target (`compile-wasm` / `compile-wasm-embed`) | `0.1.0` (primary) | Default per-actor WASM linear-memory isolation (`actor-0.wir`..`actor-N.wir`), `0 B app.js`, `0 B ses.js`, [scoped broker reference-model proofs](verification/README.md), deterministic lifecycle teardown and explicit `--shared-actor-runtime` opt-out |
+| WebAssembly per-actor target (`compile-wasm` / `compile-wasm-embed`) | `0.1.0` (primary) | Default per-actor WASM linear-memory isolation (`actor-0.wir`..`actor-N.wir`), `0 B app.js`, `0 B ses.js`, [scoped broker reference-model proofs](verification/README.md), deterministic lifecycle teardown and explicit `--no-per-actor-isolation` opt-out |
 | Streaming HTML SSR & hydration (`--enable-ssr`, `crates/wodget-ssr`) | `0.1.0` | Out-of-order streaming HTML, build-time prerendering, zero-double-fetch replay, strict `confirmReplay` receipts, immutable generation snapshots & leases |
 | Static layout slots & headless actors | `0.1.0` | Static `layout { ... }` skeletons, multi-surface named actor views, and `headless actor` support (`examples/layout-slots`) |
 | Native UI (`web-uix-1`, default) & legacy compatibility (`web-legacy`) | `0.1.0` | Typed values, actors, shared stores, modules, components, resources, actions, actor/component-scoped CSS, native controls, document reader/editor, formatter, configurable `--limit=...`; `--target-profile=web-legacy` opt-out |

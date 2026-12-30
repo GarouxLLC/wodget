@@ -110,10 +110,7 @@
               || isLiveRegionEl(p)
               || (c.nodeType === 1 && subtreeHasLiveRegion(c))
             );
-            if (!insertIntoLive) {
-              if (pendingDeferredInserts.size > 0) {
-                cancelPendingDeferredInsert(expectedActorIdx, cid);
-              }
+            function updateIndex(deferred) {
               const prevPid = nodeParent.get(cid);
               if (prevPid !== undefined && prevPid !== pid) {
                 const prevSiblings = nodeChildren.get(prevPid);
@@ -121,7 +118,7 @@
                   prevSiblings.delete(cid);
                   if (prevSiblings.size === 0) nodeChildren.delete(prevPid);
                 }
-                if (pendingLogicalOrder.size > 0) {
+                if (!deferred && pendingLogicalOrder.size > 0) {
                   removeNodeFromLogicalOrder(pendingInsertKey(expectedActorIdx, prevPid), c);
                 }
               }
@@ -132,6 +129,12 @@
                 nodeChildren.set(pid, childSet);
               }
               childSet.add(cid);
+            }
+            if (!insertIntoLive) {
+              if (pendingDeferredInserts.size > 0) {
+                cancelPendingDeferredInsert(expectedActorIdx, cid);
+              }
+              updateIndex(false);
               p.insertBefore(c, beforeNode);
               if (pendingLogicalOrder.size > 0) {
                 const immPKey = pendingInsertKey(expectedActorIdx, pid);
@@ -157,7 +160,7 @@
               }
               if (p.tagName === 'SELECT' && p._pv !== undefined) syncSelectValue(p, p._pv);
             } else {
-              deferLiveInsert(expectedActorIdx, nodes, pid, cid, p, c, beforeNode, nodeParent, nodeChildren);
+              deferLiveInsert(expectedActorIdx, nodes, pid, cid, p, c, beforeNode, updateIndex);
             }
           }
         }

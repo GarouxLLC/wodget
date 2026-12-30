@@ -26,6 +26,11 @@ request on standard input and writes one JSON response on standard output:
 (defaulting to `true`). Non-boolean values, or passing `per_actor_isolation` on
 `discover` or `web` requests, are rejected with `REQUEST_FORMAT`.
 
+The default isolated output uses the staged 6C host, just like the CLI.
+Serve it with the `candidate-host` broker described in the
+[runtime setup instructions](../../docs/developers/setup.md). The shared VM
+option uses the immediate broker. Both broker builds have the same filename.
+
 The response is:
 
 ```json

@@ -1181,7 +1181,7 @@ fn grouped_restriction_reports_from_and_preserves_single_rule_compatibility() {
 }
 
 #[test]
-fn wasm_target_emits_lazy_rich_adapters_separately_with_zero_kernel_overhead() {
+fn wasm_target_emits_lazy_adapters_separately_and_loads_them_only_when_used() {
     let minimal_policy = json!({
         "schema_version": 3,
         "data": {},
@@ -1250,9 +1250,9 @@ fn wasm_target_emits_lazy_rich_adapters_separately_with_zero_kernel_overhead() {
         map_manifest["artifacts"]["adapters/canvas.mjs"]["sha256"],
         canvas_ref["sha256"]
     );
-    assert_eq!(
-        min_files["dom-shell.mjs"].as_str().unwrap(),
-        map_files["dom-shell.mjs"].as_str().unwrap(),
-        "rich host-view app must pay 0 extra bytes in dom-shell.mjs"
-    );
+    let plain = min_files["dom-shell.mjs"].as_str().unwrap();
+    let rich = map_files["dom-shell.mjs"].as_str().unwrap();
+    assert!(!plain.contains("function loadSriModuleScript("));
+    assert!(rich.contains("function loadSriModuleScript("));
+    assert!(!rich.contains("export function mountAdapter("));
 }

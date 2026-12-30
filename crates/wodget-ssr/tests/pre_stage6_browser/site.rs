@@ -57,6 +57,23 @@ fn open(profile: usize, dir: &Path) -> (StaticServer, BrowserSession) {
             approved: vec![],
         },
         broker_plans: vec![],
+        // The deployed site omits build-time diagnostics. This in-memory
+        // timing fixture neither audits the source nor publishes a ledger.
+        a11y_ledger: wodget::analysis::a11y::WcagLedger {
+            schema_version: 1,
+            standard: "WCAG 2.2 AA".into(),
+            app_title: "Site timing fixture".into(),
+            locale: "en".into(),
+            require_wcag_aa: false,
+            tier1_static: wodget::analysis::a11y::Tier1StaticReport {
+                passed: false,
+                violation_count: 0,
+                rules: vec![],
+                diagnostics: vec![],
+            },
+            tier2_browser: wodget::analysis::a11y::Tier2BrowserReport::not_run(),
+            tier3_human_review: Default::default(),
+        },
         warnings: vec![],
     };
     if profile == 0 {

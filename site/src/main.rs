@@ -24,7 +24,7 @@ build assembles the Wodget website. --compiler is a built compiler binary
 (for example target/debug/wodget); --wasm is the browser compiler,
 crates/wodget-wasm built for wasm32-wasip1; --runtime-dir optionally locates
 prebuilt actor_wasm_runtime.wasm and fetch_broker_wasm.wasm (otherwise
-discovered under crates/*/target/wasm32-wasip1/release/).
+discovered in the actor release directory and the broker's target/candidate build).
 OUTPUT_DIRECTORY must be absent, empty, or a previous output of this command,
 which is replaced.
 serve previews a built site on 127.0.0.1 only.";
@@ -252,7 +252,7 @@ const RUNTIME_BUILD_HINT: &str = "  cargo build --locked --release --target wasm
   cargo build --locked --release --target wasm32-wasip1 --manifest-path crates/fetch-broker-wasm/Cargo.toml --features candidate-host --target-dir crates/fetch-broker-wasm/target/candidate";
 
 /// Load the shared WebAssembly runtime modules from `--runtime-dir` or
-/// auto-discover them under `crates/*/target/wasm32-wasip1/release/`.
+/// auto-discover the actor release and the separate candidate-host broker.
 fn load_runtimes(root: &Path, runtime_dir: Option<&Path>) -> Result<WasmRuntimes, String> {
     let (actor_path, broker_path) = match runtime_dir {
         Some(dir) => (

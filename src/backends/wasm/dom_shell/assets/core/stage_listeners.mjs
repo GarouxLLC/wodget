@@ -157,7 +157,7 @@
 
   // Only the immediate interpreter maintains JS parent/child indexes.
   // WHST supplies the release list and owns logical frame admission.
-  function deferLiveInsert(expectedActorIdx, nodes, pid, cid, p, c, beforeNode, nodeParent, nodeChildren) {
+  function deferLiveInsert(expectedActorIdx, nodes, pid, cid, p, c, beforeNode, updateIndex) {
     const pKey = pendingInsertKey(expectedActorIdx, pid);
     const cKey = pendingInsertKey(expectedActorIdx, cid);
     const prevRec = pendingDeferredInserts.get(cKey);
@@ -231,23 +231,7 @@
           }
         }
       }
-      if (nodeParent) {
-        const prevPid = nodeParent.get(cid);
-        if (prevPid !== undefined && prevPid !== pid) {
-          const prevSiblings = nodeChildren.get(prevPid);
-          if (prevSiblings) {
-            prevSiblings.delete(cid);
-            if (prevSiblings.size === 0) nodeChildren.delete(prevPid);
-          }
-        }
-        nodeParent.set(cid, pid);
-        let childSet = nodeChildren.get(pid);
-        if (!childSet) {
-          childSet = new Set();
-          nodeChildren.set(pid, childSet);
-        }
-        childSet.add(cid);
-      }
+      if (updateIndex) updateIndex(true);
       p.insertBefore(c, resolvedBefore);
       if (curPActor >= 0) {
         stampSubtreeActor(c, curPActor);
