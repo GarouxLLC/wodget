@@ -430,7 +430,13 @@ admission, including denying `print_page`):
   admissions still apply. Acquire
   credentials before Issue, materialize outbound headers only on success
   and recheck the handle immediately before calling the transport. Host
-  credential values stay in the browser. The broker assigns a serial per
+  credential values stay in the browser. Each direct, WASM or JS driver
+  creates a separate browser request for each attempted fetch. One
+  `finally` block closes its deadline and parent abort listener, including
+  on failures during header conversion, credential resolution or Issue.
+  Increment dispatch and in-flight counts only at the call to the
+  transport, after staged send admission. Closing an unsent request
+  cannot decrement another request's count. The broker assigns a serial per
   dispatch within a handle, with at most 65,536 unresolved attempts per
   mount. A refusal settles only that attempt. Failure with an unresolved
   mutation reports `unknown_completion`. Abort does not establish a

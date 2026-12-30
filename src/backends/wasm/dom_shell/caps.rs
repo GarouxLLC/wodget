@@ -691,99 +691,76 @@ pub(super) const MOUNT_WASM_CAPS: &str = r#"
         deliverError(ef.id, 'protocol', 'WASM capability request must be a JSON object');
         return;
       }
-      const deadline = withRouteDeadline(route, ctrl);
-      const canonical = buildCanonicalCapRequest(capReq, route, deadline.signal);
-      if (canonical.invalidReason) {
-        deadline.clear();
-        cancelBrokerEffect(ef.id);
-        stats.blockedAttacks += 1;
-        const errCode = canonical.errorCode || (canonical.invalidReason.startsWith('missing required query parameter')
-          ? 'protocol'
-          : 'denied');
-        deliverError(ef.id, errCode, canonical.invalidReason);
-        return;
-      }
-      const credOverride = checkProviderCredentialHeaderOverride(canonical, route);
-      if (credOverride) {
-        deadline.clear();
-        cancelBrokerEffect(ef.id);
-        if (credOverride.blocked) stats.blockedAttacks += 1;
-        deliverError(ef.id, credOverride.code, credOverride.message);
-        return;
-      }
-      if (!checkRequestByteBudget(canonical, route)) {
-        deadline.clear();
-        cancelBrokerEffect(ef.id);
-        stats.blockedAttacks += 1;
-        deliverError(ef.id, 'budget', 'REQUEST_BUDGET_EXCEEDED: WASM capability request exceeds route request_bytes');
-        return;
-      }
-      if (!isEffectLive(ef.id, ctrl)) {
-        deadline.clear();
-        cancelBrokerEffect(ef.id);
-        return;
-      }
-      const stagedIssue=Object.hasOwn(ef,'send');
-      if (!stagedIssue && !brokerIssue(opened, canonical.wireReq).ok) {
-        deadline.clear();
-        cancelBrokerEffect(ef.id);
-        stats.blockedAttacks += 1;
-        deliverError(ef.id, 'denied', 'broker denied WASM capability request');
-        return;
-      }
-
-      const credInjected = await resolveAndInjectCredentialHeaders(
-        ef,
-        route,
-        canonical,
-        deadline.signal,
-        () => isEffectLive(ef.id, ctrl),
-      );
-      if (credInjected.cancelled || !isEffectLive(ef.id, ctrl)) {
-        deadline.clear();
-        cancelBrokerEffect(ef.id);
-        return;
-      }
-      if (!credInjected.ok) {
-        deadline.clear();
-        cancelBrokerEffect(ef.id);
-        if (credInjected.blocked) stats.blockedAttacks += 1;
-        deliverError(ef.id, credInjected.code, credInjected.message);
-        return;
-      }
-      if (stagedIssue && !brokerIssue(opened, canonical.wireReq).ok) {
-        deadline.clear();
-        cancelBrokerEffect(ef.id);
-        stats.blockedAttacks += 1;
-        deliverError(ef.id, 'denied', 'broker denied WASM capability request');
-        return;
-      }
-      const ready=Object.hasOwn(credInjected,'materialize')?credInjected.materialize():credInjected;
-      if(!ready.ok){
-        deadline.clear();
-        cancelBrokerEffect(ef.id);
-        stats.blockedAttacks++;
-        deliverError(ef.id,ready.code,ready.message);
-        return;
-      }
-      const outboundInit = ready.init;
-
-      lastDisp = {
-        adapter: opened.adapter,
-        handle: opened.handle,
-        inv: opened.call.inv,
-        slot: opened.slot,
-        declaredSlot: opened.declaredSlot,
-        approvedSlot: opened.approvedSlot,
-        wireReq: canonical.wireReq,
-        path: canonical.url,
-        method: canonical.init.method,
-      };
-      stats.dispatches += 1;
-      stats.inFlight += 1;
-      const neutralEval = hasNeutralEvaluator(route);
+      const request = browserRequest(ef, route, ctrl, opened);
       try {
-        if(stagedIssue && (!isEffectLive(ef.id,ctrl) || !ef.send()))throw Error('EFFECT_CANCELLED');
+        const canonical = buildCanonicalCapRequest(capReq, route, request.signal);
+        if (canonical.invalidReason) {
+          cancelBrokerEffect(ef.id);
+          stats.blockedAttacks += 1;
+          const errCode = canonical.errorCode || (canonical.invalidReason.startsWith('missing required query parameter')
+            ? 'protocol'
+            : 'denied');
+          deliverError(ef.id, errCode, canonical.invalidReason);
+          return;
+        }
+        const credOverride = checkProviderCredentialHeaderOverride(canonical, route);
+        if (credOverride) {
+          cancelBrokerEffect(ef.id);
+          if (credOverride.blocked) stats.blockedAttacks += 1;
+          deliverError(ef.id, credOverride.code, credOverride.message);
+          return;
+        }
+        if (!checkRequestByteBudget(canonical, route)) {
+          cancelBrokerEffect(ef.id);
+          stats.blockedAttacks += 1;
+          deliverError(ef.id, 'budget', 'REQUEST_BUDGET_EXCEEDED: WASM capability request exceeds route request_bytes');
+          return;
+        }
+        if (!isEffectLive(ef.id, ctrl)) {
+          cancelBrokerEffect(ef.id);
+          return;
+        }
+        const stagedIssue = request.staged;
+        if (!stagedIssue && !brokerIssue(opened, canonical.wireReq).ok) {
+          cancelBrokerEffect(ef.id);
+          stats.blockedAttacks += 1;
+          deliverError(ef.id, 'denied', 'broker denied WASM capability request');
+          return;
+        }
+
+        const credInjected = await resolveAndInjectCredentialHeaders(
+          ef,
+          route,
+          canonical,
+          request.signal,
+          () => isEffectLive(ef.id, ctrl),
+        );
+        if (credInjected.cancelled || !isEffectLive(ef.id, ctrl)) {
+          cancelBrokerEffect(ef.id);
+          return;
+        }
+        if (!credInjected.ok) {
+          cancelBrokerEffect(ef.id);
+          if (credInjected.blocked) stats.blockedAttacks += 1;
+          deliverError(ef.id, credInjected.code, credInjected.message);
+          return;
+        }
+        if (stagedIssue && !brokerIssue(opened, canonical.wireReq).ok) {
+          cancelBrokerEffect(ef.id);
+          stats.blockedAttacks += 1;
+          deliverError(ef.id, 'denied', 'broker denied WASM capability request');
+          return;
+        }
+        const ready=Object.hasOwn(credInjected,'materialize')?credInjected.materialize():credInjected;
+        if(!ready.ok){
+          cancelBrokerEffect(ef.id);
+          stats.blockedAttacks++;
+          deliverError(ef.id,ready.code,ready.message);
+          return;
+        }
+        const outboundInit = ready.init;
+        const neutralEval = hasNeutralEvaluator(route);
+        request.dispatch(canonical);
         dispatched = true;
         const resp = await baseFetch(canonical.url, outboundInit);
         if (!isEffectLive(ef.id, ctrl)) {
@@ -1435,8 +1412,7 @@ pub(super) const MOUNT_WASM_CAPS: &str = r#"
           deliverError(ef.id, code, `cap_on_response unexpected rc=${onResp.rc}`);
         }
       } finally {
-        deadline.clear();
-        stats.inFlight -= 1;
+        request.close();
       }
     } catch (err) {
       const wasLive = effectStillLive();
@@ -1542,123 +1518,99 @@ pub(super) const MOUNT_JS_CAPS: &str = r#"
         ? initObj.headers
         : (hasBody ? { 'content-type': 'application/json' } : {});
       const credentialsCode = route && route.plan ? (Number(route.plan.credentials) & 0xff) : 0;
-      const deadline = withRouteDeadline(route, ctrl);
-      const deferBudget = Boolean(getDeclaredCredentialHeaders(route));
-      const canonical = buildCanonicalFetchRequest(urlStr, methodStr, hasBody, bodyBytes, rawHeaders, credentialsCode, deadline.signal, route, !deferBudget);
-      if (canonical.invalidReason) {
-        deadline.clear();
-        stats.blockedAttacks += 1;
-        if (canonical.errorCode === 'budget') {
-          const msg = canonical.invalidReason;
+      const request = browserRequest(ef, route, ctrl, opened);
+      try {
+        const deferBudget = Boolean(getDeclaredCredentialHeaders(route));
+        const canonical = buildCanonicalFetchRequest(urlStr, methodStr, hasBody, bodyBytes, rawHeaders, credentialsCode, request.signal, route, !deferBudget);
+        if (canonical.invalidReason) {
+          stats.blockedAttacks += 1;
+          if (canonical.errorCode === 'budget') {
+            const msg = canonical.invalidReason;
+            if (!requestBudgetDenied) {
+              requestBudgetDenied = { code: 'budget', message: msg };
+            }
+            throw new Error(msg);
+          }
+          const msg = `WASM_BROKER_DENIED: ${canonical.invalidReason}`;
+          if (!brokerDenied) {
+            brokerDenied = { code: 'denied', message: msg };
+          }
+          throw new Error(msg);
+        }
+        const credOverride = checkProviderCredentialHeaderOverride(canonical, route);
+        if (credOverride) {
+          if (credOverride.blocked) stats.blockedAttacks += 1;
+          if (!credFailure) {
+            credFailure = { code: credOverride.code, message: credOverride.message };
+          }
+          throw new Error(credOverride.message);
+        }
+        if (!checkRequestByteBudget(canonical, route)) {
+          stats.blockedAttacks += 1;
+          const msg = 'REQUEST_BUDGET_EXCEEDED: JS capability request exceeds route request_bytes';
           if (!requestBudgetDenied) {
             requestBudgetDenied = { code: 'budget', message: msg };
           }
           throw new Error(msg);
         }
-        const msg = `WASM_BROKER_DENIED: ${canonical.invalidReason}`;
-        if (!brokerDenied) {
-          brokerDenied = { code: 'denied', message: msg };
+        if (!isEffectLive(ef.id, ctrl)) {
+          cancelBrokerEffect(ef.id);
+          throw new Error('EFFECT_CANCELLED');
         }
-        throw new Error(msg);
-      }
-      const credOverride = checkProviderCredentialHeaderOverride(canonical, route);
-      if (credOverride) {
-        deadline.clear();
-        if (credOverride.blocked) stats.blockedAttacks += 1;
-        if (!credFailure) {
-          credFailure = { code: credOverride.code, message: credOverride.message };
+        const stagedIssue = request.staged;
+        if (!stagedIssue && !brokerIssue(opened, canonical.wireReq).ok) {
+          stats.blockedAttacks += 1;
+          const msg = `WASM_BROKER_DENIED: unauthorized or replayed fetch (${canonical.init.method} ${canonical.url})`;
+          if (!brokerDenied) {
+            brokerDenied = { code: 'denied', message: msg };
+          }
+          throw new Error(msg);
         }
-        throw new Error(credOverride.message);
-      }
-      if (!checkRequestByteBudget(canonical, route)) {
-        deadline.clear();
-        stats.blockedAttacks += 1;
-        const msg = 'REQUEST_BUDGET_EXCEEDED: JS capability request exceeds route request_bytes';
-        if (!requestBudgetDenied) {
-          requestBudgetDenied = { code: 'budget', message: msg };
+        const credInjected = await resolveAndInjectCredentialHeaders(
+          ef,
+          route,
+          canonical,
+          request.signal,
+          () => isEffectLive(ef.id, ctrl),
+        );
+        if (credInjected.cancelled || !isEffectLive(ef.id, ctrl)) {
+          cancelBrokerEffect(ef.id);
+          throw new Error('EFFECT_CANCELLED');
         }
-        throw new Error(msg);
-      }
-      if (!isEffectLive(ef.id, ctrl)) {
-        deadline.clear();
-        cancelBrokerEffect(ef.id);
-        throw new Error('EFFECT_CANCELLED');
-      }
-      const stagedIssue=Object.hasOwn(ef,'send');
-      if (!stagedIssue && !brokerIssue(opened, canonical.wireReq).ok) {
-        deadline.clear();
-        stats.blockedAttacks += 1;
-        const msg = `WASM_BROKER_DENIED: unauthorized or replayed fetch (${canonical.init.method} ${canonical.url})`;
-        if (!brokerDenied) {
-          brokerDenied = { code: 'denied', message: msg };
+        if (!credInjected.ok) {
+          if (credInjected.blocked) stats.blockedAttacks += 1;
+          if (!credFailure) {
+            credFailure = { code: credInjected.code, message: credInjected.message };
+          }
+          throw new Error(credInjected.message);
         }
-        throw new Error(msg);
-      }
-      const credInjected = await resolveAndInjectCredentialHeaders(
-        ef,
-        route,
-        canonical,
-        deadline.signal,
-        () => isEffectLive(ef.id, ctrl),
-      );
-      if (credInjected.cancelled || !isEffectLive(ef.id, ctrl)) {
-        deadline.clear();
-        cancelBrokerEffect(ef.id);
-        throw new Error('EFFECT_CANCELLED');
-      }
-      if (!credInjected.ok) {
-        deadline.clear();
-        if (credInjected.blocked) stats.blockedAttacks += 1;
-        if (!credFailure) {
-          credFailure = { code: credInjected.code, message: credInjected.message };
+        const stickyAfterCred = brokerDenied
+          || requestBudgetDenied
+          || credFailure
+          || budgetFailure
+          || protocolFailure
+          || evalFailure;
+        if (stickyAfterCred) {
+          throw new Error(stickyAfterCred.message);
         }
-        throw new Error(credInjected.message);
-      }
-      const stickyAfterCred = brokerDenied
-        || requestBudgetDenied
-        || credFailure
-        || budgetFailure
-        || protocolFailure
-        || evalFailure;
-      if (stickyAfterCred) {
-        deadline.clear();
-        throw new Error(stickyAfterCred.message);
-      }
-      if (stagedIssue && !brokerIssue(opened, canonical.wireReq).ok) {
-        deadline.clear();
-        stats.blockedAttacks += 1;
-        const msg = `WASM_BROKER_DENIED: unauthorized or replayed fetch (${canonical.init.method} ${canonical.url})`;
-        if (!brokerDenied) {
-          brokerDenied = { code: 'denied', message: msg };
+        if (stagedIssue && !brokerIssue(opened, canonical.wireReq).ok) {
+          stats.blockedAttacks += 1;
+          const msg = `WASM_BROKER_DENIED: unauthorized or replayed fetch (${canonical.init.method} ${canonical.url})`;
+          if (!brokerDenied) {
+            brokerDenied = { code: 'denied', message: msg };
+          }
+          throw new Error(msg);
         }
-        throw new Error(msg);
-      }
-      const ready=Object.hasOwn(credInjected,'materialize')?credInjected.materialize():credInjected;
-      if(!ready.ok){
-        deadline.clear();
-        cancelBrokerEffect(ef.id);
-        stats.blockedAttacks++;
-        deliverError(ef.id,ready.code,ready.message);
-        throw new Error(ready.message);
-      }
-      const outboundInit = ready.init;
-      lastDisp = {
-        adapter: opened.adapter,
-        handle: opened.handle,
-        inv: opened.call.inv,
-        slot: opened.slot,
-        declaredSlot: opened.declaredSlot,
-        approvedSlot: opened.approvedSlot,
-        wireReq: canonical.wireReq,
-        path: canonical.url,
-        method: canonical.init.method,
-      };
-      stats.dispatches += 1;
-      stats.inFlight += 1;
-      const hadPriorNonRefusedDispatch = dispatched && !refused;
-      try {
-        const attempt=stagedIssue && isEffectLive(ef.id,ctrl)?ef.send():0;
-        if(stagedIssue && !attempt)throw Error('EFFECT_CANCELLED');
+        const ready=Object.hasOwn(credInjected,'materialize')?credInjected.materialize():credInjected;
+        if(!ready.ok){
+          cancelBrokerEffect(ef.id);
+          stats.blockedAttacks++;
+          deliverError(ef.id,ready.code,ready.message);
+          throw new Error(ready.message);
+        }
+        const outboundInit = ready.init;
+        const hadPriorNonRefusedDispatch = dispatched && !refused;
+        const attempt = request.dispatch(canonical);
         dispatched = true;
         const resp = await baseFetch(canonical.url, outboundInit);
         if (!isEffectLive(ef.id, ctrl)) {
@@ -1758,8 +1710,7 @@ pub(super) const MOUNT_JS_CAPS: &str = r#"
           arrayBuffer: async () => rawU8.buffer.slice(rawU8.byteOffset, rawU8.byteOffset + rawU8.byteLength),
         });
       } finally {
-        deadline.clear();
-        stats.inFlight -= 1;
+        request.close();
       }
     };
 
@@ -1990,6 +1941,39 @@ pub(super) const MOUNT_JS_CAPS: &str = r#"
 "#;
 
 pub(super) const MOUNT_NETWORK_UTILS: &str = r#"
+  // Each physical request owns one deadline, including the time spent
+  // preparing credentials. The broker still admits each staged send.
+  function browserRequest(ef, route, ctrl, opened) {
+    const deadline = withRouteDeadline(route, ctrl);
+    const staged = Object.hasOwn(ef, 'send');
+    let inFlight = false;
+    function dispatch(canonical) {
+      if (inFlight) throw Error('DUPLICATE_DISPATCH');
+      const attempt = staged && isEffectLive(ef.id, ctrl) ? ef.send() : 0;
+      if (staged && !attempt) throw Error('EFFECT_CANCELLED');
+      lastDisp = {
+        adapter: opened.adapter,
+        handle: opened.handle,
+        inv: opened.call.inv,
+        slot: opened.slot,
+        declaredSlot: opened.declaredSlot,
+        approvedSlot: opened.approvedSlot,
+        wireReq: canonical.wireReq,
+        path: canonical.url,
+        method: canonical.init.method,
+      };
+      stats.dispatches += 1;
+      stats.inFlight += 1;
+      inFlight = true;
+      return attempt;
+    }
+    function close() {
+      if (inFlight && !stats.disposed) stats.inFlight -= 1;
+      deadline.clear();
+    }
+    return {signal: deadline.signal, staged, dispatch, close};
+  }
+
   function withRouteDeadline(route, parentCtrl) {
     const ms = route && typeof route.deadline_ms === 'number' && Number.isFinite(route.deadline_ms) && route.deadline_ms > 0
       ? route.deadline_ms
@@ -1999,7 +1983,10 @@ pub(super) const MOUNT_NETWORK_UTILS: &str = r#"
     }
     const localCtrl = new AbortController();
     let timedOut = false;
+    let timer = null;
     const onParentAbort = () => {
+      if (timer !== null) clearTimeout(timer);
+      timer = null;
       try { localCtrl.abort(parentCtrl.signal.reason); } catch { localCtrl.abort(); }
     };
     if (parentCtrl.signal.aborted) {
@@ -2007,14 +1994,15 @@ pub(super) const MOUNT_NETWORK_UTILS: &str = r#"
     } else {
       parentCtrl.signal.addEventListener('abort', onParentAbort, { once: true });
     }
-    const timer = setTimeout(() => {
+    if (!localCtrl.signal.aborted) timer = setTimeout(() => {
       timedOut = true;
       try { localCtrl.abort(new Error(`DEADLINE_EXCEEDED: request exceeded ${ms}ms`)); } catch { localCtrl.abort(); }
     }, ms);
     return {
       signal: localCtrl.signal,
       clear: () => {
-        clearTimeout(timer);
+        if (timer !== null) clearTimeout(timer);
+        timer = null;
         parentCtrl.signal.removeEventListener('abort', onParentAbort);
       },
       didTimeout: () => timedOut,
@@ -3589,116 +3577,94 @@ pub(super) const MOUNT_RESPONSE: &str = r#"  const DEFAULT_MAX_RESPONSE_HEADERS 
     }
     liveBrokerCalls.set(ef.id, { opened, cancelled: false });
 
-    const deadline = withRouteDeadline(route, ctrl);
-    const built = buildDirectCanonicalRequest(ef, route, deadline.signal);
-    if (built.error) {
-      deadline.clear();
-      cancelBrokerEffect(ef.id);
-      if (built.error.code === 'denied') stats.blockedAttacks += 1;
-      deliverError(ef.id, built.error.code, built.error.message);
-      return;
-    }
-    const canonical = built.canonical;
-
-    const credOverride = checkProviderCredentialHeaderOverride(canonical, route);
-    if (credOverride) {
-      deadline.clear();
-      cancelBrokerEffect(ef.id);
-      if (credOverride.blocked) stats.blockedAttacks += 1;
-      deliverError(ef.id, credOverride.code, credOverride.message);
-      return;
-    }
-
-    if (!checkRequestByteBudget(canonical, route)) {
-      deadline.clear();
-      cancelBrokerEffect(ef.id);
-      stats.blockedAttacks += 1;
-      deliverError(ef.id, 'budget', 'REQUEST_BUDGET_EXCEEDED: request exceeds route request_bytes');
-      return;
-    }
-
-    if (!isEffectLive(ef.id, ctrl)) {
-      deadline.clear();
-      cancelBrokerEffect(ef.id);
-      return;
-    }
-    const stagedIssue=Object.hasOwn(ef,'send');
-    if (!stagedIssue && !brokerIssue(opened, canonical.wireReq).ok) {
-      deadline.clear();
-      cancelBrokerEffect(ef.id);
-      stats.blockedAttacks += 1;
-      deliverError(ef.id, 'denied', 'broker Issue denied');
-      return;
-    }
-    const credInjected = await resolveAndInjectCredentialHeaders(
-      ef,
-      route,
-      canonical,
-      deadline.signal,
-      () => isEffectLive(ef.id, ctrl),
-    );
-    if (credInjected.cancelled || !isEffectLive(ef.id, ctrl)) {
-      deadline.clear();
-      cancelBrokerEffect(ef.id);
-      return;
-    }
-    if (!credInjected.ok) {
-      deadline.clear();
-      cancelBrokerEffect(ef.id);
-      if (credInjected.blocked) stats.blockedAttacks += 1;
-      deliverError(ef.id, credInjected.code, credInjected.message);
-      return;
-    }
-    if (stagedIssue && !brokerIssue(opened, canonical.wireReq).ok) {
-      deadline.clear();
-      cancelBrokerEffect(ef.id);
-      stats.blockedAttacks += 1;
-      deliverError(ef.id, 'denied', 'broker Issue denied');
-      return;
-    }
-    const ready=Object.hasOwn(credInjected,'materialize')?credInjected.materialize():credInjected;
-    if(!ready.ok){
-      deadline.clear();
-      cancelBrokerEffect(ef.id);
-      stats.blockedAttacks++;
-      deliverError(ef.id,ready.code,ready.message);
-      return;
-    }
-    const outboundInit = ready.init;
-    lastDisp = {
-      adapter: opened.adapter,
-      handle: opened.handle,
-      inv: opened.call.inv,
-      slot: opened.slot,
-      declaredSlot: opened.declaredSlot,
-      approvedSlot: opened.approvedSlot,
-      wireReq: canonical.wireReq,
-      path: canonical.url,
-      method: canonical.init.method,
-    };
-    stats.dispatches += 1;
-    stats.inFlight += 1;
-    const isActorStream = ef.opKind === 2;
-    const usesStreamTransport = isActorStream || Boolean(route.ndjson) || Boolean(route.stream_limits);
-    const streamLimits = route && route.stream_limits ? route.stream_limits : null;
-    const maxChunks = streamLimits && typeof streamLimits.max_chunks === 'number' && streamLimits.max_chunks > 0
-      ? streamLimits.max_chunks
-      : null;
-    const maxChunkBytes = streamLimits && typeof streamLimits.max_chunk_bytes === 'number' && streamLimits.max_chunk_bytes > 0
-      ? streamLimits.max_chunk_bytes
-      : null;
-    const stagingBytes = streamLimits && typeof streamLimits.staging_bytes === 'number' && streamLimits.staging_bytes > 0
-      ? streamLimits.staging_bytes
-      : null;
-    const maxStreamItems = streamLimits && typeof streamLimits.max_items === 'number' && streamLimits.max_items > 0
-      ? streamLimits.max_items
-      : null;
-    const routeRespLimit = getRouteResponseLimit(route);
-    const maxRespBytes = (streamLimits && streamLimits.max_bytes > 0)
-      ? (routeRespLimit !== null ? Math.min(routeRespLimit, streamLimits.max_bytes) : streamLimits.max_bytes)
-      : routeRespLimit;
+    const request = browserRequest(ef, route, ctrl, opened);
     try {
-      if(stagedIssue && (!isEffectLive(ef.id,ctrl) || !ef.send()))throw Error('EFFECT_CANCELLED');
+      const built = buildDirectCanonicalRequest(ef, route, request.signal);
+      if (built.error) {
+        cancelBrokerEffect(ef.id);
+        if (built.error.code === 'denied') stats.blockedAttacks += 1;
+        deliverError(ef.id, built.error.code, built.error.message);
+        return;
+      }
+      const canonical = built.canonical;
+
+      const credOverride = checkProviderCredentialHeaderOverride(canonical, route);
+      if (credOverride) {
+        cancelBrokerEffect(ef.id);
+        if (credOverride.blocked) stats.blockedAttacks += 1;
+        deliverError(ef.id, credOverride.code, credOverride.message);
+        return;
+      }
+
+      if (!checkRequestByteBudget(canonical, route)) {
+        cancelBrokerEffect(ef.id);
+        stats.blockedAttacks += 1;
+        deliverError(ef.id, 'budget', 'REQUEST_BUDGET_EXCEEDED: request exceeds route request_bytes');
+        return;
+      }
+
+      if (!isEffectLive(ef.id, ctrl)) {
+        cancelBrokerEffect(ef.id);
+        return;
+      }
+      const stagedIssue = request.staged;
+      if (!stagedIssue && !brokerIssue(opened, canonical.wireReq).ok) {
+        cancelBrokerEffect(ef.id);
+        stats.blockedAttacks += 1;
+        deliverError(ef.id, 'denied', 'broker Issue denied');
+        return;
+      }
+      const credInjected = await resolveAndInjectCredentialHeaders(
+        ef,
+        route,
+        canonical,
+        request.signal,
+        () => isEffectLive(ef.id, ctrl),
+      );
+      if (credInjected.cancelled || !isEffectLive(ef.id, ctrl)) {
+        cancelBrokerEffect(ef.id);
+        return;
+      }
+      if (!credInjected.ok) {
+        cancelBrokerEffect(ef.id);
+        if (credInjected.blocked) stats.blockedAttacks += 1;
+        deliverError(ef.id, credInjected.code, credInjected.message);
+        return;
+      }
+      if (stagedIssue && !brokerIssue(opened, canonical.wireReq).ok) {
+        cancelBrokerEffect(ef.id);
+        stats.blockedAttacks += 1;
+        deliverError(ef.id, 'denied', 'broker Issue denied');
+        return;
+      }
+      const ready=Object.hasOwn(credInjected,'materialize')?credInjected.materialize():credInjected;
+      if(!ready.ok){
+        cancelBrokerEffect(ef.id);
+        stats.blockedAttacks++;
+        deliverError(ef.id,ready.code,ready.message);
+        return;
+      }
+      const outboundInit = ready.init;
+      const isActorStream = ef.opKind === 2;
+      const usesStreamTransport = isActorStream || Boolean(route.ndjson) || Boolean(route.stream_limits);
+      const streamLimits = route && route.stream_limits ? route.stream_limits : null;
+      const maxChunks = streamLimits && typeof streamLimits.max_chunks === 'number' && streamLimits.max_chunks > 0
+        ? streamLimits.max_chunks
+        : null;
+      const maxChunkBytes = streamLimits && typeof streamLimits.max_chunk_bytes === 'number' && streamLimits.max_chunk_bytes > 0
+        ? streamLimits.max_chunk_bytes
+        : null;
+      const stagingBytes = streamLimits && typeof streamLimits.staging_bytes === 'number' && streamLimits.staging_bytes > 0
+        ? streamLimits.staging_bytes
+        : null;
+      const maxStreamItems = streamLimits && typeof streamLimits.max_items === 'number' && streamLimits.max_items > 0
+        ? streamLimits.max_items
+        : null;
+      const routeRespLimit = getRouteResponseLimit(route);
+      const maxRespBytes = (streamLimits && streamLimits.max_bytes > 0)
+        ? (routeRespLimit !== null ? Math.min(routeRespLimit, streamLimits.max_bytes) : streamLimits.max_bytes)
+        : routeRespLimit;
+      request.dispatch(canonical);
       dispatched = true;
       const resp = await baseFetch(canonical.url, outboundInit);
       if (!isEffectLive(ef.id, ctrl)) {
@@ -3964,8 +3930,7 @@ pub(super) const MOUNT_RESPONSE: &str = r#"  const DEFAULT_MAX_RESPONSE_HEADERS 
         : (isBudget ? 'budget' : (isProtocol ? 'protocol' : 'unavailable'));
       deliverError(ef.id, code, msg);
     } finally {
-      deadline.clear();
-      stats.inFlight -= 1;
+      request.close();
     }
   }
 "#;

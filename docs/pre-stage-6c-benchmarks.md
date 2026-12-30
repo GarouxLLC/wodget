@@ -1066,6 +1066,81 @@ measurement wrapper before importing any modules. It logs those retries
 and never retries a timing sample. The seven staged compatibility cases
 and two target cases passed together.
 
+### Enforced run at `ba461d9`
+
+The full command with `WODGET_ENFORCE_6C_GATES=1` reached all 30
+cases. One empty application wrapper needed a restart after remaining
+at `about:blank`. All behavior assertions passed. Four cases failed
+performance thresholds, so the command exited with status 101. The
+following measurements precede the shared request cleanup change.
+
+| Application | Cold gzip bytes | Mount p95 ms | WASM KiB |
+|---|---:|---:|---:|
+| CRM | 499,267 → 518,854 | 56.9 → 57.3 | 5,696 → 5,760 |
+| CRM Board | 414,870 → 434,662 | 43.2 → 44.4 | 576 → 576 |
+| Interactive Map | 416,260 → 436,051 | 44.4 → 43.5 | 768 → 768 |
+| Plan Review | 417,874 → 435,397 | 41.5 → 39.2 | 768 → 768 |
+| UI Controls | 391,861 → 409,506 | 34.0 → 37.0 | 448 → 448 |
+| Canvas Board | 403,039 → 422,787 | 44.2 → 41.5 | 576 → 576 |
+| Force Graph | 421,409 → 441,202 | 44.1 → 42.0 | 1,024 → 1,024 |
+| CSR counters | 390,781 → 408,426 | 35.8 → 38.4 | 640 → 640 |
+| Strict SSR counters | 426,672 → 443,102 | 36.0 → 36.4 | 640 → 640 |
+| Site navigation | 651,973 → 667,718 | **79.4 → 95.6** | 1,984 → 1,984 |
+
+Compiler median / p95 in µs was 14,588 / 16,981 → 14,683 / 16,225
+for CSR and 16,078 / 17,119 → 16,179 / 16,863 for SSR. Both passed.
+Site navigation missed p95 by 10.40 percentage points. It passed
+in the previous full comparison. All measured memory limits passed.
+
+| Interaction | Immediate p95 / p99 | Staged p95 / p99 |
+|---|---:|---:|
+| Grid 1,000 cells, ms | 3.895 / 5.880 | 3.850 / 5.265 |
+| List 100 rows, ms | 2.480 / 3.850 | 1.680 / 2.225 |
+| List 500 rows, ms | 7.235 / 12.115 | **7.685** / 12.135 |
+| List 2,000 rows, ms | 26.360 / 29.780 | 25.945 / 29.675 |
+| 1 actor, µs | 90 / 195 | **110** / 210 |
+| 2 actors, µs | 100 / 205 | 105 / 205 |
+| 8 actors, µs | 75 / 105 | **90 / 165** |
+| 32 actors, µs | 95 / 115 | **105 / 140** |
+| 64 actors, µs | 95 / 130 | **100** / 130 |
+| 32 actors with dense relay, µs | 1,030 / 1,710 | 835 / 1,075 |
+| 100,000 sustained clicks, µs | 20 / 30 | 20 / **35** |
+| Click through first Paint, µs | 742 / 829 | 775 / 903 |
+
+Bold values missed the measured gate. The 5 µs timer step can move
+the sustained result across the threshold. The repeated misses on
+fresh actor mounts also include larger gaps. A two-actor pass alone
+cannot clear the interaction gate.
+
+### Shared request lifetime
+
+After `ba461d9`, the direct fetch, WASM and JS capability drivers
+use `browserRequest` for per-request deadlines and dispatch accounting.
+Issue order stays specific to each protocol. The staged broker admits
+the send before the shell counts it. Parent abort clears an outstanding
+deadline immediately, even if the transport has yet to settle. A single
+finally block per driver closes the request, including on preparation
+errors. The synthetic header conversion failure armed two deadlines,
+sent only the initial load and left zero timers, in-flight requests and
+terminal mappings. Unmount removed the deadline before the response
+was released. Both focused Chromium transport tests passed.
+
+This affects both protocols in network-capable masks. The 1000 and
+1800 digests are unchanged. The 17e0 staged module is now 180,102
+bytes (54,719 gzip), SHA-256
+`e2bda749c60be1477b9b5a7091461d3821ecf9ed32edb5fe58ff11148938f192`.
+The 1fe0 staged module is 226,745 bytes (67,989 gzip), SHA-256
+`16438b0aba761d7c110236bb797fbb4a56a52b251715607a8d9e93a303abdbe2`.
+The immediate equivalents are 212,512 / 61,263 and 269,308 / 75,779.
+The WASM capability driver still spans 920 lines, direct fetch 377
+and JS capability invocation 489. Continue reviewing the stream and
+completion paths separately.
+
+Regenerated all twelve precomputed variants. All 14 regular emitter
+checks, the full mask audit, 21 packaging, 5 freeze, 12 serving,
+54 target, 12 ordinary parity and 9 staged compatibility checks passed.
+Formatting, strict Clippy and all 58 C1 registry obligations passed.
+
 ## Promotion ledger
 
 | Increment | Evidence and remaining decision |

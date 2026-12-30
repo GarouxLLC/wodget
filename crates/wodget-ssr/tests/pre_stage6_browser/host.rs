@@ -283,7 +283,7 @@ fn cdp_staged_transport() {
       const plan={version:1,ops:[{op_id:0,kind:'http',origin_id:1,method:'POST',
         credentials:0,path_template:'/api/load',fixed_headers:[['content-type','application/json']],
         body_mode:'json_arg',max_body_bytes:65536,max_response_bytes:262144,response_unwrap:'data'}]};
-      for(const mode of ['ok','lost','refused','disposed','cap','cap-lost',
+      for(const mode of ['ok','lost','refused','disposed','cap','cap-lost','cap-header-throw',
           'neutral-ok','neutral-refused','neutral-unknown','neutral-mismatch',
           'cap-neutral-ok','cap-neutral-refused','cap-neutral-mismatch']){
         // Synthetic host metadata exercises WHST independently of policy lowering.
@@ -301,65 +301,96 @@ fn cdp_staged_transport() {
           }
         }
         const injected=mode.startsWith('cap');
-        const capabilities=injected?{
-          p_load:{kind:'wasm',bytes,plan,expectedDigest,opId:0},
-          p_save:{kind:'js',create(ctx){
-            return {async invoke(arg){
-              const res=await ctx.transport.fetch('/api/save',{method:'POST',
-                headers:{'content-type':'application/json'},body:JSON.stringify(arg)});
-              if(!res.ok)return {tag:'failed',code:'denied'};
-              return res.json();
-            }};
-          }}
-        }:{};
-        let calls=[],release=null;
-        const fetcher=async(url,options)=>{
-          const path=new URL(url,location.href).pathname;
-          if(!path.startsWith('/api/'))return fetch(url,options);
-          calls.push(path);
-          if(path==='/api/load'){
-            if(mode==='disposed')await new Promise(resolve=>{release=resolve;});
-            return Response.json(injected?{data:{label:'loaded'}}:{label:'loaded'});
-          }
-          if(mode.endsWith('lost'))throw Error('synthetic transport error');
-          if(mode.endsWith('refused'))return new Response(null,{status:403});
-          if(mode.endsWith('unknown'))return new Response(null,{status:502});
-          return Response.json({ok:true});
+        const timers=new Set(), timerMs=59483;
+        const schedule=window.setTimeout, clear=window.clearTimeout;
+        let armed=0, badHeaders=0;
+        for(const route of config.routes)route.deadline_ms=timerMs;
+        window.setTimeout=function(fn,ms,...args){
+          const id=schedule(fn,ms,...args);
+          if(ms===timerMs){timers.add(id);armed++;}
+          return id;
         };
-        const app=await mount(root,{config,assetBase:location.origin+'/',transport:{fetch:fetcher},capabilities});
-        if(mode==='disposed'){
-          for(let i=0;i<60 && !release;i++)await pause();
+        window.clearTimeout=function(id){timers.delete(id);return clear(id);};
+        try{
+          const capabilities=injected?{
+            p_load:{kind:'wasm',bytes,plan,expectedDigest,opId:0},
+            p_save:{kind:'js',create(ctx){
+              return {async invoke(arg){
+                const headers=mode==='cap-header-throw'?{
+                  entries(){badHeaders++;throw Error('synthetic header conversion');}
+                }:{'content-type':'application/json'};
+                const res=await ctx.transport.fetch('/api/save',{method:'POST',
+                  headers,body:JSON.stringify(arg)});
+                if(!res.ok)return {tag:'failed',code:'denied'};
+                return res.json();
+              }};
+            }}
+          }:{};
+          let calls=[],release=null;
+          const fetcher=async(url,options)=>{
+            const path=new URL(url,location.href).pathname;
+            if(!path.startsWith('/api/'))return fetch(url,options);
+            calls.push(path);
+            if(path==='/api/load'){
+              if(mode==='disposed')await new Promise(resolve=>{release=resolve;});
+              return Response.json(injected?{data:{label:'loaded'}}:{label:'loaded'});
+            }
+            if(mode.endsWith('lost'))throw Error('synthetic transport error');
+            if(mode.endsWith('refused'))return new Response(null,{status:403});
+            if(mode.endsWith('unknown'))return new Response(null,{status:502});
+            return Response.json({ok:true});
+          };
+          const app=await mount(root,{config,assetBase:location.origin+'/',transport:{fetch:fetcher},capabilities});
+          if(mode==='disposed'){
+            for(let i=0;i<60 && !release;i++)await pause();
+            app.unmount();
+            if(timers.size)throw Error('retained transport deadline on unmount');
+            release();
+            await pause();
+          }else{
+            for(let i=0;i<60 && root.querySelector('.alpha-label')?.textContent!=='loaded';i++)await pause();
+            if(root.querySelector('.alpha-label')?.textContent!=='loaded')throw Error(JSON.stringify(app.getStats()));
+            root.querySelector('.save').click();
+            for(let i=0;i<60 && app.getStats().activeEffectMappings;i++)await pause();
+          }
+          const s=app.getStats();
+          summaries.push({mode,calls,armed,badHeaders,timers:timers.size,inFlight:s.inFlight,
+            clicks:root.querySelector('.alpha-clicks')?.textContent,
+            active:s.activeEffectMappings,terminal:s.terminalEffectMappings,faults:s.isolatedActorFaults,
+            error:s.error,last:s.lastErrors,dispatches:s.dispatches});
           app.unmount();
-          release();
-          await pause();
-        }else{
-          for(let i=0;i<60 && root.querySelector('.alpha-label')?.textContent!=='loaded';i++)await pause();
-          if(root.querySelector('.alpha-label')?.textContent!=='loaded')throw Error(JSON.stringify(app.getStats()));
-          root.querySelector('.save').click();
-          for(let i=0;i<60 && app.getStats().activeEffectMappings;i++)await pause();
-        }
-        const s=app.getStats();
-        summaries.push({mode,calls,clicks:root.querySelector('.alpha-clicks')?.textContent,
-          active:s.activeEffectMappings,terminal:s.terminalEffectMappings,faults:s.isolatedActorFaults,
-          error:s.error,last:s.lastErrors,dispatches:s.dispatches});
-        app.unmount();
+        }finally{window.setTimeout=schedule;window.clearTimeout=clear;}
       }
       return summaries;
     })()"#).unwrap();
     println!("synthetic transport {outcome}");
-    assert_eq!(outcome.as_array().unwrap().len(), 13);
+    assert_eq!(outcome.as_array().unwrap().len(), 14);
     for v in outcome.as_array().unwrap() {
         let mode = v["mode"].as_str().unwrap();
         assert_eq!(v["active"], 0);
         assert_eq!(v["terminal"], 0);
         assert_eq!(v["faults"], 0);
+        assert_eq!(v["armed"], if mode == "disposed" { 1 } else { 2 }, "{v}");
+        assert_eq!(v["timers"], 0, "{v}");
+        assert_eq!(
+            v["badHeaders"],
+            usize::from(mode == "cap-header-throw"),
+            "{v}"
+        );
+        if mode != "disposed" {
+            assert_eq!(v["inFlight"], 0, "{v}");
+        }
         assert_eq!(
             v["dispatches"],
-            if mode == "disposed" { 1 } else { 2 },
+            if matches!(mode, "disposed" | "cap-header-throw") {
+                1
+            } else {
+                2
+            },
             "{v}"
         );
         assert!(v["error"].is_null(), "{v}");
-        if mode == "disposed" {
+        if matches!(mode, "disposed" | "cap-header-throw") {
             assert_eq!(v["calls"], json!(["/api/load"]));
         } else {
             assert_eq!(v["calls"], json!(["/api/load", "/api/save"]));
