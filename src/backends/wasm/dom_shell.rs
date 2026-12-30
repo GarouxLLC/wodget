@@ -680,6 +680,33 @@ pub(super) fn staged_shell(features: DomShellFeatures, minify: bool) -> StagedSh
     StagedShell::new(emit_isolated_variant(features, true))
 }
 
+/// Optional functions used by shared browser code must resolve inside
+/// the module even when a feature is absent. Otherwise a same-named page
+/// global can change the branch taken by a typeof check.
+fn bind_absent_host_features(out: &mut String, features: DomShellFeatures) {
+    out.push_str("const clearRelayState=undefined;\n");
+    if !features.has_hydration {
+        out.push_str("const inspectHydration=undefined,registerEarlyBrokerSwapAdmitter=undefined,settleFallbackRecoveryIfIdle=undefined;\n");
+        out.push_str("function bindObserved(){throw Error('HYDRATION_UNAVAILABLE');}\n");
+    }
+    if !features.has_history {
+        out.push_str("const historyWatchers=undefined,notifyHistoryWatchers=undefined,syncRouteHref=undefined;\n");
+    }
+    if !features.has_clipboard_print {
+        out.push_str("const syncExternalLink=undefined;\n");
+    }
+    if !features.has_wasm_caps {
+        out.push_str("const preloadWasmCapabilities=undefined,runWasmCapability=undefined;\n");
+    }
+    if !features.has_js_caps {
+        out.push_str("const runJsCapability=undefined;\n");
+    }
+    if !features.has_wasm_caps && !features.has_js_caps {
+        out.push_str("const routeTable=undefined;\n");
+        out.push_str("function startTransport(){throw Error('TRANSPORT_UNAVAILABLE');}\n");
+    }
+}
+
 fn emit_isolated_variant(features: DomShellFeatures, staged: bool) -> String {
     debug_assert!(features.has_per_actor_isolation);
     let mut out = String::with_capacity(32 * 1024);
@@ -695,6 +722,7 @@ fn emit_isolated_variant(features: DomShellFeatures, staged: bool) -> String {
     if staged {
         out.push_str(&host::codec());
         out.push_str("const requiredHostAbi=ABI;\n");
+        bind_absent_host_features(&mut out, features);
     } else {
         out.push_str("const requiredHostAbi=undefined;\n");
     }

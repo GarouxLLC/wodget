@@ -105,8 +105,7 @@ fn cdp_staged_live_events() {
         ("text/html".into(), b"<!doctype html><main></main>".to_vec()),
     );
     let server = StaticServer::start(routes);
-    let mut browser = BrowserSession::launch();
-    browser.navigate(&format!("{}/events.html", server.base_url));
+    let mut browser = server.open_fixture("events.html");
     assert_event_wire(&mut browser);
     let result=browser.cdp.eval_promise(r#"(async()=>{
       const {mount}=await import('/dom-shell.mjs');
@@ -193,8 +192,7 @@ fn cdp_staged_store_transactions() {
         ("text/html".into(), b"<!doctype html><main></main>".to_vec()),
     );
     let server = StaticServer::start(routes);
-    let mut browser = BrowserSession::launch();
-    browser.navigate(&format!("{}/store.html", server.base_url));
+    let mut browser = server.open_fixture("store.html");
     let result=browser.cdp.eval_promise(r#"(async()=>{
       const {mount}=await import('/dom-shell.mjs');
       const root=document.querySelector('main'),trace=[], observed=[];
@@ -275,8 +273,7 @@ fn cdp_staged_transport() {
         ("text/plain".into(), digest.into_bytes()),
     );
     let server = StaticServer::start(routes);
-    let mut browser = BrowserSession::launch();
-    browser.navigate(&format!("{}/transport.html", server.base_url));
+    let mut browser = server.open_fixture("transport.html");
     let outcome=browser.cdp.eval_promise(r#"(async()=>{
       const {mount}=await import('/dom-shell.mjs'), root=document.querySelector('main');
       const pause=()=>new Promise(r=>setTimeout(r,10));
@@ -420,8 +417,7 @@ fn cdp_staged_transport_stream() {
         ("text/html".into(), b"<!doctype html><main></main>".to_vec()),
     );
     let server = StaticServer::start(routes);
-    let mut browser = BrowserSession::launch();
-    browser.navigate(&format!("{}/stream.html", server.base_url));
+    let mut browser = server.open_fixture("stream.html");
     let outcome=browser.cdp.eval_promise(r#"(async()=>{
       const {mount}=await import('/dom-shell.mjs'),root=document.querySelector('main');
       const pause=()=>new Promise(r=>setTimeout(r,10));
@@ -507,8 +503,7 @@ fn cdp_staged_hydration() {
         ("text/html".into(), b"<!doctype html><main></main>".to_vec()),
     );
     let server = StaticServer::start(routes);
-    let mut browser = BrowserSession::launch();
-    browser.navigate(&format!("{}/ssr.html", server.base_url));
+    let mut browser = server.open_fixture("ssr.html");
     let outcome=browser.cdp.eval_promise(r#"(async()=>{
       const {mount}=await import('/dom-shell.mjs');
       const html=await (await fetch('/fixture')).text();
@@ -619,8 +614,7 @@ fn cdp_staged_reentrant_write() {
         ("text/html".into(), b"<!doctype html><main></main>".to_vec()),
     );
     let server = StaticServer::start(routes);
-    let mut browser = BrowserSession::launch();
-    browser.navigate(&format!("{}/nested.html", server.base_url));
+    let mut browser = server.open_fixture("nested.html");
     browser
         .cdp
         .call(
@@ -1301,10 +1295,14 @@ fn cdp_staged_bundle() {
             ("text/html".into(), b"<!doctype html><main></main>".to_vec()),
         );
         let server = StaticServer::start(routes);
-        let mut browser = BrowserSession::launch();
-        browser.navigate(&format!("{}/mount.html", server.base_url));
+        let mut browser = server.open_fixture("mount.html");
         let result=browser.cdp.eval_promise(r#"(async()=>{
           const root=document.querySelector('main'), commits=[];
+          const ambient=[];
+          for(const key of ['clearRelayState','inspectHydration','routeTable','syncExternalLink',
+            'startTransport','historyWatchers','notifyHistoryWatchers','registerEarlyBrokerSwapAdmitter']){
+            Object.defineProperty(window,key,{get(){ambient.push(key);return undefined;},configurable:true});
+          }
           const {mount}=await import('/dom-shell.mjs');
           const legacy=await import('/immediate.mjs');
           const config=await (await fetch('/manifest.json')).json();
@@ -1337,23 +1335,30 @@ fn cdp_staged_bundle() {
           const stats=app.getStats(), values=[a.textContent,b.textContent];
           app.unmount();
           a.click();
-          for(const displaced of [false,true]){
+          for(const move of ['none','text','root']){
+            const displaced=move!=='none';
             const trial=await mount(root,{config:'/manifest.json'});
             const [alpha,beta]=root.querySelectorAll('button');
             const text=alpha.firstChild;
-            if(displaced)beta.parentNode.appendChild(text);
-            else Object.defineProperty(text,'nodeValue',{set(){throw Error('synthetic failed write');}});
+            const alphaRoot=alpha.closest('[data-actor-root]'),target=beta.parentNode;
+            if(move==='text')target.appendChild(text);
+            else Object.defineProperty(text,'nodeValue',{set(){
+              if(move==='root')target.appendChild(alphaRoot);
+              throw Error('synthetic failed write');
+            }});
             alpha.click();
             beta.click();
             const after=trial.getStats();
             const faults=displaced?2:1;
             if(after.isolatedActorFaults!==faults || after.frameApplyCount!==(displaced?2:3) ||
                beta.textContent!==(displaced?'10':'11') || after.terminalEffectMappings ||
-               (displaced && text.parentNode!==beta.parentNode))
-              throw Error('quarantine '+displaced+' '+JSON.stringify(after));
+               (move==='text' && text.parentNode!==target) ||
+               (move==='root' && alphaRoot.parentNode!==target))
+              throw Error('quarantine '+move+' '+JSON.stringify(after));
             trial.unmount();
             if(root.childNodes.length)throw Error('quarantine retained host children');
           }
+          if(ambient.length)throw Error('ambient feature lookup '+ambient.join(','));
           return {values,commits:commits.length,frames:stats.frameApplyCount,validated:stats.wfrmValidatedFrames,
             rejected:stats.wfrmRejectedFrames,remaining:root.querySelectorAll('button').length};
         })()"#).unwrap();
@@ -1471,8 +1476,7 @@ fn cdp_staged_click_and_failed_insert() {
             ("application/wasm".to_owned(), module),
         ),
     ]));
-    let mut browser = BrowserSession::launch();
-    browser.navigate(&format!("{}/host.html", server.base_url));
+    let mut browser = server.open_fixture("host.html");
     for _ in 0..200 {
         if let Ok(v) = browser
             .cdp
@@ -1504,6 +1508,22 @@ fn cdp_staged_click_and_failed_insert() {
 
 const EXPERIMENT: &str = r#"
 window.runHost=async function(){
+  for(const value of ['', 'A\0B', '12345678', '123456789', 'abcé', '\uFEFFa', '🙂']){
+    const bytes=new TextEncoder().encode(value);
+    const r=new Read(5+bytes.length);
+    r.view.setUint32(0,bytes.length,true);
+    r.bytes.set(bytes,4);
+    r.bytes[4+bytes.length]=42;
+    guard(r.s()===value && r.y()===42);
+    r.end();
+  }
+  for(const bytes of [[2,0,0,0,65],[2,0,0,0,65,255],[1,0,0,0,195]]){
+    const r=new Read(bytes.length);
+    r.bytes.set(bytes);
+    let invalid=false;
+    try{r.s();}catch{invalid=true;}
+    guard(invalid);
+  }
   const module=await WebAssembly.compileStreaming(fetch('/broker.wasm'));
   const [slots,mount,click,update,remove]=frames;
   const long=new Uint8Array(await (await fetch('/long.frame')).arrayBuffer());
@@ -1636,8 +1656,7 @@ fn cdp_staged_compiled_counter() {
         ("text/html; charset=utf-8".into(), body.into_bytes()),
     );
     let server = StaticServer::start(routes);
-    let mut browser = BrowserSession::launch();
-    browser.navigate(&format!("{}/counter.html", server.base_url));
+    let mut browser = server.open_fixture("counter.html");
     for _ in 0..200 {
         if let Ok(v) = browser
             .cdp

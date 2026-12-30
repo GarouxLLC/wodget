@@ -357,7 +357,11 @@ admission, including denying `print_page`):
   loader shape. A separate staged shell without the loader rejects
   declared lazy features or adapter refs before instantiation. An
   isolated staged shell without capability drivers rejects transport
-  bindings. It still registers the empty grant lists, enters actors,
+  bindings. The staged emitter binds disabled helpers locally. Same-named
+  page properties cannot select omitted features via a lookup from the
+  shell. The module audit checks free identifiers against an explicit
+  set of language and browser globals. This check assumes the existing
+  host and browser premises. The local shell still registers the empty grant lists, enters actors,
   and passes ambient probes through the broker. Every attachment
   validates the selected runtime files. Browser and native event writers expand the
   same ordered field declarations in `wodget-dom-vocab`. The independent
@@ -365,8 +369,9 @@ admission, including denying `print_page`):
   field conventions. A frame can hold up to 256 nested noncancelable
   focus observations, including observations added while draining.
   Drain rechecks generation and listener identity. Actor-only cleanup
-  requires active roots, no foreign descendants and containment of
-  connected handles. A displaced handle or uncertain cleanup stops the
+  requires active roots, no enclosing actor or foreign descendants and
+  containment of connected handles. A displaced handle, a lost retirement
+  response or an inconsistent cleanup scope stops the
   entire session. Cleanup leaves a mixed or inactive subtree in place.
   A nested click during
   a required write interrupts publication. Static synchronous listener

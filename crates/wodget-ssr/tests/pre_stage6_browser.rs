@@ -328,14 +328,28 @@ impl BrowserSession {
     #[cfg(feature = "candidate-host")]
     fn measurement_page(server: &StaticServer, page: &str) -> Self {
         let url = format!("{}/{page}", server.base_url);
-        let mut browser = Self::launch_at(&url);
-        for _ in 0..200 {
-            if let Ok(loaded) = browser.cdp.eval_promise(
-                "Promise.resolve(document.readyState === 'complete' && document.querySelector('main') && location.href)"
-            ) && loaded == url {
-                return browser;
+        // Only retry a blank setup page. No module import, application
+        // mount, navigation under test or timing sample has begun yet.
+        for attempt in 1..=2 {
+            let mut browser = Self::launch_at(&url);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let state = browser.cdp.eval_promise(
+                    "Promise.resolve([location.href,document.readyState,!!document.querySelector('main')])"
+                );
+                if let Ok(payload) = &state
+                    && payload[0] == url
+                    && payload[1] == "complete"
+                    && payload[2] == true
+                {
+                    return browser;
+                }
+                if Instant::now() >= deadline {
+                    eprintln!("measurement wrapper {url} attempt {attempt} timed out: {state:?}");
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
             }
-            thread::sleep(Duration::from_millis(20));
         }
         panic!("measurement wrapper failed to load {url}");
     }
@@ -376,10 +390,12 @@ impl BrowserSession {
     }
 
     fn navigate(&mut self, url: &str) {
-        let navigation = self
-            .cdp
-            .call("Page.navigate", json!({ "url": url }))
+        self.try_navigate(url)
             .unwrap_or_else(|err| panic!("navigate to {url}: {err}"));
+    }
+
+    fn try_navigate(&mut self, url: &str) -> Result<(), Box<dyn std::error::Error>> {
+        let navigation = self.cdp.call("Page.navigate", json!({ "url": url }))?;
         assert!(navigation["errorText"].is_null(), "{url}: {navigation}");
         // Chromium can report a complete about:blank before committing the response.
         for _ in 0..200 {
@@ -388,7 +404,7 @@ impl BrowserSession {
                 .eval_promise("Promise.resolve(document.readyState === 'complete' && location.href !== 'about:blank')")
                 && v == true
             {
-                return;
+                return Ok(());
             }
             thread::sleep(Duration::from_millis(20));
         }
@@ -418,11 +434,39 @@ impl Drop for BrowserSession {
 
 struct StaticServer {
     base_url: String,
+    received: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     handle: Option<thread::JoinHandle<()>>,
 }
 
 impl StaticServer {
+    // Confine recovery to the first navigation of a fresh local fixture.
+    // Never retry after receiving a request or starting a measured sample.
+    fn open_fixture(&self, page: &str) -> BrowserSession {
+        let url = format!("{}/{page}", self.base_url);
+        let mut browser = BrowserSession::launch();
+        if let Err(err) = browser.try_navigate(&url) {
+            let timeout = err.downcast_ref::<std::io::Error>().is_some_and(|e| {
+                matches!(
+                    e.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                )
+            });
+            if !timeout {
+                panic!("navigate to {url}: {err}");
+            }
+            drop(browser);
+            assert!(
+                !self.received.load(Ordering::Acquire),
+                "navigate after request to {url}: {err}"
+            );
+            eprintln!("retrying unserved fixture {url} after CDP timeout: {err}");
+            browser = BrowserSession::launch();
+            browser.navigate(&url);
+        }
+        browser
+    }
+
     fn start(routes: BTreeMap<String, (String, Vec<u8>)>) -> Self {
         Self::start_with_delays(routes, BTreeMap::new())
     }
@@ -438,12 +482,15 @@ impl StaticServer {
         let stop_clone = stop.clone();
         let routes = Arc::new(routes);
         let delays = Arc::new(delays);
+        let received = Arc::new(AtomicBool::new(false));
+        let served = received.clone();
         let handle = thread::spawn(move || {
             while !stop_clone.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
                         let routes_c = routes.clone();
                         let delays_c = delays.clone();
+                        let marker = served.clone();
                         thread::spawn(move || {
                             let _ = stream.set_nonblocking(false);
                             let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
@@ -452,6 +499,7 @@ impl StaticServer {
                             if n == 0 {
                                 return;
                             }
+                            marker.store(true, Ordering::Release);
                             let req = String::from_utf8_lossy(&buf[..n]);
                             let path = req
                                 .lines()
@@ -506,6 +554,7 @@ impl StaticServer {
         Self {
             base_url: format!("http://127.0.0.1:{}", addr.port()),
             stop,
+            received,
             handle: Some(handle),
         }
     }
@@ -1365,8 +1414,7 @@ window.__runPreStage6Controls = async function(cleanSsrHtml) {
     );
 
     let server = StaticServer::start(routes);
-    let mut browser = BrowserSession::launch();
-    browser.navigate(&format!("{}/harness.html", server.base_url));
+    let mut browser = server.open_fixture("harness.html");
     for _ in 0..200 {
         if let Ok(v) = browser
             .cdp
@@ -1705,8 +1753,7 @@ window.__runWfrmBench = async function() {
         ),
     );
     let server = StaticServer::start(routes);
-    let mut browser = BrowserSession::launch();
-    browser.navigate(&format!("{}/bench.html", server.base_url));
+    let mut browser = server.open_fixture("bench.html");
     for _ in 0..200 {
         if let Ok(v) = browser
             .cdp
@@ -2327,8 +2374,7 @@ window.__runStagedListenersTest = async function(ssrHtml) {
         ),
     );
     let server = StaticServer::start(routes);
-    let mut browser = BrowserSession::launch();
-    browser.navigate(&format!("{}/harness.html", server.base_url));
+    let mut browser = server.open_fixture("harness.html");
     let arg = serde_json::to_string(&ssr_html).unwrap();
     let res = browser
         .cdp
@@ -2713,8 +2759,7 @@ window.__runFindings568 = async function(sharedSsrHtml, bigSsrHtml) {
         ),
     );
     let server = StaticServer::start(routes);
-    let mut browser = BrowserSession::launch();
-    browser.navigate(&format!("{}/harness.html", server.base_url));
+    let mut browser = server.open_fixture("harness.html");
     let a1 = serde_json::to_string(&shared_ssr_html).unwrap();
     let a2 = serde_json::to_string(&big_ssr_html).unwrap();
     let res = browser
@@ -3158,8 +3203,7 @@ window.__runFinding1 = async function(sharedSsrHtml, multiSsrHtml) {
         ),
     );
     let server = StaticServer::start(routes);
-    let mut browser = BrowserSession::launch();
-    browser.navigate(&format!("{}/harness.html", server.base_url));
+    let mut browser = server.open_fixture("harness.html");
     let a1 = serde_json::to_string(&shared_ssr_html).unwrap();
     let a2 = serde_json::to_string(&multi_ssr_html).unwrap();
     let res = browser
@@ -3469,8 +3513,7 @@ window.__runFinding2 = async function(ssrHtml, longB) {
     );
 
     let server = StaticServer::start(routes);
-    let mut browser = BrowserSession::launch();
-    browser.navigate(&format!("{}/harness.html", server.base_url));
+    let mut browser = server.open_fixture("harness.html");
     let a1 = serde_json::to_string(&ssr_html).unwrap();
     let a2 = serde_json::to_string(&long_b).unwrap();
     let res = browser
@@ -3843,8 +3886,7 @@ window.__runFinding3 = async function(perActorSsrHtml, sharedSsrHtml) {
     );
 
     let server = StaticServer::start(routes);
-    let mut browser = BrowserSession::launch();
-    browser.navigate(&format!("{}/harness.html", server.base_url));
+    let mut browser = server.open_fixture("harness.html");
     let a1 = serde_json::to_string(&per_actor_ssr_html).unwrap();
     let a2 = serde_json::to_string(&shared_ssr_html).unwrap();
     let res = browser
@@ -4236,8 +4278,7 @@ window.__runFinding1 = async function(prefix, ssrHtml) {{
     );
 
     let server = StaticServer::start_with_delays(routes, delays);
-    let mut browser = BrowserSession::launch();
-    browser.navigate(&format!("{}/harness.html", server.base_url));
+    let mut browser = server.open_fixture("harness.html");
 
     for prefix in ["pa", "sh"] {
         let html_json = serde_json::to_string(&ssr_by_mode[prefix]).unwrap();
@@ -4413,8 +4454,7 @@ window.__runFinding5 = async function(ssrHtml) {
     );
 
     let server = StaticServer::start(routes);
-    let mut browser = BrowserSession::launch();
-    browser.navigate(&format!("{}/harness.html", server.base_url));
+    let mut browser = server.open_fixture("harness.html");
     let html_json = serde_json::to_string(&ssr_html).unwrap();
     let res = browser
         .cdp
@@ -4854,8 +4894,7 @@ window.__runP6b = async function() {{
     );
 
     let server = StaticServer::start(routes);
-    let mut browser = BrowserSession::launch();
-    browser.navigate(&format!("{}/harness.html", server.base_url));
+    let mut browser = server.open_fixture("harness.html");
     let res = browser
         .cdp
         .eval_promise("window.__runP6b()")

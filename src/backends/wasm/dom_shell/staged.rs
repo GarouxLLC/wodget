@@ -74,7 +74,19 @@ pub(super) const SESSION: &str = r#"
   function clearFrameState(slot){
     const owner=slot.binding;
     slot.binding=null;
-    if(owner && hostStep) hostStep.retire(owner);
+    if(!owner || !hostStep)return;
+    try{
+      const [tag,r]=hostStep.retire(owner);
+      if(tag===CLEANUP){
+        guard(r.y()===1);
+        for(const byte of owner)guard(r.y()===byte);
+      }else guard(tag===STALE);
+      r.end();
+    }catch(err){
+      // The slot is already fenced. Stop its siblings before continuing
+      // local view, timer and reader cleanup in isolateActorFault.
+      hostFrameFault(null,err);
+    }
   }
 
   function disposeFrameSession(){
@@ -84,11 +96,18 @@ pub(super) const SESSION: &str = r#"
     if(step)step.dispose();
   }
 
+  function canClearFaultRoot(root,actor){
+    if(!isActiveActorRoot(root) || subtreeHasForeignActor(root,actor))return false;
+    // A setter can move the entire root inside another actor. Walking
+    // upward from one of its children would stop at the inner root.
+    return root===rootEl || nodeActorIdx(root.parentNode)<0;
+  }
+
   function ownsFaultRoots(slot){
     // Only walk the live handles on a fault. A moved node may no longer
     // be under any of the original roots, so checking roots alone misses it.
     for(const root of actorRoots.get(slot.idx)||[]){
-      if(!isActiveActorRoot(root) || subtreeHasForeignActor(root,slot.idx))return false;
+      if(!canClearFaultRoot(root,slot.idx))return false;
     }
     for(const node of slot.nodes.values()){
       if((node.isConnected || rootEl.contains(node)) && !canMutateActorNode(node,slot.idx))return false;
@@ -100,7 +119,7 @@ pub(super) const SESSION: &str = r#"
     isolateActorFault(slot.idx,'frame',String(err.message||err));
     try{
       for(const el of actorRoots.get(slot.idx)||[]){
-        if(!isActiveActorRoot(el) || subtreeHasForeignActor(el,slot.idx))continue;
+        if(!canClearFaultRoot(el,slot.idx))continue;
         if(el._slotId)el.replaceChildren();
         else el.remove();
       }

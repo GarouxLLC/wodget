@@ -68,7 +68,6 @@ class Read {
     if(!src || src.buffer!==buffer.buffer || src.byteOffset!==offset)
       this.source=buffer.subarray(offset,offset+this.bytes.length);
     this.bytes.set(this.source);
-    this.pos=0;
   }
   readTicket(){
     // Both Prepare and Adopt put the ticket immediately after the header.
@@ -157,10 +156,10 @@ class HostChannel {
     }
     r.snapshot(this.#buffer,offset);
     this.#metrics.calls++;this.#metrics.copied+=size+len;
-    guard(r.u()===0x54534857 && r.short()===ABI);
-    const result=r.short();
-    guard(r.u()===size-12);
-    return [result,r];
+    const v=r.view;
+    guard(v.getUint32(0,true)===0x54534857 && v.getUint16(4,true)===ABI && v.getUint32(8,true)===size-12);
+    r.pos=12;
+    return [v.getUint16(6,true),r];
   }
   bind(slots,profile=1,names=null,transport=null){
     return this.#call(BIND,13+slots.length+(names?4+names.length:0)+(transport?4+transport.length:0),(v,a,p)=>{

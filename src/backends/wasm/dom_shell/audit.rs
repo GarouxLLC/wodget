@@ -4,6 +4,94 @@
 use super::*;
 use std::collections::BTreeMap;
 
+/// Inspect the actual assembled module, including optional functions.
+/// Individual section parsing cannot catch duplicate lexical bindings.
+fn module_globals(source: &str) -> std::collections::BTreeSet<String> {
+    let allocator = oxc_allocator::Allocator::default();
+    let parsed = oxc_parser::Parser::new(&allocator, source, oxc_span::SourceType::mjs()).parse();
+    assert!(
+        parsed.errors.is_empty() && !parsed.panicked,
+        "{:?}",
+        parsed.errors
+    );
+    let checked = oxc_semantic::SemanticBuilder::new()
+        .with_check_syntax_error(true)
+        .build(&parsed.program);
+    assert!(checked.errors.is_empty(), "{:?}", checked.errors);
+    let globals: std::collections::BTreeSet<String> = checked
+        .semantic
+        .scoping()
+        .root_unresolved_references()
+        .keys()
+        .map(|&s| s.to_owned())
+        .collect();
+    // Keep this list independent of the emitter. All application helpers
+    // and optional feature switches must resolve in the module.
+    let allowed = "AbortController Array ArrayBuffer BigInt Boolean CustomEvent DataView Date Error
+        Event Headers IntersectionObserver JSON Map Math NaN Number Object Promise RangeError Reflect
+        Set String Symbol TextDecoder TextEncoder TypeError URL URLSearchParams Uint32Array Uint8Array
+        WeakMap WeakSet WebAssembly clearInterval clearTimeout crypto decodeURIComponent document
+        encodeURIComponent globalThis history location navigator parseInt performance queueMicrotask
+        sessionStorage setInterval setTimeout undefined window";
+    let unexpected: Vec<_> = globals
+        .iter()
+        .filter(|s| !allowed.split_whitespace().any(|a| a == s.as_str()))
+        .collect();
+    assert!(
+        unexpected.is_empty(),
+        "unexpected module globals: {unexpected:?}"
+    );
+    globals
+}
+
+#[test]
+fn staged_module_globals() {
+    for mask in [0x1000, 0x1800, 0x1200, 0x1400, 0x3fff] {
+        let source = emit_isolated_variant(DomShellFeatures::from_bitmask(mask), true);
+        let globals = module_globals(&source);
+        let minified = minify_source(&source, true, true);
+        assert!(module_globals(&minified).is_subset(&globals), "{mask:04x}");
+    }
+}
+
+#[cfg(feature = "wasm-validate")]
+#[test]
+#[ignore = "all isolated masks, including two independent minifications per distinct loader and feature set"]
+fn staged_all_mask_cache_parity() {
+    // Seven independent kernel features, six independent adapter bits.
+    // Derive groups from the mask layout without calling the cache.
+    let mut visited = std::collections::BTreeSet::new();
+    let mut shapes = 0;
+    for kernel in 0..128 {
+        for lazy in [false, true] {
+            let key = 0x1000 | (kernel << 5) | u16::from(lazy);
+            let canonical = DomShellFeatures::from_bitmask(key);
+            let raw = emit_isolated_variant(canonical, true);
+            let globals = module_globals(&raw);
+            let fresh = minify_source(&raw, true, true);
+            assert!(fresh.len() < raw.len(), "{key:04x}");
+            assert!(module_globals(&fresh).is_subset(&globals), "{key:04x}");
+            let digest = crate::artifacts::digest(fresh.as_bytes());
+            for adapter in if lazy { 1..64 } else { 0..1 } {
+                let mask = (key & !1) | (adapter & 31) | ((adapter & 32) << 8);
+                assert!(visited.insert(mask));
+                let features = DomShellFeatures::from_bitmask(mask);
+                assert_eq!(features.bitmask(), mask);
+                assert_eq!(features.staged_cache_key(), key);
+                assert!(
+                    emit_isolated_variant(features, true) == raw,
+                    "raw {mask:04x}"
+                );
+                let cached = staged_shell(features, true);
+                assert!(cached.source == fresh, "minified {mask:04x}");
+                assert_eq!(cached.sha256, digest, "pin {mask:04x}");
+            }
+            shapes += 1;
+        }
+    }
+    assert_eq!((visited.len(), shapes), (8192, 256));
+}
+
 /// Count source lines before minification, including nested declarations.
 /// The outer mount and closures are reviewable even when the formatter
 /// emits the entire built module on one line.
@@ -82,13 +170,22 @@ pub(super) fn union() {
     // from different declarations. Avoid a set which deduplicates all braces.
     let mut common = ssr.lines();
     let mut extra = 0;
+    let disabled = |mask| {
+        let mut names = String::new();
+        bind_absent_host_features(&mut names, DomShellFeatures::from_bitmask(mask));
+        names
+    };
+    let csr_disabled = disabled(0x1000);
+    let ssr_disabled = disabled(0x1800);
     for line in csr.lines().filter(|s| !s.trim().is_empty()) {
         if matches!(
             line.trim(),
             "if (confirmReplay) throw new Error('SSR hydration unavailable');"
                 | "mountCsrFresh();"
                 | "function releaseHydrationResources(){}"
-        ) {
+        ) || (csr_disabled.lines().any(|s| s == line)
+            && !ssr_disabled.lines().any(|s| s == line))
+        {
             extra += 1;
         } else {
             assert!(common.any(|s| s == line), "unclassified CSR line {line}");
@@ -105,12 +202,15 @@ pub(super) fn attribution(raw: &str, min: &str) {
     let mut labels = vec!["lifecycle and shared state"; raw.lines().count() + 1];
     let writers = events::writers();
     let bridge = host::codec();
+    let mut disabled = String::new();
+    bind_absent_host_features(&mut disabled, DomShellFeatures::from_bitmask(0x1000));
     for (name, section) in [
         ("runtime helpers", core::TOP_LEVEL_CORE),
         ("runtime helpers", core::TOP_LEVEL_PER_ACTOR_HELPERS),
         ("runtime helpers", caps::TOP_LEVEL_SHA256),
         ("event writers", &writers),
         ("WHST bridge", &bridge),
+        ("loader", &disabled),
         ("loader", loader::CONFIG),
         ("loader", loader::STAGED_ISOLATION),
         ("loader", loader::ISOLATED),
