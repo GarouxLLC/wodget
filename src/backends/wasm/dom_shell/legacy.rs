@@ -281,7 +281,7 @@ pub(super) const MOUNT_OPEN_ACTORS_LEGACY: &str = r#"  const declaredIsolation =
     settled = null;
     if (firstReject !== null) throw firstReject;
   }
-  validateBrokerInstanceExports(brokerEx, declaredIsolation != null, config);
+  validateBrokerInstanceExports(brokerEx, config);
   const capFlags = validateActorInstanceExports(actorEx, {
     label: (primaryActorModRef && primaryActorModRef.actor_name) || 'actor',
     requiredCapabilities: explicitRequiredCaps,
@@ -993,6 +993,8 @@ pub(super) fn emit_legacy_for_unminified(features: DomShellFeatures) -> String {
         out.push_str(caps::MOUNT_NETWORK_UTILS);
         out.push_str(caps::IMMEDIATE_EVALUATOR);
         out.push_str(caps::MOUNT_DIRECT_BROKER_FETCH);
+        out.push_str(caps::IMMEDIATE_COMPLETE);
+        out.push_str(caps::MOUNT_RESPONSE);
     }
     if features.has_wasm_caps {
         out.push_str(caps::MOUNT_WASM_CAPS);

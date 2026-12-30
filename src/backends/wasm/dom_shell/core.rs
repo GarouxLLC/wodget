@@ -696,7 +696,7 @@ async function loadVerifiedWasmModule(src, fetcher, expectedSha256, artifactSha2
   return { mod, bytesLen: snapshot.length };
 }
 
-function validateBrokerInstanceExports(ex, requirePhase45Surface, cfg = null) {
+function validateBrokerInstanceExports(ex, cfg = null) {
   if (!ex || !(ex.memory instanceof WebAssembly.Memory)) {
     incompatibleRuntime('broker module missing WebAssembly.Memory export');
   }
@@ -707,6 +707,7 @@ function validateBrokerInstanceExports(ex, requirePhase45Surface, cfg = null) {
        ex.broker_host_abi_version() !== requiredHostAbi)) {
     throw Error('HOST_ABI_MISMATCH');
   }
+  // The Phase 4.5 exports are mandatory for every profile.
   const requiredBase = [
     'broker_abi_version', 'broker_dom_vocab_abi_version', 'broker_wfrm_abi_version', 'broker_transport_abi_version',
     'broker_input_ptr', 'broker_wfrm_input_ptr', 'broker_neutral_input_ptr', 'broker_replay_input_ptr',
@@ -731,55 +732,23 @@ function validateBrokerInstanceExports(ex, requirePhase45Surface, cfg = null) {
     err.code = 'RUNTIME_INCOMPATIBLE';
     throw err;
   }
-  const brokerVocabAbi = ex.broker_dom_vocab_abi_version() >>> 0;
-  if (brokerVocabAbi !== DOM_VOCAB_ABI_VERSION) {
-    const err = new Error(`DOM_VOCAB_ABI_MISMATCH: broker dom_vocab_abi_version ${brokerVocabAbi} !== ${DOM_VOCAB_ABI_VERSION}`);
-    err.code = 'RUNTIME_INCOMPATIBLE';
-    throw err;
-  }
-  if (cfg && cfg.dom_vocab_abi_version !== undefined && cfg.dom_vocab_abi_version !== null) {
-    if (!Number.isInteger(cfg.dom_vocab_abi_version) || (cfg.dom_vocab_abi_version >>> 0) !== DOM_VOCAB_ABI_VERSION) {
-      const err = new Error(`DOM_VOCAB_ABI_MISMATCH: manifest dom_vocab_abi_version ${String(cfg.dom_vocab_abi_version)} !== ${DOM_VOCAB_ABI_VERSION}`);
-      err.code = 'RUNTIME_INCOMPATIBLE';
-      throw err;
-    }
-  }
-  const brokerWfrmAbi = ex.broker_wfrm_abi_version() >>> 0;
-  if (brokerWfrmAbi !== WFRM_ABI_VERSION) {
-    const err = new Error(`WFRM_ABI_MISMATCH: broker wfrm_abi_version ${brokerWfrmAbi} !== ${WFRM_ABI_VERSION}`);
-    err.code = 'RUNTIME_INCOMPATIBLE';
-    throw err;
-  }
-  if (cfg && cfg.wfrm_abi_version !== undefined && cfg.wfrm_abi_version !== null) {
-    if (!Number.isInteger(cfg.wfrm_abi_version) || (cfg.wfrm_abi_version >>> 0) !== WFRM_ABI_VERSION) {
-      const err = new Error(`WFRM_ABI_MISMATCH: manifest wfrm_abi_version ${String(cfg.wfrm_abi_version)} !== ${WFRM_ABI_VERSION}`);
-      err.code = 'RUNTIME_INCOMPATIBLE';
-      throw err;
-    }
-  }
-  const brokerTransportAbi = ex.broker_transport_abi_version() >>> 0;
-  if (brokerTransportAbi !== TRANSPORT_ABI_VERSION) {
-    const err = new Error(`TRANSPORT_ABI_MISMATCH: broker transport_abi_version ${brokerTransportAbi} !== ${TRANSPORT_ABI_VERSION}`);
-    err.code = 'RUNTIME_INCOMPATIBLE';
-    throw err;
-  }
-  if (cfg && cfg.transport_abi_version !== undefined && cfg.transport_abi_version !== null) {
-    if (!Number.isInteger(cfg.transport_abi_version) || (cfg.transport_abi_version >>> 0) !== TRANSPORT_ABI_VERSION) {
-      const err = new Error(`TRANSPORT_ABI_MISMATCH: manifest transport_abi_version ${String(cfg.transport_abi_version)} !== ${TRANSPORT_ABI_VERSION}`);
-      err.code = 'RUNTIME_INCOMPATIBLE';
-      throw err;
-    }
-  }
-  if (requirePhase45Surface) {
-    for (const fn of [
-      'broker_neutral_input_ptr', 'broker_evaluate_neutral_response',
-      'broker_validate_credentials', 'broker_admit_capability_pin',
-    ]) {
-      if (typeof ex[fn] !== 'function') {
-        incompatibleRuntime(`broker module missing required Phase 4.5 export ${fn}`);
-      }
-    }
-  }
+  checkBrokerAbi('DOM_VOCAB_ABI_MISMATCH', 'dom_vocab_abi_version', DOM_VOCAB_ABI_VERSION,
+    ex.broker_dom_vocab_abi_version(), cfg && cfg.dom_vocab_abi_version);
+  checkBrokerAbi('WFRM_ABI_MISMATCH', 'wfrm_abi_version', WFRM_ABI_VERSION,
+    ex.broker_wfrm_abi_version(), cfg && cfg.wfrm_abi_version);
+  checkBrokerAbi('TRANSPORT_ABI_MISMATCH', 'transport_abi_version', TRANSPORT_ABI_VERSION,
+    ex.broker_transport_abi_version(), cfg && cfg.transport_abi_version);
+}
+
+function checkBrokerAbi(code, name, expected, actual, declared) {
+  const broker = actual >>> 0;
+  if (broker === expected && (declared === undefined || declared === null ||
+      (Number.isInteger(declared) && (declared >>> 0) === expected))) return;
+  const source = broker !== expected ? 'broker' : 'manifest';
+  const value = broker !== expected ? broker : declared;
+  const err = new Error(`${code}: ${source} ${name} ${String(value)} !== ${expected}`);
+  err.code = 'RUNTIME_INCOMPATIBLE';
+  throw err;
 }
 
 function parseRequiredCapabilities(raw, label) {
@@ -2501,6 +2470,55 @@ pub(super) const MOUNT_DOM_HELPERS: &str = r#"
     return buildNodes(layoutTree, 0);
   }
 
+  // Both broker admissions use the same slot order. Only the ownership
+  // registration includes names. The browser rejects nesting before either call.
+  function encodeSlotTable(count, slots, includeNames) {
+    const w = new BW(64 + slots.length * 32);
+    w.u32(count);
+    w.u32(slots.length);
+    for (const s of slots) {
+      w.u32(s.slotIdNum);
+      w.u32(s.actorIdx);
+      w.u8(0);
+      if (includeNames) w.str(s.slotName);
+    }
+    w.u32(0);
+    return w.out();
+  }
+
+  function registerBrokerDomSlots(declaredSurfaces, declaredActorCount) {
+    const effectiveActorCount = declaredIsolation === 'not_applicable'
+      ? 0
+      : Math.max(1, isPerActor ? actorSlots.length : (declaredActorCount || 1));
+    if (effectiveActorCount <= 0) return;
+    const brokerSlots = [];
+    const seenNames = new Set();
+    let nextSlotNum = 1;
+    for (const s of declaredSurfaces) {
+      brokerSlots.push({ slotIdNum: nextSlotNum++, actorIdx: s.actor_idx, slotName: s.slot_id });
+      seenNames.add(s.slot_id);
+    }
+    for (let a = 0; a < effectiveActorCount; a++) {
+      const defName = `a${a}`;
+      if (!seenNames.has(defName) && brokerSlots.length < MAX_TOTAL_SURFACES) {
+        brokerSlots.push({ slotIdNum: nextSlotNum++, actorIdx: a, slotName: defName });
+        seenNames.add(defName);
+      }
+    }
+    if (!brokerEx || typeof brokerEx.broker_validate_slot_table !== 'function' || typeof brokerEx.broker_init_dom_slots !== 'function') {
+      shellFailure('BROKER_MISSING', 'broker_validate_slot_table / broker_init_dom_slots export required');
+    }
+    const stRes = callWasm(brokerEx, 'broker', 'broker_validate_slot_table', encodeSlotTable(effectiveActorCount, brokerSlots, false));
+    if (stRes.rc !== 1) {
+      invalidSurface(`broker_validate_slot_table rejected slot table (rc=${stRes.rc})`);
+    }
+    const dsRes = registerFrameSlots(encodeSlotTable(effectiveActorCount, brokerSlots, true));
+    if (dsRes.rc !== 1) {
+      invalidSurface(`broker_init_dom_slots rejected slot table (rc=${dsRes.rc})`);
+    }
+    domSlotsInitialized = true;
+  }
+
   function initDeclaredSurfaces() {
     slotOwners.clear();
     hostSurfaceSlots.clear();
@@ -2539,65 +2557,8 @@ pub(super) const MOUNT_DOM_HELPERS: &str = r#"
       actorSurfaceCounts.set(s.actor_idx, nextActorCount);
       slotOwners.set(s.slot_id, s.actor_idx);
     }
-    const registerBrokerDomSlots = (nestedPairs) => {
-      const effectiveActorCount = declaredIsolation === 'not_applicable'
-        ? 0
-        : Math.max(1, isPerActor ? actorSlots.length : (declaredActorCount || 1));
-      if (effectiveActorCount <= 0) return;
-      const brokerSlots = [];
-      const seenNames = new Set();
-      let nextSlotNum = 1;
-      for (const s of declaredSurfaces) {
-        brokerSlots.push({ slotIdNum: nextSlotNum++, actorIdx: s.actor_idx, slotName: s.slot_id });
-        seenNames.add(s.slot_id);
-      }
-      for (let a = 0; a < effectiveActorCount; a++) {
-        const defName = `a${a}`;
-        if (!seenNames.has(defName) && brokerSlots.length < MAX_TOTAL_SURFACES) {
-          brokerSlots.push({ slotIdNum: nextSlotNum++, actorIdx: a, slotName: defName });
-          seenNames.add(defName);
-        }
-      }
-      if (!brokerEx || typeof brokerEx.broker_validate_slot_table !== 'function' || typeof brokerEx.broker_init_dom_slots !== 'function') {
-        shellFailure('BROKER_MISSING', 'broker_validate_slot_table / broker_init_dom_slots export required');
-      }
-      const stw = new BW(16 + brokerSlots.length * 16 + nestedPairs.length * 8);
-      stw.u32(effectiveActorCount);
-      stw.u32(brokerSlots.length);
-      for (const s of brokerSlots) {
-        stw.u32(s.slotIdNum);
-        stw.u32(s.actorIdx);
-        stw.u8(0);
-      }
-      stw.u32(nestedPairs.length);
-      for (const [na, nb] of nestedPairs) {
-        stw.u32(na); stw.u32(nb);
-      }
-      const stRes = callWasm(brokerEx, 'broker', 'broker_validate_slot_table', stw.out());
-      if (stRes.rc !== 1) {
-        invalidSurface(`broker_validate_slot_table rejected slot table (rc=${stRes.rc})`);
-      }
-      const idw = new BW(64 + brokerSlots.length * 32 + nestedPairs.length * 8);
-      idw.u32(effectiveActorCount);
-      idw.u32(brokerSlots.length);
-      for (const s of brokerSlots) {
-        idw.u32(s.slotIdNum);
-        idw.u32(s.actorIdx);
-        idw.u8(0);
-        idw.str(s.slotName);
-      }
-      idw.u32(nestedPairs.length);
-      for (const [na, nb] of nestedPairs) {
-        idw.u32(na); idw.u32(nb);
-      }
-      const dsRes = registerFrameSlots(idw.out());
-      if (dsRes.rc !== 1) {
-        invalidSurface(`broker_init_dom_slots rejected slot table (rc=${dsRes.rc})`);
-      }
-      domSlotsInitialized = true;
-    };
     if (hostEnv.surfaces === undefined || hostEnv.surfaces === null) {
-      registerBrokerDomSlots([]);
+      registerBrokerDomSlots(declaredSurfaces, declaredActorCount);
       return;
     }
     if (typeof hostEnv.surfaces !== 'object' || Array.isArray(hostEnv.surfaces)) {
@@ -2651,7 +2612,7 @@ pub(super) const MOUNT_DOM_HELPERS: &str = r#"
       hostSurfaceElements.add(item.el);
       mountedRoots.add(item.el);
     }
-    registerBrokerDomSlots([]);
+    registerBrokerDomSlots(declaredSurfaces, declaredActorCount);
   }
 
   function clearPureAncestors(node) {
@@ -2694,10 +2655,10 @@ pub(super) const MOUNT_DOM_HELPERS: &str = r#"
     if (rootEl.isConnected && !el.isConnected && el._pureActor !== undefined) {
       return expectedActor !== null ? el._pureActor === expectedActor : el._pureActor === -2;
     }
-    if (isWithinAnyMountedRoot(el)) {
+    // For connected nodes the ancestor walk checks the active root as well.
+    if (el.isConnected || isWithinAnyMountedRoot(el)) {
       return canMutateActorNode(el, expectedActor);
     }
-    if (el.isConnected) return false;
     const ownerActor = nodeActorIdx(el);
     if (expectedActor !== null) {
       return ownerActor === expectedActor && !subtreeHasForeignActor(el, expectedActor);

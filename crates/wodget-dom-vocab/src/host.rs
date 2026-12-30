@@ -41,8 +41,11 @@ pub const PLAN_REPLAY: u8 = 3;
 /// A relay-produced frame includes the issued cursor before the WFRM.
 pub const PREPARE_STORE: u8 = 4;
 pub const PREPARE_INVALIDATION: u8 = 5;
+/// A timer, host value, failure or EOF grants one bound actor call.
+/// Its reply carries the cursor returned by Observe before the WFRM.
+pub const PREPARE_EFFECT: u8 = 6;
 /// For an empty result, actor error, or trap, carry mode, binding, cursor, outcome.
-pub const RELAY_RESULT: u8 = 18;
+pub const DELIVERY_RESULT: u8 = 18;
 pub const MAX_REPLAY_STEPS: usize = 1024;
 pub const STRICT: u8 = 128;
 pub const HOST_BODY: u8 = 10;

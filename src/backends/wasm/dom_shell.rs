@@ -823,6 +823,10 @@ fn emit_isolated_variant(features: DomShellFeatures, staged: bool) -> String {
             out.push_str(caps::IMMEDIATE_EVALUATOR);
         }
         out.push_str(caps::MOUNT_DIRECT_BROKER_FETCH);
+        if !staged {
+            out.push_str(caps::IMMEDIATE_COMPLETE);
+        }
+        out.push_str(caps::MOUNT_RESPONSE);
     }
     if features.has_wasm_caps {
         out.push_str(caps::MOUNT_WASM_CAPS);
@@ -1012,6 +1016,7 @@ mod tests {
             staged::NETWORK,
             caps::MOUNT_NETWORK_UTILS,
             caps::MOUNT_DIRECT_BROKER_FETCH,
+            caps::MOUNT_RESPONSE,
             caps::MOUNT_WASM_CAPS,
             caps::MOUNT_JS_CAPS,
             core::MOUNT_HOST_OP_OPEN,

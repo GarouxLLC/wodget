@@ -5,6 +5,8 @@ use crate::host_transport::{Route, Transport};
 use crate::wire::ERR_LIMIT_EXCEEDED;
 use std::collections::BTreeMap;
 
+use crate::host_table::Rows;
+
 type Key = (u32, u32);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,7 +62,7 @@ pub(crate) struct Effects {
     operations: crate::host_table::Table<String, Kind>,
     attempts: crate::host_transport::Attempts,
     issued: u32,
-    live: BTreeMap<u32, Target>,
+    live: Rows<u32, Target>,
     handles: BTreeMap<Key, u32>,
     readers: crate::host_transport::Readers,
 }
@@ -70,7 +72,7 @@ pub(crate) struct Delta {
     issued: u32,
     pub(crate) commands: Vec<Command>,
     removed: Vec<u32>,
-    added: BTreeMap<u32, Target>,
+    added: Rows<u32, Target>,
 }
 
 impl Effects {
@@ -202,7 +204,7 @@ impl Effects {
         for handle in delta.removed {
             self.consume(handle);
         }
-        for (handle, row) in delta.added {
+        for (handle, row) in delta.added.into_rows() {
             self.handles.insert((row.owner.actor, row.local), handle);
             self.live.insert(handle, row);
         }

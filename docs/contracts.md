@@ -371,6 +371,13 @@ admission, including denying `print_page`):
   on a surviving row. Older ordinals and missing handles are stale. Gaps,
   exhausted counters and invalid transitions fail closed. The browser
   drops the corresponding counter at release and before invoking abort.
+  Accepted timer, value, error and stream completion observations issue
+  a single actor call. The reply uses mode 6, the recipient binding, the
+  expected turn and a fresh monotone u64 cursor. It cannot be replaced
+  by a normal event frame or a relay reply. An explicit empty result
+  consumes the call. As for relay deliveries, negative actor returns and
+  traps retire the recipient. A protocol fault stops the mount. This
+  applies to actor delivery errors separately from provider refusals.
   Profile 4 registers the operation, slot, kind, driver, streaming
   limits and neutral response rules. Each response references a slot.
   The table rejects duplicate slots, unrecognized kinds, more than

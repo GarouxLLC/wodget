@@ -289,9 +289,9 @@ pub(super) const NETWORK: &str = r#"
     return deliverHost(id,HOST_VALUE,String(variant??''),typeof text==='string'?text:JSON.stringify(text),true);
   }
 
-  function resolveEffectTarget(id){
+  function completeStream(id){
     const target=hostTarget(id,HOST_COMPLETE);
-    return target?{actorIdx:target.slot.idx,localId:target.local,ex:target.slot.ex}:null;
+    if(target)executeActorDelivery(target.slot,PREPARE_EFFECT,target.cursor,'actor_stream_complete',target.local);
   }
 "#;
 
@@ -333,25 +333,7 @@ pub(super) const EFFECTS: &str = r#"
   }
 
   function fireTimer(slot,id){
-    if(stats.disposed || !hostStep || slot.faulted || !slot.resources.delete(id))return;
-    timers.delete(id);
-    let local;
-    try{
-      const [tag,r]=hostStep.fire(id);
-      if(tag===STALE)return;
-      const owner=r.take(20);
-      guard(tag===WORK && slot.binding.every((value,i)=>owner[i]===value));
-      local=r.u();
-      r.end();
-    }catch(err){hostFrameFault(null,err);return;}
-    try{
-      const input=new BW(16);
-      input.u32(local);
-      input.str('null');
-      const res=callWasm(slot.ex,'actor','actor_deliver_response',input.out());
-      if(res.rc!==0)recordError('actor_deliver_response',String(res.rc));
-      if(res.rc===0 || res.out.length>=8)applyFrame(res.out,null,false,slot.idx);
-    }catch(err){hostFrameFault(slot,err);}
+    if(!slot.faulted && slot.resources.has(id))deliverHost(id,OBSERVE_TIMER,'null');
   }
 
   function hostTarget(id,event,serial=0){
@@ -359,14 +341,20 @@ pub(super) const EFFECTS: &str = r#"
     try{
       const [tag,r]=hostStep.hostResult(id,event,serial);
       if(tag===STALE)return null;
-      const owner=r.take(20),local=r.u(),persistent=r.b();
+      const owner=r.take(20),local=r.u();
+      const deliver=event===OBSERVE_TIMER || event===HOST_FAILURE || event===HOST_VALUE || event===HOST_COMPLETE;
+      const cursor=deliver?r.wide():0n;
+      const persistent=event!==OBSERVE_TIMER && r.b();
       const ambiguous=event===HOST_FAILURE && r.b();
       const attempt=event===HOST_SEND?r.u():0;
       r.end();
       const slot=actorSlots[new DataView(owner.buffer,owner.byteOffset).getUint32(8,true)];
       guard(tag===WORK && slot.binding.every((value,i)=>owner[i]===value) && slot.resources.has(id));
-      if(!persistent && (event===HOST_FAILURE || event===HOST_VALUE || event===HOST_COMPLETE))releaseResource(slot,id);
-      return {slot,local,persistent,ambiguous,attempt};
+      if(deliver){
+        guard(cursor!==0n);
+        if(!persistent)releaseResource(slot,id);
+      }
+      return {slot,local,persistent,ambiguous,attempt,cursor};
     }catch(err){hostFrameFault(null,err);return null;}
   }
 
@@ -387,10 +375,7 @@ pub(super) const EFFECTS: &str = r#"
       w.str(value);
       if(error||tagged)w.str(message);
       const fn=error?'actor_deliver_error':tagged?'actor_deliver_tagged_response':'actor_deliver_response';
-      const res=callWasm(slot.ex,'actor',fn,w.out());
-      if(res.rc!==0)recordError(fn,String(res.rc));
-      if(res.rc===0 || (!error && res.out.length>=8))applyFrame(res.out,null,false,slot.idx);
-      return res.rc===0;
+      return executeActorDelivery(slot,PREPARE_EFFECT,target.cursor,fn,w.out());
     }catch(err){hostFrameFault(slot,err);return false;}
   }
 
@@ -504,23 +489,44 @@ pub(super) const RELAYS: &str = r#"
   function deliverRelay(slot,kind,cursor,bytes){
     const mode=kind===1?PREPARE_STORE:PREPARE_INVALIDATION;
     const fn=kind===1?'actor_deliver_store_update_batch':'actor_deliver_invalidation';
+    executeActorDelivery(slot,mode,cursor,fn,bytes);
+  }
+
+  // Stream completion is the only scalar delivery. Capture the output
+  // before any other call on the instance can invalidate the view.
+  function streamResult(ex,local){
+    const rc=ex.actor_stream_complete(local);
+    const out=new Uint8Array(ex.memory.buffer,ex.actor_output_ptr()>>>0,ex.actor_output_len()>>>0).slice();
+    return {rc,out};
+  }
+
+  function executeActorDelivery(slot,mode,cursor,fn,input){
     let res,failure;
-    try{res=callWasm(slot.ex,'actor',fn,bytes);}
-    catch(err){failure=err;}
+    try{
+      res=fn==='actor_stream_complete'?streamResult(slot.ex,input):callWasm(slot.ex,'actor',fn,input);
+    }catch(err){failure=err;}
+    try{
+      return settleActorDelivery(slot,mode,cursor,fn,res,failure);
+    }catch(err){hostFrameFault(null,err);return false;}
+  }
+
+  function settleActorDelivery(slot,mode,cursor,fn,res,failure){
+    if(res && res.rc<0)recordError(fn,String(res.rc));
     if(!res || res.rc<0 || res.out.length===0){
       const outcome=!res?2:res.rc<0?1:0;
-      const [tag,r]=hostStep.relayResult(mode,slot.binding,cursor,outcome);
+      const [tag,r]=hostStep.deliveryResult(mode,slot.binding,cursor,outcome);
       if(outcome){
         guard(tag===RETIRE);
         r.take(20);r.u();r.u();
         hostFrameFault(slot,failure||Error(fn+' rc='+res.rc));
       }else guard(tag===WORK);
       r.end();
-      return;
+      return outcome===0;
     }
     const prepared=hostStep.prepare(slot.binding,slot.turn,res.out,mode,cursor);
     try{applyFrame(res.out,null,false,slot.idx,prepared);}
-    catch(err){if(!slot.faulted || !hostStep)throw err;}
+    catch(err){if(!slot.faulted || !hostStep)throw err;return false;}
+    return true;
   }
 
   function executeDeliveries(cursor,origin,event){

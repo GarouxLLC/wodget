@@ -115,6 +115,7 @@ pub(crate) struct Channel {
     // Only a matching frame or explicit empty/error outcome settles an
     // actor delivery. A cursor alone never acknowledges an actor call.
     issued: Option<DeliveryKey>,
+    delivery_serial: u64,
     drain: Option<Drain>,
     evaluators: crate::host_table::Table<u32, crate::unified::RuleTable>,
     session: Option<HostSession>,
@@ -128,6 +129,7 @@ impl Channel {
             session: None,
             drain: None,
             issued: None,
+            delivery_serial: 0,
             evaluators: crate::host_table::Table::new(),
             disposed: false,
             fixture: false,
@@ -370,10 +372,10 @@ impl Channel {
                 }
                 _ => Err(ERR_PROTOCOL),
             },
-            OBSERVE if r.0.first() == Some(&RELAY_RESULT) => {
+            OBSERVE if r.0.first() == Some(&DELIVERY_RESULT) => {
                 r.byte()?;
                 let mode = r.byte()?;
-                if !matches!(mode, PREPARE_STORE | PREPARE_INVALIDATION) {
+                if !matches!(mode, PREPARE_STORE | PREPARE_INVALIDATION | PREPARE_EFFECT) {
                     return Err(ERR_INVALID_TAG);
                 }
                 let key = DeliveryKey {
@@ -437,7 +439,9 @@ impl Channel {
                 table.evaluate(r.0, out)?;
                 Ok(WORK)
             }
-            OBSERVE if !self.fixture => Self::observe(session, r, out),
+            OBSERVE if !self.fixture => {
+                Self::observe(session, r, out, &mut self.issued, &mut self.delivery_serial)
+            }
             DISPOSE => {
                 let scope = match r.byte()? {
                     0 => None,
@@ -480,7 +484,7 @@ impl Channel {
         if r.byte()? != 0 {
             return Err(ERR_INVALID_TAG);
         }
-        let key = if matches!(mode, PREPARE_STORE | PREPARE_INVALIDATION) {
+        let key = if matches!(mode, PREPARE_STORE | PREPARE_INVALIDATION | PREPARE_EFFECT) {
             Some(DeliveryKey {
                 recipient: owner,
                 mode,
@@ -494,7 +498,7 @@ impl Channel {
             return Ok(STALE);
         }
         match mode {
-            0 | PREPARE_STORE | PREPARE_INVALIDATION => {
+            0 | PREPARE_STORE | PREPARE_INVALIDATION | PREPARE_EFFECT => {
                 // Reuse the broker output allocation for the projection.
                 // Neither the ticket nor any command is observable on failure.
                 let mut storage = std::mem::take(out);
@@ -574,7 +578,12 @@ impl Channel {
         session: &mut HostSession,
         mut r: Reader<'_>,
         out: &mut Vec<u8>,
+        issued: &mut Option<DeliveryKey>,
+        serial: &mut u64,
     ) -> Result<u16, i32> {
+        if issued.is_some() && r.0.first() != Some(&EFFECT_COUNTS) {
+            return Ok(STALE);
+        }
         match r.byte()? {
             event @ (OBSERVE_TIMER | HOST_VALUE | HOST_FAILURE | HOST_LIVE | HOST_SEND
             | HOST_REFUSED | HOST_COMPLETE) => {
@@ -582,10 +591,27 @@ impl Channel {
                 let seq = r.u64()?;
                 let attempt = if event == HOST_REFUSED { r.u32()? } else { 0 };
                 r.end()?;
+                // Reserve a cursor before consuming the observation. A stale
+                // callback may neither advance the serial nor issue a call.
+                let cursor = match event {
+                    OBSERVE_TIMER | HOST_VALUE | HOST_FAILURE | HOST_COMPLETE => {
+                        Some(serial.checked_add(1).ok_or(ERR_LIMIT_EXCEEDED)?)
+                    }
+                    _ => None,
+                };
                 match session.observe_effect(handle, seq, event, attempt)? {
                     Some(t) => {
                         binding(out, t.owner);
                         out.extend(t.local.to_le_bytes());
+                        if let Some(cursor) = cursor {
+                            *serial = cursor;
+                            *issued = Some(DeliveryKey {
+                                recipient: t.owner,
+                                mode: PREPARE_EFFECT,
+                                cursor,
+                            });
+                            out.extend(cursor.to_le_bytes());
+                        }
                         if event != OBSERVE_TIMER {
                             use crate::host_effects::Kind;
                             let repeated = match t.kind {

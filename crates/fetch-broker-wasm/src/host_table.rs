@@ -51,3 +51,114 @@ impl<K: Ord, V> Table<K, V> {
         self.values.clear();
     }
 }
+
+/// Dynamic rows share one ordered index per key type in the broker image.
+/// Values stay densely packed. Deletion repairs the moved row's index and
+/// never reuses a public handle. Only range() exposes sorted key order.
+pub(crate) struct Rows<K, V> {
+    index: BTreeMap<K, usize>,
+    rows: Vec<(K, V)>,
+}
+
+impl<K, V> Default for Rows<K, V> {
+    fn default() -> Self {
+        Self {
+            index: BTreeMap::new(),
+            rows: Vec::new(),
+        }
+    }
+}
+
+impl<K: Ord + Copy, V> Rows<K, V> {
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+    pub fn contains_key(&self, key: &K) -> bool {
+        self.index.contains_key(key)
+    }
+    pub fn get(&self, key: &K) -> Option<&V> {
+        Some(&self.rows[*self.index.get(key)?].1)
+    }
+    pub fn get_mut(&mut self, key: &K) -> Option<&mut V> {
+        Some(&mut self.rows[*self.index.get(key)?].1)
+    }
+    pub fn insert(&mut self, key: K, value: V) {
+        let i = *self.index.entry(key).or_insert(self.rows.len());
+        if i == self.rows.len() {
+            self.rows.push((key, value));
+        } else {
+            self.rows[i].1 = value;
+        }
+    }
+    pub fn or_default(&mut self, key: K) -> &mut V
+    where
+        V: Default,
+    {
+        let i = *self.index.entry(key).or_insert(self.rows.len());
+        if i == self.rows.len() {
+            self.rows.push((key, V::default()));
+        }
+        &mut self.rows[i].1
+    }
+    pub fn range(&self, bounds: std::ops::RangeInclusive<K>) -> impl Iterator<Item = (&K, &V)> {
+        self.index.range(bounds).map(|(k, i)| (k, &self.rows[*i].1))
+    }
+    pub fn remove(&mut self, key: &K) -> Option<V> {
+        let i = self.index.remove(key)?;
+        let (_, value) = self.rows.swap_remove(i);
+        if let Some((moved, _)) = self.rows.get(i) {
+            *self.index.get_mut(moved).expect("indexed row") = i;
+        }
+        Some(value)
+    }
+    pub fn retain(&mut self, mut keep: impl FnMut(&K, &V) -> bool) {
+        let mut i = 0;
+        while let Some((key, value)) = self.rows.get(i) {
+            if keep(key, value) {
+                i += 1;
+            } else {
+                let old = *key;
+                self.remove(&old);
+            }
+        }
+    }
+    pub fn clear(&mut self) {
+        self.rows.clear();
+        self.index.clear();
+    }
+    pub fn into_rows(self) -> Vec<(K, V)> {
+        self.rows
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn replacement_and_compaction_preserve_ordered_lookup() {
+        let mut t = Rows::default();
+        for i in (0..128u32).rev() {
+            t.insert(i, i * 2);
+        }
+        t.retain(|k, _| k % 3 == 0);
+        t.insert(6, 17);
+        assert_eq!(t.remove(&9), Some(18));
+        assert_eq!(t.remove(&9), None);
+        assert_eq!(t.len(), 42);
+        assert_eq!(
+            t.range(2..=12).map(|(&k, &v)| (k, v)).collect::<Vec<_>>(),
+            [(3, 6), (6, 17), (12, 24)]
+        );
+        for i in 0..128 {
+            assert_eq!(
+                t.remove(&i),
+                (i % 3 == 0 && i != 9).then_some(if i == 6 { 17 } else { 2 * i })
+            );
+        }
+        assert_eq!(t.len(), 0);
+    }
+}

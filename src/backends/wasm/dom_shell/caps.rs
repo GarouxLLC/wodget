@@ -2966,7 +2966,8 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"  function neutralMismatch
     return null;
   }
 
-  function completeStream(id) {
+"#;
+pub(super) const IMMEDIATE_COMPLETE: &str = r#"  function completeStream(id) {
     if (stats.disposed) return;
     const target = resolveEffectTarget(id);
     if (!target || !target.ex || target.faulted) {
@@ -2998,7 +2999,8 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"  function neutralMismatch
     if(typeof releaseShellEffect==='function')releaseShellEffect(id);
   }
 
-  const DEFAULT_MAX_RESPONSE_HEADERS = 1024;
+"#;
+pub(super) const MOUNT_RESPONSE: &str = r#"  const DEFAULT_MAX_RESPONSE_HEADERS = 1024;
 
   function concatByteChunks(chunks, totalBytes) {
     const out = new Uint8Array(totalBytes);

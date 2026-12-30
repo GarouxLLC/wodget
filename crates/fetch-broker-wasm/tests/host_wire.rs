@@ -389,11 +389,43 @@ fn live_timers_use_opaque_handles_and_claim_exactly_once() {
     assert!(broker.host_step_bytes(&trailing) < 0);
     assert_eq!(broker.host_step_bytes(&fire), 1);
     assert_eq!(&broker.output()[12..32], owner);
-    assert_eq!(&broker.output()[32..], &[42, 0, 0, 0]);
+    assert_eq!(
+        &broker.output()[32..],
+        &[42, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]
+    );
     assert_eq!(broker.host_step_bytes(&fire), 1);
     assert_eq!(broker.output(), envelope(106, &[]));
     assert_eq!(broker.host_step_bytes(&counts), 1);
     assert_eq!(broker.output(), envelope(104, &[0; 4]));
+
+    // No unkeyed event, relay reply or other ordinal can consume this grant.
+    let mut body = owner.clone();
+    body.extend(2u64.to_le_bytes());
+    body.extend([6, 0]);
+    body.extend(1u64.to_le_bytes());
+    let mut empty = b"MRFW".to_vec();
+    empty.extend([0; 36]);
+    body.extend(counted(&empty));
+    for (at, value) in [(0, 2), (8, 1), (12, 2), (20, 1), (28, 4), (30, 2)] {
+        let mut stale = body.clone();
+        stale[at] = value;
+        assert_eq!(broker.host_step_bytes(&envelope(2, &stale)), 1);
+        assert_eq!(broker.output(), envelope(106, &[]));
+    }
+    let mut unkeyed = body.clone();
+    unkeyed.drain(30..38);
+    unkeyed[28] = 0;
+    assert_eq!(broker.host_step_bytes(&envelope(2, &unkeyed)), 1);
+    assert_eq!(broker.output(), envelope(106, &[]));
+    let reply = envelope(2, &body);
+    assert_eq!(broker.host_step_bytes(&reply), 1);
+    assert_eq!(broker.output()[6], 102);
+    let mut finish = broker.output()[12..48].to_vec();
+    finish.extend([0; 5]);
+    assert_eq!(broker.host_step_bytes(&envelope(3, &finish)), 1);
+    assert_eq!(broker.output()[6], 104);
+    assert_eq!(broker.host_step_bytes(&reply), 1);
+    assert_eq!(broker.output(), envelope(106, &[]));
 }
 
 #[test]

@@ -333,7 +333,7 @@ impl HostSession {
         let mut commands = self.effects.commit(current.effects);
         let mut relays = current.relays;
         if let Some(h) = self.hydration.as_mut().filter(|h| !h.live) {
-            h.held.entry(actor).or_default().append(&mut commands);
+            h.held.or_default(actor).append(&mut commands);
             h.ready.insert(actor);
             relays.clear();
         }

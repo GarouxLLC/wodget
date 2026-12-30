@@ -519,7 +519,7 @@ pub(super) const ISOLATED: &str = r#"
       && ((Array.isArray(config.relays.declared_writes) && config.relays.declared_writes.length > 0)
         || (Array.isArray(config.relays.declared_invalidations) && config.relays.declared_invalidations.length > 0))
     );
-    validateBrokerInstanceExports(brokerEx, declaredIsolation != null, config);
+    validateBrokerInstanceExports(brokerEx, config);
     if (explicitPerActor || hasLegacyRelays) {
       validateIsolatedBrokerExports(brokerEx);
     }

@@ -36,7 +36,7 @@ pub(super) fn codec() -> String {
         "const HOST_VALUE={HOST_VALUE},HOST_FAILURE={HOST_FAILURE},HOST_LIVE={HOST_LIVE};"
     )
     .unwrap();
-    writeln!(out, "const NEXT_RELAY={NEXT_RELAY},PREPARE_STORE={PREPARE_STORE},PREPARE_INVALIDATION={PREPARE_INVALIDATION},RELAY_RESULT={RELAY_RESULT};").unwrap();
+    writeln!(out, "const NEXT_RELAY={NEXT_RELAY},PREPARE_STORE={PREPARE_STORE},PREPARE_INVALIDATION={PREPARE_INVALIDATION},PREPARE_EFFECT={PREPARE_EFFECT},DELIVERY_RESULT={DELIVERY_RESULT};").unwrap();
     writeln!(
         out,
         "const HOST_SEND={HOST_SEND},HOST_REFUSED={HOST_REFUSED},HOST_COMPLETE={HOST_COMPLETE},HOST_BODY={HOST_BODY},HOST_EVALUATE={HOST_EVALUATE};"
@@ -137,9 +137,9 @@ function channel(ex,metrics){
     next(cursor){
       return call(OBSERVE,9,(v,a,p)=>{a[p]=NEXT_RELAY;v.setBigUint64(p+1,cursor,true);});
     },
-    relayResult(mode,owner,cursor,outcome){
+    deliveryResult(mode,owner,cursor,outcome){
       return call(OBSERVE,31,(v,a,p)=>{
-        a[p]=RELAY_RESULT;a[p+1]=mode;a.set(owner,p+2);
+        a[p]=DELIVERY_RESULT;a[p+1]=mode;a.set(owner,p+2);
         v.setBigUint64(p+22,cursor,true);a[p+30]=outcome;
       });
     },
@@ -177,11 +177,6 @@ function channel(ex,metrics){
     },
     reserve(id){guard(!ordinals.has(id));ordinals.set(id,1n);},
     release(id){ordinals.delete(id);},
-    fire(handle){
-      const result=observation(handle,OBSERVE_TIMER,0,()=>{});
-      ordinals.delete(handle);
-      return result;
-    },
     hostResult(id,event,attempt){
       return observation(id,event,event===HOST_REFUSED?4:0,(v,a,p)=>{
         if(event===HOST_REFUSED)v.setUint32(p,attempt,true);

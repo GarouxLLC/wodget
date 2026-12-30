@@ -1,11 +1,11 @@
 //! Per-effect transport state. Checked grant, Open, Issue, Deliver, Return
 //! and Cancel remain mandatory. This state tracks the host observations
 //! that may follow those admissions and never receives credential values.
+use crate::host_table::Rows;
 use crate::{
     dom_broker::{MAX_WFRM_STR_BYTES, RawDecoder},
     host_wire::ERR_PROTOCOL,
 };
-use std::collections::BTreeMap;
 use wodget_dom_vocab::host::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -176,7 +176,7 @@ pub(crate) struct Limits {
 }
 #[derive(Default)]
 pub(crate) struct Readers {
-    live: BTreeMap<u32, Body>,
+    live: Rows<u32, Body>,
     held: usize,
 }
 
@@ -332,7 +332,7 @@ impl Readers {
     ) {
         let at = out.len();
         out.extend([0; 5]);
-        let body = self.live.entry(id).or_default();
+        let body = self.live.or_default(id);
         self.held -= body.pending.capacity();
         let result = if self.held + body.pending.len() + bytes.len() > MAX_DRAIN_BYTES {
             Err(Stop::Bytes)

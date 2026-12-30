@@ -27,7 +27,7 @@ function registerEarlyBrokerSwapAdmitter(rootEl, earlyEx, config, declaredIsolat
   ) {
     return false;
   }
-  validateBrokerInstanceExports(earlyEx, declaredIsolation != null, config);
+  validateBrokerInstanceExports(earlyEx, config);
   const declaredActorCount = Math.max(1, Number(actorCountHint) || Number(config && config.actor_count) || 1);
   const declaredSurfaces = Array.isArray(config && config.surfaces) ? config.surfaces : [];
   const earlySlotOwners = new Map();

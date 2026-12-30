@@ -4,8 +4,9 @@ use super::*;
 use crate::dom_broker::{
     ERR_DOM_OWNERSHIP_VIOLATION, MAX_SLOT_NAME_BYTES, MAX_WFRM_STR_BYTES, RawDecoder,
 };
+use crate::host_table::Rows;
 use crate::host_wire::ERR_PROTOCOL;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use wodget_dom_vocab::host::{MAX_DRAIN_BYTES, MAX_EFFECT_ROWS};
 
 pub(super) struct Inspection {
@@ -22,10 +23,10 @@ pub(super) struct Hydrating {
     pub(super) ready: BTreeSet<u32>,
     pub(super) replacing: BTreeSet<u32>,
     pub(super) inspection: Option<Inspection>,
-    pub(super) held: BTreeMap<u32, Vec<Command>>,
+    pub(super) held: Rows<u32, Vec<Command>>,
     // Local IDs index held effects. Order uses the monotone insertion
     // serial for replay entries with a permitted missing effect ID.
-    pending: BTreeMap<(u32, u32), (usize, Intent)>,
+    pending: Rows<(u32, u32), (usize, Intent)>,
     matched: Option<(u32, u32)>,
     // At most one actor's replay is active. Each accepted response frame
     // consumes one delivery. Inspection cannot skip a scheduled response.
