@@ -4515,3 +4515,737 @@ fn mcp_missing_capability_quick_fix_is_syntax_aware_across_tricky_fixtures() {
         );
     }
 }
+
+#[test]
+fn mcp_apply_quick_fix_round_trips_explicit_entry_and_rejects_mismatches() {
+    let ws = TempWorkspace::new("r4-f4-entry-roundtrip");
+
+    let default_app = r#"app "DefaultApp" {
+  layout workspace;
+  data board {
+    message: text = "";
+  }
+  capability post writes board.message;
+  actor main_sender {
+    state msg: text = "from-default";
+    action send() {
+      invoke post(msg);
+    }
+    view {
+      <button on:click={send()}>Send</button>
+    }
+  }
+}
+"#;
+
+    let helper_mod = r#"module {
+  export component Badge {
+    prop label: text;
+    view {
+      <span class="badge">{label}</span>
+    }
+  }
+}
+"#;
+
+    let secondary_app = r#"app "SecondaryApp" {
+  import { Badge } from "./helper.wodget";
+  layout workspace;
+  data audit_log {
+    entry: text = "";
+  }
+  capability audit writes audit_log.entry;
+  actor sec_sender {
+    state note: text = "from-secondary";
+    action record() {
+      invoke audit(note);
+    }
+    view {
+      <section>
+        <Badge label={note}></Badge>
+        <button on:click={record()}>Record</button>
+      </section>
+    }
+  }
+}
+"#;
+
+    let shared_policy = r#"{
+  "schema_version": 3,
+  "data": {
+    "board": { "fields": { "message": "text" } },
+    "audit_log": { "fields": { "entry": "text" } }
+  },
+  "capabilities": {
+    "post": { "store": "board", "field": "message" },
+    "audit": { "store": "audit_log", "field": "entry" }
+  },
+  "actors": {
+    "main_sender": { "reads": [], "uses": ["post"] },
+    "sec_sender": { "reads": [], "uses": ["audit"] }
+  }
+}"#;
+
+    ws.write("app.wodget", default_app);
+    ws.write("helper.wodget", helper_mod);
+    ws.write("secondary.wodget", secondary_app);
+    ws.write("policy.json", shared_policy);
+
+    let mut server = McpServer::new(McpConfig::new(ws.path())).expect("start entry server");
+
+    // 1. Verify `tools/list` schema advertises `entry` on `apply_quick_fix` and documents
+    //    entry round-trip & speculative overlay semantics on both tools.
+    let list = rpc_req(&mut server, 1, "tools/list", json!({}));
+    let tools = list["result"]["tools"].as_array().unwrap();
+    let diag_tool = tools
+        .iter()
+        .find(|t| t["name"] == "diagnose")
+        .expect("diagnose descriptor");
+    let qf_tool = tools
+        .iter()
+        .find(|t| t["name"] == "apply_quick_fix")
+        .expect("apply_quick_fix descriptor");
+    assert_eq!(
+        qf_tool["inputSchema"]["properties"]["entry"]["type"],
+        json!("string")
+    );
+    assert_eq!(
+        qf_tool["inputSchema"]["properties"]["entry"]["minLength"],
+        json!(1)
+    );
+    let qf_desc = qf_tool["description"].as_str().unwrap();
+    assert!(
+        qf_desc.contains("entry") && qf_desc.contains("overlay"),
+        "apply_quick_fix description must explain entry round-trip and overlay semantics: {qf_desc}"
+    );
+    let diag_desc = diag_tool["description"].as_str().unwrap();
+    assert!(
+        diag_desc.contains("entry") && diag_desc.contains("overlay"),
+        "diagnose description must explain entry round-trip and overlay semantics: {diag_desc}"
+    );
+
+    // 2. Diagnose the secondary app and obtain its snapshot-bound diagnostic_id.
+    let sec_diag = call_tool_ok(
+        &mut server,
+        2,
+        "diagnose",
+        json!({ "entry": "secondary.wodget" }),
+    );
+    assert_eq!(sec_diag["valid"], json!(false));
+    let sec_diags = sec_diag["diagnostics"].as_array().unwrap();
+    assert_eq!(
+        sec_diags.len(),
+        1,
+        "expected exactly one diagnostic for secondary.wodget: {sec_diag}"
+    );
+    assert_eq!(sec_diags[0]["file"], "secondary.wodget");
+    let sec_diag_id = sec_diags[0]["diagnostic_id"].as_str().unwrap().to_owned();
+    assert!(
+        !sec_diags[0]["quick_fixes"].as_array().unwrap().is_empty(),
+        "expected quick fix for secondary.wodget: {sec_diag}"
+    );
+
+    // 3. Negative controls MUST reject BEFORE writing with zero disk changes or temp files.
+    let no_write_hook = WriteFaultHook::Callback(Arc::new(|point, _| {
+        panic!("rejected apply_quick_fix must never stage or write disk: {point:?}");
+    }));
+    server.set_write_fault_hook(Some(no_write_hook));
+
+    let mut req_id = 10i64;
+    for dry_run in [true, false] {
+        // 3a. Wrong `entry` ("app.wodget") with secondary diagnostic_id -> STALE_DIAGNOSTIC.
+        let (wrong_entry_code, _) = call_tool_err(
+            &mut server,
+            req_id,
+            "apply_quick_fix",
+            json!({
+                "entry": "app.wodget",
+                "diagnostic_id": sec_diag_id,
+                "fix_index": 0,
+                "dry_run": dry_run
+            }),
+        );
+        req_id += 1;
+        assert_eq!(
+            wrong_entry_code, "STALE_DIAGNOSTIC",
+            "wrong entry must fail with STALE_DIAGNOSTIC (dry_run={dry_run})"
+        );
+
+        // 3b. Omitted `entry` with secondary-only diagnostic_id -> STALE_DIAGNOSTIC.
+        let (omitted_entry_code, _) = call_tool_err(
+            &mut server,
+            req_id,
+            "apply_quick_fix",
+            json!({
+                "diagnostic_id": sec_diag_id,
+                "fix_index": 0,
+                "dry_run": dry_run
+            }),
+        );
+        req_id += 1;
+        assert_eq!(
+            omitted_entry_code, "STALE_DIAGNOSTIC",
+            "omitted entry for secondary ID must fail with STALE_DIAGNOSTIC (dry_run={dry_run})"
+        );
+
+        // 3c. Entry validation parity with diagnose (traversal, empty, non-source, missing).
+        for (bad_entry, expected_err) in [
+            ("../escape.wodget", "INVALID_PATH"),
+            ("", "INVALID_PATH"),
+            ("policy.json", "INVALID_ENTRY"),
+            ("missing.wodget", "FILE_NOT_FOUND"),
+        ] {
+            let (err_code, _) = call_tool_err(
+                &mut server,
+                req_id,
+                "apply_quick_fix",
+                json!({
+                    "entry": bad_entry,
+                    "diagnostic_id": sec_diag_id,
+                    "fix_index": 0,
+                    "dry_run": dry_run
+                }),
+            );
+            req_id += 1;
+            assert_eq!(
+                err_code, expected_err,
+                "invalid entry `{bad_entry}` (dry_run={dry_run})"
+            );
+        }
+    }
+
+    // 3d. Transient overlay diagnostic IDs MUST be rejected against disk state without
+    //     persisting any speculative overlay (covering files_overlay and policy_overlay).
+    let speculative_secondary = secondary_app.replace("from-secondary", "from-speculative-overlay");
+    let overlay_diag = call_tool_ok(
+        &mut server,
+        req_id,
+        "diagnose",
+        json!({
+            "entry": "secondary.wodget",
+            "files_overlay": { "secondary.wodget": speculative_secondary }
+        }),
+    );
+    req_id += 1;
+    let overlay_diag_id = overlay_diag["diagnostics"][0]["diagnostic_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(
+        overlay_diag_id, sec_diag_id,
+        "transient overlay must alter snapshot fingerprint and diagnostic_id"
+    );
+    let (ov_code, _) = call_tool_err(
+        &mut server,
+        req_id,
+        "apply_quick_fix",
+        json!({
+            "entry": "secondary.wodget",
+            "diagnostic_id": overlay_diag_id,
+            "fix_index": 0,
+            "dry_run": false
+        }),
+    );
+    req_id += 1;
+    assert_eq!(ov_code, "STALE_DIAGNOSTIC");
+    assert_eq!(ws.read("secondary.wodget"), secondary_app);
+
+    let speculative_policy = shared_policy.replace(
+        "\"reads\": [], \"uses\": [\"audit\"]",
+        "\"reads\": [\"audit_log\"], \"uses\": [\"audit\"]",
+    );
+    let pol_overlay_diag = call_tool_ok(
+        &mut server,
+        req_id,
+        "diagnose",
+        json!({
+            "entry": "secondary.wodget",
+            "policy_overlay": speculative_policy
+        }),
+    );
+    req_id += 1;
+    let pol_overlay_id = pol_overlay_diag["diagnostics"][0]["diagnostic_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (pol_ov_code, _) = call_tool_err(
+        &mut server,
+        req_id,
+        "apply_quick_fix",
+        json!({
+            "entry": "secondary.wodget",
+            "diagnostic_id": pol_overlay_id,
+            "fix_index": 0,
+            "dry_run": false
+        }),
+    );
+    req_id += 1;
+    assert_eq!(pol_ov_code, "STALE_DIAGNOSTIC");
+    assert_eq!(ws.read("policy.json"), shared_policy);
+
+    // 3e. Externally modify an imported dependency (`helper.wodget`) after diagnosis ->
+    //     snapshot fingerprint changes and `apply_quick_fix` rejects with STALE_DIAGNOSTIC.
+    let modified_helper = helper_mod.replace("class=\"badge\"", "class=\"badge-v2\"");
+    ws.write("helper.wodget", &modified_helper);
+    let (dep_stale_code, _) = call_tool_err(
+        &mut server,
+        req_id,
+        "apply_quick_fix",
+        json!({
+            "entry": "secondary.wodget",
+            "diagnostic_id": sec_diag_id,
+            "fix_index": 0,
+            "dry_run": false
+        }),
+    );
+    req_id += 1;
+    assert_eq!(dep_stale_code, "STALE_DIAGNOSTIC");
+    assert_eq!(ws.read("secondary.wodget"), secondary_app);
+    assert_eq!(ws.read("app.wodget"), default_app);
+    assert_eq!(ws.read("helper.wodget"), modified_helper);
+    assert_no_temp_files(ws.path());
+
+    // Clear panic-on-write hook before positive round-trip.
+    server.set_write_fault_hook(None);
+
+    // 4. Re-diagnose `secondary.wodget` on current disk state, preview with normalized
+    //    `./secondary.wodget`, then commit with `secondary.wodget`.
+    let fresh_sec_diag = call_tool_ok(
+        &mut server,
+        req_id,
+        "diagnose",
+        json!({ "entry": "secondary.wodget" }),
+    );
+    req_id += 1;
+    let fresh_sec_id = fresh_sec_diag["diagnostics"][0]["diagnostic_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(fresh_sec_id, sec_diag_id);
+
+    let preview = call_tool_ok(
+        &mut server,
+        req_id,
+        "apply_quick_fix",
+        json!({
+            "entry": "./secondary.wodget",
+            "diagnostic_id": fresh_sec_id,
+            "fix_index": 0,
+            "dry_run": true
+        }),
+    );
+    req_id += 1;
+    assert_eq!(preview["dry_run"], json!(true));
+    // Post-preview diagnostics MUST describe secondary.wodget (now valid!) even though
+    // default app.wodget still has an unfixed diagnostic.
+    assert_eq!(preview["diagnose"]["valid"], json!(true));
+    assert_eq!(preview["diagnose"]["error_count"], json!(0));
+    assert_eq!(preview["diagnose"]["diagnostics"], json!([]));
+    let preview_updated = preview["updated_files"].as_object().unwrap();
+    assert_eq!(preview_updated.len(), 1);
+    assert!(preview_updated.contains_key("secondary.wodget"));
+    assert_eq!(ws.read("secondary.wodget"), secondary_app);
+    assert_eq!(ws.read("app.wodget"), default_app);
+    assert_eq!(ws.read("helper.wodget"), modified_helper);
+
+    let committed = call_tool_ok(
+        &mut server,
+        req_id,
+        "apply_quick_fix",
+        json!({
+            "entry": "secondary.wodget",
+            "diagnostic_id": fresh_sec_id,
+            "fix_index": 0,
+            "dry_run": false
+        }),
+    );
+    req_id += 1;
+    assert_eq!(committed["dry_run"], json!(false));
+    assert_eq!(committed["updated_files"], preview["updated_files"]);
+    assert_eq!(committed["diffs"], preview["diffs"]);
+    assert_eq!(committed["diagnose"]["valid"], json!(true));
+    assert_eq!(committed["diagnose"]["error_count"], json!(0));
+    assert_eq!(committed["diagnose"]["diagnostics"], json!([]));
+
+    let persisted_secondary = ws.read("secondary.wodget");
+    assert_eq!(
+        persisted_secondary,
+        preview["updated_files"]["secondary.wodget"]
+            .as_str()
+            .unwrap()
+    );
+    assert!(persisted_secondary.contains("uses audit;"));
+    assert_eq!(
+        ws.read("app.wodget"),
+        default_app,
+        "default app.wodget must remain untouched"
+    );
+    assert_eq!(
+        ws.read("helper.wodget"),
+        modified_helper,
+        "helper.wodget must remain untouched"
+    );
+    assert_no_temp_files(ws.path());
+
+    // 5. Subsequent ordinary request (no `entry`) MUST still use default `app.wodget`,
+    //    and both ID-only and unique legacy `(file, diagnostic_code)` still work on it.
+    let default_summary = call_tool_ok(&mut server, req_id, "workspace_summary", json!({}));
+    req_id += 1;
+    assert_eq!(default_summary["entry"], json!("app.wodget"));
+
+    let default_diag = call_tool_ok(&mut server, req_id, "diagnose", json!({}));
+    req_id += 1;
+    assert_eq!(default_diag["valid"], json!(false));
+    let def_diags = default_diag["diagnostics"].as_array().unwrap();
+    assert_eq!(def_diags.len(), 1);
+    assert_eq!(def_diags[0]["file"], "app.wodget");
+    let def_id = def_diags[0]["diagnostic_id"].as_str().unwrap().to_owned();
+    let def_code = def_diags[0]["code"].as_str().unwrap().to_owned();
+
+    // 5a. ID-only on default app.
+    let def_id_applied = call_tool_ok(
+        &mut server,
+        req_id,
+        "apply_quick_fix",
+        json!({ "diagnostic_id": def_id, "fix_index": 0, "dry_run": false }),
+    );
+    req_id += 1;
+    assert_eq!(def_id_applied["diagnose"]["valid"], json!(true));
+    assert!(ws.read("app.wodget").contains("uses post;"));
+
+    // 5b. Unique legacy `(file, diagnostic_code)` on default app.
+    ws.write("app.wodget", default_app);
+    let def_legacy_applied = call_tool_ok(
+        &mut server,
+        req_id,
+        "apply_quick_fix",
+        json!({
+            "file": "app.wodget",
+            "diagnostic_code": def_code,
+            "fix_index": 0,
+            "dry_run": false
+        }),
+    );
+    assert_eq!(def_legacy_applied["diagnose"]["valid"], json!(true));
+    assert!(ws.read("app.wodget").contains("uses post;"));
+    assert_eq!(ws.read("secondary.wodget"), persisted_secondary);
+    assert_no_temp_files(ws.path());
+}
+
+#[test]
+fn mcp_format_source_rejects_duplicate_json_keys_and_formats_valid_controls() {
+    let ws = TempWorkspace::new("r4-f2-dup-json-format");
+    let unformatted_app = "app \"DupJsonFmt\" {\nlayout workspace;\n  data board { message: text = \"\"; }\n  capability post writes board.message;\nactor sender {\nuses post;\n    state msg: text = \"hi\";\naction send() { invoke post(\"ok\"); }\n    view {\n      <section>\n        <input id=\"msg\" input=\"msg\" bind:value={msg}>\n        <button on:click={send()}>Send</button>\n      </section>\n    }\n  }\n}\n";
+
+    let valid_compact_policy = r#"{"schema_version":3,"data":{"board":{"fields":{"message":"text"}}},"capabilities":{"post":{"store":"board","field":"message"}},"actors":{"sender":{"reads":[],"uses":["post"]}}}"#;
+    let valid_compact_contract = r#"{"schema_version":2,"nodes":[{"id":"msg_src","kind":"source","endpoint":{"kind":"user_input","input":"actor:sender/msg","field_path":[]}},{"id":"post_sink","kind":"sink","endpoint":{"kind":"capability_argument","capability":"post","field_path":[]}}],"edges":[{"id":"msg_stays_off_board","from":"msg_src","to":"post_sink","label":"forbid"}],"restrictions":[]}"#;
+
+    ws.write("app.wodget", unformatted_app);
+    ws.write("policy.json", valid_compact_policy);
+    ws.write("flow.contract.json", valid_compact_contract);
+
+    let mut server = McpServer::new(McpConfig::new(ws.path())).expect("start dup-json server");
+
+    // Sanity: app.wodget genuinely needs formatting.
+    let app_check = call_tool_ok(
+        &mut server,
+        1,
+        "format_source",
+        json!({ "files": ["app.wodget"], "write": false }),
+    );
+    assert_eq!(app_check["files"][0]["changed"], json!(true));
+
+    // 1. Top-level, nested, escaped-key, and object-in-array duplicate keys in BOTH
+    //    `policy.json` and `flow.contract.json` MUST be rejected in both preview and write.
+    let dup_policy_cases: &[(&str, &str)] = &[
+        (
+            "policy_top_level_conflict",
+            r#"{"schema_version":3,"schema_version":99,"data":{},"capabilities":{},"actors":{"sender":{"reads":[],"uses":["post"]}}}"#,
+        ),
+        (
+            "policy_nested_conflict",
+            r#"{"schema_version":3,"data":{"board":{"fields":{"message":"text","message":"number"}}},"capabilities":{"post":{"store":"board","field":"message"}},"actors":{"sender":{"reads":[],"uses":["post"]}}}"#,
+        ),
+        (
+            "policy_escaped_key",
+            r#"{"schema_version":3,"data":{"board":{"fields":{"message":"text"}}},"capabilities":{"post":{"store":"board","field":"message"}},"actors":{"sender":{"reads":[],"\u0072eads":["board"],"uses":["post"]}}}"#,
+        ),
+        (
+            "policy_object_in_array",
+            r#"{"schema_version":3,"meta":[{"k":1,"k":2}],"data":{"board":{"fields":{"message":"text"}}},"capabilities":{"post":{"store":"board","field":"message"}},"actors":{"sender":{"reads":[],"uses":["post"]}}}"#,
+        ),
+    ];
+
+    let dup_contract_cases: &[(&str, &str)] = &[
+        (
+            "contract_top_level_conflict",
+            r#"{"schema_version":2,"schema_version":1,"nodes":[],"edges":[],"restrictions":[]}"#,
+        ),
+        (
+            "contract_nested_conflict",
+            r#"{"schema_version":2,"nodes":[{"id":"s","kind":"source","endpoint":{"kind":"state_field","kind":"user_input","actor":"sender","state":"msg","field_path":[]}}],"edges":[],"restrictions":[]}"#,
+        ),
+        (
+            "contract_escaped_key",
+            r#"{"schema_version":2,"nodes":[{"id":"s","\u0069d":"s2","kind":"source","endpoint":{"kind":"state_field","actor":"sender","state":"msg","field_path":[]}}],"edges":[],"restrictions":[]}"#,
+        ),
+        (
+            "contract_object_in_array",
+            r#"{"schema_version":2,"nodes":[],"edges":[{"id":"e1","from":"a","to":"b","label":"forbid","label":"allow"}],"restrictions":[]}"#,
+        ),
+    ];
+
+    let no_write_hook = WriteFaultHook::Callback(Arc::new(|point, _| {
+        panic!("duplicate-key JSON format_source must never stage or write disk: {point:?}");
+    }));
+    server.set_write_fault_hook(Some(no_write_hook));
+
+    let mut req_id = 10i64;
+    for (target_file, cases) in [
+        ("policy.json", dup_policy_cases),
+        ("flow.contract.json", dup_contract_cases),
+    ] {
+        // Restore both JSON controls to clean state before testing one target at a time.
+        ws.write("policy.json", valid_compact_policy);
+        ws.write("flow.contract.json", valid_compact_contract);
+
+        for (label, bad_json) in cases {
+            ws.write("app.wodget", unformatted_app);
+            ws.write(target_file, bad_json);
+
+            // Preview (write: false) must reject.
+            let (prev_code, prev_msg) = call_tool_err(
+                &mut server,
+                req_id,
+                "format_source",
+                json!({ "files": [target_file], "write": false }),
+            );
+            req_id += 1;
+            assert_eq!(
+                prev_code, "JSON_DUPLICATE_KEY",
+                "case `{label}` preview must fail with JSON_DUPLICATE_KEY (msg: {prev_msg})"
+            );
+            assert!(
+                prev_msg.to_ascii_lowercase().contains("duplicate"),
+                "case `{label}` preview message should mention duplicate key: {prev_msg}"
+            );
+
+            // Single-file write (write: true) must reject without touching disk.
+            let (write_code, write_msg) = call_tool_err(
+                &mut server,
+                req_id,
+                "format_source",
+                json!({ "files": [target_file], "write": true }),
+            );
+            req_id += 1;
+            assert_eq!(
+                write_code, "JSON_DUPLICATE_KEY",
+                "case `{label}` write must fail with JSON_DUPLICATE_KEY (msg: {write_msg})"
+            );
+            assert!(
+                write_msg.to_ascii_lowercase().contains("duplicate"),
+                "case `{label}` write message should mention duplicate key: {write_msg}"
+            );
+            assert_eq!(ws.read(target_file), *bad_json);
+
+            // Multi-file batch: valid `.wodget` needing formatting FOLLOWED BY duplicate-key JSON.
+            // Must fail BEFORE staging any file -> zero temp files, byte-identical disk contents.
+            let (batch_code, batch_msg) = call_tool_err(
+                &mut server,
+                req_id,
+                "format_source",
+                json!({ "files": ["app.wodget", target_file], "write": true }),
+            );
+            req_id += 1;
+            assert_eq!(
+                batch_code, "JSON_DUPLICATE_KEY",
+                "case `{label}` batch write must fail with JSON_DUPLICATE_KEY (msg: {batch_msg})"
+            );
+            assert!(
+                batch_msg.to_ascii_lowercase().contains("duplicate"),
+                "case `{label}` batch message should mention duplicate key: {batch_msg}"
+            );
+            assert_eq!(
+                ws.read("app.wodget"),
+                unformatted_app,
+                "case `{label}`: app.wodget must remain byte-identical after rejected batch"
+            );
+            assert_eq!(
+                ws.read(target_file),
+                *bad_json,
+                "case `{label}`: {target_file} must remain byte-identical after rejected batch"
+            );
+            assert_no_temp_files(ws.path());
+
+            // Subsequent `diagnose` in the same session still reports the original duplicate error.
+            let diag = call_tool_ok(&mut server, req_id, "diagnose", json!({}));
+            req_id += 1;
+            assert_eq!(diag["valid"], json!(false));
+            let has_dup_diag = diag["diagnostics"].as_array().unwrap().iter().any(|d| {
+                d["file"] == target_file
+                    && d["message"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_ascii_lowercase()
+                        .contains("duplicate")
+            });
+            assert!(
+                has_dup_diag,
+                "case `{label}`: subsequent diagnose must still report duplicate key on `{target_file}`: {diag}"
+            );
+        }
+    }
+
+    // 2. Format valid `policy.json` and `flow.contract.json` controls TWICE:
+    //    verify unchanged semantic values, idempotence, and acceptance by compiler readers.
+    server.set_write_fault_hook(None);
+    ws.write("app.wodget", unformatted_app);
+    ws.write("policy.json", valid_compact_policy);
+    ws.write("flow.contract.json", valid_compact_contract);
+
+    let orig_policy_val: Value = serde_json::from_str(valid_compact_policy).unwrap();
+    let orig_contract_val: Value = serde_json::from_str(valid_compact_contract).unwrap();
+
+    let fmt1 = call_tool_ok(
+        &mut server,
+        req_id,
+        "format_source",
+        json!({ "files": ["policy.json", "flow.contract.json"], "write": true }),
+    );
+    req_id += 1;
+    assert_eq!(fmt1["write"], json!(true));
+    assert_eq!(fmt1["written_count"], json!(2));
+    assert_eq!(fmt1["files"][0]["changed"], json!(true));
+    assert_eq!(fmt1["files"][1]["changed"], json!(true));
+
+    let pol_after_1 = ws.read("policy.json");
+    let con_after_1 = ws.read("flow.contract.json");
+    assert_eq!(
+        serde_json::from_str::<Value>(&pol_after_1).unwrap(),
+        orig_policy_val
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&con_after_1).unwrap(),
+        orig_contract_val
+    );
+
+    // Second formatting pass must be completely idempotent (changed == false, written_count == 0).
+    let fmt2 = call_tool_ok(
+        &mut server,
+        req_id,
+        "format_source",
+        json!({ "files": ["policy.json", "flow.contract.json"], "write": true }),
+    );
+    req_id += 1;
+    assert_eq!(fmt2["write"], json!(true));
+    assert_eq!(fmt2["written_count"], json!(0));
+    assert_eq!(fmt2["files"][0]["changed"], json!(false));
+    assert_eq!(fmt2["files"][1]["changed"], json!(false));
+    assert_eq!(ws.read("policy.json"), pol_after_1);
+    assert_eq!(ws.read("flow.contract.json"), con_after_1);
+    assert_no_temp_files(ws.path());
+
+    // Accepted by the corresponding compiler readers AND live MCP diagnose / flow check.
+    wodget::check::Policy::from_json(&pol_after_1)
+        .expect("formatted policy.json must be accepted by compiler Policy reader");
+    wodget::flow_contract::parse(&con_after_1)
+        .expect("formatted flow.contract.json must be accepted by compiler flow_contract reader");
+    let diag_ok = call_tool_ok(&mut server, req_id, "diagnose", json!({}));
+    req_id += 1;
+    assert_eq!(diag_ok["valid"], json!(true), "diagnose failed: {diag_ok}");
+    let flow_ok = call_tool_ok(
+        &mut server,
+        req_id,
+        "check_flow_contract",
+        json!({ "require_contract": true }),
+    );
+    assert_eq!(flow_ok["passed"], json!(true));
+}
+
+#[test]
+fn mcp_discover_snapshot_enforces_exact_workspace_file_limit_and_ignores_non_eligible_files() {
+    let ws = TempWorkspace::new("r4-f5-file-limit");
+    let limit = wodget::ide::MAX_WORKSPACE_FILES;
+    assert_eq!(limit, 1_024);
+
+    let app_src = r#"app "BoundaryApp" {
+  import { ModLast } from "./mods/m_last.wodget";
+  layout workspace;
+  actor main {
+    view {
+      <ModLast></ModLast>
+    }
+  }
+}
+"#;
+    let policy_src = r#"{
+  "schema_version": 3,
+  "data": {},
+  "capabilities": {},
+  "actors": { "main": { "reads": [], "uses": [] } }
+}"#;
+    let contract_src = r#"{
+  "schema_version": 2,
+  "nodes": [],
+  "edges": [],
+  "restrictions": []
+}"#;
+
+    ws.write("app.wodget", app_src);
+    ws.write("policy.json", policy_src);
+    ws.write("flow.contract.json", contract_src);
+    ws.write(
+        "mods/m_last.wodget",
+        "module {\n  export component ModLast {\n    view { <span>ok</span> }\n  }\n}\n",
+    );
+
+    // Total eligible so far = 4 (`app.wodget`, `mods/m_last.wodget`, `policy.json`, `flow.contract.json`).
+    // Add `limit - 4` (= 1,020) nested source modules to hit EXACTLY 1,024 eligible files.
+    for idx in 0..(limit - 4) {
+        let bucket = idx / 100;
+        let rel = format!("mods/b{bucket:02}/m_{idx:04}.wodget");
+        ws.write(&rel, "module {}\n");
+    }
+
+    // Add ignored files AFTER the 1,024 eligible files (non-source extensions + skipped dirs).
+    ws.write("zzz_readme.md", "# notes\n");
+    ws.write("zzz_data.txt", "ignored\n");
+    ws.write("zzz_other.json", "{\"ignored\": true}\n");
+    ws.write("target/ignored.wodget", "module {}\n");
+    ws.write("node_modules/ignored.wodget", "module {}\n");
+
+    let cfg = McpConfig::new(ws.path());
+    let confined =
+        wodget::mcp::workspace::ConfinedWorkspace::open(&cfg).expect("open confined workspace");
+    let snap = confined
+        .discover_snapshot()
+        .expect("exact 1,024 eligible files followed by ignored files must succeed");
+    assert_eq!(snap.files().len(), limit);
+    assert!(snap.files().contains_key("mods/m_last.wodget"));
+
+    let mut server = McpServer::new(cfg.clone()).expect("start server at exact 1,024 limit");
+    let diag_ok = call_tool_ok(&mut server, 1, "diagnose", json!({}));
+    assert_eq!(diag_ok["valid"], json!(true), "unexpected diag: {diag_ok}");
+
+    // Adding a 1,025th eligible file MUST reject with `WORKSPACE_FILE_LIMIT` on both
+    // `discover_snapshot` and live server refresh (`diagnose`).
+    let extra_path = ws.write("mods/z_overflow.wodget", "module {}\n");
+    let err_disc = confined
+        .discover_snapshot()
+        .expect_err("1,025 eligible files must fail discover_snapshot");
+    assert_eq!(err_disc.code, "WORKSPACE_FILE_LIMIT");
+
+    let err_new = match McpServer::new(cfg) {
+        Ok(_) => panic!("1,025 eligible files must fail McpServer::new"),
+        Err(e) => e,
+    };
+    assert_eq!(err_new.code, "WORKSPACE_FILE_LIMIT");
+
+    let (diag_err_code, _) = call_tool_err(&mut server, 2, "diagnose", json!({}));
+    assert_eq!(diag_err_code, "WORKSPACE_FILE_LIMIT");
+
+    // Removing the 1,025th eligible file restores clean operation in the same session.
+    fs::remove_file(&extra_path).expect("remove overflow file");
+    let diag_recovered = call_tool_ok(&mut server, 3, "diagnose", json!({}));
+    assert_eq!(diag_recovered["valid"], json!(true));
+}

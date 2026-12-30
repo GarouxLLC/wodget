@@ -1004,6 +1004,241 @@ fn cli_lsp_wire_desynced_document_blocks_stale_edits_until_recovery() {
 }
 
 #[test]
+fn cli_mcp_wire_explicit_entry_round_trips_diagnostic_id_and_rejects_mismatches() {
+    let dir = TempDir::new("mcp-entry-roundtrip");
+    let default_path = dir.path().join("app.wodget");
+    let secondary_path = dir.path().join("secondary.wodget");
+    let default_app = r#"app "DefaultApp" {
+  layout workspace;
+  data board { msg: text = ""; }
+  capability post writes board.msg;
+  actor primary {
+    uses post;
+    action send() { invoke post("default"); }
+    view { <section><button on:click={send()}>Default</button></section> }
+  }
+}
+"#;
+    let secondary_app = r#"app "SecondaryApp" {
+  layout workspace;
+  data board { msg: text = ""; }
+  capability post writes board.msg;
+  actor secondary {
+    action send() { invoke post("secondary"); }
+    view { <section><button on:click={send()}>Secondary</button></section> }
+  }
+}
+"#;
+    let policy = r#"{
+  "schema_version": 3,
+  "data": { "board": { "fields": { "msg": "text" } } },
+  "capabilities": { "post": { "store": "board", "field": "msg" } },
+  "actors": {
+    "primary": { "reads": [], "uses": ["post"] },
+    "secondary": { "reads": [], "uses": ["post"] }
+  }
+}"#;
+    fs::write(&default_path, default_app).expect("write default app");
+    fs::write(&secondary_path, secondary_app).expect("write secondary app");
+    fs::write(dir.path().join("policy.json"), policy).expect("write policy");
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_wodget"))
+        .arg("mcp")
+        .arg("--workspace")
+        .arg(dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn wodget mcp");
+
+    let mut stdin = child.stdin.take().expect("mcp stdin");
+    let stdout = child.stdout.take().expect("mcp stdout");
+    let mut reader = BufReader::new(stdout);
+
+    let send_recv = |stdin: &mut std::process::ChildStdin,
+                     reader: &mut BufReader<std::process::ChildStdout>,
+                     req: &Value|
+     -> Value {
+        writeln!(stdin, "{}", serde_json::to_string(req).unwrap()).expect("write mcp req");
+        stdin.flush().expect("flush mcp req");
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("read mcp resp");
+        serde_json::from_str(line.trim()).expect("parse mcp resp")
+    };
+
+    let _ = send_recv(
+        &mut stdin,
+        &mut reader,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": { "name": "r4", "version": "1" } }
+        }),
+    );
+
+    // 1. Verify tools/list advertises optional `entry` on apply_quick_fix.
+    let list_resp = send_recv(
+        &mut stdin,
+        &mut reader,
+        &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
+    );
+    let apply_tool = list_resp["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "apply_quick_fix")
+        .expect("apply_quick_fix in tools/list");
+    assert_eq!(
+        apply_tool["inputSchema"]["properties"]["entry"]["type"], "string",
+        "apply_quick_fix must advertise optional `entry` string parameter"
+    );
+
+    // 2. Diagnose explicit secondary entry.
+    let sec_diag_resp = send_recv(
+        &mut stdin,
+        &mut reader,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "diagnose", "arguments": { "entry": "secondary.wodget" } }
+        }),
+    );
+    let sec_diag: Value = serde_json::from_str(
+        sec_diag_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let fixable: Vec<&Value> = sec_diag["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| !d["quick_fixes"].as_array().unwrap().is_empty())
+        .collect();
+    assert_eq!(
+        fixable.len(),
+        1,
+        "expected 1 fixable diagnostic on secondary: {sec_diag}"
+    );
+    let sec_id = fixable[0]["diagnostic_id"].as_str().unwrap().to_owned();
+
+    // 3. Omitted entry or wrong entry rejects with STALE_DIAGNOSTIC before writing.
+    for (id, args) in [
+        (
+            4,
+            json!({ "diagnostic_id": sec_id, "fix_index": 0, "dry_run": false }),
+        ),
+        (
+            5,
+            json!({ "entry": "app.wodget", "diagnostic_id": sec_id, "fix_index": 0, "dry_run": false }),
+        ),
+    ] {
+        let rej = send_recv(
+            &mut stdin,
+            &mut reader,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": { "name": "apply_quick_fix", "arguments": args }
+            }),
+        );
+        assert_eq!(rej["result"]["isError"], true, "expected error: {rej}");
+        assert!(
+            rej["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("STALE_DIAGNOSTIC"),
+            "expected STALE_DIAGNOSTIC: {rej}"
+        );
+        assert_eq!(fs::read_to_string(&secondary_path).unwrap(), secondary_app);
+        assert_eq!(fs::read_to_string(&default_path).unwrap(), default_app);
+    }
+
+    // 4. Preview then apply with matching explicit entry; preview and disk bytes must agree.
+    let preview_resp = send_recv(
+        &mut stdin,
+        &mut reader,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {
+                "name": "apply_quick_fix",
+                "arguments": { "entry": "secondary.wodget", "diagnostic_id": sec_id, "fix_index": 0, "dry_run": true }
+            }
+        }),
+    );
+    let preview: Value = serde_json::from_str(
+        preview_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let expected_secondary = preview["updated_files"]["secondary.wodget"]
+        .as_str()
+        .expect("preview updated secondary")
+        .to_owned();
+    assert_eq!(
+        fs::read_to_string(&secondary_path).unwrap(),
+        secondary_app,
+        "dry_run must not modify disk"
+    );
+
+    let write_resp = send_recv(
+        &mut stdin,
+        &mut reader,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "apply_quick_fix",
+                "arguments": { "entry": "secondary.wodget", "diagnostic_id": sec_id, "fix_index": 0, "dry_run": false }
+            }
+        }),
+    );
+    assert_ne!(
+        write_resp["result"]["isError"], true,
+        "write failed: {write_resp}"
+    );
+    let write_val: Value =
+        serde_json::from_str(write_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(write_val["diagnose"]["valid"], true);
+    assert_eq!(
+        fs::read_to_string(&secondary_path).unwrap(),
+        expected_secondary
+    );
+    assert_eq!(fs::read_to_string(&default_path).unwrap(), default_app);
+
+    // 5. Subsequent ordinary request without entry still targets default app.wodget.
+    let summary_resp = send_recv(
+        &mut stdin,
+        &mut reader,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "tools/call",
+            "params": { "name": "workspace_summary", "arguments": {} }
+        }),
+    );
+    let summary: Value = serde_json::from_str(
+        summary_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(summary["entry"], "app.wodget");
+
+    drop(stdin);
+    let status = child.wait().expect("wait wodget mcp");
+    assert!(status.success(), "wodget lsp/mcp exited with {:?}", status);
+}
+
+#[test]
 fn formatter_is_idempotent_across_all_valid_examples() {
     let examples_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
     let mut files = Vec::new();

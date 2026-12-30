@@ -71,6 +71,7 @@ pub struct LspWorkspace {
     engine: IdeEngine,
     open_documents: BTreeSet<String>,
     desynced_documents: BTreeSet<String>,
+    unavailable_sources: BTreeSet<String>,
     disk_limit_errors: BTreeMap<String, WorkspaceError>,
     published_diagnostic_files: BTreeSet<String>,
 }
@@ -107,13 +108,15 @@ impl LspWorkspace {
         }
 
         let root_posix = path_to_normalized_posix(&canonical)?;
-        let (snapshot, disk_limit_errors) = load_workspace_snapshot(&canonical)?;
+        let (snapshot, disk_limit_errors, unavailable_sources) =
+            load_workspace_snapshot(&canonical)?;
         Ok(Self {
             root: canonical,
             root_posix,
             engine: IdeEngine::new(snapshot),
             open_documents: BTreeSet::new(),
             desynced_documents: BTreeSet::new(),
+            unavailable_sources,
             disk_limit_errors,
             published_diagnostic_files: BTreeSet::new(),
         })
@@ -170,6 +173,32 @@ impl LspWorkspace {
     /// `flow.contract.json`, or `.wodget`/`.ifc` files) surfaced as LSP diagnostics.
     pub fn disk_limit_errors(&self) -> &BTreeMap<String, WorkspaceError> {
         &self.disk_limit_errors
+    }
+
+    /// Returns the active on-disk file-size limit error for `rel_path`, if any.
+    pub fn disk_limit_error(&self, rel_path: &str) -> Option<&WorkspaceError> {
+        if let Some(err) = self.disk_limit_errors.get(rel_path) {
+            return Some(err);
+        }
+        let norm = normalize_workspace_path(rel_path).ok()?;
+        self.disk_limit_errors.get(&norm)
+    }
+
+    /// Returns `true` if `rel_path` is a `.wodget`/`.ifc` source file currently marked
+    /// unavailable (for example after an oversized startup, `didSave`, or `didClose` read)
+    /// until valid content is loaded.
+    pub fn is_unavailable_source(&self, rel_path: &str) -> bool {
+        if self.unavailable_sources.contains(rel_path) {
+            return true;
+        }
+        normalize_workspace_path(rel_path)
+            .ok()
+            .is_some_and(|norm| self.unavailable_sources.contains(&norm))
+    }
+
+    /// Set of relative `.wodget`/`.ifc` source file paths currently unavailable.
+    pub fn unavailable_sources(&self) -> &BTreeSet<String> {
+        &self.unavailable_sources
     }
 
     /// Validates and maps an incoming `file://` URI to a normalized workspace-relative
@@ -244,6 +273,7 @@ impl LspWorkspace {
                 self.open_documents.insert(normalized.clone());
                 self.desynced_documents.remove(&normalized);
                 self.disk_limit_errors.remove(&normalized);
+                self.unavailable_sources.remove(&normalized);
                 Ok(normalized)
             }
             Err(err) => {
@@ -265,9 +295,19 @@ impl LspWorkspace {
         changes: &[TextDocumentContentChangeEvent],
     ) -> Result<String, WorkspaceError> {
         let rel = self.uri_to_relative_path(uri)?;
-        if self.desynced_documents.contains(&rel) {
+        if self.desynced_documents.contains(&rel) || self.unavailable_sources.contains(&rel) {
             let starts_with_full_sync = changes.first().is_some_and(|c| c.range.is_none());
             if !starts_with_full_sync {
+                if self.unavailable_sources.contains(&rel)
+                    && !self.desynced_documents.contains(&rel)
+                {
+                    return Err(WorkspaceError::new(
+                        "FILE_TOO_LARGE",
+                        format!(
+                            "source `{rel}` is unavailable after an oversized disk read; incremental edits are refused until valid content is loaded via a full-text sync, save, or reopen"
+                        ),
+                    ));
+                }
                 return Err(WorkspaceError::new(
                     "DOCUMENT_DESYNCED",
                     format!(
@@ -308,6 +348,7 @@ impl LspWorkspace {
                 self.open_documents.insert(normalized.clone());
                 self.desynced_documents.remove(&normalized);
                 self.disk_limit_errors.remove(&normalized);
+                self.unavailable_sources.remove(&normalized);
                 Ok(normalized)
             }
             Err(err) => {
@@ -339,9 +380,9 @@ impl LspWorkspace {
             None => match read_confined_file_if_exists(&self.root, &rel, limit) {
                 Ok(content) => content,
                 Err(err) if err.code == "FILE_TOO_LARGE" => {
-                    if is_policy || is_flow_contract {
-                        // Do not retain a discarded overlay or falsely keep stale valid config
-                        // when the persisted policy/flow-contract on disk exceeds the JSON limit.
+                    if is_policy || is_flow_contract || is_source_path(&rel) {
+                        // Do not retain a discarded overlay or stale persisted copy when the
+                        // persisted policy, flow contract, or source file on disk exceeds limits.
                         let _ = self.engine.snapshot_mut().clear_document_overlay(
                             &rel,
                             None,
@@ -351,6 +392,9 @@ impl LspWorkspace {
                     }
                     if self.open_documents.contains(&rel) {
                         self.desynced_documents.insert(rel.clone());
+                    }
+                    if is_source_path(&rel) {
+                        self.unavailable_sources.insert(rel.clone());
                     }
                     self.disk_limit_errors.insert(rel, err.clone());
                     return Err(err);
@@ -365,6 +409,7 @@ impl LspWorkspace {
         };
         let Some(content) = saved_text else {
             self.disk_limit_errors.remove(&rel);
+            self.unavailable_sources.remove(&rel);
             if !self.open_documents.contains(&rel) {
                 let _ = self.engine.snapshot_mut().clear_document_overlay(
                     &rel,
@@ -404,13 +449,14 @@ impl LspWorkspace {
         }
         self.desynced_documents.remove(&rel);
         self.disk_limit_errors.remove(&rel);
+        self.unavailable_sources.remove(&rel);
         Ok(rel)
     }
 
     /// Handles `textDocument/didClose`, transactionally clearing the unsaved overlay and
     /// reconciling persisted workspace state (including policy and flow-contract JSON) against
     /// confined disk contents so unsaved, externally deleted, or oversized files never leave
-    /// stale overlays lingering in the snapshot.
+    /// stale overlays or stale persisted copies lingering in the snapshot.
     pub fn did_close(&mut self, uri: &str) -> Result<String, WorkspaceError> {
         let rel = self.uri_to_relative_path(uri)?;
         let limit = self.max_file_bytes_for(&rel);
@@ -424,21 +470,24 @@ impl LspWorkspace {
                 self.open_documents.remove(&rel);
                 self.desynced_documents.remove(&rel);
                 self.disk_limit_errors.remove(&rel);
+                self.unavailable_sources.remove(&rel);
                 Ok(rel)
             }
             Err(err) if err.code == "FILE_TOO_LARGE" => {
-                if is_policy || is_flow_contract {
-                    let _ = self.engine.snapshot_mut().clear_document_overlay(
-                        &rel,
-                        None,
-                        is_policy,
-                        is_flow_contract,
-                    );
-                } else {
-                    let _ = self.engine.snapshot_mut().clear_overlay(&rel);
-                }
+                // Invalidate BOTH the editor overlay AND any stale persisted copy so an
+                // oversized on-disk source or configuration file cannot leave stale edits
+                // or declarations available after close.
+                let _ = self.engine.snapshot_mut().clear_document_overlay(
+                    &rel,
+                    None,
+                    is_policy,
+                    is_flow_contract,
+                );
                 self.open_documents.remove(&rel);
                 self.desynced_documents.remove(&rel);
+                if is_source_path(&rel) {
+                    self.unavailable_sources.insert(rel.clone());
+                }
                 self.disk_limit_errors.insert(rel, err.clone());
                 Err(err)
             }
@@ -460,10 +509,18 @@ impl LspWorkspace {
 
     fn classify_json_roles(&self, rel: &str) -> (bool, bool) {
         let snapshot = self.engine.snapshot();
+        let active_policy = snapshot.effective_policy_path();
         let is_policy = snapshot.policy_path() == Some(rel)
-            || (snapshot.policy_path().is_none() && is_policy_filename(rel));
+            || active_policy == Some(rel)
+            || (snapshot.policy_path().is_none()
+                && active_policy.is_none()
+                && is_policy_filename(rel));
+        let active_contract = snapshot.effective_flow_contract_path();
         let is_flow_contract = snapshot.flow_contract_path() == Some(rel)
-            || (snapshot.flow_contract_path().is_none() && is_flow_contract_filename(rel));
+            || active_contract == Some(rel)
+            || (snapshot.flow_contract_path().is_none()
+                && active_contract.is_none()
+                && is_flow_contract_filename(rel));
         (is_policy, is_flow_contract)
     }
 }
@@ -622,12 +679,21 @@ pub fn apply_content_changes(
 }
 
 /// Loads `.wodget`/`.ifc` sources plus discovered policy and flow-contract JSON files
-/// from `root`, rejecting symlinks/reparse points, applying path-specific byte limits
-/// (`source_file_bytes()` for sources, `MAX_OVERLAY_BYTES` for JSON), and explicitly recording
-/// any oversized source or configuration files so they are never silently ignored.
+/// from `root`, rejecting symlinks/reparse points, enforcing [`MAX_WORKSPACE_FILES`]
+/// consistently with [`WorkspaceSnapshot`], applying path-specific byte limits
+/// (`source_file_bytes()` for sources, `MAX_OVERLAY_BYTES` for JSON), and explicitly
+/// recording any oversized source or configuration files so they are never silently ignored.
+#[allow(clippy::type_complexity)]
 fn load_workspace_snapshot(
     root: &Path,
-) -> Result<(WorkspaceSnapshot, BTreeMap<String, WorkspaceError>), WorkspaceError> {
+) -> Result<
+    (
+        WorkspaceSnapshot,
+        BTreeMap<String, WorkspaceError>,
+        BTreeSet<String>,
+    ),
+    WorkspaceError,
+> {
     let mut discovered_sources: BTreeMap<String, String> = BTreeMap::new();
     let mut discovered_json: BTreeMap<String, String> = BTreeMap::new();
     let mut oversized_sources: BTreeMap<String, WorkspaceError> = BTreeMap::new();
@@ -642,16 +708,6 @@ fn load_workspace_snapshot(
         &mut oversized_sources,
         &mut oversized_json,
     )?;
-
-    let mut snapshot = WorkspaceSnapshot::new();
-    snapshot.set_limits(crate::limits::CompilerLimits::current());
-    let mut disk_limit_errors = oversized_sources;
-
-    for (rel, content) in discovered_sources {
-        snapshot
-            .set_file(&rel, content)
-            .map_err(|err| WorkspaceError::new("WORKSPACE_LOAD", err.message))?;
-    }
 
     // Select primary policy JSON (`policy.json` preferred, then `*.policy.json` / `*-policy.json`,
     // then schema match). If the selected primary policy file exceeds the JSON byte limit,
@@ -680,13 +736,6 @@ fn load_workspace_snapshot(
                     .cloned()
             })
     };
-    if let Some(policy_path) = &policy_candidate {
-        if let Some(err) = oversized_json.get(policy_path) {
-            disk_limit_errors.insert(policy_path.clone(), err.clone());
-        } else if let Some(content) = discovered_json.get(policy_path) {
-            let _ = snapshot.set_policy(Some(policy_path), content.clone());
-        }
-    }
 
     // Select primary flow-contract JSON (`flow.contract.json` preferred, then `flow-contract.json`
     // / `*.contract.json` / `*-contract.json`, then schema match). Surface oversized contracts
@@ -723,11 +772,58 @@ fn load_workspace_snapshot(
                     .cloned()
             })
     };
+
+    // Count distinct eligible files consistently with `WorkspaceSnapshot`'s
+    // `MAX_WORKSPACE_FILES` budget: `.wodget`/`.ifc` sources plus the selected
+    // policy and flow-contract configuration files (never ignored dirs/files/symlinks).
+    let mut eligible_paths: BTreeSet<&str> = BTreeSet::new();
+    for path in discovered_sources.keys().chain(oversized_sources.keys()) {
+        eligible_paths.insert(path.as_str());
+    }
+    if let Some(path) = &policy_candidate {
+        eligible_paths.insert(path.as_str());
+    }
+    if let Some(path) = &contract_candidate {
+        eligible_paths.insert(path.as_str());
+    }
+    if eligible_paths.len() > MAX_WORKSPACE_FILES {
+        return Err(WorkspaceError::new(
+            "WORKSPACE_FILE_LIMIT",
+            format!(
+                "workspace has {} eligible files, exceeding maximum of {MAX_WORKSPACE_FILES} files",
+                eligible_paths.len()
+            ),
+        ));
+    }
+
+    let mut snapshot = WorkspaceSnapshot::new();
+    snapshot.set_limits(crate::limits::CompilerLimits::current());
+    let unavailable_sources: BTreeSet<String> = oversized_sources.keys().cloned().collect();
+    let mut disk_limit_errors = oversized_sources;
+
+    for (rel, content) in discovered_sources {
+        snapshot
+            .set_file(&rel, content)
+            .map_err(ide_error_to_workspace_error)?;
+    }
+
+    if let Some(policy_path) = &policy_candidate {
+        if let Some(err) = oversized_json.get(policy_path) {
+            disk_limit_errors.insert(policy_path.clone(), err.clone());
+        } else if let Some(content) = discovered_json.get(policy_path) {
+            snapshot
+                .set_policy(Some(policy_path), content.clone())
+                .map_err(ide_error_to_workspace_error)?;
+        }
+    }
+
     if let Some(contract_path) = &contract_candidate {
         if let Some(err) = oversized_json.get(contract_path) {
             disk_limit_errors.insert(contract_path.clone(), err.clone());
         } else if let Some(content) = discovered_json.get(contract_path) {
-            let _ = snapshot.set_flow_contract(Some(contract_path), content.clone());
+            snapshot
+                .set_flow_contract(Some(contract_path), content.clone())
+                .map_err(ide_error_to_workspace_error)?;
         }
     }
 
@@ -738,7 +834,7 @@ fn load_workspace_snapshot(
         }
     }
 
-    Ok((snapshot, disk_limit_errors))
+    Ok((snapshot, disk_limit_errors, unavailable_sources))
 }
 
 fn scan_directory(
@@ -766,14 +862,6 @@ fn scan_directory(
     children.sort_by(|a, b| a.0.cmp(&b.0));
 
     for (name, path) in children {
-        let seen = sources
-            .len()
-            .saturating_add(jsons.len())
-            .saturating_add(oversized_sources.len())
-            .saturating_add(oversized_json.len());
-        if seen >= MAX_WORKSPACE_FILES {
-            break;
-        }
         let Ok(meta) = fs::symlink_metadata(&path) else {
             continue;
         };
@@ -810,6 +898,18 @@ fn scan_directory(
             }
             if verify_confined_relative_path(root, &rel).is_err() {
                 continue;
+            }
+            if want_source
+                && !sources.contains_key(&rel)
+                && !oversized_sources.contains_key(&rel)
+                && sources.len().saturating_add(oversized_sources.len()) >= MAX_WORKSPACE_FILES
+            {
+                return Err(WorkspaceError::new(
+                    "WORKSPACE_FILE_LIMIT",
+                    format!(
+                        "workspace exceeds maximum of {MAX_WORKSPACE_FILES} eligible files (additional source `{rel}`)"
+                    ),
+                ));
             }
             let limit = max_file_bytes_for_path(&rel);
             let file_len = meta.len();

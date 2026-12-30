@@ -15,7 +15,7 @@ use wodget::{
     backends::web::profile::Profile,
     check::Policy,
     flow_contract::{self, Endpoint, Segment},
-    ide::{MAX_OVERLAY_BYTES, SEMANTIC_TOKEN_TYPES},
+    ide::{MAX_OVERLAY_BYTES, MAX_WORKSPACE_FILES, SEMANTIC_TOKEN_TYPES},
     language::{
         modules,
         source::{SourceFile, Utf16Position},
@@ -5046,4 +5046,1596 @@ fn round3_finding3_missing_uses_code_action_syntax_aware_fixtures() {
         }),
         "duplicate `uses post` quickfix must be suppressed when actor already has `uses post;`: {dup_actions:#?}"
     );
+}
+
+#[test]
+fn round4_finding1_closing_oversized_source_invalidates_stale_copy_blocks_dependent_edits_and_recovers()
+ {
+    // -------------------------------------------------------------------------
+    // Part A: `.wodget` suffix with default `source_file_bytes()` limit.
+    // Open valid module -> externally replace on disk with over-limit content
+    // at shifted token offsets -> didClose -> verify old declaration unavailable,
+    // FILE_TOO_LARGE remains visible, cross-file rename from synchronized app
+    // fails cleanly with zero workspace edit, direct formatting/codeAction on
+    // unavailable module fail with zero stale edits, unrelated synchronized file
+    // formatting still works, and restoring valid shifted content + reopening
+    // clears FILE_TOO_LARGE and enables a clean cross-file rename & relink.
+    // -------------------------------------------------------------------------
+    let unformatted_badge = "module {\nexport component Badge {\nprop text: text;\nview {\n<span class=\"badge\">{text}</span>\n}\n}\n}\n";
+    let unformatted_other = "module {\nexport component OtherChip {\nprop label: text;\nview {\n<em>{label}</em>\n}\n}\n}\n";
+
+    let ws = TempWorkspace::new("r4-f1-wodget");
+    ws.write("app.wodget", multi_file_app());
+    ws.write("ui/badge.wodget", unformatted_badge);
+    ws.write("other.wodget", unformatted_other);
+    ws.write("policy.json", multi_file_policy());
+
+    let app_uri = ws.uri("app.wodget");
+    let badge_uri = ws.uri("ui/badge.wodget");
+    let other_uri = ws.uri("other.wodget");
+    let (badge_use_line, badge_use_col) = find_utf16_pos(multi_file_app(), "Badge text=");
+
+    let mut srv = LspServer::new(LspConfig {
+        workspace: Some(ws.root.clone()),
+    })
+    .unwrap();
+
+    // Baseline: definition & documentSymbol resolve `Badge` in `ui/badge.wodget`.
+    let baseline = run_session(
+        &mut srv,
+        &[
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "rootUri": ws.root_uri(), "capabilities": {} }
+            }),
+            json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {
+                    "textDocument": {
+                        "uri": badge_uri,
+                        "languageId": "wodget",
+                        "version": 1,
+                        "text": unformatted_badge
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "textDocument/definition",
+                "params": {
+                    "textDocument": { "uri": app_uri },
+                    "position": { "line": badge_use_line, "character": badge_use_col + 1 }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "textDocument/documentSymbol",
+                "params": { "textDocument": { "uri": badge_uri } }
+            }),
+        ],
+    );
+    let base_defs = response_by_id(&baseline, 2)["result"].as_array().unwrap();
+    assert_eq!(base_defs.len(), 1);
+    assert_eq!(base_defs[0]["uri"], badge_uri);
+    let base_syms = response_by_id(&baseline, 3)["result"].as_array().unwrap();
+    assert!(base_syms.iter().any(|s| s["name"] == "Badge"));
+
+    // Externally replace `ui/badge.wodget` on disk with over-limit content at DIFFERENT token
+    // offsets (leading comments shift every token), then close it.
+    let shifted_oversized_badge = format!(
+        "// shifted line 1\n// shifted line 2\n{}",
+        pad_source_to_exact_bytes(unformatted_badge, source_file_bytes() + 1)
+    );
+    assert!(shifted_oversized_badge.len() > source_file_bytes());
+    ws.write("ui/badge.wodget", &shifted_oversized_badge);
+
+    let after_close = run_session(
+        &mut srv,
+        &[
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didClose",
+                "params": { "textDocument": { "uri": badge_uri } }
+            }),
+            // 1. Old declaration must be unavailable across definition, documentSymbol, workspace/symbol.
+            json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "textDocument/definition",
+                "params": {
+                    "textDocument": { "uri": app_uri },
+                    "position": { "line": badge_use_line, "character": badge_use_col + 1 }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "textDocument/documentSymbol",
+                "params": { "textDocument": { "uri": badge_uri } }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "workspace/symbol",
+                "params": { "query": "Badge" }
+            }),
+            // 2. Cross-file prepareRename & rename from synchronized app.wodget -> MUST error with zero edits!
+            json!({
+                "jsonrpc": "2.0",
+                "id": 13,
+                "method": "textDocument/prepareRename",
+                "params": {
+                    "textDocument": { "uri": app_uri },
+                    "position": { "line": badge_use_line, "character": badge_use_col + 1 }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 14,
+                "method": "textDocument/rename",
+                "params": {
+                    "textDocument": { "uri": app_uri },
+                    "position": { "line": badge_use_line, "character": badge_use_col + 1 },
+                    "newName": "TagPill"
+                }
+            }),
+            // 3. Direct formatting & codeAction on unavailable module -> MUST error with zero stale edits!
+            json!({
+                "jsonrpc": "2.0",
+                "id": 15,
+                "method": "textDocument/formatting",
+                "params": {
+                    "textDocument": { "uri": badge_uri },
+                    "options": { "tabSize": 2, "insertSpaces": true }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 16,
+                "method": "textDocument/codeAction",
+                "params": {
+                    "textDocument": { "uri": badge_uri },
+                    "range": {
+                        "start": { "line": 0, "character": 0 },
+                        "end": { "line": 5, "character": 0 }
+                    },
+                    "context": { "diagnostics": [] }
+                }
+            }),
+            // 4. Unrelated synchronized file formatting MUST still work!
+            json!({
+                "jsonrpc": "2.0",
+                "id": 17,
+                "method": "textDocument/formatting",
+                "params": {
+                    "textDocument": { "uri": other_uri },
+                    "options": { "tabSize": 2, "insertSpaces": true }
+                }
+            }),
+        ],
+    );
+
+    // FILE_TOO_LARGE alert and diagnostic remain visible on ui/badge.wodget.
+    let close_alerts = show_messages(&after_close);
+    assert!(
+        close_alerts.iter().any(|m| {
+            m["params"]["message"]
+                .as_str()
+                .is_some_and(|s| s.contains("FILE_TOO_LARGE"))
+        }),
+        "expected FILE_TOO_LARGE showMessage on didClose: {close_alerts:#?}"
+    );
+    let badge_diags = latest_diags_for(&after_close, &badge_uri)
+        .expect("expected publishDiagnostics for oversized ui/badge.wodget");
+    assert!(
+        badge_diags.iter().any(|d| d["code"] == "FILE_TOO_LARGE"),
+        "expected FILE_TOO_LARGE diagnostic on ui/badge.wodget: {badge_diags:#?}"
+    );
+
+    // Old declaration is completely unavailable.
+    assert!(
+        response_by_id(&after_close, 10)["result"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "stale definition must not resolve after oversized didClose"
+    );
+    assert!(
+        response_by_id(&after_close, 11)["result"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "stale documentSymbol must not appear for unavailable module"
+    );
+    assert!(
+        !response_by_id(&after_close, 12)["result"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["location"]["uri"] == badge_uri),
+        "stale workspace/symbol must not expose unavailable module"
+    );
+
+    // prepareRename, rename (from app), formatting (on badge), and codeAction (on badge) ALL fail cleanly.
+    for id in [13, 14, 15, 16] {
+        let resp = response_by_id(&after_close, id);
+        assert!(
+            resp.get("result").is_none(),
+            "request {id} must return NO stale/partial edit: {resp:#?}"
+        );
+        assert_eq!(resp["error"]["code"], REQUEST_FAILED);
+        let msg = resp["error"]["message"].as_str().unwrap();
+        assert!(
+            msg.contains("FILE_TOO_LARGE") && msg.contains("ui/badge.wodget"),
+            "request {id} error must explain FILE_TOO_LARGE and unavailable module: {msg}"
+        );
+    }
+
+    // Unrelated synchronized `other.wodget` still formats cleanly!
+    let other_fmt = response_by_id(&after_close, 17)["result"]
+        .as_array()
+        .expect("unrelated synchronized file formatting must succeed");
+    assert_eq!(other_fmt.len(), 1);
+    let mut other_bufs = BTreeMap::from([(other_uri.clone(), unformatted_other.to_owned())]);
+    apply_lsp_workspace_edit(
+        &json!({ "changes": { &other_uri: other_fmt } }),
+        &mut other_bufs,
+    );
+    assert!(
+        other_bufs[&other_uri].contains("  export component OtherChip {"),
+        "formatted other.wodget: {}",
+        other_bufs[&other_uri]
+    );
+
+    // Restore valid content to `ui/badge.wodget` at shifted offsets, reopen, confirm
+    // FILE_TOO_LARGE clears, apply cross-file rename to current client buffers, and relink!
+    let restored_badge = format!("// restored valid badge\n// line 2\n{}", badge_module());
+    ws.write("ui/badge.wodget", &restored_badge);
+
+    let recovered = run_session(
+        &mut srv,
+        &[
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {
+                    "textDocument": {
+                        "uri": badge_uri,
+                        "languageId": "wodget",
+                        "version": 2,
+                        "text": restored_badge
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 20,
+                "method": "textDocument/definition",
+                "params": {
+                    "textDocument": { "uri": app_uri },
+                    "position": { "line": badge_use_line, "character": badge_use_col + 1 }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 21,
+                "method": "textDocument/rename",
+                "params": {
+                    "textDocument": { "uri": app_uri },
+                    "position": { "line": badge_use_line, "character": badge_use_col + 1 },
+                    "newName": "TagPill"
+                }
+            }),
+        ],
+    );
+    assert!(show_messages(&recovered).is_empty());
+    assert!(
+        latest_diags_for(&recovered, &badge_uri).unwrap().is_empty(),
+        "FILE_TOO_LARGE must clear after valid reopen: {recovered:#?}"
+    );
+    let rec_defs = response_by_id(&recovered, 20)["result"].as_array().unwrap();
+    assert_eq!(rec_defs.len(), 1);
+    assert_eq!(rec_defs[0]["uri"], badge_uri);
+    // Shifted by 2 comment lines: `export component Badge` is now on 0-based line 3!
+    assert_eq!(rec_defs[0]["range"]["start"]["line"], 3);
+
+    let rename_edit = &response_by_id(&recovered, 21)["result"];
+    let mut bufs = BTreeMap::from([
+        (app_uri.clone(), multi_file_app().to_owned()),
+        (badge_uri.clone(), restored_badge.clone()),
+    ]);
+    apply_lsp_workspace_edit(rename_edit, &mut bufs);
+    assert!(bufs[&app_uri].contains("import { TagPill } from \"./ui/badge.wodget\";"));
+    assert!(bufs[&app_uri].contains("<TagPill text={greeting}></TagPill>"));
+    assert!(
+        bufs[&badge_uri]
+            .contains("// restored valid badge\n// line 2\nmodule {\n  export component TagPill {")
+    );
+
+    // Push renamed buffers and confirm clean diagnostics + compiler module relink!
+    let rechecked = run_session(
+        &mut srv,
+        &[
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didChange",
+                "params": {
+                    "textDocument": { "uri": badge_uri, "version": 3 },
+                    "contentChanges": [{ "text": bufs[&badge_uri] }]
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didChange",
+                "params": {
+                    "textDocument": { "uri": app_uri, "version": 2 },
+                    "contentChanges": [{ "text": bufs[&app_uri] }]
+                }
+            }),
+            json!({ "jsonrpc": "2.0", "id": 22, "method": "shutdown", "params": null }),
+            json!({ "jsonrpc": "2.0", "method": "exit", "params": null }),
+        ],
+    );
+    assert!(latest_diags_for(&rechecked, &app_uri).unwrap().is_empty());
+    assert!(latest_diags_for(&rechecked, &badge_uri).unwrap().is_empty());
+
+    let link_sources = BTreeMap::from([
+        ("app.wodget".to_owned(), bufs[&app_uri].clone()),
+        ("ui/badge.wodget".to_owned(), bufs[&badge_uri].clone()),
+    ]);
+    let linked = modules::link("app.wodget", &link_sources).expect("renamed .wodget must relink");
+    let policy = Policy::from_json(multi_file_policy()).unwrap();
+    linked
+        .check_profile(&policy, Profile::Uix1)
+        .expect("renamed .wodget must type/policy check cleanly");
+
+    // -------------------------------------------------------------------------
+    // Part B: `.ifc` suffix with a custom `CompilerLimits::source_file_bytes` (2048 bytes),
+    // PLUS reverse-direction guard (unavailable importer blocks exported rename in module).
+    // -------------------------------------------------------------------------
+    let custom_source_limit = 2048usize;
+    let mut custom_limits = CompilerLimits::default();
+    custom_limits
+        .set("source_file_bytes", custom_source_limit as u64)
+        .unwrap();
+    let app_ifc = multi_file_app().replace("./ui/badge.wodget", "./ui/badge.ifc");
+    let ws_ifc = TempWorkspace::new("r4-f1-ifc-custom-limit");
+    ws_ifc.write("app.ifc", &app_ifc);
+    ws_ifc.write("ui/badge.ifc", unformatted_badge);
+    ws_ifc.write("other.ifc", unformatted_other);
+    ws_ifc.write("policy.json", multi_file_policy());
+
+    let app_ifc_uri = ws_ifc.uri("app.ifc");
+    let badge_ifc_uri = ws_ifc.uri("ui/badge.ifc");
+    let other_ifc_uri = ws_ifc.uri("other.ifc");
+    let (ifc_badge_line, ifc_badge_col) = find_utf16_pos(&app_ifc, "Badge text=");
+
+    let mut srv_ifc = custom_limits
+        .run(|| {
+            LspServer::new(LspConfig {
+                workspace: Some(ws_ifc.root.clone()),
+            })
+        })
+        .unwrap();
+
+    // Open `ui/badge.ifc`, then replace on disk with 2049 bytes (> 2048 custom limit,
+    // well below default 512 KiB!) at shifted offsets, and close it.
+    let _ = run_session(
+        &mut srv_ifc,
+        &[
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "rootUri": ws_ifc.root_uri(), "capabilities": {} }
+            }),
+            json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {
+                    "textDocument": {
+                        "uri": badge_ifc_uri,
+                        "languageId": "wodget",
+                        "version": 1,
+                        "text": unformatted_badge
+                    }
+                }
+            }),
+        ],
+    );
+
+    let over_custom_ifc = pad_source_to_exact_bytes(
+        &format!("// shifted ifc\n{unformatted_badge}"),
+        custom_source_limit + 1,
+    );
+    assert_eq!(over_custom_ifc.len(), 2049);
+    ws_ifc.write("ui/badge.ifc", &over_custom_ifc);
+
+    let ifc_closed = run_session(
+        &mut srv_ifc,
+        &[
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didClose",
+                "params": { "textDocument": { "uri": badge_ifc_uri } }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "textDocument/definition",
+                "params": {
+                    "textDocument": { "uri": app_ifc_uri },
+                    "position": { "line": ifc_badge_line, "character": ifc_badge_col + 1 }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "textDocument/rename",
+                "params": {
+                    "textDocument": { "uri": app_ifc_uri },
+                    "position": { "line": ifc_badge_line, "character": ifc_badge_col + 1 },
+                    "newName": "Pill"
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "textDocument/formatting",
+                "params": {
+                    "textDocument": { "uri": badge_ifc_uri },
+                    "options": { "tabSize": 2, "insertSpaces": true }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "textDocument/codeAction",
+                "params": {
+                    "textDocument": { "uri": badge_ifc_uri },
+                    "range": {
+                        "start": { "line": 0, "character": 0 },
+                        "end": { "line": 5, "character": 0 }
+                    },
+                    "context": { "diagnostics": [] }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "textDocument/formatting",
+                "params": {
+                    "textDocument": { "uri": other_ifc_uri },
+                    "options": { "tabSize": 2, "insertSpaces": true }
+                }
+            }),
+        ],
+    );
+    assert!(
+        latest_diags_for(&ifc_closed, &badge_ifc_uri)
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "FILE_TOO_LARGE"),
+        "custom 2048-byte limit must trigger FILE_TOO_LARGE on ui/badge.ifc: {ifc_closed:#?}"
+    );
+    assert!(
+        response_by_id(&ifc_closed, 2)["result"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    for id in [3, 4, 5] {
+        let resp = response_by_id(&ifc_closed, id);
+        assert!(resp.get("result").is_none());
+        assert_eq!(resp["error"]["code"], REQUEST_FAILED);
+        assert!(
+            resp["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("FILE_TOO_LARGE")
+        );
+    }
+    assert_eq!(
+        response_by_id(&ifc_closed, 6)["result"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1,
+        "unrelated .ifc formatting must continue working during failure"
+    );
+
+    // Restore valid shifted `.ifc` content, resync via didClose (reloading from disk!),
+    // confirm FILE_TOO_LARGE clears, rename across `.ifc` files, and relink.
+    let restored_ifc_badge = format!("// valid shifted ifc\n{}", badge_module());
+    ws_ifc.write("ui/badge.ifc", &restored_ifc_badge);
+    let ifc_recovered = run_session(
+        &mut srv_ifc,
+        &[
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didClose",
+                "params": { "textDocument": { "uri": badge_ifc_uri } }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "textDocument/rename",
+                "params": {
+                    "textDocument": { "uri": app_ifc_uri },
+                    "position": { "line": ifc_badge_line, "character": ifc_badge_col + 1 },
+                    "newName": "Pill"
+                }
+            }),
+        ],
+    );
+    assert!(
+        latest_diags_for(&ifc_recovered, &badge_ifc_uri)
+            .unwrap()
+            .is_empty()
+    );
+    let mut ifc_bufs = BTreeMap::from([
+        (app_ifc_uri.clone(), app_ifc.clone()),
+        (badge_ifc_uri.clone(), restored_ifc_badge.clone()),
+    ]);
+    apply_lsp_workspace_edit(&response_by_id(&ifc_recovered, 7)["result"], &mut ifc_bufs);
+    assert!(ifc_bufs[&app_ifc_uri].contains("<Pill text={greeting}></Pill>"));
+    assert!(ifc_bufs[&badge_ifc_uri].contains("export component Pill {"));
+
+    let ifc_link = custom_limits.run(|| {
+        modules::link(
+            "app.ifc",
+            &BTreeMap::from([
+                ("app.ifc".to_owned(), ifc_bufs[&app_ifc_uri].clone()),
+                ("ui/badge.ifc".to_owned(), ifc_bufs[&badge_ifc_uri].clone()),
+            ]),
+        )
+    });
+    if let Err(err) = ifc_link {
+        panic!("renamed .ifc must relink: {err:?}");
+    }
+
+    // Reverse direction: make `app.ifc` oversized on disk & close it, then confirm
+    // renaming exported `Badge` from synchronized `ui/badge.ifc` is ALSO rejected!
+    let over_app_ifc = pad_source_to_exact_bytes(&app_ifc, custom_source_limit + 1);
+    ws_ifc.write("app.ifc", &over_app_ifc);
+    let (badge_decl_line, badge_decl_col) = find_utf16_pos(&restored_ifc_badge, "Badge {");
+    let reverse_blocked = run_session(
+        &mut srv_ifc,
+        &[
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didClose",
+                "params": { "textDocument": { "uri": app_ifc_uri } }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 8,
+                "method": "textDocument/rename",
+                "params": {
+                    "textDocument": { "uri": badge_ifc_uri },
+                    "position": { "line": badge_decl_line, "character": badge_decl_col + 1 },
+                    "newName": "Chip"
+                }
+            }),
+            json!({ "jsonrpc": "2.0", "id": 9, "method": "shutdown", "params": null }),
+            json!({ "jsonrpc": "2.0", "method": "exit", "params": null }),
+        ],
+    );
+    let rev_resp = response_by_id(&reverse_blocked, 8);
+    assert!(
+        rev_resp.get("result").is_none(),
+        "export rename while importer is unavailable must not produce partial edits: {rev_resp:#?}"
+    );
+    assert_eq!(rev_resp["error"]["code"], REQUEST_FAILED);
+    assert!(
+        rev_resp["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("app.ifc")
+    );
+}
+
+#[test]
+fn round4_finding2_rejects_duplicate_json_keys_in_lsp_formatting_and_formats_valid_controls_idempotently()
+ {
+    let ws = TempWorkspace::new("r4-f2-dup-json-lsp");
+    ws.write("app.wodget", multi_file_app());
+    ws.write("ui/badge.wodget", badge_module());
+    ws.write("policy.json", multi_file_policy());
+    ws.write("flow.contract.json", multi_file_contract());
+    let pol_uri = ws.uri("policy.json");
+    let fc_uri = ws.uri("flow.contract.json");
+
+    let mut srv = LspServer::new(LspConfig {
+        workspace: Some(ws.root.clone()),
+    })
+    .unwrap();
+    let _ = run_session(
+        &mut srv,
+        &[
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "rootUri": ws.root_uri(), "capabilities": {} }
+            }),
+            json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
+        ],
+    );
+
+    // Duplicate-key cases for policy.json:
+    // 1. Top-level duplicate with conflicting values
+    // 2. Nested duplicate with conflicting values
+    // 3. Equivalent escaped key spelling ("schema_version" vs "schema_\u0076ersion")
+    // 4. Object inside an array (in nested custom metadata/list)
+    let dup_policies: &[(&str, &str)] = &[
+        (
+            "top-level-conflict",
+            r#"{"schema_version": 2, "schema_version": 3, "data": {"board": {"fields": {"message": "text"}}}, "capabilities": {"post": {"store": "board", "field": "message"}}, "actors": {"greeter": {"reads": [], "uses": ["post"]}, "reader": {"reads": ["board"], "uses": []}}}"#,
+        ),
+        (
+            "nested-conflict",
+            r#"{"schema_version": 3, "data": {"board": {"fields": {"message": "text", "message": "number"}}}, "capabilities": {"post": {"store": "board", "field": "message"}}, "actors": {"greeter": {"reads": [], "uses": ["post"]}, "reader": {"reads": ["board"], "uses": []}}}"#,
+        ),
+        (
+            "escaped-key-spelling",
+            r#"{"schema_version": 3, "schema_\u0076ersion": 3, "data": {"board": {"fields": {"message": "text"}}}, "capabilities": {"post": {"store": "board", "field": "message"}}, "actors": {"greeter": {"reads": [], "uses": ["post"]}, "reader": {"reads": ["board"], "uses": []}}}"#,
+        ),
+        (
+            "object-inside-array",
+            r#"{"schema_version": 3, "data": {"board": {"fields": {"message": "text"}}}, "capabilities": {"post": {"store": "board", "field": "message"}}, "actors": {"greeter": {"reads": [{"k": 1, "k": 2}], "uses": ["post"]}, "reader": {"reads": ["board"], "uses": []}}}"#,
+        ),
+    ];
+
+    let mut req_id = 10i64;
+    for (label, raw) in dup_policies {
+        req_id += 1;
+        let msgs = run_session(
+            &mut srv,
+            &[
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "textDocument/didOpen",
+                    "params": {
+                        "textDocument": {
+                            "uri": pol_uri,
+                            "languageId": "json",
+                            "version": req_id,
+                            "text": raw
+                        }
+                    }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": "textDocument/formatting",
+                    "params": {
+                        "textDocument": { "uri": pol_uri },
+                        "options": { "tabSize": 2, "insertSpaces": true }
+                    }
+                }),
+            ],
+        );
+        let resp = response_by_id(&msgs, req_id);
+        assert!(
+            resp.get("result").is_none(),
+            "policy duplicate case `{label}` must return NO formatting edit: {resp:#?}"
+        );
+        assert_eq!(resp["error"]["code"], REQUEST_FAILED);
+        let msg = resp["error"]["message"].as_str().unwrap().to_lowercase();
+        assert!(
+            msg.contains("duplicate"),
+            "policy duplicate case `{label}` error must report duplicate key: {msg}"
+        );
+        let pol_diags = latest_diags_for(&msgs, &pol_uri)
+            .unwrap_or_else(|| panic!("expected diagnostic for policy duplicate case `{label}`"));
+        assert!(
+            !pol_diags.is_empty(),
+            "policy duplicate case `{label}` must publish diagnostic: {pol_diags:#?}"
+        );
+    }
+
+    // Duplicate-key cases for flow.contract.json:
+    let dup_contracts: &[(&str, &str)] = &[
+        (
+            "top-level-conflict",
+            r#"{"schema_version": 1, "schema_version": 2, "nodes": [], "edges": [], "restrictions": []}"#,
+        ),
+        (
+            "nested-conflict",
+            r#"{"schema_version": 2, "nodes": [{"id": "n", "kind": "source", "endpoint": {"kind": "user_input", "kind": "storage", "input": "actor:greeter/name", "field_path": []}}], "edges": [], "restrictions": []}"#,
+        ),
+        (
+            "escaped-key-spelling",
+            r#"{"schema_version": 2, "nodes": [], "\u006eodes": [], "edges": [], "restrictions": []}"#,
+        ),
+        (
+            "object-inside-array",
+            r#"{"schema_version": 2, "nodes": [{"id": "name", "id": "other", "kind": "source", "endpoint": {"kind": "user_input", "input": "actor:greeter/name", "field_path": []}}], "edges": [], "restrictions": []}"#,
+        ),
+    ];
+
+    for (label, raw) in dup_contracts {
+        req_id += 1;
+        let msgs = run_session(
+            &mut srv,
+            &[
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "textDocument/didOpen",
+                    "params": {
+                        "textDocument": {
+                            "uri": fc_uri,
+                            "languageId": "json",
+                            "version": req_id,
+                            "text": raw
+                        }
+                    }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": "textDocument/formatting",
+                    "params": {
+                        "textDocument": { "uri": fc_uri },
+                        "options": { "tabSize": 2, "insertSpaces": true }
+                    }
+                }),
+            ],
+        );
+        let resp = response_by_id(&msgs, req_id);
+        assert!(
+            resp.get("result").is_none(),
+            "contract duplicate case `{label}` must return NO formatting edit: {resp:#?}"
+        );
+        assert_eq!(resp["error"]["code"], REQUEST_FAILED);
+        let msg = resp["error"]["message"].as_str().unwrap().to_lowercase();
+        assert!(
+            msg.contains("duplicate"),
+            "contract duplicate case `{label}` error must report duplicate key: {msg}"
+        );
+        let fc_diags = latest_diags_for(&msgs, &fc_uri)
+            .unwrap_or_else(|| panic!("expected diagnostic for contract duplicate case `{label}`"));
+        assert!(
+            !fc_diags.is_empty(),
+            "contract duplicate case `{label}` must publish diagnostic: {fc_diags:#?}"
+        );
+    }
+
+    // Valid controls: format twice -> idempotent, unchanged values, accepted by compiler readers!
+    let compact_policy = r#"{"schema_version":3,"data":{"board":{"fields":{"message":"text"}}},"capabilities":{"post":{"store":"board","field":"message"}},"actors":{"greeter":{"reads":[],"uses":["post"]},"reader":{"reads":["board"],"uses":[]}}}"#;
+    let compact_contract = r#"{"schema_version":2,"nodes":[{"id":"name","kind":"source","endpoint":{"kind":"user_input","input":"actor:greeter/name","field_path":[]}},{"id":"board_message","kind":"sink","endpoint":{"kind":"capability_argument","capability":"post","field_path":[]}}],"edges":[{"id":"name_stays_off_board","from":"name","to":"board_message","label":"forbid"}],"restrictions":[]}"#;
+
+    let fmt1 = run_session(
+        &mut srv,
+        &[
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didChange",
+                "params": {
+                    "textDocument": { "uri": pol_uri, "version": 100 },
+                    "contentChanges": [{ "text": compact_policy }]
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didChange",
+                "params": {
+                    "textDocument": { "uri": fc_uri, "version": 100 },
+                    "contentChanges": [{ "text": compact_contract }]
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 101,
+                "method": "textDocument/formatting",
+                "params": {
+                    "textDocument": { "uri": pol_uri },
+                    "options": { "tabSize": 2, "insertSpaces": true }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 102,
+                "method": "textDocument/formatting",
+                "params": {
+                    "textDocument": { "uri": fc_uri },
+                    "options": { "tabSize": 2, "insertSpaces": true }
+                }
+            }),
+        ],
+    );
+
+    let pol_edits = response_by_id(&fmt1, 101)["result"].as_array().unwrap();
+    let fc_edits = response_by_id(&fmt1, 102)["result"].as_array().unwrap();
+    assert_eq!(pol_edits.len(), 1);
+    assert_eq!(fc_edits.len(), 1);
+
+    let mut bufs = BTreeMap::from([
+        (pol_uri.clone(), compact_policy.to_owned()),
+        (fc_uri.clone(), compact_contract.to_owned()),
+    ]);
+    apply_lsp_workspace_edit(
+        &json!({ "changes": { &pol_uri: pol_edits, &fc_uri: fc_edits } }),
+        &mut bufs,
+    );
+    let formatted_policy = bufs[&pol_uri].clone();
+    let formatted_contract = bufs[&fc_uri].clone();
+
+    // Values unchanged and accepted by compiler readers.
+    assert_eq!(
+        serde_json::from_str::<Value>(&formatted_policy).unwrap(),
+        serde_json::from_str::<Value>(compact_policy).unwrap()
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&formatted_contract).unwrap(),
+        serde_json::from_str::<Value>(compact_contract).unwrap()
+    );
+    assert!(Policy::from_json(&formatted_policy).is_ok());
+    assert!(flow_contract::parse(&formatted_contract).is_ok());
+
+    // Format a second time -> idempotent (zero edits)!
+    let fmt2 = run_session(
+        &mut srv,
+        &[
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didChange",
+                "params": {
+                    "textDocument": { "uri": pol_uri, "version": 101 },
+                    "contentChanges": [{ "text": formatted_policy }]
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didChange",
+                "params": {
+                    "textDocument": { "uri": fc_uri, "version": 101 },
+                    "contentChanges": [{ "text": formatted_contract }]
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 103,
+                "method": "textDocument/formatting",
+                "params": {
+                    "textDocument": { "uri": pol_uri },
+                    "options": { "tabSize": 2, "insertSpaces": true }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 104,
+                "method": "textDocument/formatting",
+                "params": {
+                    "textDocument": { "uri": fc_uri },
+                    "options": { "tabSize": 2, "insertSpaces": true }
+                }
+            }),
+            json!({ "jsonrpc": "2.0", "id": 105, "method": "shutdown", "params": null }),
+            json!({ "jsonrpc": "2.0", "method": "exit", "params": null }),
+        ],
+    );
+    assert!(
+        response_by_id(&fmt2, 103)["result"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "second policy format must be idempotent"
+    );
+    assert!(
+        response_by_id(&fmt2, 104)["result"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "second contract format must be idempotent"
+    );
+}
+
+#[test]
+fn round4_finding3_preserves_actual_uri_of_unsaved_alternate_configuration_files() {
+    // Start with NO persisted configuration on disk! Only app.wodget (with a representable
+    // flow from `name` -> `post` capability) and ui/badge.wodget.
+    let leak_app = multi_file_app().replace(
+        "invoke post(\"Count is \" + text(count));",
+        "invoke post(name);",
+    );
+    let ws = TempWorkspace::new("r4-f3-unsaved-alt-cfg");
+    ws.write("app.wodget", &leak_app);
+    ws.write("ui/badge.wodget", badge_module());
+
+    let app_uri = ws.uri("app.wodget");
+    let alt_pol_uri = ws.uri("config/app-policy.json");
+    let alt_fc_uri = ws.uri("config/app.contract.json");
+    let second_fc_uri = ws.uri("config/other.contract.json");
+    let default_pol_uri = ws.uri("policy.json");
+    let default_fc_uri = ws.uri("flow.contract.json");
+
+    let mut srv = LspServer::new(LspConfig {
+        workspace: Some(ws.root.clone()),
+    })
+    .unwrap();
+
+    // 1. Open unsaved `config/app-policy.json` with a JSON syntax error -> diagnostic MUST
+    //    be published on EXACT `alt_pol_uri`, NEVER `policy.json`!
+    let step1 = run_session(
+        &mut srv,
+        &[
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "rootUri": ws.root_uri(), "capabilities": {} }
+            }),
+            json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {
+                    "textDocument": {
+                        "uri": alt_pol_uri,
+                        "languageId": "json",
+                        "version": 1,
+                        "text": "{ broken policy json"
+                    }
+                }
+            }),
+        ],
+    );
+    let pol_err_diags = latest_diags_for(&step1, &alt_pol_uri)
+        .expect("JSON error must be published on exact config/app-policy.json URI");
+    assert!(
+        !pol_err_diags.is_empty(),
+        "expected JSON error diagnostic on config/app-policy.json: {pol_err_diags:#?}"
+    );
+    assert!(
+        latest_diags_for(&step1, &default_pol_uri).is_none(),
+        "default policy.json URI must NOT receive diagnostics for config/app-policy.json"
+    );
+
+    // 2. Fix `config/app-policy.json` -> clear notification uses exact `alt_pol_uri`.
+    //    Open unsaved `config/app.contract.json` with a JSON syntax error -> diagnostic uses
+    //    exact `alt_fc_uri`, NEVER `flow.contract.json`!
+    let step2 = run_session(
+        &mut srv,
+        &[
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didChange",
+                "params": {
+                    "textDocument": { "uri": alt_pol_uri, "version": 2 },
+                    "contentChanges": [{ "text": multi_file_policy() }]
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {
+                    "textDocument": {
+                        "uri": alt_fc_uri,
+                        "languageId": "json",
+                        "version": 1,
+                        "text": "{ broken contract json"
+                    }
+                }
+            }),
+        ],
+    );
+    assert!(
+        latest_diags_for(&step2, &alt_pol_uri).unwrap().is_empty(),
+        "fixing config/app-policy.json must publish clear notification to exact URI"
+    );
+    let fc_err_diags = latest_diags_for(&step2, &alt_fc_uri)
+        .expect("JSON error must be published on exact config/app.contract.json URI");
+    assert!(!fc_err_diags.is_empty());
+    assert!(
+        latest_diags_for(&step2, &default_fc_uri).is_none(),
+        "default flow.contract.json URI must NOT receive diagnostics for config/app.contract.json"
+    );
+
+    let allow_only_contract = r#"{
+  "schema_version": 2,
+  "nodes": [
+    {
+      "id": "name",
+      "kind": "source",
+      "endpoint": {"kind": "user_input", "input": "actor:greeter/name", "field_path": []}
+    }
+  ],
+  "edges": [],
+  "restrictions": [
+    {"id": "confine_name", "from": "name", "label": "allow_only", "allow": []}
+  ]
+}"#;
+
+    // 3. Fix `config/app.contract.json` with an `allow_only` rule -> clear notification uses exact
+    //    `alt_fc_uri`, FLOW_CONTRACT_VIOLATION stays on `app.wodget`, and codeAction targets
+    //    ONLY `alt_fc_uri`!
+    let step3_fix = run_session(
+        &mut srv,
+        &[json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didChange",
+            "params": {
+                "textDocument": { "uri": alt_fc_uri, "version": 2 },
+                "contentChanges": [{ "text": allow_only_contract }]
+            }
+        })],
+    );
+    assert!(
+        latest_diags_for(&step3_fix, &alt_fc_uri)
+            .unwrap()
+            .is_empty(),
+        "fixing config/app.contract.json must clear diagnostics on exact URI"
+    );
+    assert!(latest_diags_for(&step3_fix, &default_fc_uri).is_none());
+    let app_diags = latest_diags_for(&step3_fix, &app_uri).unwrap();
+    let vio_diag = app_diags
+        .iter()
+        .find(|d| d["code"] == "FLOW_CONTRACT_VIOLATION")
+        .unwrap_or_else(|| {
+            panic!("expected FLOW_CONTRACT_VIOLATION on app.wodget: {app_diags:#?}")
+        });
+
+    let step3 = run_session(
+        &mut srv,
+        &[json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "textDocument/codeAction",
+            "params": {
+                "textDocument": { "uri": app_uri },
+                "range": vio_diag["range"],
+                "context": { "diagnostics": [vio_diag], "only": ["quickfix"] }
+            }
+        })],
+    );
+
+    let actions = response_by_id(&step3, 2)["result"].as_array().unwrap();
+    let allow_action = actions
+        .iter()
+        .find(|a| {
+            a["edit"]["changes"]
+                .as_object()
+                .is_some_and(|m| m.contains_key(&alt_fc_uri))
+        })
+        .unwrap_or_else(|| {
+            panic!("expected flow quickfix targeting `{alt_fc_uri}`, got: {actions:#?}")
+        });
+    let change_map = allow_action["edit"]["changes"].as_object().unwrap();
+    assert_eq!(
+        change_map.len(),
+        1,
+        "flow quickfix must target ONLY config/app.contract.json: {change_map:#?}"
+    );
+    assert!(change_map.contains_key(&alt_fc_uri));
+    assert!(!change_map.contains_key(&default_fc_uri));
+    assert!(!change_map.contains_key(&default_pol_uri));
+
+    // Apply edit to the unsaved `config/app.contract.json` draft, recheck rule passes!
+    let mut draft_bufs = BTreeMap::from([(alt_fc_uri.clone(), allow_only_contract.to_owned())]);
+    apply_lsp_workspace_edit(&allow_action["edit"], &mut draft_bufs);
+    let fixed_alt_contract = draft_bufs[&alt_fc_uri].clone();
+    assert!(flow_contract::parse(&fixed_alt_contract).is_ok());
+
+    let step4 = run_session(
+        &mut srv,
+        &[
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didChange",
+                "params": {
+                    "textDocument": { "uri": alt_fc_uri, "version": 3 },
+                    "contentChanges": [{ "text": fixed_alt_contract }]
+                }
+            }),
+            // 4. Second alternate contract buffer: open and close `config/other.contract.json`
+            //    -> MUST NOT clear active `config/app.contract.json`!
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {
+                    "textDocument": {
+                        "uri": second_fc_uri,
+                        "languageId": "json",
+                        "version": 1,
+                        "text": multi_file_contract()
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didClose",
+                "params": { "textDocument": { "uri": second_fc_uri } }
+            }),
+        ],
+    );
+    assert!(
+        latest_diags_for(&step4, &app_uri).unwrap().is_empty(),
+        "applying quickfix to config/app.contract.json and closing unrelated second contract must keep app clean: {step4:#?}"
+    );
+    // Neither default filename was created on disk!
+    assert!(!ws.root.join("policy.json").exists());
+    assert!(!ws.root.join("flow.contract.json").exists());
+
+    // 5. Save and reopen `config/app-policy.json` and `config/app.contract.json` (with
+    //    forbidding contract) -> persisted config takes effect cleanly!
+    ws.write("config/app-policy.json", multi_file_policy());
+    ws.write("config/app.contract.json", multi_file_contract());
+    let step5 = run_session(
+        &mut srv,
+        &[
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didSave",
+                "params": {
+                    "textDocument": { "uri": alt_pol_uri },
+                    "text": multi_file_policy()
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didSave",
+                "params": {
+                    "textDocument": { "uri": alt_fc_uri },
+                    "text": multi_file_contract()
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didClose",
+                "params": { "textDocument": { "uri": alt_pol_uri } }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didClose",
+                "params": { "textDocument": { "uri": alt_fc_uri } }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {
+                    "textDocument": {
+                        "uri": alt_fc_uri,
+                        "languageId": "json",
+                        "version": 4,
+                        "text": multi_file_contract()
+                    }
+                }
+            }),
+            json!({ "jsonrpc": "2.0", "id": 3, "method": "shutdown", "params": null }),
+            json!({ "jsonrpc": "2.0", "method": "exit", "params": null }),
+        ],
+    );
+    assert!(
+        latest_diags_for(&step5, &app_uri)
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "FLOW_CONTRACT_VIOLATION"),
+        "saved & reopened config/app.contract.json must remain active: {step5:#?}"
+    );
+    assert!(!ws.root.join("policy.json").exists());
+    assert!(!ws.root.join("flow.contract.json").exists());
+
+    // 6. Discard without saving: fresh workspace with NO persisted config -> open unsaved
+    //    broken `config/app-policy.json` -> didClose without saving -> error clears on exact
+    //    URI and workspace reverts to POLICY_MISSING!
+    let ws_discard = TempWorkspace::new("r4-f3-discard-unsaved");
+    ws_discard.write("app.wodget", multi_file_app());
+    ws_discard.write("ui/badge.wodget", badge_module());
+    let disc_app_uri = ws_discard.uri("app.wodget");
+    let disc_pol_uri = ws_discard.uri("config/app-policy.json");
+    let mut srv_disc = LspServer::new(LspConfig {
+        workspace: Some(ws_discard.root.clone()),
+    })
+    .unwrap();
+    let disc_msgs = run_session(
+        &mut srv_disc,
+        &[
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "rootUri": ws_discard.root_uri(), "capabilities": {} }
+            }),
+            json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {
+                    "textDocument": {
+                        "uri": disc_pol_uri,
+                        "languageId": "json",
+                        "version": 1,
+                        "text": "{ broken unsaved policy"
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didClose",
+                "params": { "textDocument": { "uri": disc_pol_uri } }
+            }),
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "shutdown", "params": null }),
+            json!({ "jsonrpc": "2.0", "method": "exit", "params": null }),
+        ],
+    );
+    assert!(
+        latest_diags_for(&disc_msgs, &disc_pol_uri)
+            .unwrap()
+            .is_empty(),
+        "discarding unsaved config/app-policy.json must clear diagnostic on exact URI"
+    );
+    assert!(
+        latest_diags_for(&disc_msgs, &disc_app_uri)
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "POLICY_MISSING"),
+        "discarding unsaved policy must restore absence of policy"
+    );
+
+    // 7. Existing persisted configuration retention: with persisted `policy.json`,
+    //    opening and closing an unrelated `config/other-policy.json` must NOT disturb
+    //    the active persisted `policy.json`!
+    let ws_persisted = TempWorkspace::new("r4-f3-persisted-retention");
+    ws_persisted.write("app.wodget", multi_file_app());
+    ws_persisted.write("ui/badge.wodget", badge_module());
+    ws_persisted.write("policy.json", multi_file_policy());
+    let p_app_uri = ws_persisted.uri("app.wodget");
+    let p_other_pol_uri = ws_persisted.uri("config/other-policy.json");
+    let (p_post_line, p_post_col) = find_utf16_pos(multi_file_app(), "post writes");
+    let mut srv_persisted = LspServer::new(LspConfig {
+        workspace: Some(ws_persisted.root.clone()),
+    })
+    .unwrap();
+    let persisted_msgs = run_session(
+        &mut srv_persisted,
+        &[
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "rootUri": ws_persisted.root_uri(), "capabilities": {} }
+            }),
+            json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {
+                    "textDocument": {
+                        "uri": p_other_pol_uri,
+                        "languageId": "json",
+                        "version": 1,
+                        "text": "{ broken unrelated alternate"
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didClose",
+                "params": { "textDocument": { "uri": p_other_pol_uri } }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "textDocument/hover",
+                "params": {
+                    "textDocument": { "uri": p_app_uri },
+                    "position": { "line": p_post_line, "character": p_post_col + 1 }
+                }
+            }),
+            json!({ "jsonrpc": "2.0", "id": 3, "method": "shutdown", "params": null }),
+            json!({ "jsonrpc": "2.0", "method": "exit", "params": null }),
+        ],
+    );
+    assert!(
+        latest_diags_for(&persisted_msgs, &p_app_uri).is_none_or(Vec::is_empty),
+        "opening and closing unrelated alternate policy must not disturb persisted policy.json: {persisted_msgs:#?}"
+    );
+    assert!(
+        response_by_id(&persisted_msgs, 2)["result"]["contents"]["value"]
+            .as_str()
+            .is_some_and(|md| md.contains("writes board.message")),
+        "persisted policy.json must remain active after closing unrelated alternate buffer"
+    );
+}
+
+#[test]
+fn round4_finding5_surfaces_workspace_file_limit_at_exact_boundary_and_blocks_partial_rename() {
+    // -------------------------------------------------------------------------
+    // Part A: Exact 1,024 eligible files (including nested dirs, config files
+    // near the boundary, and ignored files/dirs alphabetically AFTER the limit)
+    // MUST initialize cleanly and navigate (`definition`) to the last indexed module!
+    // -------------------------------------------------------------------------
+    let ws = TempWorkspace::new("r4-f5-boundary");
+    let last_mod_rel = "z_nested/mod_last.wodget";
+    let last_mod_src = r#"module {
+  export component LastBadge {
+    prop text: text;
+    view {
+      <span>{text}</span>
+    }
+  }
+}
+"#;
+    let app_src = r#"app "Boundary" {
+  import { LastBadge } from "./z_nested/mod_last.wodget";
+  layout workspace;
+  data board {
+    message: text = "ok";
+  }
+  capability post writes board.message;
+  actor greeter {
+    uses post;
+    state name: text = "World";
+    view {
+      <section>
+        <LastBadge text={name}></LastBadge>
+      </section>
+    }
+  }
+  actor reader {
+    reads board;
+    view {
+      <p>{board.message}</p>
+    }
+  }
+}
+"#;
+
+    ws.write("app.wodget", app_src);
+    ws.write(last_mod_rel, last_mod_src);
+    ws.write("policy.json", multi_file_policy());
+    ws.write("flow.contract.json", multi_file_contract());
+    // 1 (app.wodget) + 1 (z_nested/mod_last.wodget) + 1 (policy.json) + 1 (flow.contract.json)
+    // = 4 files; add 1,020 filler modules across nested directories -> exact 1,024 eligible files!
+    let filler_count = MAX_WORKSPACE_FILES - 4;
+    for i in 0..filler_count {
+        let dir = format!("m{:02}", i / 100);
+        let rel = format!("{dir}/mod_{i:04}.wodget");
+        ws.write(
+            &rel,
+            &format!("module {{\n  export component M{i:04} {{\n    view {{ <span>ok</span> }}\n  }}\n}}\n"),
+        );
+    }
+
+    // Add ignored files and directories AFTER the 1,024 boundary: these MUST NOT trigger overflow!
+    ws.write("zz_notes.txt", "not a wodget file");
+    ws.write("zz_readme.md", "# ignored markdown");
+    ws.write("target/ignored_extra.wodget", last_mod_src);
+    ws.write(".git/ignored_extra.wodget", last_mod_src);
+    ws.write("node_modules/ignored_extra.wodget", last_mod_src);
+    ws.write(".hidden/ignored_extra.wodget", last_mod_src);
+
+    let app_uri = ws.uri("app.wodget");
+    let last_mod_uri = ws.uri(last_mod_rel);
+    let (use_line, use_col) = find_utf16_pos(app_src, "LastBadge text=");
+
+    // Verify exact 1,024 succeeds for BOTH CLI-pinned and client-selected roots, and
+    // navigates (`definition`) directly to `z_nested/mod_last.wodget`!
+    for pinned in [true, false] {
+        let cfg = if pinned {
+            LspConfig {
+                workspace: Some(ws.root.clone()),
+            }
+        } else {
+            LspConfig { workspace: None }
+        };
+        let mut srv = LspServer::new(cfg).expect("exact 1,024 workspace must initialize");
+        let msgs = run_session(
+            &mut srv,
+            &[
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": { "rootUri": ws.root_uri(), "capabilities": {} }
+                }),
+                json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "textDocument/definition",
+                    "params": {
+                        "textDocument": { "uri": app_uri },
+                        "position": { "line": use_line, "character": use_col + 1 }
+                    }
+                }),
+                json!({ "jsonrpc": "2.0", "id": 3, "method": "shutdown", "params": null }),
+                json!({ "jsonrpc": "2.0", "method": "exit", "params": null }),
+            ],
+        );
+        assert!(
+            response_by_id(&msgs, 1).get("result").is_some(),
+            "exact 1,024 initialize (pinned={pinned}) must succeed: {msgs:#?}"
+        );
+        let defs = response_by_id(&msgs, 2)["result"].as_array().unwrap();
+        assert_eq!(defs.len(), 1, "defs (pinned={pinned}): {defs:#?}");
+        assert_eq!(defs[0]["uri"], last_mod_uri);
+    }
+
+    // -------------------------------------------------------------------------
+    // Part B: 1,025 eligible files with a relevant importer beyond the cutoff
+    // (`zzz_beyond/importer.wodget`). Both CLI-pinned and client-selected roots
+    // MUST return explicit `WORKSPACE_FILE_LIMIT`, block any partial rename, and
+    // succeed with a complete 3-file cross-module rename after removing one extra file!
+    // -------------------------------------------------------------------------
+    let beyond_rel = "zzz_beyond/importer.wodget";
+    let beyond_src = r#"module {
+  import { LastBadge } from "../z_nested/mod_last.wodget";
+  export component Wrapper {
+    prop title: text;
+    view {
+      <LastBadge text={title}></LastBadge>
+    }
+  }
+}
+"#;
+    ws.write(beyond_rel, beyond_src);
+    let beyond_uri = ws.uri(beyond_rel);
+
+    // Direct workspace loader returns explicit WORKSPACE_FILE_LIMIT.
+    let direct_err = LspWorkspace::from_dir(&ws.root)
+        .err()
+        .expect("1,025 eligible files must fail discovery");
+    assert_eq!(direct_err.code, "WORKSPACE_FILE_LIMIT");
+
+    let extra_filler = ws.root.join("m00/mod_0000.wodget");
+    let extra_filler_src = fs::read_to_string(&extra_filler).unwrap();
+
+    for pinned in [true, false] {
+        // Ensure 1,025 files exist at start of each iteration.
+        fs::write(&extra_filler, &extra_filler_src).unwrap();
+
+        let cfg = if pinned {
+            LspConfig {
+                workspace: Some(ws.root.clone()),
+            }
+        } else {
+            LspConfig { workspace: None }
+        };
+        let mut srv = LspServer::new(cfg).unwrap();
+
+        // 1. Initialize overflows -> explicit WORKSPACE_FILE_LIMIT error; subsequent rename
+        //    cannot obtain a partial edit!
+        let init_root_uri = if pinned {
+            "file:///ignored-when-pinned".to_owned()
+        } else {
+            ws.root_uri()
+        };
+        let overflow_msgs = run_session(
+            &mut srv,
+            &[
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "rootUri": init_root_uri,
+                        "capabilities": {}
+                    }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "textDocument/rename",
+                    "params": {
+                        "textDocument": { "uri": app_uri },
+                        "position": { "line": use_line, "character": use_col + 1 },
+                        "newName": "FinalBadge"
+                    }
+                }),
+            ],
+        );
+        let init_err = response_by_id(&overflow_msgs, 1);
+        assert!(
+            init_err.get("result").is_none(),
+            "1,025-file initialize (pinned={pinned}) must fail: {init_err:#?}"
+        );
+        assert_eq!(init_err["error"]["code"], REQUEST_FAILED);
+        assert!(
+            init_err["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("WORKSPACE_FILE_LIMIT"),
+            "expected WORKSPACE_FILE_LIMIT in initialize error (pinned={pinned}): {init_err:#?}"
+        );
+
+        let blocked_rename = response_by_id(&overflow_msgs, 2);
+        assert!(
+            blocked_rename.get("result").is_none(),
+            "partial rename must be blocked when discovery failed (pinned={pinned}): {blocked_rename:#?}"
+        );
+        assert_eq!(blocked_rename["error"]["code"], SERVER_NOT_INITIALIZED);
+
+        // 2. Remove the extra filler file so total drops to 1,024 (including `zzz_beyond/importer.wodget`).
+        //    Confirm rediscovery (retry initialize on same server) AND fresh restart BOTH yield
+        //    a complete rename across all 3 files (`app.wodget`, `z_nested/mod_last.wodget`,
+        //    and `zzz_beyond/importer.wodget`)!
+        fs::remove_file(&extra_filler).unwrap();
+
+        let retry_msgs = run_session(
+            &mut srv,
+            &[
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "initialize",
+                    "params": { "rootUri": ws.root_uri(), "capabilities": {} }
+                }),
+                json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "textDocument/rename",
+                    "params": {
+                        "textDocument": { "uri": app_uri },
+                        "position": { "line": use_line, "character": use_col + 1 },
+                        "newName": "FinalBadge"
+                    }
+                }),
+                json!({ "jsonrpc": "2.0", "id": 5, "method": "shutdown", "params": null }),
+                json!({ "jsonrpc": "2.0", "method": "exit", "params": null }),
+            ],
+        );
+        assert!(
+            response_by_id(&retry_msgs, 3).get("result").is_some(),
+            "rediscovery after removing 1,025th file (pinned={pinned}) must succeed: {retry_msgs:#?}"
+        );
+        let rename_edit = &response_by_id(&retry_msgs, 4)["result"];
+        let changes = rename_edit["changes"].as_object().unwrap_or_else(|| {
+            panic!("expected complete rename changes (pinned={pinned}): {rename_edit:#?}")
+        });
+        assert!(changes.contains_key(&app_uri), "missing app.wodget edit");
+        assert!(
+            changes.contains_key(&last_mod_uri),
+            "missing z_nested/mod_last.wodget edit"
+        );
+        assert!(
+            changes.contains_key(&beyond_uri),
+            "missing zzz_beyond/importer.wodget edit: {changes:#?}"
+        );
+
+        let mut bufs = BTreeMap::from([
+            (app_uri.clone(), app_src.to_owned()),
+            (last_mod_uri.clone(), last_mod_src.to_owned()),
+            (beyond_uri.clone(), beyond_src.to_owned()),
+        ]);
+        apply_lsp_workspace_edit(rename_edit, &mut bufs);
+        assert!(bufs[&app_uri].contains("<FinalBadge text={name}></FinalBadge>"));
+        assert!(bufs[&last_mod_uri].contains("export component FinalBadge {"));
+        assert!(
+            bufs[&beyond_uri]
+                .contains("import { FinalBadge } from \"../z_nested/mod_last.wodget\";")
+        );
+        assert!(bufs[&beyond_uri].contains("<FinalBadge text={title}></FinalBadge>"));
+    }
+
+    // -------------------------------------------------------------------------
+    // Part C: Configuration file pushing distinct eligible count from 1,024 -> 1,025
+    // MUST NOT discard `set_policy`/`set_flow_contract` errors!
+    // -------------------------------------------------------------------------
+    let ws_cfg = TempWorkspace::new("r4-f5-cfg-boundary");
+    for i in 0..MAX_WORKSPACE_FILES {
+        let dir = format!("s{:02}", i / 100);
+        ws_cfg.write(
+            &format!("{dir}/f_{i:04}.wodget"),
+            &format!("module {{\n  export component C{i:04} {{\n    view {{ <span>ok</span> }}\n  }}\n}}\n"),
+        );
+    }
+    // 1,024 sources alone -> OK.
+    assert!(LspWorkspace::from_dir(&ws_cfg.root).is_ok());
+    // Adding `policy.json` makes 1,025 eligible files -> MUST return WORKSPACE_FILE_LIMIT!
+    ws_cfg.write("policy.json", multi_file_policy());
+    let cfg_overflow = LspWorkspace::from_dir(&ws_cfg.root)
+        .err()
+        .expect("1,024 sources + policy.json must fail with WORKSPACE_FILE_LIMIT");
+    assert_eq!(cfg_overflow.code, "WORKSPACE_FILE_LIMIT");
 }

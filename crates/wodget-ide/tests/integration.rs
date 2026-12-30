@@ -394,3 +394,162 @@ fn standalone_crate_enforces_complete_quickfix_selector_and_syntax_aware_uses() 
     assert!(updated.contains("  actor sender { // uses fake; { }\r\n    uses post;\r\n"));
     assert!(updated.contains(r#"state note: text = "uses fake; { }";"#));
 }
+
+#[test]
+fn standalone_crate_rejects_duplicate_json_keys_and_preserves_unsaved_alternate_config_paths() {
+    // Finding 2: duplicate JSON keys rejected before formatting; valid arbitrary JSON formats idempotently.
+    let mut json_snap = WorkspaceSnapshot::new();
+    json_snap
+        .set_file("dup_array.json", r#"[{"k": 1, "\u006b": 2}]"#)
+        .unwrap();
+    json_snap
+        .set_file("valid.json", r#"{"z":true,"a":[1,-2.5,null]}"#)
+        .unwrap();
+    let json_eng = IdeEngine::new(json_snap);
+
+    let dup_err = json_eng
+        .format_source(&["dup_array.json".into()])
+        .expect_err("duplicate key inside array object must be rejected");
+    assert_eq!(dup_err.code, "JSON_DUPLICATE_KEY");
+    assert!(dup_err.message.contains("`k`"));
+
+    let fmt1 = json_eng
+        .format_source(&["valid.json".into()])
+        .expect("valid arbitrary JSON formats");
+    assert!(fmt1[0].changed);
+    let mut snap_fmt2 = WorkspaceSnapshot::new();
+    snap_fmt2
+        .set_file("valid.json", fmt1[0].formatted.clone())
+        .unwrap();
+    let fmt2 = IdeEngine::new(snap_fmt2)
+        .format_source(&["valid.json".into()])
+        .expect("second format pass");
+    assert_eq!(fmt1[0].formatted, fmt2[0].formatted);
+    assert!(!fmt2[0].changed);
+
+    // Finding 3: unsaved alternate policy & contract preserve exact paths across diagnostics and quick fixes.
+    let app = r#"app "CrateAltConfig" {
+  layout workspace;
+  record Submission {
+    public_note: text;
+    secret_field: text;
+  }
+  record Ack { ok: bool; }
+  capability submit mutation(Submission) -> Ack;
+  actor intake {
+    uses submit;
+    state ssn: text = "";
+    action send() {
+      let _r = await submit(Submission { public_note: "safe", secret_field: ssn });
+    }
+    view {
+      <section>
+        <input input="ssn" bind:value={ssn}>
+        <button on:click={send()}>Send</button>
+      </section>
+    }
+  }
+}
+"#;
+    let policy = r#"{
+  "schema_version": 3,
+  "records": {
+    "Submission": { "public_note": "text", "secret_field": "text" },
+    "Ack": { "ok": "bool" }
+  },
+  "data": {},
+  "capabilities": {},
+  "operations": {
+    "submit": {
+      "kind": "mutation",
+      "input": { "record": "Submission" },
+      "output": { "record": "Ack" },
+      "binding": "submit_api"
+    }
+  },
+  "providers": { "submit_api": { "transport": "json", "path": "/api/submit" } },
+  "actors": { "intake": { "reads": [], "uses": ["submit"] } }
+}"#;
+    let contract = r#"{
+  "schema_version": 2,
+  "nodes": [
+    {
+      "id": "ssn",
+      "kind": "source",
+      "endpoint": { "kind": "user_input", "input": "actor:intake/ssn", "field_path": [] }
+    },
+    {
+      "id": "allow_public_note",
+      "kind": "sink",
+      "endpoint": { "kind": "capability_argument", "capability": "submit", "field_path": ["public_note"] }
+    }
+  ],
+  "edges": [],
+  "restrictions": [
+    {
+      "id": "confine_ssn",
+      "from": "ssn",
+      "label": "allow_only",
+      "allow": ["allow_public_note"]
+    }
+  ]
+}"#;
+
+    let mut snap = WorkspaceSnapshot::new();
+    snap.set_file("app.wodget", app).unwrap();
+    snap.set_entry("app.wodget").unwrap();
+    snap.set_document_overlay("config/app-policy.json", "{ bad", true, false)
+        .unwrap();
+    snap.set_document_overlay("config/app.contract.json", contract, false, true)
+        .unwrap();
+    let mut eng = IdeEngine::new(snap);
+
+    let bad_pol = eng.diagnose(true);
+    assert!(
+        bad_pol
+            .diagnostics
+            .iter()
+            .any(|d| d.file == "config/app-policy.json" && d.code == "POLICY")
+    );
+    assert!(
+        !bad_pol
+            .diagnostics
+            .iter()
+            .any(|d| d.file == "policy.json" || d.file == "flow.contract.json")
+    );
+
+    eng.snapshot_mut()
+        .set_document_overlay("config/app-policy.json", policy, true, false)
+        .unwrap();
+    let vio_res = eng.diagnose(true);
+    let vio = vio_res
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "FLOW_CONTRACT_VIOLATION")
+        .expect("expected flow violation");
+    assert_eq!(vio.file, "app.wodget");
+    let fix_idx = vio
+        .quick_fixes
+        .iter()
+        .position(|f| f.kind == "quickfix")
+        .expect("expected narrow flow quick fix");
+    assert_eq!(
+        vio.quick_fixes[fix_idx].edits.edits[0].file,
+        "config/app.contract.json"
+    );
+
+    let applied = eng
+        .apply_quick_fix_targeted(&QuickFixSelector::by_id(&vio.diagnostic_id), fix_idx, false)
+        .expect("apply flow fix");
+    assert!(applied.diagnose.valid);
+    assert_eq!(
+        applied.updated_files.keys().cloned().collect::<Vec<_>>(),
+        vec!["config/app.contract.json".to_owned()]
+    );
+    assert_eq!(eng.snapshot().effective_file("policy.json"), None);
+    assert_eq!(eng.snapshot().effective_file("flow.contract.json"), None);
+    assert_eq!(
+        eng.snapshot().effective_flow_contract_path(),
+        Some("config/app.contract.json")
+    );
+}

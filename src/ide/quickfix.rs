@@ -110,9 +110,14 @@ pub fn format_source(
             .get(&path)
             .map(String::as_str)
             .or_else(|| {
-                if snapshot.policy_path() == Some(path.as_str()) {
+                if snapshot.effective_policy_path() == Some(path.as_str())
+                    || (snapshot.effective_policy_path().is_none() && path == "policy.json")
+                {
                     snapshot.effective_policy()
-                } else if snapshot.flow_contract_path() == Some(path.as_str()) {
+                } else if snapshot.effective_flow_contract_path() == Some(path.as_str())
+                    || (snapshot.effective_flow_contract_path().is_none()
+                        && path == "flow.contract.json")
+                {
                     snapshot.effective_flow_contract()
                 } else {
                     None
@@ -131,8 +136,7 @@ pub fn format_source(
                 .run(|| formatter::format(original))
                 .map_err(|d| IdeError::new(d.code, d.message))?
         } else if path.ends_with(".json") {
-            let value: serde_json::Value = serde_json::from_str(original)
-                .map_err(|e| IdeError::new("JSON_FORMAT", e.to_string()))?;
+            let value = parse_json_unique(&path, original)?;
             let mut pretty = serde_json::to_string_pretty(&value)
                 .map_err(|e| IdeError::new("JSON_FORMAT", e.to_string()))?;
             pretty.push('\n');
@@ -304,12 +308,12 @@ pub fn apply_quick_fix_targeted(
 
     let mut effective = snapshot.effective_files();
     if let Some(p_json) = snapshot.effective_policy() {
-        let p_path = snapshot.policy_path().unwrap_or("policy.json");
+        let p_path = snapshot.effective_policy_path().unwrap_or("policy.json");
         effective.insert(p_path.to_owned(), p_json.to_owned());
     }
     if let Some(c_json) = snapshot.effective_flow_contract() {
         let c_path = snapshot
-            .flow_contract_path()
+            .effective_flow_contract_path()
             .unwrap_or("flow.contract.json");
         effective.insert(c_path.to_owned(), c_json.to_owned());
     }
@@ -325,17 +329,24 @@ pub fn apply_quick_fix_targeted(
     // Apply edits onto a cloned preview first so overlay errors never partially mutate `snapshot`.
     let mut preview = snapshot.clone();
     for (path, new_text) in &updated_files {
-        let is_contract = preview.flow_contract_path() == Some(path.as_str())
-            || (preview.flow_contract_path().is_none()
-                && path == "flow.contract.json"
-                && preview.effective_flow_contract().is_some());
-        let is_policy = preview.policy_path() == Some(path.as_str())
-            || (preview.policy_path().is_none()
-                && path == "policy.json"
-                && preview.effective_policy().is_some());
-        if is_contract {
+        let matches_contract_path = preview.effective_flow_contract_path() == Some(path.as_str());
+        let matches_policy_path = preview.effective_policy_path() == Some(path.as_str());
+        let is_inline_contract = preview.effective_flow_contract_path().is_none()
+            && path == "flow.contract.json"
+            && preview.effective_flow_contract().is_some();
+        let is_inline_policy = preview.effective_policy_path().is_none()
+            && path == "policy.json"
+            && preview.effective_policy().is_some();
+        if matches_contract_path || matches_policy_path {
+            preview.set_document_overlay(
+                path,
+                new_text.clone(),
+                matches_policy_path,
+                matches_contract_path,
+            )?;
+        } else if is_inline_contract {
             preview.set_flow_contract_overlay(new_text.clone())?;
-        } else if is_policy {
+        } else if is_inline_policy {
             preview.set_policy_overlay(new_text.clone())?;
         } else {
             preview.set_overlay(path, new_text.clone())?;
@@ -1082,10 +1093,10 @@ fn suggest_flow_contract_allow_fix(
     };
 
     let contract_path = snapshot
-        .flow_contract_path()
+        .effective_flow_contract_path()
         .unwrap_or("flow.contract.json");
     let raw = snapshot.effective_flow_contract()?;
-    let mut doc: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let mut doc = parse_json_unique(contract_path, raw).ok()?;
     let sf = SourceFile::new(contract_path.to_owned(), raw);
 
     let obj = doc.as_object_mut()?;
@@ -1355,6 +1366,177 @@ fn format_flow_fix_title(endpoint: &Endpoint, rule_id: &str) -> String {
         }
         _ => format!("Update flow contract rule `{rule_id}`"),
     }
+}
+
+/// Internal key `serde_json` emits to `Visitor::visit_map` when compiled with
+/// the `arbitrary_precision` feature to preserve exact numeric lexemes.
+const ARBITRARY_PRECISION_NUMBER: &str = "$serde_json::private::Number";
+
+struct UniqueJsonSeed<'a> {
+    path: &'a mut Vec<String>,
+    duplicate: &'a mut Option<(String, String)>,
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for UniqueJsonSeed<'_> {
+    type Value = serde_json::Value;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for UniqueJsonSeed<'_> {
+    type Value = serde_json::Value;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("any valid JSON value without duplicate object keys")
+    }
+
+    fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::Bool(value))
+    }
+
+    fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E> {
+        Ok(serde_json::Number::from_f64(value)
+            .map_or(serde_json::Value::Null, serde_json::Value::Number))
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::String(value.to_owned()))
+    }
+
+    fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::String(value))
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::Null)
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::Null)
+    }
+
+    fn visit_some<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut items = Vec::new();
+        let mut idx = 0usize;
+        loop {
+            self.path.push(idx.to_string());
+            let next = seq.next_element_seed(UniqueJsonSeed {
+                path: self.path,
+                duplicate: self.duplicate,
+            });
+            self.path.pop();
+            match next? {
+                Some(item) => {
+                    items.push(item);
+                    idx += 1;
+                }
+                None => break,
+            }
+        }
+        Ok(serde_json::Value::Array(items))
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        use serde::de::Error;
+        let mut object = serde_json::Map::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if object.is_empty() && key == ARBITRARY_PRECISION_NUMBER {
+                let digits: String = map.next_value()?;
+                return digits
+                    .parse()
+                    .map(serde_json::Value::Number)
+                    .map_err(A::Error::custom);
+            }
+            if object.contains_key(&key) {
+                *self.duplicate = Some((key.clone(), format_json_pointer(self.path)));
+                return Err(A::Error::custom(format_args!("duplicate JSON key `{key}`")));
+            }
+            self.path.push(key.clone());
+            let value = map.next_value_seed(UniqueJsonSeed {
+                path: self.path,
+                duplicate: self.duplicate,
+            });
+            self.path.pop();
+            object.insert(key, value?);
+        }
+        Ok(serde_json::Value::Object(object))
+    }
+}
+
+fn format_json_pointer(segments: &[String]) -> String {
+    let mut out = String::new();
+    for seg in segments {
+        out.push('/');
+        for ch in seg.chars() {
+            match ch {
+                '~' => out.push_str("~0"),
+                '/' => out.push_str("~1"),
+                other => out.push(other),
+            }
+        }
+    }
+    out
+}
+
+/// Strictly parses arbitrary JSON while rejecting duplicate object keys at
+/// every nesting level (including equivalent escaped key spellings and objects
+/// inside arrays) and rejecting trailing tokens.
+fn parse_json_unique(file_path: &str, raw: &str) -> Result<serde_json::Value, IdeError> {
+    let mut path = Vec::new();
+    let mut duplicate = None;
+    let mut de = serde_json::Deserializer::from_str(raw);
+    let result = serde::de::DeserializeSeed::deserialize(
+        UniqueJsonSeed {
+            path: &mut path,
+            duplicate: &mut duplicate,
+        },
+        &mut de,
+    );
+    let value = match result {
+        Ok(value) => value,
+        Err(err) => {
+            if let Some((key, pointer)) = duplicate {
+                let location = if err.line() > 0 {
+                    format!(" at line {} column {}", err.line(), err.column())
+                } else {
+                    String::new()
+                };
+                let scope = if pointer.is_empty() {
+                    "root object".to_owned()
+                } else {
+                    format!("`{pointer}`")
+                };
+                return Err(IdeError::new(
+                    "JSON_DUPLICATE_KEY",
+                    format!("duplicate JSON key `{key}` in `{file_path}` ({scope}){location}"),
+                ));
+            }
+            return Err(IdeError::new("JSON_FORMAT", err.to_string()));
+        }
+    };
+    de.end()
+        .map_err(|err| IdeError::new("JSON_FORMAT", err.to_string()))?;
+    Ok(value)
 }
 
 #[cfg(test)]

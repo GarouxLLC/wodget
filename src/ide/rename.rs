@@ -173,7 +173,10 @@ pub fn rename_symbol(
     // Flag matching policy & flow-contract JSON references so the caller/agent knows.
     let mut flagged_json_references = Vec::new();
     if let Some(policy_raw) = snapshot.effective_policy() {
-        let policy_file = snapshot.policy_path().unwrap_or("policy.json").to_owned();
+        let policy_file = snapshot
+            .effective_policy_path()
+            .unwrap_or("policy.json")
+            .to_owned();
         collect_json_flags(
             &policy_file,
             policy_raw,
@@ -183,7 +186,7 @@ pub fn rename_symbol(
     }
     if let Some(contract_raw) = snapshot.effective_flow_contract() {
         let contract_file = snapshot
-            .flow_contract_path()
+            .effective_flow_contract_path()
             .unwrap_or("flow.contract.json")
             .to_owned();
         collect_json_flags(

@@ -1543,8 +1543,9 @@ only; no whole-compiler, whole-browser, or noninterference claim follows):
     failing check pass, emit exact narrow endpoints (`field_path` including
     list segments or `capability_occurrence`), and suppress unrepresentable,
     ambiguous, `forbid`, `allow_ref`, grouped `from`, and list-structure cases.
-  - **Snapshot-bound diagnostic selectors & syntax-aware quick fixes:** Every
-    diagnostic carries a deterministic snapshot-bound `diagnostic_id`;
+  - **Snapshot-bound diagnostic selectors, strict JSON formatting & syntax-aware quick fixes:**
+    Every diagnostic carries a deterministic snapshot-bound `diagnostic_id`
+    (binding active entrypoint and effective configuration paths);
     `apply_quick_fix_targeted` requires `fix_index` plus either a nonempty
     `diagnostic_id` or both nonempty `file` and `diagnostic_code`, rejecting
     incomplete/empty selectors (`INVALID_SELECTOR`), stale IDs
@@ -1553,7 +1554,14 @@ only; no whole-compiler, whole-browser, or noninterference claim follows):
     retaining unique legacy lookups. Missing-capability `uses` quick fixes
     resolve the enclosing actor by AST span and locate insertion points via
     real lexer tokens (preserving comments, strings, indentation, and CRLF,
-    and suppressing duplicates or uncertain/malformed edits).
+    and suppressing duplicates or uncertain/malformed edits). `format_source`
+    parses JSON with a duplicate-key-detecting visitor (`JSON_DUPLICATE_KEY`
+    across every nesting level, escaped key spellings, and objects in arrays)
+    before formatting or staging any file. `WorkspaceSnapshot::effective_policy_path`
+    and `effective_flow_contract_path` preserve the real path of unsaved
+    alternate configuration drafts separately from persisted configuration
+    identity so diagnostics and flow quick-fixes target the actual buffer URI
+    and closing an unrelated alternate buffer never clears the active config.
   - **Compiler-derived web fetch eligibility:** `compile_summary` derives
     `CompileTarget::Web` fetch-profile eligibility from the shared compiler
     classifier (`providers::neutral::fetch_profile::classify_ses_checked` /
@@ -1577,7 +1585,9 @@ only; no whole-compiler, whole-browser, or noninterference claim follows):
     `wodget mcp` refreshes a coherent snapshot of workspace sources, policy,
     and flow contract from disk before every workspace-dependent request
     (including `verify_synthetic_preview`) while preserving the SHA-256
-    `AnalysisCache` and scoping request overlays strictly to that request.
+    `AnalysisCache` and scoping request overlays and optional `entry`
+    overrides (`diagnose` / `apply_quick_fix`) strictly to that request
+    without persisting speculative overlays or mutating the default entry.
     `rename_symbol`, `format_source(write: true)`, and `apply_quick_fix(dry_run: false)`
     share a staged multi-file persistence path (`write_batch_transactional`):
     all targets are preflighted for confinement, writability, path-specific
@@ -1595,15 +1605,24 @@ only; no whole-compiler, whole-browser, or noninterference claim follows):
     clobbering concurrent external edits), reports any `rollback_conflicts`
     and `unrecovered_paths` explicitly in the structured error, and reconciles
     the session snapshot with disk.
-  - **LSP transactional synchronization, stale-edit blocking & JSON limit parity:**
+  - **LSP transactional synchronization, unavailable-source blocking, discovery completeness & JSON limit parity:**
     Path-specific file limits (`source_file_bytes()` for `.wodget`/`.ifc`,
     `4 MiB` for policy and flow-contract JSON including recognized alternate
     filenames) apply consistently across startup discovery, `didOpen`,
     `didChange`, `didSave`, and `didClose`, while active JSON buffers are
     single-counted against the separate `4 MiB` aggregate overlay budget and
-    updated all-or-nothing. Oversized active configuration files surface
-    explicit `FILE_TOO_LARGE` diagnostics instead of being silently treated as
-    absent or retaining discarded overlays. Rejected `didOpen`/`didChange`
+    updated all-or-nothing. Startup discovery counts distinct eligible source
+    and selected configuration files against the `1,024`-file cap (ignoring
+    skipped/non-eligible files), propagates configuration registration errors,
+    and fails `initialize` visibly with `WORKSPACE_FILE_LIMIT` on genuine
+    overflow across both CLI-pinned and client-selected roots so partial
+    workspace-wide renames cannot execute. Oversized active configuration and
+    source files surface explicit `FILE_TOO_LARGE` diagnostics instead of
+    being silently treated as absent or retaining discarded overlays; closing
+    an oversized source invalidates both the overlay and stale persisted copy
+    and retains an explicit unavailable-source state blocking direct edits and
+    dependent cross-file renames/code actions until valid content is loaded
+    while keeping unrelated synchronized files usable. Rejected `didOpen`/`didChange`
     notifications emit visible `window/showMessage` and `window/logMessage`
     notifications, preserve prior consistent state, and mark the document
     desynchronized so subsequent incremental ranged edits and stale edit

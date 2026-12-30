@@ -2845,3 +2845,648 @@ fn finding4_apply_quick_fix_targeted_requires_complete_selector_even_with_single
     assert!(applied_legacy.diagnose.valid);
     assert!(applied_legacy.updated_files["app.wodget"].contains("uses post;"));
 }
+
+#[test]
+fn r4_finding2_format_source_rejects_duplicate_json_keys_and_formats_valid_json_idempotently() {
+    // 1. Duplicate keys across top-level, nested objects, conflicting values,
+    //    escaped key spellings, and objects inside arrays in BOTH policy and contract JSON.
+    let dup_policy_cases: &[(&str, &str, &str)] = &[
+        (
+            "top_level_conflicting",
+            r#"{"schema_version": 2, "schema_version": 3, "data": {}, "capabilities": {}, "actors": {}}"#,
+            "schema_version",
+        ),
+        (
+            "top_level_escaped",
+            r#"{"schema_version": 3, "\u0073chema_version": 3, "data": {}, "capabilities": {}, "actors": {}}"#,
+            "schema_version",
+        ),
+        (
+            "nested_conflicting",
+            r#"{
+  "schema_version": 3,
+  "data": { "board": { "fields": { "message": "text" } } },
+  "capabilities": { "post": { "store": "board", "field": "message" } },
+  "actors": {
+    "greeter": { "reads": ["board"], "reads": [], "uses": ["post"] }
+  }
+}"#,
+            "reads",
+        ),
+        (
+            "nested_escaped",
+            r#"{
+  "schema_version": 3,
+  "data": { "board": { "fields": { "message": "text", "m\u0065ssage": "number" } } },
+  "capabilities": {},
+  "actors": {}
+}"#,
+            "message",
+        ),
+    ];
+
+    for (label, raw_policy, expected_key) in dup_policy_cases {
+        let mut snap = WorkspaceSnapshot::new();
+        snap.set_file("app.wodget", hello_app()).unwrap();
+        snap.set_policy(Some("policy.json"), *raw_policy).unwrap();
+        snap.set_entry("app.wodget").unwrap();
+        let mut eng = IdeEngine::new(snap);
+
+        let err = eng
+            .format_source(&["policy.json".into()])
+            .expect_err(&format!("duplicate policy case `{label}` must be rejected"));
+        assert_eq!(
+            err.code, "JSON_DUPLICATE_KEY",
+            "case `{label}` error: {err:?}"
+        );
+        assert!(
+            err.message.contains(expected_key) && err.message.contains("policy.json"),
+            "case `{label}` message must name key `{expected_key}` and file: {}",
+            err.message
+        );
+
+        // Subsequent diagnostics still report the original duplicate in policy.json.
+        let diag = eng.diagnose(true);
+        assert!(!diag.valid);
+        let pol_diag = diag
+            .diagnostics
+            .iter()
+            .find(|d| d.file == "policy.json" && d.code == "POLICY")
+            .unwrap_or_else(|| {
+                panic!(
+                    "case `{label}` expected POLICY diagnostic, got {:?}",
+                    diag.diagnostics
+                )
+            });
+        assert!(
+            pol_diag.message.to_ascii_lowercase().contains("duplicate"),
+            "case `{label}` diagnostic should mention duplicate: {}",
+            pol_diag.message
+        );
+    }
+
+    let dup_contract_cases: &[(&str, &str, &str)] = &[
+        (
+            "top_level_conflicting",
+            r#"{"schema_version": 1, "schema_version": 2, "nodes": [], "edges": [], "restrictions": []}"#,
+            "schema_version",
+        ),
+        (
+            "object_inside_array_conflicting",
+            r#"{
+  "schema_version": 2,
+  "nodes": [
+    {
+      "id": "name",
+      "kind": "source",
+      "kind": "sink",
+      "endpoint": {"kind": "user_input", "input": "actor:greeter/name", "field_path": []}
+    }
+  ],
+  "edges": [],
+  "restrictions": []
+}"#,
+            "kind",
+        ),
+        (
+            "nested_inside_array_escaped",
+            r#"{
+  "schema_version": 2,
+  "nodes": [
+    {
+      "id": "name",
+      "kind": "source",
+      "endpoint": {
+        "kind": "user_input",
+        "\u006bind": "host_effect",
+        "input": "actor:greeter/name",
+        "field_path": []
+      }
+    }
+  ],
+  "edges": [],
+  "restrictions": []
+}"#,
+            "kind",
+        ),
+    ];
+
+    for (label, raw_contract, expected_key) in dup_contract_cases {
+        let mut snap = WorkspaceSnapshot::new();
+        snap.set_file("app.wodget", hello_app()).unwrap();
+        snap.set_policy(Some("policy.json"), hello_policy())
+            .unwrap();
+        snap.set_flow_contract(Some("flow.contract.json"), *raw_contract)
+            .unwrap();
+        snap.set_entry("app.wodget").unwrap();
+        let mut eng = IdeEngine::new(snap);
+
+        let err = eng
+            .format_source(&["flow.contract.json".into()])
+            .expect_err(&format!(
+                "duplicate contract case `{label}` must be rejected"
+            ));
+        assert_eq!(
+            err.code, "JSON_DUPLICATE_KEY",
+            "case `{label}` error: {err:?}"
+        );
+        assert!(
+            err.message.contains(expected_key) && err.message.contains("flow.contract.json"),
+            "case `{label}` message must name key `{expected_key}` and file: {}",
+            err.message
+        );
+
+        let diag = eng.diagnose(true);
+        assert!(!diag.valid);
+        let contract_diag = diag
+            .diagnostics
+            .iter()
+            .find(|d| d.file == "flow.contract.json" && d.code == "FLOW_CONTRACT_INVALID")
+            .unwrap_or_else(|| {
+                panic!(
+                    "case `{label}` expected FLOW_CONTRACT_INVALID diagnostic, got {:?}",
+                    diag.diagnostics
+                )
+            });
+        assert!(
+            contract_diag
+                .message
+                .to_ascii_lowercase()
+                .contains("duplicate"),
+            "case `{label}` diagnostic should mention duplicate: {}",
+            contract_diag.message
+        );
+    }
+
+    // 2. Arbitrary JSON: object inside top-level array with duplicate keys,
+    //    escaped duplicate keys, trailing tokens, and batch failure atomicity.
+    let mut arb_snap = WorkspaceSnapshot::new();
+    arb_snap
+        .set_file("valid_needs_fmt.json", r#"{"b":1,"a":[true,null,-2.5]}"#)
+        .unwrap();
+    arb_snap
+        .set_file("array_dup.json", r#"[{"k": 1, "k": 2}]"#)
+        .unwrap();
+    arb_snap
+        .set_file("escaped_dup.json", r#"{"a": 1, "\u0061": 2}"#)
+        .unwrap();
+    arb_snap
+        .set_file("trailing.json", r#"{"a": 1} {"b": 2}"#)
+        .unwrap();
+    let arb_eng = IdeEngine::new(arb_snap);
+
+    let batch_err = arb_eng
+        .format_source(&["valid_needs_fmt.json".into(), "array_dup.json".into()])
+        .expect_err("batch with duplicate key in second file must fail");
+    assert_eq!(batch_err.code, "JSON_DUPLICATE_KEY");
+    assert!(batch_err.message.contains("`k`"));
+    assert!(batch_err.message.contains("/0"));
+
+    let esc_err = arb_eng
+        .format_source(&["escaped_dup.json".into()])
+        .expect_err("escaped duplicate key must fail");
+    assert_eq!(esc_err.code, "JSON_DUPLICATE_KEY");
+    assert!(esc_err.message.contains("`a`"));
+
+    let trail_err = arb_eng
+        .format_source(&["trailing.json".into()])
+        .expect_err("trailing JSON tokens must fail");
+    assert_eq!(trail_err.code, "JSON_FORMAT");
+
+    // 3. Valid policy, valid flow contract, and valid arbitrary non-schema JSON
+    //    all format twice with preserved values, strict idempotence, and compiler acceptance.
+    let compact_policy = r#"{"schema_version":3,"data":{"board":{"fields":{"message":"text"}}},"capabilities":{"post":{"store":"board","field":"message"}},"actors":{"greeter":{"reads":[],"uses":["post"]},"reader":{"reads":["board"],"uses":[]}}}"#;
+    let compact_contract = r#"{"schema_version":2,"nodes":[{"id":"name","kind":"source","endpoint":{"kind":"user_input","input":"actor:greeter/name","field_path":[]}},{"id":"board_message","kind":"sink","endpoint":{"kind":"capability_argument","capability":"post","field_path":[]}}],"edges":[],"restrictions":[]}"#;
+    let arbitrary_json = r#"{"count":42,"big":123456789012345678901234567890,"ratio":-0.125,"active":true,"empty":null,"items":[1,{"nested":"ok","arr":[]}]}"#;
+
+    let mut valid_snap = WorkspaceSnapshot::new();
+    valid_snap
+        .set_policy(Some("policy.json"), compact_policy)
+        .unwrap();
+    valid_snap
+        .set_flow_contract(Some("flow.contract.json"), compact_contract)
+        .unwrap();
+    valid_snap.set_file("custom.json", arbitrary_json).unwrap();
+
+    let first_pass = IdeEngine::new(valid_snap.clone())
+        .format_source(&[
+            "policy.json".into(),
+            "flow.contract.json".into(),
+            "custom.json".into(),
+        ])
+        .expect("first format pass succeeds");
+    assert_eq!(first_pass.len(), 3);
+    assert!(first_pass.iter().all(|f| f.changed));
+
+    let formatted_policy = &first_pass[0].formatted;
+    let formatted_contract = &first_pass[1].formatted;
+    let formatted_arbitrary = &first_pass[2].formatted;
+
+    // Semantic values preserved and accepted by compiler readers.
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(formatted_policy).unwrap(),
+        serde_json::from_str::<serde_json::Value>(compact_policy).unwrap()
+    );
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(formatted_contract).unwrap(),
+        serde_json::from_str::<serde_json::Value>(compact_contract).unwrap()
+    );
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(formatted_arbitrary).unwrap(),
+        serde_json::from_str::<serde_json::Value>(arbitrary_json).unwrap()
+    );
+    assert!(
+        formatted_arbitrary.contains("123456789012345678901234567890"),
+        "arbitrary precision integer must be preserved: {formatted_arbitrary}"
+    );
+    Policy::from_json(formatted_policy).expect("formatted policy accepted by Policy::from_json");
+    flow_contract::parse(formatted_contract)
+        .expect("formatted contract accepted by flow_contract::parse");
+
+    // Second pass is strictly idempotent.
+    let mut second_snap = WorkspaceSnapshot::new();
+    second_snap
+        .set_policy(Some("policy.json"), formatted_policy.clone())
+        .unwrap();
+    second_snap
+        .set_flow_contract(Some("flow.contract.json"), formatted_contract.clone())
+        .unwrap();
+    second_snap
+        .set_file("custom.json", formatted_arbitrary.clone())
+        .unwrap();
+    let second_pass = IdeEngine::new(second_snap)
+        .format_source(&[
+            "policy.json".into(),
+            "flow.contract.json".into(),
+            "custom.json".into(),
+        ])
+        .expect("second format pass succeeds");
+    for (first, second) in first_pass.iter().zip(second_pass.iter()) {
+        assert_eq!(first.formatted, second.formatted);
+        assert!(!second.changed);
+        assert!(second.diff.is_empty());
+    }
+}
+
+#[test]
+fn r4_finding3_unsaved_alternate_configs_preserve_exact_uri_and_lifecycle() {
+    let app = r#"app "AltConfigFlow" {
+  layout workspace;
+  record Submission {
+    public_note: text;
+    secret_field: text;
+  }
+  record Ack {
+    ok: bool;
+  }
+  capability submit mutation(Submission) -> Ack;
+  actor intake {
+    uses submit;
+    state ssn: text = "";
+    action send() {
+      let _r = await submit(Submission { public_note: "safe", secret_field: ssn });
+    }
+    view {
+      <section>
+        <input input="ssn" bind:value={ssn}>
+        <button on:click={send()}>Send</button>
+      </section>
+    }
+  }
+}
+"#;
+    let valid_policy = r#"{
+  "schema_version": 3,
+  "records": {
+    "Submission": { "public_note": "text", "secret_field": "text" },
+    "Ack": { "ok": "bool" }
+  },
+  "data": {},
+  "capabilities": {},
+  "operations": {
+    "submit": {
+      "kind": "mutation",
+      "input": { "record": "Submission" },
+      "output": { "record": "Ack" },
+      "binding": "submit_api"
+    }
+  },
+  "providers": {
+    "submit_api": { "transport": "json", "path": "/api/submit" }
+  },
+  "actors": {
+    "intake": { "reads": [], "uses": ["submit"] }
+  }
+}"#;
+    let violating_contract = r#"{
+  "schema_version": 2,
+  "nodes": [
+    {
+      "id": "ssn",
+      "kind": "source",
+      "endpoint": { "kind": "user_input", "input": "actor:intake/ssn", "field_path": [] }
+    },
+    {
+      "id": "allow_public_note",
+      "kind": "sink",
+      "endpoint": { "kind": "capability_argument", "capability": "submit", "field_path": ["public_note"] }
+    }
+  ],
+  "edges": [],
+  "restrictions": [
+    {
+      "id": "confine_ssn",
+      "from": "ssn",
+      "label": "allow_only",
+      "allow": ["allow_public_note"]
+    }
+  ]
+}"#;
+
+    // 1. Start with NO persisted configuration. Open unsaved alternate configs.
+    let mut snap = WorkspaceSnapshot::new();
+    snap.set_file("app.wodget", app).unwrap();
+    snap.set_entry("app.wodget").unwrap();
+    assert_eq!(snap.policy_path(), None);
+    assert_eq!(snap.effective_policy_path(), None);
+    assert_eq!(snap.flow_contract_path(), None);
+    assert_eq!(snap.effective_flow_contract_path(), None);
+
+    let mut eng = IdeEngine::new(snap);
+    eng.snapshot_mut()
+        .set_document_overlay("config/app-policy.json", "{ broken policy", true, false)
+        .unwrap();
+    eng.snapshot_mut()
+        .set_document_overlay("config/app.contract.json", violating_contract, false, true)
+        .unwrap();
+    assert_eq!(eng.snapshot().policy_path(), None);
+    assert_eq!(
+        eng.snapshot().effective_policy_path(),
+        Some("config/app-policy.json")
+    );
+    assert_eq!(eng.snapshot().flow_contract_path(), None);
+    assert_eq!(
+        eng.snapshot().effective_flow_contract_path(),
+        Some("config/app.contract.json")
+    );
+
+    // Policy error must be attributed to exact `config/app-policy.json`, never `policy.json`.
+    let bad_pol_diag = eng.diagnose(true);
+    assert!(!bad_pol_diag.valid);
+    assert!(
+        bad_pol_diag
+            .diagnostics
+            .iter()
+            .any(|d| d.file == "config/app-policy.json" && d.code == "POLICY"),
+        "expected POLICY diagnostic on config/app-policy.json, got {:?}",
+        bad_pol_diag.diagnostics
+    );
+    assert!(
+        !bad_pol_diag
+            .diagnostics
+            .iter()
+            .any(|d| d.file == "policy.json" || d.file == "flow.contract.json"),
+        "default config filenames must not appear: {:?}",
+        bad_pol_diag.diagnostics
+    );
+
+    // Fix policy draft and introduce JSON error in contract draft -> attributed to exact `config/app.contract.json`.
+    eng.snapshot_mut()
+        .set_document_overlay("config/app-policy.json", valid_policy, true, false)
+        .unwrap();
+    eng.snapshot_mut()
+        .set_document_overlay("config/app.contract.json", "{ broken contract", false, true)
+        .unwrap();
+    let bad_contract_diag = eng.diagnose(true);
+    assert!(!bad_contract_diag.valid);
+    assert!(
+        bad_contract_diag
+            .diagnostics
+            .iter()
+            .any(|d| d.file == "config/app.contract.json" && d.code == "FLOW_CONTRACT_INVALID"),
+        "expected FLOW_CONTRACT_INVALID on config/app.contract.json, got {:?}",
+        bad_contract_diag.diagnostics
+    );
+    assert!(
+        !bad_contract_diag
+            .diagnostics
+            .iter()
+            .any(|d| d.file == "policy.json" || d.file == "flow.contract.json")
+    );
+
+    // `describe_policy` and `rename_symbol` JSON flags also use the exact alternate paths.
+    let described = eng.describe_policy(None, None, None).unwrap();
+    assert_eq!(
+        described.policy_path.as_deref(),
+        Some("config/app-policy.json")
+    );
+
+    // 2. Correct both drafts and trigger the representable flow violation.
+    eng.snapshot_mut()
+        .set_document_overlay("config/app.contract.json", violating_contract, false, true)
+        .unwrap();
+
+    let rename_preview = eng
+        .rename_symbol(
+            &SymbolQuery::Name {
+                symbol: "submit".into(),
+            },
+            "send_submission",
+            true,
+        )
+        .expect("rename preview");
+    assert!(
+        rename_preview
+            .flagged_json_references
+            .iter()
+            .any(|r| r.file == "config/app-policy.json")
+    );
+    assert!(
+        rename_preview
+            .flagged_json_references
+            .iter()
+            .any(|r| r.file == "config/app.contract.json")
+    );
+    assert!(
+        !rename_preview
+            .flagged_json_references
+            .iter()
+            .any(|r| r.file == "policy.json" || r.file == "flow.contract.json")
+    );
+
+    let vio_diag = eng.diagnose(true);
+    assert!(!vio_diag.valid);
+    let vio = vio_diag
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "FLOW_CONTRACT_VIOLATION")
+        .expect("expected FLOW_CONTRACT_VIOLATION");
+    assert_eq!(
+        vio.file, "app.wodget",
+        "flow violation diagnostic must stay on source file"
+    );
+    let fix_idx = vio
+        .quick_fixes
+        .iter()
+        .position(|f| f.kind == "quickfix")
+        .expect("expected flow quick fix");
+    let fix = &vio.quick_fixes[fix_idx];
+    assert_eq!(fix.edits.edits.len(), 1);
+    assert_eq!(
+        fix.edits.edits[0].file, "config/app.contract.json",
+        "flow quick fix must target ONLY alternate contract path"
+    );
+
+    let applied = eng
+        .apply_quick_fix_targeted(&QuickFixSelector::by_id(&vio.diagnostic_id), fix_idx, false)
+        .expect("apply flow quick fix to unsaved alternate contract");
+    assert_eq!(
+        applied.updated_files.keys().cloned().collect::<Vec<_>>(),
+        vec!["config/app.contract.json".to_owned()]
+    );
+    assert!(
+        applied.diagnose.valid,
+        "diagnostics: {:?}",
+        applied.diagnose
+    );
+    let flow_check = eng.check_flow_contract(true).expect("recheck rule");
+    assert!(flow_check.passed);
+
+    // Confirm neither default filename exists in updated_files or snapshot!
+    assert!(!applied.updated_files.contains_key("policy.json"));
+    assert!(!applied.updated_files.contains_key("flow.contract.json"));
+    assert_eq!(eng.snapshot().effective_file("policy.json"), None);
+    assert_eq!(eng.snapshot().effective_file("flow.contract.json"), None);
+    assert_eq!(eng.snapshot().flow_contract_path(), None);
+    assert_eq!(
+        eng.snapshot().effective_flow_contract_path(),
+        Some("config/app.contract.json")
+    );
+
+    // 3. Opening and closing a second alternate config buffer MUST NOT clear the active one.
+    eng.snapshot_mut()
+        .set_document_overlay(
+            "config/other-policy.json",
+            "{ \"other\": true }",
+            false,
+            false,
+        )
+        .unwrap();
+    eng.snapshot_mut()
+        .clear_document_overlay("config/other-policy.json", None, true, false)
+        .unwrap();
+    assert_eq!(
+        eng.snapshot().effective_policy_path(),
+        Some("config/app-policy.json")
+    );
+    assert_eq!(eng.snapshot().effective_policy(), Some(valid_policy));
+
+    eng.snapshot_mut()
+        .set_document_overlay(
+            "config/other.contract.json",
+            "{ \"other\": true }",
+            false,
+            false,
+        )
+        .unwrap();
+    eng.snapshot_mut()
+        .clear_document_overlay("config/other.contract.json", None, false, true)
+        .unwrap();
+    assert_eq!(
+        eng.snapshot().effective_flow_contract_path(),
+        Some("config/app.contract.json")
+    );
+    assert!(eng.snapshot().effective_flow_contract().is_some());
+
+    // Switching active policy overlay to a second alternate file with identical invalid JSON
+    // updates diagnostic attribution (no stale cache hit) and closing the older inactive buffer
+    // leaves the newly active buffer intact.
+    eng.snapshot_mut()
+        .set_document_overlay("config/app-policy.json", "{ bad", true, false)
+        .unwrap();
+    let d_first = eng.diagnose(true);
+    assert!(
+        d_first
+            .diagnostics
+            .iter()
+            .any(|d| d.file == "config/app-policy.json" && d.code == "POLICY")
+    );
+    eng.snapshot_mut()
+        .set_document_overlay("config/second-policy.json", "{ bad", true, false)
+        .unwrap();
+    let d_second = eng.diagnose(true);
+    assert!(
+        d_second
+            .diagnostics
+            .iter()
+            .any(|d| d.file == "config/second-policy.json" && d.code == "POLICY"),
+        "expected attribution to switch to config/second-policy.json: {:?}",
+        d_second.diagnostics
+    );
+    eng.snapshot_mut()
+        .clear_document_overlay("config/app-policy.json", None, true, false)
+        .unwrap();
+    assert_eq!(
+        eng.snapshot().effective_policy_path(),
+        Some("config/second-policy.json")
+    );
+
+    // 4. Discard unsaved draft without saving leaves no policy when none was persisted.
+    eng.snapshot_mut()
+        .clear_document_overlay("config/second-policy.json", None, true, false)
+        .unwrap();
+    assert_eq!(eng.snapshot().policy_path(), None);
+    assert_eq!(eng.snapshot().effective_policy_path(), None);
+    assert_eq!(eng.snapshot().effective_policy(), None);
+
+    // 5. Discard unsaved draft restores prior persisted configuration when one exists.
+    eng.snapshot_mut()
+        .set_policy(Some("persisted/base-policy.json"), valid_policy)
+        .unwrap();
+    eng.snapshot_mut()
+        .set_document_overlay("config/temp-policy.json", "{ bad temp", true, false)
+        .unwrap();
+    assert_eq!(
+        eng.snapshot().policy_path(),
+        Some("persisted/base-policy.json")
+    );
+    assert_eq!(
+        eng.snapshot().effective_policy_path(),
+        Some("config/temp-policy.json")
+    );
+    let temp_diag = eng.diagnose(true);
+    assert!(
+        temp_diag
+            .diagnostics
+            .iter()
+            .any(|d| d.file == "config/temp-policy.json" && d.code == "POLICY")
+    );
+
+    eng.snapshot_mut()
+        .clear_document_overlay("config/temp-policy.json", None, true, false)
+        .unwrap();
+    assert_eq!(
+        eng.snapshot().policy_path(),
+        Some("persisted/base-policy.json")
+    );
+    assert_eq!(
+        eng.snapshot().effective_policy_path(),
+        Some("persisted/base-policy.json")
+    );
+    assert_eq!(eng.snapshot().effective_policy(), Some(valid_policy));
+    assert!(eng.diagnose(true).valid);
+
+    // 6. Genuinely pathless inline overlays fall back to conventional filenames.
+    let mut inline_snap = WorkspaceSnapshot::new();
+    inline_snap.set_file("app.wodget", app).unwrap();
+    inline_snap.set_entry("app.wodget").unwrap();
+    inline_snap.set_policy_overlay("{ broken inline").unwrap();
+    assert_eq!(inline_snap.effective_policy_path(), None);
+    let inline_diag = IdeEngine::new(inline_snap).diagnose(true);
+    assert!(
+        inline_diag
+            .diagnostics
+            .iter()
+            .any(|d| d.file == "policy.json" && d.code == "POLICY")
+    );
+}

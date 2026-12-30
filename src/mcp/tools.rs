@@ -7,9 +7,9 @@
 use crate::{
     ide::{
         CompileTarget, DomVocabContext, FlowEndpointFilter, IdeEngine, IdeError, MAX_OVERLAY_BYTES,
-        QuickFixSelector, SymbolQuery, WorkspaceSnapshot, check_flow_contract, compile_summary,
-        diagnose, explain_flow_violation, format_source, list_flow_endpoints,
-        normalize_workspace_path, workspace_summary,
+        QuickFixSelector, SymbolQuery, WorkspaceSnapshot, apply_quick_fix_targeted,
+        check_flow_contract, compile_summary, diagnose, explain_flow_violation, format_source,
+        list_flow_endpoints, normalize_workspace_path, workspace_summary,
     },
     language::source::is_source_path,
     mcp::{
@@ -106,18 +106,18 @@ pub fn tool_definitions(enable_browser_preview: bool) -> Vec<Value> {
         // A. Diagnostics & Incremental Checking
         json!({
             "name": "diagnose",
-            "description": "Run error-recovering workspace diagnostics across .wodget modules, policy, DOM vocabulary, and flow contracts with optional speculative in-memory overlays. Returns snapshot-bound diagnostic_id on each diagnostic plus semantic_checks_run and checks_skipped.",
+            "description": "Run error-recovering workspace diagnostics across .wodget modules, policy, DOM vocabulary, and flow contracts with optional speculative in-memory overlays. Returns snapshot-bound diagnostic_id on each diagnostic (bound to the workspace files, explicit `entry`, and any transient overlays) plus semantic_checks_run and checks_skipped. Callers diagnosing a non-default entrypoint via `entry` must pass the same `entry` to `apply_quick_fix`. Diagnostics produced with transient overlays (`files_overlay`, `policy_overlay`, `contract_overlay`) are speculative and cannot be applied by disk-backed `apply_quick_fix` (which validates against disk contents and never implicitly persists speculative overlays).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "entry": { "type": "string", "description": "Optional workspace-relative entrypoint .wodget/.ifc path." },
+                    "entry": { "type": "string", "description": "Optional workspace-relative entrypoint .wodget/.ifc path. Pass the same `entry` to `apply_quick_fix` when fixing diagnostics for a non-default app." },
                     "files_overlay": {
                         "type": "object",
                         "additionalProperties": { "type": "string" },
-                        "description": "Optional map of workspace-relative file paths to transient UTF-8 source overlays (capped at 4 MiB aggregate)."
+                        "description": "Optional map of workspace-relative file paths to transient UTF-8 source overlays (capped at 4 MiB aggregate). Diagnostics produced under transient overlays are speculative and are not persisted or accepted by `apply_quick_fix`."
                     },
-                    "policy_overlay": { "type": "string", "description": "Optional transient policy JSON string." },
-                    "contract_overlay": { "type": "string", "description": "Optional transient flow-contract JSON string." },
+                    "policy_overlay": { "type": "string", "description": "Optional transient policy JSON string (speculative; never persisted by `apply_quick_fix`)." },
+                    "contract_overlay": { "type": "string", "description": "Optional transient flow-contract JSON string (speculative; never persisted by `apply_quick_fix`)." },
                     "include_warnings": { "type": "boolean", "description": "Include compiler warnings (default: true)." }
                 },
                 "additionalProperties": false
@@ -125,10 +125,15 @@ pub fn tool_definitions(enable_browser_preview: bool) -> Vec<Value> {
         }),
         json!({
             "name": "apply_quick_fix",
-            "description": "Apply (or dry-run preview) a compiler-generated quick fix for a specific diagnostic and re-run workspace diagnostics. Requires `fix_index` plus either a nonempty `diagnostic_id` from diagnose (optionally paired with corroborating `file` and/or `diagnostic_code`) or both nonempty `file` and `diagnostic_code` (legacy unambiguous pair). Rejects incomplete, empty, stale, mismatched, or ambiguous selectors without writing disk. Multi-file writes are staged transactionally; write mode is disabled under --readonly.",
+            "description": "Apply (or dry-run preview) a compiler-generated quick fix for a specific diagnostic and re-run workspace diagnostics. Requires `fix_index` plus either a nonempty `diagnostic_id` from diagnose (optionally paired with corroborating `file` and/or `diagnostic_code`) or both nonempty `file` and `diagnostic_code` (legacy unambiguous pair). When applying a fix for a non-default entrypoint diagnosed via `diagnose({ entry })`, pass the same `entry` here; selection is request-local and does not change the default entrypoint. Validates against disk-backed workspace contents only: diagnostic_ids produced under transient overlays (`files_overlay`, `policy_overlay`, `contract_overlay`) are rejected as stale (`STALE_DIAGNOSTIC`) and speculative overlays are never implicitly persisted. Rejects incomplete, empty, stale, mismatched, or ambiguous selectors without writing disk. Multi-file writes are staged transactionally; write mode is disabled under --readonly.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "entry": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Optional workspace-relative entrypoint .wodget/.ifc path matching the `entry` passed to `diagnose` for a non-default app. Applied request-locally to selector validation, preview, and post-write diagnostics without mutating the default entrypoint."
+                    },
                     "diagnostic_id": {
                         "type": "string",
                         "minLength": 1,
@@ -491,10 +496,7 @@ fn tool_diagnose(
             }
         }
     }
-    let norm_entry = match entry {
-        Some(entry_path) => Some(workspace.reject_symlink_if_present(entry_path)?),
-        None => None,
-    };
+    let norm_entry = validate_entry_arg(entry, workspace)?;
 
     refresh_workspace_snapshot(workspace, engine)?;
 
@@ -513,12 +515,11 @@ fn tool_diagnose(
                 m.keys()
                     .any(|k| normalize_workspace_path(k).ok().as_deref() == Some(entry_path))
             });
-            if !in_overlay && speculative.effective_file(entry_path).is_none() {
-                let content = workspace
-                    .read_confined_file(entry_path, max_file_bytes_for_path(entry_path))?;
-                speculative.set_file(entry_path, content)?;
+            if in_overlay {
+                speculative.set_entry(entry_path)?;
+            } else {
+                apply_disk_entry(&mut speculative, workspace, entry_path)?;
             }
-            speculative.set_entry(entry_path)?;
         }
         if let Some(map) = &files_overlay {
             for (path, content) in map {
@@ -542,6 +543,7 @@ fn tool_apply_quick_fix(
     engine: &mut IdeEngine,
     fault_hook: Option<&WriteFaultHook>,
 ) -> Result<Value, ToolError> {
+    let entry_raw = optional_str(args, "entry")?;
     let diagnostic_id = optional_str(args, "diagnostic_id")?.map(str::to_owned);
     let file_raw = optional_str(args, "file")?;
     let diagnostic_code = optional_str(args, "diagnostic_code")?.map(str::to_owned);
@@ -582,6 +584,7 @@ fn tool_apply_quick_fix(
         )));
     }
 
+    let norm_entry = validate_entry_arg(entry_raw, workspace)?;
     let norm_file = match file_raw {
         Some(f) => Some(workspace.reject_symlink_if_present(f)?),
         None => None,
@@ -603,16 +606,47 @@ fn tool_apply_quick_fix(
 
     // Always compute the deterministic dry-run preview first so invalid/stale/ambiguous
     // selectors or out-of-range fix_index never touch disk or create temp files.
-    let preview = engine.apply_quick_fix_targeted(&selector, fix_index, true)?;
+    // When `entry` is provided, apply it strictly to a request-local cloned snapshot
+    // so the server's default entrypoint is never mutated.
+    let (preview, originals) = if let Some(entry_path) = norm_entry.as_deref() {
+        let mut request_snap = engine.snapshot().clone();
+        apply_disk_entry(&mut request_snap, workspace, entry_path)?;
+        let preview = apply_quick_fix_targeted(
+            &mut request_snap,
+            engine.cache_mut(),
+            &selector,
+            fix_index,
+            true,
+        )?;
+        let originals = snapshot_originals(&request_snap);
+        (preview, originals)
+    } else {
+        let preview = engine.apply_quick_fix_targeted(&selector, fix_index, true)?;
+        let originals = snapshot_originals(engine.snapshot());
+        (preview, originals)
+    };
     if dry_run {
         return to_json(preview).map_err(ToolError::ide);
     }
 
-    let originals = snapshot_originals(engine.snapshot());
     let pending = build_pending_writes(&preview.updated_files, &originals)?;
     persist_batch_and_reconcile(workspace, engine, &pending, fault_hook)?;
 
-    let diagnose_after = engine.diagnose(true);
+    let diagnose_after = if let Some(entry_path) = norm_entry.as_deref() {
+        let mut post_snap = engine.snapshot().clone();
+        if let Err(err) = apply_disk_entry(&mut post_snap, workspace, entry_path) {
+            let committed_paths: Vec<String> = pending
+                .iter()
+                .map(|w| {
+                    normalize_workspace_path(&w.rel_path).unwrap_or_else(|_| w.rel_path.clone())
+                })
+                .collect();
+            return Err(ToolError::post_commit_refresh_failed(committed_paths, err));
+        }
+        diagnose(&post_snap, engine.cache_mut(), true)
+    } else {
+        engine.diagnose(true)
+    };
     let result = crate::ide::ApplyQuickFixResult {
         applied_title: preview.applied_title,
         dry_run: false,
@@ -1103,6 +1137,39 @@ fn persist_batch_and_reconcile(
             Err(ToolError::batch_write(*batch_err))
         }
     }
+}
+
+fn validate_entry_arg(
+    entry: Option<&str>,
+    workspace: &ConfinedWorkspace,
+) -> Result<Option<String>, IdeError> {
+    match entry {
+        Some(entry_path) => {
+            let norm = workspace.reject_symlink_if_present(entry_path)?;
+            if !is_source_path(&norm) {
+                return Err(IdeError::new(
+                    "INVALID_ENTRY",
+                    format!("entrypoint `{norm}` must end in `.wodget` or `.ifc`"),
+                ));
+            }
+            Ok(Some(norm))
+        }
+        None => Ok(None),
+    }
+}
+
+fn apply_disk_entry(
+    snapshot: &mut WorkspaceSnapshot,
+    workspace: &ConfinedWorkspace,
+    norm_entry: &str,
+) -> Result<(), IdeError> {
+    if snapshot.effective_file(norm_entry).is_none() {
+        let content =
+            workspace.read_confined_file(norm_entry, max_file_bytes_for_path(norm_entry))?;
+        snapshot.set_file(norm_entry, content)?;
+    }
+    snapshot.set_entry(norm_entry)?;
+    Ok(())
 }
 
 fn validate_optional_json_arg(

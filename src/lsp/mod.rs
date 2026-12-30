@@ -39,20 +39,32 @@ enum LifecycleState {
 pub struct LspServer {
     config: LspConfig,
     workspace: Option<LspWorkspace>,
+    pinned_limits: Option<crate::limits::CompilerLimits>,
     state: LifecycleState,
     clean_shutdown: bool,
 }
 
 impl LspServer {
-    /// Creates a new [`LspServer`]. If `config.workspace` is specified, validates and loads it eagerly.
+    /// Creates a new [`LspServer`]. If `config.workspace` is specified, validates and loads it
+    /// eagerly (deferring `WORKSPACE_FILE_LIMIT` discovery overflow so `initialize` surfaces a
+    /// visible LSP error and blocks workspace edits until complete discovery succeeds).
     pub fn new(config: LspConfig) -> Result<Self, Box<dyn std::error::Error>> {
+        let mut pinned_limits = None;
         let workspace = match &config.workspace {
-            Some(dir) => Some(LspWorkspace::from_dir(dir)?),
+            Some(dir) => match LspWorkspace::from_dir(dir) {
+                Ok(ws) => Some(ws),
+                Err(err) if err.code == "WORKSPACE_FILE_LIMIT" => {
+                    pinned_limits = Some(crate::limits::CompilerLimits::current());
+                    None
+                }
+                Err(err) => return Err(err.into()),
+            },
             None => None,
         };
         Ok(Self {
             config,
             workspace,
+            pinned_limits,
             state: LifecycleState::Uninitialized,
             clean_shutdown: false,
         })
@@ -186,21 +198,38 @@ impl LspServer {
 
     fn handle_initialize(&mut self, params: Value) -> Result<Value, RpcError> {
         if self.workspace.is_none() {
-            let ws = if let Some(uri) = extract_initialize_root_uri(&params) {
-                LspWorkspace::from_file_uri(&uri)
-                    .map_err(|err| RpcError::invalid_params(err.to_string()))?
+            let map_init_err = |err: crate::lsp::workspace::WorkspaceError| {
+                if err.code == "WORKSPACE_FILE_LIMIT" {
+                    RpcError::request_failed(err.to_string())
+                } else {
+                    RpcError::invalid_params(err.to_string())
+                }
+            };
+            let ws = if let Some(dir) = &self.config.workspace {
+                match &self.pinned_limits {
+                    Some(limits) => limits.run(|| LspWorkspace::from_dir(dir)),
+                    None => LspWorkspace::from_dir(dir),
+                }
+                .map_err(map_init_err)?
+            } else if let Some(uri) = extract_initialize_root_uri(&params) {
+                LspWorkspace::from_file_uri(&uri).map_err(map_init_err)?
             } else if let Some(root_path) = params
                 .get("rootPath")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
             {
-                LspWorkspace::from_dir(std::path::Path::new(root_path))
-                    .map_err(|err| RpcError::invalid_params(err.to_string()))?
+                LspWorkspace::from_dir(std::path::Path::new(root_path)).map_err(map_init_err)?
             } else {
                 let cwd = env::current_dir().map_err(|err| {
                     RpcError::internal(format!("cannot determine working directory: {err}"))
                 })?;
-                LspWorkspace::from_dir(&cwd).map_err(|err| RpcError::internal(err.to_string()))?
+                LspWorkspace::from_dir(&cwd).map_err(|err| {
+                    if err.code == "WORKSPACE_FILE_LIMIT" {
+                        RpcError::request_failed(err.to_string())
+                    } else {
+                        RpcError::internal(err.to_string())
+                    }
+                })?
             };
             self.workspace = Some(ws);
         }

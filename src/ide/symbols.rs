@@ -592,8 +592,8 @@ pub fn workspace_summary(
         compiler_version: COMPILER_VERSION.to_owned(),
         profile: profile.to_owned(),
         entry: snapshot.resolved_entry(),
-        policy_path: snapshot.policy_path().map(str::to_owned),
-        flow_contract_path: snapshot.flow_contract_path().map(str::to_owned),
+        policy_path: snapshot.effective_policy_path().map(str::to_owned),
+        flow_contract_path: snapshot.effective_flow_contract_path().map(str::to_owned),
         modules: index.modules.clone(),
         actors: index.actors.iter().map(|a| a.name.clone()).collect(),
         layout_slots: index.layout_slots.iter().map(|s| s.name.clone()).collect(),
@@ -740,13 +740,13 @@ pub fn goto_definition(
     {
         let sf = SourceFile::new(norm_file, text);
         if let Some((word, _)) = word_at_position(&sf, line, column) {
-            if let Some(c_path) = snapshot.flow_contract_path()
+            if let Some(c_path) = snapshot.effective_flow_contract_path()
                 && let Some(c_raw) = snapshot.effective_flow_contract()
                 && let Some(loc) = find_json_key_value_location(c_path, c_raw, &word)
             {
                 return vec![loc];
             }
-            if let Some(p_path) = snapshot.policy_path()
+            if let Some(p_path) = snapshot.effective_policy_path()
                 && let Some(p_raw) = snapshot.effective_policy()
                 && let Some(loc) = find_json_key_value_location(p_path, p_raw, &word)
             {

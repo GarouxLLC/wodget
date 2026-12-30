@@ -3,9 +3,9 @@
 use crate::{
     ide::{
         CompletionKind, DocumentSymbol, IdeDiagnostic, IdeSeverity, IdeSpan, ReferenceKind,
-        SEMANTIC_TOKEN_TYPES, SymbolQuery, encode_lsp_delta, is_keyword,
+        SEMANTIC_TOKEN_TYPES, SymbolQuery, build_workspace_index, encode_lsp_delta, is_keyword,
     },
-    language::source::SourceFile,
+    language::{modules, source::SourceFile},
     lsp::{
         rpc::{RpcError, notification},
         workspace::{
@@ -16,7 +16,7 @@ use crate::{
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// Advertises all 10 Wodget LSP capabilities in the `initialize` response.
 pub fn server_capabilities() -> Value {
@@ -303,7 +303,7 @@ fn sync_rejection_notifications(
             )
         } else if action == "didClose" && err.code == "FILE_TOO_LARGE" {
             format!(
-                "wodget-lsp {action} cleared unsaved overlay, but on-disk file was rejected ({}): {}",
+                "wodget-lsp {action} cleared unsaved overlay and invalidated stale copy because on-disk file was rejected ({}): {}",
                 err.code, err.message
             )
         } else {
@@ -558,6 +558,7 @@ pub fn handle_prepare_rename(
         .uri_to_relative_path(&parsed.text_document.uri)
         .map_err(|err| RpcError::invalid_params(err.to_string()))?;
     ensure_document_synchronized(workspace, &rel, "textDocument/prepareRename")?;
+    ensure_no_unavailable_dependencies(workspace, &rel, "textDocument/prepareRename")?;
     let (line, col) = resolve_relative_scalar_position(workspace, &rel, parsed.position);
 
     let query = SymbolQuery::Position {
@@ -568,6 +569,7 @@ pub fn handle_prepare_rename(
     let Some(insp) = workspace.engine_mut().inspect_symbol(&query) else {
         return Ok(Value::Null);
     };
+    ensure_symbol_safe_with_unavailable_sources(workspace, &insp, "textDocument/prepareRename")?;
     if is_keyword(&insp.name) {
         return Ok(Value::Null);
     }
@@ -594,21 +596,25 @@ pub fn handle_rename(workspace: &mut LspWorkspace, params: Value) -> Result<Valu
         .uri_to_relative_path(&parsed.text_document.uri)
         .map_err(|err| RpcError::invalid_params(err.to_string()))?;
     ensure_document_synchronized(workspace, &rel, "textDocument/rename")?;
+    ensure_no_unavailable_dependencies(workspace, &rel, "textDocument/rename")?;
     let (line, col) = resolve_relative_scalar_position(workspace, &rel, parsed.position);
+
+    let query = SymbolQuery::Position {
+        file: rel,
+        line,
+        column: col,
+    };
+    if !workspace.unavailable_sources().is_empty()
+        && let Some(insp) = workspace.engine_mut().inspect_symbol(&query)
+    {
+        ensure_symbol_safe_with_unavailable_sources(workspace, &insp, "textDocument/rename")?;
+    }
 
     // Use `dry_run: true` because LSP clients apply the returned WorkspaceEdit
     // and send `textDocument/didChange` notifications back.
     let result = workspace
         .engine_mut()
-        .rename_symbol(
-            &SymbolQuery::Position {
-                file: rel,
-                line,
-                column: col,
-            },
-            &parsed.new_name,
-            true,
-        )
+        .rename_symbol(&query, &parsed.new_name, true)
         .map_err(|err| RpcError::invalid_params(err.message))?;
 
     workspace_edit_to_lsp(workspace, &result.edits, "textDocument/rename")
@@ -666,8 +672,10 @@ pub fn handle_code_action(workspace: &mut LspWorkspace, params: Value) -> Result
             if !code_action_kind_allowed(&fix.kind, parsed.context.only.as_deref()) {
                 continue;
             }
-            // Suppress any code action in full if ANY target file is desynchronized.
-            if !desynced_edit_targets(workspace, &fix.edits).is_empty() {
+            // Suppress any code action in full if ANY target file is desynchronized or unavailable.
+            if !desynced_edit_targets(workspace, &fix.edits).is_empty()
+                || !unavailable_edit_targets(workspace, &fix.edits).is_empty()
+            {
                 continue;
             }
             let key = (
@@ -857,12 +865,167 @@ fn ensure_document_synchronized(
     rel_path: &str,
     action: &str,
 ) -> Result<(), RpcError> {
+    if let Some(err) = workspace.disk_limit_error(rel_path) {
+        return Err(RpcError::request_failed(format!(
+            "{}: cannot execute `{action}` because `{rel_path}` is unavailable ({}); restore valid content and resynchronize via `textDocument/didOpen`, full-text `textDocument/didChange`, or `textDocument/didSave`",
+            err.code, err.message
+        )));
+    }
+    if workspace.is_unavailable_source(rel_path) {
+        return Err(RpcError::request_failed(format!(
+            "FILE_TOO_LARGE: cannot execute `{action}` because source `{rel_path}` is unavailable; restore valid content and resynchronize via `textDocument/didOpen`, full-text `textDocument/didChange`, or `textDocument/didSave`"
+        )));
+    }
     if workspace.is_desynced(rel_path) {
         return Err(RpcError::request_failed(format!(
             "DOCUMENT_DESYNCED: cannot execute `{action}` for desynchronized document `{rel_path}`; resynchronize via a full-text `textDocument/didChange`, `textDocument/didSave`, or `textDocument/didClose` and reopen"
         )));
     }
     Ok(())
+}
+
+fn unavailable_dependencies_for_file(
+    workspace: &mut LspWorkspace,
+    start_file: &str,
+) -> Vec<String> {
+    if workspace.unavailable_sources().is_empty() {
+        return Vec::new();
+    }
+
+    let snapshot = workspace.engine().snapshot().clone();
+    let effective = snapshot.effective_files();
+    let limits = snapshot.limits().clone();
+    let unavailable = workspace.unavailable_sources().clone();
+
+    // Build workspace index once as a fallback for files with syntax errors where
+    // strict `modules::dependencies` cannot parse the full unit.
+    let mut cached_index: Option<std::sync::Arc<crate::ide::WorkspaceIndex>> = None;
+
+    let mut visited: BTreeSet<String> = BTreeSet::new();
+    let mut queue: VecDeque<String> = VecDeque::new();
+    let mut hits: BTreeSet<String> = BTreeSet::new();
+
+    visited.insert(start_file.to_owned());
+    queue.push_back(start_file.to_owned());
+
+    while let Some(current) = queue.pop_front() {
+        let mut resolved_targets: Vec<String> = Vec::new();
+        if let Some(source) = effective.get(&current) {
+            let parsed_deps = limits.run(|| {
+                modules::dependencies(source).ok().map(|specs| {
+                    specs
+                        .into_iter()
+                        .filter_map(|spec| modules::resolve_path(&current, &spec).ok())
+                        .collect::<Vec<_>>()
+                })
+            });
+            if let Some(targets) = parsed_deps {
+                resolved_targets = targets;
+            } else {
+                let index = cached_index.get_or_insert_with(|| {
+                    let engine = workspace.engine_mut();
+                    let snap = engine.snapshot().clone();
+                    build_workspace_index(&snap, engine.cache_mut())
+                });
+                for edge in &index.import_edges {
+                    if edge.file == current
+                        && let Some(target) = &edge.target_file
+                    {
+                        resolved_targets.push(target.clone());
+                    }
+                }
+            }
+        }
+
+        for target in resolved_targets {
+            if unavailable.contains(&target) {
+                hits.insert(target);
+            } else if visited.insert(target.clone()) {
+                queue.push_back(target);
+            }
+        }
+    }
+
+    hits.into_iter().collect()
+}
+
+fn ensure_no_unavailable_dependencies(
+    workspace: &mut LspWorkspace,
+    rel_path: &str,
+    action: &str,
+) -> Result<(), RpcError> {
+    let unavailable = unavailable_dependencies_for_file(workspace, rel_path);
+    if !unavailable.is_empty() {
+        return Err(RpcError::request_failed(format!(
+            "FILE_TOO_LARGE: cannot execute `{action}` in `{rel_path}` because imported module(s) {} are unavailable; restore valid content and resynchronize before editing",
+            unavailable
+                .iter()
+                .map(|p| format!("`{p}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )));
+    }
+    Ok(())
+}
+
+fn ensure_symbol_safe_with_unavailable_sources(
+    workspace: &mut LspWorkspace,
+    insp: &crate::ide::SymbolInspection,
+    action: &str,
+) -> Result<(), RpcError> {
+    if workspace.unavailable_sources().is_empty() {
+        return Ok(());
+    }
+    let decl_file = &insp.declaration.file;
+    if workspace.is_unavailable_source(decl_file) {
+        return Err(RpcError::request_failed(format!(
+            "FILE_TOO_LARGE: cannot execute `{action}` because declaration file `{decl_file}` is unavailable; restore valid content and resynchronize before editing"
+        )));
+    }
+    ensure_no_unavailable_dependencies(workspace, decl_file, action)?;
+
+    // If the target symbol can be exported from a library module (or is an import/export alias),
+    // any unavailable workspace source on disk could import it and would be missed by rename.
+    let engine = workspace.engine_mut();
+    let snap = engine.snapshot().clone();
+    let index = build_workspace_index(&snap, engine.cache_mut());
+    let is_exported = index.export_edges.iter().any(|edge| {
+        edge.file == *decl_file
+            && (edge.resolved_target.as_ref().is_some_and(|t| {
+                t.file == insp.declaration.file
+                    && t.start_byte == insp.declaration.span.start_byte
+                    && t.end_byte == insp.declaration.span.end_byte
+            }) || edge.local_name == insp.name
+                || edge.public_name == insp.name)
+    });
+    if is_exported || matches!(insp.kind.as_str(), "import_alias" | "export_alias") {
+        let unavailable: Vec<String> = workspace
+            .unavailable_sources()
+            .iter()
+            .map(|p| format!("`{p}`"))
+            .collect();
+        return Err(RpcError::request_failed(format!(
+            "FILE_TOO_LARGE: cannot execute `{action}` for exported symbol `{}` while workspace source(s) {} are unavailable; restore valid content and resynchronize before renaming",
+            insp.name,
+            unavailable.join(", ")
+        )));
+    }
+    Ok(())
+}
+
+fn unavailable_edit_targets(
+    workspace: &LspWorkspace,
+    edit: &crate::ide::WorkspaceEdit,
+) -> Vec<String> {
+    let mut bad = BTreeSet::new();
+    for text_edit in &edit.edits {
+        if workspace.is_unavailable_source(&text_edit.file)
+            || workspace.disk_limit_error(&text_edit.file).is_some()
+        {
+            bad.insert(text_edit.file.clone());
+        }
+    }
+    bad.into_iter().collect()
 }
 
 fn desynced_edit_targets(
@@ -932,6 +1095,17 @@ fn workspace_edit_to_lsp(
     edit: &crate::ide::WorkspaceEdit,
     action: &str,
 ) -> Result<Value, RpcError> {
+    let unavailable = unavailable_edit_targets(workspace, edit);
+    if !unavailable.is_empty() {
+        return Err(RpcError::request_failed(format!(
+            "FILE_TOO_LARGE: cannot execute `{action}` because target document(s) {} are unavailable; restore valid content and resynchronize before editing",
+            unavailable
+                .iter()
+                .map(|p| format!("`{p}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )));
+    }
     let desynced = desynced_edit_targets(workspace, edit);
     if !desynced.is_empty() {
         return Err(RpcError::request_failed(format!(

@@ -9,7 +9,7 @@ use crate::{
         self, Contract, RestrictionAllow, RestrictionFrom, RuleStatus, analysis::RuleReport,
     },
     ide::{
-        cache::{AnalysisCache, ProgramCacheKey},
+        cache::{AnalysisCache, ProgramCacheKey, sha256_hex},
         dom_vocab::{all_html_tags, all_svg_tags},
         flow::prepare_flow_analysis_on_checked,
         quickfix::{self, FlowViolationContext},
@@ -293,13 +293,26 @@ pub fn diagnose(
     let entry = snapshot.resolved_entry();
     let policy_raw = snapshot.effective_policy();
     let contract_raw = snapshot.effective_flow_contract();
-    let cache_key = ProgramCacheKey::compute(
+    let policy_path = snapshot.effective_policy_path();
+    let contract_path = snapshot.effective_flow_contract_path();
+    let base_key = ProgramCacheKey::compute(
         entry.as_deref(),
         snapshot.profile(),
         &effective_files,
         policy_raw,
         contract_raw,
     );
+    let cache_key = ProgramCacheKey {
+        fingerprint: sha256_hex(
+            format!(
+                "{}\0PP:{}\0CP:{}",
+                base_key.fingerprint,
+                policy_path.unwrap_or(""),
+                contract_path.unwrap_or("")
+            )
+            .as_bytes(),
+        ),
+    };
     if let Some(cached) = cache.get_diagnostics(&cache_key, include_warnings) {
         return cached;
     }
@@ -371,7 +384,12 @@ fn diagnose_uncached(
         Some(raw) => match Policy::from_json(raw) {
             Ok(p) => Some(p),
             Err(mut diag) => {
-                diag.source = Some(snapshot.policy_path().unwrap_or("policy.json").to_owned());
+                diag.source = Some(
+                    snapshot
+                        .effective_policy_path()
+                        .unwrap_or("policy.json")
+                        .to_owned(),
+                );
                 raw_diagnostics.push(RawDiagnostic::plain(diag));
                 None
             }
@@ -387,7 +405,7 @@ fn diagnose_uncached(
                 let mut diag = Diagnostic::new(err.code.name(), err.to_string(), 1, 1);
                 diag.source = Some(
                     snapshot
-                        .flow_contract_path()
+                        .effective_flow_contract_path()
                         .unwrap_or("flow.contract.json")
                         .to_owned(),
                 );

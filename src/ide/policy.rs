@@ -272,7 +272,7 @@ pub fn describe_policy(
 
     Ok(PolicyDescription {
         schema_version: policy.schema_version,
-        policy_path: snapshot.policy_path().map(str::to_owned),
+        policy_path: snapshot.effective_policy_path().map(str::to_owned),
         operations,
         store_capabilities,
         actors,

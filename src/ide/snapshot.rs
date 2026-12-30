@@ -254,12 +254,16 @@ impl WorkspaceSnapshot {
     /// workspace state with `disk_content`:
     ///
     /// - If `disk_content` is `Some(disk)`: restores `files[path] = disk` (and
-    ///   restores persisted `policy_json` / `flow_contract_json` if applicable).
+    ///   restores or promotes persisted `policy_json` / `flow_contract_json`
+    ///   only when `path` is the persisted config or the active config draft
+    ///   with no conflicting active overlay).
     /// - If `disk_content` is `None`: removes `path` from `files` and clears
-    ///   `policy_json` + `policy_path` (if `path` was the active policy) or
-    ///   `flow_contract_json` + `flow_contract_path` (if `path` was the active
-    ///   flow contract) so discarded unsaved or externally deleted JSON never
-    ///   lingers in the snapshot.
+    ///   the active overlay ONLY if it points to `path`, and clears persisted
+    ///   `policy_json`/`policy_path` (or `flow_contract_json`/`flow_contract_path`)
+    ///   ONLY if `path` matches the persisted config path. Closing an unrelated
+    ///   alternate buffer never clears an active config overlay or persisted
+    ///   configuration, and discarding an unsaved draft restores any prior
+    ///   persisted configuration.
     pub fn clear_document_overlay(
         &mut self,
         path: &str,
@@ -285,44 +289,61 @@ impl WorkspaceSnapshot {
             &self.policy_overlay,
             Some(JsonOverlay::FilePath(p)) if p == &normalized
         );
+        let has_other_policy_overlay =
+            matches!(
+                &self.policy_overlay,
+                Some(JsonOverlay::FilePath(p)) if p != &normalized
+            ) || matches!(&self.policy_overlay, Some(JsonOverlay::Inline(_)));
         let matches_policy_path = self.policy_path.as_deref() == Some(normalized.as_str());
-        let targets_active_policy =
-            matches_policy_path || (is_policy && self.policy_path.is_none());
+        let promotes_persisted_policy = matches_policy_path
+            || (self.policy_path.is_none()
+                && (matches_policy_overlay || (is_policy && !has_other_policy_overlay)));
 
         let matches_contract_overlay = matches!(
             &self.flow_contract_overlay,
             Some(JsonOverlay::FilePath(p)) if p == &normalized
         );
+        let has_other_contract_overlay =
+            matches!(
+                &self.flow_contract_overlay,
+                Some(JsonOverlay::FilePath(p)) if p != &normalized
+            ) || matches!(&self.flow_contract_overlay, Some(JsonOverlay::Inline(_)));
         let matches_contract_path = self.flow_contract_path.as_deref() == Some(normalized.as_str());
-        let targets_active_contract =
-            matches_contract_path || (is_flow_contract && self.flow_contract_path.is_none());
+        let promotes_persisted_contract = matches_contract_path
+            || (self.flow_contract_path.is_none()
+                && (matches_contract_overlay || (is_flow_contract && !has_other_contract_overlay)));
 
-        if matches_policy_overlay || targets_active_policy {
+        if matches_policy_overlay
+            || (matches_policy_path && matches!(&self.policy_overlay, Some(JsonOverlay::Inline(_))))
+        {
             self.policy_overlay = None;
         }
-        if matches_contract_overlay || targets_active_contract {
+        if matches_contract_overlay
+            || (matches_contract_path
+                && matches!(&self.flow_contract_overlay, Some(JsonOverlay::Inline(_))))
+        {
             self.flow_contract_overlay = None;
         }
 
         match disk_content {
             Some(disk) => {
                 self.files.insert(normalized.clone(), disk.clone());
-                if targets_active_policy {
+                if promotes_persisted_policy {
                     self.policy_path = Some(normalized.clone());
                     self.policy_json = Some(disk.clone());
                 }
-                if targets_active_contract {
+                if promotes_persisted_contract {
                     self.flow_contract_path = Some(normalized);
                     self.flow_contract_json = Some(disk);
                 }
             }
             None => {
                 self.files.remove(&normalized);
-                if targets_active_policy {
+                if matches_policy_path {
                     self.policy_path = None;
                     self.policy_json = None;
                 }
-                if targets_active_contract {
+                if matches_contract_path {
                     self.flow_contract_path = None;
                     self.flow_contract_json = None;
                 }
@@ -417,9 +438,38 @@ impl WorkspaceSnapshot {
         self.policy_overlay = None;
     }
 
-    /// Returns the configured policy path, if any.
+    /// Returns the configured persisted policy path, if any.
     pub fn policy_path(&self) -> Option<&str> {
         self.policy_path.as_deref()
+    }
+
+    /// Returns the workspace-relative path of the active effective policy, if known.
+    ///
+    /// Prefers an active document-backed overlay path over the persisted
+    /// `policy_path`, falling back to `"policy.json"` only when that file exists
+    /// in `overlays` or `files`. Returns `None` for genuinely pathless inline
+    /// policy inputs when no persisted `policy_path` is configured.
+    pub fn effective_policy_path(&self) -> Option<&str> {
+        if let Some(overlay) = &self.policy_overlay {
+            match overlay {
+                JsonOverlay::Inline(_) => return self.policy_path.as_deref(),
+                JsonOverlay::FilePath(path) => {
+                    if self.overlays.contains_key(path) {
+                        return Some(path.as_str());
+                    }
+                }
+            }
+        }
+        if let Some(path) = &self.policy_path {
+            return Some(path.as_str());
+        }
+        if self.policy_json.is_some() {
+            return None;
+        }
+        if self.overlays.contains_key("policy.json") || self.files.contains_key("policy.json") {
+            return Some("policy.json");
+        }
+        None
     }
 
     /// Returns the effective policy JSON (overlay takes precedence over persisted policy,
@@ -508,9 +558,41 @@ impl WorkspaceSnapshot {
         self.flow_contract_overlay = None;
     }
 
-    /// Returns the configured flow-contract path, if any.
+    /// Returns the configured persisted flow-contract path, if any.
     pub fn flow_contract_path(&self) -> Option<&str> {
         self.flow_contract_path.as_deref()
+    }
+
+    /// Returns the workspace-relative path of the active effective flow contract, if known.
+    ///
+    /// Prefers an active document-backed overlay path over the persisted
+    /// `flow_contract_path`, falling back to `"flow.contract.json"` only when
+    /// that file exists in `overlays` or `files`. Returns `None` for genuinely
+    /// pathless inline contract inputs when no persisted `flow_contract_path` is
+    /// configured.
+    pub fn effective_flow_contract_path(&self) -> Option<&str> {
+        if let Some(overlay) = &self.flow_contract_overlay {
+            match overlay {
+                JsonOverlay::Inline(_) => return self.flow_contract_path.as_deref(),
+                JsonOverlay::FilePath(path) => {
+                    if self.overlays.contains_key(path) {
+                        return Some(path.as_str());
+                    }
+                }
+            }
+        }
+        if let Some(path) = &self.flow_contract_path {
+            return Some(path.as_str());
+        }
+        if self.flow_contract_json.is_some() {
+            return None;
+        }
+        if self.overlays.contains_key("flow.contract.json")
+            || self.files.contains_key("flow.contract.json")
+        {
+            return Some("flow.contract.json");
+        }
+        None
     }
 
     /// Returns the effective flow-contract JSON.
@@ -926,5 +1008,96 @@ mod tests {
         assert_eq!(err.code, "WORKSPACE_FILE_LIMIT");
         assert_eq!(snap.effective_policy(), None);
         assert_eq!(snap.overlay_bytes(), 0);
+    }
+
+    #[test]
+    fn effective_config_paths_separate_overlay_from_persisted_and_protect_active_on_unrelated_close()
+     {
+        // 1. Unsaved alternate policy & contract preserve exact effective paths while persisted paths stay None.
+        let mut snap = WorkspaceSnapshot::new();
+        snap.set_document_overlay("config/app-policy.json", r#"{"p":1}"#, true, false)
+            .unwrap();
+        snap.set_document_overlay("config/app.contract.json", r#"{"c":1}"#, false, true)
+            .unwrap();
+        assert_eq!(snap.policy_path(), None);
+        assert_eq!(snap.effective_policy_path(), Some("config/app-policy.json"));
+        assert_eq!(snap.flow_contract_path(), None);
+        assert_eq!(
+            snap.effective_flow_contract_path(),
+            Some("config/app.contract.json")
+        );
+
+        // 2. Closing an unrelated alternate buffer (even with is_policy/is_flow_contract=true)
+        //    must NOT clear the active overlay or hijack persisted paths.
+        snap.set_document_overlay("config/other-policy.json", r#"{"p":99}"#, false, false)
+            .unwrap();
+        snap.clear_document_overlay("config/other-policy.json", None, true, false)
+            .unwrap();
+        assert_eq!(snap.policy_path(), None);
+        assert_eq!(snap.effective_policy_path(), Some("config/app-policy.json"));
+        assert_eq!(snap.effective_policy(), Some(r#"{"p":1}"#));
+
+        snap.set_document_overlay("config/other.contract.json", r#"{"c":99}"#, false, false)
+            .unwrap();
+        snap.clear_document_overlay(
+            "config/other.contract.json",
+            Some(r#"{"c":99}"#.into()),
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(snap.flow_contract_path(), None);
+        assert_eq!(
+            snap.effective_flow_contract_path(),
+            Some("config/app.contract.json")
+        );
+        assert_eq!(snap.effective_flow_contract(), Some(r#"{"c":1}"#));
+
+        // 3. Opening a second active draft and closing the older inactive draft keeps the new active one.
+        snap.set_document_overlay("config/second-policy.json", r#"{"p":2}"#, true, false)
+            .unwrap();
+        assert_eq!(
+            snap.effective_policy_path(),
+            Some("config/second-policy.json")
+        );
+        snap.clear_document_overlay("config/app-policy.json", None, true, false)
+            .unwrap();
+        assert_eq!(
+            snap.effective_policy_path(),
+            Some("config/second-policy.json")
+        );
+        assert_eq!(snap.effective_policy(), Some(r#"{"p":2}"#));
+
+        // 4. Discarding an unsaved alternate draft restores prior persisted config.
+        let mut snap2 = WorkspaceSnapshot::new();
+        snap2
+            .set_policy(Some("persisted/base-policy.json"), r#"{"base":true}"#)
+            .unwrap();
+        snap2
+            .set_document_overlay("config/draft-policy.json", r#"{"draft":true}"#, true, false)
+            .unwrap();
+        assert_eq!(snap2.policy_path(), Some("persisted/base-policy.json"));
+        assert_eq!(
+            snap2.effective_policy_path(),
+            Some("config/draft-policy.json")
+        );
+        snap2
+            .clear_document_overlay("config/draft-policy.json", None, true, false)
+            .unwrap();
+        assert_eq!(snap2.policy_path(), Some("persisted/base-policy.json"));
+        assert_eq!(
+            snap2.effective_policy_path(),
+            Some("persisted/base-policy.json")
+        );
+        assert_eq!(snap2.effective_policy(), Some(r#"{"base":true}"#));
+
+        // 5. Genuinely pathless inline overlays return None when no persisted path exists.
+        let mut snap3 = WorkspaceSnapshot::new();
+        snap3.set_policy_overlay(r#"{"inline":true}"#).unwrap();
+        snap3
+            .set_flow_contract_overlay(r#"{"inline":true}"#)
+            .unwrap();
+        assert_eq!(snap3.effective_policy_path(), None);
+        assert_eq!(snap3.effective_flow_contract_path(), None);
     }
 }
