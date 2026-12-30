@@ -116,7 +116,7 @@
     "src/language/authority.rs": "838ecfec70387b796e338a12a2a9f84a463963d742dbe3cce501028e1e3050ba",
     "src/language/check.rs": "98aa686b079d1469a0efdbe261576838da8a8d6177029796ef9615a81730395b",
     "src/limits.rs": "7debfa11c7ec9e5a107cac663948feaeb4496cc7a6a1494c8f906f5472f61a09",
-    "src/main.rs": "b58bffb803917c6233c0c02dfe598f2c4f72978ac60afeb2ded53201a782eb15",
+    "src/main.rs": "5d1d845115a0db10891a76d6ad1e203524893ed163af61e29dfcf5c6cdd818f5",
     "src/providers/host.rs": "75ecb4fd816d5f6684083a75a2b9b59f35c68821c041300ddf66fba38ae0a49c",
     "src/providers/mod.rs": "353fc432e5319cb3f10233e0d07bd66dc479fb64cc0cd1259b8aea265e5f3dc2",
     "src/providers/neutral/abi.rs": "e2fc651909ca4b488dc08a7bc080d4b33022236eabd4164d51ee0120efee5c7b",

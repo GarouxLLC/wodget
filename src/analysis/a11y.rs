@@ -3518,12 +3518,12 @@ struct StyleContrastMeta {
 
 impl StyleContrastMeta {
     fn active_in(&self, scheme: ColorScheme) -> bool {
-        match (self.scheme_filter, scheme) {
-            (SchemeFilter::Both, _) => true,
-            (SchemeFilter::LightOnly, ColorScheme::Light) => true,
-            (SchemeFilter::DarkOnly, ColorScheme::Dark) => true,
-            _ => false,
-        }
+        matches!(
+            (self.scheme_filter, scheme),
+            (SchemeFilter::Both, _)
+                | (SchemeFilter::LightOnly, ColorScheme::Light)
+                | (SchemeFilter::DarkOnly, ColorScheme::Dark)
+        )
     }
 }
 
@@ -4179,11 +4179,10 @@ fn ast_label_nodes_guarantee_name(nodes: &[ast::Node], depth: usize) -> bool {
                             return true;
                         }
                         ast::Attribute::Dynamic { name, value, .. }
-                            if (tag == "img" && name == "alt") || name == "aria-label" =>
+                            if ((tag == "img" && name == "alt") || name == "aria-label")
+                                && ast_expr_guarantees_name(value, 0).0 =>
                         {
-                            if ast_expr_guarantees_name(value, 0).0 {
-                                return true;
-                            }
+                            return true;
                         }
                         _ => {}
                     }

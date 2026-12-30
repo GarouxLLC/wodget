@@ -45,11 +45,11 @@ Actors mounted in static layout slots may opt into `isolated_style`:
 
 ### 2.3 Typed Design Tokens and Static CSS Security Admission
 
-- **Typed `tokens { ... }` block:** Declares light/dark color, spacing, and typography custom properties (`--bg`, `--surface`, `--text`, `--accent`, etc.) with statically known RGB/hex values for both color schemes. Token declarations enable compile-time WCAG contrast verification (Section 4.1) and IDE/MCP autocomplete.
+- **Typed `tokens { ... }` block:** Declares light/dark color, spacing, and typography custom properties (`--bg`, `--surface`, `--text`, `--accent`, etc.) with statically parsed opaque RGB/hex values for both color schemes. Token declarations participate in the same unified custom-property model as ordinary/scoped `style {}` declarations and typed `@parameter`s (enforcing `translate` Z-component restrictions, transitive `@parameter` terminal-property policies, and rejecting `@parameter` redefinitions in light or dark tokens). Typed `@parameter` declarations are top-level global only and rejected inside `@media`, `@container`, mixed `@media`/`@container` nesting, `@keyframes`, and scoped/actor blocks.
 - **Static CSS admission (`--strict-css`, opt-in initially):**
   - Rejects attribute-value exfiltration selectors (e.g., `input[value^="a"]`, `[data-secret*="x"]`).
   - Rejects `url(...)` references to external unapproved origins (only bundled local assets or declared font pins are admitted).
-  - Restricts `position: fixed` and arbitrary `z-index` layering to explicitly declared `<actor-slot name="..." overlay="true" />` slots (with multi-surface actors permitted only when every targeted slot is declared `overlay="true"`) or positive top-level native `dialog` / `[popover]` target selectors so a confined actor cannot visually cover or impersonate a sibling actor. Evaluates both all custom property definitions and any `var(--name, fallback)` fallbacks fail-closed.
+  - Restricts `position: fixed` and arbitrary `z-index` layering to explicitly declared `<actor-slot name="..." overlay="true" />` slots (with multi-surface actors permitted only when every targeted slot is declared `overlay="true"`) or positive top-level native `dialog` / `[popover]` (`[popover]`, `[popover="auto"|"manual"|"hint"]`, admitted through the regular CSS selector grammar across global, scoped, and isolated styles) target selectors so a confined actor cannot visually cover or impersonate a sibling actor. Evaluates both all custom property definitions and any `var(--name, fallback)` fallbacks fail-closed.
   - Admits safe `@keyframes`, CSS `transition`, `@container` queries, and CSS logical properties (`margin-inline`, `padding-block`, `inset-inline`).
 
 ---
@@ -108,32 +108,32 @@ Diagnostics map directly to WCAG 2.1/2.2 Success Criteria (warnings by default f
 |---|---|---|---|
 | `A11Y_IMG_ALT` | 1.1.1 (A) | `<img>` must declare `alt` or explicit decorative mark (`alt=""` + `aria-hidden="true"`). | Insert `alt=""` or prompt for label. |
 | `A11Y_SVG_LABEL` | 1.1.1 (A) | `<svg>` must declare `aria-label`/`<title>` or `aria-hidden="true"`. | Add `aria-hidden="true"` for icon SVGs. |
-| `A11Y_CONTROL_LABEL` | 1.3.1, 3.3.2, 4.1.2 (A) | `<input>`, `<select>`, `<textarea>` must associate with `<label for>`, wrap in `<label>`, or set `aria-label`/`aria-labelledby`. | Insert `<label>` or `aria-label`. |
+| `A11Y_CONTROL_LABEL` | 1.3.1, 3.3.2, 4.1.2 (A) | `<input>`, `<select>`, `<textarea>` must associate with a non-empty `<label for>` (across every reachable branch, excluding hidden/decorative-only subtrees), wrap in a non-empty `<label>` (without counting the wrapped control's own value/placeholder), or set `aria-label`/`aria-labelledby`. | Insert `<label>` or `aria-label`. |
 | `A11Y_INTERACTIVE_NAME` | 2.4.4, 4.1.2 (A) | `<button>` and `<a>` must have statically non-empty text, `aria-label`, or labeled child. | Add `aria-label`. |
 | `A11Y_TABLE_HEADER` | 1.3.1 (A) | Data `<table>` must include `<th>` with valid `scope`. | Add `<thead>` / `scope="col"`. |
-| `A11Y_HEADING_ORDER` | 1.3.1 (A) | Static heading hierarchy must not skip levels (e.g., `<h1>` directly to `<h4>`). | Adjust heading tag level. |
-| `A11Y_CLICKABLE_NON_INTERACTIVE` | 2.1.1, 4.1.2 (A) | Reject `on:click` on `<div>`/`<span>`/non-interactive tags; require `<button>`, `<a>`, or accessible primitive. | Convert to `<button type="button">`. |
+| `A11Y_HEADING_ORDER` | 1.3.1 (A) | Composed document-order heading hierarchy (resolving `<actor-slot />` surfaces in place and repeated `#each` iterations via finite fixpoint) must not skip levels (e.g., `<h1>` directly to `<h4>`). | Adjust heading tag level. |
+| `A11Y_CLICKABLE_NON_INTERACTIVE` | 2.1.1, 4.1.2 (A) | Non-interactive elements with `on:click` require native `<button>`/`<a>` or interactive role + reachable keyboard focus + statically inspected role-appropriate keyboard activation (or verified managed composite focus & keyboard handling; no unconditional composite-role exemptions). | Convert to `<button type="button">` or add keyboard activation. |
 | `A11Y_POSITIVE_TABINDEX` | 2.4.3 (A) | Reject `tabindex > 0`. | Change to `tabindex="0"` or remove. |
 | `A11Y_ARIA_VOCAB` | 4.1.2 (A) | Validate `role` and `aria-*` names/values per tag against `crates/wodget-dom-vocab` (no conflicting native semantics). | Fix or remove invalid ARIA attribute. |
 | `A11Y_PAGE_METADATA` | 2.4.1, 2.4.2, 3.1.1 (A) | Require app title, `<html lang>`, and `<main>` landmark. | Add `<main>` wrapper / title. |
-| `A11Y_TOKEN_CONTRAST` | 1.4.3, 1.4.11 (AA) | When foreground & background resolve to static `tokens { ... }` colors (light & dark themes), compute WCAG relative luminance and enforce `>= 4.5:1` normal text / `>= 3.0:1` large text & UI borders. | Suggest nearest compliant token. |
+| `A11Y_TOKEN_CONTRAST` | 1.4.3, 1.4.11 (AA) | Evaluates parsed `var(...)` references across `tokens {}` plus `:root`/global, same-rule, same-selector, scoped component/actor, and `prefers-color-scheme` CSS overrides (respecting CSS computed-value inheritance semantics); enforces `>= 4.5:1` normal text / `>= 3.0:1` large text & UI borders, recording ambiguous conditional or non-opaque combinations honestly as `unresolved` in Tier 3. | Suggest nearest compliant token. |
 
 ### 4.2 Tier 2 — Automated Headless Chromium Layout Checks
 
 Layout- and geometry-dependent WCAG criteria run in the real-Chromium harness (never claimed from static AST checks alone). Each Tier 2 check reports an explicit status (`pass | fail | partial | unresolved | not_run`) with `scope` and `conditions` metadata, and the aggregate Tier 2 status never reports `"pass"` when any check is `fail`, `unresolved`, `partial`, or `not_run`:
 
-- **1.4.4 Resize Text (200%)** and **1.4.10 Reflow (320px CSS width):** Verified separately — genuine 200% root text scaling (`html.style.fontSize = '200%'`) and 320px CSS viewport reflow — asserting zero unintentional horizontal scrollbars and zero clipped/unreachable fixed sidebars or controls.
-- **1.4.3 Computed Contrast:** Walks opaque ancestor backgrounds across the visible rendered text population; reports non-solid `background-image`/gradients and unresolved transparent roots honestly as `unresolved` (never assumes white) and reports failing text contrasts honestly as `fail`.
-- **2.4.7 Focus Visible** and **2.4.11 Focus Not Obscured:** Verified separately via real CDP `Tab` navigation — comparing unfocused vs. focused computed styles for visible focus indicator deltas (`outline`, `box-shadow`, `border`, `background`, `text-decoration`) and checking `elementFromPoint` unobscured geometry.
-- **2.5.8 Target Size (Minimum 24×24 CSS px, WCAG 2.2 AA):** Evaluates the full visible interactive control population against 24×24 CSS px or the WCAG 2.5.8 spacing rule via `getBoundingClientRect()`.
+- **1.4.4 Resize Text (200%)** and **1.4.10 Reflow (320px CSS width):** Verified separately — baseline-vs-resized 200% text scaling (`html.style.fontSize = '200%'` at 1280×800) measuring actual rendered text scaling per element (so fixed-pixel text that stays unscaled cannot pass) alongside clipping, lost content, horizontal overflow, overlapping/obscured/unreachable controls, and 200% Chromium browser page zoom (`640×400 @ deviceScaleFactor=2`), separate from 320px CSS viewport reflow.
+- **1.4.3 Computed Contrast:** Comprehensive `TreeWalker(SHOW_TEXT)` + form control value traversal with layer-by-layer ancestor opacity compositing; reports gradients/images, CSS filters, `mix-blend-mode`, `backdrop-filter`, and transparent roots honestly as `unresolved` (never assumes white) and reports failing text contrasts honestly as `fail`.
+- **2.4.7 Focus Visible** and **2.4.11 Focus Not Obscured:** Verified separately via real CDP `Tab` sweeps across all visible tabbable controls (beyond 6 stops, reporting coverage ratio and `partial` if capped) — comparing genuine unfocused baselines against focused computed styles (rejecting unchanged permanent outlines and transparent/invisible indicators) and checking `elementFromPoint` unobscured geometry separately.
+- **2.5.8 Target Size (Minimum 24×24 CSS px, WCAG 2.2 AA):** Evaluates the full visible interactive control population (determined via rendered geometry and computed styles, including `position: fixed` controls — never excluding via `offsetParent === null`) against 24×24 CSS px or the WCAG 2.5.8 spacing rule via `getBoundingClientRect()`.
 - **4.1.3 Status Messages:** Triggers real status-changing app actions to verify live-region DOM mutation without focus shift; explicitly records assistive-technology speech verification as Tier 3 human review (`partial`).
 
 ### 4.3 Tier 3 — Scoped Human-Review Manifest (`wcag-ledger.json`)
 
-Running `wodget check --a11y-report <path>` emits a machine-readable JSON ledger containing:
-1. All **Tier 1 static checks** (pass/fail across all branches, with rule-to-WCAG mapping),
+Running `wodget check --a11y-report <path>` (or `compile`, `compile-web`, `compile-wasm`, `compile-wasm-embed`, `--target=wasm providers-compile`) emits a machine-readable JSON ledger finalized for the requested strictness (`severity: "error"` on genuine violations when `--require-wcag-aa` is set, `"warning"` in default mode; written before rejection and before publishing output directories, with unresolved-only contrast remaining `status: "unresolved"` without triggering a `"0 violation(s)"` failure) containing:
+1. All **Tier 1 static checks** (pass/fail/unresolved across all branches, with rule-to-WCAG mapping),
 2. Optional **Tier 2 Chromium layout results** (when executed via the browser test runner), and
-3. A **Tier 3 human-review checklist** enumerating the app's actual `alt` texts, headings, link labels, error copy, and composite widgets so manual WCAG/accessibility audits inspect only what requires human judgment.
+3. A **Tier 3 human-review checklist** enumerating the app's actual `alt` texts, composed-order headings, link labels, error copy, composite widgets, and unresolved static contrast items so manual WCAG/accessibility audits inspect what still requires human judgment (meaningful copy, screen-reader AT announcements, complex dynamic keyboard handlers, and visual/cognitive checks).
 
 ### 4.4 Built-In Accessible Composite Primitives
 

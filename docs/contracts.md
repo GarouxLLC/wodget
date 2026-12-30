@@ -1562,12 +1562,22 @@ claim):
     explicitly declared `<actor-slot name="..." overlay="true" />` slots (with
     multi-surface actors permitted only when every targeted slot is declared
     `overlay="true"`, never via slot-name heuristics) or positive top-level
-    native `dialog` / `[popover]` rightmost target compounds (rejecting
-    `:not(dialog)`, `:not([popover])`, `:has([popover])`, quoted attribute
-    values, and descendant escapes; evaluating BOTH all case-sensitive custom
-    property definitions AND any `var(--name, fallback)` fallback with fail-closed
-    bounds), while admitting `@keyframes`, `transition`, `@container`, and CSS
-    logical properties.
+    native `dialog` / `[popover]` (`[popover]`, `[popover="auto"|"manual"|"hint"]`,
+    admitted through the regular CSS selector grammar across global, scoped, and
+    isolated styles) rightmost target compounds (rejecting `:not(dialog)`,
+    `:not([popover])`, `:has([popover])`, invalid popover values, quoted
+    attribute values, and descendant escapes; evaluating BOTH all case-sensitive
+    custom property definitions AND any `var(--name, fallback)` fallback with
+    fail-closed bounds), while admitting `@keyframes`, `transition`,
+    `@container`, and CSS logical properties.
+  - A shared custom-property definition model (`collect_custom_properties`)
+    unifies light/dark `tokens {}`, ordinary and scoped `style {}` custom
+    properties, and typed `@parameter` declarations across variable-reference
+    validation, `translate` Z-component expansion, typed-parameter alias
+    propagation / redefinition rejection, and `--strict-css` indirection checks.
+    Typed `@parameter` declarations are restricted to top-level global scope
+    and rejected inside `@media`, `@container`, mixed `@media`/`@container`
+    nesting, `@keyframes`, and scoped/actor blocks across Classic Web and WASM.
   - The syntax-only formatter (`src/language/formatter/mod.rs`) supports global
     `style`, component `scoped style`, actor `style`/`scoped style`,
     `isolated_style`, `<actor-slot name="..." overlay="true" />`, and flat or
@@ -1578,24 +1588,52 @@ claim):
     `A11Y_SVG_LABEL`, `A11Y_CONTROL_LABEL`, `A11Y_INTERACTIVE_NAME`,
     `A11Y_TABLE_HEADER`, `A11Y_HEADING_ORDER`, `A11Y_CLICKABLE_NON_INTERACTIVE`,
     `A11Y_POSITIVE_TABINDEX`, `A11Y_ARIA_VOCAB`, `A11Y_PAGE_METADATA`,
-    `A11Y_TOKEN_CONTRAST`) branch-accurately across `if`, `match`, `each`, and
-    `slot` fallbacks (with path-sensitive heading order, exact keyed-ref
-    identity and component-instance `UseId` scope isolation for
-    `<label for=...>` matching, and consistent branch-dependent non-empty
-    accessible-name analysis across `<button>`, `<a>`, form controls, and
-    `<svg>` including empty `aria-labelledby` lists) attaching `wcag_sc` and
-    `quick_fix` diagnostic metadata (warnings by default; hard compile errors
-    under `--require-wcag-aa`).
-  - `--a11y-report <path>` writes deterministic `wcag-ledger.json` (before
-    `--require-wcag-aa` rejection and before emitting output directories) across
-    `check`, `compile`, `compile-web`, `compile-wasm`, `compile-wasm-embed`,
-    and `--target=wasm providers-compile`, combining Tier 1 static results,
-    Tier 2 structured Chromium layout slots (explicit per-check status
-    `pass | fail | partial | unresolved | not_run` plus `scope`/`conditions`
-    metadata with strict aggregate rollup that never claims `"pass"` when any
-    check is `fail`, `unresolved`, `partial`, or `not_run`), and a Tier 3
-    human-review checklist of actual app `alt` texts, headings, link names,
-    error copy, composite widgets, and unresolved static contrast items.
+    `A11Y_TOKEN_CONTRAST`) in both AST and lowered IR across `if`, `match`,
+    `each`, and `slot` fallbacks:
+    - `A11Y_TOKEN_CONTRAST` parses `var(...)` references (handling whitespace),
+      resolves light/dark `tokens {}` plus `:root`/global, same-rule,
+      same-selector, scoped component/actor, and `prefers-color-scheme` CSS
+      overrides while respecting CSS computed-value inheritance semantics
+      (inherited `:root` aliases retain ancestor-computed values unless
+      redeclared locally) and scope isolation across components/actors, emits
+      source-located diagnostics for statically established failures, and
+      records ambiguous conditional (`@media`/`@container`), cross-selector, or
+      non-opaque/unsupported color combinations honestly as `unresolved` in
+      Tier 3 (never reporting pass from a stale token value).
+    - `A11Y_CLICKABLE_NON_INTERACTIVE` requires interactive semantics, reachable
+      keyboard focus (`tabindex="0"` or non-constant-negative roving `tabindex`),
+      and statically inspected role-appropriate keyboard activation (Enter/Space/Arrow
+      action evidence) — or verified managed composite container focus &
+      keyboard handling (roving `tabindex` or `aria-activedescendant`, including
+      `aria-controls`-linked combobox controllers) with zero unconditional
+      composite-role exemptions and zero component-name/CSS-class heuristics.
+    - `A11Y_CONTROL_LABEL` verifies meaningful accessible content on every
+      reachable branch of explicit `<label for=...>` and wrapping `<label>`
+      elements (excluding wrapped form controls' own values/placeholders and
+      `hidden`/`aria-hidden="true"` subtrees), while preserving exact keyed-ref
+      identity, component-instance `UseId` isolation, exported ref aliases,
+      valid multi-label associations, and independent `aria-label` fallbacks.
+    - `A11Y_HEADING_ORDER` and the Tier 3 heading inventory traverse headings in
+      composed document order, resolving `<actor-slot name="..." />` to its
+      checked actor surface in place and computing a finite 7-bit heading
+      fixpoint across repeated `#each` iterations without duplicate diagnostics
+      or duplicate Tier 3 entries.
+    - Every finding attaches `wcag_sc` and `quick_fix` diagnostic metadata
+      (warnings by default; hard compile errors under `--require-wcag-aa`).
+  - `--a11y-report <path>` finalizes the ledger via `WcagLedger::finalize_for_mode`
+    (stamping `severity: "error"` on genuine violations when `--require-wcag-aa`
+    is set and `"warning"` in default mode) and writes deterministic
+    `wcag-ledger.json` before `--require-wcag-aa` rejection (only when
+    `violation_count > 0`, preserving unresolved-only parity) and before
+    publishing output directories across `check`, `compile`, `compile-web`,
+    `compile-wasm`, `compile-wasm-embed`, and `--target=wasm providers-compile`.
+    It combines Tier 1 static results, Tier 2 structured Chromium layout slots
+    (explicit per-check status `pass | fail | partial | unresolved | not_run`
+    plus `scope`/`conditions` metadata with strict aggregate rollup that never
+    claims `"pass"` when any check is `fail`, `unresolved`, `partial`, or
+    `not_run`), and a Tier 3 human-review checklist of actual app `alt` texts,
+    headings, link names, error copy, composite widgets, and unresolved static
+    contrast items.
   - Standard accessible composite primitives (`<Dialog>`, `<Drawer>`, `<Tabs>`,
     `<Accordion>`, `<Menu>`, `<Combobox>`, `<TreeView>`, `<LiveAnnouncer>`)
     compose native `<dialog>`/Popover/`inert`, pure actor state, roving
@@ -1622,12 +1660,22 @@ claim):
     paths (including 80+ bulk siblings, newly inserted live subtrees, interactive
     controls inside deferred subtrees, negative `confirmReplay => false`, and
     post-disposal controls), 320px reflow (1.4.10) separately from genuine 200%
-    root text resize (1.4.4), honest full-population contrast with solid/gradient/transparent
-    reporting (1.4.3), unfocused-vs-focused Tab delta (2.4.7) separately from
-    unobscured focus (2.4.11), full interactive target population (2.5.8),
-    action-triggered status mutation with explicit Tier 3 AT scope (4.1.3), and
-    16-level deep `<TreeView>` + primitive keyboard/focus restoration (C1 test
-    evidence only).
+    baseline-vs-resized text-resize auditing (1.4.4 — verifying actual rendered
+    text scaling across all text nodes & control labels so fixed-pixel text that
+    remains unscaled cannot pass, plus checking clipping, lost content,
+    horizontal overflow, overlapping/obscured/unreachable controls, and 200%
+    browser page zoom at `640x400@2x`), comprehensive `TreeWalker(SHOW_TEXT)`
+    contrast with layer-by-layer ancestor opacity compositing and explicit
+    `unresolved` reporting for gradients/images/filters/blend modes (1.4.3),
+    genuine unfocused-baseline vs focused delta rejecting unchanged permanent
+    outlines and transparent indicators across full CDP `Tab` sweeps beyond 6
+    stops with honest coverage reporting (2.4.7) separately from
+    `elementFromPoint` focus obstruction (2.4.11), full visible interactive
+    target population via rendered geometry and computed styles including
+    `position: fixed` controls (2.5.8), action-triggered status mutation with
+    explicit Tier 3 AT scope (4.1.3), and 16-level deep `<TreeView>` + primitive
+    keyboard/focus restoration (C1 test evidence only; full WCAG compliance
+    cannot be claimed from static checks or browser fixtures alone).
 
 
 

@@ -1675,8 +1675,7 @@ app "SameRuleOverride" {
 }
 "#;
     let err1 = check_strict_wcag(exact_prompt, &["main"])
-        .err()
-        .expect("same-rule --ink override must emit A11Y_TOKEN_CONTRAST");
+        .expect_err("same-rule --ink override must emit A11Y_TOKEN_CONTRAST");
     assert_eq!(err1.code, "A11Y_TOKEN_CONTRAST");
     assert_eq!(err1.wcag_sc, vec!["1.4.3", "1.4.11"]);
     assert!(err1.line > 0, "must preserve source location");
@@ -1698,8 +1697,7 @@ app "GlobalRootOverride" {
 }
 "#;
     let err2 = check_strict_wcag(global_root_override, &["main"])
-        .err()
-        .expect("global :root override must be evaluated for semantic tokens");
+        .expect_err("global :root override must be evaluated for semantic tokens");
     assert_eq!(err2.code, "A11Y_TOKEN_CONTRAST");
     assert!(err2.message.contains("#cccccc"));
 
@@ -1853,8 +1851,7 @@ app "LightPassDarkFail" {
 }
 "#;
     let err_dark = check_strict_wcag(light_pass_dark_fail, &["main"])
-        .err()
-        .expect("dark media override must fail contrast");
+        .expect_err("dark media override must fail contrast");
     assert_eq!(err_dark.code, "A11Y_TOKEN_CONTRAST");
     assert!(err_dark.message.contains("dark theme"));
 
@@ -1872,8 +1869,7 @@ app "LightFailDarkPass" {
 }
 "#;
     let err_light = check_strict_wcag(light_fail_dark_pass, &["main"])
-        .err()
-        .expect("light fail / dark pass must fail on light theme");
+        .expect_err("light fail / dark pass must fail on light theme");
     assert_eq!(err_light.code, "A11Y_TOKEN_CONTRAST");
     assert!(err_light.message.contains("light theme"));
 
