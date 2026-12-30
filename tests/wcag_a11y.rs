@@ -857,5 +857,278 @@ app "CLI WCAG Test" {
     assert!(ledger_strict.require_wcag_aa);
     assert!(!ledger_strict.tier1_static.passed);
 
+    // 3. P2-6: `--a11y-report` works consistently across `compile`, `compile-web`,
+    // `compile-wasm`, and `compile-wasm-embed` (including failing on `--require-wcag-aa`
+    // while STILL writing `wcag-ledger.json` and NOT writing partial output!).
+    for subcmd in [
+        "compile",
+        "compile-web",
+        "compile-wasm",
+        "compile-wasm-embed",
+    ] {
+        let out_dir = tmp.join(format!("out-{subcmd}"));
+        let rep = tmp.join(format!("report-{subcmd}.json"));
+        let res_ok = Command::new(bin)
+            .args([
+                subcmd,
+                "--a11y-report",
+                rep.to_str().unwrap(),
+                app_path.to_str().unwrap(),
+                pol_path.to_str().unwrap(),
+                out_dir.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            res_ok.status.success(),
+            "{subcmd} with --a11y-report should succeed: {}",
+            String::from_utf8_lossy(&res_ok.stderr)
+        );
+        let l: WcagLedger = serde_json::from_str(&std::fs::read_to_string(&rep).unwrap()).unwrap();
+        assert_eq!(l.tier1_static.diagnostics[0].code, "A11Y_HEADING_ORDER");
+
+        // Now with `--require-wcag-aa`: fails, STILL writes report, does NOT create output dir!
+        let fail_dir = tmp.join(format!("fail-{subcmd}"));
+        let fail_rep = tmp.join(format!("fail-report-{subcmd}.json"));
+        let res_fail = Command::new(bin)
+            .args([
+                subcmd,
+                "--require-wcag-aa",
+                "--a11y-report",
+                fail_rep.to_str().unwrap(),
+                app_path.to_str().unwrap(),
+                pol_path.to_str().unwrap(),
+                fail_dir.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !res_fail.status.success(),
+            "{subcmd} --require-wcag-aa must exit non-zero on WCAG violation"
+        );
+        assert!(
+            fail_rep.is_file(),
+            "{subcmd} must still write --a11y-report when --require-wcag-aa fails"
+        );
+        assert!(
+            !fail_dir.exists(),
+            "{subcmd} must not emit bundle output when --require-wcag-aa fails"
+        );
+    }
+
+    // 4. Unsupported commands (`ast`, `ir`) must reject `--a11y-report`.
+    let ast_bad = Command::new(bin)
+        .args([
+            "ast",
+            "--a11y-report",
+            report_path.to_str().unwrap(),
+            app_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!ast_bad.status.success(), "ast must reject --a11y-report");
+
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn p2_3_branch_aware_wcag_analysis_does_not_merge_mutually_exclusive_branches() {
+    // 1. `<label for="x">` / `<label for={email_el}>` in `if:then` must NOT satisfy `<input>` in `if:else`!
+    let split_label = r#"
+app "SplitLabel" {
+  layout workspace { <main><actor-slot name="c" /></main> }
+  actor main {
+    ref email_el: element_ref<text_input>;
+    state mode: bool = false;
+    state email: text = "";
+    view in c {
+      <div>
+        <h1>Form</h1>
+        {#if mode}
+          <label for={email_el}>Email</label>
+        {:else}
+          <input ref={email_el} type="text" bind:value={email}>
+        {/if}
+      </div>
+    }
+  }
+}
+"#;
+    assert_eq!(
+        check_strict_wcag(split_label, &["main"]).unwrap_err().code,
+        "A11Y_CONTROL_LABEL"
+    );
+    let ast_split = parser::parse(split_label).unwrap();
+    let (ast_diags, _) = analyse_ast(&ast_split, "en", true);
+    assert!(ast_diags.iter().any(|d| d.code == "A11Y_CONTROL_LABEL"));
+
+    // 2. Unconditional outer `<label for={email_el}>` DOES satisfy `<input ref={email_el}>` inside `if:else`!
+    let outer_label = r#"
+app "OuterLabel" {
+  layout workspace { <main><actor-slot name="c" /></main> }
+  actor main {
+    ref email_el: element_ref<text_input>;
+    state mode: bool = false;
+    state email: text = "";
+    view in c {
+      <div>
+        <h1>Form</h1>
+        <label for={email_el}>Email</label>
+        {#if mode}
+          <p>Read only</p>
+        {:else}
+          <input ref={email_el} type="text" bind:value={email}>
+        {/if}
+      </div>
+    }
+  }
+}
+"#;
+    assert!(
+        check_strict_wcag(outer_label, &["main"])
+            .unwrap()
+            .tier1_static
+            .passed
+    );
+
+    // 3. Button with conditional text and empty alternative must fail `A11Y_INTERACTIVE_NAME`!
+    let cond_btn = r#"
+app "CondBtn" {
+  layout workspace { <main><actor-slot name="c" /></main> }
+  actor main {
+    state active: bool = false;
+    action go() {}
+    view in c {
+      <div>
+        <h1>Controls</h1>
+        <button type="button" on:click={go()}>
+          {#if active}Save{/if}
+        </button>
+      </div>
+    }
+  }
+}
+"#;
+    assert_eq!(
+        check_strict_wcag(cond_btn, &["main"]).unwrap_err().code,
+        "A11Y_INTERACTIVE_NAME"
+    );
+    let (ast_cb, _) = analyse_ast(&parser::parse(cond_btn).unwrap(), "en", true);
+    assert!(ast_cb.iter().any(|d| d.code == "A11Y_INTERACTIVE_NAME"));
+
+    // 4. Button with conditional expression `{if active then "Save" else ""}` must fail!
+    let cond_expr_btn = r#"
+app "CondExprBtn" {
+  layout workspace { <main><actor-slot name="c" /></main> }
+  actor main {
+    state active: bool = false;
+    action go() {}
+    view in c {
+      <div>
+        <h1>Controls</h1>
+        <button type="button" on:click={go()}>{if active then "Save" else ""}</button>
+      </div>
+    }
+  }
+}
+"#;
+    assert_eq!(
+        check_strict_wcag(cond_expr_btn, &["main"])
+            .unwrap_err()
+            .code,
+        "A11Y_INTERACTIVE_NAME"
+    );
+
+    // 5. Button whose only content is an `#each` loop (which may be empty!) must fail!
+    let loop_btn = r#"
+app "LoopBtn" {
+  layout workspace { <main><actor-slot name="c" /></main> }
+  actor main {
+    state tags: list<text> = [];
+    action go() {}
+    view in c {
+      <div>
+        <h1>Controls</h1>
+        <button type="button" on:click={go()}>
+          {#each tags as t key t}
+            <span>{t}</span>
+          {/each}
+        </button>
+      </div>
+    }
+  }
+}
+"#;
+    assert_eq!(
+        check_strict_wcag(loop_btn, &["main"]).unwrap_err().code,
+        "A11Y_INTERACTIVE_NAME"
+    );
+
+    // 6. Conditional-only `<th>` in `<table>` must fail `A11Y_TABLE_HEADER`!
+    let cond_table = r#"
+app "CondTable" {
+  layout workspace { <main><actor-slot name="c" /></main> }
+  actor main {
+    state show_head: bool = false;
+    view in c {
+      <div>
+        <h1>Table</h1>
+        <table>
+          {#if show_head}
+            <thead><tr><th scope="col">Name</th></tr></thead>
+          {/if}
+          <tbody><tr><td>Alice</td></tr></tbody>
+        </table>
+      </div>
+    }
+  }
+}
+"#;
+    assert_eq!(
+        check_strict_wcag(cond_table, &["main"]).unwrap_err().code,
+        "A11Y_TABLE_HEADER"
+    );
+
+    // 7. Conditional-only `<h1>` before unconditional `<h3>` must fail `A11Y_HEADING_ORDER`!
+    let cond_heading = r#"
+app "CondHeading" {
+  layout workspace { <main><actor-slot name="c" /></main> }
+  actor main {
+    state show_h1: bool = false;
+    view in c {
+      <div>
+        {#if show_h1}
+          <h1>Title</h1>
+        {/if}
+        <h3>Subheading</h3>
+      </div>
+    }
+  }
+}
+"#;
+    assert_eq!(
+        check_strict_wcag(cond_heading, &["main"]).unwrap_err().code,
+        "A11Y_HEADING_ORDER"
+    );
+
+    // 8. Conditional-only `<main>` must fail `A11Y_PAGE_METADATA`!
+    let cond_main = r#"
+app "CondMain" {
+  layout workspace { <div class="shell"><actor-slot name="c" /></div> }
+  actor main {
+    state ready: bool = false;
+    view in c {
+      {#if ready}
+        <main><h1>Ready</h1></main>
+      {:else}
+        <p>Loading</p>
+      {/if}
+    }
+  }
+}
+"#;
+    assert_eq!(
+        check_strict_wcag(cond_main, &["main"]).unwrap_err().code,
+        "A11Y_PAGE_METADATA"
+    );
 }

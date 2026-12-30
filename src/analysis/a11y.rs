@@ -265,6 +265,22 @@ pub fn analyse_checked(checked: &Checked<'_>, locale: &str, require_wcag_aa: boo
     ledger
 }
 
+const HEADING_NONE_MASK: u8 = 1 << 0;
+
+fn ir_const_bool(expr: &ir::Expr) -> Option<bool> {
+    match &expr.kind {
+        ir::ExprKind::Literal(Value::Bool(b)) => Some(*b),
+        _ => None,
+    }
+}
+
+fn ast_const_bool(expr: &ast::Expr) -> Option<bool> {
+    match &expr.kind {
+        ast::ExprKind::Literal(Value::Bool(b)) => Some(*b),
+        _ => None,
+    }
+}
+
 /// Runs all 11 static WCAG 2.2 AA rules on lowered typed IR + layout + tokens.
 pub fn analyse_ir(
     program: &ast::Program,
@@ -274,14 +290,14 @@ pub fn analyse_ir(
 ) -> (Vec<Diagnostic>, WcagLedger) {
     let mut ctx = Collector::new(program, require_wcag_aa);
     let mut has_main = false;
-    let mut heading_level = None;
+    let mut heading_mask = HEADING_NONE_MASK;
 
     // 1. Static layout shell nodes.
-    ctx.walk_layout(&program.layout_nodes, &mut has_main, &mut heading_level);
+    ctx.walk_layout(&program.layout_nodes, &mut has_main, &mut heading_mask);
 
     // 2. Every actor and every view / surface branch.
     for actor in &ir_program.actors {
-        let mut actor_heading = heading_level;
+        let mut actor_heading = heading_mask;
         if !actor.view.is_empty() {
             let labels = collect_ir_label_targets(&actor.view);
             ctx.walk_ir_nodes(
@@ -295,7 +311,7 @@ pub fn analyse_ir(
             );
         }
         for surface in &actor.surfaces {
-            let mut surface_heading = heading_level;
+            let mut surface_heading = heading_mask;
             let labels = collect_ir_label_targets(&surface.view);
             let branch = format!("surface:{}", surface.slot);
             ctx.walk_ir_nodes(
@@ -329,12 +345,12 @@ pub fn analyse_ast(
 ) -> (Vec<Diagnostic>, WcagLedger) {
     let mut ctx = Collector::new(program, require_wcag_aa);
     let mut has_main = false;
-    let mut heading_level = None;
+    let mut heading_mask = HEADING_NONE_MASK;
 
-    ctx.walk_layout(&program.layout_nodes, &mut has_main, &mut heading_level);
+    ctx.walk_layout(&program.layout_nodes, &mut has_main, &mut heading_mask);
 
     for component in &program.components {
-        let mut comp_heading = None;
+        let mut comp_heading = HEADING_NONE_MASK;
         let labels = collect_ast_label_targets(&component.view);
         let owner = format!("component:{}", component.name);
         ctx.walk_ast_nodes(
@@ -349,7 +365,7 @@ pub fn analyse_ast(
     }
 
     for actor in &program.actors {
-        let mut actor_heading = heading_level;
+        let mut actor_heading = heading_mask;
         if !actor.view.is_empty() {
             let labels = collect_ast_label_targets(&actor.view);
             ctx.walk_ast_nodes(
@@ -363,7 +379,7 @@ pub fn analyse_ast(
             );
         }
         for surface in &actor.surfaces {
-            let mut surface_heading = heading_level;
+            let mut surface_heading = heading_mask;
             let labels = collect_ast_label_targets(&surface.view);
             let branch = format!("surface:{}", surface.slot);
             ctx.walk_ast_nodes(
@@ -383,10 +399,36 @@ pub fn analyse_ast(
     ctx.finish(program, locale)
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct LabelTargets {
     static_for_ids: BTreeSet<String>,
     dynamic_for_refs: BTreeSet<String>,
+}
+
+impl LabelTargets {
+    fn union_with(&self, other: &Self) -> Self {
+        let mut out = self.clone();
+        out.static_for_ids
+            .extend(other.static_for_ids.iter().cloned());
+        out.dynamic_for_refs
+            .extend(other.dynamic_for_refs.iter().cloned());
+        out
+    }
+
+    fn intersect_with(&self, other: &Self) -> Self {
+        Self {
+            static_for_ids: self
+                .static_for_ids
+                .intersection(&other.static_for_ids)
+                .cloned()
+                .collect(),
+            dynamic_for_refs: self
+                .dynamic_for_refs
+                .intersection(&other.dynamic_for_refs)
+                .cloned()
+                .collect(),
+        }
+    }
 }
 
 fn expr_ref_key_ir(expr: &ir::Expr) -> Option<String> {
@@ -418,90 +460,112 @@ fn expr_ref_key_ast(expr: &ast::Expr) -> Option<String> {
     }
 }
 
-fn collect_ir_label_targets(nodes: &[ir::Node]) -> LabelTargets {
-    let mut out = LabelTargets::default();
-    fn walk(nodes: &[ir::Node], out: &mut LabelTargets) {
-        for node in nodes {
-            match node {
-                ir::Node::Element {
-                    tag,
-                    attributes,
-                    dynamic,
-                    children,
-                    ..
-                } => {
-                    if tag == "label" {
-                        if let Some(id) = attributes.get("for")
-                            && !id.is_empty()
-                        {
-                            out.static_for_ids.insert(id.clone());
-                        }
-                        if let Some(expr) = dynamic.get("for")
-                            && let Some(key) = expr_ref_key_ir(expr)
-                        {
-                            out.dynamic_for_refs.insert(key);
-                        }
+fn collect_ir_label_targets_into(nodes: &[ir::Node], out: &mut LabelTargets) {
+    for node in nodes {
+        match node {
+            ir::Node::Element {
+                tag,
+                attributes,
+                dynamic,
+                children,
+                ..
+            } => {
+                if tag == "label" {
+                    if let Some(id) = attributes.get("for")
+                        && !id.is_empty()
+                    {
+                        out.static_for_ids.insert(id.clone());
                     }
-                    walk(children, out);
+                    if let Some(expr) = dynamic.get("for")
+                        && let Some(key) = expr_ref_key_ir(expr)
+                    {
+                        out.dynamic_for_refs.insert(key);
+                    }
                 }
-                ir::Node::Fragment { children, .. }
-                | ir::Node::Scope { children, .. }
-                | ir::Node::Each { children, .. } => walk(children, out),
-                ir::Node::Slot { fallback, .. } => walk(fallback, out),
-                ir::Node::If { yes, no, .. } => {
-                    walk(yes, out);
-                    walk(no, out);
-                }
-                ir::Node::Text { .. } | ir::Node::Host { .. } => {}
+                collect_ir_label_targets_into(children, out);
             }
+            ir::Node::Fragment { children, .. } | ir::Node::Scope { children, .. } => {
+                collect_ir_label_targets_into(children, out);
+            }
+            ir::Node::If {
+                condition, yes, no, ..
+            } => match ir_const_bool(condition) {
+                Some(true) => collect_ir_label_targets_into(yes, out),
+                Some(false) => collect_ir_label_targets_into(no, out),
+                None => {
+                    let both =
+                        collect_ir_label_targets(yes).intersect_with(&collect_ir_label_targets(no));
+                    out.static_for_ids.extend(both.static_for_ids);
+                    out.dynamic_for_refs.extend(both.dynamic_for_refs);
+                }
+            },
+            ir::Node::Each { .. }
+            | ir::Node::Slot { .. }
+            | ir::Node::Text { .. }
+            | ir::Node::Host { .. } => {}
         }
     }
-    walk(nodes, &mut out);
+}
+
+fn collect_ir_label_targets(nodes: &[ir::Node]) -> LabelTargets {
+    let mut out = LabelTargets::default();
+    collect_ir_label_targets_into(nodes, &mut out);
     out
+}
+
+fn collect_ast_label_targets_into(nodes: &[ast::Node], out: &mut LabelTargets) {
+    for node in nodes {
+        match node {
+            ast::Node::Element {
+                tag,
+                attributes,
+                children,
+                ..
+            } => {
+                if tag == "label" {
+                    for attr in attributes {
+                        match attr {
+                            ast::Attribute::Static { name, value, .. }
+                                if name == "for" && !value.is_empty() =>
+                            {
+                                out.static_for_ids.insert(value.clone());
+                            }
+                            ast::Attribute::Dynamic { name, value, .. } if name == "for" => {
+                                if let Some(key) = expr_ref_key_ast(value) {
+                                    out.dynamic_for_refs.insert(key);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if tag != "slot" {
+                    collect_ast_label_targets_into(children, out);
+                }
+            }
+            ast::Node::Outlet { children, .. } => {
+                collect_ast_label_targets_into(children, out);
+            }
+            ast::Node::If {
+                condition, yes, no, ..
+            } => match ast_const_bool(condition) {
+                Some(true) => collect_ast_label_targets_into(yes, out),
+                Some(false) => collect_ast_label_targets_into(no, out),
+                None => {
+                    let both = collect_ast_label_targets(yes)
+                        .intersect_with(&collect_ast_label_targets(no));
+                    out.static_for_ids.extend(both.static_for_ids);
+                    out.dynamic_for_refs.extend(both.dynamic_for_refs);
+                }
+            },
+            ast::Node::Each { .. } | ast::Node::Text { .. } => {}
+        }
+    }
 }
 
 fn collect_ast_label_targets(nodes: &[ast::Node]) -> LabelTargets {
     let mut out = LabelTargets::default();
-    fn walk(nodes: &[ast::Node], out: &mut LabelTargets) {
-        for node in nodes {
-            match node {
-                ast::Node::Element {
-                    tag,
-                    attributes,
-                    children,
-                    ..
-                } => {
-                    if tag == "label" {
-                        for attr in attributes {
-                            match attr {
-                                ast::Attribute::Static { name, value, .. }
-                                    if name == "for" && !value.is_empty() =>
-                                {
-                                    out.static_for_ids.insert(value.clone());
-                                }
-                                ast::Attribute::Dynamic { name, value, .. } if name == "for" => {
-                                    if let Some(key) = expr_ref_key_ast(value) {
-                                        out.dynamic_for_refs.insert(key);
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                    walk(children, out);
-                }
-                ast::Node::Outlet { children, .. } | ast::Node::Each { children, .. } => {
-                    walk(children, out);
-                }
-                ast::Node::If { yes, no, .. } => {
-                    walk(yes, out);
-                    walk(no, out);
-                }
-                ast::Node::Text { .. } => {}
-            }
-        }
-    }
-    walk(nodes, &mut out);
+    collect_ast_label_targets_into(nodes, &mut out);
     out
 }
 
@@ -566,12 +630,7 @@ impl<'a> Collector<'a> {
         self.diagnostics.push(diag);
     }
 
-    fn walk_layout(
-        &mut self,
-        nodes: &[LayoutNode],
-        has_main: &mut bool,
-        last_heading: &mut Option<u8>,
-    ) {
+    fn walk_layout(&mut self, nodes: &[LayoutNode], has_main: &mut bool, last_heading: &mut u8) {
         for node in nodes {
             if let LayoutNode::Element {
                 tag,
@@ -590,7 +649,7 @@ impl<'a> Collector<'a> {
                 self.check_aria_and_tabindex_static(tag, &attrs, *span, "layout", "layout");
                 if let Some(level) = wodget_dom_vocab::heading_level(tag) {
                     self.check_heading_level(level, *last_heading, *span, "layout", "layout");
-                    *last_heading = Some(level);
+                    *last_heading = 1 << level;
                     let text = collect_layout_text(children);
                     self.review.headings.push(HumanReviewHeading {
                         actor: "layout".into(),
@@ -649,7 +708,7 @@ impl<'a> Collector<'a> {
         labels: &LabelTargets,
         in_label: bool,
         has_main: &mut bool,
-        last_heading: &mut Option<u8>,
+        last_heading: &mut u8,
     ) {
         for node in nodes {
             match node {
@@ -844,34 +903,33 @@ impl<'a> Collector<'a> {
                         && !matches!(attrs.get("role").copied(), Some("presentation" | "none"))
                     {
                         let mut th_spans = Vec::new();
-                        collect_ir_table_headers(children, &mut th_spans);
-                        if th_spans.is_empty() {
+                        let guaranteed_th = collect_ir_table_headers(children, &mut th_spans);
+                        if !guaranteed_th {
                             self.emit(
                                 "A11Y_TABLE_HEADER",
                                 &["1.3.1"],
-                                "data <table> has no <th> header cells",
-                                "Add <thead> with <th scope=\"col\"> (or <th scope=\"row\">) headers.",
+                                "data <table> has no guaranteed <th> header cells on every render path",
+                                "Add <thead> with <th scope=\"col\"> (or <th scope=\"row\">) headers unconditionally.",
                                 *span,
                                 actor,
                                 branch,
                             );
-                        } else {
-                            for (th_span, scope) in th_spans {
-                                let valid_scope = matches!(
-                                    scope.as_deref(),
-                                    Some("col" | "row" | "colgroup" | "rowgroup")
+                        }
+                        for (th_span, scope) in th_spans {
+                            let valid_scope = matches!(
+                                scope.as_deref(),
+                                Some("col" | "row" | "colgroup" | "rowgroup")
+                            );
+                            if !valid_scope {
+                                self.emit(
+                                    "A11Y_TABLE_HEADER",
+                                    &["1.3.1"],
+                                    "<th> header cell is missing a valid `scope` attribute (col, row, colgroup, rowgroup)",
+                                    "Add scope=\"col\" or scope=\"row\" to <th>.",
+                                    th_span,
+                                    actor,
+                                    branch,
                                 );
-                                if !valid_scope {
-                                    self.emit(
-                                        "A11Y_TABLE_HEADER",
-                                        &["1.3.1"],
-                                        "<th> header cell is missing a valid `scope` attribute (col, row, colgroup, rowgroup)",
-                                        "Add scope=\"col\" or scope=\"row\" to <th>.",
-                                        th_span,
-                                        actor,
-                                        branch,
-                                    );
-                                }
                             }
                         }
                     }
@@ -879,7 +937,7 @@ impl<'a> Collector<'a> {
                     // Rule 6: A11Y_HEADING_ORDER
                     if let Some(level) = wodget_dom_vocab::heading_level(tag) {
                         self.check_heading_level(level, *last_heading, *span, actor, branch);
-                        *last_heading = Some(level);
+                        *last_heading = 1 << level;
                         let (_, text, is_dyn) = ir_accessible_name(&attrs, dynamic, children);
                         self.review.headings.push(HumanReviewHeading {
                             actor: actor.to_owned(),
@@ -939,38 +997,79 @@ impl<'a> Collector<'a> {
                         last_heading,
                     );
                 }
-                ir::Node::If { yes, no, .. } => {
-                    let mut yes_heading = *last_heading;
-                    let mut no_heading = *last_heading;
-                    let yes_branch = format!("{branch}/if:then");
-                    let no_branch = format!("{branch}/if:else");
+                ir::Node::If {
+                    condition, yes, no, ..
+                } => match ir_const_bool(condition) {
+                    Some(true) => {
+                        self.walk_ir_nodes(
+                            yes,
+                            actor,
+                            branch,
+                            labels,
+                            in_label,
+                            has_main,
+                            last_heading,
+                        );
+                    }
+                    Some(false) => {
+                        self.walk_ir_nodes(
+                            no,
+                            actor,
+                            branch,
+                            labels,
+                            in_label,
+                            has_main,
+                            last_heading,
+                        );
+                    }
+                    None => {
+                        let mut yes_heading = *last_heading;
+                        let mut no_heading = *last_heading;
+                        let mut yes_main = *has_main;
+                        let mut no_main = *has_main;
+                        let yes_labels = labels.union_with(&collect_ir_label_targets(yes));
+                        let no_labels = labels.union_with(&collect_ir_label_targets(no));
+                        let yes_branch = format!("{branch}/if:then");
+                        let no_branch = format!("{branch}/if:else");
+                        self.walk_ir_nodes(
+                            yes,
+                            actor,
+                            &yes_branch,
+                            &yes_labels,
+                            in_label,
+                            &mut yes_main,
+                            &mut yes_heading,
+                        );
+                        self.walk_ir_nodes(
+                            no,
+                            actor,
+                            &no_branch,
+                            &no_labels,
+                            in_label,
+                            &mut no_main,
+                            &mut no_heading,
+                        );
+                        *has_main = yes_main && no_main;
+                        *last_heading = yes_heading | no_heading;
+                    }
+                },
+                ir::Node::Each { children, .. } => {
+                    let each_labels = labels.union_with(&collect_ir_label_targets(children));
+                    let mut loop_main = *has_main;
+                    let mut loop_heading = *last_heading;
+                    let loop_branch = format!("{branch}/each");
                     self.walk_ir_nodes(
-                        yes,
+                        children,
                         actor,
-                        &yes_branch,
-                        labels,
+                        &loop_branch,
+                        &each_labels,
                         in_label,
-                        has_main,
-                        &mut yes_heading,
+                        &mut loop_main,
+                        &mut loop_heading,
                     );
-                    self.walk_ir_nodes(
-                        no,
-                        actor,
-                        &no_branch,
-                        labels,
-                        in_label,
-                        has_main,
-                        &mut no_heading,
-                    );
-                    *last_heading = match (yes_heading, no_heading) {
-                        (Some(a), Some(b)) => Some(a.min(b)),
-                        (Some(a), None) | (None, Some(a)) => Some(a),
-                        (None, None) => None,
-                    };
+                    *last_heading |= loop_heading;
                 }
-                ir::Node::Each { children, .. }
-                | ir::Node::Fragment { children, .. }
-                | ir::Node::Scope { children, .. } => {
+                ir::Node::Fragment { children, .. } | ir::Node::Scope { children, .. } => {
                     self.walk_ir_nodes(
                         children,
                         actor,
@@ -982,15 +1081,20 @@ impl<'a> Collector<'a> {
                     );
                 }
                 ir::Node::Slot { fallback, .. } => {
+                    let fb_labels = labels.union_with(&collect_ir_label_targets(fallback));
+                    let mut fb_main = *has_main;
+                    let mut fb_heading = *last_heading;
+                    let fb_branch = format!("{branch}/slot-fallback");
                     self.walk_ir_nodes(
                         fallback,
                         actor,
-                        branch,
-                        labels,
+                        &fb_branch,
+                        &fb_labels,
                         in_label,
-                        has_main,
-                        last_heading,
+                        &mut fb_main,
+                        &mut fb_heading,
                     );
+                    *last_heading |= fb_heading;
                 }
                 ir::Node::Text { .. } | ir::Node::Host { .. } => {}
             }
@@ -1006,7 +1110,7 @@ impl<'a> Collector<'a> {
         labels: &LabelTargets,
         in_label: bool,
         has_main: &mut bool,
-        last_heading: &mut Option<u8>,
+        last_heading: &mut u8,
     ) {
         for node in nodes {
             match node {
@@ -1211,41 +1315,40 @@ impl<'a> Collector<'a> {
                         && !matches!(attrs.get("role").copied(), Some("presentation" | "none"))
                     {
                         let mut th_spans = Vec::new();
-                        collect_ast_table_headers(children, &mut th_spans);
-                        if th_spans.is_empty() {
+                        let guaranteed_th = collect_ast_table_headers(children, &mut th_spans);
+                        if !guaranteed_th {
                             self.emit(
                                 "A11Y_TABLE_HEADER",
                                 &["1.3.1"],
-                                "data <table> has no <th> header cells",
-                                "Add <thead> with <th scope=\"col\"> (or <th scope=\"row\">) headers.",
+                                "data <table> has no guaranteed <th> header cells on every render path",
+                                "Add <thead> with <th scope=\"col\"> (or <th scope=\"row\">) headers unconditionally.",
                                 *span,
                                 actor,
                                 branch,
                             );
-                        } else {
-                            for (th_span, scope) in th_spans {
-                                let valid_scope = matches!(
-                                    scope.as_deref(),
-                                    Some("col" | "row" | "colgroup" | "rowgroup")
+                        }
+                        for (th_span, scope) in th_spans {
+                            let valid_scope = matches!(
+                                scope.as_deref(),
+                                Some("col" | "row" | "colgroup" | "rowgroup")
+                            );
+                            if !valid_scope {
+                                self.emit(
+                                    "A11Y_TABLE_HEADER",
+                                    &["1.3.1"],
+                                    "<th> header cell is missing a valid `scope` attribute (col, row, colgroup, rowgroup)",
+                                    "Add scope=\"col\" or scope=\"row\" to <th>.",
+                                    th_span,
+                                    actor,
+                                    branch,
                                 );
-                                if !valid_scope {
-                                    self.emit(
-                                        "A11Y_TABLE_HEADER",
-                                        &["1.3.1"],
-                                        "<th> header cell is missing a valid `scope` attribute (col, row, colgroup, rowgroup)",
-                                        "Add scope=\"col\" or scope=\"row\" to <th>.",
-                                        th_span,
-                                        actor,
-                                        branch,
-                                    );
-                                }
                             }
                         }
                     }
 
                     if let Some(level) = wodget_dom_vocab::heading_level(tag) {
                         self.check_heading_level(level, *last_heading, *span, actor, branch);
-                        *last_heading = Some(level);
+                        *last_heading = 1 << level;
                         let (_, text, is_dyn) = ast_accessible_name(&attrs, &dyn_attrs, children);
                         self.review.headings.push(HumanReviewHeading {
                             actor: actor.to_owned(),
@@ -1299,36 +1402,79 @@ impl<'a> Collector<'a> {
                         last_heading,
                     );
                 }
-                ast::Node::If { yes, no, .. } => {
-                    let mut yes_heading = *last_heading;
-                    let mut no_heading = *last_heading;
-                    let yes_branch = format!("{branch}/if:then");
-                    let no_branch = format!("{branch}/if:else");
+                ast::Node::If {
+                    condition, yes, no, ..
+                } => match ast_const_bool(condition) {
+                    Some(true) => {
+                        self.walk_ast_nodes(
+                            yes,
+                            actor,
+                            branch,
+                            labels,
+                            in_label,
+                            has_main,
+                            last_heading,
+                        );
+                    }
+                    Some(false) => {
+                        self.walk_ast_nodes(
+                            no,
+                            actor,
+                            branch,
+                            labels,
+                            in_label,
+                            has_main,
+                            last_heading,
+                        );
+                    }
+                    None => {
+                        let mut yes_heading = *last_heading;
+                        let mut no_heading = *last_heading;
+                        let mut yes_main = *has_main;
+                        let mut no_main = *has_main;
+                        let yes_labels = labels.union_with(&collect_ast_label_targets(yes));
+                        let no_labels = labels.union_with(&collect_ast_label_targets(no));
+                        let yes_branch = format!("{branch}/if:then");
+                        let no_branch = format!("{branch}/if:else");
+                        self.walk_ast_nodes(
+                            yes,
+                            actor,
+                            &yes_branch,
+                            &yes_labels,
+                            in_label,
+                            &mut yes_main,
+                            &mut yes_heading,
+                        );
+                        self.walk_ast_nodes(
+                            no,
+                            actor,
+                            &no_branch,
+                            &no_labels,
+                            in_label,
+                            &mut no_main,
+                            &mut no_heading,
+                        );
+                        *has_main = yes_main && no_main;
+                        *last_heading = yes_heading | no_heading;
+                    }
+                },
+                ast::Node::Each { children, .. } => {
+                    let each_labels = labels.union_with(&collect_ast_label_targets(children));
+                    let mut loop_main = *has_main;
+                    let mut loop_heading = *last_heading;
+                    let loop_branch = format!("{branch}/each");
                     self.walk_ast_nodes(
-                        yes,
+                        children,
                         actor,
-                        &yes_branch,
-                        labels,
+                        &loop_branch,
+                        &each_labels,
                         in_label,
-                        has_main,
-                        &mut yes_heading,
+                        &mut loop_main,
+                        &mut loop_heading,
                     );
-                    self.walk_ast_nodes(
-                        no,
-                        actor,
-                        &no_branch,
-                        labels,
-                        in_label,
-                        has_main,
-                        &mut no_heading,
-                    );
-                    *last_heading = match (yes_heading, no_heading) {
-                        (Some(a), Some(b)) => Some(a.min(b)),
-                        (Some(a), None) | (None, Some(a)) => Some(a),
-                        (None, None) => None,
-                    };
+                    *last_heading |= loop_heading;
                 }
-                ast::Node::Each { children, .. } | ast::Node::Outlet { children, .. } => {
+                ast::Node::Outlet { children, .. } => {
                     self.walk_ast_nodes(
                         children,
                         actor,
@@ -1425,24 +1571,26 @@ impl<'a> Collector<'a> {
     fn check_heading_level(
         &mut self,
         level: u8,
-        prev: Option<u8>,
+        prev_mask: u8,
         span: Span,
         actor: &str,
         branch: &str,
     ) {
-        if let Some(prev_level) = prev
-            && level > prev_level + 1
-        {
-            let expected = prev_level + 1;
-            self.emit(
-                "A11Y_HEADING_ORDER",
-                &["1.3.1"],
-                format!("heading <h{level}> skips heading level(s) after <h{prev_level}>"),
-                format!("Change <h{level}> to <h{expected}> so heading levels do not skip."),
-                span,
-                actor,
-                branch,
-            );
+        // Check if ANY reachable previous heading level in 1..=6 skips a level before `level`.
+        for prev_level in 1..=6u8 {
+            if (prev_mask & (1 << prev_level)) != 0 && level > prev_level + 1 {
+                let expected = prev_level + 1;
+                self.emit(
+                    "A11Y_HEADING_ORDER",
+                    &["1.3.1"],
+                    format!("heading <h{level}> skips heading level(s) after <h{prev_level}>"),
+                    format!("Change <h{level}> to <h{expected}> so heading levels do not skip."),
+                    span,
+                    actor,
+                    branch,
+                );
+                break;
+            }
         }
     }
 
@@ -1764,6 +1912,210 @@ fn ast_has_title_child(nodes: &[ast::Node]) -> bool {
         .any(|n| matches!(n, ast::Node::Element { tag, .. } if tag == "title"))
 }
 
+fn ir_expr_guarantees_name(expr: &ir::Expr, depth: usize) -> (bool, String, bool) {
+    if depth > 32 {
+        return (true, "{dynamic}".into(), true);
+    }
+    match &expr.kind {
+        ir::ExprKind::Literal(Value::Text(s)) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty(), trimmed.to_owned(), false)
+        }
+        ir::ExprKind::Literal(Value::Number(n)) => (true, n.to_string(), false),
+        ir::ExprKind::Literal(Value::Bool(b)) => (true, b.to_string(), false),
+        ir::ExprKind::Literal(Value::Null) => (false, String::new(), false),
+        ir::ExprKind::If(_, yes, no) => {
+            let (y_ok, y_text, _) = ir_expr_guarantees_name(yes, depth + 1);
+            let (n_ok, n_text, _) = ir_expr_guarantees_name(no, depth + 1);
+            let label = match (y_text.is_empty(), n_text.is_empty()) {
+                (false, false) => format!("{y_text} | {n_text}"),
+                (false, true) => y_text,
+                (true, false) => n_text,
+                (true, true) => "{dynamic}".into(),
+            };
+            (y_ok && n_ok, label, true)
+        }
+        ir::ExprKind::Match { arms, .. } => {
+            if arms.is_empty() {
+                return (false, String::new(), true);
+            }
+            let mut all_ok = true;
+            let mut sample = String::new();
+            for arm in arms {
+                let (ok, t, _) = ir_expr_guarantees_name(&arm.body, depth + 1);
+                if !ok {
+                    all_ok = false;
+                }
+                if sample.is_empty() && !t.is_empty() {
+                    sample = t;
+                }
+            }
+            if sample.is_empty() {
+                sample = "{dynamic}".into();
+            }
+            (all_ok, sample, true)
+        }
+        _ => (true, "{dynamic}".into(), true),
+    }
+}
+
+fn ir_nodes_guarantee_name(nodes: &[ir::Node], depth: usize) -> (bool, String, bool) {
+    if depth > 64 {
+        return (false, String::new(), false);
+    }
+    let mut guaranteed = false;
+    let mut parts: Vec<String> = Vec::new();
+    let mut has_dynamic = false;
+    for node in nodes {
+        match node {
+            ir::Node::Text { value } => {
+                let (ok, t, dyn_flag) = ir_expr_guarantees_name(value, 0);
+                if ok {
+                    guaranteed = true;
+                }
+                if !t.is_empty() {
+                    parts.push(t);
+                }
+                if dyn_flag {
+                    has_dynamic = true;
+                }
+            }
+            ir::Node::Element {
+                tag,
+                attributes,
+                dynamic,
+                children,
+                ..
+            } => {
+                if attributes.get("aria-hidden").map(String::as_str) == Some("true") {
+                    continue;
+                }
+                if tag == "img" {
+                    if let Some(alt) = attributes.get("alt")
+                        && !alt.trim().is_empty()
+                    {
+                        guaranteed = true;
+                        parts.push(alt.trim().to_owned());
+                    } else if let Some(expr) = dynamic.get("alt") {
+                        let (ok, t, _) = ir_expr_guarantees_name(expr, 0);
+                        if ok {
+                            guaranteed = true;
+                        }
+                        if !t.is_empty() {
+                            parts.push(t);
+                        }
+                        has_dynamic = true;
+                    }
+                } else if let Some(lbl) = attributes.get("aria-label")
+                    && !lbl.trim().is_empty()
+                {
+                    guaranteed = true;
+                    parts.push(lbl.trim().to_owned());
+                } else if let Some(expr) = dynamic.get("aria-label") {
+                    let (ok, t, _) = ir_expr_guarantees_name(expr, 0);
+                    if ok {
+                        guaranteed = true;
+                    }
+                    if !t.is_empty() {
+                        parts.push(t);
+                    }
+                    has_dynamic = true;
+                }
+                let (c_ok, c_text, c_dyn) = ir_nodes_guarantee_name(children, depth + 1);
+                if c_ok {
+                    guaranteed = true;
+                }
+                if !c_text.is_empty() {
+                    parts.push(c_text);
+                }
+                if c_dyn {
+                    has_dynamic = true;
+                }
+            }
+            ir::Node::If {
+                condition, yes, no, ..
+            } => match ir_const_bool(condition) {
+                Some(true) => {
+                    let (y_ok, y_text, y_dyn) = ir_nodes_guarantee_name(yes, depth + 1);
+                    if y_ok {
+                        guaranteed = true;
+                    }
+                    if !y_text.is_empty() {
+                        parts.push(y_text);
+                    }
+                    if y_dyn {
+                        has_dynamic = true;
+                    }
+                }
+                Some(false) => {
+                    let (n_ok, n_text, n_dyn) = ir_nodes_guarantee_name(no, depth + 1);
+                    if n_ok {
+                        guaranteed = true;
+                    }
+                    if !n_text.is_empty() {
+                        parts.push(n_text);
+                    }
+                    if n_dyn {
+                        has_dynamic = true;
+                    }
+                }
+                None => {
+                    let (y_ok, y_text, y_dyn) = ir_nodes_guarantee_name(yes, depth + 1);
+                    let (n_ok, n_text, n_dyn) = ir_nodes_guarantee_name(no, depth + 1);
+                    // Conditional content guarantees an accessible name ONLY when EVERY
+                    // reachable branch provides one.
+                    if y_ok && n_ok {
+                        guaranteed = true;
+                    }
+                    if !y_text.is_empty() {
+                        parts.push(y_text);
+                    } else if !n_text.is_empty() {
+                        parts.push(n_text);
+                    }
+                    if y_dyn || n_dyn {
+                        has_dynamic = true;
+                    }
+                }
+            },
+            ir::Node::Each { .. } => {
+                // An `#each` loop may render zero items, so it cannot alone guarantee
+                // an accessible name.
+            }
+            ir::Node::Scope { children, .. } | ir::Node::Fragment { children, .. } => {
+                let (c_ok, c_text, c_dyn) = ir_nodes_guarantee_name(children, depth + 1);
+                if c_ok {
+                    guaranteed = true;
+                }
+                if !c_text.is_empty() {
+                    parts.push(c_text);
+                }
+                if c_dyn {
+                    has_dynamic = true;
+                }
+            }
+            ir::Node::Slot { fallback, .. } => {
+                let (f_ok, f_text, _) = ir_nodes_guarantee_name(fallback, depth + 1);
+                if f_ok {
+                    guaranteed = true;
+                }
+                if !f_text.is_empty() {
+                    parts.push(f_text);
+                }
+                has_dynamic = true;
+            }
+            ir::Node::Host { .. } => {
+                guaranteed = true;
+                has_dynamic = true;
+            }
+        }
+    }
+    let mut text = parts.join(" ");
+    if text.is_empty() && guaranteed {
+        text = "{dynamic}".into();
+    }
+    (guaranteed, text, has_dynamic)
+}
+
 fn ir_accessible_name(
     attrs: &BTreeMap<&str, &str>,
     dynamic: &BTreeMap<String, ir::Expr>,
@@ -1774,8 +2126,19 @@ fn ir_accessible_name(
     {
         return (true, label.trim().to_owned(), false);
     }
-    if dynamic.contains_key("aria-label") {
-        return (true, "{dynamic aria-label}".into(), true);
+    if let Some(expr) = dynamic.get("aria-label") {
+        let (ok, t, _) = ir_expr_guarantees_name(expr, 0);
+        if ok {
+            return (
+                true,
+                if t.is_empty() {
+                    "{dynamic aria-label}".into()
+                } else {
+                    t
+                },
+                true,
+            );
+        }
     }
     if attrs.contains_key("aria-labelledby") || dynamic.contains_key("aria-labelledby") {
         return (true, "{aria-labelledby}".into(), true);
@@ -1785,84 +2148,200 @@ fn ir_accessible_name(
     {
         return (true, title.trim().to_owned(), false);
     }
-    let mut text = String::new();
+    ir_nodes_guarantee_name(children, 0)
+}
+
+fn ast_expr_guarantees_name(expr: &ast::Expr, depth: usize) -> (bool, String, bool) {
+    if depth > 32 {
+        return (true, "{dynamic}".into(), true);
+    }
+    match &expr.kind {
+        ast::ExprKind::Literal(Value::Text(s)) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty(), trimmed.to_owned(), false)
+        }
+        ast::ExprKind::Literal(Value::Number(n)) => (true, n.to_string(), false),
+        ast::ExprKind::Literal(Value::Bool(b)) => (true, b.to_string(), false),
+        ast::ExprKind::Literal(Value::Null) => (false, String::new(), false),
+        ast::ExprKind::If(_, yes, no) => {
+            let (y_ok, y_text, _) = ast_expr_guarantees_name(yes, depth + 1);
+            let (n_ok, n_text, _) = ast_expr_guarantees_name(no, depth + 1);
+            let label = match (y_text.is_empty(), n_text.is_empty()) {
+                (false, false) => format!("{y_text} | {n_text}"),
+                (false, true) => y_text,
+                (true, false) => n_text,
+                (true, true) => "{dynamic}".into(),
+            };
+            (y_ok && n_ok, label, true)
+        }
+        ast::ExprKind::Match { arms, .. } => {
+            if arms.is_empty() {
+                return (false, String::new(), true);
+            }
+            let mut all_ok = true;
+            let mut sample = String::new();
+            for arm in arms {
+                let (ok, t, _) = ast_expr_guarantees_name(&arm.body, depth + 1);
+                if !ok {
+                    all_ok = false;
+                }
+                if sample.is_empty() && !t.is_empty() {
+                    sample = t;
+                }
+            }
+            if sample.is_empty() {
+                sample = "{dynamic}".into();
+            }
+            (all_ok, sample, true)
+        }
+        _ => (true, "{dynamic}".into(), true),
+    }
+}
+
+fn ast_nodes_guarantee_name(nodes: &[ast::Node], depth: usize) -> (bool, String, bool) {
+    if depth > 64 {
+        return (false, String::new(), false);
+    }
+    let mut guaranteed = false;
+    let mut parts: Vec<String> = Vec::new();
     let mut has_dynamic = false;
-    fn collect(nodes: &[ir::Node], text: &mut String, has_dynamic: &mut bool) {
-        for node in nodes {
-            match node {
-                ir::Node::Text { value } => match &value.kind {
-                    ir::ExprKind::Literal(Value::Text(s)) => {
-                        if !s.trim().is_empty() {
-                            if !text.is_empty() {
-                                text.push(' ');
-                            }
-                            text.push_str(s.trim());
-                        }
+    for node in nodes {
+        match node {
+            ast::Node::Text { value } => {
+                let (ok, t, dyn_flag) = ast_expr_guarantees_name(value, 0);
+                if ok {
+                    guaranteed = true;
+                }
+                if !t.is_empty() {
+                    parts.push(t);
+                }
+                if dyn_flag {
+                    has_dynamic = true;
+                }
+            }
+            ast::Node::Element {
+                tag,
+                attributes,
+                children,
+                ..
+            } => {
+                if tag == "slot" {
+                    let (f_ok, f_text, _) = ast_nodes_guarantee_name(children, depth + 1);
+                    if f_ok {
+                        guaranteed = true;
                     }
-                    ir::ExprKind::Literal(Value::Number(n)) => {
-                        if !text.is_empty() {
-                            text.push(' ');
-                        }
-                        text.push_str(&n.to_string());
+                    if !f_text.is_empty() {
+                        parts.push(f_text);
                     }
-                    _ => {
-                        *has_dynamic = true;
-                    }
-                },
-                ir::Node::Element {
-                    tag,
-                    attributes,
-                    dynamic,
-                    children,
-                    ..
-                } => {
-                    if attributes.get("aria-hidden").map(String::as_str) == Some("true") {
-                        continue;
-                    }
-                    if tag == "img" {
-                        if let Some(alt) = attributes.get("alt")
-                            && !alt.trim().is_empty()
+                    has_dynamic = true;
+                    continue;
+                }
+                let hidden = attributes.iter().any(|a| {
+                    matches!(a, ast::Attribute::Static { name, value, .. } if name == "aria-hidden" && value == "true")
+                });
+                if hidden {
+                    continue;
+                }
+                for a in attributes {
+                    match a {
+                        ast::Attribute::Static { name, value, .. }
+                            if (tag == "img" && name == "alt" || name == "aria-label")
+                                && !value.trim().is_empty() =>
                         {
-                            if !text.is_empty() {
-                                text.push(' ');
+                            guaranteed = true;
+                            parts.push(value.trim().to_owned());
+                        }
+                        ast::Attribute::Dynamic { name, value, .. }
+                            if (tag == "img" && name == "alt") || name == "aria-label" =>
+                        {
+                            let (ok, t, _) = ast_expr_guarantees_name(value, 0);
+                            if ok {
+                                guaranteed = true;
                             }
-                            text.push_str(alt.trim());
-                        } else if dynamic.contains_key("alt") {
-                            *has_dynamic = true;
+                            if !t.is_empty() {
+                                parts.push(t);
+                            }
+                            has_dynamic = true;
                         }
-                    } else if let Some(lbl) = attributes.get("aria-label")
-                        && !lbl.trim().is_empty()
-                    {
-                        if !text.is_empty() {
-                            text.push(' ');
-                        }
-                        text.push_str(lbl.trim());
-                    } else if dynamic.contains_key("aria-label") {
-                        *has_dynamic = true;
+                        _ => {}
                     }
-                    collect(children, text, has_dynamic);
                 }
-                ir::Node::Slot { fallback, .. } => {
-                    *has_dynamic = true;
-                    collect(fallback, text, has_dynamic);
+                let (c_ok, c_text, c_dyn) = ast_nodes_guarantee_name(children, depth + 1);
+                if c_ok {
+                    guaranteed = true;
                 }
-                ir::Node::If { yes, no, .. } => {
-                    collect(yes, text, has_dynamic);
-                    collect(no, text, has_dynamic);
+                if !c_text.is_empty() {
+                    parts.push(c_text);
                 }
-                ir::Node::Each { children, .. }
-                | ir::Node::Scope { children, .. }
-                | ir::Node::Fragment { children, .. } => collect(children, text, has_dynamic),
-                ir::Node::Host { .. } => *has_dynamic = true,
+                if c_dyn {
+                    has_dynamic = true;
+                }
+            }
+            ast::Node::If {
+                condition, yes, no, ..
+            } => match ast_const_bool(condition) {
+                Some(true) => {
+                    let (y_ok, y_text, y_dyn) = ast_nodes_guarantee_name(yes, depth + 1);
+                    if y_ok {
+                        guaranteed = true;
+                    }
+                    if !y_text.is_empty() {
+                        parts.push(y_text);
+                    }
+                    if y_dyn {
+                        has_dynamic = true;
+                    }
+                }
+                Some(false) => {
+                    let (n_ok, n_text, n_dyn) = ast_nodes_guarantee_name(no, depth + 1);
+                    if n_ok {
+                        guaranteed = true;
+                    }
+                    if !n_text.is_empty() {
+                        parts.push(n_text);
+                    }
+                    if n_dyn {
+                        has_dynamic = true;
+                    }
+                }
+                None => {
+                    let (y_ok, y_text, y_dyn) = ast_nodes_guarantee_name(yes, depth + 1);
+                    let (n_ok, n_text, n_dyn) = ast_nodes_guarantee_name(no, depth + 1);
+                    if y_ok && n_ok {
+                        guaranteed = true;
+                    }
+                    if !y_text.is_empty() {
+                        parts.push(y_text);
+                    } else if !n_text.is_empty() {
+                        parts.push(n_text);
+                    }
+                    if y_dyn || n_dyn {
+                        has_dynamic = true;
+                    }
+                }
+            },
+            ast::Node::Each { .. } => {
+                // Loop may execute zero times.
+            }
+            ast::Node::Outlet { children, .. } => {
+                let (c_ok, c_text, c_dyn) = ast_nodes_guarantee_name(children, depth + 1);
+                if c_ok {
+                    guaranteed = true;
+                }
+                if !c_text.is_empty() {
+                    parts.push(c_text);
+                }
+                if c_dyn {
+                    has_dynamic = true;
+                }
             }
         }
     }
-    collect(children, &mut text, &mut has_dynamic);
-    let has_name = !text.is_empty() || has_dynamic;
-    if text.is_empty() && has_dynamic {
+    let mut text = parts.join(" ");
+    if text.is_empty() && guaranteed {
         text = "{dynamic}".into();
     }
-    (has_name, text, has_dynamic)
+    (guaranteed, text, has_dynamic)
 }
 
 fn ast_accessible_name(
@@ -1875,8 +2354,19 @@ fn ast_accessible_name(
     {
         return (true, label.trim().to_owned(), false);
     }
-    if dynamic.contains_key("aria-label") {
-        return (true, "{dynamic aria-label}".into(), true);
+    if let Some(expr) = dynamic.get("aria-label") {
+        let (ok, t, _) = ast_expr_guarantees_name(expr, 0);
+        if ok {
+            return (
+                true,
+                if t.is_empty() {
+                    "{dynamic aria-label}".into()
+                } else {
+                    t
+                },
+                true,
+            );
+        }
     }
     if attrs.contains_key("aria-labelledby") || dynamic.contains_key("aria-labelledby") {
         return (true, "{aria-labelledby}".into(), true);
@@ -1886,85 +2376,11 @@ fn ast_accessible_name(
     {
         return (true, title.trim().to_owned(), false);
     }
-    let mut text = String::new();
-    let mut has_dynamic = false;
-    fn collect(nodes: &[ast::Node], text: &mut String, has_dynamic: &mut bool) {
-        for node in nodes {
-            match node {
-                ast::Node::Text { value } => match &value.kind {
-                    ast::ExprKind::Literal(Value::Text(s)) => {
-                        if !s.trim().is_empty() {
-                            if !text.is_empty() {
-                                text.push(' ');
-                            }
-                            text.push_str(s.trim());
-                        }
-                    }
-                    ast::ExprKind::Literal(Value::Number(n)) => {
-                        if !text.is_empty() {
-                            text.push(' ');
-                        }
-                        text.push_str(&n.to_string());
-                    }
-                    _ => *has_dynamic = true,
-                },
-                ast::Node::Element {
-                    tag,
-                    attributes,
-                    children,
-                    ..
-                } => {
-                    if tag == "slot" {
-                        *has_dynamic = true;
-                        collect(children, text, has_dynamic);
-                        continue;
-                    }
-                    let hidden = attributes.iter().any(|a| {
-                        matches!(a, ast::Attribute::Static { name, value, .. } if name == "aria-hidden" && value == "true")
-                    });
-                    if hidden {
-                        continue;
-                    }
-                    for a in attributes {
-                        match a {
-                            ast::Attribute::Static { name, value, .. }
-                                if (tag == "img" && name == "alt" || name == "aria-label")
-                                    && !value.trim().is_empty() =>
-                            {
-                                if !text.is_empty() {
-                                    text.push(' ');
-                                }
-                                text.push_str(value.trim());
-                            }
-                            ast::Attribute::Dynamic { name, .. }
-                                if (tag == "img" && name == "alt") || name == "aria-label" =>
-                            {
-                                *has_dynamic = true;
-                            }
-                            _ => {}
-                        }
-                    }
-                    collect(children, text, has_dynamic);
-                }
-                ast::Node::If { yes, no, .. } => {
-                    collect(yes, text, has_dynamic);
-                    collect(no, text, has_dynamic);
-                }
-                ast::Node::Each { children, .. } | ast::Node::Outlet { children, .. } => {
-                    collect(children, text, has_dynamic);
-                }
-            }
-        }
-    }
-    collect(children, &mut text, &mut has_dynamic);
-    let has_name = !text.is_empty() || has_dynamic;
-    if text.is_empty() && has_dynamic {
-        text = "{dynamic}".into();
-    }
-    (has_name, text, has_dynamic)
+    ast_nodes_guarantee_name(children, 0)
 }
 
-fn collect_ir_table_headers(nodes: &[ir::Node], out: &mut Vec<(Span, Option<String>)>) {
+fn collect_ir_table_headers(nodes: &[ir::Node], out: &mut Vec<(Span, Option<String>)>) -> bool {
+    let mut guaranteed = false;
     for node in nodes {
         match node {
             ir::Node::Element {
@@ -1979,23 +2395,54 @@ fn collect_ir_table_headers(nodes: &[ir::Node], out: &mut Vec<(Span, Option<Stri
                 }
                 if tag == "th" {
                     out.push((*span, attributes.get("scope").cloned()));
+                    guaranteed = true;
                 }
-                collect_ir_table_headers(children, out);
+                if collect_ir_table_headers(children, out) {
+                    guaranteed = true;
+                }
             }
-            ir::Node::If { yes, no, .. } => {
-                collect_ir_table_headers(yes, out);
-                collect_ir_table_headers(no, out);
+            ir::Node::If {
+                condition, yes, no, ..
+            } => match ir_const_bool(condition) {
+                Some(true) => {
+                    if collect_ir_table_headers(yes, out) {
+                        guaranteed = true;
+                    }
+                }
+                Some(false) => {
+                    if collect_ir_table_headers(no, out) {
+                        guaranteed = true;
+                    }
+                }
+                None => {
+                    let y = collect_ir_table_headers(yes, out);
+                    let n = collect_ir_table_headers(no, out);
+                    if y && n {
+                        guaranteed = true;
+                    }
+                }
+            },
+            ir::Node::Each { children, .. } => {
+                // Collect every `<th>` for `scope` validation, but do not treat a
+                // possibly-empty loop as guaranteeing table headers.
+                let _ = collect_ir_table_headers(children, out);
             }
-            ir::Node::Each { children, .. }
-            | ir::Node::Scope { children, .. }
-            | ir::Node::Fragment { children, .. } => collect_ir_table_headers(children, out),
-            ir::Node::Slot { fallback, .. } => collect_ir_table_headers(fallback, out),
+            ir::Node::Scope { children, .. } | ir::Node::Fragment { children, .. } => {
+                if collect_ir_table_headers(children, out) {
+                    guaranteed = true;
+                }
+            }
+            ir::Node::Slot { fallback, .. } => {
+                let _ = collect_ir_table_headers(fallback, out);
+            }
             ir::Node::Text { .. } | ir::Node::Host { .. } => {}
         }
     }
+    guaranteed
 }
 
-fn collect_ast_table_headers(nodes: &[ast::Node], out: &mut Vec<(Span, Option<String>)>) {
+fn collect_ast_table_headers(nodes: &[ast::Node], out: &mut Vec<(Span, Option<String>)>) -> bool {
+    let mut guaranteed = false;
     for node in nodes {
         match node {
             ast::Node::Element {
@@ -2016,19 +2463,45 @@ fn collect_ast_table_headers(nodes: &[ast::Node], out: &mut Vec<(Span, Option<St
                         _ => None,
                     });
                     out.push((*span, scope));
+                    guaranteed = true;
                 }
-                collect_ast_table_headers(children, out);
+                if collect_ast_table_headers(children, out) {
+                    guaranteed = true;
+                }
             }
-            ast::Node::If { yes, no, .. } => {
-                collect_ast_table_headers(yes, out);
-                collect_ast_table_headers(no, out);
+            ast::Node::If {
+                condition, yes, no, ..
+            } => match ast_const_bool(condition) {
+                Some(true) => {
+                    if collect_ast_table_headers(yes, out) {
+                        guaranteed = true;
+                    }
+                }
+                Some(false) => {
+                    if collect_ast_table_headers(no, out) {
+                        guaranteed = true;
+                    }
+                }
+                None => {
+                    let y = collect_ast_table_headers(yes, out);
+                    let n = collect_ast_table_headers(no, out);
+                    if y && n {
+                        guaranteed = true;
+                    }
+                }
+            },
+            ast::Node::Each { children, .. } => {
+                let _ = collect_ast_table_headers(children, out);
             }
-            ast::Node::Each { children, .. } | ast::Node::Outlet { children, .. } => {
-                collect_ast_table_headers(children, out);
+            ast::Node::Outlet { children, .. } => {
+                if collect_ast_table_headers(children, out) {
+                    guaranteed = true;
+                }
             }
             ast::Node::Text { .. } => {}
         }
     }
+    guaranteed
 }
 
 fn resolve_css_color(raw: &str, theme: &BTreeMap<String, RgbColor>) -> Option<RgbColor> {

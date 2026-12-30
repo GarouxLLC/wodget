@@ -56,6 +56,9 @@ module {
         padding-block: 10px;
         border-block-start: 1px solid #4a554a;
       }
+      .ui-accordion-panel[hidden] {
+        display: none;
+      }
     }
     action toggle(key: K) {
       if ( !disabled && has_key::<K>(enabled_keys::<K>(items), key)) {

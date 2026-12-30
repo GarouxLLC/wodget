@@ -126,6 +126,7 @@ pub struct WasmBundle {
     pub broker_policy: BrokerPolicy,
     pub broker_plans: Vec<BrokerPlan>,
     pub warnings: Vec<Diagnostic>,
+    pub a11y_ledger: crate::analysis::a11y::WcagLedger,
 }
 
 fn is_compiler_owned_actor_wir(name: &str) -> bool {
@@ -4992,6 +4993,7 @@ fn emit_bundle_scoped(
         broker_policy: derived.policy,
         broker_plans: derived.plans,
         warnings,
+        a11y_ledger: checked.a11y_ledger().clone(),
     })
 }
 

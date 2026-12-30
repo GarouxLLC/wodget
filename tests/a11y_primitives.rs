@@ -284,10 +284,12 @@ fn all_accessible_primitives_pass_strict_css_and_require_wcag_aa_in_web_and_wasm
 fn dom_shell_gates_aria_live_announcements_behind_hydration_gate_and_restores_dialog_focus() {
     let shell = dom_shell::emit_all_unminified();
     assert!(
-        shell.contains("closest('[aria-live]')")
+        shell.contains("function isLiveRegionEl(el)")
+            && shell.contains("el.closest('[aria-live],[role=\"status\"],[role=\"alert\"],[role=\"log\"]')")
             && shell.contains("isLiveRegion && (strictHydrationHold || isHydrationGateBlocked())")
+            && shell.contains("const insertIntoLive = p.isConnected && isLiveRegionEl(p) && (strictHydrationHold || isHydrationGateBlocked())")
             && shell.contains("pendingDomActivations.push"),
-        "dom_shell must gate aria-live announcements behind HydrationGate === Live"
+        "dom_shell must gate explicit aria-live and implicit live-role (status/alert/log) text and child insertions behind HydrationGate === Live"
     );
     assert!(
         shell.contains("el._returnFocus = document.activeElement")

@@ -47,7 +47,7 @@ module {
         color: #1a1f1a;
         cursor: pointer;
       }
-      .ui-menu-list {
+      .ui-menu-list:not([hidden]) {
         display: grid;
         gap: 2px;
         padding: 4px;
@@ -55,6 +55,9 @@ module {
         border: 1px solid #4a554a;
         border-radius: 6px;
         background: #ffffff;
+      }
+      .ui-menu-list[hidden] {
+        display: none;
       }
       .ui-menu-item {
         min-block-size: 32px;

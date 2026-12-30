@@ -427,9 +427,12 @@ fn run_with_args(
             "--a11y-report applies only to check, compile, compile-web, compile-wasm, compile-wasm-embed, and --target=wasm providers-compile".into(),
         );
     }
+    // When `--a11y-report` is requested, collect the full ledger before failing
+    // on `--require-wcag-aa` so CI always receives `wcag-ledger.json` even on failure.
+    let deferred_require_wcag_aa = require_wcag_aa && a11y_report.is_none();
     let check_options = wodget::check::CheckOptions {
         strict_css,
-        require_wcag_aa,
+        require_wcag_aa: deferred_require_wcag_aa,
     };
     if require_flow_contract && flow_contract.is_none() {
         let diagnostic = wodget::flow_contract::require_contract(None)
@@ -461,7 +464,7 @@ fn run_with_args(
                 minify_js,
                 per_actor_isolation,
                 strict_css,
-                require_wcag_aa,
+                require_wcag_aa: deferred_require_wcag_aa,
                 ..wodget::wasm::WasmEmitOptions::default()
             };
             let bundle = wodget::wasm::compile_wasm_neutral_linked_with_contract(
@@ -474,6 +477,11 @@ fn run_with_args(
                 &options,
             )
             .map_err(report_contract_failure)?;
+            write_and_enforce_a11y_report(
+                &bundle.a11y_ledger,
+                a11y_report.as_deref(),
+                require_wcag_aa,
+            )?;
             let outcome = bundle.write_to_with_outcome(&PathBuf::from(out))?;
             report_wasm_publish_outcome(out, &outcome);
             for warning in &bundle.warnings {
@@ -568,34 +576,19 @@ fn run_with_args(
         [command, source, policy] if command == "check" => {
             let policy=Policy::from_json(&fs::read_to_string(policy)?)?;
             let linked=source_files::load(std::path::Path::new(source),project_root.as_deref())?;
-            // When writing `--a11y-report`, collect the full ledger before enforcing `--require-wcag-aa`
-            // so CI always receives the deterministic `wcag-ledger.json` even on failure.
-            let effective_options = wodget::check::CheckOptions {
-                strict_css,
-                require_wcag_aa: require_wcag_aa && a11y_report.is_none(),
-            };
             let Some(path)=flow_contract else {
-                let checked=linked.check_profile_with_options(&policy,profile,effective_options)?;
-                if let Some(report_path) = &a11y_report {
-                    let mut ledger = checked.a11y_ledger().clone();
-                    ledger.require_wcag_aa = require_wcag_aa;
-                    if let Some(parent) = report_path.parent() && !parent.as_os_str().is_empty() {
-                        fs::create_dir_all(parent)?;
-                    }
-                    fs::write(report_path, serde_json::to_string_pretty(&ledger)?)?;
-                    if require_wcag_aa && !ledger.tier1_static.passed {
-                        for finding in &ledger.tier1_static.diagnostics {
-                            eprintln!("error: {} [WCAG {}]: {} (fix: {})", finding.code, finding.wcag_sc.join(", "), finding.message, finding.quick_fix);
-                        }
-                        return Err(format!("WCAG 2.2 AA check failed with {} violation(s)", ledger.tier1_static.violation_count).into());
-                    }
-                }
+                let checked=linked.check_profile_with_options(&policy,profile,check_options)?;
+                write_and_enforce_a11y_report(
+                    checked.a11y_ledger(),
+                    a11y_report.as_deref(),
+                    require_wcag_aa,
+                )?;
                 for warning in &checked.warnings { println!("warning: {warning}"); }
                 println!("Admitted program; {}.",contract_status(checked.flow_contract_identity(),checked.flow_contract()));
                 return Ok(());
             };
             let contract=load_flow_contract(Some(path), require_flow_contract)?.expect("contract loaded");
-            let checked=match linked.check_profile_with_contract_and_options(&policy,profile,wodget::check::ContractOptions::new(&contract),effective_options) {
+            let checked=match linked.check_profile_with_contract_and_options(&policy,profile,wodget::check::ContractOptions::new(&contract),check_options) {
                 Ok(checked) => checked,
                 Err(failure) => {
                     let Some(report)=failure.report else { return Err(failure.diagnostic.into()); };
@@ -611,20 +604,11 @@ fn run_with_args(
                     return Err("flow contract check failed".into());
                 }
             };
-            if let Some(report_path) = &a11y_report {
-                let mut ledger = checked.a11y_ledger().clone();
-                ledger.require_wcag_aa = require_wcag_aa;
-                if let Some(parent) = report_path.parent() && !parent.as_os_str().is_empty() {
-                    fs::create_dir_all(parent)?;
-                }
-                fs::write(report_path, serde_json::to_string_pretty(&ledger)?)?;
-                if require_wcag_aa && !ledger.tier1_static.passed {
-                    for finding in &ledger.tier1_static.diagnostics {
-                        eprintln!("error: {} [WCAG {}]: {} (fix: {})", finding.code, finding.wcag_sc.join(", "), finding.message, finding.quick_fix);
-                    }
-                    return Err(format!("WCAG 2.2 AA check failed with {} violation(s)", ledger.tier1_static.violation_count).into());
-                }
-            }
+            write_and_enforce_a11y_report(
+                checked.a11y_ledger(),
+                a11y_report.as_deref(),
+                require_wcag_aa,
+            )?;
             for warning in &checked.warnings { println!("warning: {warning}"); }
             let report=checked.flow_contract();
             for node in report.nodes.iter().filter(|node| !node.used) {
@@ -664,7 +648,7 @@ fn run_with_args(
                 minify_js,
                 per_actor_isolation,
                 strict_css,
-                require_wcag_aa,
+                require_wcag_aa: deferred_require_wcag_aa,
                 ..wodget::wasm::WasmEmitOptions::default()
             };
             let bundle = if let (Some(pkg_path), Some(app_path)) =
@@ -715,6 +699,11 @@ fn run_with_args(
                 )
                 .map_err(report_contract_failure)?
             };
+            write_and_enforce_a11y_report(
+                &bundle.a11y_ledger,
+                a11y_report.as_deref(),
+                require_wcag_aa,
+            )?;
             let outcome = bundle.write_to_with_outcome(&PathBuf::from(out))?;
             report_wasm_publish_outcome(out, &outcome);
             for warning in &bundle.warnings {
@@ -752,6 +741,11 @@ fn run_with_args(
             } else {
                 linked.check_profile_with_options(&policy, profile, check_options)?
             };
+            write_and_enforce_a11y_report(
+                checked.a11y_ledger(),
+                a11y_report.as_deref(),
+                require_wcag_aa,
+            )?;
             let artifacts = linked.emit_checked_at(&checked, command == "compile", &application_base);
             artifacts.write_to(&PathBuf::from(out))?;
             for warning in artifacts.warnings { println!("warning: {warning}"); }
@@ -785,7 +779,42 @@ fn run_with_args(
                 coverage_summary.flow_paths
             );
         }
-        _ => return Err("Usage: wodget [--root DIRECTORY] [--limit=NAME=VALUE] [--target-profile=web-legacy|web-uix-1] [--target=web|wasm] [--embed] [--enable-ssr] [--minify-js|--no-minify-js] [--per-actor-isolation|--no-per-actor-isolation] [--runtime-dir=DIR] [--value-profile=bounded|complete] [--provider-package=FILE --provider-approval=FILE] [--provider-plan=FILE] [--flow-contract=FILE] [--require-flow-contract] [--application-base=/apps/name/] fmt [--check|--write] FILE... | check SOURCE POLICY | migrate-labels [--check|--write] FILE... | ir SOURCE POLICY | ast SOURCE | schema-policy SOURCE | providers-compile --experimental SOURCE POLICY PACKAGE APPROVAL BUILD MATERIAL_ROOT OUT | providers-check SOURCE POLICY PACKAGE APPROVAL OUT | providers-report REQUIREMENTS APPROVAL | compile SOURCE POLICY OUT | compile-wasm SOURCE POLICY OUT | compile-wasm-embed SOURCE POLICY OUT | compile-web-static SOURCE POLICY ADAPTER_OR_DASH OUT | serve OUT PORT | limits | registry-check | format-data OUT [ZONE...]".into()),
+        _ => return Err("Usage: wodget [--root DIRECTORY] [--limit=NAME=VALUE] [--target-profile=web-legacy|web-uix-1] [--target=web|wasm] [--embed] [--enable-ssr] [--minify-js|--no-minify-js] [--per-actor-isolation|--no-per-actor-isolation] [--runtime-dir=DIR] [--value-profile=bounded|complete] [--provider-package=FILE --provider-approval=FILE] [--provider-plan=FILE] [--flow-contract=FILE] [--require-flow-contract] [--strict-css] [--require-wcag-aa] [--a11y-report=FILE] [--application-base=/apps/name/] fmt [--check|--write] FILE... | check SOURCE POLICY | migrate-labels [--check|--write] FILE... | ir SOURCE POLICY | ast SOURCE | schema-policy SOURCE | providers-compile --experimental SOURCE POLICY PACKAGE APPROVAL BUILD MATERIAL_ROOT OUT | providers-check SOURCE POLICY PACKAGE APPROVAL OUT | providers-report REQUIREMENTS APPROVAL | compile SOURCE POLICY OUT | compile-wasm SOURCE POLICY OUT | compile-wasm-embed SOURCE POLICY OUT | compile-web-static SOURCE POLICY ADAPTER_OR_DASH OUT | serve OUT PORT | limits | registry-check | format-data OUT [ZONE...]".into()),
+    }
+    Ok(())
+}
+
+fn write_and_enforce_a11y_report(
+    ledger: &wodget::analysis::a11y::WcagLedger,
+    report_path: Option<&std::path::Path>,
+    require_wcag_aa: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let Some(report_path) = report_path else {
+        return Ok(());
+    };
+    let mut out_ledger = ledger.clone();
+    out_ledger.require_wcag_aa = require_wcag_aa;
+    if let Some(parent) = report_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(report_path, serde_json::to_string_pretty(&out_ledger)?)?;
+    if require_wcag_aa && !out_ledger.tier1_static.passed {
+        for finding in &out_ledger.tier1_static.diagnostics {
+            eprintln!(
+                "error: {} [WCAG {}]: {} (fix: {})",
+                finding.code,
+                finding.wcag_sc.join(", "),
+                finding.message,
+                finding.quick_fix
+            );
+        }
+        return Err(format!(
+            "WCAG 2.2 AA check failed with {} violation(s)",
+            out_ledger.tier1_static.violation_count
+        )
+        .into());
     }
     Ok(())
 }
