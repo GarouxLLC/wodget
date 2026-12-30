@@ -71,10 +71,31 @@ impl<'a> Reader<'a> {
     }
 }
 
+const HEADER: usize = 12;
+const BATCH_HEADER: usize = HEADER + 36 + 4;
+
+fn start_reply(out: &mut Vec<u8>) {
+    out.clear();
+    out.extend(MAGIC);
+    out.extend(VERSION.to_le_bytes());
+    out.resize(HEADER, 0);
+}
+fn write_binding(dst: &mut [u8], b: Binding) {
+    dst[..8].copy_from_slice(&b.epoch.to_le_bytes());
+    dst[8..12].copy_from_slice(&b.actor.to_le_bytes());
+    dst[12..20].copy_from_slice(&b.generation.to_le_bytes());
+}
 fn binding(out: &mut Vec<u8>, b: Binding) {
-    out.extend(b.epoch.to_le_bytes());
-    out.extend(b.actor.to_le_bytes());
-    out.extend(b.generation.to_le_bytes());
+    let start = out.len();
+    out.resize(start + 20, 0);
+    write_binding(&mut out[start..], b);
+}
+fn write_batch(out: &mut [u8], ticket: Ticket, count: u32) {
+    let dst = &mut out[HEADER..BATCH_HEADER];
+    write_binding(dst, ticket.binding);
+    dst[20..28].copy_from_slice(&ticket.turn.to_le_bytes());
+    dst[28..36].copy_from_slice(&ticket.serial.to_le_bytes());
+    dst[36..40].copy_from_slice(&count.to_le_bytes());
 }
 
 fn status(out: &mut Vec<u8>, code: i32, index: u32) {
@@ -85,7 +106,7 @@ fn status(out: &mut Vec<u8>, code: i32, index: u32) {
 #[derive(Default)]
 pub(crate) struct Channel {
     drain: Option<Drain>,
-    evaluators: std::collections::BTreeMap<u32, crate::unified::RuleTable>,
+    evaluators: crate::host_table::Table<u32, crate::unified::RuleTable>,
     session: Option<HostSession>,
     disposed: bool,
     fixture: bool,
@@ -96,13 +117,41 @@ impl Channel {
         Self {
             session: None,
             drain: None,
-            evaluators: std::collections::BTreeMap::new(),
+            evaluators: crate::host_table::Table::new(),
             disposed: false,
             fixture: false,
         }
     }
+    pub(crate) fn begin(&mut self, count: usize) -> bool {
+        !self.fixture
+            && self
+                .session
+                .as_mut()
+                .is_some_and(|s| s.begin_hydration(count))
+    }
+    pub(crate) fn consume_replay(&mut self, actor: u32, id: u32, name: &str, resume: bool) -> bool {
+        !self.is_bound()
+            || self
+                .session
+                .as_mut()
+                .is_some_and(|s| s.consume_replay(actor, id, name, resume))
+    }
+    pub(crate) fn can_bind(&self, actor: usize) -> bool {
+        self.session.as_ref().is_some_and(|s| s.can_bind(actor))
+    }
+    pub(crate) fn confirm(&mut self, approved: bool) {
+        if let Some(drain) = self.drain.as_mut() {
+            drain.forget_snapshots();
+        }
+        if let Some(session) = self.session.as_mut() {
+            session.confirm_hydration(approved)
+        }
+    }
     pub(crate) fn is_bound(&self) -> bool {
-        self.session.is_some() || self.disposed
+        // The default WASM image has no WHST exports. Fold these branches
+        // away without changing the native and opt-in channel implementations.
+        cfg!(any(feature = "candidate-host", not(target_arch = "wasm32")))
+            && (self.session.is_some() || self.disposed)
     }
     pub(crate) fn dom(&self) -> Option<&DomBrokerState> {
         self.session.as_ref().map(HostSession::dom)
@@ -119,9 +168,7 @@ impl Channel {
         if bytes.len() > MAX_REQUEST_BYTES {
             return ERR_LIMIT_EXCEEDED;
         }
-        out.extend(MAGIC);
-        out.extend(VERSION.to_le_bytes());
-        out.extend([0; 6]);
+        start_reply(out);
         match self.request(Reader(bytes), out, ops, router) {
             Ok(tag) => {
                 let len = (out.len() - 12) as u32;
@@ -155,7 +202,8 @@ impl Channel {
                 return Err(ERR_PROTOCOL);
             }
             let epoch = r.u64()?;
-            let profile = r.byte()?;
+            let flags = r.byte()?;
+            let profile = flags & !STRICT;
             let fixture = profile == 1;
             let drain = match profile {
                 1 | 2 => None,
@@ -165,7 +213,7 @@ impl Channel {
                 }
                 _ => return Err(ERR_INVALID_TAG),
             };
-            let mut evaluators = std::collections::BTreeMap::new();
+            let mut evaluators = crate::host_table::Table::new();
             let routes = if profile == 4 {
                 let n = r.u32()? as usize;
                 let mut net = Reader(r.take(n)?);
@@ -187,6 +235,7 @@ impl Channel {
             };
             let slots = decode_init_dom_slots(r.payload()?)?;
             let mut session = HostSession::bind(epoch, slots)?;
+            session.strict = flags & STRICT != 0;
             if let Some(routes) = routes {
                 session.register_routes(routes)?;
             }
@@ -218,6 +267,20 @@ impl Channel {
             };
         };
         match tag {
+            ADOPT if session.holding() => {
+                let ticket = r.ticket()?;
+                let n = r.u32()? as usize;
+                if n > crate::wire::MAX_VEC_LEN {
+                    return Err(ERR_LIMIT_EXCEEDED);
+                }
+                let mut roots = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let len = r.u32()? as usize;
+                    roots.push(r.take(len)?);
+                }
+                r.end()?;
+                Self::batch(session.adopt(ticket, roots), ticket.binding, APPLY, out)
+            }
             PREPARE => Self::prepare(session, r, out, self.fixture),
             FINISH => Self::finish(
                 session,
@@ -226,6 +289,76 @@ impl Channel {
                 self.fixture,
                 self.drain.as_mut().zip(router),
             ),
+            OBSERVE if r.0.first() == Some(&RELEASE_HELD) => {
+                r.byte()?;
+                let owner = r.binding()?;
+                r.end()?;
+                let Some(commands) = session.take_held(owner) else {
+                    return Ok(STALE);
+                };
+                Self::encode_commands(commands, out);
+                Ok(WORK)
+            }
+            // Registering a swap listener can synchronously flush the stream
+            // before the gate begins. Validate in throwaway state in both cases.
+            OBSERVE if !self.fixture && r.0.first() == Some(&CHECK_SWAP) => {
+                r.byte()?;
+                let owner = r.binding()?;
+                if session.binding(owner.actor) != Some(owner) || session.pending() {
+                    return Ok(STALE);
+                }
+                let mut scratch = session.dom().adoption_base(owner.actor)?;
+                if let Err((code, index)) = scratch.adopt_subtree(owner.actor, r.payload()?) {
+                    status(out, code, index);
+                    return Ok(REJECT);
+                }
+                Ok(WORK)
+            }
+            OBSERVE if session.holding() => match r.byte()? {
+                event @ (SEED_SNAPSHOT | RESTORE_SNAPSHOTS) => {
+                    let owner = r.binding()?;
+                    if session.binding(owner.actor) != Some(owner) || session.pending() {
+                        return Ok(STALE);
+                    }
+                    let (drain, router) = self.drain.as_mut().zip(router).ok_or(ERR_PROTOCOL)?;
+                    if event == SEED_SNAPSHOT {
+                        drain.seed(router, owner.actor as usize, r.payload()?)?;
+                    } else {
+                        r.end()?;
+                        if owner.generation != 2 {
+                            return Ok(STALE);
+                        }
+                        drain.restore(router, owner.actor as usize, out)?;
+                    }
+                    Ok(WORK)
+                }
+                REPLACE_ACTOR => {
+                    let owner = r.binding()?;
+                    let slot = r.u32()?;
+                    r.end()?;
+                    let Some(new) = session.replace(owner, slot) else {
+                        return Ok(STALE);
+                    };
+                    binding(out, new);
+                    Ok(BOUND)
+                }
+                MATCH_REPLAY => {
+                    let owner = r.binding()?;
+                    let turn = r.u64()?;
+                    let Some((id, kind)) = session.match_replay(owner, turn, r.payload()?)? else {
+                        return Ok(REJECT);
+                    };
+                    out.extend(id.to_le_bytes());
+                    out.push(kind);
+                    Ok(WORK)
+                }
+                EFFECT_COUNTS => {
+                    r.end()?;
+                    out.extend((session.effect_count() as u32).to_le_bytes());
+                    Ok(WORK)
+                }
+                _ => Err(ERR_PROTOCOL),
+            },
             OBSERVE if r.0.first() == Some(&NEXT_RELAY) => {
                 r.byte()?;
                 let cursor = r.u64()?;
@@ -286,26 +419,72 @@ impl Channel {
     ) -> Result<u16, i32> {
         let owner = r.binding()?;
         let turn = r.u64()?;
-        // Only live, unsolicited CSR frames in this fixture build.
-        if r.byte()? != 0 || r.byte()? != 0 {
+        let mode = r.byte()?;
+        if r.byte()? != 0 {
             return Err(ERR_INVALID_TAG);
         }
         let bytes = r.payload()?;
-        match session.prepare_csr(owner, turn, bytes, fixture) {
+        match mode {
+            0 => {
+                // Reuse the broker output allocation for the projection.
+                // Neither the ticket nor any command is observable on failure.
+                let mut storage = std::mem::take(out);
+                storage.resize(BATCH_HEADER, 0);
+                match session.prepare_csr(owner, turn, bytes, fixture, storage) {
+                    Ok(batch) => {
+                        *out = batch.commands;
+                        write_batch(out, batch.ticket, batch.count);
+                        Ok(APPLY)
+                    }
+                    Err(e) => {
+                        start_reply(out);
+                        Self::batch(Err(e), owner, APPLY, out)
+                    }
+                }
+            }
+            PLAN_REPLAY if session.holding() => {
+                session.plan_replay(owner, turn, bytes, out)?;
+                Ok(WORK)
+            }
+            PREPARE_INSPECT if session.holding() => {
+                Self::batch(session.inspect(owner, turn, bytes), owner, INSPECT, out)
+            }
+            PREPARE_REPLAY if session.holding() => match session.replay_frame(owner, turn, bytes) {
+                Ok(counters) => {
+                    for c in counters {
+                        out.extend(c.to_le_bytes());
+                    }
+                    Ok(WORK)
+                }
+                Err(e) => Self::batch(Err(e), owner, WORK, out),
+            },
+            _ => Err(ERR_INVALID_TAG),
+        }
+    }
+
+    fn batch(
+        batch: Result<crate::host_session::Batch, Fault>,
+        owner: Binding,
+        tag: u16,
+        out: &mut Vec<u8>,
+    ) -> Result<u16, i32> {
+        match batch {
             Ok(batch) => {
-                binding(out, batch.ticket.binding);
-                out.extend(batch.ticket.turn.to_le_bytes());
-                out.extend(batch.ticket.serial.to_le_bytes());
-                out.extend(batch.count.to_le_bytes());
+                out.resize(BATCH_HEADER, 0);
+                write_batch(out, batch.ticket, batch.count);
                 out.extend(batch.commands);
-                Ok(APPLY)
+                Ok(tag)
             }
             Err(Fault::Stale) => Ok(STALE),
             Err(Fault::Busy) => Err(ERR_PROTOCOL),
             Err(Fault::InvalidFrame { code, index }) => {
                 binding(out, owner);
                 status(out, code, index);
-                Ok(RETIRE)
+                Ok(if code == crate::dom_broker::ERR_DOM_HYDRATION_MISMATCH {
+                    REJECT
+                } else {
+                    RETIRE
+                })
             }
             Err(Fault::Exhausted) => {
                 binding(out, owner);
@@ -408,11 +587,12 @@ impl Channel {
                     op,
                     body,
                     route,
+                    resume,
                 } => {
                     let (kind, fixed) = if route.is_some() {
                         (4u16, 18usize)
                     } else {
-                        (1, 12)
+                        (if resume { 5 } else { 1 }, 12)
                     };
                     out.extend(kind.to_le_bytes());
                     out.extend(((fixed + op.len() + body.len()) as u32).to_le_bytes());

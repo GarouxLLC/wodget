@@ -149,6 +149,113 @@ WASM memory in each was 524,288 actor bytes and 131,072 broker bytes.
 This excludes native DOM and JS heap. Compilation was concurrent with
 the run. Repeat the short-mount comparison under quiet conditions.
 
+## 6C.5 hydration and recovery
+
+The candidate following `e8919c7` passed the native broker suites
+(90 passed, one ignored) and strict broker Clippy. The hydration cases
+exercise early swap validation, stale tickets, binding after the exact
+acknowledgement, replay matching, replacement generations, bounded held
+work and strict rejection. The staged browser suite exercised six
+isolated SSR cases. The two-actor fixture suppressed clicks while binding
+and during confirmation. After release the count advanced once.
+Replacing the mismatched second actor preserved the first button and
+made no extra request. The other cases cover staged listeners, structural
+mismatch, long input, edits during 300 ms preload and streamed templates.
+For the last case the initial non-strict run propagated the rejection.
+Moving scratch validation ahead of the first actor allowed clean CSR
+recovery. Strict confirmation still rejected the tampered template.
+
+### First size audit
+
+The ignored `export_shell_audit` library test writes fresh output to
+`target/6c-audit`. These are measurements before the subsequent loader
+and lifecycle split. Gzip uses .NET GZipStream with Optimal compression
+on individual artifacts. The generator contributes 1,374 raw bytes of
+schema and constants per staged variant. The handwritten counts include
+the bridge and comments and exclude its generated switch and constants.
+Treat each row independently. The SSR variant includes the CSR runtime.
+
+| Profile and mask | Raw | Minified | Gzip | Nonblank handwritten lines |
+|---|---:|---:|---:|---:|
+| Shared 0000 | 200,336 | 103,949 | 31,934 | 4,720 |
+| Shared 0800 | 286,998 | 149,831 | 43,141 | 6,705 |
+| Immediate 1000 | 255,453 | 130,279 | 38,687 | 5,977 |
+| Staged 1000 | 228,926 | 124,296 | 38,621 | 5,371 |
+| Immediate 1800 | 366,734 | 187,250 | 52,815 | 8,525 |
+| Staged 1800 | 313,501 | 169,759 | 51,222 | 7,385 |
+| Immediate 17e0 | 463,338 | 222,766 | 61,696 | 10,861 |
+| Staged 17e0 | 418,814 | 210,271 | 60,338 | 9,791 |
+| Immediate 1fe0 | 574,677 | 279,575 | 76,292 | 13,410 |
+| Staged 1fe0 | 503,409 | 255,646 | 73,029 | 11,805 |
+
+The local WASI actor compressed to 252,287 bytes. The reference broker
+compressed to 99,537 bytes and the 466,618-byte candidate
+(`94f3e9ea5ef8cd1bc5267853f83860668d8ab5a9362dfedbeaf027cfc3c99fc5`)
+to 140,549. The minimal CSR subtotal increased from 390,511 to 431,457
+bytes (+10.5%). This subtotal excludes manifest, WIR, page and stylesheet.
+No rich adapter is needed for the counter. The increase alone warrants
+investigation before promotion. No size target has been relaxed.
+
+### Buffer reuse and scaling
+
+The first staged implementation retained the projection while copying it to
+the broker output. Peak sampled WASM bytes for 1,000 cells were 2,686,976
+immediate and 3,080,192 staged (+14.6%). The live frame path now borrows
+the output allocation and reserves the ticket prefix. Failure discards
+the entire buffer. The mount-local JS readers also separate frame replies
+from observations, so a stats read cannot overwrite an outstanding ticket.
+
+The following paired CDP run used the 468,232-byte staged WASI image
+(`0b7dd526338ad1b83e636eac43b620426461708228ef1cbb2c568e5546a08bf7`).
+The 130,627 / 119,888 byte minified counter shells include the startup
+split. In each row 100 alternating pairs issued ten synchronous updates
+per mount. Each list sample includes insertion, reversal and removal.
+Times are immediate / staged, with three percentiles in each cell.
+These runs overlapped builds. Use quiet paired repetitions for promotion.
+
+| Workload | Mount p50/p95 ms | Update p50/p95/p99 µs | Peak WASM KiB |
+|---|---|---|---|
+| 1 actor | 15.00/31.99 → 15.75/34.60 | 30/90/120 → 40/100/150 | 384 → 384 |
+| 2 actors | 15.25/31.28 → 15.92/31.32 | 35/95/130 → 45/105/165 | broker 128 → 128 |
+| 8 actors | 20.93/31.68 → 21.28/34.31 | 40/100/160 → 45/115/190 | 2,176 → 2,176 |
+| 32 actors | 52.07/63.99 → 53.15/66.02 | 35/115/150 → 40/130/200 | 8,384 → 8,384 |
+| 64 actors | 92.20/107.24 → 92.10/107.93 | 30/120/145 → 40/135/165 | 16,576 → 16,576 |
+| 32 actors sharing two fields | 52.73/77.60 → 52.62/72.59 | 790/1490/2230 → 590/1230/1750 | 8,384 → 8,384 |
+| 1,000 cells | — | 5500/7135/8675 → 5470/7260/8325 | 2,624 → 2,752 |
+| 100 rows | — | 1960/2715/3380 → 2055/2910/3435 | 640 → 640 |
+| 500 rows | — | 9700/12490/15390 → 9975/13060/15010 | 1,600 → 1,664 |
+| 2,000 rows | — | 28645/39845/45600 → 29040/42000/52870 | 5,312 → 5,632 |
+| 100,000 sustained clicks | — | 15/20/40 → 15/25/40 | 640 → 640 |
+
+The dense fixture counted the writer once and each of the 31 readers once
+per click, with 352 frames after ten clicks including mount. All scaling
+cases finished without active or terminal mappings or residual children.
+The sustained run ended at 100,002 frames per mount. Peak WASM now meets
+the 10% threshold on these rows. Dense relay timings improved. Small
+click p95 and p99 and the 2,000-row list tails remain over budget.
+
+### Integrated confirmation and compatibility
+
+The host prepares the replay plan from store batch keys and effect rows
+before replay begins. Rust charges adjacent nonzero store groups once
+and each standalone update or response once, caps the plan at 1,024
+steps per actor and rejects inspection with outstanding steps. The
+six focused Chromium cases passed with this implementation. They cover
+strict release, early swaps, structural recovery, slow preload edits,
+long values and staged event delivery.
+
+The two ignored Chromium cases in `tests/wasm_target.rs` passed with
+`WODGET_TEST_STAGED_HOST=1` and `WODGET_BROKER_WASM` pointing at the
+candidate WASI binary. They exercise JS and WASM capabilities, neutral
+admission, refusals, delivery loss and the standalone generation served
+by the CLI. The aggregate malformed-WIR controls use the shared profile.
+The isolated controls load their own pinned actor slices. The standalone
+case imports the page's selected generation and loads the separately
+served third-party capability at its root URL. These checks exercise
+observable behavior. Capability drivers still own response decisions in
+JS. The parity suite enumerates 23 current HostAdapter variants. Track
+the specification's reference to 28 separately from that enumeration.
+
 ## Promotion ledger
 
 | Increment | Status |
@@ -157,5 +264,6 @@ the run. Repeat the short-mount comparison under quiet conditions.
 | 6C.1 | Native handoff and error parity cases passed. |
 | 6C.2 | Proceed with the candidate using range descriptors. Keep the previous default. Revisit tail latency before promotion. |
 | 6C.3 | Integrated minimal isolated mask in progress. Broader event, surface, failure, size and timing gates remain open. |
-| 6C.4 | Timers, relay drain and transport tested in the candidate. Neutral browser parity, capability streaming and click tails remain open. |
-| 6C.5–6 | Pending. Retain the previous default until the gates in the specification are met. |
+| 6C.4 | Timers, relay drain, transport and neutral routing exercised. Capability response ownership and click tails remain open. |
+| 6C.5 | Staged replay, adoption and recovery implemented. Broader coverage and review remain open. |
+| 6C.6 | Blocked by size and interaction tails. The default remains immediate. |

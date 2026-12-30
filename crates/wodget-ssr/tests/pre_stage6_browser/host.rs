@@ -2,7 +2,25 @@ use super::*;
 use actor_wasm_runtime::ir_bin::{EffectIntent, PatchOp::*, encode::encode_response_frame};
 use fetch_broker_wasm::dom_broker::{DomSlotDecl, InitDomSlotsInput, encode_init_dom_slots};
 
-fn candidate_runtime() -> PathBuf {
+pub(super) fn adapter_fixture(mut bundle: wodget::wasm::WasmBundle) -> wodget::wasm::WasmBundle {
+    let before = bundle.manifest.runtime.adapters.clone();
+    if bundle.manifest.dom_shell_features.has_hydration {
+        bundle
+            .attach_staged_ssr(&candidate_runtime(), true)
+            .unwrap();
+    } else {
+        bundle
+            .attach_staged_csr(&candidate_runtime(), true)
+            .unwrap();
+    }
+    assert_eq!(
+        serde_json::to_value(before).unwrap(),
+        serde_json::to_value(&bundle.manifest.runtime.adapters).unwrap()
+    );
+    bundle
+}
+
+pub(super) fn candidate_runtime() -> PathBuf {
     let dir = unique_temp_dir("staged-runtime");
     for (src, name) in [
         (stage_runtime_dir(), "actor_wasm_runtime.wasm"),
@@ -369,6 +387,113 @@ fn cdp_staged_transport_stream() {
     assert_eq!(outcome[1]["errors"][0]["code"], "protocol");
 }
 
+#[test]
+#[ignore = "isolated hydration and replay with a real Chromium DOM"]
+fn cdp_staged_hydration() {
+    let mut b = compile_two_actor_bundle();
+    b.attach_staged_ssr(&candidate_runtime(), false).unwrap();
+    for old in [
+        "decodeHydrateEffects(",
+        "adoptSubtreeBeforeHydrateFrame(",
+        "nodeChildren",
+        "nodeParent",
+        "shellEffectMeta",
+        "allocShellEffectId(",
+    ] {
+        assert!(
+            !b.dom_shell_mjs.contains(old),
+            "obsolete staged reader or index {old}"
+        );
+    }
+    let html = render_two_actor_ssr_html(&b);
+    let mut routes = BTreeMap::new();
+    add_bundle_routes(&mut routes, &b);
+    routes.insert(
+        "/fixture".into(),
+        ("text/plain;charset=utf-8".into(), html.into_bytes()),
+    );
+    routes.insert(
+        "/ssr.html".into(),
+        ("text/html".into(), b"<!doctype html><main></main>".to_vec()),
+    );
+    let server = StaticServer::start(routes);
+    let mut browser = BrowserSession::launch();
+    browser.navigate(&format!("{}/ssr.html", server.base_url));
+    let outcome=browser.cdp.eval_promise(r#"(async()=>{
+      const {mount}=await import('/dom-shell.mjs');
+      const html=await (await fetch('/fixture')).text();
+      const summaries=[];
+      for(const mode of ['strict','reject','mismatch','recover']){
+        const doc=new DOMParser().parseFromString(html,'text/html');
+        for(const script of doc.body.querySelectorAll('script[type=module]'))script.remove();
+        const main=document.querySelector('main');
+        main.innerHTML=doc.body.innerHTML;
+        const root=main.querySelector('[data-wodget-ssr=true]');
+        // The streamed result legitimately replaces the loading template.
+        // Capture the adopted button before the second actor can recover.
+        let alpha=null,early=null;
+        if(mode==='recover'||mode==='mismatch')root.querySelector('.beta-msg').textContent='different';
+        let calls=0,inside=null,count=-1,confirmed=0;
+        const opts={config:'/manifest.json',onFrameCommit:event=>{
+          if(event.actorIdx===0 && !alpha){
+            alpha=root.querySelector('.alpha-btn');
+            alpha.click();
+            early=root.querySelector('.alpha-clicks').textContent;
+          }
+        },transport:{fetch:async(url,init)=>{
+          if(String(url).includes('/api/')){calls++;throw Error('unexpected dispatch');}
+          return fetch(url,init);
+        }}};
+        if(mode!=='recover')opts.confirmReplay=receipt=>{
+          confirmed++;
+          if(!Object.isFrozen(receipt)||!Object.isFrozen(receipt.consumed))throw Error('mutable receipt');
+          count=receipt.consumed.length;
+          alpha.click();
+          inside=root.querySelector('.alpha-clicks').textContent;
+          return mode!=='reject';
+        };
+        try{
+          const app=await mount(root,opts);
+          alpha.click();
+          const stats=app.getStats();
+          summaries.push({mode,early,inside,calls,count,confirmed,clicks:root.querySelector('.alpha-clicks')?.textContent,
+            label:root.querySelector('.alpha-label')?.textContent,beta:root.querySelector('.beta-msg')?.textContent,
+            same:alpha===root.querySelector('.alpha-btn'),fallback:stats.hydrationFallback,terminal:stats.terminalEffectMappings,
+            faults:stats.isolatedActorFaults,hydrated:stats.hydrated});
+          app.unmount();
+        }catch(err){summaries.push({mode,inside,calls,count,confirmed,error:String(err),trace:String(err.stack).slice(0,480)});}
+      }
+      return summaries;
+    })()"#).unwrap();
+    println!("staged SSR {outcome}");
+    for i in [0, 3] {
+        let v = &outcome[i];
+        assert_eq!(v["calls"], 0);
+        assert_eq!(v["same"], true);
+        assert_eq!(v["early"], "0");
+        assert_eq!(v["label"], "ssr-loaded");
+        assert_eq!(v["beta"], "beta-ready");
+        assert_eq!(v["clicks"], "1");
+        assert_eq!(v["hydrated"], true);
+        assert_eq!(v["fallback"], i == 3);
+        assert_eq!(v["faults"], 0);
+        assert_eq!(v["terminal"], 0);
+    }
+    for i in [0, 1] {
+        assert_eq!(outcome[i]["inside"], "0");
+        assert_eq!(outcome[i]["count"], 1);
+        assert_eq!(outcome[i]["confirmed"], 1);
+    }
+    assert!(
+        outcome[1]["error"]
+            .as_str()
+            .unwrap()
+            .contains("not confirmed")
+    );
+    assert_eq!(outcome[2]["confirmed"], 0);
+    assert!(outcome[2]["error"].as_str().unwrap().contains("MISMATCH"));
+}
+
 fn counter_bundle() -> wodget::wasm::WasmBundle {
     let policy = WodgetPolicy::from_json(
         r#"{"schema_version":3,"data":{},"capabilities":{},"records":{},"providers":{},
@@ -402,7 +527,218 @@ fn counter_bundle() -> wodget::wasm::WasmBundle {
 }
 
 fn paired_counters() -> (StaticServer, BrowserSession, [usize; 2]) {
-    let mut b = counter_bundle();
+    paired_bundle(counter_bundle())
+}
+
+#[path = "workloads.rs"]
+mod workloads;
+
+#[test]
+#[ignore = "paired compiled list and grid workloads in Chromium"]
+fn cdp_staged_large_updates() {
+    let policy=WodgetPolicy::from_json(r#"{"schema_version":3,"data":{},"capabilities":{},"records":{},"providers":{},"actors":{"main":{"reads":[],"uses":[]}}}"#).unwrap();
+    for (kind, n) in [("grid", 1000), ("list", 100), ("list", 500), ("list", 2000)] {
+        let grid = kind == "grid";
+        let src = if grid {
+            workloads::gen_grid_app_source(10, n / 10)
+        } else {
+            workloads::gen_keyed_list_source(n)
+        };
+        let b = compile_wasm(
+            &src,
+            &policy,
+            Profile::Uix1,
+            &WasmEmitOptions {
+                enable_ssr: false,
+                per_actor_isolation: true,
+                minify_js: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let (_server, mut browser, _) = paired_bundle(b);
+        let mut timings = [Vec::new(), Vec::new()];
+        let mut pages = [0; 2];
+        for i in 0..100 {
+            for k in [i % 2, 1 - i % 2] {
+                let row = browser
+                    .cdp
+                    .eval_promise(&format!("({LARGE})({k},{grid})"))
+                    .unwrap();
+                assert_eq!(row["length"], n, "{kind} {n} {row}");
+                assert_eq!(
+                    row["last"],
+                    if grid { "10" } else { "k0" },
+                    "{kind} {n} {row}"
+                );
+                assert_eq!(row["retained"], 0, "{row}");
+                assert_eq!(row["children"], 0, "{row}");
+                timings[k].extend(
+                    row["samples"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|v| v.as_f64().unwrap()),
+                );
+                pages[k] = pages[k].max(row["memory"].as_u64().unwrap());
+            }
+        }
+        for k in 0..2 {
+            timings[k].sort_by(f64::total_cmp);
+            let t = &timings[k];
+            println!(
+                "{kind} n={n} profile={k} ms={:.3}/{:.3}/{:.3} peak={}",
+                t[499], t[949], t[989], pages[k]
+            );
+        }
+    }
+}
+
+const LARGE: &str = r#"async (k,grid)=>{
+  const root=document.querySelector('main');
+  const {mount}=await import(k?'/dom-shell.mjs':'/reference.mjs');
+  const app=await mount(root,{config:k?'/manifest.json':'/reference.json'});
+  const samples=[];
+  if(!grid)root.querySelector('.seed-btn').click();
+  const buttons=(grid?['.bump-btn']:['.ins-btn','.rev-btn','.rem-btn']).map(q=>root.querySelector(q));
+  for(let i=0;i<10;i++){
+    const now=performance.now();
+    for(const b of buttons)b.click();
+    samples.push(performance.now()-now);
+  }
+  const stats=app.getStats(),nodes=root.querySelectorAll(grid?'.cell':'.row-item');
+  const last=grid?root.querySelector('.tick-out').textContent:nodes[0]?.textContent;
+  app.unmount();
+  return {samples,length:nodes.length,last,retained:stats.activeEffectMappings+stats.terminalEffectMappings,
+    children:root.childNodes.length,memory:stats.actorMemoryBytes+stats.brokerMemoryBytes};
+}"#;
+
+fn scale_bundle(count: usize, dense: bool) -> wodget::wasm::WasmBundle {
+    let mut policy = json!({"schema_version":3,"data":{},"capabilities":{},"records":{},"providers":{},"actors":{}});
+    let mut source = String::from("app \"Scale\" { layout shell; ");
+    if dense {
+        policy["data"] = json!({"shared":{"fields":{"count":"number","theme":"text"}}});
+        policy["capabilities"] = json!({"set_count":{"store":"shared","field":"count"},"set_theme":{"store":"shared","field":"theme"}});
+        source.push_str(
+            r#"data shared { count: number = 0; theme: text = "light"; }
+          capability set_count writes shared.count; capability set_theme writes shared.theme;"#,
+        );
+    }
+    for i in 0..count {
+        let name = format!("unit{i:02}");
+        policy["actors"][&name] = if dense {
+            json!({"reads":["shared"],"uses":if i==0 {vec!["set_theme","set_count"]}else{vec![]}})
+        } else {
+            json!({"reads":[],"uses":[]})
+        };
+        source.push_str(&format!(" actor {name} {{ "));
+        source.push_str(match (dense, i) {
+            (true, 0) => {
+                r#"uses set_count,set_theme; reads shared;
+            action bump(){invoke set_theme("dark");invoke set_count(shared.count + 1);}
+            view { <button on:click={bump()}>{shared.count}</button> }"#
+            }
+            (true, _) => r#"reads shared; view { <span>{shared.count}</span> }"#,
+            _ => {
+                r#"state clicks: number = 0;
+            action bump(){set clicks = clicks + 1;}
+            view { <button on:click={bump()}>{clicks}</button> }"#
+            }
+        });
+        source.push('}');
+    }
+    source.push('}');
+    compile_wasm(
+        &source,
+        &WodgetPolicy::from_json(&policy.to_string()).unwrap(),
+        Profile::Legacy,
+        &WasmEmitOptions {
+            enable_ssr: false,
+            per_actor_isolation: true,
+            minify_js: true,
+            ..Default::default()
+        },
+    )
+    .unwrap()
+}
+
+#[test]
+#[ignore = "paired local actor and relay scaling in Chromium"]
+fn cdp_staged_scale() {
+    for (count, dense) in [(1, false), (8, false), (32, false), (64, false), (32, true)] {
+        let (_server, mut browser, _) = paired_bundle(scale_bundle(count, dense));
+        let mut mounts = [Vec::new(), Vec::new()];
+        let mut clicks = [Vec::new(), Vec::new()];
+        let mut peak = [0; 2];
+        for i in 0..100 {
+            for k in [i % 2, 1 - i % 2] {
+                let row = browser
+                    .cdp
+                    .eval_promise(&format!("({SCALE})({k},{dense})"))
+                    .unwrap();
+                assert_eq!(row["count"], count, "{row}");
+                assert_eq!(
+                    row["last"],
+                    if dense || count == 1 { "10" } else { "0" },
+                    "{row}"
+                );
+                assert_eq!(
+                    row["frames"],
+                    if dense {
+                        // The writer renders its update in the initiating frame.
+                        count + 10 * count
+                    } else {
+                        count + 10
+                    },
+                    "{row}"
+                );
+                assert_eq!(row["live"], 0);
+                assert_eq!(row["retained"], 0);
+                mounts[k].push(row["mount"].as_f64().unwrap());
+                clicks[k].extend(
+                    row["clicks"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|t| t.as_f64().unwrap()),
+                );
+                peak[k] = peak[k].max(row["memory"].as_u64().unwrap());
+            }
+        }
+        for k in 0..2 {
+            mounts[k].sort_by(f64::total_cmp);
+            clicks[k].sort_by(f64::total_cmp);
+            println!(
+                "actors={count} dense={dense} profile={k} ms={:.3}/{:.3} us={:.1}/{:.1}/{:.1} peak={}",
+                mounts[k][49],
+                mounts[k][94],
+                clicks[k][499],
+                clicks[k][949],
+                clicks[k][989],
+                peak[k]
+            );
+        }
+    }
+}
+
+const SCALE: &str = r#"async (k,dense)=>{
+  if(!crossOriginIsolated)throw Error('timing unavailable');
+  const root=document.querySelector('main');
+  const {mount}=await import(k?'/dom-shell.mjs':'/reference.mjs');
+  const t=performance.now(),app=await mount(root,{config:k?'/manifest.json':'/reference.json'});
+  const ms=performance.now()-t,nodes=root.querySelectorAll(dense?'button,span':'button'),clicks=[];
+  const button=root.querySelector('button');
+  for(let i=0;i<10;i++){
+    const start=performance.now();button.click();clicks.push((performance.now()-start)*1000);
+  }
+  const stats=app.getStats(),last=nodes[nodes.length-1].textContent;
+  app.unmount();
+  return {count:nodes.length,last,mount:ms,clicks,live:root.childNodes.length,
+    frames:stats.frameApplyCount,memory:stats.actorMemoryBytes+stats.brokerMemoryBytes,
+    retained:stats.activeEffectMappings+stats.terminalEffectMappings};
+}"#;
+
+fn paired_bundle(mut b: wodget::wasm::WasmBundle) -> (StaticServer, BrowserSession, [usize; 2]) {
     b.attach_runtime_dir(&stage_runtime_dir()).unwrap();
     let mut routes = BTreeMap::new();
     add_bundle_routes(&mut routes, &b);

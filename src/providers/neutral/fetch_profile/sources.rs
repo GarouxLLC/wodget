@@ -274,6 +274,62 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
+        "crates/fetch-broker-wasm/src/host_effects.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "crates/fetch-broker-wasm/src/host_effects.rs"
+        )),
+    ),
+    (
+        "crates/fetch-broker-wasm/src/host_relay.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "crates/fetch-broker-wasm/src/host_relay.rs"
+        )),
+    ),
+    (
+        "crates/fetch-broker-wasm/src/host_session.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "crates/fetch-broker-wasm/src/host_session.rs"
+        )),
+    ),
+    (
+        "crates/fetch-broker-wasm/src/host_session/hydration.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "crates/fetch-broker-wasm/src/host_session/hydration.rs"
+        )),
+    ),
+    (
+        "crates/fetch-broker-wasm/src/host_table.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "crates/fetch-broker-wasm/src/host_table.rs"
+        )),
+    ),
+    (
+        "crates/fetch-broker-wasm/src/host_transport.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "crates/fetch-broker-wasm/src/host_transport.rs"
+        )),
+    ),
+    (
+        "crates/fetch-broker-wasm/src/host_wire.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "crates/fetch-broker-wasm/src/host_wire.rs"
+        )),
+    ),
+    (
         "crates/fetch-broker-wasm/src/hydration.rs",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -466,6 +522,14 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
+        "crates/wodget-dom-vocab/src/host.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "crates/wodget-dom-vocab/src/host.rs"
+        )),
+    ),
+    (
         "crates/wodget-dom-vocab/src/lib.rs",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -634,6 +698,14 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
+        "src/backends/wasm/dom_shell/events.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/wasm/dom_shell/events.rs"
+        )),
+    ),
+    (
         "src/backends/wasm/dom_shell/force_graph.rs",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -650,6 +722,14 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
+        "src/backends/wasm/dom_shell/host.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/wasm/dom_shell/host.rs"
+        )),
+    ),
+    (
         "src/backends/wasm/dom_shell/hydrate.rs",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -663,6 +743,14 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
             env!("CARGO_MANIFEST_DIR"),
             "/",
             "src/backends/wasm/dom_shell/legacy.rs"
+        )),
+    ),
+    (
+        "src/backends/wasm/dom_shell/loader.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/wasm/dom_shell/loader.rs"
         )),
     ),
     (
@@ -687,6 +775,22 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
             env!("CARGO_MANIFEST_DIR"),
             "/",
             "src/backends/wasm/dom_shell/services.rs"
+        )),
+    ),
+    (
+        "src/backends/wasm/dom_shell/staged.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/wasm/dom_shell/staged.rs"
+        )),
+    ),
+    (
+        "src/backends/wasm/dom_shell/staged_hydration.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/wasm/dom_shell/staged_hydration.rs"
         )),
     ),
     (

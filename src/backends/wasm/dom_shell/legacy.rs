@@ -333,13 +333,15 @@ pub(super) const MOUNT_OPEN_ACTORS_LEGACY: &str = r#"  const declaredIsolation =
   });
 "#;
 
-pub(super) const MOUNT_OPEN_STATS_LEGACY_FIELDS: &str = r#"    perActorIsolation: false,
+pub(super) const MOUNT_OPEN_STATS_LEGACY_FIELDS: &str = r#"  const isolationStats = {
+    perActorIsolation: false,
     actorInstanceCount: declaredIsolation === 'not_applicable' ? 0 : 1,
     relayStoreWrites: 0,
     relayInvalidations: 0,
     relaySlotLookups: 0,
     relayQueueOps: 0,
     isolatedActorFaults: 0,
+  };
 "#;
 
 pub(super) const MOUNT_LEGACY_ACTOR_SHIMS: &str = r#"
@@ -494,9 +496,16 @@ pub(super) const MOUNT_READY_AND_UNMOUNT_OPEN_LEGACY: &str = r#"  await waitForP
     pendingAdapterLoads.clear();
     mountAdapterError = null;
     actorApiSlots.clear();
+    releaseHydrationResources();
+    releaseHistoryResources();
+    releaseCapabilityResources();
+    releaseMountResources();
+  }
 "#;
 
-pub(super) const MOUNT_GET_STATS_ACTOR_MEM_LEGACY: &str = r#"      actorMemoryBytes: isDisposedSnapshot ? 0 : (aMem ? aMem.buffer.byteLength : 0),
+pub(super) const MOUNT_GET_STATS_ACTOR_MEM_LEGACY: &str = r#"  function actorStats(isDisposedSnapshot) {
+    return {
+      actorMemoryBytes: isDisposedSnapshot ? 0 : (aMem ? aMem.buffer.byteLength : 0),
       vdomNodesLive: isDisposedSnapshot ? 0 : stats.telemetry[0],
       actionsTotal: stats.telemetry[4],
       rendersTotal: stats.telemetry[5],
@@ -509,6 +518,8 @@ pub(super) const MOUNT_GET_STATS_ACTOR_MEM_LEGACY: &str = r#"      actorMemoryBy
       persistentEffectMappings: isDisposedSnapshot ? 0 : (liveBrokerCalls.size + inFlightCtrl.size + timers.size),
       terminalEffectMappings: 0,
       orphanedLocalMappings: 0,
+    };
+  }
 "#;
 
 pub(super) const MOUNT_HYDRATE_LEGACY_DECODE_AND_OPEN: &str = r#"
@@ -899,6 +910,10 @@ pub(super) const MOUNT_HYDRATE_FALLBACK_MOUNT_LEGACY: &str = r#"      if (typeof
     }
     applyFrame(mountRes.out);
     wirBytes = null;
+    if (!hasPendingCidRestore) {
+      preHydrateJournal.clearRoot(rootEl);
+    }
+  }
 "#;
 
 /// Dedicated opt-out emitter for legacy shared-VM (`--no-per-actor-isolation`)
@@ -936,13 +951,14 @@ pub(super) fn emit_legacy_for_unminified(features: DomShellFeatures) -> String {
     }
     out.push_str(core::MOUNT_OPEN_PREAMBLE_TAIL);
     out.push_str(MOUNT_OPEN_ACTORS_LEGACY);
-    out.push_str(core::MOUNT_OPEN_STATS_PREFIX);
     out.push_str(MOUNT_OPEN_STATS_LEGACY_FIELDS);
     out.push_str(core::MOUNT_OPEN_STATS_SUFFIX);
     out.push_str(core::IMMEDIATE_DOM);
     out.push_str(MOUNT_LEGACY_ACTOR_SHIMS);
-    out.push_str(core::MOUNT_BROKER_HELPERS_AND_INIT_OPEN);
-    out.push_str(core::MOUNT_BROKER_INIT_CLOSE_AND_DELIVER);
+    out.push_str(core::IMMEDIATE_FRAME_CALLS);
+    out.push_str(core::MOUNT_BROKER_HELPERS);
+    out.push_str(super::events::HYDRATION_EVENTS);
+    out.push_str(core::MOUNT_LISTENERS);
     out.push_str(core::IMMEDIATE_DELIVERY);
     out.push_str(core::MOUNT_JSON_EVENTS);
 
@@ -965,7 +981,6 @@ pub(super) fn emit_legacy_for_unminified(features: DomShellFeatures) -> String {
     if features.has_history {
         out.push_str(history::HOST_VIEW_NAVIGATION_GUARD);
     }
-    out.push_str(core::MOUNT_HOST_VIEW_CLOSE);
 
     // 5. Event encoder & frame patcher
     out.push_str(core::MOUNT_EVENT_AND_APPLY_PREFIX);
@@ -1045,7 +1060,6 @@ pub(super) fn emit_legacy_for_unminified(features: DomShellFeatures) -> String {
     if features.has_clipboard_print {
         out.push_str(services::HOST_OP_CLIPBOARD_PRINT);
     }
-    out.push_str(core::MOUNT_HOST_OP_CLOSE);
 
     // 8. Effect dispatcher
     out.push_str(core::MOUNT_RUN_EFFECT_OPEN);
@@ -1069,6 +1083,8 @@ pub(super) fn emit_legacy_for_unminified(features: DomShellFeatures) -> String {
     out.push_str(MOUNT_BOOT_HELPERS_LEGACY);
     if features.has_hydration {
         out.push_str(hydrate::MOUNT_HYDRATE_OPEN);
+        out.push_str(hydrate::IMMEDIATE_ADOPT);
+        out.push_str(hydrate::MOUNT_REPLAY);
         out.push_str(MOUNT_HYDRATE_LEGACY_DECODE_AND_OPEN);
         out.push_str(MOUNT_HYDRATE_SSR_BODY);
         if features.has_history {
@@ -1085,22 +1101,9 @@ pub(super) fn emit_legacy_for_unminified(features: DomShellFeatures) -> String {
         out.push_str("  mountCsrFresh();\n");
     }
     out.push_str(MOUNT_READY_AND_UNMOUNT_OPEN_LEGACY);
-    if features.has_hydration {
-        out.push_str(
-            "    try { endFallbackRecovery(); } catch {}\n    try { preHydrateJournal.clearRoot(rootEl); } catch {}\n",
-        );
-    }
-    if features.has_history {
-        out.push_str(
-            "    try { window.removeEventListener('popstate', onPopState); } catch {}\n    try { historyWatchers.clear(); } catch {}\n    try { navGuards.clear(); } catch {}\n",
-        );
-    }
-    if features.has_wasm_caps {
-        out.push_str("    try { preloadedWasmCaps.clear(); compiledWasmCaps.clear(); } catch {}\n");
-    }
-    out.push_str(core::MOUNT_UNMOUNT_CLOSE_PREFIX);
+    super::emit_optional_cleanup(&mut out, features);
     out.push_str(MOUNT_GET_STATS_ACTOR_MEM_LEGACY);
-    out.push_str(core::MOUNT_UNMOUNT_CLOSE_SUFFIX);
+    out.push_str(core::MOUNT_RELEASE);
 
     out
 }

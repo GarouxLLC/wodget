@@ -333,3 +333,143 @@ fn unsupported_intent_fails_before_application() {
     assert_eq!(b.dom_state().unwrap().node_count(), 0);
     assert!(!b.dom_state().unwrap().is_actor_live(0));
 }
+#[test]
+fn early_swap_does_not_publish_or_consume_a_turn() {
+    let mut b = Broker::new();
+    let mut request = bind();
+    request[20] = 130;
+    assert_eq!(b.host_step_bytes(&request), 1);
+    let mut check = vec![17];
+    check.extend(&b.output()[16..36]);
+    let root = [2, 0, 0, 0, 97, 48, 1, 0, 0, 0, 0, 0, 0, 0];
+    check.extend(counted(&root));
+    assert_eq!(b.host_step_bytes(&envelope(4, &check)), 1);
+    assert_eq!(b.output(), envelope(104, &[]));
+    check[29] = 98;
+    assert_eq!(b.host_step_bytes(&envelope(4, &check)), 1);
+    assert_eq!(b.output()[6], 107);
+    assert_eq!(b.dom_state().unwrap().node_count(), 0);
+    assert_eq!(b.hydration_begin(1), 1);
+}
+
+fn begin_hydrate(strict: bool) -> (Broker, Vec<u8>) {
+    let mut b = Broker::new();
+    let mut request = bind();
+    request[20] = if strict { 130 } else { 2 };
+    assert_eq!(b.host_step_bytes(&request), 1);
+    let owner = b.output()[16..36].to_vec();
+    assert_eq!(b.hydration_begin(1), 1);
+    (b, owner)
+}
+
+fn hydration_frame(owner: &[u8], mode: u8, patch: bool, effect: &[u8]) -> Vec<u8> {
+    let mut frame = b"MRFW".to_vec();
+    frame.extend(u32::from(patch).to_le_bytes());
+    if patch {
+        frame.extend([14, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 65, 0, 0, 0, 0]);
+    }
+    frame.extend(u32::from(!effect.is_empty()).to_le_bytes());
+    frame.extend(effect);
+    frame.extend([0; 28]);
+    envelope(
+        2,
+        &[owner, &1u64.to_le_bytes(), &[mode, 0], &counted(&frame)].concat(),
+    )
+}
+
+#[test]
+fn inspection_and_adoption_publish_only_on_ack_and_grant_work_only_after_confirmation() {
+    for approve in [false, true] {
+        let (mut b, owner) = begin_hydrate(true);
+        let held = envelope(4, &[&[13][..], &owner].concat());
+        assert_eq!(
+            b.host_step_bytes(&hydration_frame(
+                &owner,
+                2,
+                false,
+                &[3, 42, 0, 0, 0, 10, 0, 0, 0]
+            )),
+            1
+        );
+        assert_eq!(b.output(), envelope(104, &[0; 28]));
+        assert_eq!(b.host_step_bytes(&hydration_frame(&owner, 1, true, &[])), 1);
+        assert_eq!(b.output()[6], 103);
+        let mut adopt = b.output()[12..48].to_vec();
+        let root = [2, 0, 0, 0, 97, 48, 1, 0, 0, 0, 0, 0, 0, 0];
+        adopt.extend(1u32.to_le_bytes());
+        adopt.extend(counted(&root));
+        let mut wrong = adopt.clone();
+        wrong[28] ^= 1;
+        assert_eq!(b.host_step_bytes(&envelope(6, &wrong)), 1);
+        assert_eq!(b.output(), envelope(106, &[]));
+        assert_eq!(b.dom_state().unwrap().node_count(), 0);
+        assert_eq!(b.host_step_bytes(&envelope(6, &adopt)), 1);
+        assert_eq!(b.output()[6], 102);
+        let mut ack = b.output()[12..48].to_vec();
+        ack.extend([1, 0, 0, 0, 0]);
+        assert_eq!(b.dom_state().unwrap().node_count(), 0);
+        assert!(b.hydration_mark_actor_bound(0) < 0);
+        assert_eq!(b.host_step_bytes(&envelope(3, &ack)), 1);
+        assert_eq!(b.dom_state().unwrap().node_count(), 1);
+        assert_eq!(&b.output()[48..], &[0; 4]);
+        assert_eq!(b.hydration_mark_actor_bound(0), 1);
+        assert_eq!(b.host_step_bytes(&held), 1);
+        assert_eq!(b.output(), envelope(106, &[]));
+        assert_eq!(b.hydration_confirm(approve), i32::from(approve));
+        assert_eq!(b.host_step_bytes(&held), 1);
+        if approve {
+            assert_eq!(
+                b.output(),
+                envelope(
+                    104,
+                    &[1, 0, 0, 0, 3, 0, 8, 0, 0, 0, 1, 0, 0, 0, 10, 0, 0, 0]
+                )
+            );
+        } else {
+            assert_eq!(b.output(), envelope(106, &[]));
+        }
+        assert_eq!(b.host_step_bytes(&held), 1);
+        assert_eq!(b.output(), envelope(106, &[]));
+    }
+}
+
+#[test]
+fn replay_identity_and_replacement_are_scoped_to_one_generation() {
+    for strict in [false, true] {
+        let (mut b, owner) = begin_hydrate(strict);
+        let mut effect = vec![1, 7, 0, 0, 0, 0, 0, 0, 0, 0];
+        effect.extend(counted(b"load"));
+        effect.extend(counted(b"{}"));
+        assert_eq!(
+            b.host_step_bytes(&hydration_frame(&owner, 2, false, &effect)),
+            1
+        );
+        let lookup = |id: u32, body: &[u8]| {
+            let mut payload = id.to_le_bytes().to_vec();
+            payload.extend(counted(b"load"));
+            payload.extend(counted(body));
+            envelope(
+                4,
+                &[&[12][..], &owner, &1u64.to_le_bytes(), &counted(&payload)].concat(),
+            )
+        };
+        for req in [lookup(8, b"{}"), lookup(7, b"[]")] {
+            assert_eq!(b.host_step_bytes(&req), 1);
+            assert_eq!(b.output(), envelope(107, &[]));
+        }
+        assert_eq!(b.host_step_bytes(&lookup(0, b"{}")), 1);
+        assert_eq!(b.output(), envelope(104, &[7, 0, 0, 0, 0]));
+        assert_eq!(b.host_step_bytes(&lookup(7, b"{}")), 1);
+        assert_eq!(b.output(), envelope(107, &[]));
+        let replace = envelope(4, &[&[14][..], &owner, &[0; 4]].concat());
+        assert_eq!(b.host_step_bytes(&replace), 1);
+        if strict {
+            assert_eq!(b.output(), envelope(106, &[]));
+        } else {
+            assert_eq!(b.output()[6], 101);
+            assert_eq!(b.output()[24], 2);
+            assert_eq!(b.host_step_bytes(&replace), 1);
+            assert_eq!(b.output(), envelope(106, &[]));
+        }
+    }
+}

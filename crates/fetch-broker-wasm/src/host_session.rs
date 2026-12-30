@@ -2,6 +2,7 @@
 //! The session exclusively owns its DOM namespace table, so immediate validation
 //! cannot change the base of a pending delta.
 
+mod hydration;
 use crate::dom_broker::{
     DomBrokerState, InitDomSlotsInput, MAX_TRACKED_NODES, MAX_WFRM_BYTES, MAX_WFRM_PATCHES,
     OP_REMOVE_NODE, PreparedFrame,
@@ -52,6 +53,7 @@ pub struct Publication {
 }
 
 struct Pending {
+    adoption: Option<Box<DomBrokerState>>,
     ticket: Ticket,
     frame: PreparedFrame,
     effects: Delta,
@@ -77,6 +79,8 @@ pub struct HostSession {
     dom: DomBrokerState,
     pending: Option<Pending>,
     effects: Effects,
+    hydration: Option<hydration::Hydrating>,
+    pub(crate) strict: bool,
     pub(crate) relay_enabled: bool,
 }
 
@@ -97,6 +101,8 @@ impl HostSession {
             dom,
             pending: None,
             effects: Effects::default(),
+            hydration: None,
+            strict: false,
             relay_enabled: false,
         })
     }
@@ -125,6 +131,9 @@ impl HostSession {
         {
             self.pending = None;
         }
+        if let Some(h) = self.hydration.as_mut() {
+            h.forget(binding.actor);
+        }
         self.effects.retire(binding);
         self.dom.retire_actor(binding.actor as usize);
         self.dom.reset_actor_dom(binding.actor);
@@ -141,6 +150,7 @@ impl HostSession {
         turn: u64,
         bytes: &[u8],
         fixture: bool,
+        output: Vec<u8>,
     ) -> Result<Batch, Fault> {
         self.prepare_with(
             binding,
@@ -150,6 +160,8 @@ impl HostSession {
                 csr: true,
                 relay_enabled: self.relay_enabled,
                 fixture,
+                prefix: output.len(),
+                bytes: output,
                 ..Projection::default()
             },
         )
@@ -166,15 +178,25 @@ impl HostSession {
         if self.binding(binding.actor) != Some(binding) || self.actors[idx].next_turn != turn {
             return Err(Fault::Stale);
         }
-        if self.pending.is_some() {
+        if self.pending()
+            || (self.holding()
+                && projection.adoption.is_none()
+                && !self
+                    .hydration
+                    .as_ref()
+                    .is_some_and(|h| !h.failed && h.replacing.contains(&binding.actor)))
+        {
             return Err(Fault::Busy);
         }
         if self.serial == u64::MAX || turn == u64::MAX {
             self.retire(binding);
             return Err(Fault::Exhausted);
         }
-        let require_adopted = self.dom.has_adopted_in_ns(binding.actor);
-        let frame = match self.dom.prepare_frame(
+        let adoption = projection.adoption.take();
+        projection.binding = adoption.is_some();
+        let base = adoption.as_deref().unwrap_or(&self.dom);
+        let require_adopted = projection.binding || base.has_adopted_in_ns(binding.actor);
+        let frame = match base.prepare_frame(
             binding.actor,
             bytes,
             require_adopted,
@@ -182,7 +204,9 @@ impl HostSession {
         ) {
             Ok(f) => f,
             Err((code, index)) => {
-                self.retire(binding);
+                if !projection.binding || code != crate::dom_broker::ERR_DOM_HYDRATION_MISMATCH {
+                    self.retire(binding);
+                }
                 return Err(Fault::InvalidFrame { code, index });
             }
         };
@@ -193,6 +217,13 @@ impl HostSession {
                 return Err(Fault::InvalidFrame { code, index });
             }
         };
+        // Refuse over-budget held work before exposing any browser write.
+        if let Some(h) = self.hydration.as_mut().filter(|h| !h.live)
+            && let Err(code) = h.reserve(&effects.commands)
+        {
+            self.retire(binding);
+            return Err(Fault::InvalidFrame { code, index: 0 });
+        }
         self.serial += 1;
         let ticket = Ticket {
             binding,
@@ -201,6 +232,7 @@ impl HostSession {
         };
         let count = frame.patch_count;
         self.pending = Some(Pending {
+            adoption,
             ticket,
             frame,
             effects,
@@ -245,6 +277,10 @@ impl HostSession {
 
     pub(crate) fn pending(&self) -> bool {
         self.pending.is_some()
+            || self
+                .hydration
+                .as_ref()
+                .is_some_and(|h| h.inspection.is_some())
     }
     pub(crate) fn live_effect(&self, id: u32) -> bool {
         self.effects.contains(id)
@@ -265,15 +301,26 @@ impl HostSession {
                 _ => Err(Fault::InvalidAck),
             };
         }
+        let actor = ticket.binding.actor;
+        if let Some(base) = current.adoption {
+            self.dom.publish_adoption(actor, *base);
+        }
         frame.delta.commit(&mut self.dom);
+        let mut commands = self.effects.commit(current.effects);
+        let mut relays = current.relays;
+        if let Some(h) = self.hydration.as_mut().filter(|h| !h.live) {
+            h.held.entry(actor).or_default().append(&mut commands);
+            h.ready.insert(actor);
+            relays.clear();
+        }
         self.actors[ticket.binding.actor as usize].next_turn += 1;
         Ok(Publication {
             count: frame.patch_count,
             telemetry: frame.telemetry,
             effect_count: frame.effect_count,
             intents: frame.intents,
-            commands: self.effects.commit(current.effects),
-            relays: current.relays,
+            commands,
+            relays,
         })
     }
 }
@@ -287,10 +334,18 @@ pub const MAX_COMMAND_BYTES: usize =
 #[derive(Default)]
 pub(crate) struct Projection {
     pub(crate) csr: bool,
+    inspect: bool,
+    binding: bool,
+    adoption: Option<Box<DomBrokerState>>,
+    binds: u32,
+    roots: std::collections::BTreeSet<(String, u32)>,
     pub(crate) fixture: bool,
     pub(crate) intents: Vec<Intent>,
     pub(crate) relay_enabled: bool,
     pub(crate) relays: Vec<crate::host_relay::Relay>,
+    // The wire layer may lend us its output with space for a ticket.
+    // Native and inspection callers use an empty prefix.
+    prefix: usize,
     bytes: Vec<u8>,
 }
 
@@ -303,8 +358,31 @@ impl Projection {
         operands: &[u8],
         releases: &[u32],
     ) -> Result<(), i32> {
+        let index = if self.inspect {
+            if !matches!(tag, 14 | 15 | 17) {
+                return Ok(());
+            }
+            if tag != 15 {
+                use crate::dom_broker::{MAX_SLOT_NAME_BYTES, RawDecoder};
+                let mut d = RawDecoder::new(operands);
+                let id = d.read_u32()?;
+                let actor = d.read_u32()?;
+                let name = if tag == 14 {
+                    format!("a{actor}")
+                } else {
+                    d.read_str(MAX_SLOT_NAME_BYTES)?.to_owned()
+                };
+                if !self.roots.insert((name, id)) {
+                    return Err(crate::dom_broker::ERR_DOM_OWNERSHIP_VIOLATION);
+                }
+            }
+            self.binds += 1;
+            self.binds - 1
+        } else {
+            index
+        };
         if (self.fixture && !matches!(tag, 0..=3 | 7..=9))
-            || (self.csr && matches!(tag, 14 | 15 | 17))
+            || (self.csr && !self.binding && matches!(tag, 14 | 15 | 17))
         {
             return Err(crate::dom_broker::ERR_DOM_UNSUPPORTED_OP);
         }
@@ -322,7 +400,7 @@ impl Projection {
         let wire_tag = u16::from(tag) | if by_ref { TEXT_REF } else { 0 };
         let body = 4 + if by_ref { 12 } else { operands.len() + extra };
         let size = body + 6;
-        if size > MAX_COMMAND_BYTES - self.bytes.len() {
+        if size > MAX_COMMAND_BYTES - (self.bytes.len() - self.prefix) {
             return Err(ERR_LIMIT_EXCEEDED);
         }
         self.bytes

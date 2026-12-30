@@ -427,7 +427,9 @@ impl StaticServer {
                             if let Some((ct, body)) = routes_c.get(path) {
                                 let timing = if path == "/perf.html" {
                                     "Cross-Origin-Opener-Policy: same-origin\r\nCross-Origin-Embedder-Policy: require-corp\r\n"
-                                } else { "" };
+                                } else {
+                                    ""
+                                };
                                 let hdr = format!(
                                     "HTTP/1.1 200 OK\r\n{timing}Content-Type: {ct}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
                                     body.len()
@@ -559,6 +561,19 @@ impl SsrTransport for OkQueryTransport {
             }
         }
     }
+}
+
+fn attach_hydration_fixture(bundle: &mut wodget::wasm::WasmBundle) {
+    #[cfg(feature = "candidate-host")]
+    if bundle.manifest.dom_shell_features.has_per_actor_isolation {
+        bundle
+            .attach_staged_ssr(&host::candidate_runtime(), false)
+            .expect("attach staged SSR");
+        return;
+    }
+    bundle
+        .attach_runtime_dir(&stage_runtime_dir())
+        .expect("attach reference SSR");
 }
 
 fn compile_two_actor_bundle() -> wodget::wasm::WasmBundle {
@@ -1678,6 +1693,12 @@ window.__runWfrmBench = async function() {
 #[ignore = "real headless Chromium CDP test for Finding 1 streaming swap admitter"]
 fn cdp_pre_stage6_real_streaming_html_admitter_handshake() {
     let bundle = compile_two_actor_bundle();
+    #[cfg(feature = "candidate-host")]
+    let bundle = {
+        let mut b = bundle;
+        attach_hydration_fixture(&mut b);
+        b
+    };
     let clean_ssr_html = render_two_actor_ssr_html(&bundle);
     assert!(
         clean_ssr_html.contains("stream-swap.mjs"),
@@ -2029,7 +2050,7 @@ fn cdp_pre_stage6_real_streaming_html_admitter_handshake() {
     );
 }
 
-fn staged_listener_program() -> (&'static str,WodgetPolicy) {
+fn staged_listener_program() -> (&'static str, WodgetPolicy) {
     let source = r#"
 app "StagedListenersProbe" {
   layout workspace;
@@ -2116,7 +2137,7 @@ app "StagedListenersProbe" {
 }"#,
     )
     .expect("parse staged listeners policy");
-    (source,policy)
+    (source, policy)
 }
 
 /// Finding 3 real Chromium CDP test: verifies ALL event kinds (click, keyboard,
@@ -2126,7 +2147,7 @@ app "StagedListenersProbe" {
 #[test]
 #[ignore = "real headless Chromium CDP test for Finding 3 staged hydration listeners"]
 fn cdp_pre_stage6_staged_listeners_all_event_kinds() {
-    let (source,policy)=staged_listener_program();
+    let (source, policy) = staged_listener_program();
 
     let mut bundle = compile_wasm(
         source,
@@ -2140,9 +2161,7 @@ fn cdp_pre_stage6_staged_listeners_all_event_kinds() {
         },
     )
     .expect("compile staged listeners app");
-    bundle
-        .attach_runtime_dir(&stage_runtime_dir())
-        .expect("attach runtimes");
+    attach_hydration_fixture(&mut bundle);
     let ssr_html = render_two_actor_ssr_html(&bundle);
 
     let mut routes = BTreeMap::new();
@@ -3560,8 +3579,7 @@ app "Finding3StructuralMismatch" {
             },
         )
         .expect("compile Finding 3 bundle");
-        b.attach_runtime_dir(&stage_runtime_dir())
-            .expect("attach runtimes");
+        attach_hydration_fixture(&mut b);
         let ssr_html = {
             let sb = SsrBundle::from_wasm_bundle(&b).expect("f3 ssr bundle");
             let mut ae = InProcessActorEngine::new();
@@ -4031,9 +4049,7 @@ app "Finding1SlowPreload" {
             },
         )
         .expect("compile Finding 1 bundle");
-        bundle
-            .attach_runtime_dir(&stage_runtime_dir())
-            .expect("attach runtimes");
+        attach_hydration_fixture(&mut bundle);
         let ssr_html = {
             let sb = SsrBundle::from_wasm_bundle(&bundle).expect("ssr bundle");
             let mut ae = InProcessActorEngine::new();
@@ -4261,9 +4277,7 @@ app "Finding5LongInput" {{
         },
     )
     .expect("compile Finding 5 bundle");
-    bundle
-        .attach_runtime_dir(&stage_runtime_dir())
-        .expect("attach runtimes");
+    attach_hydration_fixture(&mut bundle);
 
     let ssr_html = {
         let sb = SsrBundle::from_wasm_bundle(&bundle).expect("ssr bundle");
@@ -4511,6 +4525,8 @@ app "P6bLazyAdapter" {
         },
     )
     .expect("emit tile_map bundle");
+    #[cfg(feature = "candidate-host")]
+    let tile_bundle = host::adapter_fixture(tile_bundle);
 
     let mut routes = BTreeMap::new();
     add_bundle_routes(&mut routes, &tile_bundle);
@@ -4956,6 +4972,8 @@ app "P6bSriRetry" {{
 
     let deferred_bundle = make_tile_bundle(false);
     let eager_bundle = make_tile_bundle(true);
+    #[cfg(feature = "candidate-host")]
+    let (deferred_bundle,eager_bundle) = (host::adapter_fixture(deferred_bundle),host::adapter_fixture(eager_bundle));
     let valid_tile_js = deferred_bundle
         .extra_text_files
         .get("adapters/tile-map.mjs")

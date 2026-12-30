@@ -145,7 +145,9 @@ pub(super) const MOUNT_CLIPBOARD_PRINT_HELPERS: &str = r#"
 "#;
 
 pub(super) const HOST_OP_CLIPBOARD_PRINT: &str = r#"
-    if (adapter === 'external_open') {
+  serviceHandlers.push(tryActivation);
+  function tryActivation(ef,adapter,cfg,arg,triggerEvent) {
+    if (adapter === 'external_open') return (async () => {
       const validHref = validateExternalUrl(cfg, arg);
       if (!validHref) {
         stats.blockedAttacks += 1;
@@ -161,16 +163,19 @@ pub(super) const HOST_OP_CLIPBOARD_PRINT: &str = r#"
       else window.open(validHref, '_blank', 'noopener,noreferrer');
       deliverJson(ef.id, {});
       return;
-    }
-    if (adapter === 'clipboard_write' || adapter === 'print_page') {
+    })();
+    if (adapter === 'clipboard_write' || adapter === 'print_page') return (async () => {
       const reply = await runActivationService(adapter, arg, triggerEvent || activeNativeEvent);
       deliverJson(ef.id, reply);
       return;
-    }
+    })();
+  }
 "#;
 
 pub(super) const HOST_OP_PREFERENCES_SESSION: &str = r#"
-    if (adapter === 'preference_read' || adapter === 'preference_write') {
+  serviceHandlers.push(tryPreferencesOrSession);
+  function tryPreferencesOrSession(ef,adapter,cfg,arg,triggerEvent) {
+    if (adapter === 'preference_read' || adapter === 'preference_write') return (async () => {
       const actorName = (Array.isArray(config.actor_names) && typeof ef.actor === 'number' && typeof config.actor_names[ef.actor] === 'string')
         ? config.actor_names[ef.actor]
         : String(ef.actor ?? 0);
@@ -206,16 +211,16 @@ pub(super) const HOST_OP_PREFERENCES_SESSION: &str = r#"
         deliverError(ef.id, 'unavailable', 'PREFERENCE_UNAVAILABLE');
       }
       return;
-    }
-    if (adapter === 'session_info') {
+    })();
+    if (adapter === 'session_info') return (async () => {
       if (hostEnv.session && typeof hostEnv.session.info === 'function') {
         deliverJson(ef.id, await hostEnv.session.info());
       } else {
         deliverJson(ef.id, { available: sessionStorage.getItem('interface-signed-out') !== 'yes', principal: 'user:local:synthetic-user', name: 'Synthetic member' });
       }
       return;
-    }
-    if (adapter === 'session_end') {
+    })();
+    if (adapter === 'session_end') return (async () => {
       if (hostEnv.session && typeof hostEnv.session.end === 'function') {
         await hostEnv.session.end();
       } else {
@@ -223,5 +228,6 @@ pub(super) const HOST_OP_PREFERENCES_SESSION: &str = r#"
       }
       deliverJson(ef.id, {});
       return;
-    }
+    })();
+  }
 "#;

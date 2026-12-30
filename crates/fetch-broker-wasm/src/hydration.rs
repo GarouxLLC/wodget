@@ -153,6 +153,10 @@ impl HydrationGate {
         matches!(self.state, HydrationState::Live)
     }
 
+    pub(crate) const fn can_begin(&self) -> bool {
+        matches!(self.state, HydrationState::Uninitialized)
+    }
+
     pub const fn is_hydrating(&self) -> bool {
         matches!(self.state, HydrationState::Hydrating)
     }
@@ -544,6 +548,16 @@ pub fn admit_replay_entry(
     ctx: ReplayAdmissionContext<'_>,
     bytes: &[u8],
 ) -> i32 {
+    admit_replay_with(gate, actor_idx, ctx, bytes, |_, _, _| true)
+}
+
+pub(crate) fn admit_replay_with(
+    gate: &mut HydrationGate,
+    actor_idx: u32,
+    ctx: ReplayAdmissionContext<'_>,
+    bytes: &[u8],
+    consume: impl FnOnce(u32, &str, bool) -> bool,
+) -> i32 {
     let ReplayAdmissionContext {
         session_policy,
         relay_reads,
@@ -648,6 +662,9 @@ pub fn admit_replay_entry(
                     }
                 }
                 _ => return ERR_REPLAY_INVALID_ENTRY,
+            }
+            if !consume(effect_id, &op_name, false) {
+                return ERR_REPLAY_INVALID_ENTRY;
             }
             // Commit state only after every validation succeeds.
             gate.seen_effect_ids.insert((actor_usize, effect_id));
@@ -776,6 +793,13 @@ pub fn admit_replay_entry(
                     }
                 }
                 _ => return ERR_REPLAY_INVALID_ENTRY,
+            }
+            if !consume(
+                effect_id,
+                &op_name,
+                kind == REPLAY_KIND_HISTORY && outcome == REPLAY_HOST_OUTCOME_OK,
+            ) {
+                return ERR_REPLAY_INVALID_ENTRY;
             }
             gate.seen_effect_ids.insert((actor_usize, effect_id));
             gate.record_replay_admitted();

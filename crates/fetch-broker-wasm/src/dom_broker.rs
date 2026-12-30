@@ -215,6 +215,31 @@ impl DomBrokerState {
         })
     }
 
+    /// Stage an isolated actor in an empty namespace. Carry the mount's
+    /// existing totals through validation without cloning sibling DOMs.
+    pub(crate) fn adoption_base(&self, actor: u32) -> Result<Self, i32> {
+        if !self.is_actor_live(actor as usize) || self.namespaces.contains_key(&actor) {
+            return Err(ERR_DOM_OWNERSHIP_VIOLATION);
+        }
+        Ok(Self {
+            actor_count: self.actor_count,
+            live_actors: self.live_actors.clone(),
+            slots: self.slots.clone(),
+            slot_name_to_idx: self.slot_name_to_idx.clone(),
+            namespaces: BTreeMap::new(),
+            total_nodes: self.total_nodes,
+            total_opaque_hosts: self.total_opaque_hosts,
+        })
+    }
+
+    pub(crate) fn publish_adoption(&mut self, actor: u32, mut provisional: Self) {
+        if let Some(ns) = provisional.namespaces.remove(&actor) {
+            self.total_nodes += ns.nodes.len();
+            self.total_opaque_hosts += ns.opaque_hosts.len();
+            self.namespaces.insert(actor, ns);
+        }
+    }
+
     pub fn actor_count(&self) -> usize {
         self.actor_count
     }
@@ -425,6 +450,11 @@ impl DomBrokerState {
         }
         let patch_count = dec.read_count(MAX_WFRM_PATCHES).map_err(|c| (c, 0))?;
         let mut overlay = StagedDomOverlay::new(self, actor_idx, false);
+        // An immediate-only WASM image cannot request command projection.
+        #[cfg(all(not(feature = "candidate-host"), target_arch = "wasm32"))]
+        if projection.is_some() {
+            return Err((crate::host_wire::ERR_PROTOCOL, 0));
+        }
         overlay.collect_releases = projection.is_some();
 
         for op_idx in 0..patch_count {
@@ -1636,6 +1666,7 @@ fn validate_effect_intent(
             }
             if let Some(intents) = live {
                 intents.intents.push(Intent::Host {
+                    resume: false,
                     local,
                     op_kind,
                     op: op.to_owned(),

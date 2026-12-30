@@ -5,6 +5,9 @@ pub(super) const SESSION: &str = r#"
   let hostStep=null, frameActive=false, maxHostFrame=0, maxHostCommands=0;
   const hostMetrics={calls:0,copied:0};
   const observations=[];
+  // Nested native input is queued until acknowledgement, so this belongs
+  // exclusively to the active frame and can be cleared at either exit.
+  const frameSync=new Map();
   let interrupted=false, drainingObservations=false;
 
   // Synchronous focus changes can occur during a DOM removal. Snapshot
@@ -52,8 +55,9 @@ pub(super) const SESSION: &str = r#"
     if(config.host_abi_version!==ABI || hostStep)throw Error('HOST_ABI_MISMATCH');
     const step=channel(brokerEx,hostMetrics);
     guard(!relayEnabled || relaySessionReady);
-    const [tag,r]=networkEnabled?step.bind(bytes,4,relayNames(),routeTable()):
-      relayEnabled?step.bind(bytes,3,relayNames()):step.bind(bytes,2);
+    const flags=confirmReplay?STRICT:0;
+    const [tag,r]=networkEnabled?step.bind(bytes,flags|4,relayNames(),routeTable()):
+      relayEnabled?step.bind(bytes,flags|3,relayNames()):step.bind(bytes,flags|2);
     guard(tag===BOUND && r.u()===actorSlots.length);
     for(const slot of actorSlots){
       const owner=r.take(20).slice();
@@ -163,7 +167,7 @@ pub(super) const NETWORK: &str = r#"
     const evalTag=r.y(),index=r.u(),verdictCode=r.y(),settledOutcome=r.y();
     r.end();
     if(evalTag===2)return {matched:false,count:index,evalTag,verdictCode,settledOutcome,
-      reason:'neutral response (HTTP '+status+') matched '+index+' rules or violated completion'};
+      reason:neutralMismatchReason(index,status,present,completionKind)};
     const rule=rules[index],verdict=verdicts[verdictCode];
     guard(evalTag<=1 && rule && verdict && rule.verdict===verdict);
     return {matched:true,rule,verdict,evalTag,verdictCode,settledOutcome};
@@ -186,7 +190,8 @@ pub(super) const NETWORK: &str = r#"
       const cap=capabilities[op] || (binding?capabilities[binding]:null);
       if(driver===0 && cap)driver=cap.kind==='wasm'?1:cap.kind==='js'?2:-1;
       const kind=['query','mutation','stream'].indexOf(route.kind);
-      guard(driver>=0 && kind>=0);
+      if(driver<0)driver=DRIVER_DENIED;
+      guard(kind>=0);
       w.str(op);w.u32(slot);w.u8(kind);w.u8(driver);
       const limit=route.stream_limits||{};
       const max=getRouteResponseLimit(route);
@@ -276,6 +281,7 @@ pub(super) const NETWORK: &str = r#"
       deliverError(id,'unavailable',String(err));
     }finally{
       inFlightCtrl.delete(id);
+      if(typeof settleFallbackRecoveryIfIdle==='function')settleFallbackRecoveryIfIdle();
     }
   }
 
@@ -405,10 +411,16 @@ pub(super) const EFFECTS: &str = r#"
       if(kind===2 || !slot.resources.has(id))continue;
       if(kind===4){
         void startTransport({id,actor:slot.idx,op:arg,body,routeSlot,opKind,driver});
-      }else if(kind===1){
+      }else if(kind===1 || kind===5){
         if(!brokerAdmitHostOp(slot.idx,arg) || !Object.hasOwn(config.host_ops,arg)){
           stats.blockedAttacks++;
           deliverError(id,'denied','host operation denied for actor');
+          continue;
+        }
+        if(kind===5){
+          guard(config.host_ops[arg].adapter==='history_watch' && typeof historyWatchers!=='undefined');
+          historyWatchers.set(id,{op:arg,cfg:config.host_ops[arg].configuration||{}});
+          markShellEffectPersistent(id);
           continue;
         }
         runHostOp({id,actor:slot.idx,op:arg,body},config.host_ops[arg],triggerEvent)
@@ -429,7 +441,7 @@ pub(super) const RELAYS: &str = r#"
   const relayCfg=config.relays;
   let relaySessionReady=false;
   const networkEnabled=typeof routeTable==='function' && config.routes.length>0;
-  const relayEnabled=networkEnabled || Boolean(relayCfg?.declared_writes?.length || relayCfg?.declared_invalidations?.length);
+  const relayEnabled=networkEnabled || typeof inspectHydration==='function' || Boolean(relayCfg?.declared_writes?.length || relayCfg?.declared_invalidations?.length);
 
   function relayNames(){
     const w=new BW(256);
@@ -454,12 +466,12 @@ pub(super) const RELAYS: &str = r#"
     guard(count<=limit);
     for(let i=0;i<count;i++){
       const kind=work.short(),len=work.u(),end=work.pos+len;
-      guard(kind>=1 && kind<=4);
+      guard(kind>=1 && kind<=5);
       if(kind===4){
         const id=work.u(),slot=work.u(),opKind=work.y(),driver=work.y();
-        guard(networkEnabled && slot<routes.length && opKind<=2 && driver<=2);
+        guard(networkEnabled && slot<routes.length && opKind<=2 && driver<=DRIVER_DENIED);
         effects.push([kind,id,work.s(),work.s(),slot,opKind,driver]);
-      }else if(kind===1)effects.push([kind,work.u(),work.s(),work.s()]);
+      }else if(kind===1 || kind===5)effects.push([kind,work.u(),work.s(),work.s()]);
       else effects.push([kind,work.u(),kind===3?work.u():0]);
       guard(work.pos===end);
     }
@@ -656,7 +668,11 @@ pub(super) const APPLY: &str = r#"
         if(!set.size)slot.nodeListeners.delete(id);
       }
     }
-    if(lid)installDomListener(slot.idx,id,ev,lid,flags,el);
+    const stagedKey=slot.idx+':'+key;
+    pendingListeners.delete(stagedKey);
+    if(lid && isHydrationGateBlocked()){
+      pendingListeners.set(stagedKey,{actorIdx:slot.idx,id,ev,lid,flags,el,key});
+    }else if(lid)installDomListener(slot.idx,id,ev,lid,flags,el);
   }
 
   function patchAttr(el,id,k,v,remove){
@@ -740,6 +756,7 @@ pub(super) const APPLY: &str = r#"
 
   function applyCommand(slot,op,activations){
     const [tag,id,x,y,z]=op;
+    if(tag===14||tag===15||tag===17)return bindObserved(slot,op);
     if(tag===0||tag===16)return stagedRoot(slot,op);
     if(tag===1||tag===2)return createPatchNode(slot,op);
     if(tag===8)return insertPatchNode(slot,id,x,y);
@@ -784,8 +801,8 @@ pub(super) const APPLY: &str = r#"
     }
   }
 
-  function stagedTurn(slot,bytes){
-    const [tag,r]=hostStep.prepare(slot.binding,slot.turn,bytes);
+  function stagedTurn(slot,bytes,prepared){
+    const [tag,r]=prepared||hostStep.prepare(slot.binding,slot.turn,bytes);
     if(tag===RETIRE){
       r.take(20);
       const status=r.u()|0,index=r.u();
@@ -800,7 +817,7 @@ pub(super) const APPLY: &str = r#"
     for(let i=0;i<slot.binding.length;i++)guard(ticket[i]===slot.binding[i]);
     guard(r.view.getBigUint64(ticket.byteOffset-r.bytes.byteOffset+20,true)===slot.turn);
     const origin=relayEnabled?r.view.getBigUint64(ticket.byteOffset-r.bytes.byteOffset+28,true):0n;
-    const previous=activePendingDomSync, sync=new Map(), activations=[];
+    const previous=activePendingDomSync, sync=frameSync, activations=[];
     let applied=0,fault=null;
     activePendingDomSync=sync;
     try{
@@ -812,6 +829,7 @@ pub(super) const APPLY: &str = r#"
     }catch(err){
       fault=err instanceof Error?err:new Error(String(err));
     }finally{
+      sync.clear();
       activePendingDomSync=previous;
     }
     if(interrupted || stats.disposed)throw Error('HOST_FRAME_INTERRUPTED');
@@ -826,7 +844,7 @@ pub(super) const APPLY: &str = r#"
     return {activations,telemetry,effects,intentCount,count:ops.length,cursor,origin};
   }
 
-  function applyFrame(bytes,triggerEvent=null,deferEffects=false,expectedActorIdx=null){
+  function applyFrame(bytes,triggerEvent=null,deferEffects=false,expectedActorIdx=null,prepared=null){
     const slot=actorSlots[expectedActorIdx];
     guard(slot && slot.binding && hostStep && !slot.faulted && !stats.disposed);
     let result;
@@ -835,7 +853,7 @@ pub(super) const APPLY: &str = r#"
     interrupted=false;
     try{
       guard(bytes.length<=maxHostFrame);
-      result=stagedTurn(slot,bytes);
+      result=stagedTurn(slot,bytes,prepared);
     }catch(err){
       observations.length=0;
       hostFrameFault(null,err);
@@ -852,7 +870,11 @@ pub(super) const APPLY: &str = r#"
     if(effects.length)reserveResources(slot,effects);
     publishFrame(slot.idx,result.count,result.telemetry,result.intentCount);
     if(observations.length)drainObservations();
-    if(result.activations.length)for(const [node,op] of result.activations)activateNode(slot,node,op);
+    if(result.activations.length)for(const [node,op] of result.activations){
+      if(!isHydrationGateBlocked())activateNode(slot,node,op);
+      else if(op[0]===13)deferredHostViewSyncs.push([op[1],op[2],op[3],op[4],slot.idx]);
+      else pendingDomActivations.push({actorIdx:slot.idx,run:()=>activateNode(slot,node,op)});
+    }
     if(result.cursor)executeDeliveries(result.cursor,result.origin,triggerEvent);
     if(effects.length && !deferEffects && !slot.faulted && !stats.disposed)startResources(slot,effects,triggerEvent);
     return effects;

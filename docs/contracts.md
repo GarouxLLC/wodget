@@ -335,7 +335,7 @@ admission, including denying `print_page`):
   CSR profile (2–4). The development API `WasmBundle::attach_staged_csr`
   checks local broker signatures and the static ABI version,
   then publishes `host_abi_version`, the shell and artifact digests together.
-  Profile 2 allows live DOM commands and rejects adoption. Profile 3
+  Live CSR rejects adoption. Profile 3
   adds static relay dictionaries and a continuation cursor. A single
   broker drain groups writes within each frame, calls the existing checked
   router, and releases ordered batches before deferred effects. The
@@ -363,6 +363,35 @@ admission, including denying `print_page`):
   terminal delivery also drops reader storage and attempt IDs. The host
   still supplies response metadata, performs the actual reader calls and
   runs injected drivers. These remain explicit C1 dependencies.
+  The development API `WasmBundle::attach_staged_ssr` enables isolated
+  SSR. The high bind bit requests strict confirmation. Hydration begins
+  before any live turn. Replay frames must have zero patches. Rust holds
+  unmatched local intents and resolves replay entries by operation and
+  body, using the explicit effect ID when present. Existing grant,
+  replay and data admission checks still apply before actor delivery.
+  A match reserves one actor, local ID and operation until admission.
+  An admitted history value retains a subscription for release without a
+  second initial delivery. A cancelled subscription cannot start at release.
+  The session charges replay intents including cancellations against
+  65,536 rows. Held browser commands have a separate cumulative limit
+  of 131,072 rows and 32 MiB of charged payload including headers.
+  Overflow rejects preparation before any browser write.
+  Inspect returns only bind requests under a ticket. The browser observes
+  slot roots, positions, attributes, comments and opaque boundaries.
+  Adopt consumes that ticket and validates all observed roots and the
+  retained frame against a private actor namespace. An acknowledgement
+  publishes that namespace. Effects stay held until the existing
+  `HydrationGate` confirms the complete mount. Each actor's held work
+  can be taken once. Strict rejection drops pending work. A non-strict
+  replacement retains the registered actor and surface assignment and
+  changes generation before accepting the new actor's frames. Recovery
+  from a rejected early swap uses a fresh CSR mount only in non-strict
+  mode before any actor runs. Scratch swap validation publishes no state.
+  Recovery
+  snapshots use the broker's approved reader table and cumulative
+  32 MiB and 65,536 entry limits. Sequence offset overflow aborts the
+  drain. The host remains responsible for reloading the same admitted
+  program, checking object identity and restoring journaled edits.
   Existing host grants register operation names and history watches before
   binding. A bound session refuses grant and relay reinitialization.
   Every host call still requires cached broker admission before dispatch.

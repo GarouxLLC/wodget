@@ -15,16 +15,19 @@ mod caps;
 mod core;
 mod documents;
 mod drag;
+mod events;
 mod force_graph;
 mod history;
 #[doc(hidden)]
 pub mod host;
 mod hydrate;
 mod legacy;
+mod loader;
 #[cfg(feature = "minify-js")]
 mod precomputed;
 mod services;
 mod staged;
+mod staged_hydration;
 mod stream_swap;
 mod tile_map;
 mod timers;
@@ -606,6 +609,12 @@ pub fn emit_staged_csr(features: DomShellFeatures) -> Option<String> {
     ))
 }
 
+#[cfg(feature = "wasm-validate")]
+pub(super) fn emit_staged_ssr(features: DomShellFeatures) -> Option<String> {
+    (features.has_per_actor_isolation && features.has_hydration)
+        .then(|| emit_isolated_variant(features.without_lazy_adapters(), true))
+}
+
 fn emit_isolated_variant(features: DomShellFeatures, staged: bool) -> String {
     debug_assert!(features.has_per_actor_isolation);
     let mut out = String::with_capacity(32 * 1024);
@@ -644,8 +653,7 @@ fn emit_isolated_variant(features: DomShellFeatures, staged: bool) -> String {
         out.push_str("  if (confirmReplay) throw new Error('SSR hydration unavailable');\n");
     }
     out.push_str(core::MOUNT_OPEN_PREAMBLE_TAIL);
-    out.push_str(core::MOUNT_OPEN_ACTORS_PER_ACTOR);
-    out.push_str(core::MOUNT_OPEN_STATS_PREFIX);
+    out.push_str(loader::ISOLATED);
     out.push_str(core::MOUNT_OPEN_STATS_PER_ACTOR_FIELDS);
     out.push_str(core::MOUNT_OPEN_STATS_SUFFIX);
     if staged {
@@ -666,9 +674,15 @@ fn emit_isolated_variant(features: DomShellFeatures, staged: bool) -> String {
         core::IMMEDIATE_EFFECTS
     });
     out.push_str(core::MOUNT_RETIRE);
-    out.push_str(core::MOUNT_BROKER_HELPERS_AND_INIT_OPEN);
+    if !staged {
+        out.push_str(core::IMMEDIATE_FRAME_CALLS);
+    }
+    out.push_str(core::MOUNT_BROKER_HELPERS);
     out.push_str(core::MOUNT_BROKER_INIT_RELAYS);
-    out.push_str(core::MOUNT_BROKER_INIT_CLOSE_AND_DELIVER);
+    if features.has_hydration || !staged {
+        out.push_str(events::HYDRATION_EVENTS);
+    }
+    out.push_str(core::MOUNT_LISTENERS);
     if !staged {
         out.push_str(core::IMMEDIATE_DELIVERY);
     }
@@ -698,7 +712,6 @@ fn emit_isolated_variant(features: DomShellFeatures, staged: bool) -> String {
     if features.has_history {
         out.push_str(history::HOST_VIEW_NAVIGATION_GUARD);
     }
-    out.push_str(core::MOUNT_HOST_VIEW_CLOSE);
 
     // 5. Event encoder & frame patcher
     out.push_str(core::MOUNT_EVENT_AND_APPLY_PREFIX);
@@ -792,7 +805,6 @@ fn emit_isolated_variant(features: DomShellFeatures, staged: bool) -> String {
         if features.has_clipboard_print {
             out.push_str(services::HOST_OP_CLIPBOARD_PRINT);
         }
-        out.push_str(core::MOUNT_HOST_OP_CLOSE);
     }
 
     if !staged {
@@ -820,30 +832,64 @@ fn emit_isolated_variant(features: DomShellFeatures, staged: bool) -> String {
     out.push_str(core::MOUNT_BOOT_HELPERS_PER_ACTOR);
     if features.has_hydration {
         out.push_str(hydrate::MOUNT_HYDRATE_OPEN);
-        out.push_str(hydrate::MOUNT_HYDRATE_PER_ACTOR);
+        out.push_str(if staged {
+            staged_hydration::DOM
+        } else {
+            hydrate::IMMEDIATE_ADOPT
+        });
+        out.push_str(hydrate::MOUNT_REPLAY);
+        out.push_str(hydrate::RECOVERY);
+        if staged {
+            out.push_str(staged_hydration::RECOVERY);
+            out.push_str(staged_hydration::FLOW);
+        } else {
+            out.push_str(hydrate::IMMEDIATE_REPLAY);
+            out.push_str(hydrate::MOUNT_HYDRATE_PER_ACTOR);
+        }
+        out.push_str(hydrate::FALLBACK);
         out.push_str(hydrate::MOUNT_HYDRATE_TAIL);
     } else {
         out.push_str("  mountCsrFresh();\n");
     }
     out.push_str(core::MOUNT_READY_AND_UNMOUNT_OPEN_PER_ACTOR);
-    if features.has_hydration {
-        out.push_str(
-            "    try { endFallbackRecovery(); } catch {}\n    try { preHydrateJournal.clearRoot(rootEl); } catch {}\n",
-        );
-    }
-    if features.has_history {
-        out.push_str(
-            "    try { window.removeEventListener('popstate', onPopState); } catch {}\n    try { historyWatchers.clear(); } catch {}\n    try { navGuards.clear(); } catch {}\n",
-        );
-    }
-    if features.has_wasm_caps {
-        out.push_str("    try { preloadedWasmCaps.clear(); compiledWasmCaps.clear(); } catch {}\n");
-    }
-    out.push_str(core::MOUNT_UNMOUNT_CLOSE_PREFIX);
+    emit_optional_cleanup(&mut out, features);
     out.push_str(core::MOUNT_GET_STATS_ACTOR_MEM_PER_ACTOR);
-    out.push_str(core::MOUNT_UNMOUNT_CLOSE_SUFFIX);
+    out.push_str(core::MOUNT_RELEASE);
 
     out
+}
+
+fn emit_optional_cleanup(out: &mut String, features: DomShellFeatures) {
+    out.push_str(if features.has_hydration {
+        r#"
+  function releaseHydrationResources(){
+    try { endFallbackRecovery(); } catch {}
+    try { preHydrateJournal.clearRoot(rootEl); } catch {}
+  }
+"#
+    } else {
+        "  function releaseHydrationResources(){}\n"
+    });
+    out.push_str(if features.has_history {
+        r#"
+  function releaseHistoryResources(){
+    try { window.removeEventListener('popstate', onPopState); } catch {}
+    try { historyWatchers.clear(); } catch {}
+    try { navGuards.clear(); } catch {}
+  }
+"#
+    } else {
+        "  function releaseHistoryResources(){}\n"
+    });
+    out.push_str(if features.has_wasm_caps {
+        r#"
+  function releaseCapabilityResources(){
+    try { preloadedWasmCaps.clear(); compiledWasmCaps.clear(); } catch {}
+  }
+"#
+    } else {
+        "  function releaseCapabilityResources(){}\n"
+    });
 }
 
 /// Emits the full ES module source for `dom-shell.mjs` with every adapter enabled.
@@ -864,6 +910,44 @@ pub fn emit() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "minify-js")]
+    #[test]
+    #[ignore = "write reproducible local measurements to target/6c-audit"]
+    fn export_shell_audit() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/6c-audit");
+        std::fs::create_dir_all(&dir).unwrap();
+        let codec = host::codec();
+        let generated = codec.split_once("const decoder =").unwrap().0;
+        for mask in [0, 0x800, 0x1000, 0x1800, 0x17e0, 0x1fe0] {
+            let features = DomShellFeatures::from_bitmask(mask);
+            for staged in [false, true] {
+                if staged && !features.has_per_actor_isolation {
+                    continue;
+                }
+                let label = if staged { "candidate" } else { "reference" };
+                let raw = if staged {
+                    emit_isolated_variant(features, true)
+                } else {
+                    emit_for_unminified(features)
+                };
+                let min = minify_js(&raw, true);
+                assert!(!min.is_empty() && min.len() < raw.len());
+                let name = format!("{label}-{mask:04x}");
+                let handwritten = raw.replacen(generated, "", 1);
+                let lines = handwritten.lines().filter(|s| !s.trim().is_empty()).count();
+                println!(
+                    "{name} raw={} min={} nonblank={lines} generated={} sha256={}",
+                    raw.len(),
+                    min.len(),
+                    raw.len() - handwritten.len(),
+                    crate::artifacts::digest(min.as_bytes())
+                );
+                std::fs::write(dir.join(format!("{name}.mjs")), min).unwrap();
+                std::fs::write(dir.join(format!("{name}.raw")), raw).unwrap();
+            }
+        }
+    }
 
     #[test]
     fn staged_csr_is_opt_in_and_uses_only_projected_commands() {
@@ -1470,14 +1554,15 @@ mod tests {
                 // storeUpdates + entries, and relay_batch / tx_id atomic grouping.
                 // A3: fail-closed hydration_snapshot_sync before advancing offset or dispatching.
                 let hyd_start = src
-                    .find("function decodeHydrateEffects(bytes, ownerIdx = null)")
-                    .expect("per-actor decodeHydrateEffects present");
+                    .find("async function resetActorSlot(slot)")
+                    .expect("isolated recovery helpers present");
                 let hyd_end = src[hyd_start..]
                     .find("const hydrateSsr = hydrateSsrPerActor;")
                     .expect("hydrateSsr alias follows hydrateSsrPerActor");
                 let hyd_section = &src[hyd_start..hyd_start + hyd_end];
 
                 for required_hyd in [
+                    "function decodeHydrateEffects(bytes, ownerIdx = null)",
                     "} else if (ek === 6) {",
                     "r.u32(); r.u32(); r.str(); r.str(); r.str(); r.str();",
                     "const MAX_ACTOR_REPLAY_STEPS = 1024;",

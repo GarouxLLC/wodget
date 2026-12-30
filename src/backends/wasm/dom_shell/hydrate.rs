@@ -606,6 +606,7 @@ pub(super) const MOUNT_HYDRATE_OPEN: &str = r#"
         const ch = flatChildren[idx];
         const bound = boundMap ? boundMap.get(idx) : null;
         const nodeId = bound ? bound.nodeId : allocSynthId();
+        if(bound)bound.el=ch;
         if (ch.nodeType === 1) {
           const isSvg = ch.namespaceURI === SVG_NS;
           const kind = isSvg ? 1 : 0;
@@ -617,7 +618,7 @@ pub(super) const MOUNT_HYDRATE_OPEN: &str = r#"
             attrs.push([a.name, a.value]);
           }
           outNodes.push({ nodeId, parentId, kind, isOpaque: false, tag, attrs });
-          walk(ch, nodeId);
+          if(!bound?.opaque)walk(ch, nodeId);
         } else if (ch.nodeType === 3) {
           outNodes.push({ nodeId, parentId, kind: 2, isOpaque: false, tag: '', attrs: [] });
         } else if (ch.nodeType === 8) {
@@ -658,7 +659,9 @@ pub(super) const MOUNT_HYDRATE_OPEN: &str = r#"
     return bw.out();
   }
 
-  function validateSwapFragmentWithBroker(slotId, fragment) {
+"#;
+
+pub(super) const IMMEDIATE_ADOPT: &str = r#"  function validateSwapFragmentWithBroker(slotId, fragment) {
     if (!domSlotsInitialized || !brokerEx || typeof brokerEx.broker_adopt_subtree !== 'function') {
       stats.blockedAttacks += 1;
       throw new HydrationMismatchError(`SSR_SWAP_REJECTED: broker_adopt_subtree unavailable for swap slot ${slotId}`);
@@ -787,7 +790,9 @@ pub(super) const MOUNT_HYDRATE_OPEN: &str = r#"
     }
   }
 
-  let brokerSwapAdmitter = null;
+"#;
+
+pub(super) const MOUNT_REPLAY: &str = r#"  let brokerSwapAdmitter = null;
   function recordStrictSwapRollback(slot, tpl, meta) {
     if (!confirmReplay || !slot) return;
     strictSwapRollbacks.push({
@@ -1176,7 +1181,7 @@ pub(super) const MOUNT_HYDRATE_OPEN: &str = r#"
   }
 "#;
 
-pub(super) const MOUNT_HYDRATE_PER_ACTOR: &str = r#"
+pub(super) const RECOVERY: &str = r#"
   async function resetActorSlot(slot) {
     if (slot.ex && typeof slot.ex.actor_dispose === 'function') {
       try { slot.ex.actor_dispose(); } catch {}
@@ -1209,23 +1214,13 @@ pub(super) const MOUNT_HYDRATE_PER_ACTOR: &str = r#"
     slot.mem = slot.ex ? slot.ex.memory : null;
     slot.faulted = false;
     slot.hydrating = false;
-    slot.storeRelaySeqOffset = 0;
+    resetRecoverySequence(slot);
     slot.capFlags = slot.ex && typeof slot.ex.actor_capabilities_flags === 'function'
       ? (slot.ex.actor_capabilities_flags() >>> 0)
       : 1;
     if (slot.idx === 0) {
       actorEx = slot.ex;
       aMem = slot.mem;
-    }
-  }
-
-  function seedLiveStoreSnapshot(store, field, relaySeq, valueJson) {
-    if (typeof store !== 'string' || typeof field !== 'string' || typeof valueJson !== 'string') return;
-    const key = `${store}.${field}`;
-    const seq = Number.isInteger(Number(relaySeq)) ? Number(relaySeq) : 0;
-    const prev = liveStoreSnapshots.get(key);
-    if (!prev || seq >= prev.relaySeq) {
-      liveStoreSnapshots.set(key, { store, field, relaySeq: seq, valueJson });
     }
   }
 
@@ -1323,9 +1318,7 @@ pub(super) const MOUNT_HYDRATE_PER_ACTOR: &str = r#"
           validateStrictReplayStoreUpdate(su, actorIdx);
           checkContiguousBatch(su);
           block.storeUpdates.push(su);
-          if (isStoreApprovedForActor(actorIdx, su.store)) {
-            seedLiveStoreSnapshot(su.store, su.field, su.relay_seq, su.value_json);
-          }
+          recordSnapshot(actorIdx, su);
         }
         closeActiveBatch();
         for (const [k, rev] of Object.entries(parsed.store_revisions)) {
@@ -1333,17 +1326,14 @@ pub(super) const MOUNT_HYDRATE_PER_ACTOR: &str = r#"
             throw new HydrationMismatchError(`invalid store_revisions entry "${k}" on a${actorIdx}`);
           }
           block.storeRevisions[k] = rev;
-          const existing = liveStoreSnapshots.get(k);
-          if (existing && rev > existing.relaySeq) existing.relaySeq = rev;
+          recordRevision(actorIdx,k,rev);
         }
         for (const item of parsed.entries) {
           if (isPlainReplayObject(item) && item.kind === 'store_update') {
             validateStrictReplayStoreUpdate(item, actorIdx);
             checkContiguousBatch(item);
             block.entries.push(item);
-            if (isStoreApprovedForActor(actorIdx, item.store)) {
-              seedLiveStoreSnapshot(item.store, item.field, item.relay_seq, item.value_json);
-            }
+            recordSnapshot(actorIdx, item);
           } else {
             closeActiveBatch();
             validateStrictReplayEffectEntry(item, actorIdx);
@@ -1357,9 +1347,7 @@ pub(super) const MOUNT_HYDRATE_PER_ACTOR: &str = r#"
           if (!item || typeof item !== 'object') continue;
           if (item.kind === 'store_update') {
             block.storeUpdates.push(item);
-            if (isStoreApprovedForActor(actorIdx, item.store)) {
-              seedLiveStoreSnapshot(item.store, item.field, item.relay_seq, item.value_json);
-            }
+            recordSnapshot(actorIdx, item);
           } else {
             block.entries.push(item);
           }
@@ -1372,9 +1360,7 @@ pub(super) const MOUNT_HYDRATE_PER_ACTOR: &str = r#"
           for (const su of parsed.store_updates) {
             if (!su || typeof su !== 'object') continue;
             block.storeUpdates.push(su);
-            if (isStoreApprovedForActor(actorIdx, su.store)) {
-              seedLiveStoreSnapshot(su.store, su.field, su.relay_seq, su.value_json);
-            }
+            recordSnapshot(actorIdx, su);
           }
         }
         if (parsed.store_revisions && typeof parsed.store_revisions === 'object') {
@@ -1382,8 +1368,7 @@ pub(super) const MOUNT_HYDRATE_PER_ACTOR: &str = r#"
             const rNum = Number(rev);
             if (Number.isInteger(rNum)) {
               block.storeRevisions[k] = rNum;
-              const existing = liveStoreSnapshots.get(k);
-              if (existing && rNum > existing.relaySeq) existing.relaySeq = rNum;
+              recordRevision(actorIdx,k,rNum);
             }
           }
         }
@@ -1392,9 +1377,7 @@ pub(super) const MOUNT_HYDRATE_PER_ACTOR: &str = r#"
             if (!item || typeof item !== 'object') continue;
             if (item.kind === 'store_update') {
               block.entries.push(item);
-              if (isStoreApprovedForActor(actorIdx, item.store)) {
-                seedLiveStoreSnapshot(item.store, item.field, item.relay_seq, item.value_json);
-              }
+              recordSnapshot(actorIdx, item);
             } else {
               block.entries.push(item);
             }
@@ -1403,45 +1386,6 @@ pub(super) const MOUNT_HYDRATE_PER_ACTOR: &str = r#"
       }
     }
     return block;
-  }
-
-  function decodeHydrateEffects(bytes, ownerIdx = null) {
-    const r = new BR(bytes);
-    if (r.u32() !== WFRM) throw new Error('bad actor response frame magic');
-    const pCount = r.u32();
-    if (pCount !== 0) {
-      throw new HydrationMismatchError(`expected 0 patches during hydrate prepare/replay, got ${pCount}`);
-    }
-    const eCount = r.u32();
-    const effects = [];
-    for (let i = 0; i < eCount; i++) {
-      const ek = r.u8v();
-      if (ek === 1) {
-        const rawId = r.u32(), rawActor = r.u32(), opKind = r.u8v(), op = r.str(), body = r.str();
-        const actor = ownerIdx !== null ? ownerIdx : rawActor;
-        const id = ownerIdx !== null ? allocShellEffectId(ownerIdx, rawId, opKind === 2) : rawId;
-        effects.push({ k: 1, id, localId: rawId, actor, opKind, op, body });
-      } else if (ek === 2) {
-        const rawId = r.u32();
-        const id = ownerIdx !== null ? lookupShellEffectForCancel(ownerIdx, rawId) : rawId;
-        effects.push({ k: 2, id, localId: rawId, actor: ownerIdx });
-      } else if (ek === 3) {
-        const rawId = r.u32(), ms = r.u32();
-        const id = ownerIdx !== null ? allocShellEffectId(ownerIdx, rawId, false) : rawId;
-        effects.push({ k: 3, id, localId: rawId, actor: ownerIdx, ms });
-      } else if (ek === 4) {
-        // P9: Suppress/discard outbound EFFECT_RELAY_STORE during hydration prepare/replay.
-        r.u32(); r.str(); r.str(); r.str(); r.str();
-      } else if (ek === 5) {
-        // P9: Suppress/discard outbound EFFECT_RELAY_INVALIDATE during hydration prepare/replay.
-        r.u32(); r.str(); const hasWhen = r.u8v(); if (hasWhen) r.str();
-      } else if (ek === 6) {
-        // P9: Suppress/discard outbound EFFECT_RELAY_STORE_TX during hydration prepare/replay.
-        r.u32(); r.u32(); r.str(); r.str(); r.str(); r.str();
-      }
-    }
-    for (let i = 0; i < 7; i++) stats.telemetry[i] = r.u32();
-    return effects;
   }
 
   function deliverStoreUpdateToSlot(slot, store, field, relaySeq, valueJson) {
@@ -1496,8 +1440,7 @@ pub(super) const MOUNT_HYDRATE_PER_ACTOR: &str = r#"
       slot.hostViews.clear();
       slot.listeners.clear();
       slot.nodeListeners.clear();
-      slot.nodeChildren.clear();
-      slot.nodeParent.clear();
+      clearRecoveryIndexes(slot);
       slot.nodes.clear();
     }
     clearActorEffects(actorIdx);
@@ -1549,10 +1492,12 @@ pub(super) const MOUNT_HYDRATE_PER_ACTOR: &str = r#"
       }
     }
     actorRoots.delete(actorIdx);
-    brokerResetActorDom(actorIdx);
+    resetRecoveryDom(actorIdx);
   }
 
-  const MAX_ACTOR_REPLAY_STEPS = 1024;
+"#;
+
+pub(super) const IMMEDIATE_REPLAY: &str = r#"  const MAX_ACTOR_REPLAY_STEPS = 1024;
 
   function storeUpdateBatchKey(item) {
     if (!item || typeof item !== 'object') return null;
@@ -1562,7 +1507,68 @@ pub(super) const MOUNT_HYDRATE_PER_ACTOR: &str = r#"
     return null;
   }
 
-  async function hydrateSsrPerActor() {
+  function seedLiveStoreSnapshot(store, field, relaySeq, valueJson) {
+    if (typeof store !== 'string' || typeof field !== 'string' || typeof valueJson !== 'string') return;
+    const key = `${store}.${field}`;
+    const seq = Number.isInteger(Number(relaySeq)) ? Number(relaySeq) : 0;
+    const prev = liveStoreSnapshots.get(key);
+    if (!prev || seq >= prev.relaySeq) {
+      liveStoreSnapshots.set(key, { store, field, relaySeq: seq, valueJson });
+    }
+  }
+
+  function clearRecoveryIndexes(slot){slot.nodeChildren.clear();slot.nodeParent.clear();}
+  function resetRecoveryDom(idx){brokerResetActorDom(idx);}
+  function resetRecoverySequence(slot){slot.storeRelaySeqOffset=0;}
+  function recordSnapshot(actorIdx,item){
+    if(isStoreApprovedForActor(actorIdx,item.store))seedLiveStoreSnapshot(item.store,item.field,item.relay_seq,item.value_json);
+  }
+  function recordRevision(actorIdx,k,rev){
+    const existing=liveStoreSnapshots.get(k);
+    if(existing && rev>existing.relaySeq)existing.relaySeq=rev;
+  }
+  function decodeHydrateEffects(bytes, ownerIdx = null) {
+    const r = new BR(bytes);
+    if (r.u32() !== WFRM) throw new Error('bad actor response frame magic');
+    const pCount = r.u32();
+    if (pCount !== 0) {
+      throw new HydrationMismatchError(`expected 0 patches during hydrate prepare/replay, got ${pCount}`);
+    }
+    const eCount = r.u32();
+    const effects = [];
+    for (let i = 0; i < eCount; i++) {
+      const ek = r.u8v();
+      if (ek === 1) {
+        const rawId = r.u32(), rawActor = r.u32(), opKind = r.u8v(), op = r.str(), body = r.str();
+        const actor = ownerIdx !== null ? ownerIdx : rawActor;
+        const id = ownerIdx !== null ? allocShellEffectId(ownerIdx, rawId, opKind === 2) : rawId;
+        effects.push({ k: 1, id, localId: rawId, actor, opKind, op, body });
+      } else if (ek === 2) {
+        const rawId = r.u32();
+        const id = ownerIdx !== null ? lookupShellEffectForCancel(ownerIdx, rawId) : rawId;
+        effects.push({ k: 2, id, localId: rawId, actor: ownerIdx });
+      } else if (ek === 3) {
+        const rawId = r.u32(), ms = r.u32();
+        const id = ownerIdx !== null ? allocShellEffectId(ownerIdx, rawId, false) : rawId;
+        effects.push({ k: 3, id, localId: rawId, actor: ownerIdx, ms });
+      } else if (ek === 4) {
+        // P9: Suppress/discard outbound EFFECT_RELAY_STORE during hydration prepare/replay.
+        r.u32(); r.str(); r.str(); r.str(); r.str();
+      } else if (ek === 5) {
+        // P9: Suppress/discard outbound EFFECT_RELAY_INVALIDATE during hydration prepare/replay.
+        r.u32(); r.str(); const hasWhen = r.u8v(); if (hasWhen) r.str();
+      } else if (ek === 6) {
+        // P9: Suppress/discard outbound EFFECT_RELAY_STORE_TX during hydration prepare/replay.
+        r.u32(); r.u32(); r.str(); r.str(); r.str(); r.str();
+      }
+    }
+    for (let i = 0; i < 7; i++) stats.telemetry[i] = r.u32();
+    return effects;
+  }
+
+"#;
+
+pub(super) const MOUNT_HYDRATE_PER_ACTOR: &str = r#"  async function hydrateSsrPerActor() {
     hydrationGateActive = true;
     hydrationGateHold = true;
     if (confirmReplay) strictHydrationHold = true;
@@ -2060,7 +2066,9 @@ pub(super) const MOUNT_HYDRATE_PER_ACTOR: &str = r#"
 
   const hydrateSsr = hydrateSsrPerActor;
 
-  function mountCsrFallback(domPrefix, savedFocus) {
+"#;
+
+pub(super) const FALLBACK: &str = r#"  function mountCsrFallback(domPrefix, savedFocus) {
     mountLayoutSkeletonIfNeeded();
     loadActorProgramIfNeeded();
     setActorDomPrefix(domPrefix || null);
@@ -2115,17 +2123,17 @@ pub(super) const MOUNT_HYDRATE_PER_ACTOR: &str = r#"
       slot.wirBytes = null;
     }
     wirBytes = null;
+    if (!hasPendingCidRestore) {
+      preHydrateJournal.clearRoot(rootEl);
+    }
+  }
 "#;
 
 #[cfg(test)]
 #[path = "receipt_tests.rs"]
 mod receipt_tests;
 
-pub(super) const MOUNT_HYDRATE_TAIL: &str = r#"    if (!hasPendingCidRestore) {
-      preHydrateJournal.clearRoot(rootEl);
-    }
-  }
-
+pub(super) const MOUNT_HYDRATE_TAIL: &str = r#"
   async function runPreHydrationContextCheck(domPrefix) {
     if (typeof hostEnv.validateContext !== 'function') return true;
     const htmlDataset = (typeof document !== 'undefined' && document.documentElement && document.documentElement.dataset)

@@ -27,12 +27,25 @@ pub const HOST_LIVE: u8 = 5;
 pub const HOST_SEND: u8 = 7;
 pub const HOST_REFUSED: u8 = 8;
 pub const HOST_COMPLETE: u8 = 9;
+pub const MATCH_REPLAY: u8 = 12;
+pub const RELEASE_HELD: u8 = 13;
+pub const REPLACE_ACTOR: u8 = 14;
+pub const SEED_SNAPSHOT: u8 = 15;
+pub const RESTORE_SNAPSHOTS: u8 = 16;
+pub const CHECK_SWAP: u8 = 17;
+pub const PREPARE_INSPECT: u8 = 1;
+pub const PREPARE_REPLAY: u8 = 2;
+pub const PLAN_REPLAY: u8 = 3;
+pub const MAX_REPLAY_STEPS: usize = 1024;
+pub const STRICT: u8 = 128;
 pub const HOST_BODY: u8 = 10;
-pub const HOST_EVALUATE:u8=11;
+pub const HOST_EVALUATE: u8 = 11;
 pub const MAX_EFFECT_ROWS: usize = 65_536;
 pub const NEXT_RELAY: u8 = 6;
 pub const MAX_DRAIN_ITEMS: usize = 65_536;
 pub const MAX_DRAIN_BYTES: usize = 32 * 1024 * 1024;
+/// A manifest can name an unavailable driver. Only failure is admissible.
+pub const DRIVER_DENIED: u8 = 3;
 
 /// Large text uses (node, byte offset, length) into the host-owned input
 /// snapshot. Its lifetime ends at synchronous batch decode.

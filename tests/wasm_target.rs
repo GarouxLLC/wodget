@@ -89,6 +89,21 @@ fn unminified_options() -> WasmEmitOptions {
     }
 }
 
+// Always validate and bind the exact local bytes served by the CDP fixture.
+// Select the experimental pair before publishing any URLs to the browser.
+fn attach_browser_runtime(bundle: &mut wodget::wasm::WasmBundle, dir: &Path) {
+    let features = bundle.manifest.dom_shell_features;
+    if features.has_per_actor_isolation && std::env::var_os("WODGET_TEST_STAGED_HOST").is_some() {
+        if features.has_hydration {
+            bundle.attach_staged_ssr(dir, true).unwrap();
+        } else {
+            bundle.attach_staged_csr(dir, true).unwrap();
+        }
+    } else {
+        bundle.attach_runtime_dir(dir).unwrap();
+    }
+}
+
 fn unique_temp_dir(label: &str) -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -7835,11 +7850,16 @@ fn real_chromium_wasm_target_dual_wasm_and_js_capabilities_without_ses() {
 
     // Compile the REAL multi-capability Wodget app using the first-class compiler API!
     let policy = WodgetPolicy::from_json(DUAL_CAP_POLICY).unwrap();
-    let bundle = compile_wasm_embed(DUAL_CAP_SOURCE, &policy, Profile::Legacy)
+    let runtime_stage = unique_temp_dir("dual-runtimes");
+    fs::write(runtime_stage.join("actor_wasm_runtime.wasm"), &actor_wasm).unwrap();
+    fs::write(runtime_stage.join("fetch_broker_wasm.wasm"), &broker_wasm).unwrap();
+    let mut bundle = compile_wasm_embed(DUAL_CAP_SOURCE, &policy, Profile::Legacy)
         .expect("compile_wasm_embed must succeed");
     let drag_policy = WodgetPolicy::from_json(DRAG_BOARD_POLICY).unwrap();
-    let drag_bundle = compile_wasm_embed(DRAG_BOARD_SOURCE, &drag_policy, Profile::Legacy)
+    let mut drag_bundle = compile_wasm_embed(DRAG_BOARD_SOURCE, &drag_policy, Profile::Legacy)
         .expect("compile drag board to WASM embed");
+    attach_browser_runtime(&mut bundle, &runtime_stage);
+    attach_browser_runtime(&mut drag_bundle, &runtime_stage);
 
     // Host page mounts the real compiled bundle via dom-shell.mjs with BOTH:
     //  - Injected WASM capability (`catalog_wasm`) using gateway_capability_wasm.wasm
@@ -7923,7 +7943,6 @@ const jsCap = {{
 
 const mainHandle = await mount(document.getElementById('app'), {{
   config: '/bundle/manifest.json',
-  wir: '/bundle/app.wir',
   actorWasm: '/runtime/actor_wasm_runtime.wasm',
   brokerWasm: '/runtime/fetch_broker_wasm.wasm',
   capabilities: {{
@@ -7967,7 +7986,6 @@ async function runSecuritySuite() {{
   document.body.appendChild(scratch1);
   const badCallableHandle = await mount(scratch1, {{
     config: '/bundle/manifest.json',
-    wir: '/bundle/app.wir',
     actorWasm: '/runtime/actor_wasm_runtime.wasm',
     brokerWasm: '/runtime/fetch_broker_wasm.wasm',
     capabilities: {{
@@ -7997,9 +8015,10 @@ async function runSecuritySuite() {{
   const scratch2 = document.createElement('div');
   scratch2.hidden = true;
   document.body.appendChild(scratch2);
-  const advHandle = await mount(scratch2, {{
+  // A denial is sticky within an invocation. Exercise one-shot consumption
+  // on a separate grant so its first request really reaches the test server.
+  const startProbe = (unauthorized) => mount(scratch2, {{
     config: '/bundle/manifest.json',
-    wir: '/bundle/app.wir',
     actorWasm: '/runtime/actor_wasm_runtime.wasm',
     brokerWasm: '/runtime/fetch_broker_wasm.wasm',
     capabilities: {{
@@ -8008,10 +8027,13 @@ async function runSecuritySuite() {{
         create(ctx) {{
           return {{
             async invoke() {{
-              try {{
-                await ctx.transport.fetch('/admin/secret', {{ method: 'GET' }});
-              }} catch (e) {{
-                unauthCapError = String(e.message || e);
+              if (unauthorized) {{
+                try {{
+                  await ctx.transport.fetch('/admin/secret', {{ method: 'GET' }});
+                }} catch (e) {{
+                  unauthCapError = String(e.message || e);
+                }}
+                return [];
               }}
               // Valid first fetch consumes the one-shot grant:
               const okResp = await ctx.transport.fetch('/api/catalog/list', {{
@@ -8038,8 +8060,12 @@ async function runSecuritySuite() {{
       mutator_js: jsCap,
     }},
   }});
-  await new Promise((r) => setTimeout(r, 120));
-  advHandle.unmount();
+  for (const unauthorized of [true,false]) {{
+    const probe = await startProbe(unauthorized);
+    for (let i=0; i<200 && !(unauthorized ? unauthCapError : replayCapError); i++)
+      await new Promise((r) => setTimeout(r, 10));
+    probe.unmount();
+  }}
   scratch2.remove();
   results.jsCapUnauthDenied = unauthCapError.includes('WASM_BROKER_DENIED');
   results.jsCapReplayDenied = replayCapError.includes('WASM_BROKER_DENIED');
@@ -8083,7 +8109,6 @@ async function mountDragBoard() {{
   document.body.appendChild(el);
   const h = await mountDrag(el, {{
     config: '/drag/manifest.json',
-    wir: '/drag/app.wir',
     actorWasm: '/runtime/actor_wasm_runtime.wasm',
     brokerWasm: '/runtime/fetch_broker_wasm.wasm',
   }});
@@ -8280,8 +8305,8 @@ document.documentElement.dataset.ready = 'true';
         assert!(
             res_arr
                 .iter()
-                .any(|e| e["name"].as_str().unwrap_or("").ends_with("app.wir")),
-            "expected app.wir to be loaded"
+                .any(|e| e["name"].as_str().unwrap_or("").ends_with(".wir")),
+            "expected the manifest's actor WIR to be loaded"
         );
 
         // 2. Verify initial query executed through the injected WASM capability!
@@ -8536,7 +8561,7 @@ fn real_chromium_remediation_all_ten_findings_live_in_browser() {
         &fs::read_to_string(repo_root.join("examples/p4-company-policy.json")).unwrap(),
     )
     .unwrap();
-    let p4_bundle = compile_wasm_embed(&p4_source, &p4_policy, Profile::Legacy)
+    let mut p4_bundle = compile_wasm_embed(&p4_source, &p4_policy, Profile::Legacy)
         .expect("compile p4-company to WASM embed");
 
     // ------------------------------------------------------------------------
@@ -8860,7 +8885,7 @@ app "Live Remediation Suite" {
 }"#,
     )
     .expect("parse multi remediation policy");
-    let multi_bundle = compile_wasm_embed(multi_source, &multi_policy, Profile::Uix1)
+    let mut multi_bundle = compile_wasm_embed(multi_source, &multi_policy, Profile::Uix1)
         .expect("compile multi remediation bundle");
 
     // ------------------------------------------------------------------------
@@ -9474,7 +9499,7 @@ app "Neutral Subpath App" {
         (search_plan_digest, checked_search_plan),
         (mutate_plan_digest, checked_mutate_plan),
     ]);
-    let neutral_bundle = compile_wasm_neutral(
+    let mut neutral_bundle = compile_wasm_neutral(
         neutral_source,
         &neutral_pol,
         Profile::Legacy,
@@ -9571,7 +9596,7 @@ app "Pass4 Wire Query App" {
 }"#,
     )
     .unwrap();
-    let wire_q_bundle = compile_wasm_embed(wire_q_src, &wire_q_pol, Profile::Legacy)
+    let mut wire_q_bundle = compile_wasm_embed(wire_q_src, &wire_q_pol, Profile::Legacy)
         .expect("compile pass4 wire_q_bundle");
 
     let stream_p4_src = r#"
@@ -9751,7 +9776,7 @@ app "Pass4 Neutral Stream App" {
         }
     }))
     .unwrap();
-    let stream_p4_bundle = compile_wasm_neutral(
+    let mut stream_p4_bundle = compile_wasm_neutral(
         stream_p4_src,
         &stream_p4_pol,
         Profile::Legacy,
@@ -9996,7 +10021,7 @@ app "Pass5 Budget App" {
         }
     }))
     .unwrap();
-    let p5_budget_bundle = compile_wasm_neutral(
+    let mut p5_budget_bundle = compile_wasm_neutral(
         p5_budget_src,
         &p5_budget_pol,
         Profile::Legacy,
@@ -10123,7 +10148,7 @@ app "Pass5 Budget App" {
         }
     }))
     .unwrap();
-    let p5_stream_bundle = compile_wasm_neutral(
+    let mut p5_stream_bundle = compile_wasm_neutral(
         stream_p4_src,
         &stream_p4_pol,
         Profile::Legacy,
@@ -10261,7 +10286,7 @@ app "Pass5 Budget App" {
         }
     }))
     .unwrap();
-    let p5_early_eof_bundle = compile_wasm_neutral(
+    let mut p5_early_eof_bundle = compile_wasm_neutral(
         stream_p4_src,
         &stream_p4_pol,
         Profile::Legacy,
@@ -10502,7 +10527,7 @@ app "Pass5 Strict Cap Failure App" {
         }
     }))
     .unwrap();
-    let p5_strict_err_bundle = compile_wasm_neutral(
+    let mut p5_strict_err_bundle = compile_wasm_neutral(
         p5_strict_err_src,
         &p5_strict_pol,
         Profile::Legacy,
@@ -10791,7 +10816,7 @@ app "Pass6 Stream Non2xx App" {
         }
     }))
     .unwrap();
-    let p6_stream_bundle = compile_wasm_neutral(
+    let mut p6_stream_bundle = compile_wasm_neutral(
         p6_stream_src,
         &p6_stream_pol,
         Profile::Legacy,
@@ -10960,6 +10985,9 @@ app "Pass6 TrustedHost JS Exception App" {
     .unwrap();
     let js_options = WasmEmitOptions {
         embed: true,
+        // The profile mismatch and truncation controls supply an aggregate
+        // WIR override. Only the shared ABI accepts that input.
+        per_actor_isolation: false,
         runtime_dir: Some(runtime_stage.clone()),
         neutral_plans: BTreeMap::from([(p6_js_plan_digest, checked_p6_js_plan)]),
         ..WasmEmitOptions::default()
@@ -11077,7 +11105,7 @@ app "Pass6 Wire Tight Budget App" {
 }"#,
     )
     .unwrap();
-    let p6_wire_bundle = compile_wasm_embed(p6_wire_src, &p6_wire_pol, Profile::Legacy)
+    let mut p6_wire_bundle = compile_wasm_embed(p6_wire_src, &p6_wire_pol, Profile::Legacy)
         .expect("compile pass6 p6_wire_bundle");
 
     // Pass 6 #3b: Neutral rev-2 buffered plan with uncapped request_bytes=0 & response_bytes=0
@@ -11231,7 +11259,7 @@ app "Pass6 Neutral V2 Uncapped App" {
         }
     }))
     .unwrap();
-    let p6_v2_bundle = compile_wasm_neutral(
+    let mut p6_v2_bundle = compile_wasm_neutral(
         p6_v2_src,
         &p6_v2_pol,
         Profile::Legacy,
@@ -11448,7 +11476,7 @@ app "Pass7 WASM Stream Missing CapOnChunk" {
         }
     }))
     .unwrap();
-    let p7_wasm_stream_bundle = compile_wasm_neutral(
+    let mut p7_wasm_stream_bundle = compile_wasm_neutral(
         p7_wasm_stream_src,
         &p7_wasm_pol,
         Profile::Legacy,
@@ -11590,7 +11618,7 @@ app "Pass7 TrustedHost JS Stream Bounds" {
         }
     }))
     .unwrap();
-    let p7_js_stream_bundle = compile_wasm_neutral(
+    let mut p7_js_stream_bundle = compile_wasm_neutral(
         p7_js_stream_src,
         &p7_js_stream_pol,
         Profile::Legacy,
@@ -11669,7 +11697,7 @@ app "Pass7 Wire Long Seg Query" {{
 }"#,
     )
     .unwrap();
-    let p7_wire_long_bundle =
+    let mut p7_wire_long_bundle =
         compile_wasm_embed(&p7_wire_long_src, &p7_wire_long_pol, Profile::Legacy)
             .expect("compile pass7 p7_wire_long_bundle");
 
@@ -11886,7 +11914,7 @@ app "Pass8 Stream Query Receipt App" {
         }
     }))
     .unwrap();
-    let p8_stream_query_bundle = compile_wasm_neutral(
+    let mut p8_stream_query_bundle = compile_wasm_neutral(
         p8_stream_query_src,
         &p8_sq_pol,
         Profile::Legacy,
@@ -12122,7 +12150,7 @@ app "Pass8 Neutral Path Cap App" {
         }
     }))
     .unwrap();
-    let p8_path_cap_bundle = compile_wasm_neutral(
+    let mut p8_path_cap_bundle = compile_wasm_neutral(
         p8_path_cap_src,
         &p8_path_pol,
         Profile::Legacy,
@@ -12204,7 +12232,7 @@ app "Served Standalone WASM" {
         }
     }))
     .unwrap();
-    let standalone_bundle = compile_wasm_neutral(
+    let mut standalone_bundle = compile_wasm_neutral(
         standalone_src,
         &standalone_pol,
         Profile::Legacy,
@@ -12225,6 +12253,7 @@ app "Served Standalone WASM" {
             .contains_key(&neutral_origin),
         "standalone served bundle must record approved third-party origin"
     );
+    attach_browser_runtime(&mut standalone_bundle, &runtime_stage);
     standalone_bundle.write_to(&standalone_dir).unwrap();
     fs::write(
         standalone_dir.join("gateway_capability_wasm.wasm"),
@@ -12301,8 +12330,30 @@ app "Actor Scoped Doc Links" {
 }"#,
     )
     .expect("parse doc_iso policy");
-    let doc_iso_bundle = compile_wasm_embed(doc_iso_source, &doc_iso_policy, Profile::Uix1)
+    let mut doc_iso_bundle = compile_wasm_embed(doc_iso_source, &doc_iso_policy, Profile::Uix1)
         .expect("compile actor-scoped doc links bundle");
+    for bundle in [
+        &mut p4_bundle,
+        &mut multi_bundle,
+        &mut wire_q_bundle,
+        &mut p6_wire_bundle,
+        &mut doc_iso_bundle,
+        &mut p7_wire_long_bundle,
+        &mut neutral_bundle,
+        &mut stream_p4_bundle,
+        &mut p5_budget_bundle,
+        &mut p5_stream_bundle,
+        &mut p5_early_eof_bundle,
+        &mut p5_strict_err_bundle,
+        &mut p6_stream_bundle,
+        &mut p6_v2_bundle,
+        &mut p7_wasm_stream_bundle,
+        &mut p7_js_stream_bundle,
+        &mut p8_stream_query_bundle,
+        &mut p8_path_cap_bundle,
+    ] {
+        attach_browser_runtime(bundle, &runtime_stage);
+    }
 
     // ------------------------------------------------------------------------
     // Dynamic loopback server for Findings #1..#8 and #10!
@@ -12371,7 +12422,6 @@ import {{ mount as mountP8PathCap }} from '/p8-path-cap/dom-shell.mjs';
 
 const p4Handle = await mountP4(document.getElementById('p4-root'), {{
   config: '/p4/manifest.json',
-  wir: '/p4/app.wir',
   actorWasm: '/runtime/actor_wasm_runtime.wasm',
   brokerWasm: '/runtime/fetch_broker_wasm.wasm',
 }});
@@ -12381,7 +12431,6 @@ let schemeRelError = '';
 let querySpoofError = '';
 const multiHandle = await mountMulti(document.getElementById('multi-root'), {{
   config: '/multi/manifest.json',
-  wir: '/multi/app.wir',
   actorWasm: '/runtime/actor_wasm_runtime.wasm',
   brokerWasm: '/runtime/fetch_broker_wasm.wasm',
 }});
@@ -12389,7 +12438,6 @@ const multiHandle = await mountMulti(document.getElementById('multi-root'), {{
 const docIsoOpened = [];
 const docIsoHandle = await mountDocIso(document.getElementById('doc-iso-root'), {{
   config: '/doc-iso/manifest.json',
-  wir: '/doc-iso/app.wir',
   actorWasm: '/runtime/actor_wasm_runtime.wasm',
   brokerWasm: '/runtime/fetch_broker_wasm.wasm',
   externalOpen: (href) => {{ docIsoOpened.push(href); }},
@@ -12460,7 +12508,6 @@ async function runHeaderSpoofAndPinChecks() {{
   document.body.appendChild(s1);
   const spoofHandle = await mountMulti(s1, {{
     config: '/multi/manifest.json',
-    wir: '/multi/app.wir',
     actorWasm: '/runtime/actor_wasm_runtime.wasm',
     brokerWasm: '/runtime/fetch_broker_wasm.wasm',
     capabilities: {{
@@ -12791,7 +12838,6 @@ async function runPass4LiveChecks() {{
   document.body.appendChild(p4Host2);
   const disposeHandle = await mountMulti(p4Host2, {{
     config: '/multi/manifest.json',
-    wir: '/multi/app.wir',
     actorWasm: '/runtime/actor_wasm_runtime.wasm',
     brokerWasm: '/runtime/fetch_broker_wasm.wasm',
     transport: {{
@@ -12830,7 +12876,6 @@ async function runPass4LiveChecks() {{
   const wireQHandle = await mountWireQ(p4Host3, {{
     config: wireQManifest,
     assetBase: new URL('/wire-q/', location.href).href,
-    wir: '/wire-q/app.wir',
     actorWasm: '/runtime/actor_wasm_runtime.wasm',
     brokerWasm: '/runtime/fetch_broker_wasm.wasm',
     transport: {{
@@ -12865,7 +12910,6 @@ async function runPass4LiveChecks() {{
   const missingReqHandle = await mountWireQ(p4Host3b, {{
     config: missingReqManifest,
     assetBase: new URL('/wire-q/', location.href).href,
-    wir: '/wire-q/app.wir',
     actorWasm: '/runtime/actor_wasm_runtime.wasm',
     brokerWasm: '/runtime/fetch_broker_wasm.wasm',
     transport: {{
@@ -12896,7 +12940,7 @@ async function runPass4LiveChecks() {{
   document.body.appendChild(p4Host4);
   const emptyGrantsHandle = await mountMulti(p4Host4, {{
     config: emptyGrantsManifest,
-    wir: '/multi/app.wir',
+    assetBase: new URL('/multi/', location.href).href,
     actorWasm: '/runtime/actor_wasm_runtime.wasm',
     brokerWasm: '/runtime/fetch_broker_wasm.wasm',
     transport: {{
@@ -13090,7 +13134,7 @@ async function runPass5LiveChecks() {{
     document.body.appendChild(host);
     const h = await mountP5Budget(host, {{
       config: manifestOverride || '/p5-budget/manifest.json',
-      wir: '/p5-budget/app.wir',
+      assetBase: new URL('/p5-budget/', location.href).href,
       actorWasm: '/p5-budget/actor_wasm_runtime.wasm',
       brokerWasm: '/p5-budget/fetch_broker_wasm.wasm',
       transport: {{
@@ -13551,7 +13595,6 @@ async function runPass6LiveChecks() {{
   document.body.appendChild(wHost);
   const wH = await mountP6Wire(wHost, {{
     config: '/p6-wire/manifest.json',
-    wir: '/p6-wire/app.wir',
     actorWasm: '/runtime/actor_wasm_runtime.wasm',
     brokerWasm: '/runtime/fetch_broker_wasm.wasm',
     transport: {{
@@ -13831,7 +13874,6 @@ async function runPass7LiveChecks() {{
   document.body.appendChild(lwHost);
   const lwH = await mountP7WireLong(lwHost, {{
     config: '/p7-wire-long/manifest.json',
-    wir: '/p7-wire-long/app.wir',
     actorWasm: '/runtime/actor_wasm_runtime.wasm',
     brokerWasm: '/runtime/fetch_broker_wasm.wasm',
     transport: {{
@@ -16073,15 +16115,20 @@ document.documentElement.dataset.ready = 'true';
         // manifest-approved third-party origin succeeds via confined WASM capability!
         let serve_third_party = cdp.eval_promise(&format!(
             r#"(async () => {{
-              const {{ mount }} = await import('./dom-shell.mjs');
+              // Reuse the exact generation which snapshotted the transport
+              // before standalone boot disabled ambient fetch.
+              const shell = document.querySelector('script[type=module][src$="dom-shell.mjs"]');
+              const {{ mount }} = await import(shell.src);
               const host = document.createElement('div');
               document.body.appendChild(host);
               const h = await mount(host, {{
-                config: './manifest.json',
+                config: document.documentElement.dataset.wodgetManifest,
                 capabilities: {{
                   'notes.wasm_cap': {{
                     kind: 'wasm',
-                    url: './gateway_capability_wasm.wasm',
+                    // This host-supplied module is served at the bundle root,
+                    // outside the immutable compiler generation.
+                    url: '/gateway_capability_wasm.wasm',
                     plan: {{
                       version: 1,
                       ops: [{{
@@ -16106,9 +16153,10 @@ document.documentElement.dataset.ready = 'true';
               while (Date.now() - t0 < 5000) {{
                 const txt = host.querySelector('.serve-fetched')?.textContent || '';
                 if (txt !== 'idle') {{
+                  const errors = h.getStats().lastErrors;
                   h.unmount();
                   host.remove();
-                  return {{ fetched: txt }};
+                  return {{ fetched: txt, errors }};
                 }}
                 await new Promise((r) => setTimeout(r, 25));
               }}

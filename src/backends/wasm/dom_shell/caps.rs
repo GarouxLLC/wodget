@@ -2777,19 +2777,23 @@ pub(super) const IMMEDIATE_EVALUATOR: &str = r#"  const MAX_NEUTRAL_BATCH_BYTES 
       evalTag: 2,
       verdictCode: 255,
       settledOutcome: uncertainSettled,
-      reason: totalMatches === 0
-        ? `neutral response (HTTP ${status}) matched 0 approved evaluator rules`
-        : (totalMatches > 1
-          ? `neutral response (HTTP ${status}) matched ${totalMatches} ambiguous evaluator rules`
-          : (compPresent
-            ? `capability completion (${completionKind}) violates approved neutral evaluator rule`
-            : 'neutral failed completion cannot carry applied verdict')),
+      reason: neutralMismatchReason(totalMatches,status,compPresent,completionKind),
     };
   }
 
 "#;
 
-pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"  async function evaluateNeutralResponse(route, resp, rawBytes, completionKind = null, completionPayload = null) {
+pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"  function neutralMismatchReason(totalMatches,status,compPresent,completionKind) {
+    return totalMatches === 0
+        ? `neutral response (HTTP ${status}) matched 0 approved evaluator rules`
+        : (totalMatches > 1
+          ? `neutral response (HTTP ${status}) matched ${totalMatches} ambiguous evaluator rules`
+          : (compPresent
+            ? `capability completion (${completionKind}) violates approved neutral evaluator rule`
+            : 'neutral failed completion cannot carry applied verdict'));
+  }
+
+  async function evaluateNeutralResponse(route, resp, rawBytes, completionKind = null, completionPayload = null) {
     const opKind = (route && route.kind === 'mutation') ? 1 : ((route && route.kind === 'stream') ? 2 : 0);
     const uncertainSettled = opKind === 1 ? 2 : 1;
     if (

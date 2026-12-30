@@ -42,7 +42,9 @@ pub(super) fn codec() -> String {
         "const HOST_SEND={HOST_SEND},HOST_REFUSED={HOST_REFUSED},HOST_COMPLETE={HOST_COMPLETE},HOST_BODY={HOST_BODY},HOST_EVALUATE={HOST_EVALUATE};"
     )
     .unwrap();
+    writeln!(out,"const STRICT={STRICT},ADOPT={ADOPT},INSPECT={INSPECT},REJECT={REJECT},PREPARE_INSPECT={PREPARE_INSPECT},PREPARE_REPLAY={PREPARE_REPLAY},MATCH_REPLAY={MATCH_REPLAY},RELEASE_HELD={RELEASE_HELD},REPLACE_ACTOR={REPLACE_ACTOR},SEED_SNAPSHOT={SEED_SNAPSHOT},RESTORE_SNAPSHOTS={RESTORE_SNAPSHOTS},CHECK_SWAP={CHECK_SWAP},PLAN_REPLAY={PLAN_REPLAY},MAX_REPLAY_STEPS={MAX_REPLAY_STEPS};").unwrap();
     out.push_str(BRIDGE);
+    writeln!(out, "const DRIVER_DENIED={DRIVER_DENIED};").unwrap();
     out
 }
 
@@ -70,7 +72,9 @@ function guard(ok){if(!ok)throw Error('host protocol');}
 
 function channel(ex,metrics){
   guard(ex.broker_host_abi_version()===ABI);
-  const small=new Uint8Array(1024);
+  // Readers are mount-local and keyed by request class. In particular,
+  // observing stats inside a DOM write cannot overwrite the pending ticket.
+  const scratch=[];
   let memory=null,buffer=null,view=null;
   // Refresh the views on growth, including growth inside a broker step.
   function refresh(){
@@ -95,11 +99,13 @@ function channel(ex,metrics){
     refresh();
     guard(offset<=buffer.length && size<=buffer.length-offset);
     const source=buffer.subarray(offset,offset+size);
-    // Copy before returning. Small replies share host scratch only until the
-    // next request, which copies its ticket into the input before overwriting it.
-    const bytes=size<=small.length?small.subarray(0,size):new Uint8Array(size);
-    bytes.set(source);
-    const r=new Read(bytes);
+    let r=scratch[tag];
+    if(!r || r.bytes.length!==size){
+      r=new Read(new Uint8Array(size));
+      if(size<=1024)scratch[tag]=r;
+    }
+    r.pos=0;
+    r.bytes.set(source);
     metrics.calls++;metrics.copied+=size+len;
     guard(r.u()===0x54534857 && r.short()===ABI);
     const result=r.short();
@@ -118,9 +124,28 @@ function channel(ex,metrics){
     next(cursor){
       return call(OBSERVE,9,(v,a,p)=>{a[p]=NEXT_RELAY;v.setBigUint64(p+1,cursor,true);});
     },
-    prepare(owner,turn,frame){
+    adopt(ticket,roots){
+      return call(ADOPT,36+roots.length,(_,a,p)=>{a.set(ticket,p);a.set(roots,p+36);});
+    },
+    match(owner,turn,bytes){
+      return call(OBSERVE,33+bytes.length,(v,a,p)=>{
+        a[p]=MATCH_REPLAY;a.set(owner,p+1);v.setBigUint64(p+21,turn,true);
+        v.setUint32(p+29,bytes.length,true);a.set(bytes,p+33);
+      });
+    },
+    replace(owner,idx){
+      return call(OBSERVE,25,(v,a,p)=>{a[p]=REPLACE_ACTOR;a.set(owner,p+1);v.setUint32(p+21,idx,true);});
+    },
+    held(owner){return call(OBSERVE,21,(_,a,p)=>{a[p]=RELEASE_HELD;a.set(owner,p+1);});},
+    snapshots(owner){return call(OBSERVE,21,(_,a,p)=>{a[p]=RESTORE_SNAPSHOTS;a.set(owner,p+1);});},
+    observeSubtree(owner,event,bytes){
+      return call(OBSERVE,25+bytes.length,(v,a,p)=>{
+        a[p]=event;a.set(owner,p+1);v.setUint32(p+21,bytes.length,true);a.set(bytes,p+25);
+      });
+    },
+    prepare(owner,turn,frame,mode=0){
       return call(PREPARE,34+frame.length,(v,a,p)=>{
-        a.set(owner,p);v.setBigUint64(p+20,turn,true);v.setUint16(p+28,0,true);
+        a.set(owner,p);v.setBigUint64(p+20,turn,true);v.setUint16(p+28,mode,true);
         v.setUint32(p+30,frame.length,true);a.set(frame,p+34);
       });
     },

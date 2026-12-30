@@ -35,7 +35,7 @@ pub(crate) struct RelaySession {
     pub(crate) actor_count: usize,
     pub(crate) live_actors: Vec<bool>,
     pub(crate) write_slots: crate::host_relay::Slots,
-    approved_reads: Vec<StoreReadGrant>,
+    pub(crate) approved_reads: Vec<StoreReadGrant>,
     pub(crate) router: CheckedRelayRouter,
 }
 
@@ -181,7 +181,10 @@ impl Broker {
     }
 
     pub fn dom_state(&self) -> Option<&DomBrokerState> {
-        self.dom_state.as_ref().or_else(|| self.host.dom())
+        if self.host.is_bound() {
+            return self.host.dom();
+        }
+        self.dom_state.as_ref()
     }
 
     pub fn reserve_host_input(&mut self, len: usize) -> Option<*mut u8> {
@@ -768,7 +771,11 @@ impl Broker {
     }
 
     fn init_relays_decoded(&mut self, input: unified::InitRelaysInput) -> i32 {
-        let write_slots = crate::host_relay::slots(&input.declared_writes, &input.approved_writes);
+        let write_slots = if cfg!(any(feature = "candidate-host", not(target_arch = "wasm32"))) {
+            crate::host_relay::slots(&input.declared_writes, &input.approved_writes)
+        } else {
+            Default::default()
+        };
         let approved_reads_for_budget = input.approved_reads.clone();
         match CheckedRelayRouter::new(
             input.max_relay_passes,
@@ -1258,6 +1265,11 @@ impl Broker {
 
     pub fn hydration_begin(&mut self, actor_count: usize) -> i32 {
         self.output.clear();
+        if self.host.is_bound()
+            && (!self.hydration_gate.can_begin() || !self.host.begin(actor_count))
+        {
+            return hydration::ERR_HYDRATION_WRONG_STATE;
+        }
         let rc = self.hydration_gate.begin(actor_count);
         self.output
             .push(u8::from(rc == dom_broker::STATUS_ADMITTED));
@@ -1266,6 +1278,9 @@ impl Broker {
 
     pub fn hydration_mark_actor_bound(&mut self, actor_idx: usize) -> i32 {
         self.output.clear();
+        if self.host.is_bound() && !self.host.can_bind(actor_idx) {
+            return hydration::ERR_HYDRATION_INCOMPLETE_BIND;
+        }
         let rc = self.hydration_gate.mark_actor_bound(actor_idx);
         self.output
             .push(u8::from(rc == dom_broker::STATUS_ADMITTED));
@@ -1275,6 +1290,9 @@ impl Broker {
     pub fn hydration_confirm(&mut self, approved: bool) -> i32 {
         self.output.clear();
         let rc = self.hydration_gate.confirm(approved);
+        if self.host.is_bound() {
+            self.host.confirm(self.hydration_gate.is_live());
+        }
         self.output
             .push(u8::from(rc == dom_broker::STATUS_ADMITTED));
         rc
@@ -1299,8 +1317,7 @@ impl Broker {
             .as_ref()
             .map(|r| (r.live_actors.as_slice(), r.approved_reads.as_slice()));
         let dom_live_actor = self
-            .dom_state
-            .as_ref()
+            .dom_state()
             .map(|d| usize::try_from(actor_idx).is_ok_and(|idx| d.is_actor_live(idx)));
         let host_extra_live =
             self.session.as_ref().is_none_or(|s| s.alive) && dom_live_actor != Some(false);
@@ -1309,7 +1326,7 @@ impl Broker {
                 .ok()
                 .map(|idx| h.replay_context(idx, host_extra_live))
         });
-        let rc = hydration::admit_replay_entry(
+        let rc = hydration::admit_replay_with(
             &mut self.hydration_gate,
             actor_idx,
             ReplayAdmissionContext {
@@ -1320,6 +1337,7 @@ impl Broker {
                 dom_live_actor,
             },
             bytes,
+            |id, name, resume| self.host.consume_replay(actor_idx, id, name, resume),
         );
         if rc == dom_broker::STATUS_ADMITTED {
             self.output.push(1);
@@ -1344,8 +1362,7 @@ impl Broker {
             .as_ref()
             .map(|r| (r.live_actors.as_slice(), r.approved_reads.as_slice()));
         let dom_live_actor = self
-            .dom_state
-            .as_ref()
+            .dom_state()
             .map(|d| usize::try_from(actor_idx).is_ok_and(|idx| d.is_actor_live(idx)));
         let host_extra_live =
             self.session.as_ref().is_none_or(|s| s.alive) && dom_live_actor != Some(false);
@@ -1354,7 +1371,7 @@ impl Broker {
                 .ok()
                 .map(|idx| h.replay_context(idx, host_extra_live))
         });
-        let rc = hydration::admit_replay_entry(
+        let rc = hydration::admit_replay_with(
             &mut self.hydration_gate,
             actor_idx,
             ReplayAdmissionContext {
@@ -1365,6 +1382,7 @@ impl Broker {
                 dom_live_actor,
             },
             &self.input[..len],
+            |id, name, resume| self.host.consume_replay(actor_idx, id, name, resume),
         );
         self.output.clear();
         if rc == dom_broker::STATUS_ADMITTED {

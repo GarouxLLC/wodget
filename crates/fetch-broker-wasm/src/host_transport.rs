@@ -16,9 +16,9 @@ pub(crate) struct Route {
     limits: Limits,
 }
 
-pub(crate) fn read_routes(input: &[u8]) -> Result<BTreeMap<String, Route>, i32> {
+pub(crate) fn read_routes(input: &[u8]) -> Result<Vec<(String, Route)>, i32> {
     let mut r = RawDecoder::new(input);
-    let mut routes = BTreeMap::new();
+    let mut routes = Vec::new();
     for _ in 0..r.read_count(MAX_EFFECT_ROWS)? {
         let op = r.read_str(MAX_WFRM_STR_BYTES)?;
         let slot = r.read_u32()?;
@@ -31,23 +31,19 @@ pub(crate) fn read_routes(input: &[u8]) -> Result<BTreeMap<String, Route>, i32> 
             chunks: r.read_u32()?,
             items: r.read_u32()?,
         };
-        if op.is_empty()
-            || kind > 2
-            || driver > 2
-            || routes
-                .insert(
-                    op.to_owned(),
-                    Route {
-                        slot,
-                        kind,
-                        driver,
-                        limits,
-                    },
-                )
-                .is_some()
-        {
+        if op.is_empty() || kind > 2 || driver > DRIVER_DENIED {
             return Err(ERR_PROTOCOL);
         }
+        // Effects::routes checks duplicate operations across all drivers.
+        routes.push((
+            op.to_owned(),
+            Route {
+                slot,
+                kind,
+                driver,
+                limits,
+            },
+        ));
     }
     r.finish()?;
     Ok(routes)
@@ -72,7 +68,10 @@ impl Transport {
     pub fn dispatched(&mut self) -> bool {
         // A trusted host capability can use several individually mediated
         // fetches. A direct request or a WASM adapter gets one dispatch.
-        if (self.route.driver != 2 && self.attempts != 0) || self.attempts == u32::MAX {
+        if self.route.driver == DRIVER_DENIED
+            || (self.route.driver != 2 && self.attempts != 0)
+            || self.attempts == u32::MAX
+        {
             return false;
         }
         self.attempts += 1;
@@ -95,7 +94,7 @@ impl Transport {
         self.route.kind == 2
     }
     pub fn allows_delivery(self) -> bool {
-        self.route.driver != 0 || self.attempts > 0
+        self.route.driver != DRIVER_DENIED && (self.route.driver != 0 || self.attempts > 0)
     }
 }
 

@@ -1,6 +1,7 @@
 //! Scheduler for an isolated host. Actor frames append work to the active
 //! drain. Only one recipient may be outstanding. The existing relay router
 //! decides admission, recipients and sequence numbers.
+use crate::host_table::Table;
 use crate::{
     broker::RelaySession,
     dom_broker::{MAX_WFRM_STR_BYTES, RawDecoder},
@@ -35,10 +36,10 @@ pub(crate) fn slots(declared: &[StoreWriteGrant], approved: &[StoreWriteGrant]) 
 struct Registry {
     caps: Names,
     stores: Names,
-    fields: BTreeMap<String, Names>,
+    fields: Table<String, Names>,
     ops: Names,
     tags: Names,
-    queries: BTreeMap<usize, String>,
+    queries: Table<usize, String>,
 }
 
 fn names(d: &mut RawDecoder<'_>, when_tags: bool) -> Result<Names, i32> {
@@ -63,7 +64,7 @@ impl Registry {
         let mut d = RawDecoder::new(bytes);
         let caps = names(&mut d, false)?;
         let stores = names(&mut d, false)?;
-        let mut fields = BTreeMap::new();
+        let mut fields = Table::new();
         for _ in 0..d.read_count(MAX_DRAIN_ITEMS)? {
             let store = d.read_str(MAX_WFRM_STR_BYTES)?.to_owned();
             if !stores.contains_key(&store) || fields.insert(store, names(&mut d, false)?).is_some()
@@ -73,7 +74,7 @@ impl Registry {
         }
         let ops = names(&mut d, false)?;
         let tags = names(&mut d, true)?;
-        let mut queries = BTreeMap::new();
+        let mut queries = Table::new();
         for (op, id) in names(&mut d, false)? {
             if queries.insert(id, op).is_some() {
                 return Err(ERR_PROTOCOL);
@@ -143,6 +144,9 @@ pub(crate) enum Delivery {
 #[derive(Default)]
 pub(crate) struct Drain {
     registry: Registry,
+    snapshots: Table<String, Snapshot>,
+    snapshot_bytes: usize,
+    offsets: BTreeMap<usize, u32>,
     groups: VecDeque<(Binding, Group)>,
     ready: VecDeque<Delivery>,
     deferred: VecDeque<(Binding, u64, Vec<Command>)>,
@@ -161,7 +165,107 @@ fn string(out: &mut Vec<u8>, s: &str) {
     out.extend(s.as_bytes());
 }
 
+struct Snapshot {
+    store: String,
+    field: String,
+    value: String,
+    seq: u32,
+    order: usize,
+}
+
 impl Drain {
+    fn readable(&self, router: &RelaySession, actor: usize, store: &str) -> bool {
+        self.registry.stores.get(store).is_some_and(|&id| {
+            router
+                .approved_reads
+                .iter()
+                .any(|g| g.reader_actor == actor && g.store_id == id)
+        })
+    }
+    pub fn forget_snapshots(&mut self) {
+        self.snapshots.clear();
+        self.snapshot_bytes = 0;
+    }
+    pub fn seed(&mut self, router: &RelaySession, actor: usize, bytes: &[u8]) -> Result<(), i32> {
+        let mut r = RawDecoder::new(bytes);
+        let store = r.read_str(4096)?;
+        let field = r.read_str(4096)?;
+        let seq = r.read_u32()?;
+        let value = r.read_str(MAX_WFRM_STR_BYTES)?;
+        r.finish()?;
+        if store.is_empty() {
+            if self
+                .snapshots
+                .get(field)
+                .is_some_and(|s| self.readable(router, actor, &s.store))
+                && let Some(s) = self.snapshots.get_mut(field)
+            {
+                s.seq = s.seq.max(seq);
+            }
+            return Ok(());
+        }
+        if !self.readable(router, actor, store) {
+            return Ok(());
+        }
+        crate::hydration::parse_and_check_json_atoms(value)?;
+        let key = format!("{store}.{field}");
+        let old = self.snapshots.get(&key);
+        if old.is_some_and(|s| s.seq > seq) {
+            return Ok(());
+        }
+        let order = old.map_or(self.snapshots.len(), |s| s.order);
+        if order >= MAX_DRAIN_ITEMS || bytes.len() > MAX_DRAIN_BYTES - self.snapshot_bytes {
+            return Err(ERR_LIMIT_EXCEEDED);
+        }
+        self.snapshot_bytes += bytes.len();
+        self.snapshots.insert(
+            key,
+            Snapshot {
+                store: store.into(),
+                field: field.into(),
+                value: value.into(),
+                seq,
+                order,
+            },
+        );
+        Ok(())
+    }
+    pub fn restore(
+        &mut self,
+        router: &RelaySession,
+        actor: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<(), i32> {
+        if self.offsets.contains_key(&actor) {
+            return Err(ERR_PROTOCOL);
+        }
+        let mut approved: Vec<_> = self
+            .snapshots
+            .values()
+            .filter(|s| self.readable(router, actor, &s.store))
+            .collect();
+        approved.sort_by_key(|s| (s.seq, s.order));
+        let count = approved.len() as u32;
+        let start = out.len();
+        out.extend([0; 4]);
+        if count != 0 {
+            out.extend(count.to_le_bytes());
+            for (i, row) in approved.iter().enumerate() {
+                string(out, &row.store);
+                string(out, &row.field);
+                out.extend((i as u32 + 1).to_le_bytes());
+                string(out, &row.value);
+            }
+            let n = out.len() - start - 4;
+            if n > crate::dom_broker::MAX_WFRM_BYTES {
+                return Err(ERR_LIMIT_EXCEEDED);
+            }
+            out[start..start + 4].copy_from_slice(&(n as u32).to_le_bytes());
+        }
+        self.offsets.insert(actor, count);
+        Ok(())
+    }
+
     pub fn new(bytes: &[u8]) -> Result<Self, i32> {
         Ok(Self {
             registry: Registry::read(bytes)?,
@@ -322,7 +426,13 @@ impl Drain {
                 *count += 1;
                 string(buf, &w.store);
                 string(buf, &w.field);
-                buf.extend(seq.to_le_bytes());
+                let effective = if seq == 0 {
+                    0
+                } else {
+                    seq.checked_add(*self.offsets.get(&reader).unwrap_or(&0))
+                        .ok_or(ERR_LIMIT_EXCEEDED)?
+                };
+                buf.extend(effective.to_le_bytes());
                 string(buf, &w.value);
             }
         }
@@ -367,7 +477,10 @@ impl Drain {
             let n = self.registry.queries.get(&query).ok_or(ERR_PROTOCOL)?.len();
             self.charge(1, n + 9)?;
             let mut buf = Vec::with_capacity(n + 9);
-            string(&mut buf, &self.registry.queries[&query]);
+            string(
+                &mut buf,
+                self.registry.queries.get(&query).ok_or(ERR_PROTOCOL)?,
+            );
             buf.extend(seq.to_le_bytes());
             buf.push(0);
             self.ready

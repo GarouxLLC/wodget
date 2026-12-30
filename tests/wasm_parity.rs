@@ -1518,9 +1518,11 @@ fn chromium_uix_presentation_bundled_assets_wasm_parity() {
     ))
     .unwrap();
 
+    let rt_dir = stage_runtime_dir("cdp-presentation-rt", &actor_wasm, &broker_wasm);
     let out_dir = unique_temp_dir("cdp-presentation-bundle");
     let output = ProcessCommand::new(&wodget_bin)
         .current_dir(&repo_root)
+        .arg(format!("--runtime-dir={}", rt_dir.display()))
         .arg("--profile=web-uix-1")
         .arg("--root")
         .arg(&repo_root)
@@ -2004,7 +2006,14 @@ fn chromium_services_controls_and_ndjson_stream_wasm_parity() {
         SERVICES_CONTROLS_STREAM_SOURCE,
         &policy,
         Profile::Uix1,
-        &WasmEmitOptions::default(),
+        &WasmEmitOptions {
+            runtime_dir: Some(stage_runtime_dir(
+                "cdp-services-rt",
+                &actor_wasm,
+                &broker_wasm,
+            )),
+            ..Default::default()
+        },
     )
     .expect("compile services/controls/stream bundle");
 

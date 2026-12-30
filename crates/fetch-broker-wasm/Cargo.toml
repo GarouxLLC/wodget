@@ -11,7 +11,7 @@ description = "Zero-dependency WebAssembly C-ABI unified broker wrapping fetch-b
 crate-type = ["cdylib", "rlib"]
 
 [features]
-# 6C.2 fixture builds only. Production shells continue using the 6B exports.
+# Opt-in WHST experiments. Default bundles still use the immediate exports.
 candidate-host = []
 
 [dependencies]

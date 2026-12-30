@@ -1,6 +1,8 @@
 //! Timers, clock, keyboard shortcut, and visibility host-view adapters (`has_timers_shortcuts`).
 
 pub(super) const HOST_VIEW_TIMERS_SHORTCUTS: &str = r#"
+  viewFactories.push(mountTimedView);
+  function mountTimedView(el,adapter,cfg,getLid,dispatchJsonEvent) {
     if (adapter === 'timer_countdown') {
       let handle = null, state = null, live = true;
       const clear = () => { if (handle !== null) { clearTimeout(handle); handle = null; } };
@@ -92,4 +94,5 @@ pub(super) const HOST_VIEW_TIMERS_SHORTCUTS: &str = r#"
         dispose() { live = false; if (observer) { observer.disconnect(); observer = null; } },
       };
     }
+  }
 "#;

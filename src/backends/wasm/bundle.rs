@@ -3851,6 +3851,31 @@ impl WasmBundle {
         self.attach_local_runtime(runtime_dir, Some(shell))
     }
 
+    /// Attach a complete staged isolated SSR pair to a development bundle.
+    #[cfg(feature = "wasm-validate")]
+    #[doc(hidden)]
+    pub fn attach_staged_ssr(&mut self, runtime_dir: &Path, minify: bool) -> io::Result<()> {
+        let shell = dom_shell::emit_staged_ssr(self.manifest.dom_shell_features)
+            .filter(|_| {
+                self.manifest.actor_isolation == Some(ActorIsolationMode::PerActor)
+                    && self.manifest.relays.is_some()
+            })
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "staged SSR requires isolated actors and a relay table",
+                )
+            })?;
+        self.attach_local_runtime(
+            runtime_dir,
+            Some(if minify {
+                dom_shell::minify_js(&shell, true)
+            } else {
+                shell
+            }),
+        )
+    }
+
     #[cfg(feature = "wasm-validate")]
     fn attach_local_runtime(
         &mut self,

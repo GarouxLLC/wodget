@@ -19,6 +19,8 @@ mod host_relay;
 #[forbid(unsafe_code)]
 pub mod host_session;
 #[forbid(unsafe_code)]
+mod host_table;
+#[forbid(unsafe_code)]
 mod host_transport;
 #[forbid(unsafe_code)]
 pub mod host_wire;

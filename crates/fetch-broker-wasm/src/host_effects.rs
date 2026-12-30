@@ -25,6 +25,7 @@ pub(crate) enum Kind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Intent {
     Host {
+        resume: bool,
         local: u32,
         op_kind: u8,
         op: String,
@@ -40,6 +41,7 @@ pub(crate) enum Intent {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Command {
     Host {
+        resume: bool,
         route: Option<Route>,
         handle: u32,
         op: String,
@@ -54,7 +56,7 @@ pub(crate) enum Command {
 
 #[derive(Default)]
 pub(crate) struct Effects {
-    operations: BTreeMap<String, Kind>,
+    operations: crate::host_table::Table<String, Kind>,
     attempts: crate::host_transport::Attempts,
     issued: u32,
     live: BTreeMap<u32, Target>,
@@ -65,7 +67,7 @@ pub(crate) struct Effects {
 #[derive(Default)]
 pub(crate) struct Delta {
     issued: u32,
-    commands: Vec<Command>,
+    pub(crate) commands: Vec<Command>,
     removed: Vec<u32>,
     added: BTreeMap<u32, Target>,
 }
@@ -133,15 +135,23 @@ impl Effects {
                 *active = Some(handle);
                 let (kind, cmd) = match intent {
                     Intent::Host {
-                        op, body, op_kind, ..
+                        op,
+                        body,
+                        op_kind,
+                        resume,
+                        ..
                     } => {
                         let kind = *self
                             .operations
                             .get(op)
                             .ok_or((crate::dom_broker::ERR_DOM_UNSUPPORTED_OP, index as u32))?;
+                        if *resume && kind != Kind::Watch {
+                            return Err((crate::host_wire::ERR_PROTOCOL, index as u32));
+                        }
                         (
                             kind,
                             Command::Host {
+                                resume: *resume,
                                 route: match kind {
                                     Kind::Network(net) if net.route.kind != *op_kind => {
                                         return Err((crate::host_wire::ERR_PROTOCOL, index as u32));
@@ -326,6 +336,7 @@ mod tests {
         use wodget_dom_vocab::host::{HOST_FAILURE, HOST_VALUE, OBSERVE_TIMER};
         let mut book = Effects::default();
         let watch = Intent::Host {
+            resume: false,
             op_kind: 2,
             local: 1,
             op: "watch".into(),
@@ -343,6 +354,25 @@ mod tests {
         }
         assert_eq!(book.observe(1, HOST_FAILURE, 0).unwrap().local, 1);
         assert!(book.observe(1, HOST_VALUE, 0).is_none());
+        assert_eq!(book.len(), 0);
+        let resumed = Intent::Host {
+            resume: true,
+            op_kind: 2,
+            local: 1,
+            op: "watch".into(),
+            body: String::new(),
+        };
+        let commands = book.commit(book.prepare(A, std::slice::from_ref(&resumed)).unwrap());
+        assert!(matches!(
+            commands.as_slice(),
+            [Command::Host {
+                resume: true,
+                handle: 2,
+                ..
+            }]
+        ));
+        assert_eq!(book.observe(2, HOST_VALUE, 0).unwrap().local, 1);
+        book.commit(book.prepare(A, &[resumed, Intent::Cancel(1)]).unwrap());
         assert_eq!(book.len(), 0);
     }
 

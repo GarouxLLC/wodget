@@ -210,6 +210,8 @@ pub(super) const ALLOW_NAV_STUB: &str = r#"
 "#;
 
 pub(super) const HOST_VIEW_NAVIGATION_GUARD: &str = r#"
+  viewFactories.push(mountNavigationGuard);
+  function mountNavigationGuard(el,adapter,cfg,getLid,dispatchJsonEvent) {
     if (adapter === 'navigation_guard') {
       let cur = { dirty: false, answer: 0, allow: false }, pending = null;
       const g = {
@@ -230,17 +232,20 @@ pub(super) const HOST_VIEW_NAVIGATION_GUARD: &str = r#"
         dispose() { navGuards.delete(g); if (pending) { const p = pending; pending = null; p.resolve(false); } },
       };
     }
+  }
 "#;
 
 pub(super) const HOST_OP_HISTORY: &str = r#"
-    if (adapter === 'history_watch') {
+  serviceHandlers.push(tryHistory);
+  function tryHistory(ef,adapter,cfg,arg,triggerEvent) {
+    if (adapter === 'history_watch') return (async () => {
       historyWatchers.set(ef.id, { op: ef.op, cfg });
       markShellEffectPersistent(ef.id);
       const loc = historyApi.location();
       deliverJson(ef.id, parseRouteUrl(cfg, loc.pathname, loc.search));
       return;
-    }
-    if (adapter === 'history_push' || adapter === 'history_replace') {
+    })();
+    if (adapter === 'history_push' || adapter === 'history_replace') return (async () => {
       if (!(await allowNavigation())) { deliverError(ef.id, 'cancelled', 'navigation blocked'); return; }
       if (typeof hostTarget === 'function' && !hostTarget(ef.id,HOST_LIVE)) return;
       const url = formatRouteUrl(cfg, arg);
@@ -251,5 +256,6 @@ pub(super) const HOST_OP_HISTORY: &str = r#"
       notifyHistoryWatchers();
       deliverJson(ef.id, next);
       return;
-    }
+    })();
+  }
 "#;
