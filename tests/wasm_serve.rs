@@ -252,6 +252,10 @@ fn synthetic_actor_runtime_wasm(tag: &[u8]) -> Vec<u8> {
 }
 
 fn synthetic_broker_runtime_wasm(tag: &[u8]) -> Vec<u8> {
+    synthetic_broker_for_protocol(tag, false)
+}
+
+fn synthetic_broker_for_protocol(tag: &[u8], host: bool) -> Vec<u8> {
     const P0: &[u8] = &[];
     const P1: &[u8] = &[0x7F];
     const P2: &[u8] = &[0x7F, 0x7F];
@@ -309,7 +313,15 @@ fn synthetic_broker_runtime_wasm(tag: &[u8]) -> Vec<u8> {
         ("broker_route_store_write_batch", P1, R1, 0),
         ("broker_route_invalidation", P1, R1, 0),
     ];
-    build_synthetic_runtime_wasm(exports, tag)
+    let mut entries = exports.to_vec();
+    if host {
+        entries.extend([
+            ("broker_host_abi_version", P0, R1, 1),
+            ("broker_host_input_ptr", P1, R1, 1024),
+            ("broker_host_step", P1, R1, 1),
+        ]);
+    }
+    build_synthetic_runtime_wasm(&entries, tag)
 }
 
 fn send_raw_http(port: u16, raw: &[u8]) -> (String, Vec<u8>) {
@@ -334,6 +346,95 @@ fn send_raw_http(port: u16, raw: &[u8]) -> (String, Vec<u8>) {
 fn http_request(port: u16, method: &str, path: &str) -> (String, Vec<u8>) {
     let raw = format!("{method} {path} HTTP/1.1\r\nHost: localhost:{port}\r\n\r\n");
     send_raw_http(port, raw.as_bytes())
+}
+
+#[test]
+fn isolated_host_rollback_serves_each_pinned_navigation_as_one_protocol() {
+    // Synthetic images check the static loader contract. The CDP suite
+    // separately exercises these exports with the real broker.
+    let runtime_dir = unique_temp_dir("protocol-runtimes");
+    let output = unique_temp_dir("protocol-rollback");
+    fs::write(
+        runtime_dir.join("actor_wasm_runtime.wasm"),
+        synthetic_actor_runtime_wasm(b"actor"),
+    )
+    .unwrap();
+    let policy=Policy::from_json(r#"{"schema_version":3,"data":{},"capabilities":{},"providers":{},"actors":{"counter":{"reads":[],"uses":[]}}}"#).unwrap();
+    let build = |staged: bool| {
+        let mut bundle = compile_wasm(
+            r#"app "Protocol" { layout shell; actor counter { view { <p>ready</p> } } }"#,
+            &policy,
+            Profile::Legacy,
+            &WasmEmitOptions {
+                per_actor_isolation: true,
+                enable_ssr: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        fs::write(
+            runtime_dir.join("fetch_broker_wasm.wasm"),
+            synthetic_broker_for_protocol(b"broker", staged),
+        )
+        .unwrap();
+        if staged {
+            bundle.attach_staged_csr(&runtime_dir, true).unwrap();
+        } else {
+            bundle.attach_runtime_dir(&runtime_dir).unwrap();
+        }
+        assert_eq!(bundle.manifest.host_abi_version, staged.then_some(1));
+        bundle
+    };
+    let immediate = build(false);
+    let staged = build(true);
+    assert_ne!(
+        immediate.generation_id().unwrap(),
+        staged.generation_id().unwrap()
+    );
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let served = output.clone();
+    let mut pinned = BTreeMap::new();
+    let mut listener = Some(listener);
+    for current in [&immediate, &staged, &immediate] {
+        let generation = current
+            .write_to_with_outcome(&output)
+            .unwrap()
+            .generation_id;
+        if let Some(listener) = listener.take() {
+            let dir = served.clone();
+            thread::spawn(move || server::serve_listener(dir, listener).unwrap());
+        }
+        let (headers, html) = http_request(port, "GET", "/");
+        assert!(headers.starts_with("HTTP/1.1 200 OK"));
+        assert!(String::from_utf8_lossy(&html).contains(&format!("/_wodget_gen/{generation}/")));
+        pinned.insert(generation, current);
+        for (id, bundle) in &pinned {
+            let get = |name: &str| {
+                let (headers, bytes) =
+                    http_request(port, "GET", &format!("/_wodget_gen/{id}/{name}"));
+                assert!(
+                    headers.starts_with("HTTP/1.1 200 OK"),
+                    "{id} {name} {headers}"
+                );
+                bytes
+            };
+            assert_eq!(get("manifest.json"), bundle.manifest_json.as_bytes());
+            for name in [
+                "dom-shell.mjs",
+                "fetch_broker_wasm.wasm",
+                "actor_wasm_runtime.wasm",
+                "actor-0.wir",
+            ] {
+                let bytes = get(name);
+                let pin = &bundle.manifest.artifacts[name];
+                assert_eq!(bytes.len(), pin.bytes);
+                assert_eq!(sha256_hex(&bytes), pin.sha256);
+            }
+        }
+    }
+    let _ = fs::remove_dir_all(&runtime_dir);
+    let _ = fs::remove_dir_all(&output);
 }
 
 #[test]

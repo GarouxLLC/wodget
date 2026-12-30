@@ -1,6 +1,6 @@
 # Pre-Stage 6C implementation evidence
 
-This C1 record tracks the [implementation specification](pre-stage-6c-dom-shell-spec.md). See the [current measurements](#large-operands-and-repeatable-gates) and [promotion ledger](#promotion-ledger) for the release decision. A native state transition, a compiled artifact and an observation in Chromium provide distinct evidence.
+This C1 record tracks the [implementation specification](pre-stage-6c-dom-shell-spec.md). See the [current measurements](#startup-reply-buffers-and-fault-scope) and [promotion ledger](#promotion-ledger) for the release decision. A native state transition, a compiled artifact and an observation in Chromium provide distinct evidence.
 
 ## 6C.0 baseline
 
@@ -851,6 +851,140 @@ presentation and staged hydration required retries after Windows
 socket timeouts. The instrumented presentation failure was in
 `Page.navigate` before the behavior assertions. A fresh session
 passed. These are separate observations from a clean single suite run.
+
+## Startup, reply buffers and fault scope
+
+The follow-up to `6f45591` requires the explicit `per_actor` declaration
+for WHST. A missing or null declaration cannot opt into the old aggregate
+WIR behavior. The ordinary and shared loaders keep their existing inputs.
+The browser retains one exact-size reply reader per request tag for
+responses up to 1,024 bytes. It checks memory identity and output position
+before reusing a view and always copies the new reply. Stats observations
+use a different tag from pending writes. A mount-local channel owns the
+views and outgoing ordinals. Its named methods share one prototype.
+
+### Review decisions
+
+- Keep an actor-only failure local when a required DOM setter throws
+  on an owned node and its binding can be retired. A successful sibling
+  can continue. An invalidated ticket, an unknown finish result or
+  displaced live ownership stops the session. Never replay a failed
+  write. Cleanup must leave mixed subtrees alone.
+- The admitted synchronous flags apply inside the listener. Queue only
+  noncancelable focus observations and check the original listener
+  again before dispatch. A synthetic cancelable event inside a required
+  write can require an actor decision that cannot be replayed. The
+  current interruption behavior remains a compatibility constraint.
+- Accept the staged strict order for further comparison. Capture the
+  receipt while held, require synchronous confirmation, preload, rescan
+  edits, confirm the broker and then release. Reserve held resources
+  before exposing listeners, host views, image notifications and DOM
+  activations. Start the reserved work and replay pending events last.
+  Structural mismatch in non-strict mode can replace one generation.
+  A failed strict confirmation cannot take this path.
+- Keep capability-specific input and result formatting in the capability
+  driver. Delivery requires an admitted attempt and, for neutral routes,
+  a matching registered evaluation. An actor error or trap consumes
+  its delivery and retires the recipient. A missing actor result cannot
+  authorize another send or turn an uncertain mutation into a retry.
+
+### Timing methodology
+
+The first enforced matrix used the staged 97,083-byte CSR closure
+before converting the channel to methods and adding the containment
+check. Of 30 cases, 22 passed, six encountered Windows 10060 on
+`Page.navigate` and two failed thresholds. The affected navigations
+were staged listener controls, application startup, large updates,
+actor scaling, transport and the site. Retain these gaps separately
+from any later targeted runs.
+
+| Metric | Immediate | Staged | Result |
+|---|---:|---:|---|
+| CSR cold / repeat gzip bytes | 390,739 / 352,185 | 408,120 / 376,021 | Cold +4.45% |
+| Strict SSR cold / repeat gzip bytes | 426,698 / 355,616 | 442,858 / 379,456 | Cold +3.79% |
+| CSR mount p95 ms | 32.0 | 31.8 | Pass |
+| Strict SSR mount p95 ms | 36.2 | 35.9 | Pass |
+| CSR compilation median / p95 µs | 14,513 / 22,663 | 14,434 / 21,361 | Pass |
+| Strict SSR compilation median / p95 µs | 19,219 / 24,966 | 18,930 / 24,600 | Pass |
+| First Paint end p95 / p99 µs | 501 / 725 | 522 / 768 | Pass |
+| Fresh click p95 / p99 µs | 95 / 140 | 100 / 165 | Miss both |
+| Sustained click p95 / p99 µs | 20 / 45 | 25 / 50 | Miss both |
+
+With `WODGET_PROFILE_CLICKS` set, `cdp_staged_sustained` also samples
+50,000 clicks per unminified profile after a separate 1,000-click
+warmup. The largest category on both sides was WASM. A prototype
+reused a synchronous pointer packet per mount. It passed the byte
+fixtures and nested conversion case. Fresh click p95 still grew
+17.65% and 15% in two runs. The prototype was removed.
+
+With `WODGET_CALIBRATE_6C` set, `cdp_staged_measure_mounted` runs
+100 additional pairs per profile. Each pair imports identical bytes
+under distinct module URLs and creates independent mounts. These
+controls report variation without changing the enforced comparison.
+The timing harness now opens its empty measurement pages directly.
+Navigation of the production-shaped site still uses CDP. Each runtime
+fixture owns its two temporary WASM copies and cleans up on drop.
+
+The channel implementation below measured mount p95 of 29.005 ms
+immediate and 29.765 ms staged in the calibration run. Across 100 fresh
+mounts per profile, click p95 / p99 went from 85 / 105 to 95 / 125 µs.
+Identical immediate controls tied at both percentiles. Identical staged
+controls varied by −5.26% and +8.70%. The separate 100,000-click series
+tied at 20 / 35 µs and 655,360 peak WASM bytes. The fresh miss remains.
+
+The six focused Chromium cases passed, including a failed text setter
+and a text node moved under a sibling in both readable and minified
+shells. The former retired one actor with the sibling still usable.
+The latter stopped both without clearing the mixed subtree. All twelve
+`wasm_serve` tests passed, including the fresh navigation rollback case.
+It compares manifest, shell and runtime bytes for pinned generations
+across a profile change. This is HTTP serving evidence.
+
+### Source audit of the channel and containment change
+
+The ignored `export_shell_audit` parses each staged source with OXC
+and reports every function and arrow over 150 lines, including closures
+inside other functions. Shared references count only their event writers
+as generated glue. Staged variants also include the command schema.
+
+| Profile | Min / gzip bytes | Handwritten lines | Raw generated bytes |
+|---|---:|---:|---:|
+| Shared 0000 | 101,414 / 32,029 | 4,613 | 1,286 |
+| Shared 0800 | 147,288 / 43,315 | 6,599 | 1,286 |
+| Immediate 1000 | 126,440 / 38,875 | 5,832 | 1,286 |
+| Staged 1000 | 98,073 / 32,547 | 4,349 | 3,035 |
+| Immediate 1800 | 183,394 / 52,982 | 8,381 | 1,286 |
+| Staged 1800 | 144,756 / 45,517 | 6,582 | 3,035 |
+| Immediate 17e0 | 213,019 / 61,209 | 10,366 | 1,286 |
+| Staged 17e0 | 180,467 / 54,621 | 8,613 | 3,035 |
+| Immediate 1fe0 | 269,824 / 75,732 | 12,916 | 1,286 |
+| Staged 1fe0 | 227,058 / 67,899 | 10,846 | 3,035 |
+
+The minimal staged union is 6,585 lines including three CSR-only
+lines. Of 98,073 minified CSR bytes, runtime helpers account for
+24,910, the loader 14,786, browser DOM 13,367, the DOM executor
+7,557, lifecycle and shared state 9,550, the bridge 6,449, event
+handling and writers 7,444, grants 5,016, relay 2,443, effects
+2,410, session 1,923, adapters 1,662 and wire/probes 556. Runtime
+helpers and loading alone consume 39,696 bytes. No size target
+has been revised.
+
+The only flagged function among 379 in CSR is the 3,327-line mount.
+It encloses the per-mount functions and storage. SSR adds the shared
+420-line prehydration journal and 163-line replay collection. In the
+rich masks also review credential injection (234 lines), direct fetch
+(400), WASM capability invocation (944), JS capability invocation
+(514) and its nested fetch callback (255). These are inclusive source
+spans. Do not add the nested spans to the size totals.
+
+The staged minified digests for the four rows are as follows.
+
+| Mask | SHA-256 |
+|---|---|
+| 1000 | `c676cbec26d3b5ac2fe11386d62ac83780315b660b02d40bfbc8123392a852db` |
+| 1800 | `5eb124887d5dca794aca1623bc76e694d4adcc46aa1d73d96b6c4c121643b17d` |
+| 17e0 | `3d11cc1f4969a253531e7f6a3dcf8f5b027643f90e429a63d8ce3952770aabd7` |
+| 1fe0 | `12c836980f401eb032fc47823d179081a0d26324560ae4f613c790b540dcf5a0` |
 
 ## Promotion ledger
 

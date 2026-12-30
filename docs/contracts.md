@@ -349,6 +349,9 @@ admission, including denying `print_page`):
   CSR profile (2–4). The development API `WasmBundle::attach_staged_csr`
   checks local broker signatures and the static ABI version,
   then publishes `host_abi_version`, the shell and artifact digests together.
+  A WHST manifest must also declare `actor_isolation: "per_actor"`.
+  Missing, null, shared and no-actor modes fail before runtime loads.
+  Only the immediate loader accepts older implicit isolation declarations.
   Staged minified sources and their digests share a cache entry keyed by
   normalized isolated features. All six lazy adapter flags share one
   loader shape. A separate staged shell without the loader rejects
@@ -361,7 +364,11 @@ admission, including denying `print_page`):
   actor decoder preserves the existing tag, length and little-endian
   field conventions. A frame can hold up to 256 nested noncancelable
   focus observations, including observations added while draining.
-  Drain rechecks generation and listener identity. A nested click during
+  Drain rechecks generation and listener identity. Actor-only cleanup
+  requires active roots, no foreign descendants and containment of
+  connected handles. A displaced handle or uncertain cleanup stops the
+  entire session. Cleanup leaves a mixed or inactive subtree in place.
+  A nested click during
   a required write interrupts publication. Static synchronous listener
   flags apply at capture. The host cannot reconstruct user activation.
   A custom runtime catalog may explicitly request WHST v1 on the broker

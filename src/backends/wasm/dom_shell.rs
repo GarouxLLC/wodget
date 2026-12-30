@@ -721,6 +721,11 @@ fn emit_isolated_variant(features: DomShellFeatures, staged: bool) -> String {
     if !lazy {
         setup.push_str(core::NO_LAZY_CONFIG);
     }
+    setup.push_str(if staged {
+        loader::STAGED_ISOLATION
+    } else {
+        loader::IMMEDIATE_ISOLATION
+    });
     setup.push_str(loader::ISOLATED);
     setup.push_str(core::MOUNT_OPEN_STATS_PER_ACTOR_FIELDS);
     setup.push_str(core::MOUNT_OPEN_STATS_SUFFIX);
@@ -1008,6 +1013,9 @@ mod tests {
                 assert!(!min.is_empty() && min.len() < raw.len());
                 let name = format!("{label}-{mask:04x}");
                 let (lines, generated) = audit::count(&raw);
+                if staged {
+                    audit::review_functions(mask, &raw);
+                }
                 if mask == 0x1000 && staged {
                     audit::attribution(&raw, &min);
                 }
@@ -1049,6 +1057,8 @@ mod tests {
             caps::TOP_LEVEL_SHA256,
             caps::TOP_LEVEL_WASM_CAPS,
             caps::TOP_LEVEL_JS_CAPS,
+            loader::STAGED_ISOLATION,
+            loader::IMMEDIATE_ISOLATION,
             loader::ISOLATED,
             core::MOUNT_OPEN_STATS_PER_ACTOR_FIELDS,
             core::MOUNT_OPEN_STATS_SUFFIX,

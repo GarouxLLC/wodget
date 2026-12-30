@@ -1,8 +1,16 @@
 //! Isolated module resolution and startup. Validation finishes before IO.
 //! Slot installation is scoped to the current mount.
-pub(super) const ISOLATED: &str = r#"
+// Only the pre-WHST loader accepts a manifest predating actor_isolation.
+pub(super) const IMMEDIATE_ISOLATION: &str = r#"
   const declaredIsolation = config.actor_isolation;
-  const explicitPerActor = declaredIsolation === 'per_actor';
+  const explicitPerActor = declaredIsolation === 'per_actor';"#;
+
+pub(super) const STAGED_ISOLATION: &str = r#"
+  const declaredIsolation = 'per_actor';
+  if (config.actor_isolation !== declaredIsolation) rejectIsolation('WHST requires per_actor isolation');
+  const explicitPerActor = true;"#;
+
+pub(super) const ISOLATED: &str = r#"
   function validateIsolation() {
     if (
       declaredIsolation !== undefined

@@ -19,7 +19,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command as ProcessCommand, Stdio},
     sync::{
-        Arc, OnceLock,
+        Arc,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -52,7 +52,7 @@ fn unique_temp_dir(label: &str) -> PathBuf {
         "wodget-p6-cdp-{label}-{}-{nanos}",
         std::process::id()
     ));
-    fs::create_dir_all(&dir).unwrap();
+    fs::create_dir(&dir).unwrap();
     dir
 }
 
@@ -67,26 +67,39 @@ fn read_prebuilt_wasm(crate_rel: &str, target: &str, name: &str) -> Vec<u8> {
         .unwrap_or_else(|e| panic!("expected prebuilt release wasm at {}: {e}", p.display()))
 }
 
-fn stage_runtime_dir() -> PathBuf {
-    static STAGED: OnceLock<PathBuf> = OnceLock::new();
-    STAGED
-        .get_or_init(|| {
-            let dir = unique_temp_dir("rt");
-            let actor = read_prebuilt_wasm(
-                "crates/actor-wasm-runtime",
-                "wasm32-wasip1",
-                "actor_wasm_runtime.wasm",
-            );
-            let broker = read_prebuilt_wasm(
-                "crates/fetch-broker-wasm",
-                "wasm32-wasip1",
-                "fetch_broker_wasm.wasm",
-            );
-            fs::write(dir.join("actor_wasm_runtime.wasm"), &actor).unwrap();
-            fs::write(dir.join("fetch_broker_wasm.wasm"), &broker).unwrap();
-            dir
-        })
-        .clone()
+struct RuntimeFixture(PathBuf);
+
+impl std::ops::Deref for RuntimeFixture {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for RuntimeFixture {
+    fn drop(&mut self) {
+        for name in ["actor_wasm_runtime.wasm", "fetch_broker_wasm.wasm"] {
+            let _ = fs::remove_file(self.join(name));
+        }
+        let _ = fs::remove_dir(&self.0);
+    }
+}
+
+fn runtime_fixture(broker: &Path) -> RuntimeFixture {
+    let dir = RuntimeFixture(unique_temp_dir("rt"));
+    let actor = repo_root().join("crates/actor-wasm-runtime/target/wasm32-wasip1/release");
+    for (src, name) in [
+        (actor.as_path(), "actor_wasm_runtime.wasm"),
+        (broker, "fetch_broker_wasm.wasm"),
+    ] {
+        fs::copy(src.join(name), dir.join(name))
+            .unwrap_or_else(|err| panic!("stage {name} from {}: {err}", src.display()));
+    }
+    dir
+}
+
+fn stage_runtime_dir() -> RuntimeFixture {
+    runtime_fixture(&repo_root().join("crates/fetch-broker-wasm/target/wasm32-wasip1/release"))
 }
 
 fn find_browser() -> PathBuf {
@@ -306,11 +319,36 @@ struct BrowserSession {
 
 impl BrowserSession {
     fn launch() -> Self {
+        Self::launch_at("about:blank")
+    }
+
+    // The measurement wrappers contain no startup application code.
+    // Open them directly so the renderer enters the measured origin
+    // before the driver attaches. Tests of navigation still use CDP.
+    #[cfg(feature = "candidate-host")]
+    fn measurement_page(server: &StaticServer, page: &str) -> Self {
+        let url = format!("{}/{page}", server.base_url);
+        let mut browser = Self::launch_at(&url);
+        for _ in 0..200 {
+            if let Ok(loaded) = browser.cdp.eval_promise(
+                "Promise.resolve(document.readyState === 'complete' && document.querySelector('main') && location.href)"
+            ) && loaded == url {
+                return browser;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        panic!("measurement wrapper failed to load {url}");
+    }
+
+    fn launch_at(url: &str) -> Self {
         let browser = find_browser();
         let user_data_dir = unique_temp_dir("chrome-profile");
         let child = ProcessCommand::new(&browser)
             .args([
                 "--headless=new",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--disable-component-update",
                 "--no-sandbox",
                 "--disable-gpu",
                 "--disable-extensions",
@@ -319,7 +357,7 @@ impl BrowserSession {
                 "--remote-debugging-address=127.0.0.1",
             ])
             .arg(format!("--user-data-dir={}", user_data_dir.display()))
-            .arg("about:blank")
+            .arg(url)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -4537,7 +4575,7 @@ app "P6bLazyAdapter" {
         &tile_checked,
         Some(&tile_policy),
         &wodget::wasm::WasmEmitOptions {
-            runtime_dir: Some(runtime_dir.clone()),
+            runtime_dir: Some(runtime_dir.to_path_buf()),
             ..wodget::wasm::WasmEmitOptions::default()
         },
     )
@@ -4980,7 +5018,7 @@ app "P6bSriRetry" {{
             &checked,
             Some(&pol),
             &wodget::wasm::WasmEmitOptions {
-                runtime_dir: Some(runtime_dir.clone()),
+                runtime_dir: Some(runtime_dir.to_path_buf()),
                 ..wodget::wasm::WasmEmitOptions::default()
             },
         )

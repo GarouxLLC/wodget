@@ -53,7 +53,7 @@ pub(super) const SESSION: &str = r#"
 
   function registerFrameSlots(bytes){
     if(config.host_abi_version!==ABI || hostStep)throw Error('HOST_ABI_MISMATCH');
-    const step=channel(brokerEx,hostMetrics);
+    const step=new HostChannel(brokerEx,hostMetrics);
     guard(!relayEnabled || relaySessionReady);
     const flags=confirmReplay?STRICT:0;
     const [tag,r]=networkEnabled?step.bind(bytes,flags|4,relayNames(),routeTable()):
@@ -84,24 +84,46 @@ pub(super) const SESSION: &str = r#"
     if(step)step.dispose();
   }
 
-  function hostFrameFault(slot,err){
-    // A failed acknowledgement leaves coordination state uncertain. Stop
-    // publishing work for every actor before detaching resources.
-    if(!slot){
-      const step=hostStep;
-      hostStep=null;
-      try{if(step)step.dispose();}catch{}
-      for(const other of actorSlots)hostFrameFault(other,err);
-      return;
+  function ownsFaultRoots(slot){
+    // Only walk the live handles on a fault. A moved node may no longer
+    // be under any of the original roots, so checking roots alone misses it.
+    for(const root of actorRoots.get(slot.idx)||[]){
+      if(!isActiveActorRoot(root) || subtreeHasForeignActor(root,slot.idx))return false;
     }
+    for(const node of slot.nodes.values()){
+      if((node.isConnected || rootEl.contains(node)) && !canMutateActorNode(node,slot.idx))return false;
+    }
+    return true;
+  }
+
+  function quarantineActor(slot,err){
     isolateActorFault(slot.idx,'frame',String(err.message||err));
-    for(const el of actorRoots.get(slot.idx)||[]){
-      if(!isActiveActorRoot(el) || subtreeHasForeignActor(el,slot.idx))continue;
-      if(el._slotId)el.replaceChildren();
-      else el.remove();
+    try{
+      for(const el of actorRoots.get(slot.idx)||[]){
+        if(!isActiveActorRoot(el) || subtreeHasForeignActor(el,slot.idx))continue;
+        if(el._slotId)el.replaceChildren();
+        else el.remove();
+      }
+    }finally{
+      actorRoots.delete(slot.idx);
+      slot.nodes.clear();
     }
-    actorRoots.delete(slot.idx);
-    slot.nodes.clear();
+  }
+
+  function hostFrameFault(slot,err){
+    if(slot && hostStep){
+      try{
+        if(ownsFaultRoots(slot))return quarantineActor(slot,err);
+      }catch(failure){err=failure;}
+    }
+    // A lost acknowledgement or ambiguous live ownership fences the
+    // entire session before any disposal callback can reenter it.
+    const step=hostStep;
+    hostStep=null;
+    try{if(step)step.dispose();}catch{}
+    for(const other of actorSlots){
+      try{quarantineActor(other,err);}catch(failure){recordError('quarantine',String(failure));}
+    }
   }
 "#;
 
@@ -488,8 +510,11 @@ pub(super) const RELAYS: &str = r#"
     return w.out();
   }
 
+  const emptyResources=Object.freeze([]);
   function readResources(work,limit){
-    const count=work.u(),effects=[];
+    const count=work.u();
+    if(!count)return emptyResources;
+    const effects=[];
     guard(count<=limit);
     for(let i=0;i<count;i++){
       const kind=work.short(),len=work.u(),end=work.pos+len;
@@ -881,8 +906,8 @@ pub(super) const APPLY: &str = r#"
     guard(tag===APPLY);
     const {ticket,ops}=decodeBatch(r,maxHostCommands,bytes);
     for(let i=0;i<20;i++)if(ticket[i]!==slot.binding[i])throw Error('binding');
-    guard(r.view.getBigUint64(ticket.byteOffset-r.bytes.byteOffset+20,true)===slot.turn);
-    const origin=relayEnabled?r.view.getBigUint64(ticket.byteOffset-r.bytes.byteOffset+28,true):0n;
+    guard(r.view.getBigUint64(ticket.byteOffset+20,true)===slot.turn);
+    const origin=relayEnabled?r.view.getBigUint64(ticket.byteOffset+28,true):0n;
     const previous=activePendingDomSync, sync=frameSync, activations=[];
     let applied=0,fault=null;
     activePendingDomSync=sync;

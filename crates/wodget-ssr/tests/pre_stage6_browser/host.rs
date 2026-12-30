@@ -20,27 +20,19 @@ pub(super) fn adapter_fixture(mut bundle: wodget::wasm::WasmBundle) -> wodget::w
     bundle
 }
 
-pub(super) fn candidate_runtime() -> PathBuf {
-    let dir = unique_temp_dir("staged-runtime");
+pub(super) fn candidate_runtime() -> RuntimeFixture {
     // Keep the actor fixed while comparing the two broker targets.
     let target = if env::var_os("WODGET_TEST_IMPORT_FREE_HOST").is_some() {
         "wasm32-unknown-unknown"
     } else {
         "wasm32-wasip1"
     };
-    for (src, name) in [
-        (stage_runtime_dir(), "actor_wasm_runtime.wasm"),
-        (
-            repo_root()
-                .join("crates/fetch-broker-wasm/target/candidate")
-                .join(target)
-                .join("release"),
-            "fetch_broker_wasm.wasm",
-        ),
-    ] {
-        fs::copy(src.join(name), dir.join(name)).unwrap();
-    }
-    dir
+    runtime_fixture(
+        &repo_root()
+            .join("crates/fetch-broker-wasm/target/candidate")
+            .join(target)
+            .join("release"),
+    )
 }
 
 fn assert_event_wire(browser: &mut BrowserSession) {
@@ -691,6 +683,10 @@ fn cdp_staged_reentrant_write() {
 }
 
 fn counter_bundle() -> wodget::wasm::WasmBundle {
+    counter_source(true)
+}
+
+fn counter_source(minify_js: bool) -> wodget::wasm::WasmBundle {
     let policy = WodgetPolicy::from_json(
         r#"{"schema_version":3,"data":{},"capabilities":{},"records":{},"providers":{},
             "actors":{"alpha":{"reads":[],"uses":[]},"beta":{"reads":[],"uses":[]}}}"#,
@@ -715,7 +711,7 @@ fn counter_bundle() -> wodget::wasm::WasmBundle {
         &WasmEmitOptions {
             enable_ssr: false,
             per_actor_isolation: true,
-            minify_js: true,
+            minify_js,
             ..Default::default()
         },
     )
@@ -958,7 +954,14 @@ const SCALE: &str = r#"async (k,dense)=>{
     retained:stats.activeEffectMappings+stats.terminalEffectMappings};
 }"#;
 
-fn paired_bundle(mut b: wodget::wasm::WasmBundle) -> (StaticServer, BrowserSession, [usize; 2]) {
+fn paired_bundle(b: wodget::wasm::WasmBundle) -> (StaticServer, BrowserSession, [usize; 2]) {
+    paired_shells(b, true)
+}
+
+fn paired_shells(
+    mut b: wodget::wasm::WasmBundle,
+    minify: bool,
+) -> (StaticServer, BrowserSession, [usize; 2]) {
     b.attach_runtime_dir(&stage_runtime_dir()).unwrap();
     let mut routes = BTreeMap::new();
     add_bundle_routes(&mut routes, &b);
@@ -977,17 +980,66 @@ fn paired_bundle(mut b: wodget::wasm::WasmBundle) -> (StaticServer, BrowserSessi
     let js = routes.remove("/dom-shell.mjs").unwrap();
     let original_bytes = js.1.len();
     routes.insert("/reference.mjs".into(), js);
-    b.attach_staged_csr(&candidate_runtime(), true).unwrap();
+    b.attach_staged_csr(&candidate_runtime(), minify).unwrap();
     add_bundle_routes(&mut routes, &b);
     routes.insert(
         "/perf.html".into(),
         ("text/html".into(), b"<!doctype html><main></main>".to_vec()),
     );
     let server = StaticServer::start(routes);
-    let mut browser = BrowserSession::launch();
-    browser.navigate(&format!("{}/perf.html", server.base_url));
+    let browser = BrowserSession::measurement_page(&server, "perf.html");
     (server, browser, [original_bytes, b.dom_shell_mjs.len()])
 }
+
+// Use an independent, unminified mount so command names survive in CDP.
+// Keep profiler overhead out of both sets of measured samples.
+fn profile_clicks() {
+    let (_server, mut browser, _) = paired_shells(counter_source(false), false);
+    let cdp = &mut browser.cdp;
+    cdp.call("Profiler.enable", json!({})).unwrap();
+    cdp.call("Profiler.setSamplingInterval", json!({"interval":100}))
+        .unwrap();
+    for staged in [false, true] {
+        cdp.eval_promise(&format!("({PROFILE_MOUNT})({staged})"))
+            .unwrap();
+        cdp.call("Profiler.start", json!({})).unwrap();
+        let result = cdp
+            .eval_promise("Promise.resolve(window.clickSample())")
+            .unwrap();
+        let profile = cdp.call("Profiler.stop", json!({})).unwrap();
+        assert_eq!(result, "51000");
+        let mut hits = BTreeMap::<String, u64>::new();
+        for node in profile["profile"]["nodes"].as_array().unwrap() {
+            let frame = &node["callFrame"];
+            let name = if frame["url"].as_str().unwrap_or("").starts_with("wasm:") {
+                "WASM"
+            } else {
+                frame["functionName"].as_str().unwrap_or("")
+            };
+            *hits.entry(name.to_owned()).or_default() += node["hitCount"].as_u64().unwrap_or(0);
+        }
+        let mut rows: Vec<_> = hits.into_iter().collect();
+        rows.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+        rows.truncate(25);
+        println!("CPU sample staged={staged} {rows:?}");
+    }
+    cdp.call("Profiler.disable", json!({})).unwrap();
+}
+
+const PROFILE_MOUNT: &str = r#"async staged=>{
+  const root=document.querySelector('main');
+  const {mount}=await import(staged?'/dom-shell.mjs':'/reference.mjs');
+  const app=await mount(root,{config:staged?'/manifest.json':'/reference.json'});
+  const button=root.querySelector('button');
+  for(let i=0;i<1000;i++)button.click();
+  window.clickSample=()=>{
+    for(let i=0;i<50000;i++)button.click();
+    const count=button.textContent;
+    app.unmount();
+    delete window.clickSample;
+    return count;
+  };
+}"#;
 
 #[test]
 #[ignore = "paired sustained Chromium run, 100000 clicks per profile"]
@@ -1048,6 +1100,9 @@ fn cdp_staged_sustained() {
         }),
     );
     gates.finish();
+    if std::env::var_os("WODGET_PROFILE_CLICKS").is_some() {
+        profile_clicks();
+    }
 }
 
 #[test]
@@ -1055,13 +1110,44 @@ fn cdp_staged_sustained() {
 fn cdp_staged_measure_mounted() {
     let mut gates = Gates::default();
     let (_server, mut browser, bytes) = paired_counters();
+    let (rows, clicks) = measure_counters(&mut browser, bytes, [0, 1]);
+    gates.mount("two actors", &rows);
+    gates.interaction("two actors us", &clicks);
+    if env::var_os("WODGET_CALIBRATE_6C").is_some() {
+        // Each alias has its own module state and JIT feedback. Measure
+        // noise separately. No control result can clear a missed gate.
+        for profile in [0, 1] {
+            let (mounts, events) = measure_counters(&mut browser, bytes, [profile; 2]);
+            let delta = |runs: &[Vec<f64>; 2], i: usize| (runs[1][i] / runs[0][i] - 1.0) * 100.0;
+            println!(
+                "6C calibration profile={profile} mount p95={:+.2}% click p95={:+.2}% p99={:+.2}%",
+                delta(&mounts, 94),
+                delta(&events, 949),
+                delta(&events, 989)
+            );
+        }
+    }
+    gates.finish();
+}
+
+fn measure_counters(
+    browser: &mut BrowserSession,
+    bytes: [usize; 2],
+    profiles: [usize; 2],
+) -> ([Vec<f64>; 2], [Vec<f64>; 2]) {
     let mut rows = [Vec::new(), Vec::new()];
     let mut clicks = [Vec::new(), Vec::new()];
     for i in 0..100 {
         for k in [i % 2, 1 - i % 2] {
+            let profile = profiles[k];
+            let alias = if profiles[0] == profiles[1] {
+                format!("?control={k}")
+            } else {
+                String::new()
+            };
             let value = browser
                 .cdp
-                .eval_promise(&format!("({MEASURE})({k})"))
+                .eval_promise(&format!("({MEASURE})({profile},'{alias}')"))
                 .unwrap();
             rows[k].push(value["ms"].as_f64().unwrap());
             assert_eq!(value["alpha"], "10", "{value}");
@@ -1101,18 +1187,21 @@ fn cdp_staged_measure_mounted() {
         clicks[k].sort_by(f64::total_cmp);
         println!(
             "profile {k} js={} mount ms p50={} p95={} click us p50={} p95={} p99={}",
-            bytes[k], rows[k][49], rows[k][94], clicks[k][499], clicks[k][949], clicks[k][989]
+            bytes[profiles[k]],
+            rows[k][49],
+            rows[k][94],
+            clicks[k][499],
+            clicks[k][949],
+            clicks[k][989]
         );
     }
-    gates.mount("two actors", &rows);
-    gates.interaction("two actors us", &clicks);
-    gates.finish();
+    (rows, clicks)
 }
 
-const MEASURE: &str = r#"async k=>{
+const MEASURE: &str = r#"async (k,alias)=>{
     if(!crossOriginIsolated)throw Error('high-resolution timing unavailable');
     const root=document.querySelector('main');
-    const {mount}=await import(k?'/dom-shell.mjs':'/reference.mjs');
+    const {mount}=await import((k?'/dom-shell.mjs':'/reference.mjs')+alias);
     const start=performance.now();
     const app=await mount(root,{config:k?'/manifest.json':'/reference.json'});
     const ms=performance.now()-start;
@@ -1227,6 +1316,14 @@ fn cdp_staged_bundle() {
             catch(err){mismatch=String(err).includes('HOST_ABI_MISMATCH');}
             if(!mismatch||commits.length||root.childNodes.length)throw Error('host protocol downgrade');
           }
+          for(const isolation of [undefined,null,'shared','not_applicable']){
+            const cfg={...config,actor_isolation:isolation};
+            if(isolation===undefined)delete cfg.actor_isolation;
+            let rejected=false;
+            try{await mount(root,{config:cfg,assetBase:location.origin+'/',onFrameCommit:r=>commits.push(r)});}
+            catch(err){rejected=err.code==='ACTOR_ISOLATION_MISMATCH';}
+            if(!rejected||commits.length||root.childNodes.length)throw Error('host isolation downgrade');
+          }
           const rich={...config,dom_shell_features:{...config.dom_shell_features,has_canvas:true}};
           let refused=false;
           try{await mount(root,{config:rich,assetBase:location.origin+'/'});}
@@ -1240,6 +1337,23 @@ fn cdp_staged_bundle() {
           const stats=app.getStats(), values=[a.textContent,b.textContent];
           app.unmount();
           a.click();
+          for(const displaced of [false,true]){
+            const trial=await mount(root,{config:'/manifest.json'});
+            const [alpha,beta]=root.querySelectorAll('button');
+            const text=alpha.firstChild;
+            if(displaced)beta.parentNode.appendChild(text);
+            else Object.defineProperty(text,'nodeValue',{set(){throw Error('synthetic failed write');}});
+            alpha.click();
+            beta.click();
+            const after=trial.getStats();
+            const faults=displaced?2:1;
+            if(after.isolatedActorFaults!==faults || after.frameApplyCount!==(displaced?2:3) ||
+               beta.textContent!==(displaced?'10':'11') || after.terminalEffectMappings ||
+               (displaced && text.parentNode!==beta.parentNode))
+              throw Error('quarantine '+displaced+' '+JSON.stringify(after));
+            trial.unmount();
+            if(root.childNodes.length)throw Error('quarantine retained host children');
+          }
           return {values,commits:commits.length,frames:stats.frameApplyCount,validated:stats.wfrmValidatedFrames,
             rejected:stats.wfrmRejectedFrames,remaining:root.querySelectorAll('button').length};
         })()"#).unwrap();

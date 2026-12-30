@@ -4,6 +4,55 @@
 use super::*;
 use std::collections::BTreeMap;
 
+/// Count source lines before minification, including nested declarations.
+/// The outer mount and closures are reviewable even when the formatter
+/// emits the entire built module on one line.
+pub(super) fn review_functions(mask: u16, source: &str) {
+    use oxc_ast::AstKind;
+    use oxc_ast_visit::Visit;
+
+    struct Review {
+        lines: Vec<usize>,
+        total: usize,
+        long: Vec<(usize, String, usize)>,
+    }
+    impl<'a> Visit<'a> for Review {
+        fn enter_node(&mut self, kind: AstKind<'a>) {
+            let (span, name) = match kind {
+                AstKind::Function(f) => (
+                    f.span,
+                    f.id.as_ref().map_or("anonymous", |id| id.name.as_str()),
+                ),
+                AstKind::ArrowFunctionExpression(f) => (f.span, "arrow"),
+                _ => return,
+            };
+            self.total += 1;
+            let start = self.lines.partition_point(|&i| i <= span.start as usize);
+            let end = self.lines.partition_point(|&i| i < span.end as usize);
+            let count = end - start + 1;
+            if count > 150 {
+                self.long.push((start, name.to_owned(), count));
+            }
+        }
+    }
+    let allocator = oxc_allocator::Allocator::default();
+    let parsed = oxc_parser::Parser::new(&allocator, source, oxc_span::SourceType::mjs()).parse();
+    assert!(parsed.errors.is_empty() && !parsed.panicked);
+    let mut review = Review {
+        lines: std::iter::once(0)
+            .chain(source.match_indices('\n').map(|(i, _)| i + 1))
+            .collect(),
+        total: 0,
+        long: Vec::new(),
+    };
+    review.visit_program(&parsed.program);
+    assert!(review.total > 0);
+    println!(
+        "staged {mask:04x} functions={} over 150 (start, name, lines) {:?}",
+        review.total, review.long
+    );
+}
+
 fn without_generated(source: &str) -> String {
     let codec = host::codec();
     let (prefix, tail) = codec.split_once("const decoder =").unwrap();
@@ -63,6 +112,7 @@ pub(super) fn attribution(raw: &str, min: &str) {
         ("event writers", &writers),
         ("WHST bridge", &bridge),
         ("loader", loader::CONFIG),
+        ("loader", loader::STAGED_ISOLATION),
         ("loader", loader::ISOLATED),
         ("browser DOM", core::MOUNT_DOM_HELPERS),
         ("browser DOM", core::MOUNT_POPOVERS),

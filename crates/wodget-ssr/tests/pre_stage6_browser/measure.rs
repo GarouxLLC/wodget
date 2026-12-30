@@ -82,8 +82,7 @@ fn launch(profile: usize, ssr: bool, runtime: &Path) -> (StaticServer, BrowserSe
         ("text/html".into(), b"<!doctype html><main></main>".to_vec()),
     );
     let server = StaticServer::start(routes);
-    let mut browser = BrowserSession::launch();
-    browser.navigate(&format!("{}/start.html", server.base_url));
+    let browser = BrowserSession::measurement_page(&server, "start.html");
     (server, browser)
 }
 

@@ -95,8 +95,7 @@ fn open(name: &str, profile: usize, dir: &Path) -> (StaticServer, BrowserSession
         ("text/html".into(), PAGE.as_bytes().to_vec()),
     );
     let server = StaticServer::start(routes);
-    let mut browser = BrowserSession::launch();
-    browser.navigate(&format!("{}/start.html", server.base_url));
+    let browser = BrowserSession::measurement_page(&server, "start.html");
     (server, browser)
 }
 
