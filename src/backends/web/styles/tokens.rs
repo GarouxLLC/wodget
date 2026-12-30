@@ -359,7 +359,11 @@ fn strip_comments(source: &str) -> Result<String, Diagnostic> {
 /// arbitrary whitespace inside parentheses and nested parens inside fallbacks.
 pub(crate) fn parse_single_var_call(raw: &str) -> Option<(&str, Option<&str>)> {
     let trimmed = raw.trim();
-    if trimmed.len() < 5 || !trimmed[..4].eq_ignore_ascii_case("var(") {
+    if !trimmed
+        .as_bytes()
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"var("))
+    {
         return None;
     }
     let after_open = trimmed.get(4..)?;

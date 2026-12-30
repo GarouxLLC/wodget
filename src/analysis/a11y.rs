@@ -6,13 +6,14 @@
 
 use crate::{
     Diagnostic, Severity,
-    ast::{self, LayoutNode, RgbColor, Span, Value},
-    backends::web::styles::tokens,
+    ast::{self, LayoutNode, Span, Value},
     check::Checked,
     ir,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+
+pub use super::a11y_contrast::{ContrastWorkStats, DEFAULT_CONTRAST_WORK_BUDGET};
 
 /// Canonical metadata for each of the 11 Tier 1 static WCAG 2.2 AA rules.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -363,6 +364,25 @@ pub fn analyse_checked(checked: &Checked<'_>, locale: &str, require_wcag_aa: boo
     ledger
 }
 
+/// Runs all 11 static WCAG 2.2 AA rules against a checked program with an
+/// explicit contrast-resolution work budget and returns both the ledger and
+/// deterministic [`ContrastWorkStats`].
+pub fn analyse_checked_with_contrast_budget(
+    checked: &Checked<'_>,
+    locale: &str,
+    require_wcag_aa: bool,
+    contrast_budget: usize,
+) -> (WcagLedger, ContrastWorkStats) {
+    let (_, ledger, stats) = analyse_ir_with_contrast_budget(
+        &checked.program,
+        &checked.ir,
+        locale,
+        require_wcag_aa,
+        contrast_budget,
+    );
+    (ledger, stats)
+}
+
 const HEADING_NONE_MASK: u8 = 1 << 0;
 
 fn ir_const_bool(expr: &ir::Expr) -> Option<bool> {
@@ -386,6 +406,25 @@ pub fn analyse_ir(
     locale: &str,
     require_wcag_aa: bool,
 ) -> (Vec<Diagnostic>, WcagLedger) {
+    let (diags, ledger, _) = analyse_ir_with_contrast_budget(
+        program,
+        ir_program,
+        locale,
+        require_wcag_aa,
+        DEFAULT_CONTRAST_WORK_BUDGET,
+    );
+    (diags, ledger)
+}
+
+/// Runs all 11 static WCAG 2.2 AA rules on lowered typed IR with an explicit
+/// deterministic contrast-resolution work budget, returning work counters.
+pub fn analyse_ir_with_contrast_budget(
+    program: &ast::Program,
+    ir_program: &ir::Program,
+    locale: &str,
+    require_wcag_aa: bool,
+    contrast_budget: usize,
+) -> (Vec<Diagnostic>, WcagLedger, ContrastWorkStats) {
     let mut ctx = Collector::new(program, require_wcag_aa);
     let mut has_main = false;
     let mut heading_mask = HEADING_NONE_MASK;
@@ -457,10 +496,13 @@ pub fn analyse_ir(
     // 3. Page metadata (2.4.1, 2.4.2, 3.1.1).
     ctx.check_page_metadata(program, locale, has_main);
 
-    // 4. Static design token contrast across light & dark themes (1.4.3, 1.4.11).
-    ctx.check_token_contrast(program);
+    // 4. Static design token & CSS cascade contrast across light & dark themes (1.4.3, 1.4.11).
+    let contrast_outcome =
+        super::a11y_contrast::analyse_contrast_ir(program, ir_program, contrast_budget);
+    let stats = ctx.apply_contrast_outcome(contrast_outcome);
 
-    ctx.finish(program, locale)
+    let (diags, ledger) = ctx.finish(program, locale);
+    (diags, ledger, stats)
 }
 
 /// Runs all 11 static WCAG 2.2 AA rules directly on a parsed AST [`ast::Program`]
@@ -471,6 +513,23 @@ pub fn analyse_ast(
     locale: &str,
     require_wcag_aa: bool,
 ) -> (Vec<Diagnostic>, WcagLedger) {
+    let (diags, ledger, _) = analyse_ast_with_contrast_budget(
+        program,
+        locale,
+        require_wcag_aa,
+        DEFAULT_CONTRAST_WORK_BUDGET,
+    );
+    (diags, ledger)
+}
+
+/// Runs all 11 static WCAG 2.2 AA rules on a parsed AST [`ast::Program`] with an
+/// explicit deterministic contrast-resolution work budget.
+pub fn analyse_ast_with_contrast_budget(
+    program: &ast::Program,
+    locale: &str,
+    require_wcag_aa: bool,
+    contrast_budget: usize,
+) -> (Vec<Diagnostic>, WcagLedger, ContrastWorkStats) {
     let mut ctx = Collector::new(program, require_wcag_aa);
     let mut has_main = false;
     let mut heading_mask = HEADING_NONE_MASK;
@@ -555,8 +614,10 @@ pub fn analyse_ast(
     }
 
     ctx.check_page_metadata(program, locale, has_main);
-    ctx.check_token_contrast(program);
-    ctx.finish(program, locale)
+    let contrast_outcome = super::a11y_contrast::analyse_contrast_ast(program, contrast_budget);
+    let stats = ctx.apply_contrast_outcome(contrast_outcome);
+    let (diags, ledger) = ctx.finish(program, locale);
+    (diags, ledger, stats)
 }
 
 #[derive(Clone, Default)]
@@ -2261,415 +2322,24 @@ impl<'a> Collector<'a> {
         }
     }
 
-    fn check_token_contrast(&mut self, program: &ast::Program) {
-        let has_custom_props = !program.tokens.is_empty()
-            || program.styles.iter().any(|style| {
-                style.keyframes.is_none()
-                    && style.parameter.is_none()
-                    && style
-                        .properties
-                        .iter()
-                        .any(|(k, v)| k.starts_with("--") || tokens::has_var_reference(v))
-            });
-        if !has_custom_props {
-            return;
-        }
-
-        let has_dark_tokens = program.tokens.iter().any(|b| !b.dark.is_empty());
-        let mut light_token_spans: BTreeMap<String, Span> = BTreeMap::new();
-        for block in &program.tokens {
-            for tok in &block.light {
-                light_token_spans.insert(tok.name.clone(), tok.span);
-            }
-        }
-        let style_meta: Vec<StyleContrastMeta> = program
-            .styles
-            .iter()
-            .map(classify_style_contrast_meta)
-            .collect();
-        let has_dark_styles = style_meta.iter().any(|m| {
-            matches!(
-                m.scheme_filter,
-                SchemeFilter::DarkOnly | SchemeFilter::LightOnly
-            )
-        });
-
-        let mut scope_names: BTreeMap<String, String> = BTreeMap::new();
-        for comp in &program.components {
-            scope_names.insert(
-                crate::backends::web::styles::scoped::scope_token("component", &comp.name),
-                format!("component:{}", comp.name),
+    fn apply_contrast_outcome(
+        &mut self,
+        outcome: super::a11y_contrast::ContrastOutcome,
+    ) -> ContrastWorkStats {
+        for em in outcome.emissions {
+            self.emit(
+                "A11Y_TOKEN_CONTRAST",
+                &["1.4.3", "1.4.11"],
+                em.message,
+                em.quick_fix,
+                em.span,
+                &em.actor,
+                &em.branch,
             );
         }
-        for actor in &program.actors {
-            scope_names.insert(
-                crate::backends::web::styles::scoped::scope_token("actor", &actor.name),
-                format!("actor:{}", actor.name),
-            );
-        }
-
-        let mut schemes = vec![ColorScheme::Light];
-        if has_dark_tokens || has_dark_styles {
-            schemes.push(ColorScheme::Dark);
-        }
-
-        // Semantic token pairs in each color scheme (`--text` on `--bg`/`--surface`,
-        // `--border` on `--bg`/`--surface`, `--accent` on `--bg`).
-        let semantic_pairs: &[(&str, &str, f64, &str)] = &[
-            ("--text", "--bg", 4.5, "normal text (1.4.3)"),
-            ("--text", "--surface", 4.5, "normal text (1.4.3)"),
-            ("--text-muted", "--bg", 4.5, "normal text (1.4.3)"),
-            ("--text-muted", "--surface", 4.5, "normal text (1.4.3)"),
-            ("--muted", "--bg", 4.5, "normal text (1.4.3)"),
-            ("--muted", "--surface", 4.5, "normal text (1.4.3)"),
-            ("--border", "--bg", 3.0, "UI border (1.4.11)"),
-            ("--border", "--surface", 3.0, "UI border (1.4.11)"),
-            ("--accent", "--bg", 3.0, "UI accent (1.4.11)"),
-            ("--accent-text", "--accent", 4.5, "accent text (1.4.3)"),
-        ];
-
-        let mut seen_unresolved: BTreeSet<(String, String, String, String)> = BTreeSet::new();
-        let mut record_unresolved = |review: &mut Tier3HumanReviewChecklist,
-                                     unresolved_count: &mut usize,
-                                     scheme_name: &str,
-                                     subject: String,
-                                     foreground: String,
-                                     background: String,
-                                     reason: String,
-                                     wcag_sc: Vec<String>| {
-            let key = (
-                scheme_name.to_owned(),
-                subject.clone(),
-                foreground.clone(),
-                background.clone(),
-            );
-            if seen_unresolved.insert(key) {
-                *unresolved_count += 1;
-                review.unresolved_contrast.push(UnresolvedContrastReview {
-                    scheme: scheme_name.to_owned(),
-                    subject,
-                    foreground,
-                    background,
-                    reason,
-                    wcag_sc,
-                });
-            }
-        };
-
-        for scheme in schemes {
-            let scheme_name = scheme.as_str();
-
-            // Layer 0: Unconditional `:root` / `html` / `body` custom-property
-            // environment for this color scheme (tokens overlaid with global
-            // unconditional root style declarations in cascade order).
-            let mut root_raw: BTreeMap<String, (String, Span)> = BTreeMap::new();
-            for block in &program.tokens {
-                for tok in &block.light {
-                    root_raw.insert(tok.name.clone(), (tok.value.clone(), tok.span));
-                }
-            }
-            if scheme == ColorScheme::Dark {
-                for block in &program.tokens {
-                    for tok in &block.dark {
-                        root_raw.insert(tok.name.clone(), (tok.value.clone(), tok.span));
-                    }
-                }
-            }
-            let mut root_cond_overrides: BTreeMap<String, Vec<String>> = BTreeMap::new();
-            for (style, meta) in program.styles.iter().zip(&style_meta) {
-                if style.keyframes.is_some()
-                    || style.parameter.is_some()
-                    || !meta.active_in(scheme)
-                    || meta.scope_key != ContrastScopeKey::Global
-                    || !meta.is_pure_root
-                {
-                    continue;
-                }
-                for (idx, (k, v)) in style.properties.iter().enumerate() {
-                    if !k.starts_with("--") {
-                        continue;
-                    }
-                    let span = style.property_spans.get(idx).copied().unwrap_or(style.span);
-                    if meta.is_conditional {
-                        root_cond_overrides
-                            .entry(k.clone())
-                            .or_default()
-                            .push(v.clone());
-                    } else {
-                        root_raw.insert(k.clone(), (v.clone(), span));
-                    }
-                }
-            }
-
-            // Compute Layer 0 (`:root`) effective color values respecting CSS
-            // computed-value semantics (aliases on `:root` evaluate strictly
-            // against `:root`, never against descendant local overrides).
-            let mut root_computed: BTreeMap<String, ResolvedColor> = BTreeMap::new();
-            let mut root_static_colors: BTreeMap<String, RgbColor> = BTreeMap::new();
-            let root_names: BTreeSet<String> = root_raw
-                .keys()
-                .chain(root_cond_overrides.keys())
-                .cloned()
-                .collect();
-            for name in &root_names {
-                let mut active = BTreeSet::new();
-                let res = resolve_root_var(name, &root_raw, &root_cond_overrides, 0, &mut active);
-                if let ResolvedColor::Static(rgb) = res {
-                    root_static_colors.insert(name.clone(), rgb);
-                }
-                root_computed.insert(name.clone(), res);
-            }
-
-            // 1. Semantic token pairs on Layer 0 (`:root`).
-            if !program.tokens.is_empty() {
-                for &(fg_name, bg_name, min_ratio, kind) in semantic_pairs {
-                    let fg_present = root_computed.contains_key(fg_name);
-                    let bg_present = root_computed.contains_key(bg_name);
-                    if !(fg_present && bg_present) {
-                        continue;
-                    }
-                    let fg_res = &root_computed[fg_name];
-                    let bg_res = &root_computed[bg_name];
-                    match (fg_res, bg_res) {
-                        (ResolvedColor::Static(fg), ResolvedColor::Static(bg)) => {
-                            let ratio = tokens::contrast_ratio(*fg, *bg);
-                            if ratio + 1e-9 < min_ratio {
-                                let span = root_raw
-                                    .get(fg_name)
-                                    .map(|(_, s)| *s)
-                                    .or_else(|| light_token_spans.get(fg_name).copied())
-                                    .unwrap_or(program.span);
-                                let hint = suggest_contrast_fix(
-                                    fg_name,
-                                    *bg,
-                                    min_ratio,
-                                    &root_static_colors,
-                                );
-                                self.emit(
-                                    "A11Y_TOKEN_CONTRAST",
-                                    &["1.4.3", "1.4.11"],
-                                    format!(
-                                        "{scheme_name} theme token `{fg_name}` ({}) on `{bg_name}` ({}) has contrast {ratio:.2}:1, below {min_ratio:.1}:1 for {kind}",
-                                        tokens::format_hex(*fg),
-                                        tokens::format_hex(*bg),
-                                    ),
-                                    hint,
-                                    span,
-                                    "tokens",
-                                    scheme_name,
-                                );
-                            }
-                        }
-                        _ => {
-                            let fg_raw_s = root_raw
-                                .get(fg_name)
-                                .map(|(v, _)| v.as_str())
-                                .unwrap_or("(conditional)");
-                            let bg_raw_s = root_raw
-                                .get(bg_name)
-                                .map(|(v, _)| v.as_str())
-                                .unwrap_or("(conditional)");
-                            let reason = match (fg_res, bg_res) {
-                                (ResolvedColor::Ambiguous(r), _)
-                                | (_, ResolvedColor::Ambiguous(r))
-                                | (ResolvedColor::Unresolved(r), _)
-                                | (_, ResolvedColor::Unresolved(r)) => r.clone(),
-                                _ => format!(
-                                    "static color could not be resolved for `{fg_name}` / `{bg_name}` in {scheme_name} theme"
-                                ),
-                            };
-                            record_unresolved(
-                                &mut self.review,
-                                &mut self.unresolved_contrast_count,
-                                scheme_name,
-                                format!("tokens {fg_name} on {bg_name}"),
-                                format!("{fg_name}: {fg_raw_s}"),
-                                format!("{bg_name}: {bg_raw_s}"),
-                                reason,
-                                vec!["1.4.3".into(), "1.4.11".into()],
-                            );
-                        }
-                    }
-                }
-            }
-
-            // 2. Per-rule contrast evaluation incorporating same-rule, same-selector,
-            //    global root, scoped, dark/light, conditional, and alias/fallback
-            //    custom-property overrides while preserving CSS computed-value
-            //    inheritance semantics and scope isolation across components/actors.
-            for (rule_idx, (style, meta)) in program.styles.iter().zip(&style_meta).enumerate() {
-                if style.keyframes.is_some()
-                    || style.parameter.is_some()
-                    || matches!(style.scope, Some(ast::StyleScope::Containment { .. }))
-                    || !meta.active_in(scheme)
-                {
-                    continue;
-                }
-
-                let find_last_prop = |names: &[&str]| -> Option<(&str, Span)> {
-                    style
-                        .properties
-                        .iter()
-                        .enumerate()
-                        .rev()
-                        .find(|(_, (k, _))| names.contains(&k.as_str()))
-                        .map(|(i, (_, v))| {
-                            (
-                                v.as_str(),
-                                style.property_spans.get(i).copied().unwrap_or(style.span),
-                            )
-                        })
-                };
-
-                let bg_prop = find_last_prop(&["background-color", "background"]);
-                let fg_prop = find_last_prop(&["color"]);
-                let border_prop = find_last_prop(&["border-color", "border"]);
-
-                let bg_uses_var = bg_prop.is_some_and(|(v, _)| tokens::has_var_reference(v));
-                let fg_uses_var = fg_prop.is_some_and(|(v, _)| tokens::has_var_reference(v));
-                let border_uses_var =
-                    border_prop.is_some_and(|(v, _)| tokens::has_var_reference(v));
-
-                if !(fg_prop.is_some() && bg_prop.is_some() && (fg_uses_var || bg_uses_var))
-                    && !(border_prop.is_some()
-                        && bg_prop.is_some()
-                        && (border_uses_var || bg_uses_var))
-                {
-                    continue;
-                }
-
-                let rule_env = build_rule_contrast_env(
-                    rule_idx,
-                    program,
-                    &style_meta,
-                    scheme,
-                    &root_computed,
-                    &root_raw,
-                );
-                let scope_actor = describe_style_scope(style.scope.as_ref(), &scope_names);
-                let branch_label = if meta.is_conditional {
-                    format!("{scheme_name}/conditional")
-                } else {
-                    scheme_name.to_owned()
-                };
-
-                if let (Some((fg_raw, fg_span)), Some((bg_raw, _))) = (fg_prop, bg_prop)
-                    && (fg_uses_var || bg_uses_var)
-                {
-                    let fg_res = rule_env.resolve_color_expr(fg_raw);
-                    let bg_res = rule_env.resolve_background_expr(bg_raw);
-                    match (fg_res, bg_res) {
-                        (ResolvedColor::Static(fg_color), ResolvedColor::Static(bg_color)) => {
-                            let large = is_large_text_rule(&style.properties);
-                            let min_ratio = if large { 3.0 } else { 4.5 };
-                            let ratio = tokens::contrast_ratio(fg_color, bg_color);
-                            if ratio + 1e-9 < min_ratio {
-                                let hint = suggest_contrast_fix(
-                                    fg_raw,
-                                    bg_color,
-                                    min_ratio,
-                                    &root_static_colors,
-                                );
-                                self.emit(
-                                    "A11Y_TOKEN_CONTRAST",
-                                    &["1.4.3", "1.4.11"],
-                                    format!(
-                                        "{scheme_name} theme selector `{}` text ({}) on background ({}) has contrast {ratio:.2}:1, below {min_ratio:.1}:1",
-                                        style.selector,
-                                        tokens::format_hex(fg_color),
-                                        tokens::format_hex(bg_color),
-                                    ),
-                                    hint,
-                                    fg_span,
-                                    &scope_actor,
-                                    &branch_label,
-                                );
-                            }
-                        }
-                        (fg_r, bg_r) => {
-                            let reason = match (fg_r, bg_r) {
-                                (ResolvedColor::Ambiguous(r), _)
-                                | (_, ResolvedColor::Ambiguous(r))
-                                | (ResolvedColor::Unresolved(r), _)
-                                | (_, ResolvedColor::Unresolved(r)) => r,
-                                _ => format!(
-                                    "effective text/background contrast for `{}` could not be statically resolved in {scheme_name} theme",
-                                    style.selector
-                                ),
-                            };
-                            record_unresolved(
-                                &mut self.review,
-                                &mut self.unresolved_contrast_count,
-                                scheme_name,
-                                format!(
-                                    "selector `{}` ({scope_actor}) text contrast",
-                                    style.selector
-                                ),
-                                fg_raw.to_owned(),
-                                bg_raw.to_owned(),
-                                reason,
-                                vec!["1.4.3".into()],
-                            );
-                        }
-                    }
-                }
-
-                if let (Some((b_raw, b_span)), Some((bg_raw, _))) = (border_prop, bg_prop)
-                    && (border_uses_var || bg_uses_var)
-                {
-                    let b_res = rule_env.resolve_border_expr(b_raw);
-                    let bg_res = rule_env.resolve_background_expr(bg_raw);
-                    match (b_res, bg_res) {
-                        (ResolvedColor::Static(b_color), ResolvedColor::Static(bg_color)) => {
-                            let ratio = tokens::contrast_ratio(b_color, bg_color);
-                            if ratio + 1e-9 < 3.0 {
-                                let hint =
-                                    suggest_contrast_fix(b_raw, bg_color, 3.0, &root_static_colors);
-                                self.emit(
-                                    "A11Y_TOKEN_CONTRAST",
-                                    &["1.4.3", "1.4.11"],
-                                    format!(
-                                        "{scheme_name} theme selector `{}` border ({}) on background ({}) has contrast {ratio:.2}:1, below 3.0:1 (1.4.11)",
-                                        style.selector,
-                                        tokens::format_hex(b_color),
-                                        tokens::format_hex(bg_color),
-                                    ),
-                                    hint,
-                                    b_span,
-                                    &scope_actor,
-                                    &branch_label,
-                                );
-                            }
-                        }
-                        (b_r, bg_r) => {
-                            let reason = match (b_r, bg_r) {
-                                (ResolvedColor::Ambiguous(r), _)
-                                | (_, ResolvedColor::Ambiguous(r))
-                                | (ResolvedColor::Unresolved(r), _)
-                                | (_, ResolvedColor::Unresolved(r)) => r,
-                                _ => format!(
-                                    "effective border/background contrast for `{}` could not be statically resolved in {scheme_name} theme",
-                                    style.selector
-                                ),
-                            };
-                            record_unresolved(
-                                &mut self.review,
-                                &mut self.unresolved_contrast_count,
-                                scheme_name,
-                                format!(
-                                    "selector `{}` ({scope_actor}) border contrast",
-                                    style.selector
-                                ),
-                                b_raw.to_owned(),
-                                bg_raw.to_owned(),
-                                reason,
-                                vec!["1.4.11".into()],
-                            );
-                        }
-                    }
-                }
-            }
-        }
+        self.unresolved_contrast_count += outcome.unresolved.len();
+        self.review.unresolved_contrast.extend(outcome.unresolved);
+        outcome.stats
     }
 
     fn record_review_signals_ir(
@@ -3507,539 +3177,7 @@ fn collect_ast_table_headers(nodes: &[ast::Node], out: &mut Vec<(Span, Option<St
     guaranteed
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ColorScheme {
-    Light,
-    Dark,
-}
-
-impl ColorScheme {
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::Light => "light",
-            Self::Dark => "dark",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SchemeFilter {
-    Both,
-    LightOnly,
-    DarkOnly,
-    Impossible,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum ContrastScopeKey {
-    Global,
-    Token(String),
-    ActorIsolated {
-        slots: Vec<String>,
-        compartment: Option<String>,
-        token: Option<String>,
-    },
-}
-
-struct StyleContrastMeta {
-    scheme_filter: SchemeFilter,
-    is_conditional: bool,
-    is_pure_root: bool,
-    norm_selector: String,
-    scope_key: ContrastScopeKey,
-    cond_signature: (Vec<String>, Vec<String>),
-}
-
-impl StyleContrastMeta {
-    fn active_in(&self, scheme: ColorScheme) -> bool {
-        matches!(
-            (self.scheme_filter, scheme),
-            (SchemeFilter::Both, _)
-                | (SchemeFilter::LightOnly, ColorScheme::Light)
-                | (SchemeFilter::DarkOnly, ColorScheme::Dark)
-        )
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum ResolvedColor {
-    Static(RgbColor),
-    Ambiguous(String),
-    Unresolved(String),
-}
-
-fn normalize_selector_key(selector: &str) -> String {
-    selector.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn is_pure_root_selector(selector: &str) -> bool {
-    let trimmed = selector.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    trimmed.split(',').all(|part| {
-        matches!(
-            part.trim().to_ascii_lowercase().as_str(),
-            ":root" | "html" | "body"
-        )
-    })
-}
-
-fn classify_style_contrast_meta(style: &ast::Style) -> StyleContrastMeta {
-    let mut requires_light = false;
-    let mut requires_dark = false;
-    let mut has_other_media = false;
-    let mut other_media_conds = Vec::new();
-
-    for cond in &style.media {
-        let stripped = cond.trim().strip_prefix("only ").unwrap_or(cond.trim());
-        for raw_part in stripped.split(" and ") {
-            let part = raw_part.trim();
-            if part.is_empty() {
-                continue;
-            }
-            if let Some(inner) = part.strip_prefix('(').and_then(|s| s.strip_suffix(')'))
-                && let Some((feat, val)) = inner.split_once(':')
-                && feat.trim().eq_ignore_ascii_case("prefers-color-scheme")
-            {
-                match val.trim().to_ascii_lowercase().as_str() {
-                    "light" => requires_light = true,
-                    "dark" => requires_dark = true,
-                    _ => {
-                        has_other_media = true;
-                        other_media_conds.push(part.to_owned());
-                    }
-                }
-                continue;
-            }
-            has_other_media = true;
-            other_media_conds.push(part.to_owned());
-        }
-    }
-
-    let scheme_filter = match (requires_light, requires_dark) {
-        (false, false) => SchemeFilter::Both,
-        (true, false) => SchemeFilter::LightOnly,
-        (false, true) => SchemeFilter::DarkOnly,
-        (true, true) => SchemeFilter::Impossible,
-    };
-    let is_conditional = has_other_media || !style.container.is_empty();
-    let scope_key = match &style.scope {
-        None => ContrastScopeKey::Global,
-        Some(ast::StyleScope::Token(t)) => ContrastScopeKey::Token(t.clone()),
-        Some(ast::StyleScope::ActorIsolated {
-            slots,
-            compartment,
-            token,
-        }) => ContrastScopeKey::ActorIsolated {
-            slots: slots.clone(),
-            compartment: compartment.clone(),
-            token: token.clone(),
-        },
-        Some(ast::StyleScope::Containment {
-            slots, compartment, ..
-        }) => ContrastScopeKey::ActorIsolated {
-            slots: slots.clone(),
-            compartment: compartment.clone(),
-            token: None,
-        },
-    };
-    StyleContrastMeta {
-        scheme_filter,
-        is_conditional,
-        is_pure_root: is_pure_root_selector(&style.selector),
-        norm_selector: normalize_selector_key(&style.selector),
-        scope_key,
-        cond_signature: (other_media_conds, style.container.clone()),
-    }
-}
-
-fn describe_style_scope(
-    scope: Option<&ast::StyleScope>,
-    scope_names: &BTreeMap<String, String>,
-) -> String {
-    match scope {
-        None => "style".into(),
-        Some(ast::StyleScope::Token(tok)) => scope_names
-            .get(tok)
-            .cloned()
-            .unwrap_or_else(|| format!("scoped:{tok}")),
-        Some(ast::StyleScope::ActorIsolated {
-            slots,
-            compartment,
-            token,
-        }) => {
-            if let Some(tok) = token
-                && let Some(name) = scope_names.get(tok)
-            {
-                return name.clone();
-            }
-            if !slots.is_empty() {
-                format!("actor-slot:{}", slots.join(","))
-            } else if let Some(comp) = compartment {
-                format!("actor:{comp}")
-            } else {
-                "actor".into()
-            }
-        }
-        Some(ast::StyleScope::Containment { .. }) => "actor".into(),
-    }
-}
-
-fn resolve_root_expr(
-    raw: &str,
-    root_raw: &BTreeMap<String, (String, Span)>,
-    root_cond_overrides: &BTreeMap<String, Vec<String>>,
-    depth: usize,
-    active: &mut BTreeSet<String>,
-) -> ResolvedColor {
-    if depth > crate::limits::css_variable_depth() {
-        return ResolvedColor::Unresolved("CSS variable resolution exceeded depth limit".into());
-    }
-    let trimmed = raw.trim();
-    if let Some(c) = tokens::parse_static_color(trimmed) {
-        return ResolvedColor::Static(c);
-    }
-    if let Some((var_name, fallback)) = tokens::parse_single_var_call(trimmed) {
-        if !active.insert(var_name.to_owned()) {
-            return ResolvedColor::Unresolved(format!(
-                "cyclic CSS custom property reference `{var_name}`"
-            ));
-        }
-        let res = if root_raw.contains_key(var_name) || root_cond_overrides.contains_key(var_name) {
-            resolve_root_var_inner(var_name, root_raw, root_cond_overrides, depth + 1, active)
-        } else if let Some(fb) = fallback {
-            resolve_root_expr(fb, root_raw, root_cond_overrides, depth + 1, active)
-        } else {
-            ResolvedColor::Unresolved(format!("undefined CSS custom property `{var_name}`"))
-        };
-        active.remove(var_name);
-        return res;
-    }
-    ResolvedColor::Unresolved(format!(
-        "non-opaque or unsupported static color `{trimmed}`"
-    ))
-}
-
-fn resolve_root_var(
-    var_name: &str,
-    root_raw: &BTreeMap<String, (String, Span)>,
-    root_cond_overrides: &BTreeMap<String, Vec<String>>,
-    depth: usize,
-    active: &mut BTreeSet<String>,
-) -> ResolvedColor {
-    if !active.insert(var_name.to_owned()) {
-        return ResolvedColor::Unresolved(format!(
-            "cyclic CSS custom property reference `{var_name}`"
-        ));
-    }
-    let res = resolve_root_var_inner(var_name, root_raw, root_cond_overrides, depth, active);
-    active.remove(var_name);
-    res
-}
-
-fn resolve_root_var_inner(
-    var_name: &str,
-    root_raw: &BTreeMap<String, (String, Span)>,
-    root_cond_overrides: &BTreeMap<String, Vec<String>>,
-    depth: usize,
-    active: &mut BTreeSet<String>,
-) -> ResolvedColor {
-    let base = match root_raw.get(var_name) {
-        Some((val, _)) => resolve_root_expr(val, root_raw, root_cond_overrides, depth + 1, active),
-        None => {
-            return ResolvedColor::Ambiguous(format!(
-                "custom property `{var_name}` is only defined conditionally on :root"
-            ));
-        }
-    };
-    if let Some(cond_vals) = root_cond_overrides.get(var_name) {
-        for cv in cond_vals {
-            let cond_res = resolve_root_expr(cv, root_raw, root_cond_overrides, depth + 1, active);
-            if cond_res != base {
-                return ResolvedColor::Ambiguous(format!(
-                    "custom property `{var_name}` has a conditional @media/@container override on :root"
-                ));
-            }
-        }
-    }
-    base
-}
-
-struct RuleContrastEnv<'a> {
-    local_defs: BTreeMap<String, String>,
-    cond_same_selector: BTreeMap<String, Vec<String>>,
-    other_selector_same_scope: BTreeMap<String, Vec<String>>,
-    root_computed: &'a BTreeMap<String, ResolvedColor>,
-    root_raw: &'a BTreeMap<String, (String, Span)>,
-}
-
-fn build_rule_contrast_env<'a>(
-    rule_idx: usize,
-    program: &ast::Program,
-    metas: &[StyleContrastMeta],
-    scheme: ColorScheme,
-    root_computed: &'a BTreeMap<String, ResolvedColor>,
-    root_raw: &'a BTreeMap<String, (String, Span)>,
-) -> RuleContrastEnv<'a> {
-    let target_meta = &metas[rule_idx];
-    let mut local_defs = BTreeMap::new();
-    let mut cond_same_selector: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut other_selector_same_scope: BTreeMap<String, Vec<String>> = BTreeMap::new();
-
-    for (idx, (other_style, other_meta)) in program.styles.iter().zip(metas).enumerate() {
-        if other_style.keyframes.is_some()
-            || other_style.parameter.is_some()
-            || matches!(other_style.scope, Some(ast::StyleScope::Containment { .. }))
-            || !other_meta.active_in(scheme)
-            || other_meta.scope_key != target_meta.scope_key
-        {
-            continue;
-        }
-        // Global pure-root rules are already folded into Layer 0 (`root_computed`).
-        if other_meta.scope_key == ContrastScopeKey::Global && other_meta.is_pure_root {
-            continue;
-        }
-        let same_selector = other_meta.norm_selector == target_meta.norm_selector;
-        for (k, v) in &other_style.properties {
-            if !k.starts_with("--") {
-                continue;
-            }
-            if same_selector {
-                if !other_meta.is_conditional
-                    || (target_meta.is_conditional
-                        && (idx == rule_idx
-                            || other_meta.cond_signature == target_meta.cond_signature))
-                {
-                    local_defs.insert(k.clone(), v.clone());
-                } else {
-                    cond_same_selector
-                        .entry(k.clone())
-                        .or_default()
-                        .push(v.clone());
-                }
-            } else {
-                other_selector_same_scope
-                    .entry(k.clone())
-                    .or_default()
-                    .push(v.clone());
-            }
-        }
-    }
-
-    RuleContrastEnv {
-        local_defs,
-        cond_same_selector,
-        other_selector_same_scope,
-        root_computed,
-        root_raw,
-    }
-}
-
-impl RuleContrastEnv<'_> {
-    fn resolve_color_expr(&self, raw: &str) -> ResolvedColor {
-        let mut active = BTreeSet::new();
-        self.resolve_expr_inner(raw, 0, &mut active)
-    }
-
-    fn resolve_background_expr(&self, raw: &str) -> ResolvedColor {
-        let trimmed = raw.trim();
-        let direct = self.resolve_color_expr(trimmed);
-        if matches!(
-            direct,
-            ResolvedColor::Static(_) | ResolvedColor::Ambiguous(_)
-        ) {
-            return direct;
-        }
-        // Check single balanced word (e.g. `var( --bg )`) vs multi-token / gradient shorthand.
-        if let Ok(words) = crate::backends::web::styles::balanced_words(trimmed)
-            && words.len() == 1
-        {
-            return self.resolve_color_expr(words[0]);
-        }
-        ResolvedColor::Unresolved(format!(
-            "unsupported or non-opaque background `{trimmed}` for static contrast"
-        ))
-    }
-
-    fn resolve_border_expr(&self, raw: &str) -> ResolvedColor {
-        let trimmed = raw.trim();
-        let direct = self.resolve_color_expr(trimmed);
-        if matches!(
-            direct,
-            ResolvedColor::Static(_) | ResolvedColor::Ambiguous(_)
-        ) {
-            return direct;
-        }
-        if let Ok(words) = crate::backends::web::styles::balanced_words(trimmed)
-            && let Some(&last) = words.last()
-            && (words.len() >= 3
-                || tokens::has_var_reference(last)
-                || tokens::parse_static_color(last).is_some())
-        {
-            return self.resolve_color_expr(last);
-        }
-        ResolvedColor::Unresolved(format!(
-            "unsupported or non-opaque border color `{trimmed}` for static contrast"
-        ))
-    }
-
-    fn resolve_expr_inner(
-        &self,
-        raw: &str,
-        depth: usize,
-        active: &mut BTreeSet<String>,
-    ) -> ResolvedColor {
-        if depth > crate::limits::css_variable_depth() {
-            return ResolvedColor::Unresolved(
-                "CSS variable resolution exceeded depth limit".into(),
-            );
-        }
-        let trimmed = raw.trim();
-        if let Some(c) = tokens::parse_static_color(trimmed) {
-            return ResolvedColor::Static(c);
-        }
-        if let Some((var_name, fallback)) = tokens::parse_single_var_call(trimmed) {
-            if !active.insert(var_name.to_owned()) {
-                return ResolvedColor::Unresolved(format!(
-                    "cyclic CSS custom property reference `{var_name}`"
-                ));
-            }
-            let res = if let Some(local_val) = self.local_defs.get(var_name) {
-                // Locally declared on this rule's element: evaluates against
-                // `local_defs` (falling back to inherited `:root` values).
-                let base = self.resolve_expr_inner(local_val, depth + 1, active);
-                if let Some(cond_vals) = self.cond_same_selector.get(var_name) {
-                    let mut out = base.clone();
-                    for cv in cond_vals {
-                        let c_res = self.resolve_expr_inner(cv, depth + 1, active);
-                        if c_res != base {
-                            out = ResolvedColor::Ambiguous(format!(
-                                "conditional @media/@container rule overrides `{var_name}` on matching selector"
-                            ));
-                            break;
-                        }
-                    }
-                    out
-                } else {
-                    base
-                }
-            } else {
-                // Inherited custom property (not declared on this element):
-                // CSS inherits the ancestor's ALREADY-COMPUTED value (`root_computed`),
-                // NOT re-evaluating the ancestor's `var(...)` against this element's
-                // local overrides!
-                let base_opt = self.root_computed.get(var_name).cloned();
-                let mut ambiguous_reason: Option<String> = None;
-
-                if let Some(cond_vals) = self.cond_same_selector.get(var_name) {
-                    for cv in cond_vals {
-                        let c_res = self.resolve_expr_inner(cv, depth + 1, active);
-                        if base_opt.as_ref() != Some(&c_res) {
-                            ambiguous_reason = Some(format!(
-                                "conditional @media/@container rule overrides `{var_name}` on matching selector"
-                            ));
-                            break;
-                        }
-                    }
-                }
-                if ambiguous_reason.is_none()
-                    && let Some(other_vals) = self.other_selector_same_scope.get(var_name)
-                {
-                    let empty_cond = BTreeMap::new();
-                    for ov in other_vals {
-                        let mut ov_active = BTreeSet::new();
-                        let o_res = resolve_root_expr(
-                            ov,
-                            self.root_raw,
-                            &empty_cond,
-                            depth + 1,
-                            &mut ov_active,
-                        );
-                        if base_opt.as_ref() != Some(&o_res) {
-                            ambiguous_reason = Some(format!(
-                                "another rule in the same CSS scope overrides `{var_name}`; effective inherited value depends on DOM structure"
-                            ));
-                            break;
-                        }
-                    }
-                }
-
-                if let Some(reason) = ambiguous_reason {
-                    ResolvedColor::Ambiguous(reason)
-                } else if let Some(inherited) = base_opt {
-                    inherited
-                } else if let Some(fb) = fallback {
-                    self.resolve_expr_inner(fb, depth + 1, active)
-                } else {
-                    ResolvedColor::Unresolved(format!("undefined CSS custom property `{var_name}`"))
-                }
-            };
-            active.remove(var_name);
-            return res;
-        }
-        ResolvedColor::Unresolved(format!(
-            "non-opaque or unsupported static color `{trimmed}`"
-        ))
-    }
-}
-
-fn is_large_text_rule(props: &[(String, String)]) -> bool {
-    let font_px = props
-        .iter()
-        .rev()
-        .find(|(k, _)| k == "font-size")
-        .and_then(|(_, v)| {
-            let v = v.trim();
-            if let Some(px) = v.strip_suffix("px") {
-                px.parse::<f64>().ok()
-            } else if let Some(rem) = v.strip_suffix("rem") {
-                rem.parse::<f64>().ok().map(|r| r * 16.0)
-            } else if let Some(pt) = v.strip_suffix("pt") {
-                pt.parse::<f64>().ok().map(|p| p * 4.0 / 3.0)
-            } else {
-                None
-            }
-        });
-    let bold = props
-        .iter()
-        .rev()
-        .find(|(k, _)| k == "font-weight")
-        .is_some_and(|(_, v)| {
-            let v = v.trim();
-            v == "bold" || v.parse::<u16>().is_ok_and(|w| w >= 700)
-        });
-    match font_px {
-        Some(px) if px >= 24.0 => true,
-        Some(px) if bold && px >= 18.66 => true,
-        _ => false,
-    }
-}
-
-fn suggest_contrast_fix(
-    fg_label: &str,
-    bg: RgbColor,
-    min_ratio: f64,
-    theme: &BTreeMap<String, RgbColor>,
-) -> String {
-    let best = theme
-        .iter()
-        .filter_map(|(name, &color)| {
-            let r = tokens::contrast_ratio(color, bg);
-            (r + 1e-9 >= min_ratio).then_some((name, color, r))
-        })
-        .min_by(|a, b| a.2.total_cmp(&b.2));
-    if let Some((name, color, ratio)) = best {
-        format!(
-            "Replace `{fg_label}` with compliant token `{name}` ({}, contrast {ratio:.2}:1 >= {min_ratio:.1}:1), or adjust lightness.",
-            tokens::format_hex(color)
-        )
-    } else if tokens::relative_luminance(bg) > 0.5 {
-        format!("Darken `{fg_label}` to achieve at least {min_ratio:.1}:1 contrast.")
-    } else {
-        format!("Lighten `{fg_label}` to achieve at least {min_ratio:.1}:1 contrast.")
-    }
-}
+// (Static CSS contrast engine moved to `src/analysis/a11y_contrast.rs`.)
 
 // ============================================================================
 // P2-04: Label accessible-name content verification (excluding wrapped controls)

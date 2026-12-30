@@ -2789,3 +2789,554 @@ fn p2_07_strict_cli_reports_emit_error_severity_and_preserve_parity() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn r2_p1_01_utf8_safe_css_variable_parsing_no_panic() {
+    // 1. Minimal exact P1-01 repro: valid non-color quoted Unicode typography token with
+    //    NO color pairs at all (`"abé"`, multi-byte `é` crossing byte index 4) must compile
+    //    unchanged under default and strict compilation without panicking!
+    let minimal_non_color = r#"
+app "UnicodeNonColorTokenOnly" {
+  layout workspace;
+  tokens {
+    --font: "abé";
+    --font-a: "aé";
+    --font-b: "é";
+    --font-c: "αβγ";
+    --font-e: "日本語";
+  }
+  actor main { view { <p>Hello</p> } }
+}
+"#;
+    let (_, ledger_min) = check_default(minimal_non_color, &["main"]);
+    assert!(ledger_min.tier1_static.passed);
+    let ledger_min_strict = check_strict_wcag(minimal_non_color, &["main"])
+        .expect("strict WCAG compilation must succeed on valid non-color Unicode tokens");
+    assert!(ledger_min_strict.tier1_static.passed);
+
+    // 2. Quoted Unicode strings at multiple byte boundaries in tokens, ordinary custom
+    //    properties, aliases, and fallbacks, preserving `--ink` vs `--Ink` case sensitivity.
+    let valid_unicode_tokens = r#"
+app "UnicodeTokens" {
+  layout workspace;
+  tokens {
+    --font: "abé";
+    --font-a: "aé";
+    --font-b: "é";
+    --font-c: "αβγ";
+    --font-d: "abü";
+    --font-e: "日本語";
+    --font-alias: var(--font);
+    --ink: #111111;
+    --Ink: #eeeeee;
+    --paper: #ffffff;
+  }
+  style {
+    .copy {
+      --local-font: "abé";
+      --local-alt: var(--font, "abé");
+      font-family: var(--font-alias, "aé"), sans-serif;
+      color: var(--ink);
+      background: var(--paper);
+    }
+  }
+  actor main { view { <div class="copy">Unicode typography</div> } }
+}
+"#;
+    let (_, ledger_def) = check_default(valid_unicode_tokens, &["main"]);
+    assert!(
+        ledger_def.tier1_static.passed,
+        "valid non-color Unicode tokens + high-contrast --ink (distinct from --Ink) must pass: {ledger_def:?}"
+    );
+    let ledger_strict = check_strict_wcag(valid_unicode_tokens, &["main"])
+        .expect("strict WCAG compilation must succeed without UTF-8 panic");
+    assert!(ledger_strict.tier1_static.passed);
+    let (ast_diags, ast_ledger) =
+        analyse_ast(&parser::parse(valid_unicode_tokens).unwrap(), "en", true);
+    assert!(ast_diags.is_empty(), "AST must pass cleanly: {ast_diags:?}");
+    assert!(ast_ledger.tier1_static.passed);
+
+    // 3. Non-color quoted Unicode value or fallback used directly in a `color` property
+    //    follows the normal unresolved path without panicking (IR + AST).
+    let unicode_color_value = r#"
+app "UnicodeColorFallback" {
+  layout workspace;
+  tokens {
+    --bad-color: "abé";
+    --paper: #ffffff;
+  }
+  style {
+    .bad {
+      color: var(--bad-color, "aé");
+      background: var(--paper);
+    }
+  }
+  actor main { view { <div class="bad">Fallback</div> } }
+}
+"#;
+    let (_, ledger_fb) = check_default(unicode_color_value, &["main"]);
+    assert!(!ledger_fb.tier1_static.passed);
+    assert!(
+        !ledger_fb.tier3_human_review.unresolved_contrast.is_empty(),
+        "non-color Unicode value in color must record unresolved without panicking"
+    );
+    let (_, ast_fb) = analyse_ast(&parser::parse(unicode_color_value).unwrap(), "en", false);
+    assert!(!ast_fb.tier3_human_review.unresolved_contrast.is_empty());
+
+    // 4. Undefined variable with quoted Unicode fallback via AST (before STYLE_VALUE check).
+    let unicode_undef_fb = r#"
+app "UnicodeUndefFallback" {
+  layout workspace;
+  tokens { --paper: #ffffff; }
+  style {
+    .bad { color: var(--missing, "abé"); background: var(--paper); }
+  }
+  actor main { view { <div class="bad">Fallback</div> } }
+}
+"#;
+    let (_, ast_undef) = analyse_ast(&parser::parse(unicode_undef_fb).unwrap(), "en", false);
+    assert!(!ast_undef.tier3_human_review.unresolved_contrast.is_empty());
+}
+
+#[test]
+fn r2_p1_02_real_css_scope_specificity_inheritance_and_split_rules() {
+    // 1. Defect 1: global `.card { --ink: #eeeeee; }` overrides tokens on a component's
+    //    scoped `.card { color: var(--ink); background: var(--paper); }` because BOTH
+    //    selectors match the stamped element `<div class="card" data-w-s="s...">`.
+    let global_overrides_scoped = r#"
+app "GlobalOverridesScopedCard" {
+  layout workspace;
+  tokens {
+    --ink: #111111;
+    --paper: #ffffff;
+  }
+  style {
+    .card { --ink: #eeeeee; }
+  }
+  component Card {
+    scoped style {
+      .card {
+        color: var(--ink);
+        background: var(--paper);
+      }
+    }
+    view { <div class="card">Global override on scoped card</div> }
+  }
+  actor main {
+    view { <Card></Card> }
+  }
+}
+"#;
+    let err1 = check_strict_wcag(global_overrides_scoped, &["main"])
+        .expect_err("global .card --ink override must apply to scoped .card element");
+    assert_eq!(err1.code, "A11Y_TOKEN_CONTRAST");
+    assert!(
+        err1.message.contains("#eeeeee") && err1.message.contains("#ffffff"),
+        "expected #eeeeee on #ffffff diagnostic, got: {}",
+        err1.message
+    );
+    let (ast_d1, _) = analyse_ast(&parser::parse(global_overrides_scoped).unwrap(), "en", true);
+    assert!(
+        ast_d1.iter().any(|d| d.code == "A11Y_TOKEN_CONTRAST"),
+        "AST must also detect global override on scoped component: {ast_d1:?}"
+    );
+
+    // 2. Defect 2: `body { --ink: #111111; }` must NOT collapse into `:root`!
+    //    `:root` computes `--alias: var(--ink)` -> `#eeeeee`, which descendants inherit
+    //    unchanged even when `body` overrides `--ink: #111111` (whereas `var(--ink)` on a
+    //    descendant inherits `body`'s `#111111` and passes!).
+    let body_vs_root_alias = r#"
+app "BodyVsRootInheritance" {
+  layout workspace;
+  tokens {
+    --ink: #eeeeee;
+    --alias: var(--ink);
+    --paper: #ffffff;
+  }
+  style {
+    body { --ink: #111111; }
+    .uses-alias { color: var(--alias); background: var(--paper); }
+    .uses-direct { color: var(--ink); background: var(--paper); }
+  }
+  actor main {
+    view {
+      <div class="uses-alias">Retains root #eeeeee</div>
+      <div class="uses-direct">Inherits body #111111</div>
+    }
+  }
+}
+"#;
+    let (_, ledger_body) = check_default(body_vs_root_alias, &["main"]);
+    let body_contrast: Vec<_> = ledger_body
+        .tier1_static
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "A11Y_TOKEN_CONTRAST")
+        .collect();
+    assert_eq!(
+        body_contrast.len(),
+        1,
+        "only `.uses-alias` must fail with #eeeeee on #ffffff; `.uses-direct` must inherit body #111111 and pass: {body_contrast:?}"
+    );
+    assert!(body_contrast[0].message.contains(".uses-alias"));
+    assert!(body_contrast[0].message.contains("#eeeeee"));
+    let (ast_d2, _) = analyse_ast(&parser::parse(body_vs_root_alias).unwrap(), "en", true);
+    assert!(
+        ast_d2
+            .iter()
+            .any(|d| d.code == "A11Y_TOKEN_CONTRAST" && d.message.contains(".uses-alias")),
+        "AST must also keep body separate from :root: {ast_d2:?}"
+    );
+
+    // 3. Inherited actor properties flow into child components while remaining isolated
+    //    from unrelated sibling actors!
+    let actor_inheritance = r#"
+app "ActorInheritedIntoChildComponent" {
+  layout workspace {
+    <main>
+      <actor-slot name="a_slot" />
+      <actor-slot name="b_slot" />
+    </main>
+  }
+  tokens {
+    --ink: #111111;
+    --paper: #ffffff;
+  }
+  component SharedCard {
+    scoped style {
+      .card { color: var(--ink); background: var(--paper); }
+    }
+    view { <div class="card">Shared</div> }
+  }
+  actor bad_actor isolated_style {
+    style { .shell { --ink: #eeeeee; } }
+    view in a_slot { <div class="shell"><SharedCard></SharedCard></div> }
+  }
+  actor good_actor isolated_style {
+    style { .shell { --ink: #111111; } }
+    view in b_slot { <div class="shell"><SharedCard></SharedCard></div> }
+  }
+}
+"#;
+    let (_, ledger_act) = check_default(actor_inheritance, &["bad_actor", "good_actor"]);
+    let act_diags: Vec<_> = ledger_act
+        .tier1_static
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "A11Y_TOKEN_CONTRAST")
+        .collect();
+    assert_eq!(
+        act_diags.len(),
+        1,
+        "SharedCard inside bad_actor must fail via inherited --ink: #eeeeee; good_actor must remain isolated and pass: {act_diags:?}"
+    );
+    assert!(act_diags[0].message.contains("#eeeeee"));
+
+    // 4. More-specific matching selector overrides local definition (`div.card` > `.card`),
+    //    while non-matching tag (`<section class="card">`) keeps `.card`'s high contrast!
+    let specificity_override = r#"
+app "SpecificityOverride" {
+  layout workspace;
+  tokens {
+    --ink: #111111;
+    --paper: #ffffff;
+  }
+  style {
+    .card { --ink: #111111; color: var(--ink); background: var(--paper); }
+    div.card { --ink: #eeeeee; }
+  }
+  actor main {
+    view {
+      <div class="card">Overridden by div.card</div>
+      <section class="card">Safe section</section>
+    }
+  }
+}
+"#;
+    let err_spec = check_strict_wcag(specificity_override, &["main"])
+        .expect_err("more-specific div.card must override .card local --ink");
+    assert_eq!(err_spec.code, "A11Y_TOKEN_CONTRAST");
+    assert!(err_spec.message.contains("#eeeeee"));
+
+    let specificity_non_matching = r#"
+app "SpecificityNonMatching" {
+  layout workspace;
+  tokens {
+    --ink: #111111;
+    --paper: #ffffff;
+  }
+  style {
+    .card { --ink: #111111; color: var(--ink); background: var(--paper); }
+    div.card { --ink: #eeeeee; }
+  }
+  actor main {
+    view { <section class="card">Safe section only</section> }
+  }
+}
+"#;
+    assert!(
+        check_strict_wcag(specificity_non_matching, &["main"])
+            .expect("non-matching div.card must not pollute <section class=card>")
+            .tier1_static
+            .passed
+    );
+
+    // 5. Foreground & background split across matching rules (same element AND parent/child),
+    //    across both light & dark themes!
+    let split_rules = r#"
+app "SplitRulesContrast" {
+  layout workspace;
+  tokens {
+    light { --ink: #111111; --paper: #ffffff; }
+    dark { --ink: #222222; --paper: #111111; }
+  }
+  style {
+    .surface { background: var(--paper); }
+    .copy { color: var(--ink); }
+  }
+  actor main {
+    view {
+      <div class="surface copy">Same element split</div>
+      <div class="surface"><span class="copy">Parent bg + child fg</span></div>
+    }
+  }
+}
+"#;
+    let err_split = check_strict_wcag(split_rules, &["main"])
+        .expect_err("split fg/bg rules must diagnose dark theme low contrast");
+    assert_eq!(err_split.code, "A11Y_TOKEN_CONTRAST");
+    assert!(err_split.message.contains("dark theme"));
+    assert!(err_split.message.contains("#222222") && err_split.message.contains("#111111"));
+}
+
+#[test]
+fn r2_p1_04_memoized_and_budgeted_conditional_alias_resolution() {
+    // 1. Shared 10-step alias chain with 4 repeated equivalent conditional definitions per
+    //    level (4^10 = 1,048,576 unmemoized paths!) + multiple consumer elements must
+    //    complete with bounded work and deterministic memoized cache reuse!
+    let mut style_rules = String::new();
+    style_rules.push_str(":root { --c0: #111111; --paper: #ffffff; ");
+    for i in 1..=10 {
+        style_rules.push_str(&format!("--c{i}: var(--c{}); ", i - 1));
+    }
+    style_rules.push_str("}\n");
+    for w in [600, 700, 800, 900] {
+        style_rules.push_str(&format!("@media (min-width: {w}px) {{ :root {{ "));
+        for i in 1..=10 {
+            style_rules.push_str(&format!("--c{i}: var(--c{}); ", i - 1));
+        }
+        style_rules.push_str("} }\n");
+    }
+    style_rules.push_str(".item { color: var(--c10); background: var(--paper); }\n");
+
+    let diamond_src = format!(
+        r#"app "MemoizedAliasChain" {{
+  layout workspace;
+  tokens {{ --base-ok: #111111; }}
+  style {{ {style_rules} }}
+  actor main {{
+    view {{
+      <div class="item">One</div>
+      <div class="item">Two</div>
+      <div class="item">Three</div>
+      <div class="item">Four</div>
+    }}
+  }}
+}}"#
+    );
+    let parsed_diamond = parser::parse(&diamond_src).unwrap();
+    let policy_diamond = policy_for(&["main"]);
+    let checked = check_profile_with_options(
+        &parsed_diamond,
+        &policy_diamond,
+        Profile::Uix1,
+        CheckOptions::default(),
+    )
+    .expect("ordinary default compilation must succeed quickly on shared alias chains");
+    let (ledger_ok, stats_ok) = wodget::analysis::a11y::analyse_checked_with_contrast_budget(
+        &checked,
+        "en",
+        true,
+        wodget::analysis::a11y::DEFAULT_CONTRAST_WORK_BUDGET,
+    );
+    assert!(ledger_ok.tier1_static.passed, "{ledger_ok:?}");
+    assert!(!stats_ok.budget_exhausted);
+    assert!(
+        stats_ok.cache_hits > 0,
+        "memoization must record cache hits on shared alias chain + consumers: {stats_ok:?}"
+    );
+    assert!(
+        stats_ok.resolution_steps + stats_ok.candidate_steps < 250,
+        "memoized + deduplicated chain must stay far below exponential work: {stats_ok:?}"
+    );
+
+    // 2. Budget exhaustion on the SAME valid chain with a tight budget must stop cleanly
+    //    with explicit Tier 3 unresolved evidence (NEVER reusing stale colors or passing!).
+    let (ledger_exhausted, stats_exhausted) =
+        wodget::analysis::a11y::analyse_checked_with_contrast_budget(&checked, "en", false, 10);
+    assert!(
+        stats_exhausted.budget_exhausted,
+        "tight budget must trip deterministically: {stats_exhausted:?}"
+    );
+    assert!(
+        !ledger_exhausted.tier1_static.passed,
+        "budget exhaustion must NEVER report Tier 1 pass"
+    );
+    let contrast_rule = ledger_exhausted
+        .tier1_static
+        .rules
+        .iter()
+        .find(|r| r.code == "A11Y_TOKEN_CONTRAST")
+        .unwrap();
+    assert_eq!(contrast_rule.status, "unresolved");
+    assert!(
+        ledger_exhausted
+            .tier3_human_review
+            .unresolved_contrast
+            .iter()
+            .any(|u| u.reason.contains("budget")),
+        "Tier 3 must explain budget exhaustion: {:?}",
+        ledger_exhausted.tier3_human_review.unresolved_contrast
+    );
+
+    // 3. Divergent conditional override -> unresolved (not stale pass).
+    let divergent = r#"
+app "DivergentCondAlias" {
+  layout workspace;
+  tokens {
+    --base: #111111;
+    --mid: var(--base);
+    --ink: var(--mid);
+    --paper: #ffffff;
+  }
+  style {
+    @media (min-width: 720px) { :root { --mid: #eeeeee; } }
+    .card { color: var(--ink); background: var(--paper); }
+  }
+  actor main { view { <div class="card">Divergent</div> } }
+}
+"#;
+    let (_, ledger_div) = check_default(divergent, &["main"]);
+    assert!(!ledger_div.tier1_static.passed);
+    assert!(!ledger_div.tier3_human_review.unresolved_contrast.is_empty());
+
+    // 4. Independent light & dark scopes (without cycle) through full IR compilation:
+    let independent_schemes = r#"
+app "IndependentSchemesContrast" {
+  layout workspace;
+  tokens {
+    light {
+      --ink: #111111;
+      --paper: #ffffff;
+    }
+    dark {
+      --ink: #222222;
+      --paper: #111111;
+    }
+  }
+  style {
+    .themed { color: var(--ink); background: var(--paper); }
+  }
+  actor main {
+    view {
+      <div class="themed">Pass in light, fail in dark</div>
+    }
+  }
+}
+"#;
+    let (_, ledger_schemes) = check_default(independent_schemes, &["main"]);
+    assert!(
+        ledger_schemes
+            .tier1_static
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "A11Y_TOKEN_CONTRAST" && d.message.contains("dark theme")),
+        "dark theme failure must be evaluated independently from light theme cache: {:?}",
+        ledger_schemes.tier1_static.diagnostics
+    );
+    assert!(
+        !ledger_schemes
+            .tier1_static
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "A11Y_TOKEN_CONTRAST" && d.message.contains("light theme")),
+        "light theme must remain passing: {:?}",
+        ledger_schemes.tier1_static.diagnostics
+    );
+
+    // 5. Cyclic alias + independent non-cyclic light/dark scopes via AST (before
+    //    `styles::validate_with_tokens` rejects cycles): cycles never poison unrelated
+    //    scopes or cache incomplete traversals!
+    let cyclic_and_schemes = r#"
+app "CyclicAndIndependentSchemes" {
+  layout workspace;
+  tokens {
+    light {
+      --a: var(--b);
+      --b: var(--a);
+      --ink: #111111;
+      --paper: #ffffff;
+    }
+    dark {
+      --a: #eeeeee;
+      --ink: #222222;
+      --paper: #111111;
+    }
+  }
+  style {
+    .cyc { color: var(--a); background: var(--paper); }
+    .themed { color: var(--ink); background: var(--paper); }
+  }
+  actor main {
+    view {
+      <div class="cyc">Cycle in light, concrete in dark</div>
+      <div class="themed">Pass in light, fail in dark</div>
+    }
+  }
+}
+"#;
+    let (_, ledger_cyc) = analyse_ast(&parser::parse(cyclic_and_schemes).unwrap(), "en", false);
+    assert!(
+        ledger_cyc
+            .tier3_human_review
+            .unresolved_contrast
+            .iter()
+            .any(|u| u.scheme == "light" && u.reason.contains("cyclic")),
+        "light cyclic alias must record cyclic unresolved: {:?}",
+        ledger_cyc.tier3_human_review.unresolved_contrast
+    );
+    assert!(
+        ledger_cyc
+            .tier1_static
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "A11Y_TOKEN_CONTRAST" && d.message.contains("dark theme")),
+        "dark theme failure must be evaluated independently from light theme cache: {:?}",
+        ledger_cyc.tier1_static.diagnostics
+    );
+
+    // 6. Depth exhaustion (exceeding css_variable_depth = 16) via AST -> unresolved cleanly!
+    let mut deep_tokens = String::from("--d0: #111111; --paper: #ffffff; ");
+    for i in 1..=20 {
+        deep_tokens.push_str(&format!("--d{i}: var(--d{}); ", i - 1));
+    }
+    let deep_src = format!(
+        r#"app "DeepAliasDepth" {{
+  layout workspace;
+  tokens {{ {deep_tokens} }}
+  style {{ .deep {{ color: var(--d20); background: var(--paper); }} }}
+  actor main {{ view {{ <div class="deep">Too deep</div> }} }}
+}}"#
+    );
+    let (_, ledger_deep) = analyse_ast(&parser::parse(&deep_src).unwrap(), "en", false);
+    assert!(!ledger_deep.tier1_static.passed);
+    assert!(
+        ledger_deep
+            .tier3_human_review
+            .unresolved_contrast
+            .iter()
+            .any(|u| u.reason.contains("depth")),
+        "depth exhaustion must record unresolved: {:?}",
+        ledger_deep.tier3_human_review.unresolved_contrast
+    );
+}

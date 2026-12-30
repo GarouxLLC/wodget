@@ -2,7 +2,7 @@
 use super::{error, identifier, length, property, validate_selector};
 use crate::{Diagnostic, ast::Style};
 
-pub(super) fn until(s: &str, delimiter: char) -> Result<Option<usize>, Diagnostic> {
+pub(crate) fn until(s: &str, delimiter: char) -> Result<Option<usize>, Diagnostic> {
     let mut stack = Vec::new();
     let mut quote = None;
     for (i, c) in s.char_indices() {
@@ -48,7 +48,7 @@ pub(super) fn until(s: &str, delimiter: char) -> Result<Option<usize>, Diagnosti
     Ok(None)
 }
 
-pub(super) fn split(s: &str, delimiter: char) -> Result<Vec<&str>, Diagnostic> {
+pub(crate) fn split(s: &str, delimiter: char) -> Result<Vec<&str>, Diagnostic> {
     let mut rest = s;
     let mut parts = Vec::new();
     while let Some(i) = until(rest, delimiter)? {

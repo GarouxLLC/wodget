@@ -1,4 +1,5 @@
 pub mod a11y;
+pub(crate) mod a11y_contrast;
 pub mod dependencies;
 pub mod inventory;
 

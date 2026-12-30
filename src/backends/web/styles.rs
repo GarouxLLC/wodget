@@ -15,7 +15,7 @@ pub(crate) mod profile;
 pub mod scoped;
 pub(crate) mod selectors;
 pub mod strict;
-mod syntax;
+pub(crate) mod syntax;
 pub mod tokens;
 mod typography;
 pub(crate) fn font_shorthand_family(value: &str) -> Option<&str> {
