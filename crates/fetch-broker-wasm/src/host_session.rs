@@ -124,6 +124,7 @@ pub struct HostSession {
     hydration: Option<hydration::Hydrating>,
     pub(crate) strict: bool,
     pub(crate) relay_enabled: bool,
+    pub(crate) actor_names: Vec<String>,
 }
 
 impl HostSession {
@@ -148,6 +149,7 @@ impl HostSession {
             hydration: None,
             strict: false,
             relay_enabled: false,
+            actor_names: Vec::new(),
         })
     }
 

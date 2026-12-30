@@ -93,6 +93,14 @@ fn writer(out: &mut String, tag: u8, name: &str, fields: &[(&str, &str)]) {
     .unwrap();
 }
 
-pub(super) const HYDRATION_EVENTS: &str = include_str!("assets/events/hydration_events.mjs");
+pub(super) const HYDRATION_EVENTS: &str = concat!(
+    include_str!("assets/events/hydration_events.mjs"),
+    include_str!("assets/events/release_views.mjs"),
+    include_str!("assets/events/immediate_strict_events.mjs"),
+);
+pub(super) const STAGED_HYDRATION_EVENTS: &str = concat!(
+    include_str!("assets/events/release_views.mjs"),
+    include_str!("assets/staged_hydration/edits.mjs"),
+);
 
 pub(super) const CAPTURE: &str = include_str!("assets/events/capture.mjs");

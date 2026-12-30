@@ -71,6 +71,12 @@
     const flags=confirmReplay?STRICT:0;
     const r=networkEnabled?step.bind(bytes,flags|4,relayNames(),routeTable()):
       relayEnabled?step.bind(bytes,flags|3,relayNames()):step.bind(bytes,flags|2);
+    if(r.tag===REJECT){
+      const duplicate=r.b();
+      r.end();
+      if(duplicate)conflictingSurface('duplicate declared slot');
+      invalidSurface('invalid surface declaration');
+    }
     guard(r.tag===BOUND && r.u()===actorSlots.length);
     for(const slot of actorSlots){
       const owner=r.take(20).slice();
@@ -79,9 +85,18 @@
     }
     maxHostFrame=r.u();
     maxHostCommands=r.u();
+    const explicit=r.u(),total=r.u(),declared=[];
+    for(let i=0;i<total;i++){
+      const slot_id=r.s(),actor_idx=r.u();
+      swapOwners.set(slot_id,actor_idx);
+      if(i<explicit){
+        slotOwners.set(slot_id,actor_idx);
+        declared.push({slot_id,actor_idx});
+      }
+    }
     r.end();
     hostStep=step;
-    return {rc:1};
+    return declared;
   }
 
   function clearFrameState(slot){

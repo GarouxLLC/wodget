@@ -6,7 +6,7 @@ use crate::dom_broker::{ERR_DOM_OWNERSHIP_VIOLATION, MAX_SLOT_NAME_BYTES, RawDec
 use crate::host_table::Rows;
 use crate::host_wire::ERR_PROTOCOL;
 use std::collections::BTreeSet;
-use wodget_dom_vocab::host::{MAX_DRAIN_BYTES, MAX_EFFECT_ROWS};
+use wodget_dom_vocab::host::{MAX_DRAIN_BYTES, MAX_EDIT_BYTES, MAX_EDIT_ROWS, MAX_EFFECT_ROWS};
 
 pub(super) struct Inspection {
     ticket: Ticket,
@@ -26,6 +26,9 @@ pub(super) struct Hydrating {
     pub(super) strict: bool,
     pub(super) live: bool,
     pub(super) failed: bool,
+    // Each observation replaces the prior journal. Only the final snapshot
+    // taken after preload can authorize a strict release.
+    edit_phase: u8,
     pub(super) ready: BTreeSet<u32>,
     pub(super) replacing: BTreeSet<u32>,
     pub(super) inspection: Option<Inspection>,
@@ -130,6 +133,54 @@ impl Hydrating {
 }
 
 impl HostSession {
+    pub(crate) fn edits_ready(&self) -> bool {
+        !self.strict
+            || self
+                .hydration
+                .as_ref()
+                .is_some_and(|h| !h.failed && h.edit_phase == 3)
+    }
+
+    /// The browser owns the live controls and supplies UTF-8 byte lengths.
+    /// Rejecting any stage is terminal even if the host drops the reply.
+    pub(crate) fn check_edits(&mut self, input: &[u8]) -> Result<u32, i32> {
+        let h = self.hydration.as_mut().ok_or(ERR_PROTOCOL)?;
+        if !h.strict || h.live || h.failed {
+            return Err(ERR_PROTOCOL);
+        }
+        h.failed = true;
+        let [phase, a, b, c, d, rows @ ..] = input else {
+            return Err(ERR_PROTOCOL);
+        };
+        if *phase != h.edit_phase + 1 || *phase > 3 || h.ready.len() != self.actors.len() {
+            return Err(ERR_PROTOCOL);
+        }
+        let count = u32::from_le_bytes([*a, *b, *c, *d]);
+        if count > MAX_EDIT_ROWS {
+            return Err(ERR_LIMIT_EXCEEDED);
+        }
+        if rows.len() != count as usize * 5 {
+            return Err(ERR_PROTOCOL);
+        }
+        let mut total = 0u32;
+        for &[kind, a, b, c, d] in rows.as_chunks::<5>().0 {
+            let len = u32::from_le_bytes([a, b, c, d]);
+            let cost = match kind {
+                0 => len.max(16),            // text
+                1 => len.saturating_add(16), // selected option values
+                2 if len == 0 => 32,         // radio or checkbox
+                _ => return Err(ERR_PROTOCOL),
+            };
+            total = total.saturating_add(cost);
+        }
+        if total > MAX_EDIT_BYTES {
+            return Err(ERR_LIMIT_EXCEEDED);
+        }
+        h.edit_phase = *phase;
+        h.failed = false;
+        Ok(total)
+    }
+
     pub(crate) fn begin_hydration(&mut self, count: usize) -> bool {
         if self.hydration.is_some()
             || self.pending.is_some()

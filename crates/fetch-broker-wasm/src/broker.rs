@@ -1405,6 +1405,7 @@ impl Broker {
 
     pub fn hydration_confirm(&mut self, approved: bool) -> i32 {
         self.output.clear();
+        let approved = approved && (!self.host.is_bound() || self.host.edits_ready());
         let rc = self.hydration_gate.confirm(approved);
         if self.host.is_bound() {
             self.host.confirm(self.hydration_gate.is_live());

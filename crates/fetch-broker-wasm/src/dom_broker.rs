@@ -1699,7 +1699,7 @@ fn is_decoy_slot_attr(name: &str) -> bool {
         || name.eq_ignore_ascii_case("data-ifc-actor")
 }
 
-fn is_valid_slot_name(name: &str) -> bool {
+pub(crate) fn is_valid_slot_name(name: &str) -> bool {
     let bytes = name.as_bytes();
     if bytes.is_empty() || bytes.len() > MAX_SLOT_NAME_BYTES {
         return false;

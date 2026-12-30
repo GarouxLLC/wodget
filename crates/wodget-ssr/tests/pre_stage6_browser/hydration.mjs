@@ -2,7 +2,7 @@
   const {mount}=await import('/dom-shell.mjs');
   const html=await (await fetch('/fixture')).text();
   const summaries=[];
-  for(const mode of ['strict','reject','mismatch','recover']){
+  for(const mode of ['strict','reject','mismatch','recover','exact','overflow','late']){
     const doc=new DOMParser().parseFromString(html,'text/html');
     for(const script of doc.body.querySelectorAll('script[type=module]'))script.remove();
     const main=document.querySelector('main');
@@ -59,6 +59,21 @@
       confirmed++;
       if(!Object.isFrozen(receipt)||!Object.isFrozen(receipt.consumed))throw Error('mutable receipt');
       count=receipt.consumed.length;
+      if(['exact','overflow','late'].includes(mode)){
+        const input=document.createElement('textarea');
+        input.dataset.wodgetCid='synthetic-edit';
+        root.append(input);
+        input.value='é'.repeat(32768)+(mode==='overflow'?'x':'');
+        input.dispatchEvent(new Event('input',{bubbles:true}));
+        if(mode==='late')root.contains=function(node){
+          delete root.contains;
+          input.value+='x';
+          input.dispatchEvent(new Event('input',{bubbles:true}));
+          input.remove();
+          return root.contains(node);
+        };
+        else input.remove();
+      }
       alpha.click();
       inside=root.querySelector('.alpha-clicks').textContent;
       return mode!=='reject';

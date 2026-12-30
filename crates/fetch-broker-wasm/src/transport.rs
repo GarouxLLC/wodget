@@ -1203,7 +1203,7 @@ pub fn lower_wasm_cap_request(
 // Minimal panic-free RFC 8259 JSON parser (for Mode 2 Wire plan lowering)
 
 #[derive(Clone, Debug)]
-enum JsonVal<'a> {
+pub(crate) enum JsonVal<'a> {
     Null,
     Bool(bool),
     Number(&'a str),
@@ -1213,14 +1213,14 @@ enum JsonVal<'a> {
 }
 
 impl<'a> JsonVal<'a> {
-    fn raw_slice(&self) -> Option<&'a str> {
+    pub(crate) fn raw_slice(&self) -> Option<&'a str> {
         match self {
             JsonVal::Number(s) | JsonVal::Array(s) | JsonVal::Object(_, s) => Some(*s),
             _ => None,
         }
     }
 
-    fn as_scalar_string(&self) -> Option<String> {
+    pub(crate) fn as_scalar_string(&self) -> Option<String> {
         match self {
             JsonVal::String(s) => Some(s.clone()),
             JsonVal::Number(n) => Some((*n).to_owned()),
@@ -1230,7 +1230,7 @@ impl<'a> JsonVal<'a> {
         }
     }
 
-    fn to_json_bytes(&self) -> Vec<u8> {
+    pub(crate) fn to_json_bytes(&self) -> Vec<u8> {
         if let Some(raw) = self.raw_slice() {
             return raw.as_bytes().to_vec();
         }
@@ -1267,6 +1267,81 @@ fn encode_json_string(s: &str) -> String {
     }
     out.push('"');
     out
+}
+
+impl<'a> JsonVal<'a> {
+    pub(crate) fn parse(src: &'a str) -> Result<Self, ()> {
+        JsonParser::new(src).parse_root()
+    }
+
+    pub(crate) fn get(&self, key: &str) -> Option<&Self> {
+        json_object_get(self, key)
+    }
+
+    pub(crate) fn text(&self) -> Option<&str> {
+        if let Self::String(s) = self {
+            Some(s)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn uint(&self) -> Option<u32> {
+        let Self::Number(s) = self else { return None };
+        // Identity fields are exact. Never round a fractional token onto
+        // another actor, effect or transaction, even near u32::MAX.
+        let (base, exponent) = s.split_once(['e', 'E']).unwrap_or((s, "0"));
+        let (whole, fraction) = base.split_once('.').unwrap_or((base, ""));
+        let digits = whole.bytes().chain(fraction.bytes());
+        if digits.clone().all(|b| matches!(b, b'0' | b'-')) {
+            return Some(0);
+        }
+        let scale = exponent
+            .parse::<i32>()
+            .ok()?
+            .checked_sub(i32::try_from(fraction.len()).ok()?)?;
+        let keep = whole
+            .len()
+            .checked_add(fraction.len())?
+            .checked_sub(scale.unsigned_abs() as usize * usize::from(scale < 0))?;
+        let mut value = 0u32;
+        for (i, digit) in digits.enumerate() {
+            if i >= keep {
+                if digit != b'0' {
+                    return None;
+                }
+            } else {
+                value = value
+                    .checked_mul(10)?
+                    .checked_add(u32::from(digit.checked_sub(b'0')?))?;
+            }
+        }
+        value.checked_mul(10u32.checked_pow(scale.max(0) as u32)?)
+    }
+
+    /// Array slices come from parse_array, which already validated syntax and nesting.
+    /// Visit one element at a time so the host cannot amplify a large array into a tree.
+    pub(crate) fn each<E>(&self, mut visit: impl FnMut(Self) -> Result<(), E>) -> Result<(), E>
+    where
+        E: From<()>,
+    {
+        let Self::Array(s) = self else {
+            return Err(().into());
+        };
+        let mut parser = JsonParser::new(s);
+        loop {
+            parser.pos += 1;
+            parser.skip_ws();
+            if parser.bytes.get(parser.pos) == Some(&b']') {
+                return Ok(());
+            }
+            visit(parser.parse_value(1)?)?;
+            parser.skip_ws();
+            if parser.bytes.get(parser.pos) == Some(&b']') {
+                return Ok(());
+            }
+        }
+    }
 }
 
 struct JsonParser<'a> {

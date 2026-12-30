@@ -177,11 +177,16 @@ pub(super) const MOUNT_DOM_HELPERS: &str = concat!(
     include_str!("assets/core/mount_dom_helpers.mjs"),
     include_str!("assets/core/immediate_slots.mjs"),
     include_str!("assets/core/declared_surfaces.mjs"),
+    include_str!("assets/core/live_surfaces.mjs"),
+    include_str!("assets/core/immediate_surface_end.mjs"),
+    include_str!("assets/core/control_helpers.mjs"),
 );
 pub(super) const STAGED_DOM_HELPERS: &str = concat!(
     include_str!("assets/core/mount_dom_helpers.mjs"),
     include_str!("assets/staged/slots.mjs"),
-    include_str!("assets/core/declared_surfaces.mjs"),
+    include_str!("assets/core/live_surfaces.mjs"),
+    include_str!("assets/staged/surface_end.mjs"),
+    include_str!("assets/core/control_helpers.mjs"),
 );
 pub(super) const NAMED_SLOTS: &str = include_str!("assets/staged/named_slots.mjs");
 

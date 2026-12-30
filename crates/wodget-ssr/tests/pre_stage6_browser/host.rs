@@ -793,6 +793,16 @@ fn cdp_staged_hydration() {
     );
     assert_eq!(outcome[2]["confirmed"], 0);
     assert!(outcome[2]["error"].as_str().unwrap().contains("MISMATCH"));
+    assert_eq!(outcome[4]["hydrated"], true);
+    for i in [5, 6] {
+        assert_eq!(outcome[i]["confirmed"], 1);
+        assert!(
+            outcome[i]["error"]
+                .as_str()
+                .unwrap()
+                .contains("STRICT_HYDRATION_QUEUE_OVERFLOW")
+        );
+    }
 }
 
 #[test]

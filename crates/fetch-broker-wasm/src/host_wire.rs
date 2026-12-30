@@ -11,6 +11,8 @@ use crate::{
     host_relay::{Delivery, Drain},
 };
 use wodget_dom_vocab::host::*;
+mod scripts;
+mod surfaces;
 
 pub const MAX_REQUEST_BYTES: usize = MAX_WFRM_BYTES + 64;
 pub const ERR_PROTOCOL: i32 = -101;
@@ -45,6 +47,10 @@ impl<'a> Reader<'a> {
 
     fn byte(&mut self) -> Result<u8, i32> {
         Ok(self.number::<1>()?[0])
+    }
+    fn text(&mut self) -> Result<&'a str, i32> {
+        let len = self.u32()? as usize;
+        std::str::from_utf8(self.take(len)?).map_err(|_| ERR_PROTOCOL)
     }
     fn u16(&mut self) -> Result<u16, i32> {
         Ok(u16::from_le_bytes(self.number()?))
@@ -161,6 +167,9 @@ impl Channel {
     pub(crate) fn can_bind(&self, actor: usize) -> bool {
         self.session.as_ref().is_some_and(|s| s.can_bind(actor))
     }
+    pub(crate) fn edits_ready(&self) -> bool {
+        self.session.as_ref().is_some_and(HostSession::edits_ready)
+    }
     pub(crate) fn confirm(&mut self, approved: bool) {
         if let Some(drain) = self.drain.as_mut() {
             drain.forget_snapshots();
@@ -234,8 +243,12 @@ impl Channel {
                 if self.early_slots.is_some() {
                     return Err(ERR_PROTOCOL);
                 }
-                let slots = decode_init_dom_slots(r.payload()?)?;
-                let base = DomBrokerState::new(slots).map_err(|_| ERR_PROTOCOL)?;
+                let table = match surfaces::decode(r.payload()?) {
+                    Ok(table) => table,
+                    Err(surfaces::Invalid::Wire(code)) => return Err(code),
+                    Err(_) => return Ok(REJECT),
+                };
+                let base = DomBrokerState::new(table.slots).map_err(|_| ERR_PROTOCOL)?;
                 self.early_slots = Some(Box::new(base));
                 return Ok(WORK);
             }
@@ -376,8 +389,17 @@ impl Channel {
         } else {
             None
         };
-        let slots = decode_init_dom_slots(r.payload()?)?;
-        let mut session = HostSession::bind(epoch, slots)?;
+        let table = match surfaces::decode(r.payload()?) {
+            Ok(table) => table,
+            Err(surfaces::Invalid::Wire(code)) => return Err(code),
+            Err(error) => {
+                out.push(u8::from(error == surfaces::Invalid::Conflict));
+                return Ok(REJECT);
+            }
+        };
+        let surfaces = table.observations();
+        let mut session = HostSession::bind(epoch, table.slots)?;
+        session.actor_names = table.names;
         session.strict = flags & STRICT != 0;
         if let Some(routes) = routes {
             session.register_routes(routes, evaluators)?;
@@ -394,6 +416,7 @@ impl Channel {
         }
         out.extend((MAX_WFRM_BYTES as u32).to_le_bytes());
         out.extend((crate::host_session::MAX_COMMAND_BYTES as u32).to_le_bytes());
+        out.extend(surfaces);
         if drain.is_some() && router.as_ref().map(|r| r.actor_count) != Some(count as usize) {
             return Err(ERR_PROTOCOL);
         }
@@ -542,6 +565,16 @@ impl Channel {
         access: ReplayAccess<'_>,
     ) -> Result<u16, i32> {
         match r.byte()? {
+            INDEX_REPLAY => scripts::index(session, r, out),
+            READ_REPLAY => scripts::read(session, r, out, relay),
+            CHECK_EDITS => match session.check_edits(r.0) {
+                Ok(bytes) => {
+                    out.extend(bytes.to_le_bytes());
+                    Ok(WORK)
+                }
+                Err(ERR_LIMIT_EXCEEDED) => Ok(REJECT),
+                Err(code) => Err(code),
+            },
             event @ (SEED_SNAPSHOT | RESTORE_SNAPSHOTS) => {
                 let owner = r.binding()?;
                 if session.binding(owner.actor) != Some(owner) || session.pending() {

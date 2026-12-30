@@ -9,8 +9,6 @@
 
   function replayEffect(slot,entry,consumed){
     const actor=slot.idx,body=String(entry.body??'');
-    if(entry.actor!==undefined && entry.actor!==actor)throw Error('SSR_REPLAY_DENIED: actor mismatch');
-    if(entry.effect_id!==undefined && !isValidPosU32(entry.effect_id))throw Error('SSR_REPLAY_DENIED: invalid ID');
     const w=new BW(128);
     w.u32(entry.effect_id??0);w.str(entry.op);w.str(body);
     w.str(typeof entry.kind==='string' ? entry.kind : '');
@@ -53,22 +51,8 @@
     if(consumed)for(const item of items)consumed.push(Object.freeze({...item,kind:'store_update',actor}));
   }
 
-  function planReplay(slot,block,strict){
-    const {storeUpdates,entries}=block;
-    if(storeUpdates.length+entries.length>MAX_REPLAY_STEPS)throw Error('SSR_REPLAY_DENIED: step limit');
-    const w=new BW(128);
-    for(const list of [storeUpdates,entries]){
-      w.u32(list.length);
-      for(const e of list){
-        if(list===entries && e.kind!=='store_update')w.u8(0);
-        else {
-          w.u8(1);
-          w.u32(e.relay_batch??0);
-          if(strict)w.u32(e.tx_id??0);
-        }
-      }
-    }
-    const r=hostStep.prepare(slot.binding,slot.turn,w.out(),PLAN_REPLAY);
+  function planReplay(slot,block){
+    const r=hostStep.prepare(slot.binding,slot.turn,block.plan,PLAN_REPLAY);
     if(r.tag===REJECT){
       const reason=r.b()?'inconsistent tx_id within relay_batch':'non-contiguous relay_batch';
       const id=r.u();
@@ -77,7 +61,7 @@
     }
     guard(r.tag===WORK);
     const count=r.u();
-    guard(count<=storeUpdates.length+entries.length);
+    guard(count<=block.items.length);
     // Consume the entire reply before any nested actor delivery.
     const widths=Array.from({length:count},()=>r.u());
     r.end();
@@ -85,8 +69,8 @@
   }
 
   function replayBlock(slot,block,consumed){
-    const widths=block.widths??planReplay(slot,block,false);
-    const items=block.storeUpdates.concat(block.entries);
+    const widths=block.widths??planReplay(slot,block);
+    const {items}=block;
     let at=0;
     for(const width of widths){
       guard(at<items.length && width<=items.length-at);
@@ -167,15 +151,17 @@
   async function confirmHydration(prefix,consumed,savedFocus){
     const step=hostStep;
     const {pending}=step.counts();
-    assertStrictQueueWithinBounds();
+    checkEditSnapshot(step,1,preHydrateJournal.peekEdits(rootEl));
     const receipt=Object.freeze({version:1,prefix,consumed:Object.freeze(consumed),pending});
     if(confirmReplay(receipt)!==true)throw Error('SSR replay not confirmed');
-    assertStrictQueueWithinBounds();
+    checkEditSnapshot(step,2,preHydrateJournal.peekEdits(rootEl));
     if(typeof preloadWasmCapabilities==='function')await preloadWasmCapabilities();
     guard(!stats.disposed && !mountAborted && step===hostStep);
     const focus=preHydrateJournal.captureFocus(rootEl)||savedFocus;
-    ingestPreHydrateJournalIntoStrictQueue();
-    assertStrictQueueWithinBounds();
+    const edits=preHydrateJournal.takeEdits(rootEl);
+    pendingStrictBytes=checkEditSnapshot(step,3,edits);
+    pendingStrictEvents.push(...edits);
+    rootEl._wodgetStrictBound=true;
     return focus;
   }
 
@@ -211,11 +197,11 @@
     try{
       let focus=preHydrateJournal.captureFocus(rootEl);
       const prefix=rootEl.dataset.wodgetDomPrefix||'';
-      const replay=indexReplayScripts(prefix,true,actorSlots.length);
+      const replay=indexReplayScripts(prefix);
       const blocks=actorSlots.map(slot=>{
         try{
-          const block=collectActorReplayBlock(slot.idx,replay.perActorScripts.get(slot.idx)||[],strict);
-          if(strict)block.widths=planReplay(slot,block,true);
+          const block=collectActorReplayBlock(slot,replay[slot.idx]);
+          if(strict)block.widths=planReplay(slot,block);
           return block;
         }
         catch(err){if(strict || !(err instanceof HydrationMismatchError))throw err;return {error:err};}

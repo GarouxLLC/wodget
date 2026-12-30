@@ -60,6 +60,12 @@ pub const MATCH_REPLAY: u8 = 12;
 pub const MATCH_STORES: u8 = 21;
 /// Synchronous listener observation while applying a ticket, before FINISH.
 pub const NESTED_INPUT: u8 = 22;
+/// Strict hydration edit snapshot before/after confirmation and after preload.
+pub const CHECK_EDITS: u8 = 23;
+pub const INDEX_REPLAY: u8 = 24;
+pub const READ_REPLAY: u8 = 25;
+pub const MAX_EDIT_ROWS: u32 = 256;
+pub const MAX_EDIT_BYTES: u32 = 65536;
 pub const RELEASE_HELD: u8 = 13;
 pub const REPLACE_ACTOR: u8 = 14;
 pub const SEED_SNAPSHOT: u8 = 15;

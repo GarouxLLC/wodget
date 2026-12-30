@@ -1,21 +1,10 @@
-// Both early streaming and the bound session submit exactly one named
-// table. DomBrokerState validates the complete ownership table at install.
-function encodeNamedSlots(actorCount, declared) {
-  const owners = new Map(declared);
-  for (let actor = 0; actor < actorCount && owners.size < MAX_TOTAL_SURFACES; actor++) {
-    const slot = 'a' + actor;
-    if (!owners.has(slot)) owners.set(slot, actor);
-  }
-  const w = new BW(64 + owners.size * 32);
+// Report only declaration facts. Both early and bound channels use
+// the same Rust table constructor and sequential slot identifiers.
+function encodeNamedSlots(actorCount,names,surfaces){
+  const w=new BW(128);
+  w.u32(0xffffffff);
   w.u32(actorCount);
-  w.u32(owners.size);
-  let id = 1;
-  for (const [name, actor] of owners) {
-    w.u32(id++);
-    w.u32(actor);
-    w.u8(0);
-    w.str(name);
-  }
-  w.u32(0);
+  for(let i=0;i<actorCount;i++)w.str(names?.[i]);
+  w.str(JSON.stringify(surfaces??[]));
   return w.out();
 }

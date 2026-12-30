@@ -696,7 +696,13 @@ fn emit_isolated_variant(features: DomShellFeatures, staged: bool) -> String {
     }
 
     let module = out;
-    let mut setup = String::from(if staged {
+    let mut setup = String::new();
+    if staged && features.has_hydration {
+        setup.push_str(include_str!(
+            "dom_shell/assets/staged_hydration/install.mjs"
+        ));
+    }
+    setup.push_str(if staged {
         loader::STAGED_CONFIG
     } else {
         loader::CONFIG
@@ -785,7 +791,11 @@ fn emit_isolated_variant(features: DomShellFeatures, staged: bool) -> String {
     });
     out.push_str(core::MOUNT_BROKER_INIT_RELAYS);
     if features.has_hydration || !staged {
-        out.push_str(events::HYDRATION_EVENTS);
+        out.push_str(if staged {
+            events::STAGED_HYDRATION_EVENTS
+        } else {
+            events::HYDRATION_EVENTS
+        });
     }
     out.push_str(if client_only {
         core::CSR_LISTENERS

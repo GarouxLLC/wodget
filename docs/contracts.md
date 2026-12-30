@@ -376,6 +376,15 @@ admission, including denying `print_page`):
   The staged pair omits the separate unnamed table call and unused
   hydration-state reader. A common browser traversal reports the actual
   subtree for early swaps, held swaps and final adoption.
+  Early and mounted binds use the same Rust declaration decoder. The
+  named format starts with an impossible actor count (`u32::MAX`),
+  the actual count, counted names and a counted declarations array.
+  Rust checks actor identities, unique slot names and the 64-per-actor
+  and 1,023-total declaration limits. It preserves explicit assignments,
+  then fills unused default names in actor order up to table capacity.
+  The bound response distinguishes actual declarations from implicit
+  slots. Only actual declarations require live surface elements. Explicit
+  legacy slot tables retain their previous layout.
   Before initialization the staged channel accepts one named table
   (`EARLY_SLOTS`). For each `EARLY_SWAP`, Rust reads the slot name from
   the observed subtree, resolves the owner and validates in a fresh
@@ -400,9 +409,22 @@ admission, including denying `print_page`):
   The broker resolves store IDs from the relay registry and publishes
   duplicate keys only after every row passes. One admitted step permits
   one response frame. The immediate replay entry point rejects a bound
-  channel. DOM script selection, JSON observation, strict envelope shape,
-  sending the admitted bytes unchanged and confirmation remain browser
-  premises. A valid prepare stages a complete WFRM,
+  channel. During a hold the host submits observed replay attributes
+  and neighboring root prefixes to `INDEX_REPLAY`. `READ_REPLAY` checks
+  raw script JSON for the selected binding, validates strict envelopes,
+  partitions legacy arrays and derives plan bytes and recovery rows.
+  The host must report the actual DOM, slot names and full script contents,
+  preserve the returned rows and plan, send admitted bytes unchanged and
+  report the real confirmation outcome. The decoder uses the transport
+  JSON depth bound of 64 and the channel input bound.
+  For strict mounts `CHECK_EDITS` takes three complete journal snapshots
+  after actor binding, before and after confirmation and after preload.
+  They replace one another. Rust charges at least 16 bytes for text,
+  16 plus selected UTF-8 bytes for selects and 32 for toggles. An invalid
+  phase, more than 256 rows or more than 65,536 bytes prevents release
+  even if the caller ignores a rejection. The host still reports actual
+  byte lengths and owns early capture, input identity and focus restoration.
+  A valid prepare stages a complete WFRM,
   keeping intents and telemetry private. Only the exact pending ticket and
   full applied count publish ownership. Rust computes per-actor counter
   deltas, reconciliation and DOM commit flags, and the four cross-actor
